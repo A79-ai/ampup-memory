@@ -1,66 +1,415 @@
-/* Studio's session page (Trace.tsx): what memory did, how it went, then the conversation as turns. */
+/* Studio's conversation page (Trace.tsx), a tidy stack: what it is, what it cost, memory's effect, what it changed,
+   then the conversation one row per turn. On `.studio`'s tokens (studio.css), so theme.css's dark set is its dark. */
 .tr {
+  --tr-ok-ink: color-mix(in srgb, var(--within) 72%, var(--ink));
+  --tr-bad-ink: color-mix(in srgb, var(--out) 80%, var(--ink));
   display: flex;
   flex-direction: column;
-  gap: 16px;
+  gap: 20px;
   min-width: 0;
-  padding: 20px 24px 40px;
+  max-width: 1040px;
+  box-sizing: border-box;
+  margin: 0 auto;
+  padding: 28px 32px 56px;
 }
 .tr h2 {
-  margin: 0 0 6px;
-  font-size: 14px;
-}
-.tr h2 .tr-muted {
-  font-weight: 400;
+  margin: 0;
+  font-size: 15px;
+  font-weight: 600;
 }
 .tr h3 {
   margin: 14px 0 6px;
   font-size: 13px;
 }
+.tr a {
+  color: var(--ink);
+  text-decoration-color: var(--rule);
+  text-underline-offset: 3px;
+}
+.tr a:hover {
+  text-decoration-color: var(--ink);
+}
+.tr-muted {
+  color: var(--ink-2);
+}
+.tr-small {
+  font-size: 12px;
+}
+.tr-good {
+  color: var(--tr-ok-ink);
+  font-weight: 600;
+}
+.tr-bad {
+  color: var(--tr-bad-ink);
+}
+
+/* Breadcrumb and header. */
+.tr-crumbs {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  flex-wrap: wrap;
+  font-size: 13px;
+  color: var(--ink-2);
+}
+.tr-crumbs a {
+  color: var(--ink-2);
+}
+.tr-crumbs [aria-current] {
+  color: var(--ink);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.tr-head {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.tr-head-top {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 24px;
+}
 .tr-title {
   margin: 0;
-  font-size: 20px;
-  line-height: 1.35;
+  font-size: 30px;
+  line-height: 1.15;
+  font-weight: 600;
+  letter-spacing: -0.01em;
   overflow-wrap: anywhere;
   display: -webkit-box;
   -webkit-line-clamp: 3;
   -webkit-box-orient: vertical;
   overflow: hidden;
 }
-.tr-meta {
-  margin: 4px 0 0;
-  font-size: 13px;
+.tr-head-pills {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  flex-shrink: 0;
+  padding-top: 4px;
 }
-.tr-muted {
-  color: var(--muted);
-}
-.tr-small {
+.tr-id {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
   font-size: 12px;
+  padding: 4px 10px;
+  min-height: 28px;
+  box-sizing: border-box;
+  border-radius: 6px;
+  border: 1px solid var(--rule);
+  background: var(--sheet);
+  color: var(--ink-2);
+  cursor: pointer;
 }
-.tr-good {
-  color: var(--ok);
+.tr-id:hover {
+  color: var(--ink);
+  border-color: var(--ink-2);
+}
+.tr-prompt {
+  margin: 0;
+  color: var(--ink-2);
+  font-size: 14px;
+  overflow-wrap: anywhere;
+}
+.tr-meta {
+  display: flex;
+  gap: 6px 18px;
+  flex-wrap: wrap;
+  font-size: 13px;
+  color: var(--ink-2);
+}
+.tr-meta a {
+  color: var(--ink-2);
+}
+
+/* A URL said short, as a chip. */
+.tr-url {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 5px;
+  max-width: 100%;
+  padding: 0 7px;
+  border-radius: 6px;
+  background: var(--band);
+  font-size: 0.9em;
+  text-decoration: none;
+  color: var(--ink);
+  vertical-align: baseline;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.tr a.tr-url {
+  text-decoration: none;
+}
+a.tr-url:hover {
+  outline: 1px solid var(--ink-2);
+}
+.tr-url-host {
+  color: var(--ink-2);
+}
+.tr-url .mono {
+  font-size: 0.95em;
+}
+
+/* Cards. */
+.tr-card {
+  background: var(--sheet);
+  border: 1px solid var(--rule);
+  border-radius: 12px;
+  padding: 20px 24px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  min-width: 0;
+}
+.tr-card-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+/* Spend. */
+.tr-tiles {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 16px;
+}
+.tr-tile-n {
+  font-size: 28px;
+  font-weight: 600;
+  line-height: 1.2;
+  font-variant-numeric: tabular-nums;
+}
+.tr-tile-s {
+  font-size: 13px;
+  color: var(--ink-2);
+}
+.tr-split {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.tr-bar {
+  display: flex;
+  gap: 2px;
+  height: 10px;
+  border-radius: 5px;
+  overflow: hidden;
+}
+.tr-bar > div {
+  min-width: 2px;
+}
+/* Four steps of ink on the card, each at least 16 L* from its neighbours and the last 19 from the card, in both themes
+   (light: 14, 43, 64, 81 on 100; dark: 93, 72, 52, 36 on 13). The legend's swatches take the same classes. */
+.tr-bar-cache_read {
+  background: var(--ink);
+}
+.tr-bar-cache_write {
+  background: color-mix(in srgb, var(--ink) 70%, var(--sheet));
+}
+.tr-bar-output {
+  background: color-mix(in srgb, var(--ink) 45%, var(--sheet));
+}
+.tr-bar-input {
+  background: color-mix(in srgb, var(--ink) 25%, var(--sheet));
+}
+.tr-legend {
+  display: flex;
+  gap: 6px 20px;
+  flex-wrap: wrap;
+  font-size: 13px;
+  color: var(--ink-2);
+}
+.tr-legend b {
+  color: var(--ink);
   font-weight: 600;
 }
-.tr-bad {
-  color: var(--error);
+.tr-swatch {
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  border-radius: 2px;
+  margin-right: 6px;
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--ink) 15%, transparent);
 }
-.tr-card {
-  background: var(--surface);
-  border: 1px solid var(--line);
+.tr-split-note {
+  margin: 0;
+}
+
+/* What it changed. */
+.tr-where {
+  display: flex;
+  gap: 8px 10px;
+  flex-wrap: wrap;
+  align-items: center;
+  font-size: 13px;
+  color: var(--ink-2);
+}
+.tr-repo {
+  display: inline-flex;
+  gap: 6px;
+  align-items: center;
+  padding: 3px 10px;
+  border: 1px solid var(--rule);
+  border-radius: 999px;
+  color: var(--ink);
+}
+.tr a.tr-repo {
+  text-decoration: none;
+}
+a.tr-repo:hover {
+  border-color: var(--ink-2);
+}
+.tr-gh {
+  flex-shrink: 0;
+}
+.tr-branch {
+  font-size: 12px;
+  color: var(--ink);
+}
+.tr-went .tr-text {
+  margin: 6px 0 0;
+}
+.tr-none {
+  margin: 0;
+}
+.tr-prs {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+.tr-pr {
+  display: grid;
+  /* Each row its own grid, on the same columns, so numbers, lines and states line up. */
+  grid-template-columns: 64px minmax(0, 1fr) 96px 136px;
+  gap: 12px;
+  align-items: center;
+  padding: 10px 0;
+  border-top: 1px solid var(--rule-soft);
+  font-size: 14px;
+}
+.tr-prs-repo .tr-pr {
+  grid-template-columns: 220px minmax(0, 1fr) 96px 136px;
+}
+.tr-pr-n {
+  font-size: 13px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.tr-pr-title {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.tr-pr-lines {
+  font-size: 12px;
+  text-align: right;
+  white-space: nowrap;
+}
+.tr-add {
+  color: var(--tr-ok-ink);
+}
+.tr-del {
+  color: var(--tr-bad-ink);
+}
+.tr-pr .tr-pill {
+  justify-self: end;
+}
+
+/* Memory, when it served nothing: one line. */
+.tr-memline {
+  display: flex;
+  gap: 8px 12px;
+  align-items: center;
+  flex-wrap: wrap;
+  padding: 14px 24px;
+  border: 1px dashed var(--rule);
   border-radius: 12px;
-  padding: 16px 20px;
+  font-size: 14px;
+  color: var(--ink-2);
 }
+.tr-memline-go {
+  margin-left: auto;
+}
+
+/* Pills. */
+.tr-pill {
+  display: inline-block;
+  white-space: nowrap;
+  font-size: 11px;
+  font-weight: 500;
+  padding: 2px 8px;
+  border-radius: 999px;
+  vertical-align: 1px;
+  color: var(--ink-2);
+  background: var(--band);
+}
+.tr-pill-big {
+  font-size: 12px;
+  padding: 4px 10px;
+}
+.tr-pill-helped,
+.tr-pill-ok {
+  color: var(--tr-ok-ink);
+  background: color-mix(in srgb, var(--within) 16%, var(--sheet));
+}
+.tr-pill-bad {
+  color: var(--tr-bad-ink);
+  background: color-mix(in srgb, var(--out) 13%, var(--sheet));
+}
+
+/* Links that are buttons. */
+.tr-link {
+  font: inherit;
+  font-size: 13px;
+  background: none;
+  border: 0;
+  padding: 0;
+  cursor: pointer;
+  color: var(--ink);
+  text-decoration: underline;
+  text-decoration-color: var(--rule);
+  text-underline-offset: 3px;
+  min-height: 24px;
+}
+.tr-link:hover {
+  text-decoration-color: var(--ink);
+}
+.tr-link.tr-quiet {
+  color: var(--ink-2);
+}
+.tr-link:focus-visible,
+.tr-who:focus-visible,
+.tr-row:focus-visible,
+.tr-steps-line:focus-visible,
+.tr-fold:focus-visible,
+.tr-id:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+
+/* What memory did, when it served advice. */
 .tr-lead {
-  margin: 0 0 4px;
+  margin: 0;
   font-size: 15px;
 }
 .tr-text {
   margin: 0 0 6px;
 }
 .tr-foot {
-  margin: 8px 0 0;
+  margin: 0;
   padding-top: 10px;
-  border-top: 1px solid var(--line);
+  border-top: 1px solid var(--rule-soft);
 }
 .tr-notes {
   list-style: none;
@@ -72,7 +421,7 @@
   gap: 14px;
   align-items: flex-start;
   padding: 12px 0;
-  border-top: 1px solid var(--line);
+  border-top: 1px solid var(--rule-soft);
 }
 .tr-notes > li:first-child {
   border-top: 0;
@@ -82,8 +431,7 @@
   min-width: 0;
 }
 .tr-why {
-  font-family: Georgia, "Times New Roman", serif;
-  color: var(--muted);
+  color: var(--ink-2);
   font-size: 13px;
   margin-top: 2px;
 }
@@ -92,64 +440,196 @@
   gap: 14px;
   margin-top: 4px;
 }
-.tr-pill {
-  display: inline-block;
-  white-space: nowrap;
-  font-size: 11px;
-  font-weight: 500;
-  padding: 2px 8px;
-  border-radius: 999px;
-  vertical-align: 1px;
-  color: var(--muted);
-  background: color-mix(in srgb, var(--muted) 14%, transparent);
+
+/* Memory's effect: what its reads saved, and what the team's sessions say of its advice. */
+.tr-saved {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
 }
-.tr-pill-helped,
-.tr-pill-ok {
-  color: var(--ok);
-  background: color-mix(in srgb, var(--ok) 14%, transparent);
+.tr-saved-fig {
+  display: flex;
+  align-items: baseline;
+  gap: 4px 10px;
+  flex-wrap: wrap;
 }
-.tr-pill-bad {
-  color: var(--error);
-  background: color-mix(in srgb, var(--error) 12%, transparent);
+.tr-saved-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 14px;
+  color: var(--ink-2);
 }
-.tr-link {
-  all: unset;
-  cursor: pointer;
-  color: var(--ok);
+.tr-rule {
+  padding-top: 14px;
+  border-top: 1px solid var(--rule-soft);
+}
+.tr-evidence {
   font-size: 13px;
+  color: var(--ink-2);
+  margin-top: 4px;
 }
-.tr-link.tr-quiet {
-  color: var(--muted);
+.tr-situation {
+  margin: 0;
+  padding-top: 12px;
+  border-top: 1px solid var(--rule-soft);
+  font-size: 14px;
 }
-.tr-link:focus-visible,
-.tr-who:focus-visible,
-.tr-steps-line:focus-visible,
-.tr-fold:focus-visible {
-  outline: 2px solid var(--focus, var(--accent));
+/* The info button and its card (memory/InfoTip.tsx), on the page's tokens. */
+.tr-info {
+  position: relative;
+  display: inline-flex;
+}
+.tr-info-btn {
+  display: inline-grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  margin: -4px 0;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: none;
+  color: var(--ink-2);
+  cursor: pointer;
+}
+.tr-info-btn:hover,
+.tr-info-btn[aria-expanded="true"] {
+  color: var(--ink);
+  background: var(--band);
+}
+.tr-info-btn:focus-visible {
+  outline: 2px solid var(--focus);
   outline-offset: 2px;
 }
+.tr-pop {
+  z-index: 50;
+  display: block;
+  width: 320px;
+  max-width: calc(100vw - 48px);
+  padding: 14px 16px;
+  border: 1px solid var(--rule);
+  border-radius: 10px;
+  background: var(--sheet);
+  box-shadow: 0 10px 24px -6px rgb(0 0 0 / 0.22);
+  box-sizing: border-box;
+  font-size: 13px;
+  font-weight: 400;
+  color: var(--ink-2);
+  line-height: 1.5;
+  text-align: left;
+}
+.tr-pop p {
+  margin: 10px 0 0;
+}
+.tr-pop-rows {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  gap: 2px 16px;
+  margin: 0;
+}
+.tr-pop-rows dd {
+  margin: 0;
+  color: var(--ink);
+  font-family: var(--mono);
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+}
+
+/* The conversation, one row per turn. */
 .tr-turns {
   list-style: none;
   margin: 0;
   padding: 0;
 }
 .tr-turn {
-  padding: 14px 0;
-  border-top: 1px solid var(--line);
+  border-top: 1px solid var(--rule-soft);
 }
-.tr-turn:first-child {
-  border-top: 0;
-  padding-top: 4px;
+.tr-row {
+  font: inherit;
+  color: inherit;
+  background: none;
+  border: 0;
+  text-align: left;
+  box-sizing: border-box;
+  width: 100%;
+  display: grid;
+  grid-template-columns: 28px minmax(0, 1fr) auto;
+  gap: 12px;
+  align-items: center;
+  padding: 10px 0;
+  cursor: pointer;
+}
+.tr-row:hover .tr-row-name {
+  text-decoration: underline;
+  text-decoration-color: var(--rule);
+  text-underline-offset: 3px;
+}
+.tr-row-n {
+  font-size: 12px;
+  color: var(--ink-2);
+}
+.tr-row-main {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+.tr-row-name {
+  font-weight: 500;
+  font-size: 14px;
+  overflow-wrap: anywhere;
+}
+.tr-row-said {
+  font-size: 13px;
+  color: var(--ink-2);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.tr-row-said .tr-url {
+  vertical-align: bottom;
+}
+.tr-row-meta {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+  font-size: 12px;
+  color: var(--ink-2);
+  white-space: nowrap;
+}
+.tr-row-err {
+  color: var(--tr-bad-ink);
+}
+.tr-row-advice {
+  color: var(--tr-ok-ink);
+}
+.tr-chev {
+  width: 1em;
+  text-align: center;
+}
+.tr-turn-body {
+  padding: 0 0 14px 40px;
+}
+.tr-turn-advice {
+  border-left: 3px solid var(--within);
+  margin-left: 28px;
+  padding-left: 12px;
+}
+.tr-said {
+  margin-bottom: 4px;
 }
 .tr-who {
-  all: unset;
+  font: inherit;
+  background: none;
+  border: 0;
+  padding: 0;
   display: block;
   cursor: pointer;
   font-size: 12px;
-  color: var(--muted);
+  color: var(--ink-2);
   margin: 10px 0 2px;
 }
-.tr-turn > .tr-who:first-child {
+.tr-said > .tr-who {
   margin-top: 0;
 }
 .tr-who-claude {
@@ -160,14 +640,12 @@
   white-space: pre-wrap;
   overflow-wrap: anywhere;
   display: -webkit-box;
-  -webkit-line-clamp: 6;
+  -webkit-line-clamp: 8;
   -webkit-box-orient: vertical;
   overflow: hidden;
 }
-.tr-marker {
-  font-size: 12px;
-  color: var(--ok);
-  margin-top: 6px;
+.tr-ask .tr-url {
+  font-weight: 400;
 }
 .tr-reply {
   overflow-wrap: anywhere;
@@ -181,11 +659,17 @@
   -webkit-mask-image: linear-gradient(to bottom, #000 70%, transparent);
   mask-image: linear-gradient(to bottom, #000 70%, transparent);
 }
+.tr-outcome {
+  margin-top: 8px;
+  padding-top: 10px;
+  border-top: 1px solid var(--rule-soft);
+}
 .tr-steps {
   margin: 8px 0;
 }
 .tr-steps-line {
-  all: unset;
+  font: inherit;
+  border: 0;
   box-sizing: border-box;
   display: flex;
   justify-content: space-between;
@@ -193,10 +677,11 @@
   width: 100%;
   cursor: pointer;
   font-size: 12px;
-  color: var(--muted);
-  background: color-mix(in srgb, var(--muted) 9%, transparent);
-  border-radius: var(--radius, 8px);
+  color: var(--ink-2);
+  background: var(--hover);
+  border-radius: 8px;
   padding: 6px 10px;
+  text-align: left;
 }
 .tr-steps .st-steps {
   margin-top: 8px;
@@ -204,7 +689,7 @@
 .tr-part + .tr-part {
   margin-top: 16px;
   padding-top: 12px;
-  border-top: 1px solid var(--line);
+  border-top: 1px solid var(--rule);
 }
 .tr-part-head {
   display: flex;
@@ -214,83 +699,31 @@
   margin-bottom: 6px;
 }
 .tr-fold {
-  all: unset;
+  font: inherit;
+  background: none;
+  border: 0;
+  padding: 0;
+  text-align: left;
   box-sizing: border-box;
   display: flex;
   justify-content: space-between;
   width: 100%;
   cursor: pointer;
-  color: var(--muted);
+  color: var(--ink-2);
   font-size: 13px;
+  min-height: 24px;
 }
 .tr-details {
-  margin-top: 12px;
+  margin-top: -2px;
 }
-@media (max-width: 640px) {
-  .tr {
-    padding: 16px;
-  }
-  .tr-notes > li {
-    flex-direction: column;
-    gap: 6px;
-  }
-}
-.tr-conv-head {
-  display: flex;
-  justify-content: space-between;
-  align-items: baseline;
-  gap: 12px;
-  flex-wrap: wrap;
-  margin-bottom: 4px;
-}
-.tr-turn-head {
-  display: flex;
-  justify-content: space-between;
-  align-items: baseline;
-}
-.tr-turn-shut {
-  padding: 4px 0;
-}
-.tr-turn-shut + .tr-turn-shut {
-  border-top: 0;
-}
-.tr-turn-line {
-  all: unset;
-  box-sizing: border-box;
-  display: flex;
-  justify-content: space-between;
-  gap: 12px;
-  width: 100%;
-  cursor: pointer;
-  padding: 4px 0;
-  font-size: 13px;
-}
-.tr-turn-line:hover .tr-turn-text {
-  color: var(--ink);
-}
-.tr-turn-text {
-  color: var(--muted);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  min-width: 0;
-}
-.tr-nowrap {
-  white-space: nowrap;
-}
-.tr-turn-advice {
-  border-left: 3px solid var(--ok);
-  border-top-color: transparent;
-  margin: 8px 0;
-  padding: 10px 0 10px 14px;
-  border-radius: 0;
-}
+
+/* Advice in the conversation. */
 .tr-given {
   list-style: none;
   margin: 8px 0 4px;
   padding: 8px 12px;
-  border-radius: var(--radius, 8px);
-  background: color-mix(in srgb, var(--ok) 8%, transparent);
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--within) 9%, var(--sheet));
   font-size: 13px;
 }
 .tr-given li + li {
@@ -301,16 +734,16 @@
   width: 7px;
   height: 7px;
   border-radius: 50%;
-  background: var(--ok);
-  margin-right: 8px;
+  background: var(--within);
+  margin-right: 6px;
   vertical-align: 1px;
 }
 .tr-asked {
   margin: 10px 0;
   padding: 10px 12px;
-  border: 1px solid color-mix(in srgb, var(--ok) 35%, var(--line));
-  border-radius: var(--radius, 8px);
-  background: color-mix(in srgb, var(--ok) 5%, transparent);
+  border: 1px solid color-mix(in srgb, var(--within) 35%, var(--rule));
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--within) 5%, var(--sheet));
   font-size: 13px;
 }
 .tr-asked-head {
@@ -320,7 +753,6 @@
 }
 .tr-asked-q {
   margin-top: 4px;
-  font-family: Georgia, "Times New Roman", serif;
   color: var(--ink);
   overflow-wrap: anywhere;
 }
@@ -333,7 +765,43 @@
 .tr-handed {
   margin: 8px 0;
   padding: 6px 12px;
-  border-radius: var(--radius, 8px);
-  background: color-mix(in srgb, var(--ok) 8%, transparent);
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--within) 9%, var(--sheet));
   font-size: 13px;
+}
+
+@media (max-width: 720px) {
+  .tr {
+    padding: 16px;
+  }
+  .tr-head-top {
+    flex-direction: column;
+    gap: 10px;
+  }
+  .tr-tiles {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .tr-pr,
+  .tr-prs-repo .tr-pr {
+    grid-template-columns: auto minmax(0, 1fr) auto;
+  }
+  .tr-pr-lines {
+    display: none;
+  }
+  .tr-row {
+    grid-template-columns: 22px minmax(0, 1fr);
+  }
+  .tr-row-meta {
+    grid-column: 2;
+  }
+  .tr-turn-body {
+    padding-left: 0;
+  }
+  .tr-turn-advice {
+    margin-left: 0;
+  }
+  .tr-notes > li {
+    flex-direction: column;
+    gap: 6px;
+  }
 }

@@ -45,6 +45,14 @@ export {
   type SourceKind,
 } from "./memory/format.js";
 export * as traceSteps from "./studio/traceSteps.js";
+export {
+  cutAt,
+  headline,
+  shortUrl,
+  urlPieces,
+  withShortUrls,
+  type TextPiece,
+} from "./studio/urls.js";
 export type {
   AdviceView,
   Branch,

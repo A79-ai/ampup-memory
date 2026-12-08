@@ -302,3 +302,12 @@ export function ago(us: number | null | undefined): string {
 
 /** An id cut short for a chip: its first characters. */
 export const short = (id: string, n = 8) => (id.length > n + 2 ? id.slice(0, n) : id);
+
+/** Dollars as Home shows them: to the cent, or to two significant digits under one. */
+export function usd(n: number): string {
+  const a = Math.abs(n);
+  const sign = n < 0 ? "\u2212" : "";
+  // Under a cent (a new memory's first days): its first two digits that aren't zero, not a rounded $0.00.
+  const digits = a > 0 && a < 0.01 ? Math.min(6, 1 - Math.floor(Math.log10(a))) : 2;
+  return `${sign}$${a.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: digits })}`;
+}

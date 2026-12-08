@@ -1154,12 +1154,15 @@ export function MemoryStudio({
         <section className="studio-goals">
           {focus?.kind === "conversation" ? (
             <Trace
+              // Another conversation opens with its own turns shut and its details folded.
+              key={focus.id}
               sel={sel}
               id={focus.id}
               onUser={toPerson}
               onEpisode={(id) => go({ kind: "episode", id })}
               onOpen={(id) => go({ kind: "conversation", id })}
               onAdvice={(lesson) => inAdvice({ kind: "learned", lesson })}
+              onTraces={() => go({ kind: "folder", path: ["sessions"] })}
             />
           ) : section === "people" ? (
             // Everyone's sessions (All), or the team's person by person (Team): the Traces page as the reader's

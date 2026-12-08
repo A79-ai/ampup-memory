@@ -1,9 +1,10 @@
 import "./studio.css";
 import "./trace-page.css";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { call } from "../memory/api";
 import { errorText } from "../transport";
-import { when } from "../memory/format";
+import { usd, when } from "../memory/format";
+import { InfoTip } from "../memory/InfoTip";
 import { Markdown } from "../memory/markdown";
 import type { Selection } from "../memory/types";
 import {
@@ -22,18 +23,22 @@ import {
   type View,
 } from "./traceSteps";
 import { LookupList, OUTCOMES, type Lookup } from "./lookups";
-import { PrList, type SessionPr } from "./prs";
+import { distinctPrs, prState, PrRows, RepoChip, type SessionPr } from "./prs";
 import { TraceTimeline } from "./traceTimeline";
 import { isSearch, searchArgs, Why } from "../memory/why";
+import { COMPARE_MIN, count, type Arm, type ModelUse } from "./traceStats";
+import { cutAt, headline, withShortUrls } from "./urls";
+import { UrlText } from "./UrlText";
 
-// One session from the answer log (`admin {op: "conversation"}`), read to answer one question first: what did
-// memory do here? It opens on the advice the session was given, each note with the judge's verdict (helped, the
-// agent already did it, didn't fit the task, not judged yet) and its sentence why; then how the session went, by
-// whose word; then the conversation as turns, each person's message with Claude's replies beneath it and every tool
-// call between them folded into one line that opens them. A harness that ends a session at a compaction or when idle
-// opens the next for the same conversation: those sessions are its parts, read so the conversation is whole. The
-// lookups, arm, reward and episodes are under Details. A step linked to (`#/conversation/<entry>/step=<n>`) opens
-// the fold holding it.
+// One conversation from the answer log (`admin {op: "conversation"}`), as a tidy stack read top to bottom: what it
+// is (its name, or its first message, who ran it, with what and for how long), what it cost, memory's effect on it
+// (what its reads saved, the advice it was given with this session's verdict and what the team's sessions say of
+// each, and its situation given advice against held out; one line when memory served nothing), what it changed (the
+// repository it ran in, the PRs it opened and where each stands), then the conversation as one row per turn, each
+// opening to its replies and the tool calls between them. A harness that ends a session at a compaction or when idle
+// opens the next for the same conversation: those sessions are its parts, read so the conversation (and every figure
+// over it but memory's, which is this part's) is whole. The lookups, arm, reward and episodes are under Details. A
+// step linked to (`#/conversation/<entry>/step=<n>`) opens the turn and the fold holding it.
 
 interface Conversation {
   id: string;
@@ -66,17 +71,92 @@ interface Conversation {
     lookups?: Lookup[];
     /** The PRs it opened or pushed to, each with what later came of it (absent from older engines). */
     prs?: SessionPr[];
+    /** The repository it ran in: `owner/name`, or a bare name where the client kept no more; `repo_full` the whole
+     * name where the engine knows it. */
+    repo?: string | null;
+    repo_full?: string | null;
+    /** The name its harness gave the session (Claude Code's title), absent when it gave none. */
+    name?: string | null;
+    /** What this session (this part, not the conversation) used, as its client sent it: absent when none was. */
+    usage?: Usage | null;
     verdicts?: {
       outcome?: string;
+      /** Who settled `outcome`: "people" where the server settled it from what happened and what people did, its
+       * judge's own reading then kept as `judge_outcome`; absent where it is the judge's. */
+      outcome_by?: string;
       reason?: string;
       notes?: Record<string, { helped?: boolean | null; applied?: boolean | null; why?: string }>;
     };
+    /** What memory's reads saved it, as Home's reuse prices them: absent where none is known (it ended before these
+     * were kept, or its reads weren't held). */
+    savings?: Savings | null;
+    /** What the advice it was served, withheld or looked up is known to do over the team's sessions. */
+    advice_effect?: AdviceEffect | null;
   };
   transcript_text?: string;
   transcript_cut?: boolean;
   /** The sessions of the same conversation (its harness's own session), this one among them, oldest first:
    * absent from older engines and for a session that names none. */
   thread_sessions?: Part[];
+}
+
+/** What memory's reads saved a session (memstore's `fact_reuse::session`): the sources it didn't read again because
+ * memory served it facts from them, at `read_as`'s input list price, less what extracting those facts cost. A hook's
+ * recall (`recall`) apart, never counted in. */
+interface Savings {
+  reads: number;
+  facts_served: number;
+  facts_used: number;
+  episodes: number;
+  episode_uses: number;
+  /** Uses of sources whose size couldn't be read: neither saved nor charged. */
+  unsized_uses: number;
+  reread_tokens: number;
+  reread_usd: number | null;
+  extraction_usd: number | null;
+  saved_usd: number | null;
+  read_as: string;
+  recall?: { reads: number; facts_served: number } | null;
+}
+
+/** One note's evidence over the team's sessions (memstore's `sessions::Tally`): each person's latest judged session
+ * with it. `value_points`, its sessions' success rate less the held-out ones', in points, once each side has
+ * `min_sessions` decided. */
+interface NoteEffect {
+  key: string;
+  served: boolean;
+  withheld: boolean;
+  looked_up: number;
+  evidence: { served: number; applied: number; helped: number; not_helped: number; redundant: number };
+  decided: { served: number; withheld: number };
+  sessions: number;
+  value_points: number | null;
+  checked_value_points: number | null;
+  ratified: boolean;
+  proven: boolean | null;
+}
+
+/** What a session's advice is known to do: each note's evidence, and its situation given advice against held out. */
+interface AdviceEffect {
+  min_sessions: number;
+  notes: NoteEffect[];
+  situation: { key: string; days: number; of: "everyone" | "you"; advice: Arm; holdout: Arm } | null;
+}
+
+/** What a model used in a session; `cost_by`, what each kind of token cost at its list price, where the engine says
+ * (none does yet: the split is shown by tokens until then). */
+type ModelUsage = ModelUse & { cost_by?: Partial<Record<TokenKind, number>> | null };
+
+/** What a session used, as its client sent it (memstore's `activity::entry`). */
+interface Usage {
+  tokens: number;
+  cost_usd: number | null;
+  priced: boolean;
+  models?: Record<string, ModelUsage> | null;
+  tool_calls?: number | null;
+  tool_errors?: number | null;
+  /** Its models' calls summed (memstore's `pricing::summary`), not the conversation's turns: never shown as turns. */
+  turns?: number | null;
 }
 
 const LONG = 600;
@@ -215,13 +295,51 @@ const verdictOf = (v?: { helped?: boolean | null; applied?: boolean | null }): V
         ? "redundant"
         : "unjudged";
 
-/** How the session went, by whose word: the person's rating, else the judge's (a reward stands beside both). */
+/** How the reason of a reward the server settled from how the session went starts (memstore's `qa_log::JUDGED`
+ * then `sessions::OUTCOME_READ`), what settled it following: "what became of its pull requests", "the person's
+ * rating" or "how the person answered its requests". */
+const OUTCOME_READ = /^judged: how the session went, by (.+)$/;
+
+/** A reward's reason as a person reads it, or nothing when it is only the engine's mark. The server marks the reasons
+ * it writes itself (`qa_log::JUDGED`, `REVIEWED`, `sessions::SAID`): how the session went (said by `wentOf`
+ * instead), and the session judge's reading (`the judge's reading of the session's transcript`), are its own words,
+ * not a reason; a judge's, a reviewer's or the agent's own reason is theirs, shown after the mark is taken off. Any
+ * other reason is the caller's, as written. */
+function rewardWhy(reason: string | null | undefined): string | null {
+  const r = reason?.trim();
+  if (!r) return null;
+  if (OUTCOME_READ.test(r) || /^judged: the judge's reading of /.test(r)) return null;
+  const marked: [string, (w: string) => string][] = [
+    ["judged: can't tell: ", (w) => `The judge couldn't tell: ${w}`],
+    ["judged: ", (w) => `The judge: ${w}`],
+    ["reviewed: ", (w) => `The reviewer: ${w}`],
+    ["said at its end: ", (w) => `The agent, at its end: ${w}`],
+  ];
+  for (const [mark, say] of marked)
+    if (r.startsWith(mark)) {
+      const w = r.slice(mark.length).trim();
+      return w ? say(w) : null;
+    }
+  return r;
+}
+
+/** How the session went, by whose word: the person's rating, else the outcome the server settled from what happened
+ * (its PRs, the rating, how its requests were answered: `outcome_by` "people"), else the judge's. */
 function wentOf(c: Conversation): { label: string; tone: "ok" | "bad" | "quiet"; by: string } {
   if (c.rating === "helpful") return { label: "Went well", tone: "ok", by: "rated by the person" };
   if (c.rating === "not_helpful") return { label: "Went wrong", tone: "bad", by: "rated by the person" };
-  const o = c.session?.verdicts?.outcome;
-  if (o === "succeeded") return { label: "Went well", tone: "ok", by: "by the judge" };
-  if (o === "failed") return { label: "Went wrong", tone: "bad", by: "by the judge" };
+  const v = c.session?.verdicts;
+  const o = v?.outcome;
+  const settledBy = OUTCOME_READ.exec(c.reward_reason?.trim() ?? "")?.[1];
+  const by =
+    v?.outcome_by === "people"
+      ? settledBy
+        ? `by ${settledBy}`
+        : "by what happened"
+      : "by the judge";
+  if (o === "succeeded") return { label: "Went well", tone: "ok", by };
+  if (o === "failed") return { label: "Went wrong", tone: "bad", by };
+  if (v?.outcome_by === "people") return { label: "Not confirmed", tone: "quiet", by: "not settled yet" };
   return { label: "Not confirmed", tone: "quiet", by: o ? "the judge couldn't tell" : "not judged yet" };
 }
 
@@ -437,6 +555,446 @@ function AskedFor({
   );
 }
 
+/** The kinds of token a model's usage counts, in the order the spend bar draws them: the costliest share first. */
+type TokenKind = "cache_read" | "cache_write" | "output" | "input";
+const TOKEN_KINDS: { k: TokenKind; label: string }[] = [
+  { k: "cache_read", label: "Cache reads" },
+  { k: "cache_write", label: "Cache writes" },
+  { k: "output", label: "Output" },
+  { k: "input", label: "Input" },
+];
+
+/** A conversation's usage over its parts: each part's own, summed. Null when no part sent any. */
+interface Spend {
+  tokens: number;
+  cost: number | null;
+  /** Every part's usage was priced. */
+  priced: boolean;
+  models: Record<string, ModelUsage>;
+  calls: number | null;
+  toolCalls: number | null;
+  toolErrors: number | null;
+  byKind: Record<TokenKind, number> | null;
+  /** What each kind cost, where every model says (`cost_by`). */
+  costByKind: Record<TokenKind, number> | null;
+  parts: number;
+}
+
+const addOpt = (a: number | null, b: number | null | undefined) => (b == null ? a : (a ?? 0) + b);
+
+function spendOf(us: Usage[]): Spend | null {
+  if (!us.length) return null;
+  const s: Spend = {
+    tokens: 0,
+    cost: null,
+    priced: true,
+    models: {},
+    calls: null,
+    toolCalls: null,
+    toolErrors: null,
+    byKind: null,
+    costByKind: null,
+    parts: us.length,
+  };
+  let everyModelSplit = true;
+  for (const u of us) {
+    s.tokens += u.tokens ?? 0;
+    s.cost = addOpt(s.cost, u.cost_usd);
+    if (!u.priced) s.priced = false;
+    s.toolCalls = addOpt(s.toolCalls, u.tool_calls);
+    s.toolErrors = addOpt(s.toolErrors, u.tool_errors);
+    for (const [name, m] of Object.entries(u.models ?? {})) {
+      const had = s.models[name];
+      s.models[name] = had
+        ? {
+            input: had.input + m.input,
+            cache_write: had.cache_write + m.cache_write,
+            cache_read: had.cache_read + m.cache_read,
+            output: had.output + m.output,
+            calls: had.calls + m.calls,
+            cost_usd: addOpt(had.cost_usd, m.cost_usd),
+            cost_by:
+              had.cost_by && m.cost_by
+                ? Object.fromEntries(
+                    TOKEN_KINDS.map(({ k }) => [k, (had.cost_by![k] ?? 0) + (m.cost_by![k] ?? 0)]),
+                  )
+                : null,
+          }
+        : { ...m };
+      if (!m.cost_by) everyModelSplit = false;
+    }
+  }
+  const models = Object.values(s.models);
+  if (models.length) {
+    s.calls = models.reduce((n, m) => n + m.calls, 0);
+    s.byKind = Object.fromEntries(
+      TOKEN_KINDS.map(({ k }) => [k, models.reduce((n, m) => n + (m[k] ?? 0), 0)]),
+    ) as Record<TokenKind, number>;
+    if (everyModelSplit)
+      s.costByKind = Object.fromEntries(
+        TOKEN_KINDS.map(({ k }) => [k, models.reduce((n, m) => n + (m.cost_by?.[k] ?? 0), 0)]),
+      ) as Record<TokenKind, number>;
+  }
+  return s;
+}
+
+/** Dollars to the cent (the page's headline figure), `<$0.01` under one. */
+const cents = (usd: number) =>
+  usd > 0 && usd < 0.005
+    ? "<$0.01"
+    : `$${usd.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+
+/** A model's id as people say it: `claude-opus-5-5` as "Opus 5.5", `claude-3-5-sonnet-20241022` as "Sonnet 3.5".
+ * Any other model keeps its id. */
+export function modelName(id: string): string {
+  const s = id
+    .toLowerCase()
+    .replace(/^(?:[a-z]+\.)?anthropic\./, "")
+    .replace(/\[1m\]$/, "")
+    .replace(/@.*$/, "")
+    .replace(/-v\d+(?::\d+)?$/, "")
+    .replace(/-\d{8}$/, "");
+  const cap = (f: string) => f.charAt(0).toUpperCase() + f.slice(1);
+  const a = /^claude-(opus|sonnet|haiku|fable)-(\d+)(?:-(\d{1,2}))?$/.exec(s);
+  if (a) return `${cap(a[1]!)} ${a[2]}${a[3] ? `.${a[3]}` : ""}`;
+  const b = /^claude-(\d+)(?:-(\d{1,2}))?-(opus|sonnet|haiku)$/.exec(s);
+  if (b) return `${cap(b[3]!)} ${b[1]}${b[2] ? `.${b[2]}` : ""}`;
+  return id;
+}
+
+/** How long, as a clock reads it: "22 h 55 m", "2 d 3 h", "14 m". */
+function span(us: number): string {
+  const m = Math.round(us / 60e6);
+  if (m < 1) return "under a minute";
+  const d = Math.floor(m / 1440);
+  const h = Math.floor((m % 1440) / 60);
+  const mm = m % 60;
+  if (d) return `${d} d ${h} h`;
+  return h ? `${h} h ${mm} m` : `${mm} m`;
+}
+
+/** A moment, short: "Dec 7, 1:34 PM"; the time alone for `sameDay`. */
+function stamp(us: number, sameDay = false): string {
+  const d = new Date(us / 1000);
+  return sameDay
+    ? d.toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" })
+    : d.toLocaleString(undefined, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
+}
+
+/** A part's transcript as its steps, without the outcome its end may append (`sessions::transcript_episode`
+ * writes `\nOutcome: …` after the trace, behind a blank line: most often the last reply again). Many ends append none (the idle sweep, a
+ * recovered transcript), and then a reply or a tool's result may hold such a line itself: what follows the last one
+ * is taken as the outcome only when cutting it drops no step but the text it made, so a step is never lost to it. A
+ * transcript cut to its end (`cut`) has lost its heading, but not the outcome after it: there it is read from the
+ * start, as `sessions::asks` does. */
+function withoutOutcome(t: string, cut = false): { got: Step[]; outcome?: string } {
+  const whole = () => ({ got: steps(t) });
+  const head = t.indexOf("\nTrace:\n");
+  if (head < 0 && !cut) return whole();
+  const at = t.lastIndexOf("\n\nOutcome: ");
+  if (at < 0 || at < head) return whole();
+  const got = steps(t.slice(0, at));
+  // With the line kept, the outcome runs on as the last step's text, or is one step of loose text after a call.
+  const kept = steps(t);
+  const more = kept.slice(got.length);
+  if (kept.length > got.length + 1 || more.some((s) => s.kind !== "text")) return { got: kept };
+  return { got, outcome: t.slice(at + "\n\nOutcome: ".length).trim() };
+}
+
+/** The repository a transcript's heading names (`Repo: owner/name`), when it is cut whole. */
+const headRepo = (t: string) => /^Repo: (\S+)$/m.exec(t.slice(0, t.indexOf("\nTrace:\n") + 1 || 400))?.[1];
+
+const squash = (t: string) => t.replace(/\s+/g, " ").trim();
+
+/** A button that copies the session's id, showing its first characters. */
+function CopyId({ id }: { id: string }) {
+  const [copied, setCopied] = useState(false);
+  useEffect(() => {
+    if (!copied) return;
+    const t = setTimeout(() => setCopied(false), 1500);
+    return () => clearTimeout(t);
+  }, [copied]);
+  return (
+    <>
+      <button
+        type="button"
+        className="tr-id mono"
+        title={`${id}: copy`}
+        aria-label={`Copy the session id, ${id}`}
+        onClick={() => {
+          void navigator.clipboard?.writeText(id).then(() => setCopied(true));
+        }}
+      >
+        {copied ? "Copied" : id.slice(0, 8)}
+        <svg width="12" height="12" viewBox="0 0 16 16" aria-hidden="true" focusable="false">
+          <rect x="5" y="5" width="9" height="9" rx="1.5" fill="none" stroke="currentColor" strokeWidth="1.5" />
+          <path d="M11 3.5V3a1 1 0 0 0-1-1H3a1 1 0 0 0-1 1v7a1 1 0 0 0 1 1h.5" fill="none" stroke="currentColor" strokeWidth="1.5" />
+        </svg>
+      </button>
+      <span className="st-sr" role="status">
+        {copied ? "Session id copied" : ""}
+      </span>
+    </>
+  );
+}
+
+/** A link that a click follows in the page (`go`) and a middle click opens apart. */
+function PageLink({ href, go, children }: { href: string; go?: () => void; children: React.ReactNode }) {
+  return (
+    <a
+      href={href}
+      onClick={(e) => {
+        if (!go || e.metaKey || e.ctrlKey || e.shiftKey || e.button !== 0) return;
+        e.preventDefault();
+        go();
+      }}
+    >
+      {children}
+    </a>
+  );
+}
+
+/** What the conversation cost, and what it spent it on. */
+function SpendPanel({ s, merged }: { s: Spend; merged: number }) {
+  const names = Object.keys(s.models);
+  const read = s.byKind ? s.byKind.input + s.byKind.cache_write + s.byKind.cache_read : 0;
+  const cachedPct = s.byKind && read > 0 ? Math.round((100 * s.byKind.cache_read) / read) : null;
+  const byCost = s.costByKind;
+  const shares = byCost ?? s.byKind;
+  const total = shares ? Object.values(shares).reduce((a, b) => a + b, 0) : 0;
+  const unpriced = names.filter((n) => s.models[n]!.cost_usd == null).map(modelName);
+  const tiles: { value: string; small: string; title?: string }[] = [];
+  if (s.cost != null)
+    tiles.push({
+      value: cents(s.cost),
+      small: merged > 0 ? `total · ${cents(s.cost / merged)} per merged PR` : "total",
+    });
+  else
+    tiles.push({
+      value: "—",
+      small: unpriced.length ? `no list price for ${unpriced.join(", ")}` : "not priced",
+    });
+  tiles.push({
+    value: count(s.tokens),
+    small: cachedPct != null ? `tokens · ${cachedPct}% read from cache` : "tokens",
+    title: `${s.tokens.toLocaleString()} tokens`,
+  });
+  if (s.calls != null) tiles.push({ value: s.calls.toLocaleString(), small: "model calls" });
+  if (s.toolCalls != null)
+    tiles.push({
+      value: s.toolCalls.toLocaleString(),
+      small: s.toolErrors ? `tool calls · ${plural(s.toolErrors, "error")}` : "tool calls",
+    });
+  const pricedAt =
+    s.cost == null
+      ? null
+      : s.priced
+        ? `priced at ${names.length === 1 ? `${modelName(names[0]!)} ` : ""}list rates`
+        : "partly priced at list rates";
+  const barLabel =
+    shares && total > 0
+      ? `${byCost ? "Cost" : "Tokens"} by kind: ${TOKEN_KINDS.map(
+          ({ k, label }) => `${label.toLowerCase()} ${byCost ? cents(byCost[k]) : count(shares[k])}`,
+        ).join(", ")}`
+      : null;
+  return (
+    <section className="tr-card tr-spend" aria-labelledby="tr-spend-h">
+      <div className="tr-card-head">
+        <h2 id="tr-spend-h">Spend</h2>
+        <span className="tr-muted tr-small">
+          {[pricedAt, s.parts > 1 ? `over ${s.parts} parts` : null].filter(Boolean).join(" · ")}
+        </span>
+      </div>
+      <div className="tr-tiles">
+        {tiles.map((t) => (
+          <div key={t.small} title={t.title}>
+            <div className="tr-tile-n">{t.value}</div>
+            <div className="tr-tile-s">{t.small}</div>
+          </div>
+        ))}
+      </div>
+      {shares && total > 0 && (
+        <div className="tr-split">
+          <div className="tr-bar" role="img" aria-label={barLabel ?? undefined}>
+            {TOKEN_KINDS.map(({ k }) =>
+              shares[k] > 0 ? (
+                <div key={k} className={`tr-bar-${k}`} style={{ flexGrow: shares[k], flexBasis: 0 }} />
+              ) : null,
+            )}
+          </div>
+          <div className="tr-legend">
+            {TOKEN_KINDS.map(({ k, label }) => (
+              <span key={k}>
+                <span className={`tr-swatch tr-bar-${k}`} aria-hidden="true" />
+                {label}{" "}
+                {byCost ? (
+                  <>
+                    <b>{cents(byCost[k])}</b> · {count(s.byKind![k])} tok
+                  </>
+                ) : (
+                  <b>{count(s.byKind![k])} tok</b>
+                )}
+              </span>
+            ))}
+          </div>
+          {!byCost && <p className="tr-muted tr-small tr-split-note">Split by tokens, not by what each kind cost.</p>}
+        </div>
+      )}
+    </section>
+  );
+}
+
+/** A small share as a person reads it: "4%", "0.4%", "<0.1%". */
+function share(part: number, whole: number): string {
+  const p = (100 * part) / whole;
+  return p < 0.1 ? "<0.1%" : p < 10 ? `${p.toFixed(1).replace(/\.0$/, "")}%` : `${Math.round(p)}%`;
+}
+
+/** What memory's reads saved the session: the sources it didn't read again, priced, with how that is worked out. */
+function SavedBlock({ s, cost, part }: { s: Savings; cost: number | null; part: boolean }) {
+  const saved = s.saved_usd;
+  const sources = `${plural(s.facts_served, "fact")} from ${plural(s.episodes, "source")}`;
+  const of = part ? "this part's" : "this session's";
+  // Unpriced, the tokens are the figure itself.
+  const sub =
+    saved == null
+      ? [sources, "not priced"]
+      : [
+          `${s.reread_tokens.toLocaleString()} tokens not re-read`,
+          sources,
+          ...(saved > 0 && cost ? [`${share(saved, cost)} of ${of} ${cents(cost)}`] : []),
+        ];
+  const recall = s.recall?.facts_served ?? 0;
+  return (
+    <div className="tr-saved">
+      <div className="tr-saved-fig">
+        {saved != null ? (
+          <span className="tr-tile-n">{usd(saved)}</span>
+        ) : (
+          <span className="tr-tile-n">{count(s.reread_tokens)}</span>
+        )}
+        <span className="tr-saved-label">
+          {saved == null
+            ? "tokens not re-read"
+            : saved < 0
+              ? "net: extracting its facts cost more than re-reading their sources"
+              : "saved by reuse"}
+          <InfoTip cls="tr" label="How what reuse saved is worked out">
+            <dl className="tr-pop-rows">
+              <dt>Tokens not re-read</dt>
+              <dd>{s.reread_tokens.toLocaleString()}</dd>
+              <dt>Sources stood in for</dt>
+              <dd>{s.episodes.toLocaleString()}</dd>
+              <dt>Facts served</dt>
+              <dd>{s.facts_served.toLocaleString()}</dd>
+              <dt>Searches</dt>
+              <dd>{s.reads.toLocaleString()}</dd>
+              {s.reread_usd != null && (
+                <>
+                  <dt>Re-reading them</dt>
+                  <dd>{usd(s.reread_usd)}</dd>
+                </>
+              )}
+              {s.extraction_usd != null && (
+                <>
+                  <dt>Extracting the facts</dt>
+                  <dd>{usd(-s.extraction_usd)}</dd>
+                </>
+              )}
+            </dl>
+            <p>
+              Each source a served fact came from, counted once a day, at {modelName(s.read_as)}&rsquo;s input list
+              price
+              {s.extraction_usd != null ? ", less what extracting the facts cost" : ""}. An estimate, not a
+              comparison with sessions without memory.
+            </p>
+            {s.reread_usd != null && s.extraction_usd == null && (
+              <p>What extracting the facts cost isn&rsquo;t known here, so it isn&rsquo;t taken off.</p>
+            )}
+            {s.reread_usd == null && <p>{modelName(s.read_as)} has no list price here, so it isn&rsquo;t priced.</p>}
+            {s.unsized_uses > 0 && (
+              <p>
+                {plural(s.unsized_uses, "read")} of a source whose size couldn&rsquo;t be read left out.
+              </p>
+            )}
+            {recall > 0 && (
+              <p>Hooks also recalled {plural(recall, "fact")} unasked; not counted.</p>
+            )}
+          </InfoTip>
+        </span>
+      </div>
+      <div className="tr-tile-s">{sub.join(" · ")}</div>
+    </div>
+  );
+}
+
+/** Points of success rate as a line says them: "+12 points over held out". */
+function points(v: number): string {
+  const n = Math.abs(v) < 1 && v !== 0 ? Math.abs(v).toFixed(1) : String(Math.round(Math.abs(v)));
+  return v > 0 ? `+${n} points over held out` : v < 0 ? `${n} points under held out` : "level with held out";
+}
+
+/** What a note is known to do over the team's sessions, in one line. */
+function NoteEvidence({ e, min }: { e: NoteEffect; min: number }) {
+  const v = e.value_points;
+  const short = e.decided.withheld < e.decided.served ? "withheld" : "served";
+  const k = Math.min(e.decided.served, e.decided.withheld);
+  const used =
+    e.evidence.applied > 0 ? `helped ${e.evidence.helped} of ${e.evidence.applied} times it was applied` : null;
+  return (
+    <div
+      className="tr-evidence"
+      title={
+        e.checked_value_points != null
+          ? `By the outcomes people gave: ${points(e.checked_value_points)}.`
+          : undefined
+      }
+    >
+      Across the team:{" "}
+      {v != null ? (
+        <>
+          <b className={v > 0 ? "tr-good" : v < 0 ? "tr-bad" : undefined}>{points(v)}</b>
+          {` · ${plural(e.sessions, "session")}`}
+        </>
+      ) : (
+        <>
+          too few sessions to compare yet ({k} of {min} {short === "withheld" ? "held out" : "given it"})
+        </>
+      )}
+      {used ? ` · ${used}` : ""}
+      {e.proven === true ? " · proven by people's own outcomes" : ""}
+    </div>
+  );
+}
+
+/** Sessions given advice for the session's situation against those held out, once each side has enough outcomes. */
+function SituationLine({ s }: { s: NonNullable<AdviceEffect["situation"]> }) {
+  const { advice: a, holdout: h } = s;
+  const over = `last ${plural(s.days, "day")}, ${s.of === "everyone" ? "everyone's sessions" : "your sessions"}`;
+  const name = <b>{noteName(s.key)}</b>;
+  if (a.with_outcome >= COMPARE_MIN && h.with_outcome >= COMPARE_MIN) {
+    const ra = a.went_well / a.with_outcome;
+    const rh = h.went_well / h.with_outcome;
+    return (
+      <p
+        className="tr-situation"
+        title={`Given advice: ${a.went_well} of ${a.with_outcome} went well. Held out: ${h.went_well} of ${h.with_outcome}.`}
+      >
+        Sessions given advice for {name} went well{" "}
+        <b className={ra > rh ? "tr-good" : ra < rh ? "tr-bad" : undefined}>{Math.round(100 * ra)}%</b> vs{" "}
+        {Math.round(100 * rh)}% held out <span className="tr-muted tr-small">({over})</span>
+      </p>
+    );
+  }
+  return (
+    <p className="tr-situation">
+      Sessions given advice for {name}: too few outcomes to compare yet,{" "}
+      {a.with_outcome} given advice and {h.sessions ? h.with_outcome : "none"} held out so far ({COMPARE_MIN} each
+      needed) <span className="tr-muted tr-small">({over})</span>
+    </p>
+  );
+}
+
 export function Trace({
   sel,
   id,
@@ -444,6 +1002,7 @@ export function Trace({
   onEpisode,
   onOpen,
   onAdvice,
+  onTraces,
 }: {
   sel: Selection;
   id: string;
@@ -453,6 +1012,8 @@ export function Trace({
   onOpen: (id: string) => void;
   /** Opens a note on the Advice page, by its lesson id (`key`, or `key@owner` for a person's own). */
   onAdvice?: (note: string) => void;
+  /** Opens the list of traces (the breadcrumb's first link; `#/sessions` without it). */
+  onTraces?: () => void;
 }) {
   const [got, setGot] = useState<{ id: string; c?: Conversation; error?: unknown } | null>(null);
   useEffect(() => {
@@ -491,9 +1052,11 @@ export function Trace({
     };
   }, [parts, sel.org, sel.team, id]);
 
-  const { all, segments } = useMemo(() => {
+  const { all, segments, outcomes } = useMemo(() => {
     const all: Step[] = [];
     const segments: Segment[] = [];
+    // What each part's end said came of it, where it isn't its last reply again (by the part's index).
+    const outcomes = new Map<number, string>();
     const list: Part[] = parts.length
       ? parts
       : c
@@ -502,7 +1065,13 @@ export function Trace({
     for (const part of list) {
       const conv = part.id === id ? c : others[part.id]?.c;
       const from = all.length;
-      if (conv?.transcript_text) all.push(...steps(conv.transcript_text));
+      if (conv?.transcript_text) {
+        const { outcome, got } = withoutOutcome(conv.transcript_text, !!conv.transcript_cut);
+        all.push(...got);
+        const last = [...got].reverse().find((s) => s.kind === "assistant" && !s.tool);
+        if (outcome && !(last && squash(last.text).includes(squash(outcome).slice(0, 400))))
+          outcomes.set(segments.length, outcome);
+      }
       segments.push({
         part,
         c: conv,
@@ -512,7 +1081,7 @@ export function Trace({
         opening: openingOnly(conv?.transcript_text),
       });
     }
-    return { all, segments };
+    return { all, segments, outcomes };
   }, [c, parts, others, id]);
   const loadingParts = segments.some((g) => !g.c && !g.error);
 
@@ -542,17 +1111,17 @@ export function Trace({
 
   // Folds of tool calls opened, by their first step.
   const [opened, setOpened] = useState<Set<number>>(new Set());
-  // Turns opened or shut by hand, by their first step, against what they open as; and every turn opened at once.
-  const [flipped, setFlipped] = useState<Set<number>>(new Set());
-  const [everyTurn, setEveryTurn] = useState(false);
-  const flip = (k: number) =>
-    setFlipped((o) => {
-      const n = new Set(o);
-      if (n.has(k)) n.delete(k);
-      else n.add(k);
-      return n;
-    });
+  // Turns opened or shut by hand, by their first step: the rest open as `opensAs` says.
+  const [turnOpen, setTurnOpen] = useState<Map<number, boolean>>(new Map());
   const [details, setDetails] = useState(false);
+  const detailsRef = useRef<HTMLElement>(null);
+  const [toDetails, setToDetails] = useState(false);
+  useEffect(() => {
+    if (!toDetails) return;
+    detailsRef.current?.scrollIntoView({ block: "start", behavior: "smooth" });
+    detailsRef.current?.querySelector<HTMLElement>(".tr-fold")?.focus({ preventScroll: true });
+    setToDetails(false);
+  }, [toDetails]);
   const [jump, setJump] = useState<number | null>(null);
   const toggle = (k: number) =>
     setOpened((o) => {
@@ -579,19 +1148,22 @@ export function Trace({
     }
     return out;
   };
+  const firstOf = (t: Turn) => t.ask ?? t.steps[0]!;
 
-  // A link to a step opens the fold holding it, once the steps it counts are read.
+  // A link to a step opens the turn and the fold holding it, once the steps it counts are read.
   const linked = view.step;
   const [landed, setLanded] = useState<string | null>(null);
   const landKey = `${id}:${linked}`;
   if (linked && !loadingParts && all.length >= linked && landed !== landKey) {
     setLanded(landKey);
     const i = linked - 1;
-    setEveryTurn(true);
     for (const g of segments)
-      for (const t of turns(all, g.from, g.to))
+      for (const t of turns(all, g.from, g.to)) {
+        if (t.ask !== i && !t.steps.includes(i)) continue;
+        setTurnOpen((m) => new Map(m).set(firstOf(t), true));
         for (const p of pieces(t))
           if ("run" in p && p.run.includes(i)) setOpened((o) => new Set(o).add(p.run[0]!));
+      }
     setJump(i);
   }
   useEffect(() => {
@@ -621,7 +1193,7 @@ export function Trace({
 
   if (got?.error)
     return (
-      <div className="tr">
+      <div className="studio tr">
         <p className="tr-bad" role="alert">
           {errorText(got.error)}
         </p>
@@ -629,22 +1201,82 @@ export function Trace({
     );
   if (!c)
     return (
-      <div className="tr">
+      <div className="studio tr">
         <p className="tr-muted">Reading the session…</p>
       </div>
     );
 
   const many = segments.length > 1;
+  const convs = segments.flatMap((g) => (g.c ? [g.c] : []));
   const served = c.session?.served ?? [];
   const verdicts = c.session?.verdicts;
   const said = served.map((k) => ({ k, v: verdictOf(verdicts?.notes?.[k]) }));
   const helped = said.filter((x) => x.v === "helped").length;
   const judged = said.filter((x) => x.v !== "unjudged").length;
   const went = wentOf(c);
-  const minutes =
-    c.session?.ended_at && c.session.ended_at > c.asked_at
-      ? Math.max(1, Math.round((c.session.ended_at - c.asked_at) / 60_000_000))
-      : null;
+  const rewardSaid = rewardWhy(c.reward_reason);
+  const person = c.user.split("@")[0] || c.user;
+
+  // What it is: the name its harness gave it, else its first message as a heading.
+  const first = segments[0]?.c ?? c;
+  const name = convs.map((x) => x.session?.name?.trim()).find(Boolean);
+  const prompt = (first.question || segments[0]?.part.question || c.question || "").trim();
+  const title =
+    name ||
+    c.goal ||
+    headline(prompt, 90) ||
+    (c.kind === "run" ? "Run" : c.kind === "answer" ? "Answer" : "Session");
+  // When it ran, over every part: from the first's start to the last's end. Only an end the session says (its
+  // `ended_at`) ends it: a row's `updated_at` moves when it is rated or judged. Until every part is read, the
+  // conversation's end and what it spent aren't known.
+  const start = Math.min(...segments.map((g) => g.c?.asked_at ?? g.part.asked_at));
+  const lastSeg = segments[segments.length - 1];
+  const endedAt = loadingParts ? null : (lastSeg?.c?.session?.ended_at ?? null);
+  const end = endedAt ?? start;
+  const stillOpen = !loadingParts && !endedAt && c.kind === "session";
+  const sameDay = new Date(start / 1000).toDateString() === new Date(end / 1000).toDateString();
+  // What it ran with: the harness, and the model that did most of the work.
+  const spend = loadingParts
+    ? null
+    : spendOf(convs.flatMap((x) => (x.session?.usage ? [x.session.usage] : [])));
+  const models = spend ? Object.entries(spend.models).sort((a, b) => b[1].calls - a[1].calls) : [];
+  const model = models[0] ? modelName(models[0][0]) : null;
+  const ranWith = [
+    c.session?.harness,
+    model && (models.length > 1 ? `${model} + ${models.length - 1} more` : model),
+  ]
+    .filter(Boolean)
+    .join(" · ");
+  // What it changed, over every part: the repository it ran in, and each PR once.
+  const ranIn =
+    convs.map((x) => x.session?.repo_full).find(Boolean) ??
+    convs
+      .map((x) => (x.transcript_text && !x.transcript_cut ? headRepo(x.transcript_text) : undefined))
+      .find((r) => r?.includes("/")) ??
+    convs.map((x) => x.session?.repo).find(Boolean) ??
+    null;
+  const links = distinctPrs(convs.flatMap((x) => x.session?.prs ?? []));
+  const prs = links.filter((p) => p.number != null);
+  const branches = [...new Set(links.flatMap((p) => (p.branch ? [`${p.repo}\u0000${p.branch}`] : [])))].map(
+    (k) => {
+      const [repo, branch] = k.split("\u0000") as [string, string];
+      return { repo, branch };
+    },
+  );
+  const prRepos = [...new Set(links.map((p) => p.repo))];
+  // The repository it ran in, said once where it is also one it changed: `owner/name` alike whatever the case, and a
+  // bare name (no owner kept) alike with the `owner/name` of that name.
+  const sameRepo = (a: string, b: string) => {
+    const [x, y] = [a.toLowerCase(), b.toLowerCase()];
+    return x === y || (!x.includes("/") && y.endsWith(`/${x}`)) || (!y.includes("/") && x.endsWith(`/${y}`));
+  };
+  const changedRanIn = !!ranIn && prRepos.some((r) => sameRepo(r, ranIn));
+  const changedElse = ranIn ? prRepos.filter((r) => !sameRepo(r, ranIn)) : prRepos;
+  // A bare name it ran in is shown as the `owner/name` of the PRs it changed there, which links.
+  const ranShown = ranIn && !ranIn.includes("/") ? (prRepos.find((r) => sameRepo(r, ranIn)) ?? ranIn) : ranIn;
+  const merged = prs.filter((p) => prState(p) === "merged").length;
+  const showWent = !!(verdicts?.outcome || c.rating || c.reward != null);
+
   // The advice each turn was given, by the turn's first step. A hook routes advice on a session's first message
   // only, so its lookups (`prompt`, and `start` with no message yet) are the first turn's. The agent's own call
   // (`get_advice` in the transcript) is the turn's that holds it, and a note the transcript names is that turn's. A
@@ -658,7 +1290,6 @@ export function Trace({
   };
   const own = segments.find((g) => g.part.id === id);
   const ownTurns = own ? turns(all, own.from, own.to) : [];
-  const firstOf = (t: Turn) => t.ask ?? t.steps[0]!;
   const turnOf = (i: number) =>
     ownTurns.find((t) => i >= firstOf(t) && i <= (t.steps[t.steps.length - 1] ?? firstOf(t)));
   const firstAsk = ownTurns.find((t) => t.ask != null) ?? ownTurns[0];
@@ -703,34 +1334,45 @@ export function Trace({
     }
     if (!placed.has(k) && !where.length) give(firstTurn, k);
   }
-  const lastTurn = (() => {
-    const g = segments[segments.length - 1];
-    const ts = g ? turns(all, g.from, g.to) : [];
-    return ts.length ? firstOf(ts[ts.length - 1]!) : undefined;
-  })();
-  // A turn opens where advice was given; with none given anywhere, the last turn (how it ended) opens.
-  const opensAs = (lo: number) => (givenIn.size ? givenIn.has(lo) : lo === lastTurn);
-  const isOpen = (lo: number) => everyTurn || opensAs(lo) !== flipped.has(lo);
-  let turnCount = 0;
-  let openCount = 0;
-  for (const g of segments)
-    for (const t of turns(all, g.from, g.to)) {
-      turnCount++;
-      if (isOpen(firstOf(t))) openCount++;
-    }
+  // A turn opens where advice was given; the rest stay rows until opened.
+  const isOpen = (lo: number) => turnOpen.get(lo) ?? givenIn.has(lo);
+  const everyLo = segments.flatMap((g) => turns(all, g.from, g.to).map(firstOf));
+  const asked = segments.reduce(
+    (n, g) => n + turns(all, g.from, g.to).filter((t) => t.ask != null).length,
+    0,
+  );
+  const allOpen = everyLo.length > 0 && everyLo.every(isOpen);
   const lessonOf = (k: string) => (k.startsWith("mine:") ? `${k}@${c.user}` : k);
+  const lookups = c.session?.lookups?.length ?? 0;
+  // What memory saved it and what its advice is known to do (absent from older engines and sessions). Nothing served
+  // and nothing saved folds the whole of it into one line.
+  const savings = c.session?.savings ?? null;
+  const saves = !!savings && savings.reread_tokens > 0;
+  const effect = c.session?.advice_effect ?? null;
+  const effectOf = new Map((effect?.notes ?? []).map((n) => [n.key, n]));
+  const situation = effect?.situation ?? null;
+  const fold = served.length === 0 && !saves;
+  const memLine = [
+    lookups ? `No advice served in ${plural(lookups, "lookup")}` : "No advice served",
+    c.cited.length ? `${plural(c.cited.length, "fact")} cited` : "no facts cited",
+    savings && !saves ? "nothing saved by reuse" : null,
+    c.session?.arm === "holdout" ? "held out to compare: advice was found and withheld on purpose" : null,
+    (c.session?.withheld?.length ?? 0) > 0 ? `withheld: ${c.session!.withheld!.map(noteName).join(", ")}` : null,
+    showWent ? null : went.by,
+    many && fold ? "in this part" : null,
+  ].filter(Boolean) as string[];
   // A step picked on the timeline: its turn and its fold open, the link names it, and the page goes to it.
   const pick = (i: number) => {
     for (const g of segments)
       for (const t of turns(all, g.from, g.to)) {
         const lo = firstOf(t);
         if (i < lo || i > (t.steps[t.steps.length - 1] ?? lo)) continue;
-        if (!isOpen(lo)) flip(lo);
+        setTurnOpen((m) => new Map(m).set(lo, true));
         for (const p of pieces(t))
           if ("run" in p && p.run.includes(i)) setOpened((o) => new Set(o).add(p.run[0]!));
       }
     setLanded(`${id}:${i + 1}`);
-    setView((old) => ({ ...old, step: i + 1 }));
+    linkStep(i + 1);
     setJump(i);
   };
 
@@ -741,6 +1383,8 @@ export function Trace({
       {turnsOf(g)}
     </>
   );
+  // Turns are numbered over the whole conversation.
+  let turnNo = 0;
   const turnsOf = (g: Segment) => {
     const ts = turns(all, g.from, g.to);
     if (!ts.length)
@@ -759,6 +1403,7 @@ export function Trace({
       <ol className="tr-turns">
         {ts.map((t) => {
           const lo = firstOf(t);
+          const n = ++turnNo;
           const ask = t.ask != null ? all[t.ask]! : null;
           const notes = givenIn.get(lo) ?? [];
           // The notes the turn was given that its own `get_advice` blocks don't already show.
@@ -772,116 +1417,142 @@ export function Trace({
           const marked = notes.filter(
             (k) => k !== "get_advice" && k !== "advice" && !askedKeys.includes(k),
           );
-          const who = ask
-            ? ask.label === "User" || !ask.label
-              ? c.user.split("@")[0]
-              : ask.label
-            : null;
-          if (!isOpen(lo)) {
-            const replies = t.steps.filter((i) => all[i]!.kind === "assistant" && !all[i]!.tool).length;
-            const rest = t.steps.length - replies;
-            return (
-              <li key={lo} className="tr-turn tr-turn-shut">
-                <button className="tr-turn-line" aria-expanded={false} onClick={() => flip(lo)}>
-                  <span className="tr-turn-text">
-                    {who && <span className="tr-muted">{who}: </span>}
-                    {ask ? ask.text : <span className="tr-muted">Before the first message</span>}
-                  </span>
-                  <span className="tr-muted tr-small tr-nowrap">
-                    {[replies && plural(replies, "reply", "replies"), rest && plural(rest, "step")]
-                      .filter(Boolean)
-                      .join(" · ")}{" "}
-                    ▾
-                  </span>
-                </button>
-              </li>
-            );
-          }
+          const who = ask ? (ask.label === "User" || !ask.label ? person : ask.label) : null;
+          const replies = t.steps.filter((i) => all[i]!.kind === "assistant" && !all[i]!.tool).length;
+          const errors = t.steps.filter((i) => all[i]!.kind === "error").length;
+          const rest = t.steps.length - replies;
+          // A turn's one reply goes without saying, unless it is all there is.
+          const meta = [
+            rest > 0 && plural(rest, "step"),
+            (replies !== 1 || rest === 0) && plural(replies, "reply", "replies"),
+          ].filter(Boolean) as string[];
+          const turnName = ask
+            ? headline(ask.text, 72)
+            : g.c?.transcript_cut
+              ? "Where the kept transcript begins, mid-turn"
+              : many && g.from > 0
+                ? "Carried on from the part before"
+                : "Before the first message";
+          const flat = ask ? squash(ask.text) : "";
+          const showRaw = !!ask && cutAt(withShortUrls(flat), 400) !== turnName;
+          const open = isOpen(lo);
           return (
-            <li key={lo} className={`tr-turn ${notes.length ? "tr-turn-advice" : ""}`}>
-              {ask ? (
-                <div className="tr-turn-head">
-                  <button
-                    className="tr-who"
-                    id={`st-step-${t.ask! + 1}`}
-                    onClick={() => linkStep(t.ask! + 1)}
-                    title="Link to this message"
-                  >
-                    {who}
-                  </button>
-                  {!everyTurn && (
-                    <button className="tr-link tr-quiet tr-small" onClick={() => flip(lo)}>
-                      Collapse ▴
-                    </button>
+            <li key={lo} className={`tr-turn ${open ? "tr-turn-open" : ""}`}>
+              <button
+                type="button"
+                className="tr-row"
+                aria-expanded={open}
+                onClick={() => setTurnOpen((m) => new Map(m).set(lo, !open))}
+              >
+                <span className="tr-row-n mono">{n}</span>
+                <span className="tr-row-main">
+                  <span className={`tr-row-name ${ask ? "" : "tr-muted"}`}>{turnName}</span>
+                  {showRaw && (
+                    <span className="tr-row-said">
+                      <UrlText text={flat} link={false} />
+                    </span>
+                  )}
+                </span>
+                <span className="tr-row-meta">
+                  {notes.length > 0 && (
+                    <span className="tr-row-advice">
+                      <span className="tr-given-dot" aria-hidden="true" />
+                      advice
+                    </span>
+                  )}
+                  <span>
+                    {meta.join(" · ")}
+                    {errors > 0 && (
+                      <span className="tr-row-err">
+                        {meta.length ? " · " : ""}
+                        {plural(errors, "error")}
+                      </span>
+                    )}
+                  </span>
+                  <span className="tr-chev" aria-hidden="true">
+                    {open ? "▴" : "▾"}
+                  </span>
+                </span>
+              </button>
+              {open && (
+                <div className={`tr-turn-body ${notes.length ? "tr-turn-advice" : ""}`}>
+                  {ask && (
+                    <div className="tr-said">
+                      <button
+                        type="button"
+                        className="tr-who"
+                        id={`st-step-${t.ask! + 1}`}
+                        onClick={() => linkStep(t.ask! + 1)}
+                        title="Link to this message"
+                      >
+                        {who}
+                      </button>
+                      <div className="tr-ask">
+                        <UrlText text={ask.text} />
+                      </div>
+                    </div>
+                  )}
+                  {marked.length > 0 && (
+                    <ul className="tr-given">
+                      {marked.map((k) => {
+                        const v = verdictOf(verdicts?.notes?.[k]);
+                        return (
+                          <li key={k}>
+                            <span className="tr-given-dot" aria-hidden="true" />
+                            Advice given here: <b>{noteName(k)}</b>
+                            <span className="tr-muted">
+                              {" "}
+                              · {k.startsWith("mine:") ? `${person}'s own` : "team advice"}
+                            </span>{" "}
+                            {served.includes(k) && (
+                              <span className={`tr-pill tr-pill-${v}`}>{VERDICT[v]}</span>
+                            )}
+                          </li>
+                        );
+                      })}
+                    </ul>
+                  )}
+                  {pieces(t).map((p) =>
+                    "handed" in p ? (
+                      <Handed
+                        key={p.handed}
+                        n={p.handed + 1}
+                        h={all[p.handed]!.handed!}
+                        who={c.user}
+                        verdicts={verdicts?.notes}
+                        served={served}
+                        onAdvice={onAdvice}
+                        lessonOf={lessonOf}
+                      />
+                    ) : "asked" in p ? (
+                      <AskedFor
+                        key={p.asked}
+                        s={all[p.asked]!}
+                        n={p.asked + 1}
+                        who={c.user}
+                        verdicts={verdicts?.notes}
+                        served={served}
+                        onAdvice={onAdvice}
+                        lessonOf={lessonOf}
+                        raw={stepRow(p.asked)}
+                      />
+                    ) : "reply" in p ? (
+                      <div key={p.reply} id={`st-step-${p.reply + 1}`}>
+                        <div className="tr-who tr-who-claude">{all[p.reply]!.label || "Claude"}</div>
+                        <Reply text={all[p.reply]!.text} />
+                      </div>
+                    ) : (
+                      <Steps
+                        key={p.run[0]}
+                        idx={p.run}
+                        all={all}
+                        open={opened.has(p.run[0]!)}
+                        onToggle={() => toggle(p.run[0]!)}
+                        render={stepRow}
+                      />
+                    ),
                   )}
                 </div>
-              ) : (
-                <div className="tr-muted tr-small">
-                  {many && g.from > 0
-                    ? "Carried on from the part before, with no new message"
-                    : "Before the first message"}
-                </div>
-              )}
-              {ask && <div className="tr-ask">{ask.text}</div>}
-              {marked.length > 0 && (
-                <ul className="tr-given">
-                  {marked.map((k) => {
-                    const v = verdictOf(verdicts?.notes?.[k]);
-                    return (
-                      <li key={k}>
-                        <span className="tr-given-dot" aria-hidden="true" />
-                        Advice given here: <b>{noteName(k)}</b>
-                        <span className="tr-muted">
-                          {" "}
-                          · {k.startsWith("mine:") ? `${c.user.split("@")[0]}'s own` : "team advice"}
-                        </span>{" "}
-                        {served.includes(k) && (
-                          <span className={`tr-pill tr-pill-${v}`}>{VERDICT[v]}</span>
-                        )}
-                      </li>
-                    );
-                  })}
-                </ul>
-              )}
-              {pieces(t).map((p) =>
-                "handed" in p ? (
-                  <Handed
-                    key={p.handed}
-                    n={p.handed + 1}
-                    h={all[p.handed]!.handed!}
-                    who={c.user}
-                    verdicts={verdicts?.notes}
-                    served={served}
-                    onAdvice={onAdvice}
-                    lessonOf={lessonOf}
-                  />
-                ) : "asked" in p ? (
-                  <AskedFor
-                    key={p.asked}
-                    s={all[p.asked]!}
-                    n={p.asked + 1}
-                    who={c.user}
-                    verdicts={verdicts?.notes}
-                    served={served}
-                    onAdvice={onAdvice}
-                    lessonOf={lessonOf}
-                    raw={stepRow(p.asked)}
-                  />
-                ) : "reply" in p ? (
-                  <div key={p.reply} id={`st-step-${p.reply + 1}`}>
-                    <div className="tr-who tr-who-claude">{all[p.reply]!.label || "Claude"}</div>
-                    <Reply text={all[p.reply]!.text} />
-                  </div>
-                ) : (
-                  <Steps
-                    key={p.run[0]}
-                    idx={p.run}
-                    all={all}
-                    open={opened.has(p.run[0]!)}
-                    onToggle={() => toggle(p.run[0]!)}
-                    render={stepRow}
-                  />
-                ),
               )}
             </li>
           );
@@ -889,160 +1560,269 @@ export function Trace({
       </ol>
     );
   };
+  const outcomeOf = (k: number) => {
+    const o = outcomes.get(k);
+    return o ? (
+      <div className="tr-outcome">
+        <div className="tr-who tr-who-claude">How the session ended, as its harness said</div>
+        <Reply text={o} />
+      </div>
+    ) : null;
+  };
 
+  const breadcrumb = cutAt(title, 60);
   return (
-    <article className="tr">
-      <header>
-        <h1 className="tr-title">
-          {c.goal ?? (c.question || (c.kind === "run" ? "Run" : "Session"))}
-        </h1>
-        <p className="tr-muted tr-meta">
-          <button className="tr-link" onClick={() => onUser(c.user)}>
-            {c.user}
-          </button>
-          {" · "}
-          {when(c.asked_at)}
-          {c.session?.harness ? ` · ${c.session.harness}` : ""}
-          {minutes ? ` · ${plural(minutes, "minute")}` : ""}
-          {many ? ` · part ${segments.findIndex((g) => g.part.id === id) + 1} of ${segments.length}` : ""}
-        </p>
-      </header>
+    <article className="studio tr">
+      <nav aria-label="Breadcrumb" className="tr-crumbs">
+        <PageLink href="#/sessions" go={onTraces}>
+          Traces
+        </PageLink>
+        <span aria-hidden="true">/</span>
+        <PageLink href={`#/people/${encodeURIComponent(c.user)}`} go={() => onUser(c.user)}>
+          <span title={c.user}>{person}</span>
+        </PageLink>
+        <span aria-hidden="true">/</span>
+        <span aria-current="page">{breadcrumb}</span>
+      </nav>
 
-      {c.kind !== "answer" && (
-        <section className="tr-card">
-          <h2>What memory did</h2>
-          {served.length === 0 ? (
-            <p className="tr-lead">
-              No advice was given in this session.
-              {c.session?.arm === "holdout" && (
-                <span className="tr-muted">
-                  {" "}
-                  It was held out to compare: advice was found for it, and withheld on purpose.
-                </span>
-              )}
-            </p>
-          ) : (
-            <p className="tr-lead">
-              {served.length === 1
-                ? "1 piece of advice was given."
-                : `${served.length} pieces of advice were given.`}{" "}
-              {judged === 0 ? (
-                <span className="tr-muted">The judge hasn't read this session yet.</span>
-              ) : helped === 0 ? (
-                <span>None of it changed what the agent did.</span>
-              ) : (
-                <b className="tr-good">
-                  {helped === served.length
-                    ? served.length === 1
-                      ? "It changed what the agent did."
-                      : served.length === 2
-                        ? "Both changed what the agent did."
-                        : `All ${served.length} changed what the agent did.`
-                    : `${helped} of them changed what the agent did.`}
-                </b>
-              )}
-            </p>
-          )}
-          {said.length > 0 && (
-            <ul className="tr-notes">
-              {said.map(({ k, v }) => {
-                const why = verdicts?.notes?.[k]?.why;
-                const version = c.session?.served_versions?.[k];
-                return (
-                  <li key={k}>
-                    <span className={`tr-pill tr-pill-${v}`}>{VERDICT[v]}</span>
-                    <div className="tr-note">
-                      <div>
-                        <b>{noteName(k)}</b>
-                        <span className="tr-muted">
-                          {" · "}
-                          {k.startsWith("mine:") ? `${c.user.split("@")[0]}'s own` : "team advice"}
-                        </span>
-                      </div>
-                      {why && <div className="tr-why">{why}</div>}
-                      <div className="tr-acts">
-                        {onAdvice && (
-                          <button className="tr-link" onClick={() => onAdvice(lessonOf(k))}>
-                            Open advice →
-                          </button>
-                        )}
-                        {version && (
-                          <button className="tr-link tr-quiet" onClick={() => onEpisode(version)}>
-                            The version it was given
-                          </button>
-                        )}
-                      </div>
-                    </div>
-                  </li>
-                );
-              })}
-            </ul>
-          )}
-          {(c.session?.withheld?.length ?? 0) > 0 && (
-            <p className="tr-muted tr-small">
-              Withheld to compare: {c.session!.withheld!.map(noteName).join(", ")}.
-            </p>
-          )}
-          {laterSteps > 0 && (
-            <p className="tr-muted tr-small">
-              Later in the work, hooks handed on lines of the advice{" "}
-              {laterSteps === 1 ? "once" : `${laterSteps} times`}.
-            </p>
-          )}
-          <p className="tr-muted tr-small tr-foot">
-            {c.cited.length
-              ? `${plural(c.cited.length, "fact")} from memory cited.`
-              : "No facts from memory were cited."}
+      <header className="tr-head">
+        <div className="tr-head-top">
+          <h1 className="tr-title">{title}</h1>
+          <div className="tr-head-pills">
+            {prs.length > 0 && merged > 0 && (
+              <span className="tr-pill tr-pill-ok tr-pill-big">
+                {merged} of {plural(prs.length, "PR")} merged
+              </span>
+            )}
+            {showWent && went.tone !== "quiet" && (
+              <span className={`tr-pill tr-pill-${went.tone} tr-pill-big`} title={went.by}>
+                {went.label}
+              </span>
+            )}
+            <CopyId id={c.id} />
+          </div>
+        </div>
+        {name && prompt && (
+          <p className="tr-prompt">
+            &ldquo;
+            <UrlText text={cutAt(prompt, 400)} />
+            &rdquo;
           </p>
-        </section>
-      )}
-
-      {(verdicts?.outcome || c.rating || c.reward != null || (c.session?.prs?.length ?? 0) > 0) && (
-        <section className="tr-card">
-          <h2>
-            How it went <span className={`tr-pill tr-pill-${went.tone}`}>{went.label}</span>{" "}
-            <span className="tr-muted tr-small">{went.by}</span>
-          </h2>
-          {verdicts?.reason && <p className="tr-text">{verdicts.reason}</p>}
-          {c.reward_reason && <p className="tr-text tr-muted">{c.reward_reason}</p>}
-          {(c.session?.prs?.length ?? 0) > 0 && <PrList prs={c.session!.prs!} />}
-        </section>
-      )}
-
-      <section className="tr-card">
-        <div className="tr-conv-head">
-          <h2>Conversation</h2>
-          {turnCount > 1 && (
-            <span className="tr-muted tr-small">
-              {everyTurn || openCount === turnCount
-                ? `All ${turnCount} turns`
-                : givenIn.size
-                  ? `${plural(openCount, "turn")} where advice was given, of ${turnCount}`
-                  : `No advice was given: the last of ${plural(turnCount, "turn")}`}
-              {" · "}
-              <button
-                className="tr-link tr-small"
-                onClick={() => {
-                  setEveryTurn(!everyTurn);
-                  setFlipped(new Set());
-                }}
-              >
-                {everyTurn ? "Collapse the rest" : "Show all"}
-              </button>
+        )}
+        <div className="tr-meta">
+          <PageLink href={`#/people/${encodeURIComponent(c.user)}`} go={() => onUser(c.user)}>
+            <span title={c.user}>{person}</span>
+          </PageLink>
+          {ranWith && <span>{ranWith}</span>}
+          <span>
+            {stamp(start)}
+            {end > start ? ` → ${stamp(end, sameDay)}` : ""}
+            {stillOpen ? " · still open" : ""}
+          </span>
+          {end > start && <span>{span(end - start)} wall-clock</span>}
+          {asked > 0 && <span>{plural(asked, "turn")}</span>}
+          {many && (
+            <span>
+              part {segments.findIndex((g) => g.part.id === id) + 1} of {segments.length}
             </span>
           )}
         </div>
-        {c.transcript_cut && (
+      </header>
+
+      {spend && <SpendPanel s={spend} merged={merged} />}
+
+      {c.kind !== "answer" &&
+        (fold ? (
+          <section className="tr-memline" aria-labelledby="tr-memory-h">
+            <h2 id="tr-memory-h">Memory</h2>
+            <span>{memLine.join(" · ")}</span>
+            {c.kind === "session" && (
+              <button
+                type="button"
+                className="tr-link tr-memline-go"
+                onClick={() => {
+                  setDetails(true);
+                  setToDetails(true);
+                }}
+              >
+                See lookups
+              </button>
+            )}
+          </section>
+        ) : (
+          <section className="tr-card" aria-labelledby="tr-memory-h">
+            <div className="tr-card-head">
+              <h2 id="tr-memory-h">Memory&rsquo;s effect</h2>
+              {many && <span className="tr-muted tr-small">in this part</span>}
+            </div>
+            {savings &&
+              (saves ? (
+                <SavedBlock s={savings} cost={c.session?.usage?.cost_usd ?? null} part={many} />
+              ) : (
+                <p className="tr-muted tr-small">Nothing saved by reuse: no source it would have read again was sized.</p>
+              ))}
+            {served.length === 0 ? (
+              <p className={`tr-muted tr-small ${saves ? "tr-rule" : ""}`}>{memLine.join(" · ")}.</p>
+            ) : (
+              <>
+                <p className={`tr-lead ${savings ? "tr-rule" : ""}`}>
+                  {served.length === 1
+                    ? "1 piece of advice was given."
+                    : `${served.length} pieces of advice were given.`}{" "}
+                  {judged === 0 ? (
+                    <span className="tr-muted">The judge hasn't read this session yet.</span>
+                  ) : helped === 0 ? (
+                    <span>None of it changed what the agent did.</span>
+                  ) : (
+                    <b className="tr-good">
+                      {helped === served.length
+                        ? served.length === 1
+                          ? "It changed what the agent did."
+                          : served.length === 2
+                            ? "Both changed what the agent did."
+                            : `All ${served.length} changed what the agent did.`
+                        : `${helped} of them changed what the agent did.`}
+                    </b>
+                  )}
+                </p>
+                <ul className="tr-notes">
+                  {said.map(({ k, v }) => {
+                    const why = verdicts?.notes?.[k]?.why;
+                    const version = c.session?.served_versions?.[k];
+                    const e = effectOf.get(k);
+                    return (
+                      <li key={k}>
+                        <span className={`tr-pill tr-pill-${v}`}>{VERDICT[v]}</span>
+                        <div className="tr-note">
+                          <div>
+                            <b>{noteName(k)}</b>
+                            <span className="tr-muted">
+                              {" · "}
+                              {k.startsWith("mine:") ? `${person}'s own` : "team advice"}
+                            </span>
+                          </div>
+                          {why && <div className="tr-why">{why}</div>}
+                          {e && <NoteEvidence e={e} min={effect!.min_sessions} />}
+                          <div className="tr-acts">
+                            {onAdvice && (
+                              <button className="tr-link" onClick={() => onAdvice(lessonOf(k))}>
+                                Open advice →
+                              </button>
+                            )}
+                            {version && (
+                              <button className="tr-link tr-quiet" onClick={() => onEpisode(version)}>
+                                The version it was given
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      </li>
+                    );
+                  })}
+                </ul>
+              </>
+            )}
+            {situation && <SituationLine s={situation} />}
+            {served.length > 0 && (c.session?.withheld?.length ?? 0) > 0 && (
+              <p className="tr-muted tr-small">
+                Withheld to compare: {c.session!.withheld!.map(noteName).join(", ")}.
+              </p>
+            )}
+            {laterSteps > 0 && (
+              <p className="tr-muted tr-small">
+                Later in the work, hooks handed on lines of the advice{" "}
+                {laterSteps === 1 ? "once" : `${laterSteps} times`}.
+              </p>
+            )}
+            {served.length > 0 && (
+              <p className="tr-muted tr-small tr-foot">
+                {c.cited.length
+                  ? `${plural(c.cited.length, "fact")} from memory cited.`
+                  : "No facts from memory were cited."}
+              </p>
+            )}
+          </section>
+        ))}
+
+      {(ranIn || links.length > 0 || showWent) && (
+        <section className="tr-card" aria-labelledby="tr-changed-h">
+          <h2 id="tr-changed-h">{ranIn || links.length ? "What it changed" : "How it went"}</h2>
+          {showWent && (
+            <div className="tr-went">
+              <span className={`tr-pill tr-pill-${went.tone}`}>{went.label}</span>{" "}
+              <span className="tr-muted tr-small">{went.by}</span>
+              {verdicts?.reason && <p className="tr-text">{verdicts.reason}</p>}
+              {rewardSaid && <p className="tr-text tr-muted">{rewardSaid}</p>}
+            </div>
+          )}
+          {(ranIn || links.length > 0) && (
+            <div className="tr-where">
+              {ranIn && (
+                <>
+                  <span>{changedRanIn ? "Ran in and changed" : "Ran in"}</span>
+                  <RepoChip repo={ranShown ?? ranIn} />
+                </>
+              )}
+              {changedElse.length > 0 && (
+                <>
+                  <span>{!ranIn ? "Changed" : changedRanIn ? "also changed" : "changed"}</span>
+                  {changedElse.map((r) => (
+                    <RepoChip key={r} repo={r} />
+                  ))}
+                </>
+              )}
+              {branches.length > 0 && (
+                <span>
+                  · pushed{" "}
+                  {branches.map((b, i) => (
+                    <span key={`${b.repo}:${b.branch}`}>
+                      {i > 0 && ", "}
+                      <span className="mono tr-branch" title={`${b.repo}: ${b.branch}`}>
+                        {b.branch}
+                      </span>
+                    </span>
+                  ))}
+                </span>
+              )}
+            </div>
+          )}
+          {prs.length > 0 ? (
+            <PrRows prs={prs} withRepo={prRepos.length > 1} />
+          ) : (
+            ranIn &&
+            c.kind !== "answer" && (
+              <p className="tr-muted tr-small tr-none">No PRs found in its transcript.</p>
+            )
+          )}
+        </section>
+      )}
+
+      <section className="tr-card" aria-labelledby="tr-conv-h">
+        <div className="tr-card-head">
+          <h2 id="tr-conv-h">
+            Conversation{asked > 0 ? ` · ${plural(asked, "turn")}` : ""}
+          </h2>
+          {everyLo.length > 1 && (
+            <button
+              type="button"
+              className="tr-link"
+              onClick={() => setTurnOpen(new Map(everyLo.map((lo) => [lo, !allOpen])))}
+            >
+              {allOpen ? "Collapse all" : "Expand all"}
+            </button>
+          )}
+        </div>
+        {convs.some((x) => x.transcript_cut) && (
           <p className="tr-muted tr-small">Its beginning is cut: the last 200,000 characters.</p>
         )}
         {/* A conversation of first messages alone has no steps to line up: its parts say so instead. */}
         {segments.some((g) => g.c?.transcript_text && !g.opening) && (
           <TraceTimeline
-          all={all}
-          breaks={segments.slice(1).map((g) => g.from)}
-          given={new Map([...givenIn].map(([lo, ks]) => [lo, ks.map(noteName)]))}
-          linked={linked ?? undefined}
-          onPick={pick}
+            all={all}
+            breaks={segments.slice(1).map((g) => g.from)}
+            given={new Map([...givenIn].map(([lo, ks]) => [lo, ks.map(noteName)]))}
+            linked={linked ?? undefined}
+            onPick={pick}
           />
         )}
         {many
@@ -1062,19 +1842,25 @@ export function Trace({
                   )}
                 </div>
                 {partOf(g)}
+                {outcomeOf(k)}
               </div>
             ))
-          : segments[0] && partOf(segments[0])}
+          : segments[0] && (
+              <>
+                {partOf(segments[0])}
+                {outcomeOf(0)}
+              </>
+            )}
         {loadingParts && many && (
           <p className="tr-muted tr-small">Reading the conversation's other parts…</p>
         )}
         {c.kind === "answer" && c.answer && <Reply text={c.answer} />}
       </section>
 
-      <section className="tr-card">
+      <section className="tr-card" ref={detailsRef}>
         <button className="tr-fold" aria-expanded={details} onClick={() => setDetails(!details)}>
           <span>
-            Details: advice lookups ({c.session?.lookups?.length ?? 0}), arm, reward, episodes
+            Details: advice lookups ({lookups}), arm, reward, episodes
           </span>
           <span aria-hidden="true">{details ? "▴" : "▾"}</span>
         </button>
