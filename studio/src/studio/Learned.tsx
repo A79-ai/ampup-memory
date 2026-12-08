@@ -11,6 +11,7 @@ import { useOption } from "../memory/hashOptions";
 import type { DocVersion, Selection } from "../memory/types";
 import { RangeSeg, useAdviceScope } from "./adviceScope";
 import { CloseButton, FilterSection, SearchBox, Seg, SortFilter, splitClass, useFill } from "./listKit";
+import { Avatar, Person, personLabel, SessionTable, WentChip } from "./sessionTable";
 
 // Studio's Learned page: each lesson AmpUp Memory learned from how runs went (memstore's `/lessons`, through
 // `Transport.call(sel, "lessons")`), its text first, then the runs it was learned from and the sessions it was
@@ -922,30 +923,9 @@ const needsReview = (l: Lesson) =>
   l.status !== "held";
 
 /** A person's name from their id: the email's first part, capitalised. */
-function personLabel(id: string): string {
-  const base = id.split("@")[0] ?? id;
-  const word = base.split(/[._-]/)[0] ?? base;
-  return word ? word[0]!.toUpperCase() + word.slice(1) : id;
-}
 
-function Avatar({ id }: { id: string }) {
-  return (
-    <span className="ad-avatar" title={id} aria-hidden>
-      {(id.split("@")[0] ?? id).slice(0, 2).toUpperCase()}
-    </span>
-  );
-}
 
 /** A person: their initials and name. */
-function Person({ id, you }: { id: string; you?: boolean }) {
-  return (
-    <span className="ad-person" title={id}>
-      <Avatar id={id} />
-      {personLabel(id)}
-      {you && <span className="ap-muted"> (you)</span>}
-    </span>
-  );
-}
 
 type SortBy = "newest" | "served" | "helpful";
 type Filter = "all" | "review" | "unserved" | "served" | "held" | "ratified";
@@ -1971,57 +1951,35 @@ function Served({
   return (
     <div className="ad-served">
       {rows.length ? (
-        <table className="ad-table">
-          <thead>
-            <tr>
-              <th>Session</th>
-              <th>Person</th>
-              <th>Helped</th>
-              <th className="ad-num">When</th>
-            </tr>
-          </thead>
-          <tbody>
-            {rows.map((r) => (
-              <tr key={r.id}>
-                <td>
-                  <button
-                    className="ap-link ad-q"
-                    onClick={() => onTrace(r.id)}
-                    title={r.question}
-                  >
-                    {r.question || r.id.slice(0, 12)}
-                  </button>
-                  {r.outcome === "good" || r.outcome === "right" ? (
-                    <span className="ap-muted ap-small"> · went well</span>
-                  ) : r.outcome === "bad" || r.outcome === "wrong" ? (
-                    <span className="ap-muted ap-small"> · went wrong</span>
-                  ) : r.outcome === "open" ? (
-                    <span className="ap-muted ap-small"> · still open</span>
-                  ) : null}
-                </td>
-                <td>
-                  <Person id={r.user} you={same(r.user, me)} />
-                </td>
-                <td>
-                  {r.helped === true ? (
-                    <span className="ad-chip ad-chip-ok">Helped</span>
-                  ) : r.helped === false ? (
-                    <span className="ad-chip">
-                      {r.applied ? "Applied, didn't help" : "Didn't help"}
-                    </span>
-                  ) : r.applied ? (
-                    <span className="ad-chip">Applied</span>
-                  ) : (
-                    <span className="ap-muted ap-small">—</span>
-                  )}
-                </td>
-                <td className="ad-num ap-muted" title={when(r.at)}>
-                  {ago(r.at)}
-                </td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
+        <SessionTable
+          rows={rows.map((r) => ({
+            id: r.id,
+            question: r.question,
+            user: r.user,
+            at: r.at,
+            aside:
+              good(r.outcome) === true
+                ? "went well"
+                : good(r.outcome) === false
+                  ? "went wrong"
+                  : r.outcome === "open"
+                    ? "still open"
+                    : undefined,
+            chip:
+              r.helped === true ? (
+                <span className="ad-chip ad-chip-ok">Helped</span>
+              ) : r.helped === false ? (
+                <span className="ad-chip">
+                  {r.applied ? "Applied, didn't help" : "Didn't help"}
+                </span>
+              ) : r.applied ? (
+                <span className="ad-chip">Applied</span>
+              ) : undefined,
+          }))}
+          me={me}
+          chip="Helped"
+          onTrace={onTrace}
+        />
       ) : (
         <p className="ap-muted ad-pad">
           {days && s.sessions === 0
@@ -2057,15 +2015,7 @@ const GRADER: Record<SaidBy, string> = {
 /** How a run went, as a chip: went well, went wrong, still open, or unclear. */
 function OutcomeChip({ outcome }: { outcome: Outcome }) {
   const g = good(outcome);
-  return g === true ? (
-    <span className="ad-chip ad-chip-ok">Went well</span>
-  ) : g === false ? (
-    <span className="ad-chip ad-chip-bad">Went wrong</span>
-  ) : outcome === "open" ? (
-    <span className="ad-chip">Still open</span>
-  ) : (
-    <span className="ap-muted ap-small">Unclear</span>
-  );
+  return <WentChip went={g ?? (outcome === "open" ? "open" : null)} />;
 }
 
 /** The runs a note was learned from, as a table: the request, whose, how it went, who said so, and when. */
@@ -2086,48 +2036,23 @@ function LearnedFrom({
   return (
     <div className="ad-served">
       {rows.length ? (
-        <table className="ad-table">
-          <thead>
-            <tr>
-              <th>Session</th>
-              <th>Person</th>
-              <th>Outcome</th>
-              <th>Graded by</th>
-              <th className="ad-num">When</th>
-            </tr>
-          </thead>
-          <tbody>
-            {rows.map((r) => (
-              <tr key={r.id}>
-                <td>
-                  <button
-                    className="ap-link ad-q"
-                    onClick={() => onTrace(r.id)}
-                    title={r.question}
-                  >
-                    {r.question || r.id.slice(0, 12)}
-                  </button>
-                  {r.runs > 1 && (
-                    <span className="ap-muted ap-small">
-                      {" "}
-                      · {r.right} right, {r.wrong} wrong of {r.runs} requests
-                    </span>
-                  )}
-                </td>
-                <td>
-                  <Person id={r.user} you={same(r.user, me)} />
-                </td>
-                <td>
-                  <OutcomeChip outcome={r.outcome} />
-                </td>
-                <td className="ap-muted">{GRADER[r.by] ?? "—"}</td>
-                <td className="ad-num ap-muted" title={when(r.at)}>
-                  {ago(r.at)}
-                </td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
+        <SessionTable
+          rows={rows.map((r) => ({
+            id: r.id,
+            question: r.question,
+            user: r.user,
+            at: r.at,
+            aside:
+              r.runs > 1
+                ? `${r.right} right, ${r.wrong} wrong of ${r.runs} requests`
+                : undefined,
+            chip: <OutcomeChip outcome={r.outcome} />,
+            gradedBy: GRADER[r.by] ?? "—",
+          }))}
+          me={me}
+          chip="Outcome"
+          onTrace={onTrace}
+        />
       ) : (
         <p className="ap-muted ad-pad">
           {days
