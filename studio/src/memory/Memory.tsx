@@ -8,7 +8,7 @@ import {
 } from "react";
 import { createPortal } from "react-dom";
 import { ApiError, browse, me as loadMe } from "./api";
-import { displayName, humanize } from "./format";
+import { displayName } from "./format";
 import { Agent } from "./agent";
 import { ALL_PARTS, Ask, type AskParts } from "./ask";
 import { Inspector } from "./inspector";
@@ -25,11 +25,7 @@ import { Home, type HomeSummary } from "./home";
 import { AddToMemory, AddToMemoryDialog } from "./addToMemory";
 import { ImportActivity } from "./importActivity";
 import { RepoSkills, SkillReviewCard } from "./repoSkills";
-import {
-  NotAnswered,
-  Owners,
-  People,
-} from "../studio/Admin";
+import { NotAnswered, Owners } from "../studio/Admin";
 import { SCOPE_OPTIONS } from "../studio/adviceScope";
 import { Learned } from "../studio/Learned";
 import { FactsPage } from "../studio/FactsPage";
@@ -1151,19 +1147,26 @@ export function MemoryStudio({
               onAdvice={(lesson) => inAdvice({ kind: "learned", lesson })}
             />
           ) : section === "people" ? (
+            // Everyone's sessions (All), or the team's person by person (Team): the Traces page as the reader's
+            // own is, only its rows read from the answer log.
             <>
               <TracesTabs
                 on={optionsOf(hash).get("show") === "team" ? "team" : "all"}
                 go={go}
                 team
               />
-              <People
+              <Traces
+                key={memoryKey}
                 sel={sel}
+                whose={optionsOf(hash).get("show") === "team" ? "team" : "all"}
                 user={focus?.kind === "people" ? focus.user : undefined}
-                everyone={optionsOf(hash).get("show") !== "team"}
-                onUser={toPerson}
                 onEpisode={(id) => go({ kind: "episode", id })}
-                onTrace={(id) => go({ kind: "conversation", id })}
+                onUser={(user) => {
+                  go({ kind: "people", user });
+                  setOptions({ show: "team" });
+                }}
+                onAdvice={(lesson) => inAdvice({ kind: "learned", lesson })}
+                onAgent={() => undefined}
               />
             </>
           ) : section === "advice" || section === "serving" || section === "learned" ? (
@@ -1630,9 +1633,13 @@ export function MemoryStudio({
                     <Traces
                       key={selKey}
                       sel={sel}
+                      whose="mine"
                       agent={tracesPath[1]}
                       onEpisode={(id) => go({ kind: "episode", id })}
-                      onUser={(user) => go({ kind: "people", user })}
+                      onUser={(user) => {
+                        go({ kind: "people", user });
+                        if (user) setOptions({ show: "team" });
+                      }}
                       onAdvice={(lesson) => go({ kind: "learned", lesson })}
                       onAgent={(a) =>
                         go({ kind: "folder", path: ["sessions", a] })

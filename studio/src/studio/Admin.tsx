@@ -10,7 +10,6 @@ import { useOrgLabel } from "../memory/orgLabel";
 import { review, type Owner as EntityOwner } from "../memory/review-api";
 import type { Selection } from "../memory/types";
 import {
-  LookupList,
   MOMENTS,
   OUTCOMES,
   outcomeLabel,
@@ -26,7 +25,7 @@ import {
 // branch and main moved apart, and its merge). memstore withholds the words of anything the admin can't
 // read, and refuses People while the org's `activity` setting is off.
 
-function admin<T>(sel: Selection, body: Record<string, unknown>): Promise<T> {
+export function admin<T>(sel: Selection, body: Record<string, unknown>): Promise<T> {
   // The team read, never the branch: a branch's diff and merge name theirs in the body.
   const team = body.op !== "set_activity" ? sel.team : undefined;
   return call<T>({ org: sel.org, team }, "admin", body);
@@ -109,7 +108,7 @@ const fig = (n: number) => n.toLocaleString();
  * tag naming something is said in words ("Scheduled task “triage”: …"), and a harness's tags elsewhere (hyphenated:
  * `<command-name>`) dropped, what they hold kept. Any other tag is the person's own words (`Promise<string>`).
  */
-function plainQuestion(q: string): string {
+export function plainQuestion(q: string): string {
   let rest = q.trim();
   const said: string[] = [];
   for (;;) {
@@ -401,7 +400,7 @@ function EntityOwners({ sel }: { sel: Selection }) {
 
 /* ---------- People ---------- */
 
-interface Person {
+export interface Person {
   user: string;
   sessions: number;
   runs: number;
@@ -413,7 +412,7 @@ interface Person {
   advice: number;
   last_active: number;
 }
-interface Entry {
+export interface Entry {
   id: string;
   kind: "session" | "run" | "answer";
   user: string;
@@ -460,7 +459,7 @@ interface Part {
   n: number;
   task?: string;
 }
-interface Activity {
+export interface Activity {
   people: Person[];
   entries: Entry[];
   more: boolean;
@@ -501,7 +500,7 @@ function useWhole(sel: Selection, e: Entry): { e?: Entry; error?: unknown; reloa
 }
 
 /** The entries worth a row: all but the [unasked] sessions. */
-const asked = (entries: Entry[]) => entries.filter((e) => !unasked(e));
+export const asked = (entries: Entry[]) => entries.filter((e) => !unasked(e));
 
 /** Where each entry stands in its conversation, among the entries read: its part and the conversation's first
  * question, for a session that is one of several (a harness ends one at a compaction or when idle, and opens the
@@ -535,7 +534,7 @@ function partsOf(data: Activity | undefined, entries: Entry[]): Map<string, Part
  * An activity list read a page at a time: the first page as `body` asks, then each next one on demand (`after` the
  * last page's `next`), appended. An entry already listed (a live session that moved up while paging) is kept once.
  */
-function usePages(sel: Selection, body: Record<string, unknown> | null) {
+export function usePages(sel: Selection, body: Record<string, unknown> | null) {
   const first = useAdmin<Activity>(sel, body);
   const [more, setMore] = useState<{
     base: Activity;
@@ -635,463 +634,6 @@ function PartOf({ part }: { part?: Part }) {
     <div className="st-small st-quiet">
       Part {part.k} of {part.n} of one conversation
       {part.k > 1 && task ? `: ${task.slice(0, 120)}${task.length > 120 ? "…" : ""}` : ""}
-    </div>
-  );
-}
-
-export function People({
-  sel,
-  user,
-  everyone,
-  onUser,
-  onEpisode,
-  onTrace,
-}: {
-  sel: Selection;
-  user?: string;
-  /** With no `user`: every session the log holds, newest first, in place of the table of people. */
-  everyone?: boolean;
-  onUser: (u: string | undefined) => void;
-  onEpisode: (id: string) => void;
-  onTrace: (id: string) => void;
-}) {
-  const orgName = useOrgLabel(sel.org);
-  const [days, setDays] = useChoice("days", WINDOWS, 30);
-  // A page at a time, each entry as its row shows it: an opened row reads the rest.
-  const pages = usePages(sel, {
-    op: "activity",
-    sinceDays: days,
-    ...(user ? { user } : {}),
-    limit: PAGE,
-    light: true,
-  });
-  const { data, error, loading, reload } = pages;
-  const [busy, setBusy] = useState(false);
-  const off = error instanceof ApiError && error.status === 403 && /activity/i.test(error.message);
-
-  // Where the host lets the org's settings change (not a local server, which keeps none).
-  const switchable = transport().capabilities.settings === true;
-  const turn = async (on: boolean) => {
-    setBusy(true);
-    try {
-      await admin(sel, { op: "set_activity", on });
-      reload();
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const window = (
-    <div className="st-seg" role="group" aria-label="Window">
-      {WINDOWS.map((d) => (
-        <button
-          key={d}
-          className={`st-seg-b ${d === days ? "on" : ""}`}
-          aria-pressed={d === days}
-          onClick={() => setDays(d)}
-        >
-          {d} days
-        </button>
-      ))}
-    </div>
-  );
-
-  if (off) {
-    return (
-      <Sheet title="Traces">
-        <div className="st-empty">
-          <h2>Activity is off for {orgName}</h2>
-          <p className="st-quiet">
-            The org keeps people's questions to themselves: admins see no one's sessions, runs or
-            answers here. Turn it on to see who uses the memory and what it gave them.
-          </p>
-          {switchable && (
-            <button className="st-btn st-btn-strong" disabled={busy} onClick={() => turn(true)}>
-              Turn activity on
-            </button>
-          )}
-        </div>
-      </Sheet>
-    );
-  }
-
-  const people = data?.people ?? [];
-  const total = (k: keyof Person) => people.reduce((n, p) => n + (p[k] as number), 0);
-  // A column no one in the window has any of says nothing: it is left out, and named under the table.
-  // Each column says what it counts: the answer log's entries in the window, not the sessions kept in the memory
-  // (the Explorer's `sessions/` folder counts those, all time, and only the reader's own).
-  const cols: {
-    label: string;
-    about: string;
-    has: (p: Person) => number;
-    cell: (p: Person) => React.ReactNode;
-  }[] = [
-    {
-      label: "Sessions",
-      about:
-        "agent sessions the memory served them; a conversation a harness split in parts counts once per part",
-      has: (p) => p.sessions,
-      cell: (p) => fig(p.sessions),
-    },
-    {
-      label: "Runs",
-      about: "runs a program made as them (a claude -p or SDK run)",
-      has: (p) => p.runs,
-      cell: (p) => fig(p.runs),
-    },
-    {
-      label: "Answers",
-      about: "answers the memory logged for them",
-      has: (p) => p.answers,
-      cell: (p) => fig(p.answers),
-    },
-    {
-      label: "Helpful / not",
-      about: "those they rated helpful, and not helpful",
-      has: (p) => p.helpful + p.not_helpful,
-      cell: (p) => (
-        <>
-          {fig(p.helpful)} /{" "}
-          <span className={p.not_helpful ? "st-out" : undefined}>{fig(p.not_helpful)}</span>
-        </>
-      ),
-    },
-    {
-      label: "Facts",
-      about: "different facts those cited",
-      has: (p) => p.facts,
-      cell: (p) => fig(p.facts),
-    },
-    {
-      label: "Episodes",
-      about: "different episodes those facts came from",
-      has: (p) => p.episodes,
-      cell: (p) => fig(p.episodes),
-    },
-    {
-      label: "Advice",
-      about: "different team advice their sessions were served",
-      has: (p) => p.advice,
-      cell: (p) => fig(p.advice),
-    },
-  ];
-  const shownCols = cols.filter((c) => people.some((p) => c.has(p) > 0));
-  const hiddenCols = cols.filter((c) => !shownCols.includes(c));
-  const tools = (
-    <>
-      {window}
-      {switchable && (
-        <button
-          className="st-btn"
-          disabled={busy}
-          title="Admins stop seeing anyone's activity; the answer log keeps it"
-          onClick={() => turn(false)}
-        >
-          Turn activity off
-        </button>
-      )}
-    </>
-  );
-
-  return (
-    <Sheet
-      title={user ? user : "Traces"}
-      facts={
-        data && !user
-          ? [
-              [`Active, ${days} days`, people.length] as [string, number],
-              ["Sessions", total("sessions")] as [string, number],
-              ["Runs", total("runs")] as [string, number],
-              ["Answers", total("answers")] as [string, number],
-              ["Rated unhelpful", total("not_helpful")] as [string, number],
-            ].filter(([k, n]) => n > 0 || k.startsWith("Active") || k === "Sessions")
-          : undefined
-      }
-      tools={tools}
-    >
-      {user && (
-        <p className="st-crumb">
-          <button className="st-link" onClick={() => onUser(undefined)}>
-            ← Everyone
-          </button>
-        </p>
-      )}
-      {error && !off ? (
-        <Failed error={error} onRetry={reload} />
-      ) : loading ? (
-        <p className="st-quiet st-pad">Reading the answer log…</p>
-      ) : !user && !everyone ? (
-        people.length === 0 ? (
-          <p className="st-quiet st-pad">No one used the memory in the last {days} days.</p>
-        ) : (
-          <div className="st-table-wrap st-pad-x">
-            <table className="st-table">
-              <thead>
-                <tr>
-                  <th scope="col">Person</th>
-                  {shownCols.map((c) => (
-                    <th key={c.label} scope="col" className="st-num" title={c.about}>
-                      {c.label}
-                    </th>
-                  ))}
-                  <th scope="col">Last active</th>
-                </tr>
-              </thead>
-              <tbody>
-                {people.map((p) => (
-                  <tr key={p.user}>
-                    <td>
-                      <button className="st-name-btn" onClick={() => onUser(p.user)}>
-                        {p.user}
-                      </button>
-                    </td>
-                    {shownCols.map((c) => (
-                      <td key={c.label} className="st-num st-fig">
-                        {c.cell(p)}
-                      </td>
-                    ))}
-                    <td className="st-quiet">{ago(p.last_active)}</td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-            <p className="st-quiet st-small">
-              {shownCols.map((c) => (
-                <Fragment key={c.label}>
-                  <b>{c.label}</b>: {c.about}.{" "}
-                </Fragment>
-              ))}
-            </p>
-            {hiddenCols.length > 0 && (
-              <p className="st-quiet st-small">
-                Not shown, as no one has any in the last {days} days:{" "}
-                {hiddenCols.map((c) => c.label.toLowerCase()).join(", ")}.
-              </p>
-            )}
-          </div>
-        )
-      ) : (
-        <Entries
-          sel={sel}
-          data={data}
-          entries={asked(pages.entries)}
-          pages={pages}
-          onEpisode={onEpisode}
-          onTrace={onTrace}
-        />
-      )}
-    </Sheet>
-  );
-}
-
-/** The notes an entry was served, as a count: its keys and the judge's verdicts on hover, how many helped beside
- * it; a holdout session's withheld notes instead, marked so. */
-function AdviceCell({ e }: { e: Entry }) {
-  const served = e.session?.served ?? [];
-  const withheld = e.session?.withheld ?? [];
-  const notes = e.session?.verdicts?.notes ?? {};
-  if (!served.length && !withheld.length) return <span className="st-quiet">—</span>;
-  if (!served.length)
-    return (
-      <span className="st-quiet" title={`Withheld (holdout): ${withheld.join(", ")}`}>
-        held out
-      </span>
-    );
-  const helped = served.filter((k) => notes[k]?.helped === true).length;
-  const title = served
-    .map((k) => {
-      const h = notes[k]?.helped;
-      return `${k}${h === true ? " (helped)" : h === false ? " (didn't help)" : ""}`;
-    })
-    .join("\n");
-  return (
-    <span title={title}>
-      {served.length}
-      {helped > 0 && <span className="st-within"> · {helped} helped</span>}
-    </span>
-  );
-}
-
-function Entries({
-  sel,
-  data,
-  entries,
-  pages,
-  onEpisode,
-  onTrace,
-}: {
-  sel: Selection;
-  data?: Activity;
-  entries: Entry[];
-  pages: { next: string | null; loadMore: () => void; busy: boolean; moreError?: unknown };
-  onEpisode: (id: string) => void;
-  onTrace: (id: string) => void;
-}) {
-  const [open, setOpen] = useOption("open");
-  const parts = partsOf(data, entries);
-  const linked = open && !entries.some((e) => e.id === open) ? open : null;
-  const opened = linked && (
-    <Linked key={linked} sel={sel} id={linked}>
-      {(e) => <EntryOpened sel={sel} entry={e} onEpisode={onEpisode} />}
-    </Linked>
-  );
-  if (!entries.length)
-    return (
-      <>
-        {opened}
-        <p className="st-quiet st-pad">Nothing in this window.</p>
-      </>
-    );
-  return (
-    <div className="st-table-wrap st-pad-x">
-      {opened}
-      <table className="st-table">
-        <thead>
-          <tr>
-            <th scope="col">When</th>
-            <th scope="col">Kind</th>
-            <th scope="col">Question</th>
-            <th scope="col" className="st-num">
-              Cited
-            </th>
-            <th scope="col" className="st-num">
-              Episodes
-            </th>
-            <th scope="col" className="st-num">
-              Advice
-            </th>
-            <th scope="col">Rating</th>
-          </tr>
-        </thead>
-        <tbody>
-          {entries.map((e) => {
-            const cited = Array.isArray(e.cited) ? e.cited.length : e.cited;
-            const isOpen = open === e.id;
-            return (
-              <Fragment key={e.id}>
-                <tr>
-                  <td className="st-quiet st-nowrap">{ago(e.updated_at || e.asked_at)}</td>
-                  <td>
-                    {e.kind}
-                    {e.session?.harness && <span className="st-quiet"> · {e.session.harness}</span>}
-                    {e.transcript && (
-                      <>
-                        {" "}
-                        <button className="st-link st-small" onClick={() => onTrace(e.id)}>
-                          Trace
-                        </button>
-                      </>
-                    )}
-                  </td>
-                  <td>
-                    {e.withheld ? (
-                      <span
-                        className="st-quiet"
-                        title="Kept to its asker, or resting on episodes you can't read"
-                      >
-                        Withheld
-                      </span>
-                    ) : (
-                      <button
-                        className="st-name-btn st-q"
-                        aria-expanded={isOpen}
-                        onClick={() => setOpen(isOpen ? null : e.id)}
-                      >
-                        <QuestionText e={e} />
-                      </button>
-                    )}
-                    <PartOf part={parts.get(e.id)} />
-                  </td>
-                  <td className="st-num st-fig">{cited}</td>
-                  <td className="st-num st-fig">
-                    {e.episodes.length}
-                    {e.episodes_hidden > 0 && (
-                      <span className="st-quiet" title="Episodes you can't read">
-                        {" "}
-                        +{e.episodes_hidden}
-                      </span>
-                    )}
-                  </td>
-                  <td className="st-num st-fig">
-                    <AdviceCell e={e} />
-                  </td>
-                  <td className={e.rating === "not_helpful" ? "st-out" : undefined}>
-                    {e.rating?.replace("_", " ") ?? (e.reward != null ? `reward ${e.reward}` : "—")}
-                  </td>
-                </tr>
-                {isOpen && (
-                  <tr className="st-detail">
-                    <td colSpan={7}>
-                      <EntryOpened sel={sel} entry={e} onEpisode={onEpisode} />
-                    </td>
-                  </tr>
-                )}
-              </Fragment>
-            );
-          })}
-        </tbody>
-      </table>
-      {pages.next ? (
-        <ShowMore pages={pages} />
-      ) : (
-        data?.more &&
-        !data.next && <p className="st-quiet st-pad">Showing the newest {fig(entries.length)}.</p>
-      )}
-    </div>
-  );
-}
-
-/** An opened row of People: the entry's goal, answer, advice and episodes. */
-function EntryOpened({
-  sel,
-  entry,
-  onEpisode,
-}: {
-  sel: Selection;
-  entry: Entry;
-  onEpisode: (id: string) => void;
-}) {
-  const whole = useWhole(sel, entry);
-  if (whole.error) return <Failed error={whole.error} onRetry={whole.reload} />;
-  const e = whole.e;
-  if (!e) return <p className="st-detail-in st-quiet">Reading it…</p>;
-  return (
-    <div className="st-detail-in">
-      {e.goal && (
-        <p>
-          <b>Goal</b> {e.goal}
-        </p>
-      )}
-      {e.answer && (
-        <p className="st-answer">
-          {e.answer}
-          {e.answer_cut ? "…" : ""}
-        </p>
-      )}
-      {e.session?.served?.length ? (
-        <p>
-          <b>Advice served</b> {e.session.served.join(", ")}
-        </p>
-      ) : null}
-      {e.kind === "session" && (
-        <>
-          <p>
-            <b>Advice lookups</b>{" "}
-            <span className="st-quiet">each time its agent asked, and what it came to</span>
-          </p>
-          <LookupList lookups={e.session?.lookups ?? []} />
-        </>
-      )}
-      {e.episodes.length > 0 && (
-        <p className="st-chips">
-          <b>Episodes</b>
-          {e.episodes.map((id) => (
-            <button key={id} className="st-chip mono" onClick={() => onEpisode(id)}>
-              {id.slice(0, 12)}
-            </button>
-          ))}
-        </p>
-      )}
     </div>
   );
 }

@@ -32,3 +32,10 @@
   overflow: hidden;
   overflow-wrap: anywhere;
 }
+/* Whose session it is, in everyone's list. */
+.trc-who {
+  max-width: 50%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}

@@ -1,15 +1,19 @@
-// Studio's Traces page (`#/sessions`): the reader's own sessions with an agent, newest first, each with the advice it
-// was given, laid out as Advice is (listKit.tsx): a list to search and filter, and the session picked (`?open=`)
-// traced beside it. The rows are memstore's `/browse {op: "agent_sessions"}`; where the server doesn't answer that
-// op, the agent's sessions folder is listed instead, each opening its episode.
+// Studio's Traces page: sessions as a list, newest first, each with the advice it was given, laid out as Advice is
+// (listKit.tsx): a list to search and filter, and the session picked (`?open=`) traced beside it. One page for its
+// three views (`whose`), only where the rows come from differs:
+// - `mine` (`#/sessions`): the reader's own sessions with an agent, memstore's `/browse {op: "agent_sessions"}`;
+//   where the server doesn't answer that op, the agent's sessions folder, each opening its episode.
+// - `all` and `team` (`#/people`, an org admin's): every person's sessions from the answer log (`/admin {op:
+//   "activity"}`, Admin.tsx), `team` with a person to pick (`#/people/<user>`).
 import "./traces.css";
 import { useEffect, useMemo, useRef, useState } from "react";
-import { errorText } from "../transport";
+import { ApiError, errorText } from "../transport";
 import { browse } from "../memory/api";
 import { ago, humanize, when } from "../memory/format";
 import { useChoice, useOption } from "../memory/hashOptions";
 import type { Listing, Selection } from "../memory/types";
-import { Trace } from "./Trace";
+import { Trace, noteName } from "./Trace";
+import { asked, plainQuestion, usePages, type Entry } from "./Admin";
 import {
   CloseButton,
   FilterSection,
@@ -21,25 +25,36 @@ import {
   useFill,
 } from "./listKit";
 
-type Named = { key: string; category: string; situation: string };
+/** Whose sessions: the reader's own, everyone's, or the team's person by person. */
+export type Whose = "mine" | "all" | "team";
+
+/** A session as its row shows it. */
 type Row = {
   id: string;
   title: string;
-  asked_at: number;
-  arm: "advice" | "holdout";
-  notes: Named[];
+  at: number;
+  /** Whose it is, where the list holds more than the reader's. */
+  user?: string;
+  held: boolean;
+  notes: { key: string; name: string }[];
+  /** A folder's session (no `agent_sessions`): it opens its episode, not a trace. */
+  episode?: string;
 };
-type Arm = { sessions: number };
+type Tile = [label: string, value: number | null, small: string];
+
+const plural = (n: number, what: string) => `${n.toLocaleString()} ${what}${n === 1 ? "" : "s"}`;
+
+type Named = { key: string; category: string; situation: string };
+type AgentRow = { id: string; title: string; asked_at: number; arm: "advice" | "holdout"; notes: Named[] };
 type Answer = {
   days: number;
-  totals: { sessions: number; advice: Arm; holdout: Arm };
-  rows: Row[];
+  totals: { sessions: number; advice: { sessions: number }; holdout: { sessions: number } };
+  rows: AgentRow[];
   next: string | null;
 };
-/** A session as the agent's folder lists it, where the server has no `agent_sessions`. */
-type Filed = { episode: string; title: string; at: number | null };
 
 const WINDOWS = [7, 30, 90] as const;
+type Days = (typeof WINDOWS)[number];
 const PERIODS: [string, string][] = WINDOWS.map((d) => [String(d), `${d}d`]);
 const ARMS: [string, string][] = [
   ["", "Any"],
@@ -47,17 +62,169 @@ const ARMS: [string, string][] = [
   ["holdout", "Held out"],
 ];
 
-const noteName = (n: Named) => n.situation || n.category || n.key;
+/** What a source hands the list: its rows, the next page, its tiles, and what it narrows by itself. */
+type Source = {
+  rows: Row[];
+  ready: boolean;
+  error?: unknown;
+  /** A message in place of the list (activity turned off). */
+  blocked?: string;
+  retry: () => void;
+  more: { next: boolean; load: () => void; busy: boolean };
+  tiles: Tile[];
+  /** Whether the server searches and filters by advice (else the list does). */
+  narrowed: boolean;
+};
 
-/** A session's advice, the one thing its row says besides what was asked and when. */
-function Advice({ r }: { r: Row }) {
-  if (r.arm === "holdout") return <span className="ad-tag">Held out, to compare</span>;
+/** The reader's own sessions with an agent (`agent_sessions`), or that agent's folder where the server has no op. */
+function useMine(sel: Selection, on: boolean, agent: string, days: Days, q: string, arm: string): Source {
+  const req = useMemo(
+    () => ({ op: "agent_sessions", harness: agent, days, ...(q ? { q } : {}), ...(arm ? { arm } : {}) }),
+    [agent, days, q, arm],
+  );
+  const key = `${JSON.stringify([sel.org, sel.team, sel.branch])}:${JSON.stringify(req)}`;
+  const [n, setN] = useState(0);
+  const [got, setGot] = useState<{ key: string; data?: Answer; filed?: Row[]; error?: unknown } | null>(null);
+  useEffect(() => {
+    if (!on || !agent) return;
+    let live = true;
+    browse<Answer>(req, sel).then(
+      (data) => live && setGot({ key, data }),
+      () =>
+        browse<Listing>({ op: "ls", path: ["sessions", agent], limit: 1000 }, sel).then(
+          (l) =>
+            live &&
+            setGot({
+              key,
+              filed: l.children
+                .filter((c) => c.episode_id)
+                .map((c) => ({
+                  id: c.episode_id!,
+                  episode: c.episode_id!,
+                  title: c.title || c.name,
+                  at: c.occurred_at ?? c.latest ?? 0,
+                  held: false,
+                  notes: [],
+                })),
+            }),
+          (error: unknown) => live && setGot({ key, error }),
+        ),
+    );
+    return () => {
+      live = false;
+    };
+  }, [key, n, on]);
+  const cur = got?.key === key ? got : null;
+  const data = cur?.data;
+  const [more, setMore] = useState<{ key: string; rows: AgentRow[]; next: string | null } | null>(null);
+  const [busy, setBusy] = useState(false);
+  const extra = more?.key === key ? more : null;
+  const next = extra ? extra.next : (data?.next ?? null);
+  const rows = useMemo(
+    () =>
+      cur?.filed ??
+      [...(data?.rows ?? []), ...(extra?.rows ?? [])].map(
+        (r): Row => ({
+          id: r.id,
+          title: r.title || "(no request)",
+          at: r.asked_at,
+          held: r.arm === "holdout",
+          notes: r.notes.map((x) => ({ key: x.key, name: x.situation || x.category || x.key })),
+        }),
+      ),
+    [cur, data, extra],
+  );
+  const t = data?.totals;
+  return {
+    rows,
+    ready: !!cur,
+    error: cur?.error,
+    retry: () => setN((x) => x + 1),
+    more: {
+      next: !!next,
+      busy,
+      load: async () => {
+        if (!next || busy) return;
+        setBusy(true);
+        try {
+          const page = await browse<Answer>({ ...req, after: next }, sel);
+          setMore({ key, rows: [...(extra?.rows ?? []), ...page.rows], next: page.next });
+        } finally {
+          setBusy(false);
+        }
+      },
+    },
+    tiles: t
+      ? [
+          ["Sessions", t.sessions, `in ${data!.days} days`],
+          ["Advice served", t.advice.sessions, `of your ${plural(t.sessions, "session")}`],
+          ["Held out", t.holdout.sessions, "sessions, to compare"],
+        ]
+      : // The folder says nothing of advice: the count shows once the server lists sessions with it.
+        [
+          ["Sessions", rows.length, "listed"],
+          ["Advice served", null, "not counted by this server yet"],
+        ],
+    narrowed: !!data,
+  };
+}
+
+/** Every person's sessions and runs from the answer log, or one person's. */
+function useEveryone(sel: Selection, on: boolean, days: Days, user: string): Source & { people: string[] } {
+  const pages = usePages(
+    sel,
+    on ? { op: "activity", sinceDays: days, ...(user ? { user } : {}), limit: 100, light: true } : null,
+  );
+  const off =
+    pages.error instanceof ApiError && pages.error.status === 403 && /activity/i.test(pages.error.message);
+  const rows = useMemo(
+    () =>
+      asked(pages.entries)
+        .filter((e: Entry) => e.kind !== "answer")
+        .map((e: Entry): Row => {
+          const served = e.session?.served ?? [];
+          return {
+            id: e.id,
+            title: plainQuestion(e.question || e.goal || "") || "(no request kept)",
+            at: e.updated_at || e.asked_at,
+            user: e.user,
+            held: !served.length && (e.session?.arm === "holdout" || !!e.session?.withheld?.length),
+            notes: served.map((key) => ({ key, name: noteName(key) })),
+          };
+        }),
+    [pages.entries],
+  );
+  const people = pages.data?.people ?? [];
+  const sessions = people.reduce((s, p) => s + p.sessions + p.runs, 0);
+  return {
+    rows,
+    ready: !pages.loading,
+    error: off ? undefined : pages.error,
+    blocked: off
+      ? "Activity is off for this org: admins see no one's sessions. An owner can turn it on in the org's settings."
+      : undefined,
+    retry: pages.reload,
+    more: { next: !!pages.next, load: pages.loadMore, busy: pages.busy },
+    tiles: [
+      ["Sessions", user ? rows.length : sessions, user ? "listed" : `in ${days} days`],
+      ["People", people.length, `active in ${days} days`],
+      ["Advice served", rows.filter((r) => r.notes.length).length, `of ${plural(rows.length, "session")} listed`],
+    ],
+    narrowed: false,
+    people: people.map((p) => p.user).sort(),
+  };
+}
+
+/** A session's advice, the one thing its row says besides what was asked, by whom and when. */
+function AdviceOf({ r }: { r: Row }) {
+  if (r.episode) return null;
+  if (r.held) return <span className="ad-tag">Held out, to compare</span>;
   if (!r.notes.length) return <span className="ap-muted">No advice</span>;
   const [first, ...rest] = r.notes;
   return (
     <>
-      <span className="ad-tag ad-tag-team trc-note" title={r.notes.map(noteName).join("\n")}>
-        {noteName(first!)}
+      <span className="ad-tag ad-tag-team trc-note" title={r.notes.map((x) => x.name).join("\n")}>
+        {first!.name}
       </span>
       {rest.length > 0 && <span className="ap-muted">+{rest.length} more</span>}
     </>
@@ -66,26 +233,34 @@ function Advice({ r }: { r: Row }) {
 
 export function Traces({
   sel,
+  whose,
   agent: named,
+  user = "",
   onEpisode,
   onUser,
   onAdvice,
   onAgent,
 }: {
   sel: Selection;
-  /** The agent the link names (`sessions/<agent>`); none, the first the reader has sessions with. */
+  whose: Whose;
+  /** `mine`: the agent the link names (`sessions/<agent>`); none, the first the reader has sessions with. */
   agent?: string;
+  /** `team`: the person picked (`#/people/<user>`); none, everyone. */
+  user?: string;
   onEpisode: (id: string) => void;
-  onUser: (user: string) => void;
+  /** A person picked (`team`), or none for everyone. */
+  onUser: (user: string | undefined) => void;
   /** Opens a note on the Advice page. */
   onAdvice: (lesson: string) => void;
-  /** Lists another agent's sessions. */
+  /** Lists another agent's sessions (`mine`). */
   onAgent: (agent: string) => void;
 }) {
+  const mine = whose === "mine";
   // The agents the reader has sessions with: the folders under `sessions/` (the ended days aside).
-  const [agents, setAgents] = useState<{ key: string; names: string[] } | null>(null);
   const scope = JSON.stringify([sel.org, sel.team, sel.branch]);
+  const [agents, setAgents] = useState<{ key: string; names: string[] } | null>(null);
   useEffect(() => {
+    if (!mine) return;
     let live = true;
     browse<Listing>({ op: "ls", path: ["sessions"] }, sel).then(
       (l) =>
@@ -99,7 +274,7 @@ export function Traces({
     return () => {
       live = false;
     };
-  }, [scope]);
+  }, [scope, mine]);
   const names = agents?.key === scope ? agents.names : null;
   const agent = named || names?.[0] || "";
 
@@ -113,163 +288,113 @@ export function Traces({
     return () => clearTimeout(t);
   }, [typed]);
 
-  const req = useMemo(
-    () => ({
-      op: "agent_sessions",
-      harness: agent,
-      days,
-      ...(q ? { q } : {}),
-      ...(arm ? { arm } : {}),
-    }),
-    [agent, days, q, arm],
-  );
-  const key = `${scope}:${JSON.stringify(req)}`;
-  const [n, setN] = useState(0);
-  const [got, setGot] = useState<{
-    key: string;
-    data?: Answer;
-    filed?: Filed[];
-    error?: unknown;
-  } | null>(null);
-  useEffect(() => {
-    if (!agent) return;
-    let live = true;
-    browse<Answer>(req, sel).then(
-      (data) => live && setGot({ key, data }),
-      // A server before the op: the agent's folder, as the Explorer lists it.
-      () =>
-        browse<Listing>({ op: "ls", path: ["sessions", agent], limit: 1000 }, sel).then(
-          (l) =>
-            live &&
-            setGot({
-              key,
-              filed: l.children
-                .filter((c) => c.episode_id)
-                .map((c) => ({
-                  episode: c.episode_id!,
-                  title: c.title || c.name,
-                  at: c.occurred_at ?? c.latest ?? null,
-                })),
-            }),
-          (error: unknown) => live && setGot({ key, error }),
-        ),
-    );
-    return () => {
-      live = false;
-    };
-  }, [key, n]);
-  const cur = got?.key === key ? got : null;
-  const data = cur?.data;
+  const own = useMine(sel, mine, agent, days, q, arm);
+  const all = useEveryone(sel, !mine, days, whose === "team" ? user : "");
+  const src = mine ? own : all;
 
-  // Older pages, read as the end of the list nears.
-  const [more, setMore] = useState<{ key: string; rows: Row[]; next: string | null } | null>(null);
-  const [reading, setReading] = useState(false);
-  const extra = more?.key === key ? more : null;
-  const rows = useMemo(() => [...(data?.rows ?? []), ...(extra?.rows ?? [])], [data, extra]);
-  const next = extra ? extra.next : (data?.next ?? null);
+  // What the server doesn't narrow, the list does: the search, and given advice or held out.
+  const rows = useMemo(() => {
+    if (src.narrowed) return src.rows;
+    const w = typed.trim().toLowerCase();
+    return src.rows.filter(
+      (r) =>
+        (!w || `${r.title} ${r.user ?? ""}`.toLowerCase().includes(w)) &&
+        (!arm || (arm === "holdout" ? r.held : !r.held && r.notes.length > 0)),
+    );
+  }, [src.rows, src.narrowed, typed, arm]);
+
+  // The next page as the end of the list nears in its column.
   const column = useRef<HTMLElement | null>(null);
   const end = useRef<HTMLLIElement | null>(null);
   useEffect(() => {
     const el = end.current;
-    if (!el || !next || reading) return;
+    if (!el || !src.more.next || src.more.busy) return;
     const seen = new IntersectionObserver(
-      async (es) => {
+      (es) => {
         if (!es.some((e) => e.isIntersecting)) return;
         seen.disconnect();
-        setReading(true);
-        try {
-          const page = await browse<Answer>({ ...req, after: next }, sel);
-          setMore({ key, rows: [...(extra?.rows ?? []), ...page.rows], next: page.next });
-        } finally {
-          setReading(false);
-        }
+        src.more.load();
       },
       { root: column.current, rootMargin: "400px" },
     );
     seen.observe(el);
     return () => seen.disconnect();
-  }, [next, reading, rows]);
+  }, [src.more.next, src.more.busy, rows]);
 
-  // The folder's sessions, searched here.
-  const filed = useMemo(() => {
-    const w = typed.trim().toLowerCase();
-    return (cur?.filed ?? []).filter((f) => !w || f.title.toLowerCase().includes(w));
-  }, [cur, typed]);
-
-  const picked = data && open ? open : "";
+  // A folder's rows (no `agent_sessions`) open their episode, never a trace.
+  const picked = open && src.ready && !src.rows.some((r) => r.episode) ? open : "";
   const [listOnly, setListOnly] = useState(false);
   useEffect(() => setListOnly(false), [open]);
   const split = useRef<HTMLDivElement>(null);
-  useFill(split, !!cur && !cur.error);
-  const t = data?.totals;
+  useFill(split, src.ready && !src.error && !src.blocked);
+
+  const lede =
+    whose === "mine"
+      ? "Your sessions with your agents, newest first, with the advice each was given."
+      : whose === "all"
+        ? "Everyone's sessions and runs, newest first, with the advice each was given."
+        : "The team's sessions and runs, person by person, with the advice each was given.";
+  const people = mine ? [] : all.people;
 
   return (
     <div className="studio ap lr ad trc">
       <header className="ad-top">
         <div>
           <h1>Traces</h1>
-          <p className="ap-muted">
-            Your sessions with your agents, newest first, with the advice each
-            was given.
-          </p>
+          <p className="ap-muted">{lede}</p>
         </div>
       </header>
-      {names && !names.length ? (
+      {mine && names && !names.length ? (
         <p className="ap-pad ap-muted">
-          No sessions of yours yet. They show here once an agent with AmpUp
-          Memory's hooks ends one.
+          No sessions of yours yet. They show here once an agent with AmpUp Memory's hooks ends one.
         </p>
-      ) : cur?.error ? (
+      ) : src.blocked ? (
+        <p className="ap-pad ap-muted">{src.blocked}</p>
+      ) : src.error ? (
         <p className="ap-pad ap-error" role="alert">
-          {errorText(cur.error)}{" "}
-          <button className="ap-btn2" onClick={() => setN((x) => x + 1)}>
+          {errorText(src.error)}{" "}
+          <button className="ap-btn2" onClick={src.retry}>
             Try again
           </button>
         </p>
-      ) : !cur ? (
-        <p className="ap-pad ap-muted">Reading your sessions…</p>
+      ) : !src.ready ? (
+        <p className="ap-pad ap-muted">Reading the sessions…</p>
       ) : (
         <>
           <dl className="ad-tiles">
-            <div>
-              <dt>Sessions</dt>
-              <dd>
-                {(t ? t.sessions : filed.length).toLocaleString()}{" "}
-                <small>{t ? `in ${data!.days} days` : "listed"}</small>
-              </dd>
-            </div>
-            {t && (
-              <>
-                <div>
-                  <dt>Given advice</dt>
-                  <dd>
-                    {t.advice.sessions.toLocaleString()}{" "}
-                    <small>sessions</small>
-                  </dd>
-                </div>
-                <div>
-                  <dt>Held out</dt>
-                  <dd>
-                    {t.holdout.sessions.toLocaleString()}{" "}
-                    <small>sessions, to compare</small>
-                  </dd>
-                </div>
-              </>
-            )}
+            {src.tiles.map(([label, value, small]) => (
+              <div key={label}>
+                <dt>{label}</dt>
+                <dd>
+                  {value === null ? "—" : value.toLocaleString()} <small>{small}</small>
+                </dd>
+              </div>
+            ))}
           </dl>
           <div ref={split} className={splitClass(!!picked, !!picked && !listOnly)}>
             <aside className="ad-list" aria-label="Sessions" ref={column}>
               <div className="ad-tools">
                 <SearchBox value={typed} onChange={setTyped} label="Search sessions" />
                 <SortFilter
-                  narrowed={!!arm || days !== 30 || (!!named && named !== names?.[0])}
+                  narrowed={!!arm || days !== 30 || !!user || (!!named && named !== names?.[0])}
                   onClear={() => {
                     setArm(null);
                     setDays(30);
-                    if (names?.[0] && agent !== names[0]) onAgent(names[0]);
+                    if (user) onUser(undefined);
+                    if (mine && names?.[0] && agent !== names[0]) onAgent(names[0]);
                   }}
                 >
-                  {(names?.length ?? 0) > 1 && (
+                  {whose === "team" && (
+                    <FilterSection title="Person">
+                      <Pick
+                        label="Person"
+                        items={[["", "Everyone"], ...people.map((p): [string, string] => [p, p])]}
+                        on={user}
+                        set={(p) => onUser(p || undefined)}
+                      />
+                    </FilterSection>
+                  )}
+                  {mine && (names?.length ?? 0) > 1 && (
                     <FilterSection title="Agent">
                       <Pick
                         label="Agent"
@@ -279,76 +404,57 @@ export function Traces({
                       />
                     </FilterSection>
                   )}
-                  {data && (
-                    <>
-                      <FilterSection title="Advice">
-                        <Seg label="Advice" items={ARMS} on={arm} set={(v) => setArm(v || null)} />
-                      </FilterSection>
-                      <FilterSection title="Period">
-                        <Seg
-                          label="Period"
-                          items={PERIODS}
-                          on={String(days)}
-                          set={(v) => setDays(Number(v) as (typeof WINDOWS)[number])}
-                        />
-                      </FilterSection>
-                    </>
-                  )}
+                  <FilterSection title="Advice">
+                    <Seg label="Advice" items={ARMS} on={arm} set={(v) => setArm(v || null)} />
+                  </FilterSection>
+                  <FilterSection title="Period">
+                    <Seg
+                      label="Period"
+                      items={PERIODS}
+                      on={String(days)}
+                      set={(v) => setDays(Number(v) as Days)}
+                    />
+                  </FilterSection>
                 </SortFilter>
               </div>
-              {data ? (
-                rows.length ? (
-                  <ul className="ad-items">
-                    {rows.map((r) => (
-                      <li key={r.id}>
-                        <button
-                          className={`ad-item${picked === r.id ? " on" : ""}`}
-                          aria-current={picked === r.id || undefined}
-                          onClick={() => {
-                            setListOnly(false);
-                            setOpen(r.id);
-                          }}
-                        >
-                          <span className="ad-item-top">
-                            <span className="ad-item-title">{r.title || "(no request)"}</span>
-                            <span className="ad-item-ago" title={when(r.asked_at)}>
-                              {ago(r.asked_at)}
-                            </span>
-                          </span>
-                          <span className="ad-item-meta">
-                            <Advice r={r} />
-                          </span>
-                        </button>
-                      </li>
-                    ))}
-                    <li ref={end} aria-hidden />
-                  </ul>
-                ) : (
-                  <p className="ap-muted ad-pad">
-                    {q || arm ? "Nothing matches." : `No sessions of yours in the last ${days} days.`}
-                  </p>
-                )
-              ) : filed.length ? (
+              {rows.length ? (
                 <ul className="ad-items">
-                  {filed.map((f) => (
-                    <li key={f.episode}>
-                      <button className="ad-item" onClick={() => onEpisode(f.episode)}>
+                  {rows.map((r) => (
+                    <li key={r.id}>
+                      <button
+                        className={`ad-item${picked === r.id ? " on" : ""}`}
+                        aria-current={picked === r.id || undefined}
+                        onClick={() => {
+                          if (r.episode) return onEpisode(r.episode);
+                          setListOnly(false);
+                          setOpen(r.id);
+                        }}
+                      >
                         <span className="ad-item-top">
-                          <span className="ad-item-title">{f.title}</span>
-                          {f.at ? (
-                            <span className="ad-item-ago" title={when(f.at)}>
-                              {ago(f.at)}
+                          <span className="ad-item-title">{r.title}</span>
+                          {r.at ? (
+                            <span className="ad-item-ago" title={when(r.at)}>
+                              {ago(r.at)}
                             </span>
                           ) : null}
+                        </span>
+                        <span className="ad-item-meta">
+                          {r.user && whose !== "mine" && !user && (
+                            <span className="ap-muted trc-who">{r.user}</span>
+                          )}
+                          <AdviceOf r={r} />
                         </span>
                       </button>
                     </li>
                   ))}
+                  <li ref={end} aria-hidden />
                 </ul>
               ) : (
-                <p className="ap-muted ad-pad">{typed ? "Nothing matches." : "No sessions listed."}</p>
+                <p className="ap-muted ad-pad">
+                  {typed || arm ? "Nothing matches." : `No sessions in the last ${days} days.`}
+                </p>
               )}
-              {reading && <p className="ap-muted ap-small ad-pad">Reading more…</p>}
+              {src.more.busy && <p className="ap-muted ap-small ad-pad">Reading more…</p>}
             </aside>
             {picked && (
               <article className="ad-detail trc-detail" aria-label="Trace">
@@ -362,7 +468,7 @@ export function Traces({
                   key={picked}
                   sel={sel}
                   id={picked}
-                  onUser={onUser}
+                  onUser={(u) => onUser(u)}
                   onEpisode={onEpisode}
                   onOpen={(id) => setOpen(id)}
                   onAdvice={onAdvice}

@@ -244,10 +244,6 @@ const sourceOrder = (a: string, b: string) => {
   const rank = (x: string) => (x === "compiled" ? 2 : x === "imported" ? 1 : 0);
   return rank(a) - rank(b) || a.localeCompare(b);
 };
-/** A description that is only a YAML block marker (`>-`, `|`): read by an engine before it unfolds them. */
-const described = (d?: string | null) =>
-  d && !/^[>|][-+]?$/.test(d.trim()) ? d : null;
-
 const down = (t: Tally) => t.negative + t.very_negative;
 
 /** A skill whose newest review proposes a change nobody has acted on yet: what "Needs attention" lists. */
