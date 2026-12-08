@@ -1731,8 +1731,12 @@ async fn release(
             continue;
         };
         // A person's review rests on no fact and is never released: it is what keeps a pass from deciding again.
-        // Nor is a prune's record (`crate::prune`): it rests on no fact, and it is what undoes the prune.
-        if source == REVIEW_SOURCE || key.starts_with(crate::prune::PRUNED) {
+        // Nor is a prune's record (`crate::prune`): it rests on no fact, and it is what undoes the prune; nor when the
+        // prune last planned.
+        if source == REVIEW_SOURCE
+            || key.starts_with(crate::prune::PRUNED)
+            || key == crate::prune::PLANNED
+        {
             continue;
         }
         let Some(acl) = v.vis.acls.get(id) else {

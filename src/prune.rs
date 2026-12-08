@@ -91,6 +91,11 @@ const BUILD_WAIT_MAX: Duration = Duration::from_secs(6 * 3600);
 pub const PRUNED: &str = crate::search::passages::PRUNE_KEY;
 /// The source of a prune's records (an engine source, [`crate::dream::SOURCE`]'s).
 pub const RECORD_SOURCE: &str = crate::search::passages::PRUNE_SOURCE;
+/// Where the sweep records when it last started a plan of a scope: one document, written again at each plan's start
+/// (its `occurred_at`), read by no reader ([`crate::dream::WEIGHED_ACL`]). A restart reads it, so a scope is planned
+/// once a day whatever the process ([`PLAN_EVERY`]), as the fact dream's gate reads its own last commit. Not under
+/// [`PRUNED`]: it is no decision to list or undo.
+pub const PLANNED: &str = "dream/prune-planned";
 /// Versions one record names at most.
 const PER_RECORD: usize = 500;
 /// Copied passages one record names at most.
@@ -105,7 +110,7 @@ pub const REPEATED: &str = crate::search::passages::REPEATS;
 pub const OLDER: &str = crate::search::passages::OLDER_VERSIONS;
 
 /// What the server's sweep does: `AMPUP_MEMORY_PRUNE`, `on` (the default: plan and prune), `dry-run` (plan and log
-/// only) or `off`. A scope's `prune` setting turns pruning on or off for it whatever this says, but for `off`.
+/// only, but for when it planned: [`PLANNED`]) or `off`. A scope's `prune` setting turns pruning on or off for it whatever this says, but for `off`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
     Off,
@@ -1357,13 +1362,56 @@ pub async fn expire(store: &Store, scope: &Scope) -> Result<usize> {
     Ok(deleted)
 }
 
-static LOOKED: LazyLock<Mutex<HashMap<String, (Instant, bool)>>> = LazyLock::new(Default::default);
+/// Each scope the sweep has looked at in this process: the time its next look counts [`PLAN_EVERY`] from (µs since the
+/// epoch: a plan's start, as [`PLANNED`] holds it), and whether a look is running. In front of [`last_planned`]: read
+/// once a look is due, not every minute.
+static LOOKED: LazyLock<Mutex<HashMap<String, (i64, bool)>>> = LazyLock::new(Default::default);
 /// Since when the sweep has left each scope for its fact index build ([`BUILD_WAIT_MAX`]).
 static WAITED: LazyLock<Mutex<HashMap<String, Instant>>> = LazyLock::new(Default::default);
 
-/// The server's step for `scope` (its session sweep, every minute, on the writer): at most once a day a scope, a
-/// plan in the background, logged as counts and ids, and applied where pruning is on ([`Mode`], the scope's
-/// `prune` setting). Never fails the sweep.
+fn micros(d: Duration) -> i64 {
+    d.as_micros() as i64
+}
+
+fn utc(at: i64) -> String {
+    chrono::DateTime::from_timestamp_micros(at)
+        .map(|t| t.format("%Y-%m-%dT%H:%M:%SZ").to_string())
+        .unwrap_or_else(|| at.to_string())
+}
+
+/// When a plan of `scope` last started, whichever process ran it ([`PLANNED`]); none when none has.
+pub async fn last_planned(store: &Store, scope: &Scope) -> Result<Option<i64>> {
+    let vis = store.fresh_visibility(scope, MAIN).await?;
+    Ok(store
+        .current_episodes_seen_where(scope, &vis, |source, document| {
+            source == RECORD_SOURCE && document == Some(PLANNED)
+        })
+        .await?
+        .values()
+        .map(|e| e.occurred_at)
+        .max())
+}
+
+/// Record that a plan of `scope` starts `at` ([`PLANNED`]).
+async fn mark_planned(store: &Store, scope: &Scope, at: i64) -> Result<()> {
+    let body = json!({ "kind": "prune-planned", "at": at });
+    let mut record = Episode::sourced(
+        RECORD_SOURCE,
+        body.to_string().as_bytes(),
+        &[crate::dream::WEIGHED_ACL],
+    )
+    .without_text_index()
+    .version_of(PLANNED);
+    record.occurred_at = at;
+    store
+        .commit_derived(scope, RECORD_SOURCE, &[record], &[], &[], &[])
+        .await?;
+    Ok(())
+}
+
+/// The server's step for `scope` (its session sweep, every minute, on the writer): at most once a day a scope, counted
+/// from the last plan's start whichever process ran it ([`last_planned`]), a plan in the background, logged as counts
+/// and ids, and applied where pruning is on ([`Mode`], the scope's `prune` setting). Never fails the sweep.
 pub fn sweep(store: &Store, scope: &Scope) {
     // Off plans nothing, but what an earlier prune kept for its undo is still deleted when its window closes.
     let mode = Mode::from_env().unwrap_or_else(|e| {
@@ -1372,19 +1420,44 @@ pub fn sweep(store: &Store, scope: &Scope) {
         Mode::Off
     });
     let key = scope.to_string();
+    let looked_at = crate::now_micros();
     {
         let mut looked = LOOKED.lock().unwrap();
         if let Some((at, running)) = looked.get(&key)
-            && (*running || at.elapsed() < PLAN_EVERY)
+            && (*running || looked_at - at < micros(PLAN_EVERY))
         {
             return;
         }
-        looked.insert(key.clone(), (Instant::now(), true));
+        looked.insert(key.clone(), (looked_at, true));
     }
     let (store, scope) = (store.clone(), scope.clone());
     let org = scope.org_name().map(str::to_string);
     tokio::spawn(crate::log_org::with(org.as_deref(), async move {
+        // The time the next look counts from: this one's, unless it read a later plan, deferred, or planned.
+        let mut next_from = looked_at;
+        let recheck = || crate::now_micros() - micros(PLAN_EVERY - BUILD_RECHECK);
         let run = async {
+            // A plan another process (or this one, before a restart) started within the day: none again until a day
+            // after it. Unread, none either: looked at again soon.
+            let last = match last_planned(&store, &scope).await {
+                Ok(last) => last,
+                Err(e) => {
+                    next_from = recheck();
+                    return Err(e.context("reading when it was last planned"));
+                }
+            };
+            if mode != Mode::Off
+                && let Some(at) = last
+                && looked_at - at < micros(PLAN_EVERY)
+            {
+                next_from = at;
+                eprintln!(
+                    "prune {scope}: skipped: last planned at {}, next at {}",
+                    utc(at),
+                    utc(at + micros(PLAN_EVERY))
+                );
+                return Ok(());
+            }
             let expired = expire(&store, &scope).await?;
             if expired > 0 {
                 eprintln!(
@@ -1392,7 +1465,7 @@ pub fn sweep(store: &Store, scope: &Scope) {
                 );
             }
             if mode == Mode::Off {
-                return Ok(false);
+                return Ok(());
             }
             let on = crate::people::directory::Directory::behind(&store)
                 .await?
@@ -1413,11 +1486,22 @@ pub fn sweep(store: &Store, scope: &Scope) {
                 eprintln!(
                     "prune {scope}: left for later: its fact index has a build to finish first"
                 );
-                return Ok(true);
+                // Looked at again once the build has had a while, not in a day.
+                next_from = recheck();
+                return Ok(());
             }
             WAITED.lock().unwrap().remove(&key);
             // A plan reads every older version of a scope's notes: one heavy job at a time.
             let _turn = crate::priority::heavy_turn().await;
+            // Counted from its start, recorded first: a restart, or a plan that fails, plans again only a day on.
+            let started = crate::now_micros();
+            mark_planned(&store, &scope, started).await?;
+            next_from = started;
+            eprintln!(
+                "prune {scope}: planning (last planned at {}, every {}h)",
+                last.map_or_else(|| "never".to_string(), utc),
+                PLAN_EVERY.as_secs() / 3600
+            );
             let p = plan(&store, &scope).await?;
             if p.versioned > 0
                 || !p.copies.is_empty()
@@ -1449,21 +1533,14 @@ pub fn sweep(store: &Store, scope: &Scope) {
                     );
                 }
             }
-            anyhow::Ok(false)
+            anyhow::Ok(())
         };
-        let deferred = match run.await {
-            Ok(deferred) => deferred,
-            Err(e) => {
-                eprintln!("prune {scope}: failed: {e:#}");
-                false
-            }
-        };
-        if let Some(l) = LOOKED.lock().unwrap().get_mut(&key) {
-            l.1 = false;
-            // Looked at again once the build has had a while, not in a day.
-            if deferred && let Some(at) = Instant::now().checked_sub(PLAN_EVERY - BUILD_RECHECK) {
-                l.0 = at;
-            }
+        if let Err(e) = run.await {
+            eprintln!("prune {scope}: failed: {e:#}");
         }
+        LOOKED
+            .lock()
+            .unwrap()
+            .insert(key.clone(), (next_from, false));
     }));
 }
