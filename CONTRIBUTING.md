@@ -90,7 +90,7 @@ Two crates and the root:
   hooks and MCP bridge.
 
 A new dependency goes in `[workspace.dependencies]` in the root `Cargo.toml`, in the crate that uses it, and in
-`crates/memstore-deps` (CI checks the last).
+`crates/memstore-deps` (CI checks the first and the last).
 
 ## Tests: what gets one, and how to verify everything else
 
@@ -111,10 +111,11 @@ integration (no load, latency, CLI, agent or feature tests), unless a maintainer
 - **Say in the pull request what you ran and what you saw.**
 
 Those tests drive a user flow end to end (a real `ampup-memory serve` over HTTP and a real store on a local catalog),
-not a function in isolation. There are no in-module unit tests besides the two fail-closed principal checks in
-memstore-core. `tests/it/` is one test binary: a new flow is a file there plus a `mod` line in `tests/it/main.rs`,
-never a file directly in `tests/` (CI checks). A test that sets a process-wide environment variable calls
-`crate::own_process` first, so the other tests never see it.
+not a function in isolation, and no new in-module unit tests: the files that hold some today keep at most what they
+have. `tests/it/` is one test binary: a new flow is a file there plus a `mod` line in `tests/it/main.rs`, never a file
+directly in `tests/`, and a new module is added to `TEST_MODULES` in `.github/scripts/repo-rules.py` with a
+maintainer's OK. A test that sets a process-wide environment variable calls `crate::own_process` first, so the other
+tests never see it. `python3 .github/scripts/repo-rules.py` checks all of this, locally as in CI.
 
 Run the whole suite before you push; it must pass:
 
@@ -150,9 +151,10 @@ CI runs them nightly (`.github/workflows/catalog-nightly.yml`).
 ```sh
 cargo fmt --all
 cargo clippy --all-targets --locked -- -D warnings
+python3 .github/scripts/repo-rules.py
 ```
 
-CI fails on any formatting difference or clippy warning.
+CI fails on any formatting difference, clippy warning or broken repository rule (each failure says what to do).
 
 ## Pull requests
 
