@@ -1,8 +1,9 @@
 //! The pull requests a session opened or pushed to, and what later came of them: an outcome no model reads in.
 //!
 //! **Linking.** As a session ends, its transcript is read for the PRs it opened or pushed to ([`links_in`]): a
-//! `gh pr create` (or a `create_pull_request` tool) whose result names the PR's URL, and a `git push` whose result
-//! names the repository and the branch (a PR on that branch is matched to it later). A harness whose transcript
+//! `gh pr create` (or a `create_pull_request` tool) whose result names the PR's URL (with the branch it names, so a
+//! push to that branch is the same PR), and a `git push` whose result names the repository and the branch (a PR on
+//! that branch is matched to it later), but a push to `main` or `master`, which no PR is. A harness whose transcript
 //! carries no tool calls (Codex's) gives what the agent said: a PR's URL in a line saying it opened one. The links
 //! are kept on the session (`prs`), which Studio shows.
 //!
@@ -10,9 +11,11 @@
 //! sent for the person whose sessions they are (a recorder key names them in `x-memstore-as`, as a CI job does
 //! at a merge), or by the org's connector (its own ingest key, as the GitHub App's webhook sends a PR closed) for
 //! every session of the org's memory that links it, whoever's: `merged`, `closed` (unmerged), `reverted`, and `regression` (a later PR said "Regression from #N"
-//! of it). A merge the agent ran itself (`gh pr merge`, its result saying it merged: [`merges_in`]) is a `merged`
-//! event too, read from the transcript the session ended with, for the person's sessions that opened or pushed to
-//! that PR: a repository with no CI job that reports merges still teaches. [`outcome`] turns them into the session's reward, the surest kind ([`crate::advice`]'s outcome): a PR
+//! of it). What the transcript the session ended with shows is an event too, for the person's sessions that opened
+//! or pushed to that PR, so a repository with no CI job that reports merges still teaches: a merge the agent ran
+//! (`gh pr merge`, its result saying it merged: [`merges_in`]), a state a `gh pr view` showed (`merged` or `closed`:
+//! [`states_in`]; gh prints nothing when it merges for a tool, so a view after it is what shows the merge), and a
+//! branch the agent merged into the default branch with git and pushed ([`landed_in`]). [`outcome`] turns them into the session's reward, the surest kind ([`crate::advice`]'s outcome): a PR
 //! reverted, or one a later PR fixed a regression of, is a failure; one merged is a success, a firm one once it
 //! has stood [`STANDING_DAYS`] days with neither; one closed unmerged says nothing either way.
 
@@ -97,12 +100,16 @@ pub fn links_in(t: &str) -> Vec<Pr> {
             .unwrap_or_default();
         let creates = call.contains("gh pr create") || call.contains("create_pull_request");
         if creates {
+            // The branch it opened the PR from, when the call names it, so a push to that branch is the same PR.
+            let head = created_branch(call);
             for (repo, n) in pr_urls(result) {
-                add(&mut out, repo, Some(n), None, "created");
+                add(&mut out, repo, Some(n), head.clone(), "created");
             }
         } else if call.contains("git push")
             && let Some(repo) = pushed_repo(result)
             && let Some(branch) = pushed_branch(call, result)
+            // A push to the default branch is no PR's: nothing that becomes of a PR would ever reach it.
+            && !DEFAULT_BRANCHES.contains(&branch.as_str())
         {
             add(&mut out, repo, None, Some(branch), "pushed");
         }
@@ -177,6 +184,381 @@ pub fn merges_in(t: &str) -> Vec<(Option<String>, u64)> {
     out
 }
 
+/// The default branches: a push to one is no PR's, and a branch merged into one and pushed has landed.
+const DEFAULT_BRANCHES: [&str; 2] = ["main", "master"];
+
+/// What the agent's `gh pr view` calls in transcript `t` show became of PRs, as `(repo, number, kind)`, `kind`
+/// `merged` or `closed` ([`KINDS`]), each PR once. gh prints nothing when it merges for a tool (its output isn't a
+/// terminal), so a merge run by the agent shows only in a view after it: `gh pr view 12 --json state --jq .state`
+/// answering `MERGED`, or `{"state":"MERGED"}`. Read only where the state can only be that PR's: each view in the
+/// call names the one PR (its number or URL, never `$n`), asks for its `state` in JSON and for nothing that could
+/// carry free text (its body, title, comments); no other command in it prints a PR's or an issue's state (`gh pr
+/// list`, `gh issue`, `graphql`) or names a state itself (`echo MERGED`, `select(.state=="MERGED")`). The last
+/// state a PR's views showed decides (a PR closed, reopened and still open was not closed), and once merged it
+/// stays merged. The repository is the one a view names (`--repo`, `-R`, a PR's URL); `None` when none does, for
+/// the caller to match against the session's own PRs.
+pub fn states_in(t: &str) -> Vec<(Option<String>, u64, &'static str)> {
+    let lines: Vec<&str> = t.lines().collect();
+    // Each PR's state as last shown, and whether it was ever shown merged.
+    let mut seen: Vec<(Option<String>, u64, &'static str, bool)> = vec![];
+    for (i, line) in lines.iter().enumerate() {
+        let Some(call) = line.trim_start().strip_prefix("tool ") else {
+            continue;
+        };
+        let cmd = command_of(call);
+        if !cmd.contains("gh pr view")
+            || [
+                "gh pr list",
+                "gh pr status",
+                "gh pr diff",
+                "gh issue",
+                "gh search",
+                "graphql",
+                "MERGED",
+                "CLOSED",
+                "OPEN",
+            ]
+            .iter()
+            .any(|w| cmd.contains(w))
+        {
+            continue;
+        }
+        let Some((repo, number)) = viewed(&cmd) else {
+            continue;
+        };
+        let result = lines
+            .get(i + 1)
+            .and_then(|l| l.trim_start().strip_prefix("-> "))
+            .unwrap_or_default();
+        let Some(state) = last_state(result) else {
+            continue;
+        };
+        match seen.iter_mut().find(|(r, n, ..)| {
+            *n == number
+                && (r.is_none()
+                    || repo.is_none()
+                    || r.as_deref().map(str::to_ascii_lowercase)
+                        == repo.as_deref().map(str::to_ascii_lowercase))
+        }) {
+            Some(s) => {
+                if s.0.is_none() {
+                    s.0 = repo;
+                }
+                s.2 = state;
+                s.3 |= state == "merged";
+            }
+            None => seen.push((repo, number, state, state == "merged")),
+        }
+    }
+    seen.into_iter()
+        .filter_map(|(repo, n, last, merged)| match (merged, last) {
+            (true, _) => Some((repo, n, "merged")),
+            (false, "closed") => Some((repo, n, "closed")),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The one PR every `gh pr view` in command `cmd` is of, as `(repo, number)`, when at least one asks for its state:
+/// none when a view names no PR it can read (the current branch's, `$n`, a branch), names another, or asks for
+/// something with free text in it.
+fn viewed(cmd: &str) -> Option<(Option<String>, u64)> {
+    let mut pr: Option<(Option<String>, u64)> = None;
+    let mut state = false;
+    let views: Vec<&str> = cmd
+        .split("gh pr view")
+        .skip(1)
+        .map(|after| {
+            after
+                .split(['&', ';', '|', '"', '\\', ')', '`'])
+                .next()
+                .unwrap_or_default()
+                .trim()
+        })
+        .collect();
+    for view in &views {
+        // One cut short where the trace cut the command (`gh pr view 12 --js…`): the same as a whole one after it
+        // (the hook adds a cut step again, whole), or else unreadable.
+        if let Some((shown, _)) = view.split_once('…') {
+            match views
+                .iter()
+                .any(|v| !v.contains('…') && v.starts_with(shown.trim()))
+            {
+                true => continue,
+                false => return None,
+            }
+        }
+        let args: Vec<&str> = view.split_whitespace().collect();
+        let (mut repo, mut number, mut fields) = (None::<String>, None::<u64>, None::<String>);
+        let mut i = 0;
+        while i < args.len() {
+            let a = args[i].trim_matches('\'');
+            let (flag, inline) = match a.split_once('=') {
+                Some((f, v)) if f.starts_with('-') => (f, Some(v)),
+                _ => (a, None),
+            };
+            let takes =
+                ["-R", "--repo", "--json", "-q", "--jq", "-t", "--template"].contains(&flag);
+            let value = match (takes, inline) {
+                (false, _) => None,
+                (true, Some(v)) => Some(v.to_string()),
+                (true, None) => {
+                    i += 1;
+                    Some(args.get(i)?.trim_matches('\'').to_string())
+                }
+            };
+            match flag {
+                "-R" | "--repo" => {
+                    let r = value?;
+                    if !(r.split('/').count() == 2 && r.split('/').all(name_ok)) {
+                        return None;
+                    }
+                    repo = Some(r);
+                }
+                "--json" => fields = value,
+                // Its comments are free text.
+                "-c" | "--comments" => return None,
+                f if f.starts_with('-') => {}
+                // The PR it views: its number or URL, read only when it is the first argument that isn't a flag.
+                _ if number.is_none() => {
+                    let (r, n) = match pr_urls(a).into_iter().next() {
+                        Some((r, n)) => (Some(r), n),
+                        None => (None, a.trim_start_matches('#').parse().ok()?),
+                    };
+                    number = Some(n);
+                    if r.is_some() {
+                        repo = r;
+                    }
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        let number = number?;
+        let fields = fields?;
+        let fields: Vec<&str> = fields.split(',').map(str::trim).collect();
+        const FREE_TEXT: [&str; 9] = [
+            "body",
+            "title",
+            "comments",
+            "reviews",
+            "latestReviews",
+            "commits",
+            "labels",
+            "milestone",
+            "files",
+        ];
+        if fields.iter().any(|f| FREE_TEXT.contains(f)) {
+            return None;
+        }
+        state |= fields.contains(&"state");
+        match &mut pr {
+            None => pr = Some((repo, number)),
+            Some((r, n)) => {
+                if *n != number
+                    || matches!((&*r, &repo), (Some(a), Some(b)) if !a.eq_ignore_ascii_case(b))
+                {
+                    return None;
+                }
+                if r.is_none() {
+                    *r = repo;
+                }
+            }
+        }
+    }
+    pr.filter(|_| state)
+}
+
+/// The PR state a view's output last shows: gh's `MERGED`, `CLOSED` or `OPEN` as a word of its own, or as the value
+/// of a JSON `"state"`.
+fn last_state(result: &str) -> Option<&'static str> {
+    let words: Vec<&str> = result.split_whitespace().collect();
+    let mut last = None;
+    let state = |s: &str| match s {
+        "MERGED" => Some("merged"),
+        "CLOSED" => Some("closed"),
+        "OPEN" => Some("open"),
+        _ => None,
+    };
+    for (i, w) in words.iter().enumerate() {
+        if let Some(s) = state(w) {
+            last = Some(s);
+            continue;
+        }
+        for (at, m) in w.match_indices("\"state\":") {
+            let v = &w[at + m.len()..];
+            // Pretty JSON puts the value in the next word.
+            let v = match v.is_empty() {
+                true => words.get(i + 1).copied().unwrap_or_default(),
+                false => v,
+            };
+            let v: String = v
+                .trim_start_matches('"')
+                .chars()
+                .take_while(char::is_ascii_uppercase)
+                .collect();
+            if let Some(s) = state(&v) {
+                last = Some(s);
+            }
+        }
+    }
+    last
+}
+
+/// The branches transcript `t` shows the agent merging into a default branch itself, with git, as `(repo, branch)`,
+/// each once: one call that runs `git merge <branch>` and then a `git push` whose result shows the default branch
+/// updated (`… HEAD -> main`, the repository in its `To …` line), with no sign of a failure (a conflict, a
+/// rejected push). Only a merge of one branch named plainly counts (not `$b`, not a default branch).
+pub fn landed_in(t: &str) -> Vec<(String, String)> {
+    let lines: Vec<&str> = t.lines().collect();
+    let mut out: Vec<(String, String)> = vec![];
+    for (i, line) in lines.iter().enumerate() {
+        let Some(call) = line.trim_start().strip_prefix("tool ") else {
+            continue;
+        };
+        let cmd = command_of(call);
+        let (Some(merge_at), Some(push_at)) = (cmd.find("git merge "), cmd.rfind("git push"))
+        else {
+            continue;
+        };
+        if push_at < merge_at {
+            continue;
+        }
+        let result = lines
+            .get(i + 1)
+            .and_then(|l| l.trim_start().strip_prefix("-> "))
+            .unwrap_or_default();
+        let lower = result.to_ascii_lowercase();
+        if [
+            "error", "fatal", "rejected", "conflict", "failed", "abort", "unmerged",
+        ]
+        .iter()
+        .any(|w| lower.contains(w))
+        {
+            continue;
+        }
+        let words: Vec<&str> = result.split_whitespace().collect();
+        let to_default = words.windows(2).any(|w| {
+            w[0] == "->" && DEFAULT_BRANCHES.contains(&w[1].trim_start_matches("refs/heads/"))
+        });
+        if !to_default
+            || !pushed_branch(&cmd[push_at..], result)
+                .is_some_and(|b| DEFAULT_BRANCHES.contains(&b.as_str()))
+        {
+            continue;
+        }
+        let Some(repo) = pushed_repo(result) else {
+            continue;
+        };
+        // The branches its merges named, before the push.
+        let mut branches: Vec<String> = vec![];
+        for after in cmd[..push_at].split("git merge ").skip(1) {
+            let args: Vec<&str> = after
+                .split(['&', ';', '|', '"', '\\', ')', '`'])
+                .next()
+                .unwrap_or_default()
+                .split_whitespace()
+                .collect();
+            let mut i = 0;
+            while i < args.len() {
+                let a = args[i];
+                if ["-m", "-F", "-s", "-X", "--message", "--file", "--strategy"].contains(&a) {
+                    i += 2;
+                    continue;
+                }
+                // Not a flag, nor a redirect (`2>&1`, cut at its `&`), nor cut short where the trace cut the command
+                // (the hook adds that step again, whole).
+                if !a.starts_with('-') && !a.contains(['<', '>', '…']) {
+                    branches.push(a.trim_start_matches("origin/").to_string());
+                }
+                i += 1;
+            }
+        }
+        branches.dedup();
+        let [branch] = branches.as_slice() else {
+            continue;
+        };
+        if branch.is_empty()
+            || branch == "HEAD"
+            || DEFAULT_BRANCHES.contains(&branch.as_str())
+            || !branch.chars().all(branch_char)
+        {
+            continue;
+        }
+        if !out
+            .iter()
+            .any(|(r, b)| r.eq_ignore_ascii_case(&repo) && b == branch)
+        {
+            out.push((repo, branch.clone()));
+        }
+    }
+    out
+}
+
+/// A call's command line without its `description`, whose words (`gh pr view 12`, "MERGED") the agent wrote, not ran.
+fn command_of(call: &str) -> String {
+    const MARK: &str = "\"description\":\"";
+    let mut out = String::new();
+    let mut rest = call;
+    while let Some(at) = rest.find(MARK) {
+        out.push_str(&rest[..at]);
+        let after = &rest[at + MARK.len()..];
+        // To the string's closing quote: the first not escaped.
+        let mut end = after.len();
+        let mut escaped = false;
+        for (i, c) in after.char_indices() {
+            match (escaped, c) {
+                (true, _) => escaped = false,
+                (false, '\\') => escaped = true,
+                (false, '"') => {
+                    end = i + 1;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        rest = &after[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// The branch a `gh pr create` call opened its PR from: its `--head` (`-H`), or the branch a `git push` in the same
+/// call pushed (`git push -u origin <branch> && gh pr create …`). Never a default branch.
+fn created_branch(call: &str) -> Option<String> {
+    let cmd = command_of(call);
+    let create = cmd.split("gh pr create").nth(1).unwrap_or_default();
+    let args: Vec<&str> = create
+        .split(['&', ';', '|', '"', '\\'])
+        .next()
+        .unwrap_or_default()
+        .split_whitespace()
+        .collect();
+    let head = args
+        .iter()
+        .position(|a| *a == "--head" || *a == "-H")
+        .and_then(|p| args.get(p + 1))
+        .map(|b| b.trim_matches('\'').to_string())
+        .or_else(|| {
+            args.iter()
+                .find_map(|a| a.strip_prefix("--head="))
+                .map(|b| b.trim_matches('\'').to_string())
+        })
+        .or_else(|| {
+            let push = cmd.find("git push")?;
+            (push < cmd.find("gh pr create")?)
+                .then(|| pushed_branch(&cmd[push..], ""))
+                .flatten()
+        })?;
+    // `owner:branch` names a fork's.
+    let head = head.rsplit(':').next().unwrap_or_default();
+    (!head.is_empty()
+        && head != "HEAD"
+        && !DEFAULT_BRANCHES.contains(&head)
+        && head.chars().all(branch_char))
+    .then(|| head.to_string())
+}
+
 /// The number in gh's "Merged pull request owner/repo#12" or "#12".
 fn said_number(result: &str) -> Option<u64> {
     let at = result.find('#')?;
@@ -196,13 +578,23 @@ fn said_repo(result: &str) -> Option<String> {
 }
 
 fn add(out: &mut Vec<Pr>, repo: String, number: Option<u64>, branch: Option<String>, how: &str) {
-    if out.len() >= MAX_PRS
-        || out.iter().any(|p| {
-            p.repo.eq_ignore_ascii_case(&repo)
-                && ((number.is_some() && p.number == number)
-                    || (branch.is_some() && p.branch == branch))
-        })
+    // The same PR seen again: a push to its branch, or its opening after a push to its branch (which takes its number).
+    if let Some(p) = out
+        .iter_mut()
+        .find(|p| same(p, &repo, number, branch.as_deref()))
     {
+        if p.number.is_none() {
+            p.number = number;
+        }
+        if p.branch.is_none() {
+            p.branch = branch;
+        }
+        if how == "created" {
+            p.how = how.into();
+        }
+        return;
+    }
+    if out.len() >= MAX_PRS {
         return;
     }
     out.push(Pr {
@@ -212,6 +604,16 @@ fn add(out: &mut Vec<Pr>, repo: String, number: Option<u64>, branch: Option<Stri
         how: how.into(),
         events: vec![],
     });
+}
+
+/// Whether `p` is `repo`'s PR `number` or the one on `branch`: by its number, or by its branch while one of the two
+/// numbers isn't known (two PRs opened from one branch in turn stay two).
+fn same(p: &Pr, repo: &str, number: Option<u64>, branch: Option<&str>) -> bool {
+    p.repo.eq_ignore_ascii_case(repo)
+        && ((number.is_some() && p.number == number)
+            || (branch.is_some()
+                && p.branch.as_deref() == branch
+                && (p.number.is_none() || number.is_none())))
 }
 
 /// Each `github.com/<owner>/<repo>/pull/<n>` in `text`.
@@ -310,11 +712,10 @@ fn name_ok(s: &str) -> bool {
 /// it from no one.
 pub fn merge(into: &mut Vec<Pr>, links: Vec<Pr>) {
     for l in links {
-        if let Some(have) = into.iter_mut().find(|p| {
-            p.repo.eq_ignore_ascii_case(&l.repo)
-                && ((l.number.is_some() && p.number == l.number)
-                    || (l.branch.is_some() && p.branch == l.branch))
-        }) {
+        if let Some(have) = into
+            .iter_mut()
+            .find(|p| same(p, &l.repo, l.number, l.branch.as_deref()))
+        {
             if have.number.is_none() {
                 have.number = l.number;
             }

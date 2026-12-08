@@ -5404,10 +5404,11 @@ fn segment(entries: &[Value], harness: Harness) -> Segment {
                                         {
                                             // A PR's URL or a push's branch comes at the end of what a command
                                             // printed: a PR call keeps its result's start and end.
-                                            let mut r = match pr_call(line) {
-                                                true => ends(&redact(&text), 400),
-                                                false => one_line(&text, 200),
-                                            };
+                                            let mut r =
+                                                match pr_call(line) || line.contains(VIEW_MARK) {
+                                                    true => ends(&redact(&text), 400),
+                                                    false => one_line(&text, 200),
+                                                };
                                             if b["is_error"].as_bool() == Some(true) {
                                                 r = format!("error: {r}");
                                             } else {
@@ -5465,16 +5466,27 @@ fn segment(entries: &[Value], harness: Harness) -> Segment {
                                 continue;
                             }
                             let mut line = format!("{name} {}", compact(&b["input"]));
-                            // A long command's PR step (`cd … && git commit -m "…" && gh pr create …`) past
-                            // where its arguments were cut, added after them.
+                            // A long command's PR steps (`cd … && git commit -m "…" && gh pr create …`, `git merge
+                            // <branch> && git push origin HEAD:main; gh pr view 12 --json state`) past where its
+                            // arguments were cut, each added after them.
                             let raw = b["input"].to_string();
-                            if let Some(at) = PR_MARKS
+                            let mut at: Vec<usize> = PR_MARKS
                                 .iter()
-                                .filter(|m| !line.contains(**m))
+                                .chain(&OUTCOME_MARKS)
+                                .filter(|m| !whole_in(&line, m))
                                 .filter_map(|m| raw.find(m))
-                                .min()
-                            {
-                                line = format!("{line} … {}", clip(&redact(&raw[at..]), 200));
+                                .collect();
+                            at.sort_unstable();
+                            let mut shown = 0;
+                            for at in at {
+                                // Within the step added before it.
+                                if at < shown {
+                                    continue;
+                                }
+                                let tail = &raw[at..];
+                                shown = at
+                                    + tail.char_indices().nth(200).map_or(tail.len(), |(i, _)| i);
+                                line = format!("{line} … {}", clip(&redact(tail), 200));
                             }
                             steps.push(Step::Call {
                                 id: b["id"].as_str().unwrap_or_default().to_string(),
@@ -5542,15 +5554,14 @@ fn segment(entries: &[Value], harness: Harness) -> Segment {
             )),
             Step::Call { line, result, .. } => {
                 seg.calls += 1;
-                // A PR's call links the PR; a skill's says which skill the session used: both are kept whole.
-                let pr = pr_call(&line) || skill_call(&line);
-                lines.push((
-                    match result {
-                        Some(r) => format!("  tool {line}\n    -> {r}"),
-                        None => format!("  tool {line}"),
-                    },
-                    pr,
-                ));
+                // A PR's call links the PR, or shows what became of it; a skill's says which skill the session used:
+                // all are kept whole.
+                let text = match result {
+                    Some(r) => format!("  tool {line}\n    -> {r}"),
+                    None => format!("  tool {line}"),
+                };
+                let keep = pr_call(&line) || skill_call(&line) || state_view(&text);
+                lines.push((text, keep));
             }
         }
     }
@@ -5611,8 +5622,35 @@ fn plain(text: &str) -> String {
         .join("\n")
 }
 
+/// What in a call shows what became of a PR, kept past where its arguments were cut as [`PR_MARKS`] are: a view of
+/// a PR's state (gh prints nothing when it merges for a tool, so a view after a merge is what shows it), and a merge
+/// with git (`git merge <branch> && git push origin HEAD:main`).
+const OUTCOME_MARKS: [&str; 2] = [VIEW_MARK, "git merge "];
+
+const VIEW_MARK: &str = "gh pr view";
+
+/// Whether `line` shows the arguments of `mark`'s step: they end (at a `&&`, a `;`, a pipe or the command's end)
+/// before the line was cut.
+fn whole_in(line: &str, mark: &str) -> bool {
+    line.match_indices(mark).any(|(at, _)| {
+        let rest = &line[at + mark.len()..];
+        rest[..rest.find('…').unwrap_or(rest.len())].contains(['&', ';', '|', '"'])
+    })
+}
+
 fn pr_call(call: &str) -> bool {
     PR_MARKS.iter().any(|m| call.contains(m))
+}
+
+/// Whether a call and its result (`  tool …\n    -> …`) are a view showing a PR merged or closed, which the server
+/// reads as what became of it: kept through a cut, as a PR's call is.
+fn state_view(text: &str) -> bool {
+    text.contains(VIEW_MARK) && (text.contains("MERGED") || text.contains("CLOSED"))
+}
+
+/// Whether a trace line is kept whole through a cut ([`fit`]).
+fn whole(l: &str) -> bool {
+    pr_call(l) || skill_call(l) || state_view(l)
 }
 
 /// The command a person's turn is the echo of (`<command-name>/name</command-name>`, as Claude Code writes a typed
@@ -5670,10 +5708,8 @@ fn fit(lines: &[(String, bool)], max: usize, head: usize) -> String {
         for (cap, answers) in [(300, true), (150, false), (80, false)] {
             let only: Vec<String> = lines
                 .iter()
-                .filter(|(l, k)| {
-                    *k && (answers || pr_call(l) || skill_call(l) || l.starts_with("User: "))
-                })
-                .map(|(l, _)| match pr_call(l) || skill_call(l) {
+                .filter(|(l, k)| *k && (answers || whole(l) || l.starts_with("User: ")))
+                .map(|(l, _)| match whole(l) {
                     true => l.clone(),
                     false => clip(l, cap),
                 })
