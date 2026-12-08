@@ -179,7 +179,7 @@ pub async fn label(
         .iter()
         .filter(|l| waits(l, Some(&sorted)))
         .collect();
-    waiting.sort_by(|a, b| b.asked_at.cmp(&a.asked_at));
+    waiting.sort_by_key(|l| std::cmp::Reverse(l.asked_at));
     waiting.truncate(max);
     if dry_run {
         for l in waiting {
