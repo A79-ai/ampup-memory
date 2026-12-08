@@ -7,7 +7,7 @@
   white-space: nowrap;
 }
 /* A long request (a pasted brief) reads in three lines. */
-.trc .ad-item-title {
+.trc .lv-item-title {
   display: -webkit-box;
   -webkit-line-clamp: 3;
   -webkit-box-orient: vertical;

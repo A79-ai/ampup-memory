@@ -243,12 +243,12 @@ function TopicOf({ r }: { r: Row }) {
 /** A session's advice, what its row says besides what was asked, what about, by whom and when. */
 function AdviceOf({ r }: { r: Row }) {
   if (r.episode) return null;
-  if (r.held) return <span className="ad-tag">Held out, to compare</span>;
+  if (r.held) return <span className="lv-tag">Held out, to compare</span>;
   if (!r.notes.length) return <span className="ap-muted">No advice</span>;
   const [first, ...rest] = r.notes;
   return (
     <>
-      <span className="ad-tag ad-tag-team trc-note" title={r.notes.map((x) => x.name).join("\n")}>
+      <span className="lv-tag lv-tag-team trc-note" title={r.notes.map((x) => x.name).join("\n")}>
         {first!.name}
       </span>
       {rest.length > 0 && <span className="ap-muted">+{rest.length} more</span>}
@@ -358,7 +358,7 @@ export function Traces({
 
   return (
     <div className="studio ap lr ad trc">
-      <header className="ad-top">
+      <header className="lv-top">
         <div>
           <h1>Traces</h1>
           <p className="ap-muted">{lede}</p>
@@ -381,7 +381,7 @@ export function Traces({
         <p className="ap-pad ap-muted">Reading the sessions…</p>
       ) : (
         <>
-          <dl className="ad-tiles">
+          <dl className="lv-tiles">
             {src.tiles.map(([label, value, small]) => (
               <div key={label}>
                 <dt>{label}</dt>
@@ -392,8 +392,8 @@ export function Traces({
             ))}
           </dl>
           <div ref={split} className={splitClass(false, false)}>
-            <aside className="ad-list" aria-label="Sessions" ref={column}>
-              <div className="ad-tools">
+            <aside className="lv-list" aria-label="Sessions" ref={column}>
+              <div className="lv-tools">
                 <SearchBox value={typed} onChange={setTyped} label="Search sessions" />
                 <SortFilter
                   narrowed={!!arm || days !== 30 || !!user || (!!named && named !== names?.[0])}
@@ -438,22 +438,22 @@ export function Traces({
                 </SortFilter>
               </div>
               {rows.length ? (
-                <ul className="ad-items">
+                <ul className="lv-items">
                   {rows.map((r) => (
                     <li key={r.id}>
                       <button
-                        className="ad-item"
+                        className="lv-item"
                         onClick={() => (r.episode ? onEpisode(r.episode) : onTrace(r.id))}
                       >
-                        <span className="ad-item-top">
-                          <span className="ad-item-title">{r.title}</span>
+                        <span className="lv-item-top">
+                          <span className="lv-item-title">{r.title}</span>
                           {r.at ? (
-                            <span className="ad-item-ago" title={when(r.at)}>
+                            <span className="lv-item-ago" title={when(r.at)}>
                               {ago(r.at)}
                             </span>
                           ) : null}
                         </span>
-                        <span className="ad-item-meta">
+                        <span className="lv-item-meta">
                           {r.user && whose !== "mine" && !user && (
                             <span className="ap-muted trc-who">{r.user}</span>
                           )}
@@ -466,11 +466,11 @@ export function Traces({
                   <li ref={end} aria-hidden />
                 </ul>
               ) : (
-                <p className="ap-muted ad-pad">
+                <p className="ap-muted lv-pad">
                   {typed || arm ? "Nothing matches." : `No sessions in the last ${days} days.`}
                 </p>
               )}
-              {src.more.busy && <p className="ap-muted ap-small ad-pad">Reading more…</p>}
+              {src.more.busy && <p className="ap-muted ap-small lv-pad">Reading more…</p>}
             </aside>
           </div>
         </>

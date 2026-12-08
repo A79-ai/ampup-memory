@@ -18,7 +18,7 @@ export function SearchBox({
   label: string;
 }) {
   return (
-    <label className="ad-search">
+    <label className="lv-search">
       <svg viewBox="0 0 16 16" width="15" height="15" aria-hidden>
         <circle cx="7" cy="7" r="4.5" fill="none" stroke="currentColor" strokeWidth="1.5" />
         <path d="M10.5 10.5L14 14" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" />
@@ -47,7 +47,7 @@ export function Seg<T extends string | null>({
   set: (v: T) => void;
 }) {
   return (
-    <div className="ad-sf-seg" role="radiogroup" aria-label={label}>
+    <div className="lv-sf-seg" role="radiogroup" aria-label={label}>
       {items.map(([id, text]) => (
         <button key={String(id)} role="radio" aria-checked={on === id} onClick={() => set(id)}>
           {text}
@@ -71,7 +71,7 @@ export function Pick({
   set: (v: string) => void;
 }) {
   return (
-    <select className="ad-sf-select" aria-label={label} value={on} onChange={(e) => set(e.target.value)}>
+    <select className="lv-sf-select" aria-label={label} value={on} onChange={(e) => set(e.target.value)}>
       {items.map(([id, text]) => (
         <option key={id} value={id}>
           {text}
@@ -85,7 +85,7 @@ export function Pick({
 export function FilterSection({ title, children }: { title: string; children: React.ReactNode }) {
   return (
     <>
-      <div className="ad-sf-h">{title}</div>
+      <div className="lv-sf-h">{title}</div>
       {children}
     </>
   );
@@ -132,9 +132,9 @@ export function SortFilter<S extends string>({
   }, [open]);
   const sorted = sorts?.length ? sorts : null;
   return (
-    <div className="ad-sf" ref={box}>
+    <div className="lv-sf" ref={box}>
       <button
-        className={`ad-sf-btn${narrowed ? " on" : ""}`}
+        className={`lv-sf-btn${narrowed ? " on" : ""}`}
         aria-expanded={open}
         aria-haspopup="dialog"
         onClick={() => setOpen((o) => !o)}
@@ -145,25 +145,25 @@ export function SortFilter<S extends string>({
         {sorted ? (sorted.find(([id]) => id === sort)?.[1] ?? "Sort & filter") : "Filter"}
       </button>
       {open && (
-        <div className="ad-sf-pop" role="dialog" aria-label={sorted ? "Sort and filter" : "Filter"}>
+        <div className="lv-sf-pop" role="dialog" aria-label={sorted ? "Sort and filter" : "Filter"}>
           {sorted && setSort && setDesc && (
             <>
-              <div className="ad-sf-h">Sort by</div>
-              <div role="radiogroup" aria-label="Sort by" className="ad-sf-sorts">
+              <div className="lv-sf-h">Sort by</div>
+              <div role="radiogroup" aria-label="Sort by" className="lv-sf-sorts">
                 {sorted.map(([id, label, what]) => (
-                  <div key={id} className="ad-sf-sort">
+                  <div key={id} className="lv-sf-sort">
                     <button
                       role="radio"
                       aria-checked={sort === id}
-                      className="ad-sf-radio"
+                      className="lv-sf-radio"
                       onClick={() => setSort(id)}
                     >
-                      <span className="ad-sf-dot" aria-hidden />
+                      <span className="lv-sf-dot" aria-hidden />
                       {label}
                     </button>
-                    <span className="ap-muted ad-sf-what">{what}</span>
+                    <span className="ap-muted lv-sf-what">{what}</span>
                     <button
-                      className={`ad-sf-dir${sort === id ? " on" : ""}`}
+                      className={`lv-sf-dir${sort === id ? " on" : ""}`}
                       aria-label={`${label}: ${sort === id && !desc ? "lowest first" : "highest first"}`}
                       title={sort === id && !desc ? "Lowest first" : "Highest first"}
                       onClick={() => {
@@ -184,11 +184,11 @@ export function SortFilter<S extends string>({
           )}
           {children}
           <hr />
-          <div className="ad-sf-foot">
-            <button className="ap-link ad-sf-clear" onClick={onClear}>
+          <div className="lv-sf-foot">
+            <button className="ap-link lv-sf-clear" onClick={onClear}>
               Clear
             </button>
-            <button className="ad-sf-done" onClick={() => setOpen(false)}>
+            <button className="lv-sf-done" onClick={() => setOpen(false)}>
               Done
             </button>
           </div>
@@ -201,7 +201,7 @@ export function SortFilter<S extends string>({
 /** The close in an open item's corner (wide; narrow, its "← All …" link does it). */
 export function CloseButton({ onClose }: { onClose: () => void }) {
   return (
-    <button className="ad-close" aria-label="Close" title="Close" onClick={onClose}>
+    <button className="lv-close" aria-label="Close" title="Close" onClick={onClose}>
       <Icon name="close" size={16} />
     </button>
   );
@@ -225,7 +225,7 @@ function below(el: HTMLElement): number {
   return n;
 }
 
-/** The split (`.ad-split.ad-fill`) runs to the window's foot, each column scrolling on its own. */
+/** The split (`.lv-split.lv-fill`) runs to the window's foot, each column scrolling on its own. */
 export function useFill(ref: React.RefObject<HTMLDivElement | null>, on: boolean) {
   useLayoutEffect(() => {
     const el = ref.current;
@@ -250,4 +250,4 @@ export function useFill(ref: React.RefObject<HTMLDivElement | null>, on: boolean
 
 /** The split's classes: an item open beside the list (`open`), or the list alone (none picked). */
 export const splitClass = (picked: boolean, open: boolean, extra = "") =>
-  `ad-split ad-fill${open ? " picked" : ""}${picked ? "" : " ad-list-only"}${extra ? ` ${extra}` : ""}`;
+  `lv-split lv-fill${open ? " picked" : ""}${picked ? "" : " lv-list-only"}${extra ? ` ${extra}` : ""}`;

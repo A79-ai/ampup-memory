@@ -34,7 +34,7 @@ export function personLabel(id: string): string {
 
 export function Avatar({ id }: { id: string }) {
   return (
-    <span className="ad-avatar" title={id} aria-hidden>
+    <span className="lv-avatar" title={id} aria-hidden>
       {(id.split("@")[0] ?? id).slice(0, 2).toUpperCase()}
     </span>
   );
@@ -42,7 +42,7 @@ export function Avatar({ id }: { id: string }) {
 
 export function Person({ id, you }: { id: string; you?: boolean }) {
   return (
-    <span className="ad-person" title={id}>
+    <span className="lv-person" title={id}>
       <Avatar id={id} />
       {personLabel(id)}
       {you && <span className="ap-muted"> (you)</span>}
@@ -53,11 +53,11 @@ export function Person({ id, you }: { id: string; you?: boolean }) {
 /** A chip for how a session went: went well, went wrong, still open, or unclear. */
 export function WentChip({ went }: { went: boolean | null | "open" }) {
   return went === true ? (
-    <span className="ad-chip ad-chip-ok">Went well</span>
+    <span className="lv-chip lv-chip-ok">Went well</span>
   ) : went === false ? (
-    <span className="ad-chip ad-chip-bad">Went wrong</span>
+    <span className="lv-chip lv-chip-bad">Went wrong</span>
   ) : went === "open" ? (
-    <span className="ad-chip">Still open</span>
+    <span className="lv-chip">Still open</span>
   ) : (
     <span className="ap-muted ap-small">Unclear</span>
   );
@@ -78,21 +78,21 @@ export function SessionTable({
 }) {
   const graded = rows.some((r) => r.gradedBy !== undefined);
   return (
-    <table className="ad-table">
+    <table className="lv-table">
       <thead>
         <tr>
           <th>Session</th>
           <th>Person</th>
           <th>{chip}</th>
           {graded && <th>Graded by</th>}
-          <th className="ad-num">When</th>
+          <th className="lv-num">When</th>
         </tr>
       </thead>
       <tbody>
         {rows.map((r) => (
           <tr key={r.id}>
             <td>
-              <button className="ap-link ad-q" onClick={() => onTrace(r.id)} title={r.question}>
+              <button className="ap-link lv-q" onClick={() => onTrace(r.id)} title={r.question}>
                 {r.question || r.id.slice(0, 12)}
               </button>
               {r.aside && <span className="ap-muted ap-small"> · {r.aside}</span>}
@@ -100,7 +100,7 @@ export function SessionTable({
             <td>{r.user ? <Person id={r.user} you={same(r.user, me)} /> : <span className="ap-muted">—</span>}</td>
             <td>{r.chip ?? <span className="ap-muted ap-small">—</span>}</td>
             {graded && <td className="ap-muted">{r.gradedBy || "—"}</td>}
-            <td className="ad-num ap-muted" title={when(r.at)}>
+            <td className="lv-num ap-muted" title={when(r.at)}>
               {ago(r.at)}
             </td>
           </tr>

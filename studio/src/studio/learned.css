@@ -371,7 +371,7 @@ a.lr-pr:hover {
 
 /* Advice as a list beside the one picked (Learned): tiles, then a searchable list on the left and the note on the
    right, its Overview, where it was learned from, where it was served and its versions under tabs. */
-.ad-top {
+.lv-top {
   display: flex;
   align-items: flex-start;
   justify-content: space-between;
@@ -379,19 +379,19 @@ a.lr-pr:hover {
   flex-wrap: wrap;
   padding: 22px 24px 6px;
 }
-.ad-top h1 {
+.lv-top h1 {
   margin: 0 0 4px;
   font-size: 28px;
   letter-spacing: -0.02em;
 }
-.ad-top p {
+.lv-top p {
   margin: 0;
   max-width: 70ch;
 }
-.ad-scope {
+.lv-scope {
   padding: 0 24px;
 }
-.ad-tiles {
+.lv-tiles {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
   gap: 12px;
@@ -399,46 +399,46 @@ a.lr-pr:hover {
   padding: 14px 24px 20px;
   border-bottom: 1px solid var(--line);
 }
-.ad-tiles > div {
+.lv-tiles > div {
   background: var(--surface);
   border: 1px solid var(--line);
   border-radius: 12px;
   padding: 14px 16px;
 }
-.ad-tiles dt {
+.lv-tiles dt {
   color: var(--muted);
   font-size: 13px;
 }
-.ad-tiles dd {
+.lv-tiles dd {
   margin: 6px 0 0;
   font-size: 26px;
   font-weight: 600;
   letter-spacing: -0.02em;
   font-variant-numeric: tabular-nums;
 }
-.ad-tiles small {
+.lv-tiles small {
   font-size: 13px;
   font-weight: 400;
   color: var(--muted);
   letter-spacing: 0;
 }
-.ad-split {
+.lv-split {
   display: grid;
   grid-template-columns: minmax(260px, 340px) minmax(0, 1fr);
   min-height: 60vh;
 }
-.ad-list {
+.lv-list {
   border-right: 1px solid var(--line);
   min-width: 0;
 }
 /* No lesson picked: the list is the page. */
-.ad-split.ad-list-only {
+.lv-split.lv-list-only {
   grid-template-columns: minmax(0, 1fr);
 }
-.ad-split.ad-list-only > .ad-list {
+.lv-split.lv-list-only > .lv-list {
   border-right: 0;
 }
-.ad-tools {
+.lv-tools {
   display: flex;
   gap: 8px;
   padding: 14px 14px 8px;
@@ -447,7 +447,7 @@ a.lr-pr:hover {
   background: var(--bg, var(--surface));
   z-index: 2;
 }
-.ad-search {
+.lv-search {
   flex: 1;
   display: flex;
   align-items: center;
@@ -459,7 +459,7 @@ a.lr-pr:hover {
   background: var(--surface);
   min-width: 0;
 }
-.ad-search input {
+.lv-search input {
   all: unset;
   flex: 1;
   min-width: 0;
@@ -468,10 +468,10 @@ a.lr-pr:hover {
   font-size: 14px;
 }
 /* The popover opens under the list's tools (sticky, so its containing block). */
-.ad-tools {
+.lv-tools {
   z-index: 4;
 }
-.ad-sf-btn {
+.lv-sf-btn {
   display: flex;
   align-items: center;
   gap: 6px;
@@ -486,14 +486,14 @@ a.lr-pr:hover {
   cursor: pointer;
   white-space: nowrap;
 }
-.ad-sf-btn.on {
+.lv-sf-btn.on {
   border-color: var(--accent);
 }
 /* Under its button, its right edge on the button's: the list may be the page's width or a column. */
-.ad-sf {
+.lv-sf {
   position: relative;
 }
-.ad-sf-pop {
+.lv-sf-pop {
   position: absolute;
   right: 0;
   top: calc(100% + 6px);
@@ -507,12 +507,12 @@ a.lr-pr:hover {
   box-shadow: 0 12px 32px rgb(0 0 0 / 0.18);
   box-sizing: border-box;
 }
-.ad-sf-pop hr {
+.lv-sf-pop hr {
   margin: 12px 0;
   border: 0;
   border-top: 1px solid var(--line);
 }
-.ad-sf-h {
+.lv-sf-h {
   margin: 12px 0 8px;
   color: var(--muted);
   font-size: 11px;
@@ -520,25 +520,25 @@ a.lr-pr:hover {
   letter-spacing: 0.08em;
   text-transform: uppercase;
 }
-.ad-sf-h:first-child {
+.lv-sf-h:first-child {
   margin-top: 0;
 }
-.ad-sf-pop button {
+.lv-sf-pop button {
   font: inherit;
   color: inherit;
   cursor: pointer;
 }
-.ad-sf-sorts {
+.lv-sf-sorts {
   display: flex;
   flex-direction: column;
   gap: 4px;
 }
-.ad-sf-sort {
+.lv-sf-sort {
   display: flex;
   align-items: center;
   gap: 8px;
 }
-.ad-sf-radio {
+.lv-sf-radio {
   all: unset;
   flex: 1;
   display: flex;
@@ -548,25 +548,25 @@ a.lr-pr:hover {
   font-size: 14px;
   cursor: pointer;
 }
-.ad-sf-dot {
+.lv-sf-dot {
   width: 16px;
   height: 16px;
   border: 1.5px solid var(--muted);
   border-radius: 50%;
   box-sizing: border-box;
 }
-.ad-sf-radio[aria-checked="true"] .ad-sf-dot {
+.lv-sf-radio[aria-checked="true"] .lv-sf-dot {
   border: 5px solid var(--ink);
 }
-.ad-sf-radio:focus-visible {
+.lv-sf-radio:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 2px;
   border-radius: 4px;
 }
-.ad-sf-what {
+.lv-sf-what {
   font-size: 13px;
 }
-.ad-sf-dir {
+.lv-sf-dir {
   width: 28px;
   height: 26px;
   padding: 0;
@@ -576,11 +576,11 @@ a.lr-pr:hover {
   color: var(--muted) !important;
   font-size: 13px;
 }
-.ad-sf-dir.on {
+.lv-sf-dir.on {
   border-color: var(--muted);
   color: var(--ink) !important;
 }
-.ad-sf-seg {
+.lv-sf-seg {
   display: flex;
   gap: 2px;
   padding: 3px;
@@ -589,7 +589,7 @@ a.lr-pr:hover {
   background: var(--code-bg);
   scrollbar-width: none;
 }
-.ad-sf-seg button {
+.lv-sf-seg button {
   flex: 1 0 auto;
   padding: 6px 10px;
   border: 0;
@@ -599,20 +599,20 @@ a.lr-pr:hover {
   font-size: 13px;
   white-space: nowrap;
 }
-.ad-sf-seg button[aria-checked="true"] {
+.lv-sf-seg button[aria-checked="true"] {
   background: var(--surface);
   color: var(--ink) !important;
   box-shadow: 0 1px 3px rgb(0 0 0 / 0.12);
 }
-.ad-sf-foot {
+.lv-sf-foot {
   display: flex;
   align-items: center;
   justify-content: space-between;
 }
-.ad-sf-clear {
+.lv-sf-clear {
   color: var(--muted) !important;
 }
-.ad-sf-done {
+.lv-sf-done {
   padding: 7px 18px;
   border: 0;
   border-radius: 999px;
@@ -621,12 +621,12 @@ a.lr-pr:hover {
   font-size: 14px;
   font-weight: 500;
 }
-.ad-items {
+.lv-items {
   list-style: none;
   margin: 0;
   padding: 4px 8px 12px;
 }
-.ad-item {
+.lv-item {
   all: unset;
   box-sizing: border-box;
   display: block;
@@ -635,32 +635,32 @@ a.lr-pr:hover {
   border-radius: 10px;
   cursor: pointer;
 }
-.ad-item:hover {
+.lv-item:hover {
   background: color-mix(in srgb, var(--code-bg) 60%, transparent);
 }
-.ad-item:focus-visible {
+.lv-item:focus-visible {
   outline: 2px solid var(--accent);
 }
-.ad-item.on {
+.lv-item.on {
   background: var(--code-bg);
 }
-.ad-item-top {
+.lv-item-top {
   display: flex;
   gap: 10px;
   align-items: baseline;
 }
-.ad-item-title {
+.lv-item-title {
   flex: 1;
   min-width: 0;
   font-size: 15px;
   line-height: 1.35;
 }
-.ad-item-ago {
+.lv-item-ago {
   color: var(--muted);
   font-size: 12px;
   white-space: nowrap;
 }
-.ad-item-meta {
+.lv-item-meta {
   display: flex;
   align-items: center;
   gap: 8px;
@@ -668,10 +668,10 @@ a.lr-pr:hover {
   font-size: 13px;
   flex-wrap: wrap;
 }
-.ad-item-meta .ad-chip {
+.lv-item-meta .lv-chip {
   margin-left: auto;
 }
-.ad-avatar {
+.lv-avatar {
   display: inline-grid;
   place-items: center;
   width: 24px;
@@ -684,43 +684,43 @@ a.lr-pr:hover {
   border: 1px solid var(--line);
   flex: none;
 }
-.ad-tag {
+.lv-tag {
   font-size: 12px;
   padding: 1px 7px;
   border-radius: 6px;
   background: var(--code-bg);
 }
-.ad-tag-team {
+.lv-tag-team {
   background: var(--accent-soft);
   color: var(--accent-text, var(--ink));
 }
-.ad-chip {
+.lv-chip {
   font-size: 12px;
   padding: 2px 9px;
   border-radius: 999px;
   border: 1px solid var(--line);
   white-space: nowrap;
 }
-.ad-chip-ok {
+.lv-chip-ok {
   border-color: transparent;
   background: color-mix(in srgb, var(--ok) 18%, transparent);
   color: var(--ok);
 }
-.ad-chip-held {
+.lv-chip-held {
   border-color: transparent;
   background: color-mix(in srgb, var(--error) 16%, transparent);
   color: var(--error);
 }
-.ad-detail {
+.lv-detail {
   padding: 22px 28px 40px;
   min-width: 0;
 }
-.ad-back {
+.lv-back {
   display: none;
   margin-bottom: 10px;
 }
 /* Wide, a note closes from its corner; narrow, "All advice" above it does. */
-.ad-close {
+.lv-close {
   all: unset;
   cursor: pointer;
   display: inline-grid;
@@ -731,19 +731,19 @@ a.lr-pr:hover {
   border-radius: 8px;
   color: var(--muted);
 }
-.ad-close:hover {
+.lv-close:hover {
   background: var(--surface);
   color: var(--ink, inherit);
 }
-.ad-close:focus-visible {
+.lv-close:focus-visible {
   outline: 2px solid var(--focus, var(--accent));
 }
-.ad-head {
+.lv-head {
   display: flex;
   align-items: flex-start;
   gap: 16px;
 }
-.ad-head h2 {
+.lv-head h2 {
   flex: 1;
   margin: 0;
   font-size: 24px;
@@ -751,10 +751,10 @@ a.lr-pr:hover {
   letter-spacing: -0.015em;
   text-wrap: balance;
 }
-.ad-head-chip {
+.lv-head-chip {
   margin-top: 4px;
 }
-.ad-cta {
+.lv-cta {
   display: inline-flex;
   align-items: center;
   gap: 8px;
@@ -769,16 +769,16 @@ a.lr-pr:hover {
   cursor: pointer;
   white-space: nowrap;
 }
-.ad-cta:focus-visible {
+.lv-cta:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 2px;
 }
-.ad-sub {
+.lv-sub {
   margin: 10px 0 0;
   color: var(--muted);
   font-size: 15px;
 }
-.ad-by {
+.lv-by {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
@@ -786,28 +786,28 @@ a.lr-pr:hover {
   margin: 14px 0 0;
   font-size: 14px;
 }
-.ad-review {
+.lv-review {
   margin: 16px 0 0;
   padding: 14px 16px;
   border: 1px solid var(--line);
   border-radius: 12px;
   background: var(--surface);
 }
-.ad-review p {
+.lv-review p {
   margin: 0 0 8px;
 }
-.ad-review-actions {
+.lv-review-actions {
   display: flex;
   gap: 8px;
 }
-.ad-tabs {
+.lv-tabs {
   display: flex;
   gap: 26px;
   margin: 22px 0 0;
   border-bottom: 1px solid var(--line);
   overflow-x: auto;
 }
-.ad-tab {
+.lv-tab {
   all: unset;
   padding: 10px 0;
   color: var(--muted);
@@ -817,31 +817,31 @@ a.lr-pr:hover {
   border-bottom: 2px solid transparent;
   margin-bottom: -1px;
 }
-.ad-tab.on {
+.lv-tab.on {
   color: var(--ink);
   border-bottom-color: var(--ink);
 }
-.ad-tab:focus-visible {
+.lv-tab:focus-visible {
   outline: 2px solid var(--accent);
 }
-.ad-tab-n {
+.lv-tab-n {
   margin-left: 8px;
   color: var(--muted);
 }
-.ad-panel {
+.lv-panel {
   padding-top: 18px;
 }
-.ad-overview {
+.lv-overview {
   display: flex;
   flex-direction: column;
   gap: 10px;
 }
-.ad-fold {
+.lv-fold {
   border: 1px solid var(--line);
   border-radius: 12px;
   background: var(--surface);
 }
-.ad-fold-head {
+.lv-fold-head {
   all: unset;
   box-sizing: border-box;
   display: flex;
@@ -851,30 +851,30 @@ a.lr-pr:hover {
   padding: 14px 16px;
   cursor: pointer;
 }
-.ad-fold-head:focus-visible {
+.lv-fold-head:focus-visible {
   outline: 2px solid var(--accent);
   border-radius: 12px;
 }
-.ad-chev {
+.lv-chev {
   color: var(--muted);
   transition: transform 0.15s;
 }
-.ad-fold.open .ad-chev {
+.lv-fold.open .lv-chev {
   transform: rotate(90deg);
 }
-.ad-fold-title {
+.lv-fold-title {
   flex: 1;
   font-size: 16px;
   font-weight: 500;
 }
-.ad-fold-aside {
+.lv-fold-aside {
   font-size: 13px;
 }
-.ad-fold-body {
+.lv-fold-body {
   padding: 0 18px 16px 40px;
 }
-.ad-fold-body code,
-.ad-detail code {
+.lv-fold-body code,
+.lv-detail code {
   font-family: var(--mono, ui-monospace, monospace);
   font-size: 0.88em;
   background: var(--code-bg);
@@ -882,36 +882,36 @@ a.lr-pr:hover {
   padding: 0 4px;
   overflow-wrap: anywhere;
 }
-.ad-when {
+.lv-when {
   margin: 0;
   display: grid;
   gap: 12px;
 }
-.ad-when > div {
+.lv-when > div {
   display: grid;
   grid-template-columns: 84px minmax(0, 1fr);
   gap: 14px;
   align-items: baseline;
 }
-.ad-when dt {
+.lv-when dt {
   justify-self: start;
   font-size: 12px;
   padding: 2px 8px;
   border-radius: 6px;
   white-space: nowrap;
 }
-.ad-when-use {
+.lv-when-use {
   background: color-mix(in srgb, var(--ok) 16%, transparent);
   color: var(--ok);
 }
-.ad-when-not {
+.lv-when-not {
   background: color-mix(in srgb, var(--error) 14%, transparent);
   color: var(--error);
 }
-.ad-when dd {
+.lv-when dd {
   margin: 0;
 }
-.ad-history {
+.lv-history {
   list-style: none;
   margin: 0;
   padding: 0;
@@ -919,69 +919,69 @@ a.lr-pr:hover {
   flex-direction: column;
   gap: 14px;
 }
-.ad-history li {
+.lv-history li {
   display: grid;
   grid-template-columns: 14px minmax(0, 1fr);
   gap: 10px;
 }
-.ad-dot {
+.lv-dot {
   width: 10px;
   height: 10px;
   margin-top: 6px;
   border-radius: 50%;
   border: 2px solid var(--muted);
 }
-.ad-dot.now {
+.lv-dot.now {
   background: var(--ink);
   border-color: var(--ink);
 }
-.ad-hist-title {
+.lv-hist-title {
   color: var(--ink);
   font-weight: 500;
 }
-.ad-pad {
+.lv-pad {
   padding: 12px 16px;
 }
 @media (max-width: 860px) {
-  .ad-split {
+  .lv-split {
     grid-template-columns: minmax(0, 1fr);
   }
-  .ad-list {
+  .lv-list {
     border-right: 0;
   }
-  .ad-split.picked .ad-list {
+  .lv-split.picked .lv-list {
     display: none;
   }
-  .ad-split:not(.picked) .ad-detail {
+  .lv-split:not(.picked) .lv-detail {
     display: none;
   }
-  .ad-back {
+  .lv-back {
     display: inline-block;
   }
-  .ad-close {
+  .lv-close {
     display: none;
   }
-  .ad-detail {
+  .lv-detail {
     padding: 16px;
   }
-  .ad-head {
+  .lv-head {
     flex-wrap: wrap;
   }
-  .ad-when > div {
+  .lv-when > div {
     grid-template-columns: minmax(0, 1fr);
     gap: 4px;
   }
-  .ad-fold-body {
+  .lv-fold-body {
     padding-left: 18px;
   }
 }
 
 /* The detail's header actions: helpful, edit. */
-.ad-head {
+.lv-head {
   flex-wrap: wrap;
   align-items: center;
 }
-.ad-helpful {
+.lv-helpful {
   display: inline-flex;
   align-items: center;
   gap: 2px;
@@ -990,10 +990,10 @@ a.lr-pr:hover {
   border-radius: 999px;
   font-size: 13px;
 }
-.ad-helpful > span:first-child {
+.lv-helpful > span:first-child {
   margin-right: 4px;
 }
-.ad-helpful button {
+.lv-helpful button {
   display: inline-flex;
   align-items: center;
   gap: 4px;
@@ -1006,22 +1006,22 @@ a.lr-pr:hover {
   filter: grayscale(1);
   opacity: 0.7;
 }
-.ad-helpful button:hover,
-.ad-helpful button.on {
+.lv-helpful button:hover,
+.lv-helpful button.on {
   filter: none;
   opacity: 1;
 }
-.ad-helpful button.on {
+.lv-helpful button.on {
   background: color-mix(in srgb, var(--ok) 16%, transparent);
 }
-.ad-helpful button.on.bad {
+.lv-helpful button.on.bad {
   background: color-mix(in srgb, var(--error) 14%, transparent);
 }
-.ad-helpful small {
+.lv-helpful small {
   color: var(--muted);
   font-size: 12px;
 }
-.ad-ghost {
+.lv-ghost {
   display: inline-flex;
   align-items: center;
   gap: 6px;
@@ -1034,10 +1034,10 @@ a.lr-pr:hover {
   font-size: 14px;
   cursor: pointer;
 }
-.ad-ghost:hover {
+.lv-ghost:hover {
   border-color: var(--muted);
 }
-.ad-person {
+.lv-person {
   display: inline-flex;
   align-items: center;
   gap: 7px;
@@ -1045,17 +1045,17 @@ a.lr-pr:hover {
 }
 
 /* Edit mode. */
-.ad-edit {
+.lv-edit {
   margin: 16px 0 0;
   padding: 16px;
   border: 1px solid var(--line);
   border-radius: var(--radius);
   background: var(--surface);
 }
-.ad-edit > p {
+.lv-edit > p {
   margin: 0 0 10px;
 }
-.ad-edit-text {
+.lv-edit-text {
   box-sizing: border-box;
   width: 100%;
   padding: 12px 14px;
@@ -1068,12 +1068,12 @@ a.lr-pr:hover {
   line-height: 1.55;
   resize: vertical;
 }
-.ad-edit-text:focus,
-.ad-edit-sum input:focus {
+.lv-edit-text:focus,
+.lv-edit-sum input:focus {
   outline: 2px solid var(--accent);
   outline-offset: -1px;
 }
-.ad-edit-sum {
+.lv-edit-sum {
   display: flex;
   flex-direction: column;
   gap: 6px;
@@ -1081,7 +1081,7 @@ a.lr-pr:hover {
   font-size: 13px;
   font-weight: 500;
 }
-.ad-edit-sum input {
+.lv-edit-sum input {
   padding: 8px 12px;
   border: 1px solid var(--line);
   border-radius: 8px;
@@ -1091,7 +1091,7 @@ a.lr-pr:hover {
   font-weight: 400;
   font-size: 14px;
 }
-.ad-edit-bar {
+.lv-edit-bar {
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -1099,49 +1099,49 @@ a.lr-pr:hover {
   gap: 12px;
   margin: 14px 0 0;
 }
-.ad-edit-right {
+.lv-edit-right {
   display: inline-flex;
   align-items: center;
   gap: 10px;
 }
-.ad-danger {
+.lv-danger {
   color: var(--error) !important;
 }
 
 /* Served: the tiles and the sessions. */
-.ad-mini {
+.lv-mini {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
   gap: 10px;
   margin: 4px 0 16px;
 }
-.ad-mini > div {
+.lv-mini > div {
   padding: 12px 14px;
   border: 1px solid var(--line);
   border-radius: var(--radius);
 }
-.ad-mini dt {
+.lv-mini dt {
   color: var(--muted);
   font-size: 12px;
 }
-.ad-mini dd {
+.lv-mini dd {
   margin: 4px 0 0;
   font-size: 20px;
   font-weight: 600;
   font-variant-numeric: tabular-nums;
 }
-.ad-mini small {
+.lv-mini small {
   display: block;
   color: var(--muted);
   font-size: 12px;
   font-weight: 400;
 }
-.ad-table {
+.lv-table {
   width: 100%;
   border-collapse: collapse;
   font-size: 14px;
 }
-.ad-table th {
+.lv-table th {
   padding: 8px 10px;
   border-bottom: 1px solid var(--line);
   color: var(--muted);
@@ -1149,16 +1149,16 @@ a.lr-pr:hover {
   font-weight: 500;
   text-align: left;
 }
-.ad-table td {
+.lv-table td {
   padding: 10px;
   border-bottom: 1px solid var(--line);
   vertical-align: middle;
 }
-.ad-table .ad-num {
+.lv-table .lv-num {
   text-align: right;
   white-space: nowrap;
 }
-.ad-q {
+.lv-q {
   max-width: 34ch;
   overflow: hidden;
   text-align: left;
@@ -1168,19 +1168,19 @@ a.lr-pr:hover {
 }
 
 /* History: one entry per version. */
-.ad-timeline {
+.lv-timeline {
   position: relative;
   margin: 4px 0 0;
   padding: 0;
   list-style: none;
 }
-.ad-timeline li {
+.lv-timeline li {
   position: relative;
   display: flex;
   gap: 14px;
   padding: 0 0 20px;
 }
-.ad-timeline li:not(:last-child)::before {
+.lv-timeline li:not(:last-child)::before {
   content: "";
   position: absolute;
   top: 14px;
@@ -1189,7 +1189,7 @@ a.lr-pr:hover {
   width: 1px;
   background: var(--line);
 }
-.ad-tl-dot {
+.lv-tl-dot {
   flex: none;
   width: 11px;
   height: 11px;
@@ -1199,25 +1199,25 @@ a.lr-pr:hover {
   background: var(--surface);
   box-sizing: border-box;
 }
-.ad-timeline li.live .ad-tl-dot {
+.lv-timeline li.live .lv-tl-dot {
   border-color: var(--ok);
   background: var(--ok);
 }
-.ad-tl-body {
+.lv-tl-body {
   flex: 1;
   min-width: 0;
 }
-.ad-tl-head {
+.lv-tl-head {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
   gap: 8px;
   font-size: 14px;
 }
-.ad-tl-what {
+.lv-tl-what {
   font-weight: 500;
 }
-.ad-ver {
+.lv-ver {
   padding: 1px 7px;
   border-radius: 6px;
   background: var(--code-bg);
@@ -1226,16 +1226,16 @@ a.lr-pr:hover {
   font-size: 12px;
   text-decoration: none;
 }
-.ad-tl-when {
+.lv-tl-when {
   margin-left: auto;
   font-size: 13px;
 }
-.ad-tl-sum {
+.lv-tl-sum {
   margin: 4px 0 0;
   font-size: 14px;
 }
 /* A version opens to what it changed (VersionModal). */
-.ad-tl-open {
+.lv-tl-open {
   all: unset;
   box-sizing: border-box;
   flex: 1;
@@ -1245,17 +1245,17 @@ a.lr-pr:hover {
   border-radius: 8px;
   cursor: pointer;
 }
-.ad-tl-open:hover,
-.ad-tl-open:focus-visible {
+.lv-tl-open:hover,
+.lv-tl-open:focus-visible {
   background: color-mix(in srgb, var(--code-bg) 70%, transparent);
 }
-.ad-modal-host {
+.lv-modal-host {
   display: contents;
 }
-.ad-ver-text {
+.lv-ver-text {
   font-size: 14px;
 }
-.ad-chip-bad {
+.lv-chip-bad {
   border-color: transparent;
   background: color-mix(in srgb, var(--error) 14%, transparent);
   color: var(--error);
@@ -1263,26 +1263,26 @@ a.lr-pr:hover {
 /* Wide, the list and the note each scroll in their own column, and the page holds still: the split fills the
    window below what is above it (--ad-fill, measured by Learned). */
 @media (min-width: 861px) {
-  .ad-split.ad-fill {
+  .lv-split.lv-fill {
     height: var(--ad-fill);
     min-height: 0;
     margin-bottom: calc(-1 * var(--ad-under, 0px));
   }
-  .ad-split.ad-fill > .ad-list,
-  .ad-split.ad-fill > .ad-detail {
+  .lv-split.lv-fill > .lv-list,
+  .lv-split.lv-fill > .lv-detail {
     min-height: 0;
     overflow-y: auto;
     overscroll-behavior: contain;
   }
 }
 @media (max-width: 860px) {
-  .ad-mini {
+  .lv-mini {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 }
 
 /* Review before ratifying. */
-.ad-edit-banner {
+.lv-edit-banner {
   display: flex;
   flex-direction: column;
   gap: 4px;
@@ -1293,31 +1293,31 @@ a.lr-pr:hover {
   background: var(--code-bg);
   font-size: 14px;
 }
-.ad-edit-banner span {
+.lv-edit-banner span {
   color: var(--muted);
 }
-.ad-ratify {
+.lv-ratify {
   display: inline-flex;
   align-items: center;
   gap: 6px;
 }
 
 /* A note compiled from a repository's docs and pull requests. */
-.ad-compiled {
+.lv-compiled {
   padding: 16px;
   border: 1px solid var(--line);
   border-radius: var(--radius);
 }
-.ad-compiled-head {
+.lv-compiled-head {
   display: flex;
   gap: 12px;
   font-size: 14px;
 }
-.ad-compiled-head .ap-small {
+.lv-compiled-head .ap-small {
   margin-top: 4px;
   line-height: 1.5;
 }
-.ad-compiled-icon {
+.lv-compiled-icon {
   display: grid;
   flex: none;
   place-items: center;
@@ -1327,21 +1327,21 @@ a.lr-pr:hover {
   background: var(--code-bg);
   color: var(--muted);
 }
-.ad-compiled > .ap-small {
+.lv-compiled > .ap-small {
   margin: 12px 0 0 44px;
 }
-.ad-compiled-lists {
+.lv-compiled-lists {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
   gap: 4px 24px;
   margin: 8px 0 0 44px;
 }
-.ad-docs {
+.lv-docs {
   margin: 0;
   padding: 0;
   list-style: none;
 }
-.ad-docs li {
+.lv-docs li {
   display: flex;
   align-items: baseline;
   justify-content: space-between;
@@ -1350,12 +1350,12 @@ a.lr-pr:hover {
   border-bottom: 1px solid var(--line);
   font-size: 13px;
 }
-.ad-docs code {
+.lv-docs code {
   font-size: 12.5px;
 }
 
 /* A choice among more than a row holds, in the Sort & filter popover (listKit's Pick): a type, a repository. */
-.ad-sf-select {
+.lv-sf-select {
   width: 100%;
   height: 34px;
   padding: 0 10px;
