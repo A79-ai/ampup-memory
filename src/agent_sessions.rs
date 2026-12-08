@@ -37,7 +37,7 @@ use serde_json::{Value, json};
 
 use crate::browse::{Reader, bad};
 use crate::qa_log::Logged;
-use crate::session_usage::{ModelUsage, Usage};
+use crate::session_usage::Usage;
 use crate::{Session, Store, now_micros};
 
 /// The days a window may span.
@@ -279,20 +279,6 @@ fn shown(l: &Logged, harness: &str) -> bool {
         && (!l.question.trim().is_empty() || l.goal.is_some() || !l.episodes.is_empty())
 }
 
-/// What `usage` cost at list price, and whether every model in it has one.
-fn priced(usage: &Usage) -> (f64, bool) {
-    crate::pricing::cost(usage)
-}
-
-fn model_cost(model: &str, m: &ModelUsage) -> Option<f64> {
-    let one = Usage {
-        models: BTreeMap::from([(model.to_string(), *m)]),
-        ..Default::default()
-    };
-    let (c, all) = priced(&one);
-    all.then_some(c)
-}
-
 /// What a kind of task's sessions came to, for [`insights`].
 #[derive(Default)]
 struct Kind {
@@ -340,7 +326,7 @@ fn insights(
         }
         let cost = usage
             .as_ref()
-            .map(priced)
+            .map(crate::pricing::cost)
             .and_then(|(c, all)| all.then_some(c));
         let ok = r.outcome().0;
         costs.extend(cost);
@@ -590,7 +576,7 @@ pub async fn run(
             .clamp(0, n_days as i64 - 1) as usize;
         let ok = r.outcome().0;
         let usage = r.usage();
-        let cost = usage.as_ref().map(priced);
+        let cost = usage.as_ref().map(crate::pricing::cost);
         for d in [&mut each[i], &mut total] {
             d.sessions += 1;
             if let Some(ok) = ok {
@@ -663,24 +649,11 @@ pub async fn run(
             let f = r.first();
             let s = f.session.as_ref();
             let (ok, by) = r.outcome();
-            let usage = r.usage();
-            // A cost only where every model in it has a list price: a part-priced sum would read low.
-            let (cost, all) = usage.as_ref().map(priced).unzip();
-            let cost = cost.zip(all).and_then(|(c, all)| all.then_some(c));
+            // Its parts' usage summed, as a page shows it (a cost only where every model in it has a list price).
+            let usage = r.usage().as_ref().map(crate::pricing::summary);
             let thread = s.and_then(|s| s.thread.as_deref().map(String::from));
-            let models: serde_json::Map<String, Value> = usage
-                .iter()
-                .flat_map(|u| &u.models)
-                .map(|(m, x)| {
-                    (
-                        m.clone(),
-                        json!({"input": x.input, "cache_write": x.cache_write, "cache_read": x.cache_read,
-                               "output": x.output, "calls": x.calls, "cost_usd": model_cost(m, x)}),
-                    )
-                })
-                .collect();
             let last = r.parts.last().expect("a part");
-            json!({
+            let mut row = json!({
                 "id": f.answer_id,
                 "thread": thread,
                 "episode_id": thread.as_ref().and_then(|t| notes.get(t)),
@@ -699,15 +672,12 @@ pub async fn run(
                 "outcome": match ok { Some(true) => "went_well", Some(false) => "went_wrong", None => "none" },
                 "outcome_by": by,
                 "prs": r.parts.iter().filter_map(|p| p.session.as_ref()).map(|s| s.prs.len()).sum::<usize>(),
-                "tool_calls": usage.as_ref().map(|u| u.tool_calls),
-                "tool_errors": usage.as_ref().and_then(|u| u.tool_errors),
-                "tools": usage.as_ref().filter(|u| !u.tools.is_empty()).map(|u| &u.tools),
-                "turns": usage.as_ref().map(|u| u.calls()),
-                "tokens": usage.as_ref().map(|u| u.tokens()),
-                "cost_usd": cost,
-                "priced": all,
-                "models": usage.is_some().then_some(models),
-            })
+            });
+            // Each figure null where none of its parts sent usage (`tools` too where none were counted).
+            for k in ["tool_calls", "tool_errors", "tools", "turns", "tokens", "cost_usd", "priced", "models"] {
+                row[k] = usage.as_ref().map_or(Value::Null, |u| u[k].clone());
+            }
+            row
         })
         .collect();
     Ok(json!({

@@ -4960,7 +4960,23 @@ const MOST_CONNECTOR_NAMES: usize = 50;
 /// The repository `end_session` names (`repo`, the hook's `owner/name` from the checkout's origin), if it reads as
 /// one: two parts of letters, digits, `.`, `_` and `-`. Anything else names none, and the session ends all the same.
 fn repo_arg(args: &Value) -> Option<String> {
-    let r = text(args, "repo")?;
+    owner_name(text(args, "repo")?)
+}
+
+/// The repository a session's kept transcript says it ran in (its `Repo: owner/name` line, which only
+/// [`transcript_episode`]'s header has, between its `Session <id>` line and its task), if it reads as one
+/// ([`repo_arg`]). None for a transcript kept without one, a run's, or an open session's conversation so far.
+pub(crate) fn transcript_repo(body: &str) -> Option<String> {
+    let mut lines = body.lines();
+    lines.next()?.strip_prefix("Session ")?;
+    if !lines.next()?.is_empty() {
+        return None;
+    }
+    owner_name(lines.next()?.strip_prefix("Repo: ")?)
+}
+
+/// `r` if it reads as a repository's `owner/name` (see [`repo_arg`]).
+fn owner_name(r: &str) -> Option<String> {
     let (owner, name) = r.split_once('/')?;
     let part = |p: &str| {
         !p.is_empty()

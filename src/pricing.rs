@@ -6,7 +6,9 @@
 //! at the 5-minute rate (a session's usage doesn't split them by duration), which reads low where a harness writes
 //! for an hour; both arms of a comparison are priced alike.
 
-use crate::session_usage::Usage;
+use serde_json::{Value, json};
+
+use crate::session_usage::{ModelUsage, Usage};
 
 /// When the table's prices were current.
 pub const PRICED_AS: &str = "2026-11-03";
@@ -67,16 +69,48 @@ pub fn cost(usage: &Usage) -> (f64, bool) {
     let mut dollars = 0.0;
     let mut all = true;
     for (model, u) in &usage.models {
-        match price(model) {
-            Some(p) => {
-                dollars += (u.input as f64 * p.input
-                    + u.cache_write as f64 * p.cache_write
-                    + u.cache_read as f64 * p.cache_read
-                    + u.output as f64 * p.output)
-                    / 1e6;
-            }
+        match model_cost(model, u) {
+            Some(c) => dollars += c,
             None => all = false,
         }
     }
     (dollars, all)
+}
+
+/// What one model's share of a session cost in dollars; none where the table doesn't price it.
+pub fn model_cost(model: &str, u: &ModelUsage) -> Option<f64> {
+    let p = price(model)?;
+    Some(
+        (u.input as f64 * p.input
+            + u.cache_write as f64 * p.cache_write
+            + u.cache_read as f64 * p.cache_read
+            + u.output as f64 * p.output)
+            / 1e6,
+    )
+}
+
+/// `usage` as a page shows it: `{tokens, cost_usd, priced, models: {<model>: {input, cache_write, cache_read, output,
+/// calls, cost_usd}}, tool_calls, tool_errors, turns, tools?}`. `cost_usd` only where every model in it has a list
+/// price (`priced`), as a part-priced sum would read low; a model's own `cost_usd` is null where it has none. `turns`
+/// are its model calls; `tools` only where its client sent them.
+pub fn summary(usage: &Usage) -> Value {
+    let (dollars, all) = cost(usage);
+    let models: serde_json::Map<String, Value> = usage
+        .models
+        .iter()
+        .map(|(m, x)| {
+            (
+                m.clone(),
+                json!({"input": x.input, "cache_write": x.cache_write, "cache_read": x.cache_read,
+                       "output": x.output, "calls": x.calls, "cost_usd": model_cost(m, x)}),
+            )
+        })
+        .collect();
+    let mut v = json!({"tokens": usage.tokens(), "cost_usd": all.then_some(dollars), "priced": all,
+                       "models": models, "tool_calls": usage.tool_calls, "tool_errors": usage.tool_errors,
+                       "turns": usage.calls()});
+    if !usage.tools.is_empty() {
+        v["tools"] = json!(usage.tools);
+    }
+    v
 }
