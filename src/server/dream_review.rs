@@ -37,6 +37,8 @@ use crate::{AclTarget, DREAM_SAME, EPISODES, Episode, FACTS, FORGOTTEN, Fact};
 
 /// Decision records one list reads at most, the newest first.
 const MAX_READ: usize = 2_000;
+/// What the CLI's report reads at most: a one-off read, not held by a server.
+const MAX_REPORT_READ: usize = 200_000;
 /// What a decision's facts show of a value.
 const VALUE_CHARS: usize = 300;
 /// How far back from the newest decision of a record that names no pass the rest of its pass reach (µs).
@@ -294,7 +296,7 @@ pub(super) async fn prime(
 
 async fn listed(store: &Store, scope: &Scope, reader: &Principal) -> Result<Listed> {
     let started = std::time::Instant::now();
-    let read = decisions(store, scope, reader, false).await?;
+    let read = decisions(store, scope, reader, false, MAX_READ).await?;
     let decided = started.elapsed();
     let last_run = dream::last_run(store, scope, &read.vis, &read.eps).await?;
     let ran = started.elapsed();
@@ -424,13 +426,14 @@ fn decided(e: &Episode) -> bool {
         && e.source != REVIEW_SOURCE
 }
 
-/// Of a scope's current episodes, the decisions' records (the newest [`MAX_READ`], each document's newest
+/// Of a scope's current episodes, the decisions' records (the newest `cap`, each document's newest
 /// version), the newest review of each decision (by what it reviewed: when, and its episode), and the episodes
 /// whose bodies a list reads ([`record_bodies`]: every record's but a share's, and every review's), and whether
 /// older records were left out by the cap. Whoever reads.
 #[allow(clippy::type_complexity)]
 fn records_of(
     eps: &HashMap<String, Episode>,
+    cap: usize,
 ) -> (
     Vec<&Episode>,
     HashMap<String, (i64, String)>,
@@ -442,8 +445,8 @@ fn records_of(
         .filter(|e| decided(e) || is_share(&e.source))
         .collect();
     records.sort_by_key(|e| std::cmp::Reverse(e.recorded_at.unwrap_or_default()));
-    let capped = records.len() > MAX_READ;
-    records.truncate(MAX_READ);
+    let capped = records.len() > cap;
+    records.truncate(cap);
     // Each document's newest version: an older one was released (what it rested on went) before this was decided.
     let mut seen: HashSet<&str> = HashSet::new();
     records.retain(|e| e.document.as_deref().is_none_or(|d| seen.insert(d)));
@@ -475,7 +478,7 @@ pub(super) async fn warm(store: &Store, scope: &Scope) -> Result<usize> {
     let eps = store
         .current_episodes_seen_where(scope, &vis, dream_episode)
         .await?;
-    let (_, _, want, _) = records_of(&eps);
+    let (_, _, want, _) = records_of(&eps, MAX_READ);
     Ok(record_bodies(store, scope, &want).await?.len())
 }
 
@@ -511,8 +514,14 @@ fn dream_episode(source: &str, document: Option<&str>) -> bool {
 /// page's list, main's last visibility state while the next is built ([`Store::lagging_visibility`]: never one
 /// holding what was taken away since) and the tables as this server holds them: the list never waits for another
 /// server's write, nor makes every reader here read the tables again. A share's words aren't read here
-/// ([`share_texts`]).
-async fn decisions(store: &Store, scope: &Scope, reader: &Principal, fresh: bool) -> Result<Read> {
+/// ([`share_texts`]). At most the newest `cap` records ([`MAX_READ`] for the page and its reviews).
+async fn decisions(
+    store: &Store,
+    scope: &Scope,
+    reader: &Principal,
+    fresh: bool,
+    cap: usize,
+) -> Result<Read> {
     let ns = scope.namespace();
     let started = std::time::Instant::now();
     let (vis, eps) = match fresh {
@@ -534,7 +543,7 @@ async fn decisions(store: &Store, scope: &Scope, reader: &Principal, fresh: bool
     };
     crate::phases::mark("dream episodes");
     let episodes_took = started.elapsed();
-    let (records, reviews, want, capped) = records_of(&eps);
+    let (records, reviews, want, capped) = records_of(&eps, cap);
     let bodies = record_bodies(store, scope, &want).await?;
     crate::phases::mark("dream bodies");
     let bodies_took = started.elapsed() - episodes_took;
@@ -1146,10 +1155,11 @@ fn outcome(ds: &[&Decision]) -> Value {
 }
 
 /// The CLI's report (`ampup-memory dream <scope> --report`): what became of the newest `passes` passes' decisions
-/// ([`pass_outcomes`]), over the whole scope's, read from storage as it is. Reads only.
+/// ([`pass_outcomes`]), over the whole scope's, read from storage as it is. Reads only, and past the page's
+/// [`MAX_READ`] (to [`MAX_REPORT_READ`]): a large pass fills the page's read alone, leaving out the passes before it.
 pub async fn pass_report(store: &Store, scope: &Scope, passes: usize) -> Result<Value> {
     let reader = Principal::new("operator", &["*"]).reading_all();
-    let read = decisions(store, scope, &reader, false).await?;
+    let read = decisions(store, scope, &reader, false, MAX_REPORT_READ).await?;
     let all: Vec<&Decision> = read.decisions.iter().filter(|d| d.readable).collect();
     Ok(pass_outcomes(
         &all,
@@ -1204,7 +1214,7 @@ async fn review(
     if id.is_empty() {
         return Err(Invalid("id names the decision".into()).into());
     }
-    let read = decisions(store, scope, reader, true).await?;
+    let read = decisions(store, scope, reader, true, MAX_READ).await?;
     let all = read.decisions;
     let Some(d) = all.iter().find(|d| d.id == id && d.readable) else {
         return Err(Refused(format!(
@@ -1334,7 +1344,9 @@ async fn review(
         },
         d.kind
     );
-    let after = decisions(store, scope, reader, true).await?.decisions;
+    let after = decisions(store, scope, reader, true, MAX_READ)
+        .await?
+        .decisions;
     let reasons: HashMap<String, String> = crate::qa_log::list_where(store, scope, None, |l| {
         l.kind.as_deref() == Some(dream::REASON_KIND) && l.answer_id == id
     })
