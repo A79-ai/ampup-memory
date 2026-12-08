@@ -9,6 +9,10 @@
 //! OpenAI-compatible backend), one of [`MODELS`]; a run stops at its tool-call cap or its time budget
 //! (`AMPUP_MEMORY_AGENT_BUDGET_SECS`, default 45: under the console's 60 s proxy) with what it has.
 //!
+//! Asked with `at` (an RFC 3339 time), every tool reads the memory as it stood then: the caller's own scope pinned
+//! to the commits its ledger had recorded by that time (`crate::workspace::read_session`), as a request's
+//! `x-memstore-at` pins it.
+//!
 //! Asked with `stream: true`, the run is told as it goes, one JSON object a line ([`Event`]s): each tool call as it
 //! starts and when it ends, the answer's text as the model writes it, then the reply a run answers otherwise.
 
@@ -100,6 +104,8 @@ pub(super) struct Ask {
     history: Vec<(String, String)>,
     /// Told as it goes (`stream: true`), not answered once at the end.
     pub stream: bool,
+    /// The time its tools read the memory at (RFC 3339), if not now.
+    pub at: Option<String>,
 }
 
 /// What a streamed run tells as it goes, a JSON object a line, each named by its `event`:
@@ -113,7 +119,7 @@ pub(super) type Events = UnboundedSender<Value>;
 
 impl Ask {
     /// Reads a request body: `{question, tools: [name], model?: a name in [`MODELS`], max_tool_calls?, history?:
-    /// [{question, answer}]}`. An error is the caller's to fix (a 400).
+    /// [{question, answer}], at?: an RFC 3339 time}`. An error is the caller's to fix (a 400).
     pub fn parse(v: &Value) -> Result<Ask, String> {
         let question = v["question"]
             .as_str()
@@ -175,7 +181,19 @@ impl Ask {
                 "history is {HISTORY_TURNS} turns and {HISTORY_CHARS} characters at most"
             ));
         }
+        let at = match &v["at"] {
+            Value::Null => None,
+            Value::String(s) if s.trim().is_empty() => None,
+            Value::String(s) => {
+                chrono::DateTime::parse_from_rfc3339(s.trim()).map_err(|_| {
+                    format!("at is an RFC 3339 time, such as 2026-11-03T14:00:00Z, not {s:?}")
+                })?;
+                Some(s.trim().to_string())
+            }
+            _ => return Err("at is an RFC 3339 time, such as 2026-11-03T14:00:00Z".into()),
+        };
         Ok(Ask {
+            at,
             stream: v["stream"].as_bool().unwrap_or(false),
             question,
             tools,
@@ -382,6 +400,7 @@ pub(super) async fn run(
         "answer": answer,
         "stopped": stopped,
         "model": ask.model,
+        "at": ask.at,
         "tools": offered.iter().map(|t| t["function"]["name"].clone()).collect::<Vec<_>>(),
         "steps": steps,
         "tokens": {"in": tokens_in, "out": tokens_out},

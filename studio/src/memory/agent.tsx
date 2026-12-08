@@ -126,6 +126,8 @@ interface Run {
   tokens: { in: number; out: number };
   cost: number | null;
   ms: number;
+  /** The time its tools read the memory at (RFC 3339), when not now. */
+  at?: string | null;
 }
 /** What a streamed run told so far: the calls it ended, the one under way, and the answer's text as written. */
 interface Live {
@@ -143,6 +145,8 @@ interface Turn {
   question: string;
   arms: Record<string, Arm>;
   results: Record<string, Result>;
+  /** The time it read the memory at (RFC 3339), when not now. */
+  asOf?: string;
 }
 
 /** Where the org's own arms are kept (`Transport.arms`); without one, an arm made here lasts the page. */
@@ -196,6 +200,8 @@ export function Agent({
   const [armsError, setArmsError] = useState<string>();
   // The conversation's own settings; `from` is the saved or built-in arm they were loaded from.
   const [cfg, setCfg] = useState<Arm>(DEFAULT);
+  // The time the next question reads the memory at, as a `datetime-local` value in local time: empty is now.
+  const [memoryAt, setMemoryAt] = useState("");
   const [from, setFrom] = useState<string>("memstore");
   const [compare, setCompare] = useState<string[]>([]);
   const [draft, setDraft] = useState("");
@@ -283,13 +289,15 @@ export function Agent({
     if (offer && el) el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
   }, [offer]);
 
-  /** Runs `arm` (under `key`) on turn `at`'s question, continuing that arm's own conversation. */
+  /** Runs `arm` (under `key`) on turn `at`'s question, continuing that arm's own conversation, reading the memory
+   * as of `asOf` (RFC 3339) when given. */
   const runArm = (
     at: number,
     question: string,
     key: string,
     arm: Arm,
     earlier: Turn[],
+    asOf?: string,
   ) => {
     const set = (r: Result) =>
       setTurns((ts) =>
@@ -320,6 +328,7 @@ export function Agent({
         model: arm.model,
         maxToolCalls: arm.maxToolCalls,
         ...(history.length ? { history: history.slice(-10) } : {}),
+        ...(asOf ? { at: asOf } : {}),
       },
       (e) => {
         if (e.event === "tool")
@@ -364,6 +373,7 @@ export function Agent({
   const ask = (question: string) => {
     if (!question.trim() || running) return;
     const at = turns.length;
+    const asOf = isoOf(memoryAt);
     const runs: [string, Arm][] = [
       [PRIMARY, cfg],
       ...compared.map((a) => [a.id, a] as [string, Arm]),
@@ -376,17 +386,25 @@ export function Agent({
         results: Object.fromEntries(
           runs.map(([k]) => [k, { status: "loading" } as Result]),
         ),
+        ...(asOf ? { asOf } : {}),
       },
     ]);
     setDraft("");
-    for (const [key, arm] of runs) runArm(at, question, key, arm, turns);
+    for (const [key, arm] of runs) runArm(at, question, key, arm, turns, asOf);
   };
 
   /** "Run without memory" on one answer: that question on the No memory arm, in its own column. */
   const withoutMemory = (at: number) => {
     const none = BUILTIN[2]!;
     if (!compare.includes(none.id)) setCompare((c) => [...c, none.id]);
-    runArm(at, turns[at]!.question, none.id, none, turns.slice(0, at));
+    runArm(
+      at,
+      turns[at]!.question,
+      none.id,
+      none,
+      turns.slice(0, at),
+      turns[at]!.asOf,
+    );
   };
 
   const load = (arm: Arm) => {
@@ -483,6 +501,11 @@ export function Agent({
       disabled={running}
       placeholder={placeholder}
       scope={scope}
+      hint={
+        memoryAt
+          ? `memory as it stood at ${whenIso(isoOf(memoryAt))}`
+          : undefined
+      }
       left={
         <>
           <AddToMemoryDialog sel={sel} onOpen={onFocus} compact />
@@ -497,7 +520,10 @@ export function Agent({
         </>
       }
       right={
-        <CompareToggle on={compare.includes("none")} onToggle={toggleNone} />
+        <>
+          <MemoryAt value={memoryAt} onChange={setMemoryAt} />
+          <CompareToggle on={compare.includes("none")} onToggle={toggleNone} />
+        </>
       }
     />
   );
@@ -1131,6 +1157,105 @@ function Composer({
   );
 }
 
+/** A `datetime-local` value (local time) as an RFC 3339 time; empty or unreadable, none. */
+function isoOf(local: string): string | undefined {
+  if (!local) return undefined;
+  const d = new Date(local);
+  return Number.isNaN(d.getTime()) ? undefined : d.toISOString();
+}
+
+/** An RFC 3339 time as a short local date and time. */
+const whenIso = (iso: string | undefined) =>
+  iso ? when(Date.parse(iso) * 1000) : "";
+
+/** Now, as a `datetime-local` value (local time, to the minute). */
+function localNow(): string {
+  const d = new Date();
+  d.setMinutes(d.getMinutes() - d.getTimezoneOffset());
+  return d.toISOString().slice(0, 16);
+}
+
+/** The composer's "Memory at": the time the next question reads the memory as it stood at, or now. */
+function MemoryAt({
+  value,
+  onChange,
+}: {
+  value: string;
+  onChange: (v: string) => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const root = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!open) return;
+    const away = (e: MouseEvent) => {
+      if (!root.current?.contains(e.target as Node)) setOpen(false);
+    };
+    const esc = (e: KeyboardEvent) => e.key === "Escape" && setOpen(false);
+    document.addEventListener("mousedown", away);
+    document.addEventListener("keydown", esc);
+    return () => {
+      document.removeEventListener("mousedown", away);
+      document.removeEventListener("keydown", esc);
+    };
+  }, [open]);
+  const iso = isoOf(value);
+  return (
+    <div className="pg-at" ref={root}>
+      <button
+        type="button"
+        className="pg-compare"
+        aria-pressed={!!iso}
+        aria-expanded={open}
+        title="Ask the memory as it stood at an earlier time"
+        onClick={() => setOpen((o) => !o)}
+      >
+        <Icon name="clock" size={13} />
+        <span className="pg-compare-label">
+          {iso ? `Memory at ${whenIso(iso)}` : "Memory now"}
+        </span>
+      </button>
+      {open && (
+        <div className="pg-at-pop" role="dialog" aria-label="Memory at">
+          <label className="pg-at-label" htmlFor="pg-at-input">
+            Query memory as it stood at
+          </label>
+          <input
+            id="pg-at-input"
+            type="datetime-local"
+            className="pg-at-input"
+            value={value}
+            max={localNow()}
+            onChange={(e) => onChange(e.target.value)}
+          />
+          <p className="pg-at-note">
+            Its tools see only what was recorded by then, in this memory alone.
+            What was forgotten since stays gone.
+          </p>
+          <div className="pg-at-actions">
+            <button
+              type="button"
+              className="pg-link"
+              onClick={() => {
+                onChange("");
+                setOpen(false);
+              }}
+            >
+              Use now
+            </button>
+            <button
+              type="button"
+              className="pg-link"
+              onClick={() => setOpen(false)}
+            >
+              Done
+            </button>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
 function CompareToggle({
   on,
   onToggle,
@@ -1395,6 +1520,7 @@ function Answer({
           tokens in
         </span>
         {run.cost != null && <span>${run.cost.toFixed(4)}</span>}
+        {run.at && <span title={run.at}>memory as of {whenIso(run.at)}</span>}
         {withoutMemory && (
           <button
             type="button"
