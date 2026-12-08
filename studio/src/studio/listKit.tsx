@@ -15,6 +15,35 @@ export function ListBar({ open, children }: { open: boolean; children: React.Rea
   return <div className={`lv-tools lv-bar${open ? " picked" : ""}`}>{children}</div>;
 }
 
+/**
+ * A tile that counts a filter's subset ("Needs review"): clicked, it turns that filter on, and again, off. Its own
+ * `<div>` of the tiles' `<dl>`, the button its label, stretched over the tile.
+ */
+export function TileFilter({
+  label,
+  on,
+  toggle,
+  children,
+}: {
+  label: string;
+  /** Whether its filter is on (the tile is lit). */
+  on: boolean;
+  toggle: () => void;
+  /** The count, as the tile's `<dd>` holds it. */
+  children: React.ReactNode;
+}) {
+  return (
+    <div className={`lv-tile-btn${on ? " on" : ""}`}>
+      <dt>
+        <button type="button" aria-pressed={on} onClick={toggle}>
+          {label}
+        </button>
+      </dt>
+      <dd>{children}</dd>
+    </div>
+  );
+}
+
 /** The list's search box. */
 export function SearchBox({
   value,

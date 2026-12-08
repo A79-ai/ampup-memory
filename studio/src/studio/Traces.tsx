@@ -1,6 +1,6 @@
 // Studio's Traces page: sessions as a list, newest first, each with the advice it was given, laid out as Advice is
 // (listKit.tsx): a list to search and filter, each session opening its trace as a page of its own. One page for its
-// three views (`whose`), only where the rows come from differs:
+// three views (`whose`, an admin's to pick in its Filter), only where the rows come from differs:
 // - `mine` (`#/sessions`): the reader's own sessions with an agent, memstore's `/browse {op: "agent_sessions"}`;
 //   where the server doesn't answer that op, the agent's sessions folder, each opening its episode.
 // - `all` and `team` (`#/people`, an org admin's): every person's sessions from the answer log (`/admin {op:
@@ -27,6 +27,11 @@ import {
 
 /** Whose sessions: the reader's own, everyone's, or the team's person by person. */
 export type Whose = "mine" | "all" | "team";
+const WHOSE: [Whose, string][] = [
+  ["all", "All"],
+  ["mine", "Mine"],
+  ["team", "Team"],
+];
 
 /** A session as its row shows it. */
 type Row = {
@@ -266,6 +271,7 @@ export function Traces({
   onUser,
   onTrace,
   onAgent,
+  onWhose,
 }: {
   sel: Selection;
   whose: Whose;
@@ -280,6 +286,8 @@ export function Traces({
   onTrace: (id: string) => void;
   /** Lists another agent's sessions (`mine`). */
   onAgent: (agent: string) => void;
+  /** An org admin's: lists another's sessions (the Filter's Whose). None, the reader has only their own. */
+  onWhose?: (whose: Whose) => void;
 }) {
   const mine = whose === "mine";
   // The agents the reader has sessions with: the folders under `sessions/` (the ended days aside).
@@ -385,14 +393,27 @@ export function Traces({
           <ListBar open={false}>
             <SearchBox value={typed} onChange={setTyped} label="Search sessions" />
             <SortFilter
-              narrowed={!!arm || days !== 30 || !!user || (!!named && named !== names?.[0])}
+              narrowed={
+                (!!onWhose && whose !== "all") ||
+                !!arm ||
+                days !== 30 ||
+                !!user ||
+                (!!named && named !== names?.[0])
+              }
               onClear={() => {
                 setArm(null);
                 setDays(30);
+                // Everyone's, as Advice's Clear: the person and the agent go with the view.
+                if (onWhose && whose !== "all") return onWhose("all");
                 if (user) onUser(undefined);
                 if (mine && names?.[0] && agent !== names[0]) onAgent(names[0]);
               }}
             >
+              {onWhose && (
+                <FilterSection title="Whose">
+                  <Seg label="Whose" items={WHOSE} on={whose} set={(w) => w !== whose && onWhose(w)} />
+                </FilterSection>
+              )}
               {whose === "team" && (
                 <FilterSection title="Person">
                   <Pick

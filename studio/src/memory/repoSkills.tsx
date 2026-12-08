@@ -19,6 +19,7 @@ import {
   Seg,
   SortFilter,
   splitClass,
+  TileFilter,
   useFill,
 } from "../studio/listKit";
 
@@ -1861,15 +1862,18 @@ export function RepoSkills({
                 )}
               </dd>
             </div>
-            <div>
-              <dt>Needs attention</dt>
-              <dd>
-                {attentionCount}{" "}
-                <small>
-                  {attentionCount === 1 ? "revision" : "revisions"} proposed
-                </small>
-              </dd>
-            </div>
+            <TileFilter
+              label="Needs attention"
+              on={proposed}
+              toggle={() =>
+                onOpen({ kind: proposed ? "repo-skills" : "skill-proposals" })
+              }
+            >
+              {attentionCount}{" "}
+              <small>
+                {attentionCount === 1 ? "revision" : "revisions"} proposed
+              </small>
+            </TileFilter>
           </dl>
           <div ref={split} className={splitClass(!!skill, !!skill && !listOnly)}>
             <aside

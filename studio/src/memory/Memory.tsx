@@ -30,7 +30,7 @@ import { SCOPE_OPTIONS } from "../studio/adviceScope";
 import { Learned } from "../studio/Learned";
 import { FactsPage } from "../studio/FactsPage";
 import { Trace } from "../studio/Trace";
-import { Traces } from "../studio/Traces";
+import { Traces, type Whose } from "../studio/Traces";
 import {
   NAVIGATE,
   optionsOf,
@@ -878,6 +878,13 @@ export function MemoryStudio({
     },
     [wide],
   );
+  // Traces' Whose, in its Filter (an admin's): every session the answer log holds, the reader's own, or the
+  // team's person by person.
+  const tracesWhose = (w: Whose) => {
+    if (w === "mine") return go({ kind: "folder", path: ["sessions"] });
+    go({ kind: "people" });
+    if (w === "team") setOptions({ show: "team" });
+  };
   // ⌘K (or Ctrl+K, or /) opens Search with its box focused, from anywhere but a text field.
   useEffect(() => {
     const on = (e: KeyboardEvent) => {
@@ -1149,26 +1156,20 @@ export function MemoryStudio({
           ) : section === "people" ? (
             // Everyone's sessions (All), or the team's person by person (Team): the Traces page as the reader's
             // own is, only its rows read from the answer log.
-            <>
-              <TracesTabs
-                on={optionsOf(hash).get("show") === "team" ? "team" : "all"}
-                go={go}
-                team
-              />
-              <Traces
-                key={memoryKey}
-                sel={sel}
-                whose={optionsOf(hash).get("show") === "team" ? "team" : "all"}
-                user={focus?.kind === "people" ? focus.user : undefined}
-                onEpisode={(id) => go({ kind: "episode", id })}
-                onUser={(user) => {
-                  go({ kind: "people", user });
-                  setOptions({ show: "team" });
-                }}
-                onTrace={(id) => go({ kind: "conversation", id })}
-                onAgent={() => undefined}
-              />
-            </>
+            <Traces
+              key={memoryKey}
+              sel={sel}
+              whose={optionsOf(hash).get("show") === "team" ? "team" : "all"}
+              user={focus?.kind === "people" ? focus.user : undefined}
+              onEpisode={(id) => go({ kind: "episode", id })}
+              onUser={(user) => {
+                go({ kind: "people", user });
+                setOptions({ show: "team" });
+              }}
+              onTrace={(id) => go({ kind: "conversation", id })}
+              onAgent={() => undefined}
+              onWhose={tracesWhose}
+            />
           ) : section === "advice" || section === "serving" || section === "learned" ? (
             // Advice (studio/Learned.tsx): every note as a list, none opened (`#/advice`); a note picked opens beside
             // it (`#/learned/<note>`). `#/serving` was a tab of it and opens it still.
@@ -1586,9 +1587,6 @@ export function MemoryStudio({
             ) : (
               // Skills and Sessions: the Explorer's own folder, on a page of its own.
               <>
-                {section === "sessions" && (
-                  <TracesTabs on="mine" go={go} team={admin} />
-                )}
                 {section === "skills" && can.repoSkills && (
                   <button
                     type="button"
@@ -1644,6 +1642,7 @@ export function MemoryStudio({
                       onAgent={(a) =>
                         go({ kind: "folder", path: ["sessions", a] })
                       }
+                      onWhose={admin ? tracesWhose : undefined}
                     />
                   ) : (
                     folder
@@ -1806,61 +1805,6 @@ function ExplorerTabs({
       {tab("tree", "Context tree", "explorer", { kind: "folder", path: [] })}
       {tab("graph", "Graph", "entity", { kind: "graph" })}
     </div>
-  );
-}
-
-
-/** Whose a page shows, as one pill: everyone's (the default), the reader's own, or the team's. */
-const WHOSE = [
-  { id: "all", label: "All", icon: "explorer" },
-  { id: "mine", label: "Mine", icon: "notes" },
-  { id: "team", label: "Team", icon: "user" },
-] as const;
-type Whose = (typeof WHOSE)[number]["id"];
-
-function WhoseTabs({ on, pick }: { on: Whose; pick: (w: Whose) => void }) {
-  return (
-    <div className="memory traces-bar">
-      <div className="explorer-tabs" role="group" aria-label="Whose">
-        {WHOSE.map((w) => (
-          <button
-            key={w.id}
-            aria-pressed={on === w.id}
-            className={`explorer-tab ${on === w.id ? "on" : ""}`}
-            onClick={() => on !== w.id && pick(w.id)}
-          >
-            <Icon name={w.icon} size={14} /> {w.label}
-          </button>
-        ))}
-      </div>
-    </div>
-  );
-}
-
-
-/**
- * Traces' views: every session the answer log holds (the default), the reader's own sessions, and the team's,
- * person by person. Only the org's admins read anyone else's: anyone else gets their own, with no pill.
- */
-function TracesTabs({
-  on,
-  go,
-  team,
-}: {
-  on: Whose;
-  go: (f: Focus) => void;
-  team: boolean;
-}) {
-  if (!team) return null;
-  return (
-    <WhoseTabs
-      on={on}
-      pick={(w) => {
-        if (w === "mine") return go({ kind: "folder", path: ["sessions"] });
-        go({ kind: "people" });
-        if (w === "team") setOptions({ show: "team" });
-      }}
-    />
   );
 }
 

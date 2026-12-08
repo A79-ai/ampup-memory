@@ -10,7 +10,7 @@ import { counted, Diff } from "../memory/repoSkills";
 import { useOption } from "../memory/hashOptions";
 import type { DocVersion, Selection } from "../memory/types";
 import { RangeSeg, useAdviceScope } from "./adviceScope";
-import { CloseButton, FilterSection, ListBar, SearchBox, Seg, SortFilter, splitClass, useFill } from "./listKit";
+import { CloseButton, FilterSection, ListBar, SearchBox, Seg, SortFilter, splitClass, TileFilter, useFill } from "./listKit";
 import { Avatar, Person, personLabel, SessionTable, WentChip } from "./sessionTable";
 
 // Studio's Learned page: each lesson AmpUp Memory learned from how runs went (memstore's `/lessons`, through
@@ -2624,13 +2624,14 @@ export function Learned({
                 <small>from {totals.runs.toLocaleString()} runs</small>
               </dd>
             </div>
-            <div>
-              <dt>Needs review</dt>
-              <dd>
-                {cur?.done ? review.toLocaleString() : "…"}{" "}
-                <small>advice to ratify</small>
-              </dd>
-            </div>
+            <TileFilter
+              label="Needs review"
+              on={filter === "review"}
+              toggle={() => setFilter(filter === "review" ? "all" : "review")}
+            >
+              {cur?.done ? review.toLocaleString() : "…"}{" "}
+              <small>advice to ratify</small>
+            </TileFilter>
           </dl>
           <div
             ref={split}

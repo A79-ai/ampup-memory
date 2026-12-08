@@ -423,6 +423,32 @@ a.lr-pr:hover {
   color: var(--muted);
   letter-spacing: 0;
 }
+/* A tile that is a filter (TileFilter): the whole tile is its button; lit while its filter is on. */
+.lv-tiles > .lv-tile-btn {
+  position: relative;
+  transition: border-color 0.12s;
+}
+.lv-tiles > .lv-tile-btn:hover {
+  border-color: color-mix(in srgb, var(--ink) 28%, var(--line));
+}
+.lv-tiles > .lv-tile-btn.on {
+  border-color: var(--accent);
+  box-shadow: inset 0 0 0 1px var(--accent);
+}
+.lv-tile-btn button {
+  all: unset;
+  cursor: pointer;
+}
+.lv-tile-btn button::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+}
+.lv-tile-btn button:focus-visible::after {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
 .lv-split {
   display: grid;
   grid-template-columns: minmax(260px, 340px) minmax(0, 1fr);
