@@ -3320,6 +3320,8 @@ pub async fn update(store: &Store, scope: &Scope) -> Result<(usize, usize)> {
     // A fenced store (a server's background work) stops between steps once it may no longer write.
     store.check_fence()?;
     crate::workspace::check_index(store, scope).await?;
+    // Named in a memory jump's line while it runs ([`crate::running`]), each step as it starts.
+    let running = crate::running::running(format!("fact index of {scope}: update"));
     // The heads before the files are read: every commit reachable from them has its rows in those files.
     let heads = store.branch_heads(scope).await?;
     let base = store.index_base();
@@ -3429,6 +3431,7 @@ pub async fn update(store: &Store, scope: &Scope) -> Result<(usize, usize)> {
                 "memstore: index of {}: {indexed} rows for at most {bound} facts, looking for rows written twice",
                 scope.namespace()
             );
+            running.step(format!("fact index of {scope}: rows written twice"));
             store.check_fence()?;
             let mut dropped = 0;
             for part in [Part::Open, Part::Closed] {
@@ -3447,6 +3450,7 @@ pub async fn update(store: &Store, scope: &Scope) -> Result<(usize, usize)> {
         }
     }
     if files.is_empty() && stale == 0 {
+        running.step(format!("fact index of {scope}: old versions"));
         record_facts_coverage(store, scope, heads).await?;
         let dir = base_uri(base, scope);
         for (part, name) in [
@@ -3460,6 +3464,7 @@ pub async fn update(store: &Store, scope: &Scope) -> Result<(usize, usize)> {
         }
         return Ok((0, 0));
     }
+    running.step(format!("fact index of {scope}: write"));
     let total: usize = files
         .iter()
         .flat_map(|(_, b)| b.iter())
@@ -3590,6 +3595,7 @@ pub async fn update(store: &Store, scope: &Scope) -> Result<(usize, usize)> {
         );
     }
     store.check_fence()?;
+    running.step(format!("fact index of {scope}: indexes"));
     let open = open_part(base, scope, Part::Open).await?;
     let closed = open_part(base, scope, Part::Closed).await?;
     for (ds, time_cols) in [(open, false), (closed, true)] {
@@ -3661,6 +3667,7 @@ pub async fn update(store: &Store, scope: &Scope) -> Result<(usize, usize)> {
             files.iter().map(|(k, _)| k.as_str()),
         ))],
     )?;
+    running.step(format!("fact index of {scope}: marks and old versions"));
     append_part(base, scope, Part::Files, vec![marks], files_schema()).await?;
     progress.clear().await?;
     let dir = base_uri(base, scope);

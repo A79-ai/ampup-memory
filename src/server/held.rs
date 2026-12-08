@@ -773,6 +773,8 @@ pub(super) async fn sweep_every(state: Arc<State>) {
         if !state.writer.holds() {
             continue;
         }
+        // Named in a memory jump's line while it runs ([`crate::running`]).
+        let _round = crate::running::running("held sweep round");
         let store = state.store.read().unwrap().clone();
         let (approved, _flagged) = sweep(&state, &store, &who, &via).await;
         for id in approved {

@@ -16162,6 +16162,8 @@ pub fn take_ledger_wait() -> Duration {
 }
 
 async fn refresh(catalog: &dyn Catalog, cache: &Cache, ns: &str, name: &str) -> Result<Snapshot> {
+    // Named in a memory jump's line while it loads: a cold table's decode is often what took the memory.
+    let _running = running::running(format!("table load {ns}.{name}"));
     let waited = Instant::now();
     loop {
         match with_retries(|| refresh_once(catalog, cache, ns, name)).await {
@@ -16322,6 +16324,8 @@ async fn load_plan(
     base: Option<&Plan>,
     why: &str,
 ) -> Result<Plan> {
+    // Named in a memory jump's line while it loads.
+    let _running = running::running(format!("facts plan {ns} ({why})"));
     with_retries(|| load_plan_once(catalog, ns, base, why)).await
 }
 

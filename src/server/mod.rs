@@ -898,6 +898,7 @@ pub async fn serve_with(
         tokio::spawn(async move {
             loop {
                 tokio::time::sleep(follow).await;
+                let _round = crate::running::running("train_log_follow round");
                 let store = st.store.read().unwrap().clone();
                 follow_train_log(&store).await;
             }
@@ -913,6 +914,7 @@ pub async fn serve_with(
                 if !st.writer.holds() {
                     continue;
                 }
+                let _round = crate::running::running("train_log_sweep round");
                 sweep_train_log(&st, None).await;
             }
         });
@@ -932,11 +934,14 @@ pub async fn serve_with(
                 if !st.writer.holds() {
                     continue;
                 }
+                // Named in a memory jump's line while it runs ([`crate::running`]), each scope as it starts.
+                let round = crate::running::running("note_facts round");
                 let store = st.writing_store();
                 for scope in walk.next(&st, &store).await {
                     if !st.writer.holds() {
                         break;
                     }
+                    round.step(format!("note_facts {scope}"));
                     if let Err(e) = crate::note_facts::backfill(&store, &scope).await {
                         eprintln!("notes: {scope}: their facts not written yet: {e:#}");
                     }
@@ -980,12 +985,14 @@ pub async fn serve_with(
                 if !st.writer.holds() {
                     continue;
                 }
+                let round = crate::running::running("sessions round");
                 let store = st.writing_store();
                 let dir = crate::people::directory::Directory::load(&store).await.ok();
                 for scope in walk.next(&st, &store).await {
                     if !st.writer.holds() {
                         break;
                     }
+                    round.step(format!("sessions {scope}"));
                     // An org past its model allowance or its expiry: its sessions are judged, its profiles folded
                     // and its advice learned once it may ask a model again (`crate::limits`), not before.
                     if crate::limits::paused(scope.org_name()) {
@@ -1049,6 +1056,8 @@ pub async fn serve_with(
                     {
                         let (store, scope, cx) = (store.clone(), scope.clone(), cx.clone());
                         st.background("advice_personal", async move {
+                            let _running =
+                                crate::running::running(format!("advice_personal {scope}"));
                             let soon = crate::advice_loop::personal_soon(&store, &scope, &cx);
                             match crate::log_org::with(scope.org_name(), soon).await {
                                 Ok(0) => {}
@@ -1107,6 +1116,7 @@ pub async fn serve_with(
                     if !st.writer.holds() {
                         continue;
                     }
+                    let _round = crate::running::running("digest round");
                     let now = crate::now_micros();
                     let Some(week) = crate::digest::due(now) else {
                         // Outside the day of sending: what is left unsent of the weeks before is given up, once
@@ -1197,6 +1207,7 @@ pub async fn serve_with(
                 if !ast.writer.holds() {
                     continue;
                 }
+                let _round = crate::running::running("aggregate round");
                 let store = ast.writing_store();
                 let lease = &ast.writer;
                 let scopes: Vec<Scope> = {
@@ -1220,6 +1231,7 @@ pub async fn serve_with(
                         if !lease.holds() {
                             return Err(scope);
                         }
+                        let _running = crate::running::running(format!("aggregate {scope}"));
                         // Not while its org may ask no model (`crate::limits`): summarised at a later pass.
                         if crate::limits::paused(scope.org_name()) {
                             return Err(scope);
@@ -1325,6 +1337,7 @@ pub async fn serve_with(
                         if !dst.writer.holds() {
                             continue;
                         }
+                        let round = crate::running::running("dream round");
                         let store = dst.writing_store();
                         let scopes: Vec<Scope> = {
                             let all = walk.next(&dst, &store).await;
@@ -1349,6 +1362,7 @@ pub async fn serve_with(
                                 fallback: true,
                                 ..gate.clone()
                             };
+                            round.step(format!("dream {scope}"));
                             let tick = crate::dream::tick(&store, &scope, &dx, &gate);
                             match crate::log_org::with(scope.org_name(), tick).await {
                                 Ok(r) => {
@@ -1387,6 +1401,7 @@ pub async fn serve_with(
                     if !st.writer.holds() {
                         continue;
                     }
+                    let round = crate::running::running("added_poll round");
                     let store = st.writing_store();
                     // Fresh: another server wrote it, which this one's cached ledger may not show yet.
                     store.invalidate(crate::SYSTEM_NS, "ledger");
@@ -1423,6 +1438,7 @@ pub async fn serve_with(
                             None => ex.clone(),
                         };
                         let asked = std::time::Instant::now();
+                        round.step(format!("added_poll {scope}"));
                         // After a round reading this scope, if one is: they would read the same episodes.
                         let _turn = crate::extract::turn(scope).await;
                         store.invalidate(&scope.namespace(), crate::EPISODES);
@@ -1453,6 +1469,7 @@ pub async fn serve_with(
                 if !st.writer.holds() {
                     continue;
                 }
+                let _round = crate::running::running("extract round");
                 let store = st.writing_store();
                 let scopes = walk.next(&st, &store).await;
                 let dir = crate::people::directory::Directory::load(&store).await.ok();
@@ -1476,6 +1493,7 @@ pub async fn serve_with(
                         let Some(_turn) = crate::extract::try_turn(&scope) else {
                             return (read, down, waiting, None);
                         };
+                        let _running = crate::running::running(format!("extract {scope}"));
                         let mut quiet = true;
                         // The org's (or team's) extraction model, where the operator chose one.
                         let ex = &match dir.as_ref().and_then(|d| d.model(&scope, |s| s.extract_model.as_ref())) {
@@ -1605,6 +1623,7 @@ pub async fn serve_with(
                 if !st.writer.holds() {
                     continue;
                 }
+                let round = crate::running::running("compile round");
                 let store = st.writing_store();
                 let scopes = walk.next(&st, &store).await;
                 // Where a scope has compile sources, but where an org's or a team's admins turned compiling off
@@ -1630,6 +1649,7 @@ pub async fn serve_with(
                         continue;
                     }
                     let _org = LogOrg::of(&scope);
+                    round.step(format!("compile {scope}"));
                     let mut quiet = true;
                     // The org's (or team's) models, where the operator chose them (`set_settings`).
                     let cx = crate::compile::scoped_models(&cx, dir.as_ref(), &scope);
@@ -1720,6 +1740,7 @@ pub async fn serve_with(
                 if !st.writer.holds() {
                     continue;
                 }
+                let round = crate::running::running("runs round");
                 let store = st.writing_store();
                 let scopes = walk.next(&st, &store).await;
                 let dir = crate::people::directory::Directory::load(&store).await.ok();
@@ -1741,6 +1762,7 @@ pub async fn serve_with(
                         continue;
                     };
                     let _org = LogOrg::of(&scope);
+                    round.step(format!("runs {scope}"));
                     let tried = tried.entry(scope.clone()).or_default();
                     // The org's (or team's) models, where the operator chose them (`set_settings`).
                     let scx = cx.scoped(dir.as_ref(), &scope, |s| s.advice_model.as_ref());
@@ -1793,6 +1815,7 @@ pub async fn serve_with(
                     swept = false;
                     continue;
                 }
+                let round = crate::running::running("advice_requests round");
                 let store = st.writing_store();
                 // Once each time this server takes the lease (its last holder may have stopped mid-learn), and for
                 // any learn here whose end wasn't written.
@@ -1830,6 +1853,7 @@ pub async fn serve_with(
                         continue;
                     }
                     let _org = LogOrg::of(scope);
+                    round.step(format!("advice_requests {scope}"));
                     // A learn already running here (the timer's, or the admin op's on this server) goes first.
                     let Some(_claim) = crate::advice_loop::claim(scope) else {
                         all = false;
@@ -1866,6 +1890,7 @@ pub async fn serve_with(
                     if !st.writer.holds() {
                         continue;
                     }
+                    let round = crate::running::running("auto_review round");
                     let store = st.writing_store();
                     let Ok(dir) = crate::people::directory::Directory::load(&store).await else {
                         continue;
@@ -1882,8 +1907,9 @@ pub async fn serve_with(
                             continue;
                         }
                         let asked = asked.entry(scope.clone()).or_default();
-                        let round = crate::auto_review::round(&store, &scope, &d, asked);
-                        match crate::log_org::with(scope.org_name(), round).await {
+                        round.step(format!("auto_review {scope}"));
+                        let review = crate::auto_review::round(&store, &scope, &d, asked);
+                        match crate::log_org::with(scope.org_name(), review).await {
                             Ok(r) if r.approved + r.rejected + r.unanswered + r.renewed > 0 => {
                                 eprintln!("auto review {scope}: {r:?}")
                             }
@@ -1923,6 +1949,7 @@ pub async fn serve_with(
                     if !st.writer.holds() {
                         continue;
                     }
+                    let running = crate::running::running("skill_review round");
                     let store = st.writing_store();
                     let dir = crate::people::directory::Directory::load(&store).await.ok();
                     for scope in walk.next(&st, &store).await {
@@ -1940,6 +1967,7 @@ pub async fn serve_with(
                         let excerpts = crate::advice_loop::judging()
                             && ((st.fixed() && scope == st.scope)
                                 || dir.as_ref().is_some_and(|d| d.learns_advice(&scope)));
+                        running.step(format!("skill_review {scope}"));
                         let round = crate::skill_review::round(&store, &scope, &cx, excerpts);
                         match crate::log_org::with(scope.org_name(), round).await {
                             Ok(r) if r.due > 0 => eprintln!("skill review {scope}: {r:?}"),
@@ -1996,6 +2024,7 @@ pub async fn serve_with(
             loop {
                 tokio::time::sleep(wait).await;
                 wait = Duration::from_secs(every);
+                let round = crate::running::running("maintenance round");
                 let store = st.store.read().unwrap().clone();
                 // The system tables are the catalog's: once a round, by the default cell (as the ledger's
                 // compaction), not again with every scope.
@@ -2005,6 +2034,7 @@ pub async fn serve_with(
                     // Each scope's round after interactive reads under way, a while at most (`crate::priority`).
                     crate::priority::pause_for_reads().await;
                     let with_system = std::mem::take(&mut system);
+                    round.step(format!("maintenance {scope}"));
                     let maintained = store.maintain_over(&scope, keep, 2 * keep, with_system);
                     match crate::log_org::with(scope.org_name(), maintained).await {
                         Ok(tables) => {
@@ -2021,6 +2051,7 @@ pub async fn serve_with(
                     }
                 }
                 // Every scope settled: the system tables still get their round.
+                round.step("maintenance: system tables and compaction metrics");
                 if system {
                     match store.maintain_system(keep, 2 * keep).await {
                         Ok(tables) => {
@@ -2208,12 +2239,14 @@ pub async fn serve_with(
     let every = catalog_refresh();
     tokio::spawn(crate::loads::by("catalog_refresh", async move {
         loop {
+            let round = crate::running::running("catalog refresh");
             if let Err(e) = refresh(&bg).await {
                 eprintln!("refresh failed (serving the previous store): {e:#}");
             }
             // Memory freed since (the last index update's reads and writes, tables dropped from the cache) stays
             // in glibc's arenas until trimmed: on one deployment that was 0.9 to 1.4 GB of an 8 GiB pod.
             let _ = tokio::task::spawn_blocking(crate::metrics::trim_allocator).await;
+            drop(round);
             tokio::time::sleep(every).await;
         }
     }));
@@ -6709,10 +6742,10 @@ async fn refresh(state: &Arc<State>) -> Result<()> {
     // and a read past the hard limit reloads what it reads anyway.
     if store.hard_staleness() >= catalog_refresh() && !crate::running::shed("rewarm") {
         let rewarm = store.clone();
-        tokio::spawn(crate::loads::by(
-            "rewarm",
-            async move { rewarm.rewarm().await },
-        ));
+        tokio::spawn(crate::loads::by("rewarm", async move {
+            let _running = crate::running::running("rewarm: every cached table");
+            rewarm.rewarm().await
+        }));
     }
     // The index update follows in the background, one round at a time; a scope's turn held elsewhere is waited for
     // 30 s, and tried again the next round.
@@ -6743,6 +6776,9 @@ fn index_round(state: &Arc<State>, wait: chrono::Duration) -> bool {
         let lease = state.writer.clone();
         let st = state.clone();
         state.background("index", async move {
+            // Named in a memory jump's line while it runs ([`crate::running`]), each scope as it starts; the
+            // updates name their own steps.
+            let round = crate::running::running("index round");
             // Requests select the scopes a serving server indexes; a worker is sent none, so it indexes every
             // scope in the directory that holds memory.
             if st.role == Role::Worker {
@@ -6756,6 +6792,7 @@ fn index_round(state: &Arc<State>, wait: chrono::Duration) -> bool {
                     all = false;
                     break;
                 }
+                round.step(format!("index round {scope}"));
                 let r = crate::log_org::with(scope.org_name(), async {
                     let turn = writer::Turn::acquire(
                         &store,
@@ -6799,6 +6836,7 @@ fn index_round(state: &Arc<State>, wait: chrono::Duration) -> bool {
             // segments and versions the round itself replaced) is let go once the round is done; the next round
             // loads what it needs. Only a round that went over a scope: one with nothing to do loaded nothing.
             if st.role == Role::Worker && went {
+                round.step("index round: letting go of the index caches");
                 let held = search::clear_lance_caches().await;
                 if held >= 1 << 20 {
                     eprintln!(
@@ -13706,6 +13744,7 @@ async fn directory_change(
         let store = state.writing_store();
         state.background("advice_learn", async move {
             let _claim = claim;
+            let _running = crate::running::running(format!("advice_learn {s}"));
             let pass = crate::advice::Pass {
                 resort,
                 rewrite,
