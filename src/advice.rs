@@ -2798,6 +2798,76 @@ fn own_spaces(session: &Session, who: &Principal) -> Vec<String> {
     owners.into_iter().collect()
 }
 
+/// Where a repository's material was kept when repository seeding wrote notes from it: the tail of its source after
+/// the sender's `mcp:remember_memory:<them>:`. Seeding is gone; this names what it left, for [`repo_seed_leftovers`].
+const REPO_SEED_SOURCE: &str = ":memstore:repo:";
+
+/// What repository seeding, since removed, left in `scope`: every episode of a repository's material a person's
+/// session start sent (by its exact source, so each of its versions goes), and every version of each note it seeded
+/// into a person's (or the team's) advice that learning never wrote again from runs. Read as the engine, whoever's
+/// they are. Answers the targets to delete ([`crate::offboard::forget_sources`]) and what they are, counted: never a
+/// word of what they say.
+pub async fn repo_seed_leftovers(
+    store: &Store,
+    scope: &Scope,
+) -> Result<(Vec<crate::AclTarget>, Value)> {
+    let all = Principal::from_parts("repo-seed-cleanup".into(), vec![]).reading_all();
+    let session = store.pin(scope, crate::MAIN).await?;
+    let mut sources = BTreeSet::new();
+    let (mut people, mut repos) = (BTreeSet::new(), BTreeSet::new());
+    for ep in store.current_episodes(scope).await?.into_values() {
+        let Some(rest) = ep.source.strip_prefix("mcp:remember_memory:") else {
+            continue;
+        };
+        let Some((person, tail)) = rest.split_once(REPO_SEED_SOURCE) else {
+            continue;
+        };
+        people.insert(person.to_string());
+        if let Some((repo, _)) = tail.split_once('/') {
+            repos.insert(repo.to_string());
+        }
+        sources.insert(ep.source.clone());
+    }
+    let mut spaces: Vec<Space> = own_spaces(&session, &all)
+        .iter()
+        .map(|o| Space::mine(o))
+        .collect();
+    spaces.push(Space::team());
+    let vis = session.vis();
+    let (mut notes, mut versions) = (0usize, vec![]);
+    for space in &spaces {
+        let Some(map) = read_map(&session, store, &all, space).await? else {
+            continue;
+        };
+        for k in map.seeded.keys() {
+            let key = space.note(k);
+            let ids: Vec<String> = vis
+                .document_versions(&key)
+                .into_iter()
+                .find(|(d, _)| *d == key)
+                .map(|(_, ids)| ids.into_iter().map(str::to_string).collect())
+                .unwrap_or_default();
+            if !ids.is_empty() {
+                notes += 1;
+                versions.extend(ids);
+            }
+        }
+    }
+    let said = json!({
+        "people": people.len(),
+        "repositories": repos.len(),
+        "material_sources": sources.len(),
+        "seeded_notes": notes,
+        "seeded_note_versions": versions.len(),
+    });
+    let targets = sources
+        .into_iter()
+        .map(crate::AclTarget::Source)
+        .chain(versions.into_iter().map(crate::AclTarget::Episode))
+        .collect();
+    Ok((targets, said))
+}
+
 /// How many advice notes are read from the object store at once: one at a time, a map of a few hundred notes
 /// took seconds to list.
 const NOTE_READS_PARALLEL: usize = 16;
