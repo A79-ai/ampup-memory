@@ -1,0 +1,28 @@
+% Appendix figure: advice learned on ALFWorld (excerpt; run counts omitted).
+\fcolorbox{black!25}{boxgrey}{\begin{minipage}{0.97\linewidth}\small
+\textbf{Advice: Heat an object, then put it in or on a target receptacle}\\
+{\footnotesize\color{muted} Situation: moving household objects to a place $\rightarrow$ heat, then place an object. Learned from graded runs that all failed. The advice opens: ``No successful source runs: proposed repairs in this note are unvalidated hypotheses.''}
+\vspace{2pt}\hrule\vspace{4pt}
+\begin{minipage}[t]{0.48\linewidth}
+{\color{ampblue}\textbf{When}}\\
+The goal reads ``put a hot \textless object\textgreater{} in \textless receptacle\textgreater'' or ``heat some \textless object\textgreater{} and put it in \textless receptacle\textgreater''. There is a hard cap of \SetAlfSteps.
+
+\vspace{3pt}{\color{ampblue}\textbf{Steps}}
+\begin{enumerate}[label=\alph*.,leftmargin=*,itemsep=0pt]
+\item \textbf{Find the object.} Use \texttt{go to \textless place\textgreater} before any \texttt{open} or \texttt{take}: actions aimed at a place you are not at return ``Nothing happens.''
+\item \textbf{Hold it.} An object sitting inside the microwave is not held and cannot be heated.
+\item \textbf{Go to the microwave.} Do not detour to stoveburners, pans, pots or the toaster.
+\item \textbf{Heat it in hand.} On arrival, issue the heat action with the microwave. Do not move the object into the microwave first.
+\item \textbf{Place it} only after seeing the ``You heat the \textless obj\textgreater{} using the microwave'' message.
+\end{enumerate}
+\end{minipage}\hfill
+\begin{minipage}[t]{0.48\linewidth}
+{\color{ampblue}\textbf{Pitfalls}}
+\begin{itemize}[leftmargin=*,itemsep=0pt]
+\item \textbf{Loading the microwave, then heating.} The object is then in the microwave, not in hand, and heating fails. Every run that loaded the microwave this way failed.
+\item \textbf{Trying other appliances.} Spending many decisions on stoveburners, pans, pots, the toaster or \texttt{use \textless appliance\textgreater}. None of these ever produced a heat, and they exhausted the budget.
+\item \textbf{Placing without a confirmed heat.} Placing the object without a ``You heat\ldots'' message, then taking it back out to retry. Unheated placement does not win, and the shuffling burns steps.
+\item \textbf{Inventing verbs} such as \texttt{cook X with toaster} or \texttt{heat X with pan}. They are not valid and waste decisions.
+\end{itemize}
+\end{minipage}
+\end{minipage}}

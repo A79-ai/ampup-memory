@@ -1,0 +1,71 @@
+\section{AmpUp Memory}
+\label{sec:method}
+
+AmpUp Memory turns three things a company already has into context for its agents: its data (CRM, email, Slack, meetings, PRs), its documentation, and the grades its agents' work already receives (Fig.~\ref{fig:arch}). From the sources it extracts \emph{facts}, its temporal memory (Section~\ref{sec:facts-mem}). From the knowledge base it extracts \emph{skills}, and from graded runs it learns \emph{advice}. Together these are its procedural memory (Sections~\ref{sec:skills} and~\ref{sec:advice}). The advice improves by hill climbing (Section~\ref{sec:climb}). AmpUp Memory never runs the agent: any harness that speaks the Model Context Protocol, or can place text in the agent's prompt, can use it. Everything it learns is stored as versioned documents with the sources or runs it came from. Steps that run rarely but whose output every later task reads (extracting skills, learning advice) use a strong model, for example \opus. Steps that run per source or per task (extracting facts, routing) use a small one, such as \haiku.
+
+\paragraph{Problem setup.} Let $\pi_S$ be a small agent and let $J(\pi)$ be expected task performance on an organization's recurring work. A run is one attempt at a task, $r = (q, \tau, y, \rho, e)$: the task, the agent's trace, its answer, a reward $\rho$ from the grader, and the grader's reason $e$. From the sources, the knowledge base and a set of graded practice runs $R$ of $\pi_S$, AmpUp Memory builds a memory $M$ that serves context $M(q)$ before each task, so that the memory-conditioned agent $\pi_S^M$ improves on $\pi_S$ without any change to its weights. We measure $J(\pi_S^M) - J(\pi_S)$ on test tasks disjoint from $R$, paired by task and run in the same session, together with the measured cost per task of each.
+
+\begin{figure}[t]
+\centering
+\input{figures/arch.tex}
+\caption{AmpUp Memory. The temporal memory holds facts extracted from the sources, and the procedural memory holds skills extracted from the knowledge base and advice learned from graded traces. Before a task the router serves one situation's advice (or, before any advice exists, its skills), and the agent searches the facts as it works.}
+\label{fig:arch}
+\end{figure}
+
+\subsection{Temporal memory: facts}
+\label{sec:facts-mem}
+
+A schema declares the entity types and their attributes, each with a value type and a cardinality: \texttt{one}, where a newer value supersedes the older, or \texttt{many}, where values accumulate. A small model reads each source with the schema and writes typed facts $f = (s, p, v, t, \beta, \epsilon)$: a subject, a predicate from the schema, a value, the time $t$ the value became true, the basis $\beta$ of that time (stated in the text, inferred from a relative date against the source's own date, or the source's date), and the evidence $\epsilon$, the exact part of the source it comes from. Nothing is overwritten: a later fact supersedes an earlier one only for reads after its time, so the agent can ask what was true at any moment, and staleness or a passed deadline is computed at read time from the facts' own dates. The agent searches the facts as it works. The schema can also carry a goal, a statement of what is worth keeping; Section~\ref{sec:lme} tests facts extracted under one. Appendix~\ref{app:method} gives the details.
+
+\subsection{Procedural memory: skills from the knowledge base}
+\label{sec:skills}
+
+Even before any run is graded, the agent can be given the procedures in the company's runbooks and policies. A strong model extracts \emph{skills} from the documents the organization chooses (policies, runbooks, product documentation): each skill says when it applies, gives numbered steps with the exact tools, values and checks the documents give, an \emph{If} line for each edge case, and the documents it rests on. A skill that cites none is dropped. Skills are extracted incrementally as documents arrive and are cached by request, so the same documents always give the same library (Appendix~\ref{app:method}). They are what an agent is served before any advice exists, and what advice starts from: in our experiments, AmpUp Memory with skills and no advice is the \emph{procedure only} arm.
+
+\subsection{Procedural memory: advice from graded traces}
+\label{sec:advice}
+
+\paragraph{Graded traces.} Rewards come from whatever already grades the work: tests, a verifier, a reviewer, or the person who asked for it. The grader's reason is the most informative part of a run, because it says what the grader expected.
+
+\paragraph{Situations without labels.} Advice is learned per \emph{situation}, meaning a kind of work that one procedure covers. No task type is given. The learning model sorts runs into a two-level map, category $\rightarrow$ situation, by the kind of work their task needs. It sees only the tasks, not their outcomes, and sorts them in batches of \SetBatch{} against the map so far, adding a situation when nothing fits. On ORCA-bench one fold's map has a single category, \emph{root cause analysis of reported storefront incidents}, and five situations, among them \emph{diagnose a vague site-wide complaint} (Appendix~\ref{app:map}). Each situation is linked to the one to three skills that serve it.
+
+\paragraph{Learning advice from successful and failed runs.} AmpUp Memory writes advice for a situation once at least two of its runs are wrong, so a situation the agent always gets right has no advice. The learner reads up to \SetWindow{} of the situation, the newest wrong and newest right ones, keeping at least ten right runs where the situation has that many. For each run it sees the task, the end of the trace, the answer, and the reward with its reason, under a handle the advice can cite. It also reads the skills linked to the situation. The advice has four parts (Fig.~\ref{fig:advice}). \emph{When} says which tasks it applies to, and \emph{Steps} is the procedure that led to the rewarded outcome. \emph{Pitfalls} names the mistakes of the wrong runs, each with the runs that made it, including where a linked skill is wrong. \emph{Evidence} counts the runs it explains. Advice is a general procedure for the domain and never records task-specific information. It records what the runs revealed about the domain, such as which date closes a deal, and what the graders accept. The learner is not shown the task's goal in words, because the rewards and their reasons already say what success meant. Stating the goal does not help (Section~\ref{sec:adds}). Advice is rewritten only when its situation has new evidence (five new runs or two new wrong ones). Otherwise it stays as it was, with no model call, and each version records the runs it was written from.
+
+\begin{figure}[t]
+\centering
+\input{figures/advice_orca.tex}
+\caption{Advice learned on ORCA-bench (an excerpt; run counts omitted). Each pitfall comes from the runs that made the mistake, and the last one corrects the skill extracted from the shop's documentation. Appendix~\ref{app:advice} shows advice learned on two other benchmarks.}
+\label{fig:advice}
+\end{figure}
+
+\paragraph{Serving.} Before each task, the small model reads the task and the situation map, which has one line per situation, and names the situation the task belongs to, or none if no situation fits. When the map is long, it sees only a shortlist of the \SetShortlist{} closest to the task (Appendix~\ref{app:method}). A situation with advice is served \emph{the advice alone}, and one with no advice yet is served up to two of its linked skills. Advice is served without its skills, because it already corrects them where the runs showed them wrong, and adding them back costs accuracy (Section~\ref{sec:adds}).
+
+\subsection{Hill climbing: practise, relearn, validate}
+\label{sec:climb}
+
+Advice can only correct mistakes that appear in the runs it learns from, and the most useful runs are the agent's own attempts with the current advice, because they show what the advice still gets wrong. AmpUp Memory therefore improves its advice by hill climbing (Fig.~\ref{fig:climb}). The tasks are split by unit (an incident, a person's requests), with a fixed seed, into train, validation and test (\SetSplit). The first version is the memory before any run (skills only). At each round the agent practises on the train tasks with the best version so far, and its graded runs join the pool. The map and advice are learned again from the whole pool, and the new version replaces the best only if it scores higher on validation. The pool is cumulative and on-policy, so the next round sees where the current advice misled the agent. Besides adding runs, a round may change how the learner groups them: on DolphinBench, a later round pools every person's runs into one store, where the first kept one per person. The learner never sees the validation tasks, and the climb stops after two rounds with no validation gain or eight versions. The best version and the baseline then run on test.
+
+\begin{figure}[t]
+\centering
+\begin{minipage}{0.62\linewidth}
+\hrule\vspace{3pt}
+\textbf{Algorithm} Hill climbing the advice
+\vspace{2pt}\hrule\vspace{3pt}
+\begin{algorithmic}
+\Require tasks, agent, grader, patience $P$, at most $V$ versions
+\State split the tasks by unit into train, validation and test
+\State \emph{best} $\gets$ skills only, scored on validation
+\State \emph{pool} $\gets$ no runs
+\Repeat
+  \State run the agent with \emph{best} on every train task
+  \State grade those runs and add them to \emph{pool}
+  \State \emph{new} $\gets$ learn map and advice from all of \emph{pool}
+  \If{\emph{new} beats \emph{best} on validation} \State \emph{best} $\gets$ \emph{new} \EndIf
+\Until{$P$ rounds without gain, or $V$ versions}
+\State score \emph{best} and the baseline on test
+\end{algorithmic}
+\vspace{2pt}\hrule
+\end{minipage}
+\caption{Hill climbing the advice. Practice runs are learning material and are never scored.}
+\label{fig:climb}
+\end{figure}

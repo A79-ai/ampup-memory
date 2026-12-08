@@ -1,0 +1,39 @@
+\section{Where there is less to learn}
+\label{sec:noharm}
+
+A memory that learns from outcomes should also do no harm where there is little to learn. We test this on two benchmarks. \emph{SWE-ContextBench}~\cite{zhu2026swecontext}: resolve GitHub issues so the hidden tests pass, within \SetSweSeconds, in repositories whose earlier issues the agent practised on. Each target runs twice per arm and scores the mean of its two runs. Of its \SweTargets{} targets, \SweSamePr{} were fixed by the same pull request that a practice issue is named after, so that issue's run can reach the agent through any memory. Before the full run we committed to scoring the other \SweSubsetTargets{}, of which \SweSubsetScored{} were scored. \emph{\tautwo{} banking}~\cite{barres2025tau2}: serve simulated bank customers, played by \gptcustomer, while following \TauDocs{} policy documents, over \TauTasks{} tasks with \TauConvPerTask{} conversations each. The advice is cross-fitted in three folds of tasks grouped by the documents they need, so no task is served advice learned from its own conversations. Resolving an issue turns on writing a correct patch more than on following a procedure, and a banking conversation turns on many policies at once, so both leave advice less to teach.
+
+\begin{table}[t]
+\centering
+\caption{Where there is less to learn. Share of tasks solved (\%) by \haiku{} in one session per benchmark, and the difference from the baseline with its \CILevel\% paired interval. SWE-ContextBench: the \SweSubsetScored{} pre-registered targets, and all \SweScored{} scored targets as a comparison. \tautwo: the baseline reads every policy document as files; W/L counts conversations. Sonnet and Opus are context from other sessions.}
+\label{tab:noharm}
+\small
+\begin{tabular}{llccc}
+\toprule
+Benchmark & Arm & Solved (\%) & Difference [\CILevel\% CI] & W/L \\
+\midrule
+SWE-ContextBench & Haiku alone & \SweNoneAcc & & \\
+(\SweSubsetScored{} targets) & + AmpUp Memory & \textbf{\SweNotesAcc} & \SweNotesVsNoneDiff{} \SweNotesVsNoneCI & \SweNotesVsNoneWins/\SweNotesVsNoneLosses \\
+& + AmpUp Memory, with a goal & \SweNotesGoalAcc & \SweNotesGoalVsNoneDiff{} \SweNotesGoalVsNoneCI & \SweNotesGoalVsNoneWins/\SweNotesGoalVsNoneLosses \\
+& + OpenViking search & \SweOvSearchAcc & \SweOvSearchVsNoneDiff{} \SweOvSearchVsNoneCI & \SweOvSearchVsNoneWins/\SweOvSearchVsNoneLosses \\
+& + OpenViking, own learning & \SweOvLearnedAcc & \SweOvLearnedVsNoneDiff{} \SweOvLearnedVsNoneCI & \SweOvLearnedVsNoneWins/\SweOvLearnedVsNoneLosses \\
+& \sonnet{} alone$^\ddagger$ & \SweSonnetAcc & & \\
+\addlinespace[2pt]
+SWE-ContextBench & Haiku alone & \SweAllNoneAcc & & \\
+(all \SweScored{} targets) & + AmpUp Memory & \SweAllNotesAcc & \SweAllNotesVsAllNoneDiff{} \SweAllNotesVsAllNoneCI & \SweAllNotesVsAllNoneWins/\SweAllNotesVsAllNoneLosses \\
+\addlinespace[2pt]
+\tautwo{} banking & Haiku reading the files & \TauFilesAcc & & \\
+& + AmpUp Memory & \textbf{\TauNotesAcc} & \TauNotesVsFilesDiff{} \TauNotesVsFilesCI & \TauNotesVsFilesWins/\TauNotesVsFilesLosses \\
+& procedure only & \TauProcAcc & \TauProcVsFilesDiff{} \TauProcVsFilesCI & \TauProcVsFilesWins/\TauProcVsFilesLosses \\
+& OpenViking search & \TauOvSearchAcc & \TauOvSearchVsFilesDiff{} \TauOvSearchVsFilesCI & \TauOvSearchVsFilesWins/\TauOvSearchVsFilesLosses \\
+& OpenViking, own learning & \TauOvLearnedAcc & \TauOvLearnedVsFilesDiff{} \TauOvLearnedVsFilesCI & \TauOvLearnedVsFilesWins/\TauOvLearnedVsFilesLosses \\
+& \sonnet{} reading the files$^\ddagger$ & \TauSonnetFilesAcc & & \\
+& \sonnet{} + AmpUp Memory search only$^\ddagger$ & \TauSonnetSearchAcc & & \\
+& \opus{} reading the files$^\ddagger$ & \TauOpusFilesAcc & & \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+On SWE-ContextBench, advice learned from earlier issues of the same repositories raises Haiku from \SweHeadBase\% to \SweHeadVal\% of runs resolved on the pre-registered targets, \SweHeadDiff{} \SweHeadCI, winning \SweHeadWins{} targets and losing \SweHeadLosses{} (Table~\ref{tab:noharm}). On all \SweScored{} scored targets the gain is \SweAllNotesVsAllNoneDiff{} \SweAllNotesVsAllNoneCI, and there no memory arm's interval excludes zero. These intervals are not corrected for comparing four memory arms with Haiku alone. Its cost per run rises from \SweNoneCost\textcent{} to \SweNotesCost\textcent. \sonnet{} alone resolves \SweSonnetAcc\% of runs on the same targets at \SweSonnetCost\textcent, in another session through the Claude Code subscription.
+
+On \tautwo, the other memories cost the agent accuracy: searching the policies with OpenViking scores \TauOvSearchAcc\% and the procedures extracted from them \TauProcAcc\%, against \TauFilesAcc\% from reading them as files. Advice recovers that loss, \TauNotesVsProcDiff{} \TauNotesVsProcCI{} over the procedures, and leaves the agent at \TauNotesAcc\%, \TauHeadDiff{} \TauHeadCI{} from where it started: within noise, with \TauHeadWins{} conversations won and \TauHeadLosses{} lost, and \TauNotesVsFilesTaskWins{} tasks won and \TauNotesVsFilesTaskLosses{} lost. With \sonnet{} as the agent, in one session, AmpUp Memory search without any advice scores \TauSonnetSearchAcc\% against \TauSonnetFilesAcc\% reading the files (\TauSonnetSearchVsSonnetFilesDiff{} \TauSonnetSearchVsSonnetFilesCI); no Sonnet run with learned advice exists on this benchmark. Costs here include the simulated customer: \TauFilesCost\textcent{} a conversation reading files and \TauNotesCost\textcent{} with AmpUp Memory.

@@ -1,0 +1,40 @@
+% Figure 2: architecture (TikZ). No numbers.
+\begin{tikzpicture}[
+  font=\scriptsize, >={Stealth[length=4pt]}, node distance=4mm and 5mm,
+  box/.style={draw=black!55, rounded corners=1.5pt, align=center, minimum height=8mm, inner sep=3pt, fill=boxgrey},
+  mem/.style={box, draw=ampblue!70, fill=amplight},
+  src/.style={box, fill=white},
+  lab/.style={font=\tiny\itshape, inner sep=1pt}
+]
+\node[src, text width=21mm] (sources) {Sources\\[-1pt]{\tiny CRM, email, Slack, meetings, PRs}};
+\node[box, right=of sources, text width=17mm] (xfacts) {Extract facts\\[-1pt]under a schema};
+\node[mem, right=of xfacts, text width=20mm] (temporal) {\textbf{Temporal memory}\\[-1pt]{\tiny facts: typed, dated, cited}};
+
+\node[src, below=5mm of sources, text width=21mm] (kb) {Knowledge base\\[-1pt]{\tiny policies, runbooks, docs}};
+\node[box, right=of kb, text width=17mm] (xskills) {Extract skills};
+\node[mem, right=of xskills, text width=20mm] (skills) {\textbf{Procedural memory}\\[-1pt]{\tiny skills}};
+
+\node[src, below=5mm of kb, text width=21mm] (graders) {Graders\\[-1pt]{\tiny tests, checks, verifier, reviewer}};
+\node[box, right=10mm of graders, text width=15mm] (traces) {Graded traces};
+\node[box, right=of traces, text width=17mm] (map) {Situation map};
+\node[box, right=of map, text width=15mm] (learn) {Learn advice};
+\node[mem, right=of learn, text width=22mm] (advice) {\textbf{Procedural memory}\\[-1pt]{\tiny advice: When / Steps / Pitfalls / Evidence}};
+
+\node[box, above=10mm of advice, text width=16mm] (router) {Router};
+\node[box, right=8mm of router, text width=15mm, fill=white, draw=black] (agent) {Agent\\[-1pt]{\tiny in any harness}};
+
+\draw[->] (sources) -- (xfacts);
+\draw[->] (xfacts) -- (temporal);
+\draw[->] (kb) -- (xskills);
+\draw[->] (xskills) -- (skills);
+\draw[->] (graders) -- node[lab, above, align=center]{reward\\[-2pt]+ reason} (traces);
+\draw[->] (traces) -- (map);
+\draw[->] (map) -- (learn);
+\draw[->] (learn) -- (advice);
+\draw[->] (advice) -- (router);
+\draw[->] (router) -- node[lab, above]{advice} (agent);
+\draw[->] (skills.south) -- ++(0,-2.5mm) -| node[lab, pos=0.25, above]{linked} (learn.north);
+\draw[->] (skills.east) -| node[lab, pos=0.7, left]{before advice} ($(router.west)+(-4mm,0)$) -- (router.west);
+\draw[->] (temporal.north) -- ++(0,4mm) -| node[lab, pos=0.25, above]{search, as of a time} (agent.north);
+\draw[->, dashed] (agent.south) -- ++(0,-25mm) -| node[lab, pos=0.25, below]{hill climbing: the agent's practice with the current advice, once graded, is the next version's evidence} (traces.south);
+\end{tikzpicture}

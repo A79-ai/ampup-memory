@@ -1,0 +1,6 @@
+\section{Reproducibility}
+\label{sec:repro}
+
+Per-task scores for every arm in this paper, and the harness that drove the runs, are in the AmpUp Memory repository, \url{https://github.com/A79-ai/ampup-memory}, under \texttt{benchmarks/}. Full traces are available on request from \texttt{research@ampup.ai}.
+
+Every number in this paper is generated from one file of canonical numbers, built from those per-task scores: accuracies, costs, differences, intervals and win/loss counts are computed once, rounded once, and typeset from that file, never typed by hand. Each arm records its model, its connection, the session it ran in and its per-task file; a comparison is marked paired only when both arms share a session and a connection, and every interval uses the bootstrap of Section~\ref{sec:exp}. Appendix~\ref{app:all} lists every comparison we computed, paired or not, and Appendix~\ref{app:data} the datasets and their licenses.

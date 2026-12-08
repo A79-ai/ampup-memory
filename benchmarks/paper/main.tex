@@ -1,0 +1,83 @@
+\documentclass[10pt]{article}
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{mathptmx}
+\usepackage[margin=1in]{geometry}
+\usepackage{amsmath,amssymb}
+\usepackage{textcomp}
+\usepackage[numbers,sort&compress,square]{natbib}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{tabularx}
+\usepackage{array}
+\usepackage[table]{xcolor}
+\usepackage{tikz}
+\usetikzlibrary{positioning,arrows.meta,fit,calc}
+\usepackage{algorithm}
+\usepackage{algpseudocode}
+\usepackage[font=small,labelfont=bf]{caption}
+\usepackage{enumitem}
+\usepackage{microtype}
+\usepackage[hidelinks]{hyperref}
+\usepackage{url}
+\usepackage{longtable}
+\makeatletter\newcommand{\inputtable}[1]{\@@input #1 }\makeatother
+
+\definecolor{ampblue}{HTML}{1F4E96}
+\definecolor{amplight}{HTML}{EAF1FA}
+\definecolor{muted}{HTML}{777777}
+\definecolor{boxgrey}{HTML}{F7F7F7}
+
+% Names that contain digits (model versions and tools). Not results.
+\newcommand{\haiku}{Claude Haiku~5.5}
+\newcommand{\sonnet}{Claude Sonnet~5.5}
+\newcommand{\opus}{Claude Opus~5.5}
+\newcommand{\Haiku}{Haiku}
+\newcommand{\gptsol}{GPT-6.1 Sol}
+\newcommand{\gptsixsol}{GPT-6 Sol}
+\newcommand{\gptcustomer}{GPT-5.2}
+\newcommand{\gptluna}{GPT-5.6 Luna}
+\newcommand{\gptfouro}{GPT-4o}
+\newcommand{\leaderjudge}{GPT-5.4}
+\newcommand{\dolphinjudge}{GPT-5.6 Sol}
+\newcommand{\terminus}{terminus-2}
+\newcommand{\oaiembed}{text-embedding-3-small}
+\newcommand{\bgeembed}{bge-small-en-v1.5}
+\newcommand{\tautwo}{$\tau^2$-bench}
+\newcommand{\Fone}{F1}
+
+\input{numbers.tex}
+\input{settings.tex}
+
+\setlist{itemsep=1pt,topsep=3pt}
+\setlength{\parskip}{0pt}
+\renewcommand{\floatpagefraction}{0.8}
+
+\title{\textbf{AmpUp Memory: Agent Memory That Learns From Outcomes}}
+\author{Rahul Balakavi\qquad Saakshi Singhal\qquad Rahul Goel\qquad Amit Prakash\\[4pt]
+\normalsize AmpUp AI\\ \normalsize\texttt{research@ampup.ai}}
+\date{}
+
+\begin{document}
+\maketitle
+
+\input{sections/abstract}
+\input{sections/intro}
+\input{sections/related}
+\input{sections/method}
+\input{sections/experiments}
+\input{sections/noharm}
+\input{sections/facts}
+\input{sections/analysis}
+\input{sections/limitations}
+\input{sections/repro}
+\input{sections/conclusion}
+
+\appendix
+\input{sections/appendix}
+
+\clearpage
+\bibliographystyle{abbrvnat}
+\bibliography{refs}
+
+\end{document}

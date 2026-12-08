@@ -1,0 +1,17 @@
+\section{Limitations}
+\label{sec:limits}
+
+The main limitation is the data. Each benchmark gives AmpUp Memory a small, fixed set of graded practice runs, from \AlfTrainingRuns{} on ALFWorld to \CrmPracticeRuns{} on CRMArena-Pro, far fewer than a deployed agent produces over months of work. With so little practice, some kinds of work never get advice, since advice is written only for a situation with at least two wrong runs, and on ALFWorld every heating attempt failed, so that advice was written from failures alone. The benchmarks also fix their tasks, so they cannot show advice keeping up as the work changes.
+
+The evaluation has further limits that a reader should weigh.
+\begin{itemize}
+\item \textbf{One run per arm.} Every task ran once per arm, except SWE-ContextBench (twice) and \tautwo{} (\TauConvPerTask{} conversations per task). Scores move between sessions, which is why we headline only paired comparisons.
+\item \textbf{Test-set reuse on DolphinBench.} The search fixes behind the DolphinBench headline were found by reading failures on its test requests. The held-out run, \DolHeldVsFilesHeldDiff{} points, is the cleaner estimate.
+\item \textbf{Shared question types on CRMArena-Pro.} Practice and held-out questions share their \CrmQuestionTypes{} question types; part of the gain is learning the grader's conventions, and our split is our own over the public rows, which have no train and test split.
+\item \textbf{Graders.} ORCA-bench's rubric judge ran on \gptsol{} rather than the leaderboard's \leaderjudge, and DolphinBench's meaning-based checks on \gptsixsol{} rather than \dolphinjudge. ORCA-bench's \OrcaN{} scored tasks are those of its \OrcaPublicTasks{} public Medium and Hard tasks that an earlier baseline run finished, not a random sample. In ORCA-bench practice, a run's grade listed the expected root causes.
+\item \textbf{One environment per benchmark.} ORCA-bench's days are all one shop, so it measures learning from a system's own past incidents, not transfer to a new system. ALFWorld's scored games are its public unseen validation split, not a private test set.
+\item \textbf{Larger models in other sessions.} Every comparison of Haiku with AmpUp Memory against Sonnet or Opus alone crosses sessions, and all but DolphinBench also cross connections, so we do not claim that the small model matches or beats the larger one.
+\item \textbf{Recall results are not held out.} AmpUp Memory's LoCoMo configuration was developed on the same questions, and Opus judges its own answers.
+\item \textbf{Multiple comparisons.} The goal ablations and the SWE-ContextBench subset rule were fixed before the full runs. The rest of the study is exploratory, and we do not correct for multiple comparisons.
+\item \textbf{Serving gate.} The runs served every learned piece of advice. The product's default holds advice back until it has helped other users, and that default is not what these runs measured.
+\end{itemize}
