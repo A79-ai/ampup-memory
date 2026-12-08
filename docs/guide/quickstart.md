@@ -164,11 +164,7 @@ curl -s localhost:8080/sessions/end -d '{"session_id": "6512edd0-…",
 # {"ended":true,"served":[],"session_id":"6512edd0-…"}
 ```
 
-A new memory has nothing to serve yet: `situation` is null. With the Claude Code plugin (or the hooks
-`ampup-memory hooks install` writes), a session's start in a git repository sends its docs and recent pull requests
-once a day, and the server writes notes for the usual coding tasks from them, so the first session there is
-advised already ([advice.md](advice.md#advice-from-a-repository-from-the-first-session)). Otherwise advice appears
-from one of two sources.
+A new memory has nothing to serve yet: `situation` is null. Advice appears from one of two sources.
 
 **Procedures compiled from your documents.** Name the sources to compile, and `get_advice` serves the matching
 procedure before any runs exist. Notes sent to `/remember` are stored under the source

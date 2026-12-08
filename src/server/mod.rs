@@ -9317,94 +9317,12 @@ async fn handle(
         );
     }
     if seed_route {
-        let who = who.expect("public port");
-        let writes = writes_for(
-            &state,
-            &via,
-            &scope,
-            sel_org.as_deref(),
-            sel_team.as_deref(),
-        );
-        if !via.may_write() || writes != Writes::Scope || !view.is_main() {
-            return Ok(reply(
-                StatusCode::FORBIDDEN,
-                json!({"error": format!("a repository's material isn't kept on {scope} here: keep it where its memory is written, on main")}),
-            ));
-        }
-        let store = state.store.read().unwrap().clone();
-        let args: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
-        // Where no notes can be written or served, nothing is kept: it would serve no advice. Said to whoever asks,
-        // first.
-        if let Some(why) = crate::repo_advice::why_not() {
-            return Ok(reply(StatusCode::OK, json!({"advises": false, "why": why})));
-        }
-        if args["check"].as_bool() == Some(true) {
-            return Ok(reply(StatusCode::OK, json!({"advises": true})));
-        }
-        let acl = match own_acl(&state, &who, &via, "repository's material") {
-            Ok(acl) => acl,
-            Err(e) => {
-                return Ok(reply(
-                    StatusCode::FORBIDDEN,
-                    json!({"error": e.to_string()}),
-                ));
-            }
-        };
-        let done =
-            crate::repo_advice::keep(&store, &scope, &who, &acl, &provenance(&who, ""), &args)
-                .await;
-        return Ok(match done {
-            Ok(kept) => {
-                // Written again only when a doc changed or several pull requests are new, or where the repository has
-                // no notes yet (an earlier write failed); in the background, after the answer: a learning model's call takes a minute or more.
-                let space = crate::repo_advice::space_for(&who);
-                let has = crate::advice::seeded_repos(&store, &scope, &space, &acl)
-                    .await
-                    .map(|r| r.contains(&kept.repo))
-                    .unwrap_or(false);
-                let writing = match crate::extract::Extractor::advice_from_env() {
-                    Ok(Some(cx)) if !kept.sources.is_empty() && (kept.rewrite || !has) => {
-                        state.background(
-                            "repo_advice",
-                            crate::log_org::with(
-                                scope.org_name(),
-                                crate::repo_advice::write_notes(
-                                    store.clone(),
-                                    scope.clone(),
-                                    who.clone(),
-                                    acl,
-                                    kept.repo.clone(),
-                                    kept.sources.clone(),
-                                    cx,
-                                ),
-                            ),
-                        );
-                        true
-                    }
-                    _ => false,
-                };
-                reply(StatusCode::OK, crate::repo_advice::answer(&kept, writing))
-            }
-            Err(e) if e.downcast_ref::<crate::repo_advice::Limited>().is_some() => reply(
-                StatusCode::TOO_MANY_REQUESTS,
-                json!({"error": e.to_string()}),
-            ),
-            Err(e) => match (
-                e.downcast_ref::<crate::repo_advice::Refused>(),
-                e.downcast_ref::<crate::runs::Refused>(),
-            ) {
-                (Some(r), _) => reply(StatusCode::BAD_REQUEST, json!({"error": r.to_string()})),
-                (_, Some(r)) => reply(StatusCode::FORBIDDEN, json!({"error": r.to_string()})),
-                _ => {
-                    eprintln!("repository advice failed: {e:#}");
-                    crate::report::failure("repo_advice", &e);
-                    reply(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        json!({"error": "repository advice failed"}),
-                    )
-                }
-            },
-        });
+        // Repository seeding was removed: a client that still sends a repository's material is told the memory
+        // writes nothing from it, so it sends none (and asks again a day later).
+        return Ok(reply(
+            StatusCode::OK,
+            json!({"advises": false, "why": "this memory no longer writes anything from a repository's docs and pull requests: connect the repository as a knowledge source instead"}),
+        ));
     }
     if transcripts_route {
         let who = who.expect("public port");

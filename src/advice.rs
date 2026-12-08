@@ -767,8 +767,8 @@ struct Map {
     /// The hash of the situations last looked over for duplicates: looked over again only when they change.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     deduped: String,
-    /// Notes written from what a repository says rather than from runs ([`seed`]): a note's key → the repository.
-    /// Learning keeps them while no runs back their situation, and writes them anew from runs once some do.
+    /// Notes a repository's docs once seeded, before repository seeding was removed: a note's key → the repository.
+    /// Read only so learning takes them out ([`drop_seeded`]) and serving offers none of them; nothing writes here.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     seeded: BTreeMap<String, String>,
     /// Notes whose rewrite is on trial ([`trials`]): a note's key → its candidate. The note stays as it was, served to
@@ -2902,7 +2902,8 @@ async fn listed_of(
                 .remove(&k)
                 .flatten()
                 .map(|(id, at, body)| (id, at, String::from_utf8_lossy(&body).into_owned()));
-            if note.is_none() && sit.skills.is_empty() {
+            // A note a repository's docs seeded, before seeding was removed, isn't listed ([`drop_seeded`]).
+            if (note.is_none() && sit.skills.is_empty()) || map.seeded.contains_key(&k) {
                 continue;
             }
             let written = map.written.get(&k).cloned().unwrap_or_default();
@@ -5094,136 +5095,25 @@ fn index(map: &Map, with_note: &BTreeSet<String>) -> String {
     out
 }
 
-/// The repositories whose notes `space` holds now ([`seed`]), as `acl` reads it.
-pub async fn seeded_repos(
-    store: &Store,
-    scope: &Scope,
-    space: &Space,
-    acl: &[String],
-) -> Result<BTreeSet<String>> {
-    let session = store.pin(scope, crate::MAIN).await?;
-    let own: Vec<String> = space.audience().into_iter().collect();
-    let asked = if own.is_empty() { acl } else { &own };
-    Ok(read_map(&session, store, &reader(asked), space)
-        .await?
-        .map(|m| {
-            m.seeded
-                .iter()
-                .filter(|(k, _)| m.notes.contains_key(*k))
-                .map(|(_, r)| r.clone())
-                .collect()
-        })
-        .unwrap_or_default())
-}
-
-/// A note written from what a repository says ([`crate::repo_advice`]), for one kind of task.
-pub struct Seeded {
-    pub category: String,
-    /// The category's description, where the map has none for it yet.
-    pub about: String,
-    pub situation: String,
-    pub when: String,
-    /// The note, in the sections a learned note has (`## When`, `## Steps`, `## Pitfalls`, …).
-    pub note: String,
-}
-
-/// Writes `notes`, written from what `repo` says, into `space` in `scope` for the audience `acl` (an existing
-/// map's own audience wins, so learning never clears them for another): each one's situation goes into the map
-/// (its `when` kept where the map has it already), and its note in as a new version, stamped and curbed as a
-/// learned note is, and marked seeded ([`Map::seeded`]). A situation whose note was learned from runs keeps that
-/// note; a note `repo` seeded before and doesn't now is taken out. Answers the notes written.
-pub async fn seed(
-    store: &Store,
-    scope: &Scope,
-    space: &Space,
-    acl: &[String],
-    repo: &str,
-    notes: &[Seeded],
-) -> Result<usize> {
-    let session = store.pin(scope, crate::MAIN).await?;
-    let own: Vec<String> = space.audience().into_iter().collect();
-    let asked = if own.is_empty() { acl } else { &own };
-    let mut map = read_map(&session, store, &reader(asked), space)
-        .await?
-        .unwrap_or_default();
-    if map.acl.is_empty() {
-        let mut a = asked.to_vec();
-        a.sort();
-        map.acl = a;
+/// Takes out of `map` the notes a repository's docs seeded before repository seeding was removed, and their situations
+/// where no run is sorted into them. Their documents stay as history, unread, as a learned note's do.
+fn drop_seeded(map: &mut Map) {
+    let seeded = std::mem::take(&mut map.seeded);
+    if seeded.is_empty() {
+        return;
     }
-    let acl = map.acl.clone();
-    let entries: Vec<&str> = acl.iter().map(String::as_str).collect();
-    let today = chrono::Utc::now().date_naive();
-    let mut docs = vec![];
-    let mut now = BTreeSet::new();
-    for n in notes {
-        let k = key(&n.category, &n.situation);
-        if slug(&n.category).is_empty() || slug(&n.situation).is_empty() {
-            continue;
-        }
-        if map.notes.contains_key(&k) && !map.seeded.contains_key(&k) {
-            continue;
-        }
-        let cat = map.categories.entry(n.category.clone()).or_default();
-        if cat.description.trim().is_empty() {
-            cat.description = n.about.clone();
-        }
-        let sit = cat.situations.entry(n.situation.clone()).or_default();
-        if sit.when.trim().is_empty() {
-            sit.when = n.when.clone();
-        }
-        let text = stamp_ids(&n.note, &k);
-        let (text, _) = curb(
-            &text,
-            &format!("{}{k}", space.tag()),
-            &BTreeMap::new(),
-            today,
-            true,
-        );
-        docs.push(
-            Episode::sourced(&space.source, text.as_bytes(), &entries).version_of(&space.note(&k)),
-        );
-        map.notes.insert(k.clone(), short_hash(&[&text]));
-        map.seeded.insert(k.clone(), repo.to_string());
-        map.wrote.insert(k.clone(), LastWrite::now("compiled", 0));
-        now.insert(k);
-    }
-    // What this repository seeded before and doesn't now: its note goes, and its situation too unless runs are in it.
-    let gone: Vec<String> = map
-        .seeded
-        .iter()
-        .filter(|(k, r)| r.as_str() == repo && !now.contains(*k))
-        .map(|(k, _)| k.clone())
-        .collect();
     let assigned: BTreeSet<String> = map.assign.values().map(|(c, s)| key(c, s)).collect();
-    for k in &gone {
-        map.seeded.remove(k);
+    for k in seeded.keys() {
         map.notes.remove(k);
+        map.written.remove(k);
+        map.withheld.remove(k);
+        map.wrote.remove(k);
     }
     for (c, cat) in map.categories.iter_mut() {
-        cat.situations.retain(|s, _| {
-            let k = key(c, s);
-            !gone.contains(&k) || assigned.contains(&k)
-        });
+        cat.situations
+            .retain(|s, _| assigned.contains(&key(c, s)) || !seeded.contains_key(&key(c, s)));
     }
     map.categories.retain(|_, cat| !cat.situations.is_empty());
-    let held = withheld(store, scope, Some(&map)).await;
-    let with_note: BTreeSet<String> = map
-        .notes
-        .keys()
-        .filter(|k| !held.contains(*k))
-        .cloned()
-        .collect();
-    docs.push(
-        Episode::sourced(&space.source, index(&map, &with_note).as_bytes(), &entries)
-            .version_of(&space.index()),
-    );
-    docs.push(
-        Episode::sourced(&space.source, &serde_json::to_vec_pretty(&map)?, &entries)
-            .version_of(&space.map()),
-    );
-    store.commit(scope, "advice:seed", &docs, &[]).await?;
-    Ok(now.len())
 }
 
 /// The longest note an admin may write ([`write_admin`]), in characters.
@@ -5387,8 +5277,6 @@ pub async fn write_note(
         Some("admin")
     } else if !map.notes.contains_key(&k) {
         None
-    } else if map.seeded.contains_key(&k) {
-        Some("repository")
     } else {
         Some("learned")
     };
@@ -5516,7 +5404,6 @@ pub async fn write_note(
             map.withheld.remove(&k);
             map.needs_backing.remove(&k);
             map.held.remove(&k);
-            map.seeded.remove(&k);
             map.wrote.insert(k.clone(), LastWrite::now("admin", 0));
             // A situation curation merged into another is one of its own again: its tasks sort here.
             map.merged.remove(&k);
@@ -5699,16 +5586,17 @@ async fn learn_space(
     let mut map = read_map(&session, store, &who, space)
         .await?
         .unwrap_or_default();
+    drop_seeded(&mut map);
     map.assign.retain(|id, _| !apart.contains(id));
     if pass.resort {
         // What curation decided stays: a note withheld for scoring worse isn't served again for being re-sorted, and
         // a situation merged into another still lands there.
-        // So do the notes a repository seeded or an admin wrote, with their situations: no run sorts them back.
+        // So do the notes an admin wrote, with their situations: no run sorts them back.
         let mut categories: BTreeMap<String, Category> = BTreeMap::new();
         for (c, cat) in &map.categories {
             for (s, sit) in &cat.situations {
                 let k = key(c, s);
-                if map.seeded.contains_key(&k) || map.admin.contains_key(&k) {
+                if map.admin.contains_key(&k) {
                     let to = categories.entry(c.clone()).or_default();
                     to.description = cat.description.clone();
                     to.situations.insert(s.clone(), sit.clone());
@@ -5718,7 +5606,7 @@ async fn learn_space(
         let notes = map
             .notes
             .iter()
-            .filter(|(k, _)| map.seeded.contains_key(*k) || map.admin.contains_key(*k))
+            .filter(|(k, _)| map.admin.contains_key(*k))
             .map(|(k, h)| (k.clone(), h.clone()))
             .collect();
         map = Map {
@@ -5889,11 +5777,6 @@ async fn learn_space(
             }
             needs_backing.insert(k.clone(), why.clone());
             done.needs_backing += 1;
-            // A note a repository seeded stays until runs outcomes or people back come in ([`seed`]), served as it
-            // is: it isn't written again from runs only a model read.
-            if map.seeded.contains_key(&k) {
-                continue;
-            }
         } else if map
             .needs_backing
             .get(&k)
@@ -6178,16 +6061,10 @@ async fn learn_space(
     }
     // A note kept only while its situation may hold one: a situation that lost its runs or its people
     // (forgotten, retracted), or has none left, is taken out of the map, so no note outlives what it was written from.
-    // A note a repository seeded stays while no runs back its situation ([`seed`]); one an admin wrote, until an
-    // admin removes it ([`write_admin`]).
-    let seeded = map.seeded.clone();
+    // A note an admin wrote stays until an admin removes it ([`write_admin`]).
     let admin = map.admin.clone();
-    let keep = |k: &String| {
-        eligible.contains(k)
-            || needs_backing.contains_key(k)
-            || seeded.contains_key(k)
-            || admin.contains_key(k)
-    };
+    let keep =
+        |k: &String| eligible.contains(k) || needs_backing.contains_key(k) || admin.contains_key(k);
     map.notes.retain(|k, _| keep(k));
     map.written.retain(|k, _| keep(k));
     map.withheld.retain(|k, _| keep(k));
@@ -6482,8 +6359,6 @@ async fn learn_space(
         let runs = map.wrote.get(&k).map_or(0, |w| w.runs);
         map.wrote.insert(k, LastWrite::now("tidied", runs));
     }
-    // A seeded note learning wrote again from runs is theirs now: a repository's next seed leaves it be.
-    map.seeded.retain(|k, _| !stamped.contains(k));
     // Notes of situations the map no longer has, withheld or held ones and the conversation's, are left out of the
     // index (their documents stay, unread).
     let with_note = map.served_notes();
@@ -7123,6 +6998,11 @@ async fn offered(
         for (c, cat) in &map.categories {
             for (s, sit) in &cat.situations {
                 let k = key(c, s);
+                // A note a repository's docs seeded, before seeding was removed, isn't offered: learning takes it
+                // out ([`drop_seeded`]).
+                if map.seeded.contains_key(&k) {
+                    continue;
+                }
                 // The conversation itself ([`Situation::conversation`]) is served nothing: neither a note nor the
                 // procedures a link made.
                 let skills: Vec<String> = sit
@@ -7156,41 +7036,6 @@ async fn offered(
             .map(Candidate::Skill),
     );
     Ok((map, candidates))
-}
-
-/// Takes off `candidates` another repository's note for a kind of task that `repo`, the repository the session runs
-/// in, has a note of its own for. Notes written from a repository are filed under `<repo> repository`
-/// ([`crate::repo_advice`]), so a person working in two has two "open a pull request" notes, each with its own
-/// repository's commands; read without the repository, a request ("merge it when able") fits both, and on one
-/// production person's replayed sessions the router served the other repository's merge procedure. Another
-/// repository's note for a kind of task this one has none for stays on the list.
-fn other_repos_left_out(candidates: &mut Vec<(usize, Candidate)>, repo: &str) {
-    let here = format!("{}/", slug(&format!("{repo} repository")));
-    let in_a_repo = |key: &str| {
-        key.split_once('/')
-            .filter(|(c, _)| c.ends_with("-repository"))
-            .map(|(_, s)| s.to_string())
-    };
-    let ours: BTreeSet<String> = candidates
-        .iter()
-        .filter_map(|(_, c)| match c {
-            Candidate::Situation { key, .. } if key.starts_with(&here) => in_a_repo(key),
-            _ => None,
-        })
-        .collect();
-    let before = candidates.len();
-    candidates.retain(|(_, c)| match c {
-        Candidate::Situation { key, .. } if !key.starts_with(&here) => {
-            in_a_repo(key).is_none_or(|s| !ours.contains(&s))
-        }
-        _ => true,
-    });
-    if candidates.len() < before {
-        eprintln!(
-            "advice: {} note(s) of other repositories left out for {repo}'s own",
-            before - candidates.len()
-        );
-    }
 }
 
 /// [`get_in`] over `space` in the caller's scope and over `also` ([`get_across`]).
@@ -7241,9 +7086,6 @@ async fn route(
     }
     if weigh_skills == Skills::Off {
         candidates.retain(|(_, c)| !matches!(c, Candidate::Skill(_)));
-    }
-    if let Some(repo) = crate::advice_route::session_repo() {
-        other_repos_left_out(&mut candidates, &repo);
     }
     if candidates.is_empty() {
         // A person with no advice of their own yet has nothing to note: the team's lines answer.
@@ -7776,14 +7618,12 @@ fn learned_skill(
     let w = map.written.get(key);
     Some(Skill {
         key: key.to_string(),
-        // A note a repository seeded ([`seed`]) was written from its documents, not from runs; one an admin wrote
-        // ([`write_admin`]), by them.
-        origin: match (map.admin.get(key), map.seeded.contains_key(key)) {
-            (Some(p), _) => Origin::Admin {
+        // A note an admin wrote ([`write_admin`]) is theirs; any other was learned from runs.
+        origin: match map.admin.get(key) {
+            Some(p) => Origin::Admin {
                 label: p.label.clone(),
             },
-            (None, true) => Origin::Documents,
-            (None, false) => Origin::Runs {
+            None => Origin::Runs {
                 runs: w.map(|w| w.runs),
                 right: w.map(|w| w.runs.saturating_sub(w.wrong)),
                 wrong: w.map(|w| w.wrong),

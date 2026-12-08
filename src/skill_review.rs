@@ -111,7 +111,7 @@ impl Share {
 /// The key a skill `user` imports is kept under when it isn't one an import before kept under `imported-skills/<name>`:
 /// their own (`imported-skills/~<user>/<name>`), so a skill of theirs never shares a key, nor its versions, with
 /// another person's of the same name, which they may not read.
-fn own_key(user: &str, name: &str) -> String {
+pub(crate) fn own_key(user: &str, name: &str) -> String {
     format!("{IMPORTED}{OWN}{}/{name}", crate::auth::norm_id(user))
 }
 /// Most skills one import takes.
