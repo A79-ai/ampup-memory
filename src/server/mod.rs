@@ -1286,10 +1286,13 @@ pub async fn serve_with(
             }
         });
         // Dreaming (`crate::dream`): off unless AMPUP_MEMORY_DREAM_ON names the scopes. Each hour, a scope it names
-        // whose extraction has caught up releases what its dreams rest on that is gone, and once a day
-        // (`AMPUP_MEMORY_DREAM_SECS`), when 200 new facts wait (`AMPUP_MEMORY_DREAM_FACTS`), gets a pass within its budget
-        // of model calls (`AMPUP_MEMORY_DREAM_CALLS`, `AMPUP_MEMORY_DREAM_PARALLEL` at a time). The nightly maintenance window's dream step runs the same step
-        // (`maintenance::dream_step`); the gate is the dreamer's last pass in the ledger, so the two share it.
+        // whose extraction has caught up releases what its dreams rest on that is gone (when memory lost something
+        // since the last release), and gets a pass when none ran since the nightly maintenance window last opened
+        // (`dream::Gate::since`; without a window, `AMPUP_MEMORY_DREAM_SECS`) and an audience has 20 new facts
+        // (`AMPUP_MEMORY_DREAM_FACTS`), within its budget of model calls (`AMPUP_MEMORY_DREAM_CALLS`,
+        // `AMPUP_MEMORY_DREAM_PARALLEL` at a time). The window's dream step (`maintenance::dream_step`) runs that pass
+        // each night; this loop runs one only while the window is closed, when the night had none (a restart, the
+        // window closing before the scope's turn). The gate reads the dreamer's passes in the ledger, so both share it.
         match (
             if crate::dream::internal_scheduler()? {
                 crate::dream::On::from_env()
@@ -1303,7 +1306,8 @@ pub async fn serve_with(
             (Some(on), Some(dx)) => {
                 let gate = crate::dream::Gate::from_env()?;
                 eprintln!(
-                    "dreaming with {} on {on}: a pass at most every {}s once {} new facts wait, {} model calls each",
+                    "dreaming with {} on {on}: a pass a night in the maintenance window (else every {}s) once {} new \
+                     facts wait, {} model calls each",
                     crate::dream::dreamer(&dx),
                     gate.every.as_secs(),
                     gate.facts,
@@ -1339,26 +1343,21 @@ pub async fn serve_with(
                             }
                             // After interactive reads under way, a while at most (`crate::priority`).
                             crate::priority::pause_for_reads().await;
+                            // The nightly window's pass is the fallback's to run only once the window has closed.
+                            let gate = crate::dream::Gate {
+                                window: maintenance::running(),
+                                fallback: true,
+                                ..gate.clone()
+                            };
                             let tick = crate::dream::tick(&store, &scope, &dx, &gate);
                             match crate::log_org::with(scope.org_name(), tick).await {
                                 Ok(r) => {
                                     if r.skipped && r.released == 0 {
                                         walk.settled(&scope);
                                     }
-                                    if !r.skipped || r.released > 0 {
-                                        eprintln!(
-                                            "dreamed over {scope}: {} new facts, {} calls ({} failed, {} left), {} \
-                                             ended, {} linked, {} aliases, {} refused, {} released",
-                                            r.new_facts,
-                                            r.calls,
-                                            r.failed,
-                                            r.left,
-                                            r.ended,
-                                            r.linked,
-                                            r.aliased,
-                                            r.refused,
-                                            r.released
-                                        );
+                                    // A look that did nothing is said only when it was slow.
+                                    if !r.skipped || r.released > 0 || r.duration_ms >= 1000 {
+                                        eprintln!("dreamed over {scope}: {}", r.counts());
                                     }
                                 }
                                 Err(e) => eprintln!("dreaming over {scope} failed: {e:#}"),

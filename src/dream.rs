@@ -16,7 +16,7 @@
 //! cites its record and every episode its names came from, so a forget, retention or retraction of any of them
 //! hides it.
 //!
-//! Code has the last word over what the model says ([`Audience::may_end`], [`may_link`]):
+//! Code has the last word over what the model says ([`Audience::end_veto`], [`link_veto`]):
 //!
 //! - a value of a predicate that holds several at once is never ended: references to other things (a `ref`
 //!   predicate, or a value that is a thing's id, such as `topic.owner`, `deal.champion`, `meeting.attended_by`),
@@ -62,7 +62,8 @@
 //! own.
 //!
 //! A decision stands while what it rests on does. Each pass first releases (re-ACLs to no one) every record whose
-//! facts its audience may no longer read: a source forgotten, aged out or retracted, a writer withdrawn. An ended
+//! facts its audience may no longer read: a source forgotten, aged out or retracted, a writer withdrawn. So does the
+//! server's hourly look once memory lost something since its last release ([`look`]). An ended
 //! fact whose replacement is forgotten is then current again, as it is under a reconcile closure citing a forgotten
 //! episode. It releases too every name today's rules refuse, written before they did (aliases of items, records and
 //! things named by an id, save two records that join the same things): a rule is code, not the prompt, so it holds
@@ -83,9 +84,13 @@
 //! them, and only those: a pass cut off midway (a deploy replacing its pod, the nightly window's timeout) keeps every
 //! batch committed before, and the next pass goes on after them, weighing nothing twice.
 //!
-//! Gated, capped and undoable. The server runs a pass per scope at most once a day (`AMPUP_MEMORY_DREAM_SECS`), over
-//! the audiences with 20 new facts each (`AMPUP_MEMORY_DREAM_FACTS`), each within its own budget of model calls
-//! ([`Budget`]), and only on the scopes `AMPUP_MEMORY_DREAM_ON` names: off by default. Everything a pass commits,
+//! Gated, capped and undoable. The server runs a pass per scope a night, in the nightly maintenance window (once none
+//! has run since the window last opened, [`Gate::since`]: the clock, not the last pass, so it never drifts out; the
+//! hourly look runs it once the window has closed if the night had none; without a window, at most once per
+//! `AMPUP_MEMORY_DREAM_SECS`), over the audiences with 20 new facts each (`AMPUP_MEMORY_DREAM_FACTS`), each within its
+//! own budget of model calls ([`Budget`]), and only on the scopes `AMPUP_MEMORY_DREAM_ON` names: off by default. A
+//! look with nothing to do reads no facts ([`look`]). What the code refused of what the model proposed is counted by
+//! rule ([`Report::refused_by`]). Everything a pass commits,
 //! every batch, is one actor, `dream:<model>@<version>`, and `retract-facts --extractor dream:<model>@<version>`
 //! takes back its endings, links, aliases and records at once. `memstore dream <scope> --dry-run` prints what a pass would do and commits nothing.
 //!
@@ -370,24 +375,57 @@ impl Budget {
     }
 }
 
-/// When the server dreams over a scope it may ([`On`]): at most once per `every`, over each audience with at least
-/// `facts` new facts of its own to weigh (none: no pass).
+/// When the server dreams over a scope it may ([`On`]): once no pass has run since [`Gate::since`], over each
+/// audience with at least `facts` new facts of its own to weigh (none: no pass).
 #[derive(Clone, Debug)]
 pub struct Gate {
     pub every: Duration,
     pub facts: usize,
     pub budget: Budget,
+    /// The nightly maintenance window this server runs (`crate::server::maintenance::running`), which passes keep
+    /// to: a scope is due once no pass has run since the window last opened. None (a scheduled job, a server that
+    /// runs no window): once none has run for `every`.
+    pub window: Option<crate::server::maintenance::Window>,
+    /// The hourly look's gate: no pass while the window is open, which is the night step's to run. It runs one only
+    /// when the night had none (the pod restarted, the window closed before reaching the scope).
+    pub fallback: bool,
 }
+
+const DAY: Duration = Duration::from_secs(86_400);
 
 impl Gate {
     /// `AMPUP_MEMORY_DREAM_SECS` (default a day), `AMPUP_MEMORY_DREAM_FACTS` (an audience's, default 20) and the
-    /// [`Budget`].
+    /// [`Budget`]; no window, which the server's callers set.
     pub fn from_env() -> Result<Self> {
         Ok(Gate {
             every: Duration::from_secs(positive("AMPUP_MEMORY_DREAM_SECS", 86_400)? as u64),
             facts: positive("AMPUP_MEMORY_DREAM_FACTS", 20)?,
             budget: Budget::from_env()?,
+            window: None,
+            fallback: false,
         })
+    }
+
+    /// The pass due at `now` (microseconds) is one since this: the window's most recent opening, where there is a
+    /// window and `every` is a day (`every` past a day: the opening that many days back, so two days is every other
+    /// night), else `every` ago. Anchored on the clock, not on the last pass, which ends a while after it starts: a
+    /// gate of "a day since the last pass" moved the pass an hour or so later each day, out of the window.
+    pub fn since(&self, now: i64) -> i64 {
+        let rolling = now - self.every.as_micros() as i64;
+        let back = self.every.saturating_sub(DAY).as_micros() as i64;
+        self.window
+            .as_ref()
+            .and_then(|w| w.last_opening(chrono::DateTime::from_timestamp_micros(now - back)?))
+            .map_or(rolling, |o| o.timestamp_micros().max(rolling))
+    }
+
+    /// Whether a pass waits at `now` for the night step: the hourly look's, while the window is open.
+    fn held(&self, now: i64) -> bool {
+        self.fallback
+            && self.window.as_ref().is_some_and(|w| {
+                chrono::DateTime::from_timestamp_micros(now)
+                    .is_some_and(|t| w.open_at(t, None).is_some())
+            })
     }
 }
 
@@ -465,8 +503,10 @@ pub struct Report {
     pub clusters: usize,
     pub calls: usize,
     pub failed: usize,
-    /// What the model proposed and the code refused.
+    /// What the model proposed and the code refused, and the same by why ([`Report::refuse`]): a kind (`end`, `same`,
+    /// `alias`) and the rule, such as `end.cap` (the thing's endings this pass) or `same.restates` ([`link_veto`]).
     pub refused: usize,
+    pub refused_by: BTreeMap<&'static str, usize>,
     /// Parts of things and clusters left for the next pass (the budget ran out, or a thing had more pages).
     pub left: usize,
     pub ended: usize,
@@ -488,8 +528,13 @@ pub struct Report {
     pub commits: usize,
     /// Every decision, with its evidence and the model's reason: one JSON object each.
     pub decisions: Vec<Value>,
-    /// The gate held the pass back (the server's [`tick`]): too soon, or too few new facts.
+    /// The gate held the pass back (the server's [`tick`]), and why: `ran` (a pass ran since [`Gate::since`]),
+    /// `window` (the window is open: its night step's to run, [`Gate::held`]) or `few_facts` (no audience has
+    /// enough new facts).
     pub skipped: bool,
+    pub skipped_for: Option<&'static str>,
+    /// How long it took, a skipped look included.
+    pub duration_ms: u64,
 }
 
 /// Who dreams: the model and the version. Its reads are recorded under this id, and it commits as `dream:` and this.
@@ -523,9 +568,10 @@ pub async fn pass_with(
     run(store, scope, ex, budget, dry_run, None, tell).await
 }
 
-/// The server's step for a scope it dreams over (its hourly loop, the nightly maintenance window's dream step):
-/// releases always (no model call), and a pass once `gate.every` has gone by since this dreamer's last pass (its
-/// last commit in the ledger, so restarts and both callers share it) and at least `gate.facts` new facts wait.
+/// The server's step for a scope it dreams over (its hourly loop, the nightly maintenance window's dream step, a
+/// scheduled job): releases when something was taken away since the last (no model call), and a pass once none of
+/// this dreamer's has run since [`Gate::since`] (its commits in the ledger, so restarts and every caller share it)
+/// and at least `gate.facts` new facts wait. A look with neither to do reads no facts and takes no lock ([`look`]).
 pub async fn tick(store: &Store, scope: &Scope, ex: &Extractor, gate: &Gate) -> Result<Report> {
     run(
         store,
@@ -543,15 +589,23 @@ impl Report {
     /// What a pass did as counts alone, for a log line: no decision, so no text of the memory.
     pub fn counts(&self) -> Value {
         json!({
-            "result": if self.skipped { "skipped" } else { "done" },
+            "result": if self.skipped { "skipped" } else { "done" }, "skipped_for": self.skipped_for,
             "dreamer": self.dreamer, "new_facts": self.new_facts, "audiences": self.audiences.len(),
             "things": self.things, "clusters": self.clusters,
             "calls": self.calls, "failed": self.failed, "left": self.left, "ended": self.ended,
             "checked": self.checked, "gated": self.gated, "unchecked": self.unchecked,
             "linked": self.linked, "aliased": self.aliased, "waiting": self.waiting, "refused": self.refused,
-            "released": self.released,
-            "recorded": self.recorded, "commits": self.commits,
+            "refused_by": self.refused_by, "released": self.released,
+            "recorded": self.recorded, "commits": self.commits, "duration_ms": self.duration_ms,
         })
+    }
+
+    /// `n` proposals the code refused, and why: a short key that stays the same from one version to the next.
+    fn refuse(&mut self, why: &'static str, n: usize) {
+        if n > 0 {
+            self.refused += n;
+            *self.refused_by.entry(why).or_default() += n;
+        }
     }
 }
 
@@ -1402,6 +1456,114 @@ async fn marks(store: &Store, scope: &Scope, actor: &str, v: &View) -> Result<Ma
     Ok(m)
 }
 
+/// What this process knows of a scope's dream between two gated looks, per scope and dreamer: what lets a look with
+/// nothing to do read no facts ([`look`]). Lost with the process, so a server's first look reads them.
+#[derive(Clone, Debug, Default)]
+struct Known {
+    /// The newest commit of a pass of this dreamer the ledger showed, or this process made.
+    passed: Option<i64>,
+    /// The removals mark ([`crate::Vis::removals`]) of the state a release found nothing to release in, and when.
+    released: Option<(u64, Instant)>,
+    /// The scope's version ([`Store::scope_versions`]: its ledger rows and the newest's time) when a pass found no
+    /// audience with enough new facts: none can have more until something is committed there.
+    quiet: Option<(u64, i64)>,
+}
+
+static KNOWN: std::sync::LazyLock<std::sync::Mutex<HashMap<String, Known>>> =
+    std::sync::LazyLock::new(Default::default);
+
+fn known(scope: &Scope, actor: &str) -> String {
+    format!("{scope}\n{actor}")
+}
+
+fn knowing(scope: &Scope, actor: &str, f: impl FnOnce(&mut Known)) {
+    f(KNOWN
+        .lock()
+        .unwrap()
+        .entry(known(scope, actor))
+        .or_default())
+}
+
+/// The longest a release waits whatever the removals mark says: what it checks that no loss moves (a version a newer
+/// one replaced, readable by everyone who read it; a name today's rules refuse once facts were added) is let go
+/// within a day even where no pass runs.
+const RELEASE_EVERY: Duration = DAY;
+
+/// A gated look at a scope, from what is cheap to read (its visibility state, as the store holds it; the ledger as
+/// held; [`Known`]): whether a pass is due, and whether a release is.
+///
+/// A pass is due once no commit of this dreamer's is at or after [`Gate::since`], the gate doesn't hold it for the
+/// night step ([`Gate::held`]), and the last pass that found too few new facts didn't find so at this version.
+///
+/// A release is due once something may have been taken from under a record: memory lost something since the last
+/// release found nothing to release, which the state's removals mark says (an episode or fact retracted, forgotten or
+/// aged out, an ACL narrowed, a commit withdrawn, the retention or schema changed: it moves on every loss and on
+/// nothing else, and on a state built with none before it to compare with, as after a start), or [`RELEASE_EVERY`]
+/// went by. So a look releases whenever the hourly look always did, but reads the facts only when it may find one.
+struct Look {
+    /// Why no pass is due, if none is ([`Report::skipped_for`]).
+    not_due: Option<&'static str>,
+    release: bool,
+    version: Option<(u64, i64)>,
+}
+
+async fn look(store: &Store, scope: &Scope, actor: &str, gate: &Gate) -> Result<Look> {
+    let vis = store.visibility(scope, MAIN).await?;
+    let now = now_micros();
+    let since = gate.since(now);
+    let mut k = KNOWN
+        .lock()
+        .unwrap()
+        .get(&known(scope, actor))
+        .cloned()
+        .unwrap_or_default();
+    if !k.passed.is_some_and(|t| t >= since) {
+        let passes: HashSet<&str> = vis
+            .actors
+            .iter()
+            .filter(|(_, a)| **a == actor)
+            .map(|(c, _)| c.as_str())
+            .collect();
+        if !passes.is_empty() {
+            // The held ledger may lag the state: one missing a pass's commit is read again as it is now, so a pass
+            // that ran is never taken for one still due.
+            let mut rows = store.ledger_rows_held(scope).await?;
+            let held: HashSet<&str> = rows.iter().map(|(c, _, _, _)| c.as_str()).collect();
+            if !passes.iter().all(|c| held.contains(c)) {
+                rows = store.ledger_rows(scope).await?;
+            }
+            let newest = rows
+                .into_iter()
+                .filter(|(c, _, _, _)| passes.contains(c.as_str()))
+                .map(|(_, _, _, t)| t)
+                .max();
+            k.passed = k.passed.max(newest);
+            knowing(scope, actor, |n| n.passed = k.passed);
+        }
+    }
+    let version = store
+        .scope_versions()
+        .await?
+        .get(&scope.namespace())
+        .copied();
+    let not_due = if k.passed.is_some_and(|t| t >= since) {
+        Some("ran")
+    } else if gate.held(now) {
+        Some("window")
+    } else if k.quiet.is_some() && k.quiet == version {
+        Some("few_facts")
+    } else {
+        None
+    };
+    Ok(Look {
+        not_due,
+        release: k
+            .released
+            .is_none_or(|(r, at)| r != vis.removals || at.elapsed() >= RELEASE_EVERY),
+        version,
+    })
+}
+
 async fn run(
     store: &Store,
     scope: &Scope,
@@ -1411,11 +1573,31 @@ async fn run(
     gate: Option<&Gate>,
     tell: &mut (dyn FnMut(&Value) + Send),
 ) -> Result<Report> {
-    if dry_run {
-        return run_inner(store, scope, ex, budget, dry_run, gate, tell).await;
-    }
-    let report = run_locked(store, scope, ex, budget, gate, tell).await?;
-    if !report.skipped {
+    let started = Instant::now();
+    let mut report = if dry_run {
+        run_inner(store, scope, ex, budget, dry_run, gate, tell).await?
+    } else {
+        // A look with nothing to do takes no lock: the gate is looked at again under it.
+        let actor = format!("{SOURCE}{}", dreamer(ex));
+        match gate {
+            Some(g) => match look(store, scope, &actor, g).await? {
+                Look {
+                    not_due: Some(why),
+                    release: false,
+                    ..
+                } => Report {
+                    dreamer: actor,
+                    skipped: true,
+                    skipped_for: Some(why),
+                    ..Report::default()
+                },
+                _ => run_locked(store, scope, ex, budget, gate, tell).await?,
+            },
+            None => run_locked(store, scope, ex, budget, gate, tell).await?,
+        }
+    };
+    report.duration_ms = started.elapsed().as_millis() as u64;
+    if !dry_run && !report.skipped {
         LAST.lock()
             .unwrap()
             .insert(scope.to_string(), (now_micros(), report.counts()));
@@ -1457,15 +1639,26 @@ async fn run_inner(
 ) -> Result<Report> {
     let reader = dreamer(ex);
     let actor = format!("{SOURCE}{reader}");
-    // A dry run writes nothing at all, not even a missing table.
-    if !dry_run {
-        store.ensure_scope(scope).await?;
-    }
     let mut report = Report {
         dreamer: actor.clone(),
         dry_run,
         ..Report::default()
     };
+    // The gate again, under the scope's lock: a pass another caller ran while this one waited for it counts.
+    let look = match gate {
+        Some(g) => Some(look(store, scope, &actor, g).await?),
+        None => None,
+    };
+    let not_due = look.as_ref().and_then(|l| l.not_due);
+    if not_due.is_some() && look.as_ref().is_some_and(|l| !l.release) {
+        report.skipped = true;
+        report.skipped_for = not_due;
+        return Ok(report);
+    }
+    // A dry run writes nothing at all, not even a missing table.
+    if !dry_run {
+        store.ensure_scope(scope).await?;
+    }
     let mut v = view(store, scope).await?;
     let schema = store.schema(scope, MAIN).await?;
     if release(
@@ -1478,27 +1671,29 @@ async fn run_inner(
         &mut report,
     )
     .await?
-        && !dry_run
     {
-        // The old view goes before the new one is built: never both at once.
-        drop(v);
-        v = view(store, scope).await?;
+        if !dry_run {
+            // The old view goes before the new one is built: never both at once.
+            drop(v);
+            v = view(store, scope).await?;
+        }
+    } else if !dry_run {
+        // Nothing to release as of this state: the next look releases once memory loses something past it.
+        let mark = v.vis.removals;
+        knowing(scope, &actor, |k| k.released = Some((mark, Instant::now())));
     }
     for d in &report.decisions {
         tell(d);
+    }
+    if not_due.is_some() {
+        report.skipped = true;
+        report.skipped_for = not_due;
+        return Ok(report);
     }
     let ledger = store.ledger_rows(scope).await?;
     let marks = marks(store, scope, &actor, &v).await?;
     let committed_at: HashMap<&str, i64> =
         ledger.iter().map(|(c, _, _, t)| (c.as_str(), *t)).collect();
-    let last = v
-        .vis
-        .actors
-        .iter()
-        .filter(|(_, a)| **a == actor)
-        .filter_map(|(c, _)| committed_at.get(c.as_str()))
-        .max()
-        .copied();
     // When each fact was committed (its newest commit). A fact committed after a part was last weighed is new to it.
     let mut at: HashMap<&str, i64> = HashMap::new();
     for (c, f) in &v.facts {
@@ -1642,10 +1837,12 @@ async fn run_inner(
             held.len()
         );
     }
-    if let Some(g) = gate
-        && (last.is_some_and(|t| now_micros() - t < g.every.as_micros() as i64) || plans.is_empty())
-    {
+    if gate.is_some() && plans.is_empty() {
+        // Not before something is committed here: until then no audience can have more.
+        let version = look.and_then(|l| l.version);
+        knowing(scope, &actor, |k| k.quiet = version);
         report.skipped = true;
+        report.skipped_for = Some("few_facts");
         return Ok(report);
     }
 
@@ -1696,6 +1893,12 @@ async fn run_inner(
     }
     // What the batches before left.
     writes.commit(&mut report).await?;
+    if !dry_run && report.commits > 0 {
+        knowing(scope, &actor, |k| {
+            k.passed = k.passed.max(Some(now_micros()));
+            k.quiet = None;
+        });
+    }
     Ok(report)
 }
 
@@ -2034,30 +2237,44 @@ impl Audience<'_> {
             .is_some_and(|p| p.list)
     }
 
-    /// Whether code lets `by` end `old`, whatever the model said: one thing, a strictly newer fact that has become
-    /// true by the pass (the closure is dated at it, so never in the future), another value (not one restating the
-    /// other, every word of the shorter in the longer: that is the same thing said twice), values of one kind where
-    /// the schema types both, neither a value kept with others at once (a reference, a predicate named for people in
-    /// a role, or one the schema marks a list), an older fact that isn't a record of something that happened, and
-    /// not an agent's fact ending one something observed or stated.
-    fn may_end(&self, old: &Fact, by: &Fact) -> bool {
+    /// Why code doesn't let `by` end `old`, whatever the model said ([`Report::refuse`]'s key), if it does not: it
+    /// lets it for one thing, a strictly newer fact that has become true by the pass (the closure is dated at it, so
+    /// never in the future), another value (not one restating the other, every word of the shorter in the longer: that
+    /// is the same thing said twice), values of one kind where the schema types both, neither a value kept with others
+    /// at once (a reference, a predicate named for people in a role, or one the schema marks a list), an older fact
+    /// that isn't a record of something that happened, and not an agent's fact ending one something observed or
+    /// stated.
+    fn end_veto(&self, old: &Fact, by: &Fact) -> Option<&'static str> {
         let vis = &self.v.vis;
         // A value a person's live decision approved is theirs to change: only another approved one ends it. And a
         // fact only an agent wrote ends only another agent's ([`crate::origin::may_end`]).
-        (!vis.approved_at(old, self.now) || vis.approved_at(by, self.now))
-            && vis
-                .fact_origin(by)
-                .is_none_or(|o| crate::origin::may_end(o, vis.fact_origin(old)))
-            && self.settles(old, by)
-            && by.valid_from > old.valid_from
-            && by.valid_from <= self.now
-            && squash(&old.value) != squash(&by.value)
-            && !says_again(&old.value, &by.value)
-            && same_kind(self.schema, old, by)
-            && !is_event(&old.predicate)
-            && ![old, by]
-                .iter()
-                .any(|f| self.refers(f) || is_role(&f.predicate) || self.listed(f))
+        if vis.approved_at(old, self.now) && !vis.approved_at(by, self.now) {
+            Some("end.approved")
+        } else if !vis
+            .fact_origin(by)
+            .is_none_or(|o| crate::origin::may_end(o, vis.fact_origin(old)))
+        {
+            Some("end.origin")
+        } else if !self.settles(old, by) {
+            Some("end.disputed")
+        } else if by.valid_from <= old.valid_from {
+            Some("end.not_newer")
+        } else if by.valid_from > self.now {
+            Some("end.future")
+        } else if squash(&old.value) == squash(&by.value) || says_again(&old.value, &by.value) {
+            Some("end.restates")
+        } else if !same_kind(self.schema, old, by) {
+            Some("end.kind")
+        } else if is_event(&old.predicate) {
+            Some("end.event")
+        } else if [old, by]
+            .iter()
+            .any(|f| self.refers(f) || is_role(&f.predicate) || self.listed(f))
+        {
+            Some("end.many_valued")
+        } else {
+            None
+        }
     }
 
     /// Whether `by` may end `old` as far as recorded conflicts go ([`crate::conflicts`]): two facts recorded in
@@ -2103,32 +2320,37 @@ fn same_kind(schema: Option<&crate::query::schema::Schema>, a: &Fact, b: &Fact) 
     }
 }
 
-/// Whether code lets two facts be linked as saying the same thing, whatever the model said: values of one kind and
-/// of no two different times (each states a date, month or year, and not the same); a step only with a step that
-/// restates it (never the decision, issue or claim it acts on, which would hide who does the work, nor the step
-/// before or after it); a person in a role only with a restatement of them (never another person); and facts of
-/// two predicates only when one restates the other.
-fn may_link(schema: Option<&crate::query::schema::Schema>, keep: &Fact, dup: &Fact) -> bool {
+/// Why code doesn't let two facts be linked as saying the same thing, whatever the model said ([`Report::refuse`]'s
+/// key), if it does not. It lets values of one kind and of no two different times (each states a date, month or
+/// year, and not the same); a step only with a step that restates it (never the decision, issue or claim it acts on,
+/// which would hide who does the work, nor the step before or after it); a person in a role only with a restatement
+/// of them (never another person); and facts of two predicates only when one restates the other.
+fn link_veto(
+    schema: Option<&crate::query::schema::Schema>,
+    keep: &Fact,
+    dup: &Fact,
+) -> Option<&'static str> {
     if !same_kind(schema, keep, dup) {
-        return false;
+        return Some("same.kind");
     }
     use crate::search::when::stated;
     if let (Some(a), Some(b)) = (stated(&keep.value), stated(&dup.value))
         && (a.from, a.to) != (b.from, b.to)
     {
-        return false;
+        return Some("same.times");
     }
     let step = is_step(&keep.predicate);
     if step != is_step(&dup.predicate) {
-        return false;
+        return Some("same.step");
     }
     let r = restates(&keep.value, &dup.value);
     // A step, or a person in a role, is the same only as one restating it: another is another step or person.
     if step || is_role(&keep.predicate) || is_role(&dup.predicate) {
-        return r >= STEP_RESTATES;
+        return (r < STEP_RESTATES).then_some("same.restates");
     }
-    predicate_words(&keep.predicate) == predicate_words(&dup.predicate)
-        || r >= OTHER_PREDICATE_RESTATES
+    (predicate_words(&keep.predicate) != predicate_words(&dup.predicate)
+        && r < OTHER_PREDICATE_RESTATES)
+        .then_some("same.predicate")
 }
 
 /// A part of a thing: its hash, its facts, when it was last weighed (if ever), and its facts new since.
@@ -2458,25 +2680,31 @@ async fn run_sweep<'a>(
         let mut capped: HashSet<usize> = HashSet::new();
         for (i, e) in ends.iter().copied().enumerate() {
             let (Some((ta, old)), Some((tb, by))) = (pick(&e["old"]), pick(&e["by"])) else {
-                report.refused += 1;
+                report.refuse("end.handle", 1);
                 continue;
             };
-            // Code's rules, whatever the model said ([`Audience::may_end`]), neither already ended here, and a few
+            // Code's rules, whatever the model said ([`Audience::end_veto`]), neither already ended here, and a few
             // per thing.
             let key = format!("{ENDS}{}/{}", old.fact_id, by.fact_id);
-            if call[ta].thing != call[tb].thing
-                || writes.ended.contains(&old.fact_id)
-                || writes.ended.contains(&by.fact_id)
-                || !cx.may_end(old, by)
-                || writes.blocked.contains(&key)
-            {
-                report.refused += 1;
+            let veto = if call[ta].thing != call[tb].thing {
+                Some("end.other_thing")
+            } else if writes.ended.contains(&old.fact_id) || writes.ended.contains(&by.fact_id) {
+                Some("end.ended")
+            } else if let Some(why) = cx.end_veto(old, by) {
+                Some(why)
+            } else if writes.blocked.contains(&key) {
+                Some("end.blocked")
+            } else {
+                None
+            };
+            if let Some(why) = veto {
+                report.refuse(why, 1);
                 continue;
             }
             let n = writes.ends_of.entry(call[ta].thing.clone()).or_default();
             if *n >= ENDS_PER_THING {
                 capped.insert(ta);
-                report.refused += 1;
+                report.refuse("end.cap", 1);
                 continue;
             }
             *n += 1;
@@ -2526,26 +2754,29 @@ async fn run_sweep<'a>(
         }
         for s in reply["same"].as_array().into_iter().flatten() {
             let (Some((ta, keep)), Some((tb, dup))) = (pick(&s["keep"]), pick(&s["dup"])) else {
-                report.refused += 1;
+                report.refuse("same.handle", 1);
                 continue;
             };
             let group = |f: &Fact| linked.get(&f.fact_id);
             let key = format!("{DREAM_SAME}{}/{}", keep.fact_id, dup.fact_id);
             let turned = format!("{DREAM_SAME}{}/{}", dup.fact_id, keep.fact_id);
-            if writes.blocked.contains(&key) || writes.blocked.contains(&turned) {
-                report.refused += 1;
-                continue;
-            }
-            if call[ta].thing != call[tb].thing
-                || keep.fact_id == dup.fact_id
-                || writes.ended.contains(&keep.fact_id)
-                || writes.ended.contains(&dup.fact_id)
-                || writes.dups.contains(&dup.fact_id)
-                || writes.dups.contains(&keep.fact_id)
-                || cx.disputes(keep, dup)
-                || !may_link(cx.schema, keep, dup)
-            {
-                report.refused += 1;
+            let veto = if writes.blocked.contains(&key) || writes.blocked.contains(&turned) {
+                Some("same.blocked")
+            } else if call[ta].thing != call[tb].thing {
+                Some("same.other_thing")
+            } else if keep.fact_id == dup.fact_id {
+                Some("same.itself")
+            } else if writes.ended.contains(&keep.fact_id) || writes.ended.contains(&dup.fact_id) {
+                Some("same.ended")
+            } else if writes.dups.contains(&dup.fact_id) || writes.dups.contains(&keep.fact_id) {
+                Some("same.linked")
+            } else if cx.disputes(keep, dup) {
+                Some("same.disputed")
+            } else {
+                link_veto(cx.schema, keep, dup)
+            };
+            if let Some(why) = veto {
+                report.refuse(why, 1);
                 continue;
             }
             // Already one: the same value (search folds those) or already linked.
@@ -2900,7 +3131,7 @@ async fn run_names<'a>(
             members.dedup();
             // Code's rules: one cluster, two names or more, the main among them.
             let Some((mc, mut main)) = main else {
-                report.refused += 1;
+                report.refuse("alias.handle", 1);
                 continue;
             };
             if members.len() < 2
@@ -2908,7 +3139,7 @@ async fn run_names<'a>(
                 || !members.contains(&main)
                 || picked.iter().any(|(c, _)| *c != mc)
             {
-                report.refused += 1;
+                report.refuse("alias.group", 1);
                 continue;
             }
             // A name this pass already put in a group joins this one to it, under that group's main: two
@@ -2927,7 +3158,7 @@ async fn run_names<'a>(
                     }
                 }
                 _ => {
-                    report.refused += 1;
+                    report.refuse("alias.two_groups", 1);
                     continue;
                 }
             }
@@ -2935,6 +3166,8 @@ async fn run_names<'a>(
             // and as one thing's alias it would draw every later group it is in into that thing.
             let proposed = members.len();
             members.retain(|j| *j == main || !generic.contains(j));
+            report.refuse("alias.generic", proposed - members.len());
+            let proposed = members.len();
             // Two records join one only where they join the same things (whatever the model grouped them with).
             if let Some(words) = edges.get(&all[main].ty) {
                 let none = Joins::new();
@@ -2943,7 +3176,7 @@ async fn run_names<'a>(
                     *j == main || joins_same(all[main].id, of(main), all[*j].id, of(*j), words)
                 });
             }
-            report.refused += proposed - members.len();
+            report.refuse("alias.joins", proposed - members.len());
             if members.len() < 2 {
                 continue;
             }
@@ -2987,7 +3220,7 @@ async fn run_names<'a>(
                 // A name a person undid or dismissed for this thing, or one waiting for them, isn't given again.
                 let block = name_block(c.id, &m.name);
                 if writes.blocked.contains(&block) {
-                    report.refused += 1;
+                    report.refuse("alias.blocked", 1);
                     continue;
                 }
                 // Two of its names that read the same (two records each called "acme co webapp") give that name
@@ -3002,7 +3235,7 @@ async fn run_names<'a>(
                 if let Some(s) = cx.schema
                     && s.normalize(&mut f.clone()).is_err()
                 {
-                    report.refused += 1;
+                    report.refuse("alias.schema", 1);
                     continue;
                 }
                 let key = format!("{ALIASES}{}", f.fact_id);
