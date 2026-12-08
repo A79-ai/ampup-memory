@@ -13,10 +13,14 @@ type Entry = (String, &'static str, Instant);
 static NOW: LazyLock<Mutex<HashMap<u64, Entry>>> = LazyLock::new(Default::default);
 /// What stopped running lately, newest last, at most [`ENDED_KEPT`]: what it was, how long it ran, and when it
 /// stopped. A memory jump is noticed up to a quarter second after it, and what took the memory may have just ended
-/// (a commit that landed, a round that finished), so its line names those too ([`ended`]).
+/// (a commit that landed, a round that finished), so its line names those too ([`ended`]). Only what ran at least
+/// [`ENDED_MIN`]: the many quick ones (a warm table's reload, a round with nothing to do) would push out the one
+/// that took the memory.
 static ENDED: Mutex<VecDeque<(String, Duration, Instant)>> = Mutex::new(VecDeque::new());
 /// The most ended things kept: a fixed few, for the memory jump's line alone.
 const ENDED_KEPT: usize = 32;
+/// The shortest run kept among the ended ones.
+const ENDED_MIN: Duration = Duration::from_millis(100);
 
 tokio::task_local! {
     /// The running thing a task's [`crate::phases::mark`]s belong to ([`within`]).
@@ -120,21 +124,25 @@ impl Drop for Running {
 
 /// Keeps `e`, which just stopped running (or moved on to its next step), among the last [`ENDED_KEPT`].
 fn note_ended((what, _, at): Entry) {
+    let ran = at.elapsed();
+    if ran < ENDED_MIN {
+        return;
+    }
     let mut ended = ENDED.lock().unwrap();
     if ended.len() >= ENDED_KEPT {
         ended.pop_front();
     }
-    ended.push_back((what, at.elapsed(), Instant::now()));
+    ended.push_back((what, ran, Instant::now()));
 }
 
-/// What stopped running within `within`, the latest first, as `what (ran 8.1 s, 0.9 s ago)`, at most `most`.
+/// What stopped running within `within`, the longest run first, as `what (ran 8.1 s, 0.9 s ago)`, at most `most`.
 fn ended(within: Duration, most: usize) -> String {
     let ended = ENDED.lock().unwrap();
-    let recent: Vec<_> = ended
+    let mut recent: Vec<_> = ended
         .iter()
-        .rev()
         .filter(|(_, _, at)| at.elapsed() <= within)
         .collect();
+    recent.sort_by_key(|(_, ran, _)| std::cmp::Reverse(*ran));
     let mut out: Vec<String> = recent
         .iter()
         .take(most)
