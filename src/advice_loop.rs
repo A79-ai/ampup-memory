@@ -16,7 +16,10 @@
 //!    (`crate::advice::team_ratified`). Ended sessions are judged the same way, as they end (`crate::sessions::judge`).
 //! 2. **Learn.** Once at least `AMPUP_MEMORY_ADVICE_MIN_NEW` (default 10) rewarded runs aren't in the advice map
 //!    yet, [`crate::advice::learn`] runs, for the audience the map was last learned for (everyone, `*`, at
-//!    first): an admin's narrower audience is never widened by the timer.
+//!    first): an admin's narrower audience is never widened by the timer. A learn commits its work as it goes, and a
+//!    learn that stopped part way (a restart) is picked up at the next round however few runs are new
+//!    (`crate::advice`'s `Progress`). A run the sort model refused is set aside, not a failed learn, and once parked it
+//!    no longer counts as new.
 //!
 //! Where a scope asks for a person's own advice sooner (`advice_personal_runs`), the server's session sweep also
 //! learns it once a session or run of theirs is rewarded ([`personal_soon`]), at most once per person every
@@ -71,6 +74,9 @@ const JUDGE_REASON: usize = 400;
 const PARALLEL: usize = 4;
 /// A situation gets a note once this many of its runs went wrong, as the admin op's default.
 const MIN_WRONG: usize = 2;
+/// What [`round`]'s `tried` holds, beside run ids, once picking up a learn that stopped part way failed there: it isn't
+/// picked up again for that alone. No run id starts with a NUL.
+const RESUMED: &str = "\0resumed";
 
 const JUDGE_PROMPT: &str = "You review one run of an organization's agent: the task it was given, what it \
 did (the end of its trace) and what it answered. Nobody has said whether it went right. Decide whether the run \
@@ -495,7 +501,7 @@ pub async fn learn_all(
     let learned = async {
         loop {
             read_fresh(store, scope);
-            let (before, _) = unsorted(store, scope).await?;
+            let (before, _, _) = unsorted(store, scope).await?;
             seen.extend(before);
             // A later pass sorts what came in meanwhile, and updates the notes the passes before it wrote with it.
             let p = pass.take().unwrap_or_else(|| Pass {
@@ -508,7 +514,7 @@ pub async fn learn_all(
             });
             done.push(crate::advice::learn_with(store, scope, cx, acl, min_wrong, &p).await?);
             read_fresh(store, scope);
-            let (after, _) = unsorted(store, scope).await?;
+            let (after, _, _) = unsorted(store, scope).await?;
             let arrived = after.iter().filter(|id| !seen.contains(*id)).count();
             if arrived == 0 {
                 return anyhow::Ok(0);
@@ -561,6 +567,11 @@ pub async fn status(store: &Store, scope: &Scope, writer: bool) -> Result<Value>
     let sorted = rewarded
         .iter()
         .filter(|id| sorted_ids.contains(id.as_str()))
+        .count();
+    let handled = crate::advice::handled_ids(&map);
+    let waiting = rewarded
+        .iter()
+        .filter(|id| !handled.contains(id.as_str()))
         .count();
     let situations: usize = map["categories"]
         .as_object()
@@ -653,9 +664,11 @@ pub async fn status(store: &Store, scope: &Scope, writer: bool) -> Result<Value>
         "runs": {
             "rewarded": rewarded.len(),
             "sorted": sorted,
-            "waiting": rewarded.len() - sorted,
+            "waiting": waiting,
+            "parked": crate::advice::parked_runs(&map),
             "set_apart": apart,
         },
+        "unfinished": crate::advice::unfinished(&map),
         "situations": situations,
         "notes": count("notes"),
         "held": count("held"),
@@ -778,11 +791,15 @@ pub async fn round(
         let max = env_secs("AMPUP_MEMORY_ADVICE_JUDGE_MAX", 50) as usize;
         done.judged = judge(store, scope, jx, after, max).await?;
     }
-    let (new, audience) = unsorted(store, scope).await?;
+    let (new, audience, unfinished) = unsorted(store, scope).await?;
     let fresh = new.iter().filter(|id| !tried.contains(*id)).count();
     done.new = new.len();
     let min = env_secs("AMPUP_MEMORY_ADVICE_MIN_NEW", 10).max(1) as usize;
-    if fresh >= min {
+    // A learn that committed part of its work and stopped (a restart) is picked up at once, however few runs are new
+    // (the map's `unfinished`); once it failed here for a reason other than the API being down, not again until
+    // enough are.
+    let resume = unfinished && !tried.contains(RESUMED);
+    if fresh >= min || resume {
         let acl = if audience.is_empty() {
             vec!["*".to_string()]
         } else {
@@ -804,6 +821,7 @@ pub async fn round(
                 .await;
                 done.learned = Some(l);
                 tried.extend(new);
+                tried.remove(RESUMED);
             }
             Err(e) => {
                 failed(store, scope, "timer", &e).await;
@@ -811,6 +829,7 @@ pub async fn round(
                 done.down = e.downcast_ref::<Refused>().is_none();
                 if !done.down {
                     tried.extend(new);
+                    tried.insert(RESUMED.to_string());
                 }
                 done.failed = Some(format!("{e:#}"));
             }
@@ -999,7 +1018,7 @@ async fn new_runs(
         Some(b) => serde_json::from_slice(&b).unwrap_or_default(),
         None => Value::Null,
     };
-    let sorted = crate::advice::assigned_ids(map["assign"].as_object());
+    let sorted = crate::advice::handled_ids(&map);
     Ok(runs
         .iter()
         .filter(|(id, _)| !sorted.contains(id.as_str()))
@@ -1117,16 +1136,17 @@ async fn personal(
 }
 
 /// The scope's rewarded runs (and rated answers, which advice learns from too) that the team's advice map doesn't
-/// hold yet, and the audience the map was learned for (none before the first learn). Only what a learn sorts
+/// hold yet (nor parked), the audience the map was learned for (none before the first learn), and whether a learn
+/// stopped part way (the map's `unfinished`). Only what a learn sorts
 /// ([`crate::advice::sorts`]): counted as new, one it never sorts would start a learn every round that sorts nothing.
-async fn unsorted(store: &Store, scope: &Scope) -> Result<(Vec<String>, Vec<String>)> {
+async fn unsorted(store: &Store, scope: &Scope) -> Result<(Vec<String>, Vec<String>, bool)> {
     let (rewarded, _) = rewarded_runs(store, scope).await?;
     let session = store.pin(scope, MAIN).await?;
     let map: Value = match session.engine_document(store, MAP).await? {
         Some(b) => serde_json::from_slice(&b).unwrap_or_default(),
         None => Value::Null,
     };
-    let sorted = crate::advice::assigned_ids(map["assign"].as_object());
+    let sorted = crate::advice::handled_ids(&map);
     let new = rewarded
         .into_iter()
         .filter(|id| !sorted.contains(id.as_str()))
@@ -1138,7 +1158,7 @@ async fn unsorted(store: &Store, scope: &Scope) -> Result<(Vec<String>, Vec<Stri
         .filter_map(Value::as_str)
         .map(String::from)
         .collect();
-    Ok((new, audience))
+    Ok((new, audience, crate::advice::unfinished(&map)))
 }
 
 /// The ids of the scope's runs (and rated answers) a team learn sorts ([`crate::advice::sorts`]), and how many more

@@ -705,7 +705,8 @@ Say only what the trace shows. Name no person, and copy no secret, token, passwo
 /// while the server runs, whatever the model-call cache keeps ([`crate::extract::cache`]). Kept in memory, not in the
 /// store, so no reader can list or search one: a reflection is as private as the trace it was read from. Where an
 /// operator keeps a training log or a model-call cache, the call is kept there as every model call is, the log's
-/// record marked with its run and removed with it.
+/// record marked with its run and removed with it; that record backs this memo across restarts: a reflection asked
+/// again for the same prompt is read back from the log ([`train_log::Ctx::replays`]), not paid for again.
 static REFLECTED: std::sync::LazyLock<std::sync::Mutex<HashMap<String, String>>> =
     std::sync::LazyLock::new(Default::default);
 
@@ -794,6 +795,103 @@ struct Map {
     /// own record ([`Map::written`]).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     edits: BTreeMap<String, Vec<NoteEdit>>,
+    /// Runs the sort model refused (a content filter, a reply with no JSON: [`Refused`]), by id ([`sort`]): set aside
+    /// so they never fail the learn, tried again apart at later learns and alone after a second refusal, and parked
+    /// once refused again alone. A parked run is sorted again only by a resort ([`relearn`]).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    refused: BTreeMap<String, SortRefused>,
+    /// Notes the advisor model refused, by key, while what they are written from is the same ([`Map::notes`]'s hash):
+    /// one refused [`NOTE_TRIES`] times for the same runs is parked until its runs change.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    refused_notes: BTreeMap<String, NoteRefused>,
+    /// A learn that committed some of its work and hasn't finished ([`Progress`]): the timer learns again at its next
+    /// round whatever is new, and the learn picks up where this one stopped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    unfinished: Option<Unfinished>,
+}
+
+/// A run the sort refused ([`Map::refused`]).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct SortRefused {
+    /// Refusals so far: after one the run is sorted in a batch of refused runs only, after two alone.
+    tries: usize,
+    /// The last refusal (µs).
+    at: i64,
+    /// Why it was parked: refused alone. Not sorted again until a resort.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    parked: Option<String>,
+}
+
+/// A note the advisor model refused ([`Map::refused_notes`]).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct NoteRefused {
+    /// What it was to be written from ([`note_hash`]): another starts the count again.
+    hash: String,
+    tries: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    parked: Option<String>,
+}
+
+/// A learn under way whose progress is committed ([`Map::unfinished`]).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct Unfinished {
+    /// When the first learn of it began (µs): a note written since was written by it.
+    since: i64,
+    /// Whether it learns from a new map ([`relearn`]): resumed, the map isn't made new again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    resort: bool,
+}
+
+/// How many times a note may be refused for the same runs before it is parked ([`Map::refused_notes`]).
+const NOTE_TRIES: usize = 3;
+/// Sort batches refused one after another, with none answered between, that stop the learn: so many is the prompt's
+/// or the model's fault, not one run's, and none of their runs is set aside for it.
+const SORT_REFUSED_IN_A_ROW: usize = 4;
+
+/// Where a learn commits its work as each step finishes: each sort batch, then what comes before the notes' model calls
+/// (merges, links, trials settled), and each note as it is written. A learn stopped part way (a restart) leaves the map saying so ([`Map::unfinished`]); the next learn
+/// reads it back and skips what was done: sorted runs aren't sorted again, a note written from the same runs isn't
+/// written again, and links made from the same situations aren't made again.
+struct Progress<'a> {
+    store: &'a Store,
+    scope: &'a Scope,
+    space: &'a Space,
+    acl: &'a [String],
+    since: i64,
+    resort: bool,
+}
+
+impl Progress<'_> {
+    /// Commits `map`, marked unfinished, with `docs` (notes written). Nothing for a person no longer here
+    /// ([`owner_gone`]): the learn writes them nothing after that.
+    async fn save(&self, map: &mut Map, mut docs: Vec<Episode>) -> Result<()> {
+        if owner_gone(self.store, self.scope, self.space).await? {
+            return Ok(());
+        }
+        map.unfinished.get_or_insert(Unfinished {
+            since: self.since,
+            resort: self.resort,
+        });
+        let entries: Vec<&str> = self.acl.iter().map(String::as_str).collect();
+        docs.push(
+            Episode::sourced(
+                &self.space.source,
+                &serde_json::to_vec_pretty(&*map)?,
+                &entries,
+            )
+            .version_of(&self.space.map())
+            // A version on the way to the learn's last, which is indexed as it always was: none is searched for.
+            .without_text_index(),
+        );
+        let held = self.store.held_but_time(self.scope, &docs).await?;
+        docs.retain(|d| !held.contains(&d.episode_id));
+        if !docs.is_empty() {
+            self.store
+                .commit(self.scope, "advice:learn", &docs, &[])
+                .await?;
+        }
+        Ok(())
+    }
 }
 
 /// One change a person made to a note by hand ([`write_note`]).
@@ -1353,6 +1451,12 @@ pub struct Learned {
     pub waiting: usize,
     /// Notes the advisor model refused or answered without the sections.
     pub dropped: usize,
+    /// Runs set aside because the sort model refused their batch ([`sort`]): sorted again at a later learn.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub set_aside: usize,
+    /// Runs parked this learn: refused sorted alone, they aren't sorted again until a resort.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub parked: usize,
     /// Situations whose note an admin wrote ([`write_admin`]), left as it is whatever runs came in.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub pinned: usize,
@@ -1914,6 +2018,33 @@ pub(crate) fn assigned_ids(assign: Option<&serde_json::Map<String, Value>>) -> B
         .flat_map(|a| a.keys())
         .flat_map(|k| [k.as_str(), k.split('#').next().unwrap_or(k)])
         .collect()
+}
+
+/// The run ids a map (its JSON) is done with: those it sorted ([`assigned_ids`]) and those the sort parked
+/// ([`Map::refused`]). Neither counts as new to learn from.
+pub(crate) fn handled_ids(map: &Value) -> BTreeSet<&str> {
+    let mut ids = assigned_ids(map["assign"].as_object());
+    ids.extend(
+        map["refused"]
+            .as_object()
+            .into_iter()
+            .flatten()
+            .filter(|(_, r)| !r["parked"].is_null())
+            .flat_map(|(k, _)| [k.as_str(), k.split('#').next().unwrap_or(k)]),
+    );
+    ids
+}
+
+/// How many runs a map (its JSON) parked ([`Map::refused`]).
+pub(crate) fn parked_runs(map: &Value) -> usize {
+    map["refused"]
+        .as_object()
+        .map_or(0, |o| o.values().filter(|r| !r["parked"].is_null()).count())
+}
+
+/// Whether a map (its JSON) says a learn committed part of its work and stopped ([`Map::unfinished`]).
+pub(crate) fn unfinished(map: &Value) -> bool {
+    !map["unfinished"].is_null()
 }
 
 /// Session `l`'s requests graded by the person's next move ([`crate::sessions::grade_tasks`]), when at least one
@@ -3199,29 +3330,51 @@ fn sort_view(map: &Map) -> Value {
     Value::Object(v)
 }
 
-/// Sorts `todo` into `map`, a batch per model call. Tasks the model put under a name the map doesn't hold are
-/// sorted once more; what's left after that is returned as unsorted.
+/// Sorts `todo` into `map`, a batch per model call, committing the map after each ([`Progress`]). Tasks the model put
+/// under a name the map doesn't hold are sorted once more; what's left after that is returned as unsorted, with the
+/// runs set aside.
+///
+/// A batch the model refuses ([`Refused`]: a content filter, a reply with no JSON) doesn't fail the learn: its runs
+/// are set aside for this learn ([`Map::refused`]) and the rest go on. A run refused once is sorted at the next learn
+/// in a batch of refused runs only, so it can't hold fresh ones up; refused again, alone; refused again alone, it is
+/// parked. More than [`SORT_REFUSED_IN_A_ROW`] batches refused one after another stop the learn with the refusal,
+/// setting none of them aside. Any other error (the API down) stops it too, with the batches done kept.
 async fn sort(
     cx: &Extractor,
     d: Option<&Deciding>,
     scope: &Scope,
     map: &mut Map,
     todo: &[&Run],
-) -> Result<(usize, usize)> {
+    progress: &Progress<'_>,
+) -> Result<(usize, usize, usize)> {
     let mut sorted = 0;
-    let mut todo: Vec<&Run> = todo.to_vec();
+    // Fresh runs in full batches, then those refused once in batches of their own, then those refused twice alone.
+    let tries = |r: &Run| map.refused.get(&r.id).map_or(0, |x| x.tries);
+    let mut batches: Vec<Vec<&Run>> = vec![];
+    for (n, size) in [(0, SORT_BATCH), (1, SORT_BATCH), (2, 1)] {
+        let these: Vec<&Run> = todo
+            .iter()
+            .copied()
+            .filter(|r| tries(r).min(2) == n)
+            .collect();
+        batches.extend(these.chunks(size).map(<[&Run]>::to_vec));
+    }
+    // Refused batches not yet set aside: only once a batch after them is answered, or the sort ends, are they the
+    // runs' fault rather than the prompt's.
+    let mut refusals: Vec<(Vec<String>, String)> = vec![];
+    let mut set_aside = 0;
     for pass in 0..2 {
         let mut missed = vec![];
-        for batch in todo.chunks(SORT_BATCH) {
+        for batch in std::mem::take(&mut batches) {
             // A run the decisions model is sure is a situation the map holds is filed there; the chat sort sees
             // the rest, against the map as it is by then.
             let batch = match d {
                 Some(d) => {
-                    let (rest, filed) = sort_decided(d, scope, map, batch).await;
+                    let (rest, filed) = sort_decided(d, scope, map, &batch).await;
                     sorted += filed;
                     rest
                 }
-                None => batch.to_vec(),
+                None => batch,
             };
             if batch.is_empty() {
                 continue;
@@ -3242,13 +3395,50 @@ async fn sort(
                 .replace("{map}", &serde_json::to_string_pretty(&sort_view(map))?)
                 .replace("{fence}", &f)
                 .replace("{tasks}", &tasks);
-            // A reply with no JSON fails the learn, which asks again next time: the cache keeps only one with.
+            // A reply with no JSON is a refusal, asked again at a later learn: the cache keeps only one with.
             let ids: Vec<&str> = batch.iter().map(|r| r.id.as_str()).collect();
             let log = train_log::Ctx::new("advice_sort", scope, json!({"run_ids": ids}));
-            let reply = log.run(cx.complete_if(&prompt, 16_000, has_json)).await?;
-            let Some(v) = json_object(&reply) else {
-                return Err(Refused("the advice sort reply has no JSON".into()).into());
+            let asked = log
+                .run(cx.complete_if(&prompt, 16_000, has_json))
+                .await
+                .and_then(|reply| {
+                    json_object(&reply)
+                        .ok_or_else(|| Refused("the advice sort reply has no JSON".into()).into())
+                });
+            let v = match asked {
+                Ok(v) => v,
+                Err(e) if e.downcast_ref::<Refused>().is_some() => {
+                    eprintln!(
+                        "advice {}{scope}: the sort refused a batch of {} runs, set aside for this learn ({}): {e:#}",
+                        progress.space.tag(),
+                        ids.len(),
+                        ids.join(", ")
+                    );
+                    let refusal = (
+                        ids.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+                        format!("{e:#}"),
+                    );
+                    // A run refused before and refused again alone is its own doing: parked now, whatever came before.
+                    let retried = batch.len() == 1 && map.refused.contains_key(&batch[0].id);
+                    if retried {
+                        set_aside += set_aside_now(map, progress.space, scope, &mut vec![refusal]);
+                        progress.save(map, vec![]).await?;
+                        continue;
+                    }
+                    refusals.push(refusal);
+                    if refusals.len() > SORT_REFUSED_IN_A_ROW {
+                        return Err(e.context(format!(
+                            "{} sort batches refused one after another, so none is set aside",
+                            refusals.len()
+                        )));
+                    }
+                    progress.save(map, vec![]).await?;
+                    continue;
+                }
+                Err(e) => return Err(e),
             };
+            // A batch answered: the refused ones before it were their runs' doing.
+            set_aside += set_aside_now(map, progress.space, scope, &mut refusals);
             let given: BTreeMap<String, Category> =
                 serde_json::from_value(v["map"].clone()).unwrap_or_default();
             // The whole map comes back; nothing it already had is lost if the model leaves an entry out.
@@ -3314,17 +3504,55 @@ async fn sort(
                     None => missed.push(*r),
                 }
             }
+            progress.save(map, vec![]).await?;
         }
         if missed.is_empty() || pass == 1 {
-            return Ok((sorted, missed.len()));
+            if !refusals.is_empty() {
+                set_aside += set_aside_now(map, progress.space, scope, &mut refusals);
+                progress.save(map, vec![]).await?;
+            }
+            return Ok((sorted, missed.len(), set_aside));
         }
         eprintln!(
             "advice: {} tasks sorted under no situation the map holds; sorting them again",
             missed.len()
         );
-        todo = missed;
+        batches = missed.chunks(SORT_BATCH).map(<[&Run]>::to_vec).collect();
     }
-    Ok((sorted, 0))
+    Ok((sorted, 0, set_aside))
+}
+
+/// Sets the runs of the sort's `refusals` aside ([`Map::refused`]), each refused once more; a run refused alone that
+/// was refused before is parked. Returns how many runs.
+fn set_aside_now(
+    map: &mut Map,
+    space: &Space,
+    scope: &Scope,
+    refusals: &mut Vec<(Vec<String>, String)>,
+) -> usize {
+    let mut n = 0;
+    for (ids, why) in refusals.drain(..) {
+        let alone = ids.len() == 1;
+        for id in ids {
+            let r = map.refused.entry(id.clone()).or_insert(SortRefused {
+                tries: 0,
+                at: 0,
+                parked: None,
+            });
+            r.tries += 1;
+            r.at = crate::now_micros();
+            if alone && r.tries >= 2 {
+                eprintln!(
+                    "advice {}{scope}: run {id} was refused sorted alone (refusal {}): parked, not sorted again until a resort",
+                    space.tag(),
+                    r.tries
+                );
+                r.parked = Some(why.clone());
+            }
+            n += 1;
+        }
+    }
+    n
 }
 
 /// Files each of `batch`'s runs a decisions model is sure is a situation the map holds already: of the
@@ -3800,7 +4028,10 @@ async fn reflect(
         // Marked as reading its run, by the answer id a graded request's run id starts with: the training log's
         // record of it goes when the run does ([`train_log`]).
         let answer = id.split('#').next().unwrap_or(&id);
-        let log = train_log::Ctx::new("advice_reflect", scope, json!({"run_ids": [answer]}));
+        // Where the training log keeps this scope's calls, a reflection it kept is read back from it after a restart
+        // instead of paid for again ([`train_log::Ctx::replays`]).
+        let log =
+            train_log::Ctx::new("advice_reflect", scope, json!({"run_ids": [answer]})).replays();
         let what = match log
             .run(rx.complete_if(&prompt, 1_500, |r| !r.trim().is_empty()))
             .await
@@ -5722,7 +5953,16 @@ async fn learn_space(
         .unwrap_or_default();
     drop_seeded(&mut map);
     map.assign.retain(|id, _| !apart.contains(id));
-    if pass.resort {
+    // A learn stopped part way is picked up where it stopped ([`Progress`]): a resort's new map is made once, not again.
+    let resumed = map.unfinished.clone();
+    if let Some(u) = &resumed {
+        eprintln!(
+            "advice {}{scope}: picking up the learn that began at {} and stopped part way",
+            space.tag(),
+            u.since
+        );
+    }
+    if pass.resort && !resumed.as_ref().is_some_and(|u| u.resort) {
         // What curation decided stays: a note withheld for scoring worse isn't served again for being re-sorted, and
         // a situation merged into another still lands there.
         // So do the notes an admin wrote, with their situations: no run sorts them back.
@@ -5788,13 +6028,38 @@ async fn learn_space(
         scripts,
         ..Default::default()
     };
+    // What the sort refused before is kept only for runs still read and not sorted since; a parked run waits for a
+    // resort.
+    let live: BTreeSet<&str> = runs.iter().map(|r| r.id.as_str()).collect();
+    let assigned = &map.assign;
+    map.refused
+        .retain(|id, _| live.contains(id.as_str()) && !assigned.contains_key(id));
+    let parked_before = map.refused.values().filter(|r| r.parked.is_some()).count();
     let todo: Vec<&Run> = runs
         .iter()
         .filter(|r| !map.assign.contains_key(&r.id))
+        .filter(|r| map.refused.get(&r.id).is_none_or(|x| x.parked.is_none()))
         .collect();
+    let progress = Progress {
+        store,
+        scope,
+        space,
+        acl,
+        since: resumed.as_ref().map_or_else(crate::now_micros, |u| u.since),
+        resort: pass.resort || resumed.as_ref().is_some_and(|u| u.resort),
+    };
     // The decisions model files runs and confirms merges where there is one ([`Deciding`]).
     let deciding = Deciding::new(store, scope).await;
-    (done.sorted, done.unsorted) = sort(cx, deciding.as_ref(), scope, &mut map, &todo).await?;
+    (done.sorted, done.unsorted, done.set_aside) =
+        sort(cx, deciding.as_ref(), scope, &mut map, &todo, &progress).await?;
+    let assigned = &map.assign;
+    map.refused.retain(|id, _| !assigned.contains_key(id));
+    done.parked = map
+        .refused
+        .values()
+        .filter(|r| r.parked.is_some())
+        .count()
+        .saturating_sub(parked_before);
     let by_id: HashMap<&str, &Run> = runs.iter().map(|r| (r.id.as_str(), r)).collect();
     // Notes an aggressive merge made this learn ([`merge_aggressive`]): written as they are, not edited until the next.
     let mut merged_now: BTreeMap<String, String> = BTreeMap::new();
@@ -5817,7 +6082,17 @@ async fn learn_space(
             }
         };
     }
-    link(cx, scope, &mut map, &catalog).await?;
+    // A link the model refused leaves the links as they were, made again at the next learn: it never fails the learn.
+    match link(cx, scope, &mut map, &catalog).await {
+        Ok(_) => {}
+        Err(e) if e.downcast_ref::<Refused>().is_some() => {
+            eprintln!(
+                "advice {}{scope}: linking situations to procedures was refused; the links stay as they were: {e:#}",
+                space.tag()
+            );
+        }
+        Err(e) => return Err(e),
+    }
     // The team's situations whose task is the conversation itself, asked once each ([`converse`]): a person's own
     // space learns those as any other.
     if space.owner.is_none() {
@@ -5979,8 +6254,14 @@ async fn learn_space(
         }
         let procedures = procedures.join("\n\n");
         let h = note_hash(rs, &[NOTE_FORMAT, &procedures]);
-        // A note an admin asked to be written again whole (`learn_advice {rewrite: [...]}`) is, whatever changed.
-        let rewriting = pass.rewrite.contains(&k);
+        // A note an admin asked to be written again whole (`learn_advice {rewrite: [...]}`) is, whatever changed: once,
+        // so a learn picked up after a restart doesn't write again one it wrote before it stopped.
+        let rewriting = pass.rewrite.contains(&k)
+            && !resumed.as_ref().is_some_and(|u| {
+                map.wrote.get(&k).is_some_and(|w| {
+                    w.at >= u.since && matches!(w.by.as_str(), "learned" | "edited")
+                })
+            });
         // A note this learn wrote in an earlier pass takes the runs recorded since in full ([`Pass::written_now`]).
         let just_written = pass.written_now.contains(&k);
         // A note whose rewrite is on trial: once each version has enough rewarded runs since the trial began, the
@@ -6071,6 +6352,16 @@ async fn learn_space(
             }
         }
         if map.notes.get(&k) == Some(&h) && !rewriting {
+            continue;
+        }
+        // A note refused too often for these very runs waits for them to change ([`Map::refused_notes`]).
+        if !rewriting
+            && map
+                .refused_notes
+                .get(&k)
+                .is_some_and(|r| r.hash == h && r.parked.is_some())
+        {
+            done.dropped += 1;
             continue;
         }
         // Something changed; for a note written before (or a rewrite that left none: [`Learned::unbacked`]),
@@ -6229,6 +6520,7 @@ async fn learn_space(
     map.written.retain(|k, _| keep(k));
     map.withheld.retain(|k, _| keep(k));
     map.trials.retain(|k, _| keep(k));
+    map.refused_notes.retain(|k, _| keep(k));
     map.needs_backing = needs_backing;
     let notes = &map.notes;
     map.ratified.retain(|k, from| notes.get(k) == Some(from));
@@ -6242,6 +6534,7 @@ async fn learn_space(
     let mut calls = vec![];
     let judged = &tally;
     for (k, h, w, c, s, when, procedures, rs, old, min_people, (served, avoid)) in jobs {
+        let ids: Vec<String> = rs.iter().map(|r| r.id.clone()).collect();
         calls.push(async move {
             let (n, (input, output)) = crate::extract::CALL_TOKENS
                 .scope(std::cell::Cell::new((0, 0)), async {
@@ -6282,14 +6575,9 @@ async fn learn_space(
                     (n, crate::extract::CALL_TOKENS.with(|t| t.get()))
                 })
                 .await;
-            (k, h, w, n, Tokens { input, output })
+            (k, h, w, ids, n, Tokens { input, output })
         });
     }
-    let mut written: Vec<_> = futures::stream::iter(calls)
-        .buffer_unordered(cx.parallel(PARALLEL))
-        .collect()
-        .await;
-    written.sort_by(|a, b| a.0.cmp(&b.0));
     let entries: Vec<&str> = acl.iter().map(String::as_str).collect();
     let mut docs = vec![];
     // The notes written whole or edited here, their items' ids stamped as they were.
@@ -6300,7 +6588,32 @@ async fn learn_space(
         );
         stamped.insert(k);
     }
-    for (k, h, w, n, tokens) in written {
+    // The notes an aggressive merge made, written as it made them (tidied as every note is), with the map that
+    // records the merge.
+    for (k, m) in &merged_now {
+        if map.notes.contains_key(k) {
+            let text = kept_note(m.clone(), k, &map, space, &by_id, &tally, today, &mut done);
+            docs.push(
+                Episode::sourced(&space.source, text.as_bytes(), &entries)
+                    .version_of(&space.note(k)),
+            );
+            let runs = map.wrote.get(k).map_or(0, |w| w.runs);
+            map.wrote.insert(k.clone(), LastWrite::now("merged", runs));
+            stamped.insert(k.clone());
+        }
+    }
+    // What the notes' model calls follow is committed first, and each note as it is written: a learn stopped among
+    // them (a restart) is picked up without asking again for what it had ([`Progress`]).
+    if !calls.is_empty() {
+        progress.save(&mut map, std::mem::take(&mut docs)).await?;
+    }
+    let mut notes_refused = 0;
+    let mut written = futures::stream::iter(calls).buffer_unordered(cx.parallel(PARALLEL));
+    while let Some((k, h, w, ids, n, tokens)) = written.next().await {
+        let mut docs = vec![];
+        if n.is_ok() {
+            map.refused_notes.remove(&k);
+        }
         match n {
             // An edit that changed nothing: the note stands as it is, and waits for new runs again.
             Ok(Some((_, Some(edits), _))) if !edits.changed() => {
@@ -6481,51 +6794,67 @@ async fn learn_space(
                 }
                 done.malformed += 1;
             }
+            // A note the model refused (a content filter) is set aside for this learn, and asked for again at the next;
+            // refused [`NOTE_TRIES`] times for the same runs, it waits for them to change.
             Err(e) if e.downcast_ref::<Refused>().is_some() => {
-                eprintln!("advice {k}: {e:#}");
+                let r = map
+                    .refused_notes
+                    .entry(k.clone())
+                    .or_insert_with(|| NoteRefused {
+                        hash: h.clone(),
+                        tries: 0,
+                        parked: None,
+                    });
+                if r.hash != h {
+                    *r = NoteRefused {
+                        hash: h.clone(),
+                        tries: 0,
+                        parked: None,
+                    };
+                }
+                r.tries += 1;
+                if r.tries >= NOTE_TRIES {
+                    r.parked = Some(format!("{e:#}"));
+                }
+                eprintln!(
+                    "advice {}{k}: the note was refused (refusal {} for these runs{}), set aside for this learn (runs {}): {e:#}",
+                    space.tag(),
+                    r.tries,
+                    if r.parked.is_some() {
+                        "; parked until its runs change"
+                    } else {
+                        ""
+                    },
+                    ids.join(", ")
+                );
                 done.dropped += 1;
+                notes_refused += 1;
             }
             Err(e) => return Err(e),
         }
+        progress.save(&mut map, docs).await?;
     }
+    drop(written);
     // A note not written again here is kept as every note is written, with no model call: one written before items
     // had ids gets them, and one holding items agents kept doing anyway loses them ([`curb`]; the budget is the
     // writer's to keep). A note an admin held stays as they held it, and one an admin wrote as they wrote it.
     let mut tidied = vec![];
     let session = store.pin(scope, crate::MAIN).await?;
     for k in map.notes.keys().filter(|k| !stamped.contains(*k)) {
-        let (was, mut text) = match merged_now.get(k) {
-            // Written whatever the stored note says: it is the merge.
-            Some(m) => (String::new(), m.clone()),
-            None => {
-                let Some((_, _, b)) = session.document(store, &who, &space.note(k), None).await?
-                else {
-                    continue;
-                };
-                let was = String::from_utf8_lossy(&b).into_owned();
-                (was.clone(), was)
-            }
+        let Some((_, _, b)) = session.document(store, &who, &space.note(k), None).await? else {
+            continue;
         };
-        if unstamped(&text) {
-            text = stamp_ids(&text, k);
-            done.stamped += 1;
-        }
-        text = tag_repos(&text, &by_id);
-        if !map.held.contains(k) && !map.admin.contains_key(k) {
-            let (curbed, cut) = curb(&text, &format!("{}{k}", space.tag()), &tally, today, None);
-            if cut.redundant + cut.over_budget > 0 {
-                eprintln!(
-                    "advice {}{k}: curbed: {} redundant items and {} past the budget dropped ({} → {} characters served)",
-                    space.tag(),
-                    cut.redundant,
-                    cut.over_budget,
-                    cut.before,
-                    cut.after
-                );
-                text = curbed;
-                done.curbed += 1;
-            }
-        }
+        let was = String::from_utf8_lossy(&b).into_owned();
+        let text = kept_note(
+            was.clone(),
+            k,
+            &map,
+            space,
+            &by_id,
+            &tally,
+            today,
+            &mut done,
+        );
         if text != was {
             docs.push(
                 Episode::sourced(&space.source, text.as_bytes(), &entries)
@@ -6538,12 +6867,7 @@ async fn learn_space(
     for k in tidied {
         // Tidied, not written: how many runs it rests on stays as its last write said.
         let runs = map.wrote.get(&k).map_or(0, |w| w.runs);
-        let by = if merged_now.contains_key(&k) {
-            "merged"
-        } else {
-            "tidied"
-        };
-        map.wrote.insert(k, LastWrite::now(by, runs));
+        map.wrote.insert(k, LastWrite::now("tidied", runs));
     }
     // Notes of situations the map no longer has, withheld or held ones and the conversation's, are left out of the
     // index (their documents stay, unread).
@@ -6552,6 +6876,8 @@ async fn learn_space(
         Episode::sourced(&space.source, index(&map, &with_note).as_bytes(), &entries)
             .version_of(&space.index()),
     );
+    // Finished: the next learn starts afresh.
+    map.unfinished = None;
     docs.push(
         Episode::sourced(&space.source, &serde_json::to_vec_pretty(&map)?, &entries)
             .version_of(&space.map()),
@@ -6568,7 +6894,57 @@ async fn learn_space(
     if !docs.is_empty() {
         store.commit(scope, "advice:learn", &docs, &[]).await?;
     }
+    eprintln!(
+        "advice {}{scope}: set aside this learn: {} runs the sort refused, {} notes the model refused; parked: {} runs \
+         now ({} in all), {} notes",
+        space.tag(),
+        done.set_aside,
+        notes_refused,
+        done.parked,
+        map.refused.values().filter(|r| r.parked.is_some()).count(),
+        map.refused_notes
+            .values()
+            .filter(|r| r.parked.is_some())
+            .count()
+    );
     Ok(done)
+}
+
+/// A note's text as learning keeps every note it doesn't ask the model for: items without ids given them, its
+/// repositories tagged, and (unless an admin held or wrote it) the items agents kept doing anyway, or past the budget,
+/// dropped ([`curb`]).
+#[allow(clippy::too_many_arguments)]
+fn kept_note(
+    mut text: String,
+    k: &str,
+    map: &Map,
+    space: &Space,
+    by_id: &HashMap<&str, &Run>,
+    tally: &BTreeMap<(String, String), ItemTally>,
+    today: chrono::NaiveDate,
+    done: &mut Learned,
+) -> String {
+    if unstamped(&text) {
+        text = stamp_ids(&text, k);
+        done.stamped += 1;
+    }
+    text = tag_repos(&text, by_id);
+    if !map.held.contains(k) && !map.admin.contains_key(k) {
+        let (curbed, cut) = curb(&text, &format!("{}{k}", space.tag()), tally, today, None);
+        if cut.redundant + cut.over_budget > 0 {
+            eprintln!(
+                "advice {}{k}: curbed: {} redundant items and {} past the budget dropped ({} → {} characters served)",
+                space.tag(),
+                cut.redundant,
+                cut.over_budget,
+                cut.before,
+                cut.after
+            );
+            text = curbed;
+            done.curbed += 1;
+        }
+    }
+    text
 }
 
 /// Whether `space` is a person's own and the person may no longer have it in `scope`, as the directory stands now:
