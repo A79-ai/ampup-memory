@@ -1,6 +1,8 @@
 import "./home.css";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { ApiError, browse, call } from "./api";
+import { usd } from "./format";
+import { InfoTip } from "./InfoTip";
 import { needsMe, review, type DreamList } from "./review-api";
 import type { Branch, Child, Focus, Listing, Selection } from "./types";
 import { EmptyState, ErrorState, Icon } from "./ui";
@@ -895,15 +897,6 @@ function useRailFits(on: boolean): { rail: React.RefObject<HTMLElement>; short: 
   return { rail, short };
 }
 
-/** Dollars as Home shows them: to the cent, or to two significant digits under one. */
-function usd(n: number): string {
-  const a = Math.abs(n);
-  const sign = n < 0 ? "\u2212" : "";
-  // Under a cent (a new memory's first days): its first two digits that aren't zero, not a rounded $0.00.
-  const digits = a > 0 && a < 0.01 ? Math.min(6, 1 - Math.floor(Math.log10(a))) : 2;
-  return `${sign}$${a.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: digits })}`;
-}
-
 /** Below this the figure is too small to mean much, so the panel stays off the page until reuse has saved it. */
 const SHOWN_FROM_USD = 1;
 
@@ -945,85 +938,6 @@ function ByReuse({ r }: { r: Reuse }) {
       </span>
       <b className="hm-reuse-n">{usd(a.reread_usd ?? 0)}</b>
     </div>
-  );
-}
-
-/**
- * An info button that opens a small card of detail (the toggletip pattern): hover or focus shows it, a click pins
- * it, Escape or a click elsewhere closes it. Its content is announced when it opens.
- */
-function InfoTip({ label, children }: { label: string; children: React.ReactNode }) {
-  const [hover, setHover] = useState(false);
-  const [pinned, setPinned] = useState(false);
-  const [at, setAt] = useState<React.CSSProperties>({});
-  const ref = useRef<HTMLSpanElement>(null);
-  const open = hover || pinned;
-  // Fixed to the viewport, so a scrolling panel never clips it: under the button, or above it when there's no room.
-  useLayoutEffect(() => {
-    if (!open || !ref.current) return;
-    const b = ref.current.getBoundingClientRect();
-    const left = Math.max(8, Math.min(b.left - 8, window.innerWidth - 308));
-    setAt(
-      window.innerHeight - b.bottom > 260
-        ? { position: "fixed", left, top: b.bottom + 8 }
-        : { position: "fixed", left, bottom: window.innerHeight - b.top + 8 },
-    );
-  }, [open]);
-  useEffect(() => {
-    if (!open) return;
-    const away = (e: Event) => {
-      if (ref.current && !ref.current.contains(e.target as Node)) {
-        setPinned(false);
-        setHover(false);
-      }
-    };
-    const esc = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        setPinned(false);
-        setHover(false);
-      }
-    };
-    const close = () => {
-      setPinned(false);
-      setHover(false);
-    };
-    document.addEventListener("pointerdown", away);
-    document.addEventListener("keydown", esc);
-    window.addEventListener("scroll", close, true);
-    window.addEventListener("resize", close);
-    return () => {
-      document.removeEventListener("pointerdown", away);
-      document.removeEventListener("keydown", esc);
-      window.removeEventListener("scroll", close, true);
-      window.removeEventListener("resize", close);
-    };
-  }, [open]);
-  return (
-    <span
-      className="hm-info"
-      ref={ref}
-      onMouseEnter={() => setHover(true)}
-      onMouseLeave={() => setHover(false)}
-    >
-      <button
-        type="button"
-        className="hm-info-btn"
-        aria-label={label}
-        aria-expanded={open}
-        onClick={() => setPinned((p) => !p)}
-        onFocus={() => setHover(true)}
-        onBlur={() => setHover(false)}
-      >
-        <Icon name="info" size={14} />
-      </button>
-      <span role="status" className="hm-info-live">
-        {open && (
-          <span className="hm-pop" style={at}>
-            {children}
-          </span>
-        )}
-      </span>
-    </span>
   );
 }
 

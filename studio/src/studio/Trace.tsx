@@ -3,7 +3,8 @@ import "./trace-page.css";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { call } from "../memory/api";
 import { errorText } from "../transport";
-import { when } from "../memory/format";
+import { usd, when } from "../memory/format";
+import { InfoTip } from "../memory/InfoTip";
 import { Markdown } from "../memory/markdown";
 import type { Selection } from "../memory/types";
 import {
@@ -25,17 +26,19 @@ import { LookupList, OUTCOMES, type Lookup } from "./lookups";
 import { distinctPrs, prState, PrRows, RepoChip, type SessionPr } from "./prs";
 import { TraceTimeline } from "./traceTimeline";
 import { isSearch, searchArgs, Why } from "../memory/why";
-import { count, type ModelUse } from "./traceStats";
+import { COMPARE_MIN, count, type Arm, type ModelUse } from "./traceStats";
 import { cutAt, headline, withShortUrls } from "./urls";
 import { UrlText } from "./UrlText";
 
 // One conversation from the answer log (`admin {op: "conversation"}`), as a tidy stack read top to bottom: what it
-// is (its name, or its first message, who ran it, with what and for how long), what it cost, what it changed (the
-// repository it ran in, the PRs it opened and where each stands), what memory did in it, then the conversation as one
-// row per turn, each opening to its replies and the tool calls between them. A harness that ends a session at a
-// compaction or when idle opens the next for the same conversation: those sessions are its parts, read so the
-// conversation (and every figure over it) is whole. The lookups, arm, reward and episodes are under Details. A step
-// linked to (`#/conversation/<entry>/step=<n>`) opens the turn and the fold holding it.
+// is (its name, or its first message, who ran it, with what and for how long), what it cost, memory's effect on it
+// (what its reads saved, the advice it was given with this session's verdict and what the team's sessions say of
+// each, and its situation given advice against held out; one line when memory served nothing), what it changed (the
+// repository it ran in, the PRs it opened and where each stands), then the conversation as one row per turn, each
+// opening to its replies and the tool calls between them. A harness that ends a session at a compaction or when idle
+// opens the next for the same conversation: those sessions are its parts, read so the conversation (and every figure
+// over it but memory's, which is this part's) is whole. The lookups, arm, reward and episodes are under Details. A
+// step linked to (`#/conversation/<entry>/step=<n>`) opens the turn and the fold holding it.
 
 interface Conversation {
   id: string;
@@ -81,12 +84,60 @@ interface Conversation {
       reason?: string;
       notes?: Record<string, { helped?: boolean | null; applied?: boolean | null; why?: string }>;
     };
+    /** What memory's reads saved it, as Home's reuse prices them: absent where none is known (it ended before these
+     * were kept, or its reads weren't held). */
+    savings?: Savings | null;
+    /** What the advice it was served, withheld or looked up is known to do over the team's sessions. */
+    advice_effect?: AdviceEffect | null;
   };
   transcript_text?: string;
   transcript_cut?: boolean;
   /** The sessions of the same conversation (its harness's own session), this one among them, oldest first:
    * absent from older engines and for a session that names none. */
   thread_sessions?: Part[];
+}
+
+/** What memory's reads saved a session (memstore's `fact_reuse::session`): the sources it didn't read again because
+ * memory served it facts from them, at `read_as`'s input list price, less what extracting those facts cost. A hook's
+ * recall (`recall`) apart, never counted in. */
+interface Savings {
+  reads: number;
+  facts_served: number;
+  facts_used: number;
+  episodes: number;
+  episode_uses: number;
+  /** Uses of sources whose size couldn't be read: neither saved nor charged. */
+  unsized_uses: number;
+  reread_tokens: number;
+  reread_usd: number | null;
+  extraction_usd: number | null;
+  saved_usd: number | null;
+  read_as: string;
+  recall?: { reads: number; facts_served: number } | null;
+}
+
+/** One note's evidence over the team's sessions (memstore's `sessions::Tally`): each person's latest judged session
+ * with it. `value_points`, its sessions' success rate less the held-out ones', in points, once each side has
+ * `min_sessions` decided. */
+interface NoteEffect {
+  key: string;
+  served: boolean;
+  withheld: boolean;
+  looked_up: number;
+  evidence: { served: number; applied: number; helped: number; not_helped: number; redundant: number };
+  decided: { served: number; withheld: number };
+  sessions: number;
+  value_points: number | null;
+  checked_value_points: number | null;
+  ratified: boolean;
+  proven: boolean | null;
+}
+
+/** What a session's advice is known to do: each note's evidence, and its situation given advice against held out. */
+interface AdviceEffect {
+  min_sessions: number;
+  notes: NoteEffect[];
+  situation: { key: string; days: number; of: "everyone" | "you"; advice: Arm; holdout: Arm } | null;
 }
 
 /** What a model used in a session; `cost_by`, what each kind of token cost at its list price, where the engine says
@@ -751,6 +802,157 @@ function SpendPanel({ s, merged }: { s: Spend; merged: number }) {
   );
 }
 
+/** A small share as a person reads it: "4%", "0.4%", "<0.1%". */
+function share(part: number, whole: number): string {
+  const p = (100 * part) / whole;
+  return p < 0.1 ? "<0.1%" : p < 10 ? `${p.toFixed(1).replace(/\.0$/, "")}%` : `${Math.round(p)}%`;
+}
+
+/** What memory's reads saved the session: the sources it didn't read again, priced, with how that is worked out. */
+function SavedBlock({ s, cost, part }: { s: Savings; cost: number | null; part: boolean }) {
+  const saved = s.saved_usd;
+  const sources = `${plural(s.facts_served, "fact")} from ${plural(s.episodes, "source")}`;
+  const of = part ? "this part's" : "this session's";
+  // Unpriced, the tokens are the figure itself.
+  const sub =
+    saved == null
+      ? [sources, "not priced"]
+      : [
+          `${s.reread_tokens.toLocaleString()} tokens not re-read`,
+          sources,
+          ...(saved > 0 && cost ? [`${share(saved, cost)} of ${of} ${cents(cost)}`] : []),
+        ];
+  const recall = s.recall?.facts_served ?? 0;
+  return (
+    <div className="tr-saved">
+      <div className="tr-saved-fig">
+        {saved != null ? (
+          <span className="tr-tile-n">{usd(saved)}</span>
+        ) : (
+          <span className="tr-tile-n">{count(s.reread_tokens)}</span>
+        )}
+        <span className="tr-saved-label">
+          {saved == null
+            ? "tokens not re-read"
+            : saved < 0
+              ? "net: extracting its facts cost more than re-reading their sources"
+              : "saved by reuse"}
+          <InfoTip cls="tr" label="How what reuse saved is worked out">
+            <dl className="tr-pop-rows">
+              <dt>Tokens not re-read</dt>
+              <dd>{s.reread_tokens.toLocaleString()}</dd>
+              <dt>Sources stood in for</dt>
+              <dd>{s.episodes.toLocaleString()}</dd>
+              <dt>Facts served</dt>
+              <dd>{s.facts_served.toLocaleString()}</dd>
+              <dt>Searches</dt>
+              <dd>{s.reads.toLocaleString()}</dd>
+              {s.reread_usd != null && (
+                <>
+                  <dt>Re-reading them</dt>
+                  <dd>{usd(s.reread_usd)}</dd>
+                </>
+              )}
+              {s.extraction_usd != null && (
+                <>
+                  <dt>Extracting the facts</dt>
+                  <dd>{usd(-s.extraction_usd)}</dd>
+                </>
+              )}
+            </dl>
+            <p>
+              Each source a served fact came from, counted once a day, at {modelName(s.read_as)}&rsquo;s input list
+              price
+              {s.extraction_usd != null ? ", less what extracting the facts cost" : ""}. An estimate, not a
+              comparison with sessions without memory.
+            </p>
+            {s.reread_usd != null && s.extraction_usd == null && (
+              <p>What extracting the facts cost isn&rsquo;t known here, so it isn&rsquo;t taken off.</p>
+            )}
+            {s.reread_usd == null && <p>{modelName(s.read_as)} has no list price here, so it isn&rsquo;t priced.</p>}
+            {s.unsized_uses > 0 && (
+              <p>
+                {plural(s.unsized_uses, "read")} of a source whose size couldn&rsquo;t be read left out.
+              </p>
+            )}
+            {recall > 0 && (
+              <p>Hooks also recalled {plural(recall, "fact")} unasked; not counted.</p>
+            )}
+          </InfoTip>
+        </span>
+      </div>
+      <div className="tr-tile-s">{sub.join(" · ")}</div>
+    </div>
+  );
+}
+
+/** Points of success rate as a line says them: "+12 points over held out". */
+function points(v: number): string {
+  const n = Math.abs(v) < 1 && v !== 0 ? Math.abs(v).toFixed(1) : String(Math.round(Math.abs(v)));
+  return v > 0 ? `+${n} points over held out` : v < 0 ? `${n} points under held out` : "level with held out";
+}
+
+/** What a note is known to do over the team's sessions, in one line. */
+function NoteEvidence({ e, min }: { e: NoteEffect; min: number }) {
+  const v = e.value_points;
+  const short = e.decided.withheld < e.decided.served ? "withheld" : "served";
+  const k = Math.min(e.decided.served, e.decided.withheld);
+  const used =
+    e.evidence.applied > 0 ? `helped ${e.evidence.helped} of ${e.evidence.applied} times it was applied` : null;
+  return (
+    <div
+      className="tr-evidence"
+      title={
+        e.checked_value_points != null
+          ? `By the outcomes people gave: ${points(e.checked_value_points)}.`
+          : undefined
+      }
+    >
+      Across the team:{" "}
+      {v != null ? (
+        <>
+          <b className={v > 0 ? "tr-good" : v < 0 ? "tr-bad" : undefined}>{points(v)}</b>
+          {` · ${plural(e.sessions, "session")}`}
+        </>
+      ) : (
+        <>
+          too few sessions to compare yet ({k} of {min} {short === "withheld" ? "held out" : "given it"})
+        </>
+      )}
+      {used ? ` · ${used}` : ""}
+      {e.proven === true ? " · proven by people's own outcomes" : ""}
+    </div>
+  );
+}
+
+/** Sessions given advice for the session's situation against those held out, once each side has enough outcomes. */
+function SituationLine({ s }: { s: NonNullable<AdviceEffect["situation"]> }) {
+  const { advice: a, holdout: h } = s;
+  const over = `last ${plural(s.days, "day")}, ${s.of === "everyone" ? "everyone's sessions" : "your sessions"}`;
+  const name = <b>{noteName(s.key)}</b>;
+  if (a.with_outcome >= COMPARE_MIN && h.with_outcome >= COMPARE_MIN) {
+    const ra = a.went_well / a.with_outcome;
+    const rh = h.went_well / h.with_outcome;
+    return (
+      <p
+        className="tr-situation"
+        title={`Given advice: ${a.went_well} of ${a.with_outcome} went well. Held out: ${h.went_well} of ${h.with_outcome}.`}
+      >
+        Sessions given advice for {name} went well{" "}
+        <b className={ra > rh ? "tr-good" : ra < rh ? "tr-bad" : undefined}>{Math.round(100 * ra)}%</b> vs{" "}
+        {Math.round(100 * rh)}% held out <span className="tr-muted tr-small">({over})</span>
+      </p>
+    );
+  }
+  return (
+    <p className="tr-situation">
+      Sessions given advice for {name}: too few outcomes to compare yet,{" "}
+      {a.with_outcome} given advice and {h.sessions ? h.with_outcome : "none"} held out so far ({COMPARE_MIN} each
+      needed) <span className="tr-muted tr-small">({over})</span>
+    </p>
+  );
+}
+
 export function Trace({
   sel,
   id,
@@ -1089,6 +1291,23 @@ export function Trace({
   const allOpen = everyLo.length > 0 && everyLo.every(isOpen);
   const lessonOf = (k: string) => (k.startsWith("mine:") ? `${k}@${c.user}` : k);
   const lookups = c.session?.lookups?.length ?? 0;
+  // What memory saved it and what its advice is known to do (absent from older engines and sessions). Nothing served
+  // and nothing saved folds the whole of it into one line.
+  const savings = c.session?.savings ?? null;
+  const saves = !!savings && savings.reread_tokens > 0;
+  const effect = c.session?.advice_effect ?? null;
+  const effectOf = new Map((effect?.notes ?? []).map((n) => [n.key, n]));
+  const situation = effect?.situation ?? null;
+  const fold = served.length === 0 && !saves;
+  const memLine = [
+    lookups ? `No advice served in ${plural(lookups, "lookup")}` : "No advice served",
+    c.cited.length ? `${plural(c.cited.length, "fact")} cited` : "no facts cited",
+    savings && !saves ? "nothing saved by reuse" : null,
+    c.session?.arm === "holdout" ? "held out to compare: advice was found and withheld on purpose" : null,
+    (c.session?.withheld?.length ?? 0) > 0 ? `withheld: ${c.session!.withheld!.map(noteName).join(", ")}` : null,
+    showWent ? null : went.by,
+    many && fold ? "in this part" : null,
+  ].filter(Boolean) as string[];
   // A step picked on the timeline: its turn and its fold open, the link names it, and the page goes to it.
   const pick = (i: number) => {
     for (const g of segments)
@@ -1359,6 +1578,119 @@ export function Trace({
 
       {spend && <SpendPanel s={spend} merged={merged} />}
 
+      {c.kind !== "answer" &&
+        (fold ? (
+          <section className="tr-memline" aria-labelledby="tr-memory-h">
+            <h2 id="tr-memory-h">Memory</h2>
+            <span>{memLine.join(" · ")}</span>
+            {c.kind === "session" && (
+              <button
+                type="button"
+                className="tr-link tr-memline-go"
+                onClick={() => {
+                  setDetails(true);
+                  setToDetails(true);
+                }}
+              >
+                See lookups
+              </button>
+            )}
+          </section>
+        ) : (
+          <section className="tr-card" aria-labelledby="tr-memory-h">
+            <div className="tr-card-head">
+              <h2 id="tr-memory-h">Memory&rsquo;s effect</h2>
+              {many && <span className="tr-muted tr-small">in this part</span>}
+            </div>
+            {savings &&
+              (saves ? (
+                <SavedBlock s={savings} cost={c.session?.usage?.cost_usd ?? null} part={many} />
+              ) : (
+                <p className="tr-muted tr-small">Nothing saved by reuse: no source it would have read again was sized.</p>
+              ))}
+            {served.length === 0 ? (
+              <p className={`tr-muted tr-small ${saves ? "tr-rule" : ""}`}>{memLine.join(" · ")}.</p>
+            ) : (
+              <>
+                <p className={`tr-lead ${savings ? "tr-rule" : ""}`}>
+                  {served.length === 1
+                    ? "1 piece of advice was given."
+                    : `${served.length} pieces of advice were given.`}{" "}
+                  {judged === 0 ? (
+                    <span className="tr-muted">The judge hasn't read this session yet.</span>
+                  ) : helped === 0 ? (
+                    <span>None of it changed what the agent did.</span>
+                  ) : (
+                    <b className="tr-good">
+                      {helped === served.length
+                        ? served.length === 1
+                          ? "It changed what the agent did."
+                          : served.length === 2
+                            ? "Both changed what the agent did."
+                            : `All ${served.length} changed what the agent did.`
+                        : `${helped} of them changed what the agent did.`}
+                    </b>
+                  )}
+                </p>
+                <ul className="tr-notes">
+                  {said.map(({ k, v }) => {
+                    const why = verdicts?.notes?.[k]?.why;
+                    const version = c.session?.served_versions?.[k];
+                    const e = effectOf.get(k);
+                    return (
+                      <li key={k}>
+                        <span className={`tr-pill tr-pill-${v}`}>{VERDICT[v]}</span>
+                        <div className="tr-note">
+                          <div>
+                            <b>{noteName(k)}</b>
+                            <span className="tr-muted">
+                              {" · "}
+                              {k.startsWith("mine:") ? `${person}'s own` : "team advice"}
+                            </span>
+                          </div>
+                          {why && <div className="tr-why">{why}</div>}
+                          {e && <NoteEvidence e={e} min={effect!.min_sessions} />}
+                          <div className="tr-acts">
+                            {onAdvice && (
+                              <button className="tr-link" onClick={() => onAdvice(lessonOf(k))}>
+                                Open advice →
+                              </button>
+                            )}
+                            {version && (
+                              <button className="tr-link tr-quiet" onClick={() => onEpisode(version)}>
+                                The version it was given
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      </li>
+                    );
+                  })}
+                </ul>
+              </>
+            )}
+            {situation && <SituationLine s={situation} />}
+            {served.length > 0 && (c.session?.withheld?.length ?? 0) > 0 && (
+              <p className="tr-muted tr-small">
+                Withheld to compare: {c.session!.withheld!.map(noteName).join(", ")}.
+              </p>
+            )}
+            {laterSteps > 0 && (
+              <p className="tr-muted tr-small">
+                Later in the work, hooks handed on lines of the advice{" "}
+                {laterSteps === 1 ? "once" : `${laterSteps} times`}.
+              </p>
+            )}
+            {served.length > 0 && (
+              <p className="tr-muted tr-small tr-foot">
+                {c.cited.length
+                  ? `${plural(c.cited.length, "fact")} from memory cited.`
+                  : "No facts from memory were cited."}
+              </p>
+            )}
+          </section>
+        ))}
+
       {(ranIn || links.length > 0 || showWent) && (
         <section className="tr-card" aria-labelledby="tr-changed-h">
           <h2 id="tr-changed-h">{ranIn || links.length ? "What it changed" : "How it went"}</h2>
@@ -1411,114 +1743,6 @@ export function Trace({
           )}
         </section>
       )}
-
-      {c.kind !== "answer" &&
-        (served.length === 0 ? (
-          <section className="tr-memline" aria-labelledby="tr-memory-h">
-            <h2 id="tr-memory-h">Memory</h2>
-            <span>
-              {[
-                lookups ? `No advice served in ${plural(lookups, "lookup")}` : "No advice served",
-                c.cited.length ? `${plural(c.cited.length, "fact")} cited` : "no facts cited",
-                c.session?.arm === "holdout"
-                  ? "held out to compare: advice was found and withheld on purpose"
-                  : null,
-                (c.session?.withheld?.length ?? 0) > 0
-                  ? `withheld: ${c.session!.withheld!.map(noteName).join(", ")}`
-                  : null,
-                showWent ? null : went.by,
-                many ? "in this part" : null,
-              ]
-                .filter(Boolean)
-                .join(" · ")}
-            </span>
-            {c.kind === "session" && (
-              <button
-                type="button"
-                className="tr-link tr-memline-go"
-                onClick={() => {
-                  setDetails(true);
-                  setToDetails(true);
-                }}
-              >
-                See lookups
-              </button>
-            )}
-          </section>
-        ) : (
-          <section className="tr-card" aria-labelledby="tr-memory-h">
-            <h2 id="tr-memory-h">What memory did</h2>
-            <p className="tr-lead">
-              {served.length === 1
-                ? "1 piece of advice was given."
-                : `${served.length} pieces of advice were given.`}{" "}
-              {judged === 0 ? (
-                <span className="tr-muted">The judge hasn't read this session yet.</span>
-              ) : helped === 0 ? (
-                <span>None of it changed what the agent did.</span>
-              ) : (
-                <b className="tr-good">
-                  {helped === served.length
-                    ? served.length === 1
-                      ? "It changed what the agent did."
-                      : served.length === 2
-                        ? "Both changed what the agent did."
-                        : `All ${served.length} changed what the agent did.`
-                    : `${helped} of them changed what the agent did.`}
-                </b>
-              )}
-            </p>
-            <ul className="tr-notes">
-              {said.map(({ k, v }) => {
-                const why = verdicts?.notes?.[k]?.why;
-                const version = c.session?.served_versions?.[k];
-                return (
-                  <li key={k}>
-                    <span className={`tr-pill tr-pill-${v}`}>{VERDICT[v]}</span>
-                    <div className="tr-note">
-                      <div>
-                        <b>{noteName(k)}</b>
-                        <span className="tr-muted">
-                          {" · "}
-                          {k.startsWith("mine:") ? `${person}'s own` : "team advice"}
-                        </span>
-                      </div>
-                      {why && <div className="tr-why">{why}</div>}
-                      <div className="tr-acts">
-                        {onAdvice && (
-                          <button className="tr-link" onClick={() => onAdvice(lessonOf(k))}>
-                            Open advice →
-                          </button>
-                        )}
-                        {version && (
-                          <button className="tr-link tr-quiet" onClick={() => onEpisode(version)}>
-                            The version it was given
-                          </button>
-                        )}
-                      </div>
-                    </div>
-                  </li>
-                );
-              })}
-            </ul>
-            {(c.session?.withheld?.length ?? 0) > 0 && (
-              <p className="tr-muted tr-small">
-                Withheld to compare: {c.session!.withheld!.map(noteName).join(", ")}.
-              </p>
-            )}
-            {laterSteps > 0 && (
-              <p className="tr-muted tr-small">
-                Later in the work, hooks handed on lines of the advice{" "}
-                {laterSteps === 1 ? "once" : `${laterSteps} times`}.
-              </p>
-            )}
-            <p className="tr-muted tr-small tr-foot">
-              {c.cited.length
-                ? `${plural(c.cited.length, "fact")} from memory cited.`
-                : "No facts from memory were cited."}
-            </p>
-          </section>
-        ))}
 
       <section className="tr-card" aria-labelledby="tr-conv-h">
         <div className="tr-card-head">

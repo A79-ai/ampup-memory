@@ -74,7 +74,7 @@ export type Day = {
 };
 
 /** The fewest sessions with an outcome, in each arm, before the two are set beside each other. */
-const COMPARE_MIN = 3;
+export const COMPARE_MIN = 3;
 
 const pct = (a: number, b: number) => `${Math.round((100 * a) / b)}%`;
 
