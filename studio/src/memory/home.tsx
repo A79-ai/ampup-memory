@@ -1,7 +1,6 @@
 import "./home.css";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { ApiError, browse, call } from "./api";
-import { appliedSaid, DreamSaid, dreamState } from "./review";
 import { needsMe, review, type DreamList } from "./review-api";
 import type { Branch, Child, Focus, Listing, Selection } from "./types";
 import { EmptyState, ErrorState, Icon } from "./ui";
@@ -660,6 +659,7 @@ export function Home({
   );
   const times = month ? used.reduce((n, a) => n + a.used, 0) : undefined;
   const effect = admin ? effectOf(savings) : null;
+  const reused = !!reuse && (reuse.asked.reread_usd ?? 0) >= SHOWN_FROM_USD;
   const skillsAt = href(can.repoSkills ? { kind: "repo-skills" } : { kind: "folder", path: ["skills"] });
   const adviceAt = href(can.lessons ? { kind: "learned" } : { kind: "advice" });
 
@@ -667,7 +667,6 @@ export function Home({
     <header className="hm-head">
       <p className="hm-scope">
         <span className="hm-scope-name">{scope}</span>
-        <span className="hm-period">Last {MONTH_DAYS} days</span>
         {updating && (
           <span
             className="hm-updating"
@@ -692,6 +691,7 @@ export function Home({
 
   // On a filled memory the header is in the main column, beside the statistics; otherwise above the rest.
   const filled = !(why && !kept) && !empty;
+  const { rail, short } = useRailFits(filled);
 
   return (
     <div className="hm">
@@ -709,15 +709,14 @@ export function Home({
       ) : (
         // One column on a narrow page: the headline and what waits, the statistics as boxes, then what was used most.
         // On a wide one the statistics are a column on the right, beside the rest.
-        <div className="hm-grid">
+        <div className={short ? "hm-grid hm-short" : "hm-grid"}>
           {header}
           <div className="hm-top">
             <Headline times={times} effect={effect} />
             <Waiting rows={banners} all={can.review ? href({ kind: "review" }) : undefined} />
-            {dream && <DreamSummary list={dream} href={href} />}
           </div>
 
-          <aside className="hm-rail" aria-labelledby="hm-rail">
+          <aside className="hm-rail" aria-labelledby="hm-rail" ref={rail}>
             <div className="hm-rail-head">
               <h2 id="hm-rail">This month</h2>
               <span className="hm-when">Last {MONTH_DAYS} days</span>
@@ -779,16 +778,17 @@ export function Home({
               )}
             </section>
 
-            {admin && savingsGot.done && effect && (
+            {/* What memory saved, one box: against the sessions held out from it, and by reuse. Two figures worked
+                out differently, side by side, never added together. */}
+            {admin && ((savingsGot.done && effect) || reused) && (
               <section className="hm-box" aria-labelledby="hm-effect">
                 <h3 className="hm-box-h" id="hm-effect">
                   Saved
                 </h3>
-                <Effect e={effect} />
+                {savingsGot.done && effect && <Effect e={effect} />}
+                {reused && reuse && <ByReuse r={reuse} />}
               </section>
             )}
-
-            {admin && reuse && (reuse.asked.reread_usd ?? 0) >= SHOWN_FROM_USD && <Saved r={reuse} />}
           </aside>
 
           <section className="hm-panel hm-most" aria-labelledby="hm-most">
@@ -857,29 +857,42 @@ interface NeedRow {
 }
 
 /**
- * The dream, for its builders (an org admin): when it last ran and what it did, as Review's banner says it, and what
- * it did on its own, this week and in all, a link into Review's Done automatically. What waits on them is a row of
- * Needs you. Nothing for a memory it hasn't touched.
+ * Whether the statistics column fits the window: on a wide page it is held in place as tall as the window, and never
+ * scrolls on its own, so when it would overflow (a short window, or more in it) Home shows the statistics as tiles
+ * instead (`short`), until the window is tall enough for the column again. Checked on every render, as the column
+ * fills in, and when the window or the column changes size.
  */
-function DreamSummary({ list, href }: { list: DreamList; href: HrefOf }) {
-  const st = dreamState(list);
-  if (st.ran === null && !list.counts.waiting && !list.counts.applied && !list.counts.history) return null;
-  // A server before it counts the week answers the filtered read's total, which is the week's.
-  const shown = st.week === undefined && list.total !== undefined ? { ...st, week: list.total } : st;
-  return (
-    <div className="hm-dream" role="status">
-      <Icon name="moon" size={14} />
-      <span className="hm-dream-text">
-        <DreamSaid st={st} whenClass="hm-dream-when" />
-      </span>
-      {shown.applied > 0 && (
-        <a className="link hm-dream-done" href={href({ kind: "review" }, { tab: "done" })}>
-          Done automatically: {appliedSaid(shown)}
-          <Icon name="chevron" size={12} />
-        </a>
-      )}
-    </div>
-  );
+function useRailFits(on: boolean): { rail: React.RefObject<HTMLElement>; short: boolean } {
+  const rail = useRef<HTMLElement>(null);
+  const [short, setShort] = useState(false);
+  // The window height the column needs, from when it last overflowed.
+  const needs = useRef(0);
+  const check = useRef(() => {});
+  check.current = () => {
+    const el = rail.current;
+    if (!el) return;
+    if (!short) {
+      const over = el.scrollHeight - el.clientHeight;
+      if (over > 1) {
+        needs.current = window.innerHeight + over;
+        setShort(true);
+      }
+    } else if (window.innerHeight >= needs.current) setShort(false);
+  };
+  useLayoutEffect(() => check.current());
+  useEffect(() => {
+    const el = rail.current;
+    if (!on || !el) return;
+    const again = () => check.current();
+    const sized = new ResizeObserver(again);
+    sized.observe(el);
+    window.addEventListener("resize", again);
+    return () => {
+      sized.disconnect();
+      window.removeEventListener("resize", again);
+    };
+  }, [on]);
+  return { rail, short };
 }
 
 /** Dollars as Home shows them: to the cent, or to two significant digits under one. */
@@ -895,48 +908,43 @@ function usd(n: number): string {
 const SHOWN_FROM_USD = 1;
 
 /**
- * What reuse saved in the window: the episodes agents didn't read again because memory served them facts, at a
- * reading model's input list price. An estimate, said so beside it; a hook's recall apart.
+ * What reuse saved in the window, a line in the Saved box: the episodes agents didn't read again because memory served
+ * them facts, at a reading model's input list price. An estimate, said so beside it; a hook's recall apart.
  */
-function Saved({ r }: { r: Reuse }) {
+function ByReuse({ r }: { r: Reuse }) {
   const a = r.asked;
   return (
-    <section className="hm-box hm-saved" aria-labelledby="hm-saved">
-      <h3 className="hm-box-h" id="hm-saved">
-        Saved by reuse
-        <span className="hm-when">last {r.days} days</span>
-      </h3>
-      <div className="hm-saved-fig">
-        <span className="hm-stat-label hm-label-tip">
-          Re-reading avoided
-          <InfoTip label="How re-reading avoided is worked out">
-            <dl className="hm-pop-rows">
-              <dt>Tokens not re-read</dt>
-              <dd>{a.reread_tokens.toLocaleString()}</dd>
-              <dt>Episode reads</dt>
-              <dd>{a.episode_uses.toLocaleString()}</dd>
-              <dt>Episodes</dt>
-              <dd>{a.episodes.toLocaleString()}</dd>
-              <dt>Searches</dt>
-              <dd>{a.reads.toLocaleString()}</dd>
-            </dl>
+    <div className="hm-reuse">
+      <span className="hm-label-tip">
+        By reuse: re-reading avoided
+        <InfoTip label="How re-reading avoided is worked out">
+          <dl className="hm-pop-rows">
+            <dt>Tokens not re-read</dt>
+            <dd>{a.reread_tokens.toLocaleString()}</dd>
+            <dt>Episode reads</dt>
+            <dd>{a.episode_uses.toLocaleString()}</dd>
+            <dt>Episodes</dt>
+            <dd>{a.episodes.toLocaleString()}</dd>
+            <dt>Searches</dt>
+            <dd>{a.reads.toLocaleString()}</dd>
+          </dl>
+          <p>
+            Each episode a served fact came from, counted once per person a day, over the last {r.days} days, at{" "}
+            {r.read_as}&rsquo;s list price. An estimate, not a comparison with sessions held out from memory, so never
+            added to that figure.
+          </p>
+          {a.unsized_uses > 0 && (
             <p>
-              Each episode a served fact came from, counted once per person a day, at {r.read_as}&rsquo;s list
-              price. An estimate, not a comparison with sessions without memory.
+              {a.unsized_uses.toLocaleString()} unsized {a.unsized_uses === 1 ? "read" : "reads"} left out.
             </p>
-            {a.unsized_uses > 0 && (
-              <p>
-                {a.unsized_uses.toLocaleString()} unsized {a.unsized_uses === 1 ? "read" : "reads"} left out.
-              </p>
-            )}
-            {r.recall.reads > 0 && (
-              <p>Hooks also recalled {r.recall.facts_served.toLocaleString()} facts unasked; not counted.</p>
-            )}
-          </InfoTip>
-        </span>
-        <span className="hm-n">{usd(a.reread_usd ?? 0)}</span>
-      </div>
-    </section>
+          )}
+          {r.recall.reads > 0 && (
+            <p>Hooks also recalled {r.recall.facts_served.toLocaleString()} facts unasked; not counted.</p>
+          )}
+        </InfoTip>
+      </span>
+      <b className="hm-reuse-n">{usd(a.reread_usd ?? 0)}</b>
+    </div>
   );
 }
 

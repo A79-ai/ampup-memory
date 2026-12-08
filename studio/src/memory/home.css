@@ -28,14 +28,6 @@
     font-weight: 600;
     color: var(--ink);
   }
-  .hm-period {
-    padding: 5px 12px;
-    border: 1px solid var(--line);
-    border-radius: var(--r-sm);
-    background: var(--surface);
-    font-size: var(--t-sm);
-    color: var(--ink);
-  }
   /* Beside the subtitle while the numbers shown are the last visit's and the memory is read again. */
   .hm-updating {
     margin-left: var(--s1);
@@ -52,36 +44,6 @@
     color: var(--ink);
     text-decoration: none;
     cursor: pointer;
-  }
-  /* The dream, under the title (an admin's): its last pass, and a link to what it did on its own this week. */
-  .hm-dream {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: var(--s2) var(--s3);
-    margin-bottom: var(--s5);
-    padding: var(--s3) var(--s4);
-    border: 1px solid var(--line);
-    border-radius: var(--r);
-    background: var(--surface);
-    font-size: var(--t-sm);
-    color: var(--ink-2);
-  }
-  .hm-dream > .icon {
-    color: var(--muted);
-  }
-  .hm-dream-text {
-    flex: 1 1 260px;
-    min-width: 0;
-  }
-  .hm-dream-when {
-    color: var(--faint);
-  }
-  .hm-dream-done {
-    display: inline-flex;
-    align-items: center;
-    gap: 4px;
-    white-space: nowrap;
   }
   .hm-panel:hover {
     border-color: var(--line-strong);
@@ -132,9 +94,6 @@
     flex-direction: column;
     gap: var(--s5);
     min-width: 0;
-  }
-  .hm-top .hm-dream {
-    margin-bottom: 0;
   }
   .hm-lede {
     margin: 0;
@@ -458,7 +417,7 @@
      pads Home says by how much (--hm-bleed-top, -right, -bottom), and the column reaches over that padding to the
      page's edges; how far down the window its top is (--hm-rail-from) lets it fill the window on a short page. */
   @container hm (min-width: 880px) {
-    .hm-grid {
+    .hm-grid:not(.hm-short) {
       grid-template-columns: minmax(0, 1fr) minmax(280px, 320px);
       grid-template-rows: auto auto auto auto 1fr;
       grid-template-areas:
@@ -470,34 +429,39 @@
       column-gap: var(--s8);
       align-items: start;
     }
-    .hm-grid > .hm-head {
+    .hm-grid:not(.hm-short) > .hm-head {
       grid-area: head;
       margin-bottom: 0;
     }
-    .hm-top {
+    .hm-grid:not(.hm-short) .hm-top {
       grid-area: top;
     }
-    .hm-most {
+    .hm-grid:not(.hm-short) .hm-most {
       grid-area: most;
     }
-    .hm-rest {
+    .hm-grid:not(.hm-short) .hm-rest {
       grid-area: rest;
     }
-    .hm-rail {
+    /* Held in place while the page beside it scrolls, as tall as the window. A window too short to show all of it
+       puts the statistics back as tiles (.hm-short, set by Home when the column would overflow). */
+    .hm-grid:not(.hm-short) .hm-rail {
       grid-area: rail;
-      align-self: stretch;
+      align-self: start;
+      position: sticky;
+      top: 0;
       display: flex;
       flex-direction: column;
       gap: 0;
       box-sizing: border-box;
-      min-height: calc(100dvh - var(--hm-rail-from, 0px));
+      height: calc(100dvh - var(--hm-rail-from, 0px));
+      overflow: hidden;
       margin: calc(-1 * var(--hm-bleed-top, 0px)) calc(-1 * var(--hm-bleed-right, 0px))
         calc(-1 * var(--hm-bleed-bottom, 0px)) 0;
       padding: 28px 22px 32px;
       background: var(--surface);
       border-left: 1px solid var(--line);
     }
-    .hm-rail-head {
+    .hm-grid:not(.hm-short) .hm-rail-head {
       display: flex;
       flex-wrap: wrap;
       align-items: baseline;
@@ -505,12 +469,12 @@
       gap: 4px 10px;
       margin-bottom: var(--s6);
     }
-    .hm-rail-head h2 {
+    .hm-grid:not(.hm-short) .hm-rail-head h2 {
       margin: 0;
       font-size: var(--t-md);
       font-weight: 600;
     }
-    .hm-box {
+    .hm-grid:not(.hm-short) .hm-box {
       padding: var(--s6) 0 0;
       margin-top: var(--s6);
       border: 0;
@@ -518,32 +482,33 @@
       border-radius: 0;
       background: none;
     }
-    .hm-rail-head + .hm-box {
+    .hm-grid:not(.hm-short) .hm-rail-head + .hm-box {
       margin-top: 0;
       padding-top: 0;
       border-top: 0;
     }
   }
-  /* What reuse saved (the admins'): one panel over the two, one figure. */
-  /* Saved by reuse, in the rail: its label and figure as the rail's others. */
-  .hm-saved .hm-stat-label {
-    font-family: inherit;
+  /* Saved by reuse: a line under the holdout figure in the same box, its own figure on the right. */
+  .hm-reuse {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 4px var(--s3);
     font-size: var(--t-sm);
-    letter-spacing: normal;
-    text-transform: none;
     color: var(--ink-2);
   }
-  .hm-saved .hm-n {
-    font-family: inherit;
-    font-size: 28px;
-    font-weight: 600;
-    letter-spacing: -0.02em;
-    color: var(--ok);
+  .hm-reuse:not(:nth-child(2)) {
+    margin-top: 4px;
+    padding-top: 12px;
+    border-top: 1px dashed var(--line);
   }
-  .hm-saved-fig {
-    display: flex;
-    flex-direction: column;
-    gap: var(--s2);
+  .hm-reuse-n {
+    font-size: 20px;
+    font-weight: 600;
+    letter-spacing: -0.01em;
+    color: var(--ok);
+    font-variant-numeric: tabular-nums;
   }
   .hm-label-tip {
     display: inline-flex;
@@ -760,8 +725,7 @@
 
 /* With the host drawing the sections, Home fills the host's page. */
 .memory-studio[data-navigation="host"] .memory {
-  .hm,
-  .hm-dream {
+  .hm {
     max-width: none;
   }
 }
