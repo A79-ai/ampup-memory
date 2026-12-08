@@ -109,7 +109,8 @@ type Use = {
   task?: string | null;
   mine?: boolean;
 };
-type Day = { day: number; succeeded: number; failed: number; unknown: number };
+/** One day of sessions (`day`, its start in µs) and how they went. */
+export type Day = { day: number; succeeded: number; failed: number; unknown: number };
 type Version = { episode_id: string; at: number; body: string; live: boolean };
 type Detail = Omit<Summary, "proposal"> & {
   body: string;
@@ -592,16 +593,6 @@ function howUsed(d: Pick<Detail, "origin">) {
 /** How the sessions that used it went: the totals, and the last 30 days, day by day. */
 function Activity({ d }: { d: Detail }) {
   const g = d.graded;
-  const days = d.uses?.daily ?? [];
-  const most = Math.max(
-    1,
-    ...days.map((x) => x.succeeded + x.failed + x.unknown),
-  );
-  const label = (micros: number) =>
-    new Date(micros / 1000).toLocaleDateString(undefined, {
-      month: "short",
-      day: "numeric",
-    });
   if (g.uses === 0)
     return (
       <section className="card rs-activity">
@@ -615,19 +606,62 @@ function Activity({ d }: { d: Detail }) {
       </section>
     );
   return (
+    <ActivityCard
+      kpis={[
+        [g.uses, "Sessions"],
+        [g.people, "People"],
+        [g.succeeded, "Succeeded", "ok"],
+        [g.failed, "Failed", "bad"],
+        [g.unknown, "Not graded", "none"],
+        [d.feedback.positive, "👍 votes"],
+        [down(d.feedback), "👎 votes"],
+      ]}
+      days={d.uses?.daily ?? []}
+      note={
+        <>
+          A session succeeded or failed by what became of its pull requests,
+          else by what the person did next. Agents vote with{" "}
+          <code>feedback_memory</code> on <code>skill:{d.name}</code>.
+        </>
+      }
+    />
+  );
+}
+
+/**
+ * A card of how sessions went: its counts, then the last 30 days, day by day, each day's bar split by how its
+ * sessions went. A skill's page draws it (its uses), and an advice note's (the sessions it was served in), inside a
+ * `.memory` (these styles are its).
+ */
+export function ActivityCard({
+  kpis,
+  days,
+  note,
+}: {
+  /** Each count, its label and its color, when it is one of the bar's. */
+  kpis: [number, string, ("ok" | "bad" | "none")?][];
+  days: Day[];
+  note: React.ReactNode;
+}) {
+  const most = Math.max(
+    1,
+    ...days.map((x) => x.succeeded + x.failed + x.unknown),
+  );
+  const label = (micros: number) =>
+    new Date(micros / 1000).toLocaleDateString(undefined, {
+      month: "short",
+      day: "numeric",
+    });
+  return (
     <section className="card rs-activity">
       <div className="rs-card-head">
         <h4>Activity</h4>
         <span className="muted">Last 30 days</span>
       </div>
       <div className="rs-kpis">
-        <Kpi n={g.uses} label="Sessions" />
-        <Kpi n={g.people} label="People" />
-        <Kpi n={g.succeeded} label="Succeeded" dot="ok" />
-        <Kpi n={g.failed} label="Failed" dot="bad" />
-        <Kpi n={g.unknown} label="Not graded" dot="none" />
-        <Kpi n={d.feedback.positive} label="👍 votes" />
-        <Kpi n={down(d.feedback)} label="👎 votes" />
+        {kpis.map(([n, text, dot]) => (
+          <Kpi key={text} n={n} label={text} dot={dot} />
+        ))}
       </div>
       {days.length > 0 && (
         <>
@@ -667,11 +701,7 @@ function Activity({ d }: { d: Detail }) {
           </div>
         </>
       )}
-      <p className="muted rs-note">
-        A session succeeded or failed by what became of its pull requests, else
-        by what the person did next. Agents vote with{" "}
-        <code>feedback_memory</code> on <code>skill:{d.name}</code>.
-      </p>
+      <p className="muted rs-note">{note}</p>
     </section>
   );
 }
@@ -1877,7 +1907,7 @@ export function RepoSkills({
           </dl>
           <div ref={split} className={splitClass(!!skill, !!skill && !listOnly)}>
             <aside
-              className="lv-list rs-col-list"
+              className="lv-list lv-cols-skills rs-col-list"
               aria-label="Skills"
               ref={column}
             >
@@ -1905,6 +1935,16 @@ export function RepoSkills({
                       : `No skills under ${sourceLabel(source ?? type!)} yet.`}
                   </p>
                 )}
+              {shown.length > 0 && (
+                <div className="lv-thead" aria-hidden>
+                  <span>Skill</span>
+                  <span>Source</span>
+                  <span className="lv-c-num">Used</span>
+                  <span className="lv-c-num">Went well</span>
+                  <span>Status</span>
+                  <span>Last used</span>
+                </div>
+              )}
               {shown.length > 0 && (
                 <ul className="lv-items">
                   {shown.map((s) => (
@@ -1978,7 +2018,14 @@ function SkillItem({
         onClick={pick}
       >
         <span className="lv-item-top">
-          <span className="lv-item-title">{s.title ?? s.name}</span>
+          <span className="lv-item-main">
+            <span className="lv-item-title">{s.title ?? s.name}</span>
+            {s.description && (
+              <span className="lv-item-desc">
+                {rowDescription(s.description)}
+              </span>
+            )}
+          </span>
           <span
             className="lv-item-ago"
             title={g.last_used ? when(g.last_used) : undefined}
@@ -1986,20 +2033,27 @@ function SkillItem({
             {g.last_used ? ago(g.last_used) : "never used"}
           </span>
         </span>
-        {s.description && (
-          <span className="lv-item-desc">{rowDescription(s.description)}</span>
-        )}
         <span className="lv-item-meta">
-          <span className="lv-tag rs-item-src" title={s.path ?? undefined}>
-            <SourceMark origin={s.origin} size={12} />
-            {s.origin === "repo" && s.repo ? s.repo : typeLabel(s.origin)}
+          <span className="lv-c">
+            <span className="lv-tag rs-item-src" title={s.path ?? undefined}>
+              <SourceMark origin={s.origin} size={12} />
+              {s.origin === "repo" && s.repo ? s.repo : typeLabel(s.origin)}
+            </span>
           </span>
-          <span className="ap-muted">
-            used {g.uses.toLocaleString()}{" "}
-            {g.uses === 1 ? "time" : "times"}
-            {ok !== null ? ` · ${ok}% went well` : ""}
+          <span className="lv-c lv-c-num ap-muted">
+            <span className="lv-k">used </span>
+            {g.uses.toLocaleString()}
+            <span className="lv-k"> {g.uses === 1 ? "time" : "times"}</span>
           </span>
-          {badge(s.proposal)}
+          {ok !== null ? (
+            <span className="lv-c lv-c-num ap-muted">
+              <span className="lv-k">· </span>
+              {ok}%<span className="lv-k"> went well</span>
+            </span>
+          ) : (
+            <span className="lv-c lv-c-t lv-c-num ap-muted">—</span>
+          )}
+          <span className="lv-c lv-c-end">{badge(s.proposal)}</span>
         </span>
       </button>
     </li>

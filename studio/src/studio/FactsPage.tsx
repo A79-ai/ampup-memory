@@ -290,7 +290,15 @@ export function FactsPage({
             </div>
           </dl>
           <div ref={split} className={splitClass(!!picked, !!picked && !listOnly)}>
-            <aside className="lv-list fp-list" aria-label="Entities">
+            <aside className="lv-list lv-cols-facts fp-list" aria-label="Entities">
+              {list.length ? (
+                <div className="lv-thead" aria-hidden>
+                  <span>Entity</span>
+                  <span>Type</span>
+                  <span className="lv-c-num">Facts</span>
+                  <span>First named</span>
+                </div>
+              ) : null}
               {list.length ? (
                 <ul className="lv-items">
                   {list.slice(0, shown).map((r) => {
@@ -317,10 +325,12 @@ export function FactsPage({
                             ) : null}
                           </span>
                           <span className="lv-item-meta">
-                            <span className="lv-tag">{humanize(r.type)}</span>
-                            <span className="ap-muted">
-                              {r.facts.toLocaleString()}{" "}
-                              {r.facts === 1 ? "fact" : "facts"}
+                            <span className="lv-c">
+                              <span className="lv-tag">{humanize(r.type)}</span>
+                            </span>
+                            <span className="lv-c lv-c-num ap-muted">
+                              {r.facts.toLocaleString()}
+                              <span className="lv-k"> {r.facts === 1 ? "fact" : "facts"}</span>
                             </span>
                           </span>
                         </button>

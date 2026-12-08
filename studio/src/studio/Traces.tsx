@@ -42,8 +42,6 @@ type Row = {
   user?: string;
   held: boolean;
   notes: { key: string; name: string }[];
-  /** What it was about (`agent_sessions`' `kind`): the kind of task's situation, or the kind alone. */
-  topic?: { name: string; of: string };
   /** A folder's session (no `agent_sessions`): it opens its episode, not a trace. */
   episode?: string;
 };
@@ -144,9 +142,6 @@ function useMine(sel: Selection, on: boolean, agent: string, days: Days, q: stri
           at: r.asked_at,
           held: r.arm === "holdout",
           notes: r.notes.map((x) => ({ key: x.key, name: x.situation || x.category || x.key })),
-          topic: r.kind
-            ? { name: r.kind.situation || r.kind.category || r.kind.key, of: r.kind.category }
-            : undefined,
         }),
       ),
     [cur, data, extra],
@@ -233,17 +228,6 @@ function useEveryone(sel: Selection, on: boolean, days: Days, user: string): Sou
     narrowed: false,
     people: people.map((p) => p.user).sort(),
   };
-}
-
-/** What a session was about, where its advice doesn't already say: the advice it was served names its topic. */
-function TopicOf({ r }: { r: Row }) {
-  const t = r.topic;
-  if (!t || r.notes[0]?.name === t.name) return null;
-  return (
-    <span className="ap-muted trc-topic" title={t.of && t.of !== t.name ? `${t.of}: ${t.name}` : t.name}>
-      {t.name}
-    </span>
-  );
 }
 
 /** A session's advice, what its row says besides what was asked, what about, by whom and when. */
@@ -364,6 +348,8 @@ export function Traces({
         ? "Everyone's sessions and runs, newest first, with the advice each was given."
         : "The team's sessions and runs, person by person, with the advice each was given.";
   const people = mine ? [] : all.people;
+  // Whose each session is, a column of its own: in everyone's list, no person picked.
+  const who = whose !== "mine" && !user;
 
   return (
     <div className="studio ap lr ad trc">
@@ -458,7 +444,19 @@ export function Traces({
             ))}
           </dl>
           <div ref={split} className={splitClass(false, false)}>
-            <aside className="lv-list" aria-label="Sessions" ref={column}>
+            <aside
+              className={`lv-list lv-cols-traces${who ? " lv-cols-who" : ""}`}
+              aria-label="Sessions"
+              ref={column}
+            >
+              {rows.length > 0 && (
+                <div className="lv-thead" aria-hidden>
+                  <span>Session</span>
+                  {who && <span>Person</span>}
+                  <span>Advice</span>
+                  <span>When</span>
+                </div>
+              )}
               {rows.length ? (
                 <ul className="lv-items">
                   {rows.map((r) => (
@@ -476,11 +474,10 @@ export function Traces({
                           ) : null}
                         </span>
                         <span className="lv-item-meta">
-                          {r.user && whose !== "mine" && !user && (
-                            <span className="ap-muted trc-who">{r.user}</span>
-                          )}
-                          <TopicOf r={r} />
-                          <AdviceOf r={r} />
+                          {who && <span className="lv-c ap-muted trc-who">{r.user ?? ""}</span>}
+                          <span className="lv-c trc-advice">
+                            <AdviceOf r={r} />
+                          </span>
                         </span>
                       </button>
                     </li>

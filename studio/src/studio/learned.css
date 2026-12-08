@@ -691,6 +691,106 @@ a.lr-pr:hover {
   font-size: 12px;
   white-space: nowrap;
 }
+/* A note's activity under its overview: the skill page's card (repoSkills.tsx), in its `.memory` styles. */
+.memory.lv-activity {
+  margin-top: 16px;
+  background: none;
+}
+
+/* The list as a table (Advice, Skills, Facts, Traces). Wide enough, a row's parts line up in columns (each page's
+   --lv-cols) under a header (`.lv-thead`); narrower (an item open beside it, a small window), a row stacks them: its
+   title and date, then its parts in a line. A part is a `.lv-c`: `.lv-k` words show only stacked ("· served", "times"),
+   `.lv-t` ones only in the table ("—"), and an empty part takes no room stacked but keeps its column in the table. */
+.lv-list {
+  container: lv-list / inline-size;
+}
+.lv-thead,
+.lv-t,
+.lv-item-meta > .lv-c-t,
+.lv-item-meta > .lv-c:empty {
+  display: none;
+}
+.lv-item-meta > .lv-c-end {
+  margin-left: auto;
+}
+/* A title with a line under it (a skill's description). */
+.lv-item-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+}
+/* Each page's columns; the fixed ones in px, so the header's smaller type sizes them as the rows' does. */
+.lv-cols-advice {
+  --lv-cols: minmax(0, 3fr) minmax(0, 1.3fr) minmax(0, 1.7fr) 64px 120px 100px;
+}
+.lv-cols-skills {
+  --lv-cols: minmax(0, 3.6fr) minmax(0, 1.4fr) 56px 80px 150px 84px;
+}
+.lv-cols-facts {
+  --lv-cols: minmax(0, 3fr) minmax(0, 1.2fr) 72px 110px;
+}
+.lv-cols-traces {
+  --lv-cols: minmax(0, 3fr) minmax(0, 2fr) 96px;
+}
+.lv-cols-traces.lv-cols-who {
+  --lv-cols: minmax(0, 2.8fr) minmax(0, 1.1fr) minmax(0, 2fr) 96px;
+}
+@container lv-list (min-width: 820px) {
+  .lv-list .lv-thead {
+    display: grid;
+    grid-template-columns: var(--lv-cols);
+    column-gap: 20px;
+    position: sticky;
+    top: 0;
+    z-index: 1;
+    padding: 12px 20px 8px;
+    background: var(--bg, var(--surface));
+    border-bottom: 1px solid var(--line);
+    color: var(--muted);
+    font-size: 12px;
+    font-weight: 500;
+  }
+  .lv-list .lv-items {
+    padding-top: 0;
+  }
+  .lv-list .lv-item {
+    display: grid;
+    grid-template-columns: var(--lv-cols);
+    column-gap: 20px;
+    align-items: center;
+    border-radius: 0;
+    border-bottom: 1px solid color-mix(in srgb, var(--line) 70%, transparent);
+  }
+  .lv-list .lv-item > .lv-item-top,
+  .lv-list .lv-item > .lv-item-meta {
+    display: contents;
+  }
+  .lv-list .lv-item-meta > .lv-c,
+  .lv-list .lv-item-meta > .lv-c:empty {
+    display: block;
+    min-width: 0;
+    margin: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .lv-list .lv-k {
+    display: none;
+  }
+  .lv-list .lv-t {
+    display: inline;
+  }
+  /* The date is the last column, whatever its place in the row. */
+  .lv-list .lv-item-ago {
+    order: 99;
+  }
+  .lv-list .lv-item-ago,
+  .lv-list .lv-thead > :last-child,
+  .lv-list .lv-c-num {
+    text-align: right;
+  }
+}
 /* What the item is for, under its title: two lines at most. */
 .lv-item-desc {
   display: -webkit-box;
