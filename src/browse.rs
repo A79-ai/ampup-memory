@@ -105,7 +105,7 @@ pub struct Reader<'a> {
 
 /// The `/browse` ops, as the Studio's read latency names them (`memstore_studio_read_seconds`): one of these, else
 /// `other`, never the caller's own text. `home` and `scopes` the server answers itself; the rest [`run`] does.
-const OPS: [&str; 16] = [
+const OPS: [&str; 17] = [
     "home",
     "scopes",
     "facts",
@@ -122,6 +122,7 @@ const OPS: [&str; 16] = [
     "reuse",
     "landing",
     "connector_answers",
+    "agent_sessions",
 ];
 
 /// A `/browse` request's op as a metric's label ([`OPS`]); a request naming none is an `ls`, as [`run`] takes it.
@@ -227,6 +228,9 @@ pub async fn run(
             };
             crate::connector_answers::run(store, session.scope(), reader, days).await
         }
+        // One agent's sessions, a row per conversation with what it cost and how it went (`crate::agent_sessions`):
+        // the reader's own alone.
+        "agent_sessions" => crate::agent_sessions::run(store, session, reader, req).await,
         // What it learned, lesson by lesson, with where each came from and where it was served (`/lessons`).
         "lessons" => crate::lessons::run(store, session, reader, req).await,
         "ls" => {
@@ -1715,6 +1719,25 @@ fn filed<'a>(eps: &'a [Ep], who: &Principal) -> Vec<(Vec<String>, &'a Ep)> {
             (at, e)
         })
         .collect()
+}
+
+/// The caller's own hook notes under `sessions/<harness>`, by the harness's session id they were kept for (the last
+/// part of their source, which is a session row's `thread`): what a row of `/browse {op: "agent_sessions"}` opens.
+pub(crate) async fn hook_notes(
+    store: &Store,
+    session: &Session,
+    who: &Principal,
+    harness: &str,
+) -> Result<HashMap<String, String>> {
+    let eps = episodes(store, session, who).await?;
+    Ok(filed(&eps, who)
+        .into_iter()
+        .filter(|(at, _)| at.len() == 1 && at[0] == harness)
+        .filter_map(|(_, e)| {
+            let thread = e.source.rsplit(':').next()?;
+            Some((thread.to_string(), e.id.clone()))
+        })
+        .collect())
 }
 
 /// The session a record of it is of, from its source past its author: `memstore:session:<id>` (and its

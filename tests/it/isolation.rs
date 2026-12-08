@@ -845,6 +845,71 @@ async fn no_read_path_returns_memory_from_outside_the_callers_scope() {
         (400..500).contains(&status) && !raw.contains("carolconn"),
         "another org's member read acme's connector answers: {status} {raw}"
     );
+    // One agent's sessions as a list (`agent_sessions`): what each asked, so its person's alone. Carol reads her own;
+    // a member, acme's admin and another org's member never read hers there.
+    let agent_mark = "xagentsessionprivate";
+    let (_, raw) = mcp_call(
+        s,
+        "?org=acme",
+        &carol,
+        "start_session",
+        json!({"harness": "isocode", "question": format!("{agent_mark} fix the build")}),
+    )
+    .await;
+    let (text, failed) = tool_text(&raw);
+    assert!(!failed, "{raw}");
+    let agent_sid = serde_json::from_str::<Value>(&text).unwrap()["session_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (_, raw) = mcp_call(
+        s,
+        "?org=acme",
+        &carol,
+        "end_session",
+        json!({"session_id": agent_sid, "transcript": format!("User: {agent_mark} fix the build"),
+               "outcome": "fixed"}),
+    )
+    .await;
+    assert!(!tool_text(&raw).1, "{raw}");
+    memstore::sessions::flush().await.unwrap();
+    let listed = |bearer: String| {
+        let s = s.to_string();
+        async move {
+            post(
+                &format!("{s}/browse?org=acme"),
+                &bearer,
+                &json!({"op": "agent_sessions", "harness": "isocode", "days": 7}),
+            )
+            .await
+        }
+    };
+    let start = Instant::now();
+    loop {
+        let (status, raw) = listed(carol.clone()).await;
+        assert_eq!(status, 200, "carol's own agent sessions: {raw}");
+        if raw.contains(agent_mark) {
+            break;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(30),
+            "carol doesn't see her own agent session: {raw}"
+        );
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    for who in ["bob@acme.com", "alice@acme.com"] {
+        let (status, raw) = listed(person(who)).await;
+        assert_eq!(status, 200, "{who}: {raw}");
+        assert!(
+            !raw.contains(agent_mark),
+            "{who} read carol's agent session: {raw}"
+        );
+    }
+    let (status, raw) = listed(person("erin@globex.com")).await;
+    assert!(
+        (400..500).contains(&status) && !raw.contains(agent_mark),
+        "another org's member read acme's agent sessions: {status} {raw}"
+    );
     // The tagged member's named session is hers alone in the log, with what she ended it with: carol naming
     // its name ended a session of her own.
     let tagged_rows: Vec<_> = logged
