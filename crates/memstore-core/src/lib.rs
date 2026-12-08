@@ -15296,6 +15296,10 @@ fn qa_log_schema() -> Result<Schema> {
         // The connectors' costly answers its agent read (JSON: per connector and tool, the answers and their
         // tokens), counted from its trace as it ended: names and counts alone, never what came back.
         ("answers", false, PrimitiveType::String),
+        // What it was about where neither routing nor the learn said: one of its team's kinds of task, a situation's
+        // key (`category/situation`) or a category's slug, as the decisions model picked it once it ended; empty
+        // where none fitted, none until asked.
+        ("topic", false, PrimitiveType::String),
     ])
 }
 
