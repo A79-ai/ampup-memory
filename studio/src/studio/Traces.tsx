@@ -9,7 +9,7 @@ import "./traces.css";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { ApiError, errorText } from "../transport";
 import { browse, call } from "../memory/api";
-import { steps as stepsOf } from "./traceSteps";
+import { openingOnly, steps as stepsOf } from "./traceSteps";
 import { ago, humanize, when } from "../memory/format";
 import { useChoice, useOption } from "../memory/hashOptions";
 import type { Listing, Selection } from "../memory/types";
@@ -73,6 +73,9 @@ type Answer = {
   insights?: Insight[];
   rows: AgentRow[];
   next: string | null;
+  /** How many of the window's sessions a script started, whichever the request kept (a server before it sent
+   * none, and listed them with a person's). */
+  automated_sessions?: number;
 };
 
 const WINDOWS = [7, 30, 90] as const;
@@ -82,6 +85,12 @@ const ARMS: [string, string][] = [
   ["", "Any"],
   ["advice", "Given advice"],
   ["holdout", "Held out"],
+];
+// Who started a session: a person (the default), a script (`claude -p`, an SDK run), or either.
+const STARTED: [string, string][] = [
+  ["", "A person"],
+  ["script", "A script"],
+  ["all", "Either"],
 ];
 const OUTCOMES: [string, string][] = [
   ["", "Any"],
@@ -118,6 +127,7 @@ function useMine(
   arm: string,
   outcome: string,
   kind: string,
+  started: string,
 ): Source {
   const req = useMemo(
     () => ({
@@ -128,8 +138,9 @@ function useMine(
       ...(arm ? { arm } : {}),
       ...(outcome ? { outcome } : {}),
       ...(kind ? { kind } : {}),
+      ...(started === "all" ? {} : { automated: started === "script" }),
     }),
-    [agent, days, q, arm, outcome, kind],
+    [agent, days, q, arm, outcome, kind, started],
   );
   const key = `${JSON.stringify([sel.org, sel.team, sel.branch])}:${JSON.stringify(req)}`;
   const [n, setN] = useState(0);
@@ -343,6 +354,7 @@ export function Traces({
   const [arm, setArm] = useOption("arm");
   const [outcome, setOutcome] = useOption("outcome");
   const [kind, setKind] = useOption("topic");
+  const [started, setStarted] = useOption("started");
   const [typed, setTyped] = useState("");
   const [q, setQ] = useState("");
   useEffect(() => {
@@ -350,7 +362,9 @@ export function Traces({
     return () => clearTimeout(t);
   }, [typed]);
 
-  const own = useMine(sel, mine, agent, days, q, arm, outcome, kind);
+  const own = useMine(sel, mine, agent, days, q, arm, outcome, kind, started);
+  // The sessions a script started, left out of the list (a person's alone is the default).
+  const scripted = !started ? (own.answer?.automated_sessions ?? 0) : 0;
   // Where the server says what each session used and cost (it sends its days), the page is a table.
   const table = mine && !!own.answer?.by_day;
   const kinds = own.answer?.kinds ?? [];
@@ -447,6 +461,7 @@ export function Traces({
                 !!arm ||
                 !!outcome ||
                 !!kind ||
+                !!started ||
                 days !== 30 ||
                 (!!named && named !== names?.[0])
               }
@@ -454,6 +469,7 @@ export function Traces({
                 setArm(null);
                 setOutcome(null);
                 setKind(null);
+                setStarted(null);
                 setDays(30);
                 // Everyone's, as the list's Clear: the agent goes with the view.
                 if (onWhose) return onWhose("all");
@@ -494,6 +510,9 @@ export function Traces({
               <FilterSection title="Outcome">
                 <Seg label="Outcome" items={OUTCOMES} on={outcome} set={(v) => setOutcome(v || null)} />
               </FilterSection>
+              <FilterSection title="Started by">
+                <Seg label="Started by" items={STARTED} on={started} set={(v) => setStarted(v || null)} />
+              </FilterSection>
               <FilterSection title="Advice">
                 <Seg label="Advice" items={ARMS} on={arm} set={(v) => setArm(v || null)} />
               </FilterSection>
@@ -513,18 +532,30 @@ export function Traces({
                   call<{ transcript_text?: string }>({ org: sel.org, team: sel.team }, "admin", {
                     op: "conversation",
                     id,
-                  }).then((c) => (c.transcript_text ? stepsOf(c.transcript_text) : []))
+                  }).then((c) => ({
+                    steps: c.transcript_text ? stepsOf(c.transcript_text) : [],
+                    opening: openingOnly(c.transcript_text),
+                  }))
                 }
               />
             ) : (
               <p className="ap-muted lv-pad">
-                {typed || arm || outcome || kind ? "Nothing matches." : `No sessions in the last ${days} days.`}
+                {typed || arm || outcome || kind || started ? "Nothing matches." : `No sessions in the last ${days} days.`}
               </p>
             )}
             {src.more.next && (
               <p className="lv-pad">
                 <button className="ap-btn2" onClick={src.more.load} disabled={src.more.busy}>
                   {src.more.busy ? "Reading more…" : "Show more"}
+                </button>
+              </p>
+            )}
+            {scripted > 0 && !src.more.next && (
+              <p className="ap-muted ap-small lv-pad">
+                {scripted === 1 ? "1 session a script started" : `${scripted.toLocaleString()} sessions scripts started`}{" "}
+                (<code>claude -p</code>, an SDK) {scripted === 1 ? "isn't" : "aren't"} listed or counted.{" "}
+                <button className="trs-show" onClick={() => setStarted("all")}>
+                  Show them too
                 </button>
               </p>
             )}

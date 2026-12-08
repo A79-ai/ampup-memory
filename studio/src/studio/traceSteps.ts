@@ -202,6 +202,17 @@ function withoutHeader(lines: string[]): string[] {
  * agent wrote to a file, to the next turn. A line inside a turn that merely looks like a label (`Note: …`) stays
  * in it.
  */
+/** The line the server opens a session's transcript with when only its first message reached it (the run ended
+ * before its conversation was sent): the steps leave it out, and [`openingOnly`] says so. */
+const OPENING = "(No transcript was kept: this is the person's message as it reached the memory";
+
+/** Whether a transcript holds only a session's first message, as the server kept it when nothing more came. */
+export const openingOnly = (t: string | undefined): boolean => !!t && t.includes(OPENING);
+
+/** What such a session says in place of its steps: a program's (`claude -p`, an SDK) is a run. */
+export const openingNote = (automated: boolean | undefined) =>
+  `Only the first message reached the memory: the ${automated ? "run" : "session"} ended before its conversation was sent.`;
+
 export function steps(t: string): Step[] {
   const lines = t.split("\n");
   const json = lines.filter((l) => l.trim().startsWith("{"));
@@ -216,6 +227,7 @@ export function steps(t: string): Step[] {
   let blank = true;
   // A session's heading stays its first step, as the Traces page has always shown it.
   for (const l of session ? lines : withoutHeader(lines)) {
+    if (l.startsWith(OPENING)) continue;
     const afterBlank = blank;
     blank = !l.trim();
     const m = head.exec(l);
