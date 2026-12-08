@@ -34,6 +34,9 @@ use memstore::{Episode, Fact, Scope, Store, platform};
 use serde_json::{Value, json};
 use sha2::Digest;
 
+mod join_oracle;
+mod search_oracle;
+
 /// The tag of a note one person remembered for themselves: no one else may read it.
 const PRIVATE: &str = "xmineprivate";
 
