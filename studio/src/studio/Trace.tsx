@@ -818,7 +818,7 @@ function SpendPanel({ s, merged }: { s: Spend; merged: number }) {
           <div className="tr-bar" role="img" aria-label={barLabel ?? undefined}>
             {TOKEN_KINDS.map(({ k }) =>
               shares[k] > 0 ? (
-                <div key={k} className={`tr-bar-${k}`} style={{ flexGrow: shares[k], flexBasis: 0 }} />
+                <div key={k} className={`tr-bar-${k}`} style={{ flexGrow: shares[k] / total, flexBasis: 0 }} />
               ) : null,
             )}
           </div>
