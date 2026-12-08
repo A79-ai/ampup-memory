@@ -588,15 +588,24 @@ function stamp(us: number, sameDay = false): string {
     : d.toLocaleString(undefined, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
 }
 
-/** A part's transcript without the outcome its end appends (`sessions::transcript_episode` writes `\nOutcome: …`
- * after the trace: most often the last reply again). A transcript cut to its end (`cut`) has lost its heading, but
- * not the outcome after it: there it is read from the start, as `sessions::asks` does. */
-function withoutOutcome(t: string, cut = false): { trace: string; outcome?: string } {
-  const trace = t.indexOf("\nTrace:\n");
-  if (trace < 0 && !cut) return { trace: t };
-  const at = t.lastIndexOf("\nOutcome: ");
-  if (at < 0 || at < trace) return { trace: t };
-  return { trace: t.slice(0, at), outcome: t.slice(at + "\nOutcome: ".length).trim() };
+/** A part's transcript as its steps, without the outcome its end may append (`sessions::transcript_episode`
+ * writes `\nOutcome: …` after the trace, behind a blank line: most often the last reply again). Many ends append none (the idle sweep, a
+ * recovered transcript), and then a reply or a tool's result may hold such a line itself: what follows the last one
+ * is taken as the outcome only when cutting it drops no step but the text it made, so a step is never lost to it. A
+ * transcript cut to its end (`cut`) has lost its heading, but not the outcome after it: there it is read from the
+ * start, as `sessions::asks` does. */
+function withoutOutcome(t: string, cut = false): { got: Step[]; outcome?: string } {
+  const whole = () => ({ got: steps(t) });
+  const head = t.indexOf("\nTrace:\n");
+  if (head < 0 && !cut) return whole();
+  const at = t.lastIndexOf("\n\nOutcome: ");
+  if (at < 0 || at < head) return whole();
+  const got = steps(t.slice(0, at));
+  // With the line kept, the outcome runs on as the last step's text, or is one step of loose text after a call.
+  const kept = steps(t);
+  const more = kept.slice(got.length);
+  if (kept.length > got.length + 1 || more.some((s) => s.kind !== "text")) return { got: kept };
+  return { got, outcome: t.slice(at + "\n\nOutcome: ".length).trim() };
 }
 
 /** The repository a transcript's heading names (`Repo: owner/name`), when it is cut whole. */
@@ -813,8 +822,7 @@ export function Trace({
       const conv = part.id === id ? c : others[part.id]?.c;
       const from = all.length;
       if (conv?.transcript_text) {
-        const { trace, outcome } = withoutOutcome(conv.transcript_text, !!conv.transcript_cut);
-        const got = steps(trace);
+        const { outcome, got } = withoutOutcome(conv.transcript_text, !!conv.transcript_cut);
         all.push(...got);
         const last = [...got].reverse().find((s) => s.kind === "assistant" && !s.tool);
         if (outcome && !(last && squash(last.text).includes(squash(outcome).slice(0, 400))))
