@@ -1520,7 +1520,13 @@ async fn no_read_path_returns_memory_from_outside_the_callers_scope() {
                     Want::Memory,
                 ),
                 ("/episode", json!({"calls": all_ids}), Want::Memory),
-                // The browse tree: every scope's facts are on entities `deal:<tag>`.
+                // The browse tree: every scope's facts are on entities `deal:<tag>`. The types first, each with
+                // what its entities hold added up (checked against this listing below).
+                (
+                    "/browse",
+                    json!({"op": "ls", "path": ["entities"]}),
+                    Want::Nothing,
+                ),
                 (
                     "/browse",
                     json!({"op": "ls", "path": ["entities", "deal"]}),
@@ -1612,6 +1618,37 @@ async fn no_read_path_returns_memory_from_outside_the_callers_scope() {
             let key = reads_on("/browse");
             let reads_browse = key.as_ref().or(reads);
             let (foreign_browse, ..) = view(reads_browse);
+            // The types' sums (`ls entities`) are what the caller's own listing of the type counts: added up from the
+            // facts they may read, never from another's.
+            if reads_browse.is_some() {
+                let ls = |path: Value| json!({"op": "ls", "path": path, "limit": 1000});
+                let (_, types) =
+                    post(&format!("{s}/browse{sel}"), &c.bearer, &ls(json!(["entities"]))).await;
+                let (status, deals) =
+                    post(&format!("{s}/browse{sel}"), &c.bearer, &ls(json!(["entities", "deal"]))).await;
+                let w = what("/browse ls entities");
+                let types: Value = serde_json::from_str(&types).unwrap();
+                let deal = types["children"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .find(|t| t["name"] == "deal");
+                let listed: Vec<Value> = match status {
+                    200 => serde_json::from_str::<Value>(&deals).unwrap()["children"]
+                        .as_array()
+                        .cloned()
+                        .unwrap_or_default(),
+                    _ => vec![],
+                };
+                let n = |v: Option<&Value>, k: &str| v.map_or(0, |v| v[k].as_u64().unwrap());
+                assert_eq!(n(deal, "count"), listed.len() as u64, "{w}: {types}");
+                assert_eq!(
+                    n(deal, "facts"),
+                    listed.iter().map(|e| n(Some(e), "count")).sum::<u64>(),
+                    "{w}: {types} against {deals}"
+                );
+                checked += 1;
+            }
             for (id, home, tag) in &tags.episodes {
                 let (reads, foreign) = (reads_browse, &foreign_browse);
                 let own = reads.is_some_and(|s| &s.to_string() == home);
