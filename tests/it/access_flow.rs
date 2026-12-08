@@ -1819,9 +1819,18 @@ async fn a_dream_reads_and_changes_only_what_its_audience_may_read() {
                 .is_some_and(|d| d.starts_with(memstore::dream::WEIGHED))
         });
     assert_eq!(records.len(), 5, "three endings and two names: {records:?}");
-    // What the pass weighed, one record per audience: that audience's alone, and hashes only, never a fact, a value
-    // or a name of the memory (they outlive what they hash, so they must say nothing of it).
-    assert_eq!(weighed.len(), 3, "{weighed:?}");
+    // What the pass weighed, one batch per audience and the fold of it (`WEIGHED_ALL`): that audience's alone, and
+    // hashes only, never a fact, a value or a name of the memory (they outlive what they hash, so they must say
+    // nothing of it).
+    let folds = weighed
+        .iter()
+        .filter(|e| {
+            e.document
+                .as_deref()
+                .is_some_and(|d| d.starts_with(memstore::dream::WEIGHED_ALL))
+        })
+        .count();
+    assert_eq!((weighed.len(), folds), (6, 3), "{weighed:?}");
     let bodies = env
         .store
         .episode_bodies(
