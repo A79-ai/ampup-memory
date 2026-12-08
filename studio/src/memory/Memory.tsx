@@ -8,7 +8,7 @@ import {
 } from "react";
 import { createPortal } from "react-dom";
 import { ApiError, browse, me as loadMe } from "./api";
-import { displayName } from "./format";
+import { displayName, humanize } from "./format";
 import { Agent } from "./agent";
 import { ALL_PARTS, Ask, type AskParts } from "./ask";
 import { Inspector } from "./inspector";
@@ -35,6 +35,7 @@ import { SCOPE_OPTIONS } from "../studio/adviceScope";
 import { Learned } from "../studio/Learned";
 import { FactsPage } from "../studio/FactsPage";
 import { Trace } from "../studio/Trace";
+import { AgentSessions } from "../studio/AgentSessions";
 import {
   NAVIGATE,
   optionsOf,
@@ -1610,21 +1611,46 @@ export function MemoryStudio({
                       onOpen={go}
                     />
                   )}
-                <Inspector
-                  focus={
-                    focus?.kind === "skill" || focus?.kind === "folder"
-                      ? focus
-                      : {
-                          kind: "folder",
-                          path: [
-                            section === "sessions" ? "sessions" : "skills",
-                          ],
-                        }
-                  }
-                  sel={sel}
-                  onFocus={go}
-                  schema={types}
-                />
+                {(() => {
+                  const folder = (
+                    <Inspector
+                      focus={
+                        focus?.kind === "skill" || focus?.kind === "folder"
+                          ? focus
+                          : {
+                              kind: "folder",
+                              path: [
+                                section === "sessions" ? "sessions" : "skills",
+                              ],
+                            }
+                      }
+                      sel={sel}
+                      onFocus={go}
+                      schema={types}
+                    />
+                  );
+                  // One agent's sessions (`sessions/<agent>`, not the ended days): the list with what each cost and
+                  // how it went, or the folder where the server can't list them so.
+                  const agent =
+                    section === "sessions" &&
+                    focus?.kind === "folder" &&
+                    focus.path.length === 2 &&
+                    focus.path[1] !== "ended"
+                      ? focus.path[1]
+                      : null;
+                  return agent ? (
+                    <AgentSessions
+                      key={`${selKey}:${agent}`}
+                      sel={sel}
+                      harness={agent}
+                      title={humanize(agent)}
+                      onOpen={(id) => go({ kind: "episode", id })}
+                      fallback={folder}
+                    />
+                  ) : (
+                    folder
+                  );
+                })()}
               </>
             )}
           </div>
