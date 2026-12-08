@@ -235,8 +235,8 @@ flagged.
   hourly (`AMPUP_MEMORY_AGGREGATE_SECS`). `ampup-memory aggregate [scope] [--now] [--subject s] [--dry-run]` runs it now.
 - One model call per batch (`AMPUP_MEMORY_AGGREGATE_MODEL`, else the extraction model); every answer cites fact ids.
 - A row is readable by whoever may read every episode of its batch.
-- `get_brief`, `POST /brief {subject, refresh?}` and `ampup-memory brief <scope> <user> <subject>` read where a
-  subject stands in one answer of at most 4,000 tokens.
+- `POST /brief {subject, refresh?}` reads where a subject stands in one answer of at most 4,000 tokens. No MCP
+  tool offers it.
 
 ## Dreaming (opt-in)
 

@@ -33,13 +33,11 @@ use crate::extract::Extractor;
 use crate::people::directory::SignIn;
 
 /// The tools a run may offer: those that only read.
-const READS: [&str; 8] = [
+const READS: [&str; 6] = [
     "search_memory",
     "get_episode",
     "query_memory",
     "get_advice",
-    "get_brief",
-    "list_briefs",
     "list_facts",
     "list_advice",
 ];
@@ -63,7 +61,7 @@ const QUESTION_CHARS: usize = 4_000;
 const HISTORY_TURNS: usize = 10;
 const HISTORY_CHARS: usize = 20_000;
 /// What the model is shown of one tool's answer, as compact JSON where it is JSON (the trace keeps
-/// [`TRACE_CHARS`]): room for a whole brief (`crate::brief`, 16,000 characters) and a page of search results.
+/// [`TRACE_CHARS`]): room for a page of search results and a long episode.
 const RESULT_CHARS: usize = 20_000;
 const TRACE_CHARS: usize = 4_000;
 
@@ -82,16 +80,15 @@ and plainly, and cite what you rely on by the ids the tools gave ([e3], an episo
 don't hold the answer, say so rather than guess. With no tools, answer from what you know and say that you had \
 no memory to look in.\n\n\
 When asked how a company, customer or deal is doing (what's up with it, where it stands, what's new), build the \
-picture from more than one read. Read its brief when there is one (list_briefs finds it), but a brief is one \
-summary: also search the name for its account or company and the people, issues and topics around it, and search \
+picture from more than one read: search the name for its account or company and the people, issues and topics \
+around it, and search \
 again for what happened lately (search_memory with start_date about six weeks back) to find recent meetings, \
 tickets, threads and documents. Read the one or two recent episodes that matter most. Then answer with where it \
 stands now (customer or prospect, live or not, who owns it), what happened recently with dates, what is open or \
 overdue, and the risks. A sales-qualification gap (no economic buyer, say) matters only while the deal is still \
 being won: leave it out for a customer that is already live. A summary is about what is going on now: leave out \
 what happened more than about six months ago (an old commitment, request or meeting) unless it still holds (a \
-status, an owner, a contract) or the user asks about the past; then read the brief with since. Say when \
-something is past its date.";
+status, an owner, a contract) or the user asks about the past. Say when something is past its date.";
 
 /// A run's request, as `/agent/run` takes it.
 pub(super) struct Ask {

@@ -68,8 +68,7 @@ pub(super) fn reading(advice: bool, sessions: bool) -> String {
     };
     format!(
         "{first}What the team decided, said or prefers is in memory: search_memory finds facts from the \
-         organization's conversations, documents and systems, get_episode reads the source text a fact cites, and \
-         get_brief, where offered, says where a subject stands."
+         organization's conversations, documents and systems, and get_episode reads the source text a fact cites."
     )
 }
 

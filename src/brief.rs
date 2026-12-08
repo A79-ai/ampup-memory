@@ -81,24 +81,6 @@ pub enum Since {
 }
 
 impl Since {
-    /// What a caller asked for: `all`, a date or an RFC 3339 time; nothing, the default window.
-    pub fn parse(s: Option<&str>) -> Result<Since, String> {
-        let Some(s) = s.map(str::trim).filter(|s| !s.is_empty()) else {
-            return Ok(Since::Recent);
-        };
-        if s.eq_ignore_ascii_case("all") {
-            return Ok(Since::All);
-        }
-        if let Ok(t) = chrono::DateTime::parse_from_rfc3339(s) {
-            return Ok(Since::From(t.timestamp_micros()));
-        }
-        chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d")
-            .ok()
-            .and_then(|d| d.and_hms_opt(0, 0, 0))
-            .map(|t| Since::From(t.and_utc().timestamp_micros()))
-            .ok_or_else(|| format!("since is all, a date (YYYY-MM-DD) or a time, not {s:?}"))
-    }
-
     /// The time before which what happened is left out, at `now` (µs); none, nothing is.
     fn cutoff(self, now: i64) -> Option<i64> {
         match self {
@@ -399,7 +381,7 @@ pub async fn brief_since(
         "summarised": summarised,
         "aggregator": rows.first().map(|r| r.aggregator.clone()),
         "as_of": rows.first().map(|r| r.as_of),
-        // When the summary was made, as a time a reader reads; `get_brief` with `refresh` makes it again.
+        // When the summary was made, as a time a reader reads; `POST /brief` with `refresh` makes it again.
         "summarised_at": rows.first().and_then(|r| chrono::DateTime::from_timestamp_micros(r.as_of)).map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)),
         "covers": coverage.iter().map(|c| json!({"goal": shown_goal(&c.goal), "episodes": c.covers, "of": c.of})).collect::<Vec<_>>(),
         "scorecard": scorecard,
@@ -417,7 +399,7 @@ pub async fn brief_since(
             .unwrap_or_default();
         out["older_left_out"] = json!({
             "before": before, "items": older_items, "facts": older_facts,
-            "note": "What happened before this date is left out: get_brief with since (a date, or all) shows it.",
+            "note": "What happened before this date is left out (AMPUP_MEMORY_BRIEF_RECENT_DAYS sets how far back a brief looks).",
         });
     }
     if !partial.is_empty() {
@@ -427,7 +409,7 @@ pub async fn brief_since(
     }
     if !summarised {
         out["note"] = json!(
-            "No summary you may read: the subject isn't aggregated yet (subjects are summarised every hour; get_brief with refresh summarises it now), or its summary draws on an episode you can't read."
+            "No summary you may read: the subject isn't aggregated yet (subjects are summarised every hour; POST /brief with refresh summarises it now), or its summary draws on an episode you can't read."
         );
     }
     // Within the brief's read budget.

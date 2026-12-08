@@ -25,7 +25,6 @@ The default listing is the loop of a conversation:
 | `get_episode {episode_id \| document, offset?, limit?, around?, window?, whole?}` | The source text a fact cites. Episodes over 12 KB come back in pages of their units (turns, messages, paragraphs). |
 | `remember_memory {source, body, for?}` | Keeps a note. `for: "me"` (default) is the caller's alone; `for: "team"` is everyone who reads the scope. |
 | `forget_memory {episode_id \| matching}` | Forgets one of the caller's own notes. `matching` lists candidates and forgets nothing until confirmed. |
-| `get_brief`, `list_briefs` | Where a subject stands, from its summary. Listed only where the schema has `extract.aggregates`. |
 | `feedback_memory {fact_id, signal, reason?}` | Whether a fact, or a skill (`skill:<name>`) the agent loaded or advice handed it, helped: `positive`, `negative` or `very_negative`, one vote per person. A skill's votes grade it beside how its sessions went, and its next review reads their reasons. Listed where the memory is written. |
 
 A caller is offered only the tools it may call: an ingest key gets `remember_memory` alone, a reader key no

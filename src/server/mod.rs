@@ -16203,16 +16203,6 @@ async fn mcp(
                 tools.as_array_mut().unwrap().push(advice_tool());
             }
             if may_read {
-                // The brief, once the schema's `extract` section summarises its subjects.
-                if let Some(a) = crate::extract::goals::session_schema_contract(session)
-                    .and_then(|c| c.aggregates)
-                {
-                    tools.as_array_mut().unwrap().push(brief_tool(&a.subject));
-                    tools
-                        .as_array_mut()
-                        .unwrap()
-                        .push(list_briefs_tool(&a.subject));
-                }
                 // Logging answers, where this memory is written (any reader may log, but a viewer, who records
                 // nothing: no answers, votes or runs).
                 if writes == Writes::Scope && !via.read_only {
@@ -16992,46 +16982,6 @@ async fn mcp(
                     ))
                     .await
                 }
-                "list_briefs" => list_briefs(session, &store, who, args)
-                    .await
-                    .map(|v| serde_json::to_string_pretty(&v).unwrap_or_default()),
-                "get_brief" => {
-                    let subject = args["subject"].as_str().unwrap_or_default();
-                    let since = crate::brief::Since::parse(args["since"].as_str());
-                    if !subject.contains(':') {
-                        Err(ToolError("subject is an id such as deal:hs-1234567890".into()).into())
-                    } else if let Err(e) = since {
-                        Err(ToolError(e).into())
-                    } else {
-                        let since = since.unwrap_or(crate::brief::Since::Recent);
-                        let refreshed = match episode_page::flag_arg(args, "refresh") {
-                            true => Some(refresh_brief(session, &store, who, subject).await),
-                            false => None,
-                        };
-                        // What the refresh wrote: the session was pinned before it (if it can't be pinned
-                        // again, the brief is served as of before).
-                        let fresh = match &refreshed {
-                            Some(_) if session.on_main_now() => {
-                                store.pin(session.scope(), MAIN).await.ok()
-                            }
-                            _ => None,
-                        };
-                        crate::brief::brief_since(
-                            fresh.as_ref().unwrap_or(session),
-                            &store,
-                            who,
-                            subject,
-                            since,
-                        )
-                        .await
-                        .map(|mut v| {
-                            if let Some(r) = refreshed {
-                                v["refresh"] = json!(r);
-                            }
-                            serde_json::to_string_pretty(&v).unwrap_or_default()
-                        })
-                    }
-                }
                 _ => return err(-32602, "unknown tool"),
             };
             // Every tool is one route (`/mcp`): which one was slow is only here.
@@ -17253,9 +17203,8 @@ fn article(word: &str) -> &'static str {
 /// transcript teaches the next one), each task in it starts with the procedure and lessons for it (`get_advice`),
 /// and between them an agent looks up facts and their sources and remembers what it learns. Six tools leave an
 /// agent little to choose wrongly among; `record_run` stays callable for harnesses that record runs themselves.
-/// Where the schema summarises its subjects, `get_brief` and `list_briefs` too: a deal's standing in one read. And
-/// `feedback_memory`, where the memory is written: whether a skill or a fact helped, which grades it.
-const DEFAULT_TOOLS: [&str; 10] = [
+/// And `feedback_memory`, where the memory is written: whether a skill or a fact helped, which grades it.
+const DEFAULT_TOOLS: [&str; 8] = [
     "start_session",
     "get_advice",
     "end_session",
@@ -17263,8 +17212,6 @@ const DEFAULT_TOOLS: [&str; 10] = [
     "get_episode",
     "remember_memory",
     "forget_memory",
-    "get_brief",
-    "list_briefs",
     "feedback_memory",
 ];
 
@@ -17289,7 +17236,7 @@ const INTERACTIVE_ROUTES: [&str; 12] = [
 const INTERACTIVE_TOOLS: [&str; 2] = ["get_advice", "search_memory"];
 
 /// The mark each tool's call sets in a slow request's steps (`crate::phases`, which takes static names).
-const MCP_TOOL_MARKS: [(&str, &str); 20] = [
+const MCP_TOOL_MARKS: [(&str, &str); 18] = [
     ("search_memory", "tool search_memory"),
     ("get_episode", "tool get_episode"),
     ("query_memory", "tool query_memory"),
@@ -17308,8 +17255,6 @@ const MCP_TOOL_MARKS: [(&str, &str); 20] = [
     ("start_session", "tool start_session"),
     ("end_session", "tool end_session"),
     ("get_advice", "tool get_advice"),
-    ("list_briefs", "tool list_briefs"),
-    ("get_brief", "tool get_brief"),
 ];
 
 /// What a recorder key may call over `/mcp` for the member it names in `x-memstore-as`: the session loop,
@@ -17455,8 +17400,8 @@ fn loop_instructions(advice: bool, sessions: bool) -> String {
     // leads the session instructions ([`lifecycle_instructions`]), where the memory is written.
     format!(
         "{first}Read memory before guessing at what the team decided, said or prefers: search_memory for facts \
-         from the organization's conversations, documents and systems, get_episode for the source text a fact \
-         cites, and, where get_brief is offered, a subject's brief first when asked where it stands."
+         from the organization's conversations, documents and systems, and get_episode for the source text a fact \
+         cites."
     )
 }
 
@@ -20410,99 +20355,6 @@ fn aggregate_every() -> Result<Duration> {
             ),
         },
     }
-}
-
-/// The `get_brief` tool, offered when an active goal (or the schema's `extract` section) summarises its subjects,
-/// of type `kind` (a deal, a project, a customer: the schema says).
-fn brief_tool(kind: &str) -> Value {
-    json!({
-        "name": "get_brief",
-        // `refresh` re-summarises from what the memory already holds: nothing the caller says is kept.
-        "annotations": {"readOnlyHint": true, "openWorldHint": false},
-        "description": format!("Where a {kind} stands, in one read: each element the schema scores, with its score and \
-            the facts behind it, the gaps, the open and closed items (commitments, objections, asks) with what was \
-            said about them, and the {kind}'s current facts, each citing the moment it comes from. It shows what is \
-            going on now: what still holds (status, owner, amount) whenever it was said, and what happened only from \
-            the last {} days, counting what it left out (older_left_out). Read it first when asked how a {kind} is \
-            going or to prepare for one; search for anything it leaves out.", crate::brief::recent_days()),
-        "inputSchema": {"type": "object", "required": ["subject"], "properties": {
-            "subject": {"type": "string", "description": format!("The {kind}'s id, {kind}:<name> (list_briefs finds it)")},
-            "since": {"type": "string", "description": "Show what happened from this date (YYYY-MM-DD) on, or all of it (all). Only when asked about the past: by default the brief shows what is going on now"},
-            "refresh": {"type": "boolean", "description": "Summarise the subject again first, from what came in since its summary (summarised_at). Summaries are refreshed every hour on their own; this costs a model call, does nothing when nothing is new, and at most once every 5 minutes"},
-        }},
-    })
-}
-
-fn list_briefs_tool(kind: &str) -> Value {
-    json!({
-        "name": "list_briefs",
-        "annotations": {"readOnlyHint": true, "openWorldHint": false},
-        "description": format!("The {kind}s with a summary you may read, newest summary first: each one's id (for \
-            get_brief), when it was summarised, over how many episodes, and how many elements and items it scores. \
-            Find one by name with query; page with offset."),
-        "inputSchema": {"type": "object", "properties": {
-            "prefix": {"type": "string", "description": format!("Only subjects whose id starts with this, such as {kind}:")},
-            "query": {"type": "string", "description": "Only subjects whose id holds these words (letters and digits matched, so \"acme corp\" finds acme_corp)"},
-            "limit": {"type": "integer", "description": "How many (default 100, at most 500)"},
-            "offset": {"type": "integer", "description": "Skip this many (a later page: the last page's next_offset)"},
-        }},
-    })
-}
-
-/// `list_briefs`: [`crate::aggregate::readable`], filtered and paged. An id's words are matched on its letters and
-/// digits alone, so "acme corp" finds deal:acme_corp.
-async fn list_briefs(
-    session: &Session,
-    store: &Store,
-    who: &Principal,
-    args: &Value,
-) -> Result<Value> {
-    let limit = episode_page::index_arg(args, "limit")?
-        .unwrap_or(100)
-        .clamp(1, 500);
-    let offset = episode_page::index_arg(args, "offset")?.unwrap_or(0);
-    let prefix = args["prefix"].as_str().unwrap_or_default();
-    let squash = |s: &str| -> String {
-        s.chars()
-            .filter(|c| c.is_alphanumeric())
-            .flat_map(char::to_lowercase)
-            .collect()
-    };
-    let words: Vec<String> = args["query"]
-        .as_str()
-        .unwrap_or_default()
-        .split_whitespace()
-        .map(squash)
-        .filter(|w| !w.is_empty())
-        .collect();
-    let all: Vec<crate::aggregate::Listed> = crate::aggregate::readable(session, store, who)
-        .await?
-        .into_iter()
-        .filter(|l| l.subject.starts_with(prefix))
-        .filter(|l| {
-            let id = squash(&l.subject);
-            words.iter().all(|w| id.contains(w.as_str()))
-        })
-        .collect();
-    let briefs: Vec<Value> = all
-        .iter()
-        .skip(offset)
-        .take(limit)
-        .map(|l| {
-            json!({
-                "subject": l.subject,
-                "summarised_at": chrono::DateTime::from_timestamp_micros(l.as_of)
-                    .map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)),
-                "episodes": l.episodes,
-                "elements": l.elements,
-                "items": l.items,
-            })
-        })
-        .collect();
-    let next = offset + briefs.len();
-    Ok(
-        json!({"briefs": briefs, "total": all.len(), "next_offset": (next < all.len()).then_some(next)}),
-    )
 }
 
 /// `record_run`: the run's trace is the caller's own episode, readable by them alone (a server that identifies no

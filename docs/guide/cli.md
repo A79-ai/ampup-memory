@@ -107,7 +107,6 @@ manifest and the steps to make it are in [self-hosting](self-hosting.md#sources-
 | `ampup-memory get <scope> <user> [groups…]` | Every fact a reader can see, tab-separated. |
 | `ampup-memory search <scope> <user> <text…>` | Text search over facts. |
 | `ampup-memory query <scope> <user> <json or @file>` | A typed query ([schemas-and-queries.md](schemas-and-queries.md)). |
-| `ampup-memory brief <scope> <user> <subject> [--local DIR]` | Where a subject stands. |
 | `ampup-memory load <dir> [--workspace ws] [--branch b] [--fresh] [--local DIR]` | Load a corpus directory. Idempotent. |
 | `ampup-memory index <scope> [--wait] [--local DIR]`, `index status\|rebuild\|verify\|list\|drop` | Search indexes. |
 | `ampup-memory embed <text…>` | Embed text with the active backend; prints which. |
@@ -123,7 +122,7 @@ manifest and the steps to make it are in [self-hosting](self-hosting.md#sources-
 | `ampup-memory compile <scope> [--sources kb:,…] [--branch b] [--limit N] [--local DIR]` | Compile skills and AIP graphs. |
 | `ampup-memory extract [scope] [--limit N] [--dry-run] [--branch b] [--local DIR]` | Extract facts once. |
 | `ampup-memory backfill <scope> [--dry-run] [--max-episodes N] [--max-usd X] [--local DIR]` | Read history with the current schema. |
-| `ampup-memory aggregate [scope] [--now] [--subject s] [--dry-run] [--show] [--local DIR]` | Summarise subjects. |
+| `ampup-memory aggregate [scope] [--now] [--subject s] [--dry-run] [--local DIR]` | Summarise subjects. |
 | `ampup-memory dream [scope] [--dry-run] [--calls N] [--local DIR]` | Run a dream pass. |
 | `ampup-memory digest preview --person <email> [--org o] [--week last\|this\|2026-W46\|<day>] [--html file] [--json] [--server url \| --local DIR]` | Print a person's weekly digest (subject and text; `--html` writes its HTML part), sending nothing. `--server` asks a running server: a `serve --local` one previews anyone's, another the caller's own or, for an org admin, a member's ([configuration.md](configuration.md#mail-and-the-weekly-digest)). |
 | `ampup-memory digest send [--org o] [--week w] [--person email] [--local DIR]` | Send a week's digests now, as the server does on Mondays, once per person and week. Needs mail configured. |
@@ -205,7 +204,7 @@ One person's memory on their own machine, reached from all of their devices and 
 | Command | What it does |
 |---|---|
 | `ampup-memory maintain <scope> [keep] [--local DIR]` | Expire old Iceberg snapshots now. |
-| `ampup-memory compact-ledger [--dry-run] [--aggregates scope] [--local DIR]` | Compact the ledger (or a scope's summaries). |
+| `ampup-memory compact-ledger [--dry-run] [--local DIR]` | Compact the ledger. |
 | `ampup-memory smoke <scope>` | Write and read back a fixture: visibility, as-of reads, branches, merges. |
 | `ampup-memory bench <scope> [reads] [gap_ms]` | Read latency, and how soon a write is visible to another reader. |
 | `ampup-memory gen <seed> <episodes> <dir>`, `verify-corpus <dir>`, `eval <dir>` | Synthetic corpora and gold questions. |

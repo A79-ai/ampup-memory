@@ -29,8 +29,6 @@ export const TOOLS: [string, string][] = [
   ["get_episode", "Read a cited episode in full"],
   ["query_memory", "Raw episode search: passages, no facts"],
   ["get_advice", "Advice learned for this kind of task"],
-  ["get_brief", "Where a subject stands"],
-  ["list_briefs", "The subjects that have a brief"],
   ["list_facts", "Page facts by subject or predicate"],
   ["list_advice", "Page the org's advice"],
 ];
@@ -57,7 +55,7 @@ const BUILTIN: Arm[] = [
   {
     id: "memstore",
     name: "AmpUp Memory tools",
-    tools: ["search_memory", "get_episode", "get_advice", "get_brief"],
+    tools: ["search_memory", "get_episode", "get_advice"],
     model: "haiku",
     maxToolCalls: 8,
     builtin: true,
@@ -239,7 +237,17 @@ export function Agent({
     let live = true;
     store
       .list(sel)
-      .then((r) => live && setSaved(r))
+      // An arm saved before a tool left the Playground keeps the rest of its tools, so its runs aren't refused.
+      .then(
+        (r) =>
+          live &&
+          setSaved(
+            r.map((a) => ({
+              ...a,
+              tools: a.tools.filter((t) => TOOLS.some(([n]) => n === t)),
+            })),
+          ),
+      )
       .catch((e: Error) => live && setArmsError(e.message));
     return () => {
       live = false;

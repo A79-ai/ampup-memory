@@ -20,7 +20,7 @@ The session therefore comes from the agent. The skills have it:
 | Skill | What it does |
 |---|---|
 | `ampup-memory-session` | Runs each task as an AmpUp Memory session: `start_session` (harness `grok`), `get_advice` at each step, `end_session` with a transcript when the task is finished. A Bot is one long conversation, so a session is one task, not the whole Bot. |
-| `ampup-memory-recall` | Reads the memory before guessing, and answers with sources (`search_memory`, `get_episode`, `get_brief`). |
+| `ampup-memory-recall` | Reads the memory before guessing, and answers with sources (`search_memory`, `get_episode`). |
 | `ampup-memory-remember` | Writes preferences, corrections and decisions in the turn they are said (`remember_memory`), and forgets them again. |
 
 The last two are the [AmpUp Memory plugin](../ampup-memory)'s own skills.
