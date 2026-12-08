@@ -251,7 +251,8 @@ attribute under two predicate names, two facts saying the same thing, one thing 
 - It runs only on scopes `AMPUP_MEMORY_DREAM_ON` names (an org's scope, `org:acme`, covers its teams; `-team:acme/eng`
   or `-team:acme/*` leaves teams out), once a day (`AMPUP_MEMORY_DREAM_SECS`), over every audience
   with at least `AMPUP_MEMORY_DREAM_FACTS` (20) new facts of its own, each within `AMPUP_MEMORY_DREAM_CALLS` (100)
-  model calls.
+  model calls a pass. A pass that was cut off or left work is gone on with later that day, hourly, until nothing is
+  left or the scope's passes made `AMPUP_MEMORY_DREAM_CALLS_PER_DAY` (2000) calls that day.
 - `ampup-memory dream [scope] [--dry-run] [--calls N] [--local DIR]` runs a pass now.
 - Undo: `ampup-memory retract-facts <scope> --extractor dream:<model>@s2` takes back everything a dreamer wrote.
 

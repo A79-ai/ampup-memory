@@ -1308,7 +1308,9 @@ pub async fn serve_with(
         // (`AMPUP_MEMORY_DREAM_FACTS`), within its budget of model calls (`AMPUP_MEMORY_DREAM_CALLS`,
         // `AMPUP_MEMORY_DREAM_PARALLEL` at a time). The window's dream step (`maintenance::dream_step`) runs that pass
         // each night; this loop runs one only while the window is closed, when the night had none (a restart, the
-        // window closing before the scope's turn). The gate reads the dreamer's passes in the ledger, so both share it.
+        // window closing before the scope's turn) or the night's passes left work: those go on hourly until nothing is
+        // left or the day's `AMPUP_MEMORY_DREAM_CALLS_PER_DAY` calls are spent. The gate reads the dreamer's passes in
+        // the ledger and the day's record they write, so both share it, across restarts too.
         match (
             if crate::dream::internal_scheduler()? {
                 crate::dream::On::from_env()
@@ -1321,13 +1323,22 @@ pub async fn serve_with(
             (Some(_), None) => eprintln!("dreaming is off: AMPUP_MEMORY_DREAM=off"),
             (Some(on), Some(dx)) => {
                 let gate = crate::dream::Gate::from_env()?;
+                // How often it looks (`AMPUP_MEMORY_DREAM_LOOK_SECS`, default an hour): the pace a backlog the night
+                // left drains at, a pass of `AMPUP_MEMORY_DREAM_CALLS` an audience each look.
+                let look = std::env::var("AMPUP_MEMORY_DREAM_LOOK_SECS")
+                    .ok()
+                    .and_then(|v| v.trim().parse::<u64>().ok())
+                    .filter(|s| *s > 0)
+                    .map_or(Duration::from_secs(3600), Duration::from_secs);
                 eprintln!(
                     "dreaming with {} on {on}: a pass a night in the maintenance window (else every {}s) once {} new \
-                     facts wait, {} model calls each",
+                     facts wait, {} model calls an audience each, going on hourly while work is left, up to {} calls \
+                     a scope a day",
                     crate::dream::dreamer(&dx),
                     gate.every.as_secs(),
                     gate.facts,
-                    gate.budget.calls
+                    gate.budget.calls,
+                    gate.daily
                 );
                 let dst = state.clone();
                 let ready = settled.clone();
@@ -1336,8 +1347,11 @@ pub async fn serve_with(
                     // from under a dream is let go at the hourly look.
                     let mut walk = ScopeWalk::waiting(gate.every + Duration::from_secs(3600))
                         .rechecked(Duration::from_secs(3600));
+                    // Why each scope's last look skipped: a skip is said when its reason changes (the day's passes
+                    // finished, or spent the day's calls), not at every look.
+                    let mut skipped: HashMap<Scope, &'static str> = HashMap::new();
                     loop {
-                        tokio::time::sleep(Duration::from_secs(3600).min(gate.every)).await;
+                        tokio::time::sleep(look.min(gate.every)).await;
                         if !dst.writer.holds() {
                             continue;
                         }
@@ -1373,8 +1387,15 @@ pub async fn serve_with(
                                     if r.skipped && r.released == 0 {
                                         walk.settled(&scope);
                                     }
-                                    // A look that did nothing is said only when it was slow.
-                                    if !r.skipped || r.released > 0 || r.duration_ms >= 1000 {
+                                    // A look that did nothing is said only when it was slow, or skipped for
+                                    // another reason than the last.
+                                    let why = r.skipped_for.filter(|_| r.skipped).unwrap_or("");
+                                    let changed = skipped.insert(scope.clone(), why) != Some(why);
+                                    if !r.skipped
+                                        || r.released > 0
+                                        || r.duration_ms >= 1000
+                                        || changed
+                                    {
                                         eprintln!("dreamed over {scope}: {}", r.counts());
                                     }
                                 }

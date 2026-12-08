@@ -93,7 +93,17 @@
 //! hourly look runs it once the window has closed if the night had none; a Kubernetes CronJob's pass keeps to the same
 //! nights whenever it fires, [`Gate::scheduled`]; without a window, at most once per `AMPUP_MEMORY_DREAM_SECS`), over the audiences with 20 new facts each (`AMPUP_MEMORY_DREAM_FACTS`), each within its
 //! own budget of model calls ([`Budget`]), and only on the scopes `AMPUP_MEMORY_DREAM_ON` names: off by default. A
-//! look with nothing to do reads no facts ([`look`]). What the code refused of what the model proposed is counted by
+//! look with nothing to do reads no facts ([`look`]).
+//!
+//! A night is done once a pass finishes with nothing left, not once one starts. A pass that was cut off (its time
+//! in the window, a timeout, a restart) or left work (its calls ran out, a thing had more pages, a call failed) is
+//! gone on with by the passes after it the same day: the hourly look's, once the window has closed, and a scheduled
+//! job fired again. Every pass of a scope that day spends from one budget, `AMPUP_MEMORY_DREAM_CALLS_PER_DAY` model
+//! calls (default [`CALLS_PER_DAY`]), so a backlog drains a day's calls at a time and a scope that caught up makes no
+//! more until the next night. What the day's passes spent, and what the last one left, is a record of its own
+//! ([`DAY_RECORD`]), written with every batch and at each pass's end: a restart reads it, so it neither ends the
+//! night early nor starts the day's budget again. A thing at its endings' cap ([`ENDS_PER_THING`]) waits until they
+//! age out, rather than being asked again by every pass for endings the code would refuse ([`Report::capped`]). What the code refused of what the model proposed is counted by
 //! rule ([`Report::refused_by`]). Everything a pass commits,
 //! every batch, is one actor, `dream:<model>@<version>`, and `retract-facts --extractor dream:<model>@<version>`
 //! takes back its endings, links, aliases and records at once. `memstore dream <scope> --dry-run` prints what a pass would do and commits nothing.
@@ -388,12 +398,16 @@ impl Budget {
 }
 
 /// When the server dreams over a scope it may ([`On`]): once no pass has run since [`Gate::since`], over each
-/// audience with at least `facts` new facts of its own to weigh (none: no pass).
+/// audience with at least `facts` new facts of its own to weigh (none: no pass), and again while the night's passes
+/// left work and its day has calls to spend (`daily`).
 #[derive(Clone, Debug)]
 pub struct Gate {
     pub every: Duration,
     pub facts: usize,
     pub budget: Budget,
+    /// Model calls a scope's passes may make in a day ([`Gate::day`]), every audience together: a pass that was cut
+    /// off or left work goes on in later passes the same day until it has none left or the day's calls are spent.
+    pub daily: usize,
     /// The nightly maintenance window this server runs (`crate::server::maintenance::running`), which passes keep
     /// to: a scope is due once no pass has run since the window last opened. A scheduled job's is the window its
     /// environment names ([`Gate::scheduled`]). None (a server that runs no window): once none has run for `every`.
@@ -408,19 +422,26 @@ pub struct Gate {
 
 const DAY: Duration = Duration::from_secs(86_400);
 
+/// Model calls a scope's passes may make in a day when `AMPUP_MEMORY_DREAM_CALLS_PER_DAY` is not set ([`Gate::daily`]):
+/// at about $0.0016 a call on the default small model, at most about $3 a scope a day, spent only while a backlog
+/// waits (a scope whose night's pass left nothing makes no more that day).
+pub const CALLS_PER_DAY: usize = 2_000;
+
 /// How early a scheduled job may start and still be that night's pass ([`Gate::lead`]): a CronJob fired a little
 /// before the window opens (a clock's skew, a UTC schedule an hour off a local window across a change of summer time)
 /// counts for the coming night, not the one before, which already had its pass.
 pub const SCHEDULED_LEAD: Duration = Duration::from_secs(2 * 3600);
 
 impl Gate {
-    /// `AMPUP_MEMORY_DREAM_SECS` (default a day), `AMPUP_MEMORY_DREAM_FACTS` (an audience's, default 20) and the
-    /// [`Budget`]; no window, which the server's callers set.
+    /// `AMPUP_MEMORY_DREAM_SECS` (default a day), `AMPUP_MEMORY_DREAM_FACTS` (an audience's, default 20),
+    /// `AMPUP_MEMORY_DREAM_CALLS_PER_DAY` (a scope's, default [`CALLS_PER_DAY`]) and the [`Budget`]; no window,
+    /// which the server's callers set.
     pub fn from_env() -> Result<Self> {
         Ok(Gate {
             every: Duration::from_secs(positive("AMPUP_MEMORY_DREAM_SECS", 86_400)? as u64),
             facts: positive("AMPUP_MEMORY_DREAM_FACTS", 20)?,
             budget: Budget::from_env()?,
+            daily: positive("AMPUP_MEMORY_DREAM_CALLS_PER_DAY", CALLS_PER_DAY)?,
             window: None,
             fallback: false,
             lead: Duration::ZERO,
@@ -448,6 +469,11 @@ impl Gate {
     /// the lead, and a pass counts for it from the lead before it.
     pub fn since(&self, now: i64) -> i64 {
         let rolling = now - self.every.as_micros() as i64;
+        self.opening(now).map_or(rolling, |o| o.max(rolling))
+    }
+
+    /// The night's opening [`Gate::since`] anchors on, less the lead, where there is a window.
+    fn opening(&self, now: i64) -> Option<i64> {
         let back = self.every.saturating_sub(DAY).as_micros() as i64;
         let lead = self.lead.as_micros() as i64;
         self.window
@@ -455,7 +481,16 @@ impl Gate {
             .and_then(|w| {
                 w.last_opening(chrono::DateTime::from_timestamp_micros(now + lead - back)?)
             })
-            .map_or(rolling, |o| (o.timestamp_micros() - lead).max(rolling))
+            .map(|o| o.timestamp_micros() - lead)
+    }
+
+    /// When the day whose calls `daily` bounds began, at `now`: the night's opening where there is a window (so the
+    /// night's pass and the passes that go on after it share one day), else `now` rounded down to a whole `every`.
+    pub fn day(&self, now: i64) -> i64 {
+        self.opening(now).unwrap_or_else(|| {
+            let every = (self.every.as_micros() as i64).max(1);
+            now - now.rem_euclid(every)
+        })
     }
 
     /// Whether a pass waits at `now` for the night step: the hourly look's, while the window is open.
@@ -569,6 +604,10 @@ pub struct Report {
     pub refused_by: BTreeMap<&'static str, usize>,
     /// Parts of things and clusters left for the next pass (the budget ran out, or a thing had more pages).
     pub left: usize,
+    /// Parts of things not weighed this pass because the thing already had its [`ENDS_PER_THING`] endings within
+    /// [`ENDS_WINDOW`]: asked now, the model's endings would all be refused (`end.cap`) and the part asked again by
+    /// every pass until the window let one through. Weighed once it does; not counted in `left`.
+    pub capped: usize,
     pub ended: usize,
     pub linked: usize,
     pub aliased: usize,
@@ -588,9 +627,9 @@ pub struct Report {
     pub commits: usize,
     /// Every decision, with its evidence and the model's reason: one JSON object each.
     pub decisions: Vec<Value>,
-    /// The gate held the pass back (the server's [`tick`]), and why: `ran` (a pass ran since [`Gate::since`]),
-    /// `window` (the window is open: its night step's to run, [`Gate::held`]) or `few_facts` (no audience has
-    /// enough new facts).
+    /// The gate held the pass back (the server's [`tick`]), and why: `ran` (a pass since [`Gate::since`] finished
+    /// with nothing left), `daily_budget` (the day's passes made [`Gate::daily`] calls), `window` (the window is open:
+    /// its night step's to run, [`Gate::held`]) or `few_facts` (no audience has enough new facts).
     pub skipped: bool,
     pub skipped_for: Option<&'static str>,
     /// How long it took, a skipped look included.
@@ -652,7 +691,8 @@ impl Report {
             "result": if self.skipped { "skipped" } else { "done" }, "skipped_for": self.skipped_for,
             "dreamer": self.dreamer, "new_facts": self.new_facts, "audiences": self.audiences.len(),
             "things": self.things, "clusters": self.clusters,
-            "calls": self.calls, "failed": self.failed, "left": self.left, "ended": self.ended,
+            "calls": self.calls, "failed": self.failed, "left": self.left, "capped": self.capped,
+            "ended": self.ended,
             "checked": self.checked, "gated": self.gated, "unchecked": self.unchecked,
             "linked": self.linked, "aliased": self.aliased, "waiting": self.waiting, "refused": self.refused,
             "refused_by": self.refused_by, "released": self.released,
@@ -1304,6 +1344,9 @@ struct Writes<'a> {
     dry_run: bool,
     /// The newest commit the pass saw: what it weighs is recorded as weighed as of it.
     seen: i64,
+    /// The day a gated pass counts its calls in ([`Gate::day`]) and the calls the day's passes made before it: each
+    /// batch, and the pass's end, writes them on ([`DAY_RECORD`]). None for a pass by hand.
+    day: Option<(i64, usize)>,
     every: usize,
     secs: Duration,
     /// When the last batch was committed (or the weighing began).
@@ -1453,6 +1496,8 @@ impl Writes<'_> {
         if records.is_empty() {
             return Ok(());
         }
+        // The day's calls so far, with the pass not finished: a pass cut off after this batch is gone on with.
+        records.extend(self.day_record(report.calls, None));
         if !self.dry_run {
             let started = Instant::now();
             self.store
@@ -1492,7 +1537,22 @@ impl Writes<'_> {
     /// ([`WEIGHED_ALL`]): what the last fold held and those batches, hashes grouped by the newest commit seen when
     /// they were weighed. The next pass reads that record and only batches after it. Once the pass's last batch is
     /// committed; a pass cut off before it folds nothing, and the next folds its batches.
-    async fn fold(&mut self) -> Result<()> {
+    /// A new version of the day's record ([`DAY_RECORD`]): the calls of the day's earlier passes and `calls` of this
+    /// one, and what this one left once it has finished (None while it runs). None where no gate counts a day.
+    fn day_record(&self, calls: usize, left: Option<usize>) -> Option<Episode> {
+        let (day, before) = self.day?;
+        let now = now_micros();
+        let body = json!({"dream": self.reader, "kind": "day", "day": day, "calls": before + calls,
+                          "left": left, "at": now, "pass": self.pass});
+        let mut e = Episode::sourced(self.actor, body.to_string().as_bytes(), &[WEIGHED_ACL])
+            .without_text_index()
+            .version_of(DAY_RECORD);
+        e.occurred_at = now;
+        Some(e)
+    }
+
+    /// [`Writes::fold`], committed with `last`, the day's record as the pass ends (alone when nothing is folded).
+    async fn fold(&mut self, last: Option<Episode>) -> Result<()> {
         if self.dry_run {
             return Ok(());
         }
@@ -1548,18 +1608,21 @@ impl Writes<'_> {
             e.occurred_at = upto;
             records.push(e);
         }
+        let n = records.len();
+        records.extend(last);
         if records.is_empty() {
             return Ok(());
         }
-        let n = records.len();
         self.store
             .commit_derived(self.scope, self.actor, &records, &[], &[], &[])
             .await?;
-        eprintln!(
-            "dream {}: folded what {n} audiences weighed into a record each ({held} parts and names, {} ms)",
-            self.scope,
-            started.elapsed().as_millis()
-        );
+        if n > 0 {
+            eprintln!(
+                "dream {}: folded what {n} audiences weighed into a record each ({held} parts and names, {} ms)",
+                self.scope,
+                started.elapsed().as_millis()
+            );
+        }
         Ok(())
     }
 }
@@ -1712,6 +1775,94 @@ struct Known {
     /// The scope's version ([`Store::scope_versions`]: its ledger rows and the newest's time) when a pass found no
     /// audience with enough new facts: none can have more until something is committed there.
     quiet: Option<(u64, i64)>,
+    /// The day's passes as far as this process knows ([`DAY_RECORD`]): read from the record after a start, kept here
+    /// after each pass, so a look decides without reading it.
+    day: Option<Day>,
+}
+
+/// What a scope's passes did in one day ([`Gate::day`]), as [`DAY_RECORD`] keeps it: the calls they made, and what
+/// the last one left (None: it hasn't finished, cut off by its budget's time, a timeout or a restart).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Day {
+    at: i64,
+    calls: usize,
+    left: Option<usize>,
+}
+
+impl Day {
+    /// The passes of the day beginning `at`, as of this day's: the same, or for a later day none yet, but that the
+    /// last pass finished with nothing left (it was the gate's pass for `at` too where the gate rolls, without a
+    /// window, and a day's passes are what finished).
+    fn on(self, at: i64) -> Day {
+        if self.at == at {
+            return self;
+        }
+        Day {
+            at,
+            calls: 0,
+            left: self.left.filter(|n| *n == 0),
+        }
+    }
+
+    /// Why no more passes are due today, if none are: the day's calls are spent, or its last pass ran to its end
+    /// with nothing left. A pass that never finished, or left work, goes on.
+    fn done(&self, daily: usize) -> Option<&'static str> {
+        if self.calls >= daily {
+            Some("daily_budget")
+        } else if self.left == Some(0) {
+            Some("ran")
+        } else {
+            None
+        }
+    }
+}
+
+/// The record of a scope's day of passes (one document, a version per batch and at each pass's end, the newest
+/// standing): `{"day": <when it began>, "calls": ..., "left": ...}`, read by the dreamer alone ([`WEIGHED_ACL`]). It
+/// is filed under [`WEIGHED`] so everything that reads the dream's records takes it for what a pass weighed (no
+/// decision, nothing rests on it), and [`marks`] skips it: it names no audience and no batch.
+const DAY_RECORD: &str = "dream/weighed/day";
+
+/// The day's passes as the newest [`DAY_RECORD`] of this dreamer says, for the day beginning `at` ([`Day::on`]): none
+/// yet (no calls, nothing known left) when there is none.
+async fn read_day(store: &Store, scope: &Scope, actor: &str, v: &View, at: i64) -> Result<Day> {
+    let fresh = Day {
+        at,
+        ..Day::default()
+    };
+    let newest = v
+        .eps
+        .iter()
+        .filter(|(id, (source, _, doc))| {
+            source == actor
+                && doc.as_deref() == Some(DAY_RECORD)
+                && v.vis
+                    .acls
+                    .get(id.as_str())
+                    .is_some_and(|acl| acl.iter().any(|a| a != FORGOTTEN))
+        })
+        .max_by_key(|(_, (_, when, _))| *when)
+        .map(|(id, _)| id.clone());
+    let Some(id) = newest else {
+        return Ok(fresh);
+    };
+    let bodies = store.episode_bodies(scope, vec![id]).await?;
+    let Some(b) = bodies
+        .values()
+        .next()
+        .and_then(|b| serde_json::from_slice::<Value>(b).ok())
+    else {
+        return Ok(fresh);
+    };
+    let Some(day) = b["day"].as_i64() else {
+        return Ok(fresh);
+    };
+    Ok(Day {
+        at: day,
+        calls: b["calls"].as_u64().unwrap_or_default() as usize,
+        left: b["left"].as_u64().map(|n| n as usize),
+    }
+    .on(at))
 }
 
 static KNOWN: std::sync::LazyLock<std::sync::Mutex<HashMap<String, Known>>> =
@@ -1750,6 +1901,11 @@ struct Look {
     not_due: Option<&'static str>,
     release: bool,
     version: Option<(u64, i64)>,
+    /// A pass of this dreamer committed since [`Gate::since`]: tonight's passes are under way or done, as the day's
+    /// record says ([`Day::done`]).
+    ran: bool,
+    /// When the day the gate counts calls in began ([`Gate::day`]).
+    day: i64,
 }
 
 async fn look(store: &Store, scope: &Scope, actor: &str, gate: &Gate) -> Result<Look> {
@@ -1791,8 +1947,17 @@ async fn look(store: &Store, scope: &Scope, actor: &str, gate: &Gate) -> Result<
         .await?
         .get(&scope.namespace())
         .copied();
-    let not_due = if k.passed.is_some_and(|t| t >= since) {
-        Some("ran")
+    // Tonight's pass ran: done for the day only once one finished with nothing left, or the day's calls are spent.
+    // Not knowing (a start since), the pass reads the day's record under the lock ([`read_day`]).
+    let ran = k.passed.is_some_and(|t| t >= since);
+    let day = gate.day(now);
+    let done = k
+        .day
+        .map(|d| d.on(day))
+        .and_then(|d| d.done(gate.daily))
+        .filter(|why| ran || *why == "daily_budget");
+    let not_due = if done.is_some() {
+        done
     } else if gate.held(now) {
         Some("window")
     } else if k.quiet.is_some() && k.quiet == version {
@@ -1806,6 +1971,8 @@ async fn look(store: &Store, scope: &Scope, actor: &str, gate: &Gate) -> Result<
             .released
             .is_none_or(|(r, at)| r != vis.removals || at.elapsed() >= RELEASE_EVERY),
         version,
+        ran,
+        day,
     })
 }
 
@@ -1966,7 +2133,7 @@ async fn run_inner(
         Some(g) => Some(look(store, scope, &actor, g).await?),
         None => None,
     };
-    let not_due = look.as_ref().and_then(|l| l.not_due);
+    let mut not_due = look.as_ref().and_then(|l| l.not_due);
     if not_due.is_some() && look.as_ref().is_some_and(|l| !l.release) {
         report.skipped = true;
         report.skipped_for = not_due;
@@ -2001,6 +2168,17 @@ async fn run_inner(
     }
     for d in &report.decisions {
         tell(d);
+    }
+    // The day's passes, from their record: a pass that ran since the night began but was cut off, or left work, is
+    // gone on with until one finishes with nothing left or the day's calls are spent.
+    let mut today: Option<Day> = None;
+    if let (Some(g), Some(l), None, false) = (gate, look.as_ref(), not_due, dry_run) {
+        let d = read_day(store, scope, &actor, &v, l.day).await?;
+        knowing(scope, &actor, |k| k.day = Some(d));
+        not_due = d
+            .done(g.daily)
+            .filter(|why| l.ran || *why == "daily_budget");
+        today = Some(d);
     }
     if not_due.is_some() {
         report.skipped = true;
@@ -2100,6 +2278,8 @@ async fn run_inner(
     // An audience is weighed once this many of its own facts are new: the server's gate, else (a pass by hand) any.
     let min_new = gate.map(|g| g.facts).unwrap_or(1).max(1);
 
+    // What earlier passes decided that must hold: read before planning, so a thing already at its endings' cap waits.
+    let (ended, pairs, ends_of) = prior(&v, &committed_at, now);
     let gate_model = ending_check();
     // What each audience would weigh: its parts of things and its name clusters with a new fact, in calls.
     // The same facts are weighed once a pass: a wider audience's decision holds for the narrower one too.
@@ -2136,7 +2316,8 @@ async fn run_inner(
             .collect();
         // Planned against what wider audiences already take, kept only if this audience has enough of its own.
         let (mut parts, mut clustered, mut own) = (HashSet::new(), HashSet::new(), HashSet::new());
-        let (sweep, beyond) = plan_sweep(&cx, &shown, &judged, &mut parts, &mut own);
+        let (sweep, beyond, capped) =
+            plan_sweep(&cx, &shown, &judged, &ends_of, &mut parts, &mut own);
         let names: Vec<&Fact> = open
             .iter()
             .copied()
@@ -2152,6 +2333,7 @@ async fn run_inner(
         judged.extend(parts);
         named.extend(clustered);
         new_facts.extend(own);
+        report.capped += capped;
         plans.push((cx, sweep, beyond, clusters));
     }
     report.new_facts = new_facts.len();
@@ -2162,15 +2344,19 @@ async fn run_inner(
         );
     }
     if gate.is_some() && plans.is_empty() {
-        // Not before something is committed here: until then no audience can have more.
+        // Not before something is committed here: until then no audience can have more. Nothing is left today.
         let version = look.and_then(|l| l.version);
-        knowing(scope, &actor, |k| k.quiet = version);
+        knowing(scope, &actor, |k| {
+            k.quiet = version;
+            if let Some(d) = today {
+                k.day = Some(Day { left: Some(0), ..d });
+            }
+        });
         report.skipped = true;
         report.skipped_for = Some("few_facts");
         return Ok(report);
     }
 
-    let (ended, pairs, ends_of) = prior(&v, &committed_at, now);
     let mut writes = Writes {
         store,
         scope,
@@ -2178,6 +2364,7 @@ async fn run_inner(
         actor: &actor,
         dry_run,
         seen,
+        day: today.map(|d| (d.at, d.calls)),
         every: budget.commit_every.max(1),
         secs: budget.commit_secs,
         since: Instant::now(),
@@ -2198,6 +2385,16 @@ async fn run_inner(
         blocked: blocked(store, scope, &v).await?,
         reasons: vec![],
     };
+    // Under way: until it ends, a look takes the day's passes for unfinished.
+    if let Some(d) = today {
+        knowing(scope, &actor, |k| k.day = Some(Day { left: None, ..d }));
+    }
+    // The calls the day still has once this pass made `calls`: every audience's calls come out of it.
+    let daily = gate.map(|g| g.daily);
+    let day_left = |calls: usize| match (today, daily) {
+        (Some(d), Some(daily)) => daily.saturating_sub(d.calls + calls),
+        _ => usize::MAX,
+    };
     for (cx, sweep, beyond, clusters) in plans {
         report.audiences.push(cx.entry.to_string());
         // Pages of big things past what one pass weighs of a thing: first in the next pass.
@@ -2205,7 +2402,10 @@ async fn run_inner(
         // Each audience has its own calls. Names keep their share of what is left, as far as they need it; the sweep
         // takes the rest, and names what the sweep leaves.
         let start = report.calls;
-        let left = budget.calls.saturating_sub(report.calls - start);
+        let left = budget
+            .calls
+            .saturating_sub(report.calls - start)
+            .min(day_left(report.calls));
         let kept = if clusters.is_empty() {
             0
         } else {
@@ -2216,14 +2416,29 @@ async fn run_inner(
         };
         let sweep_calls = sweep.len().min(left - kept);
         run_sweep(&cx, sweep, sweep_calls, &mut writes, &mut report).await?;
-        let left = budget.calls.saturating_sub(report.calls - start);
+        let left = budget
+            .calls
+            .saturating_sub(report.calls - start)
+            .min(day_left(report.calls));
         run_names(&cx, clusters, left, &mut writes, &mut report).await?;
     }
-    // What the batches before left, then what every batch recorded as weighed, folded.
+    // What the batches before left, then what every batch recorded as weighed, folded, with the day's record as the
+    // pass ends: what it left, so the passes after it know whether to go on.
     writes.commit(&mut report).await?;
-    // Everything is committed by now: a fold that fails leaves the batches it would have folded to the next pass.
-    if let Err(e) = writes.fold().await {
+    let last = writes.day_record(report.calls, Some(report.left));
+    // Everything is committed by now: a fold that fails leaves the batches it would have folded to the next pass (and
+    // the day's passes taken for unfinished, gone on with).
+    if let Err(e) = writes.fold(last).await {
         eprintln!("dream {scope}: folding what was weighed failed (the next pass folds it): {e:#}");
+    }
+    if let (Some(d), false) = (today, dry_run) {
+        knowing(scope, &actor, |k| {
+            k.day = Some(Day {
+                at: d.at,
+                calls: d.calls + report.calls,
+                left: Some(report.left),
+            })
+        });
     }
     if !dry_run && report.commits > 0 {
         knowing(scope, &actor, |k| {
@@ -2736,20 +2951,25 @@ fn parts_of<'a>(key: &str, facts: &[&'a Fact]) -> Vec<(String, Vec<&'a Fact>)> {
 /// first: never, then the oldest; then the most new facts), at most [`PAGES_PER_THING`] a thing, in calls of whole
 /// parts of up to [`FACTS_PER_CALL`] facts, and how many more pages wait. A part a wider audience weighs this pass
 /// (`judged`) or weighed since its newest fact ([`Audience::covered`]) is left out; the facts of each part kept are
-/// added to `mine`, and its new ones to `new_facts`.
+/// added to `mine`, and its new ones to `new_facts`. A thing whose earlier passes made its [`ENDS_PER_THING`]
+/// endings within [`ENDS_WINDOW`] (`ends_of`) waits until they age out, and its parts are counted apart: asked now,
+/// every ending the model proposed would be refused (`end.cap`) and the part, not recorded as weighed, asked again
+/// by every pass until then.
 fn plan_sweep<'a>(
     cx: &Audience<'a>,
     shown: &[&'a Fact],
     judged: &HashSet<Vec<&'a str>>,
+    ends_of: &HashMap<String, usize>,
     mine: &mut HashSet<Vec<&'a str>>,
     new_facts: &mut HashSet<&'a str>,
-) -> (Vec<Vec<Unit<'a>>>, usize) {
+) -> (Vec<Vec<Unit<'a>>>, usize, usize) {
     let mut things: BTreeMap<String, Vec<&'a Fact>> = BTreeMap::new();
     for f in shown {
         things.entry(thing(&f.entity)).or_default().push(f);
     }
     let mut todo: Vec<Unit<'a>> = vec![];
     let mut beyond = 0;
+    let mut capped = 0;
     for (key, facts) in things {
         if facts.len() < 2 {
             continue;
@@ -2818,6 +3038,10 @@ fn plan_sweep<'a>(
                 }
             })
             .collect();
+        if ends_of.get(&key).is_some_and(|n| *n >= ENDS_PER_THING) {
+            capped += fresh.len();
+            continue;
+        }
         // A big thing's pages: those never weighed first, then the newest; the rest wait for the next pass.
         fresh.sort_by(|a, b| {
             a.since
@@ -2860,7 +3084,7 @@ fn plan_sweep<'a>(
         size += u.facts.len();
         calls.last_mut().unwrap().push(u);
     }
-    (calls, beyond)
+    (calls, beyond, capped)
 }
 
 /// The words a fact was taken from, as ` | "..."`, where they say more than its value and its thing's name: what
