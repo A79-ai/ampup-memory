@@ -19,7 +19,9 @@ import type {
 // Studio's Facts page: what the memory knows, rolled up by the entity each fact is about. The list is every entity
 // the reader may read (`/browse {op: "ls"}` at `entities`, then at each `entities/<type>`), each with how many facts
 // it holds, grouped by its type as the Explorer's `entities/` folder is: a row per type, opened to its entities. The
-// one picked (`#/facts/<type>/<key>`) is read beside it as the Explorer reads it. Laid out as Advice is: a search,
+// one picked (`#/facts/<type>/<key>`) is read beside it as the Explorer reads it. The numbers (the tiles, each
+// type's facts) come with the types (`ls entities` adds up each type's entities), so they show at once; an engine
+// that doesn't send them is added up from the entities as they are read. Laid out as Advice is: a search,
 // sort and filter by type (listKit.tsx) over the tiles, then the list, and the entity picked beside it; with none
 // picked, the list is the page.
 
@@ -79,10 +81,20 @@ async function entitiesOf(type: string, sel: Selection): Promise<Row[]> {
   return rows;
 }
 
+/** An entity type as `ls entities` lists it: how many entities it holds and, from an engine that adds them up,
+ * how many facts they hold, when the newest was first recorded (µs) and how many were in the last week. */
+type TypeRow = {
+  name: string;
+  entities: number;
+  facts?: number;
+  newest?: number;
+  week?: number;
+};
+
 /** What the page has read: the types, then each type's entities as they come. */
 type Got = {
   key: string;
-  types?: { name: string; entities: number }[];
+  types?: TypeRow[];
   rows?: Row[];
   /** The types whose entities are read. */
   read?: string[];
@@ -153,7 +165,16 @@ export function FactsPage({
         );
         const types = top.children
           .filter((c) => c.kind === "folder")
-          .map((c) => ({ name: c.name, entities: c.count ?? 0 }));
+          .map((c) => {
+            const t = c as Child & { facts?: number; newest?: number; named_week?: number };
+            return {
+              name: t.name,
+              entities: t.count ?? 0,
+              facts: t.facts,
+              newest: t.newest,
+              week: t.named_week,
+            };
+          });
         if (!live) return;
         setGot({ key, types, rows: [], read: [], failed: [], done: types.length === 0 });
         // Each type's entities, read side by side; the list fills in as each comes (some types take half a minute).
@@ -181,10 +202,13 @@ export function FactsPage({
   useEffect(() => setListOnly(false), [entity?.join("/")]);
 
   const q = query.trim().toLowerCase();
+  // Whether the types' listing adds up what each holds (an engine from before it doesn't).
+  const summed = types.length > 0 && types.every((t) => t.facts != null);
   // A group per type, as the Explorer's `entities/` lists them: each with its entities the search leaves, in the
-  // sort's order. The types come in the order of how many entities each holds (known before any is read, so a type
-  // read late doesn't move the others), or A to Z when sorting by name; searching, a type with nothing that matches
-  // (or not read yet) is left out.
+  // sort's order. The types come in the sort's order of what the types' listing says of them (most facts, newest, A to
+  // Z), known before any type's entities are read, so a type read late doesn't move the others; from an engine that
+  // doesn't add them up, by how many entities each holds. Searching, a type with nothing that matches (or not read
+  // yet) is left out.
   const groups = useMemo(() => {
     const by: Record<SortBy, (a: Row, b: Row) => number> = {
       facts: (a, b) => b.facts - a.facts,
@@ -199,34 +223,40 @@ export function FactsPage({
     }
     return types
       .filter((t) => (!type || t.name === type) && (!q || of.has(t.name)))
-      .sort((a, b) =>
-        sort === "name"
-          ? way * humanize(a.name).localeCompare(humanize(b.name))
-          : b.entities - a.entities || a.name.localeCompare(b.name),
-      )
+      .sort((a, b) => {
+        if (sort === "name") return way * humanize(a.name).localeCompare(humanize(b.name));
+        const of = (t: TypeRow) =>
+          (sort === "facts" ? t.facts : t.newest) ?? (summed ? 0 : t.entities);
+        return way * (of(b) - of(a)) || b.entities - a.entities || a.name.localeCompare(b.name);
+      })
       .map((t) => {
         const items = (of.get(t.name) ?? []).sort(
           (a, b) => way * by[sort](a, b) || a.title.localeCompare(b.title),
         );
+        const matched = items.reduce((n, r) => n + r.facts, 0);
         return {
           ...t,
           items,
           read: read.has(t.name),
           failed: failed.has(t.name),
-          facts: items.reduce((n, r) => n + r.facts, 0),
+          // Its facts: the type's whole count where the listing gave it (the search aside), else those read.
+          facts: !q && t.facts != null ? t.facts : read.has(t.name) ? matched : undefined,
         };
       });
-  }, [rows, types, read, failed, q, type, sort, desc]);
+  }, [rows, types, summed, read, failed, q, type, sort, desc]);
 
+  // The tiles: from the types' listing where it adds them up, else from the entities read (once every type is).
   const totals = useMemo(
     () => ({
-      facts: rows.reduce((t, r) => t + r.facts, 0),
+      facts: summed
+        ? types.reduce((t, x) => t + (x.facts ?? 0), 0)
+        : rows.reduce((t, r) => t + r.facts, 0),
       entities: types.reduce((t, x) => t + x.entities, 0),
-      week: rows.filter(
-        (r) => r.since && r.since > (Date.now() - 7 * 86_400_000) * 1000,
-      ).length,
+      week: summed
+        ? types.reduce((t, x) => t + (x.week ?? 0), 0)
+        : rows.filter((r) => r.since && r.since > (Date.now() - 7 * 86_400_000) * 1000).length,
     }),
-    [rows, types],
+    [rows, types, summed],
   );
   const top = [...types].sort((a, b) => b.entities - a.entities)[0];
 
@@ -310,7 +340,7 @@ export function FactsPage({
             <div>
               <dt>Facts</dt>
               <dd>
-                {cur.done ? totals.facts.toLocaleString() : "…"}{" "}
+                {summed || cur.done ? totals.facts.toLocaleString() : "…"}{" "}
                 <small>you may read</small>
               </dd>
             </div>
@@ -334,7 +364,7 @@ export function FactsPage({
             <div>
               <dt>New this week</dt>
               <dd>
-                {cur.done ? totals.week.toLocaleString() : "…"}{" "}
+                {summed || cur.done ? totals.week.toLocaleString() : "…"}{" "}
                 <small>entities named</small>
               </dd>
             </div>
@@ -375,7 +405,7 @@ export function FactsPage({
                           </span>
                           <span className="lv-item-meta">
                             <span className="lv-c lv-c-num ap-muted">
-                              {g.read ? (
+                              {g.facts != null ? (
                                 <>
                                   {g.facts.toLocaleString()}
                                   <span className="lv-k"> {g.facts === 1 ? "fact" : "facts"}</span>
