@@ -77,8 +77,9 @@ A model reads episodes into facts. Which episodes:
 - **What the schema's `extract` section names** (goal-oriented extraction). Each episode is read with the
   schema's types and its episode type's catalog; each fact cites the unit it comes from.
 - **Starter documents** (a repo's `CLAUDE.md` and rules), always.
-- **Everything else**, goal-blind, only where turned on: `set_settings {extract: true}` for an org or team, or
-  `AMPUP_MEMORY_EXTRACT_GOAL_BLIND=1` for the whole server. On `serve --local` use the variable.
+- **Everything else**, goal-blind, by default in every org's scopes (`serve --local`'s too). An org or team turns
+  it off with `set_settings {extract: false}`; the server's `AMPUP_MEMORY_EXTRACT_GOAL_BLIND=0` turns it off on every
+  scope, and `=1` on every scope, whatever the settings say.
 
 No episode is read by both. The goal-blind prompt keeps nine kinds of fact (decision, issue, owner, how_it_works,
 how_to_enable, supports, shipped_in, changed_in, requested_by), and a fact is kept only if its quote, at least 12
