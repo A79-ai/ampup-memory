@@ -910,7 +910,7 @@ function Empty({ filtered }: { filtered: boolean }) {
   );
 }
 
-/** Lessons the list reads at a time: the first page shows at once, the rest are read behind it. */
+/** Lessons the list reads at a time; the list is drawn once every page is in. */
 const LIST_PAGE = 100;
 
 /** Waiting for an admin, as Serving's queue counts it: a team note served in the window, neither ratified nor held. */
@@ -2295,7 +2295,7 @@ function LearnedFrom({
   );
 }
 
-type DetailTab = "overview" | "learned" | "served" | "history";
+type DetailTab = "overview" | "served" | "learned" | "history";
 
 function Detail({
   sel,
@@ -2490,8 +2490,8 @@ function Detail({
         : "Learned from the team";
   const tabs: [DetailTab, string, number | null][] = [
     ["overview", "Overview", null],
-    ["learned", "Learned from", repo && !f.runs ? null : f.runs],
     ["served", "Served", s.sessions],
+    ["learned", "Learned from", repo && !f.runs ? null : f.runs],
     ["history", "History", null],
   ];
   return (
@@ -2709,7 +2709,7 @@ export function Learned({
     person,
   ]);
   const key = `${view}#${n}`;
-  // Every page of the view, read one after another: the first shows at once, the rest fill in behind it.
+  // Every page of the view, read one after another and drawn together; the last read stays on screen meanwhile.
   const [got, setGot] = useState<{
     key: string;
     data?: Lessons;
@@ -2728,9 +2728,8 @@ export function Learned({
       });
     (async () => {
       try {
+        // Every page is read before any is drawn, so the list shows once, in order, with its final count.
         let data = await ask();
-        if (!live) return;
-        setGot({ key, data, done: !data.next });
         while (live && data.next) {
           const page = await ask(data.next);
           data = {
@@ -2738,8 +2737,8 @@ export function Learned({
             lessons: [...data.lessons, ...page.lessons],
             next: page.next,
           };
-          if (live) setGot({ key, data, done: !data.next });
         }
+        if (live) setGot({ key, data, done: true });
       } catch (error) {
         if (live)
           setGot((g) =>
@@ -2955,11 +2954,6 @@ export function Learned({
                       Show all
                     </button>
                   )}
-                </p>
-              )}
-              {!cur?.done && (
-                <p className="ap-muted ap-small ad-pad">
-                  Reading {all.length} of {v.count}…
                 </p>
               )}
             </aside>
