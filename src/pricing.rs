@@ -6,7 +6,9 @@
 //! at the 5-minute rate (a session's usage doesn't split them by duration), which reads low where a harness writes
 //! for an hour; both arms of a comparison are priced alike.
 
-use crate::session_usage::Usage;
+use serde_json::{Value, json};
+
+use crate::session_usage::{ModelUsage, Usage};
 
 /// When the table's prices were current.
 pub const PRICED_AS: &str = "2026-11-03";
@@ -67,16 +69,60 @@ pub fn cost(usage: &Usage) -> (f64, bool) {
     let mut dollars = 0.0;
     let mut all = true;
     for (model, u) in &usage.models {
-        match price(model) {
-            Some(p) => {
-                dollars += (u.input as f64 * p.input
-                    + u.cache_write as f64 * p.cache_write
-                    + u.cache_read as f64 * p.cache_read
-                    + u.output as f64 * p.output)
-                    / 1e6;
-            }
+        match model_cost(model, u) {
+            Some(c) => dollars += c,
             None => all = false,
         }
     }
     (dollars, all)
+}
+
+/// What one model's share of a session cost in dollars; none where the table doesn't price it. The sum of its
+/// [`model_cost_by`] parts.
+pub fn model_cost(model: &str, u: &ModelUsage) -> Option<f64> {
+    model_cost_by(model, u).map(|c| c.input + c.cache_write + c.cache_read + c.output)
+}
+
+/// What one model's share of a session cost in dollars, by kind of token: a [`Price`]'s fields read as dollars
+/// spent rather than dollars per million tokens. None where the table doesn't price it.
+pub fn model_cost_by(model: &str, u: &ModelUsage) -> Option<Price> {
+    let p = price(model)?;
+    // To the billionth of a dollar, where every price in the table lands (its finest step is a tenth of a cent a
+    // million tokens): 34,344,934 tokens at $0.20 read 6.8689868, not 6.868986800000001.
+    let dollars = |tokens: u64, per_m: f64| (tokens as f64 * per_m * 1e3).round() / 1e9;
+    Some(Price {
+        input: dollars(u.input, p.input),
+        cache_write: dollars(u.cache_write, p.cache_write),
+        cache_read: dollars(u.cache_read, p.cache_read),
+        output: dollars(u.output, p.output),
+    })
+}
+
+/// `usage` as a page shows it: `{tokens, cost_usd, priced, models: {<model>: {input, cache_write, cache_read, output,
+/// calls, cost_usd, cost_by?}}, tool_calls, tool_errors, turns, tools?}`. `cost_usd` only where every model in it has a
+/// list price (`priced`), as a part-priced sum would read low; a model's own `cost_usd` is null where it has none, and
+/// its `cost_by` (`{input, cache_write, cache_read, output}` in dollars, adding up to its `cost_usd`) left out. `turns`
+/// are its model calls; `tools` only where its client sent them.
+pub fn summary(usage: &Usage) -> Value {
+    let (dollars, all) = cost(usage);
+    let models: serde_json::Map<String, Value> = usage
+        .models
+        .iter()
+        .map(|(m, x)| {
+            let mut v = json!({"input": x.input, "cache_write": x.cache_write, "cache_read": x.cache_read,
+                               "output": x.output, "calls": x.calls, "cost_usd": model_cost(m, x)});
+            if let Some(c) = model_cost_by(m, x) {
+                v["cost_by"] = json!({"input": c.input, "cache_write": c.cache_write,
+                                      "cache_read": c.cache_read, "output": c.output});
+            }
+            (m.clone(), v)
+        })
+        .collect();
+    let mut v = json!({"tokens": usage.tokens(), "cost_usd": all.then_some(dollars), "priced": all,
+                       "models": models, "tool_calls": usage.tool_calls, "tool_errors": usage.tool_errors,
+                       "turns": usage.calls()});
+    if !usage.tools.is_empty() {
+        v["tools"] = json!(usage.tools);
+    }
+    v
 }

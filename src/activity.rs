@@ -654,6 +654,10 @@ pub async fn transcript(
         return Ok(None);
     };
     let mut v = entry(l);
+    // What this part's model calls used and cost (its own, not its conversation's other parts'), if its hook said.
+    if let Some(u) = l.session.as_ref().and_then(|s| s.usage.as_ref()) {
+        v["session"]["usage"] = crate::pricing::summary(u);
+    }
     let thread = thread_sessions(log, l);
     if !thread.is_empty() {
         v["thread_sessions"] = json!(thread);
@@ -674,6 +678,14 @@ pub async fn transcript(
         None => None,
     };
     if let Some(t) = body {
+        // The repository by `owner/name`, as the end's header names it: the row keeps its name alone, the key advice
+        // routes by (`session.repo`).
+        if !open
+            && v["session"].is_object()
+            && let Some(r) = crate::sessions::transcript_repo(&t)
+        {
+            v["session"]["repo_full"] = json!(r);
+        }
         let n = t.chars().count();
         let tail: String = t.chars().skip(n.saturating_sub(TRANSCRIPT_MAX)).collect();
         v["transcript_text"] = json!(tail);
