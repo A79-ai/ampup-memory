@@ -2445,13 +2445,72 @@ impl Store {
     pub async fn purge_retracted_in(&self, ns: &str) -> Result<Forgotten> {
         self.sweep_rewrites(ns).await?;
         let gone = self.purgeable_in(ns, std::time::Duration::ZERO).await?;
-        if gone.is_empty() {
+        let facts = self
+            .purgeable_lens_facts(ns, std::time::Duration::ZERO)
+            .await?;
+        if gone.is_empty() && facts.is_empty() {
             return Ok(Forgotten::default());
         }
         let n = gone.len();
-        let mut out = self.erase_in(ns, Erasure::of(gone), &quiet).await?;
+        let mut out = self
+            .erase_in(ns, Erasure::of(gone).with_facts(facts), &quiet)
+            .await?;
         out.episodes = n;
         Ok(out)
+    }
+
+    /// The team lenses' facts of `ns` a purge deletes, those still stored: the ones retracted by id (a purged
+    /// team's, [`Store::retract_lens`]) by a commit at least `grace` old. Their episodes are the org's and stay, so
+    /// no purge of episodes would ever take them.
+    pub async fn purgeable_lens_facts(
+        &self,
+        ns: &str,
+        grace: std::time::Duration,
+    ) -> Result<HashSet<String>> {
+        let ident = TableIdent::new(NamespaceIdent::new(ns.into()), FACTS.into());
+        if !self.catalog().table_exists(&ident).await? {
+            return Ok(HashSet::new());
+        }
+        let facts = self.table(ns, FACTS).await?;
+        // A table from before facts had tags holds no lens's.
+        if facts
+            .metadata()
+            .current_schema()
+            .field_by_name("tags")
+            .is_none()
+        {
+            return Ok(HashSet::new());
+        }
+        let mut lensed = HashSet::new();
+        for b in crate::scan_rows(&facts, Some(&["fact_id", "tags"]), None).await? {
+            for (id, tags) in strings(&b, "fact_id")
+                .into_iter()
+                .zip(optional_strings(&b, "tags"))
+            {
+                if tags.is_some_and(|t| crate::split_list(&t).iter().any(|t| crate::is_lens_tag(t)))
+                {
+                    lensed.insert(id);
+                }
+            }
+        }
+        let retractions = TableIdent::new(NamespaceIdent::new(ns.into()), RETRACTIONS.into());
+        if lensed.is_empty() || !self.catalog().table_exists(&retractions).await? {
+            return Ok(HashSet::new());
+        }
+        // Read fresh, as [`Store::purgeable_in`] reads them.
+        let ledger = read_files(&self.table(SYSTEM_NS, LEDGER).await?, HashMap::new()).await?;
+        let ledger: Vec<RecordBatch> = ledger.values().flat_map(|v| v.iter().cloned()).collect();
+        let ledger = Ledger::from_batches(&ledger, ns);
+        let (committed, times) = (ledger.visible(MAIN), ledger.times());
+        let cutoff = chrono::Utc::now().timestamp_micros() - grace.as_micros() as i64;
+        let settled = |c: &str| {
+            committed.contains(c) && (grace.is_zero() || times.get(c).is_some_and(|t| *t <= cutoff))
+        };
+        let rows = read_files(&self.table(ns, RETRACTIONS).await?, HashMap::new()).await?;
+        let rows: Vec<RecordBatch> = rows.values().flat_map(|v| v.iter().cloned()).collect();
+        let (retracted, _) = crate::retracted_writes(&rows, &settled);
+        lensed.retain(|f| retracted.contains(f));
+        Ok(lensed)
     }
 
     /// The episodes of `ns` a purge deletes, those still stored: the ones its sources deleted (a delete, not a
@@ -2738,8 +2797,10 @@ impl Store {
         scope: &Scope,
         grace: std::time::Duration,
     ) -> Result<Option<Erasure<'static>>> {
-        let gone = self.purgeable_in(&scope.namespace(), grace).await?;
-        Ok((!gone.is_empty()).then(|| Erasure::of(gone)))
+        let ns = scope.namespace();
+        let gone = self.purgeable_in(&ns, grace).await?;
+        let facts = self.purgeable_lens_facts(&ns, grace).await?;
+        Ok((!gone.is_empty() || !facts.is_empty()).then(|| Erasure::of(gone).with_facts(facts)))
     }
 
     /// Delete what `erasure` names from one namespace ([`Erasure`]): a table at a time, each rewritten leaving its
@@ -3042,6 +3103,9 @@ pub const ERASED_TABLES: [&str; 10] = [
 /// order. The retraction and extraction rows stay (they hold only ids).
 pub struct Erasure<'a> {
     gone: HashSet<String>,
+    /// Facts that go whatever they cite: a team lens's facts retracted with their team
+    /// ([`Store::purgeable_lens_facts`]), whose episodes are the org's and stay.
+    facts: HashSet<String>,
     rows: Option<&'a RowsGone<'a>>,
     /// Facts left out so far: their quotes go too, and the records of conflicts naming them.
     dropped_facts: HashSet<String>,
@@ -3069,6 +3133,7 @@ impl<'a> Erasure<'a> {
     pub fn of(gone: HashSet<String>) -> Self {
         Erasure {
             gone,
+            facts: HashSet::new(),
             rows: None,
             dropped_facts: HashSet::new(),
             dropped_records: HashSet::new(),
@@ -3086,6 +3151,12 @@ impl<'a> Erasure<'a> {
             rows: Some(rows),
             ..Erasure::of(gone)
         }
+    }
+
+    /// And the facts `facts` names, whatever they cite.
+    pub fn with_facts(mut self, facts: HashSet<String>) -> Self {
+        self.facts = facts;
+        self
     }
 
     /// How many episodes it deletes.
@@ -3106,14 +3177,15 @@ impl<'a> Erasure<'a> {
         };
         match table {
             FACTS => {
-                let dropped = &mut self.dropped_facts;
+                let (dropped, facts) = (&mut self.dropped_facts, &self.facts);
                 Some(Box::new(move |b| {
                     let ids = strings(b, "fact_id");
                     Ok(strings(b, "source_episodes")
                         .iter()
                         .zip(ids)
                         .map(|(src, id)| {
-                            let cited = src.split(',').any(|e| gone.contains(e.trim()));
+                            let cited = facts.contains(&id)
+                                || src.split(',').any(|e| gone.contains(e.trim()));
                             if cited {
                                 dropped.insert(id);
                             }
@@ -4051,6 +4123,12 @@ pub async fn purge_team_memory(store: &Store, org: &str, team: &str) -> Result<u
     // Its rows in the shared ledger (commit ids, branches, actors: none of its memory) go at the ledger's next
     // compaction ([`Store::compact_ledger`]), not here: rewriting the whole ledger for one team took most of a
     // minute on a busy production-sized catalog.
+    // What its lenses wrote lives in the org's scope, tagged for the team: retracted there, so no reader sees it
+    // from now on, a team made again under the name (whose tag is the same) included. The org's next purge takes
+    // it out of storage ([`Store::purgeable_lens_facts`]).
+    store
+        .retract_lens(&Scope::org(org)?, team, "purge_team")
+        .await?;
     store
         .purge_namespace(&Scope::team(org, team)?.namespace())
         .await

@@ -13678,6 +13678,43 @@ impl Store {
         Ok(done)
     }
 
+    /// Retract every fact team `team`'s lenses wrote into `scope` (its org's), those tagged for the team
+    /// ([`lens_tag`]) that a reader sees on main now, for every reader, in one commit by `actor`: a team purged
+    /// takes what its lenses read with it. Returns how many were retracted.
+    pub async fn retract_lens(&self, scope: &Scope, team: &str, actor: &str) -> Result<usize> {
+        let Some(tag) = lens_tag(team) else {
+            return Ok(0);
+        };
+        let _losing = Losing::of(scope.namespace());
+        self.ensure_scope(scope).await?;
+        let ns = scope.namespace();
+        // Read fresh, the facts and what is committed: a lens's write just before its team's purge goes too.
+        self.invalidate(&ns, FACTS);
+        let vis = self.fresh_visibility(scope, MAIN).await?;
+        let mut ids: Vec<String> = self
+            .rows(&ns, FACTS)
+            .await?
+            .rows
+            .iter()
+            .flat_map(|b| decode_facts(b, "source_episodes"))
+            .filter(|(c, f)| {
+                f.tags.iter().any(|t| **t == *tag)
+                    && vis.committed.contains(c)
+                    && !vis.retracted_facts.contains(&f.fact_id)
+            })
+            .map(|(_, f)| f.fact_id)
+            .collect();
+        ids.sort();
+        ids.dedup();
+        if ids.is_empty() {
+            return Ok(0);
+        }
+        let refs: Vec<&str> = ids.iter().map(String::as_str).collect();
+        self.retract_writes(scope, actor, &refs, None).await?;
+        self.visibility(scope, MAIN).await?;
+        Ok(ids.len())
+    }
+
     /// `user` forgets fact `fact_id`, which quotes `quote` from their own words: one commit on main (by
     /// [`FORGET_ACTOR`]`user`) retracts the fact by id and records the sentence, so no reader sees the fact, any
     /// other fact quoting that sentence from `user`'s words (one extracted again from another record of the same
