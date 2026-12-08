@@ -1714,6 +1714,15 @@ fn settle(
             dropped.push(drop("schema", format!("{e:#}")));
             continue;
         }
+        // A pull request's or issue's title is its record's, found by its id: as a fact it says nothing the record
+        // doesn't, and a model short of a predicate writes other things under it.
+        if f.predicate == "title" && matches!(f.entity_type.as_deref(), Some("pr" | "issue")) {
+            dropped.push(drop(
+                "record_title",
+                "a pull request's or issue's title is its record's, not a fact".into(),
+            ));
+            continue;
+        }
         // A longer string is one value per item it lists, kept whole, or cut at a clause's end ([`fit`]).
         let pd = offer
             .checked
@@ -1919,18 +1928,12 @@ fn items(value: &str) -> Vec<String> {
     out
 }
 
-/// Whether a clause starting with `word` leans on the one before it, so is no item of its own: a lowercase pronoun,
-/// conjunction or connective (`they still use the server model` or `where versions can't be read`, after a
-/// semicolon).
+/// Whether a clause starting with `word` leans on the one before it, so is no item of its own: it starts with a
+/// lowercase letter (`they still use the server model`, `where versions can't be read` or `the same rule picks the
+/// model`, after a semicolon). A sentence that stands alone starts with a capital, a digit or a quoted name
+/// (`` `cargo test` ``).
 fn leans_back(word: &str) -> bool {
-    const BACK: &str = "they them their it its this these those that which who so but and or nor then thus hence \
-        there both each he she otherwise instead because since while whereas although though also where when \
-        whenever if unless until as after before";
-    let w = word.trim_start_matches(|c: char| !c.is_alphanumeric());
-    w.starts_with(|c: char| c.is_lowercase())
-        && BACK
-            .split_whitespace()
-            .any(|b| b == w.trim_end_matches(|c: char| !c.is_alphanumeric()))
+    word.starts_with(|c: char| c.is_lowercase())
 }
 
 /// Why a quote is in no unit of the episode, in a word a log may carry (never the quote's text): too short to
