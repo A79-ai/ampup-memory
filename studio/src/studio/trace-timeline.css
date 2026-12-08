@@ -21,7 +21,7 @@
   align-items: flex-end;
   flex: 1 1 0;
   min-width: 3px;
-  max-width: 14px;
+  max-width: 20px;
   height: 100%;
 }
 .tl-given::before {
@@ -39,7 +39,7 @@
   margin-left: 6px;
   border-left: 1px dashed var(--muted);
   padding-left: 6px;
-  max-width: 26px;
+  max-width: 32px;
 }
 .tl-strip .tl-mark {
   display: block;
