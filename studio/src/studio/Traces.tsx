@@ -1,5 +1,5 @@
 // Studio's Traces page: sessions as a list, newest first, each with the advice it was given, laid out as Advice is
-// (listKit.tsx): a list to search and filter, and the session picked (`?open=`) traced beside it. One page for its
+// (listKit.tsx): a list to search and filter, each session opening its trace as a page of its own. One page for its
 // three views (`whose`), only where the rows come from differs:
 // - `mine` (`#/sessions`): the reader's own sessions with an agent, memstore's `/browse {op: "agent_sessions"}`;
 //   where the server doesn't answer that op, the agent's sessions folder, each opening its episode.
@@ -12,10 +12,9 @@ import { browse } from "../memory/api";
 import { ago, humanize, when } from "../memory/format";
 import { useChoice, useOption } from "../memory/hashOptions";
 import type { Listing, Selection } from "../memory/types";
-import { Trace, noteName } from "./Trace";
+import { noteName } from "./Trace";
 import { asked, plainQuestion, usePages, type Entry } from "./Admin";
 import {
-  CloseButton,
   FilterSection,
   Pick,
   SearchBox,
@@ -241,7 +240,7 @@ export function Traces({
   user = "",
   onEpisode,
   onUser,
-  onAdvice,
+  onTrace,
   onAgent,
 }: {
   sel: Selection;
@@ -253,8 +252,8 @@ export function Traces({
   onEpisode: (id: string) => void;
   /** A person picked (`team`), or none for everyone. */
   onUser: (user: string | undefined) => void;
-  /** Opens a note on the Advice page. */
-  onAdvice: (lesson: string) => void;
+  /** Opens a session's trace, as a page of its own. */
+  onTrace: (id: string) => void;
   /** Lists another agent's sessions (`mine`). */
   onAgent: (agent: string) => void;
 }) {
@@ -283,7 +282,6 @@ export function Traces({
 
   const [days, setDays] = useChoice("days", WINDOWS, 30);
   const [arm, setArm] = useOption("arm");
-  const [open, setOpen] = useOption("open");
   const [typed, setTyped] = useState("");
   const [q, setQ] = useState("");
   useEffect(() => {
@@ -324,10 +322,6 @@ export function Traces({
     return () => seen.disconnect();
   }, [src.more.next, src.more.busy, rows]);
 
-  // A folder's rows (no `agent_sessions`) open their episode, never a trace.
-  const picked = open && src.ready && !src.rows.some((r) => r.episode) ? open : "";
-  const [listOnly, setListOnly] = useState(false);
-  useEffect(() => setListOnly(false), [open]);
   const split = useRef<HTMLDivElement>(null);
   useFill(split, src.ready && !src.error && !src.blocked);
 
@@ -374,7 +368,7 @@ export function Traces({
               </div>
             ))}
           </dl>
-          <div ref={split} className={splitClass(!!picked, !!picked && !listOnly)}>
+          <div ref={split} className={splitClass(false, false)}>
             <aside className="ad-list" aria-label="Sessions" ref={column}>
               <div className="ad-tools">
                 <SearchBox value={typed} onChange={setTyped} label="Search sessions" />
@@ -425,13 +419,8 @@ export function Traces({
                   {rows.map((r) => (
                     <li key={r.id}>
                       <button
-                        className={`ad-item${picked === r.id ? " on" : ""}`}
-                        aria-current={picked === r.id || undefined}
-                        onClick={() => {
-                          if (r.episode) return onEpisode(r.episode);
-                          setListOnly(false);
-                          setOpen(r.id);
-                        }}
+                        className="ad-item"
+                        onClick={() => (r.episode ? onEpisode(r.episode) : onTrace(r.id))}
                       >
                         <span className="ad-item-top">
                           <span className="ad-item-title">{r.title}</span>
@@ -459,25 +448,6 @@ export function Traces({
               )}
               {src.more.busy && <p className="ap-muted ap-small ad-pad">Reading more…</p>}
             </aside>
-            {picked && (
-              <article className="ad-detail trc-detail" aria-label="Trace">
-                <div className="trc-bar">
-                  <button className="ap-link ad-back" onClick={() => setListOnly(true)}>
-                    ← All sessions
-                  </button>
-                  <CloseButton onClose={() => setOpen(null)} />
-                </div>
-                <Trace
-                  key={picked}
-                  sel={sel}
-                  id={picked}
-                  onUser={(u) => onUser(u)}
-                  onEpisode={onEpisode}
-                  onOpen={(id) => setOpen(id)}
-                  onAdvice={onAdvice}
-                />
-              </article>
-            )}
           </div>
         </>
       )}

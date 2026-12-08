@@ -6,24 +6,6 @@
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-/* The close, in the column's corner (wide); narrow, "All sessions" instead. */
-.trc-bar {
-  display: flex;
-  justify-content: flex-end;
-  margin-bottom: -30px;
-  position: relative;
-  z-index: 1;
-}
-/* The trace keeps its own layout; the column already pads it. */
-.trc-detail .tr {
-  padding: 0;
-}
-@media (max-width: 860px) {
-  .trc-bar {
-    justify-content: flex-start;
-    margin-bottom: 0;
-  }
-}
 /* A long request (a pasted brief) reads in three lines. */
 .trc .ad-item-title {
   display: -webkit-box;
@@ -38,4 +20,9 @@
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+/* Back from a trace (a page of its own) to where it was opened. */
+.trc-page-back {
+  display: inline-block;
+  margin: 18px 24px 0;
 }

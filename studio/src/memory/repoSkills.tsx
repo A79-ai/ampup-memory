@@ -1182,7 +1182,8 @@ function Files({
 }
 
 /** The sessions that used it, newest first. */
-function Sessions({ d }: { d: Detail }) {
+/** The sessions that used the skill; each one the reader may read opens its trace (`onTrace`). */
+function Sessions({ d, onTrace }: { d: Detail; onTrace: (id: string) => void }) {
   const rows = d.uses?.sessions ?? [];
   if (!rows.length)
     return (
@@ -1219,7 +1220,18 @@ function Sessions({ d }: { d: Detail }) {
                 )}
               </td>
               <td className="rs-task">
-                {u.task ?? <span className="muted">Not shown to you</span>}
+                {u.task ? (
+                  <button
+                    type="button"
+                    className="lr-title-link rs-session-link"
+                    title="Open its trace"
+                    onClick={() => onTrace(u.id)}
+                  >
+                    {u.task}
+                  </button>
+                ) : (
+                  <span className="muted">Not shown to you</span>
+                )}
               </td>
               <td>
                 <span
@@ -1255,6 +1267,7 @@ function SkillPage({
   skill,
   onBack,
   onClose,
+  onTrace,
 }: {
   sel: Selection;
   skill: string;
@@ -1262,6 +1275,8 @@ function SkillPage({
   onBack: () => void;
   /** Closes the skill, back to the list alone. */
   onClose: () => void;
+  /** Opens a session's trace. */
+  onTrace: (id: string) => void;
 }) {
   const [d, setD] = useState<Detail | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -1467,7 +1482,7 @@ function SkillPage({
           reviewing={reviewing}
         />
       )}
-      {tab === "sessions" && <Sessions d={d} />}
+      {tab === "sessions" && <Sessions d={d} onTrace={onTrace} />}
       {showReview && p?.skill_md && (
         <ReviewModal
           d={d}
@@ -1942,6 +1957,7 @@ export function RepoSkills({
                   skill={skill}
                   onBack={() => setListOnly(true)}
                   onClose={shut}
+                  onTrace={(id) => onOpen({ kind: "conversation", id })}
                 />
               </article>
             )}

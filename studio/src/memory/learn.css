@@ -2224,3 +2224,8 @@
     justify-content: flex-start;
   }
 }
+
+/* A skill's session, opening its trace. */
+.rs-session-link {
+  text-align: left;
+}
