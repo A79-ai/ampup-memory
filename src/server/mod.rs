@@ -1196,7 +1196,7 @@ pub async fn serve_with(
         // (`AMPUP_MEMORY_AGGREGATE_SECS`), once its extraction has caught up: each subject's summary is a paid model
         // call per audience, so a failed one waits for the next pass rather than being asked again every few
         // seconds. Checked every minute, so a restart summarises soon after rather than an hour later; what ran
-        // in the last hour isn't due again (each subject's last run is in the store). A reader's `get_brief`
+        // in the last hour isn't due again (each subject's last run is in the store). `POST /brief`
         // with `refresh` summarises one subject now.
         let ast = state.clone();
         let ready = settled.clone();

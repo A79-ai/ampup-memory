@@ -118,7 +118,7 @@ pub struct Extract {
     pub facts_per_1000_chars: Option<u32>,
     /// How what it extracts is summarised per subject (GM4): the entity type summarised (`deal`), which
     /// predicates feed which elements of a methodology, what statuses items take. Status is derived there, never
-    /// extracted; the brief (`get_brief`) reads the result.
+    /// extracted; `POST /brief` reads the result.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub aggregates: Option<Aggregates>,
     /// How facts are written: absent, as the episode type's catalog's typed statements and items; `statements`,
