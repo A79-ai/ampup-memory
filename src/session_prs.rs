@@ -8,7 +8,8 @@
 //!
 //! **Grading.** What became of a PR reaches its sessions as events (`POST /sessions/prs`, [`crate::sessions::pr_event`]),
 //! sent for the person whose sessions they are (a recorder key names them in `x-memstore-as`, as a CI job does
-//! at a merge): `merged`, `closed` (unmerged), `reverted`, and `regression` (a later PR said "Regression from #N"
+//! at a merge), or by the org's connector (its own ingest key, as the GitHub App's webhook sends a PR closed) for
+//! every session of the org's memory that links it, whoever's: `merged`, `closed` (unmerged), `reverted`, and `regression` (a later PR said "Regression from #N"
 //! of it). A merge the agent ran itself (`gh pr merge`, its result saying it merged: [`merges_in`]) is a `merged`
 //! event too, read from the transcript the session ended with, for the person's sessions that opened or pushed to
 //! that PR: a repository with no CI job that reports merges still teaches. [`outcome`] turns them into the session's reward, the surest kind ([`crate::advice`]'s outcome): a PR

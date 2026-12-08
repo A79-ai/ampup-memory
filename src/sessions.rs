@@ -4974,12 +4974,16 @@ fn repo_arg(args: &Value) -> Option<String> {
 /// What became of a PR, for `who`'s sessions that opened it or pushed to its branch (`POST /sessions/prs`,
 /// [`crate::session_prs`]): `{repo, number, branch?, event, at?, by?}`, `event` one of merged, closed, reverted or
 /// regression (`by`: the PR that reverted it or fixed the regression). A CI job sends it for the PR's author with a
-/// recorder key's `x-memstore-as`; only that person's sessions are touched. Returns how many it reached.
+/// recorder key's `x-memstore-as`; only that person's sessions are touched. With `everyone` (the org's connector,
+/// its own ingest key in the org's memory, as the GitHub App's webhook sends it: the server checks that), every
+/// session of the scope that links the PR is, whoever's it is: who opened a PR isn't known from GitHub's side.
+/// Returns how many it reached.
 pub async fn pr_event(
     store: &Store,
     scope: &Scope,
     who: &Principal,
     args: &Value,
+    everyone: bool,
 ) -> Result<Value> {
     let repo = text(args, "repo")
         .map(str::trim)
@@ -5014,20 +5018,54 @@ pub async fn pr_event(
         by: args["by"].as_u64(),
     };
     let rows = list(store, scope).await?;
-    let reached = reach(
-        store,
-        scope,
-        who.user(),
-        rows,
-        repo,
-        number,
-        branch,
-        &event,
-        None,
-    );
+    let reached = match everyone {
+        false => reach(
+            store,
+            scope,
+            who.user(),
+            rows,
+            repo,
+            number,
+            branch,
+            &event,
+            None,
+        ),
+        true => {
+            // The sessions that link it, each reached as its own asker's (who it is written for).
+            let linked: Vec<Arc<Logged>> = rows
+                .into_iter()
+                .filter(|l| {
+                    l.session
+                        .as_ref()
+                        .is_some_and(|s| s.prs.iter().any(|p| p.is(repo, number, branch)))
+                })
+                .collect();
+            let askers: std::collections::BTreeSet<&str> =
+                linked.iter().map(|l| l.asker.as_str()).collect();
+            askers
+                .into_iter()
+                .map(|a| {
+                    reach(
+                        store,
+                        scope,
+                        a,
+                        linked.clone(),
+                        repo,
+                        number,
+                        branch,
+                        &event,
+                        None,
+                    )
+                })
+                .sum()
+        }
+    };
     eprintln!(
         "sessions {scope}: {repo}#{number} {kind}: {reached} sessions of {}",
-        who.user()
+        match everyone {
+            true => "the org's people",
+            false => who.user(),
+        }
     );
     Ok(json!({"repo": repo, "number": number, "event": kind, "sessions": reached}))
 }
