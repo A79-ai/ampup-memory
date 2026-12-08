@@ -88,8 +88,9 @@
 
 .memory {
   /* Every element starts from the browser's defaults, whatever a host's own styles say (in a cascade
-     layer, which unlayered styles override). SVG keeps its presentation attributes. */
-  & :where(:not(svg, svg *)) {
+     layer, which unlayered styles override). SVG keeps its presentation attributes, and a Studio view shown in
+     the memory browser (`.studio`, e.g. one agent's sessions) keeps Studio's own styles. */
+  & :where(:not(svg, svg *, .studio, .studio *)) {
     all: revert;
   }
   /* Base */
@@ -119,13 +120,14 @@
     font: inherit;
     color: inherit;
   }
-  button {
+  /* Not inside a Studio view: its buttons and focus ring are Studio's. */
+  button:where(:not(.studio *)) {
     cursor: pointer;
     background: none;
     border: 0;
     padding: 0;
   }
-  :focus-visible {
+  :focus-visible:where(:not(.studio *)) {
     outline: none;
     box-shadow: var(--focus);
     border-radius: var(--r-sm);
