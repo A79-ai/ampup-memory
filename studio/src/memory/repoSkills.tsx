@@ -1182,8 +1182,23 @@ function Files({
 }
 
 /** The sessions that used it, newest first. */
-function Sessions({ d }: { d: Detail }) {
-  const rows = d.uses?.sessions ?? [];
+/** The sessions that used the skill the reader may read (their own; an admin, everyone's): memstore names the rest
+ * by none of their words, and they're left out. */
+const yoursToRead = (d: Pick<Detail, "uses">) =>
+  (d.uses?.sessions ?? []).filter((u) => u.task != null);
+
+/** The sessions that used the skill the reader may read, each opening its trace (`onTrace`). */
+function Sessions({ d, onTrace }: { d: Detail; onTrace: (id: string) => void }) {
+  const rows = yoursToRead(d);
+  if (!rows.length && (d.uses?.sessions.length ?? 0) > 0)
+    return (
+      <div className="card rs-pad">
+        <Empty icon="clock" title="None of your sessions used it yet">
+          Others' sessions used it; you see your own here, and an admin sees
+          everyone's.
+        </Empty>
+      </div>
+    );
   if (!rows.length)
     return (
       <div className="card rs-pad">
@@ -1209,17 +1224,20 @@ function Sessions({ d }: { d: Detail }) {
           {rows.map((u) => (
             <tr key={u.id}>
               <td>
-                {u.person ? (
-                  <span className="rs-person">
-                    <i className="rs-avatar">{initials(u.person)}</i>
-                    {u.mine ? "You" : u.person}
-                  </span>
-                ) : (
-                  <span className="muted">Someone in the org</span>
-                )}
+                <span className="rs-person">
+                  <i className="rs-avatar">{initials(u.person ?? "")}</i>
+                  {u.mine ? "You" : u.person}
+                </span>
               </td>
               <td className="rs-task">
-                {u.task ?? <span className="muted">Not shown to you</span>}
+                <button
+                  type="button"
+                  className="lr-title-link rs-session-link"
+                  title="Open its trace"
+                  onClick={() => onTrace(u.id)}
+                >
+                  {u.task}
+                </button>
               </td>
               <td>
                 <span
@@ -1255,6 +1273,7 @@ function SkillPage({
   skill,
   onBack,
   onClose,
+  onTrace,
 }: {
   sel: Selection;
   skill: string;
@@ -1262,6 +1281,8 @@ function SkillPage({
   onBack: () => void;
   /** Closes the skill, back to the list alone. */
   onClose: () => void;
+  /** Opens a session's trace. */
+  onTrace: (id: string) => void;
 }) {
   const [d, setD] = useState<Detail | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -1363,7 +1384,7 @@ function SkillPage({
       </div>
     );
   const p = d.proposal;
-  const sessions = d.uses?.sessions.length ?? d.graded.uses;
+  const sessions = d.uses ? yoursToRead(d).length : d.graded.uses;
   return (
     <div className="rs-page">
       <button type="button" className="ap-link ad-back" onClick={onBack}>
@@ -1467,7 +1488,7 @@ function SkillPage({
           reviewing={reviewing}
         />
       )}
-      {tab === "sessions" && <Sessions d={d} />}
+      {tab === "sessions" && <Sessions d={d} onTrace={onTrace} />}
       {showReview && p?.skill_md && (
         <ReviewModal
           d={d}
@@ -1942,6 +1963,7 @@ export function RepoSkills({
                   skill={skill}
                   onBack={() => setListOnly(true)}
                   onClose={shut}
+                  onTrace={(id) => onOpen({ kind: "conversation", id })}
                 />
               </article>
             )}

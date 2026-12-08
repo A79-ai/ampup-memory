@@ -759,11 +759,11 @@ export function MemoryStudio({
         `${location.pathname}${location.search}${toHash({ kind: "repo-skills" })}`,
       );
   }, [toSkills]);
-  // A trace is the org's admins' to read: anyone else lands on the first section they have.
-  const wanted =
-    focus?.kind === "conversation" && !admin
-      ? "people"
-      : sectionOf(focus, canBrowse || start === "handover" ? start : "goals");
+  // A trace opens as a page of Traces: a member reads their own, an admin anyone's (memstore refuses the rest).
+  const wanted = sectionOf(
+    focus,
+    canBrowse || start === "handover" ? start : "goals",
+  );
   const visible = SECTIONS.map((g) => ({
     ...g,
     items: g.items
@@ -1165,7 +1165,7 @@ export function MemoryStudio({
                   go({ kind: "people", user });
                   setOptions({ show: "team" });
                 }}
-                onAdvice={(lesson) => inAdvice({ kind: "learned", lesson })}
+                onTrace={(id) => go({ kind: "conversation", id })}
                 onAgent={() => undefined}
               />
             </>
@@ -1635,12 +1635,12 @@ export function MemoryStudio({
                       sel={sel}
                       whose="mine"
                       agent={tracesPath[1]}
+                      onTrace={(id) => go({ kind: "conversation", id })}
                       onEpisode={(id) => go({ kind: "episode", id })}
                       onUser={(user) => {
                         go({ kind: "people", user });
                         if (user) setOptions({ show: "team" });
                       }}
-                      onAdvice={(lesson) => go({ kind: "learned", lesson })}
                       onAgent={(a) =>
                         go({ kind: "folder", path: ["sessions", a] })
                       }
