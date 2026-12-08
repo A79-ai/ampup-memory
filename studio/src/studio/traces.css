@@ -123,9 +123,6 @@
   background: var(--ink);
 }
 
-.trs-list .lv-tools {
-  padding: 0 24px 12px;
-}
 .trs-table {
   table-layout: fixed;
 }

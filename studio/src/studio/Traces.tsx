@@ -407,57 +407,73 @@ export function Traces({
         <p className="ap-pad ap-muted">Reading the sessions…</p>
       ) : table ? (
         <>
+          {/* Its search and filter over the tiles, as every list's: the tiles count what they leave. */}
+          <ListBar open={false}>
+            <SearchBox value={typed} onChange={setTyped} label="Search sessions" />
+            <SortFilter
+              narrowed={
+                // This view is the reader's own: to an admin, a narrowing of everyone's.
+                !!onWhose ||
+                !!arm ||
+                !!outcome ||
+                !!kind ||
+                days !== 30 ||
+                (!!named && named !== names?.[0])
+              }
+              onClear={() => {
+                setArm(null);
+                setOutcome(null);
+                setKind(null);
+                setDays(30);
+                // Everyone's, as the list's Clear: the agent goes with the view.
+                if (onWhose) return onWhose("all");
+                if (names?.[0] && agent !== names[0]) onAgent(names[0]);
+              }}
+            >
+              {onWhose && (
+                <FilterSection title="Whose">
+                  <Seg label="Whose" items={WHOSE} on={whose} set={(w) => w !== whose && onWhose(w)} />
+                </FilterSection>
+              )}
+              {(names?.length ?? 0) > 1 && (
+                <FilterSection title="Agent">
+                  <Pick
+                    label="Agent"
+                    items={names!.map((a): [string, string] => [a, humanize(a)])}
+                    on={agent}
+                    set={onAgent}
+                  />
+                </FilterSection>
+              )}
+              {kinds.length > 0 && (
+                <FilterSection title="Topic">
+                  <Pick
+                    label="Topic"
+                    items={[
+                      ["", "Any"],
+                      ...kinds.map((k): [string, string] => [
+                        k.key,
+                        `${k.situation || k.category || k.key} (${k.sessions})`,
+                      ]),
+                    ]}
+                    on={kind}
+                    set={(v) => setKind(v || null)}
+                  />
+                </FilterSection>
+              )}
+              <FilterSection title="Outcome">
+                <Seg label="Outcome" items={OUTCOMES} on={outcome} set={(v) => setOutcome(v || null)} />
+              </FilterSection>
+              <FilterSection title="Advice">
+                <Seg label="Advice" items={ARMS} on={arm} set={(v) => setArm(v || null)} />
+              </FilterSection>
+              <FilterSection title="Period">
+                <Seg label="Period" items={PERIODS} on={String(days)} set={(v) => setDays(Number(v) as Days)} />
+              </FilterSection>
+            </SortFilter>
+          </ListBar>
           <StatTiles totals={own.answer!.totals} days={own.answer!.days} byDay={own.answer!.by_day!} />
           <section className="trs-list" aria-label="Sessions">
-            <div className="lv-tools">
-              <SearchBox value={typed} onChange={setTyped} label="Search sessions" />
-              <SortFilter
-                narrowed={!!arm || !!outcome || !!kind || days !== 30 || (!!named && named !== names?.[0])}
-                onClear={() => {
-                  setArm(null);
-                  setOutcome(null);
-                  setKind(null);
-                  setDays(30);
-                  if (names?.[0] && agent !== names[0]) onAgent(names[0]);
-                }}
-              >
-                {(names?.length ?? 0) > 1 && (
-                  <FilterSection title="Agent">
-                    <Pick
-                      label="Agent"
-                      items={names!.map((a): [string, string] => [a, humanize(a)])}
-                      on={agent}
-                      set={onAgent}
-                    />
-                  </FilterSection>
-                )}
-                {kinds.length > 0 && (
-                  <FilterSection title="Topic">
-                    <Pick
-                      label="Topic"
-                      items={[
-                        ["", "Any"],
-                        ...kinds.map((k): [string, string] => [
-                          k.key,
-                          `${k.situation || k.category || k.key} (${k.sessions})`,
-                        ]),
-                      ]}
-                      on={kind}
-                      set={(v) => setKind(v || null)}
-                    />
-                  </FilterSection>
-                )}
-                <FilterSection title="Outcome">
-                  <Seg label="Outcome" items={OUTCOMES} on={outcome} set={(v) => setOutcome(v || null)} />
-                </FilterSection>
-                <FilterSection title="Advice">
-                  <Seg label="Advice" items={ARMS} on={arm} set={(v) => setArm(v || null)} />
-                </FilterSection>
-                <FilterSection title="Period">
-                  <Seg label="Period" items={PERIODS} on={String(days)} set={(v) => setDays(Number(v) as Days)} />
-                </FilterSection>
-              </SortFilter>
-            </div>
             {own.raw?.length ? (
               <TraceTable rows={own.raw} onTrace={onTrace} />
             ) : (
