@@ -198,7 +198,7 @@
 }
 .trs-detail {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
   gap: 20px;
 }
 .trs-detail-col {
@@ -313,4 +313,13 @@
   font-size: 12px;
   font-weight: 500;
   text-decoration: underline;
+}
+.trs-err {
+  color: var(--error);
+}
+.trs-ins-still {
+  cursor: default;
+}
+.trs-ins-still:hover {
+  border-color: var(--line);
 }
