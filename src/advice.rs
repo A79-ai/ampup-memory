@@ -1714,7 +1714,7 @@ async fn runs_and_overrides(
             let versions = l
                 .session
                 .as_ref()
-                .map(|s| s.served_versions.clone())
+                .map(|s| BTreeMap::clone(&s.served_versions))
                 .unwrap_or_default();
             // A person who read the whole trace graded it (`crate::qa_log::review`): it teaches as a whole too.
             let reviewed = crate::qa_log::reviewed(&l);
@@ -1774,15 +1774,25 @@ async fn runs_and_overrides(
                     let (r, why) = pr.clone().expect("an outcome");
                     (r, Source::Outcome, Some(why))
                 }
-                (_, Some(r), _) if reviewed => (r, Source::Person, l.reward_reason.clone()),
-                (Some("run"), Some(r), _) if !judged => {
-                    (r, Source::Outcome, l.reward_reason.clone())
-                }
+                (_, Some(r), _) if reviewed => (
+                    r,
+                    Source::Person,
+                    l.reward_reason.as_deref().map(String::from),
+                ),
+                (Some("run"), Some(r), _) if !judged => (
+                    r,
+                    Source::Outcome,
+                    l.reward_reason.as_deref().map(String::from),
+                ),
                 // An eval's training session: its caller's reward is the eval's grader, not the agent's word.
                 (_, Some(r), _)
                     if !judged && crate::sessions::split(&l) == Some(crate::sessions::TRAIN) =>
                 {
-                    (r, Source::Outcome, l.reward_reason.clone())
+                    (
+                        r,
+                        Source::Outcome,
+                        l.reward_reason.as_deref().map(String::from),
+                    )
                 }
                 (_, _, Some(rating)) => {
                     // The words they rated it with (`reward_run` with `by: "person"`), where they gave some.
@@ -1801,14 +1811,22 @@ async fn runs_and_overrides(
                         )),
                     )
                 }
-                (_, Some(r), _) => (r, Source::Judge, l.reward_reason.clone()),
-                (_, None, None) => (-1.0, Source::Judge, l.reward_reason.clone()),
+                (_, Some(r), _) => (
+                    r,
+                    Source::Judge,
+                    l.reward_reason.as_deref().map(String::from),
+                ),
+                (_, None, None) => (
+                    -1.0,
+                    Source::Judge,
+                    l.reward_reason.as_deref().map(String::from),
+                ),
             };
             vec![Run {
                 id: l.answer_id.clone(),
                 asker: crate::auth::acl::norm_id(l.asker.trim()),
                 task: l.question.to_string(),
-                outcome: l.answer.clone(),
+                outcome: l.answer.as_deref().map(String::from),
                 right: reward > 0.0,
                 reward,
                 source,
@@ -1825,12 +1843,16 @@ async fn runs_and_overrides(
                 given,
                 train,
                 versions,
-                repo: l.session.as_ref().and_then(|s| s.repo.clone()).or_else(|| {
-                    l.episodes
-                        .last()
-                        .and_then(|e| bodies.get(e))
-                        .and_then(|b| repo_in(&String::from_utf8_lossy(b)))
-                }),
+                repo: l
+                    .session
+                    .as_ref()
+                    .and_then(|s| s.repo.as_deref().map(String::from))
+                    .or_else(|| {
+                        l.episodes
+                            .last()
+                            .and_then(|e| bodies.get(e))
+                            .and_then(|b| repo_in(&String::from_utf8_lossy(b)))
+                    }),
             }]
         })
         .collect();
@@ -1983,12 +2005,12 @@ fn task_runs(l: &crate::qa_log::Logged, body: &str, graded: &[(usize, usize, boo
                 versions: l
                     .session
                     .as_ref()
-                    .map(|s| s.served_versions.clone())
+                    .map(|s| BTreeMap::clone(&s.served_versions))
                     .unwrap_or_default(),
                 repo: l
                     .session
                     .as_ref()
-                    .and_then(|s| s.repo.clone())
+                    .and_then(|s| s.repo.as_deref().map(String::from))
                     .or_else(|| repo_in(body)),
             })
         })

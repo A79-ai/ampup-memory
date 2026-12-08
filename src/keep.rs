@@ -993,7 +993,7 @@ pub async fn share(store: &crate::Store, scope: &crate::Scope, model: &Extractor
             answer_id: ep.episode_id.clone(),
             asker: SHARER.to_string(),
             question: format!("{SHARED_KEY}{}", ep.episode_id).into(),
-            answer: Some(format!("{} people said the same", who.len())),
+            answer: Some(format!("{} people said the same", who.len()).into()),
             asked_at: crate::now_micros(),
             kind: Some(crate::dream::REASON_KIND.into()),
             ..Default::default()

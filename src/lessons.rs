@@ -1461,7 +1461,7 @@ mod tests {
             kind: Some("session".into()),
             session: Some(crate::qa_log::SessionPart {
                 served: vec![key.into()],
-                verdicts: Some(verdicts),
+                verdicts: Some(verdicts.into()),
                 ..Default::default()
             }),
             ..Default::default()

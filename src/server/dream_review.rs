@@ -335,7 +335,11 @@ async fn listed(store: &Store, scope: &Scope, reader: &Principal) -> Result<List
     })
     .await?
     .iter()
-    .filter_map(|l| l.answer.clone().map(|a| (l.answer_id.clone(), a)))
+    .filter_map(|l| {
+        l.answer
+            .as_deref()
+            .map(|a| (l.answer_id.clone(), a.to_string()))
+    })
     .collect();
     // Worked out away from the request that asked (a kept answer's work), so its steps are said here when slow.
     if started.elapsed() > std::time::Duration::from_secs(1) {
@@ -1377,7 +1381,11 @@ async fn review(
     })
     .await?
     .iter()
-    .filter_map(|l| l.answer.clone().map(|a| (l.answer_id.clone(), a)))
+    .filter_map(|l| {
+        l.answer
+            .as_deref()
+            .map(|a| (l.answer_id.clone(), a.to_string()))
+    })
     .collect();
     let shared_at = crate::keep::people_in(store, scope).await;
     Ok(after

@@ -202,7 +202,7 @@ pub async fn label(
     let (kinds, sorted) = crate::advice::kinds_of_task(store, scope).await?;
     let repos: BTreeSet<String> = sessions
         .iter()
-        .filter_map(|l| l.session.as_ref()?.repo.clone())
+        .filter_map(|l| l.session.as_ref()?.repo.as_deref().map(String::from))
         .collect();
     let kinds = offered(kinds, &repos);
     if kinds.is_empty() {

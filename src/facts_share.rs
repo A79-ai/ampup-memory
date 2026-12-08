@@ -823,10 +823,9 @@ pub async fn share(store: &Store, scope: &Scope, model: &Extractor) -> Result<us
                 answer_id: ep.episode_id.clone(),
                 asker: crate::keep::SHARER.to_string(),
                 question: format!("{}{}", crate::keep::SHARED_KEY, ep.episode_id).into(),
-                answer: Some(format!(
-                    "{} people's own memories showed the same",
-                    first.len()
-                )),
+                answer: Some(
+                    format!("{} people's own memories showed the same", first.len()).into(),
+                ),
                 asked_at: crate::now_micros(),
                 kind: Some(crate::dream::REASON_KIND.into()),
                 ..Default::default()
