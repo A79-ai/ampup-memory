@@ -322,6 +322,16 @@
   font-size: 13px;
   line-height: 18px;
 }
+/* "Show them too", under the list, where scripted runs are left out. */
+.trs-show {
+  background: none;
+  border: 0;
+  padding: 0;
+  font: inherit;
+  color: var(--ink);
+  text-decoration: underline;
+  cursor: pointer;
+}
 .trs-ins-go {
   margin-top: 2px;
   font-size: 12px;

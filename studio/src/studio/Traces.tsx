@@ -554,7 +554,7 @@ export function Traces({
               <p className="ap-muted ap-small lv-pad">
                 {scripted === 1 ? "1 session a script started" : `${scripted.toLocaleString()} sessions scripts started`}{" "}
                 (<code>claude -p</code>, an SDK) {scripted === 1 ? "isn't" : "aren't"} listed or counted.{" "}
-                <button className="ap-link" onClick={() => setStarted("all")}>
+                <button className="trs-show" onClick={() => setStarted("all")}>
                   Show them too
                 </button>
               </p>

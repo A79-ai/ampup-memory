@@ -472,7 +472,11 @@ pub async fn run(
     let automated = match &req["automated"] {
         Value::Null => None,
         Value::Bool(b) => Some(*b),
-        _ => return Err(bad("automated is true (a program's sessions alone) or false (a person's alone)")),
+        _ => {
+            return Err(bad(
+                "automated is true (a program's sessions alone) or false (a person's alone)",
+            ));
+        }
     };
     let narrow = Narrow::of(req)?;
     let who = reader.who;
