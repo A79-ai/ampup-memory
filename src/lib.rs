@@ -111,6 +111,7 @@ pub mod served_checks;
 pub mod server;
 pub mod service;
 pub mod session_prs;
+pub mod session_topics;
 pub mod session_usage;
 pub mod sessions;
 pub mod shared_answers;

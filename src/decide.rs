@@ -37,8 +37,16 @@ const QUESTIONS_PER_REQUEST: usize = 40;
 pub enum Question {
     /// How likely it is that the instruction holds, in [0, 1].
     Likely(String),
-    /// Which of the options (name, when it applies) the instruction's answer is.
-    Choice(String, Vec<(&'static str, &'static str)>),
+    /// Which of the options (name, when it applies) the instruction's answer is. Options made in code are given with
+    /// [`options`]; ones read from data (an organization's kinds of task) are built as they are.
+    Choice(String, Vec<(String, String)>),
+}
+
+/// Options for a [`Question::Choice`] written in code: each (name, when it applies).
+pub fn options(o: &[(&str, &str)]) -> Vec<(String, String)> {
+    o.iter()
+        .map(|(n, w)| (n.to_string(), w.to_string()))
+        .collect()
 }
 
 /// A model's answer to a [`Question`].
@@ -324,13 +332,17 @@ impl Decider {
                     Some("predicate") => a["probability"].as_f64().map(Answer::Likely),
                     Some("choice") => a["choice"].as_str().map(|c| {
                         let confidence = a["confidence"].as_f64().unwrap_or_default();
-                        let probability = a["probabilities"]
-                            .as_array()
-                            .into_iter()
-                            .flatten()
-                            .find(|p| p["value"] == c)
-                            .and_then(|p| p["probability"].as_f64())
-                            .unwrap_or(confidence);
+                        // OpenAI's a list of `{value, probability}`, OpenRouter's an object by option.
+                        let probability = match &a["probabilities"] {
+                            Value::Object(m) => m.get(c).and_then(Value::as_f64),
+                            l => l
+                                .as_array()
+                                .into_iter()
+                                .flatten()
+                                .find(|p| p["value"] == c)
+                                .and_then(|p| p["probability"].as_f64()),
+                        }
+                        .unwrap_or(confidence);
                         Answer::Choice {
                             choice: c.to_string(),
                             confidence,
@@ -362,7 +374,7 @@ impl Decider {
                             Question::Choice(i, options) => {
                                 let criteria: serde_json::Map<String, Value> = options
                                     .into_iter()
-                                    .map(|(o, when)| (o.to_string(), json!(when)))
+                                    .map(|(o, when)| (o, json!(when)))
                                     .collect();
                                 json!({"type": "choice", "instructions": i, "criteria": criteria})
                             }

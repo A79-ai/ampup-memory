@@ -12,12 +12,14 @@
 //!   (`priced` false). The totals' cost is the priced rows' (`priced` of `with_usage`).
 //! - **How it went** is the latest part's settled outcome ([`crate::sessions::settled`]): what became of its pull
 //!   requests, else the person's rating, else how they answered its requests. None where nothing says.
-//! - **Kind of task** is the first team situation its first part was routed ([`crate::savings::kind_of`]), named
-//!   as the team's advice map names it. None where none was routed.
+//! - **Kind of task** (its topic) is, of its parts in order, the first that says ([`Row::kind`]): the team situation
+//!   advice was routed to, the one the learn sorted it under, or the kind of task the decisions model picked for it
+//!   ([`crate::session_topics`]), named as the team's advice map names it. None where nothing says; empty where the
+//!   model found none fitted.
 //! - Left out: sessions ended discarded or empty, and an eval's split sessions. A program's (`automated`) and a
 //!   backfilled past one are listed, marked.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 
 use anyhow::Result;
 use serde_json::{Value, json};
@@ -115,8 +117,15 @@ impl<'a> Row<'a> {
             .is_some_and(|s| s.arm == crate::sessions::HOLDOUT)
     }
 
-    fn kind(&self) -> Option<&'a String> {
-        crate::savings::kind_of(self.first().session.as_ref()?)
+    /// Its topic ([`crate::session_topics`]): a situation's key, or a kind of task's slug alone.
+    fn kind<'s>(&'s self, t: &'s crate::advice::Topics) -> Option<&'s str> {
+        self.parts.iter().find_map(|p| {
+            let s = p.session.as_ref()?;
+            crate::savings::kind_of(s)
+                .map(String::as_str)
+                .or_else(|| t.sorted.get(&p.answer_id).map(String::as_str))
+                .or_else(|| s.topic.as_deref().filter(|k| !k.is_empty()))
+        })
     }
 
     /// The team notes its parts were served (or, held out, withheld), each once, in the order they came.
@@ -173,9 +182,9 @@ impl Narrow {
         })
     }
 
-    fn keeps(&self, r: &Row, names: &HashMap<String, (String, String)>) -> bool {
+    fn keeps(&self, r: &Row, t: &crate::advice::Topics) -> bool {
         if let Some(q) = &self.q {
-            let kind = r.kind().and_then(|k| names.get(k));
+            let kind = r.kind(t).and_then(|k| t.names.get(k));
             let hay = [
                 Some(r.title()),
                 r.first().session.as_ref().and_then(|s| s.repo.clone()),
@@ -206,8 +215,15 @@ impl Narrow {
         {
             return false;
         }
+        // A kind of task alone (a category's slug) keeps its situations too.
         if let Some(k) = &self.kind
-            && r.kind() != Some(k)
+            && !r.kind(t).is_some_and(|rk| {
+                rk == k
+                    || (!k.contains('/')
+                        && rk
+                            .strip_prefix(k.as_str())
+                            .is_some_and(|r| r.starts_with('/')))
+            })
         {
             return false;
         }
@@ -316,23 +332,24 @@ pub async fn run(
         (b.first().asked_at, &b.first().answer_id).cmp(&(a.first().asked_at, &a.first().answer_id))
     });
 
-    let names = crate::advice::situation_names(session, store, who).await?;
-    let named = |k: &String| {
-        let (c, s) = names
+    let topics = crate::advice::topics(session, store, who).await?;
+    let named = |k: &str| {
+        let (c, s) = topics
+            .names
             .get(k)
             .cloned()
-            .unwrap_or_else(|| (String::new(), k.clone()));
+            .unwrap_or_else(|| (String::new(), k.to_string()));
         json!({"key": k, "category": c, "situation": s})
     };
 
     // The kinds over the whole window (a filter's options stay put as the rows narrow).
-    let mut kinds: BTreeMap<&String, usize> = BTreeMap::new();
+    let mut kinds: BTreeMap<&str, usize> = BTreeMap::new();
     for r in &rows {
-        if let Some(k) = r.kind() {
+        if let Some(k) = r.kind(&topics) {
             *kinds.entry(k).or_default() += 1;
         }
     }
-    let mut kinds: Vec<(&String, usize)> = kinds.into_iter().collect();
+    let mut kinds: Vec<(&str, usize)> = kinds.into_iter().collect();
     kinds.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
     let kinds: Vec<Value> = kinds
         .into_iter()
@@ -345,7 +362,7 @@ pub async fn run(
 
     let rows: Vec<Row> = rows
         .into_iter()
-        .filter(|r| narrow.keeps(r, &names))
+        .filter(|r| narrow.keeps(r, &topics))
         .collect();
 
     // Totals and the days, over every row the narrowing kept.
@@ -470,8 +487,8 @@ pub async fn run(
                 "backfilled": crate::sessions::backfilled(f),
                 "running": r.running(),
                 "arm": if r.holdout() { "holdout" } else { "advice" },
-                "kind": r.kind().map(named),
-                "notes": r.notes().into_iter().map(named).collect::<Vec<_>>(),
+                "kind": r.kind(&topics).map(named),
+                "notes": r.notes().into_iter().map(|k| named(k)).collect::<Vec<_>>(),
                 "outcome": match ok { Some(true) => "went_well", Some(false) => "went_wrong", None => "none" },
                 "outcome_by": by,
                 "prs": r.parts.iter().filter_map(|p| p.session.as_ref()).map(|s| s.prs.len()).sum::<usize>(),

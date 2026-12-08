@@ -260,7 +260,7 @@ async fn decided_one(d: &Decider, kind: Kind, said: String) -> anyhow::Result<Wh
     let questions = vec![
         (
             "v".to_string(),
-            Question::Choice(question(kind), FACT_CHOICES.to_vec()),
+            Question::Choice(question(kind), crate::decide::options(&FACT_CHOICES)),
         ),
         (
             "p".to_string(),
