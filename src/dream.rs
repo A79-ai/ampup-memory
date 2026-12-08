@@ -413,7 +413,8 @@ pub struct Gate {
     /// environment names ([`Gate::scheduled`]). None (a server that runs no window): once none has run for `every`.
     pub window: Option<crate::server::maintenance::Window>,
     /// The hourly look's gate: no pass while the window is open, which is the night step's to run. It runs one only
-    /// when the night had none (the pod restarted, the window closed before reaching the scope).
+    /// when the night had none (the pod restarted, the window closed before reaching the scope) or the night's passes
+    /// left work, until nothing is left or the day's calls are spent ([`Gate::daily`]).
     pub fallback: bool,
     /// How long before the window opens a night already begins: zero in the server, whose night step starts once the
     /// window is open; [`SCHEDULED_LEAD`] for a scheduled job ([`Gate::scheduled`]), which may start a little early.
@@ -452,7 +453,8 @@ impl Gate {
     /// worker pod): the server's nightly gate ([`Gate::since`]), on the window the worker's environment names
     /// (`AMPUP_MEMORY_MAINTAIN_WINDOW`, as `serve` reads it; `always` or `off`: `every` since the last pass), whatever
     /// time the schedule fires. So a job that starts late still runs when the night had no pass, a second job the
-    /// same night finds the first's commits and skips, and one up to [`SCHEDULED_LEAD`] early is the coming night's.
+    /// same night finds the first's commits and skips once that one finished with nothing left (else goes on with
+    /// it, within the day's calls), and one up to [`SCHEDULED_LEAD`] early is the coming night's.
     pub fn scheduled() -> Result<Self> {
         Ok(Gate {
             window: Some(crate::server::maintenance::Window::from_env()?),
@@ -669,8 +671,9 @@ pub async fn pass_with(
 
 /// The server's step for a scope it dreams over (its hourly loop, the nightly maintenance window's dream step, a
 /// scheduled job): releases when something was taken away since the last (no model call), and a pass once none of
-/// this dreamer's has run since [`Gate::since`] (its commits in the ledger, so restarts and every caller share it)
-/// and at least `gate.facts` new facts wait. A look with neither to do reads no facts and takes no lock ([`look`]).
+/// this dreamer's has run since [`Gate::since`] (its commits in the ledger, so restarts and every caller share it),
+/// or tonight's was cut off or left work and the day has calls left ([`DAY_RECORD`]), and at least `gate.facts` new
+/// facts wait. A look with neither to do reads no facts and takes no lock ([`look`]).
 pub async fn tick(store: &Store, scope: &Scope, ex: &Extractor, gate: &Gate) -> Result<Report> {
     run(
         store,
@@ -1888,8 +1891,9 @@ const RELEASE_EVERY: Duration = DAY;
 /// A gated look at a scope, from what is cheap to read (its visibility state, as the store holds it; the ledger as
 /// held; [`Known`]): whether a pass is due, and whether a release is.
 ///
-/// A pass is due once no commit of this dreamer's is at or after [`Gate::since`], the gate doesn't hold it for the
-/// night step ([`Gate::held`]), and the last pass that found too few new facts didn't find so at this version.
+/// A pass is due once no commit of this dreamer's is at or after [`Gate::since`], or the day's passes since haven't
+/// finished with nothing left and have calls left ([`Day::done`]); the gate doesn't hold it for the night step
+/// ([`Gate::held`]); and the last pass that found too few new facts didn't find so at this version.
 ///
 /// A release is due once something may have been taken from under a record: memory lost something since the last
 /// release found nothing to release, which the state's removals mark says (an episode or fact retracted, forgotten or

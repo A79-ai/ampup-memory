@@ -1332,12 +1332,13 @@ pub async fn serve_with(
                     .map_or(Duration::from_secs(3600), Duration::from_secs);
                 eprintln!(
                     "dreaming with {} on {on}: a pass a night in the maintenance window (else every {}s) once {} new \
-                     facts wait, {} model calls an audience each, going on hourly while work is left, up to {} calls \
-                     a scope a day",
+                     facts wait, {} model calls an audience each, going on every {}s while work is left, up to {} \
+                     calls a scope a day",
                     crate::dream::dreamer(&dx),
                     gate.every.as_secs(),
                     gate.facts,
                     gate.budget.calls,
+                    look.min(gate.every).as_secs(),
                     gate.daily
                 );
                 let dst = state.clone();
@@ -1364,7 +1365,8 @@ pub async fn serve_with(
                                 .filter(|s| on.covers(s) && ready.contains(s))
                                 .collect()
                         };
-                        // One scope at a time: a pass is a few model calls, once a day.
+                        // One scope at a time: a pass is a few model calls, a night, and more only while a backlog
+                        // waits.
                         for scope in scopes {
                             if !dst.writer.holds() {
                                 break;
