@@ -78,7 +78,7 @@ Requests carry `X-Title: ampup-memory`, so their spend shows apart on a shared k
 
 | Variable | What it does |
 |---|---|
-| `AMPUP_MEMORY_EXTRACT_GOAL_BLIND` | Whether episodes the schema's `extract` section doesn't name are extracted too (goal-blind). Unset: yes, in every org's scopes, `serve --local`'s included, unless the org or team sets `set_settings {extract: false}`. `0` (or `off`, `false`): on no scope, whatever the settings say, so only what the schema names, starter documents and ended sessions' records are read (`AMPUP_MEMORY_EXTRACT=off` stops extraction altogether). `1`: on every scope, a person's own included, whatever the settings say. |
+| `AMPUP_MEMORY_EXTRACT_GOAL_BLIND` | Whether episodes the schema's `extract` section doesn't name are extracted too (goal-blind). Unset: yes, in every org's scopes, `serve --local`'s included, unless the org or team sets `set_settings {extract: false}`. `0` (or `off`, `false`): on no scope, whatever the settings say, so only what the schema names, starter documents and ended sessions' records are read (`AMPUP_MEMORY_EXTRACT=off` stops extraction altogether). `1`: on every scope, a person's own included, whatever the settings say. Personal mode passes it to the engine it starts. |
 | `AMPUP_MEMORY_EXTRACT_SESSIONS` | Which of a session's episodes are read for facts. Unset: the record of each one that ended in the last week, once, for its author, told what memory already holds. `all`: every record and the conversation so far too, where goal-blind extraction is on. `off`: neither, so a session teaches advice and keeps notes, not facts. |
 | `AMPUP_MEMORY_EXTRACT_SECS` (5) | How soon after landing an episode is read. |
 | `AMPUP_MEMORY_EXTRACT_SCOPES` (4) | Scopes extracted at once. |
