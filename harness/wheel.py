@@ -3,12 +3,17 @@
 puts them on PATH.
 
     harness/wheel.py <binary> <name> <release tag> <platform tag> <out dir> [--with=<binary>...] [--alias=<command>]
-        [<license file>...]
+        [--server=<ampup-memory-<target>.tar.gz.sha256>] [<license file>...]
 
 The tag is the release's (`client-v0.1.0`, `v0.2.0`, `v0.1.0-rc.13`); the wheel's version is its PEP 440 form
 (`0.1.0`, `0.2.0`, `0.1.0rc13`). Each binary goes in the wheel's scripts by its own name: pip, pipx and uv install
 them into the environment's bin/ and on PATH as they are (no Python launcher in between). `--with` adds another
-binary (the server's wheel is ampup-memory-client with `--with=ampup-memory`). License files (LICENSE, NOTICE,
+binary. `--server` adds `ampup-memory`, the server and CLI, not as its binary, which at ~300 MB is over PyPI's
+100 MiB file limit, but as a launcher (harness/ampup_memory_cli, a console script) that downloads the release's
+`ampup-memory-<target>.tar.gz` on its first run and runs the binary in it: the release tag, the archive's name and
+its sha256, from the checksum file the release publishes beside it, are baked into the wheel (release.json), and the
+launcher refuses an archive that doesn't match them (so a release's archives must never change once its wheels are
+on PyPI). The server's wheel is ampup-memory-client with `--server`. License files (LICENSE, NOTICE,
 THIRD-PARTY-NOTICES.txt) go in the wheel's .dist-info/licenses/, which pip installs with the package's metadata.
 `--alias` adds the first binary again under a second name (the name it had before a rename: `memstore-client` for
 `ampup-memory-client`), a copy, as a wheel can't hold a link and what looks for the old name may want the file
@@ -17,10 +22,13 @@ itself. Standard library only: the binaries are already built and checked, nothi
 
 import base64
 import hashlib
+import json
 import os
 import re
 import sys
 import zipfile
+
+LAUNCHER = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ampup_memory_cli", "__init__.py")
 
 
 def pep440(tag: str) -> str:
@@ -34,7 +42,9 @@ SERVER_DESCRIPTION = """\
 
 The memory for agents that gets better with use: it learns advice from the runs that went well and serves it
 before the next one. This package is its command line: `ampup-memory` (the server and CLI) and
-`ampup-memory-client` (the sign-in, hooks and MCP bridge coding agents run).
+`ampup-memory-client` (the sign-in, hooks and MCP bridge coding agents run). The server is too big for PyPI: on its
+first run `ampup-memory` downloads it from this version's GitHub release (~110 MB, once), checks it against the
+sha256 this package was built with, and keeps it in `~/.ampup-memory/bin/`.
 
 ```bash
 uv tool install ampup-memory-cli     # or: pipx install ampup-memory-cli, pip install ampup-memory-cli
@@ -51,14 +61,16 @@ def main() -> None:
     rest = sys.argv[6:]
     aliases = [a.split("=", 1)[1] for a in rest if a.startswith("--alias=")]
     extra = [a.split("=", 1)[1] for a in rest if a.startswith("--with=")]
-    licenses = [a for a in rest if not a.startswith(("--alias=", "--with="))]
+    servers = [a.split("=", 1)[1] for a in rest if a.startswith("--server=")]
+    licenses = [a for a in rest if not a.startswith(("--alias=", "--with=", "--server="))]
     version = pep440(tag)
     dist = f"{name.replace('-', '_')}-{version}"
     binaries = [binary, *extra]
     exes = [os.path.basename(b) for b in binaries]
-    if len(set(exes) | set(aliases)) != len(exes) + len(aliases):
-        sys.exit(f"wheel.py: two commands by one name in {exes + aliases}")
-    if "ampup-memory" in exes:
+    commands = exes + aliases + ["ampup-memory"] * len(servers)
+    if len(set(commands)) != len(commands):
+        sys.exit(f"wheel.py: two commands by one name in {commands}")
+    if servers:
         summary = "AmpUp Memory, team memory for coding agents: the ampup-memory server and CLI, and ampup-memory-client"
         description = SERVER_DESCRIPTION
     else:
@@ -76,6 +88,21 @@ def main() -> None:
     wheel = f"Wheel-Version: 1.0\nGenerator: ampup-memory harness/wheel.py\nRoot-Is-Purelib: false\nTag: py3-none-{platform}\n"
     files = [(f"{dist}.data/scripts/{exe}", open(b, "rb").read(), 0o755) for b, exe in zip(binaries, exes)]
     files += [(f"{dist}.data/scripts/{alias}", open(binary, "rb").read(), 0o755) for alias in aliases]
+    for sums in servers:
+        # `<sha256>  ampup-memory-<target>.tar.gz`, as shasum and sha256sum write it.
+        asset = os.path.basename(sums)[: -len(".sha256")]
+        fields = open(sums, encoding="utf-8").read().split()
+        if not re.fullmatch(r"ampup-memory-[a-z0-9_]+-[a-z0-9_-]+\.tar\.gz\.sha256", os.path.basename(sums)):
+            sys.exit(f"wheel.py: --server={sums} isn't an ampup-memory-<target>.tar.gz.sha256")
+        named = fields[1:2] in ([], [asset], ["*" + asset])
+        if not fields or not re.fullmatch(r"[0-9a-f]{64}", fields[0]) or not named:
+            sys.exit(f"wheel.py: {sums} isn't {asset}'s sha256")
+        release = {"tag": tag, "asset": asset, "sha256": fields[0]}
+        files += [
+            ("ampup_memory_cli/__init__.py", open(LAUNCHER, "rb").read(), 0o644),
+            ("ampup_memory_cli/release.json", (json.dumps(release, indent=2) + "\n").encode(), 0o644),
+            (f"{dist}.dist-info/entry_points.txt", b"[console_scripts]\nampup-memory = ampup_memory_cli:main\n", 0o644),
+        ]
     files += [
         (f"{dist}.dist-info/METADATA", metadata.encode(), 0o644),
         (f"{dist}.dist-info/WHEEL", wheel.encode(), 0o644),
@@ -95,7 +122,6 @@ def main() -> None:
             # A regular file's type bits too: pip marks a script executable only when they say it is one.
             info.external_attr = (0o100000 | mode) << 16
             info.compress_type = zipfile.ZIP_DEFLATED
-            # The most deflate gives: the server's wheel is ~85 MiB, against PyPI's 100 MiB file limit.
             z.writestr(info, data, compresslevel=9)
     print(path)
 

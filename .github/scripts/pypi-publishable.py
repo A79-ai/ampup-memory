@@ -11,12 +11,16 @@ Skipped, as PyPI never takes a version twice and keeps every file it took:
   a server release is up, client releases skip;
 - a version below PYPI_FROM, when set: the server's releases set it to 0.2.0, as 0.1.x on PyPI is the client alone
   and its versions are the client's (a server v0.1.20 would be client-v0.1.20's number);
-- PYPI_MIN_DAYS (default 0) set, and the newest final release on PyPI is younger than that many days: a server
-  release's wheels are ~100 MiB each, and the project's total is capped (10 GiB unless PyPI raises it). Not when
-  that newest release is below PYPI_FROM: the first server release replaces the client alone (0.1.x) at once;
+- PYPI_MIN_DAYS (default 0) set, and the newest final release on PyPI is younger than that many days, should the
+  project's total (capped at 10 GiB unless PyPI raises it) ever need sparing. Not when that newest release is below
+  PYPI_FROM: the first server release replaces the client alone (0.1.x) at once;
 - a wheel over PYPI_FILE_LIMIT_MIB (default 100, PyPI's per-file limit unless it raises the project's): none of
   the release's wheels go, so no version is ever up for some platforms only (pip on the others would install an
   older one without saying so).
+
+And it fails, uploading nothing, where a server wheel's launcher holds a sha256 (ampup_memory_cli/release.json, from
+harness/wheel.py) that isn't the one the GitHub release publishes for its archive: that wheel would refuse to install
+the server, and PyPI would keep it. A wheel already on PyPI isn't checked again (the upload skips it).
 
 The same version as PyPI's newest isn't skipped: a run again uploads what the first didn't (the upload skips files
 already there). Standard library only.
@@ -29,6 +33,9 @@ import re
 import sys
 import urllib.error
 import urllib.request
+import zipfile
+
+REPO = "A79-ai/ampup-memory"
 
 PEP440 = re.compile(r"^(\d+(?:\.\d+)*)(?:(a|b|rc)(\d+))?$")
 
@@ -93,6 +100,26 @@ def main() -> None:
         newer_line = floor and key(newest) < key(floor)
         if ours != key(newest) and not newer_line and age < datetime.timedelta(days=days):
             skip(f"{project} {version}: {newest} went up {age.days} days ago, under PYPI_MIN_DAYS={days:g}; not published")
+
+    # The archive each server wheel's launcher downloads must be the one it was built for.
+    on_pypi = {f["filename"] for f in releases.get(version, [])}
+    for w in wheels:
+        if os.path.basename(w) in on_pypi:
+            continue
+        with zipfile.ZipFile(w) as z:
+            if "ampup_memory_cli/release.json" not in z.namelist():
+                continue
+            baked = json.loads(z.read("ampup_memory_cli/release.json"))
+        if baked["tag"] != tag:
+            sys.exit(f"{os.path.basename(w)}: its launcher downloads {baked['tag']}, not {tag}; nothing published")
+        url = f"https://github.com/{REPO}/releases/download/{baked['tag']}/{baked['asset']}.sha256"
+        with urllib.request.urlopen(url, timeout=30) as r:
+            published = (r.read().decode().split() or [""])[0]
+        if published != baked["sha256"]:
+            sys.exit(
+                f"{os.path.basename(w)}: built for {baked['asset']} {baked['sha256']}, but {url} says {published}; "
+                "nothing published"
+            )
 
     print(f"{project} {version}: publishing {len(wheels)} wheels", file=sys.stderr)
     print("publish=true")
