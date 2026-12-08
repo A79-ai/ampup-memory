@@ -589,12 +589,13 @@ function stamp(us: number, sameDay = false): string {
 }
 
 /** A part's transcript without the outcome its end appends (`sessions::transcript_episode` writes `\nOutcome: …`
- * after the trace: most often the last reply again). */
-function withoutOutcome(t: string): { trace: string; outcome?: string } {
+ * after the trace: most often the last reply again). A transcript cut to its end (`cut`) has lost its heading, but
+ * not the outcome after it: there it is read from the start, as `sessions::asks` does. */
+function withoutOutcome(t: string, cut = false): { trace: string; outcome?: string } {
   const trace = t.indexOf("\nTrace:\n");
-  if (trace < 0) return { trace: t };
+  if (trace < 0 && !cut) return { trace: t };
   const at = t.lastIndexOf("\nOutcome: ");
-  if (at < trace) return { trace: t };
+  if (at < 0 || at < trace) return { trace: t };
   return { trace: t.slice(0, at), outcome: t.slice(at + "\nOutcome: ".length).trim() };
 }
 
@@ -812,7 +813,7 @@ export function Trace({
       const conv = part.id === id ? c : others[part.id]?.c;
       const from = all.length;
       if (conv?.transcript_text) {
-        const { trace, outcome } = withoutOutcome(conv.transcript_text);
+        const { trace, outcome } = withoutOutcome(conv.transcript_text, !!conv.transcript_cut);
         const got = steps(trace);
         all.push(...got);
         const last = [...got].reverse().find((s) => s.kind === "assistant" && !s.tool);
@@ -972,14 +973,19 @@ export function Trace({
     c.goal ||
     headline(prompt, 90) ||
     (c.kind === "run" ? "Run" : c.kind === "answer" ? "Answer" : "Session");
-  // When it ran, over every part: from the first's start to the last's end.
+  // When it ran, over every part: from the first's start to the last's end. Only an end the session says (its
+  // `ended_at`) ends it: a row's `updated_at` moves when it is rated or judged. Until every part is read, the
+  // conversation's end and what it spent aren't known.
   const start = Math.min(...segments.map((g) => g.c?.asked_at ?? g.part.asked_at));
   const lastSeg = segments[segments.length - 1];
-  const endedAt = lastSeg?.c?.session?.ended_at;
-  const end = endedAt ?? lastSeg?.c?.updated_at ?? lastSeg?.part.updated_at ?? c.updated_at;
+  const endedAt = loadingParts ? null : (lastSeg?.c?.session?.ended_at ?? null);
+  const end = endedAt ?? start;
+  const stillOpen = !loadingParts && !endedAt && c.kind === "session";
   const sameDay = new Date(start / 1000).toDateString() === new Date(end / 1000).toDateString();
   // What it ran with: the harness, and the model that did most of the work.
-  const spend = spendOf(convs.flatMap((x) => (x.session?.usage ? [x.session.usage] : [])));
+  const spend = loadingParts
+    ? null
+    : spendOf(convs.flatMap((x) => (x.session?.usage ? [x.session.usage] : [])));
   const models = spend ? Object.entries(spend.models).sort((a, b) => b[1].calls - a[1].calls) : [];
   const model = models[0] ? modelName(models[0][0]) : null;
   const ranWith = [
@@ -1142,9 +1148,11 @@ export function Trace({
           ].filter(Boolean) as string[];
           const turnName = ask
             ? headline(ask.text, 72)
-            : many && g.from > 0
-              ? "Carried on from the part before"
-              : "Before the first message";
+            : g.c?.transcript_cut
+              ? "Where the kept transcript begins, mid-turn"
+              : many && g.from > 0
+                ? "Carried on from the part before"
+                : "Before the first message";
           const flat = ask ? squash(ask.text) : "";
           const showRaw = !!ask && cutAt(withShortUrls(flat), 400) !== turnName;
           const open = isOpen(lo);
@@ -1329,7 +1337,7 @@ export function Trace({
           <span>
             {stamp(start)}
             {end > start ? ` → ${stamp(end, sameDay)}` : ""}
-            {!endedAt && c.kind === "session" ? " (still open)" : ""}
+            {stillOpen ? " · still open" : ""}
           </span>
           {end > start && <span>{span(end - start)} wall-clock</span>}
           {asked > 0 && <span>{plural(asked, "turn")}</span>}

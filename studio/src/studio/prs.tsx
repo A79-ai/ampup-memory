@@ -143,7 +143,7 @@ export function RepoChip({ repo }: { repo: string }) {
  * since), the lines it changed, and where it stands. `withRepo` names each one's repository, for PRs in several. */
 export function PrRows({ prs, withRepo }: { prs: SessionPr[]; withRepo: boolean }) {
   return (
-    <ul className="tr-prs">
+    <ul className={`tr-prs ${withRepo ? "tr-prs-repo" : ""}`}>
       {prs.map((p) => {
         const s = prState(p);
         const events = p.events ?? [];
