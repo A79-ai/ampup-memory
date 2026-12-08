@@ -1191,6 +1191,68 @@ impl Schema {
                 }
             }
         }
+        out.extend(self.extract_changes(old));
+        out
+    }
+
+    /// What moving from `old` changes in which episodes are read and how (`extract`): never breaking, but a reviewer
+    /// must see it, or a change that only routes sources reads as no change at all.
+    fn extract_changes(&self, old: &Schema) -> Vec<String> {
+        let none = Extract::default();
+        let (o, n) = (
+            old.extract.as_ref().unwrap_or(&none),
+            self.extract.as_ref().unwrap_or(&none),
+        );
+        let mut out = vec![];
+        match (&old.extract, &self.extract) {
+            (None, Some(_)) => out.push("extraction with this schema turned on".to_string()),
+            (Some(_), None) => out.push("extraction with this schema turned off".to_string()),
+            _ => {}
+        }
+        let listed = |what: &str, was: &[String], now: &[String], out: &mut Vec<String>| {
+            let added: Vec<&str> = now
+                .iter()
+                .filter(|p| !was.contains(p))
+                .map(String::as_str)
+                .collect();
+            let dropped: Vec<&str> = was
+                .iter()
+                .filter(|p| !now.contains(p))
+                .map(String::as_str)
+                .collect();
+            if !added.is_empty() {
+                out.push(format!("{what} added: {}", added.join(", ")));
+            }
+            if !dropped.is_empty() {
+                out.push(format!("{what} removed: {}", dropped.join(", ")));
+            }
+        };
+        listed(
+            "sources read",
+            &o.sources.prefixes,
+            &n.sources.prefixes,
+            &mut out,
+        );
+        listed(
+            "sources about",
+            &o.sources.about,
+            &n.sources.about,
+            &mut out,
+        );
+        if o.others.read_with != n.others.read_with {
+            out.push(match &n.others.read_with {
+                Some(s) => format!("other sources read with the {s} schema"),
+                None => "other sources read with this schema".to_string(),
+            });
+        }
+        listed("sources skipped", &o.others.skip, &n.others.skip, &mut out);
+        if (&o.sources.from, &o.sources.to) != (&n.sources.from, &n.sources.to) {
+            out.push(format!(
+                "sources from {} to {}",
+                n.sources.from.as_deref().unwrap_or("any time"),
+                n.sources.to.as_deref().unwrap_or("now")
+            ));
+        }
         out
     }
 
