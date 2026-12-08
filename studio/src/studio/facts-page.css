@@ -18,6 +18,6 @@
   background: transparent;
 }
 /* A long name (an email) wraps in the list's column. */
-.fp-list .ad-item-title {
+.fp-list .lv-item-title {
   overflow-wrap: anywhere;
 }

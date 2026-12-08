@@ -1034,35 +1034,35 @@ function ListItem({
   return (
     <li>
       <button
-        className={`ad-item${on ? " on" : ""}`}
+        className={`lv-item${on ? " on" : ""}`}
         aria-current={on || undefined}
         onClick={pick}
       >
-        <span className="ad-item-top">
-          <span className="ad-item-title">{l.situation || l.title}</span>
-          <span className="ad-item-ago" title={when(l.learned_at)}>
+        <span className="lv-item-top">
+          <span className="lv-item-title">{l.situation || l.title}</span>
+          <span className="lv-item-ago" title={when(l.learned_at)}>
             {ago(l.learned_at)}
           </span>
         </span>
-        <span className="ad-item-meta">
+        <span className="lv-item-meta">
           {l.space === "mine" ? (
             l.owner && !same(l.owner, me) ? (
               <Avatar id={l.owner} />
             ) : (
-              <span className="ad-tag">Yours</span>
+              <span className="lv-tag">Yours</span>
             )
           ) : (
-            <span className="ad-tag ad-tag-team">Team</span>
+            <span className="lv-tag lv-tag-team">Team</span>
           )}
           <span className="ap-muted">
             {served ? `served ${plural(served, "time")}` : "not served yet"}
           </span>
           {l.status === "held" ? (
-            <span className="ad-chip ad-chip-held">Held</span>
+            <span className="lv-chip lv-chip-held">Held</span>
           ) : needsReview(l) ? (
-            <span className="ad-chip">Needs review</span>
+            <span className="lv-chip">Needs review</span>
           ) : l.space === "team" && ratified ? (
-            <span className="ad-chip ad-chip-ok">Ratified</span>
+            <span className="lv-chip lv-chip-ok">Ratified</span>
           ) : null}
         </span>
       </button>
@@ -1084,14 +1084,14 @@ function Fold({
 }) {
   const [open, setOpen] = useState(initial);
   return (
-    <section className={`ad-fold${open ? " open" : ""}`}>
+    <section className={`lv-fold${open ? " open" : ""}`}>
       <button
-        className="ad-fold-head"
+        className="lv-fold-head"
         aria-expanded={open}
         onClick={() => setOpen((o) => !o)}
       >
         <svg
-          className="ad-chev"
+          className="lv-chev"
           viewBox="0 0 16 16"
           width="14"
           height="14"
@@ -1105,10 +1105,10 @@ function Fold({
             strokeLinecap="round"
           />
         </svg>
-        <span className="ad-fold-title">{title}</span>
-        {aside && <span className="ad-fold-aside ap-muted">{aside}</span>}
+        <span className="lv-fold-title">{title}</span>
+        {aside && <span className="lv-fold-aside ap-muted">{aside}</span>}
       </button>
-      {open && <div className="ad-fold-body">{children}</div>}
+      {open && <div className="lv-fold-body">{children}</div>}
     </section>
   );
 }
@@ -1160,22 +1160,22 @@ function Overview({ l }: { l: Lesson }) {
     (s) => !["When", "Withhold when", ...order].includes(s.name),
   );
   return (
-    <div className="ad-overview">
+    <div className="lv-overview">
       <Fold
         title="When to use"
         open
         aside={`${plural(useLines.length, "use")} · ${notLines.length} not`}
       >
-        <dl className="ad-when">
+        <dl className="lv-when">
           {useLines.map((t, i) => (
             <div key={`u${i}`}>
-              <dt className="ad-when-use">use when</dt>
+              <dt className="lv-when-use">use when</dt>
               <dd>{inline(t)}</dd>
             </div>
           ))}
           {notLines.map((t, i) => (
             <div key={`n${i}`}>
-              <dt className="ad-when-not">not when</dt>
+              <dt className="lv-when-not">not when</dt>
               <dd>{inline(t)}</dd>
             </div>
           ))}
@@ -1298,9 +1298,9 @@ function CompiledFrom({
   const prs = cur?.docs.filter((d) => /^(pr|commits)\//.test(d.name)) ?? [];
   const yours = same(owner, me);
   return (
-    <section className="ad-compiled" aria-label="Compiled from">
-      <div className="ad-compiled-head">
-        <span className="ad-compiled-icon" aria-hidden>
+    <section className="lv-compiled" aria-label="Compiled from">
+      <div className="lv-compiled-head">
+        <span className="lv-compiled-icon" aria-hidden>
           <svg viewBox="0 0 16 16" width="16" height="16">
             <path
               d="M4 1.5h5.5L13 5v9.5H4z M9.5 1.5V5H13 M6 8h5 M6 10.5h5"
@@ -1325,11 +1325,11 @@ function CompiledFrom({
       {!cur ? (
         <p className="ap-muted ap-small">Reading its sources…</p>
       ) : cur.docs.length ? (
-        <div className="ad-compiled-lists">
+        <div className="lv-compiled-lists">
           {docs.length > 0 && (
             <div>
-              <div className="ad-sf-h">Docs ({docs.length})</div>
-              <ul className="ad-docs">
+              <div className="lv-sf-h">Docs ({docs.length})</div>
+              <ul className="lv-docs">
                 {docs.map((d) => (
                   <li key={d.name}>
                     <button className="ap-link" onClick={() => void open(d)}>
@@ -1345,10 +1345,10 @@ function CompiledFrom({
           )}
           {prs.length > 0 && (
             <div>
-              <div className="ad-sf-h">
+              <div className="lv-sf-h">
                 Pull requests and commits ({prs.length})
               </div>
-              <ul className="ad-docs">
+              <ul className="lv-docs">
                 {prs.map((d) => (
                   <li key={d.name}>
                     <button className="ap-link" onClick={() => void open(d)}>
@@ -1499,7 +1499,7 @@ function VersionModal({
     text?.v != null && before ? counted(text.before ?? "", text.v) : null;
   // The dialog's styles are the skills page's, which hold inside `.memory`: the studio's pages sit outside it.
   return (
-    <div className="memory ad-modal-host">
+    <div className="memory lv-modal-host">
       <Modal
         title={`${v.what}${v.by ? ` by ${personLabel(v.by)}` : ""}`}
         sub={
@@ -1512,7 +1512,7 @@ function VersionModal({
                 <span className="rs-minus">−{n.removed}</span>
               </>
             )}
-            {v.live && <span className="ad-chip ad-chip-ok">Live</span>}
+            {v.live && <span className="lv-chip lv-chip-ok">Live</span>}
           </>
         }
         onClose={onClose}
@@ -1573,7 +1573,7 @@ function VersionModal({
             after={text.v!}
           />
         ) : (
-          <div className="ad-ver-text">
+          <div className="lv-ver-text">
             <NoteBody note={text.v!} />
           </div>
         )}
@@ -1625,7 +1625,7 @@ function History({
     };
   }, [key]);
   const cur = got?.key === key ? got : null;
-  if (!cur) return <p className="ap-muted ad-pad">Reading its versions…</p>;
+  if (!cur) return <p className="ap-muted lv-pad">Reading its versions…</p>;
   const read = cur.v.length
     ? cur.v
     : [{ episode_id: l.note_id, occurred_at: l.learned_at, title: "" }];
@@ -1668,17 +1668,17 @@ function History({
   const opened = open != null ? versions[open] : undefined;
   return (
     <>
-      <ol className="ad-timeline">
+      <ol className="lv-timeline">
         {versions.map((v, i) => (
           <li key={v.id} className={v.live ? "live" : undefined}>
-            <span className="ad-tl-dot" aria-hidden />
+            <span className="lv-tl-dot" aria-hidden />
             <button
-              className="ad-tl-body ad-tl-open"
+              className="lv-tl-body lv-tl-open"
               onClick={() => setOpen(i)}
               title="See what it changed"
             >
-              <div className="ad-tl-head">
-                <span className="ad-tl-what">
+              <div className="lv-tl-head">
+                <span className="lv-tl-what">
                   {v.what}
                   {v.by ? (
                     <>
@@ -1687,19 +1687,19 @@ function History({
                     </>
                   ) : null}
                 </span>
-                <span className="ad-ver">v{v.n}</span>
-                {v.live && <span className="ad-chip ad-chip-ok">Live</span>}
-                <span className="ad-tl-when ap-muted" title={when(v.at)}>
+                <span className="lv-ver">v{v.n}</span>
+                {v.live && <span className="lv-chip lv-chip-ok">Live</span>}
+                <span className="lv-tl-when ap-muted" title={when(v.at)}>
                   {ago(v.at)}
                 </span>
               </div>
-              {v.summary && <p className="ad-tl-sum ap-muted">{v.summary}</p>}
+              {v.summary && <p className="lv-tl-sum ap-muted">{v.summary}</p>}
             </button>
           </li>
         ))}
       </ol>
       {versions.length === 1 && (
-        <p className="ap-muted ap-small ad-pad">
+        <p className="ap-muted ap-small lv-pad">
           Each time it is learned again or edited, the new version shows here
           with what it changed.
         </p>
@@ -1761,7 +1761,7 @@ function Helpful({ sel, l }: { sel: Selection; l: Lesson }) {
   };
   return (
     <span
-      className="ad-helpful"
+      className="lv-helpful"
       role="group"
       aria-label="Was this helpful?"
       title={err ?? undefined}
@@ -1835,12 +1835,12 @@ function Editor({
   };
   return (
     <div
-      className={`ad-edit${review ? " ad-edit-review" : ""}`}
+      className={`lv-edit${review ? " lv-edit-review" : ""}`}
       role="region"
       aria-label={review ? "Review before ratifying" : "Edit this note"}
     >
       {review ? (
-        <div className="ad-edit-banner">
+        <div className="lv-edit-banner">
           <strong>Review before ratifying</strong>
           <span>
             Fix anything wrong, then ratify. Agents prefer ratified advice.
@@ -1854,14 +1854,14 @@ function Editor({
         </p>
       )}
       <textarea
-        className="ad-edit-text"
+        className="lv-edit-text"
         value={text}
         onChange={(e) => setText(e.target.value)}
         spellCheck={false}
         aria-label="The note's markdown"
         rows={Math.min(24, Math.max(10, text.split("\n").length + 2))}
       />
-      <label className="ad-edit-sum">
+      <label className="lv-edit-sum">
         <span>Summary</span>
         <input
           value={summary}
@@ -1870,14 +1870,14 @@ function Editor({
           maxLength={200}
         />
       </label>
-      <div className="ad-edit-bar">
+      <div className="lv-edit-bar">
         {sure ? (
-          <span className="ad-edit-sure">
+          <span className="lv-edit-sure">
             {mine
               ? "Take your note out?"
               : "Stop serving this note to the team?"}{" "}
             <button
-              className="ap-btn2 ad-danger"
+              className="ap-btn2 lv-danger"
               disabled={busy !== null}
               onClick={() => run("delete", onDelete)}
             >
@@ -1888,11 +1888,11 @@ function Editor({
             </button>
           </span>
         ) : (
-          <button className="ap-link ad-danger" onClick={() => setSure(true)}>
+          <button className="ap-link lv-danger" onClick={() => setSure(true)}>
             Delete
           </button>
         )}
-        <span className="ad-edit-right">
+        <span className="lv-edit-right">
           <span className="ap-muted ap-small">
             {changed ? `${plural(lines, "line")} changed` : "No changes yet"}
           </span>
@@ -1905,7 +1905,7 @@ function Editor({
           </button>
           {review ? (
             <button
-              className="ap-btn ad-ratify"
+              className="ap-btn lv-ratify"
               disabled={!text.trim() || busy !== null}
               onClick={() =>
                 run("ratify", () =>
@@ -1949,7 +1949,7 @@ function Served({
   const rows = s.trail;
   const left = s.more + (s.cut ?? 0);
   return (
-    <div className="ad-served">
+    <div className="lv-served">
       {rows.length ? (
         <SessionTable
           rows={rows.map((r) => ({
@@ -1967,13 +1967,13 @@ function Served({
                     : undefined,
             chip:
               r.helped === true ? (
-                <span className="ad-chip ad-chip-ok">Helped</span>
+                <span className="lv-chip lv-chip-ok">Helped</span>
               ) : r.helped === false ? (
-                <span className="ad-chip">
+                <span className="lv-chip">
                   {r.applied ? "Applied, didn't help" : "Didn't help"}
                 </span>
               ) : r.applied ? (
-                <span className="ad-chip">Applied</span>
+                <span className="lv-chip">Applied</span>
               ) : undefined,
           }))}
           me={me}
@@ -1981,7 +1981,7 @@ function Served({
           onTrace={onTrace}
         />
       ) : (
-        <p className="ap-muted ad-pad">
+        <p className="ap-muted lv-pad">
           {days && s.sessions === 0
             ? `Not served in the last ${days} days.`
             : l.space === "mine"
@@ -1990,7 +1990,7 @@ function Served({
         </p>
       )}
       {(left > 0 || s.hidden > 0) && (
-        <p className="ap-muted ap-small ad-pad">
+        <p className="ap-muted ap-small lv-pad">
           {left > 0 ? `+ ${plural(left, "older session")}` : ""}
           {left > 0 && s.hidden > 0 ? " · " : ""}
           {s.hidden > 0
@@ -2034,7 +2034,7 @@ function LearnedFrom({
   const rows = f.trail;
   const left = f.more + (f.cut ?? 0);
   return (
-    <div className="ad-served">
+    <div className="lv-served">
       {rows.length ? (
         <SessionTable
           rows={rows.map((r) => ({
@@ -2054,14 +2054,14 @@ function LearnedFrom({
           onTrace={onTrace}
         />
       ) : (
-        <p className="ap-muted ad-pad">
+        <p className="ap-muted lv-pad">
           {days
             ? `No runs in the last ${days} days.`
             : "No runs left in the log."}
         </p>
       )}
       {(left > 0 || f.hidden > 0) && (
-        <p className="ap-muted ap-small ad-pad">
+        <p className="ap-muted ap-small lv-pad">
           {plural(f.runs, "run")} in total.
           {left > 0
             ? ` ${plural(left, "older run")} ${left === 1 ? "is" : "are"} counted but not listed.`
@@ -2278,11 +2278,11 @@ function Detail({
     ["history", "History", null],
   ];
   return (
-    <article className="ad-detail" aria-label={l.situation}>
-      <button className="ap-link ad-back" onClick={onBack}>
+    <article className="lv-detail" aria-label={l.situation}>
+      <button className="ap-link lv-back" onClick={onBack}>
         ← All advice
       </button>
-      <div className="ad-head">
+      <div className="lv-head">
         <h2>{l.situation || l.title}</h2>
         {!editing && !review && (
           <>
@@ -2290,16 +2290,16 @@ function Detail({
                 on another person's own note. */}
             {(!mine || own) && <Helpful key={l.note_id} sel={sel} l={l} />}
             {canEdit && (
-              <button className="ad-ghost" onClick={() => setEditing(true)}>
+              <button className="lv-ghost" onClick={() => setEditing(true)}>
                 <Icon name="edit" size={14} /> Edit
               </button>
             )}
             {toRatify ? (
-              <button className="ad-cta" onClick={() => setReview(true)}>
+              <button className="lv-cta" onClick={() => setReview(true)}>
                 Review to ratify <span aria-hidden>→</span>
               </button>
             ) : !mine && ratified ? (
-              <span className="ad-chip ad-chip-ok ad-head-chip">
+              <span className="lv-chip lv-chip-ok lv-head-chip">
                 ✓ Ratified
               </span>
             ) : null}
@@ -2308,13 +2308,13 @@ function Detail({
         <CloseButton onClose={onClose} />
       </div>
       {l.title && l.title !== l.situation && (
-        <p className="ad-sub">{inline(l.title)}</p>
+        <p className="lv-sub">{inline(l.title)}</p>
       )}
-      <div className="ad-by">
+      <div className="lv-by">
         {mine && l.owner ? (
           <Avatar id={l.owner} />
         ) : (
-          <span className="ad-tag ad-tag-team">Team</span>
+          <span className="lv-tag lv-tag-team">Team</span>
         )}
         <span>
           {l.written_by ? `Written by an admin: ${l.written_by.label}` : from}
@@ -2361,21 +2361,21 @@ function Detail({
       )}
       {!editing && !review && (
         <>
-          <div className="ad-tabs" role="tablist">
+          <div className="lv-tabs" role="tablist">
             {tabs.map(([t, label, n]) => (
               <button
                 key={t}
                 role="tab"
                 aria-selected={tab === t}
-                className={`ad-tab${tab === t ? " on" : ""}`}
+                className={`lv-tab${tab === t ? " on" : ""}`}
                 onClick={() => setTab(t)}
               >
                 {label}
-                {n != null && <span className="ad-tab-n">{n}</span>}
+                {n != null && <span className="lv-tab-n">{n}</span>}
               </button>
             ))}
           </div>
-          <div className="ad-panel" role="tabpanel">
+          <div className="lv-panel" role="tabpanel">
             {tab === "overview" && <Overview key={id} l={l} />}
             {tab === "learned" && repo && (
               <CompiledFrom key={id} sel={sel} l={l} repo={repo} me={me} />
@@ -2568,7 +2568,7 @@ export function Learned({
 
   return (
     <div className="studio ap lr ad">
-      <header className="ad-top">
+      <header className="lv-top">
         <div>
           <h1>Advice</h1>
           <p className="ap-muted">
@@ -2594,7 +2594,7 @@ export function Learned({
         </div>
       ) : (
         <>
-          <dl className="ad-tiles">
+          <dl className="lv-tiles">
             <div>
               <dt>Served</dt>
               <dd>
@@ -2621,8 +2621,8 @@ export function Learned({
             ref={split}
             className={splitClass(!!picked, open)}
           >
-            <aside className="ad-list" aria-label="Advice">
-              <div className="ad-tools">
+            <aside className="lv-list" aria-label="Advice">
+              <div className="lv-tools">
                 <SearchBox value={query} onChange={setQuery} label="Search advice" />
                 <AdviceFilter
                   sort={sort}
@@ -2638,7 +2638,7 @@ export function Learned({
                 />
               </div>
               {list.length ? (
-                <ul className="ad-items">
+                <ul className="lv-items">
                   {list.map((l) => (
                     <ListItem
                       key={lessonId(l)}
@@ -2653,7 +2653,7 @@ export function Learned({
                   ))}
                 </ul>
               ) : (
-                <p className="ap-muted ad-pad">
+                <p className="ap-muted lv-pad">
                   {query || filter !== "all"
                     ? "Nothing matches."
                     : "No advice in this view."}{" "}

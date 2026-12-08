@@ -197,7 +197,7 @@ export function FactsPage({
 
   return (
     <div className="studio ap lr ad">
-      <header className="ad-top">
+      <header className="lv-top">
         <div>
           <h1>Facts</h1>
           <p className="ap-muted">
@@ -223,7 +223,7 @@ export function FactsPage({
         </p>
       ) : (
         <>
-          <dl className="ad-tiles">
+          <dl className="lv-tiles">
             <div>
               <dt>Facts</dt>
               <dd>
@@ -257,8 +257,8 @@ export function FactsPage({
             </div>
           </dl>
           <div ref={split} className={splitClass(!!picked, !!picked && !listOnly)}>
-            <aside className="ad-list fp-list" aria-label="Entities">
-              <div className="ad-tools">
+            <aside className="lv-list fp-list" aria-label="Entities">
+              <div className="lv-tools">
                 <SearchBox value={query} onChange={setQuery} label="Search entities" />
                 <SortFilter
                   sorts={SORTS}
@@ -292,32 +292,32 @@ export function FactsPage({
                 </SortFilter>
               </div>
               {list.length ? (
-                <ul className="ad-items">
+                <ul className="lv-items">
                   {list.slice(0, shown).map((r) => {
                     const on = !!picked && same(picked, r.path);
                     return (
                       <li key={r.path.join("/")}>
                         <button
-                          className={`ad-item${on ? " on" : ""}`}
+                          className={`lv-item${on ? " on" : ""}`}
                           aria-current={on || undefined}
                           onClick={() => {
                             setListOnly(false);
                             onPick(r.path);
                           }}
                         >
-                          <span className="ad-item-top">
-                            <span className="ad-item-title">{r.title}</span>
+                          <span className="lv-item-top">
+                            <span className="lv-item-title">{r.title}</span>
                             {r.since ? (
                               <span
-                                className="ad-item-ago"
+                                className="lv-item-ago"
                                 title={when(r.since)}
                               >
                                 {ago(r.since)}
                               </span>
                             ) : null}
                           </span>
-                          <span className="ad-item-meta">
-                            <span className="ad-tag">{humanize(r.type)}</span>
+                          <span className="lv-item-meta">
+                            <span className="lv-tag">{humanize(r.type)}</span>
                             <span className="ap-muted">
                               {r.facts.toLocaleString()}{" "}
                               {r.facts === 1 ? "fact" : "facts"}
@@ -328,7 +328,7 @@ export function FactsPage({
                     );
                   })}
                   {list.length > shown && (
-                    <li className="ad-pad">
+                    <li className="lv-pad">
                       <button className="ap-link" onClick={() => setShown((n) => n + SHOWN)}>
                         Show more ({(list.length - shown).toLocaleString()} left)
                       </button>
@@ -336,24 +336,24 @@ export function FactsPage({
                   )}
                 </ul>
               ) : (
-                <p className="ap-muted ad-pad">
+                <p className="ap-muted lv-pad">
                   {cur.done ? (query || type ? "Nothing matches." : "No entities in this view.") : ""}
                 </p>
               )}
               {!cur.done && (
-                <p className="ap-muted ap-small ad-pad">
+                <p className="ap-muted ap-small lv-pad">
                   Reading {rows.length.toLocaleString()} of {totals.entities.toLocaleString()}…
                 </p>
               )}
             </aside>
             {picked ? (
               <article
-                className="ad-detail fp-detail"
+                className="lv-detail fp-detail"
                 aria-label={pickedRow?.title ?? picked.join("/")}
               >
                 <div className="fp-detail-bar">
                   <button
-                    className="ap-link ad-back"
+                    className="ap-link lv-back"
                     onClick={() => setListOnly(true)}
                   >
                     ← All entities
