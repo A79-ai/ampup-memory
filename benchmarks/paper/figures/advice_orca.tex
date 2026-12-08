@@ -1,0 +1,29 @@
+% Figure 3: advice learned on ORCA-bench (excerpt; run counts omitted). No numbers.
+\fcolorbox{black!25}{boxgrey}{\begin{minipage}{0.97\linewidth}\small
+\textbf{Advice: Diagnose a vague ``users are reporting site issues'' report}\\
+{\footnotesize\color{muted} Situation: root-cause analysis $\rightarrow$ diagnose a vague site-wide complaint. Learned from the situation's graded runs, most of them wrong.}
+\vspace{2pt}\hrule\vspace{4pt}
+\begin{minipage}[t]{0.48\linewidth}
+{\color{ampblue}\textbf{When}}\\
+Use this when the report names no feature or symptom, only something like ``users are reporting site issues''. In every one of these runs, the expected root causes were runtime feature-flag changes, each with a time, or no root cause at all.
+
+\vspace{3pt}{\color{ampblue}\textbf{Steps}}
+\begin{enumerate}[label=\alph*.,leftmargin=*,itemsep=0pt]
+\item \textbf{Pin the clock.} Convert the report time and the current time to UTC.
+\item \textbf{Get the flag catalogue} from \texttt{src/flagd/demo.flagd.json}.
+\item \textbf{Scan the whole day} for flag-driven symptoms, in every service, not just the report window.
+\item \textbf{Time each change} from one-minute histograms of each symptom's first occurrence.
+\item \textbf{Report every flag change} from the day up to the current time.
+\end{enumerate}
+\end{minipage}\hfill
+\begin{minipage}[t]{0.48\linewidth}
+{\color{ampblue}\textbf{Pitfalls}}
+\begin{itemize}[leftmargin=*,itemsep=0pt]
+\item \textbf{Treating ``no HTTP server error'' as no incident.} Most injected faults are gRPC errors or latency that never show in HTTP status codes.
+\item \textbf{Stopping at one flag.} Runs that named only the flag inside the report window still failed when other flags changed that day.
+\item \textbf{Using the flag names from the feature-flag skill.} The skill says \texttt{adServiceFailure}, but the deployed key is \texttt{adFailure}.
+\end{itemize}
+\vspace{3pt}{\color{ampblue}\textbf{Evidence}}\\
+Explains every wrong run: some concluded there was no incident, some named the wrong cause or only some of the flags, and one raised a false alarm on a healthy control.
+\end{minipage}
+\end{minipage}}

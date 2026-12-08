@@ -1,0 +1,167 @@
+\section{Method details}
+\label{app:method}
+
+This appendix gives the details of AmpUp Memory that the experiments depend on.
+
+\paragraph{Temporal memory.} A scope's schema declares the types of entity it holds, their attributes, and how each attribute's values combine and age. A small model reads each source with the schema and writes typed, dated facts, each citing the exact part of the source it comes from. What simple statements add up to, such as whether a commitment was kept, is derived per subject from every source about it.
+
+\paragraph{Skills.} Each skill is also written as a step graph whose steps each name what they need and what they give, with edge cases as steps of their own. Every model reply is cached by its request, so building the same library again makes no paid call and yields the same skills.
+
+\paragraph{Serving.} When the situation map is long, the router is shown only the \SetShortlist{} closest to the task, ranked by BM25 and embedding similarity, which adds no model call. Our experiments did not use the shortlist.
+
+\paragraph{Written goals.}
+\label{app:goals}
+We also tested written goals: statements of what the organization wants from a kind of work, used to brief the learner. Advice learned under each task's own goal scored no better than advice learned under a neutral one on any benchmark at full size: \OrcaNotesGoalAcc\% against \OrcaNotesAcc\% on ORCA-bench (\OrcaNotesGoalVsNotesDiff{} \OrcaNotesGoalVsNotesCI), \SweNotesGoalAcc\% against \SweNotesAcc\% on SWE-ContextBench's pre-registered targets (\SweAllNotesGoalAcc\% against \SweAllNotesAcc\% on all of them), and \TauNotesGoalAcc\% against \TauNotesAcc\% on \tautwo. AmpUp Memory therefore takes the goal of the work from the outcome: the rewards with their reasons say what success means. Goals still help the temporal memory decide what to keep (Section~\ref{sec:lme}).
+
+\section{Setup details}
+\label{app:setup}
+
+\paragraph{Practice and test.} ORCA-bench's practice runs are recorded runs of Haiku with no memory, one per task, over the shop's days. The days are dealt into two folds, and each task is served only advice learned from the fold that does not hold its day, so its advice rests on about half the runs; a scored task's own practice run is in the other fold. On SWE-ContextBench the agent practised once on each of the earlier issues of the same repositories, and a scan removed any advice holding a target's id or code from its fix. On \tautwo{} each fold's advice learns from the other two folds' practice conversations, and the practice grades listed the expected actions that were not done, with names, ids and amounts removed. On CRMArena-Pro memory saw each practice run, its grade, and the right answer when the run was wrong.
+
+\paragraph{Engine versions.} In every run, fact extraction, skill extraction and learning were done before the run, and only routing was live. Each benchmark ran on a fixed build of AmpUp Memory, recorded with its results. The build used on ORCA-bench, SWE-ContextBench and \tautwo{} differs from Section~\ref{sec:method} in two ways. Its router saw every line of the situation map, with no shortlist, and took only an exact key. Its learner prompts carried a line for the scope's goal, filled with a neutral statement in every arm we report except the goal ablations.
+
+\begin{table}[h]
+\centering
+\caption{Every model in this study and its job.}
+\label{tab:models}
+\small
+\begin{tabular}{lp{11.5cm}}
+\toprule
+Model & Job \\
+\midrule
+\haiku & the agent on every benchmark except LongMemEval-S; routes tasks to advice; extracts memories in the recall runs \\
+\opus & extracts skills and step graphs; sorts runs into situations and learns advice; answers and judges in the recall runs \\
+\sonnet & the larger agent, alone and with AmpUp Memory \\
+\gptsol & the model call inside ORCA-bench's grader \\
+\gptsixsol & the model call inside DolphinBench's grader \\
+\gptcustomer & \tautwo's simulated customer \\
+\gptluna & extracts facts and answers on LongMemEval-S \\
+\gptfouro & LongMemEval-S's judge \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+AmpUp Memory's search used \bgeembed, run locally, on ORCA-bench, SWE-ContextBench and \tautwo, and \oaiembed{} on DolphinBench; OpenViking used \oaiembed.
+
+\section{Settings}
+\label{app:settings}
+
+\begin{table}[h]
+\centering
+\caption{Settings of AmpUp Memory's learning loop and of the harnesses, as used in our experiments.}
+\label{tab:settings}
+\small
+\begin{tabular}{lll}
+\toprule
+Step & Setting & Value \\
+\midrule
+Extraction & model & \haiku \\
+Skills & model & \opus \\
+Situation map & model, batch & \opus, batches of \SetBatch, in arrival order \\
+& links & at most three skills per situation \\
+Advice & model & \opus \\
+& first advice & once at least two runs are wrong \\
+& window & at most \SetWindow: newest wrong, newest right, at least ten right \\
+& rewrite & five new runs, two new wrong runs, or changed skills \\
+Serving & router & \haiku \\
+& shortlist & \SetShortlist{} (not used in our runs) \\
+& no advice yet & up to two linked skills \\
+Climbing & split & \SetSplit{} train/validation/test, by unit, seed \SetSplitSeed \\
+& stop & patience of two rounds; at most eight versions \\
+Harnesses & ORCA-bench & \terminus, \SetOrcaSteps{} cap \\
+& CRMArena-Pro & own loop, up to \SetCrmTurns \\
+& ALFWorld & own loop, up to \SetAlfSteps \\
+& SWE-ContextBench & Codex CLI, medium effort, \SetSweSeconds{} per run \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{A situation map}
+\label{app:map}
+
+The routing index of one ORCA-bench fold: one line per situation, with the skills it links.
+
+\begin{quote}\footnotesize
+\textbf{Root cause analysis of reported storefront incidents:} Find the root cause events, and when they happened, behind a shopper-facing issue in the demo shop. Use telemetry and source code. Turn the report time into an investigation window, remember the incident may have started earlier, and allow for several root causes or none.
+\begin{itemize}[leftmargin=*]
+\item \emph{Diagnose a vague site-wide complaint}: the report names no specific feature or symptom, e.g.\ ``users are reporting site issues''. (procedures: demo feature-flag scenarios, demo architecture service map)
+\item \emph{Diagnose ad or promotion banner problems}: the report is about ads, ad placement or promotion banners being blank, delayed or broken. (procedures: ad service GetAds flags and GC, demo feature-flag scenarios)
+\item \emph{Diagnose checkout, order or payment failures}: the report is about placing orders, checkout errors or timeouts on the checkout API, order flow, payment, or buying trouble. (procedures: demo feature-flag scenarios, demo architecture service map)
+\item \emph{Diagnose product recommendation errors}: the report is about recommendation sections failing or returning errors (not just slow images). No advice yet. (procedures: recommendation service cache failure flag, demo feature-flag scenarios)
+\item \emph{Diagnose slow pages or slow-loading images}: the report is about a sluggish storefront, a slow or troubled homepage, or product images loading late. (procedures: frontend product image slow-load flag, demo feature-flag scenarios)
+\end{itemize}
+\end{quote}
+
+\section{More learned advice}
+\label{app:advice}
+
+Figures~\ref{fig:advice-alf} and~\ref{fig:advice-dol} show advice learned on two more benchmarks, excerpted as in Fig.~\ref{fig:advice}, with run counts omitted.
+
+\begin{figure}[h]
+\centering
+\input{figures/advice_alf.tex}
+\caption{Advice learned on ALFWorld (an excerpt). Every practice attempt at heating failed, so the learner marked its repair as unvalidated: the object must stay in hand while it is heated.}
+\label{fig:advice-alf}
+\end{figure}
+
+\begin{figure}[h]
+\centering
+\input{figures/advice_dol.tex}
+\caption{Advice learned on DolphinBench (an excerpt). It joins what the team decided, found in memory, with what this person's reviews are graded on: a submitted review that requests changes and cites the precedent.}
+\label{fig:advice-dol}
+\end{figure}
+
+\clearpage
+\section{Every comparison}
+\label{app:all}
+
+Table~\ref{tab:generic-all} lists every generic-memory arm, paired or not, and Table~\ref{tab:all} every comparison computed for the seven task benchmarks. Differences are in points with \CILevel\% paired bootstrap intervals over the tasks both arms scored; greyed differences compare arms from different sessions. The memory-recall arms are in Table~\ref{tab:recall}.
+
+\begin{table}[h]
+\centering
+\caption{Generic memories and AmpUp Memory against each benchmark's no-memory baseline, every run. Only the rows marked \emph{yes} ran beside their baseline in one session and connection; Fig.~\ref{fig:generic} shows those. The DolphinBench AmpUp Memory arm marked $\S$ uses search fixes found on the test requests.}
+\label{tab:generic-all}
+\footnotesize
+\begin{tabular}{llcccl}
+\toprule
+Benchmark & Memory & Baseline & With memory & Difference [\CILevel\% CI] & Paired? \\
+\midrule
+\inputtable{tables/generic.tex}
+\bottomrule
+\end{tabular}
+\end{table}
+
+{\footnotesize
+\setlength{\LTcapwidth}{\textwidth}
+\begin{longtable}{p{5.0cm}rcccp{3.6cm}}
+\caption{Every comparison computed for the task benchmarks: tasks paired, baseline and memory-arm scores on those tasks, difference with its \CILevel\% interval, tasks won and lost, and whether the two arms ran in one session.}\label{tab:all}\\
+\toprule
+Comparison & n & Scores (\%) & Difference [\CILevel\% CI] & W/L & Paired? \\
+\midrule
+\endfirsthead
+\toprule
+Comparison & n & Scores (\%) & Difference [\CILevel\% CI] & W/L & Paired? \\
+\midrule
+\endhead
+\bottomrule
+\endfoot
+\inputtable{tables/all.tex}
+\end{longtable}
+}
+
+\section{Datasets and licenses}
+\label{app:data}
+
+\noindent\begin{minipage}{\linewidth}
+\centering
+\captionof{table}{Datasets, with the revision we ran and their licenses.}
+\label{tab:data}
+\footnotesize
+\begin{tabular}{llp{3.2cm}}
+\toprule
+Benchmark & Source & License \\
+\midrule
+\inputtable{tables/data.tex}
+\bottomrule
+\end{tabular}
+\end{minipage}

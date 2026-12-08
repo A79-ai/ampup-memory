@@ -1,0 +1,240 @@
+[
+ {
+  "bench": "orca-bench",
+  "label": "ORCA-bench",
+  "items": [
+   {
+    "name": "OpenViking search",
+    "base": 6.3,
+    "value": 9.1,
+    "diff": 2.8,
+    "ci": [
+     -0.8,
+     7.2
+    ],
+    "base_arm": "haiku-none",
+    "arm": "haiku-openviking",
+    "macro": "OrcaOvSearchVsNone"
+   },
+   {
+    "name": "OpenViking, own learning",
+    "base": 6.3,
+    "value": 11.1,
+    "diff": 4.7,
+    "ci": [
+     0.0,
+     10.4
+    ],
+    "base_arm": "haiku-none",
+    "arm": "haiku-openviking-learned",
+    "macro": "OrcaOvLearnedVsNone"
+   },
+   {
+    "name": "AmpUp Memory",
+    "base": 6.3,
+    "value": 35.2,
+    "diff": 28.9,
+    "ci": [
+     20.4,
+     37.5
+    ],
+    "base_arm": "haiku-none",
+    "arm": "haiku-ampup-notes",
+    "macro": "OrcaNotesVsNone"
+   }
+  ]
+ },
+ {
+  "bench": "dolphinbench",
+  "label": "DolphinBench",
+  "items": [
+   {
+    "name": "OpenViking search",
+    "base": 42.0,
+    "value": 46.8,
+    "diff": 4.8,
+    "ci": [
+     -0.9,
+     10.5
+    ],
+    "base_arm": "haiku-files-ovsearchsession",
+    "arm": "haiku-openviking-search",
+    "macro": "DolOvSearchVsFilesOvSearch"
+   },
+   {
+    "name": "OpenViking, given the runs",
+    "base": 38.5,
+    "value": 43.7,
+    "diff": 5.3,
+    "ci": [
+     -0.2,
+     10.8
+    ],
+    "base_arm": "haiku-files-ovrunssession",
+    "arm": "haiku-openviking-runs",
+    "macro": "DolOvRunsVsFilesOvRuns"
+   },
+   {
+    "name": "Mem0, given the runs",
+    "base": 43.0,
+    "value": 65.4,
+    "diff": 22.4,
+    "ci": [
+     17.1,
+     27.6
+    ],
+    "base_arm": "haiku-files-mem0session",
+    "arm": "haiku-mem0-runs",
+    "macro": "DolMemZeroVsFilesMemZero"
+   },
+   {
+    "name": "AmpUp Memory, held out",
+    "base": 46.5,
+    "value": 71.9,
+    "diff": 25.4,
+    "ci": [
+     19.7,
+     31.1
+    ],
+    "base_arm": "haiku-files-r4session",
+    "arm": "haiku-procedures-notes-round4",
+    "macro": "DolHeldVsFilesHeld"
+   },
+   {
+    "name": "AmpUp Memory",
+    "base": 45.9,
+    "value": 80.9,
+    "diff": 35.0,
+    "ci": [
+     29.8,
+     40.2
+    ],
+    "base_arm": "haiku-files-main",
+    "arm": "haiku-notes-current-search",
+    "macro": "DolNotesVsFiles"
+   }
+  ]
+ },
+ {
+  "bench": "swe-context-bench",
+  "label": "SWE-ContextBench",
+  "items": [
+   {
+    "name": "OpenViking search",
+    "base": 27.6,
+    "value": 29.7,
+    "diff": 2.1,
+    "ci": [
+     -1.2,
+     5.5
+    ],
+    "base_arm": "haiku-none",
+    "arm": "haiku-openviking",
+    "macro": "SweOvSearchVsNone"
+   },
+   {
+    "name": "OpenViking, own learning",
+    "base": 27.6,
+    "value": 29.3,
+    "diff": 1.6,
+    "ci": [
+     -1.2,
+     4.6
+    ],
+    "base_arm": "haiku-none",
+    "arm": "haiku-openviking-learned",
+    "macro": "SweOvLearnedVsNone"
+   },
+   {
+    "name": "AmpUp Memory",
+    "base": 27.6,
+    "value": 30.6,
+    "diff": 3.0,
+    "ci": [
+     0.2,
+     5.8
+    ],
+    "base_arm": "haiku-none",
+    "arm": "haiku-ampup-notes",
+    "macro": "SweNotesVsNone"
+   }
+  ]
+ },
+ {
+  "bench": "tau2-banking",
+  "label": "\u03c4\u00b2-bench banking",
+  "items": [
+   {
+    "name": "OpenViking search",
+    "base": 27.8,
+    "value": 20.3,
+    "diff": -7.6,
+    "ci": [
+     -13.4,
+     -1.7
+    ],
+    "base_arm": "haiku-files",
+    "arm": "haiku-openviking-search",
+    "macro": "TauOvSearchVsFiles"
+   },
+   {
+    "name": "OpenViking, own learning",
+    "base": 27.8,
+    "value": 21.6,
+    "diff": -6.2,
+    "ci": [
+     -12.4,
+     0.0
+    ],
+    "base_arm": "haiku-files",
+    "arm": "haiku-openviking-learned",
+    "macro": "TauOvLearnedVsFiles"
+   },
+   {
+    "name": "AmpUp Memory",
+    "base": 27.8,
+    "value": 30.9,
+    "diff": 3.1,
+    "ci": [
+     -3.4,
+     10.0
+    ],
+    "base_arm": "haiku-files",
+    "arm": "haiku-ampup-nogoal-notes",
+    "macro": "TauNotesVsFiles"
+   }
+  ]
+ },
+ {
+  "bench": "alfworld",
+  "label": "ALFWorld (Claude Code)",
+  "items": [
+   {
+    "name": "OpenViking, own learning",
+    "base": 91.8,
+    "value": 82.8,
+    "diff": -9.0,
+    "ci": [
+     -17.5,
+     -1.5
+    ],
+    "base_arm": "claudep-none",
+    "arm": "claudep-openviking-learned",
+    "macro": "AlfCcOvLearnedVsCcNone"
+   },
+   {
+    "name": "AmpUp Memory",
+    "base": 91.8,
+    "value": 97.8,
+    "diff": 6.0,
+    "ci": [
+     2.2,
+     10.4
+    ],
+    "base_arm": "claudep-none",
+    "arm": "claudep-ampup",
+    "macro": "AlfCcNotesVsCcNone"
+   }
+  ]
+ }
+]

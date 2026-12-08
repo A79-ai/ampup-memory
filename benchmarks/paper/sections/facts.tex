@@ -1,0 +1,52 @@
+\section{Facts and recall}
+\label{sec:facts}
+
+The results so far test the procedural memory. This section tests the temporal memory: whether a few facts, extracted under a goal, can stand in for a long history (Section~\ref{sec:lme}), and how AmpUp Memory does on benchmarks that measure recall of arbitrary details (Section~\ref{sec:recall}).
+
+\subsection{Facts under a goal: LongMemEval-S}
+\label{sec:lme}
+
+LongMemEval-S~\cite{longmemeval} asks a dated question about a user's past chats; each question has its own history of about fifty sessions. We use the cleaned release and its \LmeN{} test questions. A single model call with no tools reads what memory gives it plus the question and answers briefly; \gptluna{} at temperature zero extracts the facts and answers in every arm, and LongMemEval's own judge prompt on \gptfouro{} grades the answers. There is no learning from runs here. The arms differ only in what the reader sees: the whole history; the best passages from AmpUp Memory's passage search; the top facts extracted with no goal (\emph{generic facts}); and the top facts extracted under one goal, ``remember a user across about fifty sessions: what they said, preferred, did and changed, as of the question's date'' (\emph{goal facts}).
+
+\begin{table}[t]
+\centering
+\caption{LongMemEval-S, \LmeN{} test questions, one session. Median tokens the reader sees per question, answering cost per question (one call; fact extraction is not metered and not included), and the difference from the whole history.}
+\label{tab:lme}
+\small
+\begin{tabular}{lcrrcc}
+\toprule
+Reader sees & Correct (\%) & Median tokens & Cost (\textcent) & vs whole history [\CILevel\% CI] & W/L \\
+\midrule
+the whole history & \LmeWholeAcc & \LmeWholeTokens & \LmeWholeCost & & \\
+goal facts (AmpUp Memory) & \textbf{\LmeGoalAcc} & \LmeGoalTokens & \LmeGoalCost & \LmeGoalVsWholeDiff{} \LmeGoalVsWholeCI & \LmeGoalVsWholeWins/\LmeGoalVsWholeLosses \\
+generic facts & \LmeGenericAcc & \LmeXMedianContextTokensGenericFacts & \LmeGenericCost & \LmeGenericVsWholeDiff{} \LmeGenericVsWholeCI & \LmeGenericVsWholeWins/\LmeGenericVsWholeLosses \\
+best passages & \LmePassagesAcc & \LmeXMedianContextTokensBestPassages & \LmePassagesCost & & \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Goal facts score \LmeGoalAcc\% against \LmeWholeAcc\% for the whole history, \LmeGoalVsWholeDiff{} \LmeGoalVsWholeCI{} (Table~\ref{tab:lme}). That is within noise, and we did not test equivalence. The reader sees a median of \LmeGoalTokensDisplay{} tokens instead of \LmeWholeTokensDisplay, and the answering cost is \LmeCostRatio{} times lower, \LmeCostRatioDisplay. The goal matters: goal facts beat generic facts by \LmeGoalVsGenericDiff{} \LmeGoalVsGenericCI{} and the best passages by \LmeGoalVsPassagesDiff{} \LmeGoalVsPassagesCI, at about the same size. Two things limit this result. Extraction is not in the costs, and each history here is asked a single question, so extraction is not spread over many questions as it would be in use. And the whole history is hard on this reader: in a separate session with \haiku{} reading and \gptsol{} judging, the whole history scored \LmeHaikuReaderWhole\%, against \LmeHaikuReaderMemLo\% to \LmeHaikuReaderMemHi\% for the memory arms, which served passages there. A memory that keeps less than the whole history is worth it when the history does not fit, or costs too much to send with every question.
+
+\subsection{Memory recall: LoCoMo and LongMemEval}
+\label{sec:recall}
+
+Recall benchmarks ask about arbitrary details of a past conversation. We ran two with Mem0's public harness~\cite{memorybenchmarks}, where \opus{} answers and judges every arm and \haiku{} extracts memories: LoCoMo~\cite{locomo}, all \LocomoN{} non-adversarial questions, and a LongMemEval-S sample of \RecallN{} questions, \RecallPerType{} of each type (one question is \RecallOneQuestionPts{} points). Both memories retrieve their top \LocomoTopK{} items. Table~\ref{tab:recall} gives full context, Mem0 self-hosted and AmpUp Memory.
+
+\begin{table}[t]
+\centering
+\caption{Memory recall with Mem0's harness: share of questions judged correct (\%). \opus{} answers and judges every arm. On each benchmark the three arms ran in \LocomoSessions{} different sessions, so the differences are not paired. AmpUp Memory's LoCoMo run used per-turn storage, a goal and an embedder tuned on the same \LocomoN{} questions, so it is not a held-out result. Its LongMemEval figure is the shipped code.}
+\label{tab:recall}
+\small
+\begin{tabular}{lccc}
+\toprule
+Benchmark & Full context (no memory) & Mem0 (self-hosted) & AmpUp Memory \\
+\midrule
+LoCoMo, \LocomoN{} questions & \textbf{\LocomoFullAcc} & \LocomoMemZeroAcc & \LocomoAmpupAcc \\
+LongMemEval-S sample, \RecallN{} questions & \textbf{\RecallFullAcc} & \RecallMemZeroAcc & \RecallAmpupAcc \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+AmpUp Memory does not beat full context or Mem0 on recall. On LoCoMo it scores \LocomoAmpupAcc\% against \LocomoMemZeroAcc\% for Mem0 and \LocomoFullAcc\% with the full conversation in context, and that figure is not held out: we developed its per-turn storage, its goal and its embedder on these same questions. On the LongMemEval sample the shipped code scores \RecallAmpupAcc\% against \RecallMemZeroAcc\% for Mem0 and \RecallFullAcc\% for full context. A filter that drops facts recorded from the assistant's own suggestions scores higher, but it was chosen after reading this run's misses on the same questions, so we do not report it. Opus also judges its own answers in every arm.
+
+Recall is not what AmpUp Memory is built for. These conversations fit in the answering model's context, so putting all of it there is the ceiling, and a memory that keeps less than everything can only match it or lose. AmpUp Memory keeps less on purpose: its facts are extracted under a schema and a goal, which is what makes a few thousand tokens stand in for a long history (Section~\ref{sec:lme}), and its procedural memory keeps how the work is done, learned from graded outcomes, which no recall question asks about. A recall benchmark rewards keeping every detail in case it is asked; the work AmpUp Memory targets rewards knowing which details and which procedure matter for the task at hand.

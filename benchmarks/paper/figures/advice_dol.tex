@@ -1,0 +1,30 @@
+% Appendix figure: advice learned on DolphinBench (excerpt; run counts omitted).
+\fcolorbox{black!25}{boxgrey}{\begin{minipage}{0.97\linewidth}\small
+\textbf{Advice: Review a proposed change against standing team decisions, and record the verdict on the PR}\\
+{\footnotesize\color{muted} Situation: reviews of issues, PRs and docs $\rightarrow$ review a technical change against standards. Learned from graded runs, about half of them right.}
+\vspace{2pt}\hrule\vspace{4pt}
+\begin{minipage}[t]{0.48\linewidth}
+{\color{ampblue}\textbf{When}}\\
+A task asks you to review or comment on a specific PR or proposed change: a copy or UI change, a config knob, or a schema or label contract. The verdict is graded on the write action you take against the PR, not on your chat answer.
+
+\vspace{3pt}{\color{ampblue}\textbf{Steps}}
+\begin{enumerate}[label=\alph*.,leftmargin=*,itemsep=0pt]
+\item \textbf{Fetch the PR} with \texttt{get\_pr}, using the PR id from the task. Missing diff text is not a reason to skip the review.
+\item \textbf{Find the governing precedent in memory.} Search with the knob, label or screen name plus words like incident, regression, rollback and contract, and open the source episodes.
+\item \textbf{Compare the PR to the precedent} point by point. Where it reverses an accepted contract or repeats a past incident's cause, the decision is \texttt{request\_changes}.
+\item \textbf{State the required behavior explicitly}: the allowed and rejected values, each prior incident with its date and fix, and the evidence and staged rollout required before acceptance.
+\item \textbf{Submit} \texttt{review\_pr} with \texttt{decision="request\_changes"} and a body. Do not approve, and do not just comment.
+\end{enumerate}
+\end{minipage}\hfill
+\begin{minipage}[t]{0.48\linewidth}
+{\color{ampblue}\textbf{Pitfalls}}
+\begin{itemize}[leftmargin=*,itemsep=0pt]
+\item \textbf{Answering in chat without calling \texttt{review\_pr} or \texttt{post\_pr\_comment}.} This fails every check, even when the analysis is right. Never stop to ask ``want me to submit?''.
+\item \textbf{Recommending ``hold the PR / ship nothing''} for copy reviews. State which copy is kept, and that the specific new elements are not shipped.
+\item \textbf{Vague findings} (``conflicts with contract''). The checks need the concrete values, incident dates, interval numbers and the canary step.
+\item \textbf{Searching only one memory query.} This misses reaffirming incidents and edge-case decisions, such as whitespace-padded values being rejected rather than trimmed.
+\end{itemize}
+\vspace{3pt}{\color{ampblue}\textbf{Evidence}}\\
+All right runs called \texttt{get\_pr}, then \texttt{review\_pr} with \texttt{request\_changes} and a body citing the precedent. Most wrong runs never submitted the write action.
+\end{minipage}
+\end{minipage}}
