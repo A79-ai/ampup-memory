@@ -393,3 +393,67 @@ export function TraceTable({ rows, onTrace }: { rows: AgentRow[]; onTrace: (id: 
     </table>
   );
 }
+
+/** A kind of task the server found standing out in the window (`agent_sessions`' `insights`). */
+export type Insight =
+  | { type: "cost"; kind: Named; priced: number; median_usd: number; overall_median_usd: number }
+  | {
+      type: "went_wrong";
+      kind: Named;
+      with_outcome: number;
+      went_well: number;
+      overall: { with_outcome: number; went_well: number };
+    }
+  | { type: "no_advice"; kind: Named; sessions: number };
+
+function said(i: Insight): { tag: string; tone: string; title: string; line: string } {
+  const topic = topicName(i.kind);
+  switch (i.type) {
+    case "cost": {
+      const x = i.median_usd / i.overall_median_usd;
+      return {
+        tag: "Cost",
+        tone: "warn",
+        title: `${topic} costs ${x >= 10 ? Math.round(x) : x.toFixed(1)}× the median session`,
+        line: `${money(i.median_usd)} at the median over ${i.priced} sessions, against ${money(i.overall_median_usd)} for all of them.`,
+      };
+    }
+    case "went_wrong":
+      return {
+        tag: "Goes wrong",
+        tone: "bad",
+        title: `${topic} goes wrong more often`,
+        line: `${i.went_well} of ${i.with_outcome} went well, against ${pct(i.overall.went_well, i.overall.with_outcome)} of all your sessions with an outcome.`,
+      };
+    case "no_advice":
+      return {
+        tag: "No advice",
+        tone: "plain",
+        title: `${topic} gets no advice yet`,
+        line: `None of its ${i.sessions} sessions was handed a note: there may be something worth teaching here.`,
+      };
+  }
+}
+
+/** The kinds of task worth a look, each opening its sessions in the table below. */
+export function Insights({ list, onTopic }: { list: Insight[]; onTopic: (key: string) => void }) {
+  if (!list.length) return null;
+  return (
+    <section className="trs-ins" aria-label="Worth a look">
+      <h2>Worth a look</h2>
+      <div className="trs-ins-grid">
+        {list.map((i) => {
+          const s = said(i);
+          return (
+            <button key={i.type} className="trs-ins-card" onClick={() => onTopic(i.kind.key)}>
+              <span className={`trs-ins-tag trs-ins-${s.tone}`}>{s.tag}</span>
+              <span className="trs-ins-title">{s.title}</span>
+              <span className="ap-muted trs-ins-line">{s.line}</span>
+              <span className="trs-ins-go">Show its sessions</span>
+            </button>
+          );
+        })}
+      </div>
+    </section>
+  );
+}

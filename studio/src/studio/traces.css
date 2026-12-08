@@ -246,3 +246,68 @@
 .trs-table .lv-tag {
   white-space: nowrap;
 }
+
+/* The kinds of task worth a look, between the tiles and the table. */
+.trs-ins {
+  padding: 0 24px 18px;
+}
+.trs-ins h2 {
+  margin: 0 0 10px;
+  font-size: 15px;
+  font-weight: 600;
+}
+.trs-ins-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+  gap: 12px;
+}
+.trs-ins-card {
+  min-width: 0;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
+  padding: 14px 16px;
+  color: var(--ink);
+  font: inherit;
+  text-align: left;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  cursor: pointer;
+}
+.trs-ins-card:hover {
+  border-color: var(--line-strong, var(--line));
+}
+.trs-ins-tag {
+  padding: 1px 8px;
+  font-size: 11px;
+  font-weight: 600;
+  border-radius: 6px;
+  background: var(--accent-soft);
+}
+.trs-ins-warn {
+  color: var(--warn, var(--ink));
+  background: var(--warn-soft, var(--accent-soft));
+}
+.trs-ins-bad {
+  color: var(--error);
+  background: var(--error-soft, var(--accent-soft));
+}
+.trs-ins-title {
+  font-size: 15px;
+  font-weight: 600;
+  line-height: 20px;
+}
+.trs-ins-line {
+  font-size: 13px;
+  line-height: 18px;
+}
+.trs-ins-go {
+  margin-top: 2px;
+  font-size: 12px;
+  font-weight: 500;
+  text-decoration: underline;
+}
