@@ -9,6 +9,8 @@ import type { Selection } from "../memory/types";
 import {
   HARNESS,
   mentions,
+  openingNote,
+  openingOnly,
   readView,
   shortTool,
   steps,
@@ -179,6 +181,8 @@ interface Segment {
   error?: unknown;
   from: number;
   to: number;
+  /** Only its first message reached the memory ([`openingOnly`]). */
+  opening: boolean;
 }
 
 const conversationOf = (sel: Selection, id: string) =>
@@ -499,7 +503,14 @@ export function Trace({
       const conv = part.id === id ? c : others[part.id]?.c;
       const from = all.length;
       if (conv?.transcript_text) all.push(...steps(conv.transcript_text));
-      segments.push({ part, c: conv, error: others[part.id]?.error, from, to: all.length });
+      segments.push({
+        part,
+        c: conv,
+        error: others[part.id]?.error,
+        from,
+        to: all.length,
+        opening: openingOnly(conv?.transcript_text),
+      });
     }
     return { all, segments };
   }, [c, parts, others, id]);
@@ -723,6 +734,13 @@ export function Trace({
     setJump(i);
   };
 
+  // A part whose first message alone reached the memory says so over that message.
+  const partOf = (g: Segment) => (
+    <>
+      {g.opening && <p className="tr-muted">{openingNote(g.c?.session?.harness?.endsWith(":sdk"))}</p>}
+      {turnsOf(g)}
+    </>
+  );
   const turnsOf = (g: Segment) => {
     const ts = turns(all, g.from, g.to);
     if (!ts.length)
@@ -1017,13 +1035,16 @@ export function Trace({
         {c.transcript_cut && (
           <p className="tr-muted tr-small">Its beginning is cut: the last 200,000 characters.</p>
         )}
-        <TraceTimeline
+        {/* A conversation of first messages alone has no steps to line up: its parts say so instead. */}
+        {segments.some((g) => g.c?.transcript_text && !g.opening) && (
+          <TraceTimeline
           all={all}
           breaks={segments.slice(1).map((g) => g.from)}
           given={new Map([...givenIn].map(([lo, ks]) => [lo, ks.map(noteName)]))}
           linked={linked ?? undefined}
           onPick={pick}
-        />
+          />
+        )}
         {many
           ? segments.map((g, k) => (
               <div key={g.part.id} className="tr-part">
@@ -1040,10 +1061,10 @@ export function Trace({
                     </button>
                   )}
                 </div>
-                {turnsOf(g)}
+                {partOf(g)}
               </div>
             ))
-          : segments[0] && turnsOf(segments[0])}
+          : segments[0] && partOf(segments[0])}
         {loadingParts && many && (
           <p className="tr-muted tr-small">Reading the conversation's other parts…</p>
         )}

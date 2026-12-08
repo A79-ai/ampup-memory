@@ -18,6 +18,10 @@
 //!   model found none fitted.
 //! - Left out: sessions ended discarded or empty, and an eval's split sessions. A program's (`automated`) and a
 //!   backfilled past one are listed, marked.
+//! - **A program's sessions** (`claude -p`, an SDK run: [`crate::sessions::automated`]) are listed with a person's
+//!   unless the request says `automated`: `false` keeps a person's alone, `true` a program's alone. It narrows the
+//!   window itself, before the kinds, the insights and the totals, so all of them count what the list shows.
+//!   `automated_sessions` is how many of the window's are a program's, whichever the request keeps.
 //! - **Worth a look** (`insights`) are the window's kinds of task that stand out, over every row it holds (not the
 //!   narrowed ones, as `kinds`): the costliest at the median, the one that goes wrong most, and one whose sessions
 //!   were handed no advice. A situation first, else its kind; none for a kind with fewer than [`INSIGHT_MIN`]
@@ -427,7 +431,7 @@ fn insights(
     out
 }
 
-/// The answer to `/browse {op: "agent_sessions", harness, days?, q?, outcome?, arm?, kind?, limit?, after?}` for
+/// The answer to `/browse {op: "agent_sessions", harness, days?, automated?, q?, outcome?, arm?, kind?, limit?, after?}` for
 /// `reader`'s own sessions.
 pub async fn run(
     store: &Store,
@@ -465,6 +469,11 @@ pub async fn run(
                 .ok_or_else(|| bad("after is the `next` a page gave"))?,
         ),
     };
+    let automated = match &req["automated"] {
+        Value::Null => None,
+        Value::Bool(b) => Some(*b),
+        _ => return Err(bad("automated is true (a program's sessions alone) or false (a person's alone)")),
+    };
     let narrow = Narrow::of(req)?;
     let who = reader.who;
     let me = crate::auth::acl::norm_id(who.user());
@@ -496,6 +505,13 @@ pub async fn run(
         })
         .filter(|r| r.first().asked_at >= since)
         .collect();
+    let automated_sessions = rows
+        .iter()
+        .filter(|r| crate::sessions::automated(r.first()))
+        .count();
+    if let Some(a) = automated {
+        rows.retain(|r| crate::sessions::automated(r.first()) == a);
+    }
     rows.sort_by(|a, b| {
         (b.first().asked_at, &b.first().answer_id).cmp(&(a.first().asked_at, &a.first().answer_id))
     });
@@ -678,6 +694,7 @@ pub async fn run(
         "harness": harness,
         "days": days,
         "of": "you",
+        "automated_sessions": automated_sessions,
         "priced_as": crate::pricing::PRICED_AS,
         "totals": {
             "sessions": total.sessions,

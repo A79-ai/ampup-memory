@@ -7,7 +7,7 @@ import { Fragment, useEffect, useState } from "react";
 import { when } from "../memory/format";
 import { WentChip } from "./sessionTable";
 import { TraceTimeline } from "./traceTimeline";
-import type { Step } from "./traceSteps";
+import { openingNote, type Step } from "./traceSteps";
 
 export type Named = { key: string; category: string; situation: string };
 export type Arm = { sessions: number; with_outcome: number; went_well: number };
@@ -315,6 +315,9 @@ function Tools({ tools }: { tools: Record<string, { calls: number; errors: numbe
 /** A tool as a person reads it: an MCP tool by its own name (`mcp__plugin_x_y__search_memory`: search_memory). */
 const toolName = (t: string) => (t.startsWith("mcp__") ? t.split("__").slice(-1)[0] || t : t);
 
+/** A session's steps as an opened row reads them: `opening`, where only its first message reached the memory. */
+export type RowRead = { steps: Step[]; opening: boolean };
+
 /** A session's steps on one line, read when its row opens; a step picked opens the trace there. */
 function RowSteps({
   r,
@@ -322,14 +325,14 @@ function RowSteps({
   onStep,
 }: {
   r: AgentRow;
-  read: (id: string) => Promise<Step[]>;
+  read: (id: string) => Promise<RowRead>;
   onStep: (step: number) => void;
 }) {
-  const [got, setGot] = useState<{ steps?: Step[]; error?: boolean } | null>(null);
+  const [got, setGot] = useState<{ steps?: Step[]; opening?: boolean; error?: boolean } | null>(null);
   useEffect(() => {
     let live = true;
     read(r.id).then(
-      (steps) => live && setGot({ steps }),
+      (s) => live && setGot(s),
       () => live && setGot({ error: true }),
     );
     return () => {
@@ -350,10 +353,14 @@ function RowSteps({
         <span className="ap-muted ap-small">Reading the session…</span>
       ) : got.error ? (
         <span className="ap-muted ap-small">Its steps couldn't be read.</span>
+      ) : got.opening ? (
+        <span className="ap-muted ap-small">{openingNote(r.automated)}</span>
       ) : steps && steps.length > 1 ? (
         <TraceTimeline all={steps} breaks={[]} given={given} compact onPick={(i) => onStep(i + 1)} />
       ) : (
-        <span className="ap-muted ap-small">No transcript was kept for this session.</span>
+        <span className="ap-muted ap-small">
+          {r.running ? "Still open: its steps show once it ends." : "No transcript was kept for this session."}
+        </span>
       )}
     </div>
   );
@@ -366,7 +373,7 @@ function Detail({
 }: {
   r: AgentRow;
   onTrace: (step?: number) => void;
-  read?: (id: string) => Promise<Step[]>;
+  read?: (id: string) => Promise<RowRead>;
 }) {
   return (
     <div className="trs-detail">
@@ -431,7 +438,7 @@ export function TraceTable({
   /** Opens a session's trace, at one of its steps (1-based) when one is picked. */
   onTrace: (id: string, step?: number) => void;
   /** Reads a session's steps, for the strip an opened row shows. */
-  readSteps?: (id: string) => Promise<Step[]>;
+  readSteps?: (id: string) => Promise<RowRead>;
 }) {
   const [open, setOpen] = useState<string | null>(null);
   return (
@@ -473,7 +480,7 @@ export function TraceTable({
                     {r.title || "(no request)"}
                   </button>
                   {(r.automated || r.backfilled) && (
-                    <span className="ap-muted ap-small"> · {r.automated ? "a program's" : "backfilled"}</span>
+                    <span className="ap-muted ap-small"> · {r.automated ? "a script's" : "backfilled"}</span>
                   )}
                 </td>
                 <td className="ap-muted ap-small trs-topic" title={r.kind ? topicName(r.kind) : undefined}>
