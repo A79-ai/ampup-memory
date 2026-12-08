@@ -155,7 +155,10 @@
   width: 72px;
 }
 .trs-table th:nth-child(9) {
-  width: 84px;
+  width: 100px;
+}
+.trs-table td:nth-child(9) {
+  white-space: nowrap;
 }
 .trs-table th:first-child,
 .trs-table td:first-child {
