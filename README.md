@@ -2,9 +2,9 @@
 
 [![CI](https://github.com/A79-ai/ampup-memory/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/A79-ai/ampup-memory/actions/workflows/ci.yml?query=branch%3Amain)
 [![License: Apache-2.0](https://img.shields.io/github/license/A79-ai/ampup-memory)](LICENSE)
-[![Release](https://img.shields.io/github/v/release/A79-ai/ampup-memory?filter=v0.2.*&label=release)](https://github.com/A79-ai/ampup-memory/releases)
-[![PyPI](https://img.shields.io/pypi/v/ampup-memory?label=PyPI%20ampup-memory)](https://pypi.org/project/ampup-memory/)
-[![npm](https://img.shields.io/npm/v/ampup-memory?label=npm%20ampup-memory)](https://www.npmjs.com/package/ampup-memory)
+[![Release](https://img.shields.io/github/v/release/A79-ai/ampup-memory?filter=v0.2.*&label=release&color=brightgreen)](https://github.com/A79-ai/ampup-memory/releases)
+[![PyPI](https://img.shields.io/pypi/v/ampup-memory?label=PyPI%20ampup-memory&color=brightgreen)](https://pypi.org/project/ampup-memory/)
+[![npm](https://img.shields.io/npm/v/ampup-memory?label=npm%20ampup-memory&color=brightgreen)](https://www.npmjs.com/package/ampup-memory)
 
 The memory for agents that gets better with use: it learns advice from the runs that went well and serves it
 before the next one.
