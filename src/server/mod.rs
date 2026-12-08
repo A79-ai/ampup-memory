@@ -9355,12 +9355,11 @@ async fn handle(
                 .await;
         return Ok(match done {
             Ok(kept) => {
-                // Written again only when a doc changed or several pull requests are new, or where the repository has
-                // no notes yet (an earlier write failed); in the background, after the answer: a learning model's call takes a minute or more.
-                let space = crate::repo_advice::space_for(&who);
-                let has = crate::advice::seeded_repos(&store, &scope, &space, &acl)
+                // Written again only when a doc changed or several pull requests are new, or where the person has no
+                // skill from the repository yet (an earlier write failed, or its notes predate skills); in the
+                // background, after the answer: a learning model's call takes a minute or more.
+                let has = crate::repo_advice::has_skills(&store, &scope, &who, &kept.repo)
                     .await
-                    .map(|r| r.contains(&kept.repo))
                     .unwrap_or(false);
                 let writing = match crate::extract::Extractor::advice_from_env() {
                     Ok(Some(cx)) if !kept.sources.is_empty() && (kept.rewrite || !has) => {

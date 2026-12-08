@@ -1,7 +1,7 @@
-//! Advice from a repository's first session: what the repository already says about how its work is done, sent
-//! to the memory (`POST /advice/seed`), which writes it into notes for the kinds of task coding sessions are routed
-//! to (implementing a change, investigating a failure, reviewing or opening a pull request, …), served by
-//! `get_advice` before any session there has been rewarded.
+//! Skills from a repository's first session: what the repository already says about how its work is done, sent
+//! to the memory (`POST /advice/seed`), which writes it into skills of the person's own, one per kind of task coding
+//! sessions are given (implementing a change, investigating a failure, reviewing or opening a pull request, …), each
+//! named for the repository (`<repo>-open-a-pull-request`), which the team skills sync brings to this machine.
 //!
 //! **When.** In the copy a session's start hands its work to (never in the hook the person waits on), at most once
 //! a day per repository and memory (server, org, team and scope), with a lock so sessions starting at once send it
@@ -249,13 +249,14 @@ pub(super) async fn seed(client: &Client, input: &Value) -> Result<Option<String
     }
     let writing = match answer["writing_notes"].as_bool() {
         Some(true) => {
-            "is writing advice notes from it (implementing a change, investigating a failure, reviewing or opening a \
-             pull request, planning, explaining code, running it locally) that get_advice serves in a minute or two"
+            "is writing skills of the user's own from it, one per kind of task (implementing a change, investigating \
+             a failure, reviewing or opening a pull request, planning, explaining code, running it locally), named \
+             for the repository and loadable by name from the next session"
         }
         _ => "keeps it",
     };
     Ok(Some(format!(
-        "AmpUp Memory read this repository once so its advice works from the first session: {}. It is kept in the \
+        "AmpUp Memory read this repository once so its skills work from the first session: {}. It is kept in the \
          user's own memory (no teammate reads it) and the memory {writing}; what changes is sent again at most once \
          a day. Each other repository opened is read the same way, without saying so again. {OFF_VAR}=off turns this \
          off. Tell the user once, in one sentence, then carry on with their request.",

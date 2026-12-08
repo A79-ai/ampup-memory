@@ -1,7 +1,7 @@
-//! Advice in a repo's first session (`POST /advice/seed`): what a repository already says about how its work is
+//! Skills from a repo's first session (`POST /advice/seed`): what a repository already says about how its work is
 //! done (its agent instructions, contributing guide and docs, its recent merged pull requests with their reviews,
-//! the person's own notes on it), written into notes for the kinds of task coding sessions are routed to, before
-//! any session there has been rewarded.
+//! the person's own notes on it), written into one skill per kind of task coding sessions are given, before any
+//! session there has been rewarded.
 //!
 //! A new person's memory has nothing to advise from: notes are learned from rewarded sessions, and a team's from
 //! several people's. The repository holds much of the same knowledge in writing, so the hooks send it once a day
@@ -12,13 +12,20 @@
 //! conventions, constraints and the pitfalls its reviews caught. They are written as a learned note is (`When`,
 //! `Steps`, `Pitfalls`, `Withhold when`, `Verification`, items tagged with their kind, stamped and curbed to the
 //! note budget) into the person's own advice ([`crate::advice::seed`]), under a category named for the repository,
-//! so `get_advice` routes a task to them and the fit check reads their `When` as it reads any note's. On one
-//! production deployment's coding sessions, compiled procedures (narrow, one per documented situation) passed the
-//! fit check 4% of the time, while notes for the routed situations cover most sessions: hence notes, not skills.
+//! each written as a skill of the person's own ([`crate::skill_review::import`], shared with no one): its name names
+//! the repository and the kind of task (`<repo>-open-a-pull-request`), and its description says it is for that
+//! repository, so an agent loads it there by name and never in another repository. The team skills sync brings it to
+//! the person's machine, and Skills grades it by the sessions that loaded it.
+//!
+//! **Skills, not advice.** They were once written into the person's own advice as notes, which `get_advice` routed
+//! to. Advice is what graded sessions taught; these are what a repository's documents say, which is what a skill is.
+//! As notes they stood beside the team's learned note for the same kind of task, every repository's alike in its
+//! *When*, so routing served one repository's note in another. Writing a repository's skills takes out the advice
+//! notes it seeded before ([`crate::advice::seed`] with none).
 //!
 //! **The person's own.** Each source is the caller's own episode (readable by them alone, as a transcript is),
 //! filed under their name (`mcp:remember_memory:<caller>:memstore:repo:<repo>/<name>`), so they can forget it, and
-//! the notes go to their own advice (`advice-mine/`), readable by them alone. A repository's text is whoever wrote
+//! the skills are their own (`imported-skills/own/<them>/`), readable by them alone. A repository's text is whoever wrote
 //! it: what one checkout says never reaches a teammate through this route. On a server that identifies no one
 //! (`serve --local`), whose one caller is everyone, the notes go to the scope's advice for that caller's groups.
 //! Once runs of one of these kinds of task are learned from, learning writes that note from them instead.
@@ -34,6 +41,10 @@
 //! person a day on one server. Secret-looking words are redacted again here, as the hooks did, and personal
 //! information too where the scope redacts it. A newer text of a source retires its older one, as `/ingest`'s
 //! `replaces_source` does.
+//!
+//! **Named.** A skill's name is `<repo>-<task>`, at most 64 characters (the repository's part cut to fit), lowercase
+//! letters, digits and hyphens, as an agent's skill names are. A repository's own `SKILL.md` of that name wins: the
+//! seeded one isn't written.
 
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, Mutex};
@@ -274,7 +285,7 @@ pub async fn keep(
     })
 }
 
-/// The kinds of task notes are written for: (situation, its `When`). Those advice routing matched most coding
+/// The kinds of task skills are written for: (situation, its `When`). Those advice routing matched most coding
 /// sessions' requests to on one production deployment, worded as a learned map words a situation (what is asked,
 /// in the forms it comes in), so the router and the fit check read them as they read a learned one.
 pub const SITUATIONS: [(&str, &str); 7] = [
@@ -314,6 +325,57 @@ pub const SITUATIONS: [(&str, &str); 7] = [
          setup for it",
     ),
 ];
+
+/// Each kind of task's part of a skill's name (`<repo>-<this>`), in [`SITUATIONS`]' order.
+const SLUGS: [&str; 7] = [
+    "implement-a-change",
+    "investigate-a-failure",
+    "review-a-pull-request",
+    "open-a-pull-request",
+    "plan-a-change",
+    "explain-the-code",
+    "run-locally",
+];
+
+/// The longest skill name, as an agent's skill names are.
+const NAME_MAX: usize = 64;
+
+/// The skill `repo`'s note for the kind of task `slug` is written as: `<repo>-<slug>`, lowercase letters, digits
+/// and hyphens, the repository's part cut so it fits in [`NAME_MAX`].
+pub fn skill_name(repo: &str, slug: &str) -> String {
+    let mut r = String::new();
+    for c in repo.trim().to_lowercase().chars() {
+        let c = if c.is_ascii_alphanumeric() { c } else { '-' };
+        if !(c == '-' && (r.is_empty() || r.ends_with('-'))) {
+            r.push(c);
+        }
+    }
+    let room = NAME_MAX - slug.len() - 1;
+    let r: String = r.chars().take(room).collect();
+    let r = r.trim_end_matches('-');
+    match r.is_empty() {
+        true => format!("repo-{slug}"),
+        false => format!("{r}-{slug}"),
+    }
+}
+
+/// Whether `who` holds a skill written from `repo` already ([`write_notes`]): its own, or the scope's where the server
+/// identifies no one.
+pub async fn has_skills(store: &Store, scope: &Scope, who: &Principal, repo: &str) -> Result<bool> {
+    let session = store.pin(scope, MAIN).await?;
+    for slug in SLUGS {
+        let name = skill_name(repo, slug);
+        for key in [
+            crate::skill_review::own_key(who.user(), &name),
+            format!("{}{name}", crate::skill_review::IMPORTED),
+        ] {
+            if session.document(store, who, &key, None).await?.is_some() {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
 
 /// Most characters of the material the model reads, and of one source.
 pub const PROMPT_CHARS: usize = 200_000;
@@ -419,7 +481,7 @@ fn grounded(note: &str, repo: &str, when: &str, names: &[String]) -> Option<Stri
         // Its title says where it came from: the answer it is served in reads as lessons from past runs.
         if let Some(t) = line.strip_prefix("# ") {
             out.push(format!(
-                "# {} (from {repo}'s docs and pull requests)",
+                "# {} in {repo} (from its docs and pull requests)",
                 t.trim()
             ));
             continue;
@@ -458,7 +520,7 @@ fn grounded(note: &str, repo: &str, when: &str, names: &[String]) -> Option<Stri
     let rests: Vec<&str> = cited.iter().map(|n| names[n - 1].as_str()).collect();
     out.push("## Evidence".into());
     out.push(format!(
-        "Written from what the repository says ({}), before any session of this kind of task was learned from.",
+        "Written from what the repository says ({}).",
         rests.join(", ")
     ));
     Some(out.join("\n") + "\n")
@@ -484,8 +546,9 @@ pub fn space_for(who: &Principal) -> crate::advice::Space {
     }
 }
 
-/// Writes the notes for `repo` from `sources` (`[{name, text}]`) with `cx` (the learning model) into `who`'s
-/// advice ([`space_for`], for `acl`): logged, never failing the caller, who has had the answer.
+/// Writes the skills for `repo` from `sources` (`[{name, text}]`) with `cx` (the learning model) as `who`'s own, and
+/// takes out the advice notes `repo` seeded before ([`space_for`], for `acl`): logged, never failing the caller, who
+/// has had the answer.
 #[allow(clippy::too_many_arguments)]
 pub async fn write_notes(
     store: Arc<Store>,
@@ -506,13 +569,13 @@ pub async fn write_notes(
     let began = std::time::Instant::now();
     match notes(&store, &scope, &who, &acl, &repo, &sources, &cx).await {
         Ok(n) => eprintln!(
-            "repository advice: wrote {n} notes for {} from {repo}'s {} sources in {scope} ({:.0}s)",
+            "repository skills: wrote {n} skills for {} from {repo}'s {} sources in {scope} ({:.0}s)",
             who.user(),
             sources.len(),
             began.elapsed().as_secs_f64()
         ),
         Err(e) => eprintln!(
-            "repository advice: no notes for {} from {repo} in {scope}: {e:#}",
+            "repository skills: none for {} from {repo} in {scope}: {e:#}",
             who.user()
         ),
     }
@@ -559,29 +622,53 @@ async fn notes(
         .zip(reply.rfind('}'))
         .and_then(|(a, b)| serde_json::from_str(reply.get(a..=b)?).ok())
         .ok_or_else(|| anyhow::anyhow!("the model answered no JSON"))?;
-    let category = format!("{repo} repository");
-    let seeded: Vec<crate::advice::Seeded> = v["notes"]
+    let files: Vec<(String, String)> = v["notes"]
         .as_array()
         .into_iter()
         .flatten()
         .filter_map(|n| {
             let name = n["situation"].as_str()?.trim().trim_matches('`');
-            let (situation, when) = SITUATIONS
+            let i = SITUATIONS
                 .iter()
-                .find(|(s, _)| s.eq_ignore_ascii_case(name))?;
+                .position(|(s, _)| s.eq_ignore_ascii_case(name))?;
+            let when = SITUATIONS[i].1;
             let note = grounded(n["note"].as_str()?, repo, when, &names)?;
-            Some(crate::advice::Seeded {
-                category: category.clone(),
-                about: format!(
-                    "work in the {repo} repository, as its own docs and pull requests describe it"
-                ),
-                situation: situation.to_string(),
-                when: when.to_string(),
-                note,
-            })
+            let skill = skill_name(repo, SLUGS[i]);
+            Some((
+                format!("{skill}/SKILL.md"),
+                skill_md(&skill, repo, when, &note),
+            ))
         })
         .collect();
-    crate::advice::seed(store, scope, &space_for(who), acl, repo, &seeded).await
+    anyhow::ensure!(
+        !files.is_empty(),
+        "the model wrote no note the sources ground"
+    );
+    let done = crate::skill_review::import(
+        store,
+        scope,
+        who,
+        false,
+        &files,
+        crate::skill_review::OnDuplicate::Skip,
+        &crate::skill_review::Share::Me,
+    )
+    .await?;
+    // The advice notes this repository seeded before: they are its skills now.
+    crate::advice::seed(store, scope, &space_for(who), acl, repo, &[]).await?;
+    let wrote = |k: &str| done[k].as_array().map_or(0, Vec::len);
+    Ok(wrote("imported") + wrote("updated") + wrote("unchanged"))
+}
+
+/// The `SKILL.md` of `repo`'s note for one kind of task: its name, a description that names the repository (so an
+/// agent loads it there, and only there), and the note.
+fn skill_md(name: &str, repo: &str, when: &str, note: &str) -> String {
+    let when = when.replace("this repository", &format!("the {repo} repository"));
+    let description = format!(
+        "For work in the {repo} repository only. {when}. Written from {repo}'s own docs and merged pull requests."
+    )
+    .replace(['\n', '"'], " ");
+    format!("---\nname: {name}\ndescription: \"{description}\"\n---\n\n{note}")
 }
 
 /// The answer to a call that kept `k`, and whether notes are being written from it.

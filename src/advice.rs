@@ -5094,28 +5094,6 @@ fn index(map: &Map, with_note: &BTreeSet<String>) -> String {
     out
 }
 
-/// The repositories whose notes `space` holds now ([`seed`]), as `acl` reads it.
-pub async fn seeded_repos(
-    store: &Store,
-    scope: &Scope,
-    space: &Space,
-    acl: &[String],
-) -> Result<BTreeSet<String>> {
-    let session = store.pin(scope, crate::MAIN).await?;
-    let own: Vec<String> = space.audience().into_iter().collect();
-    let asked = if own.is_empty() { acl } else { &own };
-    Ok(read_map(&session, store, &reader(asked), space)
-        .await?
-        .map(|m| {
-            m.seeded
-                .iter()
-                .filter(|(k, _)| m.notes.contains_key(*k))
-                .map(|(_, r)| r.clone())
-                .collect()
-        })
-        .unwrap_or_default())
-}
-
 /// A note written from what a repository says ([`crate::repo_advice`]), for one kind of task.
 pub struct Seeded {
     pub category: String,

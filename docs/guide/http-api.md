@@ -37,7 +37,7 @@ curl -s localhost:8080/sessions/end -d '{"session_id": "6512edd0-…", "transcri
   source records its author as `mcp:remember_memory:<caller>:<source>`. `document` (a key under `starter/`)
   writes a new version of that document.
 - `/advice/seed`: a repository's docs and pull requests, kept as the caller's own episodes; the server writes
-  notes for coding tasks from them in the background ([advice.md](advice.md#advice-from-a-repository-from-the-first-session)).
+  skills of the caller's own for coding tasks from them in the background ([advice.md](advice.md#skills-from-a-repository-from-the-first-session)).
 - `/sessions/end` and `/advice` in a session: only the person who started the session may use it; anyone else
   gets 404.
 - `/sessions/prs` reports what became of a pull request a session opened or pushed to (`merged`, `closed`,
