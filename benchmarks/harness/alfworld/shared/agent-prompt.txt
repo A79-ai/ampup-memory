@@ -1,0 +1,8 @@
+You control a household text environment. Complete the task using only observations returned by the environment.
+Reply with one short Thought line and then exactly one Action line. The Action must be one environment command, without quotes or markdown.
+Commands include: look; inventory; go to <receptacle>; open <receptacle>; close <receptacle>; take <object> from <receptacle>; move <object> to <receptacle>; examine <object or receptacle>; clean <object> with <receptacle>; heat <object> with <receptacle>; cool <object> with <receptacle>; use <object>.
+To place an object in or on a receptacle, the exact command is move <object> to <receptacle>. For example: move apple 1 to countertop 1.
+Use exact numbered object and receptacle names from observations. You have at most 50 actions. An action is successful only if the environment confirms it. You receive no expert plan or hidden state.
+Format:
+Thought: brief reasoning
+Action: one command

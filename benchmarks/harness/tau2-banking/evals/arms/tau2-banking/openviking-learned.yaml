@@ -1,0 +1,22 @@
+name: openviking-learned
+kind: goal_blind   # generic memory, as `openviking` is
+description: >
+  Generic memory that learned from the practice runs AmpUp's arms learned from, delivered as AmpUp's advice is
+  (the evaluation protocol): `openviking`'s KB_search exactly (the same build, collection and top 10), plus, in the system prompt's
+  "Advice for this kind of request" section where the AmpUp arms put theirs, the experiences OpenViking 0.4.23's own
+  trainer distilled from exactly the records AmpUp's recorder posted (build tau2-banking/openviking-learned). A task
+  gets its own fold's experiences only (account tau2-fold<k>, trained on the runs AmpUp's fold-k store recorded, never
+  a run of a fold-k task): OpenViking's `find` over them with the task's opening (what AmpUp routed on) ranked them
+  all; the best, whole, up to 9,928 characters, the median length of `ampup-goal`'s served advice on the mini. The
+  files were rendered once and pinned (evals/builds/openviking_learned_tau2_lme.py render).
+tau2:
+  retrieval_config: openviking_learned   # openviking_or's search and prompt, plus the advice section
+  register: suites/tau-banking-97-openviking/adapters/openviking_learned_tau.py
+build: {kind: openviking, spec: tau2-banking/openviking}   # the search half: `openviking`'s build
+# One file per task, `<task id>.md`: the experiences OpenViking ranked best for it in its fold's account, within the
+# budget, leak-scanned (evals/builds/tau2-banking/learned/leaks.json; served.json has each task's ranking). Pinned by
+# sha256 (evals.specs.content_hash of the folder).
+advice:
+  kind: files
+  path: evals/builds/tau2-banking/learned/served
+  sha256: 390e491cb4dba42270fd9b340890708050534e1d9cf85f793f9b1c5435994db9   # 97 files, from tau2-banking/openviking-learned (ws-15e45bf2)

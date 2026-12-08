@@ -1,0 +1,47 @@
+name: openviking-learned
+benchmark: swe-context-bench
+system: openviking
+description: >
+  SWE-ContextBench's generic memory given the practice runs AmpUp learned from: the `openviking` arm's index of the
+  1,006 historical cases (swe-context-bench/openviking, its pinned archive, not ingested again) plus the experiences
+  OpenViking 0.4.23's own trainer (session/train, SessionCommitPolicyTrainer) distilled from Haiku 5.5's 1,006 graded
+  practice runs on the historical tasks, each exactly as AmpUp's recorder posted it, in one OpenViking user space (no
+  target is a practice task). The build is that workspace after training, archived with its sha256; training again
+  would be another build. No run restores it: evals.builds.openviking_learned `render` reads it once to write the arm's
+  served advice (evals/advice/swe-context-bench/openviking-learned/served), which is pinned in the arm.
+openviking:
+  version: 0.4.23
+  collection: viking://resources/swe-context-cases
+  embedding: {provider: openai, model: openai/text-embedding-3-small, api_base: "https://openrouter.ai/api/v1",
+              dimension: 1536}
+  vlm: {provider: litellm, model: openrouter/anthropic/claude-haiku-5.5}   # the trainer's model; `find` calls none
+  base: {spec: swe-context-bench/openviking, sha256: d675f5887950ffac98887fb1a7c4557caba146c027c5a134d57cb9b1aa068580}
+  experiences:   # viking://user/<user>/memories/experiences, account default (auth_mode dev)
+    user: swe-practice
+    count: 1025
+    exported: evals/advice/swe-context-bench/openviking-learned/experiences   # the same, without OpenViking's metadata
+  trainer: {kind: SessionCommitPolicyTrainer, memory_types: [cases, trajectories, experiences],
+            policy_snapshot_id: ampup-practice-runs}
+workspace_archive:
+  url: ${EVALS_DURABLE_URL}/swe-context-bench/openviking-learned/ws-6b66c038.tar.gz
+  sha256: 6b66c0385ec3acc71c35f3a6e60111d46f9f042a5231781f805aa3e8305b6e9e
+sources:
+  cases: {manifest: results/swe-context-history/full-v5/experiences.jsonl}   # the base index's 1,006 cases
+  runs: {manifest: evals/advice/swe-context-bench/goal-1/runs/fold1.jsonl}   # sha256 of each run as AmpUp posted it
+  grades: {manifest: results/swe-context-practice/2026-10-20-practice-haiku-2/none.jsonl}   # the practice runs' grades
+cost:   # training, once; restoring it calls no model
+  model_calls:
+    - {model: anthropic/claude-haiku-5.5, via: openrouter, calls: 2954, tokens_in: 43442393, tokens_out: 6468783,
+       usd: 7.5786}                                  # OpenRouter's charge, call by call (tools/meter.py)
+    - {model: openai/text-embedding-3-small, via: openrouter, calls: 5261, tokens_in: 4384946, usd: 0.0877}
+  usd: 7.67
+  base_usd: 1.36   # swe-context-bench/openviking's index, paid once and reused
+  attempts: 0.09   # the 10-rollout smoke ($0.062) and a failed one before the code-fence fix, not in the archive
+made_with: >
+  2026-10-21 on the laptop: `python3 -m evals.builds.openviking_learned records swe-context-bench` (1,006 records from
+  the practice session's packed traces, each checked against its sha256 in goal-1/runs/fold1.jsonl), then
+  evals/builds/openviking_train.py under OpenViking's own Python (--concurrency 16, 7,650 s): the base archive
+  unpacked, openviking-server 0.4.23 with Agent Evolution on and every model call through tools/meter.py to
+  OpenRouter, one SessionCommitPolicyTrainer rollout per record (task_signature's code fences written ~~~, as
+  OpenViking's CaseSpec parser cuts its JSON at the first ```); 15 commit attempts failed and were retried; 1,006 of
+  1,006 committed; the queue drained, the server stopped and `ws/` archived.

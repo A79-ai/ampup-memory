@@ -1,0 +1,21 @@
+name: ampup-goal-notes
+kind: retrieval
+description: >
+  The full run's ampup-goal-notes-full (BRIEF-full.md): ampup-goal with only the learned note, for all 399 sealed
+  questions. The same passage search, budget and prompt, and the advice memstore d449757 routed each question to under
+  the task goal `longmemeval` on the goal's batch-learned store (all 101 dev practice runs, learned once), cut to the note
+  alone (orca-bench/runs/ampup-split-1/split.py: the text before the first `## Procedure:`; a question routed to a
+  situation with no note gets "No advice for this kind of question."). The mini's 120 files are the curve session's,
+  byte for byte; the other 279 were routed on the same store, restored from its archive, the same way, with the router
+  (Haiku 5.5) called through `claude -p` (evals/advice/longmemeval/full-1/README.md).
+# The full store (every sealed question's sessions, passage-indexed, no facts): on the mini's questions it serves what
+# the mini's store, longmemeval/goal-blind, served (evals/advice/longmemeval/full-1/README.md). The curve session
+# (2026-10-22-mini-lme-skills-curve) read longmemeval/goal-blind and ampup-curve-1/goal/full/notes.
+build: {kind: workspace, spec: longmemeval/passages-full}
+# The best sessions first, each as its best-matching 1,500-character window, until 11,400 characters are shown (the
+# last window centred on its match and cut to fit), then in date order: the `openviking` arm's budget (APPLES.md 8).
+serve: {passages: 12, window_chars: 1500, chars: 11400}
+advice:
+  kind: files
+  path: evals/advice/longmemeval/full-1/goal/notes
+  sha256: 0df97feb370a5580ab8c41cf88903ff58db40715c911ea91cc21b87eae584561   # 399 files, the sealed questions; 313 get no advice (96 of the mini's 120, 217 of the other 279)

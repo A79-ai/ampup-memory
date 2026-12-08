@@ -1,0 +1,23 @@
+{
+  "name": "bank-docs",
+  "version": 1,
+  "description": "τ²-bench banking's 698 Rho-Bank documents: one entity per product or service a document describes, with what any reader of the documents would write about it, whatever they need it for.",
+  "mode": "open",
+  "default_type": "product",
+  "types": {
+    "product": {
+      "description": "A Rho-Bank product or service (a card, an account, a subscription, a loan, a transfer), by the name the documents use.",
+      "predicates": {
+        "fee": {"type": "text", "card": "many"},
+        "rate": {"type": "text", "card": "many"},
+        "limit": {"type": "text", "card": "many"},
+        "eligibility": {"type": "text", "card": "many"},
+        "benefit": {"type": "text", "card": "many"},
+        "requirement": {"type": "text", "card": "many"},
+        "how_to": {"type": "text", "card": "many"},
+        "policy": {"type": "text", "card": "many"},
+        "document": {"type": "string", "card": "many", "description": "The id of a document the facts come from"}
+      }
+    }
+  }
+}

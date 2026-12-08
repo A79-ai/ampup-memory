@@ -1,0 +1,20 @@
+# Mem0 OSS for the memstore comparison: the same models as the memstore runs.
+# Extraction: Claude Haiku 5.5 through the local claude -p endpoint (claude_api.py on the host, port 18711).
+# Embeddings: Mem0's default, text-embedding-3-small (EMBED_BASE_URL: OpenAI or OpenRouter).
+version: "v1.1"
+
+llm:
+  provider: openai
+  config:
+    model: claude-haiku-5-5
+    temperature: 0.1
+    api_key: local
+    openai_base_url: http://host.docker.internal:18711/v1
+
+embedder:
+  provider: openai
+  config:
+    model: ${EMBED_MODEL}
+    api_key: ${EMBED_API_KEY}
+    openai_base_url: ${EMBED_BASE_URL}
+    embedding_dims: 1536

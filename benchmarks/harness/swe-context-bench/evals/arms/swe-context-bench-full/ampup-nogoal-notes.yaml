@@ -1,0 +1,27 @@
+name: ampup-nogoal-notes
+kind: goal_blind
+description: >
+  The Lite mini's `ampup-nogoal-notes` arm (evals/arms/swe-context-bench/ampup-nogoal-notes.yaml, session
+  2026-10-21-swe-split) at Full size: exactly ampup-goal-notes under the neutral goal ("Learn what these documents
+  say and how to do what they describe."; evals/goals/neutral-swe-context.json). The memstore arm's search and
+  get_advice, called once first, which prints the note learned for the target's situation from the same 1,006 graded
+  practice runs, without the procedures it links. The same learned store as the mini (nogoal-1's fold archive,
+  sha256 96371bf8…); the targets outside Lite are routed on it by Haiku 5.5, router repair on
+  (evals/advice/swe-context-bench/full/README.md). So ampup-goal-notes minus this arm is the task goal.
+memory: true
+memory_protocol: cases-v1
+build: {kind: workspace, spec: swe-context-bench/memstore, scope: org}
+serve:
+  gateway: evals/adapters/drivers/swe_memory_gateway.py
+  url: http://host.docker.internal:9500/ampup-nogoal-notes/mcp
+  preflight_url: http://127.0.0.1:9500/ampup-nogoal-notes/build
+  token_file: swe-context-bench/.cache/gateway-ampup-nogoal-notes-token
+  ranking: {recency: false, diverse: false}
+  search: {pool: 20}
+# One file per Full target, `<task>.md`: Lite's 99 are the mini's pinned files byte for byte
+# (evals/advice/swe-context-bench/nogoal-1-notes/served, 47a68bc9…); the other 258 are full/nogoal-1/served-routed
+# cut to the note (split_served.notes_only). Leak-scanned (full/nogoal-1-notes/leak-scan.json) and pinned here.
+advice:
+  kind: files
+  path: evals/advice/swe-context-bench/full/nogoal-1-notes/served
+  sha256: da6afb90f9fc1db6079383f6ccc489abdfbe4b5354f5ac54aea475aab86010d9   # 357 files: 52 no advice (7 Lite, 45 other)

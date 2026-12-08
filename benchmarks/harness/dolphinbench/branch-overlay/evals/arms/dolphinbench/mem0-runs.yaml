@@ -1,0 +1,20 @@
+name: mem0-runs
+kind: goal_blind   # generic memory, as `openviking-runs`
+description: >
+  The mem0 baseline: `openviking-runs` with mem0 in OpenViking's place. The same documents (the `openviking` build's
+  passages of each persona's history, and the same 60 graded practice runs a persona, each written up by Opus 5.5) are
+  in the Mem0 Platform, where mem0's own extraction made memories of them (build dolphinbench/mem0-runs). search_memory
+  asks mem0 for its 30 best memories over both and names the 10 documents they came from, best first, with their
+  memories as each hit's summary; read_memory prints a document's text. The MCP server's name (`openviking`), the
+  tools, their descriptions and the instructions are openviking-runs' word for word, so the agent's prompt and tool
+  list are the same in both arms; nothing is put in the prompt.
+build: {kind: mem0-platform, spec: dolphinbench/mem0-runs}
+serve:
+  tools: [search_memory, read_memory]
+  runs: true
+  instructions: >-
+    Your earlier conversations with {name} are in your memory: the openviking tools. It holds their messages as one
+    markdown file per month, each message under its date, and records of earlier requests from {name} you handled,
+    each with what you did and whether it was graded right. Search it with search_memory whenever the request may
+    depend on something {name} said before or on how a similar request went, and read what you find with read_memory.
+    The memory is read-only: do the request with the app tools.

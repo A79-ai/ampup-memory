@@ -1,0 +1,33 @@
+name: openviking
+benchmark: tau2-banking
+system: openviking
+description: >
+  τ²-bench banking's generic-memory arm: the 698 Rho-Bank documents as one OpenViking collection, ingested
+  through OpenRouter. OpenViking writes an LLM summary of every document and folder and searches by their
+  embeddings; KB_search keeps the top 10 distinct documents and the agent reads their original text. The
+  build is that workspace, archived with its sha256; ingesting again would be another index, so another build.
+openviking:
+  version: 0.4.23
+  collection: viking://resources/tau-banking-kb-or   # its own collection : retrieval config openviking_or
+  documents: 698                                      # tau2's verify_collections checks one folder per document
+  # Queries are embedded as the index was, through OpenRouter: the serve config names exactly this provider and
+  # model, so OpenViking's embedding-metadata check passes without an override.
+  embedding: {provider: openai, model: openai/text-embedding-3-small, api_base: "https://openrouter.ai/api/v1",
+              dimension: 1536}
+  vlm: {provider: litellm, model: openrouter/anthropic/claude-haiku-5.5}   # summaries at build time; `find` calls none
+workspace_archive:
+  url: ${EVALS_DURABLE_URL}/tau2-banking/openviking-or/ws-1f009921.tar.gz
+  sha256: 1f009921b9602c84670e817365e9734ad1c1cd79cfb99eadd8e991e118a636d8
+sources:
+  documents: {manifest: data/tau2-banking-knowledge/documents}
+cost:   # making the index, once (OpenViking's usage audit x OpenRouter's list prices); restoring it calls no model
+  model_calls:
+    - {model: openai/text-embedding-3-small, via: openrouter, tokens_in: 694551, usd_per_m_in: 0.02}
+    - {model: anthropic/claude-haiku-5.5, via: openrouter, tokens_in: 1838812, tokens_out: 1358533, usd_per_m: {in: 0.10, out: 0.50}}
+  usd: 0.88   # estimated from tokens at list price; OpenRouter's own charge wasn't recorded
+made_with: >
+  2026-10-20 on the laptop: openviking-server 0.4.23 on a fresh workspace with the embedding and vlm above (key
+  OPENROUTER_API_KEY), then taubench/scripts/openviking_ingest.py with OPENVIKING_KB_URI=viking://resources/tau-banking-kb-or
+  (each document `<doc_id>.md`, `# title` then its content; `ov add-resource --include '*.md' --wait`), the queue
+  drained, the server stopped and `ws/` archived. OpenViking's usage audit: 694,551 embedding tokens; Haiku 5.5
+  1,838,812 in and 1,358,533 out.

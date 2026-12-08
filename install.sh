@@ -234,6 +234,8 @@ if [ "$kind" = client ]; then
   echo "next: ampup-memory-client join <your team's server> --org <your org>, then install the Claude Code plugin"
   echo "  (/plugin marketplace add $repo, then /plugin install ampup-memory@ampup-memory)"
 else
-  echo "next: ampup-memory setup <your team's server> --org <your org>"
+  echo "next, on your own: ampup-memory serve --local"
+  echo "  (your memory on this machine, under ~/.ampup-memory: no account, no cloud; MCP at http://127.0.0.1:8080/mcp)"
+  echo "or, with your team: ampup-memory setup <your team's server> --org <your org>"
   echo "  (signs you in and sets up Claude Code, Codex, Gemini CLI, Cursor and Copilot, whichever are installed)"
 fi

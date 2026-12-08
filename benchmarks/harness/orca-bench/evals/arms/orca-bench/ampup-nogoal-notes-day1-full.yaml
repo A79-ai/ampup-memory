@@ -1,0 +1,27 @@
+name: ampup-nogoal-notes-day1-full
+kind: goal_blind
+levels: [1]
+description: >
+  ampup-nogoal-notes-day1 on the whole benchmark: the same checkpoint (memstore d449757's no-goal notes after the
+  first learn day of each fold's practice runs, orca-bench/runs/ampup-curve-1), the same passage search and
+  notes-only rule. Its 132 mini tasks get ampup-nogoal-notes-day1's files byte for byte; the other 161 (the Hard
+  tasks and the controls) were routed on the restored checkpoint store the same way
+  (orca-bench/runs/ampup-curve-full-1/full.py). A task routed to a situation with no note, or to a procedure, gets no
+  advice.
+build: {kind: workspace, spec: orca-bench/memstore, scope: org}
+serve:
+  gateway: orca-bench/runs/memstore-arm-1/kb/kb_proxy_memstore.py
+  mode: passages                              # 10 files, one passage each, as long as the openviking arm's answers
+  groups: bench
+  ranking: {recency: false, diverse: false}
+  port: 8788                                  # its own gateway, so each arm's log is its own
+  bin: orca-bench/runs/ampup-curve-full-1/kb/bin-ampup-nogoal-notes-day1-full
+  insert: orca-bench/runs/ampup-split-1/kb/kb_section_passages.md
+  host: kb.internal:host-gateway
+# One file per task, `<task>.md`, printed by get_advice. Pinned by sha256 (evals.specs.content_hash of the folder).
+advice:
+  kind: files
+  path: orca-bench/runs/ampup-curve-full-1/nogoal/day1/notes
+  sha256: b01334a0521e263a5c7762a451971b05efc30cbb8c5cda7c00c2acca994db1c7   # 293 files, all 293 tasks; 8 get no advice
+  command: get_advice
+  insert: orca-bench/runs/ampup-nogoal-1/get_advice.md

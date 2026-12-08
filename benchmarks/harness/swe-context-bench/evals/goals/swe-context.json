@@ -1,0 +1,20 @@
+{
+  "id": "swe-context",
+  "statement": "Fix new repository issues by reusing verified-applicable experience from past coding tasks: recognize the goal, locate and reproduce the fault, preserve the repository's invariants, make a minimal repair, and check regressions.",
+  "owner": "evals",
+  "status": "active",
+  "schema": {
+    "guidance": [
+      "Compile past-task problems and summaries into AIP v0.3a3 procedures grouped by goal, with triggers, exclusion conditions, steps, inputs and outputs.",
+      "Preserve exact file and symbol locations, diagnostics, test commands and version conditions supported by the evidence.",
+      "Historical agent success claims are unverified. Require checking current source and running tests before treating the procedure as applicable.",
+      "Cite historical source instance ids. Never use held-out issues, relationships, gold patches, grader tests or held-out outcomes to build the memory."
+    ]
+  },
+  "sources": {"prefixes": ["swe-context:"]},
+  "refs": {
+    "questions": "swe-context-bench/data/lite_ids.txt",
+    "measure": "Official SWE-ContextBench execution grade, with regression-test protection",
+    "split": "Lite, 99 targets; three-task smoke split before the full run"
+  }
+}

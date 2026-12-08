@@ -915,6 +915,8 @@ pub async fn personal_soon(store: &Store, scope: &Scope, cx: &Extractor) -> Resu
         }
     }
     drop(log);
+    // Main's state isn't held across the learns: each pins its own for the steps that read.
+    drop(session);
     let cx = cx.unbatched();
     let mut learned = 0;
     for (person, new) in due {
@@ -1081,7 +1083,9 @@ async fn personal(
     }
     let sooner = crate::advice::personal_runs(store, scope).await;
     let min = min_new();
-    let session = store.pin(scope, MAIN).await?;
+    // Main as pinned for reading people's maps: let go while a person's learn runs (it pins its own for each step),
+    // and pinned again for the next person's.
+    let mut session = None;
     let (mut learned, mut tries) = (0, 0);
     for (person, runs) in rewarded_by_person(store, scope).await? {
         if tries >= max {
@@ -1091,7 +1095,12 @@ async fn personal(
         if !crate::auth::is_user_id(&person) {
             continue;
         }
-        let new = new_runs(&session, store, &person, &runs).await?;
+        let pinned = match session.take() {
+            Some(s) => s,
+            None => store.pin(scope, MAIN).await?,
+        };
+        let new = new_runs(&pinned, store, &person, &runs).await?;
+        session = Some(pinned);
         if !enough(&new, tried, min, sooner) {
             continue;
         }
@@ -1099,6 +1108,7 @@ async fn personal(
             continue;
         };
         tries += 1;
+        session = None;
         if let Some(notes) = learn_person(store, scope, cx, &person, &new, tried).await {
             learned += usize::from(notes > 0);
         }

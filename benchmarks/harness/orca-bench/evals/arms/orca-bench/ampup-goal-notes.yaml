@@ -1,0 +1,26 @@
+name: ampup-goal-notes
+kind: goal_specific
+levels: [1]
+description: >
+  ampup-goal-passages with the notes only (goal-debug E1+E2): the same passage search, and get_advice prints the
+  note of the task's pinned ampup-goal-1 served file (served-repaired: the router's shortened keys repaired)
+  without its AIP procedures, as memstore prints a note with no procedures
+  (orca-bench/runs/ampup-split-1/split.py). A task whose served file had no note gets no advice. No new compile,
+  learning or routing.
+build: {kind: workspace, spec: orca-bench/memstore, scope: org}
+serve:
+  gateway: orca-bench/runs/memstore-arm-1/kb/kb_proxy_memstore.py
+  mode: passages                              # 10 files, one passage each, as long as the openviking arm's answers
+  groups: bench
+  ranking: {recency: false, diverse: false}
+  port: 8773                                  # its own gateway, so each arm's log is its own
+  bin: orca-bench/runs/ampup-split-1/kb/bin-ampup-goal-notes
+  insert: orca-bench/runs/ampup-split-1/kb/kb_section_passages.md
+  host: kb.internal:host-gateway
+# One file per task, `<task>.md`, printed by get_advice. Pinned by sha256 (evals.specs.content_hash of the folder).
+advice:
+  kind: files
+  path: orca-bench/runs/ampup-split-1/goal-notes
+  sha256: 6b58a2bd3b0e28662e9e367bee5268eaff58cf34564d3353777ea21c590aef0f   # 293 files; 8 of the 132 mini tasks get no advice
+  command: get_advice
+  insert: orca-bench/runs/ampup-goal-1/get_advice.md

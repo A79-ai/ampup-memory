@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Which of ci.yml's jobs a change needs, from the files it changes (one path per line on stdin).
-#   git diff --no-renames --name-only HEAD^1 HEAD | .github/scripts/ci-changes.sh   # rust=, notices=, studio=, iam=
+#   git diff --no-renames --name-only HEAD^1 HEAD | .github/scripts/ci-changes.sh   # rust=, notices=, studio=, iam=, numbers=
 #
 # Each job runs unless its line says false, and only a pull request's own list can say false: ci.yml gives every
 # push to main, dispatch and schedule all of them, since main's run is the only place two merged pull requests meet.
@@ -9,12 +9,13 @@
 # - notices (Third-party notices): what THIRD-PARTY-NOTICES.txt is made from.
 # - studio (Studio build): studio/.
 # - iam (IAM templates): the terraform modules.
+# - numbers (Benchmark numbers): benchmarks/ and the READMEs that quote its results (README.md, plugins/*/README.md).
 # A change to CI itself (.github/workflows/ci.yml, this script, .github/actions/) runs every job, and so does an
 # empty list.
 set -euo pipefail
 
 files=$(grep -v '^$' || true)
-all() { printf 'rust=true\nnotices=true\nstudio=true\niam=true\n'; exit 0; }
+all() { printf 'rust=true\nnotices=true\nstudio=true\niam=true\nnumbers=true\n'; exit 0; }
 [ -n "$files" ] || all
 grep -qE '^\.github/(workflows/ci\.yml|scripts/ci-changes\.sh|actions/)' <<<"$files" && all
 
@@ -27,3 +28,4 @@ echo "rust=$(grep -vE "$docs" <<<"$files" | grep -vE "$own" | grep -q . && echo 
 echo "notices=$(has "$notices")"
 echo "studio=$(has '^studio/')"
 echo "iam=$(has '^deploy/(iam|gcp/terraform)/')"
+echo "numbers=$(has '^(benchmarks/|README\.md$|plugins/[^/]+/README\.md$)')"

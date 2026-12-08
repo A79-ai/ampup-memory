@@ -19,7 +19,8 @@ use crate::files::{ENGINE_LOCK, START_LOCK};
 
 /// The only variables an engine started from here gets from this environment, besides [`ENGINE_SETTINGS`]:
 /// where home is, what runs, the locale, and who you are and where Claude Code and Codex keep their sign-in (a
-/// model run through either finds it by these). Never a key.
+/// model run through either finds it by these), and `AMPUP_MEMORY_EXTRACT_GOAL_BLIND`, so `=0` turns goal-blind
+/// extraction off here too (a local engine refuses `set_settings`, so nothing else can). Never a key.
 pub fn passed(name: &str) -> bool {
     matches!(
         name,
@@ -31,6 +32,7 @@ pub fn passed(name: &str) -> bool {
             | "TMPDIR"
             | "CODEX_HOME"
             | "CLAUDE_CONFIG_DIR"
+            | "AMPUP_MEMORY_EXTRACT_GOAL_BLIND"
     ) || name.starts_with("LC_")
 }
 

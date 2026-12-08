@@ -12,7 +12,8 @@ Skipped, as PyPI never takes a version twice and keeps every file it took:
 - a version below PYPI_FROM, when set: the server's releases set it to 0.2.0, as 0.1.x on PyPI is the client alone
   and its versions are the client's (a server v0.1.20 would be client-v0.1.20's number);
 - PYPI_MIN_DAYS (default 0) set, and the newest final release on PyPI is younger than that many days: a server
-  release's wheels are ~100 MiB each, and the project's total is capped (10 GiB unless PyPI raises it);
+  release's wheels are ~100 MiB each, and the project's total is capped (10 GiB unless PyPI raises it). Not when
+  that newest release is below PYPI_FROM: the first server release replaces the client alone (0.1.x) at once;
 - a wheel over PYPI_FILE_LIMIT_MIB (default 100, PyPI's per-file limit unless it raises the project's): none of
   the release's wheels go, so no version is ever up for some platforms only (pip on the others would install an
   older one without saying so).
@@ -75,6 +76,13 @@ def main() -> None:
             raise
         releases = {}  # a project's first upload
     finals = [(key(v), v, files) for v, files in releases.items() if key(v) and key(v)[4] == 3 and files]
+    # The size first, as it is the one skip that needs someone (PyPI, for the project's limit) to act.
+    limit = float(os.environ.get("PYPI_FILE_LIMIT_MIB") or 100)
+    big = [(os.path.basename(w), os.path.getsize(w) / 2**20) for w in wheels if os.path.getsize(w) > limit * 2**20]
+    if big:
+        sizes = ", ".join(f"{n} {s:.1f} MiB" for n, s in big)
+        skip(f"{project} {version}: over PyPI's {limit:g} MiB file limit ({sizes}); no wheel published", annotate=True)
+
     if finals:
         _, newest, files = max(finals)
         if ours < key(newest):
@@ -82,14 +90,9 @@ def main() -> None:
         days = float(os.environ.get("PYPI_MIN_DAYS") or 0)
         uploaded = max(datetime.datetime.fromisoformat(f["upload_time_iso_8601"].replace("Z", "+00:00")) for f in files)
         age = datetime.datetime.now(datetime.timezone.utc) - uploaded
-        if ours != key(newest) and age < datetime.timedelta(days=days):
+        newer_line = floor and key(newest) < key(floor)
+        if ours != key(newest) and not newer_line and age < datetime.timedelta(days=days):
             skip(f"{project} {version}: {newest} went up {age.days} days ago, under PYPI_MIN_DAYS={days:g}; not published")
-
-    limit = float(os.environ.get("PYPI_FILE_LIMIT_MIB") or 100)
-    big = [(os.path.basename(w), os.path.getsize(w) / 2**20) for w in wheels if os.path.getsize(w) > limit * 2**20]
-    if big:
-        sizes = ", ".join(f"{n} {s:.1f} MiB" for n, s in big)
-        skip(f"{project} {version}: over PyPI's {limit:g} MiB file limit ({sizes}); no wheel published", annotate=True)
 
     print(f"{project} {version}: publishing {len(wheels)} wheels", file=sys.stderr)
     print("publish=true")

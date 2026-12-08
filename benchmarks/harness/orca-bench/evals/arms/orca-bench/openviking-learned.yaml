@@ -1,0 +1,27 @@
+name: openviking-learned
+kind: goal_blind
+description: >
+  Generic memory with the practice runs (the user, 2026-10-21: OpenViking gets "the same train set, grader and
+  outcome" as AmpUp), delivered as AmpUp's advice is (APPLES.md 7). Search is exactly the `openviking` arm's: the same
+  index (orca-bench/openviking-or), gateway, tools and section, on its own port so its log is its own. Plus
+  get_advice, called once first, with AmpUp's command and section: what OpenViking 0.4.23's own trainer
+  (SessionCommitPolicyTrainer) learned from the 454 graded practice runs AmpUp's arms learned from, each run exactly
+  as AmpUp's recorder posted it, one user space per day fold (orca-bench/openviking-learned). For each task,
+  OpenViking's own retrieval (`find` over its scoring fold's experiences) with the opening text AmpUp routed on picked
+  the experiences, kept by score, whole, up to the median length of ampup-goal's served advice (20,911 characters).
+  So this arm minus `openviking` is the learned experiences, delivered as AmpUp's advice is.
+build: {kind: openviking, spec: orca-bench/openviking-or}
+serve:
+  gateway: orca-bench/runs/openviking-or/kb/kb_proxy.py   # the openviking arm's
+  port: 8779                                   # its own gateway beside openviking's (8766), so each arm's log is its own
+  bin: orca-bench/runs/openviking-learned/kb/bin-openviking-learned   # openviking's tools, the port aside
+  insert: orca-bench/runs/openviking-or/kb/kb_section.md
+  host: kb.internal:host-gateway
+# One file per task, `<task>.md`, printed by get_advice: the experiences OpenViking's retrieval picked for the task
+# from its scoring fold (orca-bench/runs/openviking-learned/routes.json). Pinned by sha256 (evals.specs.content_hash).
+advice:
+  kind: files
+  path: orca-bench/runs/openviking-learned/served
+  sha256: 2160f11c35e6b98b1817bc2e8fd23dcc6e4e85a1354f5a5ae57532db8db3b7bf   # 293 files, 4-6 experiences each; leak-scan.json: 0 hits
+  command: get_advice
+  insert: orca-bench/runs/ampup-goal-1/get_advice.md   # the AmpUp arms' section, word for word

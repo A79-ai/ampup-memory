@@ -26,6 +26,7 @@ use crate::{audit, auth, metrics};
 use reads::Reads;
 
 mod advice_calls;
+mod advice_merge_ops;
 mod agent_run;
 mod cards;
 pub mod cell;
@@ -1175,10 +1176,13 @@ pub async fn serve_with(
             } else {
                 ""
             },
-            if crate::extract::goal_blind() {
-                ", and goal-blind for the rest"
-            } else {
-                " (AMPUP_MEMORY_EXTRACT_GOAL_BLIND=1: the rest too)"
+            match crate::extract::goal_blind() {
+                Some(true) => ", and goal-blind for the rest, on every scope",
+                Some(false) => " (AMPUP_MEMORY_EXTRACT_GOAL_BLIND=0: not the rest, on any scope)",
+                None => {
+                    ", and goal-blind for the rest where a scope's `extract` setting isn't false \
+                     (AMPUP_MEMORY_EXTRACT_GOAL_BLIND=0: nowhere)"
+                }
             }
         );
         let agg = summariser(&ex);
@@ -2189,7 +2193,7 @@ pub async fn serve_with(
                 // A walk of every buffer held: seconds on a large org, on a thread of its own, never an async worker's.
                 let line = tokio::task::spawn_blocking(move || {
                     let line = format!(
-                        "memory: {} | store: {} | search: {} | {} | {} | {} | {} | {}, {}",
+                        "memory: {} | store: {} | search: {} | {} | {} | {} | {} | {}, {} | {}",
                         crate::metrics::process_memory(),
                         store.memory_report(),
                         search::memory_report(),
@@ -2198,7 +2202,8 @@ pub async fn serve_with(
                         crate::advice_route::memory_report(),
                         write_budget::memory_report(),
                         reads::memory_report(),
-                        dream_review::memory_report()
+                        dream_review::memory_report(),
+                        crate::kept_answers::memory_report()
                     );
                     // What the holders above add up to, against what is in use: the rest is what no holder names.
                     let sized = crate::metrics::sized_total();
@@ -11709,6 +11714,8 @@ const LOCAL_ADMIN_OPS: &[&str] = &[
     "write_advice",
     "edit_own_advice",
     "learn_advice",
+    "merge_advice",
+    "unmerge_advice",
     "advice_status",
     "advice_scripts",
     "set_entity_owner",
@@ -12250,6 +12257,9 @@ async fn directory_change(
         }
         let platform = req["platform"].as_str().unwrap_or_default().to_string();
         return tenants::template_op(state, who.user(), &platform, true, &req).await;
+    }
+    if req["op"] == "merge_advice" || req["op"] == "unmerge_advice" {
+        return advice_merge_ops::handle(state, &store, who, via, superuser, &req).await;
     }
     if req["op"] == "decisions" {
         return decision_ops::handle(state, &store, who, via, &req)
@@ -14317,7 +14327,11 @@ fn renew_store(state: &State) {
 /// Each admin's activity page (`/admin {op: "activity"}`), by memory state and answer log: Home's week and the
 /// Advice page's serving, whose numbers lag what was added since by an hour at most.
 static ACTIVITY: std::sync::LazyLock<crate::kept_answers::Kept<Value>> =
-    std::sync::LazyLock::new(|| crate::kept_answers::Kept::summary(200).leaves_out_uncounted());
+    std::sync::LazyLock::new(|| {
+        crate::kept_answers::Kept::summary(200)
+            .leaves_out_uncounted()
+            .sized("activity", crate::kept_answers::value_bytes)
+    });
 
 /// [`ACTIVITY`] as Studio's Traces and Not answered list it (`light: true`, a page at a time): answered from its kept
 /// answer however old while memory lost nothing since, the next worked out in the background
@@ -14327,6 +14341,7 @@ static ACTIVITY_LISTED: std::sync::LazyLock<crate::kept_answers::Kept<Value>> =
         crate::kept_answers::Kept::summary(200)
             .however_old()
             .leaves_out_uncounted()
+            .sized("activity listed", crate::kept_answers::value_bytes)
     });
 
 /// `/admin {op: "activity"}` in `scope` for `who`, already let read it: every person's sessions and asks in the
@@ -18688,6 +18703,15 @@ async fn apply_advice_requests(st: &State, store: &Store, scope: &Scope) -> bool
                 }
                 None => Err(Refused("a write request holds no note".into()).into()),
             },
+            "unmerge" => {
+                let space = match r.own {
+                    true => crate::advice::Space::mine(&r.by),
+                    false => crate::advice::Space::team(),
+                };
+                crate::advice::unmerge(store, scope, &r.acl, &space, &r.keys)
+                    .await
+                    .map(|done| format!("unmerged {done:?}"))
+            }
             other => Err(Refused(format!("no advice op {other:?}")).into()),
         };
         // The lease lost meanwhile: what it did wasn't committed; the next holder applies it.

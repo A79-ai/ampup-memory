@@ -189,10 +189,12 @@ enum Cmd {
     SearchBatch { input: PathBuf, output: PathBuf },
     /// Read service: POST /query, /search, /episode and /mcp
     Serve {
+        /// org, org:<org>, team:<id>, team:<org>/<team> or user:<id>; a number here is the port
+        /// (`serve --local 18999`)
         #[arg(default_value = "org")]
         scope: String,
-        #[arg(default_value_t = 8080)]
-        port: u16,
+        /// The port [default: 8080]
+        port: Option<u16>,
         /// Groups every caller reads as when the service does not identify callers
         groups: Option<String>,
         /// Run on this machine with no cloud and no Docker: tables, index and catalog under DIR
@@ -217,6 +219,9 @@ enum Cmd {
             requires = "local"
         )]
         keyed_port: Option<u16>,
+        /// The port, as PORT names it
+        #[arg(long = "port", value_name = "PORT", conflicts_with = "port")]
+        port_flag: Option<u16>,
     },
     /// What `serve --local` reads by itself, with the credentials already on this machine (no account, no webhook):
     /// `add github OWNER/REPO [--since DATE]` (its issues and pull requests, through GITHUB_TOKEN or `gh auth
@@ -444,8 +449,8 @@ doesn't ask)."
         since_minutes: u32,
     },
     /// Read the episodes the scope schema's `extract` section names that it hasn't read yet, and commit the
-    /// facts found; with AMPUP_MEMORY_EXTRACT_GOAL_BLIND=1, the rest too. AMPUP_MEMORY_EXTRACT picks the backend
-    /// (default OpenRouter, Claude Haiku 5.5)
+    /// facts found; the rest too unless the scope's `extract` setting is false or AMPUP_MEMORY_EXTRACT_GOAL_BLIND=0.
+    /// AMPUP_MEMORY_EXTRACT picks the backend (default OpenRouter, Claude Haiku 5.5)
     Extract {
         #[arg(default_value = "org")]
         scope: String,
@@ -641,6 +646,16 @@ doesn't ask)."
         /// A `serve --local` directory, instead of the catalog the environment names (stop the server first)
         #[arg(long)]
         local: Option<PathBuf>,
+    },
+    /// A dry run of aggressive advice merging over an export of a map's situations (a JSON list of
+    /// `{key, when, note?, seeded?, pinned?, conversation?, runs?, repo?}`): the candidate pairs, the confirming
+    /// model's verdicts, the groups and each merged note's items, printed as JSON; nothing is written anywhere. For a
+    /// deployment that doesn't run this engine yet; one that does answers `/admin {op: "merge_advice"}`
+    AdviceMergePlan {
+        input: PathBuf,
+        /// Ask no model: the candidate pairs alone
+        #[arg(long)]
+        no_ask: bool,
     },
     /// Runs for advice to learn from: `runs load` records a file of them, scored or not, in one batch
     #[command(subcommand)]
@@ -1632,7 +1647,9 @@ fn main() -> Result<()> {
     let _ = memstore::metrics::ALLOCATED.set(jemalloc_allocated);
     #[cfg(not(feature = "dylib"))]
     heap_profile::start();
-    let cli = match front_command(Cli::parse()) {
+    let mut cli = Cli::parse();
+    serve_port(&mut cli.command)?;
+    let cli = match front_command(cli) {
         Ok(cli) => cli,
         Err(done) => return done,
     };
@@ -1689,6 +1706,45 @@ fn main() -> Result<()> {
         memstore::report::failure("exit", e);
     }
     done
+}
+
+/// `serve`'s port, from PORT, --port, or a number where a first-time user puts one: `serve --local 18999` (which
+/// --local would take as its directory) and `serve --local --background 18999` (which would be the scope; no scope
+/// is a number). Afterwards `port` is always set.
+fn serve_port(cmd: &mut Cmd) -> Result<()> {
+    let Cmd::Serve {
+        scope,
+        port,
+        port_flag,
+        local,
+        ..
+    } = cmd
+    else {
+        return Ok(());
+    };
+    let mut named = port.or(*port_flag);
+    let mut take = |n: &str| -> Result<()> {
+        let p: u16 = n.parse()?;
+        anyhow::ensure!(
+            named.is_none(),
+            "{n} is taken as the port, and a port is named already"
+        );
+        named = Some(p);
+        Ok(())
+    };
+    if let Some(dir) = local.as_deref()
+        && dir.parse::<u16>().is_ok()
+        && !std::path::Path::new(dir).is_dir()
+    {
+        take(dir)?;
+        *local = Some("~/.ampup-memory".into());
+    }
+    if scope.parse::<u16>().is_ok() {
+        take(scope)?;
+        *scope = "org".into();
+    }
+    *port = Some(named.unwrap_or(8080));
+    Ok(())
 }
 
 /// The front and its commands (`front`, `connect`, `devices`, `ca`, `personal`): a process of their own that reaches the engine
@@ -2425,7 +2481,7 @@ async fn extract(
         eprintln!(
             "{scope}'s schema on {branch} has no `extract` section, so nothing but its starter documents is extracted{}",
             if on_main {
-                " (an org's admins' set_settings {extract: true}, or AMPUP_MEMORY_EXTRACT_GOAL_BLIND=1, extracts without one)"
+                " (goal-blind extraction is off here: a person's own scope, set_settings {extract: false} or AMPUP_MEMORY_EXTRACT_GOAL_BLIND=0; =1 turns it on everywhere)"
             } else {
                 " (goal-blind extraction reads main only)"
             }
@@ -2657,6 +2713,27 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
     }
     // Commands that need no catalog.
     match &cmd {
+        Cmd::AdviceMergePlan { input, no_ask } => {
+            let sits: Vec<memstore::advice_merge::Sit> =
+                serde_json::from_slice(&std::fs::read(input)?)?;
+            let d = memstore::decide::Decider::from_env()?;
+            let cx = match no_ask {
+                true => None,
+                false => memstore::extract::Extractor::advice_from_env()?,
+            };
+            let scope = Scope::org("export")?;
+            let plan = memstore::advice_merge::plan(
+                &sits,
+                |_, _| false,
+                d.as_ref().filter(|_| !no_ask).map(|d| (d, None)),
+                cx.as_ref(),
+                &scope,
+                !no_ask,
+            )
+            .await?;
+            println!("{}", serde_json::to_string_pretty(&plan)?);
+            return Ok(());
+        }
         // Brings its own: everything under one directory.
         Cmd::Serve {
             scope,
@@ -2672,7 +2749,7 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
             return memstore::service::background(
                 &dir,
                 scope,
-                *port,
+                port.unwrap_or(8080),
                 groups.as_deref(),
                 *keyed_port,
             )
@@ -2687,7 +2764,14 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
             ..
         } => {
             let groups = groups.as_deref().map_or(vec![], memstore::split_list);
-            return serve_local(dir, *port, Scope::parse(scope)?, groups, *keyed_port).await;
+            return serve_local(
+                dir,
+                port.unwrap_or(8080),
+                Scope::parse(scope)?,
+                groups,
+                *keyed_port,
+            )
+            .await;
         }
         Cmd::Service(c) => {
             return match c {
@@ -3806,7 +3890,7 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
                 "--local is served before a catalog is opened"
             );
             memstore::server::serve_with(
-                port,
+                port.unwrap_or(8080),
                 Scope::parse(&scope)?,
                 groups,
                 memstore::server::Options {
@@ -3948,6 +4032,7 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
         | Cmd::EpisodeType(_)
         | Cmd::Telemetry(_)
         | Cmd::Deployment(_)
+        | Cmd::AdviceMergePlan { .. }
         | Cmd::Agent(_) => {
             unreachable!("handled before the catalog")
         }
@@ -4112,15 +4197,33 @@ async fn lens_run(
         })?),
     };
     let (schema, version) = team_schema(store, &org, team, schema).await?;
+    // Notes pinned to no team, routed among the org's teams with lenses as the server routes them.
+    let dir = memstore::people::directory::Directory::load(store).await?;
+    let router = lens::Router::for_org(&dir, org.org_name().unwrap_or_default())?;
+    match &router {
+        Some(r) => eprintln!("note router {}", r.version()),
+        None => eprintln!("no note router: every notes lens reads every note"),
+    }
     let mut earlier: Vec<String> = vec![];
     let mut runs = vec![];
     for l in all {
         let judged = judge.as_ref().filter(|_| judge_lens.contains(&l.id));
         let ready = lens::Ready::new(l, schema.clone(), version)?;
-        let r = lens::run(store, &org, team, &ready, &earlier, &ex, judged, &opts).await?;
+        let r = lens::run(
+            store,
+            &org,
+            team,
+            &ready,
+            &earlier,
+            &ex,
+            judged,
+            router.as_ref(),
+            &opts,
+        )
+        .await?;
         eprintln!(
             "lens {}: {} read, {} facts, {} skipped by the judge, {} unjudged, {} engine-read, {} read by an \
-             earlier lens, {} failed{}",
+             earlier lens, {} failed, notes {} routed here, {} away, {} unanswered{}",
             r.lens,
             r.read,
             r.facts,
@@ -4129,6 +4232,9 @@ async fn lens_run(
             r.engine_read,
             r.read_by_earlier_lens,
             r.failed,
+            r.routed_here,
+            r.routed_away,
+            r.unrouted,
             r.stopped
                 .as_deref()
                 .map(|w| format!("; stopped: {w}"))

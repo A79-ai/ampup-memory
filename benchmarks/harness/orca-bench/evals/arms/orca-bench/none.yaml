@@ -1,0 +1,5 @@
+name: none
+kind: none
+description: The agent with the system's source code only.
+build: null
+recorded: full755-gcp/base

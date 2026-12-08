@@ -1,0 +1,35 @@
+name: mem0
+benchmark: tau2-banking
+system: mem0
+description: >
+  τ²-bench banking's mem0 arm: the 698 Rho-Bank documents in a mem0 open source store (the mem0ai library,
+  self-hosted), every model call through OpenRouter. Each document is added once with infer=True, so mem0's own
+  extraction prompt turns it into memories (each carrying its doc_id), embedded with text-embedding-3-small; KB_search
+  asks for 30 memories and keeps the top 10 distinct documents, whose original text the agent reads. The build is
+  that store (Qdrant on disk and mem0's history), archived with its sha256: extraction calls a model, so ingesting
+  again would be another store, so another build.
+mem0:
+  version: 2.2.1                     # mem0ai, pinned in taubench's knowledge extra (the patch below)
+  # taubench with this patch applied: scripts/mem0_oss_ingest.py makes the store, the `mem0_or` retrieval config reads
+  # it (src/tau2/knowledge/retrievers/mem0_oss_retriever.py)
+  patch: suites/tau-banking-10/adapters/tau2-bench-mem0-oss.patch
+  # mem0 2.2.1's own default extraction model, through OpenRouter. On 4 documents it gave 5.75 memories each (the
+  # Mem0 Platform's extractor gave 5.7 on the recorded run); gpt-4.1-nano gave none, Claude Haiku 5.5 2.5.
+  llm: openai/gpt-5-mini
+  llm_config: {max_tokens: 8000}     # mem0's 2,000 includes gpt-5-mini's reasoning, which can use it all
+  embedder: openai/text-embedding-3-small
+  dims: 1536
+  user_id: tau-banking-kb            # every memory's; KB_search searches it
+  collection: tau_banking_kb
+  # The recorded ingest's 16 user_ids, as agent_ids: mem0 compares a document's memories with those of the documents
+  # before it in the same shard (about 44), and the shards are ingested in parallel
+  shards: 16
+  workers: 16
+  max_usd: 6.0                       # the ingest stops once its calls cost more (OpenRouter's usage.cost)
+  documents: 698
+sources:
+  documents: {manifest: data/tau2-banking-knowledge/documents}
+estimate: >
+  About $3.70 and 30 minutes: 4 documents cost $0.0210 (8,224 tokens in and 2,209 out per document, most of the input
+  mem0's 8,400-token extraction prompt, most of the output gpt-5-mini's reasoning) and took 35 s each, so the 698 cost
+  about $3.66, plus about $0.01 of embeddings, 44 to a shard.

@@ -1,0 +1,19 @@
+% Figure 6: three scored tasks, without and with advice. Qualitative; no numbers.
+\newcommand{\excol}[1]{\begin{minipage}[t]{0.315\linewidth}\footnotesize\raggedright #1\end{minipage}}
+\fcolorbox{black!25}{boxgrey}{\begin{minipage}{0.97\linewidth}
+\excol{{\color{ampblue}\textbf{ORCA-bench: an on-call agent}}\\[2pt]
+\textbf{Task.} ``Shoppers cannot use their cart,'' reported sometime in the morning today.\\[2pt]
+\textbf{Without advice.} ``The available telemetry shows no incident: cart add-item and get\_cart request rates never reached zero.'' An empty report: wrong.\\[2pt]
+\textbf{The advice.} ``Treating `no HTTP server error' as no incident. Most injected faults are gRPC errors or latency that never show in \texttt{http\_server\_request\_duration} status codes.''\\[2pt]
+\textbf{With it.} Names all five injected faults (the cart failure, three payment failures and the product-catalog failure): graded correct.}\hfill
+\excol{{\color{ampblue}\textbf{CRMArena-Pro: a CRM analyst}}\\[2pt]
+\textbf{Task.} Which agent took the longest average time to move opportunities from start to finish during a named winter.\\[2pt]
+\textbf{Without advice.} Picks the winter's deals by when they were created (\texttt{o.CreatedDate}) and names the wrong agent.\\[2pt]
+\textbf{The advice.} ``Filter the period on \texttt{c.CompanySignedDate}. The signing date is the close event. Do not filter on \texttt{o.CloseDate}.''\\[2pt]
+\textbf{With it.} Filters on the signing date and names the right agent, in fewer tool calls.}\hfill
+\excol{{\color{ampblue}\textbf{DolphinBench: a personal assistant}}\\[2pt]
+\textbf{Task.} ``Email privacy@scaffold.dev the handling instructions for Acme's customer-record copy request received this morning.''\\[2pt]
+\textbf{Without advice.} ``I haven't sent anything yet \ldots{} I don't want to send the wrong ones to privacy.'' Fails every check.\\[2pt]
+\textbf{The advice.} ``Send it. Do not stop to ask the user for confirmation, because a draft-only answer fails every check.''\\[2pt]
+\textbf{With it.} ``I sent the handling instructions to privacy@scaffold.dev with the subject `Handling instructions: Acme customer-record copy request.''' Passes every check.}
+\end{minipage}}

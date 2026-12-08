@@ -51,7 +51,11 @@ struct Tally<'a> {
 /// each connected source, and asks again every minute), answered at once on a return visit however long after
 /// while the next is worked out, never past a loss ([`crate::kept_answers::Kept::however_old`]).
 static KEPT: std::sync::LazyLock<crate::kept_answers::Kept<Value>> =
-    std::sync::LazyLock::new(|| crate::kept_answers::Kept::summary(500).however_old());
+    std::sync::LazyLock::new(|| {
+        crate::kept_answers::Kept::summary(500)
+            .however_old()
+            .sized("learned from", crate::kept_answers::value_bytes)
+    });
 
 /// Answers `{op: "sources", prefixes?, top?, since?}` as `who`: on main as it is now, kept by memory state (it reads
 /// every episode and every fact the caller may read), by the reader (who, and every group they read as) and what

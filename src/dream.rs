@@ -74,7 +74,9 @@
 //! It picks up where the last pass left off. A thing is weighed in parts: one, all its facts, when they fit a page;
 //! else a predicate at a time, a predicate longer than a page in overlapping pages. Each pass records, per audience,
 //! the parts and names it weighed and the newest commit it saw (`dream/weighed/<audience>/<when>`, hashes only), and
-//! a part is weighed again only once a fact newer than that is committed to it. What a pass leaves (the budget ran
+//! a part is weighed again only once a fact newer than that is committed to it. At its end a pass folds those, per
+//! audience, into one record (`dream/weighed/all/<audience>`, [`WEIGHED_ALL`]), so the next reads one record per
+//! audience and only the batches after it, not every batch ever written. What a pass leaves (the budget ran
 //! out, a call failed, more pages of a thing than one pass weighs) stays new, and the least recently weighed goes
 //! first: what was never weighed, then the oldest. A share of every pass's calls is kept for names
 //! (`AMPUP_MEMORY_DREAM_NAMES`), so aliases are reached whatever the backlog of things.
@@ -82,7 +84,9 @@
 //! It commits as it goes. A pass commits its decisions in batches ([`Budget::commit_every`] decisions, or
 //! [`Budget::commit_secs`] since the last batch), each with the record of the parts and names it weighed to reach
 //! them, and only those: a pass cut off midway (a deploy replacing its pod, the nightly window's timeout) keeps every
-//! batch committed before, and the next pass goes on after them, weighing nothing twice.
+//! batch committed before, and the next pass goes on after them, weighing nothing twice. What must hold from one
+//! pass to the next is read from the records that stand, not kept in memory ([`prior`]): no fact is ended twice, no
+//! pair linked twice, and a thing's endings stay within [`ENDS_PER_THING`] a day however often passes run.
 //!
 //! Gated, capped and undoable. The server runs a pass per scope a night, in the nightly maintenance window (once none
 //! has run since the window last opened, [`Gate::since`]: the clock, not the last pass, so it never drifts out; the
@@ -131,6 +135,11 @@ pub const ALIASES: &str = "dream/alias/";
 /// Where a pass records what it weighed for one audience, `dream/weighed/<audience>/<when>`: hashes of the parts of
 /// things and of the names it weighed, the newest commit it saw, and the pass. Not a decision: nothing rests on it.
 pub const WEIGHED: &str = "dream/weighed/";
+/// Where a pass folds what its batches and earlier passes recorded as weighed for one audience,
+/// `dream/weighed/all/<audience>` (no audience is named `all`: each is `*` or has a `:`): every hash weighed and the
+/// newest commit seen when it was, and the newest batch (`dream/weighed/<audience>/<when>`) folded in. Each version
+/// replaces the one before, so a pass reads one record per audience, and only the batches after it.
+pub const WEIGHED_ALL: &str = "dream/weighed/all/";
 /// The ACL of a weighed record: an entry no reader holds (no sign-in names an address under `.invalid`), so only the
 /// dreamer reads it, from storage. Its hashes are of keys a reader could guess (`contact:jane@acme.com`): one
 /// readable by the audience would let them confirm that a person was in memory after their facts were forgotten.
@@ -168,6 +177,9 @@ const PAGES_PER_THING: usize = 4;
 /// Most facts of one thing one pass ends: a text that talks the model into ending more is more likely an attack. A
 /// thing that hit it is weighed again by the next pass.
 const ENDS_PER_THING: usize = 3;
+/// Over this long: the endings a thing's earlier passes made count against [`ENDS_PER_THING`] as long as their records
+/// stand, so passes run often end no more than one a night did.
+const ENDS_WINDOW: Duration = Duration::from_secs(86_400);
 /// Names one call weighs at most, names in one cluster, and facts shown per name.
 const NAMES_PER_CALL: usize = 40;
 const CLUSTER: usize = 12;
@@ -614,6 +626,8 @@ struct View {
     vis: Arc<Vis>,
     /// Each committed, unretracted episode: its source, when it occurred, and the document it is a version of.
     eps: HashMap<String, (String, i64, Option<String>)>,
+    /// The commits of every row of a pass's endings' records ([`ENDS`]): when each ending was decided.
+    ends: Vec<(String, String)>,
     /// Every committed fact not retracted by id, with its commit: each shared with the store's decoded rows
     /// ([`Store::fact_rows`]), not a copy.
     facts: Vec<crate::DecodedFact>,
@@ -630,6 +644,7 @@ async fn view(store: &Store, scope: &Scope) -> Result<View> {
         store.side_rows_now(&ns, FACTS)
     )?;
     let mut out: HashMap<String, (String, i64, Option<String>)> = HashMap::new();
+    let mut ends: Vec<(String, String)> = vec![];
     for b in eps.iter() {
         let (commit, id, source) = (
             strings(b, "commit_id"),
@@ -645,6 +660,10 @@ async fn view(store: &Store, scope: &Scope) -> Result<View> {
                 out.entry(id[i].clone()).or_insert_with(|| {
                     (source[i].clone(), at[i].unwrap_or_default(), doc[i].clone())
                 });
+                if pass_actor(&source[i]) && doc[i].as_deref().is_some_and(|d| d.starts_with(ENDS))
+                {
+                    ends.push((id[i].clone(), commit[i].clone()));
+                }
             }
         }
     }
@@ -660,6 +679,7 @@ async fn view(store: &Store, scope: &Scope) -> Result<View> {
     Ok(View {
         vis,
         eps: out,
+        ends,
         facts,
     })
 }
@@ -823,7 +843,7 @@ pub async fn last_run(
         .filter(|e| {
             e.document
                 .as_deref()
-                .is_some_and(|d| d.starts_with(WEIGHED))
+                .is_some_and(|d| d.starts_with(WEIGHED) && !d.starts_with(WEIGHED_ALL))
         })
         .max_by_key(|e| e.recorded_at.unwrap_or_default());
     let pass = match newest {
@@ -1246,10 +1266,19 @@ struct Writes<'a> {
     weighed: BTreeMap<String, (BTreeSet<String>, BTreeSet<String>)>,
     /// Every part and name this pass recorded as weighed (audience entry, names or parts, hash): each once.
     recorded: HashSet<(String, bool, String)>,
-    /// Facts this pass ended, and those it linked as a duplicate, in any audience: each once a pass.
+    /// What earlier passes recorded as weighed, and per audience entry the newest batch this pass committed: what
+    /// the pass's fold takes in ([`Writes::fold`]).
+    marks: &'a Marks,
+    batched: HashMap<String, i64>,
+    /// Facts ended, by this pass or by an earlier one whose record stands, in any audience: none is ended twice, nor
+    /// ends another. And those this pass linked as a duplicate: each once a pass.
     ended: HashSet<String>,
     dups: HashSet<String>,
-    /// Facts ended per thing this pass, against [`ENDS_PER_THING`].
+    /// The pairs of facts linked as one, by this pass or an earlier one whose record stands, both ways round: none
+    /// linked twice, as another audience's link would.
+    pairs: HashSet<(String, String)>,
+    /// Facts ended per thing, by this pass and by earlier ones within [`ENDS_WINDOW`] whose records stand, against
+    /// [`ENDS_PER_THING`].
     ends_of: HashMap<String, usize>,
     /// When this pass began: every record it writes names it, so a pass's decisions read together.
     pass: i64,
@@ -1359,6 +1388,7 @@ impl Writes<'_> {
             }
             weighed += parts.len() + names.len();
             let when = now_micros();
+            self.batched.insert(entry.clone(), when);
             let body = json!({"dream": self.reader, "kind": "weighed", "audience": entry, "seen": self.seen,
                               "at": when, "pass": self.pass, "parts": parts, "names": names});
             let mut e = Episode::sourced(self.actor, body.to_string().as_bytes(), &[WEIGHED_ACL])
@@ -1404,31 +1434,196 @@ impl Writes<'_> {
         self.told = report.decisions.len();
         Ok(())
     }
+
+    /// Fold, per audience, what its batches recorded as weighed (this pass's, and those an earlier pass cut off
+    /// midway left past the last fold, or every one written before folds were) into a new version of its one record
+    /// ([`WEIGHED_ALL`]): what the last fold held and those batches, hashes grouped by the newest commit seen when
+    /// they were weighed. The next pass reads that record and only batches after it. Once the pass's last batch is
+    /// committed; a pass cut off before it folds nothing, and the next folds its batches.
+    async fn fold(&mut self) -> Result<()> {
+        if self.dry_run {
+            return Ok(());
+        }
+        let mut entries: BTreeSet<&str> = self.batched.keys().map(String::as_str).collect();
+        entries.extend(self.marks.unfolded.keys().map(String::as_str));
+        let started = Instant::now();
+        let mut records = vec![];
+        let mut held = 0;
+        for entry in entries {
+            let upto = [self.batched.get(entry), self.marks.unfolded.get(entry)]
+                .into_iter()
+                .flatten()
+                .max()
+                .copied()
+                .unwrap_or_default();
+            let mut body = json!({"dream": self.reader, "kind": "weighed_all", "audience": entry,
+                                  "seen": self.seen, "at": now_micros(), "pass": self.pass, "upto": upto});
+            for (field, names) in [("parts", false), ("names", true)] {
+                let earlier = if names {
+                    &self.marks.names
+                } else {
+                    &self.marks.parts
+                };
+                let mut all: HashMap<u64, i64> = earlier.get(entry).cloned().unwrap_or_default();
+                for (e, n, h) in &self.recorded {
+                    if e == entry
+                        && *n == names
+                        && let Some(h) = bits(h)
+                    {
+                        let at = all.entry(h).or_insert(self.seen);
+                        *at = (*at).max(self.seen);
+                    }
+                }
+                held += all.len();
+                let mut by: BTreeMap<i64, Vec<String>> = BTreeMap::new();
+                for (h, seen) in all {
+                    by.entry(seen).or_default().push(format!("{h:016x}"));
+                }
+                body[field] = json!(
+                    by.into_iter()
+                        .map(|(seen, mut hs)| {
+                            hs.sort();
+                            (seen.to_string(), Value::from(hs))
+                        })
+                        .collect::<serde_json::Map<String, Value>>()
+                );
+            }
+            let mut e = Episode::sourced(self.actor, body.to_string().as_bytes(), &[WEIGHED_ACL])
+                .without_text_index()
+                .version_of(&format!("{WEIGHED_ALL}{entry}"));
+            // The newest batch it covers, which grows with every pass that weighs anything: a pass reads the fold
+            // with the latest, never an older version two passes that saw the same commit would tie with.
+            e.occurred_at = upto;
+            records.push(e);
+        }
+        if records.is_empty() {
+            return Ok(());
+        }
+        let n = records.len();
+        self.store
+            .commit_derived(self.scope, self.actor, &records, &[], &[], &[])
+            .await?;
+        eprintln!(
+            "dream {}: folded what {n} audiences weighed into a record each ({held} parts and names, {} ms)",
+            self.scope,
+            started.elapsed().as_millis()
+        );
+        Ok(())
+    }
 }
 
-/// What earlier passes of this dreamer weighed, per audience entry and hash: the newest commit it had seen then.
+/// What earlier passes of this dreamer weighed, per audience entry and hash ([`hash`]'s 64 bits): the newest commit
+/// it had seen then.
 #[derive(Default)]
 struct Marks {
-    parts: HashMap<(String, String), i64>,
-    names: HashMap<(String, String), i64>,
+    parts: HashMap<String, HashMap<u64, i64>>,
+    names: HashMap<String, HashMap<u64, i64>>,
+    /// Per audience entry: the newest batch its fold holds ([`WEIGHED_ALL`]), and the newest batch read past it, which
+    /// the next fold takes in.
+    folded: HashMap<String, i64>,
+    unfolded: HashMap<String, i64>,
+    /// The weighed records read: one fold per audience, and the batches past it.
+    read: usize,
 }
 
-/// The weighed records of this dreamer ([`WEIGHED`]), read back.
+/// A part's or a name's hash as 64 bits: what [`Marks`] holds, a quarter of the hex string's size.
+fn bits(h: &str) -> Option<u64> {
+    u64::from_str_radix(h, 16).ok()
+}
+
+impl Marks {
+    fn get(&self, names: bool, entry: &str, h: &str) -> Option<i64> {
+        let m = if names { &self.names } else { &self.parts };
+        m.get(entry)?.get(&bits(h)?).copied()
+    }
+
+    fn put(&mut self, names: bool, entry: &str, h: &str, seen: i64) {
+        let Some(h) = bits(h) else {
+            return;
+        };
+        let m = if names {
+            &mut self.names
+        } else {
+            &mut self.parts
+        };
+        let at = m
+            .entry(entry.to_string())
+            .or_default()
+            .entry(h)
+            .or_insert(seen);
+        *at = (*at).max(seen);
+    }
+}
+
+/// The weighed records of this dreamer, read back: per audience its fold ([`WEIGHED_ALL`]), the newest version, and
+/// the batches (`dream/weighed/<audience>/<when>`) committed after the newest it holds: a pass's batches until a fold
+/// takes them in (a pass cut off midway folds none), and, until the first fold, every batch written before folds were.
 async fn marks(store: &Store, scope: &Scope, actor: &str, v: &View) -> Result<Marks> {
-    let ids: Vec<String> = v
-        .eps
-        .iter()
-        .filter(|(id, (source, _, doc))| {
-            source == actor
-                && doc.as_deref().is_some_and(|d| d.starts_with(WEIGHED))
-                && v.vis
-                    .acls
-                    .get(*id)
-                    .is_some_and(|acl| acl.iter().any(|a| a != FORGOTTEN))
-        })
-        .map(|(id, _)| id.clone())
-        .collect();
+    let live = |id: &str| {
+        v.vis
+            .acls
+            .get(id)
+            .is_some_and(|acl| acl.iter().any(|a| a != FORGOTTEN))
+    };
+    let mut folds: HashMap<&str, (i64, &str)> = HashMap::new();
+    let mut batches: Vec<(&str, i64, &str)> = vec![];
+    for (id, (source, at, doc)) in &v.eps {
+        let Some(d) = doc.as_deref().filter(|d| d.starts_with(WEIGHED)) else {
+            continue;
+        };
+        if source != actor || !live(id) {
+            continue;
+        }
+        if let Some(entry) = d.strip_prefix(WEIGHED_ALL) {
+            let f = folds.entry(entry).or_insert((*at, id));
+            if *at > f.0 {
+                *f = (*at, id);
+            }
+        } else if let Some((entry, when)) = d[WEIGHED.len()..].rsplit_once('/')
+            && let Ok(when) = when.parse::<i64>()
+        {
+            batches.push((entry, when, id));
+        }
+    }
     let mut m = Marks::default();
+    let ids: Vec<String> = folds.values().map(|(_, id)| id.to_string()).collect();
+    if !ids.is_empty() {
+        for body in store.episode_bodies(scope, ids).await?.values() {
+            let Ok(b) = serde_json::from_slice::<Value>(body) else {
+                continue;
+            };
+            let Some(entry) = b["audience"].as_str() else {
+                continue;
+            };
+            m.read += 1;
+            m.folded
+                .insert(entry.to_string(), b["upto"].as_i64().unwrap_or_default());
+            for (field, names) in [("parts", false), ("names", true)] {
+                for (seen, hs) in b[field].as_object().into_iter().flatten() {
+                    let Ok(seen) = seen.parse::<i64>() else {
+                        continue;
+                    };
+                    for h in hs
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(Value::as_str)
+                    {
+                        m.put(names, entry, h, seen);
+                    }
+                }
+            }
+        }
+    }
+    let mut ids: Vec<String> = vec![];
+    for (entry, when, id) in batches {
+        if m.folded.get(entry).is_some_and(|upto| when <= *upto) {
+            continue;
+        }
+        let u = m.unfolded.entry(entry.to_string()).or_insert(when);
+        *u = (*u).max(when);
+        ids.push(id.to_string());
+    }
     if ids.is_empty() {
         return Ok(m);
     }
@@ -1439,17 +1634,15 @@ async fn marks(store: &Store, scope: &Scope, actor: &str, v: &View) -> Result<Ma
         let (Some(entry), Some(seen)) = (b["audience"].as_str(), b["seen"].as_i64()) else {
             continue;
         };
-        for (field, into) in [("parts", &mut m.parts), ("names", &mut m.names)] {
+        m.read += 1;
+        for (field, names) in [("parts", false), ("names", true)] {
             for h in b[field]
                 .as_array()
                 .into_iter()
                 .flatten()
                 .filter_map(Value::as_str)
             {
-                let at = into
-                    .entry((entry.to_string(), h.to_string()))
-                    .or_insert(seen);
-                *at = (*at).max(seen);
+                m.put(names, entry, h, seen);
             }
         }
     }
@@ -1628,6 +1821,78 @@ async fn run_locked(
     result
 }
 
+/// What earlier passes decided that must hold however often passes run, from their records as they stand (one
+/// released, given to no one, no longer does), by key and the ledger alone, no body read: the facts they ended
+/// (waiting for a person or not), the pairs they linked (both ways round), and per thing the endings decided within
+/// [`ENDS_WINDOW`] of `now`. In memory a pass's brakes ([`Writes`]) held for that pass alone: passes a few minutes
+/// apart would each end a thing's [`ENDS_PER_THING`] and end again what one left waiting.
+#[allow(clippy::type_complexity)]
+fn prior(
+    v: &View,
+    committed_at: &HashMap<&str, i64>,
+    now: i64,
+) -> (
+    HashSet<String>,
+    HashSet<(String, String)>,
+    HashMap<String, usize>,
+) {
+    let stands = |id: &str| {
+        v.vis
+            .acls
+            .get(id)
+            .is_some_and(|acl| !acl.iter().all(|a| a == FORGOTTEN))
+    };
+    let mut ended = HashSet::new();
+    let mut pairs = HashSet::new();
+    for (id, (source, _, doc)) in &v.eps {
+        let Some(key) = doc.as_deref() else {
+            continue;
+        };
+        if !pass_actor(source) || !stands(id) {
+            continue;
+        }
+        if let Some((old, _)) = key.strip_prefix(ENDS).and_then(|r| r.split_once('/')) {
+            ended.insert(old.to_string());
+        } else if let Some((a, b)) = key.strip_prefix(DREAM_SAME).and_then(|r| r.split_once('/')) {
+            pairs.insert((a.to_string(), b.to_string()));
+            pairs.insert((b.to_string(), a.to_string()));
+        }
+    }
+    // When each ending was decided: its record's first commit.
+    let mut decided: HashMap<&str, i64> = HashMap::new();
+    for (id, commit) in &v.ends {
+        if let Some(t) = committed_at.get(commit.as_str()) {
+            let d = decided.entry(id.as_str()).or_insert(*t);
+            *d = (*d).min(*t);
+        }
+    }
+    let since = now - ENDS_WINDOW.as_micros() as i64;
+    let mut recent: HashMap<&str, usize> = HashMap::new();
+    for (id, t) in decided {
+        if t < since || !stands(id) {
+            continue;
+        }
+        let old = v
+            .eps
+            .get(id)
+            .and_then(|(_, _, d)| d.as_deref()?.strip_prefix(ENDS)?.split_once('/'))
+            .map(|(old, _)| old);
+        if let Some(old) = old {
+            *recent.entry(old).or_default() += 1;
+        }
+    }
+    let mut ends_of: HashMap<String, usize> = HashMap::new();
+    for (_, f) in &v.facts {
+        if recent.is_empty() {
+            break;
+        }
+        if let Some(n) = recent.remove(f.fact_id.as_str()) {
+            *ends_of.entry(thing(&f.entity)).or_default() += n;
+        }
+    }
+    (ended, pairs, ends_of)
+}
+
 async fn run_inner(
     store: &Store,
     scope: &Scope,
@@ -1691,7 +1956,14 @@ async fn run_inner(
         return Ok(report);
     }
     let ledger = store.ledger_rows(scope).await?;
+    let read = Instant::now();
     let marks = marks(store, scope, &actor, &v).await?;
+    eprintln!(
+        "dream {scope}: what earlier passes weighed read from {} records, {} of them folds ({} ms)",
+        marks.read,
+        marks.folded.len(),
+        read.elapsed().as_millis()
+    );
     let committed_at: HashMap<&str, i64> =
         ledger.iter().map(|(c, _, _, t)| (c.as_str(), *t)).collect();
     // When each fact was committed (its newest commit). A fact committed after a part was last weighed is new to it.
@@ -1846,6 +2118,7 @@ async fn run_inner(
         return Ok(report);
     }
 
+    let (ended, pairs, ends_of) = prior(&v, &committed_at, now);
     let mut writes = Writes {
         store,
         scope,
@@ -1863,9 +2136,12 @@ async fn run_inner(
         closures: vec![],
         weighed: BTreeMap::new(),
         recorded: HashSet::new(),
-        ended: HashSet::new(),
+        marks: &marks,
+        batched: HashMap::new(),
+        ended,
         dups: HashSet::new(),
-        ends_of: HashMap::new(),
+        pairs,
+        ends_of,
         pass: now,
         blocked: blocked(store, scope, &v).await?,
         reasons: vec![],
@@ -1891,8 +2167,12 @@ async fn run_inner(
         let left = budget.calls.saturating_sub(report.calls - start);
         run_names(&cx, clusters, left, &mut writes, &mut report).await?;
     }
-    // What the batches before left.
+    // What the batches before left, then what every batch recorded as weighed, folded.
     writes.commit(&mut report).await?;
+    // Everything is committed by now: a fold that fails leaves the batches it would have folded to the next pass.
+    if let Err(e) = writes.fold().await {
+        eprintln!("dream {scope}: folding what was weighed failed (the next pass folds it): {e:#}");
+    }
     if !dry_run && report.commits > 0 {
         knowing(scope, &actor, |k| {
             k.passed = k.passed.max(Some(now_micros()));
@@ -2172,12 +2452,7 @@ impl Audience<'_> {
 
     /// When a part or a name of this audience was last weighed (the newest commit that pass saw), if ever.
     fn weighed(&self, names: bool, h: &str) -> Option<i64> {
-        let m = if names {
-            &self.marks.names
-        } else {
-            &self.marks.parts
-        };
-        m.get(&(self.entry.to_string(), h.to_string())).copied()
+        self.marks.get(names, self.entry, h)
     }
 
     /// Whether a fact was committed after `mark` (or there is none).
@@ -2202,12 +2477,9 @@ impl Audience<'_> {
             .max()
             .copied()
             .unwrap_or_default();
-        parts.iter().all(|h| {
-            self.marks
-                .parts
-                .get(&("*".to_string(), h.clone()))
-                .is_some_and(|m| *m >= newest)
-        })
+        parts
+            .iter()
+            .all(|h| self.marks.get(false, "*", h).is_some_and(|m| m >= newest))
     }
 
     /// A fact whose value names another thing: a `ref` predicate, or a value that is the id of a thing the scope
@@ -2789,7 +3061,21 @@ async fn run_sweep<'a>(
             {
                 continue;
             }
+            // Linked before, for another audience or waiting for a person.
+            if writes
+                .pairs
+                .contains(&(keep.fact_id.to_string(), dup.fact_id.to_string()))
+            {
+                report.refuse("same.linked", 1);
+                continue;
+            }
             writes.dups.insert(dup.fact_id.clone());
+            writes
+                .pairs
+                .insert((keep.fact_id.to_string(), dup.fact_id.to_string()));
+            writes
+                .pairs
+                .insert((dup.fact_id.to_string(), keep.fact_id.to_string()));
             let unsure = s["unsure"] == true;
             let body = json!({"dream": cx.reader, "kind": "same", "audience": cx.entry,
                               "keep": keep.fact_id, "dup": dup.fact_id, "at": now_micros()});

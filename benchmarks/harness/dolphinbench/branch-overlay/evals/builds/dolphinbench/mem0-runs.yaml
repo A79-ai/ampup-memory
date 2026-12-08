@@ -1,0 +1,51 @@
+name: mem0-runs
+benchmark: dolphinbench
+system: mem0-platform
+description: >
+  DolphinBench's mem0 baseline, `openviking-runs` with mem0 in OpenViking's place: the same documents in the Mem0
+  Platform (api.mem0.ai, hosted). The history is the files of the `openviking` build's pinned archive, each one document
+  named by its path under viking://resources (1,570 passages of the 162 month files; one over 8,000 characters goes in
+  in parts), in dolphinbench-<persona>. The runs are the same 180 graded practice runs `openviking-runs` holds
+  (results/dolphinbench/climb-r4/advice/runs/pooled.jsonl: 20 climb-train tests x 3 runs a persona), each written up as
+  an episode by Claude Opus 5.5, memstore's learner, as OpenViking's summaries of them were, in
+  dolphinbench-runs-<persona>. mem0's own extraction (infer=True) made the memories, each carrying the document it came
+  from. A collection is spread over mem0 user ids of about 20 inputs each, bench-mem0-<collection>-s<NN>, because the
+  Platform adds one user id's documents one at a time; mem0 merges memories within a user id only. It stores and
+  retrieves; nothing is learned from the runs' outcomes. No scored test is a practice test.
+mem0_platform:
+  api: https://api.mem0.ai
+  # The ingest's folder (the published run kept it outside the repo; here under AMPUP_BENCH_HOME). Its docs.jsonl.gz is what
+  # read_memory prints and names each document's user id; summary.json and memories.jsonl.gz are what `export` read back.
+  dir: ${AMPUP_BENCH_HOME}/mem0-work/dolphinbench
+  docs_sha256: 053ec0564883af0f6a6344c55a22f4b4862b1fdb1de8369b0af27b1e4e48291f   # docs.jsonl.gz (docs.json)
+  docs: {dolphinbench-alex: 516, dolphinbench-morgan: 538, dolphinbench-riley: 516,
+         dolphinbench-runs-alex: 60, dolphinbench-runs-morgan: 60, dolphinbench-runs-riley: 60}
+  shards: {dolphinbench-alex: 26, dolphinbench-morgan: 27, dolphinbench-riley: 26,
+           dolphinbench-runs-alex: 3, dolphinbench-runs-morgan: 3, dolphinbench-runs-riley: 3}
+  # TO FILL once `mem0_ingest.py export` has run: each collection's memories (summary.json's `memories`, per user id,
+  # summed over the collection's `user_ids`) and summary.json's `memories_sha256`. Until then `python -m evals build`
+  # refuses to record the build and the arm runs only --allow-unpinned (its counts checked against summary.json, if any).
+  memories: {dolphinbench-alex: 5503, dolphinbench-morgan: 6044, dolphinbench-riley: 5967,
+             dolphinbench-runs-alex: 533, dolphinbench-runs-morgan: 426, dolphinbench-runs-riley: 631}
+  memories_sha256: 959deca4a3940ff9ed657884bf27dfc5ccf479d59246df5128f7b77681ca2dbf
+  extraction: {infer: true, version: v2, part_chars: 8000, inputs_per_user_id: 20}   # mem0's own model, on the Platform
+  # evals/mem0_platform.py: memories asked for, score cutoff, documents named, summary characters
+  search: {memories: 30, threshold: 0.0, documents: 10, summary_chars: 300}
+  episodes: {model: anthropic/claude-opus-5.5, via: "claude -p (evals/claude_shim.py)", n: 180,
+             effort: null}   # TO FILL: the shim's effort (its default, medium, unless `episodes --effort` said)
+  base: {spec: dolphinbench/openviking, sha256: 5683bb36fb81c8e488ba3a9a71b592bd03531df9eee4c5962dd6d15c0452c7b7}
+  # the runs as OpenViking's ingest read them, made from pooled.jsonl (ov-work, under AMPUP_BENCH_HOME)
+  records: {file: ${AMPUP_BENCH_HOME}/ov-work/dolphinbench-learned-in/records.jsonl, n: 180,
+            sha256: 7ea8d3a15f75042f95a6716dc184d678f7a95451a6c14315397caf6df017a6d0}
+sources:
+  runs: {manifest: results/dolphinbench/climb-r4/advice/runs/pooled.jsonl}
+cost:   # making the store, once, outside `evals build`; recording it calls no model, and nothing goes through OpenRouter
+  calls_models: true
+  usd: null
+  episodes: "TO FILL from summary.json `episodes`: Opus 5.5 through claude -p on the subscription, tokens in and out"
+  extraction: "mem0's own model and embeddings on the Mem0 Platform, billed to its plan; not metered here"
+made_with: >
+  2026-11-06: evals/builds/mem0_ingest.py docs --base <dolphinbench/openviking archive> --base-collections
+  dolphinbench-alex,dolphinbench-morgan,dolphinbench-riley --records <records.jsonl> --collection-prefix
+  dolphinbench-runs --collection-field fold; then episodes (Opus 5.5 through evals/claude_shim.py), add and export.
+  TO FILL: times and the export's date.

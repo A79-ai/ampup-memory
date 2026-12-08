@@ -1,0 +1,200 @@
+diff --git a/data/tau2/domains/banking_knowledge/prompts/classic_rag_openviking_no_grep.md b/data/tau2/domains/banking_knowledge/prompts/classic_rag_openviking_no_grep.md
+new file mode 100644
+index 0000000..96504e8
+--- /dev/null
++++ b/data/tau2/domains/banking_knowledge/prompts/classic_rag_openviking_no_grep.md
+@@ -0,0 +1,5 @@
++{{component:policy_header}}
++
++**Search the knowledge base** for relevant information when appropriate using the provided `KB_search` tool (uses OpenViking semantic search).
++
++{{component:additional_instructions}}
+diff --git a/scripts/openviking_ingest.py b/scripts/openviking_ingest.py
+new file mode 100644
+index 0000000..6c319b2
+--- /dev/null
++++ b/scripts/openviking_ingest.py
+@@ -0,0 +1,29 @@
++"""Import the banking_knowledge KB into a running OpenViking server: one file per doc.
++
++Usage: uv run python scripts/openviking_ingest.py
++Needs the `ov` CLI configured for the server (~/.openviking/ovcli.conf). Writes each
++doc as `<doc_id>.md` ("# <title>\n\n<content>", the same text zep_ingest.py sends),
++imports the folder to OPENVIKING_KB_URI, and blocks until processing finishes.
++"""
++
++import glob
++import json
++import os
++import subprocess
++import tempfile
++
++KB_URI = os.environ.get("OPENVIKING_KB_URI", "viking://resources/tau-banking-kb")
++DOCS = "data/tau2/domains/banking_knowledge/documents/*.json"
++
++with tempfile.TemporaryDirectory() as tmp:
++    src = os.path.join(tmp, "tau-banking-kb")
++    os.makedirs(src)
++    docs = [json.load(open(f)) for f in sorted(glob.glob(DOCS))]
++    for d in docs:
++        with open(os.path.join(src, f"{d['id']}.md"), "w") as fh:
++            fh.write(f"# {d['title']}\n\n{d['content']}\n")
++    print(f"importing {len(docs)} docs to {KB_URI}")
++    subprocess.run(
++        ["ov", "add-resource", src, "--to", KB_URI, "--include", "*.md", "--wait", "--timeout", "7200"],
++        check=True,
++    )
+diff --git a/src/tau2/domains/banking_knowledge/retrieval.py b/src/tau2/domains/banking_knowledge/retrieval.py
+index 60b2cd4..0511f52 100644
+--- a/src/tau2/domains/banking_knowledge/retrieval.py
++++ b/src/tau2/domains/banking_knowledge/retrieval.py
+@@ -298,7 +298,7 @@ PromptBuilder = Callable[[Path, KnowledgeBase, Optional["Task"]], str]
+ class PipelineSpec:
+     """Specification for a KB_search pipeline."""
+ 
+-    type: Literal["embedding", "bm25", "zep"]
++    type: Literal["embedding", "bm25", "zep", "openviking"]
+     embedder_type: Optional[str] = None  # e.g. "openrouter"
+     embedder_model: Optional[str] = None  # e.g. "qwen3-embedding-8b"
+     top_k: int = 10
+@@ -580,6 +580,13 @@ RETRIEVAL_VARIANTS: Dict[str, RetrievalVariant] = {
+         kb_search=PipelineSpec(type="zep"),
+         supports_top_k=True,
+     ),
++    "openviking": RetrievalVariant(
++        name="openviking",
++        prompt_template=PROMPTS_DIR / "classic_rag_openviking_no_grep.md",
++        build_prompt=standard_prompt,
++        kb_search=PipelineSpec(type="openviking"),
++        supports_top_k=True,
++    ),
+     "grep_only": RetrievalVariant(
+         name="grep_only",
+         prompt_template=PROMPTS_DIR / "grep_only.md",
+@@ -736,6 +743,19 @@ def _create_kb_pipeline(
+         )
+         pipeline.index_documents(get_or_create_docs(knowledge_base))
+         return pipeline
++    elif spec.type == "openviking":
++        from tau2.knowledge.pipeline import RetrievalPipeline
++
++        pipeline = RetrievalPipeline(
++            {
++                "document_preprocessors": [],
++                "input_preprocessors": [],
++                "retriever": {"type": "openviking", "params": {"top_k": spec.top_k}},
++                "postprocessors": postprocessors or [],
++            }
++        )
++        pipeline.index_documents(get_or_create_docs(knowledge_base))
++        return pipeline
+     else:
+         raise ValueError(f"Unknown pipeline type: {spec.type!r}")
+ 
+diff --git a/src/tau2/knowledge/retrievers/__init__.py b/src/tau2/knowledge/retrievers/__init__.py
+index 9a3d4d8..f5950e8 100644
+--- a/src/tau2/knowledge/retrievers/__init__.py
++++ b/src/tau2/knowledge/retrievers/__init__.py
+@@ -2,6 +2,7 @@ from tau2.knowledge.retrievers.base import BaseRetriever
+ from tau2.knowledge.retrievers.bm25_retriever import BM25Retriever
+ from tau2.knowledge.retrievers.cosine_retriever import CosineRetriever
+ from tau2.knowledge.retrievers.grep_retriever import GrepRetriever
++from tau2.knowledge.retrievers.openviking_retriever import OpenVikingRetriever
+ from tau2.knowledge.retrievers.zep_retriever import ZepRetriever
+ 
+ __all__ = [
+@@ -9,5 +10,6 @@ __all__ = [
+     "BM25Retriever",
+     "CosineRetriever",
+     "GrepRetriever",
++    "OpenVikingRetriever",
+     "ZepRetriever",
+ ]
+diff --git a/src/tau2/knowledge/retrievers/openviking_retriever.py b/src/tau2/knowledge/retrievers/openviking_retriever.py
+new file mode 100644
+index 0000000..581184b
+--- /dev/null
++++ b/src/tau2/knowledge/retrievers/openviking_retriever.py
+@@ -0,0 +1,82 @@
++import hashlib
++import os
++import re
++from typing import Any, Dict, List, Optional, Tuple
++
++import httpx
++
++from tau2.knowledge.registry import register_retriever
++from tau2.knowledge.retrievers.base import BaseRetriever
++
++OPENVIKING_URL = os.environ.get("OPENVIKING_URL", "http://127.0.0.1:1933").rstrip("/")
++OPENVIKING_KB_URI = os.environ.get("OPENVIKING_KB_URI", "viking://resources/tau-banking-kb")
++
++
++def openviking_dir_name(doc_id: str, max_length: int = 50) -> str:
++    """The folder name OpenViking gives `<doc_id>.md` on import (ASCII ids only).
++
++    It drops characters other than letters, digits, `_`, `.`, `-` and whitespace,
++    turns whitespace into `_`, trims `.`/`_` from the ends, and shortens names over
++    `max_length` to their first `max_length - 9` characters plus `_` and the first
++    8 hex digits of sha256(doc_id).
++    """
++    name = re.sub(r"[^A-Za-z0-9_.\-\s]", "", doc_id)
++    name = re.sub(r"\s+", "_", name).strip("._")
++    if len(name) > max_length:
++        digest = hashlib.sha256(doc_id.encode()).hexdigest()[:8]
++        name = f"{name[: max_length - 9]}_{digest}"
++    return name
++
++
++@register_retriever("openviking")
++class OpenVikingRetriever(BaseRetriever):
++    """Ranks KB docs with OpenViking `find` (semantic search) over the imported KB.
++
++    Each doc is imported as `<doc_id>.md`, which OpenViking stores under its own
++    folder, so every hit maps back to one doc_id. `find` can return a doc's folder
++    and its file separately, so it over-fetches and keeps the first `top_k`
++    distinct docs. The pipeline returns the raw doc text, not OpenViking's
++    summaries. Ingest with scripts/openviking_ingest.py first.
++    """
++
++    def __init__(self, query_key: str = "query", top_k: int = 10, **kwargs):
++        super().__init__(query_key=query_key, top_k=top_k, **kwargs)
++        self.query_key = query_key
++        self.top_k = top_k
++        self.client = httpx.Client(base_url=OPENVIKING_URL, timeout=60.0)
++        self._dir_to_doc: Optional[Dict[str, str]] = None
++
++    def _doc_for_uri(self, uri: str, state: Dict[str, Any]) -> Optional[str]:
++        if self._dir_to_doc is None:
++            self._dir_to_doc = {
++                openviking_dir_name(doc_id): doc_id for doc_id in state["doc_content_map"]
++            }
++        prefix = OPENVIKING_KB_URI.rstrip("/") + "/"
++        if not uri.startswith(prefix):
++            return None
++        return self._dir_to_doc.get(uri[len(prefix) :].split("/", 1)[0])
++
++    def retrieve(
++        self, input_data: Dict[str, Any], state: Dict[str, Any]
++    ) -> List[Tuple[str, float]]:
++        query = input_data.get(self.query_key)
++        if not query or not query.strip():
++            return []
++        res = self.client.post(
++            "/api/v1/search/find",
++            json={
++                "query": query,
++                "target_uri": OPENVIKING_KB_URI,
++                "limit": self.top_k * 3,
++            },
++        )
++        res.raise_for_status()
++        out, seen = [], set()
++        for hit in res.json()["result"].get("resources") or []:
++            doc_id = self._doc_for_uri(hit.get("uri", ""), state)
++            if doc_id and doc_id not in seen:
++                seen.add(doc_id)
++                out.append((doc_id, float(hit.get("score") or 0.0)))
++            if len(out) == self.top_k:
++                break
++        return out

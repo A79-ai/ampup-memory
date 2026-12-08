@@ -1,12 +1,12 @@
 //! Fact extraction inside the engine: an LLM reads committed episodes and the facts it finds are committed
 //! with a record of what it read ([`crate::Extraction`]), so every episode is read once per extractor.
 //!
-//! By default only the episodes the scope schema's `extract` section names are extracted, each with what the
-//! schema declares ([`goals`], goal-oriented extraction). The goal-blind prompt below reads the episodes it doesn't
-//! name only where that is turned on (`set_settings {extract: true}`, or `AMPUP_MEMORY_EXTRACT_GOAL_BLIND=1` everywhere,
-//! [`goal_blind`]). No episode is read by both. Starter documents (a repo's CLAUDE.md and rules, a person's agent
-//! memory files, under [`STARTER`]) are read goal-blind everywhere: they are few and small, and a new team's first
-//! sessions recall them. The engine's own documents (compiled skills, learned advice) are never read ([`typed`]).
+//! The episodes the scope schema's `extract` section names are extracted with what the schema declares ([`goals`],
+//! goal-oriented extraction). The goal-blind prompt below reads the episodes it doesn't name, in every org's scopes
+//! (`serve --local`'s too) unless its admins turned that off (`set_settings {extract: false}`), and nowhere at all
+//! with `AMPUP_MEMORY_EXTRACT_GOAL_BLIND=0` ([`goal_blind_in`]). No episode is read by both. Starter documents (a
+//! repo's CLAUDE.md and rules, a person's agent memory files, under [`STARTER`]) are read goal-blind everywhere: they
+//! are few and small, and a new team's first sessions recall them. The engine's own documents (compiled skills, learned advice) are never read ([`typed`]).
 //!
 //! The prompt and the grounding rule are the GCP ingest's (`deploy/gcp/ingest.sh`): nine kinds of fact a
 //! teammate would want remembered, each with a verbatim quote of at least 12 characters that occurs in the
@@ -62,8 +62,10 @@
 //!   and Mythos always think: they are asked for low effort instead, and Claude Sonnet 5.5 for its own
 //!   `between_tools` (low effort through OpenRouter, which has no such form) ([`ThinkingOff`]).
 //! - `AMPUP_MEMORY_EXTRACT_PARALLEL`: requests in flight at once (default 8).
-//! - `AMPUP_MEMORY_EXTRACT_GOAL_BLIND=1` (or `on`, `true`): also extract the episodes the schema's `extract` section
-//!   doesn't name, with the prompt below. Unset, only what it names (and starter documents) is extracted.
+//! - `AMPUP_MEMORY_EXTRACT_GOAL_BLIND`: whether the episodes the schema's `extract` section doesn't name are extracted
+//!   too, with the prompt below. Unset, each scope's `extract` setting says, on unless set false; `1` (or `on`,
+//!   `true`, `yes`) on every scope, a person's own (`user:`) too; `0` (or `off`, `false`, `no`) on none, so only what
+//!   the schema names, starter documents and the records of ended sessions are.
 //! - `AMPUP_MEMORY_EXTRACT_JUDGE=off`: keep every fact a session's record gives. Unset, a decisions model on the
 //!   route extraction takes keeps only those worth a person's memory ([`worth`]): not a status true for an hour,
 //!   not what a session looked up about others, nothing private.
@@ -699,6 +701,40 @@ impl Extractor {
                                     !(k == "AMPUP_MEMORY_JUDGE"
                                         && *p == "AMPUP_MEMORY_COMPILE"
                                         && v.eq_ignore_ascii_case("off"))
+                                })
+                            })
+                        })
+                        .flatten()
+                })
+            },
+            Tier::Small,
+        )
+    }
+
+    /// The model that grades each request of an ended session by the person's next message
+    /// (`crate::sessions::grade_tasks`): `AMPUP_MEMORY_GRADE` and its `_URL`, `_REGION`, `_KEY` and `_KEY_FILE`, each
+    /// falling back to the judge's, then advice's, compile's and extraction's. Its model is `AMPUP_MEMORY_GRADE_MODEL`
+    /// alone, else the backend's small default (Claude Haiku 5.5 on OpenRouter and Anthropic): one short call per
+    /// session. `AMPUP_MEMORY_GRADE=off` grades with the decisions model instead, where there is one.
+    pub fn grade_from_env() -> Result<Option<Self>> {
+        let var = |k: &str| std::env::var(k).ok().filter(|v| !v.trim().is_empty());
+        Self::from_vars(
+            "AMPUP_MEMORY_GRADE",
+            |k| {
+                var(k).or_else(|| {
+                    (k != "AMPUP_MEMORY_GRADE_MODEL")
+                        .then(|| {
+                            [
+                                "AMPUP_MEMORY_JUDGE",
+                                "AMPUP_MEMORY_ADVICE",
+                                "AMPUP_MEMORY_COMPILE",
+                                "AMPUP_MEMORY_EXTRACT",
+                            ]
+                            .iter()
+                            .find_map(|p| {
+                                // Another role turned off leaves grading on: only `AMPUP_MEMORY_GRADE=off` stops it.
+                                var(&k.replacen("AMPUP_MEMORY_GRADE", p, 1)).filter(|v| {
+                                    !(k == "AMPUP_MEMORY_GRADE" && v.eq_ignore_ascii_case("off"))
                                 })
                             })
                         })
@@ -2874,16 +2910,23 @@ impl Run {
     }
 }
 
-/// Whether the episodes no goal extracts are extracted too, with the goal-blind prompt
-/// (`AMPUP_MEMORY_EXTRACT_GOAL_BLIND=1`, or `on`, `true`, `yes`). By default only what a goal that asks for it
-/// (`extract: true`) reads is extracted.
-pub fn goal_blind() -> bool {
-    std::env::var("AMPUP_MEMORY_EXTRACT_GOAL_BLIND").is_ok_and(|v| {
-        matches!(
-            v.trim().to_ascii_lowercase().as_str(),
-            "1" | "on" | "true" | "yes"
-        )
-    })
+/// What the server's `AMPUP_MEMORY_EXTRACT_GOAL_BLIND` says of goal-blind extraction, whatever the scopes'
+/// settings say: on every scope (`1`, or `on`, `true`, `yes`), on none (`0`, or `off`, `false`, `no`), or, unset,
+/// nothing: each scope's `extract` setting says ([`goal_blind_in`]).
+pub fn goal_blind() -> Option<bool> {
+    let v = std::env::var("AMPUP_MEMORY_EXTRACT_GOAL_BLIND").unwrap_or_default();
+    match v.trim().to_ascii_lowercase().as_str() {
+        "" => None,
+        "1" | "on" | "true" | "yes" => Some(true),
+        "0" | "off" | "false" | "no" => Some(false),
+        other => {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| {
+                eprintln!("AMPUP_MEMORY_EXTRACT_GOAL_BLIND={other:?} isn't 1, 0 or unset: each scope's `extract` setting says")
+            });
+            None
+        }
+    }
 }
 
 /// Which of a session's episodes are read for facts ([`extract_sessions`]).
@@ -3087,13 +3130,17 @@ fn starter(ep: &Episode, ids: &HashSet<String>) -> bool {
             .is_some_and(|d| d.starts_with(STARTER))
 }
 
-/// Whether `scope`'s episodes no goal reads are extracted goal-blind: everywhere with [`goal_blind`], else where
-/// the scope's admins turned it on (`set_settings {extract: true}`).
+/// Whether `scope`'s episodes no goal reads are extracted goal-blind: as the server's `AMPUP_MEMORY_EXTRACT_GOAL_BLIND`
+/// says where it is set ([`goal_blind`]), else as the scope's `extract` setting does: on in every org's scopes
+/// (`serve --local`'s default org too) unless its admins turned it off (`set_settings {extract: false}`), off in a
+/// person's own (`user:`) ([`crate::people::directory::Directory::extracts_unclaimed`]).
 pub async fn goal_blind_in(store: &Store, scope: &Scope) -> bool {
-    goal_blind()
-        || crate::people::directory::Directory::load(store)
+    match goal_blind() {
+        Some(on) => on,
+        None => crate::people::directory::Directory::load(store)
             .await
-            .is_ok_and(|d| d.extracts_unclaimed(scope))
+            .is_ok_and(|d| d.extracts_unclaimed(scope)),
+    }
 }
 
 /// Which of `eps` (episodes on `scope`'s main) extraction reads for facts, as [`run`] picks them: those the schema's

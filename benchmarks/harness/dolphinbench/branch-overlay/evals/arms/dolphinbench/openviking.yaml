@@ -1,0 +1,18 @@
+name: openviking
+kind: goal_blind   # generic memory, as the other benchmarks' OpenViking arms
+description: >
+  Generic memory: OpenViking 0.4.23 over the persona's history, the same text the files arm reads (one markdown file
+  per month, each message under its date and id), one collection per persona, viking://resources/dolphinbench-<persona>
+  (build dolphinbench/openviking: OpenViking split each month into passages and summarised every passage and folder
+  with Claude Haiku 5.5, and embeds them with text-embedding-3-small). The agent searches with search_memory
+  (OpenViking's find in its test's persona's collection only, the top 10, each its path, score and a one-line abstract,
+  as ORCA's kb_proxy) and reads a passage in full with read_memory, through the adapter's read-only gateway
+  (evals/adapters/dolphinbench/ov_memory.py). No memstore, no advice, no shell.
+build: {kind: openviking, spec: dolphinbench/openviking}
+serve:
+  tools: [search_memory, read_memory]
+  instructions: >-
+    Your earlier conversations with {name} are in your memory: the openviking tools. It holds their messages as one
+    markdown file per month, each message under its date. Search it with search_memory whenever the request may
+    depend on something {name} said before, and read what you find with read_memory. The memory is read-only: do the
+    request with the app tools.

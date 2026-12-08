@@ -1212,7 +1212,7 @@ function Sessions({ d, onTrace }: { d: Detail; onTrace: (id: string) => void }) 
   // The reader, as their own rows name them: marked "(you)".
   const me = rows.find((u) => u.mine)?.person ?? "";
   return (
-    <div className="ad-served">
+    <div className="lv-served">
       <SessionTable
         rows={rows.map((u) => ({
           id: u.id,
@@ -1337,7 +1337,7 @@ function SkillPage({
     return (
       <div className="rs-page">
         <div className="rs-detail-bar">
-          <button type="button" className="ap-link ad-back" onClick={onBack}>
+          <button type="button" className="ap-link lv-back" onClick={onBack}>
             ← All skills
           </button>
           <CloseButton onClose={onClose} />
@@ -1353,7 +1353,7 @@ function SkillPage({
   const sessions = d.uses ? yoursToRead(d).length : d.graded.uses;
   return (
     <div className="rs-page">
-      <button type="button" className="ap-link ad-back" onClick={onBack}>
+      <button type="button" className="ap-link lv-back" onClick={onBack}>
         ← All skills
       </button>
       <div className="rs-head">
@@ -1719,7 +1719,7 @@ export function RepoSkills({
     onOpen(proposed ? { kind: "skill-proposals" } : { kind: "repo-skills" });
   return (
     <div className="studio ap lr ad rs-list">
-      <header className="ad-top">
+      <header className="lv-top">
         <div>
           <h1>Skills</h1>
           <p className="ap-muted">
@@ -1748,7 +1748,7 @@ export function RepoSkills({
       )}
       {list && (
         <>
-          <dl className="ad-tiles">
+          <dl className="lv-tiles">
             <div>
               <dt>Used</dt>
               <dd>
@@ -1805,11 +1805,11 @@ export function RepoSkills({
           </dl>
           <div ref={split} className={splitClass(!!skill, !!skill && !listOnly)}>
             <aside
-              className="ad-list rs-col-list"
+              className="lv-list rs-col-list"
               aria-label="Skills"
               ref={column}
             >
-              <div className="ad-tools">
+              <div className="lv-tools">
                 <SearchBox value={q} onChange={setQ} label="Search skills" />
                 <SortFilter
                   narrowed={proposed || !!type || !!source}
@@ -1877,31 +1877,31 @@ export function RepoSkills({
                 </SortFilter>
               </div>
               {!proposed && !words && !type && !source && allCount === 0 && (
-                <div className="ad-pad">
+                <div className="lv-pad">
                   <NoRepos sel={sel} admin={mayReview} conn={conn} />
                 </div>
               )}
               {sideCard && (
-                <div className="ad-pad">
+                <div className="lv-pad">
                   <NoRepos sel={sel} admin={mayReview} conn={conn} compact />
                 </div>
               )}
               {shown.length === 0 && proposed && !words && (
-                <p className="ap-muted ad-pad">
+                <p className="ap-muted lv-pad">
                   Nothing needs attention. Skills are reviewed as sessions use
                   them; one shows here when its review proposes a change.
                 </p>
               )}
               {shown.length === 0 &&
                 (words || ((type || source) && !proposed)) && (
-                  <p className="ap-muted ad-pad">
+                  <p className="ap-muted lv-pad">
                     {words
                       ? `No skill matches “${q}”.`
                       : `No skills under ${sourceLabel(source ?? type!)} yet.`}
                   </p>
                 )}
               {shown.length > 0 && (
-                <ul className="ad-items">
+                <ul className="lv-items">
                   {shown.map((s) => (
                     <SkillItem
                       key={s.key}
@@ -1918,11 +1918,11 @@ export function RepoSkills({
                 </ul>
               )}
               {loading && (
-                <p className="ap-muted ap-small ad-pad">Reading more…</p>
+                <p className="ap-muted ap-small lv-pad">Reading more…</p>
               )}
             </aside>
             {skill && (
-              <article className="ad-detail rs-detail" aria-label="Skill">
+              <article className="lv-detail rs-detail" aria-label="Skill">
                 <SkillPage
                   key={skill}
                   sel={sel}
@@ -1956,21 +1956,21 @@ function SkillItem({
   return (
     <li>
       <button
-        className={`ad-item${on ? " on" : ""}`}
+        className={`lv-item${on ? " on" : ""}`}
         aria-current={on || undefined}
         onClick={pick}
       >
-        <span className="ad-item-top">
-          <span className="ad-item-title">{s.title ?? s.name}</span>
+        <span className="lv-item-top">
+          <span className="lv-item-title">{s.title ?? s.name}</span>
           <span
-            className="ad-item-ago"
+            className="lv-item-ago"
             title={g.last_used ? when(g.last_used) : undefined}
           >
             {g.last_used ? ago(g.last_used) : "never used"}
           </span>
         </span>
-        <span className="ad-item-meta">
-          <span className="ad-tag rs-item-src" title={s.path ?? undefined}>
+        <span className="lv-item-meta">
+          <span className="lv-tag rs-item-src" title={s.path ?? undefined}>
             <SourceMark origin={s.origin} size={12} />
             {s.origin === "repo" && s.repo ? s.repo : typeLabel(s.origin)}
           </span>

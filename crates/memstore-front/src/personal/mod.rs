@@ -25,7 +25,8 @@ Privacy: the engine sends data somewhere only when its environment tells it to (
 Sentry DSN, vendor keys, embeddings through a vendor). Every engine process started from here gets a clean
 environment: HOME, PATH, the locale, USER, LOGNAME and TMPDIR (and CODEX_HOME or CLAUDE_CONFIG_DIR where set, so
 Claude Code or Codex finds your sign-in), AMPUP_MEMORY_EMBED=local and AMPUP_MEMORY_TELEMETRY=off,
-AMPUP_MEMORY_ALLOWED_ORIGINS where you allowed browser origins (`origins`), and nothing else. The model key, if you choose a hosted model, is saved in <dir>/llm.json (readable by you alone) and goes to
+AMPUP_MEMORY_ALLOWED_ORIGINS where you allowed browser origins (`origins`), AMPUP_MEMORY_EXTRACT_GOAL_BLIND where set
+(`=0` turns goal-blind extraction off), and nothing else. The model key, if you choose a hosted model, is saved in <dir>/llm.json (readable by you alone) and goes to
 that provider alone; with claude or codex the prompts go through that CLI, signed in as you are. With --model off
 or ollama nothing leaves the machine, except that the engine fetches its local embedding model from
 huggingface.co once, on its first start.";

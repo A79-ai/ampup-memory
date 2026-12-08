@@ -1,0 +1,5 @@
+#!/bin/sh
+# Print a file (or a folder's overview) from the knowledge base, by the path kb_search printed.
+# Arm: openviking-learned (OpenRouter-built index, beside get_advice). Each arm's scripts differ in size, so Docker's build cache can't mix them up.
+if [ $# -ne 1 ]; then echo 'usage: kb_read <path from kb_search>' >&2; exit 2; fi
+curl -sS -m 120 --retry 4 --retry-connrefused --retry-delay 2 --get --data-urlencode "path=$1" http://kb.internal:8779/read

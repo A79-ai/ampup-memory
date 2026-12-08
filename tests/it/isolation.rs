@@ -2555,6 +2555,197 @@ async fn cross_scope_reads(
         );
         checked += 1;
     }
+    // Two teams' lenses beside each other: a2's lens (`lens-a2`) writes into acme too. Each team's readers read
+    // their own team's lens and never the other's, signed in or through a key (a member's personal key, a team's
+    // own); acme's readers in neither team read neither.
+    let mut a2_fact =
+        Fact::new("deal:xorgalpha", "owner", "xlensalpha2 owner").from_episodes(&[&org_ep]);
+    a2_fact.tags = vec!["lens-a2".into()];
+    store
+        .commit_lens(
+            &acme,
+            "a2@v1",
+            std::slice::from_ref(&org_ep),
+            std::slice::from_ref(&a2_fact),
+        )
+        .await
+        .unwrap();
+    let dan = person("dan@acme.com");
+    let carol_key = callers
+        .iter()
+        .find(|c| c.name == "a1 member's personal key")
+        .unwrap()
+        .bearer
+        .clone();
+    let t = Instant::now();
+    loop {
+        let (status, body) = search(dan.clone(), "?org=acme&team=a2").await;
+        assert_eq!(status, 200, "dan reading a2: {body}");
+        if body.contains("xlensalpha2") {
+            break;
+        }
+        assert!(
+            t.elapsed() < Duration::from_secs(20),
+            "dan never reads a2's lens through a2: {body}"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    for (bearer, sel, mine, others, what) in [
+        (
+            dan.clone(),
+            "?org=acme&team=a2",
+            Some("xlensalpha2"),
+            "xlensalpha1",
+            "dan through a2",
+        ),
+        (
+            dan.clone(),
+            "?org=acme",
+            Some("xlensalpha2"),
+            "xlensalpha1",
+            "dan reading acme",
+        ),
+        (
+            carol.clone(),
+            "?org=acme&team=a1",
+            Some("xlensalpha1"),
+            "xlensalpha2",
+            "carol through a1",
+        ),
+        (
+            carol.clone(),
+            "?org=acme",
+            Some("xlensalpha1"),
+            "xlensalpha2",
+            "carol reading acme",
+        ),
+        (
+            carol_key.clone(),
+            "?org=acme&team=a1",
+            Some("xlensalpha1"),
+            "xlensalpha2",
+            "carol's key through a1",
+        ),
+        (
+            carol_key.clone(),
+            "?org=acme",
+            Some("xlensalpha1"),
+            "xlensalpha2",
+            "carol's key reading acme",
+        ),
+        (
+            key.bearer.clone(),
+            "?org=acme&team=a1",
+            Some("xlensalpha1"),
+            "xlensalpha2",
+            "a1's key",
+        ),
+        (
+            person("bob@acme.com"),
+            "?org=acme",
+            None,
+            "xlensalpha",
+            "bob reading acme",
+        ),
+        (
+            alice.clone(),
+            "?org=acme",
+            None,
+            "xlensalpha",
+            "acme's admin reading acme",
+        ),
+    ] {
+        let (status, body) = search(bearer, sel).await;
+        assert_eq!(status, 200, "{what}: {body}");
+        assert!(
+            mine.is_none_or(|m| body.contains(m)) && !body.contains(others),
+            "{what}, of two teams' lenses: {body}"
+        );
+        checked += 1;
+    }
+    // A member of both teams, reading acme itself, reads both lenses; out of a1 again, a1's no more.
+    let in_a1 =
+        |op: &str| json!({"op": op, "org": "acme", "team": "a1", "users": ["dan@acme.com"]});
+    for (op, both) in [("add_to_team", true), ("remove_from_team", false)] {
+        admin(s, in_a1(op)).await;
+        let t = Instant::now();
+        loop {
+            let (status, body) = search(dan.clone(), "?org=acme").await;
+            assert_eq!(status, 200, "dan reading acme after {op}: {body}");
+            if body.contains("xlensalpha1") == both {
+                assert!(
+                    body.contains("xlensalpha2") && !body.contains("xlensbob"),
+                    "dan after {op}: {body}"
+                );
+                break;
+            }
+            assert!(
+                t.elapsed() < Duration::from_secs(20),
+                "dan's lenses never followed {op}: {body}"
+            );
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        checked += 1;
+    }
+    store
+        .retract_fact_ids(&acme, "test", std::slice::from_ref(&a2_fact.fact_id))
+        .await
+        .unwrap();
+    // A team's lenses are set by who may set its settings, on a team, each lens with an id of its own.
+    let lens = |id: &str| json!({"id": id, "name": "Calls", "connector": "calls"});
+    let lenses = |schema: &str, version: u64, ids: &[&str]| json!({"lenses": {"schema": schema, "version": version, "lenses": ids.iter().map(|i| lens(i)).collect::<Vec<_>>()}});
+    for (bearer, change, want, what) in [
+        (
+            carol.as_str(),
+            team_set(lenses("sales", 7, &["calls"])),
+            403,
+            "a plain member",
+        ),
+        (
+            ADMIN_KEY,
+            set(lenses("sales", 7, &["calls"])),
+            400,
+            "on the org",
+        ),
+        (
+            ADMIN_KEY,
+            team_set(lenses("sales", 7, &["calls", "calls"])),
+            400,
+            "one id twice",
+        ),
+        (
+            ADMIN_KEY,
+            team_set(lenses("sales", 7, &["a lens"])),
+            400,
+            "an id with a space",
+        ),
+        (
+            ADMIN_KEY,
+            team_set(lenses("sales", 0, &["calls"])),
+            400,
+            "no version",
+        ),
+        (
+            ADMIN_KEY,
+            team_set(lenses("sales v7", 7, &["calls"])),
+            400,
+            "a schema that is no name",
+        ),
+    ] {
+        let (status, body) = post(&format!("{s}/admin"), bearer, &change).await;
+        assert_eq!(status, want, "a1's lenses set {what}: {body}");
+        checked += 1;
+    }
+    assert!(
+        memstore::people::directory::Directory::fresh(store)
+            .await
+            .unwrap()
+            .orgs["acme"]
+            .team_settings
+            .get("a1")
+            .is_none_or(|t| t.lenses.is_none()),
+        "a refused change set a1's lenses"
+    );
     // A caller's write never carries a lens's tag.
     let org_ep_id = before
         .episodes

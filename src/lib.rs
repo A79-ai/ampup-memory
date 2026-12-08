@@ -38,6 +38,7 @@ pub mod advice_curate;
 pub mod advice_files;
 pub mod advice_lookups;
 pub mod advice_loop;
+pub mod advice_merge;
 pub mod advice_recur;
 pub mod advice_regressions;
 pub mod advice_requests;

@@ -1,0 +1,60 @@
+{
+ "name": "longmemeval",
+ "version": 3,
+ "description": "Remember a user across about 50 sessions: answer what they said, preferred, did and changed, as of the question's date.",
+ "default_type": "topic",
+ "types": {
+  "topic": {
+   "description": "The specific thing a fact is about, in 1-4 words, with the same name for the same thing in every session: the user, the user's car, yoga class, sister Emma, the Seoul trip.",
+   "predicates": {
+    "user_fact": {
+     "type": "text",
+     "card": "many",
+     "description": "A fact about the user, however briefly or in passing they said it: background, ethnicity, where they studied or lived, work, family, pets, possessions, favourites, how long they have done something, health, numbers; with its specifics; amounts spent, prices, counts, page counts, distances and durations with their units"
+    },
+    "preference": {
+     "type": "text",
+     "card": "many",
+     "description": "What the user likes, dislikes, wants, avoids, or their habits and goals"
+    },
+    "event": {
+     "type": "text",
+     "card": "many",
+     "description": "Something the user did, bought, attended, finished or experienced, dated to when it happened (as the user says it, e.g. 'finished in January 2023'), not to when they mentioned it"
+    },
+    "assistant_said": {
+     "type": "text",
+     "card": "many",
+     "description": "One specific thing the assistant gave: one item of a list (with its position, e.g. 'item 7 of 15'), one ingredient, step, product, brand, title, name, duration, amount or number, with its details. One fact per item, never a summary of the list"
+    },
+    "update": {
+     "type": "text",
+     "card": "many",
+     "description": "Something that changed from before (moved, switched, a new count): the new state and, if stated, the old one"
+    }
+   }
+  }
+ },
+ "guidance": [
+  "Only claims the session states outright. No guesses.",
+  "Be exhaustive: a later question may ask about any one detail of this session, so record every detail, not a summary. A long session holds 30-80 facts.",
+  "Record every personal detail the user mentions in passing, even inside a question about something else (e.g. 'as an Irish-Italian...', 'when I studied abroad at the University of Melbourne', 'my favourite Japanese short-grain rice', 'I've been collecting cameras for three months').",
+  "When the assistant gives a list, write one fact per item, in order, naming its position and its specifics (names, brands, amounts, durations, sub-details). Never write only 'the assistant listed 15 ideas including...'.",
+  "Date each event to when it happened, as the user says it ('I finished it in January', 'last weekend', 'two weeks ago' resolved against the session's date). Say the date of the event in the fact itself; the session date is only when it was mentioned.",
+  "Record every amount and count the user states, with its date and what it was for: money spent and where, items bought, page counts, distances, times, scores. Later questions add these up and compare them across sessions, so none can be skipped.",
+  "Say whose each fact is: what the user did or owns, what the user plans, and what the assistant only suggested. Never state a suggestion as something the user did.",
+  "Turn relative dates ('yesterday', 'last month') into absolute ones using the session's date; keep durations ('for three months') as said, too.",
+  "Keep the exact specifics: names, titles, numbers, quantities, places and dates.",
+  "An update closes the fact it replaces, kept and marked no longer true: the answer is the newest value as of the question's date.",
+  "Keep the session date on every fact; questions ask in which order, how long ago and what changed."
+ ],
+ "extract": {
+  "sources": {
+   "prefixes": [
+    "lme:"
+   ]
+  },
+  "style": "statements",
+  "facts_per_episode": 120
+ }
+}

@@ -1,0 +1,67 @@
+name: mem0-runs
+benchmark: crmarena-pro
+system: mem0
+description: >
+  CRMArena-Pro's mem0 baseline: the generic-memory arm with runs (OpenViking's crm-knowledge + crm-runs, 61.8% on the
+  330 held-out questions) with the Mem0 Platform in OpenViking's place. The same 194 knowledge articles and the same
+  660 graded practice runs go into mem0 with infer=True, so mem0's own extraction turns each into memories carrying
+  the document they came from; the SQL agent searches them with the same kb_search and reads a hit's own text with the
+  same kb_read (evals/adapters/crmarena/advice_sql.py --mem0-docs). A run goes in as the episode Claude Opus 5.5 wrote
+  from its record, as OpenViking's index of the runs was summarised by Opus. Extraction calls mem0's model, so adding
+  the documents again would be another store, so another build.
+recorded_only: >
+  made on the hosted Mem0 Platform by evals/builds/mem0_ingest.py (docs, episodes, add, export), outside `evals build`,
+  which can neither make nor restore a Platform store: its extraction is mem0's own model and the episodes Opus 5.5's
+  through claude -p. advice_sql.py --mem0-docs reads it, and checks each user id's memory count against summary.json
+  before a run.
+mem0:
+  version: platform                  # api.mem0.ai (hosted): no library version, no snapshots; v1 add, v2 search
+  client: evals/mem0_platform.py
+  add: {infer: true, version: v2}    # mem0's extraction; metadata.doc names the document each memory came from
+  part_chars: 8000                   # an article longer than this goes in as parts, cut at line ends
+  search: {pool: 30, threshold: 0.0, top_k: 10, summary_chars: 300}   # memories asked, documents named, abstract
+  # The Platform processes one user id's adds one at a time, so each collection is spread over shards of about 20
+  # inputs in path order (bench-mem0-<collection>-s<NN>); docs.jsonl.gz names each document's user id, and a search ORs
+  # every shard of the collections an arm may see
+  shard_inputs: 20
+  collections:
+    crm-knowledge: {kind: source, docs: 194, inputs: 194, shards: 10, user_ids: bench-mem0-crm-knowledge-s00..s09}
+    crm-runs: {kind: run, docs: 660, inputs: 660, shards: 33, user_ids: bench-mem0-crm-runs-s00..s32}
+docs:   # every document as OpenViking named it, its text (what kb_read prints) and its mem0 user id
+  local: ${AMPUP_BENCH_HOME}/mem0-work/crmarena/docs.jsonl.gz   # not published (the store must be made again)
+  sha256: f9b842c142e8c2d2dd446b90a71c549f413552c07af3ccb53491ba14df7d8459
+  bytes: 407204
+memories:   # what mem0 held at export (mem0_ingest.py export): fill from summary.json once it is written
+  local: ${AMPUP_BENCH_HOME}/mem0-work/crmarena/memories.jsonl.gz
+  sha256: null                       # summary.json memories_sha256
+  count: {crm-knowledge: null, crm-runs: null}   # summary.json memories, summed over each collection's user ids
+  docs_without_memories: null
+sources:
+  articles:   # the openviking build's archive (evals/builds/crmarena-pro/openviking.yaml): its crm-knowledge files
+    kind: crmarena-knowledge-articles
+    archive: ${AMPUP_BENCH_HOME}/ov-work/crm-index/ws-5b3cc366.tar.gz
+    sha256: 5b3cc36678d6306393329a4446343f7919e12c4b2d3c15bdef36aa73a417cfa5
+    articles: 194
+  runs:   # the 660 train-split runs as memstore recorded them, the records OpenViking's runs index read
+    kind: crmarena-graded-runs
+    records: ${AMPUP_BENCH_HOME}/ov-work/crm-runs-in/records.jsonl
+    sha256: 4e0aec133ca52f1d0076affde5e75c77679b036120c05e848fb43ab240741583
+    runs: 660
+    openviking_archive: {path: ${AMPUP_BENCH_HOME}/ov-work/crm-runs/ws-fd964c65.tar.gz,
+                         sha256: fd964c65f3a3eb73f8b7b2ca464d74d6cd88809e88e5186a1850846ec42bc534}
+models:
+  extraction: mem0 Platform's own (not chosen here), on every document and episode
+  embedding: mem0 Platform's own, for its search
+  episodes: {model: anthropic/claude-opus-5.5, via: "evals/claude_shim.py (claude -p on the Claude Code subscription)",
+             prompt: evals/builds/mem0_ingest.py EPISODE_SYSTEM}
+cost:   # fill from summary.json (episodes tokens) and the Platform's usage once the build is exported
+  model_calls:
+    - {model: anthropic/claude-opus-5.5, role: episodes, via: claude -p (Claude Code subscription), calls: 660,
+       tokens_in: null, tokens_out: null}
+    - {model: mem0 extraction, role: extraction, via: mem0 Platform, calls: 854}
+  billed_usd: null   # the subscription bills none of the Opus calls; the Platform bills by its plan
+made_with: >
+  2026-11-06 on the laptop: evals/builds/mem0_ingest.py docs (--base the openviking archive, crm-knowledge;
+  --records the runs, --collection-prefix crm-runs), episodes (Opus 5.5 through evals/claude_shim.py), add, export.
+  The articles were first added under one user id per collection and added again under the shard ids
+  (adds-unsharded.jsonl keeps the first attempt).

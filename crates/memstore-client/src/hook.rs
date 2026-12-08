@@ -2965,7 +2965,8 @@ async fn report(client: &Client) -> Result<()> {
                 (true, true) => "on, for everything remembered",
                 (true, false) =>
                     "on for what the schema reads only: sessions and notes its `extract` section doesn't name \
-                     aren't (an admin's set_settings {extract: true} turns it on)",
+                     aren't (an admin's set_settings {extract: false}, or the server's \
+                     AMPUP_MEMORY_EXTRACT_GOAL_BLIND=0, turned that off)",
             },
             compiling
         );

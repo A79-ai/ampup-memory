@@ -1,0 +1,141 @@
+diff --git a/docker-compose.yml b/docker-compose.yml
+index 3d5d5ad..6a57c26 100644
+--- a/docker-compose.yml
++++ b/docker-compose.yml
+@@ -22,11 +22,14 @@ services:
+       - COLLECTION_NAME=${COLLECTION_NAME:-memories}
+       - LLM_MODEL=${LLM_MODEL:-gpt-4o-mini}
+       - EMBEDDER_MODEL=${EMBEDDER_MODEL:-text-embedding-3-small}
++      - EMBED_MODEL=${EMBED_MODEL:-text-embedding-3-small}
++      - EMBED_API_KEY=${EMBED_API_KEY:-}
++      - EMBED_BASE_URL=${EMBED_BASE_URL:-https://api.openai.com/v1}
+     volumes:
+       - mem0_history:/app/history
+       # Custom config for advanced setups (Azure, Ollama, SageMaker, etc.)
+       # Uncomment and point to your config file:
+-      # - ./mem0-config.yaml:/app/config.yaml:ro
++      - ./mem0-config.yaml:/app/config.yaml:ro
+     restart: unless-stopped
+     healthcheck:
+       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
+diff --git a/docker/mem0/main.py b/docker/mem0/main.py
+index 56e3ec1..6b62645 100644
+--- a/docker/mem0/main.py
++++ b/docker/mem0/main.py
+@@ -129,6 +129,62 @@ from mem0.utils.factory import EmbedderFactory
+ # Register SageMaker embedder (allowlist patched in Dockerfile via sed)
+ EmbedderFactory.provider_to_class["sagemaker"] = "sagemaker_embedder.SageMakerEmbedding"
+ 
++# ---------------------------------------------------------------------------
++# Session dates (added for the memstore comparison). Mem0 OSS refuses add(timestamp=...) as Platform-only, but its
++# own pipeline has both halves: the extraction prompt takes an Observation Date (generate_additive_extraction_prompt's
++# `timestamp`), and a memory keeps a `created_at` passed in metadata. A request's timestamp is carried through both,
++# so facts are dated by the session they came from, as the Platform's timestamp does.
++# ---------------------------------------------------------------------------
++
++import threading
++from datetime import datetime, timezone
++
++import mem0.memory.main as _mm
++
++_obs = threading.local()
++_orig_prompt = _mm.generate_additive_extraction_prompt
++_orig_add_vs = _mm.Memory._add_to_vector_store
++
++
++def _prompt_with_observation_date(*a, **kw):
++    if getattr(_obs, "date", None) and kw.get("timestamp") is None:
++        kw["timestamp"] = _obs.date
++    return _orig_prompt(*a, **kw)
++
++
++def _add_vs_with_observation_date(self, messages, metadata, *a, **kw):
++    created = (metadata or {}).get("created_at")
++    _obs.date = created[:10] if created else None   # Mem0's own Observation Date format: YYYY-MM-DD
++    try:
++        return _orig_add_vs(self, messages, metadata, *a, **kw)
++    finally:
++        _obs.date = None
++
++
++_mm.generate_additive_extraction_prompt = _prompt_with_observation_date
++_mm.Memory._add_to_vector_store = _add_vs_with_observation_date
++
++# Over-long embedding input (added for the memstore comparison). add() embeds the raw new messages to look up existing
++# memories; a LongMemEval pair can pass text-embedding-3-small's 8,192-token limit, and the API then refuses the whole
++# add. Such text is cut (keeping its start) until the embedder takes it. Extraction still reads the full messages.
++import mem0.embeddings.openai as _emb
++
++_orig_embed = _emb.OpenAIEmbedding.embed
++
++
++def _embed_within_limit(self, text, memory_action=None):
++    while True:
++        try:
++            return _orig_embed(self, text, memory_action)
++        except Exception as e:
++            if "maximum input length" not in str(e) or len(text) < 1000:
++                raise
++            logger.warning("embedding input over the limit (%d chars): cut to 60%%", len(text))
++            text = text[: int(len(text) * 0.6)]
++
++
++_emb.OpenAIEmbedding.embed = _embed_within_limit
++
+ # ---------------------------------------------------------------------------
+ # App lifespan — initialise Memory once at startup
+ # ---------------------------------------------------------------------------
+@@ -178,6 +234,7 @@ class AddRequest(BaseModel):
+     run_id: str | None = None
+     metadata: dict[str, Any] | None = None
+     observation_date: str | None = None
++    timestamp: int | None = None
+     custom_instructions: str | None = None
+ 
+ 
+@@ -213,6 +270,9 @@ def add_memories(req: AddRequest):
+         params["run_id"] = req.run_id
+     if req.metadata:
+         params["metadata"] = req.metadata
++    if req.timestamp is not None:   # the session's date: see "Session dates" above
++        params["metadata"] = {**(req.metadata or {}),
++                              "created_at": datetime.fromtimestamp(req.timestamp, tz=timezone.utc).isoformat()}
+     # observation_date and custom_instructions: pass through only if
+     # the installed mem0ai version supports them
+     if req.custom_instructions:
+@@ -230,15 +290,14 @@ def add_memories(req: AddRequest):
+ def search_memories(req: SearchRequest):
+     """Search memories by semantic similarity + BM25 + entity boost."""
+     mem = _get_memory()
+-    params: dict[str, Any] = {"limit": req.limit}
+-    if req.user_id:
+-        params["user_id"] = req.user_id
+-    if req.agent_id:
+-        params["agent_id"] = req.agent_id
+-    if req.run_id:
+-        params["run_id"] = req.run_id
+-    if req.filters:
+-        params["filters"] = req.filters
++    # current Mem0 takes top_k, and the entity ids inside filters (as the Platform client sends them)
++    params: dict[str, Any] = {"top_k": req.limit}
++    filters = dict(req.filters or {})
++    for k in ("user_id", "agent_id", "run_id"):
++        if getattr(req, k):
++            filters[k] = getattr(req, k)
++    if filters:
++        params["filters"] = filters
+     if req.rerank:
+         params["rerank"] = True
+ 
+diff --git a/docker/mem0/requirements.txt b/docker/mem0/requirements.txt
+index 6905e88..2cbf85c 100644
+--- a/docker/mem0/requirements.txt
++++ b/docker/mem0/requirements.txt
+@@ -1,6 +1,6 @@
+ fastapi>=0.115.0
+ uvicorn>=0.34.0
+-mem0ai @ git+https://github.com/mem0ai/mem0.git@feat/v3-pipeline
++mem0ai @ git+https://github.com/mem0ai/mem0.git@cae3d8cda89437863e047a311688d7f44cceef60
+ spacy>=3.7.0
+ pydantic>=2.10.0
+ pyyaml>=6.0

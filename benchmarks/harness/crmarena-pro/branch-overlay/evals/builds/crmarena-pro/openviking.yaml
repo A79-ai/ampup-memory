@@ -1,0 +1,38 @@
+name: openviking
+benchmark: crmarena-pro
+system: openviking
+description: >
+  CRMArena-Pro's generic-memory arm: the organization's 194 knowledge articles (Knowledge__kav: policies, products,
+  competitors) as one OpenViking collection, which the SQL agent searches with kb_search and reads with kb_read
+  (evals/adapters/crmarena/advice_sql.py --kb-url). Every other table is structured data the agent already queries
+  with SQL. OpenViking writes an LLM summary of every file and folder and searches by their embeddings, so indexing
+  the articles again gives another index (another build).
+openviking:
+  version: 0.4.23
+  collection: viking://resources/crm-knowledge
+  embedding: {provider: openai, model: openai/text-embedding-3-small, api_base: "https://openrouter.ai/api/v1",
+              dimension: 1536}
+  vlm: {provider: litellm, model: openrouter/anthropic/claude-haiku-5.5,
+        via: "evals/claude_shim.py (claude -p --model claude-haiku-5-5 on the Claude Code subscription)"}
+workspace_archive:
+  local: ${AMPUP_BENCH_HOME}/ov-work/crm-index/ws-5b3cc366.tar.gz   # not published (the store must be made again)
+  sha256: 5b3cc36678d6306393329a4446343f7919e12c4b2d3c15bdef36aa73a417cfa5
+  bytes: 6719641
+sources:
+  corpus:
+    kind: crmarena-knowledge-articles
+    db: ${CRM_DB}   # table Knowledge__kav, one file per article: <UrlName>.md
+    articles: 194
+cost:   # making the index, once; serving it embeds each kb_search query (one embedding call)
+  model_calls:
+    - {model: anthropic/claude-haiku-5.5, via: claude -p (Claude Code subscription), calls: 426, tokens_in: 940393,
+       tokens_out: 363211, usd_api_equivalent: 0.398}   # results/crmarena-pro/openviking-held/raw/build/vlm-shim.jsonl
+    - {model: openai/text-embedding-3-small, via: openrouter, calls: 610, tokens_in: 216662, usd: 0.0043}
+  billed_usd: 0.0043   # OpenRouter's charge; the subscription bills none of the Haiku calls
+made_with: >
+  2026-11-04 on the laptop: evals/builds/crmarena-pro/openviking_ingest.py (one file per article, then
+  `ov add-resource --to viking://resources/crm-knowledge --include '*.md' --wait` on openviking-server 0.4.23, the queue
+  drained), with OpenViking's VLM answered through evals/claude_shim.py on port 18740 and embeddings through the meter
+  to OpenRouter. The script's completeness check compared file names with OpenViking's per-document folders and
+  stopped before archiving; every article was there (194 folders), so the workspace was archived by hand with the
+  script's own steps, and the check fixed.

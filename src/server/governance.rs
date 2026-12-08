@@ -161,7 +161,14 @@ pub(super) async fn handle(
 /// Each reader's proposals, by memory state.
 static PROPOSALS: std::sync::LazyLock<
     crate::kept_answers::Kept<Vec<crate::governance::ProposalSummary>>,
-> = std::sync::LazyLock::new(|| crate::kept_answers::Kept::new(500));
+> = std::sync::LazyLock::new(|| {
+    crate::kept_answers::Kept::new(500).sized("proposals", |l| {
+        l.capacity() * std::mem::size_of::<crate::governance::ProposalSummary>()
+            + l.iter()
+                .map(crate::kept_answers::serialized_bytes)
+                .sum::<usize>()
+    })
+});
 
 /// Every proposal `reader` may see, newest activity first ([`Store::list_proposals`]), kept by memory state: each
 /// list reads the governance tables and builds the visibility of every proposal's branch. Kept by main's state and
@@ -232,7 +239,9 @@ async fn proposals_at(store: &Store, scope: &Scope) -> Result<crate::kept_answer
 /// kept waiting on it.
 static WAITING: std::sync::LazyLock<crate::kept_answers::Kept<Option<crate::governance::Waiting>>> =
     std::sync::LazyLock::new(|| {
-        crate::kept_answers::Kept::new_if(500, Option::is_some).however_old()
+        crate::kept_answers::Kept::new_if(500, Option::is_some)
+            .however_old()
+            .sized("proposals waiting", |_| 0)
     });
 
 /// How many proposals wait for `reader`'s review in `scope`, and how many on them ([`Store::proposals_waiting`]),
@@ -284,7 +293,9 @@ async fn graph(
 /// Each reader's last graph, by scope, reader (user and every group they read as), `limit` and `entity`: never
 /// shared between readers.
 static GRAPHS: std::sync::LazyLock<crate::kept_answers::Kept<Value>> =
-    std::sync::LazyLock::new(|| crate::kept_answers::Kept::new(500));
+    std::sync::LazyLock::new(|| {
+        crate::kept_answers::Kept::new(500).sized("graphs", crate::kept_answers::value_bytes)
+    });
 
 /// [`graph`], kept by memory state ([`crate::kept_answers`]): building it reads and decodes every fact the reader
 /// may read, seconds in a large org. At the same state it is the same graph. Once main moved on, the kept one

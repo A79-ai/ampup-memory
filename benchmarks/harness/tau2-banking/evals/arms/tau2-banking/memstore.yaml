@@ -1,0 +1,10 @@
+name: memstore
+kind: goal_blind
+description: >
+  memstore search only: passage search over the 698 documents (one episode each, no facts extracted), with no
+  goal, procedures or advice; KB_search keeps the top 10 distinct documents. The ablation beside the AmpUp arms
+  (ampup-nogoal, ampup-goal), which search exactly this way and add advice.
+tau2: {retrieval_config: memstore}
+build: {kind: workspace, spec: tau2-banking/memstore, scope: team:taubank}
+serve: {ranking: {recency: false, diverse: false}}   # as memstore 702bc48 ranked when the run was recorded
+recorded: tau-banking-97-memstore/sol61_memstore (model sol61-high-responses, customer tau-knowledge)

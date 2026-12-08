@@ -31,10 +31,11 @@ A session is one conversation, start to end.
 
 ### Judging
 
-How a session went is settled first, from what happened and what the person did, never from a model's reading:
-what became of its pull requests, else the person's rating, else how they answered each request (their next
-message accepted or corrected it, graded by the decisions model). That outcome (succeeded, failed or unclear) is
-the session's reward, 1 or -1, when nobody else gave one, and it is kept in step as PRs land and grades come in.
+How a session went is settled first, from what happened and what the person did, never from a model's reading: what
+became of its pull requests, else the person's rating, else how they answered each request (their next message
+accepted or corrected it, graded by the grading model, Claude Haiku 5.5 by default). That outcome (succeeded, failed
+or unclear) is the session's reward, 1 or -1, when nobody else gave one, and it is kept in step as PRs land and
+grades come in.
 
 Then a judge model reads the session's notes and transcript (fenced as data), is told that outcome, and gives
 credit for it: per note, whether the agent applied it and whether it helped, and per item whether it helped, was
@@ -189,6 +190,24 @@ team (or `AMPUP_MEMORY_ADVICE_CURATION=off` on the server) turns it off. It adds
 - **Edit, don't rewrite.** The model returns item edits (add, modify, remove); an edit that would drop more than
   a quarter of the note's words is refused.
 - **Merge.** Situations that are the same task under two names are merged; the old names stay as aliases.
+
+`advice_merge: "aggressive"` (team over org; else `AMPUP_MEMORY_ADVICE_MERGE`; default `conservative`) merges
+duplicated advice harder, with an undo:
+
+- **Candidates** come from every pair of situations in the map, by embedding (kind of task or note) and by shared
+  words. The bars drop to the embedder's own scale (mean + 3 standard deviations of all pairs). Each situation keeps
+  its 4 best candidates, and one learn asks about at most 40 pairs.
+- **A confirming model** (the decisions model, else the learning model in one call) says how likely one note would
+  serve both. A merge needs 0.5, and a group holds at most 3 situations. A declined pair is asked again only after
+  either side changes.
+- **The merged note is a union, not a rewrite.** Every distinct item of both notes is kept, with its id and the runs
+  it cites. An item that says what one already there says becomes one item citing both items' runs. A merge that
+  would lose a distinct item is not made. The merged situation's When names both tasks, so routing finds it for
+  either, and the old name stays an alias.
+- **Undo.** `/admin {"op": "unmerge_advice", "org", "keys": [...]}` restores the situation, its runs and both notes,
+  and keeps the pair apart from then on. `{"op": "merge_advice", "org"}` is a dry run: what a merge would do now,
+  written nowhere. Both are for the org's admins; with `own: true`, for your own advice. Merges stay inside one
+  map, the team's or one person's, so neither changes who reads anything.
 
 ## What `get_advice` serves
 
@@ -376,6 +395,7 @@ ampup-memory compile org --sources kb: --local ./store                    # a la
 | AIP graphs | the compile model | `AMPUP_MEMORY_AIP_MODEL` |
 | Routing `get_advice` | Claude Haiku 5.5 | `AMPUP_MEMORY_ADVICE_ROUTE_MODEL` |
 | Judging sessions and runs | Claude Haiku 5.5 | `AMPUP_MEMORY_JUDGE_MODEL` |
+| Grading each request by the person's next message | Claude Haiku 5.5 | `AMPUP_MEMORY_GRADE_MODEL` |
 
 The learning models run rarely; what they write is read on every later task. Per-call work runs on the small model.
 Backends and credentials are in [configuration.md](configuration.md#models).

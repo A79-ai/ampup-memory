@@ -38,6 +38,7 @@ jobs:
       notices: ${{ steps.diff.outputs.notices }}
       studio: ${{ steps.diff.outputs.studio }}
       iam: ${{ steps.diff.outputs.iam }}
+      numbers: ${{ steps.diff.outputs.numbers }}
     steps:
       # A pull request's checkout is its merge commit: HEAD^1 is the base it merges into, so the diff is the pull
       # request's whole change however many commits, force-pushes or rebases it went through.
@@ -50,7 +51,7 @@ jobs:
             git diff --no-renames --name-only HEAD^1 HEAD | tee "$RUNNER_TEMP/files"
             .github/scripts/ci-changes.sh < "$RUNNER_TEMP/files" | tee -a "$GITHUB_OUTPUT"
           else
-            printf 'rust=true\nnotices=true\nstudio=true\niam=true\n' | tee -a "$GITHUB_OUTPUT"
+            printf 'rust=true\nnotices=true\nstudio=true\niam=true\nnumbers=true\n' | tee -a "$GITHUB_OUTPUT"
           fi
 
   lint:
@@ -259,6 +260,24 @@ jobs:
         if: hashFiles('deploy/iam/check_permissions.py') != ''
         run: python3 deploy/iam/check_permissions.py
 
+  # Every benchmark figure the READMEs print comes from benchmarks/numbers.json: the tables, the chart and its alt
+  # text are what benchmarks/tools/render.py makes of it, and check_numbers.py fails on a percentage, difference,
+  # interval or cost written by hand that numbers.json doesn't hold. Python's standard library only.
+  numbers:
+    name: Benchmark numbers
+    needs: changes
+    # Skipped only when `changes` says numbers=false (a pull request that doesn't touch what it checks).
+    if: >-
+      !cancelled() && (github.event_name == 'workflow_dispatch' || !github.event.repository.private)
+      && needs.changes.outputs.numbers != 'false'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Tables, chart and alt text are what numbers.json gives
+        run: python3 benchmarks/tools/render.py --check
+      - name: Every figure in the READMEs is in numbers.json
+        run: python3 benchmarks/tools/check_numbers.py
+
   # The plugin's Windows launcher (plugins/ampup-memory/bin/ampup-memory-client.exe) is committed and reaches users
   # as it is: a pull request that changes it or what builds it must show it is the build of
   # crates/ampup-memory-launcher, built reproducibly (.cargo/config.toml), stripped, with no PDB. Only then: the bytes
@@ -324,7 +343,7 @@ jobs:
   ok:
     name: CI ok
     if: always()
-    needs: [changes, lint, notices, studio, test, iam-templates, launcher-changed, windows-launcher]
+    needs: [changes, lint, notices, studio, test, iam-templates, numbers, launcher-changed, windows-launcher]
     runs-on: ubuntu-24.04
     steps:
       - env:
@@ -338,7 +357,8 @@ jobs:
           if os.environ["PRIVATE"] == "true" and event != "workflow_dispatch":
               print("private repository: CI runs only when started by hand"); sys.exit(0)
           out = needs["changes"]["outputs"]
-          gate = {"lint": "rust", "test": "rust", "notices": "notices", "studio": "studio", "iam-templates": "iam"}
+          gate = {"lint": "rust", "test": "rust", "notices": "notices", "studio": "studio", "iam-templates": "iam",
+                  "numbers": "numbers"}
           bad = []
           for job, n in needs.items():
               r = n["result"]

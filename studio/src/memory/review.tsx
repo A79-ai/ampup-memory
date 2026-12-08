@@ -2612,11 +2612,15 @@ function ProposalPane({
   const last = required && !mine && waiting.length === 1;
   // An org admin who isn't an owner may decide too: their approval publishes for every owner.
   const asAdmin = admin && !required;
-  const mayDecide = (required || asAdmin) && v.status === "pending_review" && !mine;
-  // A viewer decides nothing, not even on an entity they own.
-  const canDecide = mayDecide && writes;
   const decisions = v.decisions ?? [];
   const rejection = decisions.find((d) => !d.approve);
+  // The automatic review's rejection binds only until an owner or admin approves: a person's rejection ends it.
+  const modelRejected =
+    v.status === "rejected" && decisions.every((d) => d.approve || d.user === AUTO_REVIEWER);
+  const mayDecide =
+    (required || asAdmin) && (v.status === "pending_review" || modelRejected) && !mine;
+  // A viewer decides nothing, not even on an entity they own.
+  const canDecide = mayDecide && writes;
   const byAdmin = decisions.find((d) => d.approve && d.admin);
   const byModel = decisions.find((d) => d.approve && d.user === AUTO_REVIEWER);
   const title = titleOf({
@@ -2823,6 +2827,7 @@ function ProposalPane({
             {canDecide ? (
               <div className="rv-decision">
                 <p className="rv-small muted">
+                  {modelRejected && "The automatic review's rejection stands until you approve. "}
                   {asAdmin
                     ? "You aren't an owner of this, but you are an org admin: approving publishes this revision to main for every owner."
                     : last

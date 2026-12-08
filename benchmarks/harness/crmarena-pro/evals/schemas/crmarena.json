@@ -1,0 +1,768 @@
+{
+ "name": "crmarena",
+ "version": 1,
+ "mode": "strict",
+ "description": "CRMArena-Pro B2B CRM records, one entity per record.",
+ "types": {
+  "user": {
+   "description": "Table User.",
+   "predicates": {
+    "first_name": {
+     "type": "string"
+    },
+    "last_name": {
+     "type": "string"
+    },
+    "email": {
+     "type": "string"
+    },
+    "phone": {
+     "type": "string"
+    },
+    "username": {
+     "type": "string"
+    },
+    "alias": {
+     "type": "string"
+    },
+    "language_locale_key": {
+     "type": "string"
+    },
+    "email_encoding_key": {
+     "type": "string"
+    },
+    "time_zone_sid_key": {
+     "type": "string"
+    },
+    "locale_sid_key": {
+     "type": "string"
+    }
+   }
+  },
+  "account": {
+   "description": "Table Account.",
+   "predicates": {
+    "name": {
+     "type": "string"
+    },
+    "phone": {
+     "type": "string"
+    },
+    "industry": {
+     "type": "string"
+    },
+    "description": {
+     "type": "text"
+    },
+    "number_of_employees": {
+     "type": "number"
+    },
+    "shipping_state": {
+     "type": "string"
+    }
+   }
+  },
+  "contact": {
+   "description": "Table Contact.",
+   "predicates": {
+    "first_name": {
+     "type": "string"
+    },
+    "last_name": {
+     "type": "string"
+    },
+    "email": {
+     "type": "string"
+    },
+    "account_id": {
+     "type": "ref",
+     "to": [
+      "account"
+     ]
+    }
+   }
+  },
+  "case": {
+   "description": "Table Case.",
+   "predicates": {
+    "priority": {
+     "type": "string"
+    },
+    "subject": {
+     "type": "string"
+    },
+    "description": {
+     "type": "string"
+    },
+    "status": {
+     "type": "string"
+    },
+    "contact_id": {
+     "type": "ref",
+     "to": [
+      "contact"
+     ]
+    },
+    "created_date": {
+     "type": "timestamp"
+    },
+    "closed_date": {
+     "type": "timestamp"
+    },
+    "order_item_id": {
+     "type": "ref",
+     "to": [
+      "order_item"
+     ]
+    },
+    "issue_id": {
+     "type": "ref",
+     "to": [
+      "issue"
+     ]
+    },
+    "account_id": {
+     "type": "ref",
+     "to": [
+      "account"
+     ]
+    },
+    "owner_id": {
+     "type": "ref",
+     "to": [
+      "user"
+     ]
+    }
+   }
+  },
+  "knowledge": {
+   "description": "Table Knowledge__kav.",
+   "predicates": {
+    "title": {
+     "type": "string"
+    },
+    "faq_answer": {
+     "type": "text"
+    },
+    "summary": {
+     "type": "text"
+    },
+    "url_name": {
+     "type": "string"
+    }
+   }
+  },
+  "product_category": {
+   "description": "Table ProductCategory.",
+   "predicates": {
+    "name": {
+     "type": "string"
+    },
+    "catalog_id": {
+     "type": "string"
+    }
+   }
+  },
+  "product2": {
+   "description": "Table Product2.",
+   "predicates": {
+    "name": {
+     "type": "string"
+    },
+    "description": {
+     "type": "string"
+    },
+    "is_active": {
+     "type": "number"
+    },
+    "external_id": {
+     "type": "string"
+    }
+   }
+  },
+  "product_category_product": {
+   "description": "Table ProductCategoryProduct.",
+   "predicates": {
+    "product_category_id": {
+     "type": "ref",
+     "to": [
+      "product_category"
+     ]
+    },
+    "product_id": {
+     "type": "ref",
+     "to": [
+      "product2"
+     ]
+    }
+   }
+  },
+  "pricebook2": {
+   "description": "Table Pricebook2.",
+   "predicates": {
+    "name": {
+     "type": "string"
+    },
+    "description": {
+     "type": "string"
+    },
+    "is_active": {
+     "type": "number"
+    },
+    "valid_from": {
+     "type": "string"
+    },
+    "valid_to": {
+     "type": "string"
+    }
+   }
+  },
+  "pricebook_entry": {
+   "description": "Table PricebookEntry.",
+   "predicates": {
+    "pricebook2_id": {
+     "type": "ref",
+     "to": [
+      "pricebook2"
+     ]
+    },
+    "product2_id": {
+     "type": "ref",
+     "to": [
+      "product2"
+     ]
+    },
+    "unit_price": {
+     "type": "number"
+    }
+   }
+  },
+  "order": {
+   "description": "Table Order.",
+   "predicates": {
+    "account_id": {
+     "type": "ref",
+     "to": [
+      "account"
+     ]
+    },
+    "status": {
+     "type": "string"
+    },
+    "effective_date": {
+     "type": "date"
+    },
+    "pricebook2_id": {
+     "type": "ref",
+     "to": [
+      "pricebook2"
+     ]
+    },
+    "owner_id": {
+     "type": "ref",
+     "to": [
+      "user"
+     ]
+    }
+   }
+  },
+  "order_item": {
+   "description": "Table OrderItem.",
+   "predicates": {
+    "order_id": {
+     "type": "ref",
+     "to": [
+      "order"
+     ]
+    },
+    "product2_id": {
+     "type": "ref",
+     "to": [
+      "product2"
+     ]
+    },
+    "quantity": {
+     "type": "number"
+    },
+    "unit_price": {
+     "type": "number"
+    },
+    "price_book_entry_id": {
+     "type": "ref",
+     "to": [
+      "pricebook_entry"
+     ]
+    }
+   }
+  },
+  "email_message": {
+   "description": "Table EmailMessage.",
+   "predicates": {
+    "subject": {
+     "type": "string"
+    },
+    "text_body": {
+     "type": "text"
+    },
+    "parent_id": {
+     "type": "ref",
+     "to": [
+      "case"
+     ]
+    },
+    "from_address": {
+     "type": "string"
+    },
+    "to_ids": {
+     "type": "string"
+    },
+    "message_date": {
+     "type": "timestamp"
+    },
+    "related_to_id": {
+     "type": "ref",
+     "to": [
+      "case",
+      "opportunity"
+     ]
+    }
+   }
+  },
+  "live_chat_transcript": {
+   "description": "Table LiveChatTranscript.",
+   "predicates": {
+    "case_id": {
+     "type": "ref",
+     "to": [
+      "case"
+     ]
+    },
+    "account_id": {
+     "type": "ref",
+     "to": [
+      "account"
+     ]
+    },
+    "owner_id": {
+     "type": "ref",
+     "to": [
+      "user"
+     ]
+    },
+    "body": {
+     "type": "text"
+    },
+    "end_time": {
+     "type": "timestamp"
+    },
+    "live_chat_visitor_id": {
+     "type": "string"
+    },
+    "contact_id": {
+     "type": "string"
+    }
+   }
+  },
+  "issue": {
+   "description": "Table Issue__c.",
+   "predicates": {
+    "name": {
+     "type": "string"
+    },
+    "description": {
+     "type": "string"
+    }
+   }
+  },
+  "case_history": {
+   "description": "Table CaseHistory__c.",
+   "predicates": {
+    "case_id": {
+     "type": "ref",
+     "to": [
+      "case"
+     ]
+    },
+    "old_value": {
+     "type": "ref",
+     "to": [
+      "user"
+     ]
+    },
+    "new_value": {
+     "type": "ref",
+     "to": [
+      "user"
+     ]
+    },
+    "created_date": {
+     "type": "timestamp"
+    },
+    "field": {
+     "type": "string"
+    }
+   }
+  },
+  "opportunity": {
+   "description": "Table Opportunity.",
+   "predicates": {
+    "contract_id": {
+     "type": "ref",
+     "to": [
+      "contract"
+     ]
+    },
+    "account_id": {
+     "type": "ref",
+     "to": [
+      "account"
+     ]
+    },
+    "contact_id": {
+     "type": "ref",
+     "to": [
+      "contact"
+     ]
+    },
+    "owner_id": {
+     "type": "ref",
+     "to": [
+      "user"
+     ]
+    },
+    "probability": {
+     "type": "number"
+    },
+    "amount": {
+     "type": "number"
+    },
+    "stage_name": {
+     "type": "string"
+    },
+    "name": {
+     "type": "string"
+    },
+    "description": {
+     "type": "text"
+    },
+    "created_date": {
+     "type": "timestamp"
+    },
+    "close_date": {
+     "type": "date"
+    }
+   }
+  },
+  "opportunity_line_item": {
+   "description": "Table OpportunityLineItem.",
+   "predicates": {
+    "opportunity_id": {
+     "type": "ref",
+     "to": [
+      "opportunity"
+     ]
+    },
+    "product2_id": {
+     "type": "ref",
+     "to": [
+      "product2"
+     ]
+    },
+    "pricebook_entry_id": {
+     "type": "ref",
+     "to": [
+      "pricebook_entry"
+     ]
+    },
+    "quantity": {
+     "type": "number"
+    },
+    "total_price": {
+     "type": "number"
+    }
+   }
+  },
+  "quote": {
+   "description": "Table Quote.",
+   "predicates": {
+    "opportunity_id": {
+     "type": "ref",
+     "to": [
+      "opportunity"
+     ]
+    },
+    "account_id": {
+     "type": "ref",
+     "to": [
+      "account"
+     ]
+    },
+    "contact_id": {
+     "type": "ref",
+     "to": [
+      "contact"
+     ]
+    },
+    "name": {
+     "type": "string"
+    },
+    "description": {
+     "type": "text"
+    },
+    "status": {
+     "type": "string"
+    },
+    "created_date": {
+     "type": "timestamp"
+    },
+    "expiration_date": {
+     "type": "date"
+    }
+   }
+  },
+  "quote_line_item": {
+   "description": "Table QuoteLineItem.",
+   "predicates": {
+    "quote_id": {
+     "type": "ref",
+     "to": [
+      "quote"
+     ]
+    },
+    "opportunity_line_item_id": {
+     "type": "ref",
+     "to": [
+      "opportunity_line_item"
+     ]
+    },
+    "product2_id": {
+     "type": "ref",
+     "to": [
+      "product2"
+     ]
+    },
+    "pricebook_entry_id": {
+     "type": "ref",
+     "to": [
+      "pricebook_entry"
+     ]
+    },
+    "quantity": {
+     "type": "number"
+    },
+    "unit_price": {
+     "type": "number"
+    },
+    "discount": {
+     "type": "number"
+    },
+    "total_price": {
+     "type": "number"
+    }
+   }
+  },
+  "contract": {
+   "description": "Table Contract.",
+   "predicates": {
+    "account_id": {
+     "type": "ref",
+     "to": [
+      "account"
+     ]
+    },
+    "status": {
+     "type": "string"
+    },
+    "start_date": {
+     "type": "date"
+    },
+    "customer_signed_date": {
+     "type": "date"
+    },
+    "company_signed_date": {
+     "type": "date"
+    },
+    "description": {
+     "type": "text"
+    },
+    "contract_term": {
+     "type": "number"
+    }
+   }
+  },
+  "voice_call_transcript": {
+   "description": "Table VoiceCallTranscript__c.",
+   "predicates": {
+    "opportunity_id": {
+     "type": "ref",
+     "to": [
+      "opportunity"
+     ]
+    },
+    "lead_id": {
+     "type": "ref",
+     "to": [
+      "lead"
+     ]
+    },
+    "body": {
+     "type": "text"
+    },
+    "created_date": {
+     "type": "timestamp"
+    },
+    "end_time": {
+     "type": "date"
+    }
+   }
+  },
+  "task": {
+   "description": "Table Task.",
+   "predicates": {
+    "what_id": {
+     "type": "ref",
+     "to": [
+      "opportunity"
+     ]
+    },
+    "owner_id": {
+     "type": "ref",
+     "to": [
+      "user"
+     ]
+    },
+    "priority": {
+     "type": "string"
+    },
+    "status": {
+     "type": "string"
+    },
+    "activity_date": {
+     "type": "date"
+    },
+    "subject": {
+     "type": "string"
+    },
+    "description": {
+     "type": "string"
+    }
+   }
+  },
+  "event": {
+   "description": "Table Event.",
+   "predicates": {
+    "what_id": {
+     "type": "ref",
+     "to": [
+      "opportunity"
+     ]
+    },
+    "owner_id": {
+     "type": "ref",
+     "to": [
+      "user"
+     ]
+    },
+    "start_date_time": {
+     "type": "timestamp"
+    },
+    "subject": {
+     "type": "string"
+    },
+    "description": {
+     "type": "string"
+    },
+    "duration_in_minutes": {
+     "type": "number"
+    },
+    "location": {
+     "type": "string"
+    },
+    "is_all_day_event": {
+     "type": "number"
+    }
+   }
+  },
+  "territory2": {
+   "description": "Table Territory2.",
+   "predicates": {
+    "name": {
+     "type": "string"
+    },
+    "description": {
+     "type": "string"
+    }
+   }
+  },
+  "user_territory2_association": {
+   "description": "Table UserTerritory2Association.",
+   "predicates": {
+    "user_id": {
+     "type": "ref",
+     "to": [
+      "user"
+     ]
+    },
+    "territory2_id": {
+     "type": "ref",
+     "to": [
+      "territory2"
+     ]
+    }
+   }
+  },
+  "lead": {
+   "description": "Table Lead.",
+   "predicates": {
+    "first_name": {
+     "type": "string"
+    },
+    "last_name": {
+     "type": "string"
+    },
+    "email": {
+     "type": "string"
+    },
+    "phone": {
+     "type": "string"
+    },
+    "company": {
+     "type": "string"
+    },
+    "status": {
+     "type": "string"
+    },
+    "converted_contact_id": {
+     "type": "ref",
+     "to": [
+      "contact"
+     ]
+    },
+    "converted_account_id": {
+     "type": "ref",
+     "to": [
+      "account"
+     ]
+    },
+    "title": {
+     "type": "string"
+    },
+    "created_date": {
+     "type": "timestamp"
+    },
+    "converted_date": {
+     "type": "date"
+    },
+    "is_converted": {
+     "type": "number"
+    },
+    "owner_id": {
+     "type": "ref",
+     "to": [
+      "user"
+     ]
+    }
+   }
+  }
+ }
+}

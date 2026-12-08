@@ -1,0 +1,56 @@
+name: mem0-runs
+benchmark: orca-bench
+system: mem0-platform
+description: >
+  ORCA-bench's generic memory given the graded practice runs, in mem0: the openviking-runs build's inputs in the Mem0
+  Platform (api.mem0.ai, hosted) in OpenViking's place. The sources are the 446 corpus files of openviking-or's pinned
+  archive, each one document named by its path under viking://resources (a long one sent in parts of 8,000
+  characters: 690 inputs); the runs are the same 454 graded practice runs memstore's advice was learned from, each
+  one document, the episode Claude Opus 5.5 (memstore's learner, which also summarised OpenViking's index of them)
+  wrote from its record, in one collection per day fold: orca-runs-1 (238 runs, served to fold 1's scored tasks) and
+  orca-runs-2 (216, fold 2's). mem0 extracts memories from every input with its own model (`infer: true`), each
+  memory naming its document; it stores and retrieves them, and nothing is learned from the runs' outcomes. The
+  Platform processes one user id's adds one at a time, so each collection is spread over user ids of about 20 inputs
+  (evals/mem0_platform.py); mem0 merges memories only within one. Made by evals/builds/mem0_ingest.py; `evals build`
+  checks the store and pins it (evals/builds/mem0_hosted.py).
+# Memory counts and their sha256 are the export's summary.json (python3 evals/builds/mem0_ingest.py export --out <dir>),
+# 2026-11-06.
+mem0_platform:
+  api: https://api.mem0.ai
+  add: {infer: true, version: v2}             # mem0's own extraction, with the Platform's model (it doesn't name it)
+  search: {top_k: 30, threshold: 0.0, documents: 10}   # evals/mem0_platform.py POOL, THRESHOLD, TOP_K
+  user_ids: "bench-mem0-<collection>-s<NN>, NN from 00, about 20 inputs each; docs.jsonl.gz names each document's"
+  shard_inputs: 20
+  collections:   # memories: summary.json's `memories` (per user id), summed over the collection's user ids
+    orca-otel-corpus: {kind: source, docs: 446, inputs: 690, shards: 29, memories: 5018}
+    orca-runs-1: {kind: run, docs: 238, inputs: 238, shards: 12, memories: 3551}
+    orca-runs-2: {kind: run, docs: 216, inputs: 216, shards: 11, memories: 3401}
+  memories_sha256: 632c4dacdab87d4ce4eba4ee79b60ac2e11c2fc7dc970e91c622d6e8fca03883   # summary.json's memories_sha256: the export of every memory (memories.jsonl.gz)
+docs:   # each document's text and user id (mem0_ingest.py docs, then shard): what a read prints, what a search ORs
+  url: ${EVALS_DURABLE_URL}/orca-bench/mem0-runs/docs-f49d2d31.jsonl.gz
+  sha256: f49d2d3126788a76f4458539a4449b4d21276908f442143b6a55ae3dc73c2ead   # = summary.json's docs_sha256
+episodes: {model: anthropic/claude-opus-5.5, via: evals/claude_shim.py, runs: 454, max_words: 500}
+base: {spec: orca-bench/openviking-or, sha256: 2084128ff8337dbce9d767edcf864af0815c518ad456dc47c556def32ebd987a,
+       collections: [orca-otel-corpus]}
+records:   # the runs as memstore recorded them, the file openviking-runs was made from
+  sha256: b4c97a51207a346b2fcca203caca8e02d8516f3d3cd09a6685ee7ef33c690d3e
+  runs: 454
+  made_with: python3 -m evals.builds.openviking_learned records orca-bench
+sources:
+  runs_fold1: {manifest: orca-bench/runs/ampup-goal-1/runs/fold1.jsonl}
+  runs_fold2: {manifest: orca-bench/runs/ampup-goal-1/runs/fold2.jsonl}
+  folds: {manifest: orca-bench/runs/ampup-goal-1/split}
+cost:
+  subscription: >
+    Opus 5.5 episodes of the 454 runs through claude -p on a Claude Code subscription (evals/claude_shim.py); their
+    tokens are summary.json's `episodes` (3,439,041 in, 670,859 out), API-equivalent only
+  hosted: >
+    mem0's extraction and embedding of the 1,144 inputs (690 corpus parts, 454 episodes), on the Mem0 Platform
+    account's plan, which reports no cost per call. Searches during a run call the Platform too (one per kb_search),
+    with the key from MEM0_API_KEY (or the file MEM0_KEY_FILE names), shipped to each VM's gateway over ssh (evals/remote.py other_secrets)
+made_with: >
+  2026-11-06 on the laptop, evals/builds/mem0_ingest.py: `docs --base <openviking-or archive> --base-collections
+  orca-otel-corpus --records <records.jsonl> --collection-prefix orca-runs --collection-field fold`, `shard` (user
+  ids of about 20 inputs), `episodes --vlm-base <evals/claude_shim.py>` (Opus 5.5), `add`, then `export`.
+  docs.jsonl.gz goes to `docs.url` with `gcloud storage cp`; `python -m evals build orca-bench/mem0-runs` checks the
+  store holds `memories` and pins it.

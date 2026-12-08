@@ -1,0 +1,50 @@
+name: swe-context-history
+description: >
+  SWE-ContextBench's 1,006 historical tasks (none a target), each with its one recorded attempt (Codex 0.161.0 with
+  GPT-6 Luna at medium, 900 s, no memory: results/swe-context-history/full-v5), graded by the official SWE-bench
+  harness in the task's official image. No agent runs and no model is called. The graded attempts are the practice
+  runs once planned for the advice; a reference only, since the advice learns from Haiku's own runs
+  (swe-context-practice, the evaluation protocol). Never a score in the table.
+adapter: swe-context-history
+tasks:
+  ids: swe-context-bench/data/full/history_ids.txt
+  sealed:
+    split: all
+    n: 1006
+    sha256: 9c90cd3e64f7cb99e4507c27782ad977d61f4e9d745c855deb0b402529d72e39
+  splits:
+    smoke:                       # a Python task, a Go task, and an empty patch (graded without a container)
+    - psf__requests-1963
+    - gin-gonic__gin-1805
+    - jqlang__jq-2750
+unit: task
+metrics:
+  primary: resolved
+baseline: recorded
+sizes:
+  mini: {split: all, runs: 1}    # every recorded attempt, once: grading a patch is deterministic
+  full: "every recorded attempt is graded in the mini run; there is no larger one"
+remote:            # on spot VMs (evals/vms.yaml pool swe-history): images pulled from Docker Hub as tasks start
+  pool: swe-history
+  mini: {vms: 12, workers: 8}
+harness:
+  recorded: results/swe-context-history/full-v5     # traces.tar.gz: each attempt's prediction.json and agent.json
+  python: /opt/evals/swebench/bin/python            # evals/remote/setup-swe-history.sh: swebench alone in its venv
+  swebench: 5.0.2
+  grader_timeout_s: 1800                            # the harness's default limit on a task's tests
+  # The tasks as the official datasets define them (FAIL_TO_PASS, PASS_TO_PASS, test_patch, eval_script, image), at
+  # pinned revisions. SWEContextBench's own SWEContextBench_Experience.parquet holds the same tasks, but its versions
+  # were turned into floats (2.10 -> 2.1) and 255 of its multilingual test lists differ from the official ones.
+  datasets:
+    - name: SWE-bench/SWE-bench                       # 706 historical tasks (Lite and Verified instances)
+      url: https://huggingface.co/datasets/SWE-bench/SWE-bench/resolve/c6fe717fd7a4c3ac1daa4055a4fd082c6a1d28a2/data/test-00000-of-00001.parquet
+      sha256: d4f5a245c75319fa8240c540674958c4d491e82edf274b144d43836bdcbc4567
+    - name: SWE-bench/SWE-bench_Multilingual          # 300 historical tasks
+      url: https://huggingface.co/datasets/SWE-bench/SWE-bench_Multilingual/resolve/846e647b9f33c0b51b739d005d13d85493c9af09/data/test-00000-of-00001.parquet
+      sha256: 92abca7cb527b41a9f66d03a26ce441ff7319e3a49f985998fd56be4bb9b08b2
+judge:
+  kind: official SWE-bench harness (swebench 5.0.2), FAIL_TO_PASS + PASS_TO_PASS; an environment failure is infra
+retry:
+  on: infra
+  max_attempts: 3
+  backoff_s: 60

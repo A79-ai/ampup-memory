@@ -1,0 +1,342 @@
+# Agent models, by the name `python -m evals run --model <name>` takes.
+# `llm` and `llm_args` are what the harness is given; `env` is set for the harness process.
+#
+# Every agent model call goes through OpenRouter (evals/MINI.md, The one key):
+# - `llm: openrouter/...`: the harness calls OpenRouter itself (τ²'s litellm, terminus-2, LongMemEval's answerer).
+# - `harness: codex`: the Codex CLI (`codex exec`) is the agent, with OpenRouter as its model provider over the Responses
+#   API, the effort in `reasoning_effort`, and OPENROUTER_API_KEY its only key (evals/codex.py). SWE-ContextBench, code
+#   review and alerts run only these.
+# - `recorded: true`: a recorded run's agent on a ChatGPT sign-in or on OpenAI's API directly. It's kept so the
+#   committed runs resolve to the setup they used (tests/test_runner.py), and the runner refuses it for a new run;
+#   `openrouter` names the entry a new run uses instead.
+# `price` is OpenRouter's list price in USD per million tokens (openrouter.ai/api/v1/models, 2026-10-20): what an
+# adapter prices tokens at when its harness reports tokens, not charges (Codex, a tau2 run without the cost patch).
+#
+# Checked 2026-10-20 with `codex exec` 0.161.0 through OpenRouter, each a tiny call (charges as OpenRouter reported them):
+#   openai/gpt-6-luna          ran `echo hi > out.txt` (shell tool) $0.0014; an MCP tool call $0.0016; xhigh effort accepted
+#   openai/gpt-6-sol           ran the same shell command, medium effort, $0.0292
+#   anthropic/claude-haiku-5.5 ran the same shell command $0.0028; an MCP tool call $0.0029; high effort gave reasoning
+#                              tokens. Codex has no metadata for it and uses its fallback (an `error` item in --json says
+#                              so); OpenRouter caches none of its prompt through Codex, so every input token is billed.
+#   wire_api = "chat" is refused by Codex 0.161 ("no longer supported"); "responses" works for all three.
+#   The Linux Codex in an amd64 container, as SWE-ContextBench's solver runs it (tmpfs CODEX_HOME, the key passed by
+#   `docker exec -e`): the same shell command with Luna $0.0013 and Haiku $0.0026. In another harness's environment,
+#   code review's reviewer (eb_compiled.review_run) and the alerts agent (sentry_fix.attempt) with Luna: $0.0016, $0.0018.
+# openai/gpt-6.1-sol answered through OpenRouter's chat API at high and xhigh effort ($0.0003 together).
+
+# --- Codex CLI agents through OpenRouter (swe-context-bench, code-review, alerts)
+
+gpt6-luna-codex:
+  llm: openrouter/openai/gpt-6-luna
+  harness: codex
+  reasoning_effort: medium        # SWE-ContextBench's protocol: Codex 0.161.0, GPT-6 Luna, medium
+  provider: OpenRouter (Codex CLI agent, Responses API)
+  price: {in: 0.10, out: 0.50, cache_read: 0.01, cache_write: 0.125}
+
+gpt6-sol-codex:
+  llm: openrouter/openai/gpt-6-sol
+  harness: codex
+  # high: what ~/.codex/config.toml sets, which the sign-in runs of code review and alerts read (they pass no effort)
+  reasoning_effort: high
+  provider: OpenRouter (Codex CLI agent, Responses API)
+  price: {in: 2.00, out: 10.00, cache_read: 0.20, cache_write: 2.50}
+
+haiku55-codex:
+  llm: openrouter/anthropic/claude-haiku-5.5
+  harness: codex
+  reasoning_effort: medium        # as haiku55-medium
+  provider: OpenRouter (Codex CLI agent, Responses API)
+  price: {in: 0.10, out: 0.50, cache_read: 0.01, cache_write: 0.125}
+
+# Claude Sonnet 5.5 as haiku55-codex runs Haiku: the bigger model with no memory, through OpenRouter (never the
+# claude -p shim: sonnet55-sub scored 22.0% against OpenRouter's 40.2% on the same ORCA tasks). Checked 2026-10-22 with
+# `codex exec` 0.161.0: ran `echo hi > out.txt` (shell tool), Codex's fallback metadata as for Haiku, 36,438 input
+# tokens of which OpenRouter read 18,159 from the cache and wrote 18,273. Price: OpenRouter's list
+# (openrouter.ai/api/v1/models, 2026-10-22), with no long-context tier.
+sonnet55-codex:
+  llm: openrouter/anthropic/claude-sonnet-5.5
+  harness: codex
+  reasoning_effort: medium        # as haiku55-codex
+  provider: OpenRouter (Codex CLI agent, Responses API)
+  price: {in: 2.00, out: 10.00, cache_read: 0.10, cache_write: 2.50}
+
+sol61-high-openrouter:
+  llm: openrouter/openai/gpt-6.1-sol
+  llm_args: {reasoning_effort: high}
+  provider: OpenRouter
+  price: {in: 2.00, out: 10.00, cache_read: 0.10, cache_write: 2.50}
+
+sol61-xhigh-openrouter:
+  llm: openrouter/openai/gpt-6.1-sol
+  llm_args: {reasoning_effort: xhigh}
+  provider: OpenRouter
+  price: {in: 2.00, out: 10.00, cache_read: 0.10, cache_write: 2.50}
+
+gpt56-luna-openrouter:
+  llm: openai/gpt-5.6-luna
+  llm_args: {temperature: 0, max_tokens: 600}
+  provider: OpenRouter (LongMemEval's answerer, as an earlier LongMemEval harness ran it)
+
+# --- Recorded runs only: a ChatGPT sign-in or OpenAI's API. The runner refuses these for a new run.
+# The Codex CLI adapter (codex exec) read its reasoning effort from CODEX_REASONING_EFFORT, not from llm_args, so those
+# runs record only `temperature` in their raw results; the effort is here.
+
+sol61-high:
+  llm: codex/gpt-6.1-sol
+  llm_args: {reasoning_effort: high}
+  env: {CODEX_REASONING_EFFORT: high}
+  provider: Codex API (ChatGPT sign-in)
+  recorded: true
+  openrouter: sol61-high-openrouter
+
+sol61-high-exec:
+  llm: codex/gpt-6.1-sol
+  llm_args: {temperature: 0.0}
+  env: {CODEX_REASONING_EFFORT: high}
+  provider: Codex CLI, codex exec (ChatGPT sign-in)
+  recorded: true
+  openrouter: sol61-high-openrouter
+
+sol61-xhigh-exec:
+  llm: codex/gpt-6.1-sol
+  llm_args: {temperature: 0.0}
+  env: {CODEX_REASONING_EFFORT: xhigh}
+  provider: Codex CLI, codex exec (ChatGPT sign-in)
+  recorded: true
+  openrouter: sol61-xhigh-openrouter
+
+sol61-high-responses:
+  llm: openai/responses/gpt-6.1-sol
+  llm_args: {reasoning_effort: high, allowed_openai_params: [reasoning_effort]}
+  provider: OpenAI Responses API
+  recorded: true
+  openrouter: sol61-high-openrouter
+
+# Claude Haiku 5.5 as every τ² and ORCA run through 2026-10-20 ran it: no reasoning effort in the request. Those runs
+# were named haiku55-medium and their specs said `reasoning_effort: medium`, but tau2 and Harbor call litellm with
+# drop_params, and litellm (1.81 in tau2, 1.89 in Harbor) doesn't know this model takes one, so it was dropped. Haiku 5.5
+# then thinks adaptively at its default effort, which is medium on Anthropic's API: on OpenRouter (2026-10-20) the same
+# 12 recorded τ² calls used 6,705 completion tokens with no effort and 6,807 with medium, and a small reasoning prompt
+# 394 vs 392 reasoning tokens (4 calls each; low 359, high 558).
+haiku55:
+  llm: openrouter/anthropic/claude-haiku-5.5
+  llm_args: {temperature: 1, max_tokens: 16384}
+  provider: OpenRouter
+  # USD per million tokens, OpenRouter's list price (openrouter.ai/api/v1/models, 2026-10-20): what an adapter prices
+  # its tokens at when the harness reports no cost. The real bill differs: a call whose prompt is over 100k tokens
+  # costs 5x for all its tokens (in 0.50, out 2.50), and cache reads cost 0.01 (writes 0.125); evals/MINI.md, Cost.
+  price: {in: 0.10, out: 0.50}
+
+# Claude Haiku 5.5 with medium effort actually sent: `allowed_openai_params` keeps litellm from dropping it (tau2's
+# and Harbor's drop_params). Medium is Haiku's default, so this should behave as haiku55 (above); the request says so.
+haiku55-medium:
+  llm: openrouter/anthropic/claude-haiku-5.5
+  llm_args: {temperature: 1, reasoning_effort: medium, allowed_openai_params: [reasoning_effort], max_tokens: 16384}
+  provider: OpenRouter
+  price: {in: 0.10, out: 0.50}
+
+# Claude Sonnet 5.5 through OpenRouter, as haiku55 runs Haiku (the same temperature, max_tokens and, on τ², prompt
+# caching) but with medium effort sent. Unlike Haiku's, Sonnet 5.5's default effort isn't medium: on OpenRouter
+# (2026-10-22, 2 calls each) a small algebra prompt gave 571/647 reasoning tokens with no effort, 561/543 at high,
+# and 0/0 at low and medium (Sonnet answered with its reasoning in the reply, no thinking block; `reasoning.effort`
+# and `reasoning_effort` alike), where Haiku 5.5 at medium thought (1,415). So the request names medium, kept past
+# tau2's and Harbor's drop_params by `allowed_openai_params`, as haiku55-medium does. Price: OpenRouter's list
+# (openrouter.ai/api/v1/models, 2026-10-22: cache reads 0.10, writes 2.50, no long-context tier).
+sonnet55:
+  llm: openrouter/anthropic/claude-sonnet-5.5
+  llm_args: {temperature: 1, reasoning_effort: medium, allowed_openai_params: [reasoning_effort], max_tokens: 16384}
+  provider: OpenRouter
+  price: {in: 2.00, out: 10.00}
+
+# Claude Sonnet 5.5 on the Claude Code subscription, not OpenRouter: the reference for ORCA's AmpUp rows (a bigger model
+# with no memory). Opt in by name; ORCA-bench only (specs.check_openrouter). The agent (terminus-2, through litellm's
+# OpenAI-compatible client) calls evals/claude_shim.py, which runs on the laptop and answers each call with one
+# `claude -p --model claude-sonnet-5-5` on the signed-in subscription: no tools, no settings, no session, medium
+# effort, the conversation as one user message with a marked text block per turn (so Claude's prompt cache serves it). Each VM reaches it through a reverse ssh tunnel to the laptop
+# (`tunnel`, evals/remote.py), at 127.0.0.1 on the VM; no Claude credential or Claude Code goes to a VM. There is no
+# temperature or max_tokens control: `claude -p` takes neither. `api_key` is a placeholder litellm insists on, not a
+# key. `price` is Anthropic's API list price (openrouter.ai/api/v1/models, 2026-10-21), for the API-equivalent cost
+# the shim logs; the subscription bills none of it.
+sonnet55-sub:
+  llm: openai/claude-sonnet-5-5
+  api_base: http://127.0.0.1:18600/api/v1
+  tunnel: 18600
+  llm_args: {api_key: no-key-claude-shim, timeout: 1800}
+  provider: Claude Code subscription (claude -p through evals/claude_shim.py on the laptop)
+  via: claude-shim
+  price: {in: 2.00, out: 10.00}
+
+# The full runs' Sonnet reference on the subscription (2026-10-22-full-{tau2,orca,swe}-sonnet-sub): sonnet55-sub, each on
+# the laptop port of its row's own shim, so the rows' calls and usage are logged apart (τ² 9710, ORCA 9720, SWE 9730).
+# - ORCA: sonnet55-sub as it is (terminus-2, text replies), only the port differs.
+# - τ²: the agent calls tools (Chat Completions `tools`). `claude -p` runs with no tools of its own, so the shim writes
+#   the request's tools into the system prompt and reads `<tool_call>` blocks of JSON back out of the reply, as the
+#   API's `tool_calls` (evals/claude_shim.py, "tools"). litellm takes the shim's address from `llm_args`. tau2's cost
+#   for the agent is the API-equivalent cost Claude Code reports per call (the shim's `usage.cost`), not billed.
+# - SWE-ContextBench: the agent is the Codex CLI, as sonnet55-codex runs Sonnet (`-m anthropic/claude-sonnet-5.5`, so
+#   the same fallback metadata), but its provider is the shim's Responses API (`/responses`, streamed), reached from the
+#   task container through the run's evals/or_proxy.py, which forwards to the VM's tunnel instead of OpenRouter. No key
+#   goes to Codex or the shim: OPENROUTER_API_KEY in the container is the placeholder below.
+sonnet55-sub-tau2:
+  llm: openai/claude-sonnet-5-5
+  api_base: http://127.0.0.1:9710/api/v1
+  tunnel: 9710
+  llm_args: {api_base: "http://127.0.0.1:9710/api/v1", api_key: no-key-claude-shim, timeout: 1800}
+  provider: Claude Code subscription (claude -p through evals/claude_shim.py on the laptop, tools in the prompt)
+  via: claude-shim
+  price: {in: 2.00, out: 10.00}
+
+sonnet55-sub-orca:
+  llm: openai/claude-sonnet-5-5
+  api_base: http://127.0.0.1:9720/api/v1
+  tunnel: 9720
+  llm_args: {api_key: no-key-claude-shim, timeout: 1800}
+  provider: Claude Code subscription (claude -p through evals/claude_shim.py on the laptop)
+  via: claude-shim
+  price: {in: 2.00, out: 10.00}
+
+# sonnet55-sub-orca on its own laptop port (9750) and shim, for orca-bench/runs/memory-vs-1, so it runs beside the
+# train-mode run on 9720 without sharing its shim, log or account (CLAUDE_CODE_OAUTH_TOKEN from
+# $CLAUDE_TOKEN_DIR/sonnet-memvs-token, started by orca-bench/runs/memory-vs-1/up.sh). Otherwise the same agent.
+sonnet55-sub-orca-mv:
+  llm: openai/claude-sonnet-5-5
+  api_base: http://127.0.0.1:9750/api/v1
+  tunnel: 9750
+  llm_args: {api_key: no-key-claude-shim, timeout: 1800}
+  provider: Claude Code subscription (claude -p through evals/claude_shim.py on the laptop)
+  via: claude-shim
+  price: {in: 2.00, out: 10.00}
+
+# Claude Code itself as ORCA's agent (orca-bench/runs/memory-vs-1): Harbor's claude-code agent runs `claude -p` with
+# its own tools in each task container, Sonnet 5.5 on the subscription's OAuth token (shipped to each VM by
+# evals.remote, in the Harbor job's environment), at the Claude Code version below, with the benchmark's step cap as
+# --max-turns. Auto memory is off unless the arm is Claude Code's memory (evals/adapters/orca.py launcher). `price`
+# is Anthropic's API list price, for the API-equivalent cost Claude Code reports.
+sonnet55-cc-orca:
+  llm: anthropic/claude-sonnet-5-5
+  agent: claude-code
+  claude_code: {version: 2.1.322, token_secret: "${CLAUDE_TOKEN_DIR}/sonnet-memvs-token"}
+  provider: Claude Code subscription (Claude Code in the task container, Harbor's claude-code agent)
+  via: claude-code
+  price: {in: 2.00, out: 10.00}
+
+# Haiku 5.5 on the Claude Code subscription, as sonnet55-sub-orca runs Sonnet: evals/claude_shim.py on the laptop (port
+# 18810, its own shim so its calls and usage are logged apart), medium effort (the shim's default, Haiku's API default,
+# which the OpenRouter runs of haiku55 got with no effort sent), reached from each VM through the reverse ssh tunnel.
+# Started with CLAUDE_CODE_OAUTH_TOKEN read from $CLAUDE_TOKEN_DIR/mem0-haiku. `price` is Anthropic's API list price
+# for Haiku 5.5, for the API-equivalent cost the shim logs; the subscription bills none of it.
+haiku55-sub-orca:
+  llm: openai/claude-haiku-5-5
+  api_base: http://127.0.0.1:18810/api/v1
+  tunnel: 18810
+  llm_args: {api_key: no-key-claude-shim, timeout: 1800}
+  provider: Claude Code subscription (claude -p through evals/claude_shim.py on the laptop)
+  via: claude-shim
+  price: {in: 0.10, out: 0.50}
+
+# Opus 5.5 on the subscription, the same way: ORCA's largest-model reference, on its own laptop port (9740). The
+# shim answers with the account in CLAUDE_CODE_OAUTH_TOKEN where it is set (`claude setup-token`), else the sign-in.
+# `price` is Anthropic's API list price (openrouter.ai/api/v1/models, 2026-11-03), for the API-equivalent cost.
+opus55-sub-orca:
+  llm: openai/claude-opus-5-5
+  api_base: http://127.0.0.1:9740/api/v1
+  tunnel: 9740
+  llm_args: {api_key: no-key-claude-shim, timeout: 1800}
+  provider: Claude Code subscription (claude -p through evals/claude_shim.py on the laptop)
+  via: claude-shim
+  price: {in: 4.00, out: 20.00}
+
+# Opus 5.5 on the subscription for τ² (tools in the prompt, as sonnet55-sub-tau2) and SWE-ContextBench (Codex through
+# the shim's Responses API, as sonnet55-sub-swe), each on its own laptop port (9750, 9760).
+opus55-sub-tau2:
+  llm: openai/claude-opus-5-5
+  api_base: http://127.0.0.1:9750/api/v1
+  tunnel: 9750
+  llm_args: {api_base: "http://127.0.0.1:9750/api/v1", api_key: no-key-claude-shim, timeout: 1800}
+  provider: Claude Code subscription (claude -p through evals/claude_shim.py on the laptop, tools in the prompt)
+  via: claude-shim
+  price: {in: 4.00, out: 20.00}
+
+opus55-sub-swe:
+  llm: claude-shim/anthropic/claude-opus-5.5
+  harness: codex
+  reasoning_effort: medium        # as sonnet55-sub-swe
+  api_base: http://127.0.0.1:9760/api/v1
+  tunnel: 9760
+  provider: Claude Code subscription (Codex CLI agent; claude -p through evals/claude_shim.py's Responses API)
+  via: claude-shim
+  price: {in: 4.00, out: 20.00, cache_read: 0.40, cache_write: 8.00}   # Anthropic's API list, one-hour cache writes
+
+sonnet55-sub-swe:
+  llm: claude-shim/anthropic/claude-sonnet-5.5
+  harness: codex
+  reasoning_effort: medium        # as sonnet55-codex
+  api_base: http://127.0.0.1:9730/api/v1
+  tunnel: 9730
+  provider: Claude Code subscription (Codex CLI agent; claude -p through evals/claude_shim.py's Responses API)
+  via: claude-shim
+  price: {in: 2.00, out: 10.00, cache_read: 0.20, cache_write: 4.00}   # Anthropic's API list, one-hour cache writes
+
+gpt6-luna:
+  llm: gpt-6-luna
+  provider: Codex CLI (ChatGPT sign-in)
+  recorded: true
+  openrouter: gpt6-luna-codex
+
+gpt6-sol:
+  llm: gpt-6-sol
+  provider: Codex CLI (ChatGPT sign-in)
+  recorded: true
+  openrouter: gpt6-sol-codex
+
+gpt56-luna:
+  llm: gpt-5.6-luna
+  provider: OpenAI API
+  recorded: true
+  openrouter: gpt56-luna-openrouter
+
+# DolphinBench's recorded sessions (results/dolphinbench): the agent on a ChatGPT sign-in through the adapter's own
+# Codex harness (mini-3 to mini-6), and Claude Haiku 5.5 through claude -p on a Claude Code subscription
+# (haiku-mini-4). A new DolphinBench run needs the adapter on OpenRouter first.
+gpt56-luna-codex:
+  llm: gpt-5.6-luna
+  llm_args: {effort: high}
+  provider: Codex CLI, codex exec (ChatGPT sign-in); DolphinBench's Hermes rows ran GPT-5.6 Luna at high reasoning
+  recorded: true
+  openrouter: gpt56-luna-openrouter
+
+haiku55-claude-code:
+  llm: claude-haiku-5-5
+  llm_args: {effort: high}
+  harness: claude
+  provider: Claude Code CLI, claude -p (a Claude Code subscription's sign-in); DolphinBench's adapter only
+  recorded: true
+  openrouter: haiku55-codex
+
+haiku55-claude-code-sub:
+  llm: claude-haiku-5-5
+  llm_args: {effort: high}
+  harness: claude
+  provider: Claude Code CLI, claude -p (a Claude Code subscription's sign-in); DolphinBench's adapter only
+  # haiku55-claude-code's setting for a new run: Claude Code on the subscription, as the user asked for the
+  # generic-memory arms (2026-11-04), so they compare with the recorded Haiku sessions (main-test-480) in the same
+  # harness. evals/specs.check_openrouter allows it in DolphinBench only.
+  subscription: true
+
+haiku55-claude-code-medium:
+  llm: claude-haiku-5-5
+  llm_args: {effort: medium}
+  harness: claude
+  provider: Claude Code CLI, claude -p (a Claude Code subscription's sign-in); DolphinBench's adapter only. Medium effort,
+    as the repo's other Haiku 5.5 runs (haiku-mini-medium-1)
+  recorded: true
+  openrouter: haiku55-codex
+
+sonnet55-claude-code:
+  llm: claude-sonnet-5-5
+  llm_args: {effort: high}
+  harness: claude
+  provider: Claude Code CLI, claude -p (a Claude Code subscription's sign-in); DolphinBench's adapter only. The bigger
+    model with no memory (sonnet-mini-1, sonnet-test-480)
+  recorded: true
+  openrouter: sonnet55-codex

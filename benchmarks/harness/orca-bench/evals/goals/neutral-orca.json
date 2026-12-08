@@ -1,0 +1,14 @@
+{
+  "id": "neutral",
+  "statement": "Learn what these documents say and how to do what they describe.",
+  "owner": "evals",
+  "status": "active",
+  "sources": {
+    "prefixes": [
+      "file:"
+    ]
+  },
+  "budget": {
+    "whole_below": 20000
+  }
+}

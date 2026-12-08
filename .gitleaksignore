@@ -1,3 +1,12 @@
 # Known throwaway test key: a 2048-bit RSA key generated for the integration tests only (tests/it signs test
 # JWTs with it and serves its modulus, tests/fixtures/idp_key.n, from a local fake JWKS). Nothing trusts it.
 tests/fixtures/idp_key.pem:private-key:1
+# Not secrets: arm names in the benchmark ledger (each arm's key field, such as haiku-mem0-runs), which gitleaks'
+# generic rule reads as API keys.
+benchmarks/numbers.json:generic-api-key:223
+benchmarks/numbers.json:generic-api-key:1381
+benchmarks/numbers.json:generic-api-key:2050
+benchmarks/numbers.json:generic-api-key:2512
+benchmarks/numbers.json:generic-api-key:3798
+benchmarks/numbers.json:generic-api-key:4205
+benchmarks/numbers.json:generic-api-key:4509

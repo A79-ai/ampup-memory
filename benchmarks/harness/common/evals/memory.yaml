@@ -1,0 +1,96 @@
+# Each benchmark's memstore memory: the scope it is loaded into, the schema set on that scope's main, and its
+# branches. A memory build (EV2) sets `schema` on the scope (`memstore schema set`) and each branch's own schema on
+# that branch; a branch's schema is main's plus what the branch adds, with an `extract` section saying which
+# episodes goal-oriented extraction reads there. `python -m evals schemas check` checks every schema with
+# memstore's own `schema check`, and that each branch's only adds to main's. See schemas/README.md for how to come
+# up with them.
+#
+# schema:   main's: a memstore built-in (engineering, sales, corpus) or a file in evals/schemas/.
+# branches: name -> what the build makes on that workspace branch, an arm's memory (`build: {kind: goal, goal:
+#           <name>}` reads its snapshot):
+#             schema:  a file in evals/schemas/extract/: the branch's schema, read with its `extract` section
+#                      (`memstore extract --branch`). None: the branch extracts nothing of its own.
+#             compile: source prefixes (`file:`, or `*` for every source) to compile into the branch's skills and
+#                      AIP step graphs (`memstore compile --sources`). None: nothing is compiled.
+#             was:     the goal (evals/goals/<id>.json) whose memory this branch is, moved onto the schema when
+#                      memstore dropped goals. A build with every branch's `was` has the goal-era build's lineage,
+#                      so a memory paid for then is never paid for again unasked. Drop it once a branch's schema
+#                      changes what the branch holds.
+# corpus: the sources as a memstore corpus dir (episodes.jsonl, facts.jsonl), for `python -m evals build`:
+#         `make` (a command that writes it to {out}), `dir` (one that exists), or `needs` (what it takes,
+#         when it can't be made from here yet).
+# scope:  the memory's scope: org, team:<t>, or team:* for a team per scope the corpus names (LongMemEval).
+# goal_blind: true to also extract main with memstore's goal-blind prompt (MEMSTORE_EXTRACT_GOAL_BLIND=1), after
+#          the branches are made: main holds goal-blind facts, each branch only what its schema extracts.
+#          branches_after_goal_blind: true runs it first instead, so each branch is main's memory plus its own.
+# scope_workers: scopes a step runs in at once (default 8); extract_passes: runs of an extraction step, a scope
+#          running again while some of its episodes failed (default 1).
+# model:   the model memstore extracts and compiles with, one of workspaces.MODELS: haiku-batch (the default,
+#          Claude Haiku 5.5 on OpenRouter's Batch API) or haiku (the same model, one call at a time).
+#          compile_model names another OpenRouter model for compiling alone.
+#
+# The AmpUp no-goal arms' neutral goals and LongMemEval's answering goal (evals/goals/neutral-*.json,
+# longmemeval-answer.json) were set by hand on `serve --local` stores, never by `python -m evals build`, and are no
+# memory here: each is the goal-era record of what those arms compiled (evals/goals/README.md).
+
+orca-bench:
+  scope: org                 # memstore-arm-1's goal-blind facts; its on-call facts were in team:gofe
+  schema: evals/schemas/orca-system.json
+  branches:
+    oncall: {schema: evals/schemas/extract/oncall.json, compile: "file:", was: oncall}
+  corpus: {needs: "the sources orca-bench/runs/openviking-arm-1/kb/build_corpus.py reads: opentelemetry-demo/ (in the ORCA-bench checkout), docs/demo/ and env-config/ (from the task image)"}
+
+tau2-banking:
+  scope: team:taubank        # evals/adapters/tau-banking-gke (passages only so far)
+  schema: evals/schemas/bank-docs.json
+  branches:
+    banking-service: {schema: evals/schemas/extract/banking-service.json, compile: "*", was: banking-service}
+  corpus: {make: "python3 evals/adapters/tau-banking-gke/kb_to_episodes.py data/tau2-banking-knowledge/documents {out} team:taubank"}
+
+crmarena-pro:
+  scope: team:crmarena       # evals/adapters/crmarena; the schema is the dataset's corpus/schema.json
+  schema: evals/schemas/crmarena.json
+  branches:
+    crmarena-pro: {schema: evals/schemas/extract/crmarena-pro.json, was: crmarena-pro}
+  corpus: {needs: "the public CRMArena-Pro tasks and database (evals/adapters/crmarena/dataset.py); the advice runs load no corpus"}
+
+longmemeval:
+  scope: team:*              # one team per question (q_<question id>), so retrieval sees only its own sessions
+  schema: evals/schemas/conversation.json
+  branches:
+    longmemeval: {schema: evals/schemas/extract/longmemeval.json, was: longmemeval}
+  corpus: {make: "python3 -m evals.adapters.longmemeval corpus {out} --splits pilot,test"}
+  model: luna                # GPT-5.6 Luna, the answerer, and the model the recorded lme-v2 facts were extracted with
+  goal_blind: true           # main also gets memstore's goal-blind facts: the goal-blind arm reads them
+  scope_workers: 8           # scopes extracted at once (memstore makes 8 model calls at a time in each)
+  extract_passes: 3          # a scope with sessions whose reply didn't parse runs again, up to 3 runs
+
+dolphinbench:
+  scope: team:*              # one team per persona (morgan, alex, riley): a test reads only its own persona's history
+  schema: engineering        # memstore reads the history's notes with the doc type, whose catalog is `engineering`
+  branches:                  # skills and advice, no facts of its own: every source compiled, nothing extracted
+    dolphinbench: {compile: "*", was: dolphinbench}
+  corpus: {make: "python3 -m evals.adapters.dolphinbench corpus {out}"}
+  goal_blind: true           # main gets memstore's goal-blind facts: the memstore arm reads them
+  branches_after_goal_blind: true   # ...first, so the branch is main's memory plus its AIP layer
+  model: haiku               # Claude Haiku 5.5, one call at a time: the pilot's one Batch API request of 301 failed to send
+  extract_passes: 3          # a scope whose episodes failed runs again, up to 3 runs
+  compile_model: anthropic/claude-opus-5.5   # Opus only where memstore learns (the Oct 19 decision)
+  compile_backend: openrouter-batch          # half price; each round (one call) waits for its own batch
+  env: {MEMSTORE_COMPILE_BATCH: 48}          # messages per round (default 12); short messages, so 48 fit
+  scope_workers: 3
+
+# The cost pilot for dolphinbench: the same build over Morgan's first 300 messages.
+dolphinbench-pilot:
+  scope: team:*
+  schema: engineering
+  branches:
+    dolphinbench: {compile: "*", was: dolphinbench}
+  corpus: {make: "python3 -m evals.adapters.dolphinbench corpus {out} --personas morgan --limit 300"}
+  goal_blind: true
+  branches_after_goal_blind: true
+  model: haiku
+  extract_passes: 3
+  compile_model: anthropic/claude-opus-5.5
+  compile_backend: openrouter
+  env: {MEMSTORE_COMPILE_BATCH: 48}

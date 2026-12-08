@@ -1,0 +1,23 @@
+name: openviking-learned
+kind: goal_blind   # generic memory, as `openviking` is
+description: >
+  Generic memory that learned from the practice runs AmpUp's arms learned from, delivered as AmpUp's advice is
+  (APPLES.md 7): `openviking`'s search exactly (the same build, the question's own collection, 11,400 characters),
+  plus, ahead of it in the answer prompt under the AmpUp arms' "Advice for this kind of question" head, the
+  experiences OpenViking 0.4.23's own trainer distilled from exactly the records AmpUp's recorder posted for Haiku's
+  101 dev practice runs (build longmemeval/openviking-learned, account lme-dev; no dev question is scored). Per
+  question, OpenViking's `find` over the experiences with the question's text (what AmpUp routed on) ranked all 21;
+  the best, whole, up to 35,509 characters, the median length of `ampup-goal`'s served advice on the mini. The files
+  were rendered once and pinned (evals/builds/openviking_learned_tau2_lme.py render; the full run's other 279 sealed
+  questions by evals/advice/longmemeval/full-1/full.py learned).
+build: {kind: openviking, spec: longmemeval/openviking-full}   # the search half: `openviking`'s build
+serve: {chars: 11400, passages: 12}                             # `openviking`'s
+# One file per sealed question, `<question id>.md`: the experiences OpenViking ranked best for it, within the budget,
+# leak-scanned. The mini's 120 are learned/served/ byte for byte (leaks.json, served.json); the other 279 were rendered
+# the same way for the full run (evals/advice/longmemeval/full-1/full.py learned; leaks-full.json, served-full.json).
+# Pinned by sha256 (evals.specs.content_hash of the folder). The mini sessions read learned/served (cccadb8c...) beside
+# longmemeval/openviking.
+advice:
+  kind: files
+  path: evals/builds/longmemeval/learned/served-full
+  sha256: bac764943c9bf5c76b10c6a5fa18d50459f83647fef554d317311ee9430f92df   # 399 files, from longmemeval/openviking-learned (ws-16e9e977)

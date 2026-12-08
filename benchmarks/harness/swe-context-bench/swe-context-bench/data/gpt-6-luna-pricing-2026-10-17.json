@@ -1,0 +1,16 @@
+{
+  "model": "gpt-6-luna",
+  "currency": "USD",
+  "verified_on": "2026-10-17",
+  "source": "https://developers.openai.com/api/docs/models/gpt-6-luna",
+  "processing": "Standard",
+  "context_assumption": "Short-context rates applied uniformly; per-request context lengths are unavailable in the aggregate Codex usage records.",
+  "usd_per_million_tokens": {
+    "uncached_input_tokens": "0.10",
+    "cached_input_tokens": "0.01",
+    "cache_write_input_tokens": "0.125",
+    "output_tokens": "0.50"
+  },
+  "estimate_kind": "API-equivalent normalized scenario, not observed Codex billing",
+  "excludes": ["Memory extraction and compilation", "Smoke and earlier development runs", "Unreported failed-startup consumption", "GCP and memstore infrastructure", "Subscription allocation", "Long-context, Fast-mode or regional surcharges"]
+}

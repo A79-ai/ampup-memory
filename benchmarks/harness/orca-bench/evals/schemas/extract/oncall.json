@@ -1,0 +1,35 @@
+{
+  "name": "oncall",
+  "version": 2,
+  "description": "On call for ORCA-bench's system: given an incident's symptom, name the flag or failure that explains it and how to check it in the telemetry.",
+  "mode": "open",
+  "default_type": "component",
+  "types": {
+    "component": {
+      "description": "A service (checkout, payment, cart), a platform piece (flagd, otel-collector, kafka) or a documented topic, by the name the code and docs use.",
+      "predicates": {
+        "how_it_works": {"type": "text", "card": "many"},
+        "dependency": {"type": "text", "card": "many", "description": "Who it calls or is called by, over what"},
+        "config": {"type": "text", "card": "many", "description": "Limits, timeouts, settings, flag variants"},
+        "telemetry": {"type": "text", "card": "many", "description": "The metrics, logs and spans it emits"},
+        "failure_mode": {"type": "text", "card": "many"},
+        "how_to_enable": {"type": "text", "card": "many"},
+        "feature_flag": {"type": "text", "card": "many"},
+        "identity": {"type": "text", "card": "many", "description": "Language, service.name, port, memory limit, image"},
+        "signature": {"type": "text", "card": "many", "description": "What a failure looks like: exact log lines, error strings, span names and attributes, metric changes"},
+        "propagation": {"type": "text", "card": "many", "description": "What upstream callers and users see when this component fails"},
+        "distinguish": {"type": "text", "card": "many", "description": "How two look-alike causes differ in telemetry"},
+        "schema": {"type": "text", "card": "many", "description": "Telemetry names: metrics, labels, index fields, span names, attributes"},
+        "query": {"type": "text", "card": "many", "description": "A ready-to-run PromQL, PPL, Lucene or curl command"},
+        "doc_mismatch": {"type": "text", "card": "many", "description": "A documentation claim the code contradicts; the code is right"}
+      }
+    }
+  },
+  "guidance": [
+    "The kinds of the 384 on-call facts (orca-bench/runs/memory-arms-1/memory/gofe/README.md): name the service and the flag in every fact, quote metric, span, attribute, log and error strings verbatim, and cite the file and line.",
+    "Write how failures look and how look-alikes differ first: signature, distinguish and propagation beat how_it_works."
+  ],
+  "extract": {
+    "sources": {"prefixes": ["file:"]}
+  }
+}

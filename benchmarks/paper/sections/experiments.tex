@@ -1,0 +1,114 @@
+\section{Experiments}
+\label{sec:exp}
+
+We evaluate AmpUp Memory on benchmarks where memory can help, because an agent does the same kinds of work repeatedly. On each, advice is learned from graded practice runs of the small agent on tasks other than those scored, and every reward comes from the benchmark's own grader.
+
+\paragraph{Benchmarks.} \emph{ORCA-bench}~\cite{gong2026orca}: from a vague shopper complaint, an on-call agent names every root cause of an incident in an instrumented online shop, and when it started, from the shop's code, metrics, traces and logs. We score \OrcaN{} incident tasks (\OrcaMediumTasks{} Medium and \OrcaHardTasks{} Hard), and count false alarms on \OrcaControls{} healthy controls. \emph{CRMArena-Pro}~\cite{huang2025crmarenapro}: business questions about a simulated B2B Salesforce organization, answered with read-only SQL; an answer is correct when it scores a \SetFOne{} against the expected answer. \emph{DolphinBench}~\cite{rathi2026dolphinbench}: an assistant acts for one person through email, Slack, Discord, calendar and CRM tools over five years of their messages, and a request passes when every check on the resulting actions passes. \emph{ALFWorld}~\cite{shridhar2021alfworld}: household tasks in a text environment (find, heat, cool, clean or place an object). A game passes when the environment reports the goal met, and we score all \AlfN{} games of its unseen validation split. Section~\ref{sec:noharm} adds SWE-ContextBench and \tautwo, and Section~\ref{sec:facts} adds LongMemEval-S and two recall benchmarks.
+
+Practice and test never share a task (Table~\ref{tab:bench}). ORCA-bench's practice runs come from other days of the shop: its days are dealt into two folds, and a scored task reads only advice learned from the other fold's runs. ALFWorld's come from training games in scenes the scored games never use. CRMArena-Pro's come from other questions of the same question types: our split of the public B2B rows gives \CrmSplitPractice{} practice and \CrmSplitHeld{} held-out questions. DolphinBench's come from other requests of the same people, split by person into practice, validation and test (\SetSplit). Its files arms leave out \DolExcludedRange{} requests each, which the harness's isolation check refused; memory arms score all \DolTestRequests, and each paired difference counts the requests both arms scored.
+
+\begin{table}[t]
+\centering
+\caption{Benchmarks: tasks scored, runs per task, the graded practice that advice is learned from, and the grader.}
+\label{tab:bench}
+\small
+\begin{tabular}{lrcll}
+\toprule
+Benchmark & Scored & Runs & Practice & Grader \\
+\midrule
+ORCA-bench & \OrcaN & one & \OrcaPracticeRuns{} runs, other days & rubric judge (\gptsol) \\
+CRMArena-Pro & \CrmN & one & \CrmPracticeRuns{} questions, one run each & token \Fone{} \\
+DolphinBench & \DolTestRequests & one & \DolPracticeRuns{} runs on practice requests & action checks (\gptsixsol) \\
+ALFWorld & \AlfN & one & \AlfTrainingGames{} games, \AlfTrainingRuns{} runs & environment's goal check \\
+\midrule
+SWE-ContextBench & \SweSubsetScored & \SweRunsPerTask & earlier issues, same repositories & hidden tests \\
+\tautwo{} banking & \TauTasks & \TauConvPerTask & other folds' conversations & database and action checks \\
+LongMemEval-S & \LmeN & one & none (facts only) & judge (\gptfouro) \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\paragraph{Models and conditions.} The small agent is \haiku, in each benchmark's usual harness: \terminus{} with a \SetOrcaSteps{} cap on ORCA-bench, the benchmark's own loop on CRMArena-Pro (up to \SetCrmTurns) and ALFWorld (up to \SetAlfSteps), Claude Code on DolphinBench, and the Codex CLI at medium effort on SWE-ContextBench. \opus{} extracts skills and learns advice, and Haiku routes. We hill-climb the advice on DolphinBench, whose split has a validation set. On the other benchmarks advice is learned once from the practice runs. Within a benchmark every arm has the same tasks, tools and step budget, and changes only what memory serves. The arms are: Haiku alone in the benchmark's standard setting (on DolphinBench, the person's history as files read with a shell); Haiku with AmpUp Memory serving procedures only; Haiku with AmpUp Memory serving learned advice; and Haiku with a generic memory, OpenViking~\cite{openviking2026} or Mem0~\cite{chhikara2025mem0}. As context we also ran \sonnet{} and \opus, alone and with AmpUp Memory.
+
+\paragraph{Connections and costs.} Runs went through one of two connections: the OpenRouter API, or a Claude Code subscription driven non-interactively. Costs are measured per task over the same scored tasks as accuracy: the OpenRouter charge, or for subscription runs the list-price cost that Claude Code reports per call (nothing was billed). Costs cover the agent's tokens only. They exclude judging, the routing call, building the memory and learning the advice, which are not in the per-task rows, and on \tautwo{} they include the simulated customer, which the rows cannot separate.
+
+\paragraph{Statistics.} Every interval in this paper comes from one method: a paired bootstrap with seed \BootSeed{} and \BootResamples{} resamples, giving a percentile \CILevel\% interval, paired by task over the tasks both arms scored. Where several scored tasks share one question, the question group is resampled instead: ORCA-bench by its public question id (\OrcaQidGroups{} groups), ALFWorld by source task (\AlfGroups{} groups) and \tautwo{} by task (its \TauConvPerTask{} conversations together). Differences are computed from unrounded scores and rounded once, so a difference can be a tenth of a point away from the difference of the printed scores. W/L counts the tasks the memory arm won and lost (on \tautwo, conversations).
+
+\paragraph{Sessions.} We call a comparison \emph{paired} only when both arms ran in the same session and through the same connection. Scores move between sessions and connections. On DolphinBench, Haiku reading the files scored from \DolFilesOvRunsAcc\% to \DolFilesClimbAcc\% across the sessions in which it served as a baseline; on ALFWorld, Haiku alone solved \AlfNoneAcc\% of games through the OpenRouter API and \AlfCcNoneAcc\% through Claude Code. Every difference we headline is paired. Arms from other sessions are shown as context and marked.
+
+\subsection{Main results}
+\label{sec:main}
+
+\paragraph{ORCA-bench.} AmpUp Memory raises Haiku from \OrcaHeadBase\% to \OrcaHeadVal\% of incident root causes found, \OrcaHeadDiff{} points \OrcaHeadCI, winning \OrcaHeadWins{} tasks and losing \OrcaHeadLosses. Answers that name only wrong causes fall from \OrcaInventedNone\% to \OrcaInventedNotes\%, and false alarms on the healthy controls from \OrcaFalseNone{} to \OrcaFalseNotes{} of \OrcaControls. The gain holds on both tiers: from \OrcaMediumNone\% to \OrcaMediumNotes\% of Medium tasks and from \OrcaHardNone\% to \OrcaHardNotes\% of Hard ones. The agent's cost falls from \OrcaNoneCost\textcent{} to \OrcaNotesCost\textcent{} a task, \OrcaNotesCheaperPct\% lower.
+
+\paragraph{CRMArena-Pro.} AmpUp Memory raises Haiku from \CrmHeadBase\% to \CrmHeadVal\% of questions answered, \CrmHeadDiff{} \CrmHeadCI, winning \CrmHeadWins{} questions and losing \CrmHeadLosses. The gain holds under exact match (\CrmExactSql\% to \CrmExactNotes\%). Clustering by question type instead of by question, with \CrmQuestionTypes{} clusters, widens the interval to \CrmHeadClusterCI. The agent takes \CrmStepsNotes{} steps a question instead of \CrmStepsSql, and its cost falls from \CrmSqlCost\textcent{} to \CrmNotesCost\textcent{} a question, \CrmCheaperPct\% lower. Practice and held-out questions share their question types, so part of the gain is the advice learning the grader's \Fone{} conventions.
+
+\paragraph{DolphinBench.} AmpUp Memory raises Haiku from \DolHeadBase\% to \DolHeadVal\% of requests passed on the \DolHeadN{} requests both arms scored, \DolHeadDiff{} \DolHeadCI, winning \DolHeadWins{} and losing \DolHeadLosses; on all \DolTestRequests{} requests the memory arm passes \DolNotesAcc\%. The search fixes behind this arm were found by reading failures on these \DolTestRequests{} test requests. The held-out run, which served the round-four advice with procedures and with search as it was before those fixes, ran beside its own files baseline in the same sessions: it goes from \DolHeldVsFilesHeldBase\% to \DolHeldVsFilesHeldVal\%, \DolHeldVsFilesHeldDiff{} \DolHeldVsFilesHeldCI{} (\DolHeldVsFilesHeldWins{} won, \DolHeldVsFilesHeldLosses{} lost). The fixes measure recency from the request's date, stop search from claiming a name is missing when it is not, make routing sturdier and return source passages that no fact cites; none changed the memory, the advice or the model. Cost per request is \DolFilesCost\textcent{} reading files and \DolNotesCost\textcent{} with AmpUp Memory.
+
+\paragraph{ALFWorld.} AmpUp Memory raises Haiku from \AlfHeadBase\% to \AlfHeadVal\% of games, \AlfHeadDiff{} \AlfHeadCI{} (\AlfHeadWins{} games won, \AlfHeadLosses{} lost), in \AlfStepsNotes{} decisions a game on average instead of \AlfStepsNone, at \AlfNotesCost\textcent{} a game against \AlfNoneCost\textcent{} for the acting agent. BM25 search over the training histories solves \AlfBmAcc\%, so the advice adds \AlfNotesVsBmDiff{} \AlfNotesVsBmCI{} over retrieving the same runs. Through Claude Code, where Haiku alone already solves \AlfCcNoneAcc\%, AmpUp Memory solves \AlfCcNotesAcc\%, \AlfCcNotesVsCcNoneDiff{} \AlfCcNotesVsCcNoneCI{} in the same session. The scored games are the public unseen validation split, one attempt per game per arm.
+
+\subsection{What each memory adds}
+\label{sec:adds}
+
+\begin{table}[t]
+\centering
+\caption{What each part of the memory adds, with the same agent, tasks and tools. \emph{Procedure only} is AmpUp Memory serving the skills \opus{} extracted from the documents, before any run (on DolphinBench, with AmpUp Memory search). The last two columns compare learned advice with procedure only. $^\dagger$Not paired: \DolHeldVsProcWhy.}
+\label{tab:adds}
+\small
+\begin{tabular}{lccccc}
+\toprule
+& \multicolumn{3}{c}{Tasks solved (\%)} & \multicolumn{2}{c}{Advice $-$ procedure only} \\
+\cmidrule(lr){2-4}\cmidrule(lr){5-6}
+Benchmark & Baseline & Procedure only & Learned advice & Difference [\CILevel\% CI] & W/L \\
+\midrule
+\inputtable{tables/adds.tex}
+\bottomrule
+\end{tabular}
+\end{table}
+
+Skills that the same stronger model extracted from the documents help where the work is documented and little where it is not (Table~\ref{tab:adds}). On DolphinBench, search with compiled procedures passes \DolProcVsFilesClimbVal\% of requests against \DolProcVsFilesClimbBase\% reading files (\DolProcVsFilesClimbDiff{} \DolProcVsFilesClimbCI, same sessions). On ORCA-bench, the procedure alone moves Haiku from \OrcaNoneAcc\% to \OrcaProcAcc\%. On \tautwo, procedures alone fall behind reading every policy, \TauProcVsFilesDiff{} \TauProcVsFilesCI. Advice learned from graded traces adds \OrcaNotesVsProcDiff{} points on top of the procedure on ORCA-bench and \TauNotesVsProcDiff{} on \tautwo. This is what the outcomes taught beyond what the documents alone could. On DolphinBench, learned advice adds \DolHeldVsProcDiff{} points over procedures, but part of that pair ran in different sessions.
+
+Serving the advice alone beats serving it with its skills. On ORCA-bench's \OrcaMiniNoneN{} Medium tasks, in one session, the advice alone scores \OrcaMiniNotesAcc\%, the advice with its linked skills \OrcaMiniNotesProcAcc\%, the skills alone \OrcaMiniProcAcc\% and no memory \OrcaMiniNoneAcc\%. Stating each task's goal to the learner does not help: advice learned with it scores \OrcaNotesGoalAcc\% on ORCA-bench against \OrcaNotesAcc\% without it (\OrcaNotesGoalVsNotesDiff{} \OrcaNotesGoalVsNotesCI), \SweNotesGoalAcc\% against \SweNotesAcc\% on SWE-ContextBench and \TauNotesGoalAcc\% against \TauNotesAcc\% on \tautwo{} (Appendix~\ref{app:goals}).
+
+\subsection{Against generic memory}
+\label{sec:generic}
+
+A generic memory retrieves whatever looks most like the request. We give two, OpenViking~\cite{openviking2026} and Mem0~\cite{chhikara2025mem0}, the inputs AmpUp Memory has: the same sources and the same graded practice runs, each written up with its task, trace, outcome and verdict. OpenViking also ran with its own learning from those runs. Figure~\ref{fig:generic} shows every generic-memory arm that ran beside its own no-memory baseline in the same session; Table~\ref{tab:generic-all} in the appendix lists all of them, paired or not.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\linewidth]{figures/fig5_memory_systems.pdf}
+\caption{AmpUp Memory against generic memories. Points each memory adds to \haiku{} without memory, each against its own baseline in the same session and connection, with \CILevel\% paired bootstrap intervals. Only paired arms are shown. Baselines: ORCA-bench, Haiku alone (\OrcaNoneAcc\%); DolphinBench, Haiku reading the files in each arm's own session (OpenViking search \DolFilesOvSearchAcc\%, OpenViking given the runs \DolFilesOvRunsAcc\%, Mem0 \DolFilesMemZeroAcc\%, held-out AmpUp Memory \DolFilesHeldAcc\%, AmpUp Memory \DolFilesAcc\%); SWE-ContextBench, Haiku alone on the \SweSubsetScored{} pre-registered targets (\SweNoneAcc\%); \tautwo{} banking, every policy as files (\TauFilesAcc\%); ALFWorld through Claude Code, Haiku alone (\AlfCcNoneAcc\%). The DolphinBench AmpUp Memory arm uses search fixes found on the test requests; the held-out bar does not. Mem0 on ORCA-bench, both generic memories on CRMArena-Pro and both on ALFWorld through the OpenRouter API ran in other sessions and are left out (Table~\ref{tab:generic-all}).}
+\label{fig:generic}
+\end{figure}
+
+The runs help the generic memories a little. On ORCA-bench, in the same session as AmpUp Memory, OpenViking search adds \OrcaOvSearchVsNoneDiff{} points and OpenViking with its own learning \OrcaOvLearnedVsNoneDiff, against AmpUp Memory's \OrcaHeadDiff; AmpUp Memory beats OpenViking with its own learning by \OrcaNotesVsOvLearnedDiff{} \OrcaNotesVsOvLearnedCI. On DolphinBench, Mem0 given the history and the graded runs adds \DolMemZeroVsFilesMemZeroDiff{} \DolMemZeroVsFilesMemZeroCI{} over its own files baseline, its largest gain, and OpenViking adds \DolOvRunsVsFilesOvRunsDiff{} given the runs and \DolOvSearchVsFilesOvSearchDiff{} as search. On SWE-ContextBench OpenViking adds \SweOvSearchVsNoneDiff{} and \SweOvLearnedVsNoneDiff. On \tautwo{} it costs the agent accuracy (\TauOvSearchVsFilesDiff{} and \TauOvLearnedVsFilesDiff), and on ALFWorld through Claude Code OpenViking with its own learning loses \AlfCcOvLearnedVsCcNoneDiff{} points where AmpUp Memory gains \AlfCcNotesVsCcNoneDiff.
+
+Some generic-memory arms did not run beside their baseline. Mem0 on ORCA-bench scored \OrcaMemZeroAcc\% against \OrcaNoneAcc\% for Haiku alone, but it \OrcaMemZeroVsNoneWhy{} (\OrcaMemZeroScoredTimeouts{} of the \OrcaN{} scored), so we do not compare it. On CRMArena-Pro Mem0 scored \CrmMemZeroAcc\% and OpenViking \CrmOvRunsAcc\% against \CrmSqlAcc\% for SQL only, and on ALFWorld through the OpenRouter API \AlfMemZeroAcc\% and \AlfOvRunsAcc\% against \AlfNoneAcc\%, all in later sessions than their baselines.
+
+AmpUp Memory does better because it learns from the outcomes instead of storing them. A generic memory returns the runs that resemble a task, right or wrong, and leaves the agent to judge which to follow. On ORCA-bench, where most practice runs were graded wrong, OpenViking with its own learning raises the share of answers naming only wrong causes from \OrcaInventedNone\% to \OrcaInventedOvLearned\%, and its false alarms on the healthy controls from \OrcaFalseNone{} to \OrcaFalseOvLearned{} of \OrcaControls, in the same session where AmpUp Memory lowers both. AmpUp Memory compares a situation's successful and failed runs and writes down the difference, so the agent no longer has to judge.
+
+\subsection{Larger models, as context}
+\label{sec:larger}
+
+\begin{table}[t]
+\centering
+\caption{\haiku, \sonnet{} and \opus, alone and with AmpUp Memory: share of tasks solved (\%) and measured cost per task. Each benchmark's Haiku pair ran in one session; $^\dagger$ marks an arm from another session through the same connection, and $^\ddagger$ an arm from another session through the Claude Code subscription, so differences against the Haiku pair are not paired. n/m: not measured (ORCA-bench's Claude Code runs carry no cost). On DolphinBench the two Sonnet arms ran in different sessions; in Sonnet + AmpUp Memory's own session, Sonnet reading the files scored \DolSonnetFilesSameAcc\% (Section~\ref{sec:larger}). On ORCA-bench, Sonnet's advice is learned from Sonnet's own practice runs; on ALFWorld, Sonnet reads Haiku's advice. Costs mix bases: OpenRouter charges for the OpenRouter arms, Claude Code list prices for the others.}
+\label{tab:larger}
+\small
+\begin{tabular}{lccccc}
+\toprule
+& \multicolumn{2}{c}{\haiku} & \multicolumn{2}{c}{\sonnet} & \opus \\
+\cmidrule(lr){2-3}\cmidrule(lr){4-5}\cmidrule(lr){6-6}
+Benchmark & alone & + AmpUp Memory & alone & + AmpUp Memory & alone \\
+\midrule
+\inputtable{tables/larger.tex}
+\bottomrule
+\end{tabular}
+\end{table}
+
+Table~\ref{tab:larger} sets the paired Haiku results beside \sonnet{} and \opus. The larger models ran in other sessions, and on three benchmarks through another connection, so we read the table as context. On CRMArena-Pro, Haiku with AmpUp Memory answers \CrmNotesAcc\% of questions against \CrmSonnetAcc\% for Sonnet alone and \CrmOpusAcc\% for Opus alone. On DolphinBench it passes \DolNotesAcc\% against Sonnet's \DolSonnetFilesAcc\% reading the files (\DolNotesVsSonnetFilesDiff{} \DolNotesVsSonnetFilesCI{} on the requests both scored), and Sonnet's measured cost is \DolSonnetCostRatio{} times as high; both ran through Claude Code. On ALFWorld Sonnet alone solves \AlfSonnetAcc\% and Opus \AlfOpusAcc\%.
+
+On ORCA-bench, Sonnet alone through Claude Code finds \OrcaSonnetAcc\% of root causes, but on the Medium tasks this run scores \OrcaSonnetGapOpenRouter{} points below Sonnet through the OpenRouter API, so it is a lower bound. On those \OrcaMiniNoneN{} Medium tasks both arms ran through the OpenRouter API with measured costs: Haiku with AmpUp Memory finds \OrcaMiniNotesAcc\% at \$\OrcaMiniPerThousandNotes{} per thousand tasks, and Sonnet alone \OrcaMiniSonnetAcc\% at \$\OrcaMiniPerThousandSonnet{} per thousand, \OrcaMiniCostRatio{} times the cost. The two arms ran in different sessions, and the difference, \OrcaMiniNotesVsMiniSonnetDiff{} \OrcaMiniNotesVsMiniSonnetCI, includes zero.
+
+AmpUp Memory also helps the larger model. The one paired Sonnet comparison is on DolphinBench, where Sonnet with AmpUp Memory passes \DolSonnetNotesVsSonnetFilesSameVal\% of requests against \DolSonnetNotesVsSonnetFilesSameBase\% reading the files in the same session, \DolSonnetNotesVsSonnetFilesSameDiff{} \DolSonnetNotesVsSonnetFilesSameCI, at \DolSonnetNotesCost\textcent{} a request against \DolSonnetFilesSameCost\textcent. On ORCA-bench, Sonnet with advice learned from its own runs finds \OrcaSonnetNotesAcc\% of root causes (\OrcaMediumSonnetNotes\% of Medium and \OrcaHardSonnetNotes\% of Hard incidents), against \OrcaOpusAcc\% for Opus alone (\OrcaMediumOpus\% and \OrcaHardOpus\%), and on CRMArena-Pro it answers \CrmSonnetNotesAcc\% against Opus's \CrmOpusAcc\%; these arms ran in different sessions. Where both costs were measured, Sonnet with AmpUp Memory costs \XSonnetAmpupPctOpusCrm\% of Opus's cost on CRMArena-Pro, \XSonnetAmpupPctOpusDol\% on DolphinBench and \XSonnetAmpupPctOpusAlf\% on ALFWorld.

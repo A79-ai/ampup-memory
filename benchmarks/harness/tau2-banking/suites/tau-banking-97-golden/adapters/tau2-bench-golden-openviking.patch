@@ -1,0 +1,48 @@
+--- a/src/tau2/domains/banking_knowledge/retrieval.py	2026-10-05 10:28:07
++++ b/src/tau2/domains/banking_knowledge/retrieval.py	2026-10-05 10:28:07
+@@ -447,6 +447,15 @@
+         prompt_template=PROMPTS_DIR / "required_docs.md",
+         build_prompt=golden_prompt,
+     ),
++    # The task's required documents in the prompt, as in golden_retrieval, plus OpenViking KB_search
++    # for anything they don't cover
++    "golden_openviking": RetrievalVariant(
++        name="golden_openviking",
++        prompt_template=PROMPTS_DIR / "required_docs_openviking.md",
++        build_prompt=golden_prompt,
++        kb_search=PipelineSpec(type="openviking"),
++        supports_top_k=True,
++    ),
+     "qwen_embeddings_grep": RetrievalVariant(
+         name="qwen_embeddings_grep",
+         prompt_template=PROMPTS_DIR / "classic_rag_qwen.md",
+@@ -666,11 +675,11 @@
+     """Compute the policy string for the ``Info`` metadata object.
+ 
+     Called before any tasks run to populate the run's ``Info.environment_info.policy``.
+-    For ``golden_retrieval`` (where the policy is task-specific), returns a
++    For golden variants (where the policy is task-specific), returns a
+     placeholder string instead of an actual prompt.
+     """
+     variant = resolve_variant(variant_name or DEFAULT_RETRIEVAL_VARIANT, **kwargs)
+-    if variant.name == "golden_retrieval":
++    if variant.build_prompt is golden_prompt:
+         return "(Policy is task-specific - see 'policy' field in each simulation)"
+     return build_policy(variant, knowledge_base)
+ 
+--- /dev/null	2026-10-05 10:28:07
++++ b/data/tau2/domains/banking_knowledge/prompts/required_docs_openviking.md	2026-10-05 10:28:07
+@@ -0,0 +1,13 @@
++{{component:policy_header}}
++
++## Documents you need to solve the problem
++
++The following documents contain the information you need to answer the customer's question and determine what actions to take.
++
++**Search the knowledge base** with the provided `KB_search` tool (uses OpenViking semantic search) when the customer asks about something these documents don't cover, or when you need a related policy, product or procedure that isn't included below.
++
++{{component:additional_instructions}}
++
++<required_documents>
++{{required_documents}}
++</required_documents>

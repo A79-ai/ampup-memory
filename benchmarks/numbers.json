@@ -1,0 +1,4879 @@
+{
+  "method": "Paired bootstrap, tools/paired_bootstrap.py: seed 0, 10,000 resamples, percentile 95% interval, paired by task (only tasks both arms scored). Resampling unit = the task, except where several scored tasks share one question: ORCA-bench by qid (the task's public question id; 50 on the 253 tasks, 25 on the 132 Medium; the unit the original ORCA analysis used), tau2-bench banking by task (3 conversations each), ALFWorld by source task (47 groups; the unit the frozen ALFWorld analysis used). SWE-ContextBench scores each task as the mean of its 2 runs. Raw values are the tool's output at --scale 10000 / 100; printed values are rounded once, half-up, to one decimal for percentages and points.",
+  "comparable_rule": "comparable = true only when both arms ran in the same session and through the same model connection (OpenRouter API, or the Claude Code subscription via claude -p). Anything else is kept with comparable = false and the reason.",
+  "cost_rule": "cost_per_task_usd = mean of the cost_usd column of the arm's per-task CSV (measured agent cost at list price, over the same scored tasks as accuracy); null where the rows carry no cost. Estimates and costs that include anything not in the per-task rows (routing calls, one-time learning) are not used.",
+  "rounding": "percentages and points: one decimal, half-up, from raw values; costs: 3 significant figures (raw alongside)",
+  "benchmarks": {
+    "orca-bench": {
+      "name": "ORCA-bench (Medium + Hard incident tasks)",
+      "dataset_url": "https://github.com/ORCA-bench/ORCA-bench (Harbor Hub dataset orca-bench/orca-bench)",
+      "license": "Apache-2.0",
+      "n": 253,
+      "unit": "% of incident tasks whose root cause was found",
+      "headline": {
+        "baseline_arm": "haiku-none",
+        "arm": "haiku-ampup-notes",
+        "label": "AmpUp Memory vs Haiku alone",
+        "n": 253,
+        "baseline": 6.3,
+        "value": 35.2,
+        "diff": 28.9,
+        "ci95": [
+          20.4,
+          37.5
+        ],
+        "wins": 75,
+        "losses": 2,
+        "unit": "group",
+        "comparable": true,
+        "raw": {
+          "baseline": 6.3241,
+          "value": 35.1779,
+          "diff": 28.8538,
+          "ci95": [
+            20.4082,
+            37.5494
+          ]
+        }
+      },
+      "arms": [
+        {
+          "key": "haiku-none",
+          "label": "Haiku alone (no memory)",
+          "model": "Claude Haiku 5.5",
+          "connection": "OpenRouter API",
+          "sessions": [
+            "2026-10-22-full-orca-arms"
+          ],
+          "n": 253,
+          "accuracy": 6.3,
+          "accuracy_raw": 6.3241,
+          "cost_per_task_usd": 0.0329,
+          "cost_per_task_usd_raw": 0.032863,
+          "cost_total_usd_raw": 8.3144,
+          "per_task_file": "per_task/orca-bench/haiku-none.csv"
+        },
+        {
+          "key": "haiku-openviking",
+          "label": "OpenViking search",
+          "model": "Claude Haiku 5.5",
+          "connection": "OpenRouter API",
+          "sessions": [
+            "2026-10-22-full-orca-arms"
+          ],
+          "n": 253,
+          "accuracy": 9.1,
+          "accuracy_raw": 9.0909,
+          "cost_per_task_usd": 0.0307,
+          "cost_per_task_usd_raw": 0.030697,
+          "cost_total_usd_raw": 7.7664,
+          "per_task_file": "per_task/orca-bench/haiku-openviking.csv"
+        },
+        {
+          "key": "haiku-openviking-learned",
+          "label": "OpenViking with its own learning",
+          "model": "Claude Haiku 5.5",
+          "connection": "OpenRouter API",
+          "sessions": [
+            "2026-10-22-full-orca-arms"
+          ],
+          "n": 253,
+          "accuracy": 11.1,
+          "accuracy_raw": 11.0672,
+          "cost_per_task_usd": 0.0325,
+          "cost_per_task_usd_raw": 0.032519,
+          "cost_total_usd_raw": 8.2274,
+          "per_task_file": "per_task/orca-bench/haiku-openviking-learned.csv"
+        },
+        {
+          "key": "haiku-ampup-procedure-only",
+          "label": "AmpUp Memory, compiled procedure only (no runs)",
+          "model": "Claude Haiku 5.5",
+          "connection": "OpenRouter API",
+          "sessions": [
+            "2026-10-22-full-orca-arms"
+          ],
+          "n": 253,
+          "accuracy": 10.3,
+          "accuracy_raw": 10.2767,
+          "cost_per_task_usd": 0.0285,
+          "cost_per_task_usd_raw": 0.028519,
+          "cost_total_usd_raw": 7.2153,
+          "per_task_file": "per_task/orca-bench/haiku-ampup-procedure-only.csv"
+        },
+        {
+          "key": "haiku-ampup-procedure-only-goal",
+          "label": "AmpUp Memory, compiled procedure only, with a goal",
+          "model": "Claude Haiku 5.5",
+          "connection": "OpenRouter API",
+          "sessions": [
+            "2026-10-22-full-orca-arms"
+          ],
+          "n": 253,
+          "accuracy": 7.9,
+          "accuracy_raw": 7.9051,
+          "cost_per_task_usd": 0.0271,
+          "cost_per_task_usd_raw": 0.027102,
+          "cost_total_usd_raw": 6.8567,
+          "per_task_file": "per_task/orca-bench/haiku-ampup-procedure-only-goal.csv"
+        },
+        {
+          "key": "haiku-ampup-notes",
+          "label": "AmpUp Memory (notes learned from 454 practice runs)",
+          "model": "Claude Haiku 5.5",
+          "connection": "OpenRouter API",
+          "sessions": [
+            "2026-10-22-full-orca-arms"
+          ],
+          "n": 253,
+          "accuracy": 35.2,
+          "accuracy_raw": 35.1779,
+          "cost_per_task_usd": 0.0242,
+          "cost_per_task_usd_raw": 0.024215,
+          "cost_total_usd_raw": 6.1265,
+          "per_task_file": "per_task/orca-bench/haiku-ampup-notes.csv"
+        },
+        {
+          "key": "haiku-ampup-notes-goal",
+          "label": "AmpUp Memory notes, with a goal",
+          "model": "Claude Haiku 5.5",
+          "connection": "OpenRouter API",
+          "sessions": [
+            "2026-10-22-full-orca-arms"
+          ],
+          "n": 253,
+          "accuracy": 32.8,
+          "accuracy_raw": 32.8063,
+          "cost_per_task_usd": 0.0255,
+          "cost_per_task_usd_raw": 0.025533,
+          "cost_total_usd_raw": 6.4598,
+          "per_task_file": "per_task/orca-bench/haiku-ampup-notes-goal.csv"
+        },
+        {
+          "key": "haiku-ampup-notes-day1",
+          "label": "AmpUp Memory notes after 135 practice runs",
+          "model": "Claude Haiku 5.5",
+          "connection": "OpenRouter API",
+          "sessions": [
+            "2026-10-28-full-orca-curve"
+          ],
+          "n": 253,
+          "accuracy": 16.2,
+          "accuracy_raw": 16.2055,
+          "cost_per_task_usd": 0.0268,
+          "cost_per_task_usd_raw": 0.026778,
+          "cost_total_usd_raw": 6.7748,
+          "per_task_file": "per_task/orca-bench/haiku-ampup-notes-day1.csv"
+        },
+        {
+          "key": "haiku-ampup-notes-day2",
+          "label": "AmpUp Memory notes after 284 practice runs",
+          "model": "Claude Haiku 5.5",
+          "connection": "OpenRouter API",
+          "sessions": [
+            "2026-10-28-full-orca-curve"
+          ],
+          "n": 253,
+          "accuracy": 19.8,
+          "accuracy_raw": 19.7628,
+          "cost_per_task_usd": 0.0283,
+          "cost_per_task_usd_raw": 0.028349,
+          "cost_total_usd_raw": 7.1722,
+          "per_task_file": "per_task/orca-bench/haiku-ampup-notes-day2.csv"
+        },
+        {
+          "key": "haiku-openviking-runs",
+          "label": "OpenViking given the practice runs (paper Fig. 5)",
+          "model": "Claude Haiku 5.5",
+          "connection": "OpenRouter API",
+          "sessions": [
+            "2026-11-04-orca-openviking-runs-f1",
+            "2026-11-04-orca-openviking-runs-f2"
+          ],
+          "n": 253,
+          "accuracy": 7.9,
+          "accuracy_raw": 7.9051,
+          "cost_per_task_usd": 0.0256,
+          "cost_per_task_usd_raw": 0.025582,
+          "cost_total_usd_raw": 6.4723,
+          "per_task_file": "per_task/orca-bench/haiku-openviking-runs.csv"
+        },
+        {
+          "key": "haiku-mem0-runs",
+          "label": "Mem0 Platform given the practice runs (paper Fig. 5)",
+          "model": "Claude Haiku 5.5 (medium effort)",
+          "connection": "Claude Code subscription (claude -p)",
+          "sessions": [
+            "2026-11-06-orca-mem0-runs-f1d",
+            "2026-11-06-orca-mem0-runs-f2d"
+          ],
+          "n": 253,
+          "accuracy": 8.3,
+          "accuracy_raw": 8.3004,
+          "cost_per_task_usd": null,
+          "cost_per_task_usd_raw": null,
+          "cost_total_usd_raw": null,
+          "per_task_file": "per_task/orca-bench/haiku-mem0-runs-claude-p.csv",
+          "agent_timeouts": "134 of 293 tasks (117 of the 253 scored) hit the 1-hour agent timeout and were graded as they stood"
+        },
+        {
+          "key": "sonnet-none",
+          "label": "Sonnet 5.5 alone",
+          "model": "Claude Sonnet 5.5",
+          "connection": "Claude Code subscription (claude -p)",
+          "sessions": [
+            "2026-10-22-full-orca-sonnet-sub"
+          ],
+          "n": 253,
+          "accuracy": 17.8,
+          "accuracy_raw": 17.7866,
+          "cost_per_task_usd": null,
+          "cost_per_task_usd_raw": null,
+          "cost_total_usd_raw": null,
+          "per_task_file": "per_task/orca-bench/sonnet-none-claude-p.csv",
+          "cost_note": "rows carry no cost; the published $0.40 is a token-count estimate (not used)"
+        },
+        {
+          "key": "sonnet-ampup-notes",
+          "label": "Sonnet 5.5 + AmpUp Memory notes (learned from Sonnet runs)",
+          "model": "Claude Sonnet 5.5",
+          "connection": "Claude Code subscription (claude -p)",
+          "sessions": [
+            "2026-11-04-full-orca-sonnet-memstore"
+          ],
+          "n": 253,
+          "accuracy": 58.9,
+          "accuracy_raw": 58.8933,
+          "cost_per_task_usd": null,
+          "cost_per_task_usd_raw": null,
+          "cost_total_usd_raw": null,
+          "per_task_file": "per_task/orca-bench/sonnet-ampup-notes-claude-p.csv",
+          "cost_note": "rows carry no cost; an earlier 38.5c figure was an estimate and is not used"
+        },
+        {
+          "key": "opus-none",
+          "label": "Opus 5.5 alone",
+          "model": "Claude Opus 5.5",
+          "connection": "Claude Code subscription (claude -p)",
+          "sessions": [
+            "2026-11-03-full-orca-opus-sub"
+          ],
+          "n": 253,
+          "accuracy": 40.7,
+          "accuracy_raw": 40.7115,
+          "cost_per_task_usd": null,
+          "cost_per_task_usd_raw": null,
+          "cost_total_usd_raw": null,
+          "per_task_file": "per_task/orca-bench/opus-none-claude-p.csv",
+          "agent_timeouts": "41 of 293 (36 scored)",
+          "cost_note": "rows carry no cost; an earlier 97c figure was an estimate and is not used"
+        },
+        {
+          "key": "mini-haiku-none",
+          "label": "Medium 132: Haiku alone",
+          "model": "Claude Haiku 5.5",
+          "connection": "OpenRouter API",
+          "sessions": [
+            "2026-10-21-mini-orca-passages-split"
+          ],
+          "n": 132,
+          "accuracy": 12.9,
+          "accuracy_raw": 12.8788,
+          "cost_per_task_usd": 0.0288,
+          "cost_per_task_usd_raw": 0.028759,
+          "cost_total_usd_raw": 3.7962,
+          "per_task_file": "per_task/orca-bench/mini-haiku-none.csv"
+        },
+        {
+          "key": "mini-haiku-ampup-notes",
+          "label": "Medium 132: AmpUp Memory notes (notes from all 454 runs)",
+          "model": "Claude Haiku 5.5",
+          "connection": "OpenRouter API",
+          "sessions": [
+            "2026-10-21-mini-orca-passages-split"
+          ],
+          "n": 132,
+          "accuracy": 55.3,
+          "accuracy_raw": 55.303,
+          "cost_per_task_usd": 0.021,
+          "cost_per_task_usd_raw": 0.020975,
+          "cost_total_usd_raw": 2.7687,
+          "per_task_file": "per_task/orca-bench/mini-haiku-ampup-notes.csv"
+        },
+        {
+          "key": "mini-haiku-ampup-notes-plus-procedures",
+          "label": "Medium 132: notes + linked procedures",
+          "model": "Claude Haiku 5.5",
+          "connection": "OpenRouter API",
+          "sessions": [
+            "2026-10-21-mini-orca-passages-split"
+          ],
+          "n": 132,
+          "accuracy": 41.7,
+          "accuracy_raw": 41.6667,
+          "cost_per_task_usd": 0.0274,
+          "cost_per_task_usd_raw": 0.02735,
+          "cost_total_usd_raw": 3.6102,
+          "per_task_file": "per_task/orca-bench/mini-haiku-ampup-notes-plus-procedures.csv"
+        },
+        {
+          "key": "mini-haiku-ampup-procedures-only",
+          "label": "Medium 132: procedures only",
+          "model": "Claude Haiku 5.5",
+          "connection": "OpenRouter API",
+          "sessions": [
+            "2026-10-21-mini-orca-passages-split"
+          ],
+          "n": 132,
+          "accuracy": 11.4,
+          "accuracy_raw": 11.3636,
+          "cost_per_task_usd": 0.0348,
+          "cost_per_task_usd_raw": 0.034835,
+          "cost_total_usd_raw": 4.5982,
+          "per_task_file": "per_task/orca-bench/mini-haiku-ampup-procedures-only.csv"
+        },
+        {
+          "key": "mini-sonnet-none",
+          "label": "Medium 132: Sonnet 5.5 alone",
+          "model": "Claude Sonnet 5.5",
+          "connection": "OpenRouter API",
+          "sessions": [
+            "orca-bench/runs/sonnet-arms-1 (2026-10-16), re-judged 2026-10-21"
+          ],
+          "n": 132,
+          "accuracy": 40.2,
+          "accuracy_raw": 40.1515,
+          "cost_per_task_usd": 0.517,
+          "cost_per_task_usd_raw": 0.516537,
+          "cost_total_usd_raw": 68.1829,
+          "per_task_file": "per_task/orca-bench/mini-sonnet-none-openrouter.csv"
+        }
+      ],
+      "comparisons": [
+        {
+          "label": "AmpUp Memory vs Haiku alone",
+          "baseline_arm": "haiku-none",
+          "arm": "haiku-ampup-notes",
+          "n": 253,
+          "baseline": 6.3,
+          "value": 35.2,
+          "diff": 28.9,
+          "ci95": [
+            20.4,
+            37.5
+          ],
+          "wins": 75,
+          "losses": 2,
+          "unit": "group",
+          "comparable": true,
+          "raw": {
+            "baseline": 6.3241,
+            "value": 35.1779,
+            "diff": 28.8538,
+            "ci95": [
+              20.4082,
+              37.5494
+            ]
+          }
+        },
+        {
+          "label": "OpenViking with its own learning vs Haiku alone",
+          "baseline_arm": "haiku-none",
+          "arm": "haiku-openviking-learned",
+          "n": 253,
+          "baseline": 6.3,
+          "value": 11.1,
+          "diff": 4.7,
+          "ci95": [
+            0.0,
+            10.4
+          ],
+          "wins": 18,
+          "losses": 6,
+          "unit": "group",
+          "comparable": true,
+          "raw": {
+            "baseline": 6.3241,
+            "value": 11.0672,
+            "diff": 4.7431,
+            "ci95": [
+              0.0,
+              10.4
+            ]
+          }
+        },
+        {
+          "label": "OpenViking search vs Haiku alone",
+          "baseline_arm": "haiku-none",
+          "arm": "haiku-openviking",
+          "n": 253,
+          "baseline": 6.3,
+          "value": 9.1,
+          "diff": 2.8,
+          "ci95": [
+            -0.8,
+            7.2
+          ],
+          "wins": 11,
+          "losses": 4,
+          "unit": "group",
+          "comparable": true,
+          "raw": {
+            "baseline": 6.3241,
+            "value": 9.0909,
+            "diff": 2.7668,
+            "ci95": [
+              -0.8264,
+              7.197
+            ]
+          }
+        },
+        {
+          "label": "AmpUp procedure only vs Haiku alone",
+          "baseline_arm": "haiku-none",
+          "arm": "haiku-ampup-procedure-only",
+          "n": 253,
+          "baseline": 6.3,
+          "value": 10.3,
+          "diff": 4.0,
+          "ci95": [
+            0.4,
+            8.4
+          ],
+          "wins": 14,
+          "losses": 4,
+          "unit": "group",
+          "comparable": true,
+          "raw": {
+            "baseline": 6.3241,
+            "value": 10.2767,
+            "diff": 3.9526,
+            "ci95": [
+              0.3968,
+              8.3665
+            ]
+          }
+        },
+        {
+          "label": "AmpUp procedure only (goal) vs Haiku alone",
+          "baseline_arm": "haiku-none",
+          "arm": "haiku-ampup-procedure-only-goal",
+          "n": 253,
+          "baseline": 6.3,
+          "value": 7.9,
+          "diff": 1.6,
+          "ci95": [
+            -1.7,
+            4.8
+          ],
+          "wins": 10,
+          "losses": 6,
+          "unit": "group",
+          "comparable": true,
+          "raw": {
+            "baseline": 6.3241,
+            "value": 7.9051,
+            "diff": 1.581,
+            "ci95": [
+              -1.7094,
+              4.8035000000000005
+            ]
+          }
+        },
+        {
+          "label": "AmpUp notes (goal) vs Haiku alone",
+          "baseline_arm": "haiku-none",
+          "arm": "haiku-ampup-notes-goal",
+          "n": 253,
+          "baseline": 6.3,
+          "value": 32.8,
+          "diff": 26.5,
+          "ci95": [
+            16.5,
+            36.8
+          ],
+          "wins": 70,
+          "losses": 3,
+          "unit": "group",
+          "comparable": true,
+          "raw": {
+            "baseline": 6.3241,
+            "value": 32.8063,
+            "diff": 26.4822,
+            "ci95": [
+              16.4706,
+              36.7589
+            ]
+          }
+        },
+        {
+          "label": "AmpUp notes vs AmpUp procedure only (paper Table 2)",
+          "baseline_arm": "haiku-ampup-procedure-only",
+          "arm": "haiku-ampup-notes",
+          "n": 253,
+          "baseline": 10.3,
+          "value": 35.2,
+          "diff": 24.9,
+          "ci95": [
+            16.2,
+            33.8
+          ],
+          "wins": 69,
+          "losses": 6,
+          "unit": "group",
+          "comparable": true,
+          "raw": {
+            "baseline": 10.2767,
+            "value": 35.1779,
+            "diff": 24.9012,
+            "ci95": [
+              16.194300000000002,
+              33.829
+            ]
+          }
+        },
+        {
+          "label": "AmpUp notes vs OpenViking with its own learning",
+          "baseline_arm": "haiku-openviking-learned",
+          "arm": "haiku-ampup-notes",
+          "n": 253,
+          "baseline": 11.1,
+          "value": 35.2,
+          "diff": 24.1,
+          "ci95": [
+            15.6,
+            33.2
+          ],
+          "wins": 68,
+          "losses": 7,
+          "unit": "group",
+          "comparable": true,
+          "raw": {
+            "baseline": 11.0672,
+            "value": 35.1779,
+            "diff": 24.1107,
+            "ci95": [
+              15.6,
+              33.1915
+            ]
+          }
+        },
+        {
+          "label": "goal vs no goal (notes)",
+          "baseline_arm": "haiku-ampup-notes",
+          "arm": "haiku-ampup-notes-goal",
+          "n": 253,
+          "baseline": 35.2,
+          "value": 32.8,
+          "diff": -2.4,
+          "ci95": [
+            -12.0,
+            6.9
+          ],
+          "wins": 37,
+          "losses": 43,
+          "unit": "group",
+          "comparable": true,
+          "raw": {
+            "baseline": 35.1779,
+            "value": 32.8063,
+            "diff": -2.3715,
+            "ci95": [
+              -12.043800000000001,
+              6.8548
+            ]
+          }
+        },
+        {
+          "label": "learning curve: notes after 135 runs vs Haiku alone",
+          "baseline_arm": "haiku-none",
+          "arm": "haiku-ampup-notes-day1",
+          "n": 253,
+          "baseline": 6.3,
+          "value": 16.2,
+          "diff": 9.9,
+          "ci95": [
+            4.4,
+            16.0
+          ],
+          "wins": 28,
+          "losses": 3,
+          "unit": "group",
+          "comparable": false,
+          "reason": "different sessions",
+          "raw": {
+            "baseline": 6.3241,
+            "value": 16.2055,
+            "diff": 9.8814,
+            "ci95": [
+              4.4,
+              15.953299999999999
+            ]
+          }
+        },
+        {
+          "label": "learning curve: notes after 284 runs vs Haiku alone",
+          "baseline_arm": "haiku-none",
+          "arm": "haiku-ampup-notes-day2",
+          "n": 253,
+          "baseline": 6.3,
+          "value": 19.8,
+          "diff": 13.4,
+          "ci95": [
+            5.9,
+            21.9
+          ],
+          "wins": 41,
+          "losses": 7,
+          "unit": "group",
+          "comparable": false,
+          "reason": "different sessions",
+          "raw": {
+            "baseline": 6.3241,
+            "value": 19.7628,
+            "diff": 13.438699999999999,
+            "ci95": [
+              5.9041,
+              21.9298
+            ]
+          }
+        },
+        {
+          "label": "learning curve: 284 vs 135 runs",
+          "baseline_arm": "haiku-ampup-notes-day1",
+          "arm": "haiku-ampup-notes-day2",
+          "n": 253,
+          "baseline": 16.2,
+          "value": 19.8,
+          "diff": 3.6,
+          "ci95": [
+            -4.9,
+            12.6
+          ],
+          "wins": 30,
+          "losses": 21,
+          "unit": "group",
+          "comparable": true,
+          "raw": {
+            "baseline": 16.2055,
+            "value": 19.7628,
+            "diff": 3.5573,
+            "ci95": [
+              -4.8507,
+              12.605
+            ]
+          }
+        },
+        {
+          "label": "OpenViking given the runs vs Haiku alone (paper Fig. 5)",
+          "baseline_arm": "haiku-none",
+          "arm": "haiku-openviking-runs",
+          "n": 253,
+          "baseline": 6.3,
+          "value": 7.9,
+          "diff": 1.6,
+          "ci95": [
+            -2.4,
+            6.3
+          ],
+          "wins": 11,
+          "losses": 7,
+          "unit": "group",
+          "comparable": false,
+          "reason": "different sessions",
+          "raw": {
+            "baseline": 6.3241,
+            "value": 7.9051,
+            "diff": 1.581,
+            "ci95": [
+              -2.449,
+              6.274500000000001
+            ]
+          }
+        },
+        {
+          "label": "Mem0 given the runs vs Haiku alone (paper Fig. 5, homepage)",
+          "baseline_arm": "haiku-none",
+          "arm": "haiku-mem0-runs",
+          "n": 253,
+          "baseline": 6.3,
+          "value": 8.3,
+          "diff": 2.0,
+          "ci95": [
+            -1.2,
+            5.5
+          ],
+          "wins": 13,
+          "losses": 8,
+          "unit": "group",
+          "comparable": false,
+          "reason": "ran 15 days later (Nov 6 vs Oct 22), through claude -p at medium effort instead of OpenRouter, and 134 of 293 tasks hit the 1-hour timeout",
+          "raw": {
+            "baseline": 6.3241,
+            "value": 8.3004,
+            "diff": 1.9763,
+            "ci95": [
+              -1.1719,
+              5.5351
+            ]
+          }
+        },
+        {
+          "label": "Sonnet alone vs Haiku alone (homepage +11.5)",
+          "baseline_arm": "haiku-none",
+          "arm": "sonnet-none",
+          "n": 253,
+          "baseline": 6.3,
+          "value": 17.8,
+          "diff": 11.5,
+          "ci95": [
+            6.0,
+            17.6
+          ],
+          "wins": 32,
+          "losses": 3,
+          "unit": "group",
+          "comparable": false,
+          "reason": "different sessions; different connection (OpenRouter API vs Claude Code subscription (claude -p))",
+          "raw": {
+            "baseline": 6.3241,
+            "value": 17.7866,
+            "diff": 11.4625,
+            "ci95": [
+              5.9761,
+              17.647100000000002
+            ]
+          }
+        },
+        {
+          "label": "Haiku + AmpUp vs Sonnet alone (paper Fig. 1)",
+          "baseline_arm": "sonnet-none",
+          "arm": "haiku-ampup-notes",
+          "n": 253,
+          "baseline": 17.8,
+          "value": 35.2,
+          "diff": 17.4,
+          "ci95": [
+            7.6,
+            27.6
+          ],
+          "wins": 62,
+          "losses": 18,
+          "unit": "group",
+          "comparable": false,
+          "reason": "Sonnet ran through claude -p in its own session; the run's notes calls that Sonnet a lower bound (on the same 132 tasks it scores 12.9 points below OpenRouter Sonnet)",
+          "raw": {
+            "baseline": 17.7866,
+            "value": 35.1779,
+            "diff": 17.3913,
+            "ci95": [
+              7.6,
+              27.6265
+            ]
+          }
+        },
+        {
+          "label": "Opus alone vs Haiku alone",
+          "baseline_arm": "haiku-none",
+          "arm": "opus-none",
+          "n": 253,
+          "baseline": 6.3,
+          "value": 40.7,
+          "diff": 34.4,
+          "ci95": [
+            26.6,
+            42.4
+          ],
+          "wins": 90,
+          "losses": 3,
+          "unit": "group",
+          "comparable": false,
+          "reason": "different sessions; different connection (OpenRouter API vs Claude Code subscription (claude -p))",
+          "raw": {
+            "baseline": 6.3241,
+            "value": 40.7115,
+            "diff": 34.3874,
+            "ci95": [
+              26.637600000000003,
+              42.3529
+            ]
+          }
+        },
+        {
+          "label": "Sonnet + AmpUp vs Opus alone (paper Fig. 1)",
+          "baseline_arm": "opus-none",
+          "arm": "sonnet-ampup-notes",
+          "n": 253,
+          "baseline": 40.7,
+          "value": 58.9,
+          "diff": 18.2,
+          "ci95": [
+            7.5,
+            28.5
+          ],
+          "wins": 72,
+          "losses": 26,
+          "unit": "group",
+          "comparable": false,
+          "reason": "different sessions",
+          "raw": {
+            "baseline": 40.7115,
+            "value": 58.893299999999996,
+            "diff": 18.1818,
+            "ci95": [
+              7.5099,
+              28.4615
+            ]
+          }
+        },
+        {
+          "label": "Medium 132: AmpUp notes vs Haiku alone",
+          "baseline_arm": "mini-haiku-none",
+          "arm": "mini-haiku-ampup-notes",
+          "n": 132,
+          "baseline": 12.9,
+          "value": 55.3,
+          "diff": 42.4,
+          "ci95": [
+            28.2,
+            56.3
+          ],
+          "wins": 60,
+          "losses": 4,
+          "unit": "group",
+          "comparable": true,
+          "raw": {
+            "baseline": 12.878800000000002,
+            "value": 55.303000000000004,
+            "diff": 42.4242,
+            "ci95": [
+              28.2443,
+              56.25
+            ]
+          }
+        },
+        {
+          "label": "Medium 132: notes + procedures vs Haiku alone",
+          "baseline_arm": "mini-haiku-none",
+          "arm": "mini-haiku-ampup-notes-plus-procedures",
+          "n": 132,
+          "baseline": 12.9,
+          "value": 41.7,
+          "diff": 28.8,
+          "ci95": [
+            15.6,
+            42.2
+          ],
+          "wins": 43,
+          "losses": 5,
+          "unit": "group",
+          "comparable": true,
+          "raw": {
+            "baseline": 12.878800000000002,
+            "value": 41.6667,
+            "diff": 28.7879,
+            "ci95": [
+              15.5556,
+              42.1875
+            ]
+          }
+        },
+        {
+          "label": "Medium 132: procedures only vs Haiku alone",
+          "baseline_arm": "mini-haiku-none",
+          "arm": "mini-haiku-ampup-procedures-only",
+          "n": 132,
+          "baseline": 12.9,
+          "value": 11.4,
+          "diff": -1.5,
+          "ci95": [
+            -5.8,
+            2.4
+          ],
+          "wins": 5,
+          "losses": 7,
+          "unit": "group",
+          "comparable": true,
+          "raw": {
+            "baseline": 12.878800000000002,
+            "value": 11.363599999999998,
+            "diff": -1.5152,
+            "ci95": [
+              -5.7554,
+              2.4
+            ]
+          }
+        },
+        {
+          "label": "Medium 132: Haiku + AmpUp notes vs Sonnet alone",
+          "baseline_arm": "mini-sonnet-none",
+          "arm": "mini-haiku-ampup-notes",
+          "n": 132,
+          "baseline": 40.2,
+          "value": 55.3,
+          "diff": 15.2,
+          "ci95": [
+            -3.1,
+            32.6
+          ],
+          "wins": 42,
+          "losses": 22,
+          "unit": "group",
+          "comparable": false,
+          "reason": "different sessions",
+          "raw": {
+            "baseline": 40.1515,
+            "value": 55.303000000000004,
+            "diff": 15.1515,
+            "ci95": [
+              -3.0534,
+              32.6087
+            ]
+          }
+        }
+      ],
+      "caveats": [
+        "The 253 scored tasks are the public Medium+Hard tasks the earlier partial Haiku baseline finished (not a random sample of the 419).",
+        "The 454 practice runs are recorded no-memory Haiku trials; each scored task's own trial is among them, isolated by day fold only.",
+        "Judge is GPT-6.1 Sol via Codex, not the leaderboard's GPT-5.4.",
+        "One run per arm per task.",
+        "Learning-curve points (135 and 284 runs) ran in a separate session (Oct 28); the 454-run point is the Oct 22 batch-learned notes arm, not an incremental day-3 checkpoint.",
+        "Mem0 and 'OpenViking given the runs' ran in later sessions; Mem0 also through claude -p with 117 of 253 scored tasks timed out. Not comparable.",
+        "No full-253 Sonnet run on OpenRouter exists; Sonnet/Opus on 253 ran through claude -p and carry no measured cost."
+      ],
+      "extra_facts": {
+        "invented_root_causes_pct": {
+          "haiku-none": 28.5,
+          "haiku-ampup-notes": 7.1,
+          "haiku-openviking": 31.2,
+          "haiku-openviking-learned": 41.5,
+          "haiku-openviking-runs": 33.2,
+          "haiku-mem0-runs-claude-p": 15.8,
+          "sonnet-none-claude-p": 13.0,
+          "haiku-ampup-procedure-only": 34.0
+        },
+        "invented_root_causes_pct_raw": {
+          "haiku-none": 28.4585,
+          "haiku-ampup-notes": 7.1146,
+          "haiku-openviking": 31.2253,
+          "haiku-openviking-learned": 41.502,
+          "haiku-openviking-runs": 33.2016,
+          "haiku-mem0-runs-claude-p": 15.8103,
+          "sonnet-none-claude-p": 13.0435,
+          "haiku-ampup-procedure-only": 33.9921
+        },
+        "false_alarms_on_40_healthy_controls": {
+          "haiku-none": "9/40",
+          "haiku-ampup-notes": "7/40",
+          "haiku-openviking-learned": "13/40",
+          "haiku-openviking-runs": "11/40",
+          "haiku-mem0-runs-claude-p": "6/40"
+        },
+        "false_alarm_pct": {
+          "haiku-none": 22.5,
+          "haiku-ampup-notes": 17.5,
+          "haiku-openviking-learned": 32.5,
+          "haiku-openviking-runs": 27.5,
+          "haiku-mem0-runs-claude-p": 15.0
+        },
+        "by_tier": {
+          "medium132_none": {
+            "correct": 15,
+            "n": 132,
+            "pct": 11.4,
+            "raw": 11.3636
+          },
+          "hard121_none": {
+            "correct": 1,
+            "n": 121,
+            "pct": 0.8,
+            "raw": 0.8264
+          },
+          "medium132_notes": {
+            "correct": 70,
+            "n": 132,
+            "pct": 53.0,
+            "raw": 53.0303
+          },
+          "hard121_notes": {
+            "correct": 19,
+            "n": 121,
+            "pct": 15.7,
+            "raw": 15.7025
+          },
+          "medium132_notes_goal": {
+            "correct": 62,
+            "n": 132,
+            "pct": 47.0,
+            "raw": 46.9697
+          },
+          "hard121_notes_goal": {
+            "correct": 21,
+            "n": 121,
+            "pct": 17.4,
+            "raw": 17.3554
+          },
+          "medium132_procedure_only": {
+            "correct": 23,
+            "n": 132,
+            "pct": 17.4,
+            "raw": 17.4242
+          },
+          "hard121_procedure_only": {
+            "correct": 3,
+            "n": 121,
+            "pct": 2.5,
+            "raw": 2.4793
+          },
+          "medium132_sonnet_claude_p": {
+            "correct": 36,
+            "n": 132,
+            "pct": 27.3,
+            "raw": 27.2727
+          },
+          "hard121_sonnet_claude_p": {
+            "correct": 9,
+            "n": 121,
+            "pct": 7.4,
+            "raw": 7.438
+          },
+          "medium132_opus_claude_p": {
+            "correct": 66,
+            "n": 132,
+            "pct": 50.0,
+            "raw": 50.0
+          },
+          "hard121_opus_claude_p": {
+            "correct": 37,
+            "n": 121,
+            "pct": 30.6,
+            "raw": 30.5785
+          },
+          "medium132_sonnet_ampup_claude_p": {
+            "correct": 80,
+            "n": 132,
+            "pct": 60.6,
+            "raw": 60.6061
+          },
+          "hard121_sonnet_ampup_claude_p": {
+            "correct": 69,
+            "n": 121,
+            "pct": 57.0,
+            "raw": 57.0248
+          }
+        },
+        "notes_cost_lower_than_none_pct": 26.3,
+        "notes_cost_lower_than_none_pct_raw": 26.32,
+        "mini132_cost_per_1000_tasks_usd": {
+          "haiku_ampup_notes": 21,
+          "sonnet_alone_openrouter": 517,
+          "haiku_ampup_notes_raw": 20.98,
+          "sonnet_alone_openrouter_raw": 516.54
+        },
+        "mini132_accuracy": {
+          "haiku_ampup_notes": 55.3,
+          "sonnet_alone_openrouter": 40.2
+        },
+        "mini132_sonnet_vs_notes_cost_ratio": 24.6,
+        "mini132_sessions_fact": "On the 132 Medium tasks, Haiku + notes ran 2026-10-21 and Sonnet alone ran 2026-10-16 (re-judged 2026-10-21 with the same judge): two sessions, both on OpenRouter, both costs measured (OpenRouter charge).",
+        "practice_runs": 454,
+        "practice_runs_day1": 135,
+        "practice_runs_day2": 284,
+        "task_count_scored": 253,
+        "medium_tasks": 132,
+        "hard_tasks": 121,
+        "healthy_controls": 40,
+        "qid_groups": 50,
+        "accuracy_ratio_notes_over_none": 5.6,
+        "accuracy_ratio_haiku_notes_over_sonnet_claude_p": 2.0
+      }
+    },
+    "dolphinbench": {
+      "name": "DolphinBench (480 held-out test requests)",
+      "dataset_url": "https://github.com/mem0ai/dolphinbench (commit 81cb6f8405)",
+      "license": "Apache-2.0",
+      "n": 460,
+      "unit": "% of test requests passed",
+      "headline": {
+        "baseline_arm": "haiku-files-main",
+        "arm": "haiku-notes-current-search",
+        "label": "AmpUp Memory vs Haiku reading the files (homepage/paper +35.3)",
+        "n": 460,
+        "baseline": 45.9,
+        "value": 80.9,
+        "diff": 35.0,
+        "ci95": [
+          29.8,
+          40.2
+        ],
+        "wins": 184,
+        "losses": 23,
+        "unit": "task",
+        "comparable": true,
+        "raw": {
+          "baseline": 45.8696,
+          "value": 80.8696,
+          "diff": 35.0,
+          "ci95": [
+            29.782600000000002,
+            40.2174
+          ]
+        }
+      },
+      "arms": [
+        {
+          "key": "haiku-files-main",
+          "label": "Haiku reading the history as files (main-test-480 session)",
+          "model": "Claude Haiku 5.5 (Claude Code)",
+          "connection": "Claude Code subscription (claude -p)",
+          "sessions": [
+            "main-test-480"
+          ],
+          "n": 460,
+          "accuracy": 45.9,
+          "accuracy_raw": 45.8696,
+          "cost_per_task_usd": 0.00756,
+          "cost_per_task_usd_raw": 0.007556,
+          "cost_total_usd_raw": 3.4756,
+          "per_task_file": "per_task/dolphinbench/haiku-files-main.csv",
+          "excluded": "20 of 480 (isolation check)"
+        },
+        {
+          "key": "haiku-notes-current-search",
+          "label": "AmpUp Memory notes + current search (search fixed after reading test failures)",
+          "model": "Claude Haiku 5.5 (Claude Code)",
+          "connection": "Claude Code subscription (claude -p)",
+          "sessions": [
+            "main-test-480"
+          ],
+          "n": 480,
+          "accuracy": 81.3,
+          "accuracy_raw": 81.25,
+          "cost_per_task_usd": 0.00747,
+          "cost_per_task_usd_raw": 0.007471,
+          "cost_total_usd_raw": 3.5861,
+          "per_task_file": "per_task/dolphinbench/haiku-notes-current-search.csv"
+        },
+        {
+          "key": "haiku-files-climb",
+          "label": "Haiku reading the history as files (climb sessions)",
+          "model": "Claude Haiku 5.5 (Claude Code)",
+          "connection": "Claude Code subscription (claude -p)",
+          "sessions": [
+            "climb-test-check",
+            "climb-test-rest"
+          ],
+          "n": 457,
+          "accuracy": 47.0,
+          "accuracy_raw": 47.046,
+          "cost_per_task_usd": 0.00733,
+          "cost_per_task_usd_raw": 0.007332,
+          "cost_total_usd_raw": 3.3506,
+          "per_task_file": "per_task/dolphinbench/haiku-files-climb.csv",
+          "excluded": "23 of 480"
+        },
+        {
+          "key": "haiku-files-r4session",
+          "label": "Haiku reading the history as files (same sessions as round-4 notes)",
+          "model": "Claude Haiku 5.5 (Claude Code)",
+          "connection": "Claude Code subscription (claude -p)",
+          "sessions": [
+            "climb-test-check-r4",
+            "climb-test-rest"
+          ],
+          "n": 456,
+          "accuracy": 46.5,
+          "accuracy_raw": 46.4912,
+          "cost_per_task_usd": 0.00722,
+          "cost_per_task_usd_raw": 0.007223,
+          "cost_total_usd_raw": 3.2937,
+          "per_task_file": "per_task/dolphinbench/haiku-files-r4session.csv",
+          "excluded": "24 of 480"
+        },
+        {
+          "key": "haiku-memstore-search",
+          "label": "AmpUp Memory search",
+          "model": "Claude Haiku 5.5 (Claude Code)",
+          "connection": "Claude Code subscription (claude -p)",
+          "sessions": [
+            "climb-test-check",
+            "climb-test-rest"
+          ],
+          "n": 480,
+          "accuracy": 57.9,
+          "accuracy_raw": 57.9167,
+          "cost_per_task_usd": 0.0073,
+          "cost_per_task_usd_raw": 0.007303,
+          "cost_total_usd_raw": 3.5053,
+          "per_task_file": "per_task/dolphinbench/haiku-memstore-search.csv"
+        },
+        {
+          "key": "haiku-procedures-aip",
+          "label": "AmpUp Memory search + compiled procedures",
+          "model": "Claude Haiku 5.5 (Claude Code)",
+          "connection": "Claude Code subscription (claude -p)",
+          "sessions": [
+            "climb-test-check",
+            "climb-test-rest"
+          ],
+          "n": 480,
+          "accuracy": 62.9,
+          "accuracy_raw": 62.9167,
+          "cost_per_task_usd": 0.00741,
+          "cost_per_task_usd_raw": 0.007408,
+          "cost_total_usd_raw": 3.5561,
+          "per_task_file": "per_task/dolphinbench/haiku-procedures-aip.csv",
+          "cost_note": "published $0.0370 adds get_advice routing not in the per-task rows"
+        },
+        {
+          "key": "haiku-procedures-notes-round4",
+          "label": "AmpUp Memory search + procedures + learned notes (round 4; held out)",
+          "model": "Claude Haiku 5.5 (Claude Code)",
+          "connection": "Claude Code subscription (claude -p)",
+          "sessions": [
+            "climb-test-check-r4",
+            "climb-test-rest"
+          ],
+          "n": 480,
+          "accuracy": 72.3,
+          "accuracy_raw": 72.2917,
+          "cost_per_task_usd": 0.0096,
+          "cost_per_task_usd_raw": 0.009598,
+          "cost_total_usd_raw": 4.607,
+          "per_task_file": "per_task/dolphinbench/haiku-procedures-notes-round4.csv",
+          "cost_note": "published $0.0373 adds routing not in the per-task rows"
+        },
+        {
+          "key": "sonnet-files",
+          "label": "Sonnet 5.5 reading the files",
+          "model": "Claude Sonnet 5.5 (Claude Code)",
+          "connection": "Claude Code subscription (claude -p)",
+          "sessions": [
+            "sonnet-test-480"
+          ],
+          "n": 468,
+          "accuracy": 81.4,
+          "accuracy_raw": 81.4103,
+          "cost_per_task_usd": 0.119,
+          "cost_per_task_usd_raw": 0.11866,
+          "cost_total_usd_raw": 55.5328,
+          "per_task_file": "per_task/dolphinbench/sonnet-files.csv",
+          "excluded": "12 of 480"
+        },
+        {
+          "key": "sonnet-files-climbsession",
+          "label": "Sonnet 5.5 reading the files (same session as Sonnet + notes)",
+          "model": "Claude Sonnet 5.5 (Claude Code)",
+          "connection": "Claude Code subscription (claude -p)",
+          "sessions": [
+            "sonnet-climb-test-480"
+          ],
+          "n": 469,
+          "accuracy": 76.5,
+          "accuracy_raw": 76.5458,
+          "cost_per_task_usd": 0.117,
+          "cost_per_task_usd_raw": 0.11727,
+          "cost_total_usd_raw": 54.9998,
+          "per_task_file": "per_task/dolphinbench/sonnet-files-climbsession.csv",
+          "excluded": "11 of 480"
+        },
+        {
+          "key": "sonnet-notes-current-search",
+          "label": "Sonnet 5.5 + AmpUp Memory notes",
+          "model": "Claude Sonnet 5.5 (Claude Code)",
+          "connection": "Claude Code subscription (claude -p)",
+          "sessions": [
+            "sonnet-climb-test-480"
+          ],
+          "n": 480,
+          "accuracy": 87.3,
+          "accuracy_raw": 87.2917,
+          "cost_per_task_usd": 0.0886,
+          "cost_per_task_usd_raw": 0.088591,
+          "cost_total_usd_raw": 42.5239,
+          "per_task_file": "per_task/dolphinbench/sonnet-notes-current-search.csv"
+        },
+        {
+          "key": "opus-files",
+          "label": "Opus 5.5 reading the files",
+          "model": "Claude Opus 5.5 (Claude Code)",
+          "connection": "Claude Code subscription (claude -p)",
+          "sessions": [
+            "opus-test-480"
+          ],
+          "n": 455,
+          "accuracy": 90.8,
+          "accuracy_raw": 90.7692,
+          "cost_per_task_usd": 0.287,
+          "cost_per_task_usd_raw": 0.28731,
+          "cost_total_usd_raw": 130.7259,
+          "per_task_file": "per_task/dolphinbench/opus-files.csv",
+          "excluded": "25 of 480"
+        },
+        {
+          "key": "haiku-files-mem0session",
+          "label": "Haiku reading the files (Mem0 session)",
+          "model": "Claude Haiku 5.5 (Claude Code)",
+          "connection": "Claude Code subscription (claude -p)",
+          "sessions": [
+            "mem0-runs-480"
+          ],
+          "n": 456,
+          "accuracy": 43.0,
+          "accuracy_raw": 42.9825,
+          "cost_per_task_usd": 0.00685,
+          "cost_per_task_usd_raw": 0.00685,
+          "cost_total_usd_raw": 3.1234,
+          "per_task_file": "per_task/dolphinbench/haiku-files-mem0session.csv"
+        },
+        {
+          "key": "haiku-mem0-runs",
+          "label": "Mem0 Platform given history + graded runs",
+          "model": "Claude Haiku 5.5 (Claude Code)",
+          "connection": "Claude Code subscription (claude -p)",
+          "sessions": [
+            "mem0-runs-480"
+          ],
+          "n": 480,
+          "accuracy": 65.4,
+          "accuracy_raw": 65.4167,
+          "cost_per_task_usd": 0.00549,
+          "cost_per_task_usd_raw": 0.005488,
+          "cost_total_usd_raw": 2.6342,
+          "per_task_file": "per_task/dolphinbench/haiku-mem0-runs.csv"
+        },
+        {
+          "key": "haiku-files-ovrunssession",
+          "label": "Haiku reading the files (OpenViking-runs session)",
+          "model": "Claude Haiku 5.5 (Claude Code)",
+          "connection": "Claude Code subscription (claude -p)",
+          "sessions": [
+            "ov-runs-480"
+          ],
+          "n": 455,
+          "accuracy": 38.5,
+          "accuracy_raw": 38.4615,
+          "cost_per_task_usd": 0.00617,
+          "cost_per_task_usd_raw": 0.006167,
+          "cost_total_usd_raw": 2.8058,
+          "per_task_file": "per_task/dolphinbench/haiku-files-ovrunssession.csv"
+        },
+        {
+          "key": "haiku-openviking-runs",
+          "label": "OpenViking given history + graded runs",
+          "model": "Claude Haiku 5.5 (Claude Code)",
+          "connection": "Claude Code subscription (claude -p)",
+          "sessions": [
+            "ov-runs-480"
+          ],
+          "n": 480,
+          "accuracy": 43.3,
+          "accuracy_raw": 43.3333,
+          "cost_per_task_usd": 0.00703,
+          "cost_per_task_usd_raw": 0.007032,
+          "cost_total_usd_raw": 3.3755,
+          "per_task_file": "per_task/dolphinbench/haiku-openviking-runs.csv"
+        },
+        {
+          "key": "haiku-files-ovsearchsession",
+          "label": "Haiku reading the files (OpenViking-search session)",
+          "model": "Claude Haiku 5.5 (Claude Code)",
+          "connection": "Claude Code subscription (claude -p)",
+          "sessions": [
+            "ov-search-480"
+          ],
+          "n": 455,
+          "accuracy": 42.0,
+          "accuracy_raw": 41.978,
+          "cost_per_task_usd": 0.00621,
+          "cost_per_task_usd_raw": 0.006214,
+          "cost_total_usd_raw": 2.8274,
+          "per_task_file": "per_task/dolphinbench/haiku-files-ovsearchsession.csv"
+        },
+        {
+          "key": "haiku-openviking-search",
+          "label": "OpenViking search over the history",
+          "model": "Claude Haiku 5.5 (Claude Code)",
+          "connection": "Claude Code subscription (claude -p)",
+          "sessions": [
+            "ov-search-480"
+          ],
+          "n": 480,
+          "accuracy": 46.5,
+          "accuracy_raw": 46.4583,
+          "cost_per_task_usd": 0.00727,
+          "cost_per_task_usd_raw": 0.007266,
+          "cost_total_usd_raw": 3.4876,
+          "per_task_file": "per_task/dolphinbench/haiku-openviking-search.csv"
+        }
+      ],
+      "comparisons": [
+        {
+          "label": "AmpUp Memory vs Haiku reading the files (homepage/paper +35.3)",
+          "baseline_arm": "haiku-files-main",
+          "arm": "haiku-notes-current-search",
+          "n": 460,
+          "baseline": 45.9,
+          "value": 80.9,
+          "diff": 35.0,
+          "ci95": [
+            29.8,
+            40.2
+          ],
+          "wins": 184,
+          "losses": 23,
+          "unit": "task",
+          "comparable": true,
+          "unpaired": {
+            "only_baseline": 0,
+            "only_arm": 20
+          },
+          "raw": {
+            "baseline": 45.8696,
+            "value": 80.8696,
+            "diff": 35.0,
+            "ci95": [
+              29.782600000000002,
+              40.2174
+            ]
+          }
+        },
+        {
+          "label": "Held-out AmpUp Memory (round 4) vs Haiku reading the files, same sessions",
+          "baseline_arm": "haiku-files-r4session",
+          "arm": "haiku-procedures-notes-round4",
+          "n": 456,
+          "baseline": 46.5,
+          "value": 71.9,
+          "diff": 25.4,
+          "ci95": [
+            19.7,
+            31.1
+          ],
+          "wins": 161,
+          "losses": 45,
+          "unit": "task",
+          "comparable": true,
+          "unpaired": {
+            "only_baseline": 0,
+            "only_arm": 24
+          },
+          "raw": {
+            "baseline": 46.4912,
+            "value": 71.9298,
+            "diff": 25.4386,
+            "ci95": [
+              19.736800000000002,
+              31.1404
+            ]
+          }
+        },
+        {
+          "label": "Round 4 vs files as first published (files from climb-test-check)",
+          "baseline_arm": "haiku-files-climb",
+          "arm": "haiku-procedures-notes-round4",
+          "n": 457,
+          "baseline": 47.0,
+          "value": 72.0,
+          "diff": 24.9,
+          "ci95": [
+            19.5,
+            30.4
+          ],
+          "wins": 157,
+          "losses": 43,
+          "unit": "task",
+          "comparable": false,
+          "reason": "different sessions",
+          "unpaired": {
+            "only_baseline": 0,
+            "only_arm": 23
+          },
+          "raw": {
+            "baseline": 47.04600000000001,
+            "value": 71.99119999999999,
+            "diff": 24.945300000000003,
+            "ci95": [
+              19.474800000000002,
+              30.4158
+            ]
+          }
+        },
+        {
+          "label": "Learned notes vs compiled procedures (first published headline, +9.4)",
+          "baseline_arm": "haiku-procedures-aip",
+          "arm": "haiku-procedures-notes-round4",
+          "n": 480,
+          "baseline": 62.9,
+          "value": 72.3,
+          "diff": 9.4,
+          "ci95": [
+            5.2,
+            13.5
+          ],
+          "wins": 77,
+          "losses": 32,
+          "unit": "task",
+          "comparable": false,
+          "reason": "90 of the 480 tasks ran in separate sessions for the two arms; the other 390 shared one session",
+          "raw": {
+            "baseline": 62.9167,
+            "value": 72.2917,
+            "diff": 9.375,
+            "ci95": [
+              5.2083,
+              13.5417
+            ]
+          }
+        },
+        {
+          "label": "Compiled procedures vs files",
+          "baseline_arm": "haiku-files-climb",
+          "arm": "haiku-procedures-aip",
+          "n": 457,
+          "baseline": 47.0,
+          "value": 63.5,
+          "diff": 16.4,
+          "ci95": [
+            10.9,
+            21.9
+          ],
+          "wins": 126,
+          "losses": 51,
+          "unit": "task",
+          "comparable": true,
+          "unpaired": {
+            "only_baseline": 0,
+            "only_arm": 23
+          },
+          "raw": {
+            "baseline": 47.04600000000001,
+            "value": 63.4573,
+            "diff": 16.4114,
+            "ci95": [
+              10.9409,
+              21.8818
+            ]
+          }
+        },
+        {
+          "label": "AmpUp search vs files",
+          "baseline_arm": "haiku-files-climb",
+          "arm": "haiku-memstore-search",
+          "n": 457,
+          "baseline": 47.0,
+          "value": 57.8,
+          "diff": 10.7,
+          "ci95": [
+            5.0,
+            16.6
+          ],
+          "wins": 116,
+          "losses": 67,
+          "unit": "task",
+          "comparable": true,
+          "unpaired": {
+            "only_baseline": 0,
+            "only_arm": 23
+          },
+          "raw": {
+            "baseline": 47.04600000000001,
+            "value": 57.768100000000004,
+            "diff": 10.722100000000001,
+            "ci95": [
+              5.0328,
+              16.6302
+            ]
+          }
+        },
+        {
+          "label": "Search fixes vs round 4 (same notes)",
+          "baseline_arm": "haiku-procedures-notes-round4",
+          "arm": "haiku-notes-current-search",
+          "n": 480,
+          "baseline": 72.3,
+          "value": 81.3,
+          "diff": 9.0,
+          "ci95": [
+            5.0,
+            12.9
+          ],
+          "wins": 70,
+          "losses": 27,
+          "unit": "task",
+          "comparable": false,
+          "reason": "different sessions",
+          "raw": {
+            "baseline": 72.2917,
+            "value": 81.25,
+            "diff": 8.958300000000001,
+            "ci95": [
+              5.0,
+              12.9167
+            ]
+          }
+        },
+        {
+          "label": "Haiku + AmpUp vs Sonnet reading the files (first published, -0.2)",
+          "baseline_arm": "sonnet-files",
+          "arm": "haiku-notes-current-search",
+          "n": 468,
+          "baseline": 81.4,
+          "value": 81.2,
+          "diff": -0.2,
+          "ci95": [
+            -4.5,
+            4.1
+          ],
+          "wins": 51,
+          "losses": 52,
+          "unit": "task",
+          "comparable": false,
+          "reason": "different sessions",
+          "unpaired": {
+            "only_baseline": 0,
+            "only_arm": 12
+          },
+          "raw": {
+            "baseline": 81.41029999999999,
+            "value": 81.1966,
+            "diff": -0.2137,
+            "ci95": [
+              -4.4872000000000005,
+              4.0598
+            ]
+          }
+        },
+        {
+          "label": "Sonnet + AmpUp vs Sonnet reading the files, same session",
+          "baseline_arm": "sonnet-files-climbsession",
+          "arm": "sonnet-notes-current-search",
+          "n": 469,
+          "baseline": 76.5,
+          "value": 87.6,
+          "diff": 11.1,
+          "ci95": [
+            7.2,
+            15.1
+          ],
+          "wins": 73,
+          "losses": 21,
+          "unit": "task",
+          "comparable": true,
+          "unpaired": {
+            "only_baseline": 0,
+            "only_arm": 11
+          },
+          "raw": {
+            "baseline": 76.5458,
+            "value": 87.6333,
+            "diff": 11.0874,
+            "ci95": [
+              7.2495,
+              15.138599999999999
+            ]
+          }
+        },
+        {
+          "label": "Sonnet + AmpUp vs Sonnet files as the paper pairs them (81.4 -> 87.3)",
+          "baseline_arm": "sonnet-files",
+          "arm": "sonnet-notes-current-search",
+          "n": 468,
+          "baseline": 81.4,
+          "value": 87.4,
+          "diff": 6.0,
+          "ci95": [
+            2.4,
+            9.6
+          ],
+          "wins": 54,
+          "losses": 26,
+          "unit": "task",
+          "comparable": false,
+          "reason": "different sessions",
+          "unpaired": {
+            "only_baseline": 0,
+            "only_arm": 12
+          },
+          "raw": {
+            "baseline": 81.41029999999999,
+            "value": 87.3932,
+            "diff": 5.9829,
+            "ci95": [
+              2.3504,
+              9.6154
+            ]
+          }
+        },
+        {
+          "label": "Sonnet + AmpUp vs Opus reading the files",
+          "baseline_arm": "opus-files",
+          "arm": "sonnet-notes-current-search",
+          "n": 455,
+          "baseline": 90.8,
+          "value": 87.9,
+          "diff": -2.9,
+          "ci95": [
+            -6.4,
+            0.4
+          ],
+          "wins": 25,
+          "losses": 38,
+          "unit": "task",
+          "comparable": false,
+          "reason": "different sessions",
+          "unpaired": {
+            "only_baseline": 0,
+            "only_arm": 25
+          },
+          "raw": {
+            "baseline": 90.7692,
+            "value": 87.9121,
+            "diff": -2.8571,
+            "ci95": [
+              -6.3736,
+              0.4396
+            ]
+          }
+        },
+        {
+          "label": "Mem0 vs files, Mem0's own session (paper Fig. 5 +22.4)",
+          "baseline_arm": "haiku-files-mem0session",
+          "arm": "haiku-mem0-runs",
+          "n": 456,
+          "baseline": 43.0,
+          "value": 65.4,
+          "diff": 22.4,
+          "ci95": [
+            17.1,
+            27.6
+          ],
+          "wins": 139,
+          "losses": 37,
+          "unit": "task",
+          "comparable": true,
+          "unpaired": {
+            "only_baseline": 0,
+            "only_arm": 24
+          },
+          "raw": {
+            "baseline": 42.9825,
+            "value": 65.3509,
+            "diff": 22.3684,
+            "ci95": [
+              17.1053,
+              27.6316
+            ]
+          }
+        },
+        {
+          "label": "OpenViking given runs vs files, own session (paper Fig. 5 +5.3)",
+          "baseline_arm": "haiku-files-ovrunssession",
+          "arm": "haiku-openviking-runs",
+          "n": 455,
+          "baseline": 38.5,
+          "value": 43.7,
+          "diff": 5.3,
+          "ci95": [
+            -0.2,
+            10.8
+          ],
+          "wins": 96,
+          "losses": 72,
+          "unit": "task",
+          "comparable": true,
+          "unpaired": {
+            "only_baseline": 0,
+            "only_arm": 25
+          },
+          "raw": {
+            "baseline": 38.4615,
+            "value": 43.7363,
+            "diff": 5.2747,
+            "ci95": [
+              -0.2198,
+              10.769200000000001
+            ]
+          }
+        },
+        {
+          "label": "OpenViking search vs files, own session",
+          "baseline_arm": "haiku-files-ovsearchsession",
+          "arm": "haiku-openviking-search",
+          "n": 455,
+          "baseline": 42.0,
+          "value": 46.8,
+          "diff": 4.8,
+          "ci95": [
+            -0.9,
+            10.5
+          ],
+          "wins": 100,
+          "losses": 78,
+          "unit": "task",
+          "comparable": true,
+          "unpaired": {
+            "only_baseline": 0,
+            "only_arm": 25
+          },
+          "raw": {
+            "baseline": 41.978,
+            "value": 46.813199999999995,
+            "diff": 4.8351999999999995,
+            "ci95": [
+              -0.8791,
+              10.5495
+            ]
+          }
+        }
+      ],
+      "caveats": [
+        "The search fixes behind this arm were found by reading failures on these 480 test requests; the held-out run in the same sessions is 46.5 → 71.9, +25.4 [+19.7, +31.1].",
+        "Files arms drop 11-25 requests each (the isolation check refused the shell); memory arms score all 480. Headline is on the 460 both scored.",
+        "Costs are Claude Code list-price figures for agent tokens (subscription, nothing billed); get_advice routing and the judge are not in the rows.",
+        "Judge is GPT-6 Sol, not DolphinBench's GPT-5.6 Sol.",
+        "Procedures were compiled partly by Claude Sonnet 5.5 answering under the Opus id.",
+        "The headline run's harness commit 0bdef8d5fc is not on GitHub."
+      ],
+      "extra_facts": {
+        "files_baseline_by_session": {
+          "haiku-files-climb": 47.0,
+          "haiku-files-main": 45.9,
+          "haiku-files-mem0session": 43.0,
+          "haiku-files-ovrunssession": 38.5,
+          "haiku-files-ovsearchsession": 42.0,
+          "haiku-files-r4session": 46.5
+        },
+        "cost_ratio_sonnet_files_over_haiku_notes": 15.9,
+        "practice_note": "learning material and grading as described in the harness",
+        "practice_runs": 180,
+        "test_requests": 480
+      },
+      "disclosure": "The search fixes behind this arm were found by reading failures on these 480 test requests; the held-out run in the same sessions is 46.5 → 71.9, +25.4 [+19.7, +31.1]."
+    },
+    "crmarena-pro": {
+      "name": "CRMArena-Pro (B2B, 330 held-out questions)",
+      "dataset_url": "https://huggingface.co/datasets/Salesforce/CRMArenaPro (config CRMArenaPro, split b2b)",
+      "license": "CC BY-NC 4.0",
+      "n": 330,
+      "unit": "% of questions answered (token F1 >= 0.5)",
+      "headline": {
+        "baseline_arm": "haiku-sql",
+        "arm": "haiku-sql-memory",
+        "label": "AmpUp Memory vs SQL only",
+        "n": 330,
+        "baseline": 57.6,
+        "value": 76.7,
+        "diff": 19.1,
+        "ci95": [
+          14.5,
+          23.9
+        ],
+        "wins": 68,
+        "losses": 5,
+        "unit": "task",
+        "comparable": true,
+        "raw": {
+          "baseline": 57.5758,
+          "value": 76.6667,
+          "diff": 19.090899999999998,
+          "ci95": [
+            14.545499999999999,
+            23.9394
+          ]
+        }
+      },
+      "arms": [
+        {
+          "key": "haiku-sql",
+          "label": "Haiku with SQL only (no memory)",
+          "model": "Claude Haiku 5.5",
+          "connection": "OpenRouter API",
+          "sessions": [
+            "advice-haiku-held"
+          ],
+          "n": 330,
+          "accuracy": 57.6,
+          "accuracy_raw": 57.5758,
+          "cost_per_task_usd": 0.00661,
+          "cost_per_task_usd_raw": 0.006607,
+          "cost_total_usd_raw": 2.1802,
+          "per_task_file": "per_task/crmarena-pro/haiku-sql.csv",
+          "exact_match": 51.8,
+          "steps_per_question": 5.1
+        },
+        {
+          "key": "haiku-sql-memory",
+          "label": "Haiku + AmpUp Memory notes",
+          "model": "Claude Haiku 5.5",
+          "connection": "OpenRouter API",
+          "sessions": [
+            "advice-haiku-held"
+          ],
+          "n": 330,
+          "accuracy": 76.7,
+          "accuracy_raw": 76.6667,
+          "cost_per_task_usd": 0.00333,
+          "cost_per_task_usd_raw": 0.003328,
+          "cost_total_usd_raw": 1.0984,
+          "per_task_file": "per_task/crmarena-pro/haiku-sql-memory.csv",
+          "exact_match": 70.9,
+          "steps_per_question": 3.9,
+          "cost_note": "answering agent only; excludes get_advice routing, Opus learning and $4.18 of practice runs"
+        },
+        {
+          "key": "sonnet-sql",
+          "label": "Sonnet 5.5, SQL only",
+          "model": "Claude Sonnet 5.5 (medium effort)",
+          "connection": "Claude Code subscription (claude -p)",
+          "sessions": [
+            "sonnet-sub-held"
+          ],
+          "n": 330,
+          "accuracy": 67.6,
+          "accuracy_raw": 67.5758,
+          "cost_per_task_usd": 0.0459,
+          "cost_per_task_usd_raw": 0.045926,
+          "cost_total_usd_raw": 15.1556,
+          "per_task_file": "per_task/crmarena-pro/sonnet-sql.csv",
+          "cost_note": "API-equivalent list price Claude Code reports per call (not billed)"
+        },
+        {
+          "key": "sonnet-sql-memory",
+          "label": "Sonnet 5.5 + AmpUp Memory notes",
+          "model": "Claude Sonnet 5.5",
+          "connection": "Claude Code subscription (claude -p)",
+          "sessions": [
+            "sonnet-sub-advice-held"
+          ],
+          "n": 330,
+          "accuracy": 78.2,
+          "accuracy_raw": 78.1818,
+          "cost_per_task_usd": 0.0399,
+          "cost_per_task_usd_raw": 0.03995,
+          "cost_total_usd_raw": 13.1834,
+          "per_task_file": "per_task/crmarena-pro/sonnet-sql-memory.csv"
+        },
+        {
+          "key": "opus-sql",
+          "label": "Opus 5.5, SQL only",
+          "model": "Claude Opus 5.5 (medium effort)",
+          "connection": "Claude Code subscription (claude -p)",
+          "sessions": [
+            "opus-sub-held"
+          ],
+          "n": 330,
+          "accuracy": 67.3,
+          "accuracy_raw": 67.2727,
+          "cost_per_task_usd": 0.067,
+          "cost_per_task_usd_raw": 0.067004,
+          "cost_total_usd_raw": 22.1113,
+          "per_task_file": "per_task/crmarena-pro/opus-sql.csv"
+        },
+        {
+          "key": "haiku-mem0-runs",
+          "label": "Mem0 Platform given the practice runs",
+          "model": "Claude Haiku 5.5",
+          "connection": "OpenRouter API",
+          "sessions": [
+            "mem0-held-or"
+          ],
+          "n": 330,
+          "accuracy": 63.3,
+          "accuracy_raw": 63.3333,
+          "cost_per_task_usd": 0.00615,
+          "cost_per_task_usd_raw": 0.006153,
+          "cost_total_usd_raw": 2.0305,
+          "per_task_file": "per_task/mem0-arms/crmarena-pro-mem0-runs-openrouter.csv"
+        },
+        {
+          "key": "haiku-openviking-runs",
+          "label": "OpenViking given the practice runs",
+          "model": "Claude Haiku 5.5",
+          "connection": "OpenRouter API",
+          "sessions": [
+            "openviking-held"
+          ],
+          "n": 330,
+          "accuracy": 61.8,
+          "accuracy_raw": 61.8182,
+          "cost_per_task_usd": 0.00726,
+          "cost_per_task_usd_raw": 0.007263,
+          "cost_total_usd_raw": 2.3967,
+          "per_task_file": "per_task/mem0-arms/crmarena-pro-openviking-runs-openrouter.csv"
+        },
+        {
+          "key": "haiku-openviking-search",
+          "label": "OpenViking search only",
+          "model": "Claude Haiku 5.5",
+          "connection": "OpenRouter API",
+          "sessions": [
+            "openviking-held"
+          ],
+          "n": 330,
+          "accuracy": 57.3,
+          "accuracy_raw": 57.2727,
+          "cost_per_task_usd": 0.00564,
+          "cost_per_task_usd_raw": 0.005645,
+          "cost_total_usd_raw": 1.8628,
+          "per_task_file": "per_task/mem0-arms/crmarena-pro-openviking-search-openrouter.csv"
+        }
+      ],
+      "comparisons": [
+        {
+          "label": "AmpUp Memory vs SQL only",
+          "baseline_arm": "haiku-sql",
+          "arm": "haiku-sql-memory",
+          "n": 330,
+          "baseline": 57.6,
+          "value": 76.7,
+          "diff": 19.1,
+          "ci95": [
+            14.5,
+            23.9
+          ],
+          "wins": 68,
+          "losses": 5,
+          "unit": "task",
+          "comparable": true,
+          "raw": {
+            "baseline": 57.5758,
+            "value": 76.6667,
+            "diff": 19.090899999999998,
+            "ci95": [
+              14.545499999999999,
+              23.9394
+            ]
+          }
+        },
+        {
+          "label": "Sonnet + AmpUp vs Sonnet",
+          "baseline_arm": "sonnet-sql",
+          "arm": "sonnet-sql-memory",
+          "n": 330,
+          "baseline": 67.6,
+          "value": 78.2,
+          "diff": 10.6,
+          "ci95": [
+            6.4,
+            14.8
+          ],
+          "wins": 45,
+          "losses": 10,
+          "unit": "task",
+          "comparable": false,
+          "reason": "different sessions",
+          "raw": {
+            "baseline": 67.5758,
+            "value": 78.18180000000001,
+            "diff": 10.6061,
+            "ci95": [
+              6.3636,
+              14.8485
+            ]
+          }
+        },
+        {
+          "label": "Haiku + AmpUp vs Sonnet alone",
+          "baseline_arm": "sonnet-sql",
+          "arm": "haiku-sql-memory",
+          "n": 330,
+          "baseline": 67.6,
+          "value": 76.7,
+          "diff": 9.1,
+          "ci95": [
+            4.5,
+            13.6
+          ],
+          "wins": 46,
+          "losses": 16,
+          "unit": "task",
+          "comparable": false,
+          "reason": "different sessions; different connection (Claude Code subscription (claude -p) vs OpenRouter API)",
+          "raw": {
+            "baseline": 67.5758,
+            "value": 76.6667,
+            "diff": 9.0909,
+            "ci95": [
+              4.5455000000000005,
+              13.636400000000002
+            ]
+          }
+        },
+        {
+          "label": "Haiku + AmpUp vs Opus alone",
+          "baseline_arm": "opus-sql",
+          "arm": "haiku-sql-memory",
+          "n": 330,
+          "baseline": 67.3,
+          "value": 76.7,
+          "diff": 9.4,
+          "ci95": [
+            5.2,
+            13.6
+          ],
+          "wins": 42,
+          "losses": 11,
+          "unit": "task",
+          "comparable": false,
+          "reason": "different sessions; different connection (Claude Code subscription (claude -p) vs OpenRouter API)",
+          "raw": {
+            "baseline": 67.2727,
+            "value": 76.6667,
+            "diff": 9.3939,
+            "ci95": [
+              5.1514999999999995,
+              13.636400000000002
+            ]
+          }
+        },
+        {
+          "label": "Sonnet + AmpUp vs Opus alone",
+          "baseline_arm": "opus-sql",
+          "arm": "sonnet-sql-memory",
+          "n": 330,
+          "baseline": 67.3,
+          "value": 78.2,
+          "diff": 10.9,
+          "ci95": [
+            6.7,
+            15.2
+          ],
+          "wins": 46,
+          "losses": 10,
+          "unit": "task",
+          "comparable": false,
+          "reason": "different sessions",
+          "raw": {
+            "baseline": 67.2727,
+            "value": 78.18180000000001,
+            "diff": 10.9091,
+            "ci95": [
+              6.6667,
+              15.1515
+            ]
+          }
+        },
+        {
+          "label": "Sonnet alone vs Haiku alone",
+          "baseline_arm": "haiku-sql",
+          "arm": "sonnet-sql",
+          "n": 330,
+          "baseline": 57.6,
+          "value": 67.6,
+          "diff": 10.0,
+          "ci95": [
+            5.5,
+            14.8
+          ],
+          "wins": 48,
+          "losses": 15,
+          "unit": "task",
+          "comparable": false,
+          "reason": "different sessions; different connection (OpenRouter API vs Claude Code subscription (claude -p))",
+          "raw": {
+            "baseline": 57.5758,
+            "value": 67.5758,
+            "diff": 10.0,
+            "ci95": [
+              5.4545,
+              14.8485
+            ]
+          }
+        },
+        {
+          "label": "Mem0 vs SQL only (paper Fig. 5 +5.7)",
+          "baseline_arm": "haiku-sql",
+          "arm": "haiku-mem0-runs",
+          "n": 330,
+          "baseline": 57.6,
+          "value": 63.3,
+          "diff": 5.8,
+          "ci95": [
+            1.5,
+            10.0
+          ],
+          "wins": 36,
+          "losses": 17,
+          "unit": "task",
+          "comparable": false,
+          "reason": "different sessions",
+          "raw": {
+            "baseline": 57.5758,
+            "value": 63.3333,
+            "diff": 5.7576,
+            "ci95": [
+              1.5152,
+              10.0
+            ]
+          }
+        },
+        {
+          "label": "OpenViking given runs vs SQL only (paper Fig. 5 +4.2)",
+          "baseline_arm": "haiku-sql",
+          "arm": "haiku-openviking-runs",
+          "n": 330,
+          "baseline": 57.6,
+          "value": 61.8,
+          "diff": 4.2,
+          "ci95": [
+            0.6,
+            7.9
+          ],
+          "wins": 27,
+          "losses": 13,
+          "unit": "task",
+          "comparable": false,
+          "reason": "different sessions",
+          "raw": {
+            "baseline": 57.5758,
+            "value": 61.8182,
+            "diff": 4.2424,
+            "ci95": [
+              0.6061,
+              7.8788
+            ]
+          }
+        },
+        {
+          "label": "OpenViking search vs SQL only",
+          "baseline_arm": "haiku-sql",
+          "arm": "haiku-openviking-search",
+          "n": 330,
+          "baseline": 57.6,
+          "value": 57.3,
+          "diff": -0.3,
+          "ci95": [
+            -4.2,
+            3.6
+          ],
+          "wins": 21,
+          "losses": 22,
+          "unit": "task",
+          "comparable": false,
+          "reason": "different sessions",
+          "raw": {
+            "baseline": 57.5758,
+            "value": 57.27270000000001,
+            "diff": -0.303,
+            "ci95": [
+              -4.2424,
+              3.6364
+            ]
+          }
+        }
+      ],
+      "caveats": [
+        "Practice and held-out questions share the same 22 question types (different questions); part of the gain is learning the grader's F1 conventions.",
+        "The 330/660 split is AmpUp's own over the public b2b rows (the dataset has no train/test split).",
+        "Haiku arms are OpenRouter charges; Sonnet/Opus are Claude Code list-price figures (subscription). Memory-arm cost is answering only.",
+        "Sonnet, Opus and Sonnet + AmpUp ran in separate sessions on later days (Nov 2-4) than the Haiku arms (Oct 24-25).",
+        "Clustering by question type (22 clusters) instead of by question widens the headline interval to [+8.8, +31.2]."
+      ],
+      "extra_facts": {
+        "cost_total_usd": {
+          "haiku-sql": 2.18,
+          "haiku-sql-memory": 1.1
+        },
+        "cost_lower_pct_memory_vs_sql": 49.6,
+        "exact_match_pct": {
+          "haiku-sql": 51.8,
+          "haiku-sql-memory": 70.9
+        },
+        "steps_per_question": {
+          "haiku-sql": 5.1,
+          "haiku-sql-memory": 3.9
+        },
+        "accuracy_ratio_memory_over_sql": 1.33,
+        "practice_runs": 660
+      }
+    },
+    "swe-context-bench": {
+      "name": "SWE-ContextBench (Full; 217 targets with no same-PR practice task)",
+      "dataset_url": "https://github.com/jiayuanz3/SWEContextBench",
+      "license": "no license stated upstream",
+      "n": 217,
+      "unit": "% of task runs resolved (2 runs per task)",
+      "headline": {
+        "baseline_arm": "haiku-none",
+        "arm": "haiku-ampup-notes",
+        "label": "AmpUp Memory vs Haiku alone (217)",
+        "n": 217,
+        "baseline": 27.6,
+        "value": 30.6,
+        "diff": 3.0,
+        "ci95": [
+          0.2,
+          5.8
+        ],
+        "wins": 18,
+        "losses": 7,
+        "unit": "task",
+        "comparable": true,
+        "raw": {
+          "baseline": 27.6498,
+          "value": 30.6452,
+          "diff": 2.9954,
+          "ci95": [
+            0.2304,
+            5.7604
+          ]
+        }
+      },
+      "arms": [
+        {
+          "key": "haiku-none",
+          "label": "Haiku alone (217)",
+          "model": "Claude Haiku 5.5 (Codex CLI, medium)",
+          "connection": "OpenRouter API",
+          "sessions": [
+            "2026-10-22-full-swe-arms"
+          ],
+          "n": 217,
+          "accuracy": 27.6,
+          "accuracy_raw": 27.6498,
+          "cost_per_task_usd": 0.0219,
+          "cost_per_task_usd_raw": 0.021935,
+          "cost_total_usd_raw": 4.7598,
+          "per_task_file": "per_task/swe-context-bench/haiku-none.csv"
+        },
+        {
+          "key": "haiku-ampup-notes",
+          "label": "AmpUp Memory notes (217)",
+          "model": "Claude Haiku 5.5 (Codex CLI, medium)",
+          "connection": "OpenRouter API",
+          "sessions": [
+            "2026-10-22-full-swe-arms"
+          ],
+          "n": 217,
+          "accuracy": 30.6,
+          "accuracy_raw": 30.6452,
+          "cost_per_task_usd": 0.025,
+          "cost_per_task_usd_raw": 0.025011,
+          "cost_total_usd_raw": 5.4273,
+          "per_task_file": "per_task/swe-context-bench/haiku-ampup-notes.csv"
+        },
+        {
+          "key": "haiku-ampup-notes-goal",
+          "label": "AmpUp Memory notes, with a goal (217)",
+          "model": "Claude Haiku 5.5 (Codex CLI, medium)",
+          "connection": "OpenRouter API",
+          "sessions": [
+            "2026-10-22-full-swe-arms"
+          ],
+          "n": 217,
+          "accuracy": 30.0,
+          "accuracy_raw": 29.9539,
+          "cost_per_task_usd": 0.0245,
+          "cost_per_task_usd_raw": 0.024515,
+          "cost_total_usd_raw": 5.3197,
+          "per_task_file": "per_task/swe-context-bench/haiku-ampup-notes-goal.csv"
+        },
+        {
+          "key": "haiku-openviking",
+          "label": "OpenViking search (217)",
+          "model": "Claude Haiku 5.5 (Codex CLI, medium)",
+          "connection": "OpenRouter API",
+          "sessions": [
+            "2026-10-22-full-swe-arms"
+          ],
+          "n": 217,
+          "accuracy": 29.7,
+          "accuracy_raw": 29.7235,
+          "cost_per_task_usd": 0.0227,
+          "cost_per_task_usd_raw": 0.022701,
+          "cost_total_usd_raw": 4.9261,
+          "per_task_file": "per_task/swe-context-bench/haiku-openviking.csv"
+        },
+        {
+          "key": "haiku-openviking-learned",
+          "label": "OpenViking with its own learning (217)",
+          "model": "Claude Haiku 5.5 (Codex CLI, medium)",
+          "connection": "OpenRouter API",
+          "sessions": [
+            "2026-10-22-full-swe-arms"
+          ],
+          "n": 217,
+          "accuracy": 29.3,
+          "accuracy_raw": 29.2627,
+          "cost_per_task_usd": 0.024,
+          "cost_per_task_usd_raw": 0.024034,
+          "cost_total_usd_raw": 5.2154,
+          "per_task_file": "per_task/swe-context-bench/haiku-openviking-learned.csv"
+        },
+        {
+          "key": "sonnet-none",
+          "label": "Sonnet 5.5 alone (217)",
+          "model": "Claude Sonnet 5.5 (Codex CLI)",
+          "connection": "Claude Code subscription (claude -p)",
+          "sessions": [
+            "2026-10-22-full-swe-sonnet-sub"
+          ],
+          "n": 217,
+          "accuracy": 35.5,
+          "accuracy_raw": 35.4839,
+          "cost_per_task_usd": 0.178,
+          "cost_per_task_usd_raw": 0.178236,
+          "cost_total_usd_raw": 38.6771,
+          "per_task_file": "per_task/swe-context-bench/sonnet-none-claude-p.csv",
+          "cost_note": "API-equivalent cost the claude -p shim reported per call (not billed)"
+        },
+        {
+          "key": "haiku-none__all354",
+          "label": "Haiku alone (all 354)",
+          "model": "Claude Haiku 5.5 (Codex CLI, medium)",
+          "connection": "OpenRouter API",
+          "sessions": [
+            "2026-10-22-full-swe-arms"
+          ],
+          "n": 354,
+          "accuracy": 34.2,
+          "accuracy_raw": 34.1808,
+          "cost_per_task_usd": 0.0198,
+          "cost_per_task_usd_raw": 0.019768,
+          "cost_total_usd_raw": 6.9979,
+          "per_task_file": "per_task/swe-context-bench/haiku-none__all354.csv"
+        },
+        {
+          "key": "haiku-ampup-notes__all354",
+          "label": "AmpUp Memory notes (all 354)",
+          "model": "Claude Haiku 5.5 (Codex CLI, medium)",
+          "connection": "OpenRouter API",
+          "sessions": [
+            "2026-10-22-full-swe-arms"
+          ],
+          "n": 354,
+          "accuracy": 36.2,
+          "accuracy_raw": 36.1582,
+          "cost_per_task_usd": 0.0226,
+          "cost_per_task_usd_raw": 0.022568,
+          "cost_total_usd_raw": 7.989,
+          "per_task_file": "per_task/swe-context-bench/haiku-ampup-notes__all354.csv"
+        },
+        {
+          "key": "haiku-ampup-notes-goal__all354",
+          "label": "AmpUp Memory notes, with a goal (all 354)",
+          "model": "Claude Haiku 5.5 (Codex CLI, medium)",
+          "connection": "OpenRouter API",
+          "sessions": [
+            "2026-10-22-full-swe-arms"
+          ],
+          "n": 354,
+          "accuracy": 36.2,
+          "accuracy_raw": 36.1582,
+          "cost_per_task_usd": 0.0215,
+          "cost_per_task_usd_raw": 0.02153,
+          "cost_total_usd_raw": 7.6217,
+          "per_task_file": "per_task/swe-context-bench/haiku-ampup-notes-goal__all354.csv"
+        },
+        {
+          "key": "haiku-openviking__all354",
+          "label": "OpenViking search (all 354)",
+          "model": "Claude Haiku 5.5 (Codex CLI, medium)",
+          "connection": "OpenRouter API",
+          "sessions": [
+            "2026-10-22-full-swe-arms"
+          ],
+          "n": 354,
+          "accuracy": 35.3,
+          "accuracy_raw": 35.3107,
+          "cost_per_task_usd": 0.0201,
+          "cost_per_task_usd_raw": 0.020135,
+          "cost_total_usd_raw": 7.1279,
+          "per_task_file": "per_task/swe-context-bench/haiku-openviking__all354.csv"
+        },
+        {
+          "key": "haiku-openviking-learned__all354",
+          "label": "OpenViking with its own learning (all 354)",
+          "model": "Claude Haiku 5.5 (Codex CLI, medium)",
+          "connection": "OpenRouter API",
+          "sessions": [
+            "2026-10-22-full-swe-arms"
+          ],
+          "n": 354,
+          "accuracy": 36.3,
+          "accuracy_raw": 36.2994,
+          "cost_per_task_usd": 0.0213,
+          "cost_per_task_usd_raw": 0.021324,
+          "cost_total_usd_raw": 7.5488,
+          "per_task_file": "per_task/swe-context-bench/haiku-openviking-learned__all354.csv"
+        },
+        {
+          "key": "sonnet-none__all354",
+          "label": "Sonnet 5.5 alone (all 354)",
+          "model": "Claude Sonnet 5.5 (Codex CLI)",
+          "connection": "Claude Code subscription (claude -p)",
+          "sessions": [
+            "2026-10-22-full-swe-sonnet-sub"
+          ],
+          "n": 354,
+          "accuracy": 40.7,
+          "accuracy_raw": 40.678,
+          "cost_per_task_usd": 0.163,
+          "cost_per_task_usd_raw": 0.163112,
+          "cost_total_usd_raw": 57.7418,
+          "per_task_file": "per_task/swe-context-bench/sonnet-none-claude-p__all354.csv",
+          "cost_note": "API-equivalent cost the claude -p shim reported per call (not billed)"
+        }
+      ],
+      "comparisons": [
+        {
+          "label": "AmpUp Memory vs Haiku alone (217)",
+          "baseline_arm": "haiku-none",
+          "arm": "haiku-ampup-notes",
+          "n": 217,
+          "baseline": 27.6,
+          "value": 30.6,
+          "diff": 3.0,
+          "ci95": [
+            0.2,
+            5.8
+          ],
+          "wins": 18,
+          "losses": 7,
+          "unit": "task",
+          "comparable": true,
+          "raw": {
+            "baseline": 27.6498,
+            "value": 30.6452,
+            "diff": 2.9954,
+            "ci95": [
+              0.2304,
+              5.7604
+            ]
+          }
+        },
+        {
+          "label": "AmpUp notes (goal) vs Haiku alone (217)",
+          "baseline_arm": "haiku-none",
+          "arm": "haiku-ampup-notes-goal",
+          "n": 217,
+          "baseline": 27.6,
+          "value": 30.0,
+          "diff": 2.3,
+          "ci95": [
+            -0.5,
+            5.1
+          ],
+          "wins": 18,
+          "losses": 10,
+          "unit": "task",
+          "comparable": true,
+          "raw": {
+            "baseline": 27.6498,
+            "value": 29.953899999999997,
+            "diff": 2.3041,
+            "ci95": [
+              -0.4608,
+              5.069100000000001
+            ]
+          }
+        },
+        {
+          "label": "OpenViking search vs Haiku alone (217)",
+          "baseline_arm": "haiku-none",
+          "arm": "haiku-openviking",
+          "n": 217,
+          "baseline": 27.6,
+          "value": 29.7,
+          "diff": 2.1,
+          "ci95": [
+            -1.2,
+            5.5
+          ],
+          "wins": 19,
+          "losses": 12,
+          "unit": "task",
+          "comparable": true,
+          "raw": {
+            "baseline": 27.6498,
+            "value": 29.723499999999998,
+            "diff": 2.0737,
+            "ci95": [
+              -1.1521,
+              5.53
+            ]
+          }
+        },
+        {
+          "label": "OpenViking learned vs Haiku alone (217)",
+          "baseline_arm": "haiku-none",
+          "arm": "haiku-openviking-learned",
+          "n": 217,
+          "baseline": 27.6,
+          "value": 29.3,
+          "diff": 1.6,
+          "ci95": [
+            -1.2,
+            4.6
+          ],
+          "wins": 17,
+          "losses": 9,
+          "unit": "task",
+          "comparable": true,
+          "raw": {
+            "baseline": 27.6498,
+            "value": 29.2627,
+            "diff": 1.6129,
+            "ci95": [
+              -1.1521,
+              4.6083
+            ]
+          }
+        },
+        {
+          "label": "Sonnet alone vs Haiku + AmpUp (217)",
+          "baseline_arm": "haiku-ampup-notes",
+          "arm": "sonnet-none",
+          "n": 217,
+          "baseline": 30.6,
+          "value": 35.5,
+          "diff": 4.8,
+          "ci95": [
+            0.5,
+            9.2
+          ],
+          "wins": 29,
+          "losses": 13,
+          "unit": "task",
+          "comparable": false,
+          "reason": "different sessions; different connection (OpenRouter API vs Claude Code subscription (claude -p))",
+          "raw": {
+            "baseline": 30.6452,
+            "value": 35.4839,
+            "diff": 4.8387,
+            "ci95": [
+              0.4608,
+              9.2166
+            ]
+          }
+        },
+        {
+          "label": "AmpUp Memory vs Haiku alone (all 354 scored)",
+          "baseline_arm": "haiku-none__all354",
+          "arm": "haiku-ampup-notes__all354",
+          "n": 354,
+          "baseline": 34.2,
+          "value": 36.2,
+          "diff": 2.0,
+          "ci95": [
+            0.0,
+            4.0
+          ],
+          "wins": 24,
+          "losses": 12,
+          "unit": "task",
+          "comparable": true,
+          "raw": {
+            "baseline": 34.1808,
+            "value": 36.1582,
+            "diff": 1.9774,
+            "ci95": [
+              0.0,
+              3.9548
+            ]
+          }
+        },
+        {
+          "label": "AmpUp notes (goal) vs Haiku alone (all 354)",
+          "baseline_arm": "haiku-none__all354",
+          "arm": "haiku-ampup-notes-goal__all354",
+          "n": 354,
+          "baseline": 34.2,
+          "value": 36.2,
+          "diff": 2.0,
+          "ci95": [
+            -0.1,
+            4.1
+          ],
+          "wins": 25,
+          "losses": 14,
+          "unit": "task",
+          "comparable": true,
+          "raw": {
+            "baseline": 34.1808,
+            "value": 36.1582,
+            "diff": 1.9774,
+            "ci95": [
+              -0.1412,
+              4.096
+            ]
+          }
+        },
+        {
+          "label": "OpenViking search vs Haiku alone (all 354)",
+          "baseline_arm": "haiku-none__all354",
+          "arm": "haiku-openviking__all354",
+          "n": 354,
+          "baseline": 34.2,
+          "value": 35.3,
+          "diff": 1.1,
+          "ci95": [
+            -1.1,
+            3.4
+          ],
+          "wins": 24,
+          "losses": 17,
+          "unit": "task",
+          "comparable": true,
+          "raw": {
+            "baseline": 34.1808,
+            "value": 35.310700000000004,
+            "diff": 1.1299,
+            "ci95": [
+              -1.1299,
+              3.3898
+            ]
+          }
+        },
+        {
+          "label": "OpenViking learned vs Haiku alone (all 354)",
+          "baseline_arm": "haiku-none__all354",
+          "arm": "haiku-openviking-learned__all354",
+          "n": 354,
+          "baseline": 34.2,
+          "value": 36.3,
+          "diff": 2.1,
+          "ci95": [
+            0.0,
+            4.2
+          ],
+          "wins": 27,
+          "losses": 11,
+          "unit": "task",
+          "comparable": true,
+          "raw": {
+            "baseline": 34.1808,
+            "value": 36.2994,
+            "diff": 2.1186000000000003,
+            "ci95": [
+              0.0,
+              4.2373
+            ]
+          }
+        },
+        {
+          "label": "Sonnet alone vs Haiku + AmpUp (all 354)",
+          "baseline_arm": "haiku-ampup-notes__all354",
+          "arm": "sonnet-none__all354",
+          "n": 354,
+          "baseline": 36.2,
+          "value": 40.7,
+          "diff": 4.5,
+          "ci95": [
+            1.4,
+            7.6
+          ],
+          "wins": 37,
+          "losses": 15,
+          "unit": "task",
+          "comparable": false,
+          "reason": "different sessions; different connection (OpenRouter API vs Claude Code subscription (claude -p))",
+          "raw": {
+            "baseline": 36.1582,
+            "value": 40.678000000000004,
+            "diff": 4.5198,
+            "ci95": [
+              1.4124,
+              7.6271
+            ]
+          }
+        }
+      ],
+      "caveats": [
+        "Headline is on the 217 scored targets without a same-PR practice task (rule committed before the full run); on all 354 scored targets the gain is +2.0 [0.0, +4.0] and no memory arm's interval excludes 0.",
+        "Uncorrected across four memory arms vs Haiku alone.",
+        "Sonnet ran through claude -p in a separate session; its cost is an API-equivalent figure.",
+        "The paper's Sonnet/Opus rows (39.0%, 46.5%, 13.3c) come from a Nov 8 run with ~160 timed-out runs per arm; no per-task file was built for them."
+      ],
+      "extra_facts": {
+        "targets_total": 357,
+        "targets_scored": 354,
+        "subset_rule_targets": 220,
+        "subset_scored": 217,
+        "subset_rule": "targets with no same-PR historical task (evals/advice/swe-context-bench/full/own-fix.json), committed before the full run"
+      }
+    },
+    "tau2-banking": {
+      "name": "tau2-bench banking_knowledge (97 tasks x 3 conversations)",
+      "dataset_url": "https://github.com/sierra-research/tau2-bench (data/tau2/domains/banking_knowledge @ 5bfa7e37b)",
+      "license": "MIT",
+      "n": 291,
+      "unit": "% of conversations passed",
+      "headline": {
+        "baseline_arm": "haiku-files",
+        "arm": "haiku-ampup-nogoal-notes",
+        "label": "AmpUp Memory vs Haiku reading the files",
+        "n": 291,
+        "baseline": 27.8,
+        "value": 30.9,
+        "diff": 3.1,
+        "ci95": [
+          -3.4,
+          10.0
+        ],
+        "wins": 37,
+        "losses": 28,
+        "unit": "group",
+        "comparable": true,
+        "raw": {
+          "baseline": 27.8351,
+          "value": 30.9278,
+          "diff": 3.0927999999999995,
+          "ci95": [
+            -3.4364,
+            9.9656
+          ]
+        },
+        "task_wins": 18,
+        "task_losses": 18
+      },
+      "arms": [
+        {
+          "key": "haiku-files",
+          "label": "Haiku reading all 698 policy documents as files",
+          "model": "Claude Haiku 5.5",
+          "connection": "OpenRouter API",
+          "sessions": [
+            "2026-10-22-full-tau2-arms"
+          ],
+          "n": 291,
+          "accuracy": 27.8,
+          "accuracy_raw": 27.8351,
+          "cost_per_task_usd": 0.0544,
+          "cost_per_task_usd_raw": 0.054433,
+          "cost_total_usd_raw": 15.8399,
+          "per_task_file": "per_task/tau2-banking/haiku-files.csv",
+          "cost_note": "agent + simulated customer (GPT-5.2) as tau2's counter records it; not separable"
+        },
+        {
+          "key": "haiku-ampup-nogoal-notes",
+          "label": "AmpUp Memory notes",
+          "model": "Claude Haiku 5.5",
+          "connection": "OpenRouter API",
+          "sessions": [
+            "2026-10-22-full-tau2-arms"
+          ],
+          "n": 291,
+          "accuracy": 30.9,
+          "accuracy_raw": 30.9278,
+          "cost_per_task_usd": 0.0689,
+          "cost_per_task_usd_raw": 0.068891,
+          "cost_total_usd_raw": 20.0474,
+          "per_task_file": "per_task/tau2-banking/haiku-ampup-nogoal-notes.csv",
+          "cost_note": "agent + simulated customer (GPT-5.2) as tau2's counter records it; not separable"
+        },
+        {
+          "key": "haiku-ampup-goal-notes",
+          "label": "AmpUp Memory notes, with a goal",
+          "model": "Claude Haiku 5.5",
+          "connection": "OpenRouter API",
+          "sessions": [
+            "2026-10-22-full-tau2-arms"
+          ],
+          "n": 291,
+          "accuracy": 28.2,
+          "accuracy_raw": 28.1787,
+          "cost_per_task_usd": 0.0702,
+          "cost_per_task_usd_raw": 0.070183,
+          "cost_total_usd_raw": 20.4233,
+          "per_task_file": "per_task/tau2-banking/haiku-ampup-goal-notes.csv",
+          "cost_note": "agent + simulated customer (GPT-5.2) as tau2's counter records it; not separable"
+        },
+        {
+          "key": "haiku-ampup-nogoal-procedure-cold",
+          "label": "AmpUp procedure only",
+          "model": "Claude Haiku 5.5",
+          "connection": "OpenRouter API",
+          "sessions": [
+            "2026-10-22-full-tau2-arms"
+          ],
+          "n": 291,
+          "accuracy": 20.6,
+          "accuracy_raw": 20.6186,
+          "cost_per_task_usd": 0.0624,
+          "cost_per_task_usd_raw": 0.062432,
+          "cost_total_usd_raw": 18.1678,
+          "per_task_file": "per_task/tau2-banking/haiku-ampup-nogoal-procedure-cold.csv",
+          "cost_note": "agent + simulated customer (GPT-5.2) as tau2's counter records it; not separable"
+        },
+        {
+          "key": "haiku-ampup-goal-procedure-cold",
+          "label": "AmpUp procedure only, with a goal",
+          "model": "Claude Haiku 5.5",
+          "connection": "OpenRouter API",
+          "sessions": [
+            "2026-10-22-full-tau2-arms"
+          ],
+          "n": 291,
+          "accuracy": 21.0,
+          "accuracy_raw": 20.9622,
+          "cost_per_task_usd": 0.0606,
+          "cost_per_task_usd_raw": 0.060578,
+          "cost_total_usd_raw": 17.6281,
+          "per_task_file": "per_task/tau2-banking/haiku-ampup-goal-procedure-cold.csv",
+          "cost_note": "agent + simulated customer (GPT-5.2) as tau2's counter records it; not separable"
+        },
+        {
+          "key": "haiku-openviking-search",
+          "label": "OpenViking search",
+          "model": "Claude Haiku 5.5",
+          "connection": "OpenRouter API",
+          "sessions": [
+            "2026-10-22-full-tau2-arms"
+          ],
+          "n": 291,
+          "accuracy": 20.3,
+          "accuracy_raw": 20.2749,
+          "cost_per_task_usd": 0.0526,
+          "cost_per_task_usd_raw": 0.052634,
+          "cost_total_usd_raw": 15.3166,
+          "per_task_file": "per_task/tau2-banking/haiku-openviking-search.csv",
+          "cost_note": "agent + simulated customer (GPT-5.2) as tau2's counter records it; not separable"
+        },
+        {
+          "key": "haiku-openviking-learned",
+          "label": "OpenViking with its own learning",
+          "model": "Claude Haiku 5.5",
+          "connection": "OpenRouter API",
+          "sessions": [
+            "2026-10-22-full-tau2-arms"
+          ],
+          "n": 291,
+          "accuracy": 21.6,
+          "accuracy_raw": 21.6495,
+          "cost_per_task_usd": 0.0698,
+          "cost_per_task_usd_raw": 0.069797,
+          "cost_total_usd_raw": 20.311,
+          "per_task_file": "per_task/tau2-banking/haiku-openviking-learned.csv",
+          "cost_note": "agent + simulated customer (GPT-5.2) as tau2's counter records it; not separable"
+        },
+        {
+          "key": "sonnet-files",
+          "label": "Sonnet 5.5 reading the files",
+          "model": "Claude Sonnet 5.5",
+          "connection": "Claude Code subscription (claude -p)",
+          "sessions": [
+            "2026-11-08-full-tau2-sonnet-sub-memstore"
+          ],
+          "n": 291,
+          "accuracy": 46.0,
+          "accuracy_raw": 46.0481,
+          "cost_per_task_usd": 0.455,
+          "cost_per_task_usd_raw": 0.455072,
+          "cost_total_usd_raw": 132.4258,
+          "per_task_file": "per_task/tau2-banking/sonnet-files-nov08.csv"
+        },
+        {
+          "key": "sonnet-memstore-search",
+          "label": "Sonnet 5.5 + AmpUp Memory SEARCH ONLY (no advice)",
+          "model": "Claude Sonnet 5.5",
+          "connection": "Claude Code subscription (claude -p)",
+          "sessions": [
+            "2026-11-08-full-tau2-sonnet-sub-memstore"
+          ],
+          "n": 291,
+          "accuracy": 40.9,
+          "accuracy_raw": 40.8935,
+          "cost_per_task_usd": 0.55,
+          "cost_per_task_usd_raw": 0.550381,
+          "cost_total_usd_raw": 160.1609,
+          "per_task_file": "per_task/tau2-banking/sonnet-memstore-search-nov08.csv"
+        },
+        {
+          "key": "opus-files",
+          "label": "Opus 5.5 reading the files",
+          "model": "Claude Opus 5.5",
+          "connection": "Claude Code subscription (claude -p)",
+          "sessions": [
+            "2026-11-08-full-tau2-opus"
+          ],
+          "n": 291,
+          "accuracy": 50.5,
+          "accuracy_raw": 50.5155,
+          "cost_per_task_usd": 0.919,
+          "cost_per_task_usd_raw": 0.919,
+          "cost_total_usd_raw": 267.4291,
+          "per_task_file": "per_task/tau2-banking/opus-files-nov08.csv"
+        }
+      ],
+      "comparisons": [
+        {
+          "label": "AmpUp Memory vs Haiku reading the files",
+          "baseline_arm": "haiku-files",
+          "arm": "haiku-ampup-nogoal-notes",
+          "n": 291,
+          "baseline": 27.8,
+          "value": 30.9,
+          "diff": 3.1,
+          "ci95": [
+            -3.4,
+            10.0
+          ],
+          "wins": 37,
+          "losses": 28,
+          "unit": "group",
+          "comparable": true,
+          "task_wins": 18,
+          "task_losses": 18,
+          "raw": {
+            "baseline": 27.8351,
+            "value": 30.9278,
+            "diff": 3.0927999999999995,
+            "ci95": [
+              -3.4364,
+              9.9656
+            ]
+          }
+        },
+        {
+          "label": "AmpUp notes (goal) vs files",
+          "baseline_arm": "haiku-files",
+          "arm": "haiku-ampup-goal-notes",
+          "n": 291,
+          "baseline": 27.8,
+          "value": 28.2,
+          "diff": 0.3,
+          "ci95": [
+            -5.2,
+            5.8
+          ],
+          "wins": 30,
+          "losses": 29,
+          "unit": "group",
+          "comparable": true,
+          "task_wins": 17,
+          "task_losses": 19,
+          "raw": {
+            "baseline": 27.8351,
+            "value": 28.1787,
+            "diff": 0.3436,
+            "ci95": [
+              -5.1546,
+              5.841900000000001
+            ]
+          }
+        },
+        {
+          "label": "Notes vs procedure only (no goal)",
+          "baseline_arm": "haiku-ampup-nogoal-procedure-cold",
+          "arm": "haiku-ampup-nogoal-notes",
+          "n": 291,
+          "baseline": 20.6,
+          "value": 30.9,
+          "diff": 10.3,
+          "ci95": [
+            4.1,
+            16.8
+          ],
+          "wins": 44,
+          "losses": 14,
+          "unit": "group",
+          "comparable": true,
+          "task_wins": 23,
+          "task_losses": 10,
+          "raw": {
+            "baseline": 20.6186,
+            "value": 30.9278,
+            "diff": 10.3093,
+            "ci95": [
+              4.1237,
+              16.8385
+            ]
+          }
+        },
+        {
+          "label": "Notes vs procedure only (goal)",
+          "baseline_arm": "haiku-ampup-goal-procedure-cold",
+          "arm": "haiku-ampup-goal-notes",
+          "n": 291,
+          "baseline": 21.0,
+          "value": 28.2,
+          "diff": 7.2,
+          "ci95": [
+            2.1,
+            12.7
+          ],
+          "wins": 37,
+          "losses": 16,
+          "unit": "group",
+          "comparable": true,
+          "task_wins": 21,
+          "task_losses": 8,
+          "raw": {
+            "baseline": 20.9622,
+            "value": 28.1787,
+            "diff": 7.2165,
+            "ci95": [
+              2.0619,
+              12.7148
+            ]
+          }
+        },
+        {
+          "label": "Procedure only vs files",
+          "baseline_arm": "haiku-files",
+          "arm": "haiku-ampup-nogoal-procedure-cold",
+          "n": 291,
+          "baseline": 27.8,
+          "value": 20.6,
+          "diff": -7.2,
+          "ci95": [
+            -13.1,
+            -1.7
+          ],
+          "wins": 16,
+          "losses": 37,
+          "unit": "group",
+          "comparable": true,
+          "task_wins": 12,
+          "task_losses": 24,
+          "raw": {
+            "baseline": 27.8351,
+            "value": 20.6186,
+            "diff": -7.2165,
+            "ci95": [
+              -13.058399999999999,
+              -1.7182
+            ]
+          }
+        },
+        {
+          "label": "Procedure only (goal) vs files",
+          "baseline_arm": "haiku-files",
+          "arm": "haiku-ampup-goal-procedure-cold",
+          "n": 291,
+          "baseline": 27.8,
+          "value": 21.0,
+          "diff": -6.9,
+          "ci95": [
+            -12.7,
+            -1.4
+          ],
+          "wins": 21,
+          "losses": 41,
+          "unit": "group",
+          "comparable": true,
+          "task_wins": 11,
+          "task_losses": 23,
+          "raw": {
+            "baseline": 27.8351,
+            "value": 20.9622,
+            "diff": -6.8729,
+            "ci95": [
+              -12.7148,
+              -1.3746
+            ]
+          }
+        },
+        {
+          "label": "OpenViking search vs files",
+          "baseline_arm": "haiku-files",
+          "arm": "haiku-openviking-search",
+          "n": 291,
+          "baseline": 27.8,
+          "value": 20.3,
+          "diff": -7.6,
+          "ci95": [
+            -13.4,
+            -1.7
+          ],
+          "wins": 21,
+          "losses": 43,
+          "unit": "group",
+          "comparable": true,
+          "task_wins": 5,
+          "task_losses": 21,
+          "raw": {
+            "baseline": 27.8351,
+            "value": 20.2749,
+            "diff": -7.5601,
+            "ci95": [
+              -13.4021,
+              -1.7182
+            ]
+          }
+        },
+        {
+          "label": "OpenViking learned vs files",
+          "baseline_arm": "haiku-files",
+          "arm": "haiku-openviking-learned",
+          "n": 291,
+          "baseline": 27.8,
+          "value": 21.6,
+          "diff": -6.2,
+          "ci95": [
+            -12.4,
+            0.0
+          ],
+          "wins": 23,
+          "losses": 41,
+          "unit": "group",
+          "comparable": true,
+          "task_wins": 12,
+          "task_losses": 25,
+          "raw": {
+            "baseline": 27.8351,
+            "value": 21.6495,
+            "diff": -6.185599999999999,
+            "ci95": [
+              -12.371099999999998,
+              0.0
+            ]
+          }
+        },
+        {
+          "label": "Sonnet + AmpUp search only vs Sonnet files (paper Table 3 labels it 'advice')",
+          "baseline_arm": "sonnet-files",
+          "arm": "sonnet-memstore-search",
+          "n": 291,
+          "baseline": 46.0,
+          "value": 40.9,
+          "diff": -5.2,
+          "ci95": [
+            -11.7,
+            1.7
+          ],
+          "wins": 28,
+          "losses": 43,
+          "unit": "group",
+          "comparable": true,
+          "task_wins": 15,
+          "task_losses": 26,
+          "raw": {
+            "baseline": 46.048100000000005,
+            "value": 40.893499999999996,
+            "diff": -5.1546,
+            "ci95": [
+              -11.683800000000002,
+              1.7182
+            ]
+          }
+        }
+      ],
+      "caveats": [
+        "Within noise: the headline interval includes 0.",
+        "Costs include the simulated customer (GPT-5.2) and cannot be split from the agent's in the rows.",
+        "task_102 is partly graded by an NL assertion judged after the run by GPT-6.1 Sol.",
+        "The paper's 'Sonnet + AmpUp Memory' tau2 row (40.9%) is a search-only arm, not learned advice; no Sonnet advice run exists."
+      ],
+      "extra_facts": {
+        "tasks": 97,
+        "conversations_per_task": 3,
+        "documents": 698,
+        "wins_losses_unit": "wins/losses count conversations; task_wins/task_losses count tasks by mean pass rate over 3 conversations"
+      }
+    },
+    "longmemeval-s": {
+      "name": "LongMemEval-S (cleaned), 399 test questions: goal-conditioned facts",
+      "dataset_url": "https://huggingface.co/datasets/xiaowu0162/longmemeval-cleaned",
+      "license": "MIT",
+      "n": 399,
+      "unit": "% of questions judged correct (GPT-4o judge)",
+      "headline": {
+        "baseline_arm": "whole-history",
+        "arm": "goal-facts",
+        "label": "Goal facts vs the whole history",
+        "n": 399,
+        "baseline": 77.7,
+        "value": 78.7,
+        "diff": 1.0,
+        "ci95": [
+          -3.8,
+          5.8
+        ],
+        "wins": 48,
+        "losses": 44,
+        "unit": "task",
+        "comparable": true,
+        "raw": {
+          "baseline": 77.6942,
+          "value": 78.6967,
+          "diff": 1.0025,
+          "ci95": [
+            -3.7594,
+            5.7644
+          ]
+        }
+      },
+      "arms": [
+        {
+          "key": "whole-history",
+          "label": "Whole history in the prompt",
+          "model": "GPT-5.6 Luna (temperature 0)",
+          "connection": "OpenRouter API",
+          "sessions": [
+            "test-1"
+          ],
+          "n": 399,
+          "accuracy": 77.7,
+          "accuracy_raw": 77.6942,
+          "cost_per_task_usd": 0.0264,
+          "cost_per_task_usd_raw": 0.026385,
+          "cost_total_usd_raw": 10.5275,
+          "per_task_file": "per_task/longmemeval-s/whole-history.csv",
+          "cost_note": "one answering call per question; fact extraction (~$0.13/question, estimated) not metered"
+        },
+        {
+          "key": "goal-facts",
+          "label": "AmpUp Memory goal-conditioned facts",
+          "model": "GPT-5.6 Luna (temperature 0)",
+          "connection": "OpenRouter API",
+          "sessions": [
+            "test-1"
+          ],
+          "n": 399,
+          "accuracy": 78.7,
+          "accuracy_raw": 78.6967,
+          "cost_per_task_usd": 0.00116,
+          "cost_per_task_usd_raw": 0.001156,
+          "cost_total_usd_raw": 0.4612,
+          "per_task_file": "per_task/longmemeval-s/goal-facts.csv",
+          "cost_note": "one answering call per question; fact extraction (~$0.13/question, estimated) not metered"
+        },
+        {
+          "key": "generic-facts",
+          "label": "Generic (goal-blind) facts",
+          "model": "GPT-5.6 Luna (temperature 0)",
+          "connection": "OpenRouter API",
+          "sessions": [
+            "test-1"
+          ],
+          "n": 399,
+          "accuracy": 57.4,
+          "accuracy_raw": 57.3935,
+          "cost_per_task_usd": 0.0012,
+          "cost_per_task_usd_raw": 0.001202,
+          "cost_total_usd_raw": 0.4795,
+          "per_task_file": "per_task/longmemeval-s/generic-facts.csv",
+          "cost_note": "one answering call per question; fact extraction (~$0.13/question, estimated) not metered"
+        },
+        {
+          "key": "best-passages",
+          "label": "Best passages (memstore passage search)",
+          "model": "GPT-5.6 Luna (temperature 0)",
+          "connection": "OpenRouter API",
+          "sessions": [
+            "test-1"
+          ],
+          "n": 399,
+          "accuracy": 59.9,
+          "accuracy_raw": 59.8997,
+          "cost_per_task_usd": 0.00151,
+          "cost_per_task_usd_raw": 0.00151,
+          "cost_total_usd_raw": 0.6026,
+          "per_task_file": "per_task/longmemeval-s/best-passages.csv",
+          "cost_note": "one answering call per question; fact extraction (~$0.13/question, estimated) not metered"
+        }
+      ],
+      "comparisons": [
+        {
+          "label": "Goal facts vs the whole history",
+          "baseline_arm": "whole-history",
+          "arm": "goal-facts",
+          "n": 399,
+          "baseline": 77.7,
+          "value": 78.7,
+          "diff": 1.0,
+          "ci95": [
+            -3.8,
+            5.8
+          ],
+          "wins": 48,
+          "losses": 44,
+          "unit": "task",
+          "comparable": true,
+          "raw": {
+            "baseline": 77.6942,
+            "value": 78.6967,
+            "diff": 1.0025,
+            "ci95": [
+              -3.7594,
+              5.7644
+            ]
+          }
+        },
+        {
+          "label": "Goal facts vs generic facts (published headline +21.3)",
+          "baseline_arm": "generic-facts",
+          "arm": "goal-facts",
+          "n": 399,
+          "baseline": 57.4,
+          "value": 78.7,
+          "diff": 21.3,
+          "ci95": [
+            15.8,
+            26.8
+          ],
+          "wins": 112,
+          "losses": 27,
+          "unit": "task",
+          "comparable": true,
+          "raw": {
+            "baseline": 57.3935,
+            "value": 78.6967,
+            "diff": 21.3033,
+            "ci95": [
+              15.7895,
+              26.816999999999997
+            ]
+          }
+        },
+        {
+          "label": "Goal facts vs best passages",
+          "baseline_arm": "best-passages",
+          "arm": "goal-facts",
+          "n": 399,
+          "baseline": 59.9,
+          "value": 78.7,
+          "diff": 18.8,
+          "ci95": [
+            13.5,
+            24.1
+          ],
+          "wins": 104,
+          "losses": 29,
+          "unit": "task",
+          "comparable": true,
+          "raw": {
+            "baseline": 59.8997,
+            "value": 78.6967,
+            "diff": 18.797,
+            "ci95": [
+              13.533800000000001,
+              24.0602
+            ]
+          }
+        },
+        {
+          "label": "Generic facts vs the whole history",
+          "baseline_arm": "whole-history",
+          "arm": "generic-facts",
+          "n": 399,
+          "baseline": 77.7,
+          "value": 57.4,
+          "diff": -20.3,
+          "ci95": [
+            -25.6,
+            -15.0
+          ],
+          "wins": 24,
+          "losses": 105,
+          "unit": "task",
+          "comparable": true,
+          "raw": {
+            "baseline": 77.6942,
+            "value": 57.3935,
+            "diff": -20.3008,
+            "ci95": [
+              -25.5639,
+              -15.0376
+            ]
+          }
+        }
+      ],
+      "caveats": [
+        "Against the whole history the goal facts are +1.0 [-3.8, +5.8]: not a tested equivalence.",
+        "With a stronger reader (Haiku 5.5, other session, other judge) the whole history scores 93.0% and beats every memory arm by 32-35 points.",
+        "Answering cost excludes fact extraction (estimated ~$0.13 per question, about 5x the whole-history answer).",
+        "Not in the paper."
+      ],
+      "extra_facts": {
+        "median_context_tokens": {
+          "whole-history": 103582,
+          "goal-facts": 2640,
+          "generic-facts": 2843,
+          "best-passages": 4074
+        },
+        "token_ratio_whole_over_goal": 39.2,
+        "cost_total_usd": {
+          "whole-history": 10.53,
+          "goal-facts": 0.46,
+          "generic-facts": 0.48,
+          "best-passages": 0.6
+        },
+        "answer_cost_ratio_whole_over_goal": 22.8,
+        "chart": {
+          "baseline_arm": "whole-history",
+          "arm": "goal-facts",
+          "note": "charted against the whole history ("
+        },
+        "answer_cost_ratio_display": "about 1/20 of the whole history's answering cost",
+        "median_context_tokens_display": {
+          "goal-facts": "about 2,600",
+          "whole-history": "about 103k"
+        },
+        "haiku_reader_whole_history_pct": 93.0,
+        "haiku_reader_note": "separate session 2026-10-22-full-lme-arms, judge GPT-6.1 Sol: whole history 93.0% vs memory arms 58.2-60.9%"
+      }
+    },
+    "alfworld": {
+      "name": "ALFWorld (134 unseen validation games, text environment)",
+      "dataset_url": "https://github.com/alfworld/alfworld (valid_unseen; revision aaba6870f8)",
+      "license": "MIT (not verified here)",
+      "n": 134,
+      "unit": "% of games solved",
+      "headline": {
+        "baseline_arm": "frozen-none",
+        "arm": "frozen-ampup",
+        "label": "AmpUp Memory vs Haiku alone",
+        "n": 134,
+        "baseline": 79.1,
+        "value": 97.8,
+        "diff": 18.7,
+        "ci95": [
+          9.5,
+          28.5
+        ],
+        "wins": 26,
+        "losses": 1,
+        "unit": "group",
+        "comparable": true,
+        "raw": {
+          "baseline": 79.1045,
+          "value": 97.7612,
+          "diff": 18.6567,
+          "ci95": [
+            9.4891,
+            28.4615
+          ]
+        }
+      },
+      "arms": [
+        {
+          "key": "frozen-none",
+          "label": "Haiku alone (no memory)",
+          "model": "Claude Haiku 5.5 (medium, 50 decisions)",
+          "connection": "OpenRouter API",
+          "sessions": [
+            "2026-10-31-frozen"
+          ],
+          "n": 134,
+          "accuracy": 79.1,
+          "accuracy_raw": 79.1045,
+          "cost_per_task_usd": 0.00622,
+          "cost_per_task_usd_raw": 0.006217,
+          "cost_total_usd_raw": 0.833,
+          "per_task_file": "per_task/alfworld/frozen-baseline.csv",
+          "mean_decisions": 22.2
+        },
+        {
+          "key": "frozen-ampup",
+          "label": "AmpUp Memory advice",
+          "model": "Claude Haiku 5.5",
+          "connection": "OpenRouter API",
+          "sessions": [
+            "2026-10-31-frozen"
+          ],
+          "n": 134,
+          "accuracy": 97.8,
+          "accuracy_raw": 97.7612,
+          "cost_per_task_usd": 0.00293,
+          "cost_per_task_usd_raw": 0.002928,
+          "cost_total_usd_raw": 0.3924,
+          "per_task_file": "per_task/alfworld/frozen-memstore.csv",
+          "mean_decisions": 12.8,
+          "cost_note": "actor cost only; published 0.31c includes routing not in the per-task rows"
+        },
+        {
+          "key": "frozen-raw-history",
+          "label": "BM25 search over training histories",
+          "model": "Claude Haiku 5.5",
+          "connection": "OpenRouter API",
+          "sessions": [
+            "2026-10-31-frozen"
+          ],
+          "n": 134,
+          "accuracy": 82.8,
+          "accuracy_raw": 82.8358,
+          "cost_per_task_usd": 0.00803,
+          "cost_per_task_usd_raw": 0.008029,
+          "cost_total_usd_raw": 1.0759,
+          "per_task_file": "per_task/alfworld/frozen-raw_history.csv",
+          "mean_decisions": 18.5
+        },
+        {
+          "key": "mem0-runs-openrouter",
+          "label": "Mem0 Platform given the training runs",
+          "model": "Claude Haiku 5.5",
+          "connection": "OpenRouter API",
+          "sessions": [
+            "2026-11-06-mem0-runs-openrouter"
+          ],
+          "n": 134,
+          "accuracy": 89.6,
+          "accuracy_raw": 89.5522,
+          "cost_per_task_usd": 0.00633,
+          "cost_per_task_usd_raw": 0.006328,
+          "cost_total_usd_raw": 0.848,
+          "per_task_file": "per_task/alfworld/mem0-runs-openrouter.csv",
+          "note": "includes a 3-game smoke test run first among the 134"
+        },
+        {
+          "key": "openviking-runs-openrouter",
+          "label": "OpenViking given the training runs",
+          "model": "Claude Haiku 5.5",
+          "connection": "OpenRouter API",
+          "sessions": [
+            "2026-11-04-openviking-runs"
+          ],
+          "n": 134,
+          "accuracy": 86.6,
+          "accuracy_raw": 86.5672,
+          "cost_per_task_usd": 0.0076,
+          "cost_per_task_usd_raw": 0.007597,
+          "cost_total_usd_raw": 1.018,
+          "per_task_file": "per_task/alfworld/openviking-runs-openrouter.csv",
+          "note": "116/134 like the Oct 31 hybrid-search arm, but a different run (8 games differ)"
+        },
+        {
+          "key": "claudep-none",
+          "label": "Haiku alone (claude -p session)",
+          "model": "Claude Haiku 5.5",
+          "connection": "Claude Code subscription (claude -p)",
+          "sessions": [
+            "2026-11-04-openviking-learned"
+          ],
+          "n": 134,
+          "accuracy": 91.8,
+          "accuracy_raw": 91.791,
+          "cost_per_task_usd": 0.00964,
+          "cost_per_task_usd_raw": 0.009644,
+          "cost_total_usd_raw": 1.2923,
+          "per_task_file": "per_task/alfworld/claudep-haiku-alone.csv"
+        },
+        {
+          "key": "claudep-ampup",
+          "label": "AmpUp Memory advice (claude -p session)",
+          "model": "Claude Haiku 5.5",
+          "connection": "Claude Code subscription (claude -p)",
+          "sessions": [
+            "2026-11-04-openviking-learned"
+          ],
+          "n": 134,
+          "accuracy": 97.8,
+          "accuracy_raw": 97.7612,
+          "cost_per_task_usd": 0.00548,
+          "cost_per_task_usd_raw": 0.005481,
+          "cost_total_usd_raw": 0.7345,
+          "per_task_file": "per_task/alfworld/claudep-ampup-advice.csv"
+        },
+        {
+          "key": "claudep-openviking-learned",
+          "label": "OpenViking with its own learning (claude -p session)",
+          "model": "Claude Haiku 5.5",
+          "connection": "Claude Code subscription (claude -p)",
+          "sessions": [
+            "2026-11-04-openviking-learned"
+          ],
+          "n": 134,
+          "accuracy": 82.8,
+          "accuracy_raw": 82.8358,
+          "cost_per_task_usd": 0.0106,
+          "cost_per_task_usd_raw": 0.010578,
+          "cost_total_usd_raw": 1.4174,
+          "per_task_file": "per_task/alfworld/claudep-openviking-learned.csv"
+        },
+        {
+          "key": "claudep-mem0-runs",
+          "label": "Mem0 Platform given the runs (claude -p)",
+          "model": "Claude Haiku 5.5",
+          "connection": "Claude Code subscription (claude -p)",
+          "sessions": [
+            "2026-11-06-mem0-runs"
+          ],
+          "n": 134,
+          "accuracy": 97.0,
+          "accuracy_raw": 97.0149,
+          "cost_per_task_usd": 0.00767,
+          "cost_per_task_usd_raw": 0.007667,
+          "cost_total_usd_raw": 1.0274,
+          "per_task_file": "per_task/alfworld/mem0-runs-claudep.csv",
+          "note": "includes a 3-game smoke test run first"
+        },
+        {
+          "key": "claudep-sonnet-none",
+          "label": "Sonnet 5.5 alone",
+          "model": "Claude Sonnet 5.5",
+          "connection": "Claude Code subscription (claude -p)",
+          "sessions": [
+            "2026-11-02-sonnet-sub"
+          ],
+          "n": 134,
+          "accuracy": 99.3,
+          "accuracy_raw": 99.2537,
+          "cost_per_task_usd": 0.03,
+          "cost_per_task_usd_raw": 0.029992,
+          "cost_total_usd_raw": 4.019,
+          "per_task_file": "per_task/alfworld/claudep-sonnet-alone.csv"
+        },
+        {
+          "key": "claudep-opus-none",
+          "label": "Opus 5.5 alone",
+          "model": "Claude Opus 5.5",
+          "connection": "Claude Code subscription (claude -p)",
+          "sessions": [
+            "2026-11-04-opus-sub"
+          ],
+          "n": 134,
+          "accuracy": 100.0,
+          "accuracy_raw": 100.0,
+          "cost_per_task_usd": 0.0471,
+          "cost_per_task_usd_raw": 0.047096,
+          "cost_total_usd_raw": 6.3109,
+          "per_task_file": "per_task/alfworld/claudep-opus-alone.csv"
+        },
+        {
+          "key": "claudep-sonnet-ampup",
+          "label": "Sonnet 5.5 + AmpUp Memory advice (Haiku's advice)",
+          "model": "Claude Sonnet 5.5",
+          "connection": "Claude Code subscription (claude -p)",
+          "sessions": [
+            "2026-11-06-sonnet-ampup"
+          ],
+          "n": 134,
+          "accuracy": 100.0,
+          "accuracy_raw": 100.0,
+          "cost_per_task_usd": 0.027,
+          "cost_per_task_usd_raw": 0.027031,
+          "cost_total_usd_raw": 3.6221,
+          "per_task_file": "per_task/alfworld/claudep-sonnet-ampup-advice.csv"
+        }
+      ],
+      "comparisons": [
+        {
+          "label": "AmpUp Memory vs Haiku alone",
+          "baseline_arm": "frozen-none",
+          "arm": "frozen-ampup",
+          "n": 134,
+          "baseline": 79.1,
+          "value": 97.8,
+          "diff": 18.7,
+          "ci95": [
+            9.5,
+            28.5
+          ],
+          "wins": 26,
+          "losses": 1,
+          "unit": "group",
+          "comparable": true,
+          "raw": {
+            "baseline": 79.1045,
+            "value": 97.7612,
+            "diff": 18.6567,
+            "ci95": [
+              9.4891,
+              28.4615
+            ]
+          }
+        },
+        {
+          "label": "AmpUp Memory vs BM25 over training histories",
+          "baseline_arm": "frozen-raw-history",
+          "arm": "frozen-ampup",
+          "n": 134,
+          "baseline": 82.8,
+          "value": 97.8,
+          "diff": 14.9,
+          "ci95": [
+            6.6,
+            24.2
+          ],
+          "wins": 21,
+          "losses": 1,
+          "unit": "group",
+          "comparable": true,
+          "raw": {
+            "baseline": 82.8358,
+            "value": 97.7612,
+            "diff": 14.9254,
+            "ci95": [
+              6.6175999999999995,
+              24.2188
+            ]
+          }
+        },
+        {
+          "label": "Mem0 vs Haiku alone (paper Fig. 5 +10.4)",
+          "baseline_arm": "frozen-none",
+          "arm": "mem0-runs-openrouter",
+          "n": 134,
+          "baseline": 79.1,
+          "value": 89.6,
+          "diff": 10.4,
+          "ci95": [
+            4.5,
+            17.0
+          ],
+          "wins": 16,
+          "losses": 2,
+          "unit": "group",
+          "comparable": false,
+          "reason": "different sessions",
+          "raw": {
+            "baseline": 79.1045,
+            "value": 89.5522,
+            "diff": 10.447799999999999,
+            "ci95": [
+              4.4776,
+              17.037
+            ]
+          }
+        },
+        {
+          "label": "OpenViking given runs vs Haiku alone (paper Fig. 5 +7.5)",
+          "baseline_arm": "frozen-none",
+          "arm": "openviking-runs-openrouter",
+          "n": 134,
+          "baseline": 79.1,
+          "value": 86.6,
+          "diff": 7.5,
+          "ci95": [
+            2.2,
+            13.3
+          ],
+          "wins": 13,
+          "losses": 3,
+          "unit": "group",
+          "comparable": false,
+          "reason": "different sessions",
+          "raw": {
+            "baseline": 79.1045,
+            "value": 86.5672,
+            "diff": 7.4627,
+            "ci95": [
+              2.2222,
+              13.3333
+            ]
+          }
+        },
+        {
+          "label": "AmpUp vs Mem0 (OpenRouter runs)",
+          "baseline_arm": "mem0-runs-openrouter",
+          "arm": "frozen-ampup",
+          "n": 134,
+          "baseline": 89.6,
+          "value": 97.8,
+          "diff": 8.2,
+          "ci95": [
+            1.5,
+            15.7
+          ],
+          "wins": 14,
+          "losses": 3,
+          "unit": "group",
+          "comparable": false,
+          "reason": "different sessions",
+          "raw": {
+            "baseline": 89.5522,
+            "value": 97.7612,
+            "diff": 8.209,
+            "ci95": [
+              1.5267,
+              15.671600000000002
+            ]
+          }
+        },
+        {
+          "label": "AmpUp vs Haiku alone, claude -p session",
+          "baseline_arm": "claudep-none",
+          "arm": "claudep-ampup",
+          "n": 134,
+          "baseline": 91.8,
+          "value": 97.8,
+          "diff": 6.0,
+          "ci95": [
+            2.2,
+            10.4
+          ],
+          "wins": 9,
+          "losses": 1,
+          "unit": "group",
+          "comparable": true,
+          "raw": {
+            "baseline": 91.791,
+            "value": 97.7612,
+            "diff": 5.9700999999999995,
+            "ci95": [
+              2.2059,
+              10.447799999999999
+            ]
+          }
+        },
+        {
+          "label": "OpenViking learned vs Haiku alone, claude -p session",
+          "baseline_arm": "claudep-none",
+          "arm": "claudep-openviking-learned",
+          "n": 134,
+          "baseline": 91.8,
+          "value": 82.8,
+          "diff": -9.0,
+          "ci95": [
+            -17.5,
+            -1.5
+          ],
+          "wins": 3,
+          "losses": 15,
+          "unit": "group",
+          "comparable": true,
+          "raw": {
+            "baseline": 91.791,
+            "value": 82.8358,
+            "diff": -8.9552,
+            "ci95": [
+              -17.5182,
+              -1.4599000000000002
+            ]
+          }
+        },
+        {
+          "label": "Mem0 vs Haiku alone, claude -p",
+          "baseline_arm": "claudep-none",
+          "arm": "claudep-mem0-runs",
+          "n": 134,
+          "baseline": 91.8,
+          "value": 97.0,
+          "diff": 5.2,
+          "ci95": [
+            1.4,
+            9.6
+          ],
+          "wins": 10,
+          "losses": 3,
+          "unit": "group",
+          "comparable": false,
+          "reason": "different sessions",
+          "raw": {
+            "baseline": 91.791,
+            "value": 97.0149,
+            "diff": 5.2238999999999995,
+            "ci95": [
+              1.4493,
+              9.5588
+            ]
+          }
+        },
+        {
+          "label": "AmpUp vs Mem0, claude -p (unpublished)",
+          "baseline_arm": "claudep-mem0-runs",
+          "arm": "claudep-ampup",
+          "n": 134,
+          "baseline": 97.0,
+          "value": 97.8,
+          "diff": 0.7,
+          "ci95": [
+            -3.7,
+            5.3
+          ],
+          "wins": 4,
+          "losses": 3,
+          "unit": "group",
+          "comparable": false,
+          "reason": "different sessions",
+          "raw": {
+            "baseline": 97.0149,
+            "value": 97.7612,
+            "diff": 0.7463,
+            "ci95": [
+              -3.6765,
+              5.2632
+            ]
+          }
+        },
+        {
+          "label": "Haiku + AmpUp vs Sonnet alone (paper: within 1.5 points)",
+          "baseline_arm": "claudep-sonnet-none",
+          "arm": "frozen-ampup",
+          "n": 134,
+          "baseline": 99.3,
+          "value": 97.8,
+          "diff": -1.5,
+          "ci95": [
+            -3.8,
+            0.0
+          ],
+          "wins": 1,
+          "losses": 3,
+          "unit": "group",
+          "comparable": false,
+          "reason": "different sessions; different connection (Claude Code subscription (claude -p) vs OpenRouter API)",
+          "raw": {
+            "baseline": 99.25370000000001,
+            "value": 97.7612,
+            "diff": -1.4925,
+            "ci95": [
+              -3.8168,
+              0.0
+            ]
+          }
+        }
+      ],
+      "caveats": [
+        "Reported in the paper and on the website.",
+        "Mem0 and OpenViking (Fig. 5) ran on Nov 4-6, the baseline and AmpUp on Oct 31: not comparable.",
+        "Through claude -p, Haiku alone already solves 91.8%, and Mem0 (97.0%) and AmpUp (97.8%) are within noise of each other.",
+        "The learned advice covers lamp, cooling and heating; heating advice was learned only from failed runs.",
+        "Public unseen-validation split, not a private test set; one attempt per game per arm."
+      ],
+      "extra_facts": {
+        "source_task_groups": 47,
+        "training_games": 60,
+        "training_runs": 120,
+        "transport_effect_haiku_alone": {
+          "openrouter": 79.1,
+          "claude_p": 91.8
+        },
+        "mean_decisions": {
+          "none": 22.2,
+          "ampup": 12.8,
+          "raw_history": 18.5
+        }
+      }
+    }
+  },
+  "memory_recall": {
+    "locomo": {
+      "name": "LoCoMo (1,540 non-adversarial questions), Mem0's harness, Opus answers and judges",
+      "dataset_url": "https://github.com/snap-research/locomo (data/locomo10.json); harness https://github.com/mem0ai/memory-benchmarks@4b61c5d",
+      "license": "CC BY-NC 4.0 (data); Apache-2.0 (harness)",
+      "n": 1540,
+      "unit": "% of questions judged correct",
+      "headline": null,
+      "arms": [
+        {
+          "key": "full-context",
+          "label": "Full conversation in context (no memory)",
+          "model": "Claude Opus 5.5 answers and judges; Claude Haiku 5.5 extracts",
+          "connection": "Claude Code subscription (claude -p)",
+          "sessions": [
+            "2026-11-24-mem0-harness-opus"
+          ],
+          "n": 1540,
+          "accuracy": 97.8,
+          "accuracy_raw": 97.7922,
+          "cost_per_task_usd": null,
+          "cost_per_task_usd_raw": null,
+          "cost_total_usd_raw": null,
+          "per_task_file": "per_task/locomo/no-memory.csv",
+          "note": "interrupted at 716 questions and resumed"
+        },
+        {
+          "key": "mem0-oss",
+          "label": "Mem0 self-hosted (OSS)",
+          "model": "Claude Opus 5.5 answers and judges; Claude Haiku 5.5 extracts; text-embedding-3-small",
+          "connection": "Claude Code subscription (claude -p)",
+          "sessions": [
+            "2026-12-01-mem0-oss-opus"
+          ],
+          "n": 1540,
+          "accuracy": 97.5,
+          "accuracy_raw": 97.5325,
+          "cost_per_task_usd": null,
+          "cost_per_task_usd_raw": null,
+          "cost_total_usd_raw": null,
+          "per_task_file": "per_task/locomo/mem0-oss.csv"
+        },
+        {
+          "key": "ampup-v3-turns-oai",
+          "label": "AmpUp Memory, one episode per turn, text-embedding-3-small (latest AmpUp run on this harness)",
+          "model": "Claude Opus 5.5 answers and judges; Claude Haiku 5.5 extracts",
+          "connection": "Claude Code subscription (claude -p)",
+          "sessions": [
+            "2026-12-02-memstore-turns"
+          ],
+          "n": 1540,
+          "accuracy": 97.1,
+          "accuracy_raw": 97.0779,
+          "cost_per_task_usd": null,
+          "cost_per_task_usd_raw": null,
+          "cost_total_usd_raw": null,
+          "per_task_file": "per_task/locomo/ampup-goal-v3-turns-oai.csv"
+        },
+        {
+          "key": "ampup-v3-turns",
+          "label": "AmpUp Memory, one episode per turn, bge-small",
+          "model": "Claude Opus 5.5 answers and judges; Claude Haiku 5.5 extracts",
+          "connection": "Claude Code subscription (claude -p)",
+          "sessions": [
+            "2026-12-02-memstore-turns"
+          ],
+          "n": 1540,
+          "accuracy": 95.9,
+          "accuracy_raw": 95.9091,
+          "cost_per_task_usd": null,
+          "cost_per_task_usd_raw": null,
+          "cost_total_usd_raw": null,
+          "per_task_file": "per_task/locomo/ampup-goal-v3-turns.csv"
+        },
+        {
+          "key": "ampup-v2-rebuilt",
+          "label": "AmpUp Memory goal v2, store rebuilt",
+          "model": "Claude Opus 5.5 answers and judges; Claude Haiku 5.5 extracts",
+          "connection": "Claude Code subscription (claude -p)",
+          "sessions": [
+            "2026-12-01-memstore-v2-rebuilt"
+          ],
+          "n": 1540,
+          "accuracy": 93.2,
+          "accuracy_raw": 93.1818,
+          "cost_per_task_usd": null,
+          "cost_per_task_usd_raw": null,
+          "cost_total_usd_raw": null,
+          "per_task_file": "per_task/locomo/ampup-goal-v2-rebuilt.csv"
+        },
+        {
+          "key": "ampup-v2",
+          "label": "AmpUp Memory goal v2 (RETIRED 92.9%: 20 of 272 sessions had no facts)",
+          "model": "Claude Opus 5.5 answers and judges; Claude Haiku 5.5 extracts",
+          "connection": "Claude Code subscription (claude -p)",
+          "sessions": [
+            "2026-11-24-mem0-harness-opus"
+          ],
+          "n": 1540,
+          "accuracy": 92.9,
+          "accuracy_raw": 92.9221,
+          "cost_per_task_usd": null,
+          "cost_per_task_usd_raw": null,
+          "cost_total_usd_raw": null,
+          "per_task_file": "per_task/locomo/ampup-goal-v2.csv"
+        }
+      ],
+      "comparisons": [
+        {
+          "label": "AmpUp Memory vs full context",
+          "baseline_arm": "full-context",
+          "arm": "ampup-v3-turns-oai",
+          "n": 1540,
+          "baseline": 97.8,
+          "value": 97.1,
+          "diff": -0.7,
+          "ci95": [
+            -1.4,
+            0.0
+          ],
+          "wins": 11,
+          "losses": 22,
+          "unit": "task",
+          "comparable": false,
+          "reason": "different sessions",
+          "raw": {
+            "baseline": 97.7922,
+            "value": 97.07790000000001,
+            "diff": -0.7143,
+            "ci95": [
+              -1.4286,
+              0.0
+            ]
+          }
+        },
+        {
+          "label": "AmpUp Memory vs Mem0",
+          "baseline_arm": "mem0-oss",
+          "arm": "ampup-v3-turns-oai",
+          "n": 1540,
+          "baseline": 97.5,
+          "value": 97.1,
+          "diff": -0.5,
+          "ci95": [
+            -1.2,
+            0.3
+          ],
+          "wins": 16,
+          "losses": 23,
+          "unit": "task",
+          "comparable": false,
+          "reason": "different sessions",
+          "raw": {
+            "baseline": 97.5325,
+            "value": 97.07790000000001,
+            "diff": -0.4545,
+            "ci95": [
+              -1.2338,
+              0.3247
+            ]
+          }
+        },
+        {
+          "label": "Mem0 vs full context",
+          "baseline_arm": "full-context",
+          "arm": "mem0-oss",
+          "n": 1540,
+          "baseline": 97.8,
+          "value": 97.5,
+          "diff": -0.3,
+          "ci95": [
+            -1.0,
+            0.5
+          ],
+          "wins": 13,
+          "losses": 17,
+          "unit": "task",
+          "comparable": false,
+          "reason": "different sessions",
+          "raw": {
+            "baseline": 97.7922,
+            "value": 97.5325,
+            "diff": -0.2597,
+            "ci95": [
+              -0.9740000000000001,
+              0.4545
+            ]
+          }
+        },
+        {
+          "label": "Retired AmpUp v2 vs full context (the only same-session pair)",
+          "baseline_arm": "full-context",
+          "arm": "ampup-v2",
+          "n": 1540,
+          "baseline": 97.8,
+          "value": 92.9,
+          "diff": -4.9,
+          "ci95": [
+            -6.2,
+            -3.6
+          ],
+          "wins": 18,
+          "losses": 93,
+          "unit": "task",
+          "comparable": true,
+          "raw": {
+            "baseline": 97.7922,
+            "value": 92.92209999999999,
+            "diff": -4.8701,
+            "ci95": [
+              -6.2338,
+              -3.5713999999999997
+            ]
+          }
+        },
+        {
+          "label": "Mem0's embedder vs bge-small (same session)",
+          "baseline_arm": "ampup-v3-turns",
+          "arm": "ampup-v3-turns-oai",
+          "n": 1540,
+          "baseline": 95.9,
+          "value": 97.1,
+          "diff": 1.2,
+          "ci95": [
+            0.4,
+            1.9
+          ],
+          "wins": 28,
+          "losses": 10,
+          "unit": "task",
+          "comparable": true,
+          "raw": {
+            "baseline": 95.9091,
+            "value": 97.07790000000001,
+            "diff": 1.1688,
+            "ci95": [
+              0.3896,
+              1.9481
+            ]
+          }
+        }
+      ],
+      "caveats": [
+        "The three arms ran in three sessions (Nov 24, Dec 1, Dec 2); same harness, models and questions, but not one session.",
+        "AmpUp's per-turn unit, goal v3 and embedder were developed on these same 1,540 questions: no held-out split.",
+        "Opus answers and judges every arm (self-judging); the endpoint can fall back to Sonnet on refusals (count unknown for Nov 24).",
+        "Memory does not beat the full conversation here: full context 97.8%.",
+        "No per-question cost in the traces."
+      ],
+      "extra_facts": {
+        "questions": 1540,
+        "adversarial_excluded": true,
+        "top_k": 200,
+        "mem0_published_platform_pct": 92.5,
+        "mem0_published_note": "Mem0 Platform with GPT-5 answering and judging (third party; not recomputed)",
+        "latest_ampup_run": "2026-12-02-memstore-turns / ampup-goal-v3-turns-oai (the latest LoCoMo run, Dec 2 2026)"
+      },
+      "headline_note": "No headline under P2: the three published arms ran in different sessions. Shown as a three-arm memory-recall table (`published`) with comparable=false.",
+      "published": [
+        {
+          "role": "full_context",
+          "arm": "full-context",
+          "accuracy": 97.8,
+          "accuracy_raw": 97.7922,
+          "n": 1540,
+          "sessions": [
+            "2026-11-24-mem0-harness-opus"
+          ],
+          "per_task_file": "per_task/locomo/no-memory.csv"
+        },
+        {
+          "role": "mem0",
+          "arm": "mem0-oss",
+          "accuracy": 97.5,
+          "accuracy_raw": 97.5325,
+          "n": 1540,
+          "sessions": [
+            "2026-12-01-mem0-oss-opus"
+          ],
+          "per_task_file": "per_task/locomo/mem0-oss.csv"
+        },
+        {
+          "role": "ampup",
+          "arm": "ampup-v3-turns-oai",
+          "accuracy": 97.1,
+          "accuracy_raw": 97.0779,
+          "n": 1540,
+          "sessions": [
+            "2026-12-02-memstore-turns"
+          ],
+          "per_task_file": "per_task/locomo/ampup-goal-v3-turns-oai.csv"
+        }
+      ],
+      "disclosure": "AmpUp Memory's 97.1% is its latest LoCoMo run; its per-turn storage, goal and embedder were tuned on the same 1,540 questions, so it is not a held-out result. Opus answers and judges every arm."
+    },
+    "longmemeval-s-120": {
+      "name": "LongMemEval-S, 120-question sample (20 per type), Mem0's harness, Opus answers and judges",
+      "dataset_url": "https://huggingface.co/datasets/xiaowu0162/longmemeval-cleaned; harness https://github.com/mem0ai/memory-benchmarks",
+      "license": "MIT (data); Apache-2.0 (harness)",
+      "n": 120,
+      "unit": "% of questions judged correct",
+      "headline": null,
+      "arms": [
+        {
+          "key": "full-context",
+          "label": "Whole history in context (no memory)",
+          "model": "Claude Opus 5.5 answers and judges; Claude Haiku 5.5 extracts",
+          "connection": "Claude Code subscription (claude -p)",
+          "sessions": [
+            "2026-11-27-mem0-harness-opus"
+          ],
+          "n": 120,
+          "accuracy": 96.7,
+          "accuracy_raw": 96.6667,
+          "cost_per_task_usd": null,
+          "cost_per_task_usd_raw": null,
+          "cost_total_usd_raw": null,
+          "per_task_file": "per_task/memory-recall/lme120-full-context.csv"
+        },
+        {
+          "key": "mem0-oss",
+          "label": "Mem0 self-hosted (OSS)",
+          "model": "Claude Opus 5.5 answers and judges; Claude Haiku 5.5 extracts; text-embedding-3-small",
+          "connection": "Claude Code subscription (claude -p)",
+          "sessions": [
+            "2026-12-01-mem0-oss-opus"
+          ],
+          "n": 120,
+          "accuracy": 95.8,
+          "accuracy_raw": 95.8333,
+          "cost_per_task_usd": null,
+          "cost_per_task_usd_raw": null,
+          "cost_total_usd_raw": null,
+          "per_task_file": "per_task/memory-recall/lme120-mem0-oss.csv"
+        },
+        {
+          "key": "ampup-v4-pairs-nosug",
+          "label": "AmpUp Memory per exchange, assistant-suggestion facts left out of serving (client-side diagnostic filter)",
+          "model": "Claude Opus 5.5 answers and judges; Claude Haiku 5.5 extracts; text-embedding-3-small",
+          "connection": "Claude Code subscription (claude -p)",
+          "sessions": [
+            "2026-12-02-memstore-pairs"
+          ],
+          "n": 120,
+          "accuracy": 94.2,
+          "accuracy_raw": 94.1667,
+          "cost_per_task_usd": null,
+          "cost_per_task_usd_raw": null,
+          "cost_total_usd_raw": null,
+          "per_task_file": "per_task/memory-recall/lme120-ampup-v4-pairs-nosug.csv",
+          "note": "the run's notes calls this filter a regex made to test a diagnosis that 'shouldn't be shipped'"
+        },
+        {
+          "key": "ampup-v4-pairs-demote3",
+          "label": "AmpUp Memory per exchange, suggestion facts demoted 3x (client-side)",
+          "model": "Claude Opus 5.5 answers and judges; Claude Haiku 5.5 extracts; text-embedding-3-small",
+          "connection": "Claude Code subscription (claude -p)",
+          "sessions": [
+            "2026-12-02-memstore-pairs"
+          ],
+          "n": 120,
+          "accuracy": 94.2,
+          "accuracy_raw": 94.1667,
+          "cost_per_task_usd": null,
+          "cost_per_task_usd_raw": null,
+          "cost_total_usd_raw": null,
+          "per_task_file": "per_task/memory-recall/lme120-ampup-v4-pairs-demote3.csv"
+        },
+        {
+          "key": "ampup-v4-pairs",
+          "label": "AmpUp Memory per exchange, as built",
+          "model": "Claude Opus 5.5 answers and judges; Claude Haiku 5.5 extracts; text-embedding-3-small",
+          "connection": "Claude Code subscription (claude -p)",
+          "sessions": [
+            "2026-12-02-memstore-pairs"
+          ],
+          "n": 120,
+          "accuracy": 89.2,
+          "accuracy_raw": 89.1667,
+          "cost_per_task_usd": null,
+          "cost_per_task_usd_raw": null,
+          "cost_total_usd_raw": null,
+          "per_task_file": "per_task/memory-recall/lme120-ampup-v4-pairs.csv"
+        },
+        {
+          "key": "ampup-v3-per-session",
+          "label": "AmpUp Memory per session, goal v3, bge-small",
+          "model": "Claude Opus 5.5 answers and judges; Claude Haiku 5.5 extracts",
+          "connection": "Claude Code subscription (claude -p)",
+          "sessions": [
+            "2026-11-27-mem0-harness-opus"
+          ],
+          "n": 120,
+          "accuracy": 89.2,
+          "accuracy_raw": 89.1667,
+          "cost_per_task_usd": null,
+          "cost_per_task_usd_raw": null,
+          "cost_total_usd_raw": null,
+          "per_task_file": "per_task/memory-recall/lme120-ampup-v3-per-session.csv"
+        }
+      ],
+      "comparisons": [
+        {
+          "label": "AmpUp Memory (94.2) vs full context",
+          "baseline_arm": "full-context",
+          "arm": "ampup-v4-pairs-nosug",
+          "n": 120,
+          "baseline": 96.7,
+          "value": 94.2,
+          "diff": -2.5,
+          "ci95": [
+            -6.7,
+            1.7
+          ],
+          "wins": 2,
+          "losses": 5,
+          "unit": "task",
+          "comparable": false,
+          "reason": "different sessions",
+          "raw": {
+            "baseline": 96.6667,
+            "value": 94.1667,
+            "diff": -2.5,
+            "ci95": [
+              -6.6667,
+              1.6666999999999998
+            ]
+          }
+        },
+        {
+          "label": "AmpUp Memory (94.2) vs Mem0",
+          "baseline_arm": "mem0-oss",
+          "arm": "ampup-v4-pairs-nosug",
+          "n": 120,
+          "baseline": 95.8,
+          "value": 94.2,
+          "diff": -1.7,
+          "ci95": [
+            -5.0,
+            1.7
+          ],
+          "wins": 1,
+          "losses": 3,
+          "unit": "task",
+          "comparable": false,
+          "reason": "different sessions",
+          "raw": {
+            "baseline": 95.8333,
+            "value": 94.1667,
+            "diff": -1.6666999999999998,
+            "ci95": [
+              -5.0,
+              1.6666999999999998
+            ]
+          }
+        },
+        {
+          "label": "Mem0 vs full context",
+          "baseline_arm": "full-context",
+          "arm": "mem0-oss",
+          "n": 120,
+          "baseline": 96.7,
+          "value": 95.8,
+          "diff": -0.8,
+          "ci95": [
+            -5.0,
+            3.3
+          ],
+          "wins": 3,
+          "losses": 4,
+          "unit": "task",
+          "comparable": false,
+          "reason": "different sessions",
+          "raw": {
+            "baseline": 96.6667,
+            "value": 95.8333,
+            "diff": -0.8332999999999999,
+            "ci95": [
+              -5.0,
+              3.3333
+            ]
+          }
+        },
+        {
+          "label": "AmpUp as built (89.2) vs Mem0",
+          "baseline_arm": "mem0-oss",
+          "arm": "ampup-v4-pairs",
+          "n": 120,
+          "baseline": 95.8,
+          "value": 89.2,
+          "diff": -6.7,
+          "ci95": [
+            -11.7,
+            -1.7
+          ],
+          "wins": 1,
+          "losses": 9,
+          "unit": "task",
+          "comparable": false,
+          "reason": "different sessions",
+          "raw": {
+            "baseline": 95.8333,
+            "value": 89.1667,
+            "diff": -6.6667,
+            "ci95": [
+              -11.6667,
+              -1.6666999999999998
+            ]
+          }
+        },
+        {
+          "label": "AmpUp as built (89.2) vs full context",
+          "baseline_arm": "full-context",
+          "arm": "ampup-v4-pairs",
+          "n": 120,
+          "baseline": 96.7,
+          "value": 89.2,
+          "diff": -7.5,
+          "ci95": [
+            -14.2,
+            -0.8
+          ],
+          "wins": 4,
+          "losses": 13,
+          "unit": "task",
+          "comparable": false,
+          "reason": "different sessions",
+          "raw": {
+            "baseline": 96.6667,
+            "value": 89.1667,
+            "diff": -7.5,
+            "ci95": [
+              -14.1667,
+              -0.8332999999999999
+            ]
+          }
+        },
+        {
+          "label": "AmpUp per session vs full context (the only same-session AmpUp pair)",
+          "baseline_arm": "full-context",
+          "arm": "ampup-v3-per-session",
+          "n": 120,
+          "baseline": 96.7,
+          "value": 89.2,
+          "diff": -7.5,
+          "ci95": [
+            -14.2,
+            -1.7
+          ],
+          "wins": 3,
+          "losses": 12,
+          "unit": "task",
+          "comparable": true,
+          "raw": {
+            "baseline": 96.6667,
+            "value": 89.1667,
+            "diff": -7.5,
+            "ci95": [
+              -14.1667,
+              -1.6666999999999998
+            ]
+          }
+        },
+        {
+          "label": "Suggestion filter vs as built (same session)",
+          "baseline_arm": "ampup-v4-pairs",
+          "arm": "ampup-v4-pairs-nosug",
+          "n": 120,
+          "baseline": 89.2,
+          "value": 94.2,
+          "diff": 5.0,
+          "ci95": [
+            -0.8,
+            10.8
+          ],
+          "wins": 9,
+          "losses": 3,
+          "unit": "task",
+          "comparable": true,
+          "raw": {
+            "baseline": 89.1667,
+            "value": 94.1667,
+            "diff": 5.0,
+            "ci95": [
+              -0.8332999999999999,
+              10.8333
+            ]
+          }
+        }
+      ],
+      "caveats": [
+        "A 120-question sample (20 per type), not the full 500; one question = 0.8 points.",
+        "Three sessions (Nov 27, Dec 1, Dec 2) and three builds: not one session.",
+        "Published AmpUp figure is 89.2% (the shipped code, ampup-goal-v4-pairs-oai). The 94.2% arm is a client-side regex filter that drops assistant-suggestion facts, chosen after reading this run's misses on the same 120 questions; it is kept here as a diagnostic and not published.",
+        "The 96.7% full-context arm and the 89.2% AmpUp arm are on unmerged branches (recorded as branch@commit).",
+        "Opus answers and judges every arm (self-judging).",
+        "Different from the LongMemEval-S result above (399 questions, GPT-5.6 Luna reader, GPT-4o judge)."
+      ],
+      "extra_facts": {
+        "questions": 120,
+        "per_type": 20,
+        "sampler": "--per-type 20 --seed 42",
+        "top_k": 200,
+        "mem0_published_platform_pct_all_500": 94.4
+      },
+      "headline_note": "No headline under P2: the three published arms ran in different sessions. Shown as a three-arm memory-recall table (`published`) with comparable=false.",
+      "published": [
+        {
+          "role": "full_context",
+          "arm": "full-context",
+          "accuracy": 96.7,
+          "accuracy_raw": 96.6667,
+          "n": 120,
+          "sessions": [
+            "2026-11-27-mem0-harness-opus"
+          ],
+          "per_task_file": "per_task/memory-recall/lme120-full-context.csv"
+        },
+        {
+          "role": "mem0",
+          "arm": "mem0-oss",
+          "accuracy": 95.8,
+          "accuracy_raw": 95.8333,
+          "n": 120,
+          "sessions": [
+            "2026-12-01-mem0-oss-opus"
+          ],
+          "per_task_file": "per_task/memory-recall/lme120-mem0-oss.csv"
+        },
+        {
+          "role": "ampup",
+          "arm": "ampup-v4-pairs",
+          "accuracy": 89.2,
+          "accuracy_raw": 89.1667,
+          "n": 120,
+          "sessions": [
+            "2026-12-02-memstore-pairs"
+          ],
+          "per_task_file": "per_task/memory-recall/lme120-ampup-v4-pairs.csv"
+        }
+      ],
+      "disclosure": "AmpUp Memory's 89.2% is the shipped code. A suggestion filter chosen on these same 120 questions scores 94.2% and is not published. Opus answers and judges every arm."
+    }
+  },
+  "cross_benchmark": {
+    "ampup_gain_over_haiku_alone_fig5_benchmarks": {
+      "orca-bench": {
+        "baseline": 6.3,
+        "value": 35.2,
+        "diff": 28.9,
+        "ci95": [
+          20.4,
+          37.5
+        ],
+        "comparable": true
+      },
+      "crmarena-pro": {
+        "baseline": 57.6,
+        "value": 76.7,
+        "diff": 19.1,
+        "ci95": [
+          14.5,
+          23.9
+        ],
+        "comparable": true
+      },
+      "dolphinbench": {
+        "baseline": 45.9,
+        "value": 80.9,
+        "diff": 35.0,
+        "ci95": [
+          29.8,
+          40.2
+        ],
+        "comparable": true
+      },
+      "alfworld": {
+        "baseline": 79.1,
+        "value": 97.8,
+        "diff": 18.7,
+        "ci95": [
+          9.5,
+          28.5
+        ],
+        "comparable": true
+      },
+      "range": [
+        18.7,
+        35.0
+      ]
+    },
+    "mem0_gain_fig5": {
+      "orca-bench": {
+        "baseline": 6.3,
+        "value": 8.3,
+        "diff": 2.0,
+        "ci95": [
+          -1.2,
+          5.5
+        ],
+        "comparable": false,
+        "reason": "ran 15 days later (Nov 6 vs Oct 22), through claude -p at medium effort instead of OpenRouter, and 134 of 293 tasks hit the 1-hour timeout"
+      },
+      "crmarena-pro": {
+        "baseline": 57.6,
+        "value": 63.3,
+        "diff": 5.8,
+        "ci95": [
+          1.5,
+          10.0
+        ],
+        "comparable": false,
+        "reason": "different sessions"
+      },
+      "dolphinbench": {
+        "baseline": 43.0,
+        "value": 65.4,
+        "diff": 22.4,
+        "ci95": [
+          17.1,
+          27.6
+        ],
+        "comparable": true
+      },
+      "alfworld": {
+        "baseline": 79.1,
+        "value": 89.6,
+        "diff": 10.4,
+        "ci95": [
+          4.5,
+          17.0
+        ],
+        "comparable": false,
+        "reason": "different sessions"
+      },
+      "note": "only DolphinBench is comparable (own-session files baseline); a 2.0-22.4 range mixes comparable and non-comparable runs"
+    },
+    "openviking_gain_fig5": {
+      "orca-bench": {
+        "baseline": 6.3,
+        "value": 7.9,
+        "diff": 1.6,
+        "ci95": [
+          -2.4,
+          6.3
+        ],
+        "comparable": false,
+        "reason": "different sessions"
+      },
+      "crmarena-pro": {
+        "baseline": 57.6,
+        "value": 61.8,
+        "diff": 4.2,
+        "ci95": [
+          0.6,
+          7.9
+        ],
+        "comparable": false,
+        "reason": "different sessions"
+      },
+      "dolphinbench": {
+        "baseline": 38.5,
+        "value": 43.7,
+        "diff": 5.3,
+        "ci95": [
+          -0.2,
+          10.8
+        ],
+        "comparable": true
+      },
+      "alfworld": {
+        "baseline": 79.1,
+        "value": 86.6,
+        "diff": 7.5,
+        "ci95": [
+          2.2,
+          13.3
+        ],
+        "comparable": false,
+        "reason": "different sessions"
+      }
+    },
+    "haiku_ampup_vs_sonnet_alone": {
+      "orca-bench": {
+        "baseline": 17.8,
+        "value": 35.2,
+        "diff": 17.4,
+        "ci95": [
+          7.6,
+          27.6
+        ],
+        "comparable": false,
+        "reason": "Sonnet ran through claude -p in its own session; the run's notes calls that Sonnet a lower bound (on the same 132 tasks it scores 12.9 points below OpenRouter Sonnet)"
+      },
+      "crmarena-pro": {
+        "baseline": 67.6,
+        "value": 76.7,
+        "diff": 9.1,
+        "ci95": [
+          4.5,
+          13.6
+        ],
+        "comparable": false,
+        "reason": "different sessions; different connection (Claude Code subscription (claude -p) vs OpenRouter API)"
+      },
+      "dolphinbench": {
+        "baseline": 81.4,
+        "value": 81.2,
+        "diff": -0.2,
+        "ci95": [
+          -4.5,
+          4.1
+        ],
+        "comparable": false,
+        "reason": "different sessions"
+      },
+      "alfworld": {
+        "baseline": 99.3,
+        "value": 97.8,
+        "diff": -1.5,
+        "ci95": [
+          -3.8,
+          0.0
+        ],
+        "comparable": false,
+        "reason": "different sessions; different connection (Claude Code subscription (claude -p) vs OpenRouter API)"
+      },
+      "note": "every pair crosses sessions and (except DolphinBench) connections: no 'beats or within 1.5 points of Sonnet' claim is comparable under P2"
+    },
+    "sonnet_cost_over_haiku_ampup_cost": {
+      "orca-bench": null,
+      "orca-bench_mini132_openrouter": 24.6,
+      "crmarena-pro": 13.8,
+      "dolphinbench": 15.9,
+      "alfworld": 10.2,
+      "note": "ORCA 253: no measured Sonnet cost. Haiku+AmpUp costs exclude routing; CRMArena/ALFWorld mix OpenRouter charges with Claude Code list-price figures"
+    },
+    "sonnet_ampup_cost_as_pct_of_opus": {
+      "crmarena-pro": 59.6,
+      "dolphinbench": 30.8,
+      "alfworld": 57.4,
+      "orca-bench": null,
+      "note": "ORCA Sonnet+AmpUp and Opus costs are estimates (null)"
+    }
+  }
+}

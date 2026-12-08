@@ -1,0 +1,9 @@
+name: passages
+kind: retrieval
+description: >
+  memstore's passage search over the question's own sessions, no facts: the 12 best sessions, each as its
+  best-matching 1,500-character window, in date order.
+# As run (test-1): `build: {kind: memory, benchmark: longmemeval, snapshot: goal-blind}`; episodes are on main and
+# facts are ignored. Here the goal-blind snapshot of the build LME_GOAL_BUILD_ID names (see goal-blind.yaml).
+build: {kind: goal, benchmark: longmemeval, id: "${LME_GOAL_BUILD_ID}", goal: goal-blind}
+serve: {passages: 12, window_chars: 1500}

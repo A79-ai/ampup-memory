@@ -92,7 +92,10 @@ pub async fn sweep_with(
     let mut done = Swept::default();
     let mut answered: HashMap<Scope, Option<HashSet<String>>> = HashMap::new();
     let mut first_unknown: Option<String> = None;
-    for m in train_log::markers(org).await? {
+    // Each marker is checked as it is listed and let go: on a large log, reading them all first held every path and
+    // marker for longer than the hour between sweeps.
+    let mut markers = train_log::markers(org).await?;
+    while let Some(m) = markers.next().await? {
         // Another cell's memory can't be read here (`memstore_core::cell`): its own servers sweep it.
         if !crate::server::cell::mine(&m.scope) {
             done.elsewhere += 1;
