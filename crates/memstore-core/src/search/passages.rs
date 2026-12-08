@@ -3099,20 +3099,25 @@ pub fn passage_class(body: &serde_json::Value) -> bool {
 /// The rows a passage prune's record names ([`PASSAGE_CLASSES`]): `(episode, chunk, text key)`, the key 32 hex
 /// characters of the text's hash ([`search::text_hash`]). Empty for a record of another class.
 pub fn copy_rows(body: &serde_json::Value) -> Vec<(String, i32, String)> {
-    if !passage_class(body) {
-        return vec![];
-    }
-    body["rows"]
-        .as_array()
-        .into_iter()
+    named_rows(body)
+        .map(|(e, c, k)| (e.to_string(), c, k.to_string()))
+        .collect()
+}
+
+/// [`copy_rows`], read in place in the record's body.
+fn named_rows(body: &serde_json::Value) -> impl Iterator<Item = (&str, i32, &str)> {
+    let rows = match passage_class(body) {
+        true => body["rows"].as_array(),
+        false => None,
+    };
+    rows.into_iter()
         .flatten()
         .filter_map(serde_json::Value::as_str)
         .filter_map(|r| {
             let mut p = r.split(':');
             let (e, c, k) = (p.next()?, p.next()?.parse().ok()?, p.next()?);
-            Some((e.to_string(), c, k.to_string()))
+            Some((e, c, k))
         })
-        .collect()
 }
 
 /// A row as a prune's record names it.
@@ -3121,8 +3126,70 @@ pub fn copy_row(episode: &str, chunk: i32, key: &[u8; 16]) -> String {
     format!("{episode}:{chunk}:{hex}")
 }
 
-/// A prune record's chunks, (episode, chunk).
-type Chunks = Arc<Vec<(String, i32)>>;
+/// A prune record's chunks, (episode, chunk): an episode id of 64 lowercase hex characters (every episode's: the
+/// hash of its body) as its 32 bytes, any other as it is. A record names up to 5,000 rows; held as
+/// owned strings they were 120 bytes a row, most of what a busy scope's records held.
+#[derive(Default)]
+struct Chunks {
+    hashed: Vec<([u8; 32], i32)>,
+    other: Vec<(Box<str>, i32)>,
+}
+
+impl Chunks {
+    /// The rows a record's body names ([`copy_rows`]).
+    fn of(body: &serde_json::Value) -> Self {
+        let mut out = Chunks::default();
+        for (e, c, _) in named_rows(body) {
+            match hashed_id(e) {
+                Some(h) => out.hashed.push((h, c)),
+                None => out.other.push((e.into(), c)),
+            }
+        }
+        out.hashed.shrink_to_fit();
+        out.other.shrink_to_fit();
+        out
+    }
+
+    /// Each (episode, chunk), the episode as the record names it.
+    fn each(&self, mut f: impl FnMut(&str, i32)) {
+        let mut buf = [0u8; 64];
+        for (h, c) in &self.hashed {
+            f(hashed_text(h, &mut buf), *c);
+        }
+        for (e, c) in &self.other {
+            f(e, *c);
+        }
+    }
+}
+
+/// An id of 64 lowercase hex characters as its 32 bytes ([`hashed_text`] gives it back as it was); None for any other.
+fn hashed_id(id: &str) -> Option<[u8; 32]> {
+    let digit = |c: u8| match c {
+        b'0'..=b'9' => Some(c - b'0'),
+        b'a'..=b'f' => Some(c - b'a' + 10),
+        _ => None,
+    };
+    let b = id.as_bytes();
+    if b.len() != 64 {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for (o, [hi, lo]) in out.iter_mut().zip(b.as_chunks::<2>().0) {
+        *o = (digit(*hi)? << 4) | digit(*lo)?;
+    }
+    Some(out)
+}
+
+/// [`hashed_id`]'s bytes as the 64 lowercase hex characters they were read from, written into `buf`.
+fn hashed_text<'a>(h: &[u8; 32], buf: &'a mut [u8; 64]) -> &'a str {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    for (i, b) in h.iter().enumerate() {
+        buf[2 * i] = HEX[(b >> 4) as usize];
+        buf[2 * i + 1] = HEX[(b & 15) as usize];
+    }
+    std::str::from_utf8(buf).expect("hex is ascii")
+}
+
 /// The rows each standing prune record names, by record (records are written once: a new version is another id).
 static COPY_RECORDS: std::sync::LazyLock<Mutex<HashMap<String, Chunks>>> =
     std::sync::LazyLock::new(Default::default);
@@ -3165,12 +3232,16 @@ pub async fn pruned_copies(
             .collect()
     };
     if !missing.is_empty() {
-        let bodies = store.episode_bodies(scope, missing).await?;
-        let mut held = COPY_RECORDS.lock().unwrap();
-        for (id, b) in bodies {
+        // Read a few at a time, each kept as its rows as it arrives: a busy scope's records are a hundred or more
+        // bodies of up to 5,000 rows, all of them held at once before.
+        let mut bodies = store.episode_body_stream(scope, missing, 16).await?;
+        while let Some((id, b)) = bodies.next().await {
+            let Some(b) = b else {
+                continue;
+            };
             let v: serde_json::Value = serde_json::from_slice(&b).unwrap_or_default();
-            let rows = copy_rows(&v).into_iter().map(|(e, c, _)| (e, c)).collect();
-            held.insert(id, Arc::new(rows));
+            let rows = Chunks::of(&v);
+            COPY_RECORDS.lock().unwrap().insert(id, rows);
         }
     }
     let held = COPY_RECORDS.lock().unwrap();
@@ -3181,9 +3252,14 @@ pub async fn pruned_copies(
             eprintln!("memstore: a prune record of {scope} couldn't be read");
             continue;
         };
-        for (e, c) in rows.iter() {
-            out.entry(e.clone()).or_default().insert(*c);
-        }
+        rows.each(|e, c| match out.get_mut(e) {
+            Some(chunks) => {
+                chunks.insert(c);
+            }
+            None => {
+                out.entry(e.to_string()).or_default().insert(c);
+            }
+        });
     }
     Ok(out)
 }
