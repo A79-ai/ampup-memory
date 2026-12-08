@@ -973,16 +973,38 @@ fn a_session_start_hands_on_the_repos_last_recall() {
         input("r-1", &repo, start.clone()),
     );
     assert!(!said.contains("jemalloc"), "{said}");
-    until("the repo's recall kept", || {
-        markers(home.path()).join("recall-demo-repo").exists()
-    });
+    let kept = || {
+        std::fs::read_dir(markers(home.path()))
+            .map(|d| {
+                d.flatten()
+                    .filter(|e| {
+                        e.file_name()
+                            .to_string_lossy()
+                            .starts_with("recall-demo-repo-")
+                    })
+                    .count()
+            })
+            .unwrap_or(0)
+    };
+    until("the repo's recall kept", || kept() == 1);
     // The next one's start hands it on at once.
     let (said, took) = hook(
         port,
         home.path(),
         "session-start",
-        input("r-2", &repo, start),
+        input("r-2", &repo, start.clone()),
     );
     assert!(said.contains("allocator: jemalloc"), "{said}");
     assert!(took < Duration::from_secs(2), "session-start took {took:?}");
+    // A session of the same repo reporting to another memory (another org here) is handed none of it: what one
+    // memory holds never reaches a session another memory keeps.
+    let (said, _) = hook_in(
+        port,
+        home.path(),
+        "session-start",
+        input("r-3", &repo, start),
+        Some("another-org"),
+    );
+    assert!(!said.contains("jemalloc"), "{said}");
+    until("the other memory's recall kept apart", || kept() == 2);
 }

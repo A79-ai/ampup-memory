@@ -2004,9 +2004,10 @@ async fn run_event(event: &str, harness: Harness) -> Result<()> {
             let mut parts = vec![local_note];
             if event == "session-start" {
                 parts.push(continued(&input));
+                let client = Client::from_env(Duration::from_secs(1));
                 parts.push(
                     git_repo(&input)
-                        .and_then(|r| claim_or_read("recall", &r, false))
+                        .and_then(|r| claim_or_read("recall", &recall_key(&client, &r), false))
                         .and_then(|t| within(&t, START_FACTS)),
                 );
             }
@@ -2148,7 +2149,9 @@ async fn run_event(event: &str, harness: Harness) -> Result<()> {
             }
             // Kept for the repo's next session's start, which hands it on at once. This session's start had the
             // last one, if there was one: then this one is the next session's alone.
-            let cache = repo.as_deref().and_then(|r| marker("recall", r));
+            let cache = repo
+                .as_deref()
+                .and_then(|r| marker("recall", &recall_key(&client, r)));
             let served = cache.as_ref().is_some_and(|c| c.exists());
             // Without the claims of absence: the server checks one as of each read, so a copy handed later can't.
             if let (Some(c), Ok(found)) = (&cache, &recalled) {
@@ -3817,6 +3820,27 @@ fn write_whole(path: &Path, text: &str) -> Result<()> {
 
 /// Marker `kind` of `key`'s text: read, or with `claim` taken out (renamed first, so one hook alone takes it when
 /// several run at once). None when there is none.
+/// Where the repo `repo`'s last recall is kept for its next session's start: per memory as well as per repo (the
+/// server, org and team `client` reports to), so a session reporting to one memory is never handed what another
+/// holds about the same repo, nor writes it into that memory with its transcript.
+fn recall_key(client: &Client, repo: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    for part in [
+        client.url.as_str(),
+        client.org.as_deref().unwrap_or(""),
+        client.team.as_deref().unwrap_or(""),
+    ] {
+        h.update((part.len() as u64).to_be_bytes());
+        h.update(part.as_bytes());
+    }
+    let hex: String = h.finalize()[..8]
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    format!("{repo}-{hex}")
+}
+
 fn claim_or_read(kind: &str, key: &str, claim: bool) -> Option<String> {
     let m = marker(kind, key)?;
     if !claim {
