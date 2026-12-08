@@ -126,7 +126,7 @@
     text-decoration: none;
     transition: border-color 0.12s;
   }
-  .hm-stat:hover,
+  a.hm-stat:hover,
   .hm-panel:hover {
     border-color: var(--line-strong);
   }
@@ -358,7 +358,7 @@
     gap: var(--s1);
   }
 
-  .hm-source:hover {
+  a.hm-source:hover {
     background: var(--sunken);
   }
 
