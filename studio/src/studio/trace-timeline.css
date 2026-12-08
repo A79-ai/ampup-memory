@@ -146,3 +146,20 @@
 .tl .tl-read .tl-sw {
   height: 9px;
 }
+.tl-compact {
+  gap: 6px;
+  margin: 0;
+}
+.tl-compact .tl-strip {
+  height: 30px;
+  padding-top: 8px;
+}
+.tl-compact .tl-slot {
+  max-width: 12px;
+}
+.tl-compact .tl-given::before {
+  top: -7px;
+  width: 5px;
+  height: 5px;
+  margin-left: -2.5px;
+}

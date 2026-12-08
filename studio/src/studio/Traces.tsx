@@ -8,7 +8,8 @@
 import "./traces.css";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { ApiError, errorText } from "../transport";
-import { browse } from "../memory/api";
+import { browse, call } from "../memory/api";
+import { steps as stepsOf } from "./traceSteps";
 import { ago, humanize, when } from "../memory/format";
 import { useChoice, useOption } from "../memory/hashOptions";
 import type { Listing, Selection } from "../memory/types";
@@ -308,8 +309,8 @@ export function Traces({
   onEpisode: (id: string) => void;
   /** A person picked (`team`), or none for everyone. */
   onUser: (user: string | undefined) => void;
-  /** Opens a session's trace, as a page of its own. */
-  onTrace: (id: string) => void;
+  /** Opens a session's trace, as a page of its own: at one of its steps (1-based), when one is picked. */
+  onTrace: (id: string, step?: number) => void;
   /** Lists another agent's sessions (`mine`). */
   onAgent: (agent: string) => void;
   /** An org admin's: lists another's sessions (the Filter's Whose). None, the reader has only their own. */
@@ -505,7 +506,16 @@ export function Traces({
           <Insights list={own.answer!.insights ?? []} onTopic={(k) => setKind(k)} />
           <section className="trs-list" aria-label="Sessions">
             {own.raw?.length ? (
-              <TraceTable rows={own.raw} onTrace={onTrace} />
+              <TraceTable
+                rows={own.raw}
+                onTrace={onTrace}
+                readSteps={(id) =>
+                  call<{ transcript_text?: string }>({ org: sel.org, team: sel.team }, "admin", {
+                    op: "conversation",
+                    id,
+                  }).then((c) => (c.transcript_text ? stepsOf(c.transcript_text) : []))
+                }
+              />
             ) : (
               <p className="ap-muted lv-pad">
                 {typed || arm || outcome || kind ? "Nothing matches." : `No sessions in the last ${days} days.`}

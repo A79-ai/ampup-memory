@@ -878,6 +878,14 @@ export function MemoryStudio({
     },
     [wide],
   );
+  // A session's trace opened at one of its steps (`#/conversation/<entry>/step=<n>`), as Traces' rows link them.
+  const goTrace = (id: string, step?: number) => {
+    if (!step) return go({ kind: "conversation", id });
+    if (!wide) setDrawer(false);
+    navigate(
+      `${location.pathname}${location.search}${toHash({ kind: "conversation", id })}/${encodeURIComponent(`step=${step}`)}`,
+    );
+  };
   // Traces' Whose, in its Filter (an admin's): every session the answer log holds, the reader's own, or the
   // team's person by person.
   const tracesWhose = (w: Whose) => {
@@ -1633,7 +1641,7 @@ export function MemoryStudio({
                       sel={sel}
                       whose="mine"
                       agent={tracesPath[1]}
-                      onTrace={(id) => go({ kind: "conversation", id })}
+                      onTrace={goTrace}
                       onEpisode={(id) => go({ kind: "episode", id })}
                       onUser={(user) => {
                         go({ kind: "people", user });

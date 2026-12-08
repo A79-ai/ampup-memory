@@ -3,9 +3,11 @@
 // opening to what its models cost and the advice it was handed. A figure nothing has said yet reads "—" with why,
 // never 0: a new memory has sessions before it has outcomes, usage or a holdout to compare.
 import "./traces.css";
-import { Fragment, useState } from "react";
+import { Fragment, useEffect, useState } from "react";
 import { when } from "../memory/format";
 import { WentChip } from "./sessionTable";
+import { TraceTimeline } from "./traceTimeline";
+import type { Step } from "./traceSteps";
 
 export type Named = { key: string; category: string; situation: string };
 export type Arm = { sessions: number; with_outcome: number; went_well: number };
@@ -313,9 +315,62 @@ function Tools({ tools }: { tools: Record<string, { calls: number; errors: numbe
 /** A tool as a person reads it: an MCP tool by its own name (`mcp__plugin_x_y__search_memory`: search_memory). */
 const toolName = (t: string) => (t.startsWith("mcp__") ? t.split("__").slice(-1)[0] || t : t);
 
-function Detail({ r, onTrace }: { r: AgentRow; onTrace: () => void }) {
+/** A session's steps on one line, read when its row opens; a step picked opens the trace there. */
+function RowSteps({
+  r,
+  read,
+  onStep,
+}: {
+  r: AgentRow;
+  read: (id: string) => Promise<Step[]>;
+  onStep: (step: number) => void;
+}) {
+  const [got, setGot] = useState<{ steps?: Step[]; error?: boolean } | null>(null);
+  useEffect(() => {
+    let live = true;
+    read(r.id).then(
+      (steps) => live && setGot({ steps }),
+      () => live && setGot({ error: true }),
+    );
+    return () => {
+      live = false;
+    };
+  }, [r.id]);
+  const steps = got?.steps;
+  // Advice the hooks handed with the first message has no step of its own: a dot on that message.
+  const first = steps?.findIndex((s) => s.kind === "user") ?? -1;
+  const given =
+    steps && first >= 0 && r.arm !== "holdout" && r.notes.length
+      ? new Map([[first, r.notes.map(topicName)]])
+      : undefined;
+  return (
+    <div className="trs-detail-col trs-steps">
+      <span className="trs-label">Steps</span>
+      {!got ? (
+        <span className="ap-muted ap-small">Reading the session…</span>
+      ) : got.error ? (
+        <span className="ap-muted ap-small">Its steps couldn't be read.</span>
+      ) : steps && steps.length > 1 ? (
+        <TraceTimeline all={steps} breaks={[]} given={given} compact onPick={(i) => onStep(i + 1)} />
+      ) : (
+        <span className="ap-muted ap-small">No transcript was kept for this session.</span>
+      )}
+    </div>
+  );
+}
+
+function Detail({
+  r,
+  onTrace,
+  read,
+}: {
+  r: AgentRow;
+  onTrace: (step?: number) => void;
+  read?: (id: string) => Promise<Step[]>;
+}) {
   return (
     <div className="trs-detail">
+      {read && <RowSteps r={r} read={read} onStep={onTrace} />}
       {r.models && Object.keys(r.models).length ? (
         <Models models={r.models} />
       ) : (
@@ -358,7 +413,7 @@ function Detail({ r, onTrace }: { r: AgentRow; onTrace: () => void }) {
         ) : (
           <span className="ap-muted">None served.</span>
         )}
-        <button className="ap-link trs-open" onClick={onTrace}>
+        <button className="ap-link trs-open" onClick={() => onTrace()}>
           Open the full trace
         </button>
       </div>
@@ -367,7 +422,17 @@ function Detail({ r, onTrace }: { r: AgentRow; onTrace: () => void }) {
 }
 
 /** The sessions as a table, newest first; a row opens beneath itself to what it cost and the advice it had. */
-export function TraceTable({ rows, onTrace }: { rows: AgentRow[]; onTrace: (id: string) => void }) {
+export function TraceTable({
+  rows,
+  onTrace,
+  readSteps,
+}: {
+  rows: AgentRow[];
+  /** Opens a session's trace, at one of its steps (1-based) when one is picked. */
+  onTrace: (id: string, step?: number) => void;
+  /** Reads a session's steps, for the strip an opened row shows. */
+  readSteps?: (id: string) => Promise<Step[]>;
+}) {
   const [open, setOpen] = useState<string | null>(null);
   return (
     <table className="lv-table trs-table">
@@ -428,7 +493,7 @@ export function TraceTable({ rows, onTrace }: { rows: AgentRow[]; onTrace: (id: 
               {on && (
                 <tr className="trs-detail-row">
                   <td colSpan={9}>
-                    <Detail r={r} onTrace={() => onTrace(r.id)} />
+                    <Detail r={r} onTrace={(step) => onTrace(r.id, step)} read={readSteps} />
                   </td>
                 </tr>
               )}
