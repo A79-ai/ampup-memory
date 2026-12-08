@@ -185,9 +185,10 @@ pub struct SessionPart {
     pub name: Option<SharedStr>,
     /// What memory's reads stood in for in it, by kind of read, as Home's reuse counts them
     /// ([`crate::fact_reuse::of_session`]): counts and episode ids alone, kept as it ends. None where it ended before
-    /// these were kept, or hasn't ended.
+    /// these were kept, or hasn't ended. Boxed, as `usage` is: most rows have none, and the entry stays in the
+    /// allocator's 512-byte class ([`Pool`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reuse: Option<BTreeMap<String, crate::fact_reuse::Kind>>,
+    pub reuse: Option<Box<BTreeMap<String, crate::fact_reuse::Kind>>>,
 }
 
 /// A session's place in its conversation, as one task of several ([`crate::task_turns`]).
@@ -1825,7 +1826,8 @@ fn decode(rows: &[arrow_array::RecordBatch], pool: &mut Pool) -> Vec<Row> {
                         name: pool.opt(&name[i]),
                         reuse: reuse[i]
                             .as_deref()
-                            .and_then(|v| serde_json::from_str(v).ok()),
+                            .and_then(|v| serde_json::from_str(v).ok())
+                            .map(Box::new),
                     }),
                 }),
             });

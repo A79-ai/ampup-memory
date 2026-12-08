@@ -722,7 +722,7 @@ async fn savings(
     s: &crate::qa_log::SessionPart,
 ) -> Result<Option<Value>> {
     let kinds = match (&s.reuse, s.ended_at) {
-        (Some(r), _) => r.clone(),
+        (Some(r), _) => (**r).clone(),
         (None, None) => {
             crate::fact_reuse::of_session(scope, &l.asker, l.asked_at, crate::now_micros())
         }

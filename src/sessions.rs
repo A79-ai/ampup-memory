@@ -4716,7 +4716,7 @@ pub async fn end(
         let r = crate::fact_reuse::of_session(scope, &l.asker, l.asked_at, to);
         let reads = crate::fact_reuse::reads_in;
         if reads(&r) > 0 && s.reuse.as_ref().is_none_or(|old| reads(old) <= reads(&r)) {
-            s.reuse = Some(r);
+            s.reuse = Some(Box::new(r));
         }
     }
     // The PRs it opened or pushed to, which what becomes of them grades ([`pr_event`]).
