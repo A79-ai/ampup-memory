@@ -11,7 +11,7 @@ use std::time::Duration;
 /// How many frames of a stack name its site.
 const SITE_FRAMES: usize = 3;
 /// How many sites a line names.
-const TOP: usize = 8;
+const TOP: usize = 20;
 
 pub fn start() {
     let Some(every) = std::env::var("AMPUP_MEMORY_HEAP_PROFILE_SECS")

@@ -494,7 +494,8 @@ struct Running<T> {
 
 /// One kind of kept answer, by scope and reader.
 pub struct Kept<T> {
-    entries: Mutex<HashMap<String, Entry<T>>>,
+    /// Shared with what sizes them for the memory log ([`Kept::sized`]).
+    entries: Arc<Mutex<HashMap<String, Entry<T>>>>,
     running: Mutex<HashMap<String, Running<T>>>,
     /// Answers kept at most; past it, those older than `stale` go, then the oldest.
     max: usize,
@@ -526,7 +527,7 @@ impl<T: Send + Sync + 'static> Kept<T> {
     /// [`Kept::new`], keeping only the answers `keepable` passes (a search ranked without its vectors, say).
     pub fn new_if(max: usize, keepable: fn(&T) -> bool) -> Self {
         Kept {
-            entries: Mutex::new(HashMap::new()),
+            entries: Default::default(),
             running: Mutex::new(HashMap::new()),
             max,
             stale: STALE,
@@ -794,11 +795,17 @@ impl<T: Send + Sync + 'static> Kept<T> {
 
     /// How many answers are kept and roughly the bytes they hold, each answer sized by `bytes`, for the memory log.
     pub fn held(&self, bytes: impl Fn(&T) -> usize) -> (usize, usize) {
-        let kept = self.entries.lock().unwrap();
-        let each = |(key, e): (&String, &Entry<T>)| {
-            key.capacity() + std::mem::size_of::<Entry<T>>() + bytes(&e.answer)
-        };
-        (kept.len(), kept.iter().map(each).sum())
+        held_in(&self.entries, bytes)
+    }
+
+    /// These answers, named `name` in the server's memory log ([`memory_report`]), each sized by `bytes`.
+    pub fn sized(self, name: &'static str, bytes: fn(&T) -> usize) -> Self {
+        let entries = Arc::downgrade(&self.entries);
+        SIZED.lock().unwrap().push((
+            name,
+            Arc::new(move || entries.upgrade().map_or((0, 0), |e| held_in(&e, bytes))),
+        ));
+        self
     }
 
     /// The answer [`Kept::get`] with `lag` would answer at once for `reader` at `at`, if one is kept: nothing is
@@ -924,6 +931,112 @@ impl<T: Send + Sync + 'static> Kept<T> {
             },
         );
     }
+}
+
+/// How many answers `entries` holds and roughly their bytes, each sized by `bytes`: the answers are taken out under the
+/// lock and sized without it, so a read waits on no walk of them.
+fn held_in<T>(
+    entries: &Mutex<HashMap<String, Entry<T>>>,
+    bytes: impl Fn(&T) -> usize,
+) -> (usize, usize) {
+    let kept: Vec<(usize, Arc<T>)> = entries
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(key, e)| (key.capacity(), e.answer.clone()))
+        .collect();
+    let each = |(key, answer): &(usize, Arc<T>)| {
+        key + std::mem::size_of::<Entry<T>>() + 16 + std::mem::size_of::<T>() + bytes(answer)
+    };
+    (kept.len(), kept.iter().map(each).sum())
+}
+
+/// What sizes each kind of kept answer named for the memory log ([`Kept::sized`]): its name, and its answers' count
+/// and bytes.
+type Sizer = Arc<dyn Fn() -> (usize, usize) + Send + Sync>;
+
+/// Every kind of kept answer named for the memory log, as each was first used ([`Kept::sized`]).
+static SIZED: Mutex<Vec<(&'static str, Sizer)>> = Mutex::new(Vec::new());
+
+/// The kept answers [`Kept::sized`] named, for the server's memory log: each kind's count and bytes, largest first.
+pub fn memory_report() -> String {
+    let sizers: Vec<(&'static str, Sizer)> = SIZED.lock().unwrap().clone();
+    let mut held: Vec<(&'static str, usize, usize)> = sizers
+        .iter()
+        .map(|(name, size)| {
+            let (n, bytes) = size();
+            crate::metrics::sized_part(name, bytes);
+            (*name, n, bytes)
+        })
+        .collect();
+    held.sort_by_key(|(_, _, bytes)| std::cmp::Reverse(*bytes));
+    let (n, bytes) = held
+        .iter()
+        .fold((0, 0), |(n, b), (_, kn, kb)| (n + kn, b + kb));
+    let each: Vec<String> = held
+        .iter()
+        .filter(|(_, n, _)| *n > 0)
+        .map(|(name, n, bytes)| format!("{name} {n} ({} MB)", bytes >> 20))
+        .collect();
+    format!("kept answers {n} ({} MB): {}", bytes >> 20, each.join(", "))
+}
+
+/// Roughly the heap bytes `v` holds (not the `Value` itself, which its holder holds): its strings, its arrays' slots and
+/// its objects' tree nodes, each as the allocator rounds it.
+pub fn value_bytes(v: &serde_json::Value) -> usize {
+    use serde_json::Value;
+    let heap = |n: usize| if n == 0 { 0 } else { n.div_ceil(16) * 16 };
+    match v {
+        Value::Null | Value::Bool(_) | Value::Number(_) => 0,
+        Value::String(s) => heap(s.capacity()),
+        Value::Array(a) => {
+            heap(a.capacity() * std::mem::size_of::<Value>())
+                + a.iter().map(value_bytes).sum::<usize>()
+        }
+        Value::Object(m) => {
+            // A B-tree of up to 11 entries a node (640 bytes a leaf, 768 a branch), about 6 a node when filled in
+            // order, as a map made from another's entries is.
+            let n = m.len();
+            let nodes = match n {
+                0 => 0,
+                1..=11 => 640,
+                _ => n.div_ceil(6) * 640 + n.div_ceil(36) * 768,
+            };
+            nodes
+                + m.iter()
+                    .map(|(k, v)| heap(k.capacity()) + value_bytes(v))
+                    .sum::<usize>()
+        }
+    }
+}
+
+/// [`value_bytes`] of what an answer holds, if it holds one.
+pub fn option_value_bytes(v: &Option<serde_json::Value>) -> usize {
+    v.as_ref().map_or(0, value_bytes)
+}
+
+/// [`value_bytes`] of a list's values, and its slots.
+pub fn values_bytes(v: &Vec<serde_json::Value>) -> usize {
+    v.capacity() * std::mem::size_of::<serde_json::Value>()
+        + v.iter().map(value_bytes).sum::<usize>()
+}
+
+/// Roughly the heap bytes a typed answer's part holds, as the length of its JSON (written to no buffer): near enough
+/// for the strings that make up most of it.
+pub fn serialized_bytes<T: serde::Serialize + ?Sized>(v: &T) -> usize {
+    struct Count(usize);
+    impl std::io::Write for Count {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.0 += b.len();
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut n = Count(0);
+    let _ = serde_json::to_writer(&mut n, v);
+    n.0
 }
 
 /// A reader as a key: who they are, every group they read as and the team lenses they read under

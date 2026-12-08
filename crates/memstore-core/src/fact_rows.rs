@@ -444,7 +444,7 @@ fn prune(by: &mut HashMap<String, Decoded>) {
 /// of each string it holds with other facts ([`crate::SharedStr::heap_share`]: summed over the facts holding it, each
 /// counts once), each rounded up to the allocator's 16-byte size classes. The search index's rows are sized with it
 /// too.
-pub(crate) fn fact_heap_bytes(f: &Fact) -> usize {
+pub fn fact_heap_bytes(f: &Fact) -> usize {
     let heap = |n: usize| if n == 0 { 0 } else { n.div_ceil(16) * 16 };
     let text = |s: &String| heap(s.capacity());
     let opt = |o: &Option<crate::SharedStr>| o.as_ref().map_or(0, |s| s.heap_share());
