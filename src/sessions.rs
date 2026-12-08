@@ -1051,6 +1051,24 @@ pub(crate) fn rated(store: &Store, scope: &Scope, actor: &str, rows: Vec<Logged>
     }
 }
 
+/// Gives session `l` the topic `topic` ([`crate::session_topics`]), on its row as it stands now, unless it has one.
+/// Whether it took it.
+pub(crate) async fn set_topic(
+    store: &Store,
+    scope: &Scope,
+    l: &Logged,
+    topic: String,
+) -> Result<bool> {
+    let who = Principal::from_parts(l.asker.clone(), vec![]);
+    let mut f = Box::pin(find(store, scope, &who, &l.answer_id)).await?;
+    match f.session.as_mut() {
+        Some(s) if s.topic.is_none() => s.topic = Some(topic),
+        _ => return Ok(false),
+    }
+    put(store, scope, &f.asker.clone(), f);
+    Ok(true)
+}
+
 /// Names session `l`'s task `question`, its first ask, if it has none: a session a harness's start hook opened
 /// before anything was asked, most of which are left open and end idle, with no end to name it.
 pub fn name_task(store: &Store, scope: &Scope, who: &Principal, l: &mut Logged, question: &str) {
@@ -5760,7 +5778,7 @@ pub async fn grade_tasks(
                     format!("r{n}"),
                     crate::decide::Question::Choice(
                         NEXT_MOVE.replace("{n}", &n.to_string()),
-                        NEXT_MOVES.to_vec(),
+                        crate::decide::options(&NEXT_MOVES),
                     ),
                 )
             })
@@ -5857,6 +5875,8 @@ pub struct Swept {
     /// to settle.
     pub facts_checked: usize,
     pub facts_waiting: usize,
+    /// Sessions given a topic ([`crate::session_topics`]).
+    pub topics: usize,
 }
 
 impl Swept {
@@ -6210,6 +6230,24 @@ pub async fn sweep(
         .await;
     for x in settled {
         done.add(x);
+    }
+    // What each ended session was about, where routing and the learn didn't say: asked of the decisions model after
+    // its grading and judging, so neither writes over it. Only where advice learns: a team that turned learning off
+    // sends no request to a model.
+    if learning && let Some(d) = decider.as_ref() {
+        match crate::session_topics::label(
+            store,
+            scope,
+            d,
+            &sessions,
+            crate::session_topics::PER_SWEEP,
+            false,
+        )
+        .await
+        {
+            Ok(c) => done.topics = c.values().sum(),
+            Err(e) => eprintln!("sessions {scope}: giving sessions topics: {e:#}"),
+        }
     }
     Ok(done)
 }

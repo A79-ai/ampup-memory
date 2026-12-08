@@ -1016,16 +1016,16 @@ pub async fn serve_with(
                     {
                         // Served facts waiting to be checked keep the scope gone over.
                         Ok(d) if d.facts_waiting + d.facts_checked > 0
-                            && d.ended + d.judged + d.graded + d.unrewarded == 0 =>
+                            && d.ended + d.judged + d.graded + d.unrewarded + d.topics == 0 =>
                         {
                             settled = false
                         }
-                        Ok(d) if d.ended + d.judged + d.graded + d.unrewarded > 0 => {
+                        Ok(d) if d.ended + d.judged + d.graded + d.unrewarded + d.topics > 0 => {
                             settled = false;
                             eprintln!(
                                 "sessions {scope}: {} ended idle, {} judged, {} graded by request, \
-                                 {} judge's rewards dropped that their verdicts no longer gave",
-                                d.ended, d.judged, d.graded, d.unrewarded
+                                 {} judge's rewards dropped that their verdicts no longer gave, {} given a topic",
+                                d.ended, d.judged, d.graded, d.unrewarded, d.topics
                             )
                         }
                         Ok(_) => {}
@@ -11785,6 +11785,7 @@ const LOCAL_ADMIN_OPS: &[&str] = &[
     "mark_automated_sessions",
     "name_session_tasks",
     "tag_session_repos",
+    "topic_sessions",
     "hold_advice",
     "ratify_advice",
     "write_advice",
@@ -13207,6 +13208,7 @@ async fn directory_change(
         || req["op"] == "mark_automated_sessions"
         || req["op"] == "name_session_tasks"
         || req["op"] == "tag_session_repos"
+        || req["op"] == "topic_sessions"
     {
         // Sessions that ended with nothing asked and nothing kept, ended `empty` as they would end now
         // (`crate::sessions::clear_empty`), the sessions `ids` names marked automated, out of advice
@@ -13244,6 +13246,8 @@ async fn directory_change(
             .into());
         }
         let dry_run = req["dry_run"].as_bool() != Some(false);
+        // What the decisions model cost, where it was asked (`topic_sessions`).
+        let mut spent = None;
         let counts = if req["op"] == "clear_empty_sessions" {
             crate::sessions::clear_empty(&store, &scope, who.user(), dry_run).await?
         } else if req["op"] == "name_session_tasks" {
@@ -13259,6 +13263,32 @@ async fn directory_change(
             // Ended sessions given the repository their hook remembered them under
             // (`crate::sessions::tag_repos`), so advice learned from them is served in that repository.
             crate::sessions::tag_repos(&store, &scope, who.user(), dry_run).await?
+        } else if req["op"] == "topic_sessions" {
+            // Ended sessions given one of the team's kinds of task as their topic (`crate::session_topics`), the
+            // newest `limit` (default 1,000) of those that wait for one. Their first requests go to the decisions
+            // model, so only where the team learns advice, as the sweep that does it for new sessions.
+            let learns = (state.fixed() && scope == state.scope) || dir.learns_advice(&scope);
+            if !learns {
+                return Err(Refused(format!(
+                    "{scope} doesn't learn advice: its sessions' requests go to no model, so they get no topic"
+                ))
+                .into());
+            }
+            let limit = match &req["limit"] {
+                Value::Null => 1000,
+                v => v
+                    .as_u64()
+                    .filter(|n| (1..=10_000).contains(n))
+                    .ok_or_else(|| Invalid("limit is a whole number from 1 to 10000".into()))?
+                    as usize,
+            };
+            let d = crate::decide::Decider::from_env()?
+                .ok_or_else(|| Refused("no decisions model is configured to pick topics".into()))?;
+            let sessions = crate::sessions::list(&store, &scope).await?;
+            let counts =
+                crate::session_topics::label(&store, &scope, &d, &sessions, limit, dry_run).await?;
+            spent = Some(d.spent());
+            counts
         } else {
             let ids: std::collections::BTreeSet<String> =
                 serde_json::from_value(req["ids"].clone())
@@ -13272,10 +13302,13 @@ async fn directory_change(
             who.user(),
             if dry_run { "counted" } else { "changed" }
         );
-        return Ok(
-            json!({"org": org, "scope": scope.to_string(), "dry_run": dry_run,
-                         "sessions": total, "by_user": counts}),
-        );
+        let mut out = json!({"org": org, "scope": scope.to_string(), "dry_run": dry_run,
+                             "sessions": total, "by_user": counts});
+        if let Some((requests, usd)) = spent {
+            out["model_requests"] = json!(requests);
+            out["model_cost_usd"] = json!(usd);
+        }
+        return Ok(out);
     }
     if req["op"] == "hold_advice" || req["op"] == "ratify_advice" {
         // Team notes held back from everyone (`hold_advice`, `hold: true` the default) or served again

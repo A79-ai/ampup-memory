@@ -166,6 +166,11 @@ pub struct SessionPart {
     /// ([`crate::extract::answers::tally`]): names and counts alone, what Home's connector panel sums.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub answers: Vec<crate::extract::answers::Answered>,
+    /// What it was about where neither routing nor the learn said ([`crate::session_topics`]): one of its team's
+    /// kinds of task as the decisions model picked it from its first request, a situation's key
+    /// (`category/situation`) or a category's slug alone; empty where none fitted. None until asked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub topic: Option<String>,
 }
 
 impl SessionPart {
@@ -1411,6 +1416,7 @@ fn session_bytes(p: &SessionPart) -> usize {
         + strings_bytes(&p.skills, p.skills.capacity())
         + json_bytes(&p.usage)
         + json_bytes(&p.answers)
+        + opt_bytes(&p.topic)
 }
 
 /// The rarer parts of a row (a map, PRs, usage) by their serialized length, near enough for what they hold; none
@@ -1646,6 +1652,7 @@ fn decode(rows: &[arrow_array::RecordBatch], pool: &mut Pool) -> Vec<Row> {
         let (served_versions, lookups, prs) = (oo("served_versions"), oo("lookups"), oo("prs"));
         let (thread, split, skills) = (oo("thread"), oo("split"), oo("skills"));
         let (repo, usage, answers) = (oo("repo"), oo("usage"), oo("answers"));
+        let topic = oo("topic");
         let ended = if has("ended_at") {
             timestamps(b, "ended_at")
         } else {
@@ -1732,6 +1739,7 @@ fn decode(rows: &[arrow_array::RecordBatch], pool: &mut Pool) -> Vec<Row> {
                             .as_deref()
                             .and_then(|v| serde_json::from_str(v).ok())
                             .unwrap_or_default(),
+                        topic: topic[i].clone(),
                     }),
                 }),
             });
@@ -2153,6 +2161,7 @@ impl StoreQaLog for Store {
                         })
                     }),
                 ),
+                ("topic", opt(&|l| sp(l, &|s| s.topic.clone()))),
             ],
             OnConflict::Recommit,
         );

@@ -1956,31 +1956,105 @@ fn task_runs(l: &crate::qa_log::Logged, body: &str, graded: &[(usize, usize, boo
         .collect()
 }
 
-/// Each team situation's key, as a session's `served` and `withheld` name it, with its (category, situation) names:
-/// a key merged into another names the one it went into. Empty where the team has no map yet.
-pub(crate) async fn situation_names(
-    session: &Session,
-    store: &Store,
-    who: &Principal,
-) -> Result<HashMap<String, (String, String)>> {
+/// What the team's advice map says sessions were about ([`crate::session_topics`]).
+#[derive(Default)]
+pub(crate) struct Topics {
+    /// Each team situation's key, as a session's `served` and `withheld` name it, with its (category, situation)
+    /// names, and each category's slug (a session labelled with the kind of task alone) with its name and an empty
+    /// situation. A key merged into another names the one it went into.
+    pub names: HashMap<String, (String, String)>,
+    /// Each session the learn sorted a request of under a situation ([`Map::assign`]), by id: its first sorted
+    /// request's situation.
+    pub sorted: HashMap<String, String>,
+}
+
+/// The team's [`Topics`] as `who` reads them: none where the team has no map yet.
+pub(crate) async fn topics(session: &Session, store: &Store, who: &Principal) -> Result<Topics> {
     let Some(map) = read_map(session, store, who, &Space::team()).await? else {
-        return Ok(HashMap::new());
+        return Ok(Topics::default());
     };
-    let mut names: HashMap<String, (String, String)> = map
-        .categories
-        .iter()
-        .flat_map(|(c, cat)| {
-            cat.situations
-                .keys()
-                .map(move |s| (key(c, s), (c.clone(), s.clone())))
-        })
-        .collect();
+    let mut names: HashMap<String, (String, String)> = HashMap::new();
+    for (c, cat) in &map.categories {
+        names.insert(slug(c), (c.clone(), String::new()));
+        for s in cat.situations.keys() {
+            names.insert(key(c, s), (c.clone(), s.clone()));
+        }
+    }
     for (from, m) in &map.merged {
         if let Some(n) = names.get(&m.into).cloned() {
             names.entry(from.clone()).or_insert(n);
         }
     }
-    Ok(names)
+    // A request's run is `<session>#<offset>` ([`task_runs`]), a whole session's its id: the earliest one.
+    let mut first: HashMap<&str, (u64, String)> = HashMap::new();
+    for (run, (c, s)) in &map.assign {
+        let (id, at) = match run.split_once('#') {
+            Some((id, at)) => (id, at.parse().unwrap_or(u64::MAX)),
+            None => (run.as_str(), 0),
+        };
+        let k = key(c, s);
+        let k = map.merged.get(&k).map_or(k, |m| m.into.clone());
+        match first.get(id) {
+            Some((was, _)) if *was <= at => {}
+            _ => {
+                first.insert(id, (at, k));
+            }
+        }
+    }
+    let sorted = first
+        .into_iter()
+        .map(|(id, (_, k))| (id.to_string(), k))
+        .collect();
+    Ok(Topics { names, sorted })
+}
+
+/// One of the team's kinds of task, as a session is labelled with ([`crate::session_topics`]): a category of the
+/// advice map and the situations in it that are a piece of work.
+pub(crate) struct KindOfTask {
+    pub slug: String,
+    pub name: String,
+    pub description: String,
+    /// Each situation's key, name and when it applies.
+    pub situations: Vec<(String, String, String)>,
+}
+
+/// The scope's kinds of task, from its team's advice map, and the sessions its learn sorted under one already
+/// ([`Topics::sorted`]). Left out: situations merged into another, and those whose task is the conversation itself
+/// ([`Situation::conversation`]), which are no topic. Read for the engine's own sweep: every situation, whoever may
+/// read the map.
+pub(crate) async fn kinds_of_task(
+    store: &Store,
+    scope: &Scope,
+) -> Result<(Vec<KindOfTask>, std::collections::HashSet<String>)> {
+    let session = store.pin(scope, crate::MAIN).await?;
+    let all = Principal::new("\u{0}", &[]).reading_all();
+    let Some(map) = read_map(&session, store, &all, &Space::team()).await? else {
+        return Ok(Default::default());
+    };
+    let kinds = map
+        .categories
+        .iter()
+        .map(|(c, cat)| KindOfTask {
+            slug: slug(c),
+            name: c.clone(),
+            description: cat.description.clone(),
+            situations: cat
+                .situations
+                .iter()
+                .filter(|(s, sit)| {
+                    sit.conversation != Some(true) && !map.merged.contains_key(&key(c, s))
+                })
+                .map(|(s, sit)| (key(c, s), s.clone(), sit.when.clone()))
+                .collect(),
+        })
+        .filter(|k| !k.situations.is_empty())
+        .collect();
+    let sorted = map
+        .assign
+        .keys()
+        .map(|run| run.split('#').next().unwrap_or(run).to_string())
+        .collect();
+    Ok((kinds, sorted))
 }
 
 /// The map as `who` may read it, if any.

@@ -75,10 +75,10 @@ pub async fn round(
              update to what main holds. Reject when the evidence doesn't state it or contradicts it, when the \
              change only restates what main already holds, or when it looks mistaken, garbled or harmful."
                 .into(),
-            vec![
+            crate::decide::options(&[
                 ("approve", "publish the change"),
                 ("reject", "keep main as it is"),
-            ],
+            ]),
         );
         let answers = d.decide(&state, vec![(c.id.clone(), question)]).await?;
         // Only a well-formed answer decides: one of the two options, with a confidence in [0, 1]. An approval
