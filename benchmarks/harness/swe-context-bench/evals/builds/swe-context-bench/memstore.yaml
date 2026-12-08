@@ -1,0 +1,20 @@
+name: memstore
+benchmark: swe-context-bench
+system: memstore
+read_by: [swe-context-bench-full]
+description: >
+  SWE-ContextBench's AmpUp memory without a goal: the 1,006 historical cases, one episode each in the store's own
+  scope, as the raw-cases arms held them (each historical issue and the recorded Codex attempt's final summary,
+  unverified), each `about` its repository so a search can be kept to the task's. No facts and no model call:
+  loaded with extraction off and indexed with bge-small on the CPU. One store serves Lite (99 targets, 12
+  repositories) and Full (357 targets, 40 repositories); no historical id is a target.
+# A `serve --local` store (evals/builds/memstore.py), made on the laptop at $EVALS_MEMSTORE_STORES/<id>
+# (${AMPUP_BENCH_HOME}/swe/stores/<id>) and served from a copy at the same path on each VM.
+workspace: swe_context
+store: local
+memstore:
+  env: {MEMSTORE_EMBED: local}   # bge-small-en-v1.5 on the CPU, as every served store here
+loads:
+  - prepare: swe-cases
+    documents: results/swe-context-history/full-v5/experiences.jsonl   # 1,006 cases, Codex/GPT-6 Luna, ungraded
+    targets: swe-context-bench/data/full/full_ids.txt                   # the 357 targets: none may be a case

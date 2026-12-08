@@ -1,0 +1,26 @@
+name: ampup-nogoal-notes-sonnet
+kind: goal_blind
+levels: [1]
+description: >
+  ampup-nogoal-notes with notes learned from Sonnet 5.5's own runs: the same passage search, and get_advice prints the
+  note memstore learned (Opus 5.5) from Sonnet 5.5's 293 graded ORCA trials (2026-10-22-full-orca-sonnet-sub), cut
+  into the same two day folds, each task served by the fold that doesn't hold its day
+  (orca-bench/runs/ampup-nogoal-sonnet-1). Router-repaired and split to notes only as ampup-nogoal-notes was. For a
+  Sonnet agent, so its memory comes from its own practice runs, never Haiku's.
+build: {kind: workspace, spec: orca-bench/memstore, scope: org}
+serve:
+  gateway: orca-bench/runs/memstore-arm-1/kb/kb_proxy_memstore.py
+  mode: passages                              # 10 files, one passage each, as long as the openviking arm's answers
+  groups: bench
+  ranking: {recency: false, diverse: false}
+  port: 8790                                  # its own gateway, so each arm's log is its own
+  bin: orca-bench/runs/ampup-nogoal-sonnet-1/kb/bin-ampup-nogoal-notes-sonnet
+  insert: orca-bench/runs/ampup-split-1/kb/kb_section_passages.md
+  host: kb.internal:host-gateway
+# One file per task, `<task>.md`, printed by get_advice. Pinned by sha256 (evals.specs.content_hash of the folder).
+advice:
+  kind: files
+  path: orca-bench/runs/ampup-nogoal-sonnet-1/nogoal-notes
+  sha256: 06ea49e977dadab9fcfc25df8ac1b6afc9a41391222c17463b10a80799b0ec20   # 293 files; 25 get no advice
+  command: get_advice
+  insert: orca-bench/runs/ampup-nogoal-1/get_advice.md

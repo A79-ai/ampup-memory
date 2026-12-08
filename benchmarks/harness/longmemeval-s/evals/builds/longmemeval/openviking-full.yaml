@@ -1,0 +1,56 @@
+name: openviking-full
+benchmark: longmemeval
+system: openviking
+description: >
+  LongMemEval-S's generic-memory arm at full size (BRIEF-full.md): every one of the 399 sealed questions' histories in
+  OpenViking, one collection per question, viking://resources/lme-or/<question id>, so a search sees only that
+  question's sessions. It is the mini build, longmemeval/openviking, with the other 279 questions added the same way:
+  its archived workspace restored (sha256 checked), its 120 collections left as they were, and each new question's
+  sessions written as dated Markdown files (evals/adapters/longmemeval/openviking.py), split by OpenViking into parts
+  of about 6,000 characters, every file and folder summarised by Claude Haiku 5.5 and embedded with
+  text-embedding-3-small, every call through OpenRouter. The build is that workspace, archived with its sha256: it is
+  only ever restored, since ingesting again would be another index, so another build.
+# The mini build this one extends: its workspace is this one's starting point, so its 120 collections are the mini's.
+base: {build: longmemeval/openviking, id: 5e9e120cb62425ad,
+       archive: 9b4505f6f01ec93b7723fe468a51b3762b01e2ba42b17badbce0566f0add8628}
+openviking:
+  version: 0.4.23
+  collection: viking://resources/lme-or   # the mini's collection; each question's sessions in <collection>/<question id>
+  questions: 399                          # the adapter checks each collection holds exactly its question's sessions
+  sessions: 19025                         # 38,778 passage files
+  # Queries are embedded as the index was, through OpenRouter: the serve config names exactly this provider and
+  # model, so OpenViking's embedding-metadata check passes without an override.
+  embedding: {provider: openai, model: openai/text-embedding-3-small, api_base: "https://openrouter.ai/api/v1",
+              dimension: 1536}
+  vlm: {provider: litellm, model: openrouter/anthropic/claude-haiku-5.5}   # summaries at build time; `find` calls none
+workspace_archive:
+  url: ${EVALS_DURABLE_URL}/longmemeval/openviking-or/ws-986ef49e.tar.gz
+  sha256: 986ef49e26dea3bb988ff48734538326b1177faf5adefd77159525b7bf8d6062
+sources:
+  questions: {manifest: data/longmemeval/test.txt}   # the 399 sealed questions (the mini's 120 among them)
+  # the dataset the sessions are written from, as evals/benchmarks/longmemeval.yaml pins it (not a manifest: a VM
+  # would be shipped its 277 MB as a build input; the adapter fetches and checks it)
+  dataset: {path: data/longmemeval/longmemeval_s_cleaned.json,
+            sha256: d6f21ea9d60a0d56f34a05b609c79c88a451d2ae03597821ea3d5a9678c3a442}
+cost:   # adding the 279 questions (every call metered through a pass-through to OpenRouter, OpenRouter's own charge per reply)
+  model_calls:
+    - {model: openai/text-embedding-3-small, via: openrouter, calls: 54622, tokens_in: 43660391, usd_per_m_in: 0.02, usd: 0.8732}
+    - {model: anthropic/claude-haiku-5.5, via: openrouter, calls: 40986, tokens_in: 89308008, tokens_out: 44863593,
+       usd_per_m: {in: 0.10, out: 0.50}, usd: 31.3626}
+  usd: 32.24   # summed from each reply's usage.cost (list price gives the same), the re-ingest's $0.22 included; restoring it calls no model
+  usd_basis: OpenRouter's charge, metered per call
+  base_usd: 13.79   # the mini build's 120 collections, paid for on 2026-10-20 (longmemeval/openviking) and reused here
+made_with: >
+  2026-10-22 on the laptop (08:43-10:45 PDT): the mini build's archive ws-9b4505f6 restored (sha256 checked) and served
+  by openviking-server 0.4.23 with the embedding and vlm above, both pointed at a metering pass-through to
+  https://openrouter.ai (key OPENROUTER_API_KEY), then `python3 -m evals.adapters.longmemeval openviking-ingest --url
+  <server> --src <dir> --split test -j 6`: the mini's 120 collections were found complete and left as they were, and
+  the other 279 were written and imported (`ov add-resource <dir> --to viking://resources/lme-or/<question id>
+  --include '*.md'`, each import polled to completion, `ov wait` at the end). The summaries were not sent through
+  `claude -p` (BRIEF-full.md): at about 10 s a call on the shim's 4 workers, ~41,000 calls would take more than a day
+  and run past its 7-day window's stop. Every reply was a 200, but two items failed inside OpenViking's queues while
+  their imports reported success (an embedding timed out in 852ce960; a folder overview of ef66a6e5 came back "not
+  generated" when OpenRouter disconnected); both collections were removed and imported again, and no "not generated"
+  summary is left. Then `--check --split test`: 399 collections, 19,025 sessions, each its question's own. The server
+  stopped, and `ws/` archived (evals/builds/openviking_learned_tau2_lme.py `archive`: sorted entries, owner 0,
+  temp/upload left out): 885,874,258 bytes.

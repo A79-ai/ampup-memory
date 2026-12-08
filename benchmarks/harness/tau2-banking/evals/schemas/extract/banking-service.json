@@ -1,0 +1,39 @@
+{
+  "name": "banking-service",
+  "version": 2,
+  "description": "Customer service for a bank: do what its customers ask an agent to do (open, close, dispute, replace, transfer), by the bank's written policy.",
+  "mode": "open",
+  "default_type": "product",
+  "types": {
+    "product": {
+      "description": "A Rho-Bank product or service (a card, an account, a subscription, a loan, a transfer), by the name the documents use.",
+      "predicates": {
+        "fee": {"type": "text", "card": "many"},
+        "rate": {"type": "text", "card": "many"},
+        "limit": {"type": "text", "card": "many"},
+        "eligibility": {"type": "text", "card": "many"},
+        "benefit": {"type": "text", "card": "many"},
+        "requirement": {"type": "text", "card": "many"},
+        "how_to": {"type": "text", "card": "many"},
+        "policy": {"type": "text", "card": "many"},
+        "document": {"type": "string", "card": "many", "description": "The id of a document the facts come from"}
+      }
+    },
+    "request_type": {
+      "description": "Something a customer asks the agent to do, found by reading the 698 documents (not given in advance).",
+      "predicates": {
+        "step": {"type": "text", "card": "many"},
+        "condition": {"type": "text", "card": "many"},
+        "tool_call": {"type": "text", "card": "many"},
+        "value": {"type": "text", "card": "many", "description": "A fee, limit, rate or threshold the request depends on"},
+        "prohibition": {"type": "text", "card": "many"},
+        "document": {"type": "string", "card": "many", "description": "The id of a document the request's facts come from"}
+      }
+    }
+  },
+  "guidance": [
+    "Write each request type's steps in order, with the exact tool and values.",
+    "Where two documents disagree, keep both and say which governs (time scope, then audience, then specificity)."
+  ],
+  "extract": {}
+}

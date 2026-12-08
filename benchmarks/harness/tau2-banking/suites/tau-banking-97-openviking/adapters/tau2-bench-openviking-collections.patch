@@ -1,0 +1,280 @@
+--- a/src/tau2/knowledge/retrievers/openviking_retriever.py
++++ b/src/tau2/knowledge/retrievers/openviking_retriever.py
+@@ -9,13 +9,19 @@
+ from tau2.knowledge.retrievers.base import BaseRetriever
+ 
+ OPENVIKING_URL = os.environ.get("OPENVIKING_URL", "http://127.0.0.1:1933").rstrip("/")
+-OPENVIKING_KB_URI = os.environ.get("OPENVIKING_KB_URI", "viking://resources/tau-banking-kb")
+-# Optional comma-separated extra collections searched alongside the KB, e.g. one holding a
+-# `<doc_id>__q.md` file of customer requests per doc. Their hits map back to the doc.
+-OPENVIKING_EXTRA_URIS = [
+-    u.strip() for u in os.environ.get("OPENVIKING_EXTRA_URIS", "").split(",") if u.strip()
+-]
++
++# The collections a run searches come from its retrieval config (PipelineSpec.collections), never from
++# the environment, so a stray variable can't change which index an experiment sees.
++KB_COLLECTION = "viking://resources/tau-banking-kb"  # the KB docs, one `<doc_id>.md` each
++TRIGGER_COLLECTION = "viking://resources/tau-banking-kb-q"  # one `<doc_id>__q.md` of customer requests per doc
+ TRIGGER_SUFFIX = "__q"
++# The KB docs again, ingested through OpenRouter (openai/text-embedding-3-small, Claude Haiku 5.5 summaries):
++# its own index, so its own collection (harness evals/builds/tau2-banking/openviking.yaml)
++KB_COLLECTION_OR = "viking://resources/tau-banking-kb-or"
++# What each known collection must hold: one folder per KB doc, named from the doc id plus this suffix
++COLLECTION_SUFFIX = {KB_COLLECTION: "", TRIGGER_COLLECTION: TRIGGER_SUFFIX, KB_COLLECTION_OR: ""}
++# collection -> number of doc folders, once it has been checked against the KB in this process
++VERIFIED_COLLECTIONS: Dict[str, int] = {}
+ 
+ 
+ def openviking_dir_name(doc_id: str, max_length: int = 50) -> str:
+@@ -36,29 +42,70 @@
+ 
+ @register_retriever("openviking")
+ class OpenVikingRetriever(BaseRetriever):
+-    """Ranks KB docs with OpenViking `find` (semantic search) over the imported KB.
++    """Ranks KB docs with OpenViking `find` (semantic search) over the collections the retrieval config names.
+ 
+     Each doc is imported as `<doc_id>.md`, which OpenViking stores under its own
+     folder, so every hit maps back to one doc_id. `find` can return a doc's folder
+     and its file separately, so it over-fetches and keeps the first `top_k`
+     distinct docs. The pipeline returns the raw doc text, not OpenViking's
+     summaries. Ingest with scripts/openviking_ingest.py first.
++
++    Every search is scoped to `collections`, and hits outside them are dropped. Before a run,
++    `verify_collections` checks that each collection holds exactly one folder per KB doc.
+     """
+ 
+-    def __init__(self, query_key: str = "query", top_k: int = 10, **kwargs):
++    def __init__(
++        self,
++        query_key: str = "query",
++        top_k: int = 10,
++        collections: Optional[List[str]] = None,
++        **kwargs,
++    ):
+         super().__init__(query_key=query_key, top_k=top_k, **kwargs)
++        if not collections:
++            raise ValueError("The OpenViking retriever needs `collections` from the retrieval config")
++        unknown = [c for c in collections if c not in COLLECTION_SUFFIX]
++        if unknown:
++            raise ValueError(f"Unknown OpenViking collections {unknown}; known: {sorted(COLLECTION_SUFFIX)}")
+         self.query_key = query_key
+         self.top_k = top_k
++        self.collections = list(collections)
+         self.client = httpx.Client(base_url=OPENVIKING_URL, timeout=60.0)
+         self._dir_to_doc: Optional[Dict[str, str]] = None
+ 
++    def verify_collections(self, doc_ids: List[str]) -> Dict[str, int]:
++        """Check each collection holds exactly one folder per KB doc and nothing else, or raise.
++
++        Catches a collection that is missing docs, holds leftovers from another ingest, or is a
++        different index altogether. Each collection is checked once per process.
++        """
++        for coll in self.collections:
++            if coll in VERIFIED_COLLECTIONS:
++                continue
++            res = self.client.get("/api/v1/fs/ls", params={"uri": coll, "limit": 10000})
++            res.raise_for_status()
++            body = res.json()
++            if body.get("has_more"):
++                raise RuntimeError(f"OpenViking listed only part of {coll}; can't verify it")
++            got = {e["uri"].rstrip("/").rsplit("/", 1)[-1] for e in body.get("result") or []}
++            want = {openviking_dir_name(d + COLLECTION_SUFFIX[coll]) for d in doc_ids}
++            if got != want:
++                missing, extra = sorted(want - got), sorted(got - want)
++                raise RuntimeError(
++                    f"OpenViking collection {coll} doesn't match the {len(want)} KB docs: "
++                    f"{len(missing)} missing (e.g. {missing[:3]}), {len(extra)} unexpected (e.g. {extra[:3]}). "
++                    "Re-ingest it before running."
++                )
++            VERIFIED_COLLECTIONS[coll] = len(got)
++        return {c: VERIFIED_COLLECTIONS[c] for c in self.collections}
++
+     def _doc_for_uri(self, uri: str, state: Dict[str, Any]) -> Optional[str]:
+         if self._dir_to_doc is None:
+             self._dir_to_doc = {}
+             for doc_id in state["doc_content_map"]:
+                 self._dir_to_doc[openviking_dir_name(doc_id)] = doc_id
+                 self._dir_to_doc[openviking_dir_name(doc_id + TRIGGER_SUFFIX)] = doc_id
+-        for base in [OPENVIKING_KB_URI, *OPENVIKING_EXTRA_URIS]:
++        for base in self.collections:
+             prefix = base.rstrip("/") + "/"
+             if uri.startswith(prefix):
+                 return self._dir_to_doc.get(uri[len(prefix) :].split("/", 1)[0])
+@@ -71,14 +118,14 @@
+         if not query or not query.strip():
+             return []
+         hits = []
+-        for target in [OPENVIKING_KB_URI, *OPENVIKING_EXTRA_URIS]:
++        for target in self.collections:
+             res = self.client.post(
+                 "/api/v1/search/find",
+                 json={"query": query, "target_uri": target, "limit": self.top_k * 3},
+             )
+             res.raise_for_status()
+             hits += res.json()["result"].get("resources") or []
+-        if OPENVIKING_EXTRA_URIS:
++        if len(self.collections) > 1:
+             hits.sort(key=lambda h: float(h.get("score") or 0.0), reverse=True)
+         out, seen = [], set()
+         for hit in hits:
+--- a/src/tau2/domains/banking_knowledge/retrieval.py
++++ b/src/tau2/domains/banking_knowledge/retrieval.py
+@@ -39,6 +39,9 @@
+ )
+ from tau2.domains.banking_knowledge.tools import KnowledgeTools
+ from tau2.knowledge.embeddings_cache import get_cached_docs, set_cached_docs
++from tau2.knowledge.retrievers.openviking_retriever import KB_COLLECTION as OV_KB
++from tau2.knowledge.retrievers.openviking_retriever import TRIGGER_COLLECTION as OV_TRIGGERS
++from tau2.knowledge.retrievers.openviking_retriever import KB_COLLECTION_OR as OV_KB_OR
+ from tau2.utils.utils import DATA_DIR
+ 
+ if TYPE_CHECKING:
+@@ -304,6 +307,8 @@
+     top_k: int = 10
+     reranker: bool = False
+     reranker_min_score: int = 5
++    # OpenViking only: the collections KB_search searches. Fixed per variant, so the variant name pins the index.
++    collections: Optional[List[str]] = None
+ 
+ 
+ @dataclass
+@@ -453,7 +458,7 @@
+         name="golden_openviking",
+         prompt_template=PROMPTS_DIR / "required_docs_openviking.md",
+         build_prompt=golden_prompt,
+-        kb_search=PipelineSpec(type="openviking"),
++        kb_search=PipelineSpec(type="openviking", collections=[OV_KB]),
+         supports_top_k=True,
+     ),
+     "qwen_embeddings_grep": RetrievalVariant(
+@@ -593,15 +598,23 @@
+         name="openviking",
+         prompt_template=PROMPTS_DIR / "classic_rag_openviking_no_grep.md",
+         build_prompt=standard_prompt,
+-        kb_search=PipelineSpec(type="openviking"),
++        kb_search=PipelineSpec(type="openviking", collections=[OV_KB]),
+         supports_top_k=True,
+     ),
++    # The same, over the KB ingested again through OpenRouter (its own collection, tau-banking-kb-or)
++    "openviking_or": RetrievalVariant(
++        name="openviking_or",
++        prompt_template=PROMPTS_DIR / "classic_rag_openviking_no_grep.md",
++        build_prompt=standard_prompt,
++        kb_search=PipelineSpec(type="openviking", collections=[OV_KB_OR]),
++        supports_top_k=True,
++    ),
+     # OpenViking search plus a playbook compiled from all KB documents in the system prompt
+     "openviking_playbook": RetrievalVariant(
+         name="openviking_playbook",
+         prompt_template=PROMPTS_DIR / "classic_rag_openviking_playbook.md",
+         build_prompt=standard_prompt,
+-        kb_search=PipelineSpec(type="openviking"),
++        kb_search=PipelineSpec(type="openviking", collections=[OV_KB]),
+         supports_top_k=True,
+     ),
+     # The same, plus an instruction to err on the side of calling tools
+@@ -609,16 +622,16 @@
+         name="openviking_playbook_tools",
+         prompt_template=PROMPTS_DIR / "classic_rag_openviking_playbook_tools.md",
+         build_prompt=standard_prompt,
+-        kb_search=PipelineSpec(type="openviking"),
++        kb_search=PipelineSpec(type="openviking", collections=[OV_KB]),
+         supports_top_k=True,
+     ),
+-    # The same, with a "customer says -> document" index in the playbook; run it with OPENVIKING_KB_URI
+-    # pointing at a collection whose docs have their triggers prepended
++    # The same, with a "customer says -> document" index in the playbook, and KB_search also searching
++    # the per-doc trigger files (hits map back to their doc)
+     "openviking_playbook_triggers": RetrievalVariant(
+         name="openviking_playbook_triggers",
+         prompt_template=PROMPTS_DIR / "classic_rag_openviking_playbook_triggers.md",
+         build_prompt=standard_prompt,
+-        kb_search=PipelineSpec(type="openviking"),
++        kb_search=PipelineSpec(type="openviking", collections=[OV_KB, OV_TRIGGERS]),
+         supports_top_k=True,
+     ),
+     "grep_only": RetrievalVariant(
+@@ -667,6 +680,27 @@
+     return list(RETRIEVAL_VARIANTS.keys())
+ 
+ 
++def describe_index(variant_name: Optional[str], **kwargs: Any) -> Optional[dict]:
++    """What KB_search searches for a variant, saved in the run's results.
++
++    For OpenViking: the server, top_k, and each collection with the number of doc folders it was
++    verified to hold (None if the environment hasn't been built in this process). None for other
++    backends.
++    """
++    variant = resolve_variant(variant_name or DEFAULT_RETRIEVAL_VARIANT, **kwargs)
++    spec = variant.kb_search
++    if spec is None or spec.type != "openviking":
++        return None
++    from tau2.knowledge.retrievers.openviking_retriever import OPENVIKING_URL, VERIFIED_COLLECTIONS
++
++    return {
++        "type": "openviking",
++        "server": OPENVIKING_URL,
++        "top_k": spec.top_k,
++        "collections": {c: VERIFIED_COLLECTIONS.get(c) for c in spec.collections},
++    }
++
++
+ def get_info_policy_override(
+     variant_name: Optional[str],
+     knowledge_base: "KnowledgeBase",
+@@ -784,11 +818,16 @@
+             {
+                 "document_preprocessors": [],
+                 "input_preprocessors": [],
+-                "retriever": {"type": "openviking", "params": {"top_k": spec.top_k}},
++                "retriever": {
++                    "type": "openviking",
++                    "params": {"top_k": spec.top_k, "collections": spec.collections},
++                },
+                 "postprocessors": postprocessors or [],
+             }
+         )
+         pipeline.index_documents(get_or_create_docs(knowledge_base))
++        # Refuse to run against a collection that doesn't hold exactly the KB's docs
++        pipeline.retrievers[0].verify_collections(list(pipeline.state["doc_content_map"]))
+         return pipeline
+     else:
+         raise ValueError(f"Unknown pipeline type: {spec.type!r}")
+--- a/src/tau2/data_model/simulation.py
++++ b/src/tau2/data_model/simulation.py
+@@ -1276,6 +1276,11 @@
+         description="Arguments passed to the retrieval config constructor.",
+         default=None,
+     )
++    retrieval_index: Optional[dict] = Field(
++        description="What KB_search searched (knowledge domain, OpenViking only): server, top_k, and each "
++        "collection with the number of doc folders it was verified to hold.",
++        default=None,
++    )
+ 
+ 
+ class TerminationReason(str, Enum):
+--- a/src/tau2/runner/helpers.py
++++ b/src/tau2/runner/helpers.py
+@@ -184,7 +184,15 @@
+     )
+     if policy_override is not None:
+         environment_info.policy = policy_override
++    # Record which index KB_search searched; building the environment above has verified it
++    retrieval_index = None
++    if config.domain == "banking_knowledge" and getattr(config, "retrieval_config", None) is not None:
++        from tau2.domains.banking_knowledge.retrieval import describe_index
+ 
++        retrieval_index = describe_index(
++            config.retrieval_config, **dict(getattr(config, "retrieval_config_kwargs", None) or {})
++        )
++
+     return Info(
+         git_commit=get_commit_hash(),
+         num_trials=config.num_trials,
+@@ -198,4 +206,5 @@
+         audio_native_config=getattr(config, "audio_native_config", None),
+         retrieval_config=getattr(config, "retrieval_config", None),
+         retrieval_config_kwargs=getattr(config, "retrieval_config_kwargs", None),
++        retrieval_index=retrieval_index,
+     )

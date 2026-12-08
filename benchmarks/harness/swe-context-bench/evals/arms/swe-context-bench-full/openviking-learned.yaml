@@ -1,0 +1,26 @@
+name: openviking-learned
+kind: goal_blind
+description: >
+  The Lite mini's `openviking-learned` arm (evals/arms/swe-context-bench/openviking-learned.yaml) at Full size. Generic
+  memory with the practice runs: search is exactly the `openviking` arm's (the same build, gateway and tools), plus
+  get_advice, called once first, with AmpUp's tool and prompt note: the experiences OpenViking 0.4.23's own trainer
+  learned from Haiku 5.5's 1,006 graded practice runs on the historical tasks (swe-context-bench/openviking-learned,
+  the same trained build), picked for each target by OpenViking's own retrieval with the issue text AmpUp routed on,
+  kept by score, whole, up to 12,034 characters (the median of ampup-goal's Lite served advice, as in the mini).
+memory: true
+memory_protocol: cases-v1
+build: {kind: openviking, spec: swe-context-bench/openviking}
+serve:
+  gateway: evals/adapters/drivers/swe_memory_gateway.py
+  url: http://host.docker.internal:9500/openviking-learned/mcp
+  preflight_url: http://127.0.0.1:9500/openviking-learned/build
+  token_file: swe-context-bench/.cache/gateway-openviking-learned-token
+  search: {pool: 20}
+# One file per Full target, `<task>.md`: Lite's 99 are the mini's pinned files byte for byte
+# (evals/advice/swe-context-bench/openviking-learned/served, 97b807b1…); the other 258 were rendered the same way
+# (`python3 -m evals.builds.openviking_learned render swe-context-bench --full`, full/openviking-learned/routes.json).
+# Leak-scanned (full/openviking-learned/leak-scan.json) and pinned here (evals/advice/swe-context-bench/full/README.md).
+advice:
+  kind: files
+  path: evals/advice/swe-context-bench/full/openviking-learned/served
+  sha256: 1eb082e4970dc93b422064573e0dcb21c794529da406fbfa531e05214bd01585   # 357 files, 4-6 experiences each; 1 replaced by the leak scan

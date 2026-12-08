@@ -1,0 +1,54 @@
+name: swe-context-bench-full
+description: All 357 released SWE-ContextBench targets (Full); the five-arm Codex/GPT-6
+  Luna evaluation (luna-native-full-v5), and the Haiku 5.5 full reruns of the Lite minis' arms.
+adapter: swe-context
+tasks:
+  ids: swe-context-bench/data/full/full_ids.txt
+  sealed:
+    split: all
+    n: 357
+    sha256: 4e435744f0ea489c33b1c67e599dafff5eda58ec76dad1f012f53a33ab64c408
+  splits:
+    lite: swe-context-bench/data/full/lite_ids.txt
+    verified: swe-context-bench/data/full/verified_ids.txt
+    multilingual: swe-context-bench/data/full/multilingual_ids.txt
+    smoke:
+    - psf__requests-2344
+    - axios__axios-5028
+    - burntsushi__ripgrep-2095
+    - apache__lucene-13388
+    - gin-gonic__gin-2690
+unit: task
+metrics:
+  primary: resolved
+baseline: none
+# `evals run --size`: mini by default, full for numbers the paper reports (evals/MINI.md)
+sizes:
+  mini: "swe-context-bench (Lite, 99 tasks once) is SWE-ContextBench's mini run"
+  full: {split: all, runs: 2}     # MDE about 3 to 5 points
+remote:            # the full run on spot VMs (evals/vms.yaml pool swe, evals/remote.py): whole tasks dealt round-robin
+  pool: swe
+  # Seven or eight tasks a VM, every arm of a task at once; Lite's 99 x 2 x 5 arms ran on 50 VMs x 8 workers in 97
+  # minutes (results/swe-context-bench/2026-10-21-swe-split). 50 VMs keep the pool's 200 GB disks within the region's
+  # SSD quota beside the other rows' full runs.
+  full: {vms: 50, workers: 8}
+harness:
+  timeout_s: 900
+  docker_network: bridge
+  # A task's image is removed once every arm of the session has finished it (for that run), as in Lite: a VM's disk
+  # holds the images of the tasks it runs at once. The Luna run (luna-native-full-v5) kept them on a 4 TB disk.
+  release_paired_images: true
+  data_dir: swe-context-bench/data/full
+  case_directory: SWEContextBench Full
+  preserve_image_path: true
+  # As in Lite (swe-context-bench.yaml): the agent's calls go through evals/or_proxy.py on the run's machine, which adds
+  # the top-level cache_control OpenRouter needs to cache an Anthropic model's prompt over the Responses API and logs
+  # each call's charge (the row's cost_usd). Full's 357 published images are all at their tasks' base commits (the
+  # Luna run's image preflight), so nothing is repaired (Full's django__django-28147 has the image's base, 9d6f981a).
+  openrouter_proxy: {port: 9411, cache: true}
+judge:
+  kind: official execution grader at 12ad6ab; ensure-patch enabled
+retry:
+  true: infra
+  max_attempts: 1
+  rejudge: same_prediction_only

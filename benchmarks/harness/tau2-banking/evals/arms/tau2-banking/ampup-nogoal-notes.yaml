@@ -1,0 +1,22 @@
+name: ampup-nogoal-notes
+kind: goal_blind
+levels: [1, 3]
+description: >
+  memstore's answer now (the learned note alone), under the neutral goal, on all 97 tasks:
+  `ampup-nogoal-notes-full` (the mini's arm) for the whole benchmark. The same memstore KB_search build and
+  memstore_advice prompt as `ampup-nogoal`; each task gets only the note memstore d449757 learned (Opus 5.5) from the
+  Haiku practice runs of the other two document folds' tasks, as the table arm `ampup-nogoal` routed and pinned it
+  (Haiku 5.5, router keys repaired), cut to the text before the first `## Procedure:`. Not learned or routed again
+  (evals/advice/tau2-banking/ampup-full-1). A task routed to a situation with no note gets no advice. It and
+  `ampup-goal-notes` differ only by the goal.
+tau2: {retrieval_config: memstore_advice}
+build: {kind: workspace, spec: tau2-banking/memstore, scope: team:taubank}
+serve: {ranking: {recency: false, diverse: false}}   # the memstore search-only arm's
+# One file per task, `<task id>.md`: the note alone, or the no-advice answer. Pinned by sha256
+# (evals.specs.content_hash of the folder); how it was cut is in the folder's split.json, and the 74 mini files are
+# the mini arm's byte for byte. No task's note was learned from its own runs (ampup-full-1/crossfit.json).
+advice:
+  kind: files
+  path: evals/advice/tau2-banking/ampup-full-1/nogoal/notes
+  sha256: d93935c3ee901b0fea70edc7e0ee34f5429825a36db8a6c0c799211433821d06   # 97 files; 44 get no advice (25 of the 74 mini tasks, 19 of the other 23)
+  cut_from: evals/advice/tau2-banking/ampup-nogoal-1/served-repaired

@@ -1,0 +1,15 @@
+name: openviking-runs-f2
+kind: goal_blind
+description: >
+  Generic memory given the graded practice runs, for fold 2's scored tasks (orca-bench/runs/ampup-goal-1/split/
+  fold2_score.txt; split fold2-score): the `openviking` arm's search over the 464-file corpus together with fold
+  2's graded practice runs (the days memstore's fold-2 advice was learned from, none of these tasks' days), each run
+  one document summarised by Opus 5.5 (build orca-bench/openviking-runs). kb_search searches both, merged by score;
+  openviking-runs-f1 serves the other fold. Together they are one arm over all 293 tasks.
+build: {kind: openviking, spec: orca-bench/openviking-runs}
+serve:
+  gateway: orca-bench/runs/openviking-runs/kb/kb_proxy_f2.py
+  port: 8766
+  bin: orca-bench/runs/openviking-runs/kb/bin
+  insert: orca-bench/runs/openviking-runs/kb/kb_section.md
+  host: kb.internal:host-gateway

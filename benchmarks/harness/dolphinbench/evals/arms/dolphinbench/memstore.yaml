@@ -1,0 +1,15 @@
+name: memstore
+kind: goal_blind
+description: >
+  memstore with no goal: main of the build, the history's notes with the facts memstore's goal-blind extraction
+  wrote, read at the build's snapshot. The first prompt gets the eight best-matching facts, as memstore's Claude
+  Code plugin adds them (hook `prompt`); the agent can search more with search_memory and read a source message
+  with get_episode.
+build: {kind: goal, benchmark: dolphinbench, id: 69e797f228, goal: goal-blind}
+serve:
+  tools: [search_memory, get_episode]
+  prefetch: [search_memory]
+  env: {MEMSTORE_ADVICE_ROUTE: "off"}   # no goal on main: get_advice isn't offered
+  instructions: >-
+    What {name} told you in earlier conversations is in your memory: the memstore tools. Search it whenever the
+    request may depend on something {name} said before.

@@ -1,0 +1,71 @@
+# Spot VMs for runs split across VMs (evals/remote.py), only when `python -m evals run` says --on vm. The published
+# runs used this for their mini and full sizes; in the public harness every run is local unless it asks.
+# Fill in your own Google Cloud project through the environment (${VAR} is expanded when the file is read):
+#   EVALS_GCP_PROJECT            the project the VMs are made in
+#   EVALS_GCP_REGION             e.g. us-central1; EVALS_GCP_ZONES is not read: edit `zones` below
+#   EVALS_GCP_NETWORK            the VPC network, and EVALS_GCP_SUBNET its subnet (an external IP each; ssh through IAP)
+#   EVALS_GCS_BUCKET             gs://<bucket> for bundles and results in transit (give it a short object lifetime)
+#   EVALS_GCP_SERVICE_ACCOUNT    what the VMs act as: object admin on that bucket and nothing else
+#   EVALS_IMAGE_PROJECT          where your baked images (families evals-orca, evals-tau2) live
+project: "${EVALS_GCP_PROJECT}"
+region: "${EVALS_GCP_REGION}"
+zones: [us-central1-a, us-central1-b, us-central1-c, us-central1-f]   # tried in order when spot capacity runs out
+network: "${EVALS_GCP_NETWORK}"
+subnet: "${EVALS_GCP_SUBNET}"
+# Tag the VMs evals-remote, with a firewall rule that lets IAP's range (35.235.240.0/20) reach port 22 and nothing else.
+bucket: "${EVALS_GCS_BUCKET}"
+service_account: "${EVALS_GCP_SERVICE_ACCOUNT}"
+user: evals                             # the user each shard runs as on its VM
+
+pools:
+  tau2:
+    # τ²-bench's runner: tau2-bench, its `files` arm's shell sandbox (bubblewrap and sandbox-runtime), the repo's evals
+    machine: n2-standard-16
+    image: {family: ubuntu-2404-lts-amd64, project: ubuntu-os-cloud}   # the base
+    baked: evals-tau2                  # its image with the setup done (`python -m evals remote image tau2`), used once made
+    disk_gb: 60
+    setup: evals/remote/setup-tau2.sh
+    repo: [evals, data/tau2-banking-knowledge, suites/tau-banking-10/*.py, suites/tau-banking-10/adapters,
+           suites/tau-banking-97-openviking/adapters]
+    bundles:
+      # this checkout's tau2-bench, local changes and all, without its runs and virtualenv
+      taubench: {exclude: [.git, .venv, data/simulations, data/tau2/results, data/voice, "*/__pycache__", .env]}
+    # OPENROUTER_API_KEY alone, the only key a run needs (the agent's and the customer's calls); sent over ssh, never
+    # through the bucket. A secret file with any other key is refused (evals/keys.py).
+    secrets: [taubench/.env]
+  orca:
+    # A copy of an ORCA-bench host: ORCA-bench, Harbor, the 755 task packages and the telemetry cache on the disk,
+    # made into an image of family evals-orca in your project (one image seeds as many disks as a run makes).
+    machine: n2-standard-32
+    image: {family: evals-orca, project: "${EVALS_IMAGE_PROJECT}"}
+    disk_gb: 500
+    tags: [orca-bench]
+    setup: evals/remote/setup-orca.sh
+    python: /opt/evals/venv/bin/python   # setup-orca.sh makes it: the disk's own Python is too old for the evals
+    run_as: root                         # the bench, its Harbor environment and Docker are root's on this disk
+    repo: [evals, orca-bench/task_meta.json, orca-bench/scripts, orca-bench/runs/memory-arms-1/subset_ids.txt,
+           orca-bench/runs/memory-arms-1/pilot_ids.txt, orca-bench/runs/memory-arms-1/main_ids.txt]
+    # The agent's OPENROUTER_API_KEY in a file holding that key alone, sent over ssh to /opt/evals/harness/taubench/.env,
+    # where the adapter reads it (evals/adapters/orca.py key_file).
+    secrets: [taubench/.env]
+  lme:
+    # LongMemEval-S: one OpenRouter call per question and, for a memory arm, one local search before it, so small VMs.
+    # τ²'s baked image (Ubuntu 24.04, Python 3.12 and PyYAML, uv, openviking-server 0.4.23 in /opt/evals/bin).
+    # The dataset (277 MB, not in the repo) is shipped by the benchmark's `remote: {dataset: true}`.
+    machine: n2-standard-4
+    image: {family: evals-tau2, project: "${EVALS_IMAGE_PROJECT}"}
+    disk_gb: 60
+    setup: evals/remote/setup-lme.sh
+    repo: [evals, data/longmemeval]
+    secrets: [taubench/.env]
+  swe:
+    # SWE-ContextBench's runner: Docker, the Linux Codex CLI (the agent, calling OpenRouter from inside each task
+    # container through evals/or_proxy.py on the VM), and upstream SWEContextBench's grader. Task images are pulled
+    # from Docker Hub as tasks start (jiayuanz3/swecontextbench:<task>) and removed when a task's arms are done, so a
+    # VM's disk holds its workers' images at once, plus the grader's own: 200 GB. 6 workers of 2 CPUs and 6 GB each.
+    machine: n2-standard-16
+    image: {family: ubuntu-2404-lts-amd64, project: ubuntu-os-cloud}
+    disk_gb: 200
+    setup: evals/remote/setup-swe.sh
+    repo: [evals, swe-context-bench/data]
+    secrets: [taubench/.env]

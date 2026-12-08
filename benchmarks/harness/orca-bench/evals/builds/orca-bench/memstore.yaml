@@ -1,0 +1,47 @@
+name: memstore
+benchmark: orca-bench
+system: memstore
+description: >
+  ORCA-bench's two memstore arms, one workspace built from the same 464-file corpus. The workspace's own
+  scope holds the raw corpus, one episode per file, with the 6,332 facts extracted from it (memstore-raw,
+  goal-blind). Team `gofe` holds GOFE's 384 compiled on-call facts, each citing the corpus file it came from
+  (memstore-gofe). Each arm reads only its own scope.
+workspace: orca_bench
+# A `serve --local` store (evals/builds/memstore.py), made on the laptop at ${AMPUP_BENCH_HOME}/stores/<id> and
+# served from a copy at the same path on each VM; `workspace` names nothing in it.
+store: local
+memstore:
+  env: {MEMSTORE_EMBED: local}   # bge-small-en-v1.5 on the CPU, as the recorded runs embedded
+sources:
+  corpus:
+    kind: orca-corpus
+    repo: https://github.com/ORCA-bench/ORCA-bench
+    commit: a6ea32046af3009b7ca4ed829cb121fd5a73794d
+    submodules:
+      opentelemetry-demo: fc77a6cbc0bf36ff52f21e4d59fa7b8a0f5d6733
+      opentelemetry.io: 7dc7d015914bc84da713491cf7913f285a67ba1c
+    manifest: orca-bench/runs/openviking-arm-1/kb/corpus_manifest.tsv   # every file and its sha256
+loads:
+  - prepare: orca-raw     # each corpus file an episode of the workspace's own scope (one per distinct text)
+    facts: orca-bench/runs/memstore-arm-1/memory/msraw/facts.jsonl
+  - prepare: orca-gofe    # orca-bench/runs/memstore-arm-1/build/gofe_to_memstore.py, into team gofe
+    facts_md: orca-bench/runs/memory-arms-1/memory/gofe/facts.md
+    script: orca-bench/runs/memstore-arm-1/build/gofe_to_memstore.py
+    facts: orca-bench/runs/memstore-arm-1/memory/msgofe/facts.jsonl   # what the script must reproduce
+recorded: memstore-arm-1, memstore 7101531 (each arm its own scope on its own server), 2026-10-14 and 15
+replay:
+  - arm: memstore-raw
+    scope: org
+    kind: orca-memstore-gateway
+    mode: raw
+    gateway: orca-bench/runs/memstore-arm-1/kb/kb_proxy_memstore.py
+    log: orca-bench/runs/memstore-arm-1/kb/requests/requests-msraw-*.jsonl
+    groups: bench
+    ranking: {recency: false, diverse: false}   # passages, as memstore 7101531 ranked them: by match alone
+  - arm: memstore-gofe
+    scope: team:gofe
+    kind: orca-memstore-gateway
+    mode: gofe
+    gateway: orca-bench/runs/memstore-arm-1/kb/kb_proxy_memstore.py
+    log: orca-bench/runs/memstore-arm-1/kb/requests/requests-msgofe-*.jsonl
+    groups: bench

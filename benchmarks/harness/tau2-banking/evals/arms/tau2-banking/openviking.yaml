@@ -1,0 +1,12 @@
+name: openviking
+kind: goal_blind
+description: >
+  Generic memory: OpenViking search over the 698 documents (KB_search keeps the top 10 distinct documents and the
+  agent reads their original text), in the collection the build holds, ingested through OpenRouter
+  (tau2-banking/openviking). The adapter serves it for the session; every run must have searched exactly that
+  collection (info.retrieval_index).
+tau2: {retrieval_config: openviking_or}
+build: {kind: openviking, spec: tau2-banking/openviking}
+recorded: >
+  none on this index. tau-banking-97-openviking/sol61_openviking (model sol61-high) searched retrieval config
+  `openviking`: the same documents ingested with Codex summaries and OpenAI embeddings (tau-banking-kb).

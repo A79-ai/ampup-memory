@@ -1,0 +1,5 @@
+#!/bin/sh
+# Print a file from the memory, by the path kb_search printed.
+# Arm: ampup-goal-cold (memstore passage search, beside get_advice).
+if [ $# -ne 1 ]; then echo 'usage: kb_read <path from kb_search>' >&2; exit 2; fi
+curl -sS -m 120 --retry 4 --retry-connrefused --retry-delay 2 --get --data-urlencode "path=$1" http://kb.internal:8777/read

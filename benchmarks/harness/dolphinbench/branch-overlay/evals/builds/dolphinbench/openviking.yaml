@@ -1,0 +1,37 @@
+name: openviking
+benchmark: dolphinbench
+system: openviking
+description: >
+  DolphinBench's generic-memory arm: each persona's history as one OpenViking collection,
+  viking://resources/dolphinbench-<persona>, made from exactly the files the `files` arm reads (history_files: one
+  markdown file per month, each message under its date and id; openviking-sources.tsv lists the 162 files with their
+  sha256). OpenViking split each month into passages, wrote an LLM summary of every passage, file and folder, and
+  searches by their embeddings; indexing the files again gives another index, so another build.
+openviking:
+  version: 0.4.23
+  collections: {alex: 58, morgan: 45, riley: 59}   # viking://resources/dolphinbench-<persona>: one entry per month file
+  embedding: {provider: openai, model: openai/text-embedding-3-small, api_base: "https://openrouter.ai/api/v1",
+              dimension: 1536}
+  # Summaries at build time, answered by `claude -p --model claude-haiku-5-5` on the Claude Code subscription through
+  # evals/claude_shim.py under this OpenRouter model name; `find` calls no model.
+  vlm: {provider: litellm, model: openrouter/anthropic/claude-haiku-5.5}
+workspace_archive:
+  url: ${EVALS_DURABLE_URL}/dolphinbench/openviking/ws-5683bb36.tar.gz   # upload pending
+  sha256: 5683bb36fb81c8e488ba3a9a71b592bd03531df9eee4c5962dd6d15c0452c7b7
+  bytes: 28555500
+sources:
+  history: {manifest: evals/builds/dolphinbench/openviking-sources.tsv}
+cost:   # making the index, once; restoring it calls no model
+  model_calls:
+    - {model: openai/text-embedding-3-small, via: openrouter, calls: 2316, tokens_in: 2139595, usd: 0.0428}
+  subscription:   # billed to the Claude Code subscription, not OpenRouter: Claude Code's API-equivalent figures
+    - {model: anthropic/claude-haiku-5.5, via: claude -p (evals/claude_shim.py), calls: 1931, tokens_in: 5922134,
+       tokens_out: 3148162, usd_api_equivalent: 2.932}
+  billed_usd: 0.0428
+  earlier_attempt: {shim_calls: 373, usd_api_equivalent: 0.47, openrouter_usd: 0.008,
+                    note: "stopped by a session restart and deleted; logs in ov-work/dolphinbench-attempts/"}
+made_with: >
+  2026-11-04 on the laptop: evals/builds/dolphinbench/openviking_ingest.py (the files arm's month files, one
+  `ov add-resource` per persona into its own collection, every queue row drained, one entry per month file checked),
+  openviking-server 0.4.23 with the VLM answered through evals/claude_shim.py on port 18730 and embeddings through the
+  meter to OpenRouter; 1,847 s.

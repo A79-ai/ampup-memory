@@ -1,0 +1,17 @@
+name: sonnet-climb-r2-practice
+kind: goal_specific
+description: >
+  Practice runs only, never scored: Sonnet 5.5's own advice climb, round 2 on the train split. The aip arm plus
+  advice memstore learned (Claude Opus 5.5) pooled from v0's 60 aip runs, its notes routed to the train tests
+  (climb.py route --practice, Claude Haiku 5.5), served before the first turn, to give the next round more runs.
+  As Haiku's climb-r2-practice, with Sonnet's runs.
+build: {kind: goal, benchmark: dolphinbench, id: 69e797f228, goal: dolphinbench}
+serve:
+  tools: [get_advice, search_memory, get_episode]
+  prefetch: [get_advice, search_memory]
+  env: {MEMSTORE_ADVICE_ROUTE: openrouter}
+  notes: results/dolphinbench/sonnet-climb-r2-practice/advice/served
+  notes_sha256: 5ccd5822e812b3fb3bdc71af9e159e2485bd3b2641acd6b9f7257df6d5fd2ebb
+  instructions: >-
+    What {name} told you in earlier conversations is in your memory: the memstore tools. Search it whenever the
+    request may depend on something {name} said before.

@@ -1,0 +1,25 @@
+name: memstore
+benchmark: tau2-banking
+system: memstore
+description: >
+  τ²-bench banking's memstore arm: the 698 Rho-Bank documents, one episode each, in team `taubank` of a
+  workspace. KB_search asks memstore for passages and keeps the top 10 distinct documents. No facts.
+workspace: tau2_banking
+# A `serve --local` store (evals/builds/memstore.py), made on the laptop at ${AMPUP_BENCH_HOME}/stores/<id> and
+# served from a copy at the same path on each VM; `workspace` names nothing in it.
+store: local
+memstore:
+  env: {MEMSTORE_EMBED: local}   # bge-small-en-v1.5, as the recorded run embedded
+loads:
+  - prepare: tau2-kb
+    documents: data/tau2-banking-knowledge/documents
+    script: suites/tau-banking-97-memstore/adapters/kb_to_episodes.py
+recorded: tau-banking-97-memstore/sol61_memstore, memstore 702bc48, 2026-10-14
+replay:
+  - arm: memstore
+    scope: team:taubank
+    kind: tau2-kb-search
+    traces: suites/tau-banking-97-memstore/traces/sol61_memstore
+    limit: 20    # passages asked for; the top 10 distinct documents are kept
+    top_k: 10
+    ranking: {recency: false, diverse: false}   # memstore 702bc48 ranked by match alone

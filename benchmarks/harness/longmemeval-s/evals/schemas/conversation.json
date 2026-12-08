@@ -1,0 +1,19 @@
+{
+  "name": "conversation",
+  "version": 1,
+  "description": "Memory of one user's conversations with an assistant (LongMemEval-S: about 50 sessions per question): what the user said about themselves, preferred, did and changed, and what the assistant said, each with its session's date.",
+  "mode": "open",
+  "default_type": "subject",
+  "types": {
+    "subject": {
+      "description": "Whom or what a fact is about: the user, or a person, place or thing they talk about.",
+      "predicates": {
+        "user_fact": {"type": "text", "card": "many"},
+        "preference": {"type": "text", "card": "many"},
+        "event": {"type": "text", "card": "many", "description": "Something that happened, with its date"},
+        "assistant_said": {"type": "text", "card": "many"},
+        "update": {"type": "text", "card": "many", "description": "A change to something said before"}
+      }
+    }
+  }
+}

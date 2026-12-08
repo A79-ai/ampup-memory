@@ -1,0 +1,39 @@
+name: openviking
+benchmark: swe-context-bench
+system: openviking
+read_by: [swe-context-bench-full]
+description: >
+  SWE-ContextBench's generic memory: the same 1,006 historical cases as the memstore arms (each historical issue and
+  the recorded Codex attempt's final summary, unverified), one OpenViking collection with a folder per repository, so
+  a search can be kept to the task's. OpenViking writes an LLM summary of every case and folder and searches by their
+  embeddings; the gateway reads a found case in full. The build is that workspace, archived with its sha256;
+  ingesting again would be another index, so another build. No historical id is a target.
+openviking:
+  version: 0.4.23
+  collection: viking://resources/swe-context-cases   # <repo slug>/<case id>.md (evals/builds/sources.swe_case_text)
+  documents: 1006
+  repositories: 53
+  # Queries are embedded as the index was, through OpenRouter: the serve config names exactly this provider and
+  # model, so OpenViking's embedding-metadata check passes without an override.
+  embedding: {provider: openai, model: openai/text-embedding-3-small, api_base: "https://openrouter.ai/api/v1",
+              dimension: 1536}
+  vlm: {provider: litellm, model: openrouter/anthropic/claude-haiku-5.5}   # summaries at build time; `find` calls none
+workspace_archive:
+  url: ${EVALS_DURABLE_URL}/swe-context-bench/openviking/ws-d675f588.tar.gz
+  sha256: d675f5887950ffac98887fb1a7c4557caba146c027c5a134d57cb9b1aa068580
+sources:
+  cases: {manifest: results/swe-context-history/full-v5/experiences.jsonl}   # 1,006 cases, Codex/GPT-6 Luna, ungraded
+cost:   # making the index, once; restoring it calls no model
+  model_calls:
+    - {model: anthropic/claude-haiku-5.5, via: openrouter, calls: 2209, tokens_in: 3468585, tokens_out: 1963739,
+       usd: 1.3287}                                  # OpenRouter's charge, call by call (tools/meter.py)
+    - {model: openai/text-embedding-3-small, via: openrouter, calls: 3325, tokens_in: 1484372, usd_per_m_in: 0.02}
+  usd: 1.36   # the summaries' charge plus the embeddings at list price ($0.03)
+  attempts: 0.35   # an earlier attempt that stopped part way (the CLI timed out; its folder was deleted), not in the index
+made_with: >
+  2026-10-20 on the laptop, in 401 s: evals/builds/swe-context-bench/openviking_ingest.py --out
+  ${AMPUP_BENCH_HOME}/swe/openviking/full (openviking-server 0.4.23 on a fresh workspace with the embedding and vlm
+  above, key OPENROUTER_API_KEY alone; each case written as <repo slug>/<case id>.md; `ov add-resource --include '*.md'
+  --wait`; the queue empty three times in a row; every repository folder checked to hold one entry per case), then
+  the server stopped and `ws/` archived. OpenViking's usage audit: Haiku 5.5 2,209 calls, 3,468,585 in and 1,963,739
+  out; text-embedding-3-small 3,325 calls, 1,484,372 tokens.

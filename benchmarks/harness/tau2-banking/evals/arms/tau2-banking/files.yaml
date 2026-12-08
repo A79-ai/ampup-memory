@@ -1,0 +1,6 @@
+name: files
+kind: retrieval
+description: The documents as a folder of files, read with a read-only shell.
+tau2: {retrieval_config: terminal_use}
+build: null
+recorded: tau-banking-97-docs-folder/sol61_folder (model sol61-high)

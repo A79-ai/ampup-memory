@@ -1,0 +1,14 @@
+--- a/src/tau2/utils/llm_utils.py
++++ b/src/tau2/utils/llm_utils.py
+@@ -120,6 +120,11 @@
+     """
+     Get the cost of the response from the litellm completion.
+     """
++    # What OpenRouter charged, when the request asked for usage accounting ({"usage": {"include": true}}): exact,
++    # cache discounts included, and known for models litellm's price list hasn't mapped yet.
++    charged = (getattr(response, "_hidden_params", None) or {}).get("response_cost")
++    if charged:
++        return float(charged)
+     response.model = _parse_ft_model_name(
+         response.model
+     )  # FIXME: Check Litellm, passing the model to completion_cost doesn't work.

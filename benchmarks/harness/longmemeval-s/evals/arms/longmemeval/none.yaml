@@ -1,0 +1,5 @@
+name: none
+kind: none
+description: Every session of the question's history in context, in date order (lme.py `full`).
+build: null
+recorded: "76.9% on test with gpt-5.6-luna (an earlier internal harness, lme.py full; per-question answers not published)"

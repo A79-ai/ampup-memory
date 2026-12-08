@@ -1,0 +1,34 @@
+name: longmemeval-test1
+description: >
+  LongMemEval-S: questions about a user's past conversations (about 48 sessions, 115k tokens each), on the 399
+  sealed test questions. Every arm has the same answerer, prompt and official judge; only the memory differs.
+adapter: longmemeval   # evals/adapters/longmemeval
+arms: longmemeval-test1   # evals/arms/longmemeval-test1: test-1's four arms
+dataset:
+  path: data/longmemeval/longmemeval_s_cleaned.json   # not committed: `python3 -m evals.adapters.longmemeval fetch`
+  url: https://huggingface.co/datasets/xiaowu0162/longmemeval-cleaned/resolve/main/longmemeval_s_cleaned.json
+  sha256: d6f21ea9d60a0d56f34a05b609c79c88a451d2ae03597821ea3d5a9678c3a442
+tasks:
+  # the earlier internal harness lme.py's split, made again from the dataset (`... longmemeval split --check`)
+  ids: data/longmemeval/test.txt
+  splits:
+    pilot: data/longmemeval/pilot.txt
+    dev: data/longmemeval/dev.txt
+    test: data/longmemeval/test.txt
+    smoke: [0ddfec37, 0ddfec37_abs]   # two pilot questions that share three sessions
+  sealed: {split: test, n: 399, sha256: 62188555edcc41e10c01426fd7e13d2d8b61b6da4fa90760588eb51cc50ba7bb}
+sources: each question's own sessions (data/longmemeval/), one memstore team scope per question
+unit: task
+metrics: {primary: correct, also: [context_tokens]}
+baseline: none        # the full history in context
+# test-1 (results/longmemeval/test-1) as it ran, at a commit kept only on the archive ref the manifest names: the
+# adapter judged each answer in the run with LongMemEval's official judge, GPT-4o through OpenRouter. This harness
+# judges after the run, so the as-run judge is a second step on the same rows:
+#   python3 -m evals.adapters.longmemeval.gpt4o_judge longmemeval-test1 <session>
+# (evals/adapters/longmemeval/gpt4o_judge.py: the same prompt, model, 10-token limit and "yes" reading as the as-run
+# adapter, evals/adapters/longmemeval/asrun_test1.py). `python -m evals judge longmemeval-test1 --session S` would
+# judge through Codex instead (`model` below), which is not how test-1 was graded.
+judge: {kind: official LongMemEval prompt (get_anscheck_prompt), model: gpt-6.1-sol, via: codex, reasoning_effort: high,
+        official_model: gpt-4o-2024-08-06, as_run: {model: openai/gpt-4o-2024-08-06, via: openrouter, max_tokens: 10},
+        passes: 1}
+retry: {on: infra, max_attempts: 3, rejudge: never}

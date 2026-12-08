@@ -1,0 +1,63 @@
+{
+ "name": "locomo",
+ "version": 3,
+ "description": "Remember two friends across about 30 chat sessions, read one message at a time: what each of them said, did, made, planned, liked and felt, with when it happened, so any later question about either of them can be answered.",
+ "default_type": "topic",
+ "types": {
+  "topic": {
+   "description": "The specific person or thing a fact is about, in 1-4 words, with the same name for the same thing in every session: Caroline, Melanie, Melanie's kids, the charity race, Caroline's painting.",
+   "predicates": {
+    "person_fact": {
+     "type": "text",
+     "card": "many",
+     "description": "A fact about one of the two people: identity, work, education, family, pets, possessions, places, health, relationships; with its specifics"
+    },
+    "preference": {
+     "type": "text",
+     "card": "many",
+     "description": "What a person likes, dislikes, values, hopes for, or their habits, hobbies and opinions"
+    },
+    "event": {
+     "type": "text",
+     "card": "many",
+     "description": "Something a person did, attended, made, bought, read, visited or experienced, with the absolute date (or month/year) it happened"
+    },
+    "plan": {
+     "type": "text",
+     "card": "many",
+     "description": "Something a person plans, intends or is about to do, with the absolute date if given"
+    },
+    "shared": {
+     "type": "text",
+     "card": "many",
+     "description": "What a photo or object a person shared shows, and what it was about"
+    },
+    "update": {
+     "type": "text",
+     "card": "many",
+     "description": "Something that changed from before: the new state and, if stated, the old one"
+    }
+   }
+  }
+ },
+ "guidance": [
+  "Each episode is one new message, with earlier messages of the same session above it as context. Record facts only from the New message; use the earlier lines just to resolve who 'she', 'it', 'that' or 'there' refers to. Never re-record a fact that only the earlier lines state.",
+  "Facts about BOTH speakers, each attributed to the right person by name.",
+  "Only claims the session states outright. No guesses.",
+  "Be exhaustive: a later question may ask about any one detail of this message, so record every detail, not a summary. A message can hold 0-10 facts.",
+  "Record every personal detail mentioned in passing, even inside a reply about something else: names of people, pets, books, songs, places, colours, counts, how long something has lasted.",
+  "When someone lists things (activities, items, books, places, reasons), write one fact per item with its specifics; never only a summary of the list.",
+  "Turn relative dates ('yesterday', 'last week', 'last year', 'next month') into absolute ones using the session's date, and say which; keep durations ('for 4 years') as said, too.",
+  "Keep the exact specifics: names, titles, numbers, quantities, places, colors and dates.",
+  "Keep the session date on every fact; questions ask when, in which order and how long ago."
+ ],
+ "extract": {
+  "sources": {
+   "prefixes": [
+    "locomo:"
+   ]
+  },
+  "style": "statements",
+  "facts_per_episode": 120
+ }
+}

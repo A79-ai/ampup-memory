@@ -1,0 +1,58 @@
+name: openviking-learned
+benchmark: tau2-banking
+system: openviking
+description: >
+  τ²-bench banking's generic memory with the practice runs AmpUp learned from: the pinned OpenViking workspace
+  (tau2-banking/openviking: the 698 documents in viking://resources/tau-banking-kb-or, never ingested again) plus
+  three fold accounts, each trained with OpenViking's own training framework on exactly the runs AmpUp's same-fold
+  store recorded (evals/builds/openviking_learned_tau2_lme.py). The build is that workspace, archived with its sha256. The
+  arm `openviking-learned` doesn't search it: each task's experiences are rendered from it once (`render tau2`) into
+  learned/served/, pinned, beside `openviking`'s own build.
+openviking:
+  version: 0.4.23
+  collection: viking://resources/tau-banking-kb-or   # the documents, in account `default`, as tau2-banking/openviking
+  documents: 698
+  embedding: {provider: openai, model: openai/text-embedding-3-small, api_base: "https://openrouter.ai/api/v1",
+              dimension: 1536}
+  vlm: {provider: litellm, model: openrouter/anthropic/claude-haiku-5.5}   # training's model; `find` calls none
+base: {build: tau2-banking/openviking, id: 41fdc5027837abd2,
+       archive: 1f009921b9602c84670e817365e9734ad1c1cd79cfb99eadd8e991e118a636d8}
+sources:
+  # the records AmpUp's recorder posted, made again by advice_runs.py and checked against the sha256s it logged
+  runs: {manifest: evals/advice/tau2-banking/ampup-goal-1/runs}
+  recorder: {manifest: evals/advice/tau2-banking/ampup-goal-1/advice_runs.py}
+  folds: {manifest: evals/splits/tau2-banking/folds.json}
+learned:   # what training left in the workspace (evals/builds/tau2-banking/learned/: each experience as exported, commits)
+  rollouts: 1184
+  accounts:
+    1: {account: tau2-fold1, user: tau2, uri: "viking://user/tau2/memories/experiences", experiences: 151,
+        trained_on: evals/advice/tau2-banking/ampup-goal-1/runs/fold1.jsonl}
+    2: {account: tau2-fold2, user: tau2, uri: "viking://user/tau2/memories/experiences", experiences: 134,
+        trained_on: evals/advice/tau2-banking/ampup-goal-1/runs/fold2.jsonl}
+    3: {account: tau2-fold3, user: tau2, uri: "viking://user/tau2/memories/experiences", experiences: 117,
+        trained_on: evals/advice/tau2-banking/ampup-goal-1/runs/fold3.jsonl}
+workspace_archive:
+  url: ${EVALS_DURABLE_URL}/tau2-banking/openviking-learned/ws-15e45bf2.tar.gz
+  sha256: 15e45bf2ee54cd81ed6f69d10e329d233f1c1242896cf6444051faf337236b87
+cost:   # training, once (every call metered through a pass-through to OpenRouter: its charge per reply); the
+        # documents are the base build's, never paid for again; restoring calls no model
+  model_calls:
+    - {model: anthropic/claude-haiku-5.5, via: openrouter, calls: 7081, tokens_in: 118513659, tokens_out: 18283402,
+       usd_per_m: {in: 0.10, out: 0.50}, usd: 20.9931}
+    - {model: openai/text-embedding-3-small, via: openrouter, calls: 9600, tokens_in: 6738713, usd_per_m_in: 0.02,
+       usd: 0.1348}
+  usd: 21.13
+  usd_basis: OpenRouter's charge, metered per call (learned/usage.jsonl)
+made_with: >
+  2026-10-21 on the laptop (11:50-15:28 PDT, then the last 3 rollouts 17:30-17:42): the base build's workspace
+  restored (sha256 1f009921…) and copied, then `python3 -m evals.builds.openviking_learned_tau2_lme train tau2 --ws <copy>
+  --dir <dir> --concurrency 8 --chunk 32 --retries 3 --cap-usd 38 --spend`: openviking-server 0.4.23
+  (server.agent_evolution.enabled, Claude Haiku 5.5 and text-embedding-3-small through the meter), and
+  evals/builds/openviking_train_tau2_lme.py under OpenViking's own Python committing each fold's rollouts with OpenViking's
+  SessionCommitPolicyTrainer into its account (tau2-fold1..3, user tau2), the three folds at once. OpenViking merges
+  an account's experiences one flush at a time, so it took 3 h 39 min. About a quarter of commit attempts failed when
+  OpenViking's experience merge couldn't parse Haiku's reply ("create requires complete memory fields; missing:
+  supersedes"), failing the whole flush; they were retried with fresh session ids (so some trajectories are there
+  more than once; only experiences are served), and 3 that failed 3 retries committed on a resumed run. `ov wait`
+  drained the queues. Then `finish tau2`: the workspace archived as training left it (sorted entries, owner 0,
+  temp/upload left out: 96,880,783 bytes), served read-only, its experiences exported to learned/tau2-fold<k>/.

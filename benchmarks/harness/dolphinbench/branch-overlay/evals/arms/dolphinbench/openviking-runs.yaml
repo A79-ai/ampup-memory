@@ -1,0 +1,16 @@
+name: openviking-runs
+kind: goal_blind   # generic memory, as `openviking`
+description: >
+  Generic memory given the graded practice runs: `openviking`'s search over the persona's history, together with the
+  same graded practice runs memstore learned its advice from, one document each, summarised by Opus 5.5 (build
+  dolphinbench/openviking-runs). search_memory searches both, merged by OpenViking's score; nothing is put in the prompt.
+build: {kind: openviking, spec: dolphinbench/openviking-runs}
+serve:
+  tools: [search_memory, read_memory]
+  runs: true
+  instructions: >-
+    Your earlier conversations with {name} are in your memory: the openviking tools. It holds their messages as one
+    markdown file per month, each message under its date, and records of earlier requests from {name} you handled,
+    each with what you did and whether it was graded right. Search it with search_memory whenever the request may
+    depend on something {name} said before or on how a similar request went, and read what you find with read_memory.
+    The memory is read-only: do the request with the app tools.

@@ -1,0 +1,98 @@
+name: tau2-banking
+description: >
+  τ²-bench banking_knowledge: a simulated customer asks a bank's agent for help; the agent answers
+  from 698 Rho-Bank documents and acts through the bank's tools. Graded by the final database state
+  and the expected actions, and for task_102 a natural-language assertion judged after the run.
+adapter: tau2
+tasks:
+  dir: data/tau2-banking-knowledge/tasks
+  glob: "task_*.json"
+  splits:
+    mini: evals/splits/tau2-banking/mini.txt   # 74 tasks oracle agents pass (evals/minis.py)
+    smoke: [task_001, task_002, task_003]
+    smoke-folds: [task_004, task_001, task_018]   # one mini task per document fold (a per-fold arm's smoke)
+    smoke-full: [task_004, task_001, task_018, task_010]   # smoke-folds and a task outside the mini (fold 1): the full run's arms
+    # the 6 mini tasks whose ampup-nogoal advice the router repair changed (evals/advice/tau2-banking/ampup-nogoal-1/
+    # changed.json): rerun in 2026-10-21-mini-tau2-apples-repair
+    router-repair: [task_016, task_033, task_040, task_041, task_057, task_098]
+    # the computation-tool arms' smoke: a cash-back task (task_026, whose 255 x 4% the tool floors to 10.19), a fee
+    # task, an interest task, and a task with no arithmetic (evals/tests/test_tau2_compute_tools.py)
+    smoke-compute: [task_026, task_072, task_093, task_004]
+    # the 17 mini tasks whose expected actions carry interest, fee or cash-back amounts: cash-back disputes and reward
+    # updates (submit_cash_back_dispute_0589, update_transaction_rewards_3847), fee credits
+    # (apply_checking_account_credit_5829), interest credits and reports (apply_savings_account_credit_6831,
+    # submit_interest_discrepancy_report_7294)
+    arithmetic: [task_017, task_018, task_019, task_020, task_021, task_022, task_026, task_027, task_028, task_029,
+                 task_072, task_073, task_074, task_093, task_094, task_095, task_096]
+    # the 14 of them the two-tool arm's tools cover: cash-back disputes and reward updates (task_017-022, 026-029) and
+    # interest credits and reports (task_093-096); the fee tasks (task_072-074) are left out with compute_fee_correction
+    cashback-interest: [task_017, task_018, task_019, task_020, task_021, task_022, task_026, task_027, task_028,
+                        task_029, task_093, task_094, task_095, task_096]
+  sealed: {split: all, n: 97, sha256: a7caa78199fd9386c47ab06075e1281558210c5f4d30f474086a51da0184464d}
+sources: data/tau2-banking-knowledge/documents   # the 698 documents every memory is built from
+unit: task
+metrics: {primary: pass, also: [kb_searches, required_doc_recall]}
+baseline: files       # runs in every session: the agent with all 698 documents as files and no memory
+# `evals run --size`: mini by default, full for numbers the paper reports (evals/MINI.md)
+sizes:
+  mini: {split: mini, runs: 2}     # 74 tasks oracle agents pass at least 10% of the time, twice; MDE about 11 points
+  full: {split: all, runs: 3}      # MDE about 7.5 points
+remote:            # mini and full runs on spot VMs (evals/vms.yaml, evals/remote.py)
+  pool: tau2
+  mini: {vms: 10, workers: 24}     # 74 tasks over 10 VMs: about 18 minutes for 3 arms (2026-10-20)
+  full: {vms: 12, workers: 24}
+harness:
+  path: taubench      # tau2-bench checkout, relative to the repo root
+  domain: banking_knowledge
+  patches: [suites/tau-banking-10/adapters/tau2-bench-action-args-json.patch,
+            # cost = what OpenRouter charged (litellm's response_cost), not litellm's price list, which prices
+            # models it hasn't mapped (Claude Haiku 5.5, GPT-5.2) at $0
+            suites/tau-banking-10/adapters/tau2-bench-openrouter-cost.patch,
+            # every embedding and reranking call through OpenRouter: the openai_embeddings* configs and alltools
+            # (tau2's default) embed with OpenAI's model there, and the 'openai' embedder is off without an override
+            suites/tau-banking-10/adapters/tau2-bench-openrouter-only.patch,
+            # the mem0 arm: mem0 open source, its store made once (evals/builds/tau2-banking/mem0.yaml)
+            suites/tau-banking-10/adapters/tau2-bench-mem0-oss.patch]
+  # Retries inside tau2 (evals/infra.py). A failed model call is retried by litellm at once, then 1, 2, 4, 8 and 10 s
+  # later (by default it retries three times at once); tau2 then reruns a simulation whose calls still failed,
+  # retry_delay s apart. Neither reads OpenRouter's Retry-After: the runner does, before it retries the task (`retry`).
+  retries: {llm_args: {num_retries: 6, retry_strategy: exponential_backoff_retry}, max_retries: 3, retry_delay: 20}
+  # Prompt caching (evals/adapters/tau2.py cache_args; evals/MINI.md, Cost). An Anthropic agent or customer gets
+  # cache_control breakpoints on the system message and the last message, and every OpenRouter model a
+  # prompt_cache_key per conversation. Checked on OpenRouter (2026-10-20), replaying a recorded files-arm conversation
+  # through tau2's generate: Haiku 5.5 read 89% of its prompt tokens from the cache, at $0.0013 a call against $0.0050
+  # without; the requests differ only by the markers. Rows record it in setup.caching.
+  prompt_caching: true
+customers:
+  # Every customer calls its model through OpenRouter. price: USD per million tokens, OpenRouter's list price
+  # (2026-10-20). tau2 sets litellm's drop_params, which silently drops a reasoning_effort litellm doesn't know the
+  # model takes (GPT-6 Sol's): `allowed_openai_params` sends it (checked on OpenRouter, 2026-10-20: the request
+  # carries it, and the reasoning tokens follow it).
+  standard: {llm: openrouter/openai/gpt-5.2, llm_args: {temperature: 0.0}, price: {in: 1.75, out: 14.0}}   # this repo's runs
+  # The τ-knowledge paper's customer, GPT-5.2 at low effort. `recorded`: its recorded runs (sol61_memstore) called
+  # OpenAI's API directly; the same model at the same effort runs through OpenRouter now.
+  tau-knowledge:
+    llm: openrouter/openai/gpt-5.2
+    llm_args: {reasoning_effort: low, allowed_openai_params: [reasoning_effort]}
+    price: {in: 1.75, out: 14.0}
+    recorded: {llm: gpt-5.2, llm_args: {reasoning_effort: low}, via: OpenAI API (OPENAI_API_KEY)}
+  # GPT-6 Sol at high effort. `recorded`: the _u6sol runs called it through Codex on a ChatGPT sign-in.
+  sol6-high:
+    llm: openrouter/openai/gpt-6-sol
+    llm_args: {reasoning_effort: high, allowed_openai_params: [reasoning_effort]}
+    price: {in: 2.0, out: 10.0}
+    recorded: {llm: codex/gpt-6-sol, llm_args: {reasoning_effort: high}, via: Codex (ChatGPT sign-in)}
+default_customer: standard
+# tau2 checks the database and the actions in the run, with no model. Natural-language assertions (task_102's one) are
+# judged after the run, on the laptop, by tau2's own NL-assertion judge with its one model call made through the Codex
+# CLI (evals/adapters/drivers/tau2_nl_judge.py; `python -m evals judge tau2-banking`, which `remote watch` runs). In the
+# run they're pending, and no judge model is called. The ChatGPT sign-in can't serve tau2's GPT-4.1, so GPT-6.1 Sol
+# judges: compare arms within a session, not with runs GPT-4.1 judged.
+judge:
+  kind: tau2 database and action checks; NL assertions by codex after the run
+  model: gpt-6.1-sol
+  via: codex
+  reasoning_effort: high
+  regrade: suites/tau-banking-10/regrade_actions.py    # the action-args fix, applied to every task
+budget: {max_steps: null}
+retry: {on: infra, max_attempts: 3, rejudge: never}

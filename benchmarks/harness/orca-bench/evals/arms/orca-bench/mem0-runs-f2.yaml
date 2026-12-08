@@ -1,0 +1,17 @@
+name: mem0-runs-f2
+kind: goal_blind
+description: >
+  mem0's generic memory given the graded practice runs, for fold 2's scored tasks (orca-bench/runs/ampup-goal-1/split/
+  fold2_score.txt; split fold2-score): openviking-runs-f2 with the Mem0 Platform in OpenViking's place. The same
+  inputs (the corpus files of openviking-or's archive, and fold 2's graded practice runs, each the episode
+  Opus 5.5 wrote from its record), which mem0 turns into memories with its own extraction (build orca-bench/mem0-runs);
+  the same gateway routes, port, output layout, kb_search and kb_read, and instruction section. kb_search asks mem0
+  over the corpus's and fold 2's runs' user ids and names the documents its best memories came from; kb_read prints
+  a document. mem0-runs-f1 serves the other fold. Together they are one arm over all 293 tasks.
+build: {kind: mem0, spec: orca-bench/mem0-runs}
+serve:
+  gateway: orca-bench/runs/mem0-runs/kb/kb_proxy_f2.py
+  port: 8766
+  bin: orca-bench/runs/mem0-runs/kb/bin
+  insert: orca-bench/runs/mem0-runs/kb/kb_section.md
+  host: kb.internal:host-gateway

@@ -1,0 +1,35 @@
+name: openviking-or
+benchmark: orca-bench
+system: openviking
+description: >
+  ORCA-bench's generic-memory arm: the 464-file corpus as one OpenViking collection, ingested through
+  OpenRouter, as the τ² one is (tau2-banking/openviking). Same collection name and layout as the recorded
+  openviking-arm-1 store (its gateway fixes the collection); a different index, so a different build.
+openviking:
+  version: 0.4.23
+  collection: viking://resources/orca-otel-corpus
+  embedding: {provider: openai, model: openai/text-embedding-3-small, api_base: "https://openrouter.ai/api/v1",
+              dimension: 1536}
+  vlm: {provider: litellm, model: openrouter/anthropic/claude-haiku-5.5}
+workspace_archive:
+  url: ${EVALS_DURABLE_URL}/orca-bench/openviking-or/ws-20841289.tar.gz
+  sha256: 2084128ff8337dbce9d767edcf864af0815c518ad456dc47c556def32ebd987a
+sources:
+  corpus:
+    kind: orca-corpus
+    manifest: orca-bench/runs/openviking-arm-1/kb/corpus_manifest.tsv
+cost:   # making the index, once (OpenViking's usage audit x OpenRouter's list prices); restoring it calls no model
+  model_calls:
+    - {model: openai/text-embedding-3-small, via: openrouter, tokens_in: 469695, usd_per_m_in: 0.02}
+    - {model: anthropic/claude-haiku-5.5, via: openrouter, tokens_in: 1021442, tokens_out: 564420, usd_per_m: {in: 0.10, out: 0.50}}
+  usd: 0.39   # estimated from tokens at list price; OpenRouter's own charge wasn't recorded
+made_with: >
+  2026-10-20 on the laptop: the corpus from evals/builds/sources.orca_corpus (464 files, checked against the
+  manifest), then `ov add-resource <corpus> --to viking://resources/orca-otel-corpus --wait` on openviking-server
+  0.4.23 with the embedding and vlm above (446 leaves in 254 folders, the recorded store's layout). OpenViking's
+  usage audit: 469,695 embedding tokens; Haiku 5.5 1,021,442 in and 564,420 out.
+replay:
+  - arm: openviking
+    kind: orca-openviking-gateway
+    gateway: orca-bench/runs/openviking-or/kb/kb_proxy.py
+    log: orca-bench/runs/openviking-arm-1/kb/requests.jsonl   # the recorded run's queries; a new index, so a report

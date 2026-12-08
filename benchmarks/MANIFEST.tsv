@@ -1,0 +1,522 @@
+public_path	change from the code as it ran
+harness/alfworld/frozen-ampup/agent-prompt.txt	copied
+harness/alfworld/frozen-ampup/assets.json	copied
+harness/alfworld/frozen-ampup/budget_gateway.py	copied
+harness/alfworld/frozen-ampup/env_worker.py	copied
+harness/alfworld/frozen-ampup/evaluation-v2/agent-prompt.txt	copied
+harness/alfworld/frozen-ampup/evaluation-v2/audit.py	copied
+harness/alfworld/frozen-ampup/evaluation-v2/dispatch.py	copied
+harness/alfworld/frozen-ampup/evaluation-v2/env_worker.py	copied
+harness/alfworld/frozen-ampup/evaluation-v2/prepare.py	pins MEMSTORE_BIN and optional AMPUP_MEMORY_ADVICE_SRC instead of the private engine checkout's build + src/advice.rs
+harness/alfworld/frozen-ampup/evaluation-v2/report.py	copied
+harness/alfworld/frozen-ampup/evaluation-v2/run.py	private engine build + key file next to it -> MEMSTORE_BIN, optional AMPUP_MEMORY_ADVICE_SRC pin, optional OPENROUTER_KEY_FILE
+harness/alfworld/frozen-ampup/learn.py	engine binary: a personal install path -> MEMSTORE_BIN (default ampup-memory on PATH)
+harness/alfworld/frozen-ampup/report.py	copied
+harness/alfworld/frozen-ampup/requirements.lock.txt	copied
+harness/alfworld/frozen-ampup/split-manifest.json	copied
+harness/alfworld/frozen-ampup/test_budget.py	copied
+harness/alfworld/frozen-ampup/train.py	copied
+harness/alfworld/frozen-ampup/verify_memory.py	copied
+harness/alfworld/mem0-runs-claude-p/run.py	paths: REPO/results folders -> ALFWORLD_OUT, ALFWORLD_FROZEN_DIR, ALFWORLD_CHECKED_DIR (image check skipped when unset); manifest.json pin -> ../shared/frozen-splits.json; shared files read from ../shared; evals from harness/common; usage lines rewritten
+harness/alfworld/mem0-runs/mem0_runs_render.py	paths: REPO/results folders -> ALFWORLD_OUT, ALFWORLD_FROZEN_DIR; manifest.json -> ../shared/frozen-splits.json; evals from harness/common; scrub: internal Mem0 user-id prefix -> bench-mem0-
+harness/alfworld/mem0-runs/run.py	paths: REPO/results folders -> ALFWORLD_OUT, ALFWORLD_FROZEN_DIR, ALFWORLD_CHECKED_DIR (image check skipped when unset); manifest.json pin -> ../shared/frozen-splits.json; shared files read from ../shared; evals from harness/common; usage lines rewritten
+harness/alfworld/offline/alfworld_artifact.py	ROOT -> ALFWORLD_ARTIFACT_ROOT (default offline/out); engine checkout -> AMPUP_MEMORY_SRC; source_tree label neutral; evals from harness/common; usage lines
+harness/alfworld/openviking-learned/ov_records.py	reads training-runs.jsonl from ../frozen-ampup or ALFWORLD_TRAINING_RUNS instead of the private evidence archive
+harness/alfworld/openviking-learned/ov_render.py	paths: REPO/results folders -> ALFWORLD_OUT, ALFWORLD_FROZEN_DIR; manifest.json -> ../shared/frozen-splits.json; evals from harness/common
+harness/alfworld/openviking-learned/run.py	paths: REPO/results folders -> ALFWORLD_OUT, ALFWORLD_FROZEN_DIR, ALFWORLD_CHECKED_DIR (image check skipped when unset); manifest.json pin -> ../shared/frozen-splits.json; shared files read from ../shared; evals from harness/common; usage lines rewritten
+harness/alfworld/openviking-runs/ov_runs_render.py	paths: REPO/results folders -> ALFWORLD_OUT, ALFWORLD_FROZEN_DIR; manifest.json -> ../shared/frozen-splits.json; evals from harness/common
+harness/alfworld/openviking-runs/run.py	paths: REPO/results folders -> ALFWORLD_OUT, ALFWORLD_FROZEN_DIR, ALFWORLD_CHECKED_DIR (image check skipped when unset); manifest.json pin -> ../shared/frozen-splits.json; shared files read from ../shared; evals from harness/common; usage lines rewritten
+harness/alfworld/shared/Dockerfile	installs frozen-splits.json at the manifest path, its sha256 replaces manifest.json's; build path rewritten
+harness/alfworld/shared/agent-prompt.txt	copied
+harness/alfworld/shared/assets.json	copied
+harness/alfworld/shared/dispatch.py	copied
+harness/alfworld/shared/env_worker.py	copied
+harness/alfworld/shared/fetch_assets.py	copied
+harness/alfworld/shared/frozen-splits.json	reduced to the game cohorts (public game paths + sha256) and protocol settings; input/binary/provider-call pins dropped
+harness/alfworld/shared/or_proxy.py	copied
+harness/alfworld/shared/requirements.lock.txt	copied
+harness/assemble.sh	new: lays harness/common and benchmark folders into one runnable tree
+harness/common/evals/__init__.py	rewritten: was empty; sets AMPUP_BENCH_HOME, AMPUP_BENCH_CHECKOUTS, CLAUDE_TOKEN_DIR defaults for paths that were fixed folders on internal machines
+harness/common/evals/__main__.py	trimmed to in-scope commands (run, import orca|tau2|crmarena, validate, report, judge, remote, sizes, build, compare, builds); removed code-review/alerts/PRBench/sales/tables/minis/schemas/replay commands; runs default to local
+harness/common/evals/adapters/__init__.py	registry rewritten to the in-scope adapters (incl. SWE practice/history) (loaded from benchmark folders); judge_session trimmed to ORCA, tau2, LongMemEval; ticket link removed; fixed after publishing: Adapter.dry_run, False by default
+harness/common/evals/builds/__init__.py	build specs read with expandvars
+harness/common/evals/builds/mem0.py	durable URL optional
+harness/common/evals/builds/mem0_hosted.py	copied
+harness/common/evals/builds/mem0_ingest.py	copied
+harness/common/evals/builds/memstore.py	binary defaults to ampup-memory on PATH; stores/model cache under $AMPUP_BENCH_HOME; durable gs:// copy optional via EVALS_DURABLE_URL; internal bucket/paths removed
+harness/common/evals/builds/openviking.py	copied
+harness/common/evals/builds/openviking_learned.py	copied
+harness/common/evals/builds/openviking_learned_tau2_lme.py	copied
+harness/common/evals/builds/openviking_runs_ingest.py	copied
+harness/common/evals/builds/openviking_train.py	copied
+harness/common/evals/builds/openviking_train_tau2_lme.py	copied
+harness/common/evals/builds/sources.py	removed three internal-corpus preparers (internal PRs/Slack/meetings); ORCA ACL group renamed to bench
+harness/common/evals/claude_shim.py	comment on the memory-plugin guard reworded (no internal org settings)
+harness/common/evals/climb.py	copied
+harness/common/evals/codex.py	copied
+harness/common/evals/importers/__init__.py	copied
+harness/common/evals/infra.py	copied
+harness/common/evals/keys.py	private engine repo reference reworded
+harness/common/evals/mem0_platform.py	key from MEM0_API_KEY or MEM0_KEY_FILE; user-id prefix from MEM0_USER_PREFIX (default bench-mem0-) instead of the account's prefix
+harness/common/evals/memory.yaml	crmarena-pro corpus note points at the public dataset loader; kept only orca-bench, tau2-banking, crmarena-pro, longmemeval, dolphinbench(-pilot) entries; internal corpora removed
+harness/common/evals/memstore.lock	rewritten: points at the public AmpUp Memory repo, keeps the run's engine commit/date, drops internal image registry paths and per-adapter internal records
+harness/common/evals/models.yaml	removed internal code-review bot models and PRBench/WoW models; token file paths -> ${CLAUDE_TOKEN_DIR}; internal repo names in comments neutralised
+harness/common/evals/or_proxy.py	copied
+harness/common/evals/remote.py	vms.yaml read with expandvars; runs stay local unless --on vm; Linux bundle sha pin optional; docstring
+harness/common/evals/remote/docker_pools.py	copied
+harness/common/evals/report.py	copied
+harness/common/evals/results.py	copied
+harness/common/evals/runner.py	manifest commit key renamed (internal repo name -> HARNESS_KEY); fixed after publishing: tells the adapter it is a dry run (adapter.dry_run) before preflight
+harness/common/evals/schema/result-row.schema.json	$id points at the public repo; benchmark examples trimmed
+harness/common/evals/session.py	internal repo name constant -> HARNESS_KEY = "harness"; comments mentioning internal bot/ticket removed
+harness/common/evals/specs.py	YAML read with os.path.expandvars; internal reviewer-bot check removed; ticket ids removed; SHIM_ADAPTERS trimmed
+harness/common/evals/stats.py	copied
+harness/common/evals/vms.yaml	rewritten as a template: project, region, network, subnet, bucket, service account, image project from EVALS_* env vars; internal pools (swe-history, swe-practice) and internal suite paths removed
+harness/common/evals/workspaces.py	YAML read with expandvars; private engine repo references reworded
+harness/common/paired_bootstrap.py	copied: the one CI method for every published interval (seed 0, 10,000 resamples)
+harness/crmarena-pro/branch-overlay/evals/adapters/crmarena/advice_sql.py	copied
+harness/crmarena-pro/branch-overlay/evals/adapters/crmarena/openviking_arms.py	copied
+harness/crmarena-pro/branch-overlay/evals/builds/crmarena-pro/mem0-runs.yaml	edited: ~/<private repo>-worktrees/ -> ${AMPUP_BENCH_HOME}/; 'GCS upload pending' -> not published; private mem0 user-id prefix -> bench-mem0- (scrub)
+harness/crmarena-pro/branch-overlay/evals/builds/crmarena-pro/openviking.yaml	edited: ~/<private repo>-worktrees/ -> ${AMPUP_BENCH_HOME}/; db -> ${CRM_DB}; 'GCS upload pending' -> not published
+harness/crmarena-pro/branch-overlay/evals/builds/crmarena-pro/openviking_ingest.py	copied
+harness/crmarena-pro/evals/adapters/crmarena/advice_record.py	copied
+harness/crmarena-pro/evals/adapters/crmarena/advice_run.sh	edited: OPENROUTER_API_KEY read from the environment first; CRM_DS/CRM_DB/MEMSTORE_BIN defaults (public eval dir from dataset.py, ampup-memory); `advice_sets held` skipped when the shipped sets.json is there
+harness/crmarena-pro/evals/adapters/crmarena/advice_sets.py	edited: `held` exits with a pointer to the shipped sets.json when split.json (not public) is missing
+harness/crmarena-pro/evals/adapters/crmarena/advice_sql.py	copied
+harness/crmarena-pro/evals/adapters/crmarena/dataset.py	new: fetches the public tasks (HF Salesforce/CRMArenaPro@8c055f5b tasks_b2b.json) and B2B SQLite (CRMArena GitHub @521c1262 local_data/crmarenapro_b2b_data.db) into the eval dir the scripts read; replaces the internal dataset crmarena@20261013-v1
+harness/crmarena-pro/evals/importers/crmarena.py	copied
+harness/crmarena-pro/evals/schemas/crmarena.json	copied
+harness/crmarena-pro/evals/schemas/extract/crmarena-pro.json	copied
+harness/crmarena-pro/results/crmarena-pro/advice-haiku-held/raw/build.txt	copied
+harness/crmarena-pro/results/crmarena-pro/advice-haiku-held/raw/s20.json	copied
+harness/crmarena-pro/results/crmarena-pro/advice-haiku-held/raw/s50.json	copied
+harness/crmarena-pro/results/crmarena-pro/advice-haiku-held/raw/sets.json	copied
+harness/crmarena-pro/results/crmarena-pro/advice-haiku-s20/raw/build.txt	copied
+harness/crmarena-pro/results/crmarena-pro/advice-haiku-s20/raw/sets.json	copied
+harness/crmarena-pro/results/crmarena-pro/advice-haiku-s50/raw/build.txt	copied
+harness/crmarena-pro/results/crmarena-pro/advice-haiku-s50/raw/sets.json	copied
+harness/crmarena-pro/results/crmarena-pro/sonnet-sub-advice-held/compare.py	copied
+harness/crmarena-pro/results/crmarena-pro/sonnet-sub-advice-held/raw/build.txt	copied
+harness/crmarena-pro/results/crmarena-pro/sonnet-sub-advice-held/raw/run_advice.sh	edited: eval dir and DB from CRM_DS/CRM_DB; tasks_b2b.json read from $CRM_DS (was a hard-coded staff home path); MEMSTORE_BIN comment names ampup-memory
+harness/crmarena-pro/results/crmarena-pro/sonnet-sub-advice-held/raw/run_learn.sh	edited: eval dir and DB from CRM_DS/CRM_DB (were a staff home path's ~/data/crmarena/eval)
+harness/crmarena-pro/results/crmarena-pro/sonnet-sub-advice-held/raw/sets.json	copied
+harness/dolphinbench/branch-overlay/evals/adapters/dolphinbench/__init__.py	merged: this folder's main version (with its edits) plus the branch's own diff (merge-base..branch: ov_memory gateway arms, OV_ADVICE_LEAD, memory_calls)
+harness/dolphinbench/branch-overlay/evals/adapters/dolphinbench/ov_memory.py	copied
+harness/dolphinbench/branch-overlay/evals/arms/dolphinbench/mem0-runs.yaml	copied
+harness/dolphinbench/branch-overlay/evals/arms/dolphinbench/openviking-runs.yaml	copied
+harness/dolphinbench/branch-overlay/evals/arms/dolphinbench/openviking.yaml	copied
+harness/dolphinbench/branch-overlay/evals/benchmarks/dolphinbench.yaml	merged: main version plus the branch's ov-smoke split and judge via: codex
+harness/dolphinbench/branch-overlay/evals/builds/__init__.py	merged: public common copy; mem0-platform specs with mem0_platform.dir (the branch format) go to builds/mem0_platform.py, others to common's mem0_hosted
+harness/dolphinbench/branch-overlay/evals/builds/dolphinbench/mem0-runs.yaml	edited: mem0_platform.dir and records.file under ${AMPUP_BENCH_HOME} (were ../mem0-work, ../ov-work beside the private checkout); private mem0 user-id prefix -> bench-mem0- (scrub)
+harness/dolphinbench/branch-overlay/evals/builds/dolphinbench/openviking-runs.yaml	scrubbed: global rules (EVALS_DURABLE_URL / bench-mem0- / group placeholders)
+harness/dolphinbench/branch-overlay/evals/builds/dolphinbench/openviking-sources.tsv	copied
+harness/dolphinbench/branch-overlay/evals/builds/dolphinbench/openviking.yaml	scrubbed: global rules (EVALS_DURABLE_URL / bench-mem0- / group placeholders)
+harness/dolphinbench/branch-overlay/evals/builds/dolphinbench/openviking_ingest.py	copied
+harness/dolphinbench/branch-overlay/evals/builds/mem0_platform.py	copied
+harness/dolphinbench/branch-overlay/evals/builds/openviking.py	merged: public common copy plus the branch diff (embed_via)
+harness/dolphinbench/branch-overlay/evals/builds/openviking_learned.py	merged: public common copy plus the branch diff (dolphinbench users/records)
+harness/dolphinbench/branch-overlay/evals/keys.py	merged: public common copy plus the branch diff (mem0-platform kind)
+harness/dolphinbench/branch-overlay/evals/models.yaml	merged: public common copy plus the branch's haiku55-claude-code-sub model
+harness/dolphinbench/branch-overlay/evals/specs.py	merged: public common/evals/specs.py plus the branch hunks by hand (Claude Code subscription harness for dolphinbench; build kind mem0-platform and its pin detail)
+harness/dolphinbench/branch-overlay/evals/splits/dolphinbench/ov-smoke.txt	copied
+harness/dolphinbench/evals/adapters/dolphinbench/__init__.py	edited: binary lookup MEMSTORE_BIN, then ampup-memory, then memstore; isolation regex names this checkout's path instead of the private repo name; two comments point at the public ampup-memory repo
+harness/dolphinbench/evals/adapters/dolphinbench/__main__.py	copied
+harness/dolphinbench/evals/adapters/dolphinbench/advice.py	edited: binary lookup MEMSTORE_BIN, then ampup-memory, then memstore
+harness/dolphinbench/evals/adapters/dolphinbench/claude.py	copied
+harness/dolphinbench/evals/adapters/dolphinbench/climb.py	copied
+harness/dolphinbench/evals/adapters/dolphinbench/codex.py	copied
+harness/dolphinbench/evals/adapters/dolphinbench/db_helper.py	copied
+harness/dolphinbench/evals/adapters/dolphinbench/judge_shim.py	copied
+harness/dolphinbench/evals/adapters/dolphinbench/lean.py	copied
+harness/dolphinbench/evals/arms/dolphinbench/aip.yaml	copied
+harness/dolphinbench/evals/arms/dolphinbench/climb-r2-practice.yaml	copied
+harness/dolphinbench/evals/arms/dolphinbench/climb-r2.yaml	copied
+harness/dolphinbench/evals/arms/dolphinbench/climb-r3-practice.yaml	copied
+harness/dolphinbench/evals/arms/dolphinbench/climb-r3.yaml	copied
+harness/dolphinbench/evals/arms/dolphinbench/climb-r4-notes-test-main.yaml	copied
+harness/dolphinbench/evals/arms/dolphinbench/climb-r4-rest.yaml	copied
+harness/dolphinbench/evals/arms/dolphinbench/climb-r4-test.yaml	copied
+harness/dolphinbench/evals/arms/dolphinbench/climb-r4.yaml	copied
+harness/dolphinbench/evals/arms/dolphinbench/files.yaml	copied
+harness/dolphinbench/evals/arms/dolphinbench/memstore.yaml	copied
+harness/dolphinbench/evals/arms/dolphinbench/sonnet-climb-r2-practice.yaml	copied
+harness/dolphinbench/evals/arms/dolphinbench/sonnet-climb-r3-practice.yaml	copied
+harness/dolphinbench/evals/arms/dolphinbench/sonnet-climb-r4-notes-test-main.yaml	copied
+harness/dolphinbench/evals/benchmarks/dolphinbench.yaml	copied
+harness/dolphinbench/evals/goals/dolphinbench.json	copied
+harness/dolphinbench/evals/splits/dolphinbench/all.txt	copied
+harness/dolphinbench/evals/splits/dolphinbench/climb-folds.json	copied
+harness/dolphinbench/evals/splits/dolphinbench/climb-smoke.txt	copied
+harness/dolphinbench/evals/splits/dolphinbench/climb-test-check.txt	copied
+harness/dolphinbench/evals/splits/dolphinbench/climb-test-notes-rest.txt	copied
+harness/dolphinbench/evals/splits/dolphinbench/climb-test-rest.txt	copied
+harness/dolphinbench/evals/splits/dolphinbench/climb-test.txt	copied
+harness/dolphinbench/evals/splits/dolphinbench/climb-train.txt	copied
+harness/dolphinbench/evals/splits/dolphinbench/climb-val.txt	copied
+harness/dolphinbench/evals/splits/dolphinbench/climb.json	copied
+harness/dolphinbench/evals/splits/dolphinbench/folds.json	copied
+harness/dolphinbench/evals/splits/dolphinbench/mini-climb-heldout.txt	copied
+harness/dolphinbench/evals/splits/dolphinbench/mini.txt	copied
+harness/dolphinbench/evals/splits/dolphinbench/smoke.txt	copied
+harness/dolphinbench/results/dolphinbench/opus-test-480/compare.py	copied
+harness/dolphinbench/results/dolphinbench/sonnet-climb-test-480/compare.py	copied
+harness/dolphinbench/results/dolphinbench/sonnet-climb-test-480/learning_cost.py	copied
+harness/locomo/goals/locomo-v1.json	copied
+harness/locomo/goals/locomo-v2.json	copied
+harness/locomo/goals/locomo-v3-turns.json	copied
+harness/locomo/runs/2026-11-24-mem0-harness-opus/README.md	run notes: header added, internal identifiers removed, links fixed
+harness/locomo/runs/2026-12-01-mem0-oss-opus/README.md	run notes: header added, internal identifiers removed, links fixed
+harness/locomo/runs/2026-12-01-memstore-v2-rebuilt/README.md	run notes: header added, internal identifiers removed, links fixed
+harness/locomo/runs/2026-12-02-memstore-turns/README.md	run notes: header added, internal identifiers removed, links fixed
+harness/locomo/scripts/claude_api.py	isolation: AMPUP_MEMORY_CAPTURE=off and --no-session-persistence added; docstring
+harness/locomo/scripts/locomo_corpus.py	copied
+harness/locomo/scripts/locomo_corpus_turns.py	copied
+harness/locomo/scripts/mem0-oss/endpoint.sh	token path -> CLAUDE_TOKEN_FILE; makes logs/
+harness/locomo/scripts/mem0-oss/mem0-config.yaml	copied
+harness/locomo/scripts/mem0-oss/memory-benchmarks.patch	copied
+harness/locomo/scripts/mem0-oss/run.sh	copied
+harness/locomo/scripts/mem0-oss/up.sh	key path -> EMBED_KEY_FILE
+harness/locomo/scripts/memstore/env-oai.sh	key path -> EMBED_KEY_FILE
+harness/locomo/scripts/memstore/env.sh	work folder -> BENCH_DIR
+harness/locomo/scripts/memstore/rebuild.sh	copied
+harness/locomo/scripts/memstore/rebuild_turns.sh	copied
+harness/locomo/scripts/memstore/score-turns.sh	renamed from score.sh (2026-12-02-memstore-turns, adds SCORE_ENV); work folder -> BENCH_DIR
+harness/locomo/scripts/memstore/score-v2-rebuilt.sh	renamed from score.sh (2026-12-01-memstore-v2-rebuilt); work folder -> BENCH_DIR
+harness/locomo/scripts/nov24/extract_goal.sh	copied
+harness/locomo/scripts/nov24/run_locomo.sh	copied
+harness/locomo/scripts/nov24/serve.sh	copied
+harness/locomo/scripts/run_mem0_oss.py	copied
+harness/locomo/scripts/run_mem0h.py	copied
+harness/longmemeval-s/data/longmemeval/dev.txt	copied
+harness/longmemeval-s/data/longmemeval/pilot.txt	copied
+harness/longmemeval-s/data/longmemeval/test.txt	copied
+harness/longmemeval-s/evals/adapters/longmemeval/README.md	trimmed before the AIP cost section; internal project names rewritten
+harness/longmemeval-s/evals/adapters/longmemeval/__init__.py	edited: internal harness name, OpenRouter title, key file now OPENROUTER_KEY_FILE
+harness/longmemeval-s/evals/adapters/longmemeval/__main__.py	copied
+harness/longmemeval-s/evals/adapters/longmemeval/asrun_test1.py	renamed from __init__.py at the as-run ref; reference only (header says so); same edits as __init__.py
+harness/longmemeval-s/evals/adapters/longmemeval/codex_judge.py	copied
+harness/longmemeval-s/evals/adapters/longmemeval/gpt4o_judge.py	new: test-1's GPT-4o judge as a step after the run (same prompt, model, limits as asrun_test1.py)
+harness/longmemeval-s/evals/adapters/longmemeval/judge.py	copied
+harness/longmemeval-s/evals/adapters/longmemeval/openviking.py	copied
+harness/longmemeval-s/evals/advice/longmemeval/ampup-curve-1/analyze.py	copied
+harness/longmemeval-s/evals/advice/longmemeval/ampup-curve-1/curve.py	fixed folders -> $AMPUP_BENCH_HOME
+harness/longmemeval-s/evals/advice/longmemeval/ampup-goal-1/advice_runs.py	copied
+harness/longmemeval-s/evals/advice/longmemeval/full-1/README.md	internal brief reference, engine commit wording, unpublished test reference rewritten
+harness/longmemeval-s/evals/advice/longmemeval/full-1/analyze.py	copied
+harness/longmemeval-s/evals/advice/longmemeval/full-1/full.py	fixed folders -> $AMPUP_BENCH_HOME
+harness/longmemeval-s/evals/advice/relocate_store.py	fixed folder -> $AMPUP_BENCH_HOME
+harness/longmemeval-s/evals/advice/route_repair.py	copied
+harness/longmemeval-s/evals/arms/longmemeval-test1/goal-blind.yaml	build kind memory -> goal (LME_GOAL_BUILD_ID); as-run build line kept in a comment
+harness/longmemeval-s/evals/arms/longmemeval-test1/goal.yaml	build kind memory -> goal (LME_GOAL_BUILD_ID); as-run build line kept in a comment
+harness/longmemeval-s/evals/arms/longmemeval-test1/none.yaml	scrubbed (scrub.py rules)
+harness/longmemeval-s/evals/arms/longmemeval-test1/passages.yaml	build kind memory -> goal (LME_GOAL_BUILD_ID); as-run build line kept in a comment
+harness/longmemeval-s/evals/arms/longmemeval/ampup-goal-notes.yaml	copied
+harness/longmemeval-s/evals/arms/longmemeval/ampup-nogoal-notes.yaml	copied
+harness/longmemeval-s/evals/arms/longmemeval/ampup-notes-k0.yaml	copied
+harness/longmemeval-s/evals/arms/longmemeval/goal-blind.yaml	copied
+harness/longmemeval-s/evals/arms/longmemeval/goal.yaml	copied
+harness/longmemeval-s/evals/arms/longmemeval/none.yaml	scrubbed (scrub.py rules)
+harness/longmemeval-s/evals/arms/longmemeval/openviking-learned.yaml	copied
+harness/longmemeval-s/evals/arms/longmemeval/openviking.yaml	copied
+harness/longmemeval-s/evals/arms/longmemeval/passages.yaml	copied
+harness/longmemeval-s/evals/benchmarks/longmemeval-test1.yaml	renamed; name longmemeval-test1, arms: longmemeval-test1, judge after the run (gpt4o_judge.py) in place of the in-run GPT-4o judge
+harness/longmemeval-s/evals/benchmarks/longmemeval.yaml	scrubbed (scrub.py rules)
+harness/longmemeval-s/evals/builds/longmemeval/goal-blind.yaml	scrubbed (scrub.py rules)
+harness/longmemeval-s/evals/builds/longmemeval/openviking-full.yaml	scrubbed (scrub.py rules)
+harness/longmemeval-s/evals/builds/longmemeval/openviking-learned.yaml	scrubbed (scrub.py rules)
+harness/longmemeval-s/evals/builds/longmemeval/openviking.yaml	scrubbed (scrub.py rules)
+harness/longmemeval-s/evals/builds/longmemeval/passages-full.yaml	scrubbed (scrub.py rules)
+harness/longmemeval-s/evals/goals/longmemeval-test1.json	copied
+harness/longmemeval-s/evals/goals/longmemeval.json	copied
+harness/longmemeval-s/evals/remote/setup-lme.sh	copied
+harness/longmemeval-s/evals/schemas/conversation.json	copied
+harness/longmemeval-s/evals/schemas/extract/longmemeval.json	copied
+harness/longmemeval-s/evals/splits/longmemeval/mini.txt	copied
+harness/longmemeval-s/mem0-harness/goals/longmemeval-v1.json	copied
+harness/longmemeval-s/mem0-harness/goals/longmemeval-v3.json	copied
+harness/longmemeval-s/mem0-harness/runs/2026-11-27-mem0-harness-opus/README.md	run notes: header added, internal identifiers removed, links fixed
+harness/longmemeval-s/mem0-harness/runs/2026-12-01-mem0-oss-opus/README.md	run notes: header added, internal identifiers removed, links fixed
+harness/longmemeval-s/mem0-harness/scripts/lme_corpus.py	docstring: private repo name -> this harness
+harness/longmemeval-s/mem0-harness/scripts/run_lme.sh	run_mem0h.py read from harness/locomo/scripts (LOCOMO_SCRIPTS)
+harness/longmemeval-s/orca-bench/runs/ampup-goal-1/tools/meter.py	HTTP-Referer -> public repo
+harness/longmemeval-s/orca-bench/runs/ampup-split-1/split.py	engine commit wording (then-private AmpUp Memory engine)
+harness/longmemeval-s/orca-bench/scripts/judge_codex.py	copied
+harness/orca-bench/evals/adapters/orca.py	edited: default reader group -> bench; EVALS_ON_VM=1 works on a bench host outside GCE (metadata lookups fall back to the hostname / 'local'); fixed after publishing: --dry-run stops preflight after the spec checks and refuses any ssh or shell on the host, so it never runs sudo or schedules a shutdown
+harness/orca-bench/evals/advice/ampup_fold.sh	copied
+harness/orca-bench/evals/advice/exp_runs.py	copied
+harness/orca-bench/evals/advice/leak_scan.py	copied
+harness/orca-bench/evals/advice/relocate_store.py	edited: default --root and examples -> $AMPUP_BENCH_HOME/gd
+harness/orca-bench/evals/advice/repair_pinned.py	copied
+harness/orca-bench/evals/advice/route_repair.py	copied
+harness/orca-bench/evals/arms/orca-bench/ampup-goal-cold.yaml	scrubbed: reader group -> bench
+harness/orca-bench/evals/arms/orca-bench/ampup-goal-notes.yaml	scrubbed: reader group -> bench
+harness/orca-bench/evals/arms/orca-bench/ampup-nogoal-cold.yaml	scrubbed: reader group -> bench
+harness/orca-bench/evals/arms/orca-bench/ampup-nogoal-notes-day1-full.yaml	scrubbed: reader group -> bench
+harness/orca-bench/evals/arms/orca-bench/ampup-nogoal-notes-day1.yaml	scrubbed: reader group -> bench
+harness/orca-bench/evals/arms/orca-bench/ampup-nogoal-notes-day2-full.yaml	scrubbed: reader group -> bench
+harness/orca-bench/evals/arms/orca-bench/ampup-nogoal-notes-day2.yaml	scrubbed: reader group -> bench
+harness/orca-bench/evals/arms/orca-bench/ampup-nogoal-notes-sonnet.yaml	scrubbed: reader group -> bench
+harness/orca-bench/evals/arms/orca-bench/ampup-nogoal-notes.yaml	scrubbed: reader group -> bench
+harness/orca-bench/evals/arms/orca-bench/ampup-nogoal-passages.yaml	scrubbed: reader group -> bench
+harness/orca-bench/evals/arms/orca-bench/ampup-nogoal-procs.yaml	scrubbed: reader group -> bench
+harness/orca-bench/evals/arms/orca-bench/mem0-runs-f1.yaml	copied
+harness/orca-bench/evals/arms/orca-bench/mem0-runs-f2.yaml	copied
+harness/orca-bench/evals/arms/orca-bench/none.yaml	copied
+harness/orca-bench/evals/arms/orca-bench/openviking-learned.yaml	copied
+harness/orca-bench/evals/arms/orca-bench/openviking-runs-f1.yaml	copied
+harness/orca-bench/evals/arms/orca-bench/openviking-runs-f2.yaml	copied
+harness/orca-bench/evals/arms/orca-bench/openviking.yaml	copied
+harness/orca-bench/evals/benchmarks/orca-bench.yaml	edited: VM name/project/zone -> ${ORCA_BENCH_VM}/${EVALS_GCP_PROJECT}/${ORCA_BENCH_ZONE}; judge paths -> ${AMPUP_BENCH_CHECKOUTS}; unpublished-experiment splits removed (noted in a comment); internal doc ref dropped
+harness/orca-bench/evals/builds/orca-bench/mem0-runs.yaml	scrubbed: bucket -> ${EVALS_DURABLE_URL}, user-id prefix -> bench-mem0-, key file -> MEM0_API_KEY / MEM0_KEY_FILE
+harness/orca-bench/evals/builds/orca-bench/memstore.yaml	scrubbed: reader group -> bench; store path -> ${AMPUP_BENCH_HOME}
+harness/orca-bench/evals/builds/orca-bench/openviking-learned.yaml	scrubbed: internal bucket -> ${EVALS_DURABLE_URL}
+harness/orca-bench/evals/builds/orca-bench/openviking-or.yaml	scrubbed: internal bucket -> ${EVALS_DURABLE_URL}
+harness/orca-bench/evals/builds/orca-bench/openviking-runs.yaml	scrubbed: internal bucket -> ${EVALS_DURABLE_URL}
+harness/orca-bench/evals/builds/orca-bench/openviking.yaml	edited: internal VM name in a provenance comment neutralised
+harness/orca-bench/evals/goals/neutral-orca.json	copied
+harness/orca-bench/evals/importers/orca.py	copied
+harness/orca-bench/evals/minis.py	copied
+harness/orca-bench/evals/remote/setup-orca.sh	copied
+harness/orca-bench/evals/schemas/extract/oncall.json	copied
+harness/orca-bench/evals/schemas/orca-system.json	copied
+harness/orca-bench/evals/splits/orca-bench/mini.txt	copied
+harness/orca-bench/orca-bench/runs/advice-1/advice_runs.py	copied
+harness/orca-bench/orca-bench/runs/advice-1/get_advice.md	copied
+harness/orca-bench/orca-bench/runs/advice-1/learn.sh	edited: private engine repo name -> the ampup-memory binary
+harness/orca-bench/orca-bench/runs/advice-1/split.py	copied
+harness/orca-bench/orca-bench/runs/advice-1/split/fold1_learn.txt	copied
+harness/orca-bench/orca-bench/runs/advice-1/split/fold1_score.txt	copied
+harness/orca-bench/orca-bench/runs/advice-1/split/fold2_learn.txt	copied
+harness/orca-bench/orca-bench/runs/advice-1/split/fold2_score.txt	copied
+harness/orca-bench/orca-bench/runs/ampup-cold-1/kb/bin-ampup-goal-cold/kb_read	copied
+harness/orca-bench/orca-bench/runs/ampup-cold-1/kb/bin-ampup-goal-cold/kb_search	copied
+harness/orca-bench/orca-bench/runs/ampup-cold-1/kb/bin-ampup-nogoal-cold/kb_read	copied
+harness/orca-bench/orca-bench/runs/ampup-cold-1/kb/bin-ampup-nogoal-cold/kb_search	copied
+harness/orca-bench/orca-bench/runs/ampup-curve-1/analyze.py	copied
+harness/orca-bench/orca-bench/runs/ampup-curve-1/curve.py	edited: absolute and ~ paths -> AMPUP_BENCH_HOME / AMPUP_BENCH_CHECKOUTS; MEMSTORE_BIN defaults to ampup-memory on PATH; staff reference dropped
+harness/orca-bench/orca-bench/runs/ampup-curve-1/kb/bin-ampup-goal-notes-day1/kb_read	copied
+harness/orca-bench/orca-bench/runs/ampup-curve-1/kb/bin-ampup-goal-notes-day1/kb_search	copied
+harness/orca-bench/orca-bench/runs/ampup-curve-1/kb/bin-ampup-goal-notes-day2/kb_read	copied
+harness/orca-bench/orca-bench/runs/ampup-curve-1/kb/bin-ampup-goal-notes-day2/kb_search	copied
+harness/orca-bench/orca-bench/runs/ampup-curve-1/kb/bin-ampup-nogoal-notes-day1/kb_read	copied
+harness/orca-bench/orca-bench/runs/ampup-curve-1/kb/bin-ampup-nogoal-notes-day1/kb_search	copied
+harness/orca-bench/orca-bench/runs/ampup-curve-1/kb/bin-ampup-nogoal-notes-day2/kb_read	copied
+harness/orca-bench/orca-bench/runs/ampup-curve-1/kb/bin-ampup-nogoal-notes-day2/kb_search	copied
+harness/orca-bench/orca-bench/runs/ampup-curve-1/tools/advice_printed.py	copied
+harness/orca-bench/orca-bench/runs/ampup-curve-1/tools/meter.py	edited: OpenRouter HTTP-Referer -> the public ampup-memory repo; private repo name in docstring reworded
+harness/orca-bench/orca-bench/runs/ampup-curve-full-1/analyze.py	copied
+harness/orca-bench/orca-bench/runs/ampup-curve-full-1/full.py	edited: internal bucket -> optional EVALS_DURABLE_URL (local archives otherwise); store parent -> AMPUP_BENCH_HOME/sc
+harness/orca-bench/orca-bench/runs/ampup-curve-full-1/kb/bin-ampup-nogoal-notes-day1-full/kb_read	copied
+harness/orca-bench/orca-bench/runs/ampup-curve-full-1/kb/bin-ampup-nogoal-notes-day1-full/kb_search	copied
+harness/orca-bench/orca-bench/runs/ampup-curve-full-1/kb/bin-ampup-nogoal-notes-day2-full/kb_read	copied
+harness/orca-bench/orca-bench/runs/ampup-curve-full-1/kb/bin-ampup-nogoal-notes-day2-full/kb_search	copied
+harness/orca-bench/orca-bench/runs/ampup-goal-1/advice_runs.py	edited: private engine repo name in a docstring -> engine change #215
+harness/orca-bench/orca-bench/runs/ampup-goal-1/get_advice.md	copied
+harness/orca-bench/orca-bench/runs/ampup-goal-1/split/fold1_learn.txt	copied
+harness/orca-bench/orca-bench/runs/ampup-goal-1/split/fold1_score.txt	copied
+harness/orca-bench/orca-bench/runs/ampup-goal-1/split/fold2_learn.txt	copied
+harness/orca-bench/orca-bench/runs/ampup-goal-1/split/fold2_score.txt	copied
+harness/orca-bench/orca-bench/runs/ampup-goal-1/tools/meter.py	edited: OpenRouter HTTP-Referer -> the public ampup-memory repo; private repo name in docstring reworded
+harness/orca-bench/orca-bench/runs/ampup-nogoal-1/advice_runs.py	edited: private engine repo name in a docstring -> engine change #215
+harness/orca-bench/orca-bench/runs/ampup-nogoal-1/get_advice.md	copied
+harness/orca-bench/orca-bench/runs/ampup-nogoal-1/split/fold1_learn.txt	copied
+harness/orca-bench/orca-bench/runs/ampup-nogoal-1/split/fold1_score.txt	copied
+harness/orca-bench/orca-bench/runs/ampup-nogoal-1/split/fold2_learn.txt	copied
+harness/orca-bench/orca-bench/runs/ampup-nogoal-1/split/fold2_score.txt	copied
+harness/orca-bench/orca-bench/runs/ampup-nogoal-1/tools/meter.py	edited: OpenRouter HTTP-Referer -> the public ampup-memory repo; private repo name in docstring reworded
+harness/orca-bench/orca-bench/runs/ampup-nogoal-sonnet-1/advice_runs.py	edited: private engine repo name in a docstring -> engine change #215
+harness/orca-bench/orca-bench/runs/ampup-nogoal-sonnet-1/kb/bin-ampup-nogoal-notes-sonnet/kb_read	copied
+harness/orca-bench/orca-bench/runs/ampup-nogoal-sonnet-1/kb/bin-ampup-nogoal-notes-sonnet/kb_search	copied
+harness/orca-bench/orca-bench/runs/ampup-nogoal-sonnet-1/learn.sh	edited: personal MEMSTORE_BIN and tasks-dir paths -> ${MEMSTORE_BIN:?} and ${AMPUP_BENCH_CHECKOUTS}
+harness/orca-bench/orca-bench/runs/ampup-nogoal-sonnet-1/repair.sh	edited: personal memstore path -> ${MEMSTORE_BIN:?}
+harness/orca-bench/orca-bench/runs/ampup-nogoal-sonnet-1/split/fold1_learn.txt	copied
+harness/orca-bench/orca-bench/runs/ampup-nogoal-sonnet-1/split/fold1_score.txt	copied
+harness/orca-bench/orca-bench/runs/ampup-nogoal-sonnet-1/split/fold2_learn.txt	copied
+harness/orca-bench/orca-bench/runs/ampup-nogoal-sonnet-1/split/fold2_score.txt	copied
+harness/orca-bench/orca-bench/runs/ampup-nogoal-sonnet-1/tools/meter.py	edited: OpenRouter HTTP-Referer -> the public ampup-memory repo; private repo name in docstring reworded
+harness/orca-bench/orca-bench/runs/ampup-split-1/analyze.py	copied
+harness/orca-bench/orca-bench/runs/ampup-split-1/kb/bin-ampup-goal-notes/kb_read	copied
+harness/orca-bench/orca-bench/runs/ampup-split-1/kb/bin-ampup-goal-notes/kb_search	copied
+harness/orca-bench/orca-bench/runs/ampup-split-1/kb/bin-ampup-nogoal-notes/kb_read	copied
+harness/orca-bench/orca-bench/runs/ampup-split-1/kb/bin-ampup-nogoal-notes/kb_search	copied
+harness/orca-bench/orca-bench/runs/ampup-split-1/kb/bin-ampup-nogoal-passages/kb_read	copied
+harness/orca-bench/orca-bench/runs/ampup-split-1/kb/bin-ampup-nogoal-passages/kb_search	copied
+harness/orca-bench/orca-bench/runs/ampup-split-1/kb/bin-ampup-nogoal-procs/kb_read	copied
+harness/orca-bench/orca-bench/runs/ampup-split-1/kb/bin-ampup-nogoal-procs/kb_search	copied
+harness/orca-bench/orca-bench/runs/ampup-split-1/kb/kb_section_passages.md	copied
+harness/orca-bench/orca-bench/runs/ampup-split-1/measure_budget.py	scrubbed: reader group -> bench
+harness/orca-bench/orca-bench/runs/ampup-split-1/split.py	edited: private engine repo name -> AmpUp Memory engine
+harness/orca-bench/orca-bench/runs/full-orca-1/advice_printed.py	copied
+harness/orca-bench/orca-bench/runs/full-orca-1/analyze.py	copied
+harness/orca-bench/orca-bench/runs/full-orca-1/crossfit.py	copied
+harness/orca-bench/orca-bench/runs/mem0-runs/kb/bin/kb_read	copied
+harness/orca-bench/orca-bench/runs/mem0-runs/kb/bin/kb_search	copied
+harness/orca-bench/orca-bench/runs/mem0-runs/kb/kb_proxy_f1.py	scrubbed: Mem0 user-id prefix -> bench-mem0-
+harness/orca-bench/orca-bench/runs/mem0-runs/kb/kb_proxy_f2.py	scrubbed: Mem0 user-id prefix -> bench-mem0-
+harness/orca-bench/orca-bench/runs/mem0-runs/kb/kb_section.md	copied
+harness/orca-bench/orca-bench/runs/memory-arms-1/main_ids.txt	copied
+harness/orca-bench/orca-bench/runs/memory-arms-1/pilot_ids.txt	copied
+harness/orca-bench/orca-bench/runs/memory-arms-1/subset_ids.txt	copied
+harness/orca-bench/orca-bench/runs/memstore-arm-1/build/extract_facts.py	scrubbed: ACL group -> group:bench
+harness/orca-bench/orca-bench/runs/memstore-arm-1/build/gofe_to_memstore.py	scrubbed: ACL group -> group:bench
+harness/orca-bench/orca-bench/runs/memstore-arm-1/kb/bin-msraw/kb_read	copied
+harness/orca-bench/orca-bench/runs/memstore-arm-1/kb/bin-msraw/kb_search	copied
+harness/orca-bench/orca-bench/runs/memstore-arm-1/kb/kb_proxy_memstore.py	edited: reader group -> bench; private repo name removed from docstrings
+harness/orca-bench/orca-bench/runs/openviking-arm-1/kb/bin/kb_read	copied
+harness/orca-bench/orca-bench/runs/openviking-arm-1/kb/bin/kb_search	copied
+harness/orca-bench/orca-bench/runs/openviking-arm-1/kb/build_corpus.py	copied
+harness/orca-bench/orca-bench/runs/openviking-arm-1/kb/corpus_manifest.tsv	copied
+harness/orca-bench/orca-bench/runs/openviking-arm-1/kb/kb_proxy.py	copied
+harness/orca-bench/orca-bench/runs/openviking-learned/kb/bin-openviking-learned/kb_read	copied
+harness/orca-bench/orca-bench/runs/openviking-learned/kb/bin-openviking-learned/kb_search	copied
+harness/orca-bench/orca-bench/runs/openviking-or/kb/bin/kb_read	copied
+harness/orca-bench/orca-bench/runs/openviking-or/kb/bin/kb_search	copied
+harness/orca-bench/orca-bench/runs/openviking-or/kb/kb_proxy.py	copied
+harness/orca-bench/orca-bench/runs/openviking-or/kb/kb_section.md	copied
+harness/orca-bench/orca-bench/runs/openviking-runs/kb/bin/kb_read	copied
+harness/orca-bench/orca-bench/runs/openviking-runs/kb/bin/kb_search	copied
+harness/orca-bench/orca-bench/runs/openviking-runs/kb/kb_proxy_f1.py	copied
+harness/orca-bench/orca-bench/runs/openviking-runs/kb/kb_proxy_f2.py	copied
+harness/orca-bench/orca-bench/runs/openviking-runs/kb/kb_section.md	copied
+harness/orca-bench/orca-bench/runs/sonnet-sub-1/rejudge_openrouter.py	edited: ~/Documents/git_repos defaults -> AMPUP_BENCH_CHECKOUTS
+harness/orca-bench/orca-bench/scripts/compare_to_paper.py	copied
+harness/orca-bench/orca-bench/scripts/cost_latency.py	copied
+harness/orca-bench/orca-bench/scripts/judge_codex.py	copied
+harness/orca-bench/orca-bench/scripts/make_arm_tasks.py	copied
+harness/orca-bench/orca-bench/scripts/paired_compare.py	copied
+harness/orca-bench/orca-bench/scripts/rejudge_errors.py	copied
+harness/orca-bench/orca-bench/scripts/strict_judge.py	copied
+harness/orca-bench/orca-bench/scripts/summarize_orca_job.py	copied
+harness/orca-bench/orca-bench/scripts/vm/arms_status.py	copied
+harness/orca-bench/orca-bench/scripts/vm/run_arms.sh	copied
+harness/orca-bench/orca-bench/scripts/vm/run_arms_model.sh	copied
+harness/orca-bench/orca-bench/scripts/vm/run_arms_noshutdown.sh	copied
+harness/orca-bench/orca-bench/scripts/vm/run_full.sh	copied
+harness/orca-bench/orca-bench/scripts/vm/run_smoke5.sh	copied
+harness/orca-bench/orca-bench/scripts/vm/status.py	copied
+harness/orca-bench/orca-bench/task_meta.json	copied
+harness/swe-context-bench/evals/adapters/drivers/swe_memory_gateway.py	copied
+harness/swe-context-bench/evals/adapters/swe_context.py	edited: legacy MCP-arm prompt says 'memstore' for the internal repo name (unused by the published cases-v1 arms)
+harness/swe-context-bench/evals/adapters/swe_history.py	edited: scrub (paths to env vars, internal refs reworded)
+harness/swe-context-bench/evals/advice/ampup_fold.sh	copied
+harness/swe-context-bench/evals/advice/exp_runs.py	copied
+harness/swe-context-bench/evals/advice/leak_scan.py	copied
+harness/swe-context-bench/evals/advice/relocate_store.py	edited: default root from $AMPUP_BENCH_HOME, internal paths out of the docstring
+harness/swe-context-bench/evals/advice/route_repair.py	copied
+harness/swe-context-bench/evals/advice/swe-context-bench/advice_runs.py	edited: scrub (paths to env vars, internal refs reworded)
+harness/swe-context-bench/evals/advice/swe-context-bench/compile_goal.sh	copied
+harness/swe-context-bench/evals/advice/swe-context-bench/full/assemble.py	copied
+harness/swe-context-bench/evals/advice/swe-context-bench/full/own_fix.py	copied
+harness/swe-context-bench/evals/advice/swe-context-bench/full/route_full.py	copied
+harness/swe-context-bench/evals/advice/swe-context-bench/goal-1/advice_runs.py	edited: scrub (paths to env vars, internal refs reworded)
+harness/swe-context-bench/evals/advice/swe-context-bench/goal-1/tools/meter.py	copied (upstream has a symlink goal-1/tools -> ../tools; a real copy so assemble.sh keeps it)
+harness/swe-context-bench/evals/advice/swe-context-bench/leak_scan.py	copied
+harness/swe-context-bench/evals/advice/swe-context-bench/nogoal-1/advice_runs.py	edited: scrub (paths to env vars, internal refs reworded)
+harness/swe-context-bench/evals/advice/swe-context-bench/nogoal-1/tools/meter.py	copied (upstream has a symlink nogoal-1/tools -> ../tools; a real copy so assemble.sh keeps it)
+harness/swe-context-bench/evals/advice/swe-context-bench/split_served.py	copied
+harness/swe-context-bench/evals/advice/swe-context-bench/tools/meter.py	edited: scrub (paths to env vars, internal refs reworded)
+harness/swe-context-bench/evals/arms/swe-context-bench-full/ampup-goal-notes.yaml	copied
+harness/swe-context-bench/evals/arms/swe-context-bench-full/ampup-nogoal-notes.yaml	copied
+harness/swe-context-bench/evals/arms/swe-context-bench-full/none.yaml	copied
+harness/swe-context-bench/evals/arms/swe-context-bench-full/openviking-learned.yaml	copied
+harness/swe-context-bench/evals/arms/swe-context-bench-full/openviking.yaml	copied
+harness/swe-context-bench/evals/arms/swe-context-history/recorded.yaml	copied
+harness/swe-context-bench/evals/arms/swe-context-practice/none.yaml	copied
+harness/swe-context-bench/evals/benchmarks/swe-context-bench-full.yaml	copied
+harness/swe-context-bench/evals/benchmarks/swe-context-history.yaml	edited: scrub (paths to env vars, internal refs reworded)
+harness/swe-context-bench/evals/benchmarks/swe-context-practice.yaml	edited: scrub (paths to env vars, internal refs reworded)
+harness/swe-context-bench/evals/builds/swe-context-bench/memstore.yaml	edited: scrub (paths to env vars, internal refs reworded)
+harness/swe-context-bench/evals/builds/swe-context-bench/openviking-learned.yaml	edited: scrub (paths to env vars, internal refs reworded)
+harness/swe-context-bench/evals/builds/swe-context-bench/openviking.yaml	edited: scrub (paths to env vars, internal refs reworded)
+harness/swe-context-bench/evals/builds/swe-context-bench/openviking_ingest.py	copied
+harness/swe-context-bench/evals/goals/neutral-swe-context.json	copied
+harness/swe-context-bench/evals/goals/swe-context.json	copied
+harness/swe-context-bench/evals/remote/setup-swe-history.sh	copied
+harness/swe-context-bench/evals/remote/setup-swe.sh	copied
+harness/swe-context-bench/results/tau2-banking/2026-10-22-full-tau2-sonnet-sub/compare.py	copied
+harness/swe-context-bench/swe-context-bench/data/full/full_ids.txt	copied
+harness/swe-context-bench/swe-context-bench/data/full/history_ids.txt	copied
+harness/swe-context-bench/swe-context-bench/data/full/lite_ids.txt	copied
+harness/swe-context-bench/swe-context-bench/data/full/multilingual_ids.txt	copied
+harness/swe-context-bench/swe-context-bench/data/full/verified_ids.txt	copied
+harness/swe-context-bench/swe-context-bench/data/gpt-6-luna-pricing-2026-10-17.json	copied
+harness/swe-context-bench/swe-context-bench/scripts/generate_history.py	copied
+harness/swe-context-bench/swe-context-bench/scripts/prepare.py	copied
+harness/swe-context-bench/swe-context-bench/scripts/prepare_case_aliases.py	edited: mkdir the output folder before writing
+harness/swe-context-bench/swe-context-bench/scripts/prepare_full.py	copied
+harness/swe-context-bench/swe-context-bench/scripts/report_full_arms.py	copied
+harness/swe-context-bench/swe-context-bench/scripts/trace_store.py	copied
+harness/tau2-banking/evals/adapters/drivers/tau2_cli.py	copied
+harness/tau2-banking/evals/adapters/drivers/tau2_nl_judge.py	copied
+harness/tau2-banking/evals/adapters/tau-banking-gke/kb_to_episodes.py	copied
+harness/tau2-banking/evals/adapters/tau2.py	edited: replay.headers (deleted from common) inlined as _store_headers; groups default renamed to bench; internal doc refs reworded
+harness/tau2-banking/evals/advice/ampup_fold.sh	copied
+harness/tau2-banking/evals/advice/exp_runs.py	copied
+harness/tau2-banking/evals/advice/relocate_store.py	edited: default root from $AMPUP_BENCH_HOME, internal paths out of the docstring
+harness/tau2-banking/evals/advice/route_repair.py	copied
+harness/tau2-banking/evals/advice/swe-context-bench/split_served.py	copied
+harness/tau2-banking/evals/advice/tau2-banking/ampup-cold-1/goal/advice_runs.py	copied
+harness/tau2-banking/evals/advice/tau2-banking/ampup-cold-1/goal/exp.json	copied
+harness/tau2-banking/evals/advice/tau2-banking/ampup-cold-1/goal/tools/meter.py	edited: scrub (paths to env vars, internal refs reworded)
+harness/tau2-banking/evals/advice/tau2-banking/ampup-cold-1/nogoal/advice_runs.py	copied
+harness/tau2-banking/evals/advice/tau2-banking/ampup-cold-1/nogoal/exp.json	copied
+harness/tau2-banking/evals/advice/tau2-banking/ampup-cold-1/nogoal/tools/meter.py	edited: scrub (paths to env vars, internal refs reworded)
+harness/tau2-banking/evals/advice/tau2-banking/ampup-curve-1/curve.py	edited: MEMSTORE_BIN default 'memstore', key file ~/.openrouter.key, scratch under $AMPUP_BENCH_HOME
+harness/tau2-banking/evals/advice/tau2-banking/ampup-full-1/analyze.py	copied
+harness/tau2-banking/evals/advice/tau2-banking/ampup-full-1/full.py	edited: scrub (paths to env vars, internal refs reworded)
+harness/tau2-banking/evals/advice/tau2-banking/ampup-goal-1/advice_runs.py	edited: scrub (paths to env vars, internal refs reworded)
+harness/tau2-banking/evals/advice/tau2-banking/ampup-goal-1/tools/meter.py	edited: scrub (paths to env vars, internal refs reworded)
+harness/tau2-banking/evals/advice/tau2-banking/ampup-nogoal-1/advice_runs.py	edited: scrub (paths to env vars, internal refs reworded)
+harness/tau2-banking/evals/advice/tau2-banking/ampup-nogoal-1/tools/meter.py	edited: scrub (paths to env vars, internal refs reworded)
+harness/tau2-banking/evals/arms/tau2-banking/ampup-goal-cold.yaml	copied
+harness/tau2-banking/evals/arms/tau2-banking/ampup-goal-notes.yaml	edited: scrub (paths to env vars, internal refs reworded)
+harness/tau2-banking/evals/arms/tau2-banking/ampup-nogoal-cold.yaml	copied
+harness/tau2-banking/evals/arms/tau2-banking/ampup-nogoal-notes.yaml	edited: scrub (paths to env vars, internal refs reworded)
+harness/tau2-banking/evals/arms/tau2-banking/files.yaml	copied
+harness/tau2-banking/evals/arms/tau2-banking/memstore.yaml	copied
+harness/tau2-banking/evals/arms/tau2-banking/openviking-learned.yaml	edited: scrub (paths to env vars, internal refs reworded)
+harness/tau2-banking/evals/arms/tau2-banking/openviking.yaml	copied
+harness/tau2-banking/evals/benchmarks/tau2-banking.yaml	copied
+harness/tau2-banking/evals/builds/tau2-banking/mem0.yaml	copied
+harness/tau2-banking/evals/builds/tau2-banking/memstore.yaml	edited: scrub (paths to env vars, internal refs reworded)
+harness/tau2-banking/evals/builds/tau2-banking/openviking-learned.yaml	edited: scrub (paths to env vars, internal refs reworded)
+harness/tau2-banking/evals/builds/tau2-banking/openviking.yaml	edited: scrub (paths to env vars, internal refs reworded)
+harness/tau2-banking/evals/goals/banking-service.json	edited: refs.questions drops the private repo name (descriptive field; the compiled goal differs by this string)
+harness/tau2-banking/evals/goals/neutral-tau2.json	copied
+harness/tau2-banking/evals/importers/tau2.py	copied
+harness/tau2-banking/evals/remote/setup-tau2.sh	copied
+harness/tau2-banking/evals/schemas/bank-docs.json	copied
+harness/tau2-banking/evals/schemas/extract/banking-service.json	copied
+harness/tau2-banking/evals/splits/tau2-banking/folds.json	copied
+harness/tau2-banking/evals/splits/tau2-banking/mini.txt	copied
+harness/tau2-banking/orca-bench/scripts/judge_codex.py	copied
+harness/tau2-banking/suites/tau-banking-10/adapters/tau2-bench-action-args-json.patch	copied
+harness/tau2-banking/suites/tau-banking-10/adapters/tau2-bench-mem0-oss.patch	copied
+harness/tau2-banking/suites/tau-banking-10/adapters/tau2-bench-openrouter-cost.patch	copied
+harness/tau2-banking/suites/tau-banking-10/adapters/tau2-bench-openrouter-only.patch	copied
+harness/tau2-banking/suites/tau-banking-10/adapters/tau2-bench-openviking.patch	copied
+harness/tau2-banking/suites/tau-banking-10/adapters/tau2-bench-zep.patch	copied
+harness/tau2-banking/suites/tau-banking-10/export_traces.py	copied
+harness/tau2-banking/suites/tau-banking-10/regrade_actions.py	copied
+harness/tau2-banking/suites/tau-banking-10/score.py	copied
+harness/tau2-banking/suites/tau-banking-10/trace_store.py	copied
+harness/tau2-banking/suites/tau-banking-97-golden/adapters/tau2-bench-golden-openviking.patch	copied
+harness/tau2-banking/suites/tau-banking-97-memstore/adapters/classic_rag_memstore.md	copied
+harness/tau2-banking/suites/tau-banking-97-memstore/adapters/classic_rag_memstore_advice.md	copied
+harness/tau2-banking/suites/tau-banking-97-memstore/adapters/classic_rag_memstore_goal.md	copied
+harness/tau2-banking/suites/tau-banking-97-memstore/adapters/kb_to_episodes.py	copied
+harness/tau2-banking/suites/tau-banking-97-memstore/adapters/memstore_tau.py	edited: scrub (paths to env vars, internal refs reworded)
+harness/tau2-banking/suites/tau-banking-97-openviking/adapters/classic_rag_openviking_advice.md	copied
+harness/tau2-banking/suites/tau-banking-97-openviking/adapters/openviking_learned_tau.py	copied
+harness/tau2-banking/suites/tau-banking-97-openviking/adapters/tau2-bench-codex-api.patch	copied
+harness/tau2-banking/suites/tau-banking-97-openviking/adapters/tau2-bench-openviking-collections.patch	edited: scrub (paths to env vars, internal refs reworded)
+harness/tau2-banking/suites/tau-banking-97-playbook/adapters/tau2-bench-openviking-playbook.patch	copied
+harness/README.md	new: how to run this folder, what it reproduces
+harness/alfworld/README.md	new: how to run this folder, what it reproduces
+harness/crmarena-pro/README.md	new: how to run this folder, what it reproduces
+harness/dolphinbench/README.md	new: how to run this folder, what it reproduces
+harness/locomo/README.md	new: how to run this folder, what it reproduces
+harness/longmemeval-s/README.md	new: how to run this folder, what it reproduces
+harness/orca-bench/README.md	new: how to run this folder, what it reproduces; fixed after publishing: says --dry-run touches no host
+harness/swe-context-bench/README.md	new: how to run this folder, what it reproduces
+harness/tau2-banking/README.md	new: how to run this folder, what it reproduces

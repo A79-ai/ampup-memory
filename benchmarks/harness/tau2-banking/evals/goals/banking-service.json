@@ -1,0 +1,27 @@
+{
+  "id": "banking-service",
+  "statement": "Customer service for a bank: do what its customers ask an agent to do (open, close, dispute, replace, transfer), by the bank's written policy.",
+  "owner": "evals",
+  "status": "active",
+  "schema": {
+    "types": {
+      "request_type": {"description": "Something a customer asks the agent to do, found by reading the 698 documents (not given in advance).", "predicates": {
+        "step": {"type": "text", "card": "many"},
+        "condition": {"type": "text", "card": "many"},
+        "tool_call": {"type": "text", "card": "many"},
+        "value": {"type": "text", "card": "many", "description": "A fee, limit, rate or threshold the request depends on"},
+        "prohibition": {"type": "text", "card": "many"},
+        "document": {"type": "string", "card": "many", "description": "The id of a document the request's facts come from"}}}
+    },
+    "guidance": [
+      "Write each request type's steps in order, with the exact tool and values.",
+      "Where two documents disagree, keep both and say which governs (time scope, then audience, then specificity)."
+    ]
+  },
+  "budget": {"read": 20000},
+  "refs": {
+    "questions": "data/tau2-banking-knowledge/tasks (97)",
+    "measure": "pass^1 on the final database, graded with the action-args fix",
+    "split": "all 97"
+  }
+}

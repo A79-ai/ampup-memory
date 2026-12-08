@@ -1,0 +1,36 @@
+# The AmpUp Memory engine the adapters in evals/adapters/ run against (TOML).
+#
+# The published runs pinned the engine by commit, when it was still developed privately under the name memstore
+# (`commit` below, 2026-10-20). That history was later published as AmpUp Memory, https://github.com/A79-ai/ampup-memory,
+# so the commit hash may not exist in the public repository: use the release closest to `date`, and expect small
+# differences from the published numbers when the engine has moved since. `ampup-memory` reads the MEMSTORE_* settings
+# this harness sets as AMPUP_MEMORY_*.
+#
+#   python3 -c 'import tomllib; print(tomllib.load(open("evals/memstore.lock", "rb"))["commit"])'
+
+repo = "https://github.com/A79-ai/ampup-memory"
+commit = "d449757f1cf39d91d214a93797506ea76bef0d5e"
+date = "2026-10-20"
+# What this engine version has that the published runs rely on:
+# - `serve --local DIR` and `load --local DIR`: a store that is one folder, tables, catalog and index, served
+#   with no cloud, no Docker and no sign-in on 127.0.0.1. Stores are made at $AMPUP_BENCH_HOME/stores/<build id>/
+#   and served from the same path (the catalog holds absolute file paths).
+# - workspaces, snapshots and clean indexes; `extract --branch`; advice, sessions, AIP + advice by default; the evidence
+#   gate on served advice (turned off for every run, below).
+#
+# Serving a build for a run makes no model call and writes nothing a run reads. Every server a run starts has:
+#   MEMSTORE_EMBED=local            bge-small-en-v1.5 on the CPU, as the builds were indexed
+#   MEMSTORE_EXTRACT=off            no extraction, so no model is configured from OPENROUTER_API_KEY
+#   MEMSTORE_COMPILE=off            no goal compiling on its 60 s timer
+#   MEMSTORE_ADVICE_LEARN=off       no advice learned on its own
+#   MEMSTORE_JUDGE=off              no session judged
+#   MEMSTORE_ADVICE_EVIDENCE=0      a note is served without judged sessions behind it (else none is)
+#   MEMSTORE_RUNS_PER_DAY=1000000   and MEMSTORE_LOG_PER_DAY=1000000: no daily cap on a benchmark's calls
+# (evals/builds/memstore.py SERVE_ENV.)
+
+# The Linux x86_64 build, for runs split across VMs (--on vm): a folder holding the `ampup-memory` binary renamed
+# `memstore` and its `models/` (the local embedding model), shipped by evals/remote.py to every VM that serves a memory
+# arm. It needs glibc 2.38+. Set `bundle` to your folder and `sha256` to its binary's sha256.
+[linux]
+bundle = "~/ampup-memory-bundles/linux"
+sha256 = ""

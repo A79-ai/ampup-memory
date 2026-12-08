@@ -1,0 +1,10 @@
+name: goal
+kind: goal_specific
+description: >
+  memstore with the longmemeval goal (evals/goals/longmemeval-test1.json, as test-1 ran it): the goal's branch of the
+  build, whose facts the goal's extraction wrote (`extract --branch`). Served as the goal-blind arm is: the top 40
+  facts in date order, then the best-matching window of up to three sessions behind them.
+# As run (test-1): `build: {kind: memory, benchmark: longmemeval, snapshot: longmemeval}`. Here the goal's snapshot
+# of the benchmark build LME_GOAL_BUILD_ID names (see goal-blind.yaml).
+build: {kind: goal, benchmark: longmemeval, id: "${LME_GOAL_BUILD_ID}", goal: longmemeval}
+serve: {facts: 40, snippet_chars: 1500, excerpts: 3}

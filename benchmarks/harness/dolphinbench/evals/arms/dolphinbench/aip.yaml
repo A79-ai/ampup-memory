@@ -1,0 +1,16 @@
+name: aip
+kind: goal_specific
+description: >
+  memstore with the dolphinbench goal (evals/goals/dolphinbench.json): the goal's branch, which is main's memory
+  (notes and goal-blind facts) plus the skills and AIP graphs `goal compile` made from the history, read at the
+  branch's snapshot. get_advice routes the request to its skill (Claude Haiku 5.5 routes). The first prompt gets
+  the advice and the eight best-matching facts, as memstore's Claude Code plugin adds them; the agent can call
+  get_advice, search_memory and get_episode itself too. No advice from rewarded runs yet: that is aip-advice.
+build: {kind: goal, benchmark: dolphinbench, id: 69e797f228, goal: dolphinbench}
+serve:
+  tools: [get_advice, search_memory, get_episode]
+  prefetch: [get_advice, search_memory]
+  env: {MEMSTORE_ADVICE_ROUTE: openrouter}   # the route model reads OPENROUTER_API_KEY
+  instructions: >-
+    What {name} told you in earlier conversations is in your memory: the memstore tools. Search it whenever the
+    request may depend on something {name} said before.

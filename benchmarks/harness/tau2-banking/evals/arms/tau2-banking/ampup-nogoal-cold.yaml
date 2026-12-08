@@ -1,0 +1,22 @@
+name: ampup-nogoal-cold
+kind: goal_blind
+levels: [1, 3]
+description: >
+  Search plus compiled procedures only (k = 0) under the neutral goal, as ORCA's `ampup-nogoal-cold`
+  (orca-bench/runs/ampup-cold-1): the same memstore KB_search build and memstore_advice prompt as `ampup-nogoal`,
+  plus, in the system prompt's advice section, what memstore d449757's router chose for the task among the
+  procedures compiled from the 698 documents for the neutral goal (evals/goals/neutral-tau2.json) alone, with no
+  practice runs and no learned note: the neutral goal's pristine compiled store (ampup-nogoal-1's, relocated), routed
+  cold by Haiku 5.5 through the claude -p shim (evals/claude_shim.py) with the task's recorded opening and
+  MEMSTORE_ADVICE_EVIDENCE=0, the router's shortened keys repaired (evals/advice/tau2-banking/ampup-cold-1). It and
+  `ampup-goal-cold` differ only by the goal.
+tau2: {retrieval_config: memstore_advice}
+build: {kind: workspace, spec: tau2-banking/memstore, scope: team:taubank}
+serve: {ranking: {recency: false, diverse: false}}   # the memstore search-only arm's
+# One file per task, `<task id>.md`: what memstore's POST /advice answered for the task's opening on the compiled
+# store with no runs, starting `Situation: \`skill:neutral/<slug>\``, or the no-advice answer. Pinned by sha256
+# (evals.specs.content_hash of the folder).
+advice:
+  kind: files
+  path: evals/advice/tau2-banking/ampup-cold-1/nogoal/served
+  sha256: e88bc6ef6443535fb0a746bd7b801eecbf1593032f7bdf3bcfd592965002417e   # 97 files, every task: 2 without advice (task_004, task_034: no line fits)

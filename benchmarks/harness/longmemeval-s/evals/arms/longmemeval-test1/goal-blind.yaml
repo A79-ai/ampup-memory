@@ -1,0 +1,11 @@
+name: goal-blind
+kind: goal_blind
+description: >
+  memstore with no goal: main of the build, whose facts memstore's goal-blind extraction wrote
+  (MEMSTORE_EXTRACT_GOAL_BLIND=1). The top 40 facts for the question in date order, then the best-matching
+  1,500-character window of up to three sessions behind them.
+# As run (test-1): `build: {kind: memory, benchmark: longmemeval, snapshot: goal-blind}`, a build kind of the as-run
+# harness this one doesn't have. Here the same snapshot of a benchmark build you make (`python -m evals build
+# longmemeval`), named by its id: set LME_GOAL_BUILD_ID to the id that command prints.
+build: {kind: goal, benchmark: longmemeval, id: "${LME_GOAL_BUILD_ID}", goal: goal-blind}
+serve: {facts: 40, snippet_chars: 1500, excerpts: 3}

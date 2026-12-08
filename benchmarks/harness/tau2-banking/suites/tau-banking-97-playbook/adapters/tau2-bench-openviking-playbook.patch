@@ -1,0 +1,155 @@
+--- a/src/tau2/domains/banking_knowledge/retrieval.py	2026-10-04 19:29:50
++++ b/src/tau2/domains/banking_knowledge/retrieval.py	2026-10-04 19:29:50
+@@ -583,10 +583,35 @@
+     "openviking": RetrievalVariant(
+         name="openviking",
+         prompt_template=PROMPTS_DIR / "classic_rag_openviking_no_grep.md",
++        build_prompt=standard_prompt,
++        kb_search=PipelineSpec(type="openviking"),
++        supports_top_k=True,
++    ),
++    # OpenViking search plus a playbook compiled from all KB documents in the system prompt
++    "openviking_playbook": RetrievalVariant(
++        name="openviking_playbook",
++        prompt_template=PROMPTS_DIR / "classic_rag_openviking_playbook.md",
+         build_prompt=standard_prompt,
+         kb_search=PipelineSpec(type="openviking"),
+         supports_top_k=True,
+     ),
++    # The same, plus an instruction to err on the side of calling tools
++    "openviking_playbook_tools": RetrievalVariant(
++        name="openviking_playbook_tools",
++        prompt_template=PROMPTS_DIR / "classic_rag_openviking_playbook_tools.md",
++        build_prompt=standard_prompt,
++        kb_search=PipelineSpec(type="openviking"),
++        supports_top_k=True,
++    ),
++    # The same, with a "customer says -> document" index in the playbook; run it with OPENVIKING_KB_URI
++    # pointing at a collection whose docs have their triggers prepended
++    "openviking_playbook_triggers": RetrievalVariant(
++        name="openviking_playbook_triggers",
++        prompt_template=PROMPTS_DIR / "classic_rag_openviking_playbook_triggers.md",
++        build_prompt=standard_prompt,
++        kb_search=PipelineSpec(type="openviking"),
++        supports_top_k=True,
++    ),
+     "grep_only": RetrievalVariant(
+         name="grep_only",
+         prompt_template=PROMPTS_DIR / "grep_only.md",
+--- a/src/tau2/knowledge/retrievers/openviking_retriever.py	2026-10-04 19:29:50
++++ b/src/tau2/knowledge/retrievers/openviking_retriever.py	2026-10-04 19:29:50
+@@ -10,6 +10,12 @@
+ 
+ OPENVIKING_URL = os.environ.get("OPENVIKING_URL", "http://127.0.0.1:1933").rstrip("/")
+ OPENVIKING_KB_URI = os.environ.get("OPENVIKING_KB_URI", "viking://resources/tau-banking-kb")
++# Optional comma-separated extra collections searched alongside the KB, e.g. one holding a
++# `<doc_id>__q.md` file of customer requests per doc. Their hits map back to the doc.
++OPENVIKING_EXTRA_URIS = [
++    u.strip() for u in os.environ.get("OPENVIKING_EXTRA_URIS", "").split(",") if u.strip()
++]
++TRIGGER_SUFFIX = "__q"
+ 
+ 
+ def openviking_dir_name(doc_id: str, max_length: int = 50) -> str:
+@@ -48,13 +54,15 @@
+ 
+     def _doc_for_uri(self, uri: str, state: Dict[str, Any]) -> Optional[str]:
+         if self._dir_to_doc is None:
+-            self._dir_to_doc = {
+-                openviking_dir_name(doc_id): doc_id for doc_id in state["doc_content_map"]
+-            }
+-        prefix = OPENVIKING_KB_URI.rstrip("/") + "/"
+-        if not uri.startswith(prefix):
+-            return None
+-        return self._dir_to_doc.get(uri[len(prefix) :].split("/", 1)[0])
++            self._dir_to_doc = {}
++            for doc_id in state["doc_content_map"]:
++                self._dir_to_doc[openviking_dir_name(doc_id)] = doc_id
++                self._dir_to_doc[openviking_dir_name(doc_id + TRIGGER_SUFFIX)] = doc_id
++        for base in [OPENVIKING_KB_URI, *OPENVIKING_EXTRA_URIS]:
++            prefix = base.rstrip("/") + "/"
++            if uri.startswith(prefix):
++                return self._dir_to_doc.get(uri[len(prefix) :].split("/", 1)[0])
++        return None
+ 
+     def retrieve(
+         self, input_data: Dict[str, Any], state: Dict[str, Any]
+@@ -62,17 +70,18 @@
+         query = input_data.get(self.query_key)
+         if not query or not query.strip():
+             return []
+-        res = self.client.post(
+-            "/api/v1/search/find",
+-            json={
+-                "query": query,
+-                "target_uri": OPENVIKING_KB_URI,
+-                "limit": self.top_k * 3,
+-            },
+-        )
+-        res.raise_for_status()
++        hits = []
++        for target in [OPENVIKING_KB_URI, *OPENVIKING_EXTRA_URIS]:
++            res = self.client.post(
++                "/api/v1/search/find",
++                json={"query": query, "target_uri": target, "limit": self.top_k * 3},
++            )
++            res.raise_for_status()
++            hits += res.json()["result"].get("resources") or []
++        if OPENVIKING_EXTRA_URIS:
++            hits.sort(key=lambda h: float(h.get("score") or 0.0), reverse=True)
+         out, seen = [], set()
+-        for hit in res.json()["result"].get("resources") or []:
++        for hit in hits:
+             doc_id = self._doc_for_uri(hit.get("uri", ""), state)
+             if doc_id and doc_id not in seen:
+                 seen.add(doc_id)
+--- /dev/null
++++ b/data/tau2/domains/banking_knowledge/prompts/classic_rag_openviking_playbook.md
+@@ -0,0 +1,11 @@
++{{component:policy_header}}
++
++**Search the knowledge base** for relevant information when appropriate using the provided `KB_search` tool (uses OpenViking semantic search). The Rho-Bank playbook at the end of this policy is compiled from the whole knowledge base: start from it, and search when you need a document's exact wording or something the playbook doesn't cover.
++
++## Finish the task yourself
++
++Please try to finish every customer request yourself, and don't hand it off to a human agent. Transfer to a human only when the playbook names a transfer as the required step for the situation. If the customer asks for a human but you can still complete the request, complete it.
++
++{{component:additional_instructions}}
++
++{{component:banking_playbook}}
+--- /dev/null
++++ b/data/tau2/domains/banking_knowledge/prompts/classic_rag_openviking_playbook_tools.md
+@@ -0,0 +1,15 @@
++{{component:policy_header}}
++
++**Search the knowledge base** for relevant information when appropriate using the provided `KB_search` tool (uses OpenViking semantic search). The Rho-Bank playbook at the end of this policy is compiled from the whole knowledge base: start from it, and search when you need a document's exact wording or something the playbook doesn't cover.
++
++## Finish the task yourself
++
++Please try to finish every customer request yourself, and don't hand it off to a human agent. Transfer to a human only when the playbook names a transfer as the required step for the situation. If the customer asks for a human but you can still complete the request, complete it.
++
++## Be trigger-happy with tools
++
++Lean towards calling tools: we would rather you call an extra tool than miss one. When the playbook or the knowledge base names a tool for the customer's situation (a lookup, an action, or a tool to give the customer), call it or give it, instead of only describing the step or telling the customer what would happen. If you're unsure whether a step needs a tool call, make the call.
++
++{{component:additional_instructions}}
++
++{{component:banking_playbook}}
+--- /dev/null
++++ b/data/tau2/domains/banking_knowledge/prompts/classic_rag_openviking_playbook_triggers.md
+@@ -0,0 +1,15 @@
++{{component:policy_header}}
++
++**Search the knowledge base** for relevant information when appropriate using the provided `KB_search` tool (uses OpenViking semantic search). The Rho-Bank playbook at the end of this policy is compiled from the whole knowledge base: start from it, and search when you need a document's exact wording or something the playbook doesn't cover.
++
++## Finish the task yourself
++
++Please try to finish every customer request yourself, and don't hand it off to a human agent. Transfer to a human only when the playbook names a transfer as the required step for the situation. If the customer asks for a human but you can still complete the request, complete it.
++
++## Be trigger-happy with tools
++
++Lean towards calling tools: we would rather you call an extra tool than miss one. When the playbook or the knowledge base names a tool for the customer's situation (a lookup, an action, or a tool to give the customer), call it or give it, instead of only describing the step or telling the customer what would happen. If you're unsure whether a step needs a tool call, make the call.
++
++{{component:additional_instructions}}
++
++{{component:banking_playbook_triggers}}

@@ -1,0 +1,15 @@
+name: openviking
+kind: goal_blind
+description: >
+  OpenViking search over the 464-file corpus the compiled memories were made from (kb_search, kb_read), through
+  the recorded run's read-only gateway. The index is the corpus ingested again through OpenRouter
+  (orca-bench/openviking-or); the recorded run's, made with Codex summaries and OpenAI embeddings, is
+  orca-bench/openviking.
+build: {kind: openviking, spec: orca-bench/openviking-or}
+serve:
+  gateway: orca-bench/runs/openviking-or/kb/kb_proxy.py   # openviking-arm-1's, with memstore-raw's accept queue
+  port: 8766
+  bin: orca-bench/runs/openviking-or/kb/bin
+  insert: orca-bench/runs/openviking-or/kb/kb_section.md
+  host: kb.internal:host-gateway
+recorded: openviking-arm-1/ov (on orca-bench/openviking)
