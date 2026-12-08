@@ -88,25 +88,10 @@ const nameOf = (l: Lesson) => l.situation || l.title || l.key;
 /** Notes shown before "Show more". */
 const SHOWN = 20;
 
-function Controls({
-  scope,
-  everyone,
-}: {
-  scope: ReturnType<typeof useAdviceScope>;
-  everyone: boolean;
-}) {
+/** The window, the page's one control: whose notes are `/lessons`' own choice for the reader (below). */
+function Controls({ scope }: { scope: ReturnType<typeof useAdviceScope> }) {
   return (
     <div className="ah-controls">
-      {everyone && (
-        <select
-          aria-label="Whose own advice"
-          value={scope.person === EVERYONE ? "all" : "mine"}
-          onChange={(e) => scope.setPerson(e.target.value === "all" ? EVERYONE : null)}
-        >
-          <option value="all">Everyone&apos;s</option>
-          <option value="mine">Team and yours</option>
-        </select>
-      )}
       <select
         aria-label="Time range"
         value={scope.range}
@@ -122,10 +107,16 @@ function Controls({
   );
 }
 
+/**
+ * What the page asks `/lessons` for. Whose notes: `/lessons` reads the team's and the reader's own, and for the
+ * org's admins (the platform's operator too) every person's own already, so it is sent a person only where the
+ * link names one. Not everyone's (`*`, Serving's way of asking for it): `/lessons` reads that as a person named
+ * `*`, and answers with the team's notes alone.
+ */
 const scoped = (days: number | null, person: string) => ({
   as_usage: true,
   ...(days ? { days } : {}),
-  ...(person ? { person } : {}),
+  ...(person && person !== EVERYONE ? { person } : {}),
 });
 
 export function AdviceHelps({
@@ -187,7 +178,7 @@ export function AdviceHelps({
         days={days}
         person={person}
         admin={admin}
-        controls={<Controls scope={scope} everyone={everyone} />}
+        controls={<Controls scope={scope} />}
         onBack={() => setNote(null)}
         onTrace={onTrace}
         onLearned={onLearned}
@@ -201,7 +192,7 @@ export function AdviceHelps({
           <h1>Advice</h1>
           <p className="ah-muted">What agents learned from past sessions, and where it changed what they did</p>
         </div>
-        <Controls scope={scope} everyone={everyone} />
+        <Controls scope={scope} />
       </header>
       {cur?.error ? (
         <p className="ah-error" role="alert">
