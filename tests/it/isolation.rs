@@ -701,7 +701,52 @@ async fn no_read_path_returns_memory_from_outside_the_callers_scope() {
         )
         .await;
         assert!(!raw.contains(SESSION), "{other} ending carol's name: {raw}");
+        // Nor does a session of theirs follow hers as the next task of a conversation (`after`, which takes its arm),
+        // nor do the hooks' task check (`turn`, on `/mcp/hook`) read hers: both refused as not theirs.
+        let (_, raw) = mcp_call(
+            s,
+            "?org=acme",
+            &person(other),
+            "start_session",
+            json!({"context": "the next task", "thread": "carol-thread", "after": sid, "from": 7}),
+        )
+        .await;
+        let (text, failed) = tool_text(&raw);
+        assert!(
+            (failed && text.contains("that you started"))
+                || raw.contains(&format!("{other} is not a member of org acme")),
+            "{other} following carol's session: {raw}"
+        );
+        let turn = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                          "params": {"name": "get_advice", "arguments": {
+                              "session_id": sid, "question": "now something else entirely",
+                              "max_chars": 7_500, "turn": {"earlier": ["planted"], "last_answer": "planted"}}}});
+        let (_, raw) = post(&format!("{s}/mcp/hook?org=acme"), &person(other), &turn).await;
+        let (text, failed) = tool_text(&raw);
+        assert!(
+            (failed && text.contains("that you started"))
+                || raw.contains(&format!("{other} is not a member of org acme")),
+            "{other}'s task check in carol's session: {raw}"
+        );
+        assert!(
+            !text.contains(SESSION) && !raw.contains("new_task"),
+            "{other} task check: {raw}"
+        );
     }
+    // Carol's own session follows hers only in the same conversation: hers here names none, so no thread is it.
+    let (_, raw) = mcp_call(
+        s,
+        "?org=acme",
+        &carol,
+        "start_session",
+        json!({"context": "the next task", "thread": "carol-thread", "after": sid}),
+    )
+    .await;
+    let (text, failed) = tool_text(&raw);
+    assert!(
+        failed && text.contains("in this conversation"),
+        "carol following her session from another conversation: {raw}"
+    );
     // An address with a plus tag is a person of its own, as much as any: she opens and ends her own session, and
     // she and the untagged address never reach each other's, whichever names whose.
     let tagged = person("carol+work@acme.com");

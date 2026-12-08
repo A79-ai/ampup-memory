@@ -15263,7 +15263,8 @@ fn qa_log_schema() -> Result<Schema> {
         ("ended_at", false, PrimitiveType::Timestamptz),
         ("verdicts", false, PrimitiveType::String),
         ("acl", false, PrimitiveType::String),
-        // How it ended: `agent` (end_session) or `idle` (the server, once it went idle).
+        // How it ended: `agent` (end_session), `idle` (the server, once it went idle), or `cut` (its hook, where
+        // the next message started another task).
         ("ended_by", false, PrimitiveType::String),
         // The advice ops fired in it mid-run (`get_advice` with an event), as a JSON array of
         // `<kind>:<tool>:<situation>:<op>` strings.
@@ -15299,6 +15300,9 @@ fn qa_log_schema() -> Result<Schema> {
         // What it was about where neither routing nor the learn said (`crate::session_topics`): one of its team's
         // kinds of task, a situation's key or a category's slug; empty where none fitted.
         ("topic", false, PrimitiveType::String),
+        // Its place in its conversation, where the hooks cut one conversation into one session per task (JSON: the
+        // session of the task before it, and the transcript entries it covers, `from` and `to`).
+        ("span", false, PrimitiveType::String),
     ])
 }
 

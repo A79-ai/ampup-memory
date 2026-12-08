@@ -568,6 +568,16 @@ pub async fn start(
     {
         return Err(refuse(format!("no session {n} that you started")));
     }
+    // One task of a conversation cut into one session per task ([`crate::task_turns`]): the session it follows and
+    // where its stretch of the transcript starts.
+    let span = crate::task_turns::requested(args)?;
+    let after = span.as_ref().and_then(|p| p.after.clone());
+    // The session it follows as the log has it, checked with the rows held for the next flush below.
+    let followed = after.as_ref().and_then(|a| {
+        all.iter()
+            .find(|l| &l.answer_id == a)
+            .map(|l| Logged::clone(l))
+    });
     // A run that kept no transcript (a summarizer's) ends its session discarded: it never counts toward the cap,
     // nor does a backfilled one, and a backfilled one has none: nothing is counted for it.
     let mut logged: std::collections::HashMap<String, i64> = all
@@ -613,7 +623,7 @@ pub async fn start(
     } else {
         "advice"
     };
-    let l = Logged {
+    let mut l = Logged {
         answer_id: named.map_or_else(|| random.to_string(), String::from),
         asker: who.user().to_string(),
         question: context.into(),
@@ -628,6 +638,7 @@ pub async fn start(
             repo: crate::advice_route::repo_arg(args)
                 .and_then(|r| crate::advice::repo_key(&r))
                 .map(crate::SharedStr::from),
+            span,
             ..Default::default()
         }),
         ..Default::default()
@@ -685,6 +696,22 @@ pub async fn start(
     }
     if named.is_some() && buffer.contains_key(&key(store, scope, &l.answer_id)) {
         return Err(refuse(format!("session {} is open already", l.answer_id)));
+    }
+    // The task it follows: the caller's own, in the same conversation, as held (newest) or logged. It keeps that
+    // task's arm: the advice served there is still in the agent's context, so it can't be held out from this one.
+    if let Some(a) = &after {
+        let followed = buffer
+            .get(&key(store, scope, a))
+            .map(|h| h.l.clone())
+            .or(followed);
+        let thread = l.session.as_ref().and_then(|s| s.thread.clone());
+        crate::task_turns::check_followed(who, thread.as_deref(), a, followed.as_ref())?;
+        if let (Some(f), Some(s)) = (
+            followed.and_then(|f| f.session.map(|s| s.arm)),
+            l.session.as_mut(),
+        ) {
+            s.arm = f;
+        }
     }
     hold(&mut buffer, store, scope, who.user(), l.clone());
     Ok(l)
@@ -4706,12 +4733,20 @@ pub async fn end(
         && l.question.trim().is_empty();
     let s = l.session.as_mut().expect("a session");
     // The sweep ends a session with no arguments; an agent (or its hook) with its own.
+    // Cut by its hook where the next message started another task ([`crate::task_turns`]): where its stretch of the
+    // transcript ends, the next task's start.
+    let cut = args["cut"].as_bool() == Some(true);
+    if cut && let Some(to) = args["to"].as_u64() {
+        s.span.get_or_insert_with(Default::default).to = Some(to);
+    }
     s.end_as(if discard {
         Ended::Discarded
     } else if empty {
         Ended::Empty
     } else if args.is_null() {
         Ended::Idle
+    } else if cut {
+        Ended::Cut
     } else {
         Ended::Agent
     });
@@ -5477,7 +5512,7 @@ fn last_step(l: &Logged) -> i64 {
     let end = s.ended_at.unwrap_or(l.updated_at);
     match s.ended() {
         Some(Ended::Idle) => (end - idle().as_micros() as i64).max(l.asked_at),
-        Some(Ended::Agent | Ended::Discarded | Ended::Empty) | None => end,
+        Some(Ended::Agent | Ended::Discarded | Ended::Empty | Ended::Cut) | None => end,
     }
 }
 
@@ -5640,6 +5675,9 @@ fn partial_record(l: &Logged) -> String {
     if let Some(e) = s.ended_at {
         let how = match s.ended() {
             Some(Ended::Idle) => "ended idle",
+            Some(Ended::Cut) => {
+                "ended where the person's next message started another task, in the same conversation"
+            }
             Some(Ended::Agent | Ended::Discarded | Ended::Empty) | None => "was ended by its agent",
         };
         out.push_str(&format!(
@@ -6546,7 +6584,7 @@ pub async fn outcomes(store: &Store, scope: &Scope) -> Result<Outcomes> {
             // day's sessions ([`discarded`]). Counted as started only. (An empty one never gets here.)
             (Some(_), Some(Ended::Discarded | Ended::Empty)) => {}
             // An end its row doesn't name (from before ends were recorded) was its agent's, as it always counted.
-            (Some(_), Some(Ended::Agent) | None) => o.ended_by_agent += 1,
+            (Some(_), Some(Ended::Agent | Ended::Cut) | None) => o.ended_by_agent += 1,
         }
         let v = s
             .verdicts

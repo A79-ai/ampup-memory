@@ -1,7 +1,9 @@
 //! One agent's sessions as a list: `/browse {op: "agent_sessions", harness}`, Studio's page for `sessions/<agent>`.
 //!
 //! A row per conversation the reader had with that agent (a harness ends a session at a compaction or when idle and
-//! opens the next for the same conversation: those parts share a `thread` and make one row), newest first, with
+//! opens the next for the same conversation: those parts share a `thread` and make one row), and per task where the
+//! hooks cut a conversation into one session per task ([`crate::task_turns`]: a part that follows a cut starts a
+//! row), newest first, with
 //! what it was about, how it went and what it cost; and over the whole window the rows match, a day-by-day count and
 //! the totals the page's boxes show.
 //!
@@ -503,9 +505,23 @@ pub async fn run(
     }
     let mut rows: Vec<Row> = by
         .into_values()
-        .map(|mut parts| {
+        .flat_map(|mut parts| {
             parts.sort_by(|a, b| (a.asked_at, &a.answer_id).cmp(&(b.asked_at, &b.answer_id)));
-            Row { parts }
+            // A conversation cut into one session per task ([`crate::task_turns`]): a row per task, from each part
+            // that follows a cut on.
+            let mut tasks: Vec<Vec<&Logged>> = vec![];
+            for p in parts {
+                let follows = p
+                    .session
+                    .as_ref()
+                    .and_then(|s| s.span.as_ref())
+                    .is_some_and(|s| s.after.is_some());
+                match tasks.last_mut() {
+                    Some(t) if !follows => t.push(p),
+                    _ => tasks.push(vec![p]),
+                }
+            }
+            tasks.into_iter().map(|parts| Row { parts })
         })
         .filter(|r| r.first().asked_at >= since)
         .collect();

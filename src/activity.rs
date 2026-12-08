@@ -508,6 +508,11 @@ pub(crate) fn entry(l: &Logged) -> Value {
         if let Some(t) = &s.thread {
             v["session"]["thread"] = json!(t);
         }
+        // One task of a conversation cut into one session per task: the task before it and its stretch of the
+        // conversation's transcript, where its code traces are ([`crate::task_turns`]).
+        if let Some(p) = &s.span {
+            v["session"]["span"] = json!(p);
+        }
         if let Some(t) = &s.split {
             v["session"]["split"] = json!(t);
         }

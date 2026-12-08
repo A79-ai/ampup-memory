@@ -35,8 +35,16 @@ pub(super) fn app_of(headers: &HeaderMap) -> String {
 }
 
 /// The arguments of `get_advice` only memstore's own hooks may send: an agent's call is offered read-only, and
-/// these are the ones that keep or record what it carries (`max_chars` marks a hook's ask, whose question is kept).
-pub(super) const HOOK_ONLY: [&str; 5] = ["max_chars", "event", "decide", "remembered", "keep"];
+/// these are the ones that keep or record what it carries (`max_chars` marks a hook's ask, whose question is kept;
+/// `turn` asks whether the question starts a new task, [`crate::task_turns`]).
+pub(super) const HOOK_ONLY: [&str; 6] = [
+    "max_chars",
+    "event",
+    "decide",
+    "remembered",
+    "keep",
+    crate::task_turns::TURN,
+];
 
 /// Whether a call to `/mcp` came from memstore-client 0.1.15's hooks (`memstore-hook/<version>`), which sent
 /// the hook-only arguments there; later clients send them to `/mcp/hook`. A model behind an MCP host can choose a
