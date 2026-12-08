@@ -14386,7 +14386,7 @@ async fn activity_kept(
             .map_or_else(String::new, |u| format!("user {u}")),
         how.key(),
     );
-    let (store2, scope2) = (store.clone(), scope.clone());
+    let (store2, scope2, who2) = (store.clone(), scope.clone(), who.clone());
     let kept: &'static crate::kept_answers::Kept<Value> = match how.light {
         true => &ACTIVITY_LISTED,
         false => &ACTIVITY,
@@ -14401,12 +14401,21 @@ async fn activity_kept(
                 l.updated_at.max(l.asked_at) >= from
             })
             .await?;
+            // A list names each session's topic, from the team's advice map ([`crate::session_topics`]).
+            let topics = match how.light {
+                true => {
+                    let session = store2.pin(&scope2, crate::MAIN).await?;
+                    Some(crate::advice::topics(&session, &store2, &who2).await?)
+                }
+                false => None,
+            };
             Ok(crate::activity::view(
                 &log,
                 user.as_deref(),
                 since,
                 limit,
                 &how,
+                topics.as_ref(),
             ))
         })
         .await?;

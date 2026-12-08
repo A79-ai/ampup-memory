@@ -436,6 +436,8 @@ export interface Entry {
   rating?: string;
   reward?: number;
   reward_reason?: string;
+  /** A light entry's topic, for a session that has one: its kind of task and situation (none for a kind alone). */
+  topic?: { key: string; category: string; situation: string };
   session?: {
     harness?: string;
     arm?: string;

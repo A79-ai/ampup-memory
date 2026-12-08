@@ -21,6 +21,13 @@
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+/* What it was about (its topic), stacked: cut short, a dot after it before the advice. */
+.trc-topic {
+  max-width: 40%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 /* Its advice: one part of the row (one column of the table), taking what the person leaves. */
 .trc-advice {
   display: inline-flex;
@@ -30,7 +37,8 @@
   min-width: 0;
 }
 @container lv-list (min-width: 820px) {
-  .lv-list .trc-who {
+  .lv-list .trc-who,
+  .lv-list .trc-topic {
     max-width: none;
   }
   .lv-list .lv-item-meta > .lv-c.trc-advice {

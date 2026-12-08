@@ -129,13 +129,9 @@ impl<'a> Row<'a> {
 
     /// Its topic ([`crate::session_topics`]): a situation's key, or a kind of task's slug alone.
     fn kind<'s>(&'s self, t: &'s crate::advice::Topics) -> Option<&'s str> {
-        self.parts.iter().find_map(|p| {
-            let s = p.session.as_ref()?;
-            crate::session_topics::routed(s)
-                .map(String::as_str)
-                .or_else(|| t.sorted.get(&p.answer_id).map(String::as_str))
-                .or_else(|| s.topic.as_deref().filter(|k| !k.is_empty()))
-        })
+        self.parts
+            .iter()
+            .find_map(|p| crate::session_topics::of(p, t))
     }
 
     /// The team notes its parts were served (or, held out, withheld), each once, in the order they came.
@@ -460,14 +456,7 @@ pub async fn run(
     });
 
     let topics = crate::advice::topics(session, store, who).await?;
-    let named = |k: &str| {
-        let (c, s) = topics
-            .names
-            .get(k)
-            .cloned()
-            .unwrap_or_else(|| (String::new(), k.to_string()));
-        json!({"key": k, "category": c, "situation": s})
-    };
+    let named = |k: &str| crate::session_topics::named(&topics, k);
 
     // The kinds over the whole window (a filter's options stay put as the rows narrow).
     let mut kinds: BTreeMap<&str, usize> = BTreeMap::new();
