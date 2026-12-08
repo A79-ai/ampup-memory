@@ -2049,11 +2049,7 @@ function Editor({
   );
 }
 
-const pct = (a: number, b: number) =>
-  b ? `${Math.round((100 * a) / b)}%` : "—";
-
-/** Where the note was served: how often it was applied and judged to help, how those sessions went against the
- * ones it was held out of, and each session it was served in. */
+/** Each session the note was served in. */
 function Served({
   l,
   me,
@@ -2066,57 +2062,10 @@ function Served({
   onTrace: (id: string) => void;
 }) {
   const s = l.served_in;
-  // The team's tallies come only to a reader of everyone's; anyone else's evidence is whether it's ratified, and
-  // the counts are their own sessions (`served_in`).
-  const e = l.evidence && typeof l.evidence.served === "number" ? l.evidence : undefined;
-  const served = e?.served ?? s.sessions;
-  const applied = e?.applied ?? s.trail.filter((r) => r.applied).length;
-  const helped = e?.helped ?? s.helped;
-  const judged = e ? e.helped + e.not_helped : applied;
-  const wellServed: [number, number] = e
-    ? [e.served_succeeded, e.served_succeeded + e.served_failed]
-    : [s.good, s.good + s.bad];
-  const wellHeld: [number, number] = e
-    ? [e.withheld_succeeded, e.withheld_succeeded + e.withheld_failed]
-    : [0, 0];
   const rows = s.trail;
   const left = s.more + (s.cut ?? 0);
   return (
     <div className="ad-served">
-      <dl className="ad-mini">
-        <div>
-          <dt>Applied</dt>
-          <dd>
-            {applied.toLocaleString()}{" "}
-            <small>of {plural(served, "session")} served</small>
-          </dd>
-        </div>
-        <div>
-          <dt>Judged helpful</dt>
-          <dd>
-            {helped.toLocaleString()}/{judged.toLocaleString()}{" "}
-            <small>of applied</small>
-          </dd>
-        </div>
-        <div>
-          <dt>Went well, served</dt>
-          <dd>
-            {pct(wellServed[0], wellServed[1])}{" "}
-            <small>of {wellServed[1].toLocaleString()}</small>
-          </dd>
-        </div>
-        <div>
-          <dt>Went well, held out</dt>
-          <dd>
-            {pct(wellHeld[0], wellHeld[1])}{" "}
-            <small>
-              {wellHeld[1]
-                ? `of ${wellHeld[1].toLocaleString()}`
-                : "no held-out runs"}
-            </small>
-          </dd>
-        </div>
-      </dl>
       {rows.length ? (
         <table className="ad-table">
           <thead>
