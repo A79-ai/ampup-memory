@@ -6,6 +6,7 @@ import { errorText } from "../transport";
 import { browse } from "../memory/api";
 import { ago, displayName, humanize, when } from "../memory/format";
 import { Inspector } from "../memory/inspector";
+import { Icon } from "../memory/ui";
 import { CloseButton, FilterSection, ListBar, Pick, SearchBox, SortFilter, splitClass, useFill } from "./listKit";
 import type {
   Child,
@@ -17,9 +18,10 @@ import type {
 
 // Studio's Facts page: what the memory knows, rolled up by the entity each fact is about. The list is every entity
 // the reader may read (`/browse {op: "ls"}` at `entities`, then at each `entities/<type>`), each with how many facts
-// it holds; the one picked (`#/facts/<type>/<key>`) is read beside it as the Explorer reads it. Laid out as Advice
-// is: a search, sort and filter by type (listKit.tsx) over the tiles, then the list, and the entity picked beside it;
-// with none picked, the list is the page.
+// it holds, grouped by its type as the Explorer's `entities/` folder is: a row per type, opened to its entities. The
+// one picked (`#/facts/<type>/<key>`) is read beside it as the Explorer reads it. Laid out as Advice is: a search,
+// sort and filter by type (listKit.tsx) over the tiles, then the list, and the entity picked beside it; with none
+// picked, the list is the page.
 
 /** An entity as the list shows it: `entities/<type>/<key>`, its name, how many facts it holds. */
 type Row = {
@@ -39,8 +41,9 @@ const SORTS: [SortBy, string, string][] = [
   ["name", "Name", "A to Z"],
 ];
 
-/** How many entities the list draws at first, and each "Show more" adds. */
-const SHOWN = 300;
+/** How many of a type's entities the list draws when the type is opened, and how many each "Show more" adds. */
+const FIRST = 100;
+const MORE = 300;
 
 /** The most entities read for one type: a page of the engine's largest, five times over. */
 const PER_TYPE = 5000;
@@ -76,6 +79,26 @@ async function entitiesOf(type: string, sel: Selection): Promise<Row[]> {
   return rows;
 }
 
+/** What the page has read: the types, then each type's entities as they come. */
+type Got = {
+  key: string;
+  types?: { name: string; entities: number }[];
+  rows?: Row[];
+  /** The types whose entities are read. */
+  read?: string[];
+  /** The types whose entities couldn't be read (each with a "Try again"). */
+  failed?: string[];
+  /** Whether every type is read or failed. */
+  done: boolean;
+  error?: unknown;
+};
+
+/** `g` with `done` as its types say: every one read or failed. */
+const settle = (g: Got): Got => ({
+  ...g,
+  done: (g.read?.length ?? 0) + (g.failed?.length ?? 0) >= (g.types?.length ?? 0),
+});
+
 const same = (a: string[] | undefined, b: string[]) =>
   !!a && a.length === b.length && a.every((x, i) => x === b[i]);
 
@@ -105,13 +128,21 @@ export function FactsPage({
 }) {
   const [n, setN] = useState(0);
   const key = JSON.stringify([sel.org, sel.team, sel.branch, n]);
-  const [got, setGot] = useState<{
-    key: string;
-    types?: { name: string; entities: number }[];
-    rows?: Row[];
-    done: boolean;
-    error?: unknown;
-  } | null>(null);
+  const [got, setGot] = useState<Got | null>(null);
+  // A type's entities, added to what is read once they come; a type that can't be read is marked so, to try again.
+  const readType = (name: string, k: string) =>
+    entitiesOf(name, sel).then(
+      (more) =>
+        setGot((g) =>
+          g?.key === k ? settle({ ...g, rows: [...(g.rows ?? []), ...more], read: [...(g.read ?? []), name] }) : g,
+        ),
+      () =>
+        setGot((g) => (g?.key === k ? settle({ ...g, failed: [...(g.failed ?? []), name] }) : g)),
+    );
+  const retryType = (name: string) => {
+    setGot((g) => (g?.key === key ? { ...g, failed: g.failed?.filter((t) => t !== name), done: false } : g));
+    void readType(name, key);
+  };
   useEffect(() => {
     let live = true;
     (async () => {
@@ -124,18 +155,9 @@ export function FactsPage({
           .filter((c) => c.kind === "folder")
           .map((c) => ({ name: c.name, entities: c.count ?? 0 }));
         if (!live) return;
-        setGot({ key, types, rows: [], done: types.length === 0 });
+        setGot({ key, types, rows: [], read: [], failed: [], done: types.length === 0 });
         // Each type's entities, read side by side; the list fills in as each comes (some types take half a minute).
-        let rows: Row[] = [];
-        let left = types.length;
-        await Promise.all(
-          types.map(async (t) => {
-            const got = await entitiesOf(t.name, sel).catch(() => [] as Row[]);
-            rows = [...rows, ...got];
-            left -= 1;
-            if (live) setGot({ key, types, rows, done: left === 0 });
-          }),
-        );
+        types.forEach((t) => void readType(t.name, key));
       } catch (error) {
         if (live) setGot({ key, error, done: true });
       }
@@ -146,7 +168,9 @@ export function FactsPage({
   }, [key]);
   const cur = got?.key === key ? got : null;
   const rows = useMemo(() => cur?.rows ?? [], [cur]);
-  const types = cur?.types ?? [];
+  const types = useMemo(() => cur?.types ?? [], [cur]);
+  const read = useMemo(() => new Set(cur?.read ?? []), [cur]);
+  const failed = useMemo(() => new Set(cur?.failed ?? []), [cur]);
 
   const [query, setQuery] = useState("");
   const [type, setType] = useState("");
@@ -156,23 +180,43 @@ export function FactsPage({
   const [listOnly, setListOnly] = useState(false);
   useEffect(() => setListOnly(false), [entity?.join("/")]);
 
-  const list = useMemo(() => {
-    const q = query.trim().toLowerCase();
-    const kept = rows.filter(
-      (r) =>
-        (!type || r.type === type) &&
-        (!q || `${r.title} ${r.key} ${r.type}`.toLowerCase().includes(q)),
-    );
+  const q = query.trim().toLowerCase();
+  // A group per type, as the Explorer's `entities/` lists them: each with its entities the search leaves, in the
+  // sort's order. The types come in the order of how many entities each holds (known before any is read, so a type
+  // read late doesn't move the others), or A to Z when sorting by name; searching, a type with nothing that matches
+  // (or not read yet) is left out.
+  const groups = useMemo(() => {
     const by: Record<SortBy, (a: Row, b: Row) => number> = {
       facts: (a, b) => b.facts - a.facts,
       newest: (a, b) => (b.since ?? 0) - (a.since ?? 0),
       name: (a, b) => a.title.localeCompare(b.title),
     };
     const way = desc ? 1 : -1;
-    return [...kept].sort(
-      (a, b) => way * by[sort](a, b) || a.title.localeCompare(b.title),
-    );
-  }, [rows, query, type, sort, desc]);
+    const of = new Map<string, Row[]>();
+    for (const r of rows) {
+      if (q && !`${r.title} ${r.key} ${r.type}`.toLowerCase().includes(q)) continue;
+      of.set(r.type, [...(of.get(r.type) ?? []), r]);
+    }
+    return types
+      .filter((t) => (!type || t.name === type) && (!q || of.has(t.name)))
+      .sort((a, b) =>
+        sort === "name"
+          ? way * humanize(a.name).localeCompare(humanize(b.name))
+          : b.entities - a.entities || a.name.localeCompare(b.name),
+      )
+      .map((t) => {
+        const items = (of.get(t.name) ?? []).sort(
+          (a, b) => way * by[sort](a, b) || a.title.localeCompare(b.title),
+        );
+        return {
+          ...t,
+          items,
+          read: read.has(t.name),
+          failed: failed.has(t.name),
+          facts: items.reduce((n, r) => n + r.facts, 0),
+        };
+      });
+  }, [rows, types, read, failed, q, type, sort, desc]);
 
   const totals = useMemo(
     () => ({
@@ -191,9 +235,15 @@ export function FactsPage({
   const pickedRow = picked ? rows.find((r) => same(picked, r.path)) : undefined;
   const split = useRef<HTMLDivElement>(null);
   useFill(split, !!cur && !cur.error && types.length > 0);
-  // A page of the list at a time: an org's entities run to tens of thousands.
-  const [shown, setShown] = useState(SHOWN);
-  useEffect(() => setShown(SHOWN), [query, type, sort, desc]);
+  // Which types are open: one opened or closed by hand stays so until the search or the type filter changes; the
+  // rest are open while searching, when one type is all the list holds, and for the entity picked.
+  const [toggled, setToggled] = useState<Record<string, boolean>>({});
+  useEffect(() => setToggled({}), [q, type]);
+  const isOpen = (t: string) =>
+    toggled[t] ?? (!!q || groups.length === 1 || picked?.[1] === t);
+  // A page of a type's entities at a time: one type can hold thousands.
+  const [shown, setShown] = useState<Record<string, number>>({});
+  useEffect(() => setShown({}), [q, type, sort, desc]);
 
   return (
     <div className="studio ap lr ad">
@@ -291,59 +341,120 @@ export function FactsPage({
           </dl>
           <div ref={split} className={splitClass(!!picked, !!picked && !listOnly)}>
             <aside className="lv-list lv-cols-facts fp-list" aria-label="Entities">
-              {list.length ? (
+              {groups.length ? (
                 <div className="lv-thead" aria-hidden>
                   <span>Entity</span>
-                  <span>Type</span>
                   <span className="lv-c-num">Facts</span>
                   <span>First named</span>
                 </div>
               ) : null}
-              {list.length ? (
+              {groups.length ? (
                 <ul className="lv-items">
-                  {list.slice(0, shown).map((r) => {
-                    const on = !!picked && same(picked, r.path);
+                  {groups.map((g) => {
+                    const open = isOpen(g.name);
+                    const n = shown[g.name] ?? FIRST;
+                    const id = `fp-type-${g.name}`;
                     return (
-                      <li key={r.path.join("/")}>
+                      <li key={g.name} className="fp-group">
                         <button
-                          className={`lv-item${on ? " on" : ""}`}
-                          aria-current={on || undefined}
-                          onClick={() => {
-                            setListOnly(false);
-                            onPick(r.path);
-                          }}
+                          className="lv-item fp-type"
+                          aria-expanded={open}
+                          aria-controls={id}
+                          onClick={() => setToggled((t) => ({ ...t, [g.name]: !open }))}
                         >
                           <span className="lv-item-top">
-                            <span className="lv-item-title">{r.title}</span>
-                            {r.since ? (
-                              <span
-                                className="lv-item-ago"
-                                title={when(r.since)}
-                              >
-                                {ago(r.since)}
+                            <span className="lv-item-title">
+                              <span className={`fp-caret${open ? " open" : ""}`} aria-hidden>
+                                <Icon name="chevron" size={12} />
                               </span>
-                            ) : null}
+                              {humanize(g.name)}
+                              <span className="fp-type-count">
+                                {(q ? g.items.length : g.entities).toLocaleString()}
+                              </span>
+                            </span>
                           </span>
                           <span className="lv-item-meta">
-                            <span className="lv-c">
-                              <span className="lv-tag">{humanize(r.type)}</span>
-                            </span>
                             <span className="lv-c lv-c-num ap-muted">
-                              {r.facts.toLocaleString()}
-                              <span className="lv-k"> {r.facts === 1 ? "fact" : "facts"}</span>
+                              {g.read ? (
+                                <>
+                                  {g.facts.toLocaleString()}
+                                  <span className="lv-k"> {g.facts === 1 ? "fact" : "facts"}</span>
+                                </>
+                              ) : g.failed ? (
+                                "—"
+                              ) : (
+                                "…"
+                              )}
                             </span>
+                            <span className="lv-c" />
                           </span>
                         </button>
+                        {open && (
+                          <ul className="fp-type-items" id={id}>
+                            {g.failed ? (
+                              <li className="ap-small fp-type-note">
+                                <span className="ap-error">Couldn’t read these.</span>{" "}
+                                <button className="ap-link" onClick={() => retryType(g.name)}>
+                                  Try again
+                                </button>
+                              </li>
+                            ) : !g.read ? (
+                              <li className="ap-muted ap-small fp-type-note">Reading…</li>
+                            ) : (
+                              g.items.slice(0, n).map((r) => {
+                                const on = !!picked && same(picked, r.path);
+                                return (
+                                  <li key={r.path.join("/")}>
+                                    <button
+                                      className={`lv-item${on ? " on" : ""}`}
+                                      aria-current={on || undefined}
+                                      onClick={() => {
+                                        setListOnly(false);
+                                        onPick(r.path);
+                                      }}
+                                    >
+                                      <span className="lv-item-top">
+                                        <span className="lv-item-title">{r.title}</span>
+                                        {r.since ? (
+                                          <span className="lv-item-ago" title={when(r.since)}>
+                                            {ago(r.since)}
+                                          </span>
+                                        ) : null}
+                                      </span>
+                                      <span className="lv-item-meta">
+                                        <span className="lv-c lv-c-num ap-muted">
+                                          {r.facts.toLocaleString()}
+                                          <span className="lv-k"> {r.facts === 1 ? "fact" : "facts"}</span>
+                                        </span>
+                                      </span>
+                                    </button>
+                                  </li>
+                                );
+                              })
+                            )}
+                            {g.read && g.items.length > n && (
+                              <li className="fp-type-note">
+                                <button
+                                  className="ap-link"
+                                  onClick={() => setShown((m) => ({ ...m, [g.name]: n + MORE }))}
+                                >
+                                  Show more ({(g.items.length - n).toLocaleString()} left)
+                                </button>
+                              </li>
+                            )}
+                            {/* Read up to PER_TYPE: a type holding more says the list is short (the search
+                                reads only what is listed, so it can't find the rest). */}
+                            {g.read && !q && g.items.length < g.entities && (
+                              <li className="ap-muted ap-small fp-type-note">
+                                {g.items.length.toLocaleString()} of {g.entities.toLocaleString()} are read here; the
+                                Explorer lists every one.
+                              </li>
+                            )}
+                          </ul>
+                        )}
                       </li>
                     );
                   })}
-                  {list.length > shown && (
-                    <li className="lv-pad">
-                      <button className="ap-link" onClick={() => setShown((n) => n + SHOWN)}>
-                        Show more ({(list.length - shown).toLocaleString()} left)
-                      </button>
-                    </li>
-                  )}
                 </ul>
               ) : (
                 <p className="ap-muted lv-pad">
