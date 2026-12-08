@@ -1907,6 +1907,14 @@ async fn run_event(event: &str, harness: Harness) -> Result<()> {
     } else {
         event
     };
+    // The harness ended this conversation: a hook's copy still running after it (a prompt's asking again, a Stop's)
+    // finds the session ended and must not open another for it, which would sit with only the first prompt until
+    // it idled out. A start (a resume) takes the mark away.
+    if event == "end"
+        && let Some(m) = marker("over", session_of(&input))
+    {
+        let _ = std::fs::write(m, "");
+    }
     // What only writes runs on in a copy of this process, so no one waits for it: the end of a session (past the
     // harness's budget, too), and a Stop's or a compaction's note and kept conversation, whose commits take
     // seconds. The person at the keyboard should never notice the memory.
@@ -1969,6 +1977,11 @@ async fn run_event(event: &str, harness: Harness) -> Result<()> {
             && let Some(m) = marker("opening", session)
         {
             let _ = std::fs::write(m, "");
+        }
+        if event == "session-start"
+            && let Some(m) = marker("over", session)
+        {
+            let _ = std::fs::remove_file(m);
         }
         // Before a final answer (a run ends with it) the hook waits for what fires: told one hook later, the
         // agent is told nothing.
@@ -3899,6 +3912,11 @@ async fn open_session(
     let Some(m) = marker("session", session_of(input)) else {
         bail!("no session id in the hook input");
     };
+    // A conversation the harness ended (a `claude -p` run is over in seconds, before a copy's opening is) gets no
+    // session after its end: one would hold only the first prompt until it idled out.
+    if ended(input) {
+        return Ok(None);
+    }
     // Where in the harness's transcript this session starts, taken before the start call (seconds, on a remote
     // catalog, while the conversation goes on): a resumed conversation's earlier turns were another session's,
     // and its trace leaves them out.
@@ -3934,6 +3952,16 @@ async fn open_session(
     let id = v["session_id"]
         .as_str()
         .context("start_session answered no session_id")?;
+    // Ended while this opening waited for its answer: opened for nothing, it ends discarded (out of the day's count).
+    if ended(input) {
+        let end = json!({"session_id": id, "harness": harness.session_name(), "discard": true});
+        if let Err(e) = client.tool("end_session", end).await {
+            warn(format!(
+                "the session opened after its conversation ended wasn't ended: {e:#}"
+            ));
+        }
+        return Ok(None);
+    }
     // Another opening of this harness session finished while this one waited for its answer (a prompt took this
     // one for failed): the agent may hold that session's id already, so it stays, and this one, opened for
     // nothing, ends discarded (out of the day's count) rather than open until it goes idle.
@@ -4122,6 +4150,10 @@ async fn advise(
         found = session_id(input);
     }
     let Some(id) = found else {
+        // Ended by the harness: nothing is opened for a conversation that is over.
+        if ended(input) {
+            return Ok(None);
+        }
         // Not open yet: its start hook is still opening it, or there was none (memstore installed mid-session),
         // and then a copy opens it now. Either way this prompt goes on without advice rather than wait.
         // An opening that failed (the memory was down) is tried again a minute on; one still under way says so
@@ -4719,6 +4751,12 @@ fn said_log(input: &Value) -> Option<String> {
     }
     let said = std::fs::read_to_string(marker("said", session_of(input))?).ok()?;
     (!said.trim().is_empty()).then_some(said)
+}
+
+/// Whether the harness ended this conversation (its SessionEnd fired, and no start came since): what a hook's copy
+/// still running then does must not open a session for it.
+fn ended(input: &Value) -> bool {
+    marker("over", session_of(input)).is_some_and(|m| m.exists())
 }
 
 /// Drops this harness session's memstore session markers: the next hook opens a new one.
