@@ -1417,7 +1417,7 @@ pub struct Settings {
     /// served runs do worse than the rest of its situation's is withheld (kept, served to no one), a note changes
     /// by small edits instead of being rewritten whole (an update dropping more than a quarter of it is refused),
     /// and situations that are the same task are merged. Unset, the server's `AMPUP_MEMORY_ADVICE_CURATION` decides
-    /// (off by default).
+    /// (on by default).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub advice_curation: Option<bool>,
     /// Whether advice is routed for sessions a program runs (a harness named `:sdk`: `claude -p`, an SDK run, a

@@ -1,7 +1,7 @@
 //! Advice curation: what keeps learned notes ([`crate::advice`]) from rotting as runs come in, where a scope turns it
 //! on (`set_settings {settings: {advice_curation: true}}`, a team's over its org's, else the server's
-//! `AMPUP_MEMORY_ADVICE_CURATION`; off by default until its A/B passes). It runs inside each learn, so on the advice
-//! timer's 10-minute round:
+//! `AMPUP_MEMORY_ADVICE_CURATION`; on by default, for the team's advice and each person's own alike, unless one of
+//! them turns it off). It runs inside each learn, so on the advice timer's 10-minute round:
 //!
 //! 1. **Retired by reward, not by a model's opinion.** A note stops being served (withheld: its documents stay, and
 //!    `list_advice` shows it with why) once the runs it was served in did worse than its situation's other runs
@@ -66,13 +66,23 @@ fn env_on(var: &str) -> bool {
     })
 }
 
-/// Whether the environment turns curation on (`AMPUP_MEMORY_ADVICE_CURATION=on`) where no setting says.
+/// Whether the environment leaves curation on where no setting says: on unless `AMPUP_MEMORY_ADVICE_CURATION` is
+/// `off` (or `0`, `false`, `no`).
 pub fn from_env() -> bool {
-    env_on("AMPUP_MEMORY_ADVICE_CURATION")
+    !env_off("AMPUP_MEMORY_ADVICE_CURATION")
+}
+
+fn env_off(var: &str) -> bool {
+    std::env::var(var).is_ok_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "0" | "false" | "off" | "no"
+        )
+    })
 }
 
 /// Whether advice in `scope` is curated: its team's `advice_curation` setting, else its org's, else
-/// [`from_env`]. Off unless one of them turns it on.
+/// [`from_env`]. On unless one of them turns it off.
 pub async fn on(store: &crate::Store, scope: &crate::Scope) -> bool {
     match store.directory().await {
         Ok(d) => d.dir.curates_advice(scope, from_env()),

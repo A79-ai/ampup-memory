@@ -376,7 +376,7 @@ pub enum OrgCmd {
         #[arg(long)]
         conflicts: Option<bool>,
         /// Curate learned advice: withhold a note whose served runs do worse than the rest, change notes by small
-        /// edits, merge situations that are the same task (default false, or the server's AMPUP_MEMORY_ADVICE_CURATION)
+        /// edits, merge situations that are the same task (default true, or the server's AMPUP_MEMORY_ADVICE_CURATION)
         #[arg(long)]
         advice_curation: Option<bool>,
         /// Route advice for sessions a program runs (a harness named `:sdk`: `claude -p`, an SDK run) (default
