@@ -3553,13 +3553,13 @@ impl Vis {
     /// minutes) keeps its parts alive, and without this both whole states stay in memory until it lets go. Every
     /// part is equal to this state's, so a reader reads exactly what it reads here; a part that differs stays this
     /// state's. The index goes with the episode-type ordinals it numbers. None when no part is taken.
-    fn with_parts_of(&self, held: &Vis) -> Option<Vis> {
-        let mut taken = false;
+    fn with_parts_of(&self, held: &Vis) -> Option<(Vis, Vec<&'static str>)> {
+        let mut taken: Vec<&'static str> = vec![];
         macro_rules! part {
             ($f:ident) => {{
                 match self.$f == held.$f {
                     true => {
-                        taken = true;
+                        taken.push(stringify!($f));
                         held.$f.clone()
                     }
                     false => self.$f.clone(),
@@ -3567,22 +3567,24 @@ impl Vis {
             }};
         }
         let acls_same = self.acls == held.acls;
+        let kinds_same = self.kinds == held.kinds;
         let (acls, index, kind_ordinals) = match acls_same
             && self.index.len() == held.index.len()
             && self.index.grants() == held.index.grants()
         {
             true => {
-                taken = true;
-                (
-                    held.acls.clone(),
-                    held.index.clone(),
-                    held.kind_ordinals.clone(),
-                )
+                taken.extend(["acls", "index"]);
+                // Its episode-type ordinals are numbered by the index and read from the kinds.
+                let kind_ordinals = match kinds_same {
+                    true => held.kind_ordinals.clone(),
+                    false => Arc::default(),
+                };
+                (held.acls.clone(), held.index.clone(), kind_ordinals)
             }
             false => (
                 match acls_same {
                     true => {
-                        taken = true;
+                        taken.push("acls");
                         held.acls.clone()
                     }
                     false => self.acls.clone(),
@@ -3591,11 +3593,18 @@ impl Vis {
                 self.kind_ordinals.clone(),
             ),
         };
+        let kinds = match kinds_same {
+            true => {
+                taken.push("kinds");
+                held.kinds.clone()
+            }
+            false => self.kinds.clone(),
+        };
         let documents = match self.documents.of == held.documents.of
             && self.documents.versions == held.documents.versions
         {
             true => {
-                taken = true;
+                taken.push("documents");
                 held.documents.clone()
             }
             false => self.documents.clone(),
@@ -3613,7 +3622,7 @@ impl Vis {
             conflicts: part!(conflicts),
             restated: part!(restated),
             documents,
-            kinds: part!(kinds),
+            kinds,
             kind_ordinals,
             retracted: part!(retracted),
             superseded: part!(superseded),
@@ -3637,7 +3646,7 @@ impl Vis {
             own: Default::default(),
         };
         next.counted();
-        taken.then_some(next)
+        (!taken.is_empty()).then_some((next, taken))
     }
 
     /// Whether this state lost anything a reader could read in `prev`, the state it follows: an episode,
@@ -12120,14 +12129,21 @@ impl Store {
                     // Told against the state made from the same tables, cached now, rather than holding the one
                     // it was made from (a whole state of its own) for as long as the full build waits and runs.
                     let made = next.clone();
+                    let ns = key.0.clone();
                     self.full_build_later(key.clone(), stamp.clone(), move || {
                         let (fresh, mut steps) = full(Some(made.clone()))?;
                         // Each part equal to the made state's is that state's: one copy of it stays in memory
                         // whoever still holds the made state (a request pinned to it for minutes) once this one
                         // is put in place.
                         let at = Instant::now();
-                        let fresh = fresh.with_parts_of(&made).map_or(fresh, Arc::new);
+                        let (fresh, kept) = match fresh.with_parts_of(&made) {
+                            Some((v, kept)) => (Arc::new(v), kept.join(", ")),
+                            None => (fresh, "none".to_string()),
+                        };
                         steps.push(("parts kept from the made state", at.elapsed().as_millis()));
+                        eprintln!(
+                            "visibility of {ns} main: its periodic full build keeps these parts of the state made from the last one: {kept}"
+                        );
                         Ok((fresh, steps))
                     });
                 }
