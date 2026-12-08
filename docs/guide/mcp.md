@@ -86,8 +86,10 @@ a model can't add them to a call its host lets through unapproved.
 
 ## Pinned and branch reads
 
-`?at=pin_…` or `?at=snap_…` on the MCP URL pins every tool's reads to a pin or workspace snapshot;
-`?branch=<name>` reads a branch. Writes always go to main.
+`?at=pin_…` or `?at=snap_…` on the MCP URL pins every tool's reads to a pin or workspace snapshot, and
+`?at=<RFC 3339 time>` (`2026-11-03T14:00:00Z`) to the memory as it stood then: the commits recorded by that time,
+read as of it (what was forgotten or deleted since stays gone). `?branch=<name>` reads a branch. Writes always go to
+main; a read at a time writes nothing.
 
 ## Through an MCP gateway
 

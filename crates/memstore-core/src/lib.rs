@@ -1214,6 +1214,28 @@ impl Ledger {
         self.heads_scanned(branch)
     }
 
+    /// The heads `branch` had at `t` (µs): of its commits recorded by then, those none of them names as a parent.
+    /// Sorted; empty before the branch's first commit.
+    pub fn heads_at(&self, branch: &str, t: i64) -> Vec<String> {
+        running::cpu(self.big(), || {
+            let then = || {
+                self.rows
+                    .iter()
+                    .filter(|r| r.branch == branch && r.recorded_at <= t)
+            };
+            let named: HashSet<&str> = then()
+                .flat_map(|r| r.parents.iter().map(String::as_str))
+                .collect();
+            let mut heads: Vec<String> = then()
+                .filter(|r| !named.contains(r.commit_id.as_str()))
+                .map(|r| r.commit_id.clone())
+                .collect();
+            heads.sort();
+            heads.dedup();
+            heads
+        })
+    }
+
     /// [`Ledger::heads`], from a pass over every row.
     fn heads_scanned(&self, branch: &str) -> Vec<String> {
         // A pass over every row: off the async workers on a large ledger ([`running::cpu`]).
@@ -9987,6 +10009,23 @@ impl Store {
                 (b.to_string(), heads)
             })
             .collect())
+    }
+
+    /// The heads `branch` of `scope` had at `t` (µs), from the ledger read from the catalog now: what a read of the
+    /// memory as it stood then sees ([`Ledger::heads_at`]). Empty before the branch's first commit.
+    pub async fn branch_heads_at(
+        &self,
+        scope: &Scope,
+        branch: &str,
+        t: i64,
+    ) -> Result<Vec<String>> {
+        if !self.has_ledger().await? {
+            return Ok(vec![]);
+        }
+        let snap = self.ledger_now().await?;
+        Ok(self
+            .ledger_of(&snap.rows, &scope.namespace())
+            .heads_at(branch, t))
     }
 
     /// Every branch of the scope with its heads, read from the catalog now (main has none before its first

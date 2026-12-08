@@ -9,7 +9,8 @@
 //!
 //! - **Snapshots** (`memstore workspace snapshot`): the ledger heads of every scope and branch, under one id.
 //!   A read pinned to a snapshot (`x-memstore-at`, or `?at=`) sees exactly that memory, whatever is committed
-//!   later. Snapshots are rows of the workspace's own `workspace_snapshots` table, so they go with it.
+//!   later. Any scope, a workspace's or not, can also be read as it stood at a time: `at` an RFC 3339 time
+//!   ([`read_session`]). Snapshots are rows of the workspace's own `workspace_snapshots` table, so they go with it.
 //! - **Limits**: caps on its episodes, facts and index bytes (a commit or index update past one is refused),
 //!   and a time to live, after which it is no longer served and `memstore workspace gc` deletes it.
 //! - **Serving without sign-in**: a server that identifies no one serves workspaces side by side when started
@@ -353,6 +354,9 @@ pub async fn read_session(
     let Some(at) = at else {
         return store.pin_lagging(scope, branch.unwrap_or(MAIN)).await;
     };
+    if let Some(t) = at_time(at) {
+        return session_at_time(store, scope, branch.unwrap_or(MAIN), at, t).await;
+    }
     if at.starts_with(crate::pins::PREFIX) {
         let pin = store.find_pin(scope, at).await?;
         if let Some(b) = branch
@@ -379,6 +383,50 @@ pub async fn read_session(
     store
         .pin_at(scope, branch, &snap.id, &heads, snap.taken_at, index)
         .await
+}
+
+/// `at` as a time, when it is one: an RFC 3339 time (`2026-11-03T14:00:00Z`), its `:` and `+` as they come in a query
+/// string too (`%3A`, `%2B`). None for a pin or snapshot id.
+fn at_time(at: &str) -> Option<i64> {
+    let at = at
+        .replace("%3A", ":")
+        .replace("%3a", ":")
+        .replace("%2B", "+")
+        .replace("%2b", "+");
+    chrono::DateTime::parse_from_rfc3339(&at)
+        .ok()
+        .map(|t| t.timestamp_micros())
+}
+
+/// A read of `branch` of `scope` as it stood at `t` (µs): the commits its ledger had recorded by then, read as of
+/// then. What was forgotten or deleted since stays gone; who may read what is as it is now.
+async fn session_at_time(
+    store: &Store,
+    scope: &Scope,
+    branch: &str,
+    at: &str,
+    t: i64,
+) -> Result<Session> {
+    let refused = |why: String| crate::pins::Refused(crate::pins::Why::Bad, why).into();
+    if t > crate::now_micros() {
+        return Err(refused(format!(
+            "{at} is in the future: read without at for now"
+        )));
+    }
+    let heads = store.branch_heads_at(scope, branch, t).await?;
+    if heads.is_empty() {
+        return Err(refused(format!(
+            "{scope} had nothing committed on {branch} by {at}"
+        )));
+    }
+    // Times that saw the same commits share one built state.
+    let mut h = Sha256::new();
+    for c in &heads {
+        h.update(c.as_bytes());
+        h.update(b"\n");
+    }
+    let key = format!("time_{}", &crate::auth::hex(&h.finalize())[..16]);
+    store.pin_at(scope, branch, &key, &heads, t, None).await
 }
 
 /// A workspace's scopes: its own, and its teams' (deleted teams' too, whose memory stays until the
