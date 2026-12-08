@@ -134,15 +134,15 @@ type Tile = {
   title?: string;
 };
 
-/** The tiles over the window: sessions a day, how many went well, spend a day, tool calls a session, and sessions
- * given advice against those held out. */
+/** The tiles over the window: sessions a day, how many went well, spend a session, tool calls a session, and sessions
+ * given advice against those held out (once there are enough of each). */
 export function StatTiles({ totals: t, days, byDay }: { totals: Totals; days: number; byDay: Day[] }) {
   const withOutcome = t.with_outcome ?? 0;
   const withUsage = t.with_usage ?? 0;
   const priced = t.priced ?? 0;
   // The window's days, oldest first, at most 30 bars: a 90-day window shows its last 30.
   const shown = byDay.slice(-30);
-  const tiles: Tile[] = [
+  const tiles: (Tile | null)[] = [
     {
       label: "Sessions / day",
       value: perDay(t.sessions, days),
@@ -163,16 +163,23 @@ export function StatTiles({ totals: t, days, byDay }: { totals: Totals; days: nu
           title: "Settled by what became of its pull requests, the person's rating, or how they answered its requests.",
         }
       : { label: "Went well", value: "—", small: "no outcome settled yet" },
+    // A session's spend, over the sessions priced: a day's average would spread a few priced sessions over the whole
+    // window (most sessions send no usage), and read far below what one session costs.
     priced && t.cost_usd != null
       ? {
-          label: "Spend / day",
-          value: money(t.cost_usd / days),
-          small: `${money(t.cost_usd / priced)} a session`,
-          bars: <Bars values={shown.map((d) => d.cost_usd)} label="Spend each day" />,
+          label: "Spend / session",
+          value: money(t.cost_usd / priced),
+          small: `${money(t.cost_usd)} over ${priced.toLocaleString()} priced ${priced === 1 ? "session" : "sessions"}`,
+          bars: (
+            <Bars
+              values={shown.map((d) => (d.priced && d.cost_usd != null ? d.cost_usd / d.priced : null))}
+              label="Spend a session each day"
+            />
+          ),
           title: `At list price, over the ${priced.toLocaleString()} sessions whose usage was sent and priced.`,
         }
       : {
-          label: "Spend / day",
+          label: "Spend / session",
           value: "—",
           small: withUsage ? "no model with a list price" : "no usage sent yet",
         },
@@ -210,7 +217,7 @@ export function StatTiles({ totals: t, days, byDay }: { totals: Totals; days: nu
   ];
   return (
     <dl className="trs-tiles">
-      {tiles.map((x) => (
+      {tiles.flatMap((x) => (x ? [x] : [])).map((x) => (
         <div key={x.label} title={x.title}>
           <dt>{x.label}</dt>
           <dd>
@@ -226,17 +233,11 @@ export function StatTiles({ totals: t, days, byDay }: { totals: Totals; days: nu
   );
 }
 
-/** Sessions given advice against those held out: how many of each went well, once each arm has enough. */
-function compare(a: Arm, h: Arm): Tile {
+/** Sessions given advice against those held out: how many of each went well, once each arm has enough. Until then, no
+ * tile: a dash would say only that there is nothing to compare yet. */
+function compare(a: Arm, h: Arm): Tile | null {
   const label = "Advice vs held out";
-  if (!h.sessions) return { label, value: "—", small: "no session held out yet" };
-  if (a.with_outcome < COMPARE_MIN || h.with_outcome < COMPARE_MIN)
-    return {
-      label,
-      value: "—",
-      small: `${h.with_outcome} held out with an outcome so far`,
-      title: `Set beside each other once each side has ${COMPARE_MIN} sessions with an outcome.`,
-    };
+  if (a.with_outcome < COMPARE_MIN || h.with_outcome < COMPARE_MIN) return null;
   const ra = a.went_well / a.with_outcome;
   const rh = h.went_well / h.with_outcome;
   return {
@@ -420,8 +421,8 @@ function Detail({
         ) : (
           <span className="ap-muted">None served.</span>
         )}
-        <button className="ap-link trs-open" onClick={() => onTrace()}>
-          Open the full trace
+        <button type="button" className="ap-btn trs-open" onClick={() => onTrace()}>
+          Open the full trace →
         </button>
       </div>
     </div>
