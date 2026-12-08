@@ -336,6 +336,8 @@ impl Rig {
                 ("AMPUP_MEMORY_ADVICE_ROUTE", "openrouter"),
                 ("AMPUP_MEMORY_ADVICE_ROUTE_URL", models),
                 ("AMPUP_MEMORY_ADVICE_ROUTE_KEY", "stand-in"),
+                // Requests are graded by the stand-in decisions model.
+                ("AMPUP_MEMORY_GRADE", "off"),
                 ("AMPUP_MEMORY_DECIDE", "openrouter"),
                 ("AMPUP_MEMORY_DECIDE_URL", &format!("{models}/decisions")),
                 ("AMPUP_MEMORY_DECIDE_KEY", "stand-in"),

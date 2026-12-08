@@ -258,6 +258,8 @@ async fn a_notes_lessons_are_traced_item_by_item_across_its_versions() {
     // SAFETY: this test runs alone in its process (`own_process`).
     unsafe {
         std::env::set_var("AMPUP_MEMORY_DECIDE", "off");
+        // Its stand-in model answers the judge: no request grading model takes its replies.
+        std::env::set_var("AMPUP_MEMORY_GRADE", "off");
         std::env::set_var("AMPUP_MEMORY_MODEL_CACHE", "off");
         std::env::set_var("AMPUP_MEMORY_SESSION_FLUSH_SECS", "1");
         std::env::set_var("AMPUP_MEMORY_EXTRACT", "openai");
