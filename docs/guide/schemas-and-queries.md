@@ -248,7 +248,8 @@ attribute under two predicate names, two facts saying the same thing, one thing 
   so the model never sees another audience's facts. A narrower audience weighs only the parts that hold a fact of
   its own: what everyone may read is weighed once, in everyone's pass, and its decisions hold for everyone.
 - Code checks every decision: a list-valued or role predicate is never ended, a record of an event is never ended.
-- It runs only on scopes `AMPUP_MEMORY_DREAM_ON` names, once a day (`AMPUP_MEMORY_DREAM_SECS`), over every audience
+- It runs only on scopes `AMPUP_MEMORY_DREAM_ON` names (an org's scope, `org:acme`, covers its teams; `-team:acme/eng`
+  or `-team:acme/*` leaves teams out), once a day (`AMPUP_MEMORY_DREAM_SECS`), over every audience
   with at least `AMPUP_MEMORY_DREAM_FACTS` (20) new facts of its own, each within `AMPUP_MEMORY_DREAM_CALLS` (100)
   model calls.
 - `ampup-memory dream [scope] [--dry-run] [--calls N] [--local DIR]` runs a pass now.

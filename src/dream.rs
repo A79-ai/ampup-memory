@@ -493,6 +493,11 @@ fn positive(var: &str, default: usize) -> Result<usize> {
 
 /// The scopes the server dreams over: `AMPUP_MEMORY_DREAM_ON`, comma-separated scopes (`org:acme`, `team:acme/eng`),
 /// org names (each of its scopes) or `*`. Unset or empty, none: dreaming is off.
+///
+/// An org's scope covers its teams too (`org:acme` dreams `team:acme/eng`), so a team is dreamed as its org is,
+/// with no list of teams to keep. A team's pass weighs only what its own memory holds, under that memory's ACLs: a
+/// team's lens facts are in its org's scope and are left out there ([`view`]). An entry starting `-` is left out
+/// whatever covers it: `-team:acme/eng` one team, `-team:acme/*` every team of the org.
 #[derive(Clone, Debug)]
 pub struct On(Vec<String>);
 
@@ -513,9 +518,25 @@ impl On {
     }
 
     pub fn covers(&self, scope: &Scope) -> bool {
-        self.0.iter().any(|n| {
-            n == "*" || *n == scope.to_string() || scope.org_name().is_some_and(|o| o == n)
-        })
+        let name = scope.to_string();
+        let org = scope.org_name();
+        let team = matches!(scope, Scope::Team(_));
+        let names = |n: &str| {
+            n == "*"
+                || n == name
+                || org.is_some_and(|o| n == o)
+                // An org's scope covers its teams, and `team:<org>/*` every team of the org.
+                || (team
+                    && (Scope::parse(n).is_ok_and(|s| {
+                        matches!(s, Scope::Org | Scope::NamedOrg(_)) && s.org_name() == org
+                    }) || n
+                        .strip_prefix("team:")
+                        .and_then(|t| t.strip_suffix("/*"))
+                        .is_some_and(|o| Some(o) == org)))
+        };
+        let (out, ins): (Vec<&String>, Vec<&String>) =
+            self.0.iter().partition(|n| n.starts_with('-'));
+        ins.iter().any(|n| names(n)) && !out.iter().any(|n| names(&n[1..]))
     }
 }
 
@@ -699,7 +720,11 @@ async fn view(store: &Store, scope: &Scope) -> Result<View> {
         .fact_rows_of(&ns, &facts)
         .await
         .iter()
-        // A team lens's facts are its team's: a dream weighs, links and ends the org's own ([`crate::LENS_TAG`]).
+        // A team lens's facts are its team's: a dream weighs, links and ends the org's own ([`crate::LENS_TAG`]). They
+        // are in the org's scope only, so a team's own pass (its scope) has none to leave out: it weighs the facts
+        // written into the team. A lens's are a second reading of the org's episodes, whose org facts the org's pass
+        // weighs, and a lens never ends a fact; a decision on one would be a record in the org's scope that only the
+        // lens's readers may read, which no ACL entry says.
         .filter(|(c, f)| vis.committed.contains(&**c) && !f.is_lens() && !vis.withheld(f))
         .cloned()
         .collect();
