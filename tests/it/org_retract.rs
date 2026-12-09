@@ -1534,3 +1534,190 @@ async fn a_skill_s_proposal_goes_with_its_skill() {
     let left = files_with(dir.path(), "\u{0}", tag);
     assert!(left.is_empty(), "the proposal is still on disk: {left:?}");
 }
+
+/// An org's proposed context (`crate::context_review`) goes with the runs it rests on. Made from the corrections
+/// people gave their own runs (a reward with a reason, `"by": "person"`), it is the engine's own record, served only
+/// to the org's admins; hidden the moment the traces of those runs are deleted (an admin's `/retract` of each), and
+/// erased from storage, its bytes with it, by the purge that erases them.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_org_s_context_proposal_goes_with_its_runs() {
+    if !crate::own_process("org_retract::an_org_s_context_proposal_goes_with_its_runs") {
+        return;
+    }
+    // The learning model a review asks: a revised context that holds a tag, so what is left of it on disk can be
+    // looked for. Anything else it is asked gets nothing to keep.
+    let tag = "zzcontextproposaltag";
+    let (url, asked) = crate::access_flow::stand_in_model(move |prompt| {
+        if prompt.contains("People corrected how some runs were judged") {
+            json!({"verdict": "revise", "summary": "Say what done means.",
+                   "why": "Several people marked runs done that skipped the release check.",
+                   "context": format!("# Acme\n\nA release is done once {tag} passes.\n")})
+            .to_string()
+        } else {
+            "{}".to_string()
+        }
+    })
+    .await;
+    unsafe {
+        std::env::set_var("AMPUP_MEMORY_MODEL_CACHE", "off");
+        std::env::set_var("AMPUP_MEMORY_EXTRACT", "off");
+        std::env::set_var("AMPUP_MEMORY_CONTEXT_REVIEW_SECS", "0");
+        std::env::set_var("AMPUP_MEMORY_ADVICE", "openai");
+        std::env::set_var("AMPUP_MEMORY_ADVICE_URL", &url);
+        std::env::set_var("AMPUP_MEMORY_ADVICE_KEY", "stand-in");
+        std::env::set_var("AMPUP_MEMORY_ADVICE_MODEL", "stand-in");
+    }
+    let issuer = start_idp().await;
+    let dir = tempfile::tempdir().unwrap();
+    let catalog = platform::local(&format!("file://{}", dir.path().display()))
+        .await
+        .unwrap();
+    let store =
+        Store::new(catalog.clone()).with_index_base(dir.path().join("index").display().to_string());
+    store.ensure_scope(&Scope::Org).await.unwrap();
+    let keys = json!([{"id": "platform", "sha256": auth::hex(&sha2::Sha256::digest(ADMIN_KEY.as_bytes())),
+                       "user": "svc:platform", "admin": true}]);
+    let auth = TokenAuth::new(Some(&keys.to_string()), None)
+        .unwrap()
+        .allow_local_issuers()
+        .with_oidc(
+            OidcConfig::discover(&issuer, vec![CLIENT_ID.into()])
+                .await
+                .unwrap(),
+        );
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(serve_with(
+        port,
+        Scope::Org,
+        vec![],
+        Options {
+            listener: Some(listener),
+            catalog: Some(catalog.clone()),
+            index_base: Some(store.index_base().to_string()),
+            token_auth: Some(auth),
+            directory_only: true,
+            ..Default::default()
+        },
+    ));
+    let s = format!("http://127.0.0.1:{port}");
+    let up = Instant::now();
+    while reqwest::get(&s).await.is_err() {
+        assert!(
+            up.elapsed() < Duration::from_secs(30),
+            "server never came up"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    for change in [
+        json!({"op": "create_org", "org": "acme", "admin": "alice@acme.com"}),
+        json!({"op": "invite", "org": "acme", "members": [{"user": "bob@acme.com"}, {"user": "carol@acme.com"}]}),
+    ] {
+        let (status, body) = post(&format!("{s}/admin"), ADMIN_KEY, &[], &change).await;
+        assert_eq!(status, 200, "{change}: {body}");
+    }
+    let (alice, bob, carol) = (
+        id_token(&issuer, "alice@acme.com"),
+        id_token(&issuer, "bob@acme.com"),
+        id_token(&issuer, "carol@acme.com"),
+    );
+    let in_acme = [("x-memstore-org", "acme")];
+    // Bob's two runs and Carol's one, each corrected by the person who ran it, with a reason: three corrections from
+    // two people, enough for a review.
+    let mut traces = vec![];
+    for (who, user, n) in [
+        (&bob, "bob@acme.com", 1),
+        (&bob, "bob@acme.com", 2),
+        (&carol, "carol@acme.com", 3),
+    ] {
+        let (status, v) = post(
+            &format!("{s}/runs"),
+            who,
+            &in_acme,
+            &json!({"task": format!("Ship release {n}"), "trace": "Built it and called it done.",
+                    "used": [], "outcome": "done"}),
+        )
+        .await;
+        assert_eq!(status, 200, "{v}");
+        let id = v["run_id"].as_str().unwrap().to_string();
+        let (status, v) = post(
+            &format!("{s}/runs/reward"),
+            who,
+            &in_acme,
+            &json!({"run_id": id, "reward": -1, "by": "person",
+                    "reason": "it was not done: the release check never ran"}),
+        )
+        .await;
+        assert_eq!(status, 200, "{v}");
+        traces.push(format!("mcp:remember_memory:{user}:run:{id}"));
+    }
+    let proposal = async |who: &str, review: bool| {
+        post(
+            &format!("{s}/admin"),
+            who,
+            &in_acme,
+            &json!({"op": "context_proposal", "org": "acme", "review": review}),
+        )
+        .await
+    };
+    // Alice, the org's admin, has the corrections reviewed now (once a read is served the state holding them).
+    let t = Instant::now();
+    let v = loop {
+        let (status, v) = proposal(&alice, true).await;
+        assert_eq!(status, 200, "{v}");
+        if !v["proposal"].is_null() || t.elapsed() > Duration::from_secs(15) {
+            break v;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    };
+    assert_eq!(v["proposal"]["verdict"], "revise", "{v}");
+    assert!(
+        v["proposal"]["context"]
+            .as_str()
+            .is_some_and(|c| c.contains(tag)),
+        "{v}"
+    );
+    assert_eq!(v["proposal"]["corrections"], 3, "{v}");
+    assert_eq!(v["proposal"]["people"], 2, "{v}");
+    assert!(v["proposal"].get("rests_on").is_none(), "{v}");
+    assert!(
+        asked
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|p| p.contains("People corrected how some runs were judged")),
+        "the learning model was never asked"
+    );
+    // A member who is no admin sees none of it, nor has one made: not even Bob, whose runs it rests on.
+    for review in [false, true] {
+        let (status, v) = proposal(&bob, review).await;
+        assert_eq!(status, 403, "{v}");
+        assert!(!v.to_string().contains(tag), "{v}");
+    }
+    let (status, v) = proposal(&alice, false).await;
+    assert_eq!(status, 200, "{v}");
+    assert!(v.to_string().contains(tag), "{v}");
+    // The runs' traces deleted (the org's admin retracts each): the proposal is served to nobody from then on.
+    for source in &traces {
+        let (status, v) = post(
+            &format!("{s}/retract"),
+            &alice,
+            &in_acme,
+            &json!({"source": source}),
+        )
+        .await;
+        assert_eq!((status, &v["retracted"]), (200, &json!(1)), "{source}: {v}");
+    }
+    let (status, v) = proposal(&alice, false).await;
+    assert_eq!(status, 200, "{v}");
+    assert!(v["proposal"].is_null(), "{v}");
+    // The purge erases the traces and the proposal resting on them: nothing of it is left on disk.
+    let ns = Scope::org("acme").unwrap().namespace();
+    assert!(
+        !files_with(dir.path(), "index", tag).is_empty(),
+        "the proposal was never stored"
+    );
+    store.purge_retracted_in(&ns).await.unwrap();
+    let left = files_with(dir.path(), "\u{0}", tag);
+    assert!(left.is_empty(), "the proposal is still on disk: {left:?}");
+}

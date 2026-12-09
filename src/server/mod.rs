@@ -2008,6 +2008,57 @@ pub async fn serve_with(
         Ok(None) => {}
         Err(e) => eprintln!("skills aren't reviewed: {e:#}"),
     }
+    // Each scope's context is reviewed against how people corrected the judging of its runs and sessions
+    // (`crate::context_review`): where enough corrections came from enough people, the learning model proposes a
+    // revision of the scope's context for its admins to approve, at most once a day a scope. Nothing changes the
+    // context until an admin approves. Without a learning model, or with AMPUP_MEMORY_CONTEXT_REVIEW_SECS=0, none.
+    match (
+        crate::extract::Extractor::advice_from_env(),
+        crate::context_review::every(),
+    ) {
+        (Ok(Some(cx)), Some(every)) => {
+            let st = state.clone();
+            eprintln!(
+                "reviewing org and team context with {} every {}s",
+                cx.model(),
+                every.as_secs()
+            );
+            let lst = state.clone();
+            lst.background("context_review", async move {
+                let mut walk = ScopeWalk::waiting(Duration::from_secs(26 * 3600))
+                    .every(Duration::from_secs(600))
+                    .rechecked(Duration::from_secs(3600));
+                loop {
+                    tokio::time::sleep(every).await;
+                    if !st.writer.holds() {
+                        continue;
+                    }
+                    let running = crate::running::running("context_review round");
+                    let store = st.writing_store();
+                    for scope in walk.next(&st, &store).await {
+                        if !st.writer.holds() {
+                            break;
+                        }
+                        if scope.org_name().is_none() || crate::limits::paused(scope.org_name()) {
+                            continue;
+                        }
+                        running.step(format!("context_review {scope}"));
+                        let round = crate::context_review::review(&store, &scope, &cx, false);
+                        match crate::log_org::with(scope.org_name(), round).await {
+                            Ok(Some(p)) => eprintln!(
+                                "context review {scope}: {} from {} corrections",
+                                p["verdict"], p["corrections"]
+                            ),
+                            Ok(None) => walk.settled(&scope),
+                            Err(e) => eprintln!("context review {scope}: failed: {e:#}"),
+                        }
+                    }
+                }
+            });
+        }
+        (Err(e), _) => eprintln!("context isn't reviewed: {e:#}"),
+        _ => {}
+    }
     // Table maintenance (`Store::maintain_over`): every commit adds an Iceberg snapshot to its table's
     // metadata, and past the catalog's limit on metadata size every write fails, so old snapshots are
     // expired on a timer: a first round a minute after start, then every `AMPUP_MEMORY_MAINTAIN_SECS`
@@ -4955,8 +5006,9 @@ const RESERVED_SOURCES: [&str; 6] = [
 /// the schema has no type for ([`crate::schema_growth::DOC`]), the revisions proposed for a repository's skills
 /// ([`crate::skill_review::PROPOSALS`]), and the skills its people imported ([`crate::skill_review::IMPORTED`]: only
 /// `/skills/review`'s `import` writes one).
-const RESERVED_DOCUMENTS: [&str; 12] = [
+const RESERVED_DOCUMENTS: [&str; 13] = [
     "goals/",
+    crate::context_review::PROPOSALS,
     crate::skill_review::PROPOSALS,
     crate::skill_review::IMPORTED,
     crate::compile::SKILLS,
@@ -13026,6 +13078,94 @@ async fn directory_change(
         eprintln!("review: {} gave {id} in {scope} {reward:+}", who.user());
         return Ok(json!({"org": org, "scope": scope.to_string(), "id": id,
                          "reward": l.reward, "reward_reason": l.reward_reason}));
+    }
+    if req["op"] == "context_proposal" || req["op"] == "decide_context" {
+        // A proposed change to the org's or a team's context (`crate::context_review`): its admins see it and decide
+        // it, never a service key; a team's, only an admin who reads the team. `context_proposal` with `review: true`
+        // reviews the scope's corrections now, whatever the time since the last review.
+        let org = req["org"].as_str().unwrap_or_default();
+        crate::check_name("org", org).map_err(|e| Invalid(e.to_string()))?;
+        let dir = Directory::load(&store).await?;
+        if !superuser && (via.key.is_some() || !dir.is_admin(who.user(), via, org)) {
+            return Err(Refused(format!(
+                "{} may not see or decide org {org}'s context proposals (only its admins may)",
+                who.user()
+            ))
+            .into());
+        }
+        let team = req["team"].as_str().filter(|t| !t.is_empty());
+        let scope = match team {
+            Some(t) if superuser => Scope::team(org, t).map_err(|e| Invalid(e.to_string()))?,
+            Some(t) => dir
+                .resolve(who.user(), via, Some(org), Some(t))
+                .map_err(|e| Refused(format!("{e:#}")))?,
+            None => Scope::org(org).map_err(|e| Invalid(e.to_string()))?,
+        };
+        if !cell::mine(&scope) {
+            return Err(Refused(format!(
+                "{org} is served by its own cell: select it (?org={org} or x-memstore-org) for its context proposals"
+            ))
+            .into());
+        }
+        let refused = |e: anyhow::Error| match e.downcast_ref::<crate::context_review::Refused>() {
+            Some(r) => Refused(r.0.clone()).into(),
+            None => e,
+        };
+        if req["op"] == "context_proposal" {
+            if req["review"] == true {
+                let Some(cx) = crate::extract::Extractor::advice_from_env()? else {
+                    return Err(
+                        Refused("this server has no learning model to review with".into()).into(),
+                    );
+                };
+                crate::context_review::review(&store, &scope, &cx, true).await?;
+            }
+            let p = crate::context_review::current(&store, &scope).await?;
+            return Ok(json!({"org": org, "scope": scope.to_string(), "proposal": p}));
+        }
+        let decision = match req["decision"].as_str() {
+            Some("approve") => {
+                crate::context_review::Decision::Approve(req["context"].as_str().map(String::from))
+            }
+            Some("reject") => crate::context_review::Decision::Reject,
+            _ => return Err(Invalid("decision is \"approve\" or \"reject\"".into()).into()),
+        };
+        let set = crate::context_review::decide(&store, &scope, &decision)
+            .await
+            .map_err(refused)?;
+        if let Some(context) = &set {
+            // Set as this admin's own change: the directory checks it as it checks theirs.
+            let actor = Actor {
+                user: who.user().to_string(),
+                superuser,
+                via: via.clone(),
+                owner: false,
+                file_keys: state
+                    .token_auth()
+                    .map(|a| a.file_key_hashes())
+                    .unwrap_or_default(),
+            };
+            let change = Change::SetSettings {
+                org: org.to_string(),
+                team: team.map(String::from),
+                settings: crate::people::directory::Settings {
+                    context: Some(context.clone()),
+                    ..Default::default()
+                },
+            };
+            apply(&store, &actor, &change).await?;
+        }
+        let decided = if set.is_some() {
+            "approved"
+        } else {
+            "rejected"
+        };
+        crate::context_review::decided(&store, &scope, who.user(), decided).await?;
+        eprintln!(
+            "context review: {} {decided} {scope}'s proposal",
+            who.user()
+        );
+        return Ok(json!({"org": org, "scope": scope.to_string(), "decided": decided}));
     }
     if req["op"] == "advice_trail" {
         // Where each of the team's notes was proposed, used and validated: who ran what, so the org's admins
