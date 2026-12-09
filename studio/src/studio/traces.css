@@ -134,30 +134,33 @@
 .trs-table {
   table-layout: fixed;
 }
-.trs-table th:nth-child(1) {
+.trs-table .trs-c-when {
   width: 64px;
 }
 .trs-when {
   white-space: nowrap;
 }
-.trs-table th:nth-child(3) {
+.trs-table .trs-c-who {
+  width: 15%;
+}
+.trs-table .trs-c-topic {
   width: 18%;
 }
-.trs-table th:nth-child(4) {
+.trs-table .trs-c-outcome {
   width: 104px;
 }
-.trs-table th:nth-child(5),
-.trs-table th:nth-child(6) {
+.trs-table .trs-c-turns,
+.trs-table .trs-c-tools {
   width: 60px;
 }
-.trs-table th:nth-child(7),
-.trs-table th:nth-child(8) {
+.trs-table .trs-c-tokens,
+.trs-table .trs-c-cost {
   width: 72px;
 }
-.trs-table th:nth-child(9) {
+.trs-table .trs-c-advice {
   width: 100px;
 }
-.trs-table td:nth-child(9) {
+.trs-table td.trs-c-advice {
   white-space: nowrap;
 }
 .trs-table th:first-child,
@@ -179,7 +182,8 @@
   border-bottom-color: transparent;
 }
 .trs-req,
-.trs-topic {
+.trs-topic,
+.trs-who {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -253,12 +257,9 @@
   .trs-detail {
     grid-template-columns: minmax(0, 1fr);
   }
-  .trs-table th:nth-child(3),
-  .trs-table td:nth-child(3),
-  .trs-table th:nth-child(5),
-  .trs-table td:nth-child(5),
-  .trs-table th:nth-child(7),
-  .trs-table td:nth-child(7) {
+  .trs-table .trs-c-topic,
+  .trs-table .trs-c-turns,
+  .trs-table .trs-c-tokens {
     display: none;
   }
 }

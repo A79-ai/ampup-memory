@@ -64,7 +64,9 @@ import "../theme.css";
 //   #/goals                     the Goals
 //   #/ask/<parts>/<question>    Search › Look up: a question, and which of facts (f), advice (a), episodes (e) it uses
 //   #/playground                Ask: an agent answers on arms (its conversation isn't in the link)
-//   #/handover                  Handover      #/people/<person>  People (a person's activity, or everyone's)
+//   #/handover                  Handover
+//   #/sessions?show=&user=      Traces: the reader's own (`mine`), everyone's (`all`) or the team's (`team`), a person
+//                               picked; `#/sessions/<agent>` the reader's own with one agent. An admin's opens on `all`.
 //   #/advice                    Advice's trail  #/branches  Branches  #/owners  Owners
 //   #/learned/<lesson>          Learned (what it learned, a lesson picked: studio/Learned.tsx's `lessonId`)
 //   #/serving                   Serving (when advice is served, and why not)
@@ -90,7 +92,6 @@ const LETTERS: Record<string, string> = {
   m: "schema",
   g: "goals",
   h: "handover",
-  p: "people",
   v: "advice",
   k: "learned",
   l: "serving",
@@ -145,8 +146,6 @@ function toHash(f: Focus | null): string {
       return at("goals");
     case "handover":
       return at("handover");
-    case "people":
-      return at("people", encodeURIComponent(f.user ?? ""));
     case "advice":
       return at("advice");
     case "learned":
@@ -208,8 +207,6 @@ function fromHash(hash: string): Focus | null {
       return { kind: "goals" };
     case "handover":
       return { kind: "handover" };
-    case "people":
-      return { kind: "people", user: decodeURIComponent(rest) || undefined };
     case "advice":
       return { kind: "advice" };
     case "learned":
@@ -264,6 +261,15 @@ function fromHash(hash: string): Focus | null {
   }
 }
 
+/** Whose sessions Traces lists: as the link says (`show`), else everyone's for an admin, the reader's own for anyone
+ * else or where the link names one of their agents (`#/sessions/<agent>`). Only an admin reads another's. */
+function tracesWhoseOf(hash: string, admin: boolean, agent: boolean): Whose {
+  if (!admin) return "mine";
+  const show = optionsOf(hash).get("show");
+  if (show === "mine" || show === "all" || show === "team") return show;
+  return agent ? "mine" : "all";
+}
+
 // The URL is the state: subscribe to it, and change it to move. The host's own `popstate` (its navigation)
 // reaches here too.
 function navigate(url: string) {
@@ -280,7 +286,6 @@ type Section =
   | "held"
   | "import"
   | "handover"
-  | "people"
   | "advice"
   | "learned"
   | "serving"
@@ -301,7 +306,7 @@ type Section =
   | "tools"
   | "goals";
 /** The sections only the org's admins see. Advice is everyone's: a member sees the counts and their own sessions. */
-const ADMIN: Section[] = ["people", "gaps", "branches", "owners"];
+const ADMIN: Section[] = ["gaps", "branches", "owners"];
 /**
  * The sections that show the org's schema (its types, on an entity or a proposal), so open only there: anywhere else it
  * is read only for the Studio's own sidebar's count beside Schema, which a host drawing the sections doesn't show.
@@ -318,7 +323,6 @@ const SHOWS_SCHEMA: ReadonlySet<Section> = new Set([
 
 /** The sections that need more of the transport than reading the memory: each hidden where it lacks it. */
 const NEEDS: Partial<Record<Section, keyof Resolved>> = {
-  people: "admin",
   gaps: "admin",
   branches: "admin",
   owners: "admin",
@@ -356,7 +360,6 @@ function sectionOf(f: Focus | null, start: Section): Section {
       // Serving's lookup tables sit under the Advice page's diagnostics.
       return "advice";
     case "handover":
-    case "people":
     case "advice":
     case "learned":
     case "branches":
@@ -537,15 +540,6 @@ const SECTIONS: { group: string; items: Item[] }[] = [
         icon: "alert",
         to: { kind: "handover" },
         reads: false,
-      },
-      // The team's traces: the second tab of Traces, lit as it.
-      {
-        id: "people",
-        label: "Team traces",
-        icon: "user",
-        to: { kind: "people" },
-        reads: true,
-        hide: true,
       },
     ],
   },
@@ -771,10 +765,7 @@ export function MemoryStudio({
       .map((i) =>
         i.id === "skills" && can.repoSkills
           ? { ...i, to: { kind: "repo-skills" } as Focus }
-          : // An admin's Traces: everyone's sessions, where the org's are (their own may be none).
-            i.id === "sessions" && admin
-            ? { ...i, to: { kind: "people" } as Focus }
-            : i,
+          : i,
       )
       .filter(
         (i) =>
@@ -796,9 +787,7 @@ export function MemoryStudio({
   const lit =
     section === "graph"
       ? "explorer"
-      : section === "people"
-        ? "sessions"
-        : section === "learned"
+      : section === "learned"
           ? "advice"
           : section === "repo-skills" || section === "skill-proposals"
             ? "skills"
@@ -891,10 +880,16 @@ export function MemoryStudio({
   };
   // Traces' Whose, in its Filter (an admin's): every session the answer log holds, the reader's own, or the
   // team's person by person.
-  const tracesWhose = (w: Whose) => {
-    if (w === "mine") return go({ kind: "folder", path: ["sessions"] });
-    go({ kind: "people" });
-    if (w === "team") setOptions({ show: "team" });
+  const tracesWhose = (w: Whose) => toTraces({ show: w });
+  // Traces with its options: whose (an admin's; theirs opens on everyone's), a person picked, the window.
+  const toTraces = (o: { show?: Whose; user?: string; days?: string | null }) => {
+    if (!wide) setDrawer(false);
+    const p = new URLSearchParams();
+    if (o.show) p.set("show", o.show);
+    if (o.user) p.set("user", o.user);
+    if (o.days) p.set("days", o.days);
+    p.sort();
+    navigate(`${location.pathname}${location.search}#/sessions${p.size ? `?${p}` : ""}`);
   };
   // ⌘K (or Ctrl+K, or /) opens Search with its box focused, from anywhere but a text field.
   useEffect(() => {
@@ -1128,7 +1123,6 @@ export function MemoryStudio({
 
   if (
     (section === "sessions" && focus?.kind === "conversation") ||
-    section === "people" ||
     section === "advice" ||
     section === "learned" ||
     section === "serving" ||
@@ -1136,11 +1130,8 @@ export function MemoryStudio({
     section === "gaps"
   ) {
     // A person's activity opens over the same window as the list it was picked from.
-    const toPerson = (user: string | undefined) => {
-      const days = optionsOf(location.hash).get("days");
-      go({ kind: "people", user });
-      if (days) setOptions({ days });
-    };
+    const toPerson = (user: string | undefined) =>
+      toTraces({ show: "all", user, days: optionsOf(location.hash).get("days") });
     // Within Advice, a move to another tab or note keeps what every total is counted over: the window and whose
     // own notes (adviceScope.tsx), plus any of `keep`.
     const inAdvice = (f: Focus, keep: Record<string, string | null> = {}) => {
@@ -1166,25 +1157,6 @@ export function MemoryStudio({
               onOpen={(id) => go({ kind: "conversation", id })}
               onAdvice={(lesson) => inAdvice({ kind: "learned", lesson })}
               onTraces={() => go({ kind: "folder", path: ["sessions"] })}
-            />
-          ) : section === "people" ? (
-            // Everyone's sessions (All), or the team's person by person (Team): the Traces page as the reader's
-            // own is, only its rows read from the answer log.
-            <Traces
-              key={memoryKey}
-              sel={sel}
-              whose={optionsOf(hash).get("show") === "team" ? "team" : "all"}
-              user={focus?.kind === "people" ? focus.user : undefined}
-              onEpisode={(id) => go({ kind: "episode", id })}
-              // A person picked narrows the view open (All or Team), keeping its Whose.
-              onUser={(user) => {
-                const show = optionsOf(location.hash).get("show");
-                go({ kind: "people", user });
-                if (show === "team") setOptions({ show });
-              }}
-              onTrace={(id) => go({ kind: "conversation", id })}
-              onAgent={() => undefined}
-              onWhose={tracesWhose}
             />
           ) : section === "advice" || section === "serving" || section === "learned" ? (
             // Advice (studio/Learned.tsx): every note as a list, none opened (`#/advice`); a note picked opens beside
@@ -1647,13 +1619,16 @@ export function MemoryStudio({
                     <Traces
                       key={selKey}
                       sel={sel}
-                      whose="mine"
+                      whose={tracesWhoseOf(hash, admin, !!tracesPath[1])}
+                      user={optionsOf(hash).get("user") ?? undefined}
                       agent={tracesPath[1]}
                       onTrace={goTrace}
                       onEpisode={(id) => go({ kind: "episode", id })}
+                      // A person picked narrows the view open (All or Team), keeping its Whose and window.
                       onUser={(user) => {
-                        go({ kind: "people", user });
-                        if (user) setOptions({ show: "team" });
+                        const now = optionsOf(location.hash);
+                        const show = now.get("show") === "team" ? "team" : "all";
+                        toTraces({ show, user, days: now.get("days") });
                       }}
                       onAgent={(a) =>
                         go({ kind: "folder", path: ["sessions", a] })

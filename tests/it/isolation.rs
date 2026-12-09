@@ -958,6 +958,58 @@ async fn no_read_path_returns_memory_from_outside_the_callers_scope() {
         (400..500).contains(&status) && !raw.contains(agent_mark) && !raw.contains(name_mark),
         "another org's member read acme's agent sessions: {status} {raw}"
     );
+    // Everyone's sessions (`whose: "all"`, of every agent, or one person's): acme's admin reads carol's there, each
+    // row saying whose, while the org shows its people's activity; not once it keeps it to themselves. A member and
+    // another org's member never do.
+    let everyones = |bearer: String, pick: Value| {
+        let s = s.to_string();
+        async move {
+            let mut req = json!({"op": "agent_sessions", "whose": "all", "days": 7});
+            if !pick.is_null() {
+                req["user"] = pick;
+            }
+            post(&format!("{s}/browse?org=acme"), &bearer, &req).await
+        }
+    };
+    for activity in [false, true] {
+        admin(
+            s,
+            json!({"op": "set_settings", "org": "acme", "settings": {"activity": activity}}),
+        )
+        .await;
+        let (status, raw) = everyones(person("alice@acme.com"), Value::Null).await;
+        if activity {
+            assert!(
+                status == 200
+                    && raw.contains(name_mark)
+                    && raw.contains("\"user\":\"carol@acme.com\"")
+                    && raw.contains("\"of\":\"everyone\""),
+                "acme's admin reads everyone's agent sessions: {status} {raw}"
+            );
+            let (status, raw) = everyones(person("alice@acme.com"), json!("bob@acme.com")).await;
+            assert!(
+                status == 200 && !raw.contains(name_mark) && raw.contains("carol@acme.com"),
+                "one person picked lists theirs alone, and still names the window's people: {status} {raw}"
+            );
+        } else {
+            assert!(
+                (400..500).contains(&status) && !raw.contains(agent_mark),
+                "acme's admin read everyone's sessions with activity off: {status} {raw}"
+            );
+        }
+    }
+    for who in ["bob@acme.com", "erin@globex.com"] {
+        let (status, raw) = everyones(person(who), Value::Null).await;
+        assert!(
+            (400..500).contains(&status) && !raw.contains(agent_mark) && !raw.contains(name_mark),
+            "{who} read everyone's agent sessions: {status} {raw}"
+        );
+    }
+    let (status, raw) = everyones(person("bob@acme.com"), json!("carol@acme.com")).await;
+    assert!(
+        (400..500).contains(&status) && !raw.contains(agent_mark),
+        "a member picked another person's sessions: {status} {raw}"
+    );
     // The tagged member's named session is hers alone in the log, with what she ended it with: carol naming
     // its name ended a session of her own.
     let tagged_rows: Vec<_> = logged

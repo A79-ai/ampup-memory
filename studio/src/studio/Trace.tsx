@@ -1579,7 +1579,7 @@ export function Trace({
           Traces
         </PageLink>
         <span aria-hidden="true">/</span>
-        <PageLink href={`#/people/${encodeURIComponent(c.user)}`} go={() => onUser(c.user)}>
+        <PageLink href={`#/sessions?show=all&user=${encodeURIComponent(c.user)}`} go={() => onUser(c.user)}>
           <span title={c.user}>{person}</span>
         </PageLink>
         <span aria-hidden="true">/</span>
@@ -1611,7 +1611,7 @@ export function Trace({
           </p>
         )}
         <div className="tr-meta">
-          <PageLink href={`#/people/${encodeURIComponent(c.user)}`} go={() => onUser(c.user)}>
+          <PageLink href={`#/sessions?show=all&user=${encodeURIComponent(c.user)}`} go={() => onUser(c.user)}>
             <span title={c.user}>{person}</span>
           </PageLink>
           {ranWith && <span>{ranWith}</span>}
