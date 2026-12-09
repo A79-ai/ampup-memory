@@ -12673,7 +12673,11 @@ impl Store {
             .get(&ns)
             .cloned()
             .unwrap_or_default();
-        // The read cache may already hold some of these files decoded.
+        // The read cache may already hold some of these files decoded. Its batches of a file win over a copy this tail
+        // read from storage itself (before the table was loaded, as right after a rewrite): the store's decoded rows
+        // are of the cache's batches, which the tail's reads go over in place ([`Store::decoded_of`]), and the copy
+        // would be a second one of the same file. A tail batch made from the cache's (with its quote and cite put
+        // back) is the same batch ([`crate::resident::batch_id`]) and is kept, not restored again.
         if let Some(e) = self
             .cache
             .entries
@@ -12681,8 +12685,16 @@ impl Store {
             .unwrap()
             .get(&format!("{ns}.{FACTS}"))
         {
+            let same = |a: &[RecordBatch], b: &[RecordBatch]| {
+                a.len() == b.len()
+                    && a.iter()
+                        .zip(b)
+                        .all(|(x, y)| resident::batch_id(x) == resident::batch_id(y))
+            };
             for (k, b) in &e.files {
-                cached.entry(k.clone()).or_insert_with(|| b.clone());
+                if !cached.get(k).is_some_and(|t| same(t, b)) {
+                    cached.insert(k.clone(), b.clone());
+                }
             }
         }
         let t_tail = Instant::now();
