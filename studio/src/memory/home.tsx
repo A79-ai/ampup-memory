@@ -336,6 +336,7 @@ interface Savings {
   saved: { cost_usd: Spread; per_session: { cost_usd: Arms<number | null> } } | null;
   quality: {
     state: string;
+    with_outcome: Arms<number>;
     success_rate: Arms<number | null> & { diff: Spread | null };
   } | null;
 }
@@ -1045,13 +1046,15 @@ function ConnectorsPaid({
 
 /**
  * What the holdout comparison says, as Home shows it, or nothing to show: none while no session is held out, nor while
- * neither cost nor outcomes compare. `worse`: tasks succeeded less often with memory, which then leads the figure
- * instead of the dollars, at any sample size.
+ * neither cost nor outcomes compare. `worse`: tasks succeeded less often with memory and the comparison is settled
+ * (past early, its whole range below no difference), which then leads the figure instead of the dollars. `tally`: the
+ * sessions behind the rates while they are too few to tell, said as counts instead.
  */
 type Effect = {
   saved: Savings["saved"];
   rate: { advice: number; holdout: number } | null;
   worse: boolean;
+  tally: { advice: [number, number]; holdout: [number, number] } | null;
   early: boolean;
   held: number;
   state: Savings["state"];
@@ -1061,10 +1064,16 @@ function effectOf(s: Savings | undefined): Effect | null {
   if (!s || s.state === "off") return null;
   const r = s.quality?.success_rate;
   const rate = r && r.advice != null && r.holdout != null ? { advice: r.advice, holdout: r.holdout } : null;
+  // Settled: past early, with a range. Before that a session or two decides the rates, so they are counts, not a verdict.
+  const high = r?.diff?.high;
+  const settled = s.quality?.state === "estimate" && high != null;
+  const n = s.quality?.with_outcome;
+  const of = (rate: number, n: number): [number, number] => [Math.round(rate * n), n];
   return {
     saved: s.saved,
     rate,
-    worse: !!rate && rate.advice < rate.holdout,
+    worse: !!rate && settled && high! < 0,
+    tally: rate && n && !settled ? { advice: of(rate.advice, n.advice), holdout: of(rate.holdout, n.holdout) } : null,
     early: s.state === "early",
     held: s.holdout.sessions.holdout,
     state: s.state,
@@ -1086,7 +1095,11 @@ function Headline({ times, effect }: { times?: number; effect: Effect | null }) 
         <span className="sk hm-lede-sk" />
       </h1>
     );
-  const saved = effect && !effect.worse && effect.saved && effect.saved.cost_usd.mid > 0 ? effect.saved.cost_usd.mid : null;
+  // Said in the headline only once the comparison is past early: a handful of sessions is the tile's to qualify.
+  const saved =
+    effect && !effect.worse && !effect.early && effect.saved && effect.saved.cost_usd.mid > 0
+      ? effect.saved.cost_usd.mid
+      : null;
   return (
     <h1 className="hm-lede">
       {times === 0
@@ -1255,10 +1268,18 @@ function Effect({ e }: { e: Effect }) {
   const s = e.saved;
   const per = s?.per_session.cost_usd;
   const widest = per && per.advice != null && per.holdout != null ? Math.max(per.advice, per.holdout) : 0;
-  const rateLine = e.rate && (
+  const t = e.tally;
+  const rateLine = t ? (
     <>
-      Tasks succeeded {pct(e.rate.advice)} of the time with memory, {pct(e.rate.holdout)} without.
+      Too few sessions to tell yet: {t.advice[0]} of {t.advice[1]} tasks succeeded with memory, {t.holdout[0]} of{" "}
+      {t.holdout[1]} without.
     </>
+  ) : (
+    e.rate && (
+      <>
+        Tasks succeeded {pct(e.rate.advice)} of the time with memory, {pct(e.rate.holdout)} without.
+      </>
+    )
   );
   if (e.worse && e.rate)
     return (
