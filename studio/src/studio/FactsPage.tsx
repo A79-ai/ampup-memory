@@ -18,7 +18,10 @@ import type {
 
 // Studio's Facts page: what the memory knows, rolled up by the entity each fact is about. The list is every entity
 // the reader may read (`/browse {op: "ls"}` at `entities`, then at each `entities/<type>`), each with how many facts
-// it holds, grouped by its type as the Explorer's `entities/` folder is: a row per type, opened to its entities. The
+// it holds, grouped by its type as the Explorer's `entities/` folder is: a row per type, opened to its entities. A
+// type's entities are read only once it is wanted (opened, filtered to, holding the entity picked, or every type while
+// searching): the page shows from the types' listing alone, and a large memory's tens of thousands of entities
+// (dozens of reads of a few hundred KB) aren't read for a list that shows none of them until a type is opened. The
 // one picked (`#/facts/<type>/<key>`) is read beside it as the Explorer reads it. The numbers (the tiles, each
 // type's facts) come with the types (`ls entities` adds up each type's entities), so they show at once; an engine
 // that doesn't send them is added up from the entities as they are read. Laid out as Advice is: a search,
@@ -141,9 +144,13 @@ export function FactsPage({
   const [n, setN] = useState(0);
   const key = JSON.stringify([sel.org, sel.team, sel.branch, n]);
   const [got, setGot] = useState<Got | null>(null);
+  // The types whose entities were asked for under the view's key (each is read once, whether it comes or fails).
+  const asked = useRef<{ key: string; types: Set<string> }>({ key: "", types: new Set() });
   // A type's entities, added to what is read once they come; a type that can't be read is marked so, to try again.
-  const readType = (name: string, k: string) =>
-    entitiesOf(name, sel).then(
+  const readType = (name: string, k: string) => {
+    if (asked.current.key !== k) asked.current = { key: k, types: new Set() };
+    asked.current.types.add(name);
+    return entitiesOf(name, sel).then(
       (more) =>
         setGot((g) =>
           g?.key === k ? settle({ ...g, rows: [...(g.rows ?? []), ...more], read: [...(g.read ?? []), name] }) : g,
@@ -151,6 +158,7 @@ export function FactsPage({
       () =>
         setGot((g) => (g?.key === k ? settle({ ...g, failed: [...(g.failed ?? []), name] }) : g)),
     );
+  };
   const retryType = (name: string) => {
     setGot((g) => (g?.key === key ? { ...g, failed: g.failed?.filter((t) => t !== name), done: false } : g));
     void readType(name, key);
@@ -176,9 +184,8 @@ export function FactsPage({
             };
           });
         if (!live) return;
+        // Each type's entities are read once wanted (below), side by side; the list fills in as each comes.
         setGot({ key, types, rows: [], read: [], failed: [], done: types.length === 0 });
-        // Each type's entities, read side by side; the list fills in as each comes (some types take half a minute).
-        types.forEach((t) => void readType(t.name, key));
       } catch (error) {
         if (live) setGot({ key, error, done: true });
       }
@@ -271,6 +278,32 @@ export function FactsPage({
   useEffect(() => setToggled({}), [q, type]);
   const isOpen = (t: string) =>
     toggled[t] ?? (!!q || groups.length === 1 || picked?.[1] === t);
+  // The types whose entities the page needs now: those open (each type while searching), the one filtered to and the
+  // picked entity's; every type from an engine that doesn't add up each type's facts (the tiles are added up from
+  // the entities then).
+  const wanted = useMemo(
+    () =>
+      types
+        .map((t) => t.name)
+        .filter(
+          (t) =>
+            !summed ||
+            !!q ||
+            t === type ||
+            picked?.[1] === t ||
+            (toggled[t] ?? groups.length === 1),
+        ),
+    [types, summed, q, type, picked?.join("/"), toggled, groups.length],
+  );
+  useEffect(() => {
+    if (!cur || cur.error) return;
+    for (const t of wanted) {
+      if (asked.current.key === key && asked.current.types.has(t)) continue;
+      void readType(t, key);
+    }
+  }, [wanted, cur?.key]);
+  // Whether a type the page needs is still being read.
+  const reading = wanted.some((t) => !read.has(t) && !failed.has(t));
   // A page of a type's entities at a time: one type can hold thousands.
   const [shown, setShown] = useState<Record<string, number>>({});
   useEffect(() => setShown({}), [q, type, sort, desc]);
@@ -481,12 +514,17 @@ export function FactsPage({
                 </ul>
               ) : (
                 <p className="ap-muted lv-pad">
-                  {cur.done ? (query || type ? "Nothing matches." : "No entities in this view.") : ""}
+                  {!reading ? (query || type ? "Nothing matches." : "No entities in this view.") : ""}
                 </p>
               )}
-              {!cur.done && (
+              {reading && (
                 <p className="ap-muted ap-small lv-pad">
-                  Reading {rows.length.toLocaleString()} of {totals.entities.toLocaleString()}…
+                  Reading {rows.length.toLocaleString()} of{" "}
+                  {types
+                    .filter((t) => wanted.includes(t.name))
+                    .reduce((n, t) => n + t.entities, 0)
+                    .toLocaleString()}
+                  …
                 </p>
               )}
             </aside>
