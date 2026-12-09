@@ -1740,19 +1740,22 @@ async fn current_revision(store: &Store, scope: &Scope, skill: &Skill) -> Result
     let Some(p) = current(store, scope, skill).await? else {
         return Err(refuse(format!("{} has no proposal", skill.key)));
     };
+    revises(skill, &p).map_err(refuse)?;
+    Ok(p)
+}
+
+/// Whether proposal `p` revises the version of `skill` read now: why not, otherwise.
+fn revises(skill: &Skill, p: &Value) -> std::result::Result<(), String> {
     if p["verdict"] != "revise" || !p["skill_md"].is_string() {
-        return Err(refuse(format!(
-            "{}'s newest review proposes no change",
-            skill.key
-        )));
+        return Err(format!("{}'s newest review proposes no change", skill.key));
     }
     if p["skill_episode"].as_str() != Some(skill.episode_id.as_str()) {
-        return Err(refuse(format!(
+        return Err(format!(
             "{} changed since its proposal: review it again first",
             skill.key
-        )));
+        ));
     }
-    Ok(p)
+    Ok(())
 }
 
 /// An admin approves `skill`'s proposed revision for a pull request: kept on the proposal (`approved`), which the
@@ -1837,19 +1840,27 @@ pub async fn pr_reported(store: &Store, scope: &Scope, skill: &Skill, pr: &Value
 /// revised text and the pull request it has; and each made from an older version whose pull request is still open
 /// (`stale`, as is one whose newest review proposes no change: no pull request is opened or updated for it, but
 /// what came of it is kept). Read as the engine: the connector reads no memory.
+///
+/// Read from one state of main as it is now (not one served while the next is built, so a proposal resting on
+/// what was just taken away is never listed): the skills that have a proposal, from their summaries, and their
+/// proposals several at a time. Each skill pinned main and read its proposal on its own, twice for one that revises
+/// nothing: seconds for every call, and the connector calls once per repository at the same time.
 pub async fn for_connector(store: &Store, scope: &Scope) -> Result<Vec<Value>> {
     let who = engine();
-    let session = store.pin_lagging(scope, crate::MAIN).await?;
+    let session = store.pin(scope, crate::MAIN).await?;
+    let skills = listed(&session, store, &who, Some(Origin::Repo), true).await?;
+    let found = proposals(&session, store, &skills).await?;
     let mut out = vec![];
-    for skill in skills_of(&session, store, &who, Some(Origin::Repo)).await? {
+    for (skill, p) in skills.iter().zip(found) {
         // A revision of the version read now, to open a pull request for; or one made from an older version whose
         // pull request is still open (its merge is what changed the skill, say), for what came of it to be said.
-        let (p, stale) = match current_revision(store, scope, &skill).await {
-            Ok(p) => (p, false),
-            Err(_) => match current(store, scope, &skill).await? {
-                Some(p) if p["pr"]["state"] == "open" => (p, true),
-                _ => continue,
-            },
+        let Some(p) = p else {
+            continue;
+        };
+        let stale = match revises(skill, &p) {
+            Ok(()) => false,
+            Err(_) if p["pr"]["state"] == "open" => true,
+            Err(_) => continue,
         };
         out.push(json!({
             "skill_key": skill.key, "repo": skill.repo, "path": skill.path, "name": skill.name,

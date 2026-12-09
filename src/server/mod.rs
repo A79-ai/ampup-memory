@@ -9991,6 +9991,8 @@ async fn handle(
                 "review" => "skills review",
                 "import" => "skills import",
                 "imported" => "skills imported",
+                // The org's connector's, not a person's.
+                "connector_list" | "pr" => "skills connector",
                 _ => "skills other",
             },
             scope.org_name().unwrap_or("-"),
