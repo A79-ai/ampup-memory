@@ -1,7 +1,7 @@
 import "./vote.css";
 import { useEffect, useState } from "react";
 import { call } from "./api";
-import { errorText } from "../transport";
+import { errorText, setTransport, type Transport } from "../transport";
 import type { Selection } from "./types";
 
 /** How many said a memory helped and didn't, and the reader's own vote. */
@@ -15,9 +15,21 @@ const NONE: Votes = { up: 0, down: 0, mine: null };
 
 /**
  * Whether a memory helped the reader, voted with `feedback_memory`: `target` is a fact's id, `skill:<key>` or
- * `advice:<key>`. Without `votes` it starts at none, as for a fact, whose votes no read lists.
+ * `advice:<key>`. Without `votes` it starts at none, as for a fact, whose votes no read lists. A host page outside
+ * `MemoryStudio` passes its `transport`, as it does to `MemoryPlayground`.
  */
-export function Vote({ sel, target, votes }: { sel: Selection; target: string; votes?: Votes }) {
+export function Vote({
+  sel,
+  target,
+  votes,
+  transport,
+}: {
+  sel: Selection;
+  target: string;
+  votes?: Votes;
+  transport?: Transport;
+}) {
+  if (transport) setTransport(transport);
   const [v, setV] = useState(votes ?? NONE);
   const [err, setErr] = useState<string | null>(null);
   useEffect(() => setV(votes ?? NONE), [votes]);
