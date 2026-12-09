@@ -1081,7 +1081,9 @@ async fn episode_sources(
             else {
                 continue;
             };
-            let (id, source) = (id.as_string::<i32>(), source.as_string::<i32>());
+            // The source as the table cache holds it, as stored or coded ([`crate::Text`]).
+            let id = id.as_string::<i32>();
+            let source = crate::Text::of(source.as_ref()).expect("source");
             for row in 0..id.len() {
                 if ids.contains(id.value(row)) {
                     out.insert(id.value(row).to_string(), source.value(row).to_string());

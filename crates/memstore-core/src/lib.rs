@@ -41,7 +41,7 @@ pub mod query;
 pub mod recent_readers;
 pub mod resident;
 pub mod shared_str;
-pub use coded::{Text, text};
+pub use coded::{Text, text, text_of};
 pub mod retention;
 pub mod retry;
 pub mod reuse;
@@ -2278,7 +2278,7 @@ fn scope_ledger_label(batches: &[RecordBatch], ns: &str) -> String {
     use sha2::{Digest, Sha256};
     let mut rows: Vec<[u8; 32]> = vec![];
     for batch in batches {
-        let text = |c: &str| batch.column_by_name(c).map(|c| c.as_string::<i32>());
+        let text = |c: &str| text_of(batch, c);
         let Some(scope) = text("scope") else {
             continue;
         };
@@ -2326,7 +2326,7 @@ fn ledger_print(batches: &[RecordBatch], ns: &str) -> LedgerPrint {
     use std::hash::{Hash, Hasher};
     let (mut n, mut a, mut b) = (0usize, 0u64, 0u64);
     for batch in batches {
-        let text = |c: &str| batch.column_by_name(c).expect(c).as_string::<i32>();
+        let text = |c: &str| crate::text(batch, c).expect(c);
         let (scope, id, branch, actor) = (
             text("scope"),
             text("commit_id"),
@@ -2628,7 +2628,7 @@ impl Vis {
         let mut commits: HashSet<&str> = HashSet::new();
         let mut named: Vec<&str> = vec![];
         for b in &ledger {
-            let text = |c: &str| b.column_by_name(c).expect(c).as_string::<i32>();
+            let text = |c: &str| crate::text(b, c).expect(c);
             let (scope, id, branch) = (text("scope"), text("commit_id"), text("branch"));
             let actor = text("actor");
             let parents = b.column_by_name("parents").map(|c| c.as_string::<i32>());
@@ -2655,7 +2655,7 @@ impl Vis {
             // Each of this scope's commits: its branches and parents.
             let mut rows: HashMap<&str, (bool, Vec<&str>, bool)> = HashMap::new();
             for b in now[0].iter() {
-                let text = |c: &str| b.column_by_name(c).expect(c).as_string::<i32>();
+                let text = |c: &str| crate::text(b, c).expect(c);
                 let (scope, id, branch, actor) = (
                     text("scope"),
                     text("commit_id"),
@@ -2712,12 +2712,8 @@ impl Vis {
         let mut again: Vec<(&RecordBatch, usize)> = vec![];
         let look = |b: &'_ RecordBatch, all: bool| {
             let (commit, id) = (
-                b.column_by_name("commit_id")
-                    .expect("commit_id")
-                    .as_string::<i32>(),
-                b.column_by_name("episode_id")
-                    .expect("episode_id")
-                    .as_string::<i32>(),
+                string_column(b, "commit_id"),
+                string_column(b, "episode_id"),
             );
             (0..b.num_rows())
                 .filter(|&i| (all || commits.contains(commit.value(i))) && known(id.value(i)))
@@ -2791,12 +2787,8 @@ impl Vis {
         let mut new_ids: HashSet<&str> = HashSet::new();
         for b in now[1].iter() {
             let (commit, id) = (
-                b.column_by_name("commit_id")
-                    .expect("commit_id")
-                    .as_string::<i32>(),
-                b.column_by_name("episode_id")
-                    .expect("episode_id")
-                    .as_string::<i32>(),
+                string_column(b, "commit_id"),
+                string_column(b, "episode_id"),
             );
             for i in 0..b.num_rows() {
                 if commits.contains(commit.value(i)) && !added.rewritten.contains(id.value(i)) {
@@ -2807,7 +2799,7 @@ impl Vis {
         let mut hidden: HashSet<&str> = HashSet::new();
         let mut rows: Vec<(String, i64, Vec<String>)> = vec![];
         for b in now[1].iter() {
-            let text = |c: &str| b.column_by_name(c).expect(c).as_string::<i32>();
+            let text = |c: &str| crate::text(b, c).expect(c);
             let (commit, id, acl, source) = (
                 text("commit_id"),
                 text("episode_id"),
@@ -2907,7 +2899,7 @@ impl Vis {
         let mut commits: HashSet<&str> = HashSet::new();
         let mut parents_on_main: Vec<&str> = vec![];
         for b in &ledger {
-            let text = |c: &str| b.column_by_name(c).expect(c).as_string::<i32>();
+            let text = |c: &str| crate::text(b, c).expect(c);
             let (scope, id, on) = (text("scope"), text("commit_id"), text("branch"));
             let parents = b.column_by_name("parents").map(|c| c.as_string::<i32>());
             for i in 0..b.num_rows() {
@@ -2934,7 +2926,7 @@ impl Vis {
             let wanted: HashSet<&str> = parents_on_main.into_iter().collect();
             let mut found: HashSet<&str> = HashSet::new();
             for b in now[0].iter() {
-                let text = |c: &str| b.column_by_name(c).expect(c).as_string::<i32>();
+                let text = |c: &str| crate::text(b, c).expect(c);
                 let (scope, id, on) = (text("scope"), text("commit_id"), text("branch"));
                 for i in 0..b.num_rows() {
                     if scope.value(i) == ns && on.value(i) == MAIN && wanted.contains(id.value(i)) {
@@ -2952,7 +2944,7 @@ impl Vis {
                 || self.documents.of.contains_key(e)
         };
         for b in &episodes {
-            let text = |c: &str| b.column_by_name(c).expect(c).as_string::<i32>();
+            let text = |c: &str| crate::text(b, c).expect(c);
             let (id, source) = (text("episode_id"), text("source"));
             let (commit, acl) = (text("commit_id"), text("acl"));
             for i in 0..b.num_rows() {
@@ -3060,7 +3052,7 @@ impl Vis {
         let mut new_actors: Vec<(String, String)> = vec![];
         let (mut new_main, mut parents): (HashSet<&str>, HashSet<&str>) = Default::default();
         for b in &ledger {
-            let text = |c: &str| b.column_by_name(c).expect(c).as_string::<i32>();
+            let text = |c: &str| crate::text(b, c).expect(c);
             let (scope, id, branch, actor) = (
                 text("scope"),
                 text("commit_id"),
@@ -3132,7 +3124,7 @@ impl Vis {
         let mut rows: Vec<NewRow> = vec![];
         for b in now[1].iter() {
             let in_new_file = new_batches.contains(&batch_id(b));
-            let text = |c: &str| b.column_by_name(c).expect(c).as_string::<i32>();
+            let text = |c: &str| crate::text(b, c).expect(c);
             let (commit, id, source, acl) = (
                 text("commit_id"),
                 text("episode_id"),
@@ -4434,8 +4426,7 @@ impl RowSays {
     /// Row `i` of an episodes batch (columns older files lack read as a new row of them would).
     fn at(b: &RecordBatch, i: usize) -> Self {
         let text = |c: &str| {
-            b.column_by_name(c)
-                .map(|a| a.as_string::<i32>())
+            text_of(b, c)
                 .filter(|a| !a.is_null(i))
                 .map(|a| a.value(i).to_string())
         };
@@ -4558,7 +4549,7 @@ fn newest_rows(
 ) -> HashMap<String, Option<RowSays>> {
     let mut newest: HashMap<String, (i64, Option<RowSays>)> = HashMap::new();
     for b in episodes {
-        let text = |c: &str| b.column_by_name(c).expect(c).as_string::<i32>();
+        let text = |c: &str| crate::text(b, c).expect(c);
         let (commit, id) = (text("commit_id"), text("episode_id"));
         let recorded = b
             .column_by_name("recorded_at")
@@ -5174,11 +5165,7 @@ impl Session {
             .rows
             .iter()
         {
-            let column = |name: &str| {
-                b.column_by_name(name)
-                    .unwrap_or_else(|| panic!("{name}"))
-                    .as_string::<i32>()
-            };
+            let column = |name: &str| string_column(b, name);
             let id = column("episode_id");
             let rows: Vec<usize> = (0..id.len())
                 .filter(|&i| ids.contains(id.value(i)) && !found.contains(id.value(i)))
@@ -5253,10 +5240,7 @@ impl Session {
             .rows
             .iter()
         {
-            let source = b
-                .column_by_name("source")
-                .expect("source")
-                .as_string::<i32>();
+            let source = string_column(b, "source");
             let rows: Vec<usize> = (0..source.len())
                 .filter(|&i| prefixes.iter().any(|p| source.value(i).starts_with(p)))
                 .collect();
@@ -8268,7 +8252,7 @@ impl Store {
             let mut current: HashMap<String, HashSet<String>> = HashMap::new();
             if !same.is_empty() && !sources.is_empty() {
                 for b in stamp[1].iter() {
-                    let text = |c: &str| b.column_by_name(c).expect(c).as_string::<i32>();
+                    let text = |c: &str| crate::text(b, c).expect(c);
                     let (commit, id, source) =
                         (text("commit_id"), text("episode_id"), text("source"));
                     for i in 0..b.num_rows() {
@@ -13223,9 +13207,7 @@ impl Store {
         keep: impl Fn(&str, Option<&str>) -> bool,
     ) -> Result<HashMap<String, Episode>> {
         let snap = self.rows(&scope.namespace(), EPISODES).await?;
-        let column = |b: &RecordBatch, name: &str| {
-            b.column_by_name(name).map(|c| c.as_string::<i32>().clone())
-        };
+        let column = text_of;
         let mut wanted: HashSet<String> = HashSet::new();
         for b in snap.rows.iter() {
             let (Some(id), Some(source)) = (column(b, "episode_id"), column(b, "source")) else {
@@ -15132,11 +15114,7 @@ fn retimed(
         return Ok(next);
     }
     for &(b, i) in rows {
-        let source = b
-            .column_by_name("source")
-            .expect("source")
-            .as_string::<i32>()
-            .value(i);
+        let source = string_column(b, "source").value(i);
         let Some(age) = policy.max_age_us(source) else {
             continue;
         };
@@ -17163,10 +17141,10 @@ fn extraction_columns(b: &RecordBatch) -> (Text<'_>, Text<'_>, Text<'_>) {
     (col("commit_id"), col("episode_id"), col("extractor"))
 }
 
-/// A text column of `b` as stored, for a read of its rows that copies only what it keeps ([`strings`] copies every
-/// row).
-pub fn string_column<'a>(b: &'a RecordBatch, col: &str) -> &'a StringArray {
-    b.column_by_name(col).expect(col).as_string::<i32>()
+/// A text column of `b` as the table cache holds it (as stored, or coded: [`coded`]), for a read of its rows that
+/// copies only what it keeps ([`strings`] copies every row).
+pub fn string_column<'a>(b: &'a RecordBatch, col: &str) -> Text<'a> {
+    text(b, col).expect(col)
 }
 
 pub fn optional_strings(b: &RecordBatch, col: &str) -> Vec<Option<String>> {

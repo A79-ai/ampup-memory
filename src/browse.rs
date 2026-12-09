@@ -2146,11 +2146,11 @@ pub(crate) fn episode_sources_where(
     who: &Principal,
     keep: impl Fn(&str, &str) -> bool,
 ) -> BTreeMap<String, String> {
-    use arrow_array::cast::AsArray;
     let vis = session.vis();
     let mut out: BTreeMap<String, String> = BTreeMap::new();
     for b in files.values().flat_map(|bs| bs.iter()) {
-        let col = |c: &str| b.column_by_name(c).expect(c).as_string::<i32>();
+        // As the table cache holds them, as stored or coded ([`crate::Text`]).
+        let col = |c: &str| crate::text(b, c).expect(c);
         let (commit, id, source) = (col("commit_id"), col("episode_id"), col("source"));
         for i in 0..b.num_rows() {
             let (e, s) = (id.value(i), source.value(i));

@@ -181,7 +181,9 @@ pub async fn of(
             continue;
         };
         let at = at.as_primitive::<TimestampMicrosecondType>();
-        let (id, source) = (id.as_string::<i32>(), source.as_string::<i32>());
+        // The source as the table cache holds it, as stored or coded ([`crate::Text`]).
+        let id = id.as_string::<i32>();
+        let source = crate::Text::of(source.as_ref()).expect("source");
         for i in 0..b.num_rows() {
             if at.is_null(i) {
                 continue;
