@@ -34,7 +34,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
-use arrow_array::{ArrayRef, Int64Array, StringArray};
+use arrow_array::{ArrayRef, Int64Array, RecordBatch, StringArray};
 use serde::Serialize;
 use serde_json::{Value, json};
 
@@ -44,7 +44,8 @@ use crate::query::schema::Aggregates;
 use crate::query::schema::Card;
 use crate::{
     AGG_REQUESTS, AGGREGATES, EPISODES, Fact, FactId, Ledger, MAIN, OnConflict, Principal, Scope,
-    Session, Store, Vis, append, now_micros, optional_strings, split_list, strings, timestamps, ts,
+    Session, Store, Vis, append, now_micros, optional_strings, split_list, strings, text, text_of,
+    timestamps, ts,
 };
 
 /// Bumped when the summariser's prompt changes meaning: part of every aggregator's name.
@@ -219,9 +220,49 @@ impl StoreAggregates for Store {
         vis: &Vis,
     ) -> Result<HashMap<(String, String, String), (i64, Vec<Row>)>> {
         let rows = self.side_rows(&scope.namespace(), AGGREGATES).await?;
-        // Rows of one run share a commit; the newest commit per (goal, subject) is current.
+        // Rows of one run share a commit; the newest commit per (goal, subject) is current. It is found first, from
+        // each row's key, commit and time alone, and only the rows of those commits are made into `Row`s. Every row
+        // of a run names every episode of its batch, a list the table cache holds once a batch
+        // ([`crate::coded`]); each row made copies it and splits it, and every past run's rows were made too and
+        // dropped at the end, about 1 GB at once for a large org's 101k summary rows.
+        let mut newest: HashMap<(String, String, String), (i64, String)> = HashMap::new();
+        for b in rows.iter() {
+            let commit = text(b, "commit_id").expect("commit_id");
+            let at = timestamps(b, "recorded_at");
+            for (i, k) in run_keys(b).into_iter().enumerate() {
+                if !vis.committed.contains(commit.value(i)) {
+                    continue;
+                }
+                let run = (at[i].unwrap_or_default(), commit.value(i));
+                match newest.get_mut(&k) {
+                    Some(n) if (n.0, n.1.as_str()) >= run => {}
+                    Some(n) => *n = (run.0, run.1.to_string()),
+                    None => {
+                        newest.insert(k, (run.0, run.1.to_string()));
+                    }
+                }
+            }
+        }
         let mut runs: HashMap<(String, String, String), RunsByCommit> = HashMap::new();
         for b in rows.iter() {
+            let commit = text(b, "commit_id").expect("commit_id");
+            let at = timestamps(b, "recorded_at");
+            let current: Vec<bool> = run_keys(b)
+                .iter()
+                .enumerate()
+                .map(|(i, k)| {
+                    newest.get(k).is_some_and(|(t, c)| {
+                        *t == at[i].unwrap_or_default() && c == commit.value(i)
+                    })
+                })
+                .collect();
+            if !current.contains(&true) {
+                continue;
+            }
+            let b = &arrow_select::filter::filter_record_batch(
+                b,
+                &arrow_array::BooleanArray::from(current),
+            )?;
             let s = |c: &str| strings(b, c);
             let (commit, goal, subject, kind, key, value) = (
                 s("commit_id"),
@@ -398,6 +439,29 @@ impl StoreAggregates for Store {
         }
         Ok(out)
     }
+}
+
+/// The (goal, subject, audience) each row of summary batch `b` is a run of: a run's newest commit is its current one
+/// ([`StoreAggregates::aggregate_runs`]).
+fn run_keys(b: &RecordBatch) -> Vec<(String, String, String)> {
+    let (goal, subject) = (
+        text(b, "goal").expect("goal"),
+        text(b, "subject").expect("subject"),
+    );
+    let audience = text_of(b, "audience");
+    (0..b.num_rows())
+        .map(|i| {
+            let audience = match audience {
+                Some(a) if !a.is_null(i) => a.value(i),
+                _ => EVERYONE,
+            };
+            (
+                goal.value(i).to_string(),
+                subject.value(i).to_string(),
+                audience.to_string(),
+            )
+        })
+        .collect()
 }
 
 /// How much of what a reader may read a goal's summary for them covers: its episodes, of those about the subject
