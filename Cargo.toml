@@ -240,35 +240,38 @@ debug = false
 [profile.dev.package."*"]
 opt-level = 1
 
-# Lance from a fork (github.com/A79-ai/lance, branch memstore/v13.0.0-lazy-prewarm-impacts): the crates.io 13.0.0
-# release plus two commits. One scores combined-fields (multi-term) searches by merging each term's postings in one
+# Lance from a fork (github.com/A79-ai/lance, branch memstore/v13.0.0-fts-cache-keys): the crates.io 13.0.0
+# release plus three commits. One scores combined-fields (multi-term) searches by merging each term's postings in one
 # pass, not a binary search of every term's postings per candidate. Same rankings; a fact search's keyword step with
 # 30 to 64 terms takes about half the time. Upstream rewrote this loop with MAXSCORE pruning
 # (https://github.com/lance-format/lance/pull/9630), which ships in 15.0.0. The other checks the keyword postings a
 # warm-up loads without decoding every term's impact skip data, which each term then kept whether or not a query ever
 # scored it (a staging server held 100 to 170 MB of it); a term decodes it on its first query instead. Upstream
-# removed it in https://github.com/lance-format/lance/pull/12182, after 16.0.0-beta.11. Every Lance crate comes from
-# the same commit, so none is built twice. Drop this section when lance has both upstream changes.
+# removed it in https://github.com/lance-format/lance/pull/12182, after 16.0.0-beta.11. The third lets the index
+# cache derive the keys of a keyword segment's entries (`InvertedIndex::cache_keys`), so a segment an index update
+# replaced is dropped as vector segments are (search/cache.rs, `drop_replaced`); 13.0.0 has no such API. Every Lance
+# crate comes from the same commit, so none is built twice. Drop this section when lance has the first two upstream
+# changes and a way to drop a replaced keyword segment's entries.
 [patch.crates-io]
-lance = { git = "https://github.com/A79-ai/lance", rev = "47c3cd46cd2b85e9ee54048ea3fb2119a537cd21" }
-lance-arrow = { git = "https://github.com/A79-ai/lance", rev = "47c3cd46cd2b85e9ee54048ea3fb2119a537cd21" }
-lance-arrow-scalar = { git = "https://github.com/A79-ai/lance", rev = "47c3cd46cd2b85e9ee54048ea3fb2119a537cd21" }
-lance-arrow-stats = { git = "https://github.com/A79-ai/lance", rev = "47c3cd46cd2b85e9ee54048ea3fb2119a537cd21" }
-lance-bitpacking = { git = "https://github.com/A79-ai/lance", rev = "47c3cd46cd2b85e9ee54048ea3fb2119a537cd21" }
-lance-core = { git = "https://github.com/A79-ai/lance", rev = "47c3cd46cd2b85e9ee54048ea3fb2119a537cd21" }
-lance-datafusion = { git = "https://github.com/A79-ai/lance", rev = "47c3cd46cd2b85e9ee54048ea3fb2119a537cd21" }
-lance-derive = { git = "https://github.com/A79-ai/lance", rev = "47c3cd46cd2b85e9ee54048ea3fb2119a537cd21" }
-lance-encoding = { git = "https://github.com/A79-ai/lance", rev = "47c3cd46cd2b85e9ee54048ea3fb2119a537cd21" }
-lance-file = { git = "https://github.com/A79-ai/lance", rev = "47c3cd46cd2b85e9ee54048ea3fb2119a537cd21" }
-lance-index = { git = "https://github.com/A79-ai/lance", rev = "47c3cd46cd2b85e9ee54048ea3fb2119a537cd21" }
-lance-index-core = { git = "https://github.com/A79-ai/lance", rev = "47c3cd46cd2b85e9ee54048ea3fb2119a537cd21" }
-lance-io = { git = "https://github.com/A79-ai/lance", rev = "47c3cd46cd2b85e9ee54048ea3fb2119a537cd21" }
-lance-linalg = { git = "https://github.com/A79-ai/lance", rev = "47c3cd46cd2b85e9ee54048ea3fb2119a537cd21" }
-lance-namespace = { git = "https://github.com/A79-ai/lance", rev = "47c3cd46cd2b85e9ee54048ea3fb2119a537cd21" }
-lance-select = { git = "https://github.com/A79-ai/lance", rev = "47c3cd46cd2b85e9ee54048ea3fb2119a537cd21" }
-lance-table = { git = "https://github.com/A79-ai/lance", rev = "47c3cd46cd2b85e9ee54048ea3fb2119a537cd21" }
-lance-tokenizer = { git = "https://github.com/A79-ai/lance", rev = "47c3cd46cd2b85e9ee54048ea3fb2119a537cd21" }
-fsst = { git = "https://github.com/A79-ai/lance", rev = "47c3cd46cd2b85e9ee54048ea3fb2119a537cd21" }
+lance = { git = "https://github.com/A79-ai/lance", rev = "b8c970f73b83b53099e0a5bbb296c75c150b22ae" }
+lance-arrow = { git = "https://github.com/A79-ai/lance", rev = "b8c970f73b83b53099e0a5bbb296c75c150b22ae" }
+lance-arrow-scalar = { git = "https://github.com/A79-ai/lance", rev = "b8c970f73b83b53099e0a5bbb296c75c150b22ae" }
+lance-arrow-stats = { git = "https://github.com/A79-ai/lance", rev = "b8c970f73b83b53099e0a5bbb296c75c150b22ae" }
+lance-bitpacking = { git = "https://github.com/A79-ai/lance", rev = "b8c970f73b83b53099e0a5bbb296c75c150b22ae" }
+lance-core = { git = "https://github.com/A79-ai/lance", rev = "b8c970f73b83b53099e0a5bbb296c75c150b22ae" }
+lance-datafusion = { git = "https://github.com/A79-ai/lance", rev = "b8c970f73b83b53099e0a5bbb296c75c150b22ae" }
+lance-derive = { git = "https://github.com/A79-ai/lance", rev = "b8c970f73b83b53099e0a5bbb296c75c150b22ae" }
+lance-encoding = { git = "https://github.com/A79-ai/lance", rev = "b8c970f73b83b53099e0a5bbb296c75c150b22ae" }
+lance-file = { git = "https://github.com/A79-ai/lance", rev = "b8c970f73b83b53099e0a5bbb296c75c150b22ae" }
+lance-index = { git = "https://github.com/A79-ai/lance", rev = "b8c970f73b83b53099e0a5bbb296c75c150b22ae" }
+lance-index-core = { git = "https://github.com/A79-ai/lance", rev = "b8c970f73b83b53099e0a5bbb296c75c150b22ae" }
+lance-io = { git = "https://github.com/A79-ai/lance", rev = "b8c970f73b83b53099e0a5bbb296c75c150b22ae" }
+lance-linalg = { git = "https://github.com/A79-ai/lance", rev = "b8c970f73b83b53099e0a5bbb296c75c150b22ae" }
+lance-namespace = { git = "https://github.com/A79-ai/lance", rev = "b8c970f73b83b53099e0a5bbb296c75c150b22ae" }
+lance-select = { git = "https://github.com/A79-ai/lance", rev = "b8c970f73b83b53099e0a5bbb296c75c150b22ae" }
+lance-table = { git = "https://github.com/A79-ai/lance", rev = "b8c970f73b83b53099e0a5bbb296c75c150b22ae" }
+lance-tokenizer = { git = "https://github.com/A79-ai/lance", rev = "b8c970f73b83b53099e0a5bbb296c75c150b22ae" }
+fsst = { git = "https://github.com/A79-ai/lance", rev = "b8c970f73b83b53099e0a5bbb296c75c150b22ae" }
 # reqsign 3.x on rsa 0.10 (alert 38): apache/reqsign main at the rsa 0.10.0 bump, before the 4.0 release.
 reqsign-core = { git = "https://github.com/apache/reqsign", rev = "e47af66f13cd1e0575fecbb231a4b57f509f8306" }
 reqsign-aws-core = { git = "https://github.com/apache/reqsign", rev = "e47af66f13cd1e0575fecbb231a4b57f509f8306" }

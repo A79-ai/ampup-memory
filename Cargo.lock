@@ -3439,7 +3439,7 @@ checksum = "42703706b716c37f96a77aea830392ad231f44c9e9a67872fa5548707e11b11c"
 [[package]]
 name = "fsst"
 version = "13.0.0"
-source = "git+https://github.com/A79-ai/lance?rev=47c3cd46cd2b85e9ee54048ea3fb2119a537cd21#47c3cd46cd2b85e9ee54048ea3fb2119a537cd21"
+source = "git+https://github.com/A79-ai/lance?rev=b8c970f73b83b53099e0a5bbb296c75c150b22ae#b8c970f73b83b53099e0a5bbb296c75c150b22ae"
 dependencies = [
  "arrow-array",
  "rand 0.9.5",
@@ -4812,7 +4812,7 @@ dependencies = [
 [[package]]
 name = "lance"
 version = "13.0.0"
-source = "git+https://github.com/A79-ai/lance?rev=47c3cd46cd2b85e9ee54048ea3fb2119a537cd21#47c3cd46cd2b85e9ee54048ea3fb2119a537cd21"
+source = "git+https://github.com/A79-ai/lance?rev=b8c970f73b83b53099e0a5bbb296c75c150b22ae#b8c970f73b83b53099e0a5bbb296c75c150b22ae"
 dependencies = [
  "arc-swap",
  "arrow",
@@ -4885,7 +4885,7 @@ dependencies = [
 [[package]]
 name = "lance-arrow"
 version = "13.0.0"
-source = "git+https://github.com/A79-ai/lance?rev=47c3cd46cd2b85e9ee54048ea3fb2119a537cd21#47c3cd46cd2b85e9ee54048ea3fb2119a537cd21"
+source = "git+https://github.com/A79-ai/lance?rev=b8c970f73b83b53099e0a5bbb296c75c150b22ae#b8c970f73b83b53099e0a5bbb296c75c150b22ae"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
@@ -4907,7 +4907,7 @@ dependencies = [
 [[package]]
 name = "lance-arrow-scalar"
 version = "58.0.0"
-source = "git+https://github.com/A79-ai/lance?rev=47c3cd46cd2b85e9ee54048ea3fb2119a537cd21#47c3cd46cd2b85e9ee54048ea3fb2119a537cd21"
+source = "git+https://github.com/A79-ai/lance?rev=b8c970f73b83b53099e0a5bbb296c75c150b22ae#b8c970f73b83b53099e0a5bbb296c75c150b22ae"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
@@ -4921,7 +4921,7 @@ dependencies = [
 [[package]]
 name = "lance-arrow-stats"
 version = "58.0.0"
-source = "git+https://github.com/A79-ai/lance?rev=47c3cd46cd2b85e9ee54048ea3fb2119a537cd21#47c3cd46cd2b85e9ee54048ea3fb2119a537cd21"
+source = "git+https://github.com/A79-ai/lance?rev=b8c970f73b83b53099e0a5bbb296c75c150b22ae#b8c970f73b83b53099e0a5bbb296c75c150b22ae"
 dependencies = [
  "arrow-array",
  "arrow-schema",
@@ -4932,7 +4932,7 @@ dependencies = [
 [[package]]
 name = "lance-bitpacking"
 version = "13.0.0"
-source = "git+https://github.com/A79-ai/lance?rev=47c3cd46cd2b85e9ee54048ea3fb2119a537cd21#47c3cd46cd2b85e9ee54048ea3fb2119a537cd21"
+source = "git+https://github.com/A79-ai/lance?rev=b8c970f73b83b53099e0a5bbb296c75c150b22ae#b8c970f73b83b53099e0a5bbb296c75c150b22ae"
 dependencies = [
  "arrayref",
  "crunchy",
@@ -4943,7 +4943,7 @@ dependencies = [
 [[package]]
 name = "lance-core"
 version = "13.0.0"
-source = "git+https://github.com/A79-ai/lance?rev=47c3cd46cd2b85e9ee54048ea3fb2119a537cd21#47c3cd46cd2b85e9ee54048ea3fb2119a537cd21"
+source = "git+https://github.com/A79-ai/lance?rev=b8c970f73b83b53099e0a5bbb296c75c150b22ae#b8c970f73b83b53099e0a5bbb296c75c150b22ae"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
@@ -4981,7 +4981,7 @@ dependencies = [
 [[package]]
 name = "lance-datafusion"
 version = "13.0.0"
-source = "git+https://github.com/A79-ai/lance?rev=47c3cd46cd2b85e9ee54048ea3fb2119a537cd21#47c3cd46cd2b85e9ee54048ea3fb2119a537cd21"
+source = "git+https://github.com/A79-ai/lance?rev=b8c970f73b83b53099e0a5bbb296c75c150b22ae#b8c970f73b83b53099e0a5bbb296c75c150b22ae"
 dependencies = [
  "arrow",
  "arrow-array",
@@ -5012,7 +5012,7 @@ dependencies = [
 [[package]]
 name = "lance-derive"
 version = "13.0.0"
-source = "git+https://github.com/A79-ai/lance?rev=47c3cd46cd2b85e9ee54048ea3fb2119a537cd21#47c3cd46cd2b85e9ee54048ea3fb2119a537cd21"
+source = "git+https://github.com/A79-ai/lance?rev=b8c970f73b83b53099e0a5bbb296c75c150b22ae#b8c970f73b83b53099e0a5bbb296c75c150b22ae"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -5022,7 +5022,7 @@ dependencies = [
 [[package]]
 name = "lance-encoding"
 version = "13.0.0"
-source = "git+https://github.com/A79-ai/lance?rev=47c3cd46cd2b85e9ee54048ea3fb2119a537cd21#47c3cd46cd2b85e9ee54048ea3fb2119a537cd21"
+source = "git+https://github.com/A79-ai/lance?rev=b8c970f73b83b53099e0a5bbb296c75c150b22ae#b8c970f73b83b53099e0a5bbb296c75c150b22ae"
 dependencies = [
  "arrow-arith",
  "arrow-array",
@@ -5056,7 +5056,7 @@ dependencies = [
 [[package]]
 name = "lance-file"
 version = "13.0.0"
-source = "git+https://github.com/A79-ai/lance?rev=47c3cd46cd2b85e9ee54048ea3fb2119a537cd21#47c3cd46cd2b85e9ee54048ea3fb2119a537cd21"
+source = "git+https://github.com/A79-ai/lance?rev=b8c970f73b83b53099e0a5bbb296c75c150b22ae#b8c970f73b83b53099e0a5bbb296c75c150b22ae"
 dependencies = [
  "arrow-arith",
  "arrow-array",
@@ -5089,7 +5089,7 @@ dependencies = [
 [[package]]
 name = "lance-index"
 version = "13.0.0"
-source = "git+https://github.com/A79-ai/lance?rev=47c3cd46cd2b85e9ee54048ea3fb2119a537cd21#47c3cd46cd2b85e9ee54048ea3fb2119a537cd21"
+source = "git+https://github.com/A79-ai/lance?rev=b8c970f73b83b53099e0a5bbb296c75c150b22ae#b8c970f73b83b53099e0a5bbb296c75c150b22ae"
 dependencies = [
  "arc-swap",
  "arrow",
@@ -5156,7 +5156,7 @@ dependencies = [
 [[package]]
 name = "lance-index-core"
 version = "13.0.0"
-source = "git+https://github.com/A79-ai/lance?rev=47c3cd46cd2b85e9ee54048ea3fb2119a537cd21#47c3cd46cd2b85e9ee54048ea3fb2119a537cd21"
+source = "git+https://github.com/A79-ai/lance?rev=b8c970f73b83b53099e0a5bbb296c75c150b22ae#b8c970f73b83b53099e0a5bbb296c75c150b22ae"
 dependencies = [
  "arrow-array",
  "arrow-schema",
@@ -5180,7 +5180,7 @@ dependencies = [
 [[package]]
 name = "lance-io"
 version = "13.0.0"
-source = "git+https://github.com/A79-ai/lance?rev=47c3cd46cd2b85e9ee54048ea3fb2119a537cd21#47c3cd46cd2b85e9ee54048ea3fb2119a537cd21"
+source = "git+https://github.com/A79-ai/lance?rev=b8c970f73b83b53099e0a5bbb296c75c150b22ae#b8c970f73b83b53099e0a5bbb296c75c150b22ae"
 dependencies = [
  "arrow",
  "arrow-array",
@@ -5220,7 +5220,7 @@ dependencies = [
 [[package]]
 name = "lance-linalg"
 version = "13.0.0"
-source = "git+https://github.com/A79-ai/lance?rev=47c3cd46cd2b85e9ee54048ea3fb2119a537cd21#47c3cd46cd2b85e9ee54048ea3fb2119a537cd21"
+source = "git+https://github.com/A79-ai/lance?rev=b8c970f73b83b53099e0a5bbb296c75c150b22ae#b8c970f73b83b53099e0a5bbb296c75c150b22ae"
 dependencies = [
  "arrow-array",
  "arrow-schema",
@@ -5235,7 +5235,7 @@ dependencies = [
 [[package]]
 name = "lance-namespace"
 version = "13.0.0"
-source = "git+https://github.com/A79-ai/lance?rev=47c3cd46cd2b85e9ee54048ea3fb2119a537cd21#47c3cd46cd2b85e9ee54048ea3fb2119a537cd21"
+source = "git+https://github.com/A79-ai/lance?rev=b8c970f73b83b53099e0a5bbb296c75c150b22ae#b8c970f73b83b53099e0a5bbb296c75c150b22ae"
 dependencies = [
  "arrow",
  "async-trait",
@@ -5264,7 +5264,7 @@ dependencies = [
 [[package]]
 name = "lance-select"
 version = "13.0.0"
-source = "git+https://github.com/A79-ai/lance?rev=47c3cd46cd2b85e9ee54048ea3fb2119a537cd21#47c3cd46cd2b85e9ee54048ea3fb2119a537cd21"
+source = "git+https://github.com/A79-ai/lance?rev=b8c970f73b83b53099e0a5bbb296c75c150b22ae#b8c970f73b83b53099e0a5bbb296c75c150b22ae"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
@@ -5279,7 +5279,7 @@ dependencies = [
 [[package]]
 name = "lance-table"
 version = "13.0.0"
-source = "git+https://github.com/A79-ai/lance?rev=47c3cd46cd2b85e9ee54048ea3fb2119a537cd21#47c3cd46cd2b85e9ee54048ea3fb2119a537cd21"
+source = "git+https://github.com/A79-ai/lance?rev=b8c970f73b83b53099e0a5bbb296c75c150b22ae#b8c970f73b83b53099e0a5bbb296c75c150b22ae"
 dependencies = [
  "arrow",
  "arrow-array",
@@ -5318,7 +5318,7 @@ dependencies = [
 [[package]]
 name = "lance-tokenizer"
 version = "13.0.0"
-source = "git+https://github.com/A79-ai/lance?rev=47c3cd46cd2b85e9ee54048ea3fb2119a537cd21#47c3cd46cd2b85e9ee54048ea3fb2119a537cd21"
+source = "git+https://github.com/A79-ai/lance?rev=b8c970f73b83b53099e0a5bbb296c75c150b22ae#b8c970f73b83b53099e0a5bbb296c75c150b22ae"
 dependencies = [
  "frostem",
  "icu_segmenter",

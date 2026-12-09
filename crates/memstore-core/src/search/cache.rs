@@ -11,7 +11,7 @@
 //! vector partition gives back what it holds twice before it is kept ([`fit`]): an IVF_SQ one the room it reserved,
 //! and every one its own copy of its index's schema ([`shared_schema`]).
 //!
-//! A vector segment an index update or tidy replaced is dropped once readers have moved past it
+//! A vector or keyword segment an index update or tidy replaced is dropped once readers have moved past it
 //! ([`IndexCache::drop_replaced`]), rather than left until the cap pushes it out.
 
 use std::collections::HashMap;
@@ -25,6 +25,8 @@ use async_trait::async_trait;
 use futures::Future;
 use lance::cache::{CacheBackend, CacheCodec, CacheEntry, Context, InternalCacheKey};
 use lance::index::vector::ivf::v2::PartitionEntry;
+use lance_index::scalar::inverted::{InvertedIndex, InvertedIndexCacheKeys};
+use lance_index::scalar::registry::{ScalarIndexCacheKey, StoreBoundScalarIndexCacheEntry};
 use lance_index::vector::bq::builder::RabitQuantizer;
 use lance_index::vector::flat::index::FlatIndex;
 use lance_index::vector::quantizer::QuantizerStorage;
@@ -336,7 +338,8 @@ pub(crate) struct Held {
     /// Entries evicted since the process started, and their bytes.
     pub evicted: u64,
     pub evicted_bytes: u64,
-    /// Entries of replaced vector segments dropped since the process started ([`IndexCache::drop_replaced`]).
+    /// Entries of replaced vector and keyword segments dropped since the process started
+    /// ([`IndexCache::drop_replaced`]).
     pub dropped_replaced: u64,
 }
 
@@ -503,29 +506,31 @@ impl CacheBackend for IndexCache {
 }
 
 /// What [`IndexCache::drop_replaced`] remembers of an index part: the version it last saw published and the vector
-/// segments (index UUIDs) it had, and the segments the move before that replaced, with their partition counts.
+/// and other segments (index UUIDs) it had, and the segments the move before that replaced: vector ones with their
+/// partition counts, keyword ones by the key of their index and the keys of their entries ([`InvertedIndexCacheKeys`],
+/// a few numbers a partition).
 #[derive(Default)]
 struct Seen {
     version: u64,
     segments: Vec<uuid::Uuid>,
+    others: Vec<uuid::Uuid>,
     replaced: Vec<(uuid::Uuid, usize)>,
+    replaced_keyword: Vec<(InternalCacheKey, InvertedIndexCacheKeys)>,
 }
 
 static SEEN: std::sync::LazyLock<Mutex<HashMap<String, Seen>>> =
     std::sync::LazyLock::new(Default::default);
 
-/// The vector segments of `ds` (the `vec` index of every part, fact or passage); none if its index list can't be
-/// read.
-async fn vector_segments(ds: &lance::Dataset) -> Option<Vec<uuid::Uuid>> {
+/// The segments of `ds`: its vector ones (the `vec` index of every part, fact or passage), and the others (keyword
+/// and scalar); none if its index list can't be read.
+async fn index_segments(ds: &lance::Dataset) -> Option<(Vec<uuid::Uuid>, Vec<uuid::Uuid>)> {
     use lance::index::DatasetIndexExt;
     let indices = ds.load_indices().await.ok()?;
-    Some(
-        indices
-            .iter()
-            .filter(|i| i.name == "vec")
-            .map(|i| i.uuid)
-            .collect(),
-    )
+    let (vec, others) = indices.iter().partition::<Vec<_>, _>(|i| i.name == "vec");
+    Some((
+        vec.iter().map(|i| i.uuid).collect(),
+        others.iter().map(|i| i.uuid).collect(),
+    ))
 }
 
 /// Records the key of every lookup made through it and answers none: a [`LanceCache`] over it derives a key the way
@@ -608,7 +613,50 @@ async fn segment_keys(
     (state, keys)
 }
 
+/// The key the session caches scalar index segment `uuid` of the dataset at `uri` under (`ScalarIndexCacheKey`, in the
+/// segment's namespace: `for_dataset(uri)`, then `for_index(uuid)`, as Lance opens a scalar index with no fragment
+/// reuse index). A keyword segment's entry is its whole index as loaded: its terms and its documents' lengths.
+async fn scalar_index_key(uri: &str, uuid: &uuid::Uuid) -> InternalCacheKey {
+    let recorder = Arc::new(KeyRecorder::default());
+    lance::cache::LanceCache::with_backend(recorder.clone())
+        .with_key_prefix(uri)
+        .with_key_prefix(&uuid.hyphenated().to_string())
+        .get_unsized_with_key(&ScalarIndexCacheKey)
+        .await;
+    recorder.0.lock().unwrap()[0]
+}
+
 impl IndexCache {
+    /// The keys of what keyword segment `uuid` of the dataset at `uri` can hold here besides its index entry, read from
+    /// that entry while the cache holds it: `None` if it doesn't, or the segment isn't a keyword index.
+    async fn keyword_keys(
+        &self,
+        uri: &str,
+        uuid: &uuid::Uuid,
+    ) -> Option<(InternalCacheKey, InvertedIndexCacheKeys)> {
+        let key = scalar_index_key(uri, uuid).await;
+        let held = self.cache.peek(&key)?;
+        let index = held
+            .entry
+            .downcast_ref::<Arc<StoreBoundScalarIndexCacheEntry>>()?
+            .index();
+        let keys = index.as_any().downcast_ref::<InvertedIndex>()?.cache_keys();
+        Some((key, keys))
+    }
+
+    /// Removes each of `keys` the cache holds: (entries, bytes). Millions of keys for a large keyword segment (a few
+    /// per term), so the caller runs it off the async threads.
+    fn remove_keys(&self, keys: &InvertedIndexCacheKeys) -> (u64, usize) {
+        let (mut entries, mut bytes) = (0, 0);
+        keys.for_each(|k| {
+            if let Some((_, v)) = self.cache.remove(&k) {
+                entries += 1;
+                bytes += key_bytes() + v.size_bytes;
+            }
+        });
+        (entries, bytes)
+    }
+
     /// Drops what the cache holds of the vector segments `ds` no longer has, once a reader has opened `ds` (an index
     /// part, at a newer version than the last it opened) for the searches that follow.
     ///
@@ -624,23 +672,43 @@ impl IndexCache {
     /// and only when the cache holds that state: a segment never searched has nothing here. A search still running on
     /// the version before keeps what it holds (removing an entry drops only the cache's handle) and may put a
     /// partition back after this; the segments replaced at the move before are dropped again at the next move, for
-    /// that. Keyword and scalar segments are left to the cache's own eviction: their keys can't be derived (posting
-    /// lists are keyed by term).
-    pub(crate) async fn drop_replaced(&self, ds: &lance::Dataset) {
+    /// that.
+    ///
+    /// Keyword segments are replaced the same way (an update adds a delta, the tidy merges deltas into a new one, the
+    /// nightly tidy rewrites all), and the server's warm-up loads every new one whole, so each replaced one stayed
+    /// cached until the cap: a staging server's keyword weight grew 295 -> 347 MB in 30 minutes, with no
+    /// evictions. A replaced keyword segment's entries are keyed by its partitions' terms (posting groups and lists,
+    /// their metadata and positions) and documents, under its UUID: the keys are derived from its index entry, while
+    /// the cache holds it, by Lance itself ([`InvertedIndexCacheKeys`], from the readers' own cache handles), and
+    /// dropped with that entry; one whose entry is no longer held is left to the cap. Scalar (non-keyword) segments are
+    /// left to the cache's own eviction.
+    pub(crate) async fn drop_replaced(self: &Arc<Self>, ds: &lance::Dataset) {
         use lance::index::DatasetIndexInternalExt;
         let uri = ds.uri().to_string();
         let version = ds.version().version;
-        let (before, again) = match SEEN.lock().unwrap().get(&uri) {
+        let (before, again, again_keyword) = match SEEN.lock().unwrap().get(&uri) {
             Some(s) if s.version == version => return,
-            Some(s) => (Some((s.version, s.segments.clone())), s.replaced.clone()),
-            None => (None, Vec::new()),
+            Some(s) => (
+                Some((s.version, s.segments.clone(), s.others.clone())),
+                s.replaced.clone(),
+                s.replaced_keyword.clone(),
+            ),
+            None => (None, Vec::new(), Vec::new()),
         };
         // Unread, nothing is taken for replaced (and what was seen is kept for the next move).
-        let Some(now) = vector_segments(ds).await else {
+        let Some((now, now_others)) = index_segments(ds).await else {
             return;
         };
         let mut replaced = Vec::new();
-        if let Some((at, segments)) = before {
+        let mut replaced_keyword = Vec::new();
+        if let Some((_, _, others)) = &before {
+            for uuid in others.iter().filter(|u| !now_others.contains(u)) {
+                if let Some(k) = self.keyword_keys(&uri, uuid).await {
+                    replaced_keyword.push(k);
+                }
+            }
+        }
+        if let Some((at, segments, _)) = before {
             let gone: Vec<_> = segments.into_iter().filter(|u| !now.contains(u)).collect();
             let mut old = None;
             for uuid in gone {
@@ -689,12 +757,50 @@ impl IndexCache {
                 bytes >> 20
             );
         }
+        // Each keyword segment's index entry, then the entries its keys name: computing and removing them all is
+        // a few million steps for a large segment, so it runs off the async threads.
+        let keyword: Vec<_> = replaced_keyword
+            .iter()
+            .chain(&again_keyword)
+            .cloned()
+            .collect();
+        if !keyword.is_empty() {
+            let t0 = std::time::Instant::now();
+            let me = self.clone();
+            let (indexes, entries, bytes) = tokio::task::spawn_blocking(move || {
+                let (mut indexes, mut entries, mut bytes) = (0u64, 0u64, 0usize);
+                for (index, keys) in &keyword {
+                    if let Some((_, v)) = me.cache.remove(index) {
+                        indexes += 1;
+                        bytes += key_bytes() + v.size_bytes;
+                    }
+                    let (n, b) = me.remove_keys(keys);
+                    entries += n;
+                    bytes += b;
+                }
+                (indexes, entries, bytes)
+            })
+            .await
+            .unwrap_or_default();
+            if indexes + entries > 0 {
+                DROPPED_REPLACED.fetch_add(indexes + entries, std::sync::atomic::Ordering::Relaxed);
+                eprintln!(
+                    "memstore: index cache dropped {} keyword segments {uri} no longer has: {indexes} indexes and \
+                     {entries} postings and documents, {} MB, in {} ms",
+                    replaced_keyword.len() + again_keyword.len(),
+                    bytes >> 20,
+                    t0.elapsed().as_millis()
+                );
+            }
+        }
         SEEN.lock().unwrap().insert(
             uri,
             Seen {
                 version,
                 segments: now,
+                others: now_others,
                 replaced,
+                replaced_keyword,
             },
         );
     }
