@@ -9689,6 +9689,12 @@ async fn handle(
                 o.remove(k);
             }
         }
+        // What a session's model calls used is the hook client's to say, as at its end.
+        if !advice_calls::from_hook(&app)
+            && let Some(o) = args.as_object_mut()
+        {
+            o.remove("usage");
+        }
         let args = args;
         let began = Instant::now();
         let logged = |answer: Result<&Value, ()>, session: Option<&str>| {
@@ -9782,6 +9788,7 @@ async fn handle(
                 crate::sessions::Part::of(&args),
                 args["keep"].as_bool() != Some(false),
                 crate::sessions::name_arg(&args),
+                usage_arg(&args),
             ))
             .await
             .map(|f| json!(f));
@@ -19784,6 +19791,7 @@ async fn get_advice_step(
                 crate::sessions::Part::of(args),
                 args["keep"].as_bool() != Some(false),
                 crate::sessions::name_arg(args),
+                usage_arg(args),
             ))
             .await
             .map(|f| serde_json::to_string_pretty(&f).unwrap_or_default())
@@ -19963,6 +19971,7 @@ async fn session_fire(
     part: Option<crate::sessions::Part>,
     keep: bool,
     name: Option<String>,
+    usage: Option<crate::session_usage::Usage>,
 ) -> Result<crate::sessions::Fired> {
     if !via.may_write() {
         return Err(crate::runs::Refused(reads_only_why(who, via, None)).into());
@@ -19989,6 +19998,7 @@ async fn session_fire(
             c,
             part,
             name,
+            usage,
         ))
         .await?;
         kept_to = part.map(|p| p.to);
@@ -20007,6 +20017,16 @@ async fn session_fire(
     let fired = crate::sessions::fire(store, session.scope(), who, &router, l, event).await;
     crate::phases::mark("fired");
     fired
+}
+
+/// What a session's model calls used so far (`usage`, shaped as `end_session`'s), sent by its hook client with the
+/// conversation it keeps at a Stop: kept on the session, so an end that brings none (one ended idle) still has it.
+/// One it can't read is left out, as at the end.
+fn usage_arg(args: &Value) -> Option<crate::session_usage::Usage> {
+    crate::session_usage::parse(&args["usage"])
+        .inspect_err(|e| eprintln!("sessions: a kept conversation's usage left out: {e}"))
+        .ok()
+        .flatten()
 }
 
 /// Ends session `args.session_id` of the caller (`crate::sessions::end`), opening it first if the caller named
