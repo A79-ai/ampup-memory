@@ -349,3 +349,14 @@
 .trs-ins-still:hover {
   border-color: var(--line);
 }
+
+/* The Filter alone in its bar (an admin with no sessions of their own): at the right, as beside a search, so its
+   popover opens under it rather than over the sidebar. */
+.trc .lv-bar > .lv-sf:only-child {
+  margin-left: auto;
+}
+.trc .trc-all {
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  color: var(--ink);
+}

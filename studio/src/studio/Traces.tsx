@@ -435,9 +435,29 @@ export function Traces({
         </div>
       </header>
       {mine && names && !names.length && !named ? (
-        <p className="ap-pad ap-muted">
-          No sessions of yours yet. They show here once an agent with AmpUp Memory's hooks ends one.
-        </p>
+        <>
+          {/* An admin's Whose stays, so everyone's sessions are a click away when their own are none. */}
+          {onWhose && (
+            <ListBar open={false}>
+              <SortFilter narrowed onClear={() => onWhose("all")}>
+                <FilterSection title="Whose">
+                  <Seg label="Whose" items={WHOSE} on={whose} set={(w) => w !== whose && onWhose(w)} />
+                </FilterSection>
+              </SortFilter>
+            </ListBar>
+          )}
+          <p className="ap-pad ap-muted">
+            No sessions of yours yet. They show here once an agent with AmpUp Memory's hooks ends one.
+            {onWhose && (
+              <>
+                {" "}
+                <button type="button" className="ap-link trc-all" onClick={() => onWhose("all")}>
+                  See everyone&rsquo;s
+                </button>
+              </>
+            )}
+          </p>
+        </>
       ) : src.blocked ? (
         <p className="ap-pad ap-muted">{src.blocked}</p>
       ) : src.error ? (
