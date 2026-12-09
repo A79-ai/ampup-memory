@@ -762,7 +762,7 @@ async fn advice_effect(
     for k in s
         .served
         .iter()
-        .chain(&s.withheld)
+        .chain(s.withheld.iter())
         .map(String::as_str)
         .chain(looked.iter().copied())
     {

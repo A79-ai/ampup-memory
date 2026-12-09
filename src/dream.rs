@@ -1426,8 +1426,8 @@ impl Writes<'_> {
                 asker: self.actor.to_string(),
                 question: key.into(),
                 answer: Some(why.into()),
-                cited: facts.iter().map(|f| f.fact_id.clone()).collect(),
-                episodes,
+                cited: Arc::new(facts.iter().map(|f| f.fact_id.clone()).collect()),
+                episodes: Arc::new(episodes),
                 asked_at: now_micros(),
                 kind: Some(REASON_KIND.into()),
                 ..Default::default()

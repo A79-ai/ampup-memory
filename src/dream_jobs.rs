@@ -274,7 +274,7 @@ async fn write(store: &Store, scope: &Scope, job: &Job) -> Result<()> {
                 }
                 .into(),
                 answer: Some(serde_json::to_string(job)?.into()),
-                episodes: job.inputs.iter().map(|i| i.episode_id.clone()).collect(),
+                episodes: Arc::new(job.inputs.iter().map(|i| i.episode_id.clone()).collect()),
                 asked_at: job.created_at,
                 kind: Some(KIND.into()),
                 ..Default::default()

@@ -1460,7 +1460,7 @@ mod tests {
             asked_at: 10,
             kind: Some("session".into()),
             session: Some(crate::qa_log::SessionPart {
-                served: vec![key.into()],
+                served: Arc::new(vec![key.into()]),
                 verdicts: Some(verdicts.into()),
                 ..Default::default()
             }),
