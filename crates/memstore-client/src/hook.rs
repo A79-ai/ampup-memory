@@ -2004,11 +2004,14 @@ async fn run_event(event: &str, harness: Harness) -> Result<()> {
             let mut parts = vec![local_note];
             if event == "session-start" {
                 parts.push(continued(&input));
-                parts.push(
-                    git_repo(&input)
-                        .and_then(|r| claim_or_read("recall", &r, false))
-                        .and_then(|t| within(&t, START_FACTS)),
-                );
+                let kept = match git_repo(&input) {
+                    Some(r) => {
+                        let client = Client::from_env(Duration::from_secs(1));
+                        claim_or_read("recall", &recall_key(&client, &r).await, false)
+                    }
+                    None => None,
+                };
+                parts.push(kept.and_then(|t| within(&t, START_FACTS)));
             }
             if event == "prompt" {
                 parts.push(opened_line(&input));
@@ -2148,7 +2151,10 @@ async fn run_event(event: &str, harness: Harness) -> Result<()> {
             }
             // Kept for the repo's next session's start, which hands it on at once. This session's start had the
             // last one, if there was one: then this one is the next session's alone.
-            let cache = repo.as_deref().and_then(|r| marker("recall", r));
+            let cache = match repo.as_deref() {
+                Some(r) => marker("recall", &recall_key(&client, r).await),
+                None => None,
+            };
             let served = cache.as_ref().is_some_and(|c| c.exists());
             // Without the claims of absence: the server checks one as of each read, so a copy handed later can't.
             if let (Some(c), Ok(found)) = (&cache, &recalled) {
@@ -3817,6 +3823,34 @@ fn write_whole(path: &Path, text: &str) -> Result<()> {
 
 /// Marker `kind` of `key`'s text: read, or with `claim` taken out (renamed first, so one hook alone takes it when
 /// several run at once). None when there is none.
+/// Where the repo `repo`'s last recall is kept for its next session's start: per memory and reader as well as per
+/// repo (the server, org, team and scope `client` reads, and who it reads as), so a session is never handed what
+/// another memory, or another person in the same one, holds about the same repo, nor writes it into its own
+/// memory with its transcript. The signed-in user stands for the reader, not their token, which is refreshed.
+async fn recall_key(client: &Client, repo: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let reader = match &client.auth {
+        Auth::Fixed(token) => format!("token:{}", token.as_deref().unwrap_or("")),
+        Auth::SignedIn(c) => format!("user:{}", c.lock().await.user),
+    };
+    let mut h = Sha256::new();
+    for part in [
+        client.url.as_str(),
+        client.org.as_deref().unwrap_or(""),
+        client.team.as_deref().unwrap_or(""),
+        client.scope.as_deref().unwrap_or(""),
+        reader.as_str(),
+    ] {
+        h.update((part.len() as u64).to_be_bytes());
+        h.update(part.as_bytes());
+    }
+    let hex: String = h.finalize()[..8]
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    format!("{repo}-{hex}")
+}
+
 fn claim_or_read(kind: &str, key: &str, claim: bool) -> Option<String> {
     let m = marker(kind, key)?;
     if !claim {
