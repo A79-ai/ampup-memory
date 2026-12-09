@@ -913,9 +913,6 @@ function Empty({ filtered }: { filtered: boolean }) {
   );
 }
 
-/** Lessons the list reads at a time; the list is drawn once every page is in. */
-const LIST_PAGE = 100;
-
 /** Waiting for an admin, as Serving's queue counts it: a team note served in the window, neither ratified nor held. */
 const needsReview = (l: Lesson) =>
   l.space === "team" &&
@@ -2592,7 +2589,8 @@ export function Learned({
     person,
   ]);
   const key = `${view}#${n}`;
-  // Every page of the view, read one after another and drawn together; the last read stays on screen meanwhile.
+  // The view's lessons in one read (the engine works every lesson out for a read and pages only cut what it sends,
+  // so pages read one after another cost a round trip each for nothing); the last read stays on screen meanwhile.
   const [got, setGot] = useState<{
     key: string;
     data?: Lessons;
@@ -2603,7 +2601,6 @@ export function Learned({
     let live = true;
     const ask = (after?: string) =>
       call<Lessons>(sel, "lessons", {
-        page: LIST_PAGE,
         trail: 1,
         ...(after ? { after } : {}),
         ...scoped(days, person),
@@ -2611,7 +2608,7 @@ export function Learned({
       });
     (async () => {
       try {
-        // Every page is read before any is drawn, so the list shows once, in order, with its final count.
+        // An engine that pages anyway (`next`): every page is read before any is drawn, so the list shows once.
         let data = await ask();
         while (live && data.next) {
           const page = await ask(data.next);
