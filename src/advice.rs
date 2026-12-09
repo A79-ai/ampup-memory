@@ -2482,7 +2482,7 @@ pub(crate) fn item_tallies(
             continue;
         };
         let counterfactual = v["counterfactual"].as_bool() == Some(true);
-        for k in &s.served {
+        for k in s.served.iter() {
             let n = &v["notes"][k];
             for id in n["shown"].as_array().into_iter().flatten() {
                 let Some(id) = id.as_str() else { continue };
@@ -2616,7 +2616,7 @@ pub async fn trail(
         // of their requests by their next messages.
         let checked = crate::sessions::checked_outcome(l);
         // The holdout: the sessions a note was withheld from, to compare with those it was served in.
-        for k in &s.withheld {
+        for k in s.withheld.iter() {
             if let Some(v) = notes.get_mut(k) {
                 add(v, "withheld_in", counted, || {
                     json!({"id": l.answer_id, "user": l.asker, "question": &l.question,
@@ -2625,7 +2625,7 @@ pub async fn trail(
                 });
             }
         }
-        for k in &s.served {
+        for k in s.served.iter() {
             // Only the notes of the map the reader may read.
             let Some(v) = notes.get_mut(k) else {
                 continue;

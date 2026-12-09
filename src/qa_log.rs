@@ -65,6 +65,10 @@ impl std::fmt::Display for Refused {
 impl std::error::Error for Refused {}
 
 /// One logged answer, as the log shows it (its newest row).
+///
+/// Its lists (here and in its [`SessionPart`]) are each behind an `Arc`, shared with the other rows decoded at once that
+/// hold the same list ([`Pool`]): an entry's rows repeat them from step to step. A writer changes one through
+/// `Arc::make_mut`, which copies a shared list first, so no change reaches a row that holds it.
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub struct Logged {
     pub answer_id: String,
@@ -74,9 +78,9 @@ pub struct Logged {
     pub question: SharedStr,
     pub answer: Option<SharedStr>,
     pub rating: Option<SharedStr>,
-    pub cited: Vec<FactId>,
+    pub cited: Arc<Vec<FactId>>,
     /// The episodes the cited facts come from.
-    pub episodes: Vec<String>,
+    pub episodes: Arc<Vec<String>>,
     /// When it was first logged (µs).
     pub asked_at: i64,
     /// `run` for a run's entry (`record_run`); none for an answer.
@@ -109,8 +113,8 @@ pub struct SessionPart {
     pub harness: Option<SharedStr>,
     /// `advice`, or `holdout` (advice routed but withheld, for comparison).
     pub arm: SharedStr,
-    pub served: Vec<String>,
-    pub withheld: Vec<String>,
+    pub served: Arc<Vec<String>>,
+    pub withheld: Arc<Vec<String>>,
     /// The episode holding the conversation so far, while the session is open.
     #[serde(skip)]
     pub conversation: Option<SharedStr>,
@@ -118,12 +122,12 @@ pub struct SessionPart {
     /// The judge's verdicts as JSON, once judged.
     pub verdicts: Option<SharedStr>,
     #[serde(skip)]
-    pub acl: Vec<String>,
+    pub acl: Arc<Vec<String>>,
     /// How it ended, once it has ([`Ended`]; read it with [`SessionPart::ended`]).
     pub ended_by: Option<SharedStr>,
     /// The advice ops fired mid-run (`crate::sessions::fire`), each `<kind>:<tool>:<situation>:<op>`.
     #[serde(default)]
-    pub fires: Vec<String>,
+    pub fires: Arc<Vec<String>>,
     /// The branch its writes land on, where its org gives each session one (`session_branches`): made on its
     /// first write, merged into main once it ends ([`crate::sessions::branch_of`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -140,12 +144,12 @@ pub struct SessionPart {
     ///
     /// Each shared with the session's other rows decoded at once that hold it (`Pool`): every row of a session
     /// holds every lookup made in it so far.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub lookups: Vec<Arc<crate::advice_lookups::Lookup>>,
+    #[serde(default, skip_serializing_if = "no_items")]
+    pub lookups: Arc<Vec<Arc<crate::advice_lookups::Lookup>>>,
     /// The pull requests it opened or pushed to, each with what later came of it (`crate::session_prs`): an outcome
     /// advice learns from before any model's reading.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub prs: Vec<crate::session_prs::Pr>,
+    #[serde(default, skip_serializing_if = "no_items")]
+    pub prs: Arc<Vec<crate::session_prs::Pr>>,
     /// The harness's own id for the conversation it ran in (`start_session`'s `thread`): the sessions one
     /// conversation was split into (at a compaction, or after it went idle) share it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -160,16 +164,16 @@ pub struct SessionPart {
     pub repo: Option<SharedStr>,
     /// The skills its agent loaded itself (a Claude Code `Skill` call), by name, read from its transcript as it
     /// ended ([`crate::skill_review::uses_in`]).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub skills: Vec<String>,
+    #[serde(default, skip_serializing_if = "no_items")]
+    pub skills: Arc<Vec<String>>,
     /// What its model calls used, as its hook client read them from the harness's transcript at its end
     /// ([`crate::session_usage`]): none where none was sent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<Box<crate::session_usage::Usage>>,
     /// The connectors' costly answers its agent read, by connector and tool, counted from its trace as it ended
     /// ([`crate::extract::answers::tally`]): names and counts alone, what Home's connector panel sums.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub answers: Vec<crate::extract::answers::Answered>,
+    #[serde(default, skip_serializing_if = "no_items")]
+    pub answers: Arc<Vec<crate::extract::answers::Answered>>,
     /// What it was about where neither routing nor the learn said ([`crate::session_topics`]): one of its team's
     /// kinds of task as the decisions model picked it from its first request, a situation's key
     /// (`category/situation`) or a category's slug alone; empty where none fitted. None until asked.
@@ -179,7 +183,7 @@ pub struct SessionPart {
     /// ([`crate::task_turns`]): the task it follows and its stretch of the harness's transcript. None for a session
     /// that is its conversation whole.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub span: Option<Span>,
+    pub span: Option<Box<Span>>,
     /// The name its harness gave the conversation (Claude Code's own title, or the person's `/rename`), as its hook
     /// client read it from the transcript ([`crate::sessions::name_arg`]): none where it gave none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -209,6 +213,10 @@ pub struct Span {
 }
 
 fn no_versions(v: &Arc<BTreeMap<String, String>>) -> bool {
+    v.is_empty()
+}
+
+fn no_items<T>(v: &Arc<Vec<T>>) -> bool {
     v.is_empty()
 }
 
@@ -462,8 +470,8 @@ async fn checked_all(
                 goal: f.goal.map(SharedStr::from),
                 question: f.question.into(),
                 answer: f.answer.map(SharedStr::from),
-                cited: f.cited.into_iter().collect(),
-                episodes: episodes.into_iter().collect(),
+                cited: Arc::new(f.cited.into_iter().collect()),
+                episodes: Arc::new(episodes.into_iter().collect()),
                 asked_at: now_micros(),
                 ..Default::default()
             }
@@ -841,7 +849,7 @@ pub async fn log_runs(
         l.kind = Some("run".into());
         l.asked_at = at + i as i64;
         if !l.episodes.iter().any(|e| e == r.trace_episode) {
-            l.episodes.push(r.trace_episode.to_string());
+            Arc::make_mut(&mut l.episodes).push(r.trace_episode.to_string());
         }
         if let Some((reward, reason)) = r.reward {
             rewarded.push(Logged {
@@ -1357,10 +1365,10 @@ struct Row {
     commit: SharedStr,
     /// A session's final end (an agent's, discarded, empty), which outranks a later row that isn't one.
     final_end: bool,
-    /// The session's PRs this row holds, when it holds any.
-    prs: Option<Vec<crate::session_prs::Pr>>,
-    /// A reviewer's grade this row records: (reward, reason).
-    review: Option<(f64, String)>,
+    /// The session's PRs this row holds, when it holds any: its entry's own list ([`Pool`]).
+    prs: Option<Arc<Vec<crate::session_prs::Pr>>>,
+    /// A reviewer's grade this row records: (reward, reason). Boxed: one row in thousands has one.
+    review: Option<Box<(f64, String)>>,
     logged: Arc<Logged>,
 }
 
@@ -1411,8 +1419,27 @@ fn shared_bytes(o: &Option<SharedStr>) -> usize {
     o.as_ref().map_or(0, SharedStr::heap_share)
 }
 
-fn strings_bytes(v: &[String], capacity: usize) -> usize {
-    alloc(capacity * std::mem::size_of::<String>()) + v.iter().map(string_bytes).sum::<usize>()
+/// A list's share of its bytes (its `Arc` and vector, its items' buffer and `item`'s bytes of each) over the rows
+/// holding it ([`Pool`]): summed over them, it counts once.
+fn shared_list_bytes<T>(v: &Arc<Vec<T>>, item: impl Fn(&T) -> usize) -> usize {
+    let own = alloc(16 + std::mem::size_of::<Vec<T>>())
+        + alloc(v.capacity() * std::mem::size_of::<T>())
+        + v.iter().map(item).sum::<usize>();
+    own.div_ceil(Arc::strong_count(v))
+}
+
+fn shared_strings_bytes(v: &Arc<Vec<String>>) -> usize {
+    shared_list_bytes(v, string_bytes)
+}
+
+/// [`shared_list_bytes`] of a list held for its JSON (PRs, connector answers): by its serialized length, as
+/// [`json_bytes`] counts the rarer parts.
+fn shared_json_bytes<T: Serialize>(v: &Arc<Vec<T>>) -> usize {
+    match v.is_empty() {
+        true => 0,
+        false => (alloc(16 + std::mem::size_of::<Vec<T>>()) + json_bytes(&**v))
+            .div_ceil(Arc::strong_count(v)),
+    }
 }
 
 /// Roughly how many bytes `l` holds, as allocated: its own allocation (an `Arc`'s), its text and lists, and its
@@ -1426,9 +1453,8 @@ pub fn logged_bytes(l: &Logged) -> usize {
         + l.question.heap_share()
         + shared_bytes(&l.answer)
         + shared_bytes(&l.rating)
-        + alloc(l.cited.capacity() * std::mem::size_of::<FactId>())
-        + l.cited.iter().map(FactId::heap_share).sum::<usize>()
-        + strings_bytes(&l.episodes, l.episodes.capacity())
+        + shared_list_bytes(&l.cited, FactId::heap_share)
+        + shared_strings_bytes(&l.episodes)
         + shared_bytes(&l.kind)
         + shared_bytes(&l.reward_reason)
         + l.session.as_ref().map_or(0, session_bytes)
@@ -1448,24 +1474,23 @@ fn session_bytes(p: &SessionPart) -> usize {
     };
     shared_bytes(&p.harness)
         + p.arm.heap_share()
-        + strings_bytes(&p.served, p.served.capacity())
-        + strings_bytes(&p.withheld, p.withheld.capacity())
+        + shared_strings_bytes(&p.served)
+        + shared_strings_bytes(&p.withheld)
         + shared_bytes(&p.conversation)
         + shared_bytes(&p.verdicts)
-        + strings_bytes(&p.acl, p.acl.capacity())
+        + shared_strings_bytes(&p.acl)
         + shared_bytes(&p.ended_by)
-        + strings_bytes(&p.fires, p.fires.capacity())
+        + shared_strings_bytes(&p.fires)
         + shared_bytes(&p.branch)
         + versions_bytes(&p.served_versions)
-        + alloc(p.lookups.capacity() * std::mem::size_of::<usize>())
-        + p.lookups.iter().map(lookup).sum::<usize>()
-        + json_bytes(&p.prs)
+        + shared_list_bytes(&p.lookups, lookup)
+        + shared_json_bytes(&p.prs)
         + shared_bytes(&p.thread)
         + shared_bytes(&p.split)
         + shared_bytes(&p.repo)
-        + strings_bytes(&p.skills, p.skills.capacity())
+        + shared_strings_bytes(&p.skills)
         + json_bytes(&p.usage)
-        + json_bytes(&p.answers)
+        + shared_json_bytes(&p.answers)
         + shared_bytes(&p.topic)
         + json_bytes(&p.span)
         + shared_bytes(&p.name)
@@ -1495,7 +1520,9 @@ fn json_bytes<T: Serialize>(v: &T) -> usize {
 fn rows_bytes(rows: &[Row]) -> usize {
     let mut sampled = (0, 0);
     for r in rows.iter().step_by(20) {
-        let review = r.review.as_ref().map_or(0, |(_, why)| string_bytes(why)) + json_bytes(&r.prs);
+        let review = r.review.as_ref().map_or(0, |b| {
+            alloc(std::mem::size_of_val(&**b)) + string_bytes(&b.1)
+        }) + r.prs.as_ref().map_or(0, shared_json_bytes);
         sampled = (
             sampled.0 + 1,
             sampled.1 + logged_bytes(&r.logged) + r.commit.heap_share() + review,
@@ -1630,25 +1657,88 @@ async fn decoded(
 /// production deployment's log: 146k rows of 41k entries, about 4.3 KB a row). Rows of one commit share its id. A
 /// row's other texts (its kind, answer, reward's reason, harness, arm, verdicts, thread, ...) and its served-versions
 /// map are shared by the rows holding the same: an entry's rows repeat them from step to step, and every session row
-/// names its kind and arm. With the entry itself in the allocator's 512-byte class (896 when every text was a
-/// `String`), a 125k-row log held 232 MB decoded rather than 322.
+/// names its kind and arm.
+///
+/// So are its lists: the advice served and withheld, the ACL, the fires and skills, the PRs, the lookups and the
+/// episodes and facts an answer cites. A session's later rows repeat its earlier rows' lists (on staging ampup's log,
+/// a row's ACL, served, withheld, fires and PRs equal the entry's next row's 99-100% of the time, its lookups 81%),
+/// and two in three rows are an entry's older rows, kept for a reader whose view can't read the newest yet. Each row
+/// held its own copy of every list. With every list behind an `Arc`, the entry also fits the allocator's 384-byte
+/// class (640 before): a 130k-row log holds 171 MB decoded rather than 253.
 #[derive(Default)]
 struct Pool {
     /// Each entry's question as last decoded, by its id (hashed): compared rather than hashed, as it may be long.
     questions: HashMap<u64, SharedStr>,
     texts: HashSet<SharedStr>,
     /// By when each began and how long it took, then compared whole.
-    lookups: HashMap<(i64, u64), Vec<Arc<crate::advice_lookups::Lookup>>>,
-    /// Each served-versions map by its JSON as stored (none, or one that doesn't parse, as the empty map's).
-    versions: HashMap<String, Arc<BTreeMap<String, String>>>,
+    lookups: Weakly<(i64, u64), crate::advice_lookups::Lookup>,
+    /// Each list of lookups by its lookups' addresses: equal lookups are one allocation already ([`Pool::lookups`]).
+    lookup_lists: Weakly<Vec<usize>, Vec<Arc<crate::advice_lookups::Lookup>>>,
+    /// Lists of text (served, withheld, ACL, fires, skills, episodes) and of facts, by a hash of the list.
+    lists: Weakly<u64, Vec<String>>,
+    cited: Weakly<u64, Vec<FactId>>,
+    /// The served-versions maps, PRs and connector answers, by their JSON as stored (none, or JSON that doesn't parse,
+    /// as the empty one's).
+    versions: Weakly<String, BTreeMap<String, String>>,
+    prs: Weakly<String, Vec<crate::session_prs::Pr>>,
+    answers: Weakly<String, Vec<crate::extract::answers::Answered>>,
+}
+
+/// Values one decode hands the rows holding the same ([`Pool`]), held here only weakly: the pool is never one of a
+/// value's holders, so a row's share of it ([`shared_list_bytes`], by `Arc::strong_count`) is the same while the
+/// decode runs, when the table cache records the batch's bytes, as after.
+struct Weakly<K, T>(HashMap<K, Vec<std::sync::Weak<T>>>);
+
+impl<K, T> Default for Weakly<K, T> {
+    fn default() -> Self {
+        Self(HashMap::new())
+    }
+}
+
+impl<K: Eq + std::hash::Hash, T: PartialEq> Weakly<K, T> {
+    /// The value under `key` equal to `v`, else `v`, held for the next.
+    fn share(&mut self, key: K, v: T) -> Arc<T> {
+        let same = self.0.entry(key).or_default();
+        if let Some(held) = same
+            .iter()
+            .filter_map(std::sync::Weak::upgrade)
+            .find(|held| **held == v)
+        {
+            return held;
+        }
+        let new = Arc::new(v);
+        same.push(Arc::downgrade(&new));
+        new
+    }
+}
+
+impl<T> Weakly<String, T> {
+    /// The value made of `json` before, else `make`'s, held for the next.
+    fn of_json(&mut self, json: &str, make: impl FnOnce() -> T) -> Arc<T> {
+        if let Some(held) = self
+            .0
+            .get(json)
+            .and_then(|h| h.first())
+            .and_then(std::sync::Weak::upgrade)
+        {
+            return held;
+        }
+        let new = Arc::new(make());
+        self.0.insert(json.to_string(), vec![Arc::downgrade(&new)]);
+        new
+    }
+}
+
+fn hash_of<T: std::hash::Hash + ?Sized>(v: &T) -> u64 {
+    use std::hash::Hasher;
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    v.hash(&mut h);
+    h.finish()
 }
 
 impl Pool {
     fn question(&mut self, answer_id: &str, q: &str) -> SharedStr {
-        use std::hash::{Hash, Hasher};
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        answer_id.hash(&mut h);
-        let held = self.questions.entry(h.finish()).or_default();
+        let held = self.questions.entry(hash_of(answer_id)).or_default();
         if *held != q {
             *held = SharedStr::from(q);
         }
@@ -1670,34 +1760,43 @@ impl Pool {
 
     fn versions(&mut self, json: Option<&str>) -> Arc<BTreeMap<String, String>> {
         let json = json.unwrap_or_default();
-        if let Some(held) = self.versions.get(json) {
-            return held.clone();
-        }
-        let new: Arc<BTreeMap<String, String>> =
-            Arc::new(serde_json::from_str(json).unwrap_or_default());
-        self.versions.insert(json.to_string(), new.clone());
-        new
+        self.versions
+            .of_json(json, || serde_json::from_str(json).unwrap_or_default())
     }
 
     fn lookups(
         &mut self,
         parsed: Vec<crate::advice_lookups::Lookup>,
-    ) -> Vec<Arc<crate::advice_lookups::Lookup>> {
+    ) -> Arc<Vec<Arc<crate::advice_lookups::Lookup>>> {
         // Into a vector of its own size: collected from `parsed` in place, it would keep that one's far larger buffer
         // (a whole lookup per item) for a pointer per item.
         let mut out = Vec::with_capacity(parsed.len());
         for l in parsed {
-            let same = self.lookups.entry((l.at, l.ms)).or_default();
-            out.push(match same.iter().find(|held| ***held == l) {
-                Some(held) => held.clone(),
-                None => {
-                    let new = Arc::new(l);
-                    same.push(new.clone());
-                    new
-                }
-            });
+            out.push(self.lookups.share((l.at, l.ms), l));
         }
-        out
+        let at: Vec<usize> = out.iter().map(|l| Arc::as_ptr(l) as usize).collect();
+        self.lookup_lists.share(at, out)
+    }
+
+    fn list(&mut self, v: Vec<String>) -> Arc<Vec<String>> {
+        self.lists.share(hash_of(&v), exact(v))
+    }
+
+    fn cited(&mut self, v: Vec<FactId>) -> Arc<Vec<FactId>> {
+        self.cited.share(hash_of(&v), exact(v))
+    }
+
+    fn prs(&mut self, json: Option<&str>) -> Arc<Vec<crate::session_prs::Pr>> {
+        let json = json.unwrap_or_default();
+        self.prs.of_json(json, || {
+            exact(serde_json::from_str(json).unwrap_or_default())
+        })
+    }
+
+    fn answers(&mut self, json: Option<&str>) -> Arc<Vec<crate::extract::answers::Answered>> {
+        let json = json.unwrap_or_default();
+        self.answers
+            .of_json(json, || serde_json::from_str(json).unwrap_or_default())
     }
 }
 
@@ -1744,6 +1843,8 @@ fn decode(rows: &[arrow_array::RecordBatch], pool: &mut Pool) -> Vec<Row> {
         };
         for i in 0..n {
             let at = at[i].unwrap_or_default();
+            // Held once with the entry's session part, as its PRs ([`Pool::prs`]): the same list, the same parse.
+            let row_prs = pool.prs(prs[i].as_deref());
             out.push(Row {
                 commit: pool.text(commit.value(i)),
                 final_end: kind[i].as_deref() == Some("session")
@@ -1752,12 +1853,11 @@ fn decode(rows: &[arrow_array::RecordBatch], pool: &mut Pool) -> Vec<Row> {
                         .as_deref()
                         .and_then(Ended::parse)
                         .is_some_and(Ended::is_final),
-                prs: prs[i]
-                    .as_deref()
-                    .and_then(|v| serde_json::from_str::<Vec<crate::session_prs::Pr>>(v).ok())
-                    .filter(|p| !p.is_empty()),
+                prs: (!row_prs.is_empty()).then(|| row_prs.clone()),
                 review: match (reward[i], reward_reason[i].as_deref()) {
-                    (Some(r), Some(why)) if why.starts_with(REVIEWED) => Some((r, why.to_string())),
+                    (Some(r), Some(why)) if why.starts_with(REVIEWED) => {
+                        Some(Box::new((r, why.to_string())))
+                    }
                     _ => None,
                 },
                 logged: Arc::new(Logged {
@@ -1767,8 +1867,8 @@ fn decode(rows: &[arrow_array::RecordBatch], pool: &mut Pool) -> Vec<Row> {
                     question: pool.question(&id[i], question.value(i)),
                     answer: pool.opt(&answer[i]),
                     rating: pool.opt(&rating[i]),
-                    cited: exact(split_fact_ids(&cited[i])),
-                    episodes: exact(split_list(&episodes[i])),
+                    cited: pool.cited(split_fact_ids(&cited[i])),
+                    episodes: pool.list(split_list(&episodes[i])),
                     asked_at: asked[i].unwrap_or_default(),
                     kind: pool.opt(&kind[i]),
                     reward: reward[i],
@@ -1777,14 +1877,15 @@ fn decode(rows: &[arrow_array::RecordBatch], pool: &mut Pool) -> Vec<Row> {
                     session: (kind[i].as_deref() == Some("session")).then(|| SessionPart {
                         harness: pool.opt(&harness[i]),
                         arm: pool.text(arm[i].as_deref().unwrap_or("advice")),
-                        served: exact(served[i].as_deref().map(split_list).unwrap_or_default()),
-                        withheld: exact(withheld[i].as_deref().map(split_list).unwrap_or_default()),
+                        served: pool.list(served[i].as_deref().map(split_list).unwrap_or_default()),
+                        withheld: pool
+                            .list(withheld[i].as_deref().map(split_list).unwrap_or_default()),
                         conversation: pool.opt(&conversation[i]),
                         ended_at: ended[i],
                         verdicts: pool.opt(&verdicts[i]),
-                        acl: exact(acl[i].as_deref().map(split_list).unwrap_or_default()),
+                        acl: pool.list(acl[i].as_deref().map(split_list).unwrap_or_default()),
                         ended_by: pool.opt(&ended_by[i]),
-                        fires: exact(
+                        fires: pool.list(
                             fires[i]
                                 .as_deref()
                                 .and_then(|f| serde_json::from_str(f).ok())
@@ -1798,16 +1899,11 @@ fn decode(rows: &[arrow_array::RecordBatch], pool: &mut Pool) -> Vec<Row> {
                                 .and_then(|v| serde_json::from_str(v).ok())
                                 .unwrap_or_default(),
                         ),
-                        prs: exact(
-                            prs[i]
-                                .as_deref()
-                                .and_then(|v| serde_json::from_str(v).ok())
-                                .unwrap_or_default(),
-                        ),
+                        prs: row_prs,
                         thread: pool.opt(&thread[i]),
                         split: pool.opt(&split[i]),
                         repo: pool.opt(&repo[i]),
-                        skills: exact(
+                        skills: pool.list(
                             skills[i]
                                 .as_deref()
                                 .and_then(|v| serde_json::from_str(v).ok())
@@ -1817,14 +1913,12 @@ fn decode(rows: &[arrow_array::RecordBatch], pool: &mut Pool) -> Vec<Row> {
                             .as_deref()
                             .and_then(|v| serde_json::from_str(v).ok())
                             .map(Box::new),
-                        answers: answers[i]
-                            .as_deref()
-                            .and_then(|v| serde_json::from_str(v).ok())
-                            .unwrap_or_default(),
+                        answers: pool.answers(answers[i].as_deref()),
                         topic: pool.opt(&topic[i]),
                         span: span[i]
                             .as_deref()
-                            .and_then(|v| serde_json::from_str(v).ok()),
+                            .and_then(|v| serde_json::from_str(v).ok())
+                            .map(Box::new),
                         name: pool.opt(&name[i]),
                         reuse: reuse[i]
                             .as_deref()
@@ -1943,10 +2037,10 @@ impl Pass {
             if late {
                 return false;
             }
-            crate::session_prs::merge(self.prs.entry(id.to_string()).or_default(), p.clone());
+            crate::session_prs::merge(self.prs.entry(id.to_string()).or_default(), p.to_vec());
         }
         let when = l.updated_at;
-        if let Some((rw, why)) = &r.review
+        if let Some((rw, why)) = r.review.as_deref()
             && self
                 .reviews
                 .get(id)
@@ -1979,9 +2073,9 @@ impl Pass {
                 // newest review over its reward: an entry of its own only where either changes the row.
                 let prs = match (l.session.as_ref(), self.prs.get(id)) {
                     (Some(s), Some(prs)) => {
-                        let mut all = s.prs.clone();
+                        let mut all = s.prs.to_vec();
                         crate::session_prs::merge(&mut all, prs.clone());
-                        (all != s.prs).then_some(all)
+                        (all != *s.prs).then_some(all)
                     }
                     _ => None,
                 };
@@ -1991,7 +2085,7 @@ impl Pass {
                 let merged = (prs.is_some() || review.is_some()).then(|| {
                     let mut m = Logged::clone(l);
                     if let (Some(s), Some(prs)) = (m.session.as_mut(), prs) {
-                        s.prs = prs;
+                        s.prs = Arc::new(prs);
                     }
                     if let Some((_, _, r, why)) = review {
                         m.reward = Some(*r);

@@ -508,7 +508,7 @@ pub async fn gather(
                 task: short(&l.question, 90),
                 at: l.asked_at,
                 // Keys for now; named below, as the lessons shown name them.
-                notes: s.served.clone(),
+                notes: s.served.to_vec(),
                 outcome: match went_well(l) {
                     Some(true) => "went well",
                     Some(false) => "didn't go well",

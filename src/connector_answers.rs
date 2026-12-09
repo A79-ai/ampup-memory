@@ -63,7 +63,7 @@ pub async fn run(store: &Store, scope: &Scope, reader: Reader<'_>, days: u64) ->
             continue;
         }
         with_answers += 1;
-        for a in &s.answers {
+        for a in s.answers.iter() {
             // One connector by its name: a service reached through two servers (a plugin's and claude.ai's) is one.
             let c = by.entry(a.connector.to_lowercase()).or_default();
             c.answers = c.answers.saturating_add(a.answers);

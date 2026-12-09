@@ -451,7 +451,7 @@ impl Skill {
             Origin::Compiled => s
                 .skills
                 .iter()
-                .chain(&s.served)
+                .chain(s.served.iter())
                 .any(|u| handed(u) == Some(self.name.as_str())),
         }
     }
@@ -810,7 +810,7 @@ impl<'a> Uses<'a> {
             let Some(s) = l.session.as_ref().filter(|s| s.ended_at.is_some()) else {
                 continue;
             };
-            for used in &s.skills {
+            for used in s.skills.iter() {
                 if let Some(slug) = handed(used) {
                     add(u.served.entry(slug).or_default(), i);
                     continue;
@@ -943,7 +943,7 @@ pub fn uses_of(used: &[&Logged], who: &Principal, sees_all: bool) -> Value {
 /// moves; none while nothing has.
 fn graded_by(l: &Logged) -> Option<String> {
     let s = l.session.as_ref()?;
-    for p in &s.prs {
+    for p in s.prs.iter() {
         let n = p.number.map(|n| format!(" #{n}")).unwrap_or_default();
         let fate = ["reverted", "regression", "merged", "closed"]
             .into_iter()

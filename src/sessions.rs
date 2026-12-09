@@ -632,13 +632,13 @@ pub async fn start(
         session: Some(SessionPart {
             harness: harness.map(crate::SharedStr::from),
             arm: arm.into(),
-            acl: acl.to_vec(),
+            acl: Arc::new(acl.to_vec()),
             thread: thread.map(crate::SharedStr::from),
             split: split.map(crate::SharedStr::from),
             repo: crate::advice_route::repo_arg(args)
                 .and_then(|r| crate::advice::repo_key(&r))
                 .map(crate::SharedStr::from),
-            span,
+            span: span.map(Box::new),
             ..Default::default()
         }),
         ..Default::default()
@@ -741,7 +741,7 @@ pub async fn opened(
         }
     };
     if let Some(lookup) = looked_up(&served) {
-        crate::advice_lookups::keep(&mut s.lookups, lookup);
+        crate::advice_lookups::keep(Arc::make_mut(&mut s.lookups), lookup);
     }
     let asker = l.asker.clone();
     put(store, scope, &asker, l);
@@ -1702,7 +1702,7 @@ async fn settle_transcripts(
         let row = key(&t.store, &t.scope, &t.session);
         if let Some(h) = buffer.get(&row).filter(|h| h.l.episodes.contains(&k.2)) {
             let mut l = h.l.clone();
-            l.episodes.retain(|e| *e != k.2);
+            Arc::make_mut(&mut l.episodes).retain(|e| *e != k.2);
             let (store, scope, actor) = (h.store.clone(), h.scope.clone(), h.actor.clone());
             hold(&mut buffer, &store, &scope, &actor, l);
         }
@@ -2140,7 +2140,7 @@ async fn over(
             Some(l) => {
                 // The PRs another pod's rows added since this one was read stay ([`crate::session_prs::merge`]).
                 if let (Some(s), Some(was)) = (h.session.as_mut(), l.session.as_ref()) {
-                    crate::session_prs::merge(&mut s.prs, was.prs.clone());
+                    crate::session_prs::merge(Arc::make_mut(&mut s.prs), was.prs.to_vec());
                 }
                 // So does a review written since ([`crate::qa_log::review`]).
                 if crate::qa_log::reviewed(l) && !crate::qa_log::reviewed(&h) {
@@ -2460,7 +2460,7 @@ pub async fn note_lookup(
             if s.ended_at.is_some() {
                 return;
             }
-            crate::advice_lookups::keep(&mut s.lookups, lookup);
+            crate::advice_lookups::keep(Arc::make_mut(&mut s.lookups), lookup);
             put(store, scope, who.user(), l);
         }
         Err(e) => eprintln!("advice: session {id}'s lookup wasn't recorded: {e:#}"),
@@ -2533,11 +2533,11 @@ pub async fn advise(
     // A conversation kept since this step read the row is newer than the one it kept before routing.
     if kept && fs.conversation == before {
         fs.conversation = s.conversation.clone();
-        crate::session_prs::merge(&mut fs.prs, s.prs.clone());
+        crate::session_prs::merge(Arc::make_mut(&mut fs.prs), s.prs.to_vec());
     }
-    for k in &s.served {
+    for k in s.served.iter() {
         if !fs.served.contains(k) {
-            fs.served.push(k.clone());
+            Arc::make_mut(&mut fs.served).push(k.clone());
         }
     }
     for (k, v) in s.served_versions.iter() {
@@ -2545,18 +2545,18 @@ pub async fn advise(
             .entry(k.clone())
             .or_insert_with(|| v.clone());
     }
-    for k in &s.withheld {
+    for k in s.withheld.iter() {
         if !fs.withheld.contains(k) {
-            fs.withheld.push(k.clone());
+            Arc::make_mut(&mut fs.withheld).push(k.clone());
         }
     }
-    for k in &s.skills {
+    for k in s.skills.iter() {
         if !fs.skills.contains(k) {
-            fs.skills.push(k.clone());
+            Arc::make_mut(&mut fs.skills).push(k.clone());
         }
     }
     if let Some(lookup) = lookup {
-        crate::advice_lookups::keep(&mut fs.lookups, lookup);
+        crate::advice_lookups::keep(Arc::make_mut(&mut fs.lookups), lookup);
     }
     if !an_ask(&fresh.question) && an_ask(&l.question) {
         fresh.question = l.question.clone();
@@ -2577,7 +2577,7 @@ fn handed(s: &mut SessionPart, served: &Served) -> bool {
     for k in skills.iter().map(|sk| &sk.key) {
         // The team's compiled skills only: a person's own (`mine:`) or a situation's key isn't one.
         if k.starts_with(crate::advice::SKILL) && !s.skills.contains(k) {
-            s.skills.push(k.clone());
+            Arc::make_mut(&mut s.skills).push(k.clone());
             changed = true;
         }
     }
@@ -2611,7 +2611,7 @@ async fn serve(
     let found = match found {
         Some(a) if s.arm == HOLDOUT && !a.key.starts_with(crate::advice::MINE_KEY) => {
             if a.note && !s.withheld.contains(&a.key) {
-                s.withheld.push(a.key);
+                Arc::make_mut(&mut s.withheld).push(a.key);
                 changed = true;
             }
             withheld = true;
@@ -2622,7 +2622,7 @@ async fn serve(
     // Theirs first, unless this session was served it already.
     let own = match own {
         Some(o) if !s.served.contains(&o.key) => {
-            s.served.push(o.key.clone());
+            Arc::make_mut(&mut s.served).push(o.key.clone());
             if let Some(v) = o.version {
                 Arc::make_mut(&mut s.served_versions).insert(o.key.clone(), v);
             }
@@ -2715,7 +2715,7 @@ async fn serve_team(
             approved,
             ..
         }) => {
-            s.served.push(k.clone());
+            Arc::make_mut(&mut s.served).push(k.clone());
             if let Some(v) = version {
                 Arc::make_mut(&mut s.served_versions).insert(k.clone(), v);
             }
@@ -2800,7 +2800,10 @@ async fn keep_conversation(
         s.conversation = Some(ep.episode_id.into());
     }
     // The PRs it opened or pushed to so far, so what becomes of one finds the session while it is still open.
-    crate::session_prs::merge(&mut s.prs, crate::session_prs::links_in(&body));
+    crate::session_prs::merge(
+        Arc::make_mut(&mut s.prs),
+        crate::session_prs::links_in(&body),
+    );
     Ok(true)
 }
 
@@ -3287,7 +3290,7 @@ fn reopen_idle(l: &mut Logged) -> bool {
     s.ended_at = None;
     s.ended_by = None;
     s.verdicts = None;
-    l.episodes.clear();
+    l.episodes = Default::default();
     l.answer = None;
     // The server's reward went with its verdicts: the fuller end is graded and judged afresh.
     sync_outcome(l);
@@ -4244,7 +4247,7 @@ async fn fire_now(
         sources: [triggers_text, pitfalls],
         tool: tool.map(String::from),
         kind: event.kind.clone(),
-        blocked_before: s.fires.clone(),
+        blocked_before: s.fires.to_vec(),
     };
     let (tx, mut rx) = tokio::sync::oneshot::channel();
     crate::log_org::spawn(async move {
@@ -4416,7 +4419,7 @@ impl Routing {
         if fs.ended_at.is_some() {
             return Err(refuse(format!("session {id} has ended")));
         }
-        fs.fires.push(fire);
+        Arc::make_mut(&mut fs.fires).push(fire);
         put(store, scope, who.user(), fresh);
         Ok(fired)
     }
@@ -4735,19 +4738,20 @@ pub async fn end(
     }
     // The PRs it opened or pushed to, which what becomes of them grades ([`pr_event`]).
     if let Some(t) = &transcript {
-        crate::session_prs::merge(&mut s.prs, crate::session_prs::links_in(t));
+        crate::session_prs::merge(Arc::make_mut(&mut s.prs), crate::session_prs::links_in(t));
         // The skills its agent loaded, which a repository's skills are graded by (`crate::skill_review`).
         let repo = repo_arg(args);
         // Beside the compiled skills its advice handed it (`skill:<slug>`, recorded as they were served).
-        s.skills.retain(|u| u.starts_with(crate::advice::SKILL));
-        s.skills.extend(
+        let skills = Arc::make_mut(&mut s.skills);
+        skills.retain(|u| u.starts_with(crate::advice::SKILL));
+        skills.extend(
             crate::skill_review::uses_in(t)
                 .iter()
                 .map(|n| crate::skill_review::use_in_repo(n, repo.as_deref())),
         );
         // The connectors' costly answers its agent read, by connector and tool: set, never added to, so an end
         // that replaces an idle one counts its transcript once (`crate::extract::answers`).
-        s.answers = crate::extract::answers::tally(t, &connector_names(args));
+        s.answers = Arc::new(crate::extract::answers::tally(t, &connector_names(args)));
     }
     // A session opened before anything was asked (a harness's start hook) takes the task its end names (the
     // first prompt), so its transcript says what it was for.
@@ -4812,7 +4816,7 @@ pub async fn end(
         }
         let kept = ep.episode_id.clone();
         hold_transcript(store, scope, asker, &l, ep).await?;
-        l.episodes.push(kept);
+        Arc::make_mut(&mut l.episodes).push(kept);
     }
     l.answer = outcome.map(|o| head(o, MAX_OUTCOME).into());
     if reward.is_some() {
@@ -4883,7 +4887,7 @@ pub async fn end(
     };
     // A branch landed with git: this session's PRs on it, and through their numbers the asker's others'.
     for (repo, branch) in &landed {
-        for p in s.prs.iter_mut().filter(|p| {
+        for p in Arc::make_mut(&mut s.prs).iter_mut().filter(|p| {
             p.repo.eq_ignore_ascii_case(repo) && p.branch.as_deref() == Some(branch.as_str())
         }) {
             crate::session_prs::note(p, event("merged"));
@@ -4905,7 +4909,10 @@ pub async fn end(
         }
     }
     for (repo, n, kind) in &outcomes {
-        for p in s.prs.iter_mut().filter(|p| p.is(repo, *n, None)) {
+        for p in Arc::make_mut(&mut s.prs)
+            .iter_mut()
+            .filter(|p| p.is(repo, *n, None))
+        {
             crate::session_prs::note(p, event(kind));
         }
     }
@@ -4980,7 +4987,10 @@ fn reach(
             continue;
         };
         let mut changed = false;
-        for p in s.prs.iter_mut().filter(|p| p.is(repo, number, branch)) {
+        for p in Arc::make_mut(&mut s.prs)
+            .iter_mut()
+            .filter(|p| p.is(repo, number, branch))
+        {
             if p.number.is_none() {
                 p.number = Some(number);
                 changed = true;
@@ -4988,7 +4998,7 @@ fn reach(
             changed |= crate::session_prs::note(p, event.clone());
         }
         if changed {
-            crate::session_prs::dedupe(&mut s.prs);
+            crate::session_prs::dedupe(Arc::make_mut(&mut s.prs));
             reached += 1;
             put(store, scope, user, l);
         }
@@ -5271,7 +5281,7 @@ pub async fn judge(
     // Each note's items as the judge is shown them, and the version it read.
     let mut shown: BTreeMap<String, (Vec<String>, Option<String>)> = BTreeMap::new();
     let pinned = store.pin(scope, MAIN).await?;
-    for k in &s.served {
+    for k in s.served.iter() {
         // The version the session was served, where it was recorded; else the note as it is now.
         let served = match s.served_versions.get(k) {
             Some(v) => pinned
@@ -5400,8 +5410,8 @@ pub async fn judge(
     }
     if let Some((ep, task, c)) = recovered {
         commit_unless_held(store, scope, &fresh.asker, &ep).await?;
-        fresh.episodes.push(ep.episode_id);
-        crate::session_prs::merge(&mut fs.prs, crate::session_prs::links_in(&c));
+        Arc::make_mut(&mut fresh.episodes).push(ep.episode_id);
+        crate::session_prs::merge(Arc::make_mut(&mut fs.prs), crate::session_prs::links_in(&c));
         if fresh.question.trim().is_empty() {
             fresh.question = task.into();
         }
@@ -5741,7 +5751,7 @@ fn minutes(us: i64) -> String {
 fn after(l: &Logged, all: &[Arc<Logged>]) -> (String, Vec<&'static str>) {
     let s = l.session.as_ref().expect("a session");
     let (mut out, mut kinds) = (vec![], vec![]);
-    for p in &s.prs {
+    for p in s.prs.iter() {
         let how = match p.how.as_str() {
             "created" => "opened",
             "pushed" => "pushed to",
@@ -5808,7 +5818,7 @@ fn partial_record(l: &Logged) -> String {
     );
     if !s.lookups.is_empty() {
         out.push_str("\nIts asks for advice (minutes after it opened, where, what came of it):\n");
-        for k in &s.lookups {
+        for k in s.lookups.iter() {
             let key = k
                 .key
                 .as_deref()
@@ -6765,7 +6775,7 @@ pub async fn outcomes(store: &Store, scope: &Scope) -> Result<Outcomes> {
         }
         o.judged += 1;
         let outcome = v["outcome"].as_str().unwrap_or("unclear");
-        for k in &s.served {
+        for k in s.served.iter() {
             let (t, people) = o.notes.entry(k.clone()).or_default();
             people.insert(l.asker.clone());
             t.served += 1;
@@ -6787,7 +6797,7 @@ pub async fn outcomes(store: &Store, scope: &Scope) -> Result<Outcomes> {
                 _ => {}
             }
         }
-        for k in &s.withheld {
+        for k in s.withheld.iter() {
             let (t, people) = o.notes.entry(k.clone()).or_default();
             people.insert(l.asker.clone());
             t.withheld += 1;
