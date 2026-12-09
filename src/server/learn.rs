@@ -630,15 +630,26 @@ pub(super) async fn status(
     // facts may be beyond this server's cached copy of the facts table (another server committed them, and the
     // two are refreshed apart). Read that again first, rather than tell the person the read found nothing: the
     // facts were committed with the read, so a copy loaded now holds them.
-    let unseen = seen.iter().any(|id| {
-        reads.get(id).is_some_and(|rows| {
-            rows.iter()
-                .any(|(by, n)| *n > 0 && !by.starts_with("compile:"))
-        }) && !facts
-            .iter()
-            .any(|f| f.source_episodes.iter().any(|e| e == id))
-    });
-    if unseen {
+    // Once for each read: one whose facts this reader still doesn't see in a copy loaded after it (they are notes',
+    // superseded, or not theirs to read) would otherwise have every look load the facts again, and make every other
+    // reader's copy stale with it.
+    let unseen: Vec<String> = seen
+        .iter()
+        .filter(|id| {
+            reads.get(*id).is_some_and(|rows| {
+                rows.iter()
+                    .any(|(by, n)| *n > 0 && !by.starts_with("compile:"))
+            }) && !facts
+                .iter()
+                .any(|f| f.source_episodes.iter().any(|e| e == *id))
+        })
+        .map(|id| {
+            let mut rows = reads.get(id).cloned().unwrap_or_default();
+            rows.sort();
+            format!("{}\n{id}\n{rows:?}", scope.namespace())
+        })
+        .collect();
+    if looked_again(unseen) {
         store.invalidate(&scope.namespace(), crate::FACTS);
         facts = citing(store, session, who, &seen).await?;
     }
@@ -932,6 +943,32 @@ async fn citing(
         .into_iter()
         .filter(|f| !crate::is_note_fact(f))
         .collect())
+}
+
+/// Whether any of `reads` (a scope, an episode and its reads, as [`status`] names them) wasn't looked for again yet:
+/// each is noted, and looked for again once, until its episode is read again (its reads change) or an hour passes.
+/// What is noted is when, never what was found.
+fn looked_again(reads: Vec<String>) -> bool {
+    const FOR: std::time::Duration = std::time::Duration::from_secs(3600);
+    const MOST: usize = 4096;
+    static LOOKED: LazyLock<std::sync::Mutex<HashMap<String, std::time::Instant>>> =
+        LazyLock::new(Default::default);
+    if reads.is_empty() {
+        return false;
+    }
+    let mut looked = LOOKED.lock().unwrap();
+    looked.retain(|_, at| at.elapsed() < FOR);
+    let mut any = false;
+    for r in reads {
+        if looked.len() >= MOST && !looked.contains_key(&r) {
+            looked.clear();
+        }
+        if let std::collections::hash_map::Entry::Vacant(e) = looked.entry(r) {
+            e.insert(std::time::Instant::now());
+            any = true;
+        }
+    }
+    any
 }
 
 /// How often a scope's tables are read again for a receipt waiting on another server's extraction: each is a
