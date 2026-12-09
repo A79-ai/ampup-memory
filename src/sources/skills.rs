@@ -5,6 +5,9 @@
 //!
 //! **What's read.** The default branch's tree, each round: a file whose blob changed since it was last written is
 //! written again (its next version), one unchanged is not. At most [`MAX_SKILLS`] files of at most [`MAX_BYTES`].
+//!
+//! **An archived repository** is not read: its state is written instead (`repo-state/OWNER/REPO`, source
+//! `github:OWNER/REPO#state`), once each time it changes, and its skills are no longer listed.
 
 use anyhow::{Context, Result, bail};
 use futures::future::BoxFuture;
@@ -62,7 +65,13 @@ async fn get(url: &str, token: Option<&str>, accept: &str) -> Result<reqwest::Re
 #[derive(Deserialize)]
 struct Repo {
     default_branch: String,
+    #[serde(default)]
+    archived: bool,
 }
+
+/// Where [`read`] keeps, among the source's versions, the repository's state as last written (`archived` or
+/// `active`): a state is written only when it changes. No path of a `SKILL.md` is this.
+const STATE: &str = "#archived";
 
 #[derive(Deserialize)]
 struct Tree {
@@ -102,6 +111,36 @@ where
     .await?
     .json()
     .await?;
+    let now = chrono::Utc::now();
+    // An archived repository's state is written once, and its skills are not read (nor listed: [`crate::skill_review`]
+    // leaves an archived repository's out). Unarchived, the state is written again and its skills read as before.
+    let state = if info.archived { "archived" } else { "active" };
+    let last = p.versions.get(STATE).map(|v| v.key.as_str());
+    if last != Some(state) && (info.archived || last.is_some()) {
+        let checked_at = now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let episode = json!({
+            "source": format!("github:{repo}#state"),
+            "occurred_at": now.timestamp_micros(),
+            "acl": acl,
+            "about": [format!("repo:{repo}")],
+            "index_text": false,
+            "document": crate::skill_review::state_key(repo),
+            "body": crate::skill_review::state_body(info.archived, &checked_at),
+        });
+        p.records += write(json!({ "episodes": [episode] })).await? as u64;
+        p.versions.insert(
+            STATE.into(),
+            Version {
+                key: state.into(),
+                seen: String::new(),
+                at: now.timestamp(),
+            },
+        );
+    }
+    if info.archived {
+        p.cursor = Some(now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
+        return Ok(());
+    }
     let branch = info.default_branch;
     let tree: Tree = get(
         &format!("{base}/repos/{repo}/git/trees/{branch}?recursive=1"),
@@ -123,7 +162,6 @@ where
         .filter(|e| e.size.is_none_or(|s| s <= MAX_BYTES))
         .take(MAX_SKILLS)
         .collect();
-    let now = chrono::Utc::now();
     for e in files {
         if p.versions.get(&e.path).is_some_and(|v| v.key == e.sha) {
             continue;
