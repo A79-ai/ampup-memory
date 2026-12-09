@@ -500,6 +500,13 @@ pub(crate) fn entry(l: &Logged) -> Value {
     if let Some(r) = l.reward {
         v["reward"] = json!(r);
     }
+    // How it went, as Traces' Outcome filter and `agent_sessions` say it: settled by people alone (its PRs, a
+    // rating, how its person answered), never by the agent's own reward.
+    v["outcome"] = json!(match crate::sessions::settled(l).0 {
+        Some(true) => "went_well",
+        Some(false) => "went_wrong",
+        None => "none",
+    });
     if let Some(s) = &l.session {
         v["session"] = json!({"harness": s.harness, "arm": s.arm, "served": s.served,
                               "served_versions": s.served_versions, "withheld": s.withheld, "ended_at": s.ended_at, "ended_by": s.ended_by,

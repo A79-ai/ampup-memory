@@ -52,6 +52,8 @@ type Row = {
   /** Whose it is, where the list holds more than the reader's. */
   user?: string;
   held: boolean;
+  /** How it went, as the Outcome filter names it (`none`, unclear); absent where the list can't tell. */
+  outcome?: string;
   notes: { key: string; name: string }[];
   /** What it was about (an activity entry's `topic`): its key, and the kind of task's situation or the kind alone. */
   topic?: { key: string; name: string };
@@ -190,6 +192,7 @@ function useMine(
           title: r.title || "(no request)",
           at: r.asked_at,
           held: r.arm === "holdout",
+          outcome: r.running ? "running" : (r.outcome ?? undefined),
           notes: r.notes.map((x) => ({ key: x.key, name: x.situation || x.category || x.key })),
         }),
       ),
@@ -252,6 +255,7 @@ function useEveryone(sel: Selection, on: boolean, days: Days, user: string): Sou
             at: e.updated_at || e.asked_at,
             user: e.user,
             held: !served.length && (e.session?.arm === "holdout" || !!e.session?.withheld?.length),
+            outcome: outcomeOf(e),
             notes: served.map((key) => ({ key, name: noteName(key) })),
             topic: e.topic
               ? { key: e.topic.key, name: e.topic.situation || e.topic.category || e.topic.key }
@@ -282,6 +286,12 @@ function useEveryone(sel: Selection, on: boolean, days: Days, user: string): Sou
     narrowed: false,
     people: people.map((p) => p.user).sort(),
   };
+}
+
+/** How an activity entry went, as `agent_sessions` says it (settled by people alone), or still open. */
+function outcomeOf(e: Entry): string | undefined {
+  if (e.session && e.session.ended_at == null) return "running";
+  return e.outcome;
 }
 
 /** A session's advice, what its row says besides what was asked, what about, by whom and when. */
@@ -379,9 +389,10 @@ export function Traces({
       (r) =>
         (!w || `${r.title} ${r.user ?? ""} ${r.topic?.name ?? ""}`.toLowerCase().includes(w)) &&
         (!arm || (arm === "holdout" ? r.held : !r.held && r.notes.length > 0)) &&
+        (!outcome || r.outcome === outcome) &&
         (!kind || (!!r.topic && (r.topic.key === kind || r.topic.key.startsWith(`${kind}/`)))),
     );
-  }, [src.rows, src.narrowed, typed, arm, kind]);
+  }, [src.rows, src.narrowed, typed, arm, outcome, kind]);
   // Everyone's topics, of the sessions listed so far (the server counts only the reader's own): most sessions first.
   const listedKinds = useMemo(() => {
     if (mine) return [];
@@ -591,6 +602,7 @@ export function Traces({
               narrowed={
                 (!!onWhose && whose !== "all") ||
                 !!arm ||
+                !!outcome ||
                 (!mine && !!kind) ||
                 days !== 30 ||
                 !!user ||
@@ -598,6 +610,7 @@ export function Traces({
               }
               onClear={() => {
                 setArm(null);
+                setOutcome(null);
                 setKind(null);
                 setDays(30);
                 // Everyone's, as Advice's Clear: the person and the agent go with the view.
@@ -644,6 +657,9 @@ export function Traces({
                   />
                 </FilterSection>
               )}
+              <FilterSection title="Outcome">
+                <Seg label="Outcome" items={OUTCOMES} on={outcome} set={(v) => setOutcome(v || null)} />
+              </FilterSection>
               <FilterSection title="Advice">
                 <Seg label="Advice" items={ARMS} on={arm} set={(v) => setArm(v || null)} />
               </FilterSection>
@@ -714,7 +730,7 @@ export function Traces({
                 </ul>
               ) : (
                 <p className="ap-muted lv-pad">
-                  {typed || arm || kind ? "Nothing matches." : `No sessions in the last ${days} days.`}
+                  {typed || arm || outcome || kind ? "Nothing matches." : `No sessions in the last ${days} days.`}
                 </p>
               )}
               {src.more.busy && <p className="ap-muted ap-small lv-pad">Reading more…</p>}

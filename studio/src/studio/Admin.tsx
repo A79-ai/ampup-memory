@@ -436,6 +436,8 @@ export interface Entry {
   rating?: string;
   reward?: number;
   reward_reason?: string;
+  /** How it went, settled by people alone (a server before it sent none). */
+  outcome?: "went_well" | "went_wrong" | "none";
   /** A light entry's topic, for a session that has one: its kind of task and situation (none for a kind alone). */
   topic?: { key: string; category: string; situation: string };
   session?: {
