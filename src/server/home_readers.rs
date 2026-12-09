@@ -873,26 +873,50 @@ async fn beside_home(
         crate::priority::pause_for_reads().await;
         dreams = dream_review::prime(store, scope, &admin, via, org).await?;
     }
+    Ok((
+        dreams,
+        replay_reads(state, store, scope, reader, via, reads).await?,
+    ))
+}
+
+/// Makes each of `reads` ([`replayable`]) again as `reader`, behind the reads someone waits on: how many were made.
+async fn replay_reads(
+    state: &Arc<State>,
+    store: &Store,
+    scope: &Scope,
+    reader: crate::browse::Reader<'_>,
+    via: &SignIn,
+    reads: &[Value],
+) -> Result<usize> {
     let mut made = 0;
-    if !reads.is_empty() {
-        // As `/admin` signs them in, for its reads.
-        let admin = signed_in_as(state, who.user(), via);
-        for q in reads {
-            crate::priority::pause_for_reads().await;
-            // Main pinned as it is now for each read: an answer is kept only when worked out at main's state as it
-            // is when the read begins, and a reader's reads take long enough for main to move on between the first
-            // and the last (a read at a state it moved past is worked out and not kept).
-            let session = crate::workspace::read_session(store, scope, None, None).await?;
-            // One that fails (a folder gone since, an admin's read they may no longer make) is left to its next read.
-            if replay(state, store, &session, scope, reader, &admin, via, q)
-                .await
-                .is_ok()
-            {
-                made += 1;
-            }
+    if reads.is_empty() {
+        return Ok(0);
+    }
+    // As `/admin` signs them in, for its reads.
+    let admin = signed_in_as(state, reader.who.user(), via);
+    for q in reads {
+        crate::priority::pause_for_reads().await;
+        // Main pinned as it is now for each read: an answer is kept only when worked out at main's state as it
+        // is when the read begins, and a reader's reads take long enough for main to move on between the first
+        // and the last (a read at a state it moved past is worked out and not kept).
+        let session = crate::workspace::read_session(store, scope, None, None).await?;
+        // One that fails (a folder gone since, an admin's read they may no longer make) is left to its next read.
+        if replay(state, store, &session, scope, reader, &admin, via, q)
+            .await
+            .is_ok()
+        {
+            made += 1;
         }
     }
-    Ok((dreams, made))
+    Ok(made)
+}
+
+/// Whether `q` ([`replayable`]) lists one type's entities (`ls` at `entities/<type>`): primed after every other read.
+fn type_listing(q: &Value) -> bool {
+    q["op"] == "ls"
+        && q["path"]
+            .as_array()
+            .is_some_and(|p| p.len() == 2 && p[0] == "entities")
 }
 
 /// How long apart a scope's watched readers' other Studio reads are made again ahead ([`reads_ahead`]):
@@ -1219,52 +1243,132 @@ pub(super) async fn prime_readers(
         let (state, scope) = (state.clone(), scope.clone());
         async move {
             use futures::StreamExt;
-            futures::stream::iter(readers)
-                .for_each_concurrent(at_once, |(who, via, reads)| {
-                    let (state, scope) = (state.clone(), scope.clone());
-                    let (done, settled, reads_done, dreams_done) = (
+            // Three passes over the readers, each [`prime_at_once`] at a time: every reader's Home first (what each
+            // opens first), then their other reads, and the listings of a type's entities last (each a pass over
+            // every fact, they were most of a large memory's priming, and a reader's Home waited behind another's
+            // dozen of them). Past the deadline each pass goes on in the background, as before.
+            type Split = (Principal, SignIn, Vec<Value>, Vec<Value>);
+            let readers: Arc<Vec<Split>> = Arc::new(
+                readers
+                    .into_iter()
+                    .map(|(who, via, reads)| {
+                        let (last, first) = reads.into_iter().partition(type_listing);
+                        (who, via, first, last)
+                    })
+                    .collect(),
+            );
+            // Whether each reader's Home was primed: their other reads are made only then, as before.
+            let homes: Vec<bool> = futures::stream::iter(0..readers.len())
+                .map(|i| {
+                    let (state, scope, done, settled, readers) = (
+                        state.clone(),
+                        scope.clone(),
                         done.clone(),
                         settled.clone(),
-                        reads_done.clone(),
-                        dreams_done.clone(),
+                        readers.clone(),
                     );
                     async move {
+                        let (who, via, _, _) = &readers[i];
                         // Not while memory is short (`crate::running::shed`): their first ask works it out.
                         if crate::running::shed("home_prime") {
-                            return;
+                            return false;
                         }
                         // Named in a memory jump's line while it runs; never who.
                         let _running =
                             crate::running::running(format!("prime {scope}: a reader's Home"));
                         let store = state.store.read().unwrap().clone();
                         // No one written down reads as a superuser.
-                        let every_session = every_session(&store, &scope, &who, &via, false).await;
-                        let reader = crate::browse::Reader {
-                            who: &who,
-                            every_session,
-                        };
-                        let primed = async {
-                            let whole = home::prime(&state, &scope, reader, &via, false).await?;
-                            // Worked out ahead, as the loop makes them again ([`reads_ahead`]): a visit before
-                            // its first round is answered from them without working any out again.
-                            let (dreams, made) = crate::kept_answers::ahead(beside_home(
-                                &state, &store, &scope, reader, &via, &reads, false,
-                            ))
-                            .await?;
-                            if dreams {
-                                dreams_done.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            }
-                            reads_done.fetch_add(made, std::sync::atomic::Ordering::Relaxed);
-                            anyhow::Ok(whole)
-                        };
-                        match primed.await {
+                        let every_session = every_session(&store, &scope, who, via, false).await;
+                        let reader = crate::browse::Reader { who, every_session };
+                        match home::prime(&state, &scope, reader, via, false).await {
                             Ok(whole) => {
                                 done.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                                 if whole {
                                     settled.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                                 }
+                                true
                             }
-                            Err(e) => eprintln!("warm-up: a Home of {scope} not primed: {e:#}"),
+                            Err(e) => {
+                                eprintln!("warm-up: a Home of {scope} not primed: {e:#}");
+                                false
+                            }
+                        }
+                    }
+                })
+                .buffered(at_once)
+                .collect()
+                .await;
+            // Those whose Home was primed. Each pass works out again what each reads as (`every_session`), as their
+            // ask would then: a reader whose standing changed meanwhile is primed as they stand now.
+            let primed: Vec<usize> = (0..readers.len()).filter(|i| homes[*i]).collect();
+            // Worked out ahead, as the loop makes them again ([`reads_ahead`]): a visit before its first round is
+            // answered from them without working any out again.
+            futures::stream::iter(primed.clone())
+                .for_each_concurrent(at_once, |i| {
+                    let (state, scope, reads_done, dreams_done, readers) = (
+                        state.clone(),
+                        scope.clone(),
+                        reads_done.clone(),
+                        dreams_done.clone(),
+                        readers.clone(),
+                    );
+                    async move {
+                        let (who, via, first, _) = &readers[i];
+                        if crate::running::shed("home_prime") {
+                            return;
+                        }
+                        let _running =
+                            crate::running::running(format!("prime {scope}: a reader's reads"));
+                        let store = state.store.read().unwrap().clone();
+                        let every_session = every_session(&store, &scope, who, via, false).await;
+                        let reader = crate::browse::Reader { who, every_session };
+                        match crate::kept_answers::ahead(beside_home(
+                            &state, &store, &scope, reader, via, first, false,
+                        ))
+                        .await
+                        {
+                            Ok((dreams, made)) => {
+                                if dreams {
+                                    dreams_done.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                }
+                                reads_done.fetch_add(made, std::sync::atomic::Ordering::Relaxed);
+                            }
+                            Err(e) => {
+                                eprintln!("warm-up: a reader's reads of {scope} not primed: {e:#}")
+                            }
+                        }
+                    }
+                })
+                .await;
+            futures::stream::iter(primed)
+                .for_each_concurrent(at_once, |i| {
+                    let (state, scope, reads_done, readers) = (
+                        state.clone(),
+                        scope.clone(),
+                        reads_done.clone(),
+                        readers.clone(),
+                    );
+                    async move {
+                        let (who, via, _, last) = &readers[i];
+                        if last.is_empty() || crate::running::shed("home_prime") {
+                            return;
+                        }
+                        let _running =
+                            crate::running::running(format!("prime {scope}: a reader's listings"));
+                        let store = state.store.read().unwrap().clone();
+                        let every_session = every_session(&store, &scope, who, via, false).await;
+                        let reader = crate::browse::Reader { who, every_session };
+                        match crate::kept_answers::ahead(replay_reads(
+                            &state, &store, &scope, reader, via, last,
+                        ))
+                        .await
+                        {
+                            Ok(made) => {
+                                reads_done.fetch_add(made, std::sync::atomic::Ordering::Relaxed);
+                            }
+                            Err(e) => eprintln!(
+                                "warm-up: a reader's listings of {scope} not primed: {e:#}"
+                            ),
                         }
                     }
                 })
