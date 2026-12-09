@@ -715,10 +715,14 @@ impl Report {
 /// The engine's view of a scope on main.
 struct View {
     vis: Arc<Vis>,
-    /// Each committed, unretracted episode: its source, when it occurred, and the document it is a version of.
+    /// Each committed, unretracted episode: its source, when it occurred, and the document it is a version of. Read
+    /// before a pass plans its calls, and let go of then: its model calls, minutes of them, read only the facts and
+    /// the state.
     eps: HashMap<String, (String, i64, Option<String>)>,
     /// The commits of every row of a pass's endings' records ([`ENDS`]): when each ending was decided.
     ends: Vec<(String, String)>,
+    /// The episodes of `eps` a dream wrote ([`SOURCE`]): what [`View::is_record`] reads, kept once `eps` is let go.
+    records: HashSet<String>,
     /// Every committed fact not retracted by id, with its commit: each shared with the store's decoded rows
     /// ([`Store::fact_rows`]), not a copy.
     facts: Vec<crate::DecodedFact>,
@@ -759,6 +763,11 @@ async fn view(store: &Store, scope: &Scope) -> Result<View> {
         }
     }
     drop(eps);
+    let records = out
+        .iter()
+        .filter(|(_, (s, _, _))| s.starts_with(SOURCE))
+        .map(|(id, _)| id.clone())
+        .collect();
     let facts = store
         .fact_rows_of(&ns, &facts)
         .await
@@ -775,15 +784,14 @@ async fn view(store: &Store, scope: &Scope) -> Result<View> {
         vis,
         eps: out,
         ends,
+        records,
         facts,
     })
 }
 
 impl View {
     fn is_record(&self, episode: &str) -> bool {
-        self.eps
-            .get(episode)
-            .is_some_and(|(s, _, _)| s.starts_with(SOURCE))
+        self.records.contains(episode)
     }
 
     /// A fact a pass weighs: not a name (aliases weigh those), and not one a dream wrote.
@@ -834,8 +842,38 @@ pub fn block_of(key: &str, alias: Option<&Fact>) -> Option<String> {
 }
 
 /// What no pass decides again: each decision waiting for a person, and each a person undid or dismissed (its
-/// review's newest version says so). A link is blocked in both directions.
-async fn blocked(store: &Store, scope: &Scope, v: &View) -> Result<HashSet<String>> {
+/// review's newest version says so). A link is blocked in both directions. Read from the view ([`blocking`]) before
+/// the pass lets go of its episodes, and finished here once it has planned.
+async fn blocked(
+    store: &Store,
+    scope: &Scope,
+    (mut out, reviews): (HashSet<String>, Vec<String>),
+) -> Result<HashSet<String>> {
+    if !reviews.is_empty() {
+        for body in store.episode_bodies(scope, reviews).await?.values() {
+            let Ok(b) = serde_json::from_slice::<Value>(body) else {
+                continue;
+            };
+            if matches!(b["action"].as_str(), Some("undo" | "dismiss"))
+                && let Some(block) = b["block"].as_str()
+            {
+                out.insert(block.to_string());
+            }
+        }
+    }
+    let turned: Vec<String> = out
+        .iter()
+        .filter_map(|k| k.strip_prefix(DREAM_SAME))
+        .filter_map(|r| r.split_once('/'))
+        .map(|(a, b)| format!("{DREAM_SAME}{b}/{a}"))
+        .collect();
+    out.extend(turned);
+    Ok(out)
+}
+
+/// What [`blocked`] reads of the view: the blocks of the decisions waiting for a person, and the reviews whose
+/// newest version says what a person did.
+fn blocking(v: &View) -> (HashSet<String>, Vec<String>) {
     let mut names: HashMap<&str, &Fact> = HashMap::new();
     for (_, f) in &v.facts {
         if f.predicate == NAME || f.predicate == ALIAS {
@@ -866,27 +904,8 @@ async fn blocked(store: &Store, scope: &Scope, v: &View) -> Result<HashSet<Strin
             out.insert(b);
         }
     }
-    if !reviews.is_empty() {
-        let ids: Vec<String> = reviews.values().map(|(_, id)| id.to_string()).collect();
-        for body in store.episode_bodies(scope, ids).await?.values() {
-            let Ok(b) = serde_json::from_slice::<Value>(body) else {
-                continue;
-            };
-            if matches!(b["action"].as_str(), Some("undo" | "dismiss"))
-                && let Some(block) = b["block"].as_str()
-            {
-                out.insert(block.to_string());
-            }
-        }
-    }
-    let turned: Vec<String> = out
-        .iter()
-        .filter_map(|k| k.strip_prefix(DREAM_SAME))
-        .filter_map(|r| r.split_once('/'))
-        .map(|(a, b)| format!("{DREAM_SAME}{b}/{a}"))
-        .collect();
-    out.extend(turned);
-    Ok(out)
+    let ids: Vec<String> = reviews.values().map(|(_, id)| id.to_string()).collect();
+    (out, ids)
 }
 
 /// When each scope's last pass ran in this process, and what it did ([`Report::counts`]): what the Review page says
@@ -2208,6 +2227,15 @@ async fn run_inner(
         let e = at.entry(&f.fact_id).or_insert(t);
         *e = (*e).max(t);
     }
+    // When the endings' records were committed: all [`prior`] reads of the ledger. Nothing else ahead reads it, so the
+    // pass lets go of it here rather than hold the scope's whole ledger through its model calls.
+    let ends_at: HashMap<&str, i64> = v
+        .ends
+        .iter()
+        .filter_map(|(_, c)| committed_at.get(c.as_str()).map(|t| (c.as_str(), *t)))
+        .collect();
+    drop(committed_at);
+    drop(ledger);
     // The newest commit this pass sees: what it weighs is recorded as weighed as of it.
     let seen = at.values().max().copied().unwrap_or_default();
     // Every thing the scope holds facts about: a value that is one of these ids refers to it.
@@ -2282,7 +2310,13 @@ async fn run_inner(
     let min_new = gate.map(|g| g.facts).unwrap_or(1).max(1);
 
     // What earlier passes decided that must hold: read before planning, so a thing already at its endings' cap waits.
-    let (ended, pairs, ends_of) = prior(&v, &committed_at, now);
+    let (ended, pairs, ends_of) = prior(&v, &ends_at, now);
+    drop(ends_at);
+    let blocking = blocking(&v);
+    // Nothing ahead reads the episodes: the plans and their model calls (minutes of them) read the facts and the
+    // state alone. Let go of them now, not as the pass ends.
+    v.eps = HashMap::new();
+    v.ends = vec![];
     let gate_model = ending_check();
     // What each audience would weigh: its parts of things and its name clusters with a new fact, in calls.
     // The same facts are weighed once a pass: a wider audience's decision holds for the narrower one too.
@@ -2385,7 +2419,7 @@ async fn run_inner(
         pairs,
         ends_of,
         pass: now,
-        blocked: blocked(store, scope, &v).await?,
+        blocked: blocked(store, scope, blocking).await?,
         reasons: vec![],
     };
     // Under way: until it ends, a look takes the day's passes for unfinished.
