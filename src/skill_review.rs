@@ -487,6 +487,63 @@ fn same_text(a: &str, b: &str) -> bool {
     norm(a) == norm(b)
 }
 
+/// Where a repository's state on GitHub is kept: `repo-state/OWNER/REPO`, a version each time it changes, written by
+/// whatever reads the repository's skills (`sources add skills`, the org's connector) under the repository's own
+/// source prefix and to its readers. Its body is [`state_body`].
+pub const STATE_PREFIX: &str = "repo-state/";
+
+/// The document key of `repo`'s state.
+pub fn state_key(repo: &str) -> String {
+    format!("{STATE_PREFIX}{repo}")
+}
+
+/// A version of a repository's state: whether it is archived, as checked at `checked_at` (which makes each change
+/// its own version, archived again after being unarchived included).
+pub fn state_body(archived: bool, checked_at: &str) -> String {
+    json!({"archived": archived, "checked_at": checked_at}).to_string()
+}
+
+/// The repositories `who` reads whose newest state says archived, in lower case. An archived repository is read
+/// only: nobody loads its skills from a checkout of it any more, and a skill it holds was usually moved to another
+/// repository along with the work, so its skills are not listed (nor graded, reviewed or found by name). Each is still
+/// read by its key, and listed again once a newer state says the repository is not archived.
+async fn archived_repos(
+    session: &Session,
+    store: &Store,
+    who: &Principal,
+) -> Result<std::collections::HashSet<String>> {
+    let mut out = std::collections::HashSet::new();
+    for key in session.documents(who, STATE_PREFIX, None) {
+        let Some((_, _, body)) = session.document(store, who, &key, None).await? else {
+            continue;
+        };
+        let archived = serde_json::from_slice::<Value>(&body).is_ok_and(|v| v["archived"] == true);
+        if archived && let Some(repo) = key.strip_prefix(STATE_PREFIX) {
+            out.insert(repo.to_lowercase());
+        }
+    }
+    Ok(out)
+}
+
+/// `skills` without those of the repositories [`archived_repos`] names.
+async fn without_archived(
+    session: &Session,
+    store: &Store,
+    who: &Principal,
+    mut skills: Vec<Skill>,
+) -> Result<Vec<Skill>> {
+    let archived = archived_repos(session, store, who).await?;
+    if !archived.is_empty() {
+        skills.retain(|s| {
+            s.origin != Origin::Repo
+                || s.repo
+                    .as_deref()
+                    .is_none_or(|r| !archived.contains(&r.to_lowercase()))
+        });
+    }
+    Ok(skills)
+}
+
 /// One skill per name in each repository. A repository often keeps one skill at several paths, one for each agent
 /// that loads it (`.claude/skills/x` for Claude Code, `.agents/skills/x` for the others, a plugin and its fork). A
 /// use names only the skill and its repository ([`use_in_repo`]), so each copy would be graded by the same sessions,
@@ -562,7 +619,7 @@ pub async fn skills_of(
         .into_iter()
         .flatten()
         .collect();
-    let mut out = one_per_name(out);
+    let mut out = without_archived(session, store, who, one_per_name(out)).await?;
     out.sort_by(|a, b| (a.origin.rank(), &a.name, &a.key).cmp(&(b.origin.rank(), &b.name, &b.key)));
     // Imported skills know their twins among the repositories' skills this reader reads.
     if origin.is_none_or(|o| o == Origin::Imported) {
@@ -662,7 +719,7 @@ pub async fn listed(
             out.push(s);
         }
     }
-    let mut out = one_per_name(out);
+    let mut out = without_archived(session, store, who, one_per_name(out)).await?;
     out.sort_by(|a, b| (a.origin.rank(), &a.name, &a.key).cmp(&(b.origin.rank(), &b.name, &b.key)));
     // Imported skills know their twins among the repositories' skills this reader reads.
     if origin.is_none_or(|o| o == Origin::Imported) {
