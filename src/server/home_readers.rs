@@ -21,7 +21,8 @@
 //!   them through the same kept answers, under the same reader, so a primed Home primes them.
 //! - **Primed.** At start, each scope's readers who still read it as they did (the directory still gives them the
 //!   scope, they aren't disabled) have their Home, their count and list of proposals and those reads worked out, as they ask
-//!   them, [`prime_at_once`] readers at a time. A scope with readers has its skills' summaries read beside them.
+//!   them, [`prime_at_once`] readers at a time: every reader's Home first, then their other reads, and their listings
+//!   of one type's entities (the costliest) last. A scope with readers has its skills' summaries read beside them.
 //!   The scopes the server is for (its served scope, and on an org's own cell that org and its teams, one with
 //!   readers written down even when nothing was written to it lately) are warmed first and primed as soon as their
 //!   Home is, before `/ready`, up to its bound. Every other scope's priming shares
