@@ -1321,6 +1321,9 @@ enum Source {
     Person,
     /// A model's reading of the transcript (the judge's), or the agent's own word as its session ended.
     Judge,
+    /// The judge's decision of how a session went, where nothing people did settled it
+    /// ([`crate::sessions::judge_decided`]): it backs a note, but counts toward retiring one only as [`Judge`] does.
+    Decided,
 }
 
 /// One rewarded run, as the advisor sees it.
@@ -1811,7 +1814,7 @@ async fn runs_and_overrides(
     let runs = logged
         .into_iter()
         .flat_map(|l| {
-            // What became of the PRs a session opened, the surest reward it can have: it teaches as a whole.
+            // What became of the PRs a session opened, the surest reward it can have: it teaches as a whole unless its requests were graded.
             let pr = pr_outcome(&l);
             let given = given(&l);
             let train = crate::sessions::split(&l) == Some(crate::sessions::TRAIN);
@@ -1823,9 +1826,9 @@ async fn runs_and_overrides(
             // A person who read the whole trace graded it (`crate::qa_log::review`): it teaches as a whole too.
             let reviewed = crate::qa_log::reviewed(&l);
             // A session graded request by request teaches by each request the person's next move graded, in
-            // place of its whole.
-            if pr.is_none()
-                && !reviewed
+            // place of its whole, even when its PRs landed: what became of them settles the session's reward,
+            // and each request still shows what the person accepted or corrected along the way.
+            if !reviewed
                 && let Some(g) = graded(&l)
                 && let Some(b) = bodies.get(&g.0)
             {
@@ -1915,6 +1918,11 @@ async fn runs_and_overrides(
                         )),
                     )
                 }
+                (_, Some(r), _) if crate::sessions::judge_decided(&l) => (
+                    r,
+                    Source::Decided,
+                    l.reward_reason.as_deref().map(String::from),
+                ),
                 (_, Some(r), _) => (
                     r,
                     Source::Judge,
@@ -1991,13 +1999,15 @@ fn program_backed(l: &crate::qa_log::Logged) -> bool {
 /// Whether the reward `l` teaches by was given by someone, not only read by the engine's judge (a reason starting
 /// `judged: `) or said by the agent of its own session as it ended ([`crate::sessions::SAID`]): a caller's reward
 /// (`reward_run`, an eval's training `end_session`, the hooks' `outcome`), a person's rating, review or
-/// next message, or what became of its PRs. Where a scope asks for a person's own advice at one run
-/// ([`personal_runs`]), only such a run brings it forward: one model's reading of one run backs no note.
+/// next message, or what became of its PRs; or the judge's decision of how a session went where nothing people did
+/// settled it ([`crate::sessions::judge_decided`]). Where a scope asks for a person's own advice at one run
+/// ([`personal_runs`]), only such a run brings it forward: the judge's other readings back no note.
 pub(crate) fn given(l: &crate::qa_log::Logged) -> bool {
     pr_outcome(l).is_some()
         || crate::qa_log::reviewed(l)
         || l.rating.is_some()
         || graded(l).is_some()
+        || crate::sessions::judge_decided(l)
         || (l.reward.is_some()
             && !l.reward_reason.as_deref().is_some_and(|w| {
                 w.starts_with(crate::qa_log::JUDGED) || w.starts_with(crate::sessions::SAID)
@@ -4110,13 +4120,15 @@ fn runs_text_as(
             let went = match (r.source, r.right) {
                 (Source::Judge, true) => "a model read it as right, unverified",
                 (Source::Judge, false) => "a model read it as wrong, unverified",
+                (Source::Decided, true) => "the judge decided it went right, as nothing people did settled it",
+                (Source::Decided, false) => "the judge decided it went wrong, as nothing people did settled it",
                 (_, true) => "went right",
                 (_, false) => "went wrong",
             };
             let by = match r.source {
                 Source::Outcome => ", reward from what happened",
                 Source::Person => ", reward from the person's response",
-                Source::Judge => "",
+                Source::Judge | Source::Decided => "",
             };
             let mut t = format!(
                 "### R{} ({asked}, {went}, reward {}{by}{})\nTask: {}\n",
@@ -6993,23 +7005,28 @@ fn retire(
             .flatten()
             .map(|a| format!("{}{a}", space.tag()))
             .collect();
-        let u = curate::utility(rs.iter().filter(|r| judged_count || !judged(r)).map(|r| {
-            let keys: Vec<&str> = r
-                .advice
-                .as_deref()
-                .map(advice_keys)
-                .into_iter()
-                .flatten()
-                .collect();
-            let side = if keys.contains(&served.as_str()) {
-                curate::Side::Served
-            } else if keys.iter().any(|a| merged.iter().any(|m| m == a)) {
-                curate::Side::Neither
-            } else {
-                curate::Side::Other
-            };
-            (r.reward, side)
-        }));
+        // The judge's decision of a session backs a note, but retires one only as its other readings do.
+        let u = curate::utility(
+            rs.iter()
+                .filter(|r| judged_count || !(judged(r) || r.source == Source::Decided))
+                .map(|r| {
+                    let keys: Vec<&str> = r
+                        .advice
+                        .as_deref()
+                        .map(advice_keys)
+                        .into_iter()
+                        .flatten()
+                        .collect();
+                    let side = if keys.contains(&served.as_str()) {
+                        curate::Side::Served
+                    } else if keys.iter().any(|a| merged.iter().any(|m| m == a)) {
+                        curate::Side::Neither
+                    } else {
+                        curate::Side::Other
+                    };
+                    (r.reward, side)
+                }),
+        );
         let was = map.withheld.get(&k);
         if curate::withhold(&u, was.is_some()) {
             let since = was.map_or_else(crate::now_micros, |w| w.since);
