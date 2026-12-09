@@ -35,12 +35,21 @@ How a session went is settled first, from what happened and what the person did,
 became of its pull requests, else the person's rating, else how they answered each request (their next message
 accepted or corrected it, graded by the grading model, Claude Haiku 5.5 by default). That outcome (succeeded, failed
 or unclear) is the session's reward, 1 or -1, when nobody else gave one, and it is kept in step as PRs land and
-grades come in.
+grades come in. Writing advice learns from each graded request on its own (one example per request the person
+accepted or corrected), even when a PR result set the reward; a session with no graded request, or one a reviewer
+graded, is one example as a whole.
 
-Then a judge model reads the session's notes and transcript (fenced as data), is told that outcome, and gives
-credit for it: per note, whether the agent applied it and whether it helped, and per item whether it helped, was
-redundant (the agent would have done it anyway) or harmed. It never decides the outcome itself. With no outcome,
-it says only what was applied and redundant. Each note keeps a tally (served, applied, helped, not helped),
+Then a judge model reads the session's notes and transcript (fenced as data), is told that outcome and each of the
+person's requests with its grade, and gives credit for it: per note, whether the agent applied it and whether it
+helped, and per item whether it helped, was redundant (the agent would have done it anyway) or harmed.
+
+Where nothing the person did settled the outcome, the judge decides it from the transcript (succeeded, failed, or
+unclear only when the transcript shows nothing either way), kept as `judge_verdict` with `outcome_by: judge`. That
+gives the session its reward, 1 or -1, with a reason starting `judged: `. It backs the notes the session was served,
+as a reward someone gave does, and the advice writer sees it as the judge's decision; it counts toward retiring a
+note only as the judge's other readings do (`AMPUP_MEMORY_ADVICE_RETIRE_JUDGED=on`). A PR result, rating or grade that comes later replaces it. The judge
+still gives credit only against an outcome people settled: where it decided the outcome itself, or none was
+decided, it says only what was applied and redundant. Each note keeps a tally (served, applied, helped, not helped),
 counting each person's latest judged session only.
 
 ### The person's rating
