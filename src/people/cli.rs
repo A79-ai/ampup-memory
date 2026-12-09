@@ -405,6 +405,10 @@ pub enum OrgCmd {
         /// server's AMPUP_MEMORY_INSTRUCTIONS)
         #[arg(long)]
         instructions: Option<String>,
+        /// The org's context, or the team's with --team, from a markdown file: who they are and how they work,
+        /// read first by the models that extract facts, learn advice and judge runs (an empty file unsets it)
+        #[arg(long)]
+        context: Option<std::path::PathBuf>,
         /// Prune what memory holds twice: an older version of a coding agent's session note that a newer one holds
         /// whole, retired with undo for 30 days (default: the server's AMPUP_MEMORY_PRUNE, on)
         #[arg(long)]
@@ -1321,6 +1325,7 @@ pub async fn run(cmd: &PeopleCmd, store: Option<&Store>) -> Result<()> {
             profile,
             transcripts,
             instructions,
+            context,
             prune,
             notes_decide,
             fact_checks,
@@ -1415,6 +1420,13 @@ pub async fn run(cmd: &PeopleCmd, store: Option<&Store>) -> Result<()> {
                                 .with_context(|| format!("reading lenses from {}", p.display()))?,
                         )
                         .with_context(|| format!("lenses in {}", p.display()))?,
+                    ),
+                    None => None,
+                },
+                context: match context {
+                    Some(p) => Some(
+                        std::fs::read_to_string(p)
+                            .with_context(|| format!("reading context from {}", p.display()))?,
                     ),
                     None => None,
                 },

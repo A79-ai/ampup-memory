@@ -59,6 +59,7 @@ pub mod cloud;
 #[cfg(not(feature = "cloud"))]
 pub mod cloud_build;
 pub mod compile;
+pub mod context;
 pub mod cosign;
 pub mod decide;
 pub mod deployment;
