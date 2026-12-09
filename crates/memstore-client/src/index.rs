@@ -3545,17 +3545,26 @@ fn write_page(data: &Value) -> Result<PathBuf> {
     Ok(path)
 }
 
-/// Opens the page in the browser, if this machine has one to open it with.
+/// Opens the page in the browser, if this machine has one to open it with, or says to open it.
 fn open(path: &Path) {
-    let opener = match cfg!(target_os = "macos") {
-        true => "open",
-        false => "xdg-open",
+    let mut opener = if cfg!(target_os = "macos") {
+        std::process::Command::new("open")
+    } else if cfg!(windows) {
+        // Windows has no `open` or `xdg-open`: the shell's handler opens a file in its default app.
+        let mut c = std::process::Command::new("rundll32");
+        c.arg("url.dll,FileProtocolHandler");
+        c
+    } else {
+        std::process::Command::new("xdg-open")
     };
-    let _ = std::process::Command::new(opener)
+    let spawned = opener
         .arg(path)
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .spawn();
+    if spawned.is_err() {
+        eprintln!("(couldn't open a browser: open the report above yourself)");
+    }
 }
 
 fn short_id(id: &str) -> &str {
