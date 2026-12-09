@@ -361,3 +361,99 @@
   text-underline-offset: 2px;
   color: var(--ink);
 }
+
+/* Traces' Overview (TeamOverview.tsx): the tiles, then a section per table, each under its heading. */
+.tov-sec {
+  padding: 4px 24px 22px;
+}
+.tov-sec h2 {
+  margin: 0 0 4px;
+  font-size: 15px;
+  font-weight: 600;
+}
+.tov-sec h3 {
+  margin: 14px 0 8px;
+  font-size: 13px;
+  font-weight: 600;
+}
+.tov-lede {
+  max-width: 80ch;
+  margin: 0 0 10px;
+}
+.tov-scroll {
+  overflow-x: auto;
+}
+.tov-table th,
+.tov-table td {
+  white-space: nowrap;
+}
+.tov-row {
+  cursor: pointer;
+}
+.tov-row:hover td {
+  background: var(--surface);
+}
+.tov-sort {
+  padding: 0;
+  color: inherit;
+  font: inherit;
+  background: none;
+  border: 0;
+  cursor: pointer;
+}
+.tov-sort.on {
+  color: var(--ink);
+}
+.tov-who {
+  display: inline-block;
+  max-width: 28ch;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  vertical-align: bottom;
+}
+.tov-kinds {
+  display: inline-block;
+  max-width: 34ch;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  vertical-align: bottom;
+}
+.tov-title {
+  display: inline-block;
+  max-width: 48ch;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  vertical-align: bottom;
+}
+.tov-two {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: 24px;
+  align-items: start;
+}
+@media (max-width: 900px) {
+  .tov-two {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+.tov-cols {
+  display: flex;
+  align-items: flex-end;
+  gap: 2px;
+  height: 96px;
+  border-bottom: 1px solid var(--line-strong, var(--line));
+}
+.tov-cols > span {
+  flex: 1 1 0;
+  min-width: 0;
+  background: var(--ink);
+  border-radius: 2px 2px 0 0;
+}
+.tov-axis {
+  display: flex;
+  justify-content: space-between;
+  margin: 4px 0 0;
+}
+.tov-sec h3.tov-gap {
+  margin-top: 22px;
+}

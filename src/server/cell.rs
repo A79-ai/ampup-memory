@@ -208,6 +208,7 @@ const ADMIN_READS: &[&str] = &[
     "user_facts",
     "advice_trail",
     "advice_traces",
+    "contributors",
     "advice_status",
     "advice_scripts",
     "branch_diff",

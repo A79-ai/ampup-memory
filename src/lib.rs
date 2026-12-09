@@ -92,6 +92,7 @@ pub mod notes_dream;
 pub mod onboard;
 pub mod agent_sessions;
 pub mod connector_answers;
+pub mod contributors;
 pub mod fact_reuse;
 pub mod people;
 pub mod pii;

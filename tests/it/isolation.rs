@@ -971,12 +971,36 @@ async fn no_read_path_returns_memory_from_outside_the_callers_scope() {
             post(&format!("{s}/browse?org=acme"), &bearer, &req).await
         }
     };
+    // Who taught the team's advice that helped others (`/admin {op: "contributors"}`), as the advice trail: acme's
+    // admin alone, and only while the org shows its people's activity.
+    let contributors = |bearer: String| {
+        let s = s.to_string();
+        async move {
+            post(
+                &format!("{s}/admin?org=acme"),
+                &bearer,
+                &json!({"op": "contributors", "org": "acme", "days": 7}),
+            )
+            .await
+        }
+    };
     for activity in [false, true] {
         admin(
             s,
             json!({"op": "set_settings", "org": "acme", "settings": {"activity": activity}}),
         )
         .await;
+        let (status, raw) = contributors(person("alice@acme.com")).await;
+        match activity {
+            true => assert!(
+                status == 200 && raw.contains("\"top_sessions\""),
+                "acme's admin reads its contributors: {status} {raw}"
+            ),
+            false => assert!(
+                (400..500).contains(&status) && !raw.contains("carol@acme.com"),
+                "acme's admin read its contributors with activity off: {status} {raw}"
+            ),
+        }
         let (status, raw) = everyones(person("alice@acme.com"), Value::Null).await;
         if activity {
             assert!(
@@ -985,6 +1009,14 @@ async fn no_read_path_returns_memory_from_outside_the_callers_scope() {
                     && raw.contains("\"user\":\"carol@acme.com\"")
                     && raw.contains("\"of\":\"everyone\""),
                 "acme's admin reads everyone's agent sessions: {status} {raw}"
+            );
+            // Summed by person, in the same answer: carol's sessions under her name.
+            let v: Value = serde_json::from_str(&raw).unwrap();
+            assert!(
+                v["by_person"].as_array().is_some_and(|p| p
+                    .iter()
+                    .any(|p| p["user"] == "carol@acme.com" && p["sessions"].as_u64() > Some(0))),
+                "everyone's sessions summed by person: {raw}"
             );
             let (status, raw) = everyones(person("alice@acme.com"), json!("bob@acme.com")).await;
             assert!(
@@ -1003,6 +1035,15 @@ async fn no_read_path_returns_memory_from_outside_the_callers_scope() {
         assert!(
             (400..500).contains(&status) && !raw.contains(agent_mark) && !raw.contains(name_mark),
             "{who} read everyone's agent sessions: {status} {raw}"
+        );
+    }
+    for who in ["bob@acme.com", "erin@globex.com"] {
+        let (status, raw) = contributors(person(who)).await;
+        assert!(
+            (400..500).contains(&status)
+                && !raw.contains("carol@acme.com")
+                && !raw.contains("top_sessions"),
+            "{who} read acme's contributors: {status} {raw}"
         );
     }
     let (status, raw) = everyones(person("bob@acme.com"), json!("carol@acme.com")).await;
