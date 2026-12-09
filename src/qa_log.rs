@@ -22,7 +22,8 @@ use serde_json::Value;
 
 use crate::{
     FactId, Ledger, MAIN, OnConflict, Principal, QA_LOG, Scope, SharedStr, Store, View, appended,
-    now_micros, optional_f64, optional_strings, split_list, strings, timestamps, ts,
+    join_fact_ids, now_micros, optional_f64, optional_strings, split_fact_ids, split_list, strings,
+    timestamps, ts,
 };
 
 /// Longest question kept, in characters.
@@ -73,7 +74,7 @@ pub struct Logged {
     pub question: SharedStr,
     pub answer: Option<SharedStr>,
     pub rating: Option<SharedStr>,
-    pub cited: Vec<String>,
+    pub cited: Vec<FactId>,
     /// The episodes the cited facts come from.
     pub episodes: Vec<String>,
     /// When it was first logged (µs).
@@ -352,7 +353,7 @@ async fn checked(
 struct Fields<'a> {
     question: &'a str,
     answer: Option<&'a str>,
-    cited: BTreeSet<String>,
+    cited: BTreeSet<FactId>,
     goal: Option<&'a str>,
 }
 
@@ -371,10 +372,10 @@ fn fields(args: &Value) -> Result<Fields<'_>> {
     if answer.is_some_and(|a| a.chars().count() > MAX_ANSWER) {
         return Err(refuse(format!("answer is at most {MAX_ANSWER} characters")));
     }
-    let cited: BTreeSet<String> = match &args["cited"] {
+    let cited: BTreeSet<FactId> = match &args["cited"] {
         Value::Array(a) => a
             .iter()
-            .map(|v| v.as_str().map(|s| s.trim().to_string()))
+            .map(|v| v.as_str().map(|s| FactId::from(s.trim())))
             .collect::<Option<_>>()
             .ok_or_else(|| refuse("cited is a list of fact ids".into()))?,
         Value::Null => BTreeSet::new(),
@@ -419,10 +420,9 @@ async fn checked_all(
         .collect::<Result<_>>()?;
     // Only facts the caller may read: the log never names one its writer couldn't see. Unknown and unreadable
     // ids are refused alike, so the answer says nothing about facts the caller can't see.
-    // What a log entry cites is text, as its writer gave it: read as fact ids once here.
     let all: BTreeSet<FactId> = fields
         .iter()
-        .flat_map(|f| f.cited.iter().map(FactId::from))
+        .flat_map(|f| f.cited.iter().cloned())
         .collect();
     let seen = if all.is_empty() {
         Default::default()
@@ -433,8 +433,8 @@ async fn checked_all(
         let not_yours: Vec<String> = f
             .cited
             .iter()
-            .filter(|id| !seen.contains_key(&FactId::from(*id)))
-            .cloned()
+            .filter(|id| !seen.contains_key(*id))
+            .map(String::from)
             .collect();
         if !not_yours.is_empty() {
             return Err(of_item(
@@ -453,7 +453,7 @@ async fn checked_all(
             let episodes: BTreeSet<String> = f
                 .cited
                 .iter()
-                .filter_map(|id| seen.get(&FactId::from(id)))
+                .filter_map(|id| seen.get(id))
                 .flat_map(|fact| fact.source_episodes.iter().map(String::from))
                 .collect();
             Logged {
@@ -1426,7 +1426,8 @@ pub fn logged_bytes(l: &Logged) -> usize {
         + l.question.heap_share()
         + shared_bytes(&l.answer)
         + shared_bytes(&l.rating)
-        + strings_bytes(&l.cited, l.cited.capacity())
+        + alloc(l.cited.capacity() * std::mem::size_of::<FactId>())
+        + l.cited.iter().map(FactId::heap_share).sum::<usize>()
         + strings_bytes(&l.episodes, l.episodes.capacity())
         + shared_bytes(&l.kind)
         + shared_bytes(&l.reward_reason)
@@ -1766,7 +1767,7 @@ fn decode(rows: &[arrow_array::RecordBatch], pool: &mut Pool) -> Vec<Row> {
                     question: pool.question(&id[i], question.value(i)),
                     answer: pool.opt(&answer[i]),
                     rating: pool.opt(&rating[i]),
-                    cited: exact(split_list(&cited[i])),
+                    cited: exact(split_fact_ids(&cited[i])),
                     episodes: exact(split_list(&episodes[i])),
                     asked_at: asked[i].unwrap_or_default(),
                     kind: pool.opt(&kind[i]),
@@ -1916,10 +1917,7 @@ impl Pass {
     fn read(&mut self, view: &View, r: &Row, at: At, late: bool) -> bool {
         let l = &r.logged;
         // An answer citing a retracted fact is gone with it, for this state and any that grows from it.
-        if l.cited
-            .iter()
-            .any(|f| view.vis.retracted_facts.contains(&FactId::from(f)))
-        {
+        if l.cited.iter().any(|f| view.vis.retracted_facts.contains(f)) {
             return true;
         }
         let id = l.answer_id.as_str();
@@ -2156,7 +2154,7 @@ impl StoreQaLog for Store {
                 ("question", col(&|l| l.question.to_string())),
                 ("answer", opt(&|l| own(&l.answer))),
                 ("rating", opt(&|l| own(&l.rating))),
-                ("cited", col(&|l| l.cited.join(","))),
+                ("cited", col(&|l| join_fact_ids(&l.cited))),
                 ("episodes", col(&|l| l.episodes.join(","))),
                 ("asked_at", ts(rows.iter().map(|l| Some(l.asked_at)))),
                 (

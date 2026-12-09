@@ -33,7 +33,7 @@ use std::sync::{LazyLock, Mutex};
 
 use super::*;
 use crate::dream::{self, ALIASES, ENDS, REVIEW_SOURCE, REVIEWED, WAITING_ACL, WEIGHED_ACL};
-use crate::{AclTarget, DREAM_SAME, EPISODES, Episode, FACTS, FORGOTTEN, Fact};
+use crate::{AclTarget, DREAM_SAME, EPISODES, Episode, FACTS, FORGOTTEN, Fact, FactId};
 
 /// Decision records one list reads at most, the newest first.
 const MAX_READ: usize = 2_000;
@@ -593,7 +593,7 @@ async fn decisions(
             }
         }
     }
-    let mut facts: HashMap<String, (String, Fact)> = HashMap::new();
+    let mut facts: HashMap<FactId, (String, Fact)> = HashMap::new();
     let mut named: HashMap<String, (String, Fact)> = HashMap::new();
     for b in store.rows(&ns, FACTS).await?.rows.iter() {
         let Some(mask) = rows_wanted(b, &wanted, &ids) else {
@@ -606,9 +606,9 @@ async fn decisions(
             if let Some(r) = f.source_episodes.iter().find(|e| ids.contains(e.as_str())) {
                 named.insert(r.to_string(), (c.clone(), f.clone()));
             }
-            // Ids as the records name them: text, matched as text.
+            // The records name ids as text, matched against each row's as text above.
             if wanted.contains(&*f.fact_id.text()) {
-                facts.insert(f.fact_id.to_string(), (c, f));
+                facts.insert(f.fact_id.clone(), (c, f));
             }
         }
     }
@@ -651,7 +651,10 @@ async fn decisions(
             };
         let mut fs: Vec<(&'static str, Fact, bool)> = vec![];
         for (role, field) in parts.drain(..) {
-            if let Some((c, f)) = b[field].as_str().and_then(|id| facts.get(id)) {
+            if let Some((c, f)) = b[field]
+                .as_str()
+                .and_then(|id| facts.get(&FactId::from(id)))
+            {
                 fs.push((role, f.clone(), readable(c, f)));
             }
         }

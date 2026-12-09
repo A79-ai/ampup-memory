@@ -39,7 +39,7 @@ use serde_json::{Value, json};
 
 use crate::feedback::StoreFeedback;
 use crate::qa_log::Logged;
-use crate::{Principal, Scope, Store, now_micros};
+use crate::{FactId, Principal, Scope, Store, now_micros};
 
 /// What a flag's reason starts with: how a tally tells the flags these checks gave.
 pub const REASON: &str = "shown wrong in session ";
@@ -130,13 +130,13 @@ pub fn window() -> i64 {
 }
 
 /// Each read's time and the facts it served, oldest first.
-type Served = VecDeque<(i64, Vec<String>)>;
+type Served = VecDeque<(i64, Vec<FactId>)>;
 
 /// The facts each caller was served, by (scope, caller).
 static SERVED: LazyLock<Mutex<HashMap<(String, String), Served>>> = LazyLock::new(Default::default);
 
 /// Note that a read of `user`'s in `scope` served these facts, now.
-pub fn note(scope: &Scope, user: &str, facts: &[String]) {
+pub fn note(scope: &Scope, user: &str, facts: &[FactId]) {
     if facts.is_empty() || !on() {
         return;
     }
@@ -175,13 +175,13 @@ pub fn holds(scope: &Scope, user: &str) -> bool {
 /// The facts `user` was served in `scope` from `from` to `to` (µs), each once in the order first served, taken out
 /// of what is held, so no session is checked twice. What was served outside it stays for its own session (or ages
 /// out).
-fn take(scope: &Scope, user: &str, from: i64, to: i64) -> Vec<String> {
+fn take(scope: &Scope, user: &str, from: i64, to: i64) -> Vec<FactId> {
     let mut held = SERVED.lock().unwrap();
     let key = (scope.to_string(), user.to_string());
     let Some(s) = held.get_mut(&key) else {
         return vec![];
     };
-    let mut out: Vec<String> = vec![];
+    let mut out: Vec<FactId> = vec![];
     for (_, facts) in s.iter().filter(|(t, _)| *t >= from && *t <= to) {
         for f in facts {
             if !out.contains(f) {
@@ -308,9 +308,7 @@ pub async fn check(
     let who = Principal::from_parts(l.asker.clone(), vec![]);
     let mut facts = vec![];
     for id in served.iter().take(MAX_FACTS) {
-        if let Some(f) = store
-            .fact_seen(scope, &who, &crate::FactId::from(id))
-            .await?
+        if let Some(f) = store.fact_seen(scope, &who, id).await?
             && f.valid_to.is_none()
         {
             facts.push(f);

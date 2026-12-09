@@ -50,9 +50,9 @@ struct Seen {
     items: usize,
     episodes: Vec<String>,
     /// The facts of the caller's own scope these reads served, for `crate::served_checks`.
-    facts: Vec<String>,
+    facts: Vec<FactId>,
     /// Every fact the reads served, with the episodes it came from, for `crate::fact_reuse`.
-    sources: Vec<(String, Vec<String>)>,
+    sources: Vec<(FactId, Vec<String>)>,
 }
 
 impl Deref for Reads {
@@ -343,12 +343,12 @@ impl Reads {
     }
 
     /// The facts of the caller's own scope the reads so far served (`crate::served_checks`).
-    pub fn served_facts(&self) -> Vec<String> {
+    pub fn served_facts(&self) -> Vec<FactId> {
         self.seen.lock().unwrap().facts.clone()
     }
 
     /// Every fact the reads so far served, with the episodes it came from (`crate::fact_reuse`).
-    pub fn served_sources(&self) -> Vec<(String, Vec<String>)> {
+    pub fn served_sources(&self) -> Vec<(FactId, Vec<String>)> {
         self.seen.lock().unwrap().sources.clone()
     }
 
@@ -834,14 +834,14 @@ impl Reads {
             let mut s = self.seen.lock().unwrap();
             let checks = crate::served_checks::on();
             for (id, sources) in facts {
-                if checks && !s.facts.iter().any(|f| *id == *f) {
-                    s.facts.push(id.to_string());
+                if checks && !s.facts.contains(id) {
+                    s.facts.push(id.clone());
                 }
                 // And what memory stood in for (`crate::fact_reuse`), bounded as the episodes read are.
                 if s.sources.len() < crate::audit::MAX_READ_IDS
-                    && !s.sources.iter().any(|(f, _)| *id == *f)
+                    && !s.sources.iter().any(|(f, _)| f == id)
                 {
-                    s.sources.push((id.to_string(), sources.clone()));
+                    s.sources.push((id.clone(), sources.clone()));
                 }
             }
         }

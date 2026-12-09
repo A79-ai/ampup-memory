@@ -39,7 +39,7 @@ use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::{Scope, Store, now_micros};
+use crate::{FactId, Scope, Store, now_micros};
 
 /// Days a book keeps.
 pub const KEEP_DAYS: i64 = 35;
@@ -148,7 +148,7 @@ static HELD: LazyLock<Mutex<HashMap<String, Held>>> = LazyLock::new(Default::def
 struct Served {
     at: i64,
     kind: String,
-    served: Vec<(String, Vec<String>)>,
+    served: Vec<(FactId, Vec<String>)>,
 }
 
 /// The reads held for sessions ([`of_session`]), by scope (namespace) and caller, oldest first.
@@ -175,7 +175,7 @@ fn day_of(t: i64) -> i64 {
 }
 
 /// Count a read of `scope` by `caller` that served `served` (each fact's id and the episodes it came from), as `kind`.
-pub fn note(scope: &Scope, caller: &str, kind: &str, served: &[(String, Vec<String>)]) {
+pub fn note(scope: &Scope, caller: &str, kind: &str, served: &[(FactId, Vec<String>)]) {
     if served.is_empty() {
         return;
     }
@@ -238,7 +238,7 @@ fn hold_for_session(
     scope: &Scope,
     caller: &str,
     kind: &str,
-    served: &[(String, Vec<String>)],
+    served: &[(FactId, Vec<String>)],
     now: i64,
 ) {
     let mut all = SERVED.lock().unwrap();
@@ -273,7 +273,9 @@ pub fn of_session(scope: &Scope, caller: &str, start: i64, to: i64) -> BTreeMap<
     let Some(reads) = all.get(&(scope.namespace(), caller.to_string())) else {
         return out;
     };
-    let mut seen: HashSet<(i64, &str, &str, &str)> = HashSet::new();
+    // Each fact, and each episode, once a day per kind.
+    let mut seen_facts: HashSet<(i64, &str, &FactId)> = HashSet::new();
+    let mut seen: HashSet<(i64, &str, &str)> = HashSet::new();
     let from = |kind: &str| match UNASKED.contains(&kind) {
         true => start - crate::served_checks::EARLY,
         false => start,
@@ -284,7 +286,7 @@ pub fn of_session(scope: &Scope, caller: &str, start: i64, to: i64) -> BTreeMap<
         k.reads += 1;
         k.facts += r.served.len() as u64;
         for (f, _) in &r.served {
-            k.used += u64::from(seen.insert((day, &r.kind, "fact", f)));
+            k.used += u64::from(seen_facts.insert((day, &r.kind, f)));
         }
         let episodes: BTreeSet<&str> = r
             .served
@@ -292,7 +294,7 @@ pub fn of_session(scope: &Scope, caller: &str, start: i64, to: i64) -> BTreeMap<
             .flat_map(|(_, e)| e.iter().map(String::as_str))
             .collect();
         for e in episodes {
-            if !seen.insert((day, &r.kind, "episode", e)) {
+            if !seen.insert((day, &r.kind, e)) {
                 continue;
             }
             let full = k.episodes.len() >= SESSION_EPISODES;

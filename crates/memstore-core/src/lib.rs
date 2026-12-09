@@ -17574,6 +17574,26 @@ pub fn split_list(s: &str) -> Vec<String> {
         .collect()
 }
 
+/// A stored comma-separated list of fact ids, as [`split_list`] reads one.
+pub fn split_fact_ids(s: &str) -> Vec<FactId> {
+    s.split(',')
+        .filter(|x| !x.is_empty())
+        .map(FactId::from)
+        .collect()
+}
+
+/// Fact ids as a stored comma-separated list: what [`split_fact_ids`] reads back.
+pub fn join_fact_ids(ids: &[FactId]) -> String {
+    let mut out = String::with_capacity(ids.len() * 37);
+    for (i, id) in ids.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push_str(&id.text());
+    }
+    out
+}
+
 pub fn now_micros() -> i64 {
     chrono::Utc::now().timestamp_micros()
 }

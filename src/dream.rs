@@ -1426,8 +1426,7 @@ impl Writes<'_> {
                 asker: self.actor.to_string(),
                 question: key.into(),
                 answer: Some(why.into()),
-                // The answer log holds what it cites as text.
-                cited: facts.iter().map(|f| f.fact_id.to_string()).collect(),
+                cited: facts.iter().map(|f| f.fact_id.clone()).collect(),
                 episodes,
                 asked_at: now_micros(),
                 kind: Some(REASON_KIND.into()),

@@ -108,7 +108,7 @@ pub struct GenFact {
     pub valid_from: i64,
     pub valid_to: Option<i64>,
     pub source_episodes: Vec<String>,
-    pub supersedes: Option<String>,
+    pub supersedes: Option<crate::FactId>,
     /// Verbatim supporting span from extraction; absent in generated corpora and older exports.
     #[serde(default)]
     pub quote: Option<String>,
@@ -298,7 +298,7 @@ impl State<'_> {
         let prev = hist.last().cloned();
         hist.push((value.into(), self.t, ep.into(), fact_id));
         if let Some((pv, pfrom, pep, pid)) = prev {
-            let prev_supersedes = hist.len().checked_sub(3).map(|i| hist[i].3.clone());
+            let prev_supersedes = hist.len().checked_sub(3).map(|i| hist[i].3.as_str().into());
             self.facts += 1;
             (self.out)(Line::Fact(GenFact {
                 fact_id: pid.into(),
@@ -513,7 +513,7 @@ pub fn generate(
             valid_from: from,
             valid_to: None,
             source_episodes: vec![ep],
-            supersedes: hist.len().checked_sub(2).map(|i| hist[i].3.clone()),
+            supersedes: hist.len().checked_sub(2).map(|i| hist[i].3.as_str().into()),
             quote: None,
             unit: None,
             cite: None,
