@@ -199,6 +199,7 @@ impl<'a> Row<'a> {
 }
 
 /// What a request narrows the rows to.
+#[derive(Debug)]
 struct Narrow {
     q: Option<String>,
     outcome: Option<String>,
@@ -446,6 +447,7 @@ pub async fn run(
     reader: Reader<'_>,
     req: &Value,
 ) -> Result<Value> {
+    // Checked before anything is read or kept: a reader refused everyone's sessions is refused at once.
     let everyone = match &req["whose"] {
         Value::Null => false,
         v => match v.as_str() {
@@ -517,6 +519,181 @@ pub async fn run(
         }
     };
     let narrow = Narrow::of(req)?;
+    let asked = Asked {
+        everyone,
+        harness: harness.map(String::from),
+        user,
+        days,
+        automated,
+        narrow,
+    };
+    let whole = whole_kept(store, session, reader, asked).await?;
+
+    // The page: past the last row the one before showed.
+    let start = match &after {
+        None => 0,
+        Some((t, id)) => whole
+            .rows
+            .iter()
+            .position(|r| (r.asked_at, &r.id) < (*t, id))
+            .unwrap_or(whole.rows.len()),
+    };
+    let page: Vec<&Listed> = whole.rows.iter().skip(start).take(limit).collect();
+    let next = (start + page.len() < whole.rows.len())
+        .then(|| page.last().map(|r| format!("{}:{}", r.asked_at, r.id)))
+        .flatten();
+    // The reader's own hook notes of the agent named (another person's row opens its trace, not a note): read on
+    // every page, never kept.
+    let notes = match harness {
+        Some(h) => crate::browse::hook_notes(store, session, reader.who, h).await?,
+        None => Default::default(),
+    };
+    let rows: Vec<Value> = page
+        .iter()
+        .map(|r| {
+            let mut row = r.row.clone();
+            row["episode_id"] = json!(r.thread.as_ref().and_then(|t| notes.get(t)));
+            row
+        })
+        .collect();
+    let mut out = whole.head.clone();
+    out["rows"] = json!(rows);
+    out["next"] = json!(next);
+    Ok(out)
+}
+
+/// What a request asks for, checked, but the page: what [`Whole`] is worked out for.
+#[derive(Debug)]
+struct Asked {
+    everyone: bool,
+    harness: Option<String>,
+    user: Option<String>,
+    days: u64,
+    automated: Option<bool>,
+    narrow: Narrow,
+}
+
+/// A row of [`Whole`], as a page lists it, but its hook note (`episode_id`, read on each page).
+struct Listed {
+    asked_at: i64,
+    id: String,
+    thread: Option<String>,
+    row: Value,
+}
+
+/// The answer to a request but its page: every row it keeps, newest first, and the rest of the answer (`head`: the
+/// totals, the days, the kinds, the insights, the people).
+struct Whole {
+    head: Value,
+    rows: Vec<Listed>,
+}
+
+impl Whole {
+    /// Roughly the heap bytes it holds.
+    fn bytes(&self) -> usize {
+        crate::kept_answers::value_bytes(&self.head)
+            + self
+                .rows
+                .iter()
+                .map(|r| {
+                    std::mem::size_of::<Listed>()
+                        + r.id.capacity()
+                        + r.thread.as_ref().map_or(0, String::capacity)
+                        + crate::kept_answers::value_bytes(&r.row)
+                })
+                .sum::<usize>()
+    }
+}
+
+/// The [`Whole`] answers kept ([`whole_kept`]).
+static WHOLE: std::sync::LazyLock<crate::kept_answers::Kept<Whole>> =
+    std::sync::LazyLock::new(|| {
+        crate::kept_answers::Kept::new(16)
+            .however_old()
+            .sized("agent_sessions", Whole::bytes)
+    });
+
+/// [`whole`], kept by memory state ([`crate::kept_answers`]) for main as it is now. Working it out reads the scope's
+/// whole answer log, then names, counts and sums every row of the window: 12-27 s on staging ampup for everyone's 30
+/// days, the same for a page of 20 as of 50, and again for each "Show more". Kept, a page past the first and a visit
+/// back are answered at once. Kept by the reader exactly, whether they read everyone's, what they asked (but the
+/// page) and the sessions log as well as main's state:
+/// - Everyone's (an admin's page): once a session was logged since (in the answer log, or held here for its next
+///   flush), answered the last answer while the next is worked out in the background, as lessons are; never past a
+///   loss (a session forgotten or retracted, a person offboarded).
+/// - The reader's own: worked out again once the log moved, so a session they just ended is listed on their next
+///   read; answered at once only at the same state.
+async fn whole_kept(
+    store: &Store,
+    session: &Session,
+    reader: Reader<'_>,
+    asked: Asked,
+) -> Result<std::sync::Arc<Whole>> {
+    let at = match session.on_main_now() {
+        true => {
+            let mark = crate::kept_answers::Mark::read(store, session.scope()).await?;
+            let now = store
+                .lagging_visibility(session.scope(), crate::MAIN)
+                .await?;
+            match std::ptr::eq(session.vis(), &*now) {
+                true => {
+                    let log = crate::kept_answers::Log::read(store, session.scope()).await?;
+                    let mut at = crate::kept_answers::At::with_log(mark, &now, log);
+                    let (held, newest) = crate::sessions::held_mark(store, session.scope());
+                    at.heads.push(format!("held sessions {held} {newest}"));
+                    // Its window ends when it is worked out.
+                    Some(at.windowed())
+                }
+                false => None,
+            }
+        }
+        false => None,
+    };
+    crate::phases::mark("agent sessions state");
+    let Some(at) = at else {
+        return Ok(std::sync::Arc::new(
+            whole(store, session, reader, &asked).await?,
+        ));
+    };
+    let key = format!(
+        "{}\n{}\n{asked:?}",
+        crate::kept_answers::reader_key(reader.who),
+        reader.every_session,
+    );
+    let lag = asked.everyone;
+    let (store2, session2, who, every) = (
+        store.clone(),
+        session.clone(),
+        reader.who.clone(),
+        reader.every_session,
+    );
+    WHOLE
+        .get(&session.scope().namespace(), &key, at, lag, || async move {
+            let reader = Reader {
+                who: &who,
+                every_session: every,
+            };
+            whole(&store2, &session2, reader, &asked).await
+        })
+        .await
+}
+
+/// The answer to `asked` but its page ([`run`]).
+async fn whole(
+    store: &Store,
+    session: &Session,
+    reader: Reader<'_>,
+    asked: &Asked,
+) -> Result<Whole> {
+    let Asked {
+        everyone,
+        harness,
+        user,
+        days,
+        automated,
+        narrow,
+    } = asked;
+    let (everyone, harness, days, automated) = (*everyone, harness.as_deref(), *days, *automated);
     let who = reader.who;
     let me = crate::auth::acl::norm_id(who.user());
     let scope = session.scope();
@@ -689,27 +866,7 @@ pub async fn run(
         .collect();
     let arm = |a: [u64; 3]| json!({"sessions": a[0], "with_outcome": a[1], "went_well": a[2]});
 
-    // The page.
-    let start = match &after {
-        None => 0,
-        Some((t, id)) => rows
-            .iter()
-            .position(|r| (r.first().asked_at, &r.first().answer_id) < (*t, id))
-            .unwrap_or(rows.len()),
-    };
-    let page: Vec<&Row> = rows.iter().skip(start).take(limit).collect();
-    let next = (start + page.len() < rows.len())
-        .then(|| {
-            page.last()
-                .map(|r| format!("{}:{}", r.first().asked_at, r.first().answer_id))
-        })
-        .flatten();
-    // The reader's own hook notes of the agent named (another person's row opens its trace, not a note).
-    let notes = match harness {
-        Some(h) => crate::browse::hook_notes(store, session, who, h).await?,
-        None => Default::default(),
-    };
-    let listed: Vec<Value> = page
+    let listed: Vec<Listed> = rows
         .iter()
         .map(|r| {
             let f = r.first();
@@ -722,7 +879,6 @@ pub async fn run(
             let mut row = json!({
                 "id": f.answer_id,
                 "thread": thread,
-                "episode_id": thread.as_ref().and_then(|t| notes.get(t)),
                 "title": r.title(),
                 "name": r.name(),
                 "asked_at": f.asked_at,
@@ -747,10 +903,16 @@ pub async fn run(
             for k in ["tool_calls", "tool_errors", "tools", "turns", "tokens", "cost_usd", "priced", "models"] {
                 row[k] = usage.as_ref().map_or(Value::Null, |u| u[k].clone());
             }
-            row
+            Listed {
+                asked_at: f.asked_at,
+                id: f.answer_id.clone(),
+                thread,
+                row,
+            }
         })
         .collect();
-    Ok(json!({
+    Ok(Whole {
+        head: json!({
         "harness": harness,
         "days": days,
         "of": if everyone { "everyone" } else { "you" },
@@ -775,7 +937,7 @@ pub async fn run(
         "by_day": by_day,
         "kinds": kinds,
         "insights": insights,
-        "rows": listed,
-        "next": next,
-    }))
+        }),
+        rows: listed,
+    })
 }
