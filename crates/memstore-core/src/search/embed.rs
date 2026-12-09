@@ -482,6 +482,9 @@ fn load_local(model: &fastembed::EmbeddingModel) -> Result<fastembed::TextEmbedd
             model_dir().display()
         )));
     }
+    // The slim build's ONNX Runtime: downloaded on the first local embedding (search/ort_lib.rs).
+    #[cfg(feature = "ort-dynamic")]
+    super::ort_lib::init(offline()).map_err(|e| failed(format!("{e:#}")))?;
     match fastembed::TextEmbedding::try_new(
         fastembed::TextInitOptions::new(model.clone())
             .with_cache_dir(model_dir())

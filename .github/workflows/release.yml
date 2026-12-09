@@ -26,6 +26,14 @@ name: Release
 # Each build is checked as it comes off the runner (.github/scripts/release-check.sh: ampup-memory serves a local
 # store, and ampup-memory-client is its client), and once published, installed with install.sh and checked again.
 #
+# The server binary in the tarballs (what install.sh installs and the wheel's launcher downloads) is the slim build
+# (`--features slim`, about 170 MB against the full build's 300 MB): it has no cloud storage backends and links no
+# ONNX Runtime.
+# On the first local embedding it downloads ONNX Runtime from Microsoft's release, checked against the sha256 pinned in
+# crates/memstore-core/src/search/ort_lib.rs; when a command needs GCS, S3 or Azure it downloads this release's
+# `ampup-memory-cloud-<target>.tar.gz` (the full build), checked against the `.sha256` beside it, and runs that
+# (src/cloud_build.rs). Docker images, staging and Tilt build the full feature set and download nothing.
+#
 # Every archive carries LICENSE, NOTICE and THIRD-PARTY-NOTICES.txt: the licenses of every crate linked into the
 # binaries, ONNX Runtime's and the embedding model's, kept current by .github/scripts/third-party-notices.sh.
 #
@@ -44,7 +52,7 @@ name: Release
 # macOS builds are signed with a Developer ID and notarized when the signing secrets are set
 # (.github/scripts/macos-sign.sh names them); without them they're unsigned, and install.sh clears the quarantine
 # flag of an unsigned binary. The secrets live in the `release` environment, which only release tags (v*,
-# client-v*) may use: the build job names it, and nothing a pull request runs can reach them.
+# client-v*) may use: the build and cloud jobs name it, and nothing a pull request runs can reach them.
 on:
   push:
     tags: ["v*", "client-v*"]
@@ -137,29 +145,50 @@ jobs:
         # --version names the release, which the plugin compares with the latest to keep the client current.
         # .cargo/release.toml: the dependencies that do no numeric work optimized for size, which makes the server a
         # fifth smaller than with the release profile alone.
+        # The server is the slim build, the release's own ampup-memory (`slim`: no cloud storage backends, ONNX
+        # Runtime downloaded on its first local embedding), which fetches the cloud build (the `cloud` job below)
+        # when a command needs cloud storage (src/cloud_build.rs). Intel macOS keeps ONNX Runtime linked in
+        # (Microsoft builds none to download for it). A client release builds it too, to check the client against.
         env:
           AMPUP_MEMORY_RELEASE: ${{ steps.kind.outputs.version }}
           TARGET: ${{ matrix.target }}
         run: |
+          slim=(--no-default-features --features slim)
+          cross=()
           if [ "$TARGET" = x86_64-apple-darwin ]; then
+            slim=(--no-default-features --features "personal,ort-static")
+            cross=(--target "$TARGET")
             # The oldest macOS it runs on, as its ONNX Runtime is built for (the script's deploy_target).
             export MACOSX_DEPLOYMENT_TARGET=13.4
-            cargo build --release --config .cargo/release.toml --locked --target "$TARGET" --bin ampup-memory --bin ampup-memory-client
+          fi
+          out=target/release
+          [ ${#cross[@]} -gt 0 ] && out=target/$TARGET/release
+          # One codegen unit per crate, not the release profile's 16: each crate's generic code is then instantiated
+          # once, not once per unit. Stripped, the slim aarch64 Linux server is 170 MB with one and 270 MB with 16
+          # (x86_64 Linux: 197 and 304 MB; Apple Silicon macOS: 180 and 277 MB). The optimization levels are unchanged
+          # (no speed traded, as moving crates to "s" would); the build is slower, its largest crates no longer split
+          # across cores: 33 minutes for aarch64 Linux, 37 for x86_64 and 138 for Apple Silicon macOS (its job 2 h 22
+          # min of the 3 h it may take). The cloud build, its own job, keeps 16 units.
+          cargo build --release --config .cargo/release.toml --locked "${cross[@]}" --bin ampup-memory "${slim[@]}" \
+            --config profile.release.codegen-units=1
+          if [ "$TARGET" = x86_64-apple-darwin ]; then
+            cargo build --release --config .cargo/release.toml --locked "${cross[@]}" --bin ampup-memory-client
             # Where every other platform's build is, for the steps below.
-            mkdir -p target/release
-            cp "target/$TARGET/release/ampup-memory" "target/$TARGET/release/ampup-memory-client" target/release/
+            cp "$out/ampup-memory" "$out/ampup-memory-client" target/release/
             file target/release/ampup-memory target/release/ampup-memory-client
           elif [ "$RUNNER_OS" = Linux ]; then
-            cargo build --release --config .cargo/release.toml --locked --bin ampup-memory
             # The client for glibc 2.28 (the `.2.28` suffix is cargo-zigbuild's), where every other build is.
             cargo zigbuild --release --config .cargo/release.toml --locked --target "$TARGET.2.28" --bin ampup-memory-client
             cp "target/$TARGET/release/ampup-memory-client" target/release/
           else
-            cargo build --release --config .cargo/release.toml --locked --bin ampup-memory --bin ampup-memory-client
+            cargo build --release --config .cargo/release.toml --locked --bin ampup-memory-client
           fi
+          ls -l target/release/ampup-memory target/release/ampup-memory-client
       # Stripped before signing (stripping a signed binary breaks its signature), and both checked as they ship.
       - name: Strip
-        run: strip target/release/ampup-memory target/release/ampup-memory-client
+        run: |
+          strip target/release/ampup-memory target/release/ampup-memory-client
+          ls -l target/release/ampup-memory target/release/ampup-memory-client
       # The Linux client's glibc floor, from the symbol versions it asks for: no newer than 2.28 (the Platforms note).
       - name: The Linux client needs glibc 2.28 at most
         if: runner.os == 'Linux'
@@ -178,9 +207,20 @@ jobs:
           APPLE_NOTARY_KEY_P8: ${{ secrets.APPLE_NOTARY_KEY_P8 }}
           APPLE_NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
           APPLE_NOTARY_ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
+          # The slim server loads ONNX Runtime at run time (Apple Silicon; Intel links it in): macos-sign.sh says why.
+          MACOS_LOADS_LIBRARIES: ${{ matrix.target == 'aarch64-apple-darwin' && 'target/release/ampup-memory' || '' }}
         run: .github/scripts/macos-sign.sh target/release/ampup-memory target/release/ampup-memory-client
       - name: Check the build
         run: .github/scripts/release-check.sh target/release/ampup-memory target/release/ampup-memory-client
+      # The local embedder as a user's first search runs it, in a fresh home: the slim server downloads ONNX Runtime
+      # (checked against the sha256 it pins) and the model, then loads both. On a signed Mac build this is also the
+      # check that the hardened runtime lets it load that library (macos-sign.sh's MACOS_LOADS_LIBRARIES).
+      - name: The slim server embeds locally
+        run: |
+          home=$RUNNER_TEMP/embed-home
+          mkdir -p "$home"
+          HOME=$home AMPUP_MEMORY_EMBED=local target/release/ampup-memory embed "release check"
+          ls -l "$home/.ampup-memory/onnxruntime"/* 2>/dev/null || echo "ONNX Runtime is linked into this build"
       # The committed THIRD-PARTY-NOTICES.txt must be what the script makes of this Cargo.lock (a crate under a
       # license about.toml doesn't accept fails it too), checked on the Linux builds; the release publishes nothing
       # unless every build passed.
@@ -233,7 +273,8 @@ jobs:
         with:
           name: ampup-memory-${{ matrix.target }}
           path: |
-            ampup-memory-*${{ matrix.target }}.tar.gz*
+            ampup-memory-${{ matrix.target }}.tar.gz*
+            ampup-memory-client-${{ matrix.target }}.tar.gz*
             memstore-client-${{ matrix.target }}.tar.gz*
           retention-days: 1 # only carries the build to this run's publish job; the release keeps the files
       # A server release as a Python package too: ampup-memory-cli, a wheel per platform with ampup-memory-client (and
@@ -265,6 +306,15 @@ jobs:
             "$platform" wheels --server="ampup-memory-$TARGET.tar.gz.sha256" --alias=memstore-client \
             LICENSE NOTICE THIRD-PARTY-NOTICES.txt)
           ls -l "$wheel"
+          # At most 90 MiB: PyPI takes no file over 100 MiB, so a wheel growing towards it (a few MB with the launcher;
+          # the slim server's binary in it instead would be ~65 MiB) fails here, with room to spare, before the release
+          # publishes anything (the publish job needs every build).
+          size=$(wc -c < "$wheel" | tr -d ' ')
+          echo "$(basename "$wheel"): $((size / 1048576)) MiB"
+          if [ "$size" -gt $((90 * 1048576)) ]; then
+            echo "::error::$(basename "$wheel") is $((size / 1048576)) MiB, over the 90 MiB this release allows a wheel (PyPI's limit is 100 MiB): see what grew with cargo bloat --crates"
+            exit 1
+          fi
           export AMPUP_MEMORY_INSTALL_FROM=$PWD
           # Into a fresh venv; a build for another architecture than the runner's (the Intel Mac's) into a directory,
           # as pip won't install it as such (the launcher's package imported from there), its binaries then run under
@@ -289,6 +339,163 @@ jobs:
           path: wheels/*.whl
           retention-days: 1 # only carries the build to this run's pypi job
 
+
+  # A server release's cloud build: ampup-memory with the default features (every storage backend, ONNX Runtime linked
+  # in), published as ampup-memory-cloud-<target>.tar.gz beside its .sha256, which the slim server downloads, checks
+  # and runs when a command needs cloud storage (src/cloud_build.rs). Its own job, on the release settings the server
+  # was built with before the slim build (release.toml, 16 codegen units), so each build has a job's three hours to
+  # itself: the slim build's one unit per crate takes about twice as long. Every platform, as `build` is: one shape
+  # for all, and Linux's build job gets shorter too. It runs for every release, its steps for a server release alone:
+  # a skipped job would skip publish and every job after it.
+  cloud:
+    name: Build ${{ matrix.target }} (cloud)
+    if: startsWith(github.ref, 'refs/tags/v') || startsWith(github.ref, 'refs/tags/client-v')
+    runs-on: ${{ matrix.runner }}
+    environment: release # the signing secrets (above)
+    timeout-minutes: 180
+    # As `build`: Intel macOS builds ONNX Runtime from source, and its failing holds no other platform's release.
+    continue-on-error: ${{ matrix.target == 'x86_64-apple-darwin' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: x86_64-unknown-linux-gnu, runner: ubuntu-24.04 }
+          - { target: aarch64-unknown-linux-gnu, runner: ubuntu-24.04-arm }
+          - { target: aarch64-apple-darwin, runner: macos-15 }
+          - { target: x86_64-apple-darwin, runner: macos-15 }
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        if: startsWith(github.ref, 'refs/tags/v')
+      - uses: ./.github/actions/rust
+        if: startsWith(github.ref, 'refs/tags/v')
+        with:
+          target: release
+      - name: Cache ONNX Runtime for Intel macOS
+        if: startsWith(github.ref, 'refs/tags/v') && matrix.target == 'x86_64-apple-darwin'
+        uses: actions/cache@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+        with:
+          path: ${{ runner.temp }}/onnxruntime
+          key: onnxruntime-x86_64-apple-darwin-${{ hashFiles('licenses/onnxruntime/VERSION', '.github/scripts/onnxruntime-x86_64-apple-darwin.sh') }}
+      - name: ONNX Runtime for Intel macOS
+        if: startsWith(github.ref, 'refs/tags/v') && matrix.target == 'x86_64-apple-darwin'
+        run: |
+          rustup target add x86_64-apple-darwin
+          arch -x86_64 /usr/bin/true 2>/dev/null || sudo softwareupdate --install-rosetta --agree-to-license
+          .github/scripts/onnxruntime-x86_64-apple-darwin.sh "$RUNNER_TEMP/onnxruntime"
+          echo "ORT_LIB_LOCATION=$RUNNER_TEMP/onnxruntime" >> "$GITHUB_ENV"
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        if: startsWith(github.ref, 'refs/tags/v')
+        with:
+          node-version: 24.22.2
+          cache: npm
+          cache-dependency-path: studio/package-lock.json
+      - name: Build the Studio
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          npm --prefix studio ci
+          npm --prefix studio run build
+          test -s studio/dist/index.html
+          echo "STUDIO_DIST=$PWD/studio/dist" >> "$GITHUB_ENV"
+      # The cloud server, and a client to check it with (not packaged: `build` packages the client).
+      - name: Build
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          AMPUP_MEMORY_RELEASE: ${{ github.ref_name }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          cross=()
+          if [ "$TARGET" = x86_64-apple-darwin ]; then
+            cross=(--target "$TARGET")
+            export MACOSX_DEPLOYMENT_TARGET=13.4
+          fi
+          cargo build --release --config .cargo/release.toml --locked "${cross[@]}" --bin ampup-memory --bin ampup-memory-client
+          if [ ${#cross[@]} -gt 0 ]; then
+            cp "target/$TARGET/release/ampup-memory" "target/$TARGET/release/ampup-memory-client" target/release/
+          fi
+          strip target/release/ampup-memory target/release/ampup-memory-client
+          ls -l target/release/ampup-memory target/release/ampup-memory-client
+      - name: Sign and notarize
+        if: startsWith(github.ref, 'refs/tags/v') && runner.os == 'macOS'
+        env:
+          MACOS_SIGNING_CERT_P12: ${{ secrets.MACOS_SIGNING_CERT_P12 }}
+          MACOS_SIGNING_CERT_PASSWORD: ${{ secrets.MACOS_SIGNING_CERT_PASSWORD }}
+          APPLE_NOTARY_KEY_P8: ${{ secrets.APPLE_NOTARY_KEY_P8 }}
+          APPLE_NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
+          APPLE_NOTARY_ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
+        run: .github/scripts/macos-sign.sh target/release/ampup-memory
+      - name: Check the build
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: .github/scripts/release-check.sh target/release/ampup-memory target/release/ampup-memory-client
+      - name: Package
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          docs=(LICENSE NOTICE THIRD-PARTY-NOTICES.txt)
+          pkg=$RUNNER_TEMP/cloud
+          mkdir -p "$pkg"
+          cp target/release/ampup-memory "${docs[@]}" "$pkg/"
+          asset=ampup-memory-cloud-$TARGET.tar.gz
+          tar -czf "$asset" -C "$pkg" ampup-memory "${docs[@]}"
+          tar -tzvf "$asset"
+          if command -v sha256sum >/dev/null; then sha256sum "$asset" > "$asset.sha256"; else shasum -a 256 "$asset" > "$asset.sha256"; fi
+          cat "$asset.sha256"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: startsWith(github.ref, 'refs/tags/v')
+        with:
+          name: ampup-memory-cloud-${{ matrix.target }}
+          path: ampup-memory-cloud-${{ matrix.target }}.tar.gz*
+          retention-days: 1 # only carries the build to this run's publish job; the release keeps the files
+
+  # What src/cloud_build.rs does for a command that needs cloud storage, against the two jobs' archives before they
+  # are published (served from here): the slim server downloads the cloud build, checks its sha256, keeps it in
+  # ~/.ampup-memory/cloud/<version>/ and runs it in its own place. On each platform's own runner (Intel macOS under
+  # Rosetta). Every release, its steps for a server release alone, as `cloud`.
+  cloud-check:
+    name: The slim server fetches the cloud build ${{ matrix.target }}
+    needs: [build, cloud]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    continue-on-error: ${{ matrix.target == 'x86_64-apple-darwin' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: x86_64-unknown-linux-gnu, runner: ubuntu-24.04 }
+          - { target: aarch64-unknown-linux-gnu, runner: ubuntu-24.04-arm }
+          - { target: aarch64-apple-darwin, runner: macos-15 }
+          - { target: x86_64-apple-darwin, runner: macos-15 }
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        if: startsWith(github.ref, 'refs/tags/v')
+        with:
+          path: dist
+          pattern: ampup-memory-*${{ matrix.target }}
+          merge-multiple: true
+      - name: The slim server fetches the cloud build
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          TARGET: ${{ matrix.target }}
+          VERSION: ${{ github.ref_name }}
+        run: |
+          ls -l dist
+          slim=$RUNNER_TEMP/slim cloud=$RUNNER_TEMP/cloud home=$RUNNER_TEMP/cloud-home
+          mkdir -p "$slim" "$cloud" "$home"
+          tar -xzf "dist/ampup-memory-$TARGET.tar.gz" -C "$slim" ampup-memory
+          tar -xzf "dist/ampup-memory-cloud-$TARGET.tar.gz" -C "$cloud" ampup-memory
+          if [ "$TARGET" = x86_64-apple-darwin ]; then
+            arch -x86_64 /usr/bin/true 2>/dev/null || sudo softwareupdate --install-rosetta --agree-to-license
+          fi
+          port=$(python3 -I -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
+          python3 -I -m http.server "$port" --bind 127.0.0.1 --directory dist > /dev/null 2>&1 &
+          srv=$!
+          trap 'kill $srv' EXIT
+          for _ in $(seq 1 20); do curl -sf -o /dev/null "http://127.0.0.1:$port/" && break; sleep 0.5; done
+          v=$(HOME=$home AMPUP_MEMORY_CLOUD_URL="http://127.0.0.1:$port" AMPUP_MEMORY_PLATFORM=gcp \
+            "$slim/ampup-memory" --version | cut -d' ' -f2)
+          test "$v" = "$VERSION"
+          cmp "$home/.ampup-memory/cloud/$VERSION/ampup-memory" "$cloud/ampup-memory"
+          echo "the slim server ran the cloud build $v from $home/.ampup-memory/cloud/$VERSION"
 
   # Windows (x86_64; Windows on Arm runs it emulated): the client alone, for a client release, what the Claude Code
   # plugin runs there. Built on a Windows runner and packaged as the other platforms are, its binary as
@@ -351,7 +558,7 @@ jobs:
 
   publish:
     name: Publish the release
-    needs: [build, windows-client]
+    needs: [build, cloud, cloud-check, windows-client]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -445,6 +652,17 @@ jobs:
           test -L "$client/memstore-client"
           .github/scripts/release-check.sh "$server" "$client/ampup-memory-client"
           .github/scripts/release-check.sh "$server" "$client/memstore-client"
+          # A server release: its slim server fetches the release's cloud build when a command needs cloud storage
+          # (src/cloud_build.rs), from the published release, as a user's would.
+          case "$GITHUB_REF_NAME" in
+            v*)
+              home=$RUNNER_TEMP/cloud-home
+              mkdir -p "$home"
+              v=$(HOME=$home AMPUP_MEMORY_PLATFORM=gcp "$server" --version | cut -d' ' -f2)
+              test "$v" = "$GITHUB_REF_NAME"
+              test -x "$home/.ampup-memory/cloud/$GITHUB_REF_NAME/ampup-memory"
+              ;;
+          esac
 
   # The Windows client as the plugin installs it there: the plugin's install.sh under Git Bash, from this release.
   verify-windows:

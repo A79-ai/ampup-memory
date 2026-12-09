@@ -290,10 +290,32 @@ async fn open_from_env() -> Result<(Arc<dyn Catalog>, Option<std::time::Duration
     Ok((rest(&platform, props).await?, lasts))
 }
 
+/// Refuses `location` when it is in cloud storage (any scheme but `file://` or a plain path) and this build was made
+/// without the `cloud` feature: the release's slim build, which runs the cloud build in its place when its settings
+/// or arguments name cloud storage (memstore's src/cloud_build.rs). This names what to do where a location reached
+/// it some other way, instead of an object store's "scheme not registered".
+pub fn cloud_build_needed(location: &str) -> Result<()> {
+    if cfg!(feature = "cloud") {
+        return Ok(());
+    }
+    match location.split_once("://") {
+        Some((scheme, _)) if !scheme.eq_ignore_ascii_case("file") => bail!(
+            "{location} is in cloud storage, which this build of ampup-memory leaves out (the slim build install.sh \
+             and PyPI ship): set the setting that names it (AMPUP_MEMORY_PLATFORM, or the location itself) in the \
+             environment, where ampup-memory sees it at start and runs the release's cloud build instead, or run a \
+             build with the default features"
+        ),
+        _ => Ok(()),
+    }
+}
+
 /// An Iceberg REST catalog from its props (`uri`, `warehouse`, auth, and storage props such as
 /// `s3.endpoint`), named `name`. Storage is resolved per table location (gs://, s3://, abfss://, file://),
 /// with a cap on the requests in flight ([`STORAGE_REQUESTS`]).
 pub async fn rest(name: &str, props: HashMap<String, String>) -> Result<Arc<dyn Catalog>> {
+    if let Some(w) = props.get("warehouse") {
+        cloud_build_needed(w)?;
+    }
     let catalog = RestCatalogBuilder::default()
         .with_storage_factory(Arc::new(BoundedStorageFactory(
             OpenDalResolvingStorageFactory::new(),

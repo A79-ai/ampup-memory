@@ -43,6 +43,8 @@ mod org_retract;
 mod passage_dedupe;
 mod personal_advice;
 mod queued_records;
+// Cloud storage (S3): the default build; the slim one (`--features slim`) has none.
+#[cfg(feature = "cloud")]
 mod rest_catalog;
 mod retention;
 mod security_review;

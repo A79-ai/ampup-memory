@@ -43,8 +43,8 @@ SERVER_DESCRIPTION = """\
 The memory for agents that gets better with use: it learns advice from the runs that went well and serves it
 before the next one. This package is its command line: `ampup-memory` (the server and CLI) and
 `ampup-memory-client` (the sign-in, hooks and MCP bridge coding agents run). The server is too big for PyPI: on its
-first run `ampup-memory` downloads it from this version's GitHub release (~110 MB, once), checks it against the
-sha256 this package was built with, and keeps it in `~/.ampup-memory/bin/`.
+first run `ampup-memory` downloads it from this version's GitHub release (70 to 90 MB by platform, once), checks it
+against the sha256 this package was built with, and keeps it in `~/.ampup-memory/bin/`.
 
 ```bash
 uv tool install ampup-memory-cli     # or: pipx install ampup-memory-cli, pip install ampup-memory-cli

@@ -80,6 +80,12 @@ want=$(cat licenses/onnxruntime/VERSION)
   echo "ThirdPartyNotices.txt from https://github.com/microsoft/onnxruntime/tree/v$ort and update VERSION" >&2
   exit 1
 }
+# The slim build downloads Microsoft's build of that same version at run time (crates/memstore-core/src/search/ort_lib.rs).
+dyn=$(sed -nE 's/^pub const VERSION: &str = "(.*)";/\1/p' crates/memstore-core/src/search/ort_lib.rs)
+[ "$dyn" = "$want" ] || {
+  echo "the slim build downloads ONNX Runtime '$dyn' (ort_lib.rs), not $want: pin $want's archives and sha256s there" >&2
+  exit 1
+}
 model=$(sed -nE 's/^pub const DEFAULT_LOCAL_MODEL: &str = "(.*)";/\1/p' crates/memstore-core/src/search/embed.rs)
 [ "$model" = "$(cat licenses/models/MODEL)" ] || {
   echo "the default embedding model is now '$model', not the one licenses/models describes: update licenses/models" >&2
@@ -91,7 +97,8 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 # --fail: a crate whose license can't be read or isn't accepted. A clarification that no longer matches is only a
 # warning to cargo-about (it falls back to scanning the crate), so it is checked here.
-if ! "$about" generate --locked --fail -c about.toml -o "$work/crates.txt" about.hbs 2> "$work/log"; then
+# --features slim on top of the defaults: the crates of both release servers (the cloud build and the slim one).
+if ! "$about" generate --locked --fail --features slim -c about.toml -o "$work/crates.txt" about.hbs 2> "$work/log"; then
   cat "$work/log" >&2
   exit 1
 fi
@@ -141,9 +148,10 @@ text += section("4. NOTICE FILES OF THE RUST CRATES", "\n".join(parts))
 ort = read("licenses/onnxruntime/VERSION").strip()
 text += section(
     "5. ONNX RUNTIME",
-    f"memstore statically links ONNX Runtime {ort} (Copyright (c) Microsoft Corporation, MIT License), the build\n"
-    "the ort crate downloads for each release platform (for Intel macOS, which it has none for, built from the same\n"
-    "source by .github/scripts/onnxruntime-x86_64-apple-darwin.sh).\n"
+    f"ampup-memory uses ONNX Runtime {ort} (Copyright (c) Microsoft Corporation, MIT License). The cloud build links\n"
+    "it statically, the build the ort crate downloads for each release platform (for Intel macOS, which it has none\n"
+    "for, built from the same source by .github/scripts/onnxruntime-x86_64-apple-darwin.sh, and linked into the slim\n"
+    "build there too); the slim build downloads Microsoft's own release of it on first use.\n"
     f"Source: https://github.com/microsoft/onnxruntime/tree/v{ort}\n"
     "Its license, then its own third-party notices (the libraries compiled into it), follow.\n\n"
     f"{'-' * 80}\nONNX Runtime LICENSE\n{'-' * 80}\n\n{read('licenses/onnxruntime/LICENSE').rstrip()}\n\n"

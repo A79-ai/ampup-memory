@@ -413,6 +413,7 @@ lexical-util 1.0.7 (MIT OR Apache-2.0) https://github.com/Alexhuszagh/rust-lexic
 lexical-write-float 1.0.6 (MIT OR Apache-2.0) https://github.com/Alexhuszagh/rust-lexical
 lexical-write-integer 1.0.6 (MIT OR Apache-2.0) https://github.com/Alexhuszagh/rust-lexical
 libc 0.2.190 (MIT OR Apache-2.0) https://github.com/rust-lang/libc
+libloading 0.9.1 (ISC) https://github.com/nagisa/rust_libloading/
 libm 0.2.16 (MIT) https://github.com/rust-lang/compiler-builtins
 libsais-rs 0.2.2 (Apache-2.0) https://github.com/henriksson-lab/libsais-rs
 link-section 0.19.3 (Apache-2.0 OR MIT) https://github.com/mmastrac/linktime
@@ -17812,6 +17813,26 @@ CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 --------------------------------------------------------------------------------
 ISC License (ISC)
 Used by:
+  libloading 0.9.1
+--------------------------------------------------------------------------------
+
+Copyright © 2015, Simonas Kazlauskas
+
+Permission to use, copy, modify, and/or distribute this software for any purpose with or without
+fee is hereby granted, provided that the above copyright notice and this permission notice appear
+in all copies.
+
+THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES WITH REGARD TO THIS
+SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE
+AUTHOR BE LIABLE FOR ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
+WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN ACTION OF CONTRACT,
+NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF
+THIS SOFTWARE.
+
+
+--------------------------------------------------------------------------------
+ISC License (ISC)
+Used by:
   ego-tree 0.11.1
 --------------------------------------------------------------------------------
 
@@ -21762,9 +21783,10 @@ The Apache Software Foundation (http://www.apache.org/).
 5. ONNX RUNTIME
 ================================================================================
 
-memstore statically links ONNX Runtime 1.28.0 (Copyright (c) Microsoft Corporation, MIT License), the build
-the ort crate downloads for each release platform (for Intel macOS, which it has none for, built from the same
-source by .github/scripts/onnxruntime-x86_64-apple-darwin.sh).
+ampup-memory uses ONNX Runtime 1.28.0 (Copyright (c) Microsoft Corporation, MIT License). The cloud build links
+it statically, the build the ort crate downloads for each release platform (for Intel macOS, which it has none
+for, built from the same source by .github/scripts/onnxruntime-x86_64-apple-darwin.sh, and linked into the slim
+build there too); the slim build downloads Microsoft's own release of it on first use.
 Source: https://github.com/microsoft/onnxruntime/tree/v1.28.0
 Its license, then its own third-party notices (the libraries compiled into it), follow.
 

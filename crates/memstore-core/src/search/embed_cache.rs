@@ -214,6 +214,7 @@ fn space(p: &Provider) -> String {
 /// path; `~/` is the home directory), made if missing. The model-call cache (`memstore::extract::cache`) lives the
 /// same way.
 pub fn operator(location: &str) -> Result<opendal::Operator> {
+    crate::platform::cloud_build_needed(location)?;
     opendal::init_default_registry();
     let bucket_and_root = |rest: &str| {
         let (bucket, prefix) = rest.split_once('/').unwrap_or((rest, ""));
