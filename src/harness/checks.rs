@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Result, bail, ensure};
 use iceberg::Catalog;
 
-use crate::{Episode, Fact, MAIN, Principal, Scope, Store};
+use crate::{Episode, Fact, FactId, MAIN, Principal, Scope, Store};
 
 /// A small seeded RNG, so every check's inputs come from a recorded seed.
 struct Rng(u64);
@@ -158,7 +158,7 @@ pub async fn snapshot_pinning(store: &Store, scope: &Scope, writes: usize) -> Re
     };
     let read0 = snapshot(session.read(store, &who, now).await?);
     let look0 = snapshot(session.lookup(store, &who, &entity, "status", now).await?);
-    let hits0: BTreeSet<String> = session
+    let hits0: BTreeSet<FactId> = session
         .search(store, &who, &entity, 10, now, crate::search::Rank::now())
         .await?
         .into_iter()
@@ -172,7 +172,7 @@ pub async fn snapshot_pinning(store: &Store, scope: &Scope, writes: usize) -> Re
     }
     let read1 = snapshot(session.read(store, &who, now).await?);
     let look1 = snapshot(session.lookup(store, &who, &entity, "status", now).await?);
-    let hits1: BTreeSet<String> = session
+    let hits1: BTreeSet<FactId> = session
         .search(store, &who, &entity, 10, now, crate::search::Rank::now())
         .await?
         .into_iter()
@@ -561,7 +561,7 @@ pub async fn index_equivalence(
     inc.ensure_scope(scope).await?;
     let t = tag();
     let mut rng = Rng(seed);
-    let mut written: HashMap<(String, String), BTreeSet<String>> = HashMap::new();
+    let mut written: HashMap<(String, String), BTreeSet<FactId>> = HashMap::new();
     for b in 0..batches {
         let (mut eps, mut facts) = (vec![], vec![]);
         for i in 0..per_batch {
@@ -583,7 +583,7 @@ pub async fn index_equivalence(
     }
     crate::search::update(&full, scope).await?;
     let who = Principal::new("checker", &[]);
-    let ids = |v: Vec<Fact>| -> BTreeSet<String> { v.into_iter().map(|f| f.fact_id).collect() };
+    let ids = |v: Vec<Fact>| -> BTreeSet<FactId> { v.into_iter().map(|f| f.fact_id).collect() };
     for ((e, p), want) in &written {
         let a = ids(inc.lookup(scope, MAIN, &who, e, p, None).await?);
         let b = ids(full.lookup(scope, MAIN, &who, e, p, None).await?);
@@ -615,7 +615,7 @@ pub async fn index_equivalence(
             "search {q:?}: scores differ by rank between incremental and full rebuild"
         );
         if let Some(floor) = sa.last().copied() {
-            let above = |v: &[crate::search::Hit]| -> BTreeSet<String> {
+            let above = |v: &[crate::search::Hit]| -> BTreeSet<FactId> {
                 v.iter()
                     .filter(|h| score(h) > floor)
                     .map(|h| h.fact.fact_id.clone())

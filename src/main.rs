@@ -2332,7 +2332,12 @@ async fn retract_facts(
 ) -> Result<()> {
     let actor = memstore::people::cli::owner().user;
     let n = store
-        .retract_facts(&Scope::parse(scope)?, &actor, fact, extractor)
+        .retract_facts(
+            &Scope::parse(scope)?,
+            &actor,
+            fact.map(memstore::FactId::from).as_ref(),
+            extractor,
+        )
         .await?;
     println!("{scope}: {n} facts no reader sees any more");
     Ok(())
@@ -3615,7 +3620,7 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
                     &scope,
                     memstore::MAIN,
                     "cli",
-                    &[(fact_id.as_str(), end, &ep)],
+                    &[(&memstore::FactId::from(fact_id.as_str()), end, &ep)],
                 )
                 .await?;
             println!("committed {id} (episode {})", ep.episode_id);

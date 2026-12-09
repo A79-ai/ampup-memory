@@ -29,7 +29,7 @@ pub const PREFIX: &str = "restated/";
 pub const ACL: &str = "user:restated@memstore.invalid";
 
 /// The key of the record that `episode` stated `fact` again.
-pub fn key(fact: &str, episode: &str) -> String {
+pub fn key(fact: &FactId, episode: &str) -> String {
     format!("{PREFIX}{fact}/{episode}")
 }
 

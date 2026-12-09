@@ -16754,15 +16754,15 @@ pub const FORGET_ACTOR: &str = "forget:";
 /// (`offboard`).
 pub const FORGOTTEN_SENTENCE: &str = "sentence:";
 
-/// The key `user`'s forgetting of `sentence` is recorded under ([`FORGOTTEN_SENTENCE`]).
-pub fn sentence_key(user: &str, sentence: &str) -> String {
+/// The key `user`'s forgetting of `sentence` is recorded under ([`FORGOTTEN_SENTENCE`]), where a fact's id would be.
+pub fn sentence_key(user: &str, sentence: &str) -> FactId {
     use sha2::Digest as _;
     let h = sha2::Sha256::digest(forgettable(sentence).as_bytes());
     let hash: String = h[..8].iter().map(|b| format!("{b:02x}")).collect();
-    format!(
+    FactId::from(format!(
         "{FORGOTTEN_SENTENCE}{hash}:{}",
         auth::acl::norm_id(user.trim())
-    )
+    ))
 }
 
 /// Who forgot the sentence a [`sentence_key`] records, as the ACL names them, if `key` is one.

@@ -18,7 +18,7 @@
 
 use super::*;
 use crate::conflicts;
-use crate::{Episode, Fact};
+use crate::{Episode, Fact, FactId};
 use std::slice::from_ref;
 
 /// The source of a resolution's record ([`crate::episode_types::ENGINE_SOURCES`]: one of reconcile's).
@@ -111,9 +111,9 @@ async fn stated(
     store: &Store,
     who: &Principal,
     scope: &Scope,
-    added: &[String],
-    kept: Option<&str>,
-    ended: &[String],
+    added: &[FactId],
+    kept: Option<&FactId>,
+    ended: &[FactId],
     expires_at: i64,
 ) -> Option<String> {
     match store
@@ -194,7 +194,7 @@ async fn add_fact(
     }
     let branch = format!(
         "fact-{}-{}",
-        &f.fact_id[..8],
+        &f.fact_id.text()[..8],
         &uuid::Uuid::new_v4().simple().to_string()[..8]
     );
     let review = store
@@ -377,7 +377,7 @@ async fn list(
     let (session, facts) = conflicted(store, who, scope).await?;
     let vis = session.vis();
     crate::phases::mark("conflicts read");
-    let open: HashMap<&str, &Fact> = facts.iter().map(|f| (f.fact_id.as_str(), &**f)).collect();
+    let open: HashMap<&FactId, &Fact> = facts.iter().map(|f| (&f.fact_id, &**f)).collect();
     let entity = req["entity"].as_str().filter(|e| !e.is_empty());
     let predicate = req["predicate"].as_str().filter(|p| !p.is_empty());
     let mut pairs: Vec<(String, &Fact, &Fact)> = vec![];
@@ -389,7 +389,7 @@ async fn list(
             continue;
         }
         for b in vis.conflicts_of(&a.fact_id) {
-            let Some(b) = open.get(b.as_str()) else {
+            let Some(b) = open.get(b) else {
                 continue;
             };
             // Each pair once: the older side first.
@@ -400,8 +400,8 @@ async fn list(
             let key = [
                 a.entity.as_str(),
                 a.predicate.as_str(),
-                a.fact_id.as_str(),
-                b.fact_id.as_str(),
+                &a.fact_id.text(),
+                &b.fact_id.text(),
             ]
             .join("\u{1f}");
             pairs.push((key, a, b));
@@ -621,6 +621,7 @@ async fn from_index(store: &Store, session: &Session, who: &Principal) -> Result
 /// them.
 async fn from_rows(store: &Store, session: &Session, who: &Principal) -> Result<Vec<Arc<Fact>>> {
     use arrow_array::{Array, cast::AsArray};
+    // As text: matched against each row's stored id where it is read in place, below.
     let ids: HashSet<String> = session.vis().conflicted().map(String::from).collect();
     if ids.is_empty() {
         return Ok(vec![]);
@@ -642,7 +643,7 @@ async fn from_rows(store: &Store, session: &Session, who: &Principal) -> Result<
                 out.extend(
                     crate::decode_facts(b, "source_episodes")
                         .into_iter()
-                        .filter(|(_, f)| ids.contains(&f.fact_id))
+                        .filter(|(_, f)| ids.contains(&*f.fact_id.text()))
                         .map(owned),
                 );
                 continue;
@@ -741,7 +742,12 @@ async fn resolve(
     ) else {
         return Err(Invalid("no two open facts by those ids you can read".into()).into());
     };
-    if !session.vis().conflicts_of(a).iter().any(|o| o == b) {
+    if !session
+        .vis()
+        .conflicts_of(&FactId::from(a))
+        .iter()
+        .any(|o| *o == b)
+    {
         return Err(Invalid("those two facts aren't recorded in conflict".into()).into());
     }
     let owner = store
@@ -860,11 +866,9 @@ async fn resolve(
     if review.is_none() && admin {
         // Settled on main with no proposal: nobody owns the thing, so only an admin could resolve it, and their
         // resolution is the decision. (An owner's resolution of what they own always goes through review.)
-        let added: Vec<String> = new.iter().map(|f| f.fact_id.clone()).collect();
-        let ended: Vec<String> = ended.iter().map(|f| f.fact_id.clone()).collect();
-        let kept = kept
-            .filter(|_| restated.is_none())
-            .map(|f| f.fact_id.as_str());
+        let added: Vec<FactId> = new.iter().map(|f| f.fact_id.clone()).collect();
+        let ended: Vec<FactId> = ended.iter().map(|f| f.fact_id.clone()).collect();
+        let kept = kept.filter(|_| restated.is_none()).map(|f| &f.fact_id);
         warning = stated(store, who, scope, &added, kept, &ended, expires_at).await;
     }
     Ok(json!({

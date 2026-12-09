@@ -471,9 +471,9 @@ impl Narrow {
             let (theirs, _) = store
                 .facts_from(session.scope(), who, user, &also, usize::MAX)
                 .await?;
-            let theirs: std::collections::HashSet<&str> =
-                theirs.iter().map(|f| f.fact_id.as_str()).collect();
-            facts.retain(|f| theirs.contains(f.fact_id.as_str()));
+            let theirs: std::collections::HashSet<&crate::FactId> =
+                theirs.iter().map(|f| &f.fact_id).collect();
+            facts.retain(|f| theirs.contains(&f.fact_id));
         }
         Ok(facts)
     }
@@ -1449,7 +1449,7 @@ pub(crate) fn once_each<F: std::borrow::Borrow<Fact>>(mut facts: Vec<F>) -> Vec<
         let mut seen = std::collections::HashSet::new();
         facts
             .iter()
-            .map(|f| seen.insert(f.borrow().fact_id.as_str()))
+            .map(|f| seen.insert(&f.borrow().fact_id))
             .collect()
     };
     let mut keep = keep.into_iter();

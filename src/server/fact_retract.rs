@@ -31,7 +31,7 @@ pub(super) async fn handle(
     if org != local {
         return Err(Refused(format!("this server serves {local}, not {org}")).into());
     }
-    let ids: Vec<String> = req["fact_ids"]
+    let ids: Vec<FactId> = req["fact_ids"]
         .as_array()
         .filter(|a| !a.is_empty())
         .and_then(|a| {
@@ -40,7 +40,7 @@ pub(super) async fn handle(
                     v.as_str()
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
-                        .map(String::from)
+                        .map(FactId::from)
                 })
                 .collect()
         })

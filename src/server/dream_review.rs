@@ -606,8 +606,9 @@ async fn decisions(
             if let Some(r) = f.source_episodes.iter().find(|e| ids.contains(e.as_str())) {
                 named.insert(r.to_string(), (c.clone(), f.clone()));
             }
-            if wanted.contains(&f.fact_id) {
-                facts.insert(f.fact_id.clone(), (c, f));
+            // Ids as the records name them: text, matched as text.
+            if wanted.contains(&*f.fact_id.text()) {
+                facts.insert(f.fact_id.to_string(), (c, f));
             }
         }
     }

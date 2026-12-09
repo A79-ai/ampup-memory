@@ -13,9 +13,9 @@
 //! re-reviews its facts on their own yet.
 
 use super::*;
-use crate::Fact;
 use crate::audit::{self, Kind};
 use crate::governance::Approval;
+use crate::{Fact, FactId};
 
 /// Statements after a decision needed before its share counts.
 const MIN_MENTIONS: usize = 3;
@@ -63,9 +63,15 @@ pub(super) async fn handle(
     let session = store.pin(&scope, MAIN).await?;
     let ids: Vec<String> = approvals
         .iter()
-        .flat_map(|a| a.added.iter().chain(&a.kept).chain(&a.ended).cloned())
+        .flat_map(|a| {
+            a.added
+                .iter()
+                .chain(&a.kept)
+                .chain(&a.ended)
+                .map(String::from)
+        })
         .collect();
-    let facts: HashMap<String, Fact> = session
+    let facts: HashMap<FactId, Fact> = session
         .read_in(store, &reader, search::Col::FactId, &ids, None)
         .await?
         .into_iter()
@@ -106,7 +112,7 @@ async fn entry(
     session: &Session,
     reader: &Principal,
     a: &Approval,
-    facts: &HashMap<String, Fact>,
+    facts: &HashMap<FactId, Fact>,
     reads: &[audit::Entry],
     now: i64,
 ) -> Result<Value> {
@@ -195,18 +201,12 @@ async fn people(
         .map(|f| key(&f.value))
         .filter(|v| !new_vals.contains(v))
         .collect();
-    let decided: HashSet<&str> = a
-        .added
-        .iter()
-        .chain(&a.kept)
-        .chain(&a.ended)
-        .map(String::as_str)
-        .collect();
+    let decided: HashSet<&FactId> = a.added.iter().chain(&a.kept).chain(&a.ended).collect();
     let mut said: Vec<(i64, bool)> = session
         .lookup(store, reader, &s.entity, &s.predicate, None)
         .await?
         .into_iter()
-        .filter(|f| f.valid_from > a.at && !decided.contains(f.fact_id.as_str()))
+        .filter(|f| f.valid_from > a.at && !decided.contains(&f.fact_id))
         .filter_map(|f| {
             let v = key(&f.value);
             if new_vals.contains(&v) {

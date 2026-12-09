@@ -21,7 +21,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::{
-    Ledger, MAIN, OnConflict, Principal, QA_LOG, Scope, SharedStr, Store, View, appended,
+    FactId, Ledger, MAIN, OnConflict, Principal, QA_LOG, Scope, SharedStr, Store, View, appended,
     now_micros, optional_f64, optional_strings, split_list, strings, timestamps, ts,
 };
 
@@ -419,9 +419,10 @@ async fn checked_all(
         .collect::<Result<_>>()?;
     // Only facts the caller may read: the log never names one its writer couldn't see. Unknown and unreadable
     // ids are refused alike, so the answer says nothing about facts the caller can't see.
-    let all: BTreeSet<String> = fields
+    // What a log entry cites is text, as its writer gave it: read as fact ids once here.
+    let all: BTreeSet<FactId> = fields
         .iter()
-        .flat_map(|f| f.cited.iter().cloned())
+        .flat_map(|f| f.cited.iter().map(FactId::from))
         .collect();
     let seen = if all.is_empty() {
         Default::default()
@@ -432,7 +433,7 @@ async fn checked_all(
         let not_yours: Vec<String> = f
             .cited
             .iter()
-            .filter(|id| !seen.contains_key(*id))
+            .filter(|id| !seen.contains_key(&FactId::from(*id)))
             .cloned()
             .collect();
         if !not_yours.is_empty() {
@@ -452,7 +453,7 @@ async fn checked_all(
             let episodes: BTreeSet<String> = f
                 .cited
                 .iter()
-                .filter_map(|id| seen.get(id))
+                .filter_map(|id| seen.get(&FactId::from(id)))
                 .flat_map(|fact| fact.source_episodes.iter().map(String::from))
                 .collect();
             Logged {
@@ -1915,7 +1916,10 @@ impl Pass {
     fn read(&mut self, view: &View, r: &Row, at: At, late: bool) -> bool {
         let l = &r.logged;
         // An answer citing a retracted fact is gone with it, for this state and any that grows from it.
-        if l.cited.iter().any(|f| view.vis.retracted_facts.contains(f)) {
+        if l.cited
+            .iter()
+            .any(|f| view.vis.retracted_facts.contains(&FactId::from(f)))
+        {
             return true;
         }
         let id = l.answer_id.as_str();

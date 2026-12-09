@@ -171,11 +171,11 @@ pub struct Approval {
     /// When the approval ends (µs); None for an approval recorded before expiries were.
     pub expires_at: Option<i64>,
     /// The fact versions it published.
-    pub added: Vec<String>,
+    pub added: Vec<FactId>,
     /// A fact it kept as it was (a conflict settled for the older side).
-    pub kept: Option<String>,
+    pub kept: Option<FactId>,
     /// The facts it ended.
-    pub ended: Vec<String>,
+    pub ended: Vec<FactId>,
 }
 
 /// What waits for review, as one reader may see it ([`Store::proposals_waiting`]).
@@ -306,10 +306,10 @@ enum Event {
     /// An org admin stated facts on main where no owner reviews them ([`Store::record_stated`]): fact ids only.
     Stated {
         user: String,
-        added: Vec<String>,
+        added: Vec<FactId>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        kept: Option<String>,
-        ended: Vec<String>,
+        kept: Option<FactId>,
+        ended: Vec<FactId>,
         expires_at: Option<i64>,
     },
     /// A decisions model's decision, in an org that has them decide ([`Store::auto_review`]): it stands in for the
@@ -3082,15 +3082,15 @@ impl Store {
         &self,
         scope: &Scope,
         who: &Principal,
-        added: &[String],
-        kept: Option<&str>,
-        ended: &[String],
+        added: &[FactId],
+        kept: Option<&FactId>,
+        ended: &[FactId],
         expires_at: i64,
     ) -> Result<()> {
         let event = Event::Stated {
             user: auth::norm_id(who.user()),
             added: added.to_vec(),
-            kept: kept.map(str::to_string),
+            kept: kept.cloned(),
             ended: ended.to_vec(),
             expires_at: Some(expires_at),
         };
@@ -4237,12 +4237,8 @@ fn approvals_in(ledger: &Ledger, state: &State) -> Result<Vec<Approval>> {
         let (Some(&at), true, false) = (at, published, rejected) else {
             continue;
         };
-        let id_of = |c: &serde_json::Value| {
-            c["id"]
-                .as_str()
-                .or(c["fact_id"].as_str())
-                .map(str::to_string)
-        };
+        let id_of =
+            |c: &serde_json::Value| c["id"].as_str().or(c["fact_id"].as_str()).map(FactId::from);
         let mut added = vec![];
         let mut ended = vec![];
         for c in &p.changes {
@@ -4291,8 +4287,8 @@ pub fn approved_facts(rows: &[RecordBatch], ledger: &Ledger) -> HashMap<FactId, 
         let until = a
             .expires_at
             .unwrap_or(a.at.saturating_add(DEFAULT_APPROVAL_DAYS * 86_400_000_000));
-        for id in a.added.iter().chain(&a.kept) {
-            out.insert(FactId::from(id), (a.at, until));
+        for id in a.added.into_iter().chain(a.kept) {
+            out.insert(id, (a.at, until));
         }
     }
     out

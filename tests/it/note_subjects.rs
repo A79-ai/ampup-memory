@@ -136,7 +136,7 @@ async fn no_writer_passes_its_own_fact_as_a_notes() {
     let call = Episode::sourced("ampup:meeting:2", b"ledger lark is live", &["*"]);
     let mut forged = Fact::new("topic:ledger_lark", "note", "live").from_episodes(&[&call]);
     // Under a note's id, naming an episode that isn't the one it cites.
-    forged.fact_id = format!("note:{}@topic:ledger_lark", "0".repeat(64));
+    forged.fact_id = format!("note:{}@topic:ledger_lark", "0".repeat(64)).into();
     let err = store
         .commit(&scope, "test", std::slice::from_ref(&call), &[forged])
         .await

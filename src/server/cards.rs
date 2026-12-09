@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 use super::reads::{self, Reads};
 use super::{ToolError, page_start, unmentioned};
 use crate::episode_types::{self, Header, Unit};
-use crate::{Episode, Principal, Store, search};
+use crate::{Episode, FactId, Principal, Store, search};
 
 /// Facts one search reads before grouping them: every page of its results is cut from these.
 const POOL: usize = 100;
@@ -634,18 +634,18 @@ pub(super) async fn search(
         })
     };
     // Facts a dream linked as duplicates (where the reader may read the link): a result shows one of each group.
-    let linked: HashMap<String, String> = reads
+    let linked: HashMap<FactId, FactId> = reads
         .sessions()
         .flat_map(|s| s.vis().duplicates(who))
         .collect();
     let rest: HashMap<&str, Vec<crate::Fact>> = window
         .iter()
         .map(|c| {
-            let mut seen: HashSet<&str> = c.hits.iter().map(|h| h.fact.fact_id.as_str()).collect();
-            let mut groups: HashSet<&str> = c
+            let mut seen: HashSet<&FactId> = c.hits.iter().map(|h| &h.fact.fact_id).collect();
+            let mut groups: HashSet<&FactId> = c
                 .hits
                 .iter()
-                .filter_map(|h| linked.get(&h.fact.fact_id).map(String::as_str))
+                .filter_map(|h| linked.get(&h.fact.fact_id))
                 .collect();
             let mut keys: HashSet<(&str, &str)> = c
                 .hits
@@ -662,16 +662,12 @@ pub(super) async fn search(
             // Newest first, save that a value a live decision approved comes first of its attribute's (`Vis::rank`).
             more.sort_by_key(|f| {
                 let approved = reads.sessions().any(|r| r.vis().approved_at(f, i64::MAX));
-                std::cmp::Reverse((approved, f.valid_from, f.fact_id.as_str()))
+                std::cmp::Reverse((approved, f.valid_from, &f.fact_id))
             });
             let more = more
                 .into_iter()
-                .filter(|f| seen.insert(f.fact_id.as_str()))
-                .filter(|f| {
-                    linked
-                        .get(&f.fact_id)
-                        .is_none_or(|g| groups.insert(g.as_str()))
-                })
+                .filter(|f| seen.insert(&f.fact_id))
+                .filter(|f| linked.get(&f.fact_id).is_none_or(|g| groups.insert(g)))
                 .filter(|f| !one(f) || keys.insert((f.entity.as_str(), f.predicate.as_str())))
                 .cloned()
                 .collect();
@@ -738,7 +734,7 @@ pub(super) async fn search(
         }
     }
     crate::phases::mark("names read");
-    let shown_facts: Vec<(String, Vec<String>)> = window
+    let shown_facts: Vec<(FactId, Vec<String>)> = window
         .iter()
         .flat_map(|c| {
             c.hits
@@ -787,7 +783,7 @@ pub(super) async fn search(
             }
         }
         let mut counted: HashMap<(&str, String), usize> = HashMap::new();
-        let origins: HashMap<String, String> = all
+        let origins: HashMap<FactId, String> = all
             .iter()
             .filter_map(|f| {
                 let note = match reads.fact_origin(f)?.note(f.valid_from) {
@@ -835,7 +831,7 @@ pub(super) async fn search(
     };
     crate::phases::mark("tallies, marks and conflicts");
     // The scope of each found fact that isn't the caller's own.
-    let hit_scope: HashMap<String, String> = hit_scope
+    let hit_scope: HashMap<FactId, String> = hit_scope
         .into_iter()
         .map(|(id, i)| (id, reads.scope_at(i).to_string()))
         .collect();
@@ -1001,20 +997,20 @@ pub(super) async fn search(
 struct Text<'a> {
     sources: &'a HashMap<String, Source>,
     /// The scope of each found fact from another scope than the caller's own, by fact id.
-    hit_scope: &'a HashMap<String, String>,
+    hit_scope: &'a HashMap<FactId, String>,
     names: &'a HashMap<String, String>,
-    tallies: &'a HashMap<String, crate::feedback::Tally>,
+    tallies: &'a HashMap<FactId, crate::feedback::Tally>,
     /// What has gone stale or overdue, by fact id (`crate::freshness`).
-    marks: &'a HashMap<String, crate::freshness::Mark>,
+    marks: &'a HashMap<FactId, crate::freshness::Mark>,
     /// What another fact says against one, by fact id (`crate::conflicts`).
-    conflicts: &'a HashMap<String, crate::conflicts::Conflict>,
+    conflicts: &'a HashMap<FactId, crate::conflicts::Conflict>,
     /// Where one's words came from, said beside it, by fact id: that only an agent wrote it (`crate::origin`), or how
     /// many independent sources say it (`crate::corroboration`).
-    origins: &'a HashMap<String, String>,
+    origins: &'a HashMap<FactId, String>,
     words: &'a Words,
     query: &'a str,
     /// Facts a dream linked as duplicates ([`crate::Vis::duplicates`]): the one shown cites the others' sources too.
-    linked: &'a HashMap<String, String>,
+    linked: &'a HashMap<FactId, FactId>,
     /// Episode ids in the order first shown: `e1` is the first.
     refs: Vec<String>,
     /// Ids already named with the id.

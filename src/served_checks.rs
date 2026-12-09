@@ -308,7 +308,9 @@ pub async fn check(
     let who = Principal::from_parts(l.asker.clone(), vec![]);
     let mut facts = vec![];
     for id in served.iter().take(MAX_FACTS) {
-        if let Some(f) = store.fact_seen(scope, &who, id).await?
+        if let Some(f) = store
+            .fact_seen(scope, &who, &crate::FactId::from(id))
+            .await?
             && f.valid_to.is_none()
         {
             facts.push(f);
@@ -364,7 +366,7 @@ pub async fn check(
             .write_feedback(
                 scope,
                 &l.asker,
-                &f.fact_id,
+                &f.fact_id.text(),
                 "negative",
                 Some(&reason),
                 &f.source_episodes

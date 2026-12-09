@@ -23,7 +23,7 @@ use crate::browse::{NotFound, fact_json, once_each};
 use crate::episode_types::Cite;
 use crate::query::schema::{NAMED_BY, display_names};
 use crate::search::{Col, Filter, Lit};
-use crate::{Fact, Principal, Session, Store};
+use crate::{Fact, FactId, Principal, Session, Store};
 
 /// Most entities its links list each way.
 const MAX_LINKS: usize = 200;
@@ -141,10 +141,10 @@ pub async fn run(
     // one answer ([`crate::conflicts::one_value`]), as the review list and reads take them: two of a deal's
     // requirements, recorded in conflict before reconcile checked, are both true, never in dispute.
     let schema = session.schema();
-    let open: HashSet<&str> = facts
+    let open: HashSet<&FactId> = facts
         .iter()
         .filter(|f| f.valid_to.is_none() && crate::conflicts::one_value(schema.as_deref(), f))
-        .map(|f| f.fact_id.as_str())
+        .map(|f| &f.fact_id)
         .collect();
     let out_facts: Vec<Value> = facts
         .iter()
@@ -165,11 +165,11 @@ pub async fn run(
             if let Some(r) = &f.value_ref {
                 v["value_ref"] = json!(r);
             }
-            if open.contains(f.fact_id.as_str()) {
-                let against: Vec<&String> = vis
+            if open.contains(&f.fact_id) {
+                let against: Vec<&FactId> = vis
                     .conflicts_of(&f.fact_id)
                     .iter()
-                    .filter(|o| open.contains(o.as_str()))
+                    .filter(|o| open.contains(o))
                     .collect();
                 if !against.is_empty() {
                     v["in_conflict_with"] = json!(against);

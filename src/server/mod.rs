@@ -21,7 +21,7 @@ use serde_json::{Value, json};
 use sha2::Digest;
 
 use crate::people::team;
-use crate::{Episode, MAIN, Principal, Scope, Session, Store, platform, query, search};
+use crate::{Episode, FactId, MAIN, Principal, Scope, Session, Store, platform, query, search};
 use crate::{audit, auth, metrics};
 use reads::Reads;
 
@@ -15651,7 +15651,7 @@ async fn facts(
 ) -> Result<(
     Vec<Value>,
     Option<String>,
-    Vec<(String, Vec<String>)>,
+    Vec<(FactId, Vec<String>)>,
     Vec<Value>,
 )> {
     let started = std::time::Instant::now();
@@ -15771,7 +15771,7 @@ async fn facts(
             },
         ));
     }
-    let shown_before: HashSet<String> = found
+    let shown_before: HashSet<FactId> = found
         .iter()
         .take(offset)
         .flat_map(|h| std::iter::once(&h.fact).chain(&h.group))
@@ -15819,7 +15819,7 @@ async fn facts(
     let mut snippets: HashMap<String, Option<String>> = HashMap::new();
     let mut hits = Vec::with_capacity(found.len());
     // Each fact's feedback, as its readers see it (a tally and the reasons, never who).
-    let ids: Vec<(String, Vec<String>)> = found
+    let ids: Vec<(FactId, Vec<String>)> = found
         .iter()
         .map(|h| {
             let sources = h.fact.source_episodes.iter().map(String::from).collect();
@@ -15857,7 +15857,7 @@ async fn facts(
             ));
         }
     }
-    let gone: Vec<(String, Vec<String>)> = gone
+    let gone: Vec<(FactId, Vec<String>)> = gone
         .into_iter()
         .map(|h| {
             let sources = h.fact.source_episodes.iter().map(String::from).collect();
@@ -16039,7 +16039,7 @@ async fn missed_json(
     terms: usize,
     valid_at: Option<i64>,
 ) -> Result<Vec<Value>> {
-    let mut at: HashMap<String, usize> = HashMap::new();
+    let mut at: HashMap<FactId, usize> = HashMap::new();
     let mut misses = vec![];
     for (i, m) in missed {
         if at.contains_key(&m.hit.fact.fact_id) {
@@ -16856,7 +16856,9 @@ async fn mcp(
                             ))
                             .await
                         }
-                        (Some(f), _) => Box::pin(forget_fact(&store, scope, who, f.trim())).await,
+                        (Some(f), _) => {
+                            Box::pin(forget_fact(&store, scope, who, &FactId::from(f.trim()))).await
+                        }
                         // Words, not an id: the caller's own notes that hold them, forgetting nothing yet.
                         (None, Some(m)) => {
                             Box::pin(forget_matching(session, &store, scope, who, m)).await
@@ -20958,6 +20960,7 @@ async fn close(
     if end > crate::now_micros() + SKEW {
         return Err(ToolError("when: a fact can't be ended in the future".into()).into());
     }
+    let fact_id = &FactId::from(fact_id);
     let Some(fact) = store.fact_seen(scope, who, fact_id).await? else {
         return Err(ToolError(format!("no fact {fact_id} you can read in {scope}")).into());
     };
@@ -21016,7 +21019,7 @@ async fn post_facts(
     scope: &Scope,
     who: &Principal,
     args: &Value,
-) -> Result<Vec<String>> {
+) -> Result<Vec<FactId>> {
     let rows = args["facts"]
         .as_array()
         .filter(|a| !a.is_empty())
@@ -21340,7 +21343,7 @@ async fn forget_fact(
     store: &Store,
     scope: &Scope,
     who: &Principal,
-    fact_id: &str,
+    fact_id: &FactId,
 ) -> Result<String> {
     let missing = || {
         ToolError(format!(

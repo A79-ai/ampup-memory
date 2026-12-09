@@ -154,7 +154,7 @@ pub async fn run(store: &Store, session: &Session, who: &Principal, req: &Value)
                 .episodes
                 .iter()
                 .flat_map(|e| facts_of.get(e.id.as_str()).into_iter().flatten())
-                .filter(|f| seen.insert(f.fact_id.as_str()))
+                .filter(|f| seen.insert(&f.fact_id))
                 .map(|f| fact(f))
                 .collect();
             let title = s
