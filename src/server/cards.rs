@@ -490,7 +490,7 @@ pub(super) async fn search(
         {
             return subject;
         }
-        h.fact.entity.clone()
+        h.fact.entity.to_string()
     };
     let mut cards: Vec<Card> = vec![];
     let mut at: HashMap<String, usize> = HashMap::new();
@@ -534,9 +534,12 @@ pub(super) async fn search(
         let mut seen = HashSet::new();
         window
             .iter()
-            .flat_map(|c| std::iter::once(&c.entity).chain(c.hits.iter().map(|h| &h.fact.entity)))
-            .filter(|id| seen.insert(id.as_str()))
-            .cloned()
+            .flat_map(|c| {
+                std::iter::once(c.entity.as_str())
+                    .chain(c.hits.iter().map(|h| h.fact.entity.as_str()))
+            })
+            .filter(|id| seen.insert(*id))
+            .map(String::from)
             .collect()
     };
     // Source text that matches where no fact does: the first page shows the best of it.
@@ -729,7 +732,7 @@ pub(super) async fn search(
         for f in found {
             if !f.value.trim().is_empty() {
                 names
-                    .entry(f.entity)
+                    .entry(f.entity.into())
                     .or_insert_with(|| f.value.trim().to_string());
             }
         }

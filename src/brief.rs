@@ -34,7 +34,7 @@ const QUOTE_WORDS: usize = 24;
 /// One fact as the brief shows it, compactly: the statement with its unit, where it was said, a short quote, and
 /// how its time is known when it isn't simply as of the episode. The fact id leads back to all of it.
 fn fact_json(f: &Fact, flag: Option<&String>) -> Value {
-    let value = match &f.unit {
+    let value = match f.unit() {
         Some(u) => format!("{} {u}", f.value),
         None => f.value.clone(),
     };

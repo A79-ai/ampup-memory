@@ -630,7 +630,7 @@ pub(super) async fn status(
     // that cites none of these episodes.
     let entities: Vec<String> = facts
         .iter()
-        .map(|f| f.entity.clone())
+        .map(|f| f.entity.to_string())
         .collect::<std::collections::BTreeSet<_>>()
         .into_iter()
         .collect();
@@ -641,7 +641,7 @@ pub(super) async fn status(
             .await?
             .into_iter()
             .filter(|f| !f.source_episodes.iter().all(|e| set.contains(e.as_str())))
-            .map(|f| f.entity)
+            .map(|f| String::from(f.entity))
             .collect(),
     };
     // What each stated again that memory already held (reconcile's records), as the caller may read those facts.

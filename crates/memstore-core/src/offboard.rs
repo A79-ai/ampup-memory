@@ -4670,7 +4670,7 @@ async fn export_facts(
                 }),
                 Some(who) => vis.valid_to(&f, who),
             };
-            let e = entities.entry(f.entity.clone()).or_default();
+            let e = entities.entry(f.entity.to_string()).or_default();
             e.1 += 1;
             if e.0.is_none() {
                 e.0 = f.entity_type.as_deref().map(String::from);
@@ -4679,8 +4679,8 @@ async fn export_facts(
                 "fact_id": f.fact_id, "entity": f.entity, "predicate": f.predicate, "value": f.value,
                 "valid_from": f.valid_from, "valid_to": valid_to, "source_episodes": f.source_episodes,
                 "quote": f.quote, "entity_type": f.entity_type, "value_type": f.value_type,
-                "value_num": f.value_num, "value_ts": f.value_ts, "value_ref": f.value_ref,
-                "unit": f.unit, "cite": crate::cite_json(&f), "time_basis": f.time_basis,
+                "value_num": f.value_num(), "value_ts": f.value_ts(), "value_ref": f.value_ref,
+                "unit": f.unit(), "cite": crate::cite_json(&f), "time_basis": f.time_basis,
                 // A team lens's facts (`lens-<team>`) are the org's to hand over, marked as the team's reading.
                 "tags": f.tags,
                 "commit_id": commit,

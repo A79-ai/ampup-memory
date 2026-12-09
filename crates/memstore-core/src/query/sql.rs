@@ -84,9 +84,9 @@ fn batch(facts: &[Fact], ty: &(dyn Fn(&Fact) -> Option<String> + Sync)) -> Resul
         s(|f| &f.predicate),
         s(|f| &f.value),
         Arc::new(Float64Array::from(
-            facts.iter().map(|f| f.value_num).collect::<Vec<_>>(),
+            facts.iter().map(|f| f.value_num()).collect::<Vec<_>>(),
         )),
-        ts(facts.iter().map(|f| f.value_ts).collect()),
+        ts(facts.iter().map(|f| f.value_ts()).collect()),
         Arc::new(StringArray::from(
             facts
                 .iter()

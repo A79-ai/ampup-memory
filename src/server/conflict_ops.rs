@@ -264,7 +264,7 @@ async fn check(store: &Store, who: &Principal, scope: &Scope) -> Result<Value> {
     let mut by_key: BTreeMap<(String, String), Vec<&Fact>> = BTreeMap::new();
     for f in facts.iter().rev() {
         let at = by_key
-            .entry((f.entity.clone(), f.predicate.to_string()))
+            .entry((f.entity.to_string(), f.predicate.to_string()))
             .or_default();
         if !at
             .iter()
@@ -385,7 +385,7 @@ async fn list(
         if entity.is_some_and(|e| e != a.entity) || predicate.is_some_and(|p| p != a.predicate) {
             continue;
         }
-        if mine && owners.get(&a.entity) != Some(&me) {
+        if mine && owners.get(a.entity.as_str()) != Some(&me) {
             continue;
         }
         for b in vis.conflicts_of(&a.fact_id) {
@@ -489,7 +489,7 @@ async fn list(
         .iter()
         .map(|(_, sides, recorded)| {
             let a = sides[0];
-            let owner = owners.get(&a.entity);
+            let owner = owners.get(a.entity.as_str());
             json!({
                 "entity": a.entity, "predicate": a.predicate, "owner": owner,
                 "can_resolve": admin || owner == Some(&me),
@@ -816,8 +816,12 @@ async fn resolve(
         let mut f = Fact::new(&fa.entity, &fa.predicate, &said).from_episodes(&cited);
         f.quote = Some(said.chars().take(300).collect::<String>().into());
         if let Some(k) = restated {
-            f.source_episodes = k.source_episodes.clone();
-            f.source_episodes.push(ep.episode_id.as_str().into());
+            f.source_episodes = k
+                .source_episodes
+                .iter()
+                .cloned()
+                .chain([ep.episode_id.as_str().into()])
+                .collect();
             f.quote = k.quote.clone();
         }
         f.valid_from = now;

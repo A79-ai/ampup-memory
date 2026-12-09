@@ -21,7 +21,7 @@ async fn facts_of(store: &Store, id: &str) -> Vec<(String, String, Vec<String>, 
         .into_iter()
         .map(|f| {
             (
-                f.entity,
+                f.entity.to_string(),
                 f.predicate.to_string(),
                 f.source_episodes.iter().map(String::from).collect(),
                 f.valid_to.is_some(),

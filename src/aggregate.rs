@@ -594,7 +594,7 @@ fn flags(
     let mut newest: HashMap<(String, String), &Fact> = HashMap::new();
     for f in facts {
         if card_of(schema, catalogs, f) == Card::One {
-            let k = (f.entity.clone(), f.predicate.to_string());
+            let k = (f.entity.to_string(), f.predicate.to_string());
             if newest
                 .get(&k)
                 .is_none_or(|g| vis.rank(g, i64::MAX) < vis.rank(f, i64::MAX))
@@ -605,12 +605,13 @@ fn flags(
     }
     let day_us = 86_400_000_000i64;
     for f in facts {
-        let k = (f.entity.clone(), f.predicate.to_string());
+        let k = (f.entity.to_string(), f.predicate.to_string());
         if newest.get(&k).is_some_and(|g| g.fact_id != f.fact_id) {
             out.insert(f.fact_id.clone(), "superseded".into());
         } else if f.valid_to.is_some_and(|t| t <= now) {
             out.insert(f.fact_id.clone(), "ended".into());
-        } else if a.plans.iter().any(|p| *p == f.predicate) && f.value_ts.is_some_and(|t| t < now) {
+        } else if a.plans.iter().any(|p| *p == f.predicate) && f.value_ts().is_some_and(|t| t < now)
+        {
             out.insert(f.fact_id.clone(), format!("date passed ({})", f.value));
         } else if let Some(days) = a.freshness_days.get(f.predicate.as_str()) {
             let age = (now - f.valid_from) / day_us;
@@ -635,7 +636,7 @@ fn fact_line(f: &Fact, eps: &HashMap<&str, &Ep>, flag: Option<&String>) -> Strin
         .and_then(|c| serde_json::from_str::<crate::episode_types::Cite>(c).ok())
         .map(|c| c.describe())
         .unwrap_or_default();
-    let v = match &f.unit {
+    let v = match f.unit() {
         Some(u) => format!("{} {u}", f.value),
         None => f.value.clone(),
     };
@@ -716,7 +717,7 @@ async fn summarise(
                 .split_once(':')
                 .is_some_and(|(t, _)| a.items.contains_key(t))
         })
-        .map(|f| f.entity.clone())
+        .map(|f| f.entity.to_string())
         .collect();
     let scale = a.scale();
     let prompt = format!(

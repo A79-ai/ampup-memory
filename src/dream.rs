@@ -2231,7 +2231,7 @@ async fn run_inner(
     // newest value of each one-valued predicate it may read, open or not (a read reads only that one as current).
     let mut entries: BTreeSet<String> = BTreeSet::new();
     for (_, f) in v.facts.iter().filter(|(_, f)| v.weighable(f)) {
-        for e in &f.source_episodes {
+        for e in f.source_episodes.iter() {
             for a in v.vis.acls.get(e.as_str()).into_iter().flatten() {
                 let a = crate::auth::acl::norm_entry(a);
                 if dreamed(&a) {
@@ -3801,7 +3801,7 @@ async fn run_names<'a>(
                 // Its own name is its display name (`_name`); another's, another name it goes by (`_alias`).
                 let mut f = Fact::new(c.id, if j == main { NAME } else { ALIAS }, &m.name);
                 f.valid_from = first_seen(c).max(first_seen(m));
-                f.tags = vec![TAG.into()];
+                f.tags = [TAG.into()].into();
                 if let Some(s) = cx.schema
                     && s.normalize(&mut f.clone()).is_err()
                 {
@@ -3813,8 +3813,11 @@ async fn run_names<'a>(
                                   "fact": f.fact_id, "at": now_micros()});
                 let record =
                     writes.record(cx.entry, key, body, f.valid_from, unsure, &why, &weighed);
-                f.source_episodes = sources.iter().map(SharedStr::from).collect();
-                f.source_episodes.push(record.into());
+                f.source_episodes = sources
+                    .iter()
+                    .map(SharedStr::from)
+                    .chain([record.into()])
+                    .collect();
                 wrote.push(json!([f.fact_id, f.entity, f.predicate, f.value]));
                 writes.facts.push(f);
                 if unsure {

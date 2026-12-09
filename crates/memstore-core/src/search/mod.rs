@@ -3756,12 +3756,12 @@ impl Col {
 
     fn of(self, f: &Fact) -> Option<Lit> {
         match self {
-            Col::Entity => Some(Lit::Str(f.entity.clone())),
+            Col::Entity => Some(Lit::Str(f.entity.to_string())),
             Col::EntityType => f.entity_type.as_deref().map(|t| Lit::Str(t.into())),
             Col::Predicate => Some(Lit::Str(f.predicate.to_string())),
             Col::Value => Some(Lit::Str(f.value.clone())),
-            Col::ValueNum => f.value_num.map(Lit::Num),
-            Col::ValueTs => f.value_ts.map(Lit::Int),
+            Col::ValueNum => f.value_num().map(Lit::Num),
+            Col::ValueTs => f.value_ts().map(Lit::Int),
             Col::ValueRef => f.value_ref.as_deref().map(|r| Lit::Str(r.into())),
             Col::ValidFrom => Some(Lit::Int(f.valid_from)),
             Col::ValidTo => f.valid_to.map(Lit::Int),
@@ -4493,9 +4493,7 @@ pub async fn scan_each(
             // The part's rows are held whole once read ([`hold_rows`]): the citing ones are looked up in memory by the
             // episodes they cite, not found by a scan of the part's `sources` or a pass over every row held.
             let ids: HashSet<&str> = cited.ids.iter().map(String::as_str).collect();
-            if let Some(rows) =
-                KEYED_ROWS.whole_by_key(ds, &ids, |r| r.fact.source_episodes.as_slice())
-            {
+            if let Some(rows) = KEYED_ROWS.whole_by_key(ds, &ids, |r| &r.fact.source_episodes[..]) {
                 crate::phases::mark("cited rows held");
                 for (_, r) in &rows {
                     if current.contains(&*r.file) && filter.matches(&r.fact) {
@@ -4687,7 +4685,7 @@ pub async fn newest_versions(
                 let (approved, current, from, id) = vis.rank(&f, t);
                 (approved, current, from, id.to_string())
             };
-            let key = (f.entity, f.predicate.to_string());
+            let key = (String::from(f.entity), f.predicate.to_string());
             if !keys.contains(&key) {
                 continue;
             }
@@ -6061,7 +6059,7 @@ async fn ranked(
     let superseded = |f: &Fact, newest: &HashMap<VersionKey, VersionRank>| {
         one(f)
             && newest
-                .get(&(f.entity.clone(), f.predicate.to_string()))
+                .get(&(f.entity.to_string(), f.predicate.to_string()))
                 .is_some_and(|(a, c, from, id)| (*a, *c, *from, id.as_str()) > vis.rank(f, rank_at))
     };
     // Looks up the keys of one-valued hits not looked up yet; returns how many hits are current.
@@ -6073,7 +6071,7 @@ async fn ranked(
             .unwrap()
             .values()
             .filter(|h| one(&h.fact))
-            .map(|h| (h.fact.entity.clone(), h.fact.predicate.to_string()))
+            .map(|h| (h.fact.entity.to_string(), h.fact.predicate.to_string()))
             .filter(|key| !looked_up.contains(key))
             .collect();
         if !todo.is_empty() {
@@ -6318,7 +6316,7 @@ async fn ranked(
             h.bm25 = keyword.iter().zip(h.signals).map(|((_, w), s)| w * s).sum();
             h.parts.similarity = h.distance.map(|d| (1.0 - d / 2.0).max(0.0));
             let by = newest
-                .get(&(h.fact.entity.clone(), h.fact.predicate.to_string()))
+                .get(&(h.fact.entity.to_string(), h.fact.predicate.to_string()))
                 .map(|(_, _, _, id)| id.clone())
                 .unwrap_or_default();
             missed.push(Miss {
@@ -6475,7 +6473,7 @@ async fn ranked(
     out.retain(|h| {
         let keep = h.fact.predicate != crate::WHAT_HAPPENED
             || cutoff
-                .get(&h.fact.entity)
+                .get(h.fact.entity.as_str())
                 .is_none_or(|&t| h.fact.valid_from >= t);
         if explain && !keep {
             cut.insert(h.fact.fact_id.clone(), Cut::OlderRecord);
@@ -6545,7 +6543,7 @@ async fn ranked(
         let linked = vis.duplicates(who);
         let mut seen: HashMap<(String, String), usize> = HashMap::new();
         for h in out {
-            let by_value = (h.fact.entity.clone(), same(&h.fact.value));
+            let by_value = (h.fact.entity.to_string(), same(&h.fact.value));
             let by_link = linked
                 .get(&h.fact.fact_id)
                 .map(|g| (String::new(), g.clone()));
@@ -6553,12 +6551,13 @@ async fn ranked(
                 Some(i) => (Some(*i), false),
                 None => match by_link.as_ref().and_then(|k| seen.get(k)) {
                     Some(&i) => {
-                        let shown = &mut kept[i].fact.source_episodes;
-                        for e in &h.fact.source_episodes {
+                        let mut shown = kept[i].fact.source_episodes.to_vec();
+                        for e in h.fact.source_episodes.iter() {
                             if !shown.contains(e) {
                                 shown.push(e.clone());
                             }
                         }
+                        kept[i].fact.source_episodes = shown.into();
                         (Some(i), true)
                     }
                     None => (None, false),
@@ -6616,7 +6615,7 @@ async fn ranked(
     let groupable: HashSet<String> = kept
         .iter()
         .take((rank.group + 1) * k + 10)
-        .map(|h| h.fact.entity.clone())
+        .map(|h| h.fact.entity.to_string())
         .collect();
     let mut about: HashMap<String, Vec<Fact>> = HashMap::new();
     let mut read: HashSet<String> = HashSet::new();
@@ -6633,7 +6632,7 @@ async fn ranked(
         grouping.scan_ms += t.elapsed().as_secs_f64() * 1000.0;
         grouping.rows += rows.len();
         for (commit, f) in rows {
-            let key = (f.entity.clone(), f.predicate.to_string());
+            let key = (f.entity.to_string(), f.predicate.to_string());
             if crate::dream_name(&f)
                 || !vis.allows(&commit, &f, who, valid_at)
                 || filter.is_some_and(|flt| !flt.matches(&f))
@@ -6642,7 +6641,7 @@ async fn ranked(
                 continue;
             }
             about
-                .entry(f.entity.clone())
+                .entry(f.entity.to_string())
                 .or_default()
                 .push(vis.annotate(f, who));
         }
@@ -6669,8 +6668,8 @@ async fn ranked(
             break;
         }
         if !shown.contains(&h.fact.fact_id)
-            && groupable.contains(&h.fact.entity)
-            && !read.contains(&h.fact.entity)
+            && groupable.contains(h.fact.entity.as_str())
+            && !read.contains(h.fact.entity.as_str())
         {
             let ahead = k - groups.len() + GROUP_READ_AHEAD;
             let mut next: Vec<String> = vec![];
@@ -6680,8 +6679,8 @@ async fn ranked(
                 if next.len() >= ahead {
                     break;
                 }
-                if groupable.contains(e) && read.insert(e.clone()) {
-                    next.push(e.clone());
+                if groupable.contains(e.as_str()) && read.insert(e.to_string()) {
+                    next.push(e.to_string());
                 }
             }
             read_about(next, &mut about, &mut grouping).await?;
@@ -6714,7 +6713,7 @@ async fn ranked(
             .map(|s| s.as_str())
             .collect();
         let mut more: Vec<(u8, usize, &Fact)> = about
-            .get(&h.fact.entity)
+            .get(h.fact.entity.as_str())
             .into_iter()
             .flatten()
             .filter(|f| f.fact_id != h.fact.fact_id && !shown.contains(&f.fact_id))

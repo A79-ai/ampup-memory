@@ -2523,7 +2523,7 @@ async fn cross_scope_reads(
     let org_ep = Episode::new("note:xorgalpha", b"xorgalpha owner note", &["*"]);
     let tagged = |entity: &str, value: &str, ep: &Episode| {
         let mut f = Fact::new(entity, "owner", value).from_episodes(&[ep]);
-        f.tags = vec!["lens-a1".into()];
+        f.tags = ["lens-a1".into()].into();
         f
     };
     let gone_ep = Episode::new("note:xlensgone", b"xlensgone owner note", &["*"]);
@@ -2664,7 +2664,7 @@ async fn cross_scope_reads(
     // own); acme's readers in neither team read neither.
     let mut a2_fact =
         Fact::new("deal:xorgalpha", "owner", "xlensalpha2 owner").from_episodes(&[&org_ep]);
-    a2_fact.tags = vec!["lens-a2".into()];
+    a2_fact.tags = ["lens-a2".into()].into();
     store
         .commit_lens(
             &acme,

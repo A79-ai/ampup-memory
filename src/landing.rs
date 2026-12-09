@@ -121,7 +121,7 @@ pub async fn run(store: &Store, session: &Session, who: &Principal, req: &Value)
     };
     let mut facts_of: BTreeMap<&str, Vec<&crate::Fact>> = BTreeMap::new();
     for f in &facts {
-        for ep in &f.source_episodes {
+        for ep in f.source_episodes.iter() {
             facts_of.entry(ep.as_ref()).or_default().push(f);
         }
     }

@@ -422,9 +422,14 @@ async fn old_messages_age_out_for_everyone_and_a_purge_removes_them() {
         .unwrap();
     // A team lens's fact (`Store::commit_lens_extracted`) citing the old message: it ages out and is purged with it.
     let mut lensed = Fact::new("deal:xqlensold", "owner", "xqlensold");
-    lensed.source_episodes = vec![old.clone().into()];
+    lensed.source_episodes = [old.clone().into()].into();
     lensed.valid_from = chrono::Utc::now().timestamp_micros() - 100 * DAY;
-    lensed.tags.push("lens-a1".into());
+    lensed.tags = lensed
+        .tags
+        .iter()
+        .cloned()
+        .chain(["lens-a1".into()])
+        .collect();
     let read = memstore::Extraction {
         episode_id: old.clone(),
         extractor: "lens:a1_slack@v1".into(),
@@ -557,7 +562,7 @@ async fn old_messages_age_out_for_everyone_and_a_purge_removes_them() {
         .await
         .unwrap();
     let mut gov_fact = Fact::new("deal:xqgov", "owner", "xqgovvalue");
-    gov_fact.source_episodes = vec![old.as_str().into()];
+    gov_fact.source_episodes = [old.as_str().into()].into();
     store
         .commit_on(&acme, "govreview", "agent", &[], &[gov_fact])
         .await

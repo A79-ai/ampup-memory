@@ -207,7 +207,7 @@ pub async fn subjects_named(
     let mut subjects: BTreeMap<String, Vec<(String, Fact)>> = BTreeMap::new();
     for (commit, f) in crate::search::scan(store, scope, &filter, false).await? {
         for id in [
-            Some(f.entity.clone()),
+            Some(f.entity.to_string()),
             f.value_ref.as_deref().map(String::from),
         ]
         .into_iter()
