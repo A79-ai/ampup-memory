@@ -4467,6 +4467,13 @@ async fn keep_session(client: &Client, input: &Value, harness: Harness) -> Resul
         args["conversation_from"] = json!(from);
         args["conversation_to"] = json!(to);
     }
+    // What its model calls used so far, over the session's whole stretch as `end_session` sends it at the end: the
+    // server keeps the latest, so a session ended idle (one its harness never ended) still has its usage.
+    if harness.claude_lines()
+        && let Some(u) = usage_of(&entries[start..to])
+    {
+        args["usage"] = u;
+    }
     // The name the harness gave the conversation so far, so an open session shows by it.
     if let Some(n) = title_of(&entries) {
         args["name"] = json!(redact(&n));
