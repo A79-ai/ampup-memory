@@ -2509,7 +2509,8 @@ impl Store {
         let rows = read_files(&self.table(ns, RETRACTIONS).await?, HashMap::new()).await?;
         let rows: Vec<RecordBatch> = rows.values().flat_map(|v| v.iter().cloned()).collect();
         let (retracted, _) = crate::retracted_writes(&rows, &settled);
-        lensed.retain(|f| retracted.contains(f));
+        // The erasure matches the ids as stored, text to text ([`Erasure::keep`]).
+        lensed.retain(|f: &String| retracted.contains(&crate::FactId::from(f)));
         Ok(lensed)
     }
 

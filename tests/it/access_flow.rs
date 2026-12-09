@@ -1861,13 +1861,13 @@ async fn a_dream_reads_and_changes_only_what_its_audience_may_read() {
             assert!(!body.contains(word), "{word} in {body}");
         }
         for f in private.iter().chain(&bob_old).chain(&sales_old) {
-            assert!(!body.contains(&f.fact_id), "{body}");
+            assert!(!body.contains(&*f.fact_id.text()), "{body}");
         }
     }
-    let bobs: Vec<&str> = private
+    let bobs: Vec<String> = private
         .iter()
         .chain(&bob_old)
-        .map(|f| f.fact_id.as_str())
+        .map(|f| f.fact_id.to_string())
         .collect();
     for rec in &records {
         let key = rec.document.as_deref().unwrap();
@@ -1879,16 +1879,17 @@ async fn a_dream_reads_and_changes_only_what_its_audience_may_read() {
         if rec.acl == [bob_acl] {
             // Bob's own: it ends his older value by his newer one, and rests on nothing else.
             assert!(
-                key.contains(&bob_old[0].fact_id) && key.contains(&private[0].fact_id),
+                key.contains(&*bob_old[0].fact_id.text())
+                    && key.contains(&*private[0].fact_id.text()),
                 "{key}"
             );
             continue;
         }
         for id in &bobs {
-            assert!(!key.contains(id), "{key} rests on a private note");
+            assert!(!key.contains(id.as_str()), "{key} rests on a private note");
         }
         if rec.acl == [eng] {
-            assert!(!key.contains(&sales_old[0].fact_id), "{key}");
+            assert!(!key.contains(&*sales_old[0].fact_id.text()), "{key}");
         }
     }
 

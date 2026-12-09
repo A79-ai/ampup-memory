@@ -92,7 +92,9 @@ mod statements;
 pub mod train_log;
 pub mod worth;
 
-use crate::{Closure, Episode, Extraction, FAILED_TRY, Fact, MAIN, Principal, Scope, Store};
+use crate::{
+    Closure, Episode, Extraction, FAILED_TRY, Fact, FactId, MAIN, Principal, Scope, Store,
+};
 
 /// The kinds of fact extracted, as the GCP ingest names them.
 pub const KINDS: [&str; 9] = [
@@ -1921,7 +1923,7 @@ struct Read {
     records: Vec<Episode>,
     disputed: Vec<Fact>,
     /// The new fact each record is for, in the same order.
-    facts_disputing: Vec<String>,
+    facts_disputing: Vec<FactId>,
     /// Dropped because the schema refused them: why each was (a drop's code).
     refused: Vec<String>,
     repeats: usize,
@@ -2172,7 +2174,7 @@ impl Extractor {
         ep: &Episode,
         facts: Vec<Fact>,
         refused: Vec<String>,
-        engine: &std::collections::HashSet<String>,
+        engine: &std::collections::HashSet<FactId>,
         acts: Acts,
     ) -> Result<Read> {
         let only_conflicts = acts == Acts::Conflicts;
@@ -3385,7 +3387,7 @@ pub async fn dry_run_on(
 
 /// The ids of the facts the engine extracted in `scope` (any model): what reconcile's repeat check counts an ended
 /// fact for.
-async fn engine_facts(store: &Store, scope: &Scope) -> Result<HashSet<String>> {
+async fn engine_facts(store: &Store, scope: &Scope) -> Result<HashSet<FactId>> {
     let authors = store.fact_authors(scope).await?;
     // Every fact's id, copied into a set: off the async workers on a large scope.
     Ok(crate::running::cpu(
@@ -3550,7 +3552,7 @@ async fn run_with(
     // The facts the engine extracted (any model), for reconcile's repeat check, grown as this run commits, and
     // whether reconcile may record facts that disagree as in conflict ([`crate::conflicts`]): read once there is
     // something to read, so a scope with nothing waiting costs a scan, not the whole ledger, every pass.
-    let mut reconciling: Option<(std::collections::HashSet<String>, bool)> = None;
+    let mut reconciling: Option<(std::collections::HashSet<FactId>, bool)> = None;
     let mut done = Run::default();
     let mut tried = std::collections::HashSet::new();
     // A run starts with a batch of 4 (fewer where fewer are read at once) and doubles it up to 50: a batch commits only

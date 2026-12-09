@@ -308,7 +308,7 @@ async fn seed_fact(
     let mut f = Fact::new(&format!("deal:{tag}"), "owner", tag).from_episodes(&[&ep]);
     // Stated when the episode happened.
     f.valid_from = ep.occurred_at;
-    let fact = f.fact_id.clone();
+    let fact = f.fact_id.to_string();
     store.commit(scope, "connector", &[ep], &[f]).await.unwrap();
     (id, fact)
 }
@@ -475,7 +475,7 @@ async fn old_messages_age_out_for_everyone_and_a_purge_removes_them() {
             &[memstore::corroboration::ACL],
         )
         .without_text_index()
-        .version_of(&memstore::corroboration::key(fact, by));
+        .version_of(&memstore::corroboration::key(&fact.into(), by));
         e.occurred_at = chrono::Utc::now().timestamp_micros() - ago;
         e
     };
@@ -496,9 +496,9 @@ async fn old_messages_age_out_for_everyone_and_a_purge_removes_them() {
     let [bob_note, bob_other] =
         [b"xqbobnote1".as_slice(), b"xqbobnote2"].map(|n| auth::hex(&sha2::Sha256::digest(n)));
     let restatements = [
-        memstore::corroboration::key(&young_fact, &old),
-        memstore::corroboration::key(&old_fact, &young),
-        memstore::corroboration::key(&legal_fact, &old),
+        memstore::corroboration::key(&(&young_fact).into(), &old),
+        memstore::corroboration::key(&(&old_fact).into(), &young),
+        memstore::corroboration::key(&(&legal_fact).into(), &old),
     ];
     let served_keys = [
         format!("{}{bob_note}", memstore::SERVED_PREFIX),

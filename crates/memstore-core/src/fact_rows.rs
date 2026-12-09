@@ -225,7 +225,7 @@ pub(crate) fn share(decoded: Vec<(String, Fact)>) -> (Vec<DecodedFact>, usize) {
     let mut pool = POOL.lock().unwrap();
     for (c, f) in decoded {
         let mut h = std::collections::hash_map::DefaultHasher::new();
-        (c.as_str(), f.fact_id.as_str(), f.valid_to).hash(&mut h);
+        (c.as_str(), &f.fact_id, f.valid_to).hash(&mut h);
         let key = h.finish();
         let fact = match pool.by.get(&key).and_then(Weak::upgrade) {
             Some(held) if *held == f => held,
@@ -452,7 +452,7 @@ pub fn fact_heap_bytes(f: &Fact) -> usize {
         heap(std::mem::size_of::<crate::TypedValue>()) + opt(f.unit())
     });
     heap(std::mem::size_of::<Fact>() + 16)
-        + text(&f.fact_id)
+        + f.fact_id.heap_share()
         + f.entity.heap_share()
         + f.predicate.heap_share()
         + text(&f.value)

@@ -2564,7 +2564,7 @@ async fn cross_scope_reads(
         json!({"op": "set_settings", "org": "acme", "team": "a2", "settings": {"reads": ["org:acme"]}}),
     )
     .await;
-    let lens_ids: Vec<String> = lens_facts.iter().map(|f| f.fact_id.clone()).collect();
+    let lens_ids: Vec<memstore::FactId> = lens_facts.iter().map(|f| f.fact_id.clone()).collect();
     let t = Instant::now();
     loop {
         let (status, body) = search(carol.clone(), "?org=acme&team=a1").await;
@@ -2642,7 +2642,7 @@ async fn cross_scope_reads(
         assert_eq!(status, 200, "{what}: {body}");
         assert!(body.contains("xorgalpha"), "{what} lost acme's own: {body}");
         assert!(
-            !body.contains("lens-a1") && !lens_ids.iter().any(|id| body.contains(id.as_str())),
+            !body.contains("lens-a1") && !lens_ids.iter().any(|id| body.contains(&*id.text())),
             "{what} read a1's lens: {body}"
         );
         let (_, raw) = mcp_call(
@@ -5450,7 +5450,7 @@ async fn an_approved_value_reaches_only_its_readers() {
             &scope,
             "main",
             "alice@acme.com",
-            &[(approved.fact_id.as_str(), memstore::now_micros(), &why)],
+            &[(&approved.fact_id, memstore::now_micros(), &why)],
         )
         .await
         .unwrap();

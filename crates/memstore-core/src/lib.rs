@@ -28,6 +28,7 @@ pub mod conflicts;
 pub mod corroboration;
 pub mod cpu;
 pub mod episode_types;
+pub mod fact_id;
 pub mod fact_rows;
 pub mod freshness;
 pub mod governance;
@@ -350,6 +351,7 @@ impl std::fmt::Display for Scope {
     }
 }
 
+pub use fact_id::FactId;
 pub use fact_rows::{DecodedFact, FactRows};
 pub use memstore_client::{check_name, naming};
 pub(crate) use retry::with_retries;
@@ -513,7 +515,7 @@ pub struct Extraction {
 /// committed with other writes by [`Store::commit_extracted`] (see [`Store::close_facts`]).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Closure {
-    pub fact_id: String,
+    pub fact_id: FactId,
     pub valid_to: i64,
     pub episode_id: String,
 }
@@ -541,7 +543,7 @@ pub const NOTE: &str = "note";
 /// never another's value for the same key.
 pub fn note_fact(episode_id: &str, text: &str, said_at: i64, tags: Vec<String>) -> Fact {
     Fact {
-        fact_id: format!("{NOTE}:{episode_id}"),
+        fact_id: FactId::note(episode_id),
         entity: format!("{NOTE}:{}", &episode_id[..episode_id.len().min(16)]).into(),
         predicate: NOTE.into(),
         value: text.to_string(),
@@ -568,7 +570,7 @@ pub fn note_fact_on(
     tags: Vec<String>,
 ) -> Fact {
     Fact {
-        fact_id: format!("{NOTE}:{episode_id}@{entity}"),
+        fact_id: FactId::note_on(episode_id, entity),
         entity: entity.into(),
         entity_type: entity.split_once(':').map(|(t, _)| t.into()),
         ..note_fact(episode_id, text, said_at, tags)
@@ -579,7 +581,10 @@ pub fn note_fact_on(
 /// its id and entity (its own `note:<id>`, or the thing the note names, written into its id).
 /// Nothing else may write it ([`validate_write`]): no writer's fact is listed as a note, or passes a schema as one.
 pub fn is_note_fact(f: &Fact) -> bool {
-    is_note_row(&f.fact_id, &f.entity, &f.predicate, &f.source_episodes)
+    // A note's id is never a UUID's (`note:…`).
+    f.fact_id
+        .non_uuid()
+        .is_some_and(|id| is_note_row(id, &f.entity, &f.predicate, &f.source_episodes))
 }
 
 /// [`is_note_fact`] of a fact's fields read in place ([`FactRow`]).
@@ -823,7 +828,7 @@ impl<'a> Targets<'a> {
 /// fact at 176 bytes, 192 with its `Arc`'s counts: exactly an allocator size class, so a field more is 32 bytes a row.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Fact {
-    pub fact_id: String,
+    pub fact_id: FactId,
     pub entity: SharedStr,
     pub predicate: SharedStr,
     pub value: String,
@@ -994,7 +999,7 @@ pub const TIME_BASES: [&str; 3] = ["stated", "as_of_source", "inferred"];
 impl Fact {
     pub fn new(entity: &str, predicate: &str, value: &str) -> Self {
         Fact {
-            fact_id: uuid::Uuid::new_v4().to_string(),
+            fact_id: FactId::new_random(),
             entity: entity.into(),
             predicate: predicate.into(),
             value: value.into(),
@@ -1722,7 +1727,7 @@ pub struct Vis {
     /// The same ACLs as per-entry bitmaps over episode ordinals: who may read what, in one bit test.
     index: shared::Shared<auth::AclIndex>,
     /// Committed backfilled quotes by fact id (the latest one when a fact was backfilled again).
-    quotes: shared::Shared<HashMap<String, String>>,
+    quotes: shared::Shared<HashMap<FactId, String>>,
     /// The branch's schema: the latest committed one, if any.
     pub schema: Option<Arc<schema::Schema>>,
     /// Every schema committed on the branch, oldest first (the last is [`Vis::schema`]): what extraction from
@@ -1730,15 +1735,15 @@ pub struct Vis {
     pub schemas: Vec<Arc<schema::Schema>>,
     /// Committed closures by fact id, newest recorded first: (when it ended, the episode that
     /// shows it).
-    closures: shared::Shared<HashMap<String, Vec<(i64, String)>>>,
+    closures: shared::Shared<HashMap<FactId, Vec<(i64, String)>>>,
     /// The committed merge records ([`MERGE_SOURCE`]): a version one closes lost a merge's conflict.
     merges: shared::Shared<HashSet<String>>,
     /// On main, the facts a person's decision approved, each with the window the approval holds
     /// ([`governance::approved_facts`]): see [`Vis::rank`].
-    approved: shared::Shared<HashMap<String, (i64, i64)>>,
+    approved: shared::Shared<HashMap<FactId, (i64, i64)>>,
     /// The facts each fact was recorded in conflict with ([`conflicts::PREFIX`]), both ways, whoever reads: a read
     /// serves one only to a reader who may read both facts ([`conflicts::marks`]).
-    conflicts: shared::Shared<HashMap<String, Vec<String>>>,
+    conflicts: shared::Shared<HashMap<FactId, Vec<FactId>>>,
     /// Which committed episodes are versions of a document.
     documents: shared::Shared<Documents>,
     /// Each committed episode's type (`sales_call`, `slack_thread`, …), origin ([`origin::Origin::of_source`]) and
@@ -1749,7 +1754,7 @@ pub struct Vis {
     kind_ordinals: Arc<std::sync::OnceLock<KindOrdinals>>,
     /// The episodes that stated each fact again where reconcile kept no fact of theirs ([`corroboration::PREFIX`]),
     /// each with when it happened, whoever reads: a read counts one only for a reader who may read it.
-    restated: shared::Shared<HashMap<String, Vec<(i64, String)>>>,
+    restated: shared::Shared<HashMap<FactId, Vec<(i64, String)>>>,
     /// Committed retracted episodes: deleted, superseded and not written since, or aged out. They are left out
     /// of `acls` and `index`, so no reader sees them.
     retracted: shared::Shared<HashSet<String>>,
@@ -1763,7 +1768,7 @@ pub struct Vis {
     released: shared::Shared<HashMap<String, String>>,
     /// Facts retracted by id: no reader sees them. (A withdrawn extractor's commits are left out of
     /// `committed` instead, with everything they wrote.)
-    pub retracted_facts: shared::Shared<HashSet<String>>,
+    pub retracted_facts: shared::Shared<HashSet<FactId>>,
     /// What committed deletes name (`id:` or `source:` and the name).
     retraction_targets: shared::Shared<HashSet<String>>,
     /// The sentences people forgot ([`Store::forget_fact`]), as [`forgettable`] gives them, each with whose words
@@ -2522,11 +2527,11 @@ impl Drop for Losing {
 #[derive(Debug, Default, serde::Serialize)]
 pub struct FactsRetracted {
     /// Retracted now: no reader sees it any more.
-    pub retracted: Vec<String>,
+    pub retracted: Vec<FactId>,
     /// Retracted before.
-    pub already_gone: Vec<String>,
+    pub already_gone: Vec<FactId>,
     /// No fact on main has the id.
-    pub unknown: Vec<String>,
+    pub unknown: Vec<FactId>,
 }
 
 /// Documents kept in versions: each version's document, and each document's versions, newest
@@ -3334,14 +3339,14 @@ impl Vis {
                         && a != b
                     {
                         for (x, y) in [(a, b), (b, a)] {
-                            let to = conflicts.entry(x.to_string()).or_default();
+                            let to = conflicts.entry(FactId::from(x)).or_default();
                             if !to.iter().any(|t| t == y) {
-                                to.push(y.to_string());
+                                to.push(FactId::from(y));
                             }
                         }
                     }
                     if let Some((fact, episode)) = corroboration::named(key) {
-                        let to = restated.entry(fact.to_string()).or_default();
+                        let to = restated.entry(FactId::from(fact)).or_default();
                         match to.iter_mut().find(|(_, e)| e == episode) {
                             Some(seen) => seen.0 = seen.0.min(at),
                             None => to.push((at, episode.to_string())),
@@ -3534,9 +3539,9 @@ impl Vis {
     /// The first way this state differs from `full`, a build of the same tables: what [`Vis::extended`] promises
     /// is that there is none. Orders a build doesn't fix (episode ordinals, a list's order) don't count.
     fn same_as(&self, full: &Vis) -> Option<String> {
-        fn sets<V: Ord + Clone>(m: &HashMap<String, Vec<V>>) -> BTreeMap<&str, BTreeSet<V>> {
+        fn sets<V: Ord + Clone>(m: &HashMap<FactId, Vec<V>>) -> BTreeMap<&FactId, BTreeSet<V>> {
             m.iter()
-                .map(|(k, v)| (k.as_str(), v.iter().cloned().collect()))
+                .map(|(k, v)| (k, v.iter().cloned().collect()))
                 .collect()
         }
         fn sorted(m: &HashMap<String, Vec<Vec<String>>>) -> BTreeMap<&str, Vec<BTreeSet<&String>>> {
@@ -3903,13 +3908,13 @@ impl Vis {
     /// The duplicate links this reader may read ([`DREAM_SAME`]): each linked fact with the one fact its group of
     /// duplicates goes by (facts linked to each other directly or through others are one group). Search serves
     /// one fact of a group and keeps the others with it, as it does facts with the same value.
-    pub fn duplicates(&self, who: &Principal) -> HashMap<String, String> {
-        let mut parent: HashMap<String, String> = HashMap::new();
-        fn root<'a>(parent: &'a HashMap<String, String>, mut f: &'a str) -> String {
+    pub fn duplicates(&self, who: &Principal) -> HashMap<FactId, FactId> {
+        let mut parent: HashMap<FactId, FactId> = HashMap::new();
+        fn root<'a>(parent: &'a HashMap<FactId, FactId>, mut f: &'a FactId) -> FactId {
             while let Some(p) = parent.get(f).filter(|p| *p != f) {
                 f = p;
             }
-            f.to_string()
+            f.clone()
         }
         for key in self.documents.versions.keys() {
             let Some((a, b)) = key
@@ -3921,10 +3926,11 @@ impl Vis {
             if a == b || self.version_at(key, who, None).is_none() {
                 continue;
             }
-            for f in [a, b] {
-                parent.entry(f.to_string()).or_insert_with(|| f.to_string());
+            let (a, b) = (FactId::from(a), FactId::from(b));
+            for f in [&a, &b] {
+                parent.entry(f.clone()).or_insert_with(|| f.clone());
             }
-            let (ra, rb) = (root(&parent, a), root(&parent, b));
+            let (ra, rb) = (root(&parent, &a), root(&parent, &b));
             // The smaller id leads, so the same links give the same groups however they are read.
             let (lead, other) = if ra <= rb { (ra, rb) } else { (rb, ra) };
             parent.insert(other, lead);
@@ -3937,14 +3943,14 @@ impl Vis {
 
     /// The facts `fact_id` was recorded in conflict with ([`conflicts::PREFIX`]), whoever reads: what a reader is
     /// shown of them is [`conflicts::marks`]'s to decide.
-    pub fn conflicts_of(&self, fact_id: &str) -> &[String] {
+    pub fn conflicts_of(&self, fact_id: &FactId) -> &[FactId] {
         self.conflicts.get(fact_id).map_or(&[], Vec::as_slice)
     }
 
     /// Every fact recorded in conflict with another, whoever reads: what a list of conflicts reads, rather than
     /// every fact of the scope.
-    pub fn conflicted(&self) -> impl Iterator<Item = &str> {
-        self.conflicts.keys().map(String::as_str)
+    pub fn conflicted(&self) -> impl Iterator<Item = &FactId> {
+        self.conflicts.keys()
     }
 
     /// The documents under `prefix` this reader sees a version of at `at`, sorted.
@@ -4019,7 +4025,7 @@ impl Vis {
     /// [`Vis::quotes_forgotten`] of a fact's fields.
     fn forgotten_in<S: AsRef<str>>(
         &self,
-        fact_id: &str,
+        fact_id: &FactId,
         sources: &[S],
         value: &str,
         quote: Option<&str>,
@@ -4074,17 +4080,17 @@ impl Vis {
 
     /// The episodes that stated `fact_id` again where reconcile kept no fact of theirs ([`corroboration`]), each with
     /// when it happened, whoever reads.
-    pub fn restated(&self, fact_id: &str) -> &[(i64, String)] {
+    pub fn restated(&self, fact_id: &FactId) -> &[(i64, String)] {
         self.restated.get(fact_id).map_or(&[], Vec::as_slice)
     }
 
     /// The facts `episode` stated again ([`Vis::restated`] the other way round): what it said that memory already
     /// held, by fact id, whoever reads.
-    pub fn restated_by(&self, episode: &str) -> Vec<&str> {
+    pub fn restated_by(&self, episode: &str) -> Vec<&FactId> {
         self.restated
             .iter()
             .filter(|(_, eps)| eps.iter().any(|(_, e)| e == episode))
-            .map(|(f, _)| f.as_str())
+            .map(|(f, _)| f)
             .collect()
     }
 
@@ -4183,7 +4189,7 @@ impl Vis {
     /// [`Vis::valid_to_where`] of a fact's id and stored `valid_to`.
     fn ends_where(
         &self,
-        fact_id: &str,
+        fact_id: &FactId,
         valid_to: Option<i64>,
         sees: impl Fn(&str) -> bool,
     ) -> Option<i64> {
@@ -4202,7 +4208,7 @@ impl Vis {
 
     /// Whether a merge set this version aside, whoever reads: a closure from a merge record ends it (the record is
     /// readable by everyone who reads the version's sources). It never held on main, for anyone.
-    pub fn closed_by_merge(&self, fact_id: &str) -> bool {
+    pub fn closed_by_merge(&self, fact_id: &FactId) -> bool {
         self.closures
             .get(fact_id)
             .into_iter()
@@ -4230,12 +4236,12 @@ impl Vis {
     /// version that only waits ([`Vis::waits`]) loses to every version that doesn't. A reader ranks only the
     /// versions it may read (callers compare what [`Vis::allows`] lets through), so one who can't read the approved
     /// version gets the newest it can.
-    pub fn rank<'a>(&self, f: &'a Fact, t: i64) -> (bool, bool, i64, &'a str) {
+    pub fn rank<'a>(&self, f: &'a Fact, t: i64) -> (bool, bool, i64, &'a FactId) {
         (
             self.approved_at(f, t),
             !self.waits(f, t),
             f.valid_from,
-            f.fact_id.as_str(),
+            &f.fact_id,
         )
     }
 
@@ -4250,14 +4256,14 @@ impl Vis {
                 .versions
                 .contains_key(&format!("{}{o}/{}", conflicts::PREFIX, f.fact_id))
         });
-        let open = |o: &str| {
+        let open = |o: &FactId| {
             !self.retracted_facts.contains(o)
                 && self
                     .closures
                     .get(o)
                     .is_none_or(|c| c.iter().all(|(end, _)| *end > t))
         };
-        before.into_iter().any(|o| open(o)) && self.fact_origin(f) == Some(origin::Origin::Agent)
+        before.into_iter().any(open) && self.fact_origin(f) == Some(origin::Origin::Agent)
     }
 
     /// Whether, by `t`, a merge set this version aside for the other side's value of its key: a closure the
@@ -4396,12 +4402,13 @@ impl Reading<'_> {
     /// places of the episodes it cites in `places` ([`Reading::sees`]).
     pub fn allows_row(&self, f: &FactRow, places: &mut Vec<u32>) -> Option<Option<i64>> {
         let vis = self.vis;
-        if vis.retracted_facts.contains(f.fact_id)
-            || vis.forgotten_in(f.fact_id, f.source_episodes, f.value, f.quote)
+        let id = FactId::from(f.fact_id);
+        if vis.retracted_facts.contains(&id)
+            || vis.forgotten_in(&id, f.source_episodes, f.value, f.quote)
         {
             return None;
         }
-        let ends = vis.ends_where(f.fact_id, f.valid_to, |e| self.sees(e).is_some());
+        let ends = vis.ends_where(&id, f.valid_to, |e| self.sees(e).is_some());
         let sees_all = self.sees_all(f.source_episodes, places);
         let lens_ok = lens_reads(
             &f.tags
@@ -5467,11 +5474,11 @@ impl Session {
 pub struct Committed {
     /// Each committed episode's newest ACL, sorted.
     pub episodes: HashMap<String, Vec<String>>,
-    pub fact_ids: HashSet<String>,
+    pub fact_ids: HashSet<FactId>,
     /// Each committed fact's entity, predicate, value and sorted evidence.
     pub fact_keys: HashSet<(String, String, String, Vec<String>)>,
     /// (fact id, end, episode id) of each committed closure.
-    pub closures: HashSet<(String, i64, String)>,
+    pub closures: HashSet<(FactId, i64, String)>,
 }
 
 impl Committed {
@@ -6691,7 +6698,7 @@ impl Store {
         scope: &Scope,
         branch: &str,
         actor: &str,
-        closures: &[(&str, i64, &Episode)],
+        closures: &[(&FactId, i64, &Episode)],
     ) -> Result<String> {
         // What this store wrote lately may be taken away: none of it is held as written here ([`SentHere`]).
         self.sent_here.lock().unwrap().clear(&scope.namespace());
@@ -6715,7 +6722,7 @@ impl Store {
     pub async fn write_pending_closures(
         &self,
         scope: &Scope,
-        closures: &[(&str, i64, &Episode)],
+        closures: &[(&FactId, i64, &Episode)],
     ) -> Result<String> {
         self.write_closures(scope, MAIN, closures).await
     }
@@ -6724,7 +6731,7 @@ impl Store {
         &self,
         scope: &Scope,
         branch: &str,
-        closures: &[(&str, i64, &Episode)],
+        closures: &[(&FactId, i64, &Episode)],
     ) -> Result<String> {
         anyhow::ensure!(!closures.is_empty(), "no closures to write");
         let mut episodes: Vec<Episode> = vec![];
@@ -6738,7 +6745,7 @@ impl Store {
         self.ensure_scope(scope).await?;
         self.check_about(scope, branch, &episodes).await?;
         let ns = scope.namespace();
-        let ends: Vec<(&str, i64)> = closures.iter().map(|(f, t, _)| (*f, *t)).collect();
+        let ends: Vec<(&FactId, i64)> = closures.iter().map(|(f, t, _)| (*f, *t)).collect();
         self.check_closures(scope, branch, &ends, &[]).await?;
         let commit_id = uuid::Uuid::new_v4().to_string();
         let eps: Vec<(&str, &Episode)> = episodes.iter().map(|e| (commit_id.as_str(), e)).collect();
@@ -6746,7 +6753,7 @@ impl Store {
         let rows: Vec<Closure> = closures
             .iter()
             .map(|(f, t, e)| Closure {
-                fact_id: f.to_string(),
+                fact_id: (*f).clone(),
                 valid_to: *t,
                 episode_id: e.episode_id.clone(),
             })
@@ -6762,7 +6769,7 @@ impl Store {
         &self,
         scope: &Scope,
         branch: &str,
-        ends: &[(&str, i64)],
+        ends: &[(&FactId, i64)],
         cited: &[(&str, &[Episode])],
     ) -> Result<()> {
         if ends.is_empty() {
@@ -6777,14 +6784,14 @@ impl Store {
                 "closure cites episode {ep}, which {ns} doesn't have"
             );
         }
-        let wanted: HashMap<&str, i64> = ends.iter().copied().collect();
+        let wanted: HashMap<&FactId, i64> = ends.iter().copied().collect();
         // A decode of every fact: off the async workers when there are many.
         let many = facts.rows.iter().map(RecordBatch::num_rows).sum::<usize>() >= running::CPU_ROWS;
         let (began, lensed) = running::cpu(many, || {
-            let (mut began, mut lensed): (HashMap<String, i64>, Vec<String>) = Default::default();
+            let (mut began, mut lensed): (HashMap<FactId, i64>, Vec<FactId>) = Default::default();
             for b in facts.rows.iter() {
                 for (commit, f) in decode_facts(b, "source_episodes") {
-                    if wanted.contains_key(f.fact_id.as_str()) && vis.committed.contains(&commit) {
+                    if wanted.contains_key(&f.fact_id) && vis.committed.contains(&commit) {
                         if f.is_lens() {
                             lensed.push(f.fact_id.clone());
                         }
@@ -6799,7 +6806,11 @@ impl Store {
         anyhow::ensure!(
             lensed.is_empty() || LENS_WRITE.try_with(|_| ()).is_ok(),
             "closure of a team lens's fact {} by a write that isn't the lens's",
-            lensed.join(", ")
+            lensed
+                .iter()
+                .map(FactId::to_string)
+                .collect::<Vec<_>>()
+                .join(", ")
         );
         for (fact, end) in &wanted {
             let from = began
@@ -6825,10 +6836,7 @@ impl Store {
             &table,
             vec![
                 ("commit_id", strs(rows.iter().map(|r| r.0).collect())),
-                (
-                    "fact_id",
-                    strs(rows.iter().map(|r| r.1.fact_id.as_str()).collect()),
-                ),
+                ("fact_id", fact_id_array(rows.iter().map(|r| &r.1.fact_id))),
                 ("valid_to", ts(rows.iter().map(|r| Some(r.1.valid_to)))),
                 (
                     "episode_id",
@@ -7840,10 +7848,7 @@ impl Store {
         crate::phases::mark("commit: workspace limits");
         let _workspace = workspace::check_write(self, scope, episodes.len(), facts.len()).await?;
         crate::phases::mark("commit: closures");
-        let ends: Vec<(&str, i64)> = closures
-            .iter()
-            .map(|c| (c.fact_id.as_str(), c.valid_to))
-            .collect();
+        let ends: Vec<(&FactId, i64)> = closures.iter().map(|c| (&c.fact_id, c.valid_to)).collect();
         let cited: Vec<(&str, &[Episode])> = closures
             .iter()
             .map(|c| (c.episode_id.as_str(), episodes))
@@ -8911,7 +8916,7 @@ impl Store {
                 )
             })
             .collect();
-        let mut seen: HashSet<(bool, String)> = HashSet::new();
+        let mut seen: HashSet<(bool, FactId)> = HashSet::new();
         for b in facts.rows.iter() {
             for (commit, f) in decode_facts(b, "source_episodes") {
                 let key = format!("{}.{}", f.entity, f.predicate);
@@ -9147,9 +9152,9 @@ impl Store {
             self.rows(&ns, FACTS)
         )?;
         let now = now_micros();
-        let mut ends: BTreeMap<String, i64> = BTreeMap::new();
+        let mut ends: BTreeMap<FactId, i64> = BTreeMap::new();
         let mut acl: BTreeSet<String> = BTreeSet::new();
-        let mut decided: BTreeMap<String, (Side, Vec<String>)> = BTreeMap::new();
+        let mut decided: BTreeMap<String, (Side, Vec<FactId>)> = BTreeMap::new();
         for b in facts.rows.iter() {
             for (commit, f) in decode_facts(b, "source_episodes") {
                 let key = (f.entity.to_string(), f.predicate.to_string());
@@ -9373,7 +9378,7 @@ impl Store {
                     "commit_id",
                     Arc::new(StringArray::from_iter_values(rows.iter().map(|(c, _)| *c))),
                 ),
-                ("fact_id", col(|f| f.fact_id.clone())),
+                ("fact_id", fact_id_array(facts.iter().map(|f| &f.fact_id))),
                 ("entity", col(|f| f.entity.to_string())),
                 ("predicate", col(|f| f.predicate.to_string())),
                 ("value", col(|f| f.value.clone())),
@@ -10015,7 +10020,7 @@ impl Store {
         for b in closures.iter() {
             let (commit, fid, ep) = (
                 strings(b, "commit_id"),
-                strings(b, "fact_id"),
+                fact_ids(b, "fact_id"),
                 strings(b, "episode_id"),
             );
             let end = timestamps(b, "valid_to");
@@ -12070,11 +12075,11 @@ impl Store {
             step("documents and kinds");
             let conflicts = conflicts::recorded(documents.versions.iter(), &conflict_records);
             let restated = corroboration::recorded(documents.versions.iter(), &conflict_records);
-            let mut latest: HashMap<String, (i64, String)> = HashMap::new();
+            let mut latest: HashMap<FactId, (i64, String)> = HashMap::new();
             for b in quotes.rows.iter() {
                 let (commit, fid, q) = (
                     strings(b, "commit_id"),
-                    strings(b, "fact_id"),
+                    fact_ids(b, "fact_id"),
                     strings(b, "quote"),
                 );
                 let at = timestamps(b, "recorded_at");
@@ -12833,7 +12838,7 @@ impl Store {
         &self,
         scope: &Scope,
         who: &Principal,
-        fact_id: &str,
+        fact_id: &FactId,
     ) -> Result<Option<Fact>> {
         let ns = scope.namespace();
         self.invalidate(&ns, FACTS);
@@ -12842,7 +12847,7 @@ impl Store {
             .rows
             .iter()
             .flat_map(|b| decode_facts(b, "source_episodes"))
-            .find(|(c, f)| f.fact_id == fact_id && vis.allows(c, f, who, None))
+            .find(|(c, f)| f.fact_id == *fact_id && vis.allows(c, f, who, None))
             .map(|(_, f)| vis.annotate(f, who)))
     }
 
@@ -12852,8 +12857,8 @@ impl Store {
         &self,
         scope: &Scope,
         who: &Principal,
-        ids: &BTreeSet<String>,
-    ) -> Result<HashMap<String, Fact>> {
+        ids: &BTreeSet<FactId>,
+    ) -> Result<HashMap<FactId, Fact>> {
         let ns = scope.namespace();
         let (vis, facts) = tokio::try_join!(self.visibility(scope, MAIN), self.rows(&ns, FACTS))?;
         Ok(facts
@@ -12926,7 +12931,7 @@ impl Store {
 
     /// Who wrote each committed fact of `scope` on main: the actor of the commit that added it (`extract:<model>`
     /// for the engine's extraction, the caller for `/facts`, an import's name for an import).
-    pub async fn fact_authors(&self, scope: &Scope) -> Result<HashMap<String, String>> {
+    pub async fn fact_authors(&self, scope: &Scope) -> Result<HashMap<FactId, String>> {
         let ns = scope.namespace();
         let (snap, vis, facts) = tokio::try_join!(
             self.ledger_now(),
@@ -12946,7 +12951,7 @@ impl Store {
         ledger: &[RecordBatch],
         vis: &Vis,
         facts: &[RecordBatch],
-    ) -> HashMap<String, String> {
+    ) -> HashMap<FactId, String> {
         let mut actor_of: HashMap<String, String> = HashMap::new();
         for b in ledger.iter() {
             let (commit, actor, sc) = (
@@ -12962,7 +12967,7 @@ impl Store {
         }
         let mut out = HashMap::new();
         for b in facts.iter() {
-            let (commit, id) = (strings(b, "commit_id"), strings(b, "fact_id"));
+            let (commit, id) = (strings(b, "commit_id"), fact_ids(b, "fact_id"));
             for i in 0..b.num_rows() {
                 if vis.committed.contains(&commit[i])
                     && let Some(a) = actor_of.get(&commit[i])
@@ -13792,7 +13797,7 @@ impl Store {
         &self,
         scope: &Scope,
         actor: &str,
-        fact_id: Option<&str>,
+        fact_id: Option<&FactId>,
         actor_prefix: Option<&str>,
     ) -> Result<usize> {
         let _losing = Losing::of(scope.namespace());
@@ -13825,7 +13830,7 @@ impl Store {
                 .count()
         };
         let n_before = gone(&before);
-        let ids: Vec<&str> = fact_id.into_iter().collect();
+        let ids: Vec<&FactId> = fact_id.into_iter().collect();
         self.retract_writes(scope, actor, &ids, actor_prefix)
             .await?;
         let after = self.visibility(scope, MAIN).await?;
@@ -13839,23 +13844,23 @@ impl Store {
         &self,
         scope: &Scope,
         actor: &str,
-        fact_ids: &[String],
+        fact_ids: &[FactId],
     ) -> Result<FactsRetracted> {
         let _losing = Losing::of(scope.namespace());
         self.ensure_scope(scope).await?;
         let ns = scope.namespace();
         let vis = self.visibility(scope, MAIN).await?;
-        let mut asked: Vec<&str> = fact_ids.iter().map(String::as_str).collect();
+        let mut asked: Vec<&FactId> = fact_ids.iter().collect();
         asked.sort();
         asked.dedup();
         let facts = self.rows(&ns, FACTS).await?;
-        let mut on_main: HashSet<String> = HashSet::new();
+        let mut on_main: HashSet<FactId> = HashSet::new();
         for (c, f) in facts
             .rows
             .iter()
             .flat_map(|b| decode_facts(b, "source_episodes"))
         {
-            if vis.committed.contains(&c) && asked.binary_search(&f.fact_id.as_str()).is_ok() {
+            if vis.committed.contains(&c) && asked.binary_search(&&f.fact_id).is_ok() {
                 on_main.insert(f.fact_id);
             }
         }
@@ -13868,10 +13873,10 @@ impl Store {
             } else {
                 &mut done.unknown
             };
-            list.push(id.to_string());
+            list.push(id.clone());
         }
         if !done.retracted.is_empty() {
-            let ids: Vec<&str> = done.retracted.iter().map(String::as_str).collect();
+            let ids: Vec<&FactId> = done.retracted.iter().collect();
             self.retract_writes(scope, actor, &ids, None).await?;
             self.visibility(scope, MAIN).await?;
         }
@@ -13891,7 +13896,7 @@ impl Store {
         // Read fresh, the facts and what is committed: a lens's write just before its team's purge goes too.
         self.invalidate(&ns, FACTS);
         let vis = self.fresh_visibility(scope, MAIN).await?;
-        let mut ids: Vec<String> = self
+        let mut ids: Vec<FactId> = self
             .rows(&ns, FACTS)
             .await?
             .rows
@@ -13909,7 +13914,7 @@ impl Store {
         if ids.is_empty() {
             return Ok(0);
         }
-        let refs: Vec<&str> = ids.iter().map(String::as_str).collect();
+        let refs: Vec<&FactId> = ids.iter().collect();
         self.retract_writes(scope, actor, &refs, None).await?;
         self.visibility(scope, MAIN).await?;
         Ok(ids.len())
@@ -13924,7 +13929,7 @@ impl Store {
         &self,
         scope: &Scope,
         user: &str,
-        fact_id: &str,
+        fact_id: &FactId,
         quote: Option<&str>,
     ) -> Result<()> {
         let _losing = Losing::of(scope.namespace());
@@ -13943,10 +13948,7 @@ impl Store {
                         "commit_id",
                         Arc::new(StringArray::from(vec![commit_id.as_str()])) as ArrayRef,
                     ),
-                    (
-                        "fact_id",
-                        Arc::new(StringArray::from(vec![fact_id])) as ArrayRef,
-                    ),
+                    ("fact_id", fact_id_array([fact_id])),
                     ("quote", Arc::new(StringArray::from(vec![q])) as ArrayRef),
                     ("recorded_at", ts(std::iter::once(Some(now)))),
                 ],
@@ -13970,7 +13972,7 @@ impl Store {
                 ("recorded_at", ts(std::iter::once(Some(now)))),
                 (
                     "fact_id",
-                    Arc::new(StringArray::from(vec![Some(fact_id)])) as ArrayRef,
+                    Arc::new(StringArray::from(vec![Some(&*fact_id.text())])) as ArrayRef,
                 ),
                 ("actor_prefix", none()),
             ],
@@ -13993,14 +13995,15 @@ impl Store {
         &self,
         scope: &Scope,
         actor: &str,
-        fact_ids: &[&str],
+        fact_ids: &[&FactId],
         actor_prefix: Option<&str>,
     ) -> Result<()> {
         let ns = scope.namespace();
         let commit_id = uuid::Uuid::new_v4().to_string();
         let table = self.write_target(&ns, RETRACTIONS).await?;
+        let texts: Vec<_> = fact_ids.iter().map(|f| f.text()).collect();
         let mut rows: Vec<(Option<&str>, Option<&str>)> =
-            fact_ids.iter().map(|f| (Some(*f), None)).collect();
+            texts.iter().map(|f| (Some(&**f), None)).collect();
         if let Some(p) = actor_prefix {
             rows.push((None, Some(p)));
         }
@@ -14091,7 +14094,7 @@ impl Store {
         let mut named = false;
         for (commit, f) in &old {
             let mut g = f.clone();
-            g.fact_id = uuid::Uuid::new_v4().to_string();
+            g.fact_id = FactId::new_random();
             if g.entity == from {
                 g.entity = into.into();
                 if g.predicate == query::schema::NAME {
@@ -14167,7 +14170,7 @@ impl Store {
             self.commit_full(scope, MAIN, actor, &[], &[], &[], &closures, None)
                 .await?;
         }
-        let gone: Vec<&str> = old.iter().map(|(_, f)| f.fact_id.as_str()).collect();
+        let gone: Vec<&FactId> = old.iter().map(|(_, f)| &f.fact_id).collect();
         self.retract_writes(scope, actor, &gone, None).await?;
         self.visibility(scope, MAIN).await?;
         Ok(old.len())
@@ -14259,7 +14262,7 @@ impl Store {
             .buffer_unordered(64)
             .collect()
             .await;
-        let found: Vec<(String, String)> = todo
+        let found: Vec<(FactId, String)> = todo
             .iter()
             .filter_map(|f| {
                 let text = format!("{} {}", f.entity, f.value);
@@ -14273,7 +14276,7 @@ impl Store {
         for chunk in found.chunks(20_000) {
             let id = uuid::Uuid::new_v4().to_string();
             let table = self.write_target(&ns, QUOTES).await?;
-            let col = |g: fn(&(String, String)) -> &str| -> ArrayRef {
+            let col = |g: fn(&(FactId, String)) -> &str| -> ArrayRef {
                 Arc::new(StringArray::from_iter_values(chunk.iter().map(g)))
             };
             let columns = vec![
@@ -14284,7 +14287,7 @@ impl Store {
                         chunk.len(),
                     ))) as ArrayRef,
                 ),
-                ("fact_id", col(|r| &r.0)),
+                ("fact_id", fact_id_array(chunk.iter().map(|r| &r.0))),
                 ("quote", col(|r| &r.1)),
                 (
                     "recorded_at",
@@ -14676,12 +14679,12 @@ impl Store {
 fn closures_of(
     rows: &[RecordBatch],
     committed: &impl shared::Holds,
-) -> HashMap<String, Vec<(i64, String)>> {
-    let mut ends: HashMap<String, Vec<(i64, i64, String)>> = HashMap::new();
+) -> HashMap<FactId, Vec<(i64, String)>> {
+    let mut ends: HashMap<FactId, Vec<(i64, i64, String)>> = HashMap::new();
     for b in rows {
         let (commit, fid, episode) = (
             strings(b, "commit_id"),
-            strings(b, "fact_id"),
+            fact_ids(b, "fact_id"),
             strings(b, "episode_id"),
         );
         let (end, at) = (timestamps(b, "valid_to"), timestamps(b, "recorded_at"));
@@ -14769,7 +14772,7 @@ pub async fn smoke(store: &Store, scope: &Scope) -> Result<String> {
         .await?;
 
     let ids =
-        |facts: Vec<Fact>| -> HashSet<String> { facts.into_iter().map(|f| f.fact_id).collect() };
+        |facts: Vec<Fact>| -> HashSet<FactId> { facts.into_iter().map(|f| f.fact_id).collect() };
     let alice = Principal::new("alice", &[]);
     let alice_sales = Principal::new("alice", &["sales"]);
     let bob = Principal::new("bob", &["eng"]);
@@ -14972,12 +14975,12 @@ fn withdraws(prefix: &str, actor: &str) -> bool {
 fn retracted_writes(
     retractions: &[RecordBatch],
     committed: &dyn Fn(&str) -> bool,
-) -> (HashSet<String>, Vec<(String, String)>) {
+) -> (HashSet<FactId>, Vec<(String, String)>) {
     let (mut facts, mut withdrawn) = (HashSet::new(), vec![]);
     for b in retractions {
         let commit = strings(b, "commit_id");
         let (fact, prefix) = (
-            optional_strings(b, "fact_id"),
+            optional_fact_ids(b, "fact_id"),
             optional_strings(b, "actor_prefix"),
         );
         for i in 0..b.num_rows() {
@@ -16756,15 +16759,15 @@ pub const FORGET_ACTOR: &str = "forget:";
 /// (`offboard`).
 pub const FORGOTTEN_SENTENCE: &str = "sentence:";
 
-/// The key `user`'s forgetting of `sentence` is recorded under ([`FORGOTTEN_SENTENCE`]).
-pub fn sentence_key(user: &str, sentence: &str) -> String {
+/// The key `user`'s forgetting of `sentence` is recorded under ([`FORGOTTEN_SENTENCE`]), where a fact's id would be.
+pub fn sentence_key(user: &str, sentence: &str) -> FactId {
     use sha2::Digest as _;
     let h = sha2::Sha256::digest(forgettable(sentence).as_bytes());
     let hash: String = h[..8].iter().map(|b| format!("{b:02x}")).collect();
-    format!(
+    FactId::from(format!(
         "{FORGOTTEN_SENTENCE}{hash}:{}",
         auth::acl::norm_id(user.trim())
-    )
+    ))
 }
 
 /// Who forgot the sentence a [`sentence_key`] records, as the ACL names them, if `key` is one.
@@ -17197,6 +17200,35 @@ pub fn strings(b: &RecordBatch, col: &str) -> Vec<String> {
     (0..a.len()).map(|i| a.value(i).to_string()).collect()
 }
 
+/// Every row of fact id column `col` of `b` ([`strings`]), each read straight into a [`FactId`].
+pub fn fact_ids(b: &RecordBatch, col: &str) -> Vec<FactId> {
+    let a = text(b, col).expect(col);
+    (0..a.len()).map(|i| FactId::from(a.value(i))).collect()
+}
+
+/// A fact id column as written to a table or the index: each id's text ([`FactId::text`]), byte for byte what a
+/// `String` id wrote.
+pub fn fact_id_array<'a>(ids: impl IntoIterator<Item = &'a FactId>) -> ArrayRef {
+    let mut b = arrow_array::builder::StringBuilder::new();
+    for id in ids {
+        b.append_value(&*id.text());
+    }
+    Arc::new(b.finish())
+}
+
+/// [`fact_ids`] of a column that may be missing or hold nulls ([`optional_strings`]).
+pub fn optional_fact_ids(b: &RecordBatch, col: &str) -> Vec<Option<FactId>> {
+    match b.column_by_name(col) {
+        None => vec![None; b.num_rows()],
+        Some(a) => {
+            let a = Text::of(a.as_ref()).expect(col);
+            (0..a.len())
+                .map(|i| (!a.is_null(i)).then(|| FactId::from(a.value(i))))
+                .collect()
+        }
+    }
+}
+
 /// The commit, episode and extractor of a batch of cached extraction records, read in place (coded or not:
 /// [`coded`]). The cache holds a file of them as one batch (1.2M rows on a large org), so copying each row's text
 /// out ([`strings`]) held some 300 MB at once on every read of who read what; a reader copies only what it keeps.
@@ -17309,7 +17341,8 @@ pub fn decode_facts(b: &RecordBatch, sources: &str) -> Vec<(String, Fact)> {
     let s = |n: &str| strings(b, n);
     let (commit, fid, ent, pred, val, src) = (
         s("commit_id"),
-        s("fact_id"),
+        // Read straight into ids: a UUID's text is never copied out.
+        string_column(b, "fact_id"),
         s("entity"),
         s("predicate"),
         s("value"),
@@ -17354,7 +17387,7 @@ pub fn decode_facts(b: &RecordBatch, sources: &str) -> Vec<(String, Fact)> {
             (
                 commit[i].clone(),
                 Fact {
-                    fact_id: fid[i].clone(),
+                    fact_id: FactId::from(fid.value(i)),
                     entity: one.get(&ent[i]),
                     predicate: one.get(&pred[i]),
                     value: val[i].clone(),
@@ -17544,6 +17577,26 @@ pub fn split_list(s: &str) -> Vec<String> {
         .filter(|x| !x.is_empty())
         .map(String::from)
         .collect()
+}
+
+/// A stored comma-separated list of fact ids, as [`split_list`] reads one.
+pub fn split_fact_ids(s: &str) -> Vec<FactId> {
+    s.split(',')
+        .filter(|x| !x.is_empty())
+        .map(FactId::from)
+        .collect()
+}
+
+/// Fact ids as a stored comma-separated list: what [`split_fact_ids`] reads back.
+pub fn join_fact_ids(ids: &[FactId]) -> String {
+    let mut out = String::with_capacity(ids.len() * 37);
+    for (i, id) in ids.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push_str(&id.text());
+    }
+    out
 }
 
 pub fn now_micros() -> i64 {

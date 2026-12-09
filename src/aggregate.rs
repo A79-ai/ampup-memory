@@ -43,8 +43,8 @@ use crate::extract::goals::{Contract, SCHEMA};
 use crate::query::schema::Aggregates;
 use crate::query::schema::Card;
 use crate::{
-    AGG_REQUESTS, AGGREGATES, EPISODES, Fact, Ledger, MAIN, OnConflict, Principal, Scope, Session,
-    Store, Vis, append, now_micros, optional_strings, split_list, strings, timestamps, ts,
+    AGG_REQUESTS, AGGREGATES, EPISODES, Fact, FactId, Ledger, MAIN, OnConflict, Principal, Scope,
+    Session, Store, Vis, append, now_micros, optional_strings, split_list, strings, timestamps, ts,
 };
 
 /// Bumped when the summariser's prompt changes meaning: part of every aggregator's name.
@@ -589,7 +589,7 @@ fn flags(
     schema: Option<&crate::query::schema::Schema>,
     catalogs: &[crate::query::schema::Schema],
     now: i64,
-) -> BTreeMap<String, String> {
+) -> BTreeMap<FactId, String> {
     let mut out = BTreeMap::new();
     let mut newest: HashMap<(String, String), &Fact> = HashMap::new();
     for f in facts {
@@ -666,7 +666,7 @@ async fn summarise(
     audience: &str,
     eps: &[&Ep],
     facts: &[Fact],
-    flagged: &BTreeMap<String, String>,
+    flagged: &BTreeMap<FactId, String>,
     now: i64,
 ) -> Result<Vec<Row>> {
     // Named by the version of the schema whose `extract` section it summarises.
@@ -693,7 +693,15 @@ async fn summarise(
         };
     let mut rows: Vec<Row> = flagged
         .iter()
-        .map(|(fid, why)| row("flag", fid.clone(), why.clone(), None, vec![fid.clone()]))
+        .map(|(fid, why)| {
+            row(
+                "flag",
+                fid.to_string(),
+                why.clone(),
+                None,
+                vec![fid.to_string()],
+            )
+        })
         .collect();
     let by_id: HashMap<&str, &Ep> = eps.iter().map(|e| (e.id.as_str(), *e)).collect();
     let mut ordered: Vec<&Fact> = facts.iter().collect();
@@ -764,14 +772,14 @@ async fn summarise(
     };
     let v: Value =
         serde_json::from_str(&reply[s..=e]).context("the summariser's reply doesn't parse")?;
-    let known: HashSet<&str> = facts.iter().map(|f| f.fact_id.as_str()).collect();
+    let known: HashSet<&FactId> = facts.iter().map(|f| &f.fact_id).collect();
     let cites = |x: &Value| -> Vec<String> {
         x["cites"]
             .as_array()
             .into_iter()
             .flatten()
             .filter_map(|c| c.as_str())
-            .filter(|c| known.contains(c))
+            .filter(|c| known.contains(&FactId::from(*c)))
             .map(String::from)
             .collect()
     };
@@ -939,7 +947,7 @@ async fn summarise_scope(
         .filter_map(|t| crate::episode_types::catalog(*t).ok())
         .collect();
     let now = now_micros();
-    let fact_ids: HashSet<&str> = view.facts.iter().map(|f| f.fact_id.as_str()).collect();
+    let fact_ids: HashSet<&FactId> = view.facts.iter().map(|f| &f.fact_id).collect();
     for g in &goals {
         let a = g.aggregates.as_ref().expect("filtered");
         // The episodes it reads, by the subjects they are about.
@@ -1006,7 +1014,7 @@ async fn summarise_scope(
                     || prev.is_some_and(|(_, r)| {
                         r.iter()
                             .flat_map(|x| &x.cites)
-                            .any(|c| !fact_ids.contains(c.as_str()))
+                            .any(|c| !fact_ids.contains(&FactId::from(c)))
                     });
                 if new.is_empty() && !lost && when != When::All {
                     continue;

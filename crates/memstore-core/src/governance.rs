@@ -171,11 +171,11 @@ pub struct Approval {
     /// When the approval ends (µs); None for an approval recorded before expiries were.
     pub expires_at: Option<i64>,
     /// The fact versions it published.
-    pub added: Vec<String>,
+    pub added: Vec<FactId>,
     /// A fact it kept as it was (a conflict settled for the older side).
-    pub kept: Option<String>,
+    pub kept: Option<FactId>,
     /// The facts it ended.
-    pub ended: Vec<String>,
+    pub ended: Vec<FactId>,
 }
 
 /// What waits for review, as one reader may see it ([`Store::proposals_waiting`]).
@@ -306,10 +306,10 @@ enum Event {
     /// An org admin stated facts on main where no owner reviews them ([`Store::record_stated`]): fact ids only.
     Stated {
         user: String,
-        added: Vec<String>,
+        added: Vec<FactId>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        kept: Option<String>,
-        ended: Vec<String>,
+        kept: Option<FactId>,
+        ended: Vec<FactId>,
         expires_at: Option<i64>,
     },
     /// A decisions model's decision, in an org that has them decide ([`Store::auto_review`]): it stands in for the
@@ -1507,7 +1507,8 @@ impl Store {
             decoded
                 .iter()
                 .filter(|(c, _)| commits.contains(c))
-                .map(|(_, f)| f.fact_id.clone()),
+                // Matched against each row's id read in place ([`select_facts`]), with the other names it holds.
+                .map(|(_, f)| f.fact_id.to_string()),
         );
         let reached: HashSet<&str> = retired.iter().chain(&widened).map(String::as_str).collect();
         decoded.extend(select_facts(&fact_rows, |c, id, names, sources| {
@@ -1524,7 +1525,7 @@ impl Store {
                 started.elapsed().as_millis()
             );
         }
-        let mut facts: HashMap<String, Vec<Fact>> = HashMap::new();
+        let mut facts: HashMap<FactId, Vec<Fact>> = HashMap::new();
         for (_, f) in &decoded {
             facts.entry(f.fact_id.clone()).or_default().push(f.clone());
         }
@@ -1567,7 +1568,7 @@ impl Store {
         let entity_owner = |id: &str| state.owners.get(id).map(|o| o.user.clone());
         let fact_owners = |id: &str| -> BTreeSet<String> {
             facts
-                .get(id)
+                .get(&FactId::from(id))
                 .into_iter()
                 .flatten()
                 .flat_map(&required_for)
@@ -1624,11 +1625,11 @@ impl Store {
                 citing.entry(e.as_str()).or_default().push(f);
             }
         }
-        let mut ended: HashMap<String, Vec<String>> = HashMap::new();
+        let mut ended: HashMap<String, Vec<FactId>> = HashMap::new();
         for cb in closure_rows.iter() {
             let (commit, fid, ep) = (
                 strings(cb, "commit_id"),
-                strings(cb, "fact_id"),
+                fact_ids(cb, "fact_id"),
                 strings(cb, "episode_id"),
             );
             for k in 0..cb.num_rows() {
@@ -1726,7 +1727,7 @@ impl Store {
                                 && !private_end
                             {
                                 let versions = facts
-                                    .get(&fid)
+                                    .get(&FactId::from(&fid))
                                     .ok_or_else(|| anyhow::anyhow!("unknown changed fact {fid}"))?;
                                 owners.extend(versions.iter().flat_map(&required_for));
                                 if !owners.is_empty() {
@@ -1871,7 +1872,7 @@ impl Store {
                                 for cb in closure_rows.iter() {
                                     let (commit, fid, ep) = (
                                         strings(cb, "commit_id"),
-                                        strings(cb, "fact_id"),
+                                        fact_ids(cb, "fact_id"),
                                         strings(cb, "episode_id"),
                                     );
                                     for k in 0..cb.num_rows() {
@@ -2452,11 +2453,11 @@ impl Store {
             .unwrap_or(i64::MIN);
         // The closures main had at the base, newest recorded first. One committed later, even with an earlier
         // end, wasn't there when the owners reviewed.
-        let mut closed: HashMap<String, Vec<(i64, i64, String)>> = HashMap::new();
+        let mut closed: HashMap<FactId, Vec<(i64, i64, String)>> = HashMap::new();
         for b in closure_rows.iter() {
             let (commit, fid, ep) = (
                 strings(b, "commit_id"),
-                strings(b, "fact_id"),
+                fact_ids(b, "fact_id"),
                 strings(b, "episode_id"),
             );
             let (end, recorded) = (timestamps(b, "valid_to"), timestamps(b, "recorded_at"));
@@ -3081,15 +3082,15 @@ impl Store {
         &self,
         scope: &Scope,
         who: &Principal,
-        added: &[String],
-        kept: Option<&str>,
-        ended: &[String],
+        added: &[FactId],
+        kept: Option<&FactId>,
+        ended: &[FactId],
         expires_at: i64,
     ) -> Result<()> {
         let event = Event::Stated {
             user: auth::norm_id(who.user()),
             added: added.to_vec(),
-            kept: kept.map(str::to_string),
+            kept: kept.cloned(),
             ended: ended.to_vec(),
             expires_at: Some(expires_at),
         };
@@ -3217,13 +3218,13 @@ impl Store {
             )
             .await;
         // Main's ends, by fact.
-        let mut ended: HashSet<String> = HashSet::new();
+        let mut ended: HashSet<FactId> = HashSet::new();
         let mut branch_ends: Vec<Closure> = Vec::new();
         let mut closure_commits: HashSet<String> = HashSet::new();
         for b in self.governance_rows(scope, CLOSURES).await?.iter() {
             let (commit, fid, ep) = (
                 strings(b, "commit_id"),
-                strings(b, "fact_id"),
+                fact_ids(b, "fact_id"),
                 strings(b, "episode_id"),
             );
             let end = timestamps(b, "valid_to");
@@ -3306,12 +3307,12 @@ impl Store {
                 facts.retain(|f| key(f) != *k);
             }
         }
-        let current_ids: HashSet<&str> = current.iter().map(|f| f.fact_id.as_str()).collect();
-        let kept: HashSet<String> = facts.iter().map(|f| f.fact_id.clone()).collect();
+        let current_ids: HashSet<&FactId> = current.iter().map(|f| &f.fact_id).collect();
+        let kept: HashSet<FactId> = facts.iter().map(|f| f.fact_id.clone()).collect();
         ends.extend(
             branch_ends
                 .into_iter()
-                .filter(|c| current_ids.contains(c.fact_id.as_str()) || kept.contains(&c.fact_id)),
+                .filter(|c| current_ids.contains(&c.fact_id) || kept.contains(&c.fact_id)),
         );
         if facts.is_empty() && ends.is_empty() {
             return Ok(None);
@@ -3350,12 +3351,12 @@ impl Store {
             .collect();
         // What the branch holds of its own must be what this staging writes, or nothing yet: anything else on it
         // is not proposed as extraction's.
-        let on_branch: BTreeSet<&str> = decoded
+        let on_branch: BTreeSet<&FactId> = decoded
             .iter()
             .filter(|(c, _)| written.contains(&**c))
-            .map(|(_, f)| f.fact_id.as_str())
+            .map(|(_, f)| &f.fact_id)
             .collect();
-        let wanted: BTreeSet<&str> = facts.iter().map(|f| f.fact_id.as_str()).collect();
+        let wanted: BTreeSet<&FactId> = facts.iter().map(|f| &f.fact_id).collect();
         let wrote = !on_branch.is_empty() || closure_commits.iter().any(|c| written.contains(c));
         if !wrote {
             self.commit_full(scope, &branch, &actor, &records, &facts, &[], &ends, None)
@@ -3381,10 +3382,10 @@ impl Store {
         &self,
         scope: &Scope,
         own: &HashSet<String>,
-        kept: &HashSet<String>,
-        current: &HashSet<&str>,
+        kept: &HashSet<FactId>,
+        current: &HashSet<&FactId>,
     ) -> Result<Vec<Episode>> {
-        let read = |f: &str| kept.contains(f) || current.contains(f);
+        let read = |f: &FactId| kept.contains(f) || current.contains(f);
         let mut found: HashMap<String, Episode> = HashMap::new();
         for b in self.governance_rows(scope, EPISODES).await?.iter() {
             let (commit, id, source, acl) = (
@@ -3407,7 +3408,8 @@ impl Store {
                 else {
                     continue;
                 };
-                if !(kept.contains(x) || kept.contains(y)) || !read(x) || !read(y) {
+                let (x, y) = (FactId::from(x), FactId::from(y));
+                if !(kept.contains(&x) || kept.contains(&y)) || !read(&x) || !read(&y) {
                     continue;
                 }
                 found.entry(id[i].clone()).or_insert_with(|| Episode {
@@ -3789,9 +3791,9 @@ impl Store {
                 &self.governance_rows(scope, FACTS).await?,
             )
             .await;
-        let mut versions: HashMap<&str, Vec<&Fact>> = HashMap::new();
+        let mut versions: HashMap<&FactId, Vec<&Fact>> = HashMap::new();
         for f in decoded.iter().map(|(_, f)| &**f).chain(facts) {
-            versions.entry(f.fact_id.as_str()).or_default().push(f);
+            versions.entry(&f.fact_id).or_default().push(f);
         }
         // The episodes one person alone reads: what only they read needs no owner ([`private_episodes`]).
         let episode_rows = self.governance_rows(scope, EPISODES).await?;
@@ -3805,7 +3807,7 @@ impl Store {
                 .map(|(_, f)| &**f)
                 .chain(facts),
         );
-        let protected = |id: &str| {
+        let protected = |id: &FactId| {
             versions.get(id).is_some_and(|vs| {
                 vs.iter()
                     .any(|f| !required_for(&state, &private, &evidence, f).is_empty())
@@ -3833,11 +3835,12 @@ impl Store {
             !staged.is_empty() || !staged_ends.is_empty(),
             "owner approval required, though no fact of this extraction is protected"
         );
-        let held_facts: HashSet<&str> = staged.iter().map(|f| f.fact_id.as_str()).collect();
+        let held_facts: HashSet<&FactId> = staged.iter().map(|f| &f.fact_id).collect();
         let (staged_records, landed_records): (Vec<Episode>, Vec<Episode>) =
             records.iter().cloned().partition(|r| {
-                crate::conflicts::record_of(r)
-                    .is_some_and(|(a, b)| held_facts.contains(a) || held_facts.contains(b))
+                crate::conflicts::record_of(r).is_some_and(|(a, b)| {
+                    held_facts.contains(&FactId::from(a)) || held_facts.contains(&FactId::from(b))
+                })
             });
         // Named for what it holds (the episodes, and the facts and closures read from them), so a retry of this
         // write finds it again, and a later read of the same episodes that says something else gets its own.
@@ -4234,12 +4237,8 @@ fn approvals_in(ledger: &Ledger, state: &State) -> Result<Vec<Approval>> {
         let (Some(&at), true, false) = (at, published, rejected) else {
             continue;
         };
-        let id_of = |c: &serde_json::Value| {
-            c["id"]
-                .as_str()
-                .or(c["fact_id"].as_str())
-                .map(str::to_string)
-        };
+        let id_of =
+            |c: &serde_json::Value| c["id"].as_str().or(c["fact_id"].as_str()).map(FactId::from);
         let mut added = vec![];
         let mut ended = vec![];
         for c in &p.changes {
@@ -4275,7 +4274,7 @@ fn approvals_in(ledger: &Ledger, state: &State) -> Result<Vec<Approval>> {
 /// its `expires_at`, or [`DEFAULT_APPROVAL_DAYS`] after it for a decision recorded before approvals expired).
 /// Read from the governance rows and main's ledger alone, for [`crate::Vis`]: while its window holds, a read of
 /// a one-valued attribute serves the approved fact over a newer statement no one approved.
-pub fn approved_facts(rows: &[RecordBatch], ledger: &Ledger) -> HashMap<String, (i64, i64)> {
+pub fn approved_facts(rows: &[RecordBatch], ledger: &Ledger) -> HashMap<FactId, (i64, i64)> {
     let approvals = match fold(rows, ledger).and_then(|state| approvals_in(ledger, &state)) {
         Ok(a) => a,
         Err(e) => {
@@ -4288,8 +4287,8 @@ pub fn approved_facts(rows: &[RecordBatch], ledger: &Ledger) -> HashMap<String, 
         let until = a
             .expires_at
             .unwrap_or(a.at.saturating_add(DEFAULT_APPROVAL_DAYS * 86_400_000_000));
-        for id in a.added.iter().chain(&a.kept) {
-            out.insert(id.clone(), (a.at, until));
+        for id in a.added.into_iter().chain(a.kept) {
+            out.insert(id, (a.at, until));
         }
     }
     out

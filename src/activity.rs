@@ -78,7 +78,7 @@ pub(crate) fn view(
         answers: usize,
         helpful: usize,
         not_helpful: usize,
-        facts: BTreeSet<String>,
+        facts: BTreeSet<crate::FactId>,
         episodes: BTreeSet<String>,
         advice: BTreeSet<String>,
         last: i64,

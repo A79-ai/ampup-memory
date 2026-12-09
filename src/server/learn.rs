@@ -41,7 +41,7 @@ use sha2::Digest;
 
 use super::{State, ToolError};
 use crate::search::{Col, Filter};
-use crate::{Episode, Principal, Scope, Session, Store};
+use crate::{Episode, FactId, Principal, Scope, Session, Store};
 
 /// Most items one request adds.
 const MAX_ITEMS: usize = 20;
@@ -645,16 +645,16 @@ pub(super) async fn status(
             .collect(),
     };
     // What each stated again that memory already held (reconcile's records), as the caller may read those facts.
-    let restated: BTreeMap<&str, Vec<String>> = seen
+    let restated: BTreeMap<&str, Vec<FactId>> = seen
         .iter()
         .map(|id| {
             (
                 id.as_str(),
-                vis.restated_by(id).into_iter().map(String::from).collect(),
+                vis.restated_by(id).into_iter().cloned().collect(),
             )
         })
         .collect();
-    let known_ids: Vec<String> = restated.values().flatten().cloned().collect();
+    let known_ids: Vec<String> = restated.values().flatten().map(String::from).collect();
     let known_facts = match known_ids.is_empty() {
         true => vec![],
         false => {

@@ -38,7 +38,7 @@ use chrono::Datelike;
 
 use crate::arrivals::{self, Arrivals, Ask, Clock};
 use crate::freshness::Mark;
-use crate::{Fact, Principal, Session, SharedStr, Store};
+use crate::{Fact, FactId, Principal, Session, SharedStr, Store};
 
 /// How long, in hours, a claim of absence nothing checks reads as current (`AMPUP_MEMORY_ABSENCE_HOURS=24`); `0`
 /// or `off` turns the whole check off.
@@ -728,7 +728,7 @@ pub async fn marks(
     facts: &[&Fact],
     at: i64,
     memo: &Checked,
-) -> HashMap<String, Mark> {
+) -> HashMap<FactId, Mark> {
     let mut out = HashMap::new();
     let Some(window) = window() else {
         return out;
@@ -737,7 +737,7 @@ pub async fn marks(
     let claims: Vec<&Fact> = facts
         .iter()
         .copied()
-        .filter(|f| f.valid_from <= at && once.insert(f.fact_id.as_str()) && candidate(f))
+        .filter(|f| f.valid_from <= at && once.insert(&f.fact_id) && candidate(f))
         .collect();
     if claims.is_empty() || sessions.is_empty() {
         return out;
@@ -865,7 +865,7 @@ pub async fn handed(
         .iter()
         .enumerate()
         .map(|(i, n)| Fact {
-            fact_id: format!("handed:{i}"),
+            fact_id: FactId::handed(i),
             value: n.text.to_string(),
             valid_from: n.at,
             source_episodes: n.notes.iter().map(SharedStr::from).collect(),

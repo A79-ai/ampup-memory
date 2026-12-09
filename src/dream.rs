@@ -129,8 +129,8 @@ use sha2::{Digest, Sha256};
 use crate::extract::{Extractor, audience, fence, squash, train_log};
 use crate::query::schema::{ALIAS, Card, NAME, ValueType};
 use crate::{
-    AclTarget, Closure, DREAM_SAME, EPISODES, Episode, FACTS, FORGOTTEN, Fact, MAIN, Principal,
-    Scope, SharedStr, Store, Vis, now_micros, optional_strings, strings, timestamps,
+    AclTarget, Closure, DREAM_SAME, EPISODES, Episode, FACTS, FORGOTTEN, Fact, FactId, MAIN,
+    Principal, Scope, SharedStr, Store, Vis, now_micros, optional_strings, strings, timestamps,
 };
 
 /// Bumped when a prompt or a rule changes meaning: part of the dreamer's id, so a new version weighs everything
@@ -800,10 +800,10 @@ impl View {
 }
 
 /// The facts a record rests on, by the key it is filed under.
-fn rests_on(key: &str) -> Vec<&str> {
-    fn pair(rest: &str) -> Vec<&str> {
+fn rests_on(key: &str) -> Vec<FactId> {
+    fn pair(rest: &str) -> Vec<FactId> {
         rest.split_once('/')
-            .map(|(a, b)| vec![a, b])
+            .map(|(a, b)| vec![FactId::from(a), FactId::from(b)])
             .unwrap_or_default()
     }
     if let Some(rest) = key.strip_prefix(ENDS) {
@@ -811,7 +811,7 @@ fn rests_on(key: &str) -> Vec<&str> {
     } else if let Some(rest) = key.strip_prefix(DREAM_SAME) {
         pair(rest)
     } else if let Some(id) = key.strip_prefix(ALIASES) {
-        vec![id]
+        vec![FactId::from(id)]
     } else {
         vec![]
     }
@@ -1370,11 +1370,11 @@ struct Writes<'a> {
     batched: HashMap<String, i64>,
     /// Facts ended, by this pass or by an earlier one whose record stands, in any audience: none is ended twice, nor
     /// ends another. And those this pass linked as a duplicate: each once a pass.
-    ended: HashSet<String>,
-    dups: HashSet<String>,
+    ended: HashSet<FactId>,
+    dups: HashSet<FactId>,
     /// The pairs of facts linked as one, by this pass or an earlier one whose record stands, both ways round: none
     /// linked twice, as another audience's link would.
-    pairs: HashSet<(String, String)>,
+    pairs: HashSet<(FactId, FactId)>,
     /// Facts ended per thing, by this pass and by earlier ones within [`ENDS_WINDOW`] whose records stand, against
     /// [`ENDS_PER_THING`].
     ends_of: HashMap<String, usize>,
@@ -2055,8 +2055,8 @@ fn prior(
     committed_at: &HashMap<&str, i64>,
     now: i64,
 ) -> (
-    HashSet<String>,
-    HashSet<(String, String)>,
+    HashSet<FactId>,
+    HashSet<(FactId, FactId)>,
     HashMap<String, usize>,
 ) {
     let stands = |id: &str| {
@@ -2075,10 +2075,11 @@ fn prior(
             continue;
         }
         if let Some((old, _)) = key.strip_prefix(ENDS).and_then(|r| r.split_once('/')) {
-            ended.insert(old.to_string());
+            ended.insert(FactId::from(old));
         } else if let Some((a, b)) = key.strip_prefix(DREAM_SAME).and_then(|r| r.split_once('/')) {
-            pairs.insert((a.to_string(), b.to_string()));
-            pairs.insert((b.to_string(), a.to_string()));
+            let (a, b) = (FactId::from(a), FactId::from(b));
+            pairs.insert((a.clone(), b.clone()));
+            pairs.insert((b, a));
         }
     }
     // When each ending was decided: its record's first commit.
@@ -2090,7 +2091,7 @@ fn prior(
         }
     }
     let since = now - ENDS_WINDOW.as_micros() as i64;
-    let mut recent: HashMap<&str, usize> = HashMap::new();
+    let mut recent: HashMap<FactId, usize> = HashMap::new();
     for (id, t) in decided {
         if t < since || !stands(id) {
             continue;
@@ -2101,7 +2102,7 @@ fn prior(
             .and_then(|(_, _, d)| d.as_deref()?.strip_prefix(ENDS)?.split_once('/'))
             .map(|(old, _)| old);
         if let Some(old) = old {
-            *recent.entry(old).or_default() += 1;
+            *recent.entry(FactId::from(old)).or_default() += 1;
         }
     }
     let mut ends_of: HashMap<String, usize> = HashMap::new();
@@ -2109,7 +2110,7 @@ fn prior(
         if recent.is_empty() {
             break;
         }
-        if let Some(n) = recent.remove(f.fact_id.as_str()) {
+        if let Some(n) = recent.remove(&f.fact_id) {
             *ends_of.entry(thing(&f.entity)).or_default() += n;
         }
     }
@@ -2201,10 +2202,10 @@ async fn run_inner(
     let committed_at: HashMap<&str, i64> =
         ledger.iter().map(|(c, _, _, t)| (c.as_str(), *t)).collect();
     // When each fact was committed (its newest commit). A fact committed after a part was last weighed is new to it.
-    let mut at: HashMap<&str, i64> = HashMap::new();
+    let mut at: HashMap<&FactId, i64> = HashMap::new();
     for (c, f) in &v.facts {
         let t = committed_at.get(&**c).copied().unwrap_or_default();
-        let e = at.entry(f.fact_id.as_str()).or_insert(t);
+        let e = at.entry(&f.fact_id).or_insert(t);
         *e = (*e).max(t);
     }
     // The newest commit this pass sees: what it weighs is recorded as weighed as of it.
@@ -2216,7 +2217,7 @@ async fn run_inner(
     // The facts recorded in conflict with another: the people's to settle. Only of an attribute that holds one
     // answer ([`crate::conflicts::one_value`]): a record of two values of one that holds several (two of a deal's
     // requirements, recorded before reconcile checked) is no dispute, and stops nothing being ended or merged.
-    let disputed: HashMap<&str, &Fact> = v
+    let disputed: HashMap<&FactId, &Fact> = v
         .facts
         .iter()
         .map(|(_, f)| &**f)
@@ -2224,7 +2225,7 @@ async fn run_inner(
             !v.vis.conflicts_of(&f.fact_id).is_empty()
                 && crate::conflicts::one_value(schema.as_deref(), f)
         })
-        .map(|f| (f.fact_id.as_str(), f))
+        .map(|f| (&f.fact_id, f))
         .collect();
 
     // The audiences, everyone first ([`rank`]): each with the open facts every holder of its entry may read, and the
@@ -2245,7 +2246,7 @@ async fn run_inner(
         .filter_map(|entry| {
             let who = audience(std::slice::from_ref(&entry)).pop()?;
             let mut open: Vec<&Fact> = vec![];
-            let mut newest: HashMap<(&str, &str), (bool, bool, i64, &str)> = HashMap::new();
+            let mut newest: HashMap<(&str, &str), (bool, bool, i64, &FactId)> = HashMap::new();
             for (c, f) in &v.facts {
                 if !v.vis.allows(c, f, &who, None) {
                     continue;
@@ -2260,10 +2261,8 @@ async fn run_inner(
                     *n = (*n).max(v.vis.rank(f, now));
                 }
             }
-            let current: HashSet<String> = newest
-                .values()
-                .map(|(_, _, _, id)| id.to_string())
-                .collect();
+            let current: HashSet<FactId> =
+                newest.values().map(|(_, _, _, id)| (*id).clone()).collect();
             Some((entry, who, open, current))
         })
         .collect();
@@ -2275,10 +2274,10 @@ async fn run_inner(
             .then(a.0.cmp(&b.0))
     });
     // What everyone may read: a narrower audience leaves a part of only these to everyone's pass.
-    let everyone: Option<HashSet<&str>> = audiences
+    let everyone: Option<HashSet<&FactId>> = audiences
         .iter()
         .find(|a| a.0 == "*")
-        .map(|a| a.2.iter().map(|f| f.fact_id.as_str()).collect());
+        .map(|a| a.2.iter().map(|f| &f.fact_id).collect());
     // An audience is weighed once this many of its own facts are new: the server's gate, else (a pass by hand) any.
     let min_new = gate.map(|g| g.facts).unwrap_or(1).max(1);
 
@@ -2287,9 +2286,9 @@ async fn run_inner(
     let gate_model = ending_check();
     // What each audience would weigh: its parts of things and its name clusters with a new fact, in calls.
     // The same facts are weighed once a pass: a wider audience's decision holds for the narrower one too.
-    let mut judged: HashSet<Vec<&str>> = HashSet::new();
+    let mut judged: HashSet<Vec<&FactId>> = HashSet::new();
     let mut named: HashSet<Vec<&str>> = HashSet::new();
-    let mut new_facts: HashSet<&str> = HashSet::new();
+    let mut new_facts: HashSet<&FactId> = HashSet::new();
     let mut plans = vec![];
     let mut held: Vec<&str> = vec![];
     for (entry, who, open, current) in &audiences {
@@ -2472,10 +2471,10 @@ async fn release(
     report: &mut Report,
 ) -> Result<bool> {
     const GONE: &str = "a fact it rests on is gone for its audience";
-    let by_id: HashMap<&str, (&str, &Fact)> = v
+    let by_id: HashMap<&FactId, (&str, &Fact)> = v
         .facts
         .iter()
-        .map(|(c, f)| (f.fact_id.as_str(), (&**c, &**f)))
+        .map(|(c, f)| (&f.fact_id, (&**c, &**f)))
         .collect();
     let mut gone: Vec<(&str, &str, &str)> = vec![];
     // The aliases that stand on their facts, with their readers: weighed against today's rules next.
@@ -2527,7 +2526,7 @@ async fn release(
         if !stands {
             gone.push((id, key, GONE));
         } else if key.starts_with(ALIASES)
-            && let Some((_, f)) = by_id.get(rests[0])
+            && let Some((_, f)) = by_id.get(&rests[0])
         {
             names.push((id, key, readers, f));
         }
@@ -2656,7 +2655,7 @@ fn refused_names<'a>(
 
 /// A shared audience as a pass weighs it: its ACL entry, a reader holding only that entry, the open facts that reader
 /// may read, and the ids of the newest value of each one-valued predicate it may read.
-type Readers<'a> = (String, Principal, Vec<&'a Fact>, HashSet<String>);
+type Readers<'a> = (String, Principal, Vec<&'a Fact>, HashSet<FactId>);
 
 /// What every step of one audience's weighing reads.
 struct Audience<'a> {
@@ -2670,18 +2669,18 @@ struct Audience<'a> {
     budget: &'a Budget,
     marks: &'a Marks,
     /// When each fact was committed.
-    at: &'a HashMap<&'a str, i64>,
+    at: &'a HashMap<&'a FactId, i64>,
     /// Every thing the scope holds facts about.
     ids: &'a HashSet<&'a str>,
     /// When the pass began: a fact dated after it ends nothing.
     now: i64,
     /// The facts recorded in conflict with another ([`crate::conflicts`]), by id.
-    disputed: &'a HashMap<&'a str, &'a Fact>,
+    disputed: &'a HashMap<&'a FactId, &'a Fact>,
     /// The decisions model that checks each ending, and how likely it must find one to let it apply ([`ending_check`]).
     gate: Option<&'a (crate::decide::Decider, f64)>,
     /// For an audience narrower than everyone, the facts everyone (`*`) may read: a part of only these is everyone's
     /// pass's to weigh ([`Audience::covered`]).
-    everyone: Option<&'a HashSet<&'a str>>,
+    everyone: Option<&'a HashSet<&'a FactId>>,
 }
 
 impl Audience<'_> {
@@ -2728,7 +2727,7 @@ impl Audience<'_> {
 
     /// Whether a fact was committed after `mark` (or there is none).
     fn newer(&self, f: &Fact, mark: Option<i64>) -> bool {
-        mark.is_none_or(|m| self.at.get(f.fact_id.as_str()).is_some_and(|t| *t > m))
+        mark.is_none_or(|m| self.at.get(&f.fact_id).is_some_and(|t| *t > m))
     }
 
     /// Whether everyone's pass weighed `parts`, holding `facts`, since the newest of them was committed, for an
@@ -2739,12 +2738,12 @@ impl Audience<'_> {
         let Some(everyone) = self.everyone else {
             return false;
         };
-        if !facts.iter().all(|f| everyone.contains(f.fact_id.as_str())) {
+        if !facts.iter().all(|f| everyone.contains(&f.fact_id)) {
             return false;
         }
         let newest = facts
             .iter()
-            .filter_map(|f| self.at.get(f.fact_id.as_str()))
+            .filter_map(|f| self.at.get(&f.fact_id))
             .max()
             .copied()
             .unwrap_or_default();
@@ -2830,12 +2829,12 @@ impl Audience<'_> {
     /// later restatement of one side is that side again, not a settlement).
     /// Only records between disputed facts count (`disputed`): one on an attribute that holds several stops nothing.
     fn settles(&self, old: &Fact, by: &Fact) -> bool {
-        if !self.disputed.contains_key(old.fact_id.as_str()) {
+        if !self.disputed.contains_key(&old.fact_id) {
             return true;
         }
         self.v.vis.conflicts_of(&old.fact_id).iter().all(|o| {
-            (*o != by.fact_id || !self.disputed.contains_key(by.fact_id.as_str()))
-                && self.disputed.get(o.as_str()).is_none_or(|o| {
+            (*o != by.fact_id || !self.disputed.contains_key(&by.fact_id))
+                && self.disputed.get(o).is_none_or(|o| {
                     by.valid_from > o.valid_from
                         && squash(&o.value) != squash(&by.value)
                         && !says_again(&o.value, &by.value)
@@ -2845,8 +2844,8 @@ impl Audience<'_> {
 
     /// Whether two facts were recorded in conflict ([`crate::conflicts`]): never linked as saying the same thing.
     fn disputes(&self, a: &Fact, b: &Fact) -> bool {
-        self.disputed.contains_key(a.fact_id.as_str())
-            && self.disputed.contains_key(b.fact_id.as_str())
+        self.disputed.contains_key(&a.fact_id)
+            && self.disputed.contains_key(&b.fact_id)
             && self.v.vis.conflicts_of(&a.fact_id).contains(&b.fact_id)
     }
 }
@@ -2915,7 +2914,7 @@ struct Unit<'a> {
     since: Option<i64>,
     /// Its facts new since then, and when the newest of them became true.
     new: usize,
-    new_ids: Vec<&'a str>,
+    new_ids: Vec<&'a FactId>,
     latest: i64,
 }
 
@@ -2962,10 +2961,10 @@ fn parts_of<'a>(key: &str, facts: &[&'a Fact]) -> Vec<(String, Vec<&'a Fact>)> {
 fn plan_sweep<'a>(
     cx: &Audience<'a>,
     shown: &[&'a Fact],
-    judged: &HashSet<Vec<&'a str>>,
+    judged: &HashSet<Vec<&'a FactId>>,
     ends_of: &HashMap<String, usize>,
-    mine: &mut HashSet<Vec<&'a str>>,
-    new_facts: &mut HashSet<&'a str>,
+    mine: &mut HashSet<Vec<&'a FactId>>,
+    new_facts: &mut HashSet<&'a FactId>,
 ) -> (Vec<Vec<Unit<'a>>>, usize, usize) {
     let mut things: BTreeMap<String, Vec<&'a Fact>> = BTreeMap::new();
     for f in shown {
@@ -3011,7 +3010,7 @@ fn plan_sweep<'a>(
             .filter(|u| u.iter().any(|i| !parts[*i].3.is_empty()))
             .map(|u| {
                 let mut fs: Vec<&'a Fact> = vec![];
-                let mut new: BTreeSet<&'a str> = BTreeSet::new();
+                let mut new: BTreeSet<&'a FactId> = BTreeSet::new();
                 let mut latest = i64::MIN;
                 for i in &u {
                     for f in &parts[*i].1 {
@@ -3021,7 +3020,7 @@ fn plan_sweep<'a>(
                     }
                     for f in &parts[*i].3 {
                         let f: &'a Fact = f;
-                        new.insert(f.fact_id.as_str());
+                        new.insert(&f.fact_id);
                         latest = latest.max(f.valid_from);
                     }
                 }
@@ -3059,7 +3058,7 @@ fn plan_sweep<'a>(
             fresh.truncate(PAGES_PER_THING);
         }
         for u in fresh {
-            let mut ids: Vec<&str> = u.facts.iter().map(|f| f.fact_id.as_str()).collect();
+            let mut ids: Vec<&FactId> = u.facts.iter().map(|f| &f.fact_id).collect();
             ids.sort();
             if judged.contains(&ids) || cx.covered(&u.facts, &u.parts) || !mine.insert(ids) {
                 continue;
@@ -3134,7 +3133,7 @@ async fn run_sweep<'a>(
         let mut data = about.clone();
         let mut handles: Vec<(usize, &'a Fact)> = vec![];
         // Two pages of one thing in a call overlap: their shared facts are shown once.
-        let mut once: HashSet<&str> = HashSet::new();
+        let mut once: HashSet<&FactId> = HashSet::new();
         for (t, u) in call.iter().enumerate() {
             data.push_str(&format!(
                 "\nT{} {}{}\n",
@@ -3143,7 +3142,7 @@ async fn run_sweep<'a>(
                 if u.page { " (some of its facts)" } else { "" }
             ));
             for f in &u.facts {
-                if !once.insert(f.fact_id.as_str()) {
+                if !once.insert(&f.fact_id) {
                     continue;
                 }
                 handles.push((t, f));
@@ -3344,7 +3343,7 @@ async fn run_sweep<'a>(
             // Linked before, for another audience or waiting for a person.
             if writes
                 .pairs
-                .contains(&(keep.fact_id.to_string(), dup.fact_id.to_string()))
+                .contains(&(keep.fact_id.clone(), dup.fact_id.clone()))
             {
                 report.refuse("same.linked", 1);
                 continue;
@@ -3352,10 +3351,10 @@ async fn run_sweep<'a>(
             writes.dups.insert(dup.fact_id.clone());
             writes
                 .pairs
-                .insert((keep.fact_id.to_string(), dup.fact_id.to_string()));
+                .insert((keep.fact_id.clone(), dup.fact_id.clone()));
             writes
                 .pairs
-                .insert((dup.fact_id.to_string(), keep.fact_id.to_string()));
+                .insert((dup.fact_id.clone(), keep.fact_id.clone()));
             let unsure = s["unsure"] == true;
             let body = json!({"dream": cx.reader, "kind": "same", "audience": cx.entry,
                               "keep": keep.fact_id, "dup": dup.fact_id, "at": now_micros()});
@@ -3432,7 +3431,7 @@ fn plan_names<'a>(
     open: &[&'a Fact],
     named: &HashSet<Vec<&'a str>>,
     mine: &mut HashSet<Vec<&'a str>>,
-    new_facts: &mut HashSet<&'a str>,
+    new_facts: &mut HashSet<&'a FactId>,
 ) -> Clusters<'a> {
     // Each entity's display name (its `_name`, else its id's words) and every name it already goes by.
     let mut display: HashMap<&str, String> = HashMap::new();
@@ -3573,7 +3572,7 @@ fn plan_names<'a>(
             continue;
         }
         for f in &n.new {
-            new_facts.insert(f.fact_id.as_str());
+            new_facts.insert(&f.fact_id);
         }
         clustered.extend(c.iter().copied());
         clusters.push(c);

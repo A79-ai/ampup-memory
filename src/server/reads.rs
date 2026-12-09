@@ -20,7 +20,9 @@ use super::{State, ToolError, cell, writer};
 use crate::people::directory::SignIn;
 use crate::query::schema::Schema;
 use crate::search::passages::{PassageFilter, PassageHit};
-use crate::{Episode, Fact, MAIN, PagePin, Principal, Scope, Session, Store, freshness, search};
+use crate::{
+    Episode, Fact, FactId, MAIN, PagePin, Principal, Scope, Session, Store, freshness, search,
+};
 
 /// The sessions a read route reads: the caller's scope's, then those of the scopes its `reads` setting adds.
 #[derive(Clone)]
@@ -48,9 +50,9 @@ struct Seen {
     items: usize,
     episodes: Vec<String>,
     /// The facts of the caller's own scope these reads served, for `crate::served_checks`.
-    facts: Vec<String>,
+    facts: Vec<FactId>,
     /// Every fact the reads served, with the episodes it came from, for `crate::fact_reuse`.
-    sources: Vec<(String, Vec<String>)>,
+    sources: Vec<(FactId, Vec<String>)>,
 }
 
 impl Deref for Reads {
@@ -85,7 +87,8 @@ pub(super) fn memory_report() -> String {
     let shared = |o: &Option<crate::SharedStr>| o.as_ref().map_or(0, |s| s.heap_share());
     let list = crate::fact_rows::list_share;
     let fact = |f: &Fact| {
-        [&f.fact_id, &f.value].into_iter().map(text).sum::<usize>()
+        text(&f.value)
+            + f.fact_id.heap_share()
             + f.entity.heap_share()
             + f.predicate.heap_share()
             + list(&f.source_episodes)
@@ -211,9 +214,9 @@ async fn kept_search(
 
 /// Items read across scopes, best first, and the scope each came from where it isn't the caller's own (by fact id
 /// for facts, by episode id for passages): an index into [`Reads::scope_at`].
-pub(super) struct Scoped<T> {
+pub(super) struct Scoped<T, K = String> {
     pub items: Vec<T>,
-    pub from: HashMap<String, usize>,
+    pub from: HashMap<K, usize>,
 }
 
 impl Reads {
@@ -340,12 +343,12 @@ impl Reads {
     }
 
     /// The facts of the caller's own scope the reads so far served (`crate::served_checks`).
-    pub fn served_facts(&self) -> Vec<String> {
+    pub fn served_facts(&self) -> Vec<FactId> {
         self.seen.lock().unwrap().facts.clone()
     }
 
     /// Every fact the reads so far served, with the episodes it came from (`crate::fact_reuse`).
-    pub fn served_sources(&self) -> Vec<(String, Vec<String>)> {
+    pub fn served_sources(&self) -> Vec<(FactId, Vec<String>)> {
         self.seen.lock().unwrap().sources.clone()
     }
 
@@ -401,7 +404,11 @@ impl Reads {
     }
 
     /// The scope an item of `from` (by its key) came from.
-    pub fn scope_of(&self, from: &HashMap<String, usize>, key: &str) -> &Scope {
+    pub fn scope_of<K, Q>(&self, from: &HashMap<K, usize>, key: &Q) -> &Scope
+    where
+        K: std::borrow::Borrow<Q> + std::hash::Hash + Eq,
+        Q: std::hash::Hash + Eq + ?Sized,
+    {
         self.scope_at(from.get(key).copied().unwrap_or(0))
     }
 
@@ -445,7 +452,7 @@ impl Reads {
         valid_at: Option<i64>,
         filter: Option<&search::Filter>,
         rank: search::Rank,
-    ) -> Result<Scoped<search::Hit>> {
+    ) -> Result<Scoped<search::Hit, FactId>> {
         let (hits, _) = self
             .search_why(store, who, query, k, valid_at, filter, rank, false)
             .await?;
@@ -466,7 +473,7 @@ impl Reads {
         filter: Option<&search::Filter>,
         rank: search::Rank,
         explain: bool,
-    ) -> Result<(Scoped<search::Hit>, Vec<(usize, search::Miss)>)> {
+    ) -> Result<(Scoped<search::Hit, FactId>, Vec<(usize, search::Miss)>)> {
         let one = move |s: &Session| {
             let who = self.reader(s, who);
             let s = s.clone();
@@ -525,9 +532,9 @@ impl Reads {
         let out = scoped(merged, k, |h| h.fact.fact_id.clone());
         self.note(out.items.len(), served_episodes(&out.items));
         if explain {
-            let kept: HashSet<&str> = out.items.iter().map(|h| h.fact.fact_id.as_str()).collect();
+            let kept: HashSet<&FactId> = out.items.iter().map(|h| &h.fact.fact_id).collect();
             for (i, mut h) in all {
-                if !kept.contains(h.fact.fact_id.as_str()) {
+                if !kept.contains(&h.fact.fact_id) {
                     h.group.clear();
                     let cut = search::Cut::Below;
                     missed.push((i, search::Miss { hit: h, cut }));
@@ -819,8 +826,8 @@ impl Reads {
         &self,
         store: &Store,
         who: &Principal,
-        facts: &[(String, Vec<String>)],
-    ) -> Result<HashMap<String, crate::feedback::Tally>> {
+        facts: &[(FactId, Vec<String>)],
+    ) -> Result<HashMap<FactId, crate::feedback::Tally>> {
         // These are the facts a read serves: noted for a check against what came of them (`crate::served_checks`),
         // which flags only those of the caller's own scope (feedback is per scope).
         {
@@ -838,16 +845,24 @@ impl Reads {
                 }
             }
         }
+        // Feedback names what it is on as text: a fact's id, or a skill's or advice's target.
+        let targets: Vec<(String, Vec<String>)> = facts
+            .iter()
+            .map(|(id, sources)| (id.to_string(), sources.clone()))
+            .collect();
         let own = self.own.scope();
         let c = crate::served_checks::counts_flags(store, own).await;
-        let mut out = crate::feedback::tallies(store, own, who, facts, c).await?;
+        let mut out = crate::feedback::tallies(store, own, who, &targets, c).await?;
         for s in &self.also {
             let c = crate::served_checks::counts_flags(store, s.scope()).await;
-            for (id, t) in crate::feedback::tallies(store, s.scope(), who, facts, c).await? {
+            for (id, t) in crate::feedback::tallies(store, s.scope(), who, &targets, c).await? {
                 out.entry(id).or_insert(t);
             }
         }
-        Ok(out)
+        Ok(out
+            .into_iter()
+            .map(|(id, t)| (FactId::from(id), t))
+            .collect())
     }
 
     /// What has gone stale or overdue among `facts` (`crate::freshness`), and what the claims of absence among
@@ -864,7 +879,7 @@ impl Reads {
         facts: &[&Fact],
         valid_at: Option<i64>,
         whole: bool,
-    ) -> Result<HashMap<String, freshness::Mark>> {
+    ) -> Result<HashMap<FactId, freshness::Mark>> {
         let mut marks = self.fresh(store, who, facts, valid_at, whole).await?;
         crate::phases::mark("freshness done");
         marks.extend(self.absence(store, who, facts, valid_at).await);
@@ -879,7 +894,7 @@ impl Reads {
         who: &Principal,
         facts: &[&Fact],
         valid_at: Option<i64>,
-    ) -> HashMap<String, freshness::Mark> {
+    ) -> HashMap<FactId, freshness::Mark> {
         let at = valid_at
             .filter(|&t| t < i64::MAX)
             .unwrap_or_else(|| self.now());
@@ -895,7 +910,7 @@ impl Reads {
         facts: &[&Fact],
         valid_at: Option<i64>,
         whole: bool,
-    ) -> Result<HashMap<String, freshness::Mark>> {
+    ) -> Result<HashMap<FactId, freshness::Mark>> {
         let Some(at) = valid_at.map(|t| if t == i64::MAX { self.now() } else { t }) else {
             return Ok(HashMap::new());
         };
@@ -926,11 +941,11 @@ impl Reads {
                 beside = self.read_where(store, who, &only, valid_at).await?;
             }
         }
-        let have: HashSet<&str> = facts.iter().map(|f| f.fact_id.as_str()).collect();
+        let have: HashSet<&FactId> = facts.iter().map(|f| &f.fact_id).collect();
         let all: Vec<&Fact> = facts
             .iter()
             .copied()
-            .chain(beside.iter().filter(|f| !have.contains(f.fact_id.as_str())))
+            .chain(beside.iter().filter(|f| !have.contains(&f.fact_id)))
             .collect();
         let said = crate::corroboration::Said {
             vis: self.sessions().map(|s| s.vis()).collect(),
@@ -944,10 +959,9 @@ impl Reads {
                 .zip(&on)
                 .filter_map(|(s, on)| on.then_some(s))
                 .collect();
-            let by_id: HashMap<&str, &Fact> =
-                all.iter().map(|f| (f.fact_id.as_str(), *f)).collect();
+            let by_id: HashMap<&FactId, &Fact> = all.iter().map(|f| (&f.fact_id, *f)).collect();
             marks.retain(|id, _| {
-                by_id.get(id.as_str()).is_some_and(|f| {
+                by_id.get(id).is_some_and(|f| {
                     f.source_episodes.iter().any(|e| {
                         marking
                             .iter()
@@ -968,7 +982,7 @@ impl Reads {
         who: &Principal,
         facts: &[&Fact],
         valid_at: Option<i64>,
-    ) -> Result<HashMap<String, crate::conflicts::Conflict>> {
+    ) -> Result<HashMap<FactId, crate::conflicts::Conflict>> {
         let mut out = HashMap::new();
         if facts.is_empty() || valid_at.is_none() {
             return Ok(out);
@@ -1051,7 +1065,11 @@ fn dedup<T>(
 }
 
 /// The first `k` of `merged`, and the scope of each from a scope other than the caller's own.
-fn scoped<T>(merged: Vec<(usize, T)>, k: usize, key: impl Fn(&T) -> String) -> Scoped<T> {
+fn scoped<T, K: std::hash::Hash + Eq>(
+    merged: Vec<(usize, T)>,
+    k: usize,
+    key: impl Fn(&T) -> K,
+) -> Scoped<T, K> {
     let mut from = HashMap::new();
     let mut items = Vec::with_capacity(k.min(merged.len()));
     for (i, x) in merged.into_iter().take(k) {

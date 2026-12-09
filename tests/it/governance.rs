@@ -144,7 +144,8 @@ impl Env {
         self.call(token,json!({"op":"review_proposal","proposal":proposal["proposal"]["id"],"digest":proposal["proposal"]["digest"],"decision":decision})).await
     }
 
-    async fn reads(&self, wanted: &str, forbidden: &str) {
+    async fn reads(&self, wanted: impl ToString, forbidden: impl ToString) {
+        let (wanted, forbidden) = (&*wanted.to_string(), &*forbidden.to_string());
         let start = Instant::now();
         loop {
             let (status, body) = post(
@@ -372,7 +373,7 @@ async fn protected_side_writes_and_multi_owner_changes_are_gated() {
         )
         .await;
     }
-    let close = [(old_fact.fact_id.as_str(), memstore::now_micros(), &old)];
+    let close = [(&old_fact.fact_id, memstore::now_micros(), &old)];
     // The exact signature is the normal closure API, not a governance-specific test hook.
     assert!(
         e.store
@@ -858,7 +859,7 @@ async fn document_replacement_needs_review_but_source_revocation_does_not_wait()
         )
         .await;
         assert_eq!(status, 200, "{body}");
-        if !body.contains(&fact.fact_id) {
+        if !body.contains(&*fact.fact_id.text()) {
             break;
         }
         assert!(start.elapsed() < Duration::from_secs(30), "{body}");

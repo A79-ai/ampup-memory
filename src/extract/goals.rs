@@ -57,7 +57,7 @@ use sha2::{Digest, Sha256};
 use super::{Acts, Extractor, PARALLEL, Refused, Run, train_log};
 use crate::episode_types::{self, EpisodeType, Unit};
 use crate::query::schema::{self, Aggregates, Schema, Sources, ValueType, overlay};
-use crate::{Episode, Extraction, FAILED_TRY, Fact, MAIN, Scope, SharedStr, Store};
+use crate::{Episode, Extraction, FAILED_TRY, Fact, FactId, MAIN, Scope, SharedStr, Store};
 
 /// Bumped whenever the prompt below changes meaning: it is part of every such extractor's name, the actor its
 /// commits carry. It names the prompt only: what has read an episode is recorded under [`KEY`] (and
@@ -1825,7 +1825,7 @@ fn settle(
         for (i, v) in values.into_iter().enumerate() {
             let mut g = f.clone();
             if i > 0 {
-                g.fact_id = uuid::Uuid::new_v4().to_string();
+                g.fact_id = FactId::new_random();
             }
             g.value = v;
             facts.push(g);
@@ -2053,7 +2053,7 @@ pub(super) async fn run(
 ) -> Result<Run> {
     let base = store.schema(scope, branch).await?;
     let mut done = Run::default();
-    let (mut engine, none): (Option<HashSet<String>>, HashSet<String>) = (None, HashSet::new());
+    let (mut engine, none): (Option<HashSet<FactId>>, HashSet<FactId>) = (None, HashSet::new());
     for g in contracts {
         // The contract reads its episodes a batch at a time until the run's limit, or until none is left that this run
         // hasn't tried: a dry run commits nothing, and an episode the API was down for is tried again next run.
@@ -2416,7 +2416,7 @@ async fn disputes(
     ex: &Extractor,
     got: Got,
     acts: Acts,
-    engine: &HashSet<String>,
+    engine: &HashSet<FactId>,
 ) -> (Got, Checked) {
     let (ep, o, r) = got;
     let mut found = match r {
@@ -2519,7 +2519,7 @@ async fn record_versions(
     // What earlier versions in this batch wrote, still open: (result, fact) by (entity, predicate, sayer); and the
     // committed facts they ended, ended once.
     let mut pending: HashMap<(String, String, u64), Vec<(usize, usize)>> = HashMap::new();
-    let mut closed: HashSet<String> = HashSet::new();
+    let mut closed: HashSet<FactId> = HashSet::new();
     for i in order {
         let (ep, offer, found) = &results[i];
         let Ok(found) = found else { continue };

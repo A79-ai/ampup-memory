@@ -299,6 +299,8 @@ fn page_of(
         by_time.then_with(|| a.fact_id.cmp(&b.fact_id))
     };
     if let Some((t, id)) = after {
+        // The cursor's id is the client's text: converted once, it orders as that text does.
+        let id = &crate::FactId::from(id);
         facts.retain(|f| {
             let key = (f.valid_from, &f.fact_id);
             let at = (*t, id);

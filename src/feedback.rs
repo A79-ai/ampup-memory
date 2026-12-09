@@ -150,7 +150,10 @@ pub async fn give(
         return Ok(target);
     }
     // Only a fact the caller may read; one that doesn't exist answers the same.
-    let Some(fact) = store.fact_seen(scope, who, fact_id).await? else {
+    let Some(fact) = store
+        .fact_seen(scope, who, &crate::FactId::from(fact_id))
+        .await?
+    else {
         return Err(refuse(format!("no fact {fact_id} you can read in {scope}")));
     };
     store

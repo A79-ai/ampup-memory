@@ -70,7 +70,7 @@ async fn a_merged_subject_keeps_every_fact_under_the_survivor() {
             &Scope::Org,
             memstore::MAIN,
             "test",
-            &[(closed.as_str(), from_thread[1].valid_from + 1, &standup)],
+            &[(&closed, from_thread[1].valid_from + 1, &standup)],
         )
         .await
         .unwrap();

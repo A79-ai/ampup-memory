@@ -20,7 +20,7 @@ use anyhow::Result;
 use serde_json::{Value, json};
 
 use crate::aggregate::Row;
-use crate::{Fact, Principal, Session, Store, search};
+use crate::{Fact, FactId, Principal, Session, Store, search};
 
 /// The brief's size, in tokens.
 const DEFAULT_BUDGET: usize = 4000;
@@ -147,11 +147,12 @@ pub async fn brief_since(
         session.read_in(store, who, search::Col::Entity, &about, None),
         session.read_in(store, who, search::Col::FactId, &cited, None),
     )?;
-    let by_id: HashMap<&str, &Fact> = cited.iter().map(|f| (f.fact_id.as_str(), f)).collect();
-    let stored: HashMap<&str, &String> = rows
+    let by_id: HashMap<&FactId, &Fact> = cited.iter().map(|f| (&f.fact_id, f)).collect();
+    // A flag row is keyed by the fact it flags.
+    let stored: HashMap<FactId, &String> = rows
         .iter()
         .filter(|r| r.kind == "flag")
-        .map(|r| (r.key.as_str(), &r.value))
+        .map(|r| (FactId::from(&r.key), &r.value))
         .collect();
     // Where the scope marks freshness (`crate::freshness`), what is stale or overdue now, rather than when the
     // subject was last summarised: it replaces a stored flag but `superseded` and `ended`.
@@ -191,17 +192,17 @@ pub async fn brief_since(
         }
         false => HashMap::new(),
     };
-    let flags: HashMap<&str, String> = facts
+    let flags: HashMap<&FactId, String> = facts
         .iter()
         .chain(&cited)
         .filter_map(|f| {
             let kept = stored
-                .get(f.fact_id.as_str())
+                .get(&f.fact_id)
                 .filter(|s| s.as_str() == "superseded" || s.as_str() == "ended");
             let flag = match (kept, marks.get(&f.fact_id)) {
                 (Some(s), _) => Some(s.to_string()),
                 (None, Some(m)) => Some(m.note(&f.predicate)),
-                (None, None) => stored.get(f.fact_id.as_str()).map(|s| s.to_string()),
+                (None, None) => stored.get(&f.fact_id).map(|s| s.to_string()),
             };
             // A conflict is said beside whatever else is.
             let flag = match (flag, disputed.get(&f.fact_id)) {
@@ -209,7 +210,7 @@ pub async fn brief_since(
                 (None, Some(c)) => Some(c.note()),
                 (fl, None) => fl,
             };
-            flag.map(|fl| (f.fact_id.as_str(), fl))
+            flag.map(|fl| (&f.fact_id, fl))
         })
         .collect();
     // At most EVIDENCE facts behind a row, leaving out those about `skip` (an item's own facts, which the item
@@ -218,13 +219,13 @@ pub async fn brief_since(
         let all: Vec<&&Fact> = r
             .cites
             .iter()
-            .filter_map(|id| by_id.get(id.as_str()))
+            .filter_map(|id| by_id.get(&FactId::from(id)))
             .filter(|f| !skip.contains(&f.entity.as_str()))
             .collect();
         let shown = all
             .iter()
             .take(EVIDENCE)
-            .map(|f| fact_json(f, flags.get(f.fact_id.as_str())))
+            .map(|f| fact_json(f, flags.get(&f.fact_id)))
             .collect();
         (shown, all.len().saturating_sub(EVIDENCE))
     };
@@ -358,7 +359,7 @@ pub async fn brief_since(
         .filter(|f| {
             f.entity == subject
                 && stored
-                    .get(f.fact_id.as_str())
+                    .get(&f.fact_id)
                     .is_none_or(|fl| fl.as_str() != "superseded")
         })
         .filter(|f| {
@@ -370,7 +371,7 @@ pub async fn brief_since(
     own.sort_by_key(|f| std::cmp::Reverse(f.valid_from));
     let mut own: Vec<Value> = own
         .iter()
-        .map(|f| fact_json(f, flags.get(f.fact_id.as_str())))
+        .map(|f| fact_json(f, flags.get(&f.fact_id)))
         .collect();
     let summarised = !rows.is_empty();
     // The newest said first: when the brief runs out of room, the oldest open items go.

@@ -99,7 +99,7 @@ pub struct GenEpisode {
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct GenFact {
-    pub fact_id: String,
+    pub fact_id: crate::FactId,
     pub scope: String,
     pub entity: String,
     pub predicate: String,
@@ -108,7 +108,7 @@ pub struct GenFact {
     pub valid_from: i64,
     pub valid_to: Option<i64>,
     pub source_episodes: Vec<String>,
-    pub supersedes: Option<String>,
+    pub supersedes: Option<crate::FactId>,
     /// Verbatim supporting span from extraction; absent in generated corpora and older exports.
     #[serde(default)]
     pub quote: Option<String>,
@@ -127,7 +127,7 @@ pub struct GenFact {
 /// the same scope) shows. Loaded after the scope's facts, committed with its episode.
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct GenClosure {
-    pub fact_id: String,
+    pub fact_id: crate::FactId,
     pub scope: String,
     #[serde(deserialize_with = "int_or_string")]
     pub valid_to: i64,
@@ -261,7 +261,7 @@ impl State<'_> {
         let fact_id = self.fact_id();
         self.facts += 1;
         (self.out)(Line::Fact(GenFact {
-            fact_id,
+            fact_id: fact_id.into(),
             scope: scope.into(),
             entity: entity.into(),
             predicate: predicate.into(),
@@ -298,10 +298,10 @@ impl State<'_> {
         let prev = hist.last().cloned();
         hist.push((value.into(), self.t, ep.into(), fact_id));
         if let Some((pv, pfrom, pep, pid)) = prev {
-            let prev_supersedes = hist.len().checked_sub(3).map(|i| hist[i].3.clone());
+            let prev_supersedes = hist.len().checked_sub(3).map(|i| hist[i].3.as_str().into());
             self.facts += 1;
             (self.out)(Line::Fact(GenFact {
-                fact_id: pid,
+                fact_id: pid.into(),
                 scope: scope.into(),
                 entity: entity.into(),
                 predicate: predicate.into(),
@@ -505,7 +505,7 @@ pub fn generate(
         let (scope, _) = s.attr_scope[&(entity.clone(), predicate.clone())].clone();
         s.facts += 1;
         (s.out)(Line::Fact(GenFact {
-            fact_id: id,
+            fact_id: id.into(),
             scope,
             entity: entity.clone(),
             predicate: predicate.clone(),
@@ -513,7 +513,7 @@ pub fn generate(
             valid_from: from,
             valid_to: None,
             source_episodes: vec![ep],
-            supersedes: hist.len().checked_sub(2).map(|i| hist[i].3.clone()),
+            supersedes: hist.len().checked_sub(2).map(|i| hist[i].3.as_str().into()),
             quote: None,
             unit: None,
             cite: None,
@@ -1055,7 +1055,7 @@ pub async fn load_into(
                             c.fact_id, c.episode_id, c.scope
                         )
                     })?;
-                rows.push((c.fact_id.as_str(), c.valid_to, e));
+                rows.push((&c.fact_id, c.valid_to, e));
             }
             store.close_facts(&scope, branch, "load", &rows).await?;
             n_eps += chunk

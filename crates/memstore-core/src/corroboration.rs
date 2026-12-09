@@ -21,7 +21,7 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::origin::Origin;
-use crate::{Fact, Principal, Vis};
+use crate::{Fact, FactId, Principal, Vis};
 
 /// Where restatements are recorded, `restated/<fact>/<episode>`.
 pub const PREFIX: &str = "restated/";
@@ -29,7 +29,7 @@ pub const PREFIX: &str = "restated/";
 pub const ACL: &str = "user:restated@memstore.invalid";
 
 /// The key of the record that `episode` stated `fact` again.
-pub fn key(fact: &str, episode: &str) -> String {
+pub fn key(fact: &FactId, episode: &str) -> String {
     format!("{PREFIX}{fact}/{episode}")
 }
 
@@ -44,8 +44,8 @@ pub fn named(key: &str) -> Option<(&str, &str)> {
 pub(crate) fn recorded<'a>(
     documents: impl IntoIterator<Item = (&'a String, &'a Vec<(i64, String)>)>,
     records: &HashSet<String>,
-) -> HashMap<String, Vec<(i64, String)>> {
-    let mut out: HashMap<String, Vec<(i64, String)>> = HashMap::new();
+) -> HashMap<FactId, Vec<(i64, String)>> {
+    let mut out: HashMap<FactId, Vec<(i64, String)>> = HashMap::new();
     for (key, versions) in documents {
         let Some((fact, episode)) = named(key) else {
             continue;
@@ -58,7 +58,7 @@ pub(crate) fn recorded<'a>(
         else {
             continue;
         };
-        out.entry(fact.to_string())
+        out.entry(FactId::from(fact))
             .or_default()
             .push((at, episode.to_string()));
     }

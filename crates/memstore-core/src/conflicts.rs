@@ -17,7 +17,7 @@ use std::collections::{HashMap, HashSet};
 use anyhow::Result;
 use serde_json::{Value, json};
 
-use crate::{Fact, Principal, Session, Store, search};
+use crate::{Fact, FactId, Principal, Session, Store, search};
 
 /// Where conflicts are recorded, `conflicts/<known fact>/<new fact>`.
 pub const PREFIX: &str = "conflicts/";
@@ -36,7 +36,7 @@ const VALUE_CHARS: usize = 160;
 /// first episode's source) and when it began.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Conflict {
-    pub fact_id: String,
+    pub fact_id: FactId,
     pub value: String,
     pub since: i64,
     pub episode_id: String,
@@ -207,8 +207,8 @@ fn short_label(v: &str) -> bool {
 pub(crate) fn recorded<'a>(
     documents: impl IntoIterator<Item = (&'a String, &'a Vec<(i64, String)>)>,
     records: &HashSet<String>,
-) -> HashMap<String, Vec<String>> {
-    let mut out: HashMap<String, Vec<String>> = HashMap::new();
+) -> HashMap<FactId, Vec<FactId>> {
+    let mut out: HashMap<FactId, Vec<FactId>> = HashMap::new();
     for (key, versions) in documents {
         let Some((a, b)) = named(key) else {
             continue;
@@ -217,9 +217,9 @@ pub(crate) fn recorded<'a>(
             continue;
         }
         for (x, y) in [(a, b), (b, a)] {
-            let to = out.entry(x.to_string()).or_default();
+            let to = out.entry(FactId::from(x)).or_default();
             if !to.iter().any(|t| t == y) {
-                to.push(y.to_string());
+                to.push(FactId::from(y));
             }
         }
     }
@@ -235,20 +235,16 @@ pub async fn marks(
     who: &Principal,
     facts: &[&Fact],
     valid_at: Option<i64>,
-) -> Result<HashMap<String, Conflict>> {
+) -> Result<HashMap<FactId, Conflict>> {
     let Some(valid_at) = valid_at else {
         return Ok(HashMap::new());
     };
     let vis = session.vis();
     let schema = session.schema();
-    let pairs: Vec<(&str, &str)> = facts
+    let pairs: Vec<(&FactId, &FactId)> = facts
         .iter()
         .filter(|f| one_value(schema.as_deref(), f))
-        .flat_map(|f| {
-            vis.conflicts_of(&f.fact_id)
-                .iter()
-                .map(|o| (f.fact_id.as_str(), o.as_str()))
-        })
+        .flat_map(|f| vis.conflicts_of(&f.fact_id).iter().map(|o| (&f.fact_id, o)))
         .collect();
     if pairs.is_empty() {
         return Ok(HashMap::new());
@@ -259,13 +255,13 @@ pub async fn marks(
     let others = session
         .read_in(store, who, search::Col::FactId, &ids, Some(valid_at))
         .await?;
-    let by_id: HashMap<&str, &Fact> = others.iter().map(|f| (f.fact_id.as_str(), f)).collect();
+    let by_id: HashMap<&FactId, &Fact> = others.iter().map(|f| (&f.fact_id, f)).collect();
     let episodes: Vec<String> = others
         .iter()
         .filter_map(|f| f.source_episodes.first().map(String::from))
         .collect();
     let sources = session.episode_sources(store, who, &episodes).await?;
-    let mut out: HashMap<String, Conflict> = HashMap::new();
+    let mut out: HashMap<FactId, Conflict> = HashMap::new();
     for (shown, other) in pairs {
         let Some(o) = by_id.get(other) else {
             continue;
@@ -284,7 +280,7 @@ pub async fn marks(
             continue;
         }
         out.insert(
-            shown.to_string(),
+            shown.clone(),
             Conflict {
                 fact_id: o.fact_id.clone(),
                 value: o.value.clone(),
