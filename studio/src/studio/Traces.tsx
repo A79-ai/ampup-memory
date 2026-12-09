@@ -1,10 +1,11 @@
-// Studio's Traces page: sessions as a list, newest first, each with the advice it was given, laid out as Advice is
-// (listKit.tsx): a list to search and filter, each session opening its trace as a page of its own. One page for its
-// three views (`whose`, an admin's to pick in its Filter), only where the rows come from differs:
-// - `mine` (`#/sessions`): the reader's own sessions with an agent, memstore's `/browse {op: "agent_sessions"}`;
-//   where the server doesn't answer that op, the agent's sessions folder, each opening its episode.
-// - `all` and `team` (`#/people`, an org admin's): every person's sessions from the answer log (`/admin {op:
-//   "activity"}`, Admin.tsx), either with a person to pick (`#/people/<user>`).
+// Studio's Traces page (`#/sessions`): sessions as a table, newest first, each with what it cost, how it went and the
+// advice it was given, each opening its trace as a page of its own. One page for its three views (`whose`, the link's
+// `show`, an admin's to pick in its Filter), drawn alike, from memstore's `/browse {op: "agent_sessions"}`:
+// - `mine`: the reader's own sessions with an agent (`#/sessions/<agent>`); where the server doesn't answer that op,
+//   the agent's sessions folder, each opening its episode.
+// - `all` and `team` (an org admin's): every person's sessions with every agent (`whose: "all"`), a person to pick
+//   (the link's `user`). Where the server doesn't list everyone's that way yet, the answer log's (`/admin {op:
+//   "activity"}`, Admin.tsx), as a plain list.
 import "./traces.css";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { ApiError, errorText } from "../transport";
@@ -78,6 +79,10 @@ type Answer = {
   /** How many of the window's sessions a script started, whichever the request kept (a server before it sent
    * none, and listed them with a person's). */
   automated_sessions?: number;
+  /** Whose sessions it counts: the reader's own (`you`) or, an admin's asking, everyone's. */
+  of?: "you" | "everyone";
+  /** Everyone's (`whose: "all"`): the window's people, whichever is picked. */
+  people?: string[] | null;
 };
 
 const WINDOWS = [7, 30, 90] as const;
@@ -114,15 +119,20 @@ type Source = {
   tiles: Tile[];
   /** Whether the server searches and filters by advice (else the list does). */
   narrowed: boolean;
-  /** The reader's own sessions as the server answered them, with what each used and cost (`mine`). */
+  /** The sessions as the server answered them, with what each used and cost (`agent_sessions`). */
   answer?: Answer;
   raw?: AgentRow[];
+  /** Everyone's, from a server that lists only the reader's own: read from the answer log instead. */
+  older?: boolean;
 };
 
-/** The reader's own sessions with an agent (`agent_sessions`), or that agent's folder where the server has no op. */
-function useMine(
+/** The reader's own sessions with an agent (`agent_sessions`), or that agent's folder where the server has no op; or,
+ * an admin's (`everyone`), every person's with every agent, or the one picked (`user`). */
+function useSessions(
   sel: Selection,
   on: boolean,
+  everyone: boolean,
+  user: string,
   agent: string,
   days: Days,
   q: string,
@@ -134,7 +144,7 @@ function useMine(
   const req = useMemo(
     () => ({
       op: "agent_sessions",
-      harness: agent,
+      ...(everyone ? { whose: "all", ...(user ? { user } : {}) } : { harness: agent }),
       days,
       ...(q ? { q } : {}),
       ...(arm ? { arm } : {}),
@@ -142,17 +152,29 @@ function useMine(
       ...(kind ? { kind } : {}),
       ...(started === "all" ? {} : { automated: started === "script" }),
     }),
-    [agent, days, q, arm, outcome, kind, started],
+    [everyone, user, agent, days, q, arm, outcome, kind, started],
   );
   const key = `${JSON.stringify([sel.org, sel.team, sel.branch])}:${JSON.stringify(req)}`;
   const [n, setN] = useState(0);
-  const [got, setGot] = useState<{ key: string; data?: Answer; filed?: Row[]; error?: unknown } | null>(null);
+  const [got, setGot] = useState<{
+    key: string;
+    data?: Answer;
+    filed?: Row[];
+    error?: unknown;
+    /** Everyone's, where the server lists only the reader's own: the answer log lists them instead. */
+    older?: boolean;
+  } | null>(null);
   useEffect(() => {
-    if (!on || !agent) return;
+    if (!on || (!everyone && !agent)) return;
     let live = true;
     browse<Answer>(req, sel).then(
-      (data) => live && setGot({ key, data }),
-      () =>
+      (data) =>
+        // A server before `whose` lists the reader's own whatever was asked: not everyone's.
+        live && setGot(everyone && data.of !== "everyone" ? { key, older: true } : { key, data }),
+      (error: unknown) =>
+        everyone
+          ? live && setGot(error instanceof ApiError && error.status === 400 ? { key, older: true } : { key, error })
+          :
         browse<Listing>({ op: "ls", path: ["sessions", agent], limit: 1000 }, sel).then(
           (l) =>
             live &&
@@ -191,6 +213,7 @@ function useMine(
           id: r.id,
           title: r.title || "(no request)",
           at: r.asked_at,
+          user: r.user,
           held: r.arm === "holdout",
           outcome: r.running ? "running" : (r.outcome ?? undefined),
           notes: r.notes.map((x) => ({ key: x.key, name: x.situation || x.category || x.key })),
@@ -221,7 +244,7 @@ function useMine(
     tiles: t
       ? [
           ["Sessions", t.sessions, `in ${data!.days} days`],
-          ["Advice served", t.advice.sessions, `of your ${plural(t.sessions, "session")}`],
+          ["Advice served", t.advice.sessions, `of ${everyone ? "" : "your "}${plural(t.sessions, "session")}`],
           ["Held out", t.holdout.sessions, "sessions, to compare"],
         ]
       : // The folder says nothing of advice: the count shows once the server lists sessions with it.
@@ -232,6 +255,7 @@ function useMine(
     narrowed: !!data,
     answer: data,
     raw,
+    older: !!cur?.older,
   };
 }
 
@@ -325,7 +349,7 @@ export function Traces({
   whose: Whose;
   /** `mine`: the agent the link names (`sessions/<agent>`); none, the first the reader has sessions with. */
   agent?: string;
-  /** `all` and `team`: the person picked (`#/people/<user>`); none, everyone. */
+  /** `all` and `team`: the person picked (the link's `user`); none, everyone. */
   user?: string;
   onEpisode: (id: string) => void;
   /** A person picked (`all` or `team`), or none for everyone. */
@@ -372,14 +396,16 @@ export function Traces({
     return () => clearTimeout(t);
   }, [typed]);
 
-  const own = useMine(sel, mine, agent, days, q, arm, outcome, kind, started);
+  const own = useSessions(sel, mine || !!onWhose, !mine, mine ? "" : user, agent, days, q, arm, outcome, kind, started);
   // The sessions a script started, left out of the list (a person's alone is the default).
   const scripted = !started ? (own.answer?.automated_sessions ?? 0) : 0;
   // Where the server says what each session used and cost (it sends its days), the page is a table.
-  const table = mine && !!own.answer?.by_day;
+  const table = !!own.answer?.by_day;
   const kinds = own.answer?.kinds ?? [];
-  const all = useEveryone(sel, !mine, days, mine ? "" : user);
-  const src = mine ? own : all;
+  // Everyone's from the answer log: where the server lists only the reader's own (or this reader isn't an admin).
+  const older = !mine && (own.older || !onWhose);
+  const all = useEveryone(sel, older, days, mine ? "" : user);
+  const src = older ? all : own;
 
   // What the server doesn't narrow, the list does: the search, and given advice or held out.
   const rows = useMemo(() => {
@@ -433,7 +459,7 @@ export function Traces({
       : whose === "all"
         ? "Everyone's sessions and runs, newest first, with the advice each was given."
         : "The team's sessions and runs, person by person, with the advice each was given.";
-  const people = mine ? [] : all.people;
+  const people = mine ? [] : older ? all.people : (own.answer?.people ?? []);
   // Whose each session is, a column of its own: in everyone's list, no person picked.
   const who = whose !== "mine" && !user;
 
@@ -487,13 +513,14 @@ export function Traces({
             <SearchBox value={typed} onChange={setTyped} label="Search sessions" />
             <SortFilter
               narrowed={
-                // This view is the reader's own: to an admin, a narrowing of everyone's.
-                !!onWhose ||
+                // The reader's own, or the team's: to an admin, a narrowing of everyone's.
+                (!!onWhose && whose !== "all") ||
                 !!arm ||
                 !!outcome ||
                 !!kind ||
                 !!started ||
                 days !== 30 ||
+                !!user ||
                 (!!named && named !== names?.[0])
               }
               onClear={() => {
@@ -502,9 +529,10 @@ export function Traces({
                 setKind(null);
                 setStarted(null);
                 setDays(30);
-                // Everyone's, as the list's Clear: the agent goes with the view.
-                if (onWhose) return onWhose("all");
-                if (names?.[0] && agent !== names[0]) onAgent(names[0]);
+                // Everyone's, as the list's Clear: the person and the agent go with the view.
+                if (onWhose && whose !== "all") return onWhose("all");
+                if (user) return onUser(undefined);
+                if (mine && names?.[0] && agent !== names[0]) onAgent(names[0]);
               }}
             >
               {onWhose && (
@@ -512,7 +540,17 @@ export function Traces({
                   <Seg label="Whose" items={WHOSE} on={whose} set={(w) => w !== whose && onWhose(w)} />
                 </FilterSection>
               )}
-              {(names?.length ?? 0) > 1 && (
+              {!mine && (
+                <FilterSection title="Person">
+                  <Pick
+                    label="Person"
+                    items={[["", "Everyone"], ...people.map((p): [string, string] => [p, p])]}
+                    on={user}
+                    set={(p) => onUser(p || undefined)}
+                  />
+                </FilterSection>
+              )}
+              {mine && (names?.length ?? 0) > 1 && (
                 <FilterSection title="Agent">
                   <Pick
                     label="Agent"
@@ -553,11 +591,12 @@ export function Traces({
             </SortFilter>
           </ListBar>
           <StatTiles totals={own.answer!.totals} days={own.answer!.days} byDay={own.answer!.by_day!} />
-          <Insights list={own.answer!.insights ?? []} onTopic={(k) => setKind(k)} />
+          <Insights list={own.answer!.insights ?? []} onTopic={(k) => setKind(k)} everyone={!mine} />
           <section className="trs-list" aria-label="Sessions">
             {own.raw?.length ? (
               <TraceTable
                 rows={own.raw}
+                who={who}
                 onTrace={onTrace}
                 readSteps={(id) =>
                   call<{ transcript_text?: string; session?: { ended_by?: string | null } | null }>(

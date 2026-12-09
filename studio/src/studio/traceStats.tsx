@@ -21,6 +21,8 @@ export type ModelUse = {
 };
 export type AgentRow = {
   id: string;
+  /** Whose it is, in everyone's list (`whose: "all"`). */
+  user?: string;
   title: string;
   asked_at: number;
   arm: "advice" | "holdout";
@@ -431,10 +433,13 @@ function Detail({
 /** The sessions as a table, newest first; a row opens beneath itself to what it cost and the advice it had. */
 export function TraceTable({
   rows,
+  who = false,
   onTrace,
   readSteps,
 }: {
   rows: AgentRow[];
+  /** Whose each session is, a column of its own (everyone's list, no person picked). */
+  who?: boolean;
   /** Opens a session's trace, at one of its steps (1-based) when one is picked. */
   onTrace: (id: string, step?: number) => void;
   /** Reads a session's steps, for the strip an opened row shows. */
@@ -445,17 +450,18 @@ export function TraceTable({
     <table className="lv-table trs-table">
       <thead>
         <tr>
-          <th>When</th>
+          <th className="trs-c-when">When</th>
           <th>Request</th>
-          <th>Topic</th>
-          <th>Outcome</th>
-          <th className="lv-num" title="Model replies">
+          {who && <th className="trs-c-who">Person</th>}
+          <th className="trs-c-topic">Topic</th>
+          <th className="trs-c-outcome">Outcome</th>
+          <th className="lv-num trs-c-turns" title="Model replies">
             Turns
           </th>
-          <th className="lv-num">Tools</th>
-          <th className="lv-num">Tokens</th>
-          <th className="lv-num">Cost</th>
-          <th>Advice</th>
+          <th className="lv-num trs-c-tools">Tools</th>
+          <th className="lv-num trs-c-tokens">Tokens</th>
+          <th className="lv-num trs-c-cost">Cost</th>
+          <th className="trs-c-advice">Advice</th>
         </tr>
       </thead>
       <tbody>
@@ -464,7 +470,7 @@ export function TraceTable({
           return (
             <Fragment key={r.id}>
               <tr className={on ? "trs-row trs-row-open" : "trs-row"} onClick={() => setOpen(on ? null : r.id)}>
-                <td className="ap-muted ap-small trs-when" title={when(r.asked_at)}>
+                <td className="ap-muted ap-small trs-when trs-c-when" title={when(r.asked_at)}>
                   {since(r.asked_at)}
                 </td>
                 <td className="trs-req">
@@ -483,23 +489,28 @@ export function TraceTable({
                     <span className="ap-muted ap-small"> · {r.automated ? "a script's" : "backfilled"}</span>
                   )}
                 </td>
-                <td className="ap-muted ap-small trs-topic" title={r.kind ? topicName(r.kind) : undefined}>
+                {who && (
+                  <td className="ap-muted ap-small trs-who trs-c-who" title={r.user}>
+                    {r.user ?? ""}
+                  </td>
+                )}
+                <td className="ap-muted ap-small trs-topic trs-c-topic" title={r.kind ? topicName(r.kind) : undefined}>
                   {r.kind ? topicName(r.kind) : "—"}
                 </td>
-                <td>
+                <td className="trs-c-outcome">
                   <Outcome r={r} />
                 </td>
-                <td className="lv-num trs-mono">{num(r.turns)}</td>
-                <td className="lv-num trs-mono">{num(r.tool_calls)}</td>
-                <td className="lv-num trs-mono">{num(r.tokens, count)}</td>
-                <td className="lv-num trs-mono">{num(r.cost_usd, money)}</td>
-                <td>
+                <td className="lv-num trs-mono trs-c-turns">{num(r.turns)}</td>
+                <td className="lv-num trs-mono trs-c-tools">{num(r.tool_calls)}</td>
+                <td className="lv-num trs-mono trs-c-tokens">{num(r.tokens, count)}</td>
+                <td className="lv-num trs-mono trs-c-cost">{num(r.cost_usd, money)}</td>
+                <td className="trs-c-advice">
                   <AdviceCell r={r} />
                 </td>
               </tr>
               {on && (
                 <tr className="trs-detail-row">
-                  <td colSpan={9}>
+                  <td colSpan={who ? 10 : 9}>
                     <Detail r={r} onTrace={(step) => onTrace(r.id, step)} read={readSteps} />
                   </td>
                 </tr>
@@ -525,7 +536,7 @@ export type Insight =
   | { type: "no_advice"; kind: Named; sessions: number }
   | { type: "tool"; tool: string; calls: number; errors: number; overall: { calls: number; errors: number } };
 
-function said(i: Insight): { tag: string; tone: string; title: string; line: string } {
+function said(i: Insight, everyone = false): { tag: string; tone: string; title: string; line: string } {
   const topic = "kind" in i ? topicName(i.kind) : "";
   switch (i.type) {
     case "cost": {
@@ -542,7 +553,7 @@ function said(i: Insight): { tag: string; tone: string; title: string; line: str
         tag: "Goes wrong",
         tone: "bad",
         title: `${topic} goes wrong more often`,
-        line: `${i.went_well} of ${i.with_outcome} went well, against ${pct(i.overall.went_well, i.overall.with_outcome)} of all your sessions with an outcome.`,
+        line: `${i.went_well} of ${i.with_outcome} went well, against ${pct(i.overall.went_well, i.overall.with_outcome)} of all ${everyone ? "" : "your "}sessions with an outcome.`,
       };
     case "tool":
       return {
@@ -562,14 +573,23 @@ function said(i: Insight): { tag: string; tone: string; title: string; line: str
 }
 
 /** The kinds of task worth a look, each opening its sessions in the table below. */
-export function Insights({ list, onTopic }: { list: Insight[]; onTopic: (key: string) => void }) {
+export function Insights({
+  list,
+  onTopic,
+  everyone = false,
+}: {
+  list: Insight[];
+  onTopic: (key: string) => void;
+  /** Counted over everyone's sessions, not the reader's own. */
+  everyone?: boolean;
+}) {
   if (!list.length) return null;
   return (
     <section className="trs-ins" aria-label="Worth a look">
       <h2>Worth a look</h2>
       <div className="trs-ins-grid">
         {list.map((i) => {
-          const s = said(i);
+          const s = said(i, everyone);
           const body = (
             <>
               <span className={`trs-ins-tag trs-ins-${s.tone}`}>{s.tag}</span>

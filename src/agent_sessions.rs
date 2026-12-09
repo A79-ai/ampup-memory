@@ -7,7 +7,10 @@
 //! what it was about, how it went and what it cost; and over the whole window the rows match, a day-by-day count and
 //! the totals the page's boxes show.
 //!
-//! - **Whose.** The reader's own sessions alone, whoever reads: each row carries what its person asked.
+//! - **Whose.** The reader's own sessions, whoever reads: each row carries what its person asked. A memory's admins
+//!   (those who read every person's sessions, [`Reader::every_session`]) may ask for everyone's (`whose: "all"`), of
+//!   every agent unless `harness` names one, or one person's (`user`): each row then says whose it is (`user`), and the
+//!   answer lists the window's people (`people`), whichever person the request picked.
 //! - **Usage is a part's own.** A hook sends a part's usage from where that part began ([`crate::session_usage`]),
 //!   so a row's is the sum of its parts'. Only Claude Code's transcripts carry usage, and a part ended without its
 //!   hook has none: a row's cost is null where none of its parts sent any, or where a model in it has no list price
@@ -283,13 +286,13 @@ impl Narrow {
 
 /// Whether part `l` is one of `harness`'s sessions the list shows: a session of that agent (its harness's first
 /// part: `claude-code:sdk` is Claude Code's), asked something, not ended discarded, not an eval's.
-fn shown(l: &Logged, harness: &str) -> bool {
+fn shown(l: &Logged, harness: Option<&str>) -> bool {
     let Some(s) = l.session.as_ref() else {
         return false;
     };
     s.harness
         .as_deref()
-        .is_some_and(|h| h.split(':').next() == Some(harness))
+        .is_some_and(|h| harness.is_none_or(|want| h.split(':').next() == Some(want)))
         && !crate::sessions::discarded(l)
         && crate::sessions::split(l).is_none()
         && (!l.question.trim().is_empty() || l.goal.is_some() || !l.episodes.is_empty())
@@ -435,23 +438,54 @@ fn insights(
     out
 }
 
-/// The answer to `/browse {op: "agent_sessions", harness, days?, automated?, q?, outcome?, arm?, kind?, limit?, after?}` for
-/// `reader`'s own sessions.
+/// The answer to `/browse {op: "agent_sessions", harness, days?, automated?, q?, outcome?, arm?, kind?, limit?, after?,
+/// whose?, user?}`: `reader`'s own sessions, or everyone's for a memory's admin (`whose: "all"`, `harness` optional).
 pub async fn run(
     store: &Store,
     session: &Session,
     reader: Reader<'_>,
     req: &Value,
 ) -> Result<Value> {
-    let harness = req["harness"]
-        .as_str()
-        .filter(|h| {
-            !h.is_empty()
-                && h.len() <= 40
-                && h.chars()
-                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.')
-        })
-        .ok_or_else(|| bad("harness is an agent's name, as its sessions folder names it"))?;
+    let everyone = match &req["whose"] {
+        Value::Null => false,
+        v => match v.as_str() {
+            Some("mine") => false,
+            Some("all") => true,
+            _ => return Err(bad("whose is \"mine\" or \"all\"")),
+        },
+    };
+    if everyone && !reader.every_session {
+        return Err(bad("only this memory's admins read everyone's sessions"));
+    }
+    let harness = match &req["harness"] {
+        Value::Null if everyone => None,
+        v => Some(
+            v.as_str()
+                .filter(|h| {
+                    !h.is_empty()
+                        && h.len() <= 40
+                        && h.chars()
+                            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.')
+                })
+                .ok_or_else(|| {
+                    bad("harness is an agent's name, as its sessions folder names it")
+                })?,
+        ),
+    };
+    let user = match &req["user"] {
+        Value::Null => None,
+        v => Some(
+            v.as_str()
+                .filter(|u| !u.trim().is_empty() && u.len() <= 320)
+                .map(crate::auth::acl::norm_id)
+                .ok_or_else(|| bad("user is a person's id"))?,
+        ),
+    };
+    if user.is_some() && !everyone {
+        return Err(bad(
+            "user picks a person of everyone's sessions (whose: \"all\")",
+        ));
+    }
     let days = match &req["days"] {
         Value::Null => 30,
         v => v
@@ -492,10 +526,11 @@ pub async fn run(
     let since = first_day;
 
     let log = crate::sessions::list(store, scope).await?;
-    // The reader's own parts of this agent's sessions, by conversation.
+    // The reader's own parts of this agent's sessions (everyone's, of every agent unless one is named), by
+    // conversation.
     let mut by: BTreeMap<String, Vec<&Logged>> = BTreeMap::new();
     for l in log.iter().map(|l| &**l) {
-        if crate::auth::acl::norm_id(&l.asker) != me || !shown(l, harness) {
+        if (!everyone && crate::auth::acl::norm_id(&l.asker) != me) || !shown(l, harness) {
             continue;
         }
         let key = l
@@ -527,6 +562,17 @@ pub async fn run(
         })
         .filter(|r| r.first().asked_at >= since)
         .collect();
+    // Everyone's: the window's people, whichever is picked, then the one picked alone.
+    let people: Option<Vec<String>> = everyone.then(|| {
+        let set: std::collections::BTreeSet<String> = rows
+            .iter()
+            .map(|r| crate::auth::acl::norm_id(&r.first().asker))
+            .collect();
+        set.into_iter().collect()
+    });
+    if let Some(u) = &user {
+        rows.retain(|r| crate::auth::acl::norm_id(&r.first().asker) == *u);
+    }
     let automated_sessions = rows
         .iter()
         .filter(|r| crate::sessions::automated(r.first()))
@@ -658,7 +704,11 @@ pub async fn run(
                 .map(|r| format!("{}:{}", r.first().asked_at, r.first().answer_id))
         })
         .flatten();
-    let notes = crate::browse::hook_notes(store, session, who, harness).await?;
+    // The reader's own hook notes of the agent named (another person's row opens its trace, not a note).
+    let notes = match harness {
+        Some(h) => crate::browse::hook_notes(store, session, who, h).await?,
+        None => Default::default(),
+    };
     let listed: Vec<Value> = page
         .iter()
         .map(|r| {
@@ -690,6 +740,9 @@ pub async fn run(
                 "outcome_by": by,
                 "prs": r.parts.iter().filter_map(|p| p.session.as_ref()).map(|s| s.prs.len()).sum::<usize>(),
             });
+            if everyone {
+                row["user"] = json!(f.asker);
+            }
             // Each figure null where none of its parts sent usage (`tools` too where none were counted).
             for k in ["tool_calls", "tool_errors", "tools", "turns", "tokens", "cost_usd", "priced", "models"] {
                 row[k] = usage.as_ref().map_or(Value::Null, |u| u[k].clone());
@@ -700,7 +753,8 @@ pub async fn run(
     Ok(json!({
         "harness": harness,
         "days": days,
-        "of": "you",
+        "of": if everyone { "everyone" } else { "you" },
+        "people": people,
         "automated_sessions": automated_sessions,
         "priced_as": crate::pricing::PRICED_AS,
         "totals": {

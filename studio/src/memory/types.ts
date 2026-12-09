@@ -153,7 +153,6 @@ export type Focus =
   | { kind: "schema"; type?: string }
   | { kind: "goals" }
   | { kind: "handover" }
-  | { kind: "people"; user?: string }
   | { kind: "advice" }
   /** What it learned, a lesson picked (`lessonId` in studio/Learned.tsx). */
   | { kind: "learned"; lesson?: string }
