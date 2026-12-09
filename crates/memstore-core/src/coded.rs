@@ -23,6 +23,11 @@
 //! an episode's records lie far apart in it; and the columns no reader of the cached records reads (when a record
 //! was written, what its read cost) are not held.
 //!
+//! Every table's batches read from storage are also held at the size of their data ([`fit`]). The Parquet reader
+//! grows a text column's values as it decodes them, doubling, so a batch was held with about a quarter more than its
+//! text again: a large org's cached facts kept 66 MB of buffers for their 50 MB of values, and its answer log, until
+//! its rows are decoded, 526 MB for 343. Each buffer is let shrink to its length once, as the load installs it.
+//!
 //! Only the cache's copy is coded, as a load installs it: a rewrite, an erasure, a compaction and their checksums
 //! read the table's files from storage, as stored, every column. Every row says what it said: a reader is handed the
 //! same values, in the same rows and order, and filters them exactly as before.
@@ -171,17 +176,15 @@ pub fn text_of<'a>(b: &'a RecordBatch, col: &str) -> Option<Text<'a>> {
         .map(|c| Text::of(c.as_ref()).unwrap_or_else(|| panic!("{col} holds no text")))
 }
 
-/// The batches of `files` a load read from storage (not those it kept from `kept`, the entry it began from), held as
-/// table `name`'s [`HELD`] says: its coded columns coded where that is smaller, its unheld columns let go of, and a
-/// whole table's file as one batch.
+/// The batches of `files` a load read from storage (not those it kept from `kept`, the entry it began from), each
+/// held at the size of its data ([`fit`]), and as table `name`'s [`HELD`] says: its coded columns coded where that is
+/// smaller, its unheld columns let go of, and a whole table's file as one batch.
 pub(crate) fn code(
     name: &str,
     files: &mut HashMap<String, Arc<Vec<RecordBatch>>>,
     kept: Option<&HashMap<String, Arc<Vec<RecordBatch>>>>,
 ) {
-    let Some(held) = HELD.iter().find(|h| h.table == name) else {
-        return;
-    };
+    let held = HELD.iter().find(|h| h.table == name);
     for (key, batches) in files.iter_mut() {
         if kept
             .and_then(|k| k.get(key))
@@ -189,6 +192,10 @@ pub(crate) fn code(
         {
             continue;
         }
+        fit(batches);
+        let Some(held) = held else {
+            continue;
+        };
         let one = match held.whole && batches.len() > 1 {
             true => whole_file(batches, held),
             false => None,
@@ -209,6 +216,34 @@ pub(crate) fn code(
                 .collect(),
         );
     }
+}
+
+/// `batches`, just read from storage, with every buffer under their columns shrunk to its length: the same batches,
+/// columns and values, in the same allocations made smaller (each reallocated in place where the allocator can).
+/// First, before any column is coded or joined, while the reader's columns are still held by their batch alone; a
+/// buffer anyone else holds is left as it is. A batch is put back together from its own schema, columns and row
+/// count, which it already passed, so that can't fail; and a copy kept to fall back to would hold every column a
+/// second time, so none would shrink. The columns stay the same `Arc`s (shrunk in place), so a batch's identity (its
+/// first column's address) is the one it was read with.
+fn fit(batches: &mut Arc<Vec<RecordBatch>>) {
+    let Some(batches) = Arc::get_mut(batches) else {
+        return;
+    };
+    *batches = std::mem::take(batches)
+        .into_iter()
+        .map(|b| {
+            let (schema, mut columns, rows) = b.into_parts();
+            for c in &mut columns {
+                c.shrink_to_fit();
+            }
+            RecordBatch::try_new_with_options(
+                schema,
+                columns,
+                &RecordBatchOptions::new().with_row_count(Some(rows)),
+            )
+            .expect("a batch's own schema and columns")
+        })
+        .collect();
 }
 
 /// The columns of `schema` the cache holds, by index: all but `held`'s unheld ones (never the first).

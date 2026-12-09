@@ -16467,7 +16467,7 @@ async fn install(
                     read_planned(&table, cached.unwrap_or_default()).await?
                 }
             };
-            // The files read from storage hold their repeated values once ([`coded`]).
+            // The files read from storage are held at the size of their data, their repeated values once ([`coded`]).
             coded::code(
                 table.identifier().name(),
                 &mut files,
