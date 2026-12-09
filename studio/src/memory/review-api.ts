@@ -230,8 +230,15 @@ export interface DreamDecision {
   by: string;
   audience: string;
   facts: DreamFact[];
-  /** The builder who last applied, undid or dismissed it. */
-  reviewed: { action: "apply" | "undo" | "dismiss"; by: string; at: number } | null;
+  /** The builder who last applied, undid or dismissed it, and when (µs). `auto`: applied on its own once it had
+   * waited `waited_days` with no one reviewing it (`by` is then the engine, `memstore:dream-wait`). */
+  reviewed: {
+    action: "apply" | "undo" | "dismiss";
+    by: string;
+    at: number;
+    auto?: boolean;
+    waited_days?: number | null;
+  } | null;
   can_undo: boolean;
   can_apply: boolean;
   can_dismiss: boolean;

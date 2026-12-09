@@ -815,10 +815,7 @@ function DreamRow({
         {d.status !== "waiting" && (
           <div className="muted rv-small rv-er-meta">
             {d.reviewed ? (
-              <>
-                {REVIEWED[d.reviewed.action] ?? d.reviewed.action} by <Who user={d.reviewed.by} me={me} />{" "}
-                {ago(d.reviewed.at)}
-              </>
+              <ReviewedBy r={d.reviewed} me={me} />
             ) : d.status === "released" ? (
               "Let go: what it rested on was forgotten or no longer stands"
             ) : (
@@ -1338,6 +1335,23 @@ const ROLE: Record<string, string> = {
 
 const REVIEWED: Record<string, string> = { apply: "Applied", undo: "Undone", dismiss: "Dismissed" };
 
+/** Who last reviewed a decision, and when: a person, or the engine applying one that waited too long for review. */
+function ReviewedBy({ r, me }: { r: NonNullable<DreamDecision["reviewed"]>; me?: string }) {
+  if (r.auto) {
+    const days = r.waited_days ?? 0;
+    return (
+      <span title={new Date(r.at / 1000).toLocaleString()}>
+        Applied automatically {ago(r.at)}: no one reviewed it in {days} {days === 1 ? "day" : "days"}
+      </span>
+    );
+  }
+  return (
+    <>
+      {REVIEWED[r.action] ?? r.action} by <Who user={r.by} me={me} /> {ago(r.at)}
+    </>
+  );
+}
+
 /**
  * Decisions as rows, in order: those that would do exactly the same (the same kind, on the same things, with the same
  * values, as two notes each giving a thing one alias make) share the first one's row, and stay on it once the row
@@ -1469,10 +1483,7 @@ export function DreamCard({
       <div className="rv-dream-foot">
         <span className="muted rv-small">
           {d.reviewed ? (
-            <>
-              {REVIEWED[d.reviewed.action] ?? d.reviewed.action} by{" "}
-              <Who user={d.reviewed.by} me={me} /> {ago(d.reviewed.at)}
-            </>
+            <ReviewedBy r={d.reviewed} me={me} />
           ) : d.status === "released" ? (
             "Let go by the dream: what it rested on was forgotten or no longer stands."
           ) : d.kind === "prune" && d.undo_until ? (

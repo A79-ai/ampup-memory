@@ -902,7 +902,10 @@ fn view(d: &Decision, why: Option<&String>, shared_at: usize) -> Value {
         "by": d.by,
         "audience": d.audience,
         "facts": facts,
-        "reviewed": d.review.as_ref().map(|r| json!({"action": r["action"], "by": r["by"], "at": r["at"]})),
+        "reviewed": d.review.as_ref().map(|r| json!({
+            "action": r["action"], "by": r["by"], "at": r["at"],
+            "auto": r["auto"].as_bool().unwrap_or(false), "waited_days": r["waited_days"],
+        })),
         "undo_until": d.pruned["until"],
         "prune_class": d.pruned["class"],
         "can_undo": d.allows(Action::Undo),
@@ -1155,7 +1158,10 @@ fn outcome(ds: &[&Decision]) -> Value {
     let decided = ds.len();
     let undone = count(&|d| d.status == Status::Undone);
     let dismissed = count(&|d| d.status == Status::Dismissed);
-    let applied = count(&|d| d.status == Status::Applied && reviewed_as(d, "apply"));
+    let auto = |d: &Decision| d.review.as_ref().is_some_and(|r| r["auto"] == true);
+    let applied = count(&|d| d.status == Status::Applied && reviewed_as(d, "apply") && !auto(d));
+    let auto_applied =
+        count(&|d| d.status == Status::Applied && reviewed_as(d, "apply") && auto(d));
     let rejected = undone + dismissed;
     // From decided to its newest review, of those a person reviewed (µs).
     let mut waits: Vec<i64> = ds
@@ -1164,7 +1170,7 @@ fn outcome(ds: &[&Decision]) -> Value {
             matches!(
                 d.status,
                 Status::Undone | Status::Dismissed | Status::Applied
-            )
+            ) && !auto(d)
         })
         .filter_map(|d| d.review.as_ref()?["at"].as_i64().map(|t| t - d.at))
         .filter(|w| *w >= 0)
@@ -1177,6 +1183,7 @@ fn outcome(ds: &[&Decision]) -> Value {
         "undone": undone,
         "dismissed": dismissed,
         "applied": applied,
+        "auto_applied": auto_applied,
         "waiting": count(&|d| d.status == Status::Waiting),
         "released": count(&|d| d.status == Status::Released),
         "standing": count(&|d| d.status == Status::Applied && d.review.is_none()),
@@ -1248,8 +1255,7 @@ async fn review(
         return Err(Invalid("id names the decision".into()).into());
     }
     let read = decisions(store, scope, reader, true, MAX_READ).await?;
-    let all = read.decisions;
-    let Some(d) = all.iter().find(|d| d.id == id && d.readable) else {
+    let Some(d) = read.decisions.iter().find(|d| d.id == id && d.readable) else {
         return Err(Refused(format!(
             "no decision {id:?} in {scope} whose facts you may read"
         ))
@@ -1267,12 +1273,48 @@ async fn review(
         ))
         .into());
     }
+    act(store, scope, who.user(), &read, d, action, None).await?;
+    let after = decisions(store, scope, reader, true, MAX_READ)
+        .await?
+        .decisions;
+    let reasons: HashMap<String, String> = crate::qa_log::list_where(store, scope, None, |l| {
+        l.kind.as_deref() == Some(dream::REASON_KIND) && l.answer_id == id
+    })
+    .await?
+    .iter()
+    .filter_map(|l| {
+        l.answer
+            .as_deref()
+            .map(|a| (l.answer_id.clone(), a.to_string()))
+    })
+    .collect();
+    let shared_at = crate::keep::people_in(store, scope).await;
+    Ok(after
+        .iter()
+        .find(|x| x.id == id)
+        .map(|x| view(x, reasons.get(id), shared_at))
+        .unwrap_or(json!({"id": id})))
+}
+
+/// Takes `action` on `d` as `by` (a person's sign-in, or [`AUTO_BY`]): the review recorded (who, what, when, and
+/// for one applied once it waited too long, `auto` and the days it waited) and the record's ACL changed, in the
+/// order that leaves the decision as it was when one of them fails.
+async fn act(
+    store: &Store,
+    scope: &Scope,
+    by: &str,
+    read: &Read,
+    d: &Decision,
+    action: Action,
+    waited_days: Option<u64>,
+) -> Result<()> {
+    use crate::people::directory::Refused;
     // Applying one needs what it rests on, still readable by its audience.
     if action == Action::Apply && d.kind != "share" {
         let audience = crate::extract::audience(std::slice::from_ref(&d.audience))
             .pop()
             .ok_or_else(|| Refused("its audience is no longer one".into()))?;
-        let vis = store.visibility(scope, MAIN).await?;
+        let vis = &read.vis;
         let shown = d.facts.iter().all(|(_, f, _)| {
             f.source_episodes
                 .iter()
@@ -1287,11 +1329,15 @@ async fn review(
         }
     }
     let now = crate::now_micros();
-    let body = json!({
+    let mut body = json!({
         "action": action.word(), "decision": d.id, "key": d.key,
         "block": if action == Action::Apply { None } else { d.block.clone() },
-        "by": who.user(), "at": now,
+        "by": by, "at": now,
     });
+    if let Some(days) = waited_days {
+        body["auto"] = json!(true);
+        body["waited_days"] = json!(days);
+    }
     let mut mark = Episode::sourced(REVIEW_SOURCE, body.to_string().as_bytes(), &[WEIGHED_ACL])
         .without_text_index()
         .version_of(&format!("{REVIEWED}{}", d.key));
@@ -1308,7 +1354,7 @@ async fn review(
     // that applies to no one, which reads as `released`.
     let reviewed = async {
         store
-            .commit_derived(scope, who.user(), &[mark], &[], &[], &[])
+            .commit_derived(scope, by, &[mark], &[], &[], &[])
             .await
     };
     // A record no one reads (waiting, or taken back) that its audience may read only once the owners of what it
@@ -1321,13 +1367,11 @@ async fn review(
         let targets = [AclTarget::Episode(d.id.clone())];
         if !unread {
             return store
-                .change_acl_all(scope, who.user(), &targets, &acl)
+                .change_acl_all(scope, by, &targets, &acl)
                 .await
                 .map(drop);
         }
-        let (_, held) = store
-            .change_acl_or_hold(scope, who.user(), &targets, &acl)
-            .await?;
+        let (_, held) = store.change_acl_or_hold(scope, by, &targets, &acl).await?;
         match held.is_empty() {
             true => Ok(()),
             false => Err(
@@ -1355,7 +1399,7 @@ async fn review(
                 .remove(&d.id)
                 .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
                 .context("the prune's record couldn't be read: undo it again")?;
-            crate::prune::undo(store, scope, who.user(), &record)
+            crate::prune::undo(store, scope, by, &record)
                 .await
                 .context("what it pruned is not back: undo it again")?;
         }
@@ -1368,35 +1412,67 @@ async fn review(
         })?;
     }
     eprintln!(
-        "dream review: {} {} a {} decision in {scope}",
-        who.user(),
+        "dream review: {by} {} a {} decision in {scope}{}",
         match action {
             Action::Undo => "undid",
             Action::Dismiss => "dismissed",
             Action::Apply => "applied",
         },
-        d.kind
+        d.kind,
+        waited_days.map_or(String::new(), |n| format!(" after it waited {n} days"))
     );
-    let after = decisions(store, scope, reader, true, MAX_READ)
-        .await?
-        .decisions;
-    let reasons: HashMap<String, String> = crate::qa_log::list_where(store, scope, None, |l| {
-        l.kind.as_deref() == Some(dream::REASON_KIND) && l.answer_id == id
-    })
-    .await?
-    .iter()
-    .filter_map(|l| {
-        l.answer
-            .as_deref()
-            .map(|a| (l.answer_id.clone(), a.to_string()))
-    })
-    .collect();
-    let shared_at = crate::keep::people_in(store, scope).await;
-    Ok(after
+    Ok(())
+}
+
+/// Who applies a decision that waited longer than [`waited_days`] with no one reviewing it: an engine sign-in no
+/// person holds, recorded as the review's `by` and as the commits' actor.
+pub const AUTO_BY: &str = "memstore:dream-wait";
+
+/// How long a decision the model was unsure of waits for a person before it applies on its own
+/// (`AMPUP_MEMORY_DREAM_WAIT_DAYS`, default 7 days; `0` or `off`: it waits for a person however long).
+pub fn waited_days() -> Option<u64> {
+    match std::env::var("AMPUP_MEMORY_DREAM_WAIT_DAYS") {
+        Ok(v) if v.trim() == "off" => None,
+        Ok(v) => match v.trim().parse::<u64>() {
+            Ok(0) => None,
+            Ok(n) => Some(n),
+            Err(_) => {
+                eprintln!("AMPUP_MEMORY_DREAM_WAIT_DAYS={v:?} is not a number of days: waiting 7");
+                Some(7)
+            }
+        },
+        Err(_) => Some(7),
+    }
+}
+
+/// Applies each decision of `scope` that has waited for a person at least `days` (its record's `at`) with no one
+/// applying or dismissing it: silence is a yes. Each is applied as a person's Apply is, its review recorded under
+/// [`AUTO_BY`] with `auto` and the days it waited, so Review shows it and anyone may still undo it. One whose facts
+/// its audience may no longer read, or whose audience reads it only once the owners of what it rests on approve, is
+/// left waiting (the release, or those owners, settle it), as a person's Apply would be refused. Returns how many
+/// were applied.
+pub async fn apply_waited(store: &Store, scope: &Scope, days: u64) -> Result<usize> {
+    let reader = Principal::new(AUTO_BY, &[]).reading_all();
+    let read = decisions(store, scope, &reader, true, MAX_READ).await?;
+    let cutoff = crate::now_micros() - days as i64 * 86_400_000_000;
+    let mut applied = 0;
+    for d in read
+        .decisions
         .iter()
-        .find(|x| x.id == id)
-        .map(|x| view(x, reasons.get(id), shared_at))
-        .unwrap_or(json!({"id": id})))
+        .filter(|d| d.status == Status::Waiting && d.at <= cutoff && d.allows(Action::Apply))
+    {
+        match act(store, scope, AUTO_BY, &read, d, Action::Apply, Some(days)).await {
+            Ok(()) => applied += 1,
+            Err(e) => eprintln!(
+                "dream: a {} decision in {scope} waited {days} days and was left waiting: {e:#}",
+                d.kind
+            ),
+        }
+    }
+    if applied > 0 {
+        crate::kept_answers::changed(&scope.namespace(), "dream decisions applied after waiting");
+    }
+    Ok(applied)
 }
 
 /// A pass over `scope` now, in the background: within the dream's budget, under its scope lock (a pass already
