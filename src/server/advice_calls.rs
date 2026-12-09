@@ -38,7 +38,7 @@ pub(super) fn app_of(headers: &HeaderMap) -> String {
 /// these are the ones that keep or record what it carries (`max_chars` marks a hook's ask, whose question is kept;
 /// `turn` asks whether the question starts a new task, [`crate::task_turns`]; `name`, what its harness named the
 /// conversation).
-pub(super) const HOOK_ONLY: [&str; 7] = [
+pub(super) const HOOK_ONLY: [&str; 8] = [
     "max_chars",
     "event",
     "decide",
@@ -46,6 +46,7 @@ pub(super) const HOOK_ONLY: [&str; 7] = [
     "keep",
     crate::task_turns::TURN,
     "name",
+    "usage",
 ];
 
 /// Whether a call to `/mcp` came from memstore-client 0.1.15's hooks (`memstore-hook/<version>`), which sent

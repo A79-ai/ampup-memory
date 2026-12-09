@@ -3241,7 +3241,8 @@ fn reader(asker: &str, acl: &[String]) -> Principal {
 /// Writes `kept` as session `id`'s conversation on its row as it stands now, as fire writes it: a step or an end
 /// that landed during the commit keeps its changes. `reopen` reopens a session the server ended idle
 /// ([`reopen_idle`]); any other ended session is refused, never brought back. A `name` its hook sent with it
-/// ([`name_arg`]) is the session's name from then on.
+/// ([`name_arg`]) is the session's name from then on, and its `usage` so far the session's.
+#[allow(clippy::too_many_arguments)]
 async fn write_conversation(
     store: &Store,
     scope: &Scope,
@@ -3250,6 +3251,7 @@ async fn write_conversation(
     kept: Option<String>,
     reopen: bool,
     name: Option<String>,
+    usage: Option<crate::session_usage::Usage>,
 ) -> Result<()> {
     let mut fresh = Box::pin(find(store, scope, who, id)).await?;
     if reopen {
@@ -3262,6 +3264,10 @@ async fn write_conversation(
     fs.conversation = kept.map(crate::SharedStr::from);
     if name.is_some() {
         fs.name = name.map(crate::SharedStr::from);
+    }
+    // What its model calls used so far: the latest replaces the last, and an end that brings none keeps it.
+    if let Some(u) = usage {
+        fs.usage = Some(Box::new(u));
     }
     put(store, scope, who.user(), fresh);
     Ok(())
@@ -3291,7 +3297,8 @@ fn reopen_idle(l: &mut Logged) -> bool {
 /// Keeps `conversation` as session `id`'s conversation so far, with no model call: a harness's Stop hook sends it
 /// every few minutes, so a long session the server ends idle still has its conversation, and a session it ended
 /// idle while its owner was away reopens ([`reopen_idle`]). The name its harness gave the conversation so far
-/// (`name`, [`name_arg`]) is kept with it.
+/// (`name`, [`name_arg`]) is kept with it, and what its model calls used so far (`usage`): an end that brings no
+/// usage of its own (one the server ends idle) keeps that.
 #[allow(clippy::too_many_arguments)]
 pub async fn keep(
     store: &Store,
@@ -3302,13 +3309,16 @@ pub async fn keep(
     conversation: &str,
     part: Option<Part>,
     name: Option<String>,
+    usage: Option<crate::session_usage::Usage>,
 ) -> Result<()> {
     let mut l = Box::pin(find(store, scope, who, id)).await?;
-    reopen_idle(&mut l);
+    let reopened = reopen_idle(&mut l);
     let s = l.session.as_mut().expect("a session");
     if s.ended_at.is_some() {
         return Err(refuse(format!("session {id} has ended")));
     }
+    // The usage so far is kept with an unchanged conversation too, but never reopens one the server ended idle: only
+    // more conversation does.
     if Box::pin(keep_conversation(
         store,
         scope,
@@ -3320,9 +3330,13 @@ pub async fn keep(
         part,
     ))
     .await?
+        || (usage.is_some() && !reopened)
     {
         let kept = s.conversation.as_deref().map(String::from);
-        Box::pin(write_conversation(store, scope, who, id, kept, true, name)).await?;
+        Box::pin(write_conversation(
+            store, scope, who, id, kept, true, name, usage,
+        ))
+        .await?;
     }
     Ok(())
 }
@@ -3916,7 +3930,7 @@ pub async fn revisit(
     {
         let kept = s.conversation.as_deref().map(String::from);
         Box::pin(write_conversation(
-            store, scope, who, &id, kept, false, None,
+            store, scope, who, &id, kept, false, None, None,
         ))
         .await?;
     }
