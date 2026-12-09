@@ -471,8 +471,8 @@ const SECTIONS: { group: string; items: Item[] }[] = [
         to: { kind: "agent" },
         reads: true,
       },
-      // What the memory answered: Traces opens on the reader's own sessions (the list, Traces.tsx), and for the org's
-      // admins everyone's and the team's person by person are tabs of the same section.
+      // What the memory answered: Traces opens on the reader's own sessions (the list, Traces.tsx); for the org's
+      // admins it opens on everyone's, and their own and the team's person by person are tabs of the same section.
       {
         id: "sessions",
         label: "Traces",
@@ -771,7 +771,10 @@ export function MemoryStudio({
       .map((i) =>
         i.id === "skills" && can.repoSkills
           ? { ...i, to: { kind: "repo-skills" } as Focus }
-          : i,
+          : // An admin's Traces: everyone's sessions, where the org's are (their own may be none).
+            i.id === "sessions" && admin
+            ? { ...i, to: { kind: "people" } as Focus }
+            : i,
       )
       .filter(
         (i) =>
