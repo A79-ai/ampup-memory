@@ -78,7 +78,7 @@ fn batch(facts: &[Fact], ty: &(dyn Fn(&Fact) -> Option<String> + Sync)) -> Resul
         Arc::new(TimestampMicrosecondArray::from(v).with_timezone("UTC"))
     };
     let cols: Vec<ArrayRef> = vec![
-        s(|f| &f.fact_id),
+        crate::fact_id_array(facts.iter().map(|f| &f.fact_id)),
         s(|f| &f.entity),
         Arc::new(StringArray::from(facts.iter().map(ty).collect::<Vec<_>>())),
         s(|f| &f.predicate),

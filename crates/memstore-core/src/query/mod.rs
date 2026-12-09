@@ -55,7 +55,7 @@ use serde_json::{Map, Value, json};
 use crate::conflicts::{self, Conflict};
 use crate::freshness::{self, Mark};
 use crate::search::{Col, Filter, Lit, Op};
-use crate::{Fact, Principal, Session, Store};
+use crate::{Fact, FactId, Principal, Session, Store};
 use schema::{Card, Schema, ValueType};
 use views::{Cur, View, What};
 
@@ -1090,7 +1090,7 @@ impl Exec<'_> {
         .await?;
         out.extend(latest.into_iter().filter_map(|(key, f)| {
             let superseded = newest.get(&key).is_some_and(|(a, c, from, id)| {
-                (*a, *c, *from, id.as_str()) > self.session.vis().rank(&f, t)
+                (*a, *c, *from, id) > self.session.vis().rank(&f, t)
             });
             (!superseded).then_some(f)
         }));
@@ -1741,7 +1741,7 @@ impl Exec<'_> {
         facts: &[Fact],
         time: Time,
         whole: bool,
-    ) -> Result<HashMap<String, Mark>> {
+    ) -> Result<HashMap<FactId, Mark>> {
         let at = match time {
             Time::Now => self.now,
             Time::AsOf(t) => t,
@@ -1771,8 +1771,8 @@ impl Exec<'_> {
                 beside = self.facts_of(&ids, Some(&preds), time).await?;
             }
         }
-        let have: BTreeSet<&str> = facts.iter().map(|f| f.fact_id.as_str()).collect();
-        all.extend(beside.iter().filter(|f| !have.contains(f.fact_id.as_str())));
+        let have: BTreeSet<&FactId> = facts.iter().map(|f| &f.fact_id).collect();
+        all.extend(beside.iter().filter(|f| !have.contains(&f.fact_id)));
         let said = crate::corroboration::Said {
             vis: vec![self.session.vis()],
             who: self.who,
@@ -1784,7 +1784,7 @@ impl Exec<'_> {
 
     /// What another fact says against each of `facts` (`crate::conflicts`), under `now` or `as_of` and where the
     /// scope keeps conflicts, by fact id.
-    async fn conflicts(&self, facts: &[Fact], time: Time) -> Result<HashMap<String, Conflict>> {
+    async fn conflicts(&self, facts: &[Fact], time: Time) -> Result<HashMap<FactId, Conflict>> {
         let valid_at = match time {
             Time::Now => i64::MAX,
             Time::AsOf(t) => t,
@@ -2936,10 +2936,10 @@ impl Exec<'_> {
             Ok(r) => r,
             Err(e) => return Ok(json!({"find": "sql", "error": format!("{e:#}")})),
         };
-        let by_id: HashMap<&str, &Fact> = history
+        let by_id: HashMap<&FactId, &Fact> = history
             .iter()
             .chain(&current)
-            .map(|f| (f.fact_id.as_str(), f))
+            .map(|f| (&f.fact_id, f))
             .collect();
         let mut out = Vec::with_capacity(rows.len());
         for mut row in rows {
@@ -2948,7 +2948,7 @@ impl Exec<'_> {
             if q.evidence {
                 let facts: Vec<Value> = cited
                     .iter()
-                    .filter_map(|id| by_id.get(id.as_str()))
+                    .filter_map(|id| by_id.get(&FactId::from(id)))
                     .take(q.limit)
                     .map(|f| {
                         let mut v = self.json_value(f, true);

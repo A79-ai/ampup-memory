@@ -49,6 +49,13 @@ impl HeapSize for String {
     }
 }
 
+/// A UUID's bytes are inline; any other id's text counts at its share ([`crate::FactId::heap_share`]).
+impl HeapSize for crate::FactId {
+    fn heap(&self) -> usize {
+        self.heap_share()
+    }
+}
+
 impl<T: ?Sized> HeapSize for Arc<T> {
     fn heap(&self) -> usize {
         0

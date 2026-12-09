@@ -29,8 +29,8 @@ use std::collections::{BTreeSet, HashMap};
 
 use serde_json::{Value, json};
 
-use crate::Fact;
 use crate::query::schema::{Schema, ValueType, parse_time};
+use crate::{Fact, FactId};
 
 const DAY_US: i64 = 86_400_000_000;
 
@@ -51,7 +51,7 @@ pub enum Mark {
     /// Restated at `since` by `fact` with other figures: `value` is what it says now.
     Later {
         since: i64,
-        fact: String,
+        fact: FactId,
         value: String,
     },
     /// Last stated at `since`, longer ago than its predicate's `freshness_days`.
@@ -216,7 +216,7 @@ pub type AbsenceCheck = for<'a> fn(
     &'a crate::Principal,
     &'a [&'a Fact],
     i64,
-) -> futures::future::BoxFuture<'a, HashMap<String, Mark>>;
+) -> futures::future::BoxFuture<'a, HashMap<FactId, Mark>>;
 
 /// The server's [`AbsenceCheck`], once it has set it.
 pub static ABSENCE: std::sync::OnceLock<AbsenceCheck> = std::sync::OnceLock::new();
@@ -399,7 +399,7 @@ pub fn marks(
     facts: &[&Fact],
     at: i64,
     stated: &dyn Stated,
-) -> HashMap<String, Mark> {
+) -> HashMap<FactId, Mark> {
     let kinds = kinds();
     let mut out = passed_and_stale(schemas, facts, at, stated);
     out.retain(|_, m| kinds.contains(m.kind()));
@@ -507,7 +507,7 @@ const CLOSE: f64 = 0.4;
 /// free night", then "two free nights"; "used it for 6 months", then "for 9 months"). The newest restatement is the
 /// one named. Only the same entity's: another entity's look-alike is most often another thing's figure (a second
 /// plan's deductible, another rollout's error rate).
-fn later(schemas: &[&Schema], facts: &[&Fact], at: i64) -> HashMap<String, Mark> {
+fn later(schemas: &[&Schema], facts: &[&Fact], at: i64) -> HashMap<FactId, Mark> {
     struct Said<'a> {
         f: &'a Fact,
         words: BTreeSet<String>,
@@ -526,7 +526,7 @@ fn later(schemas: &[&Schema], facts: &[&Fact], at: i64) -> HashMap<String, Mark>
         })
         .filter(|s| !s.figures.is_empty() && s.words.len() >= SHARED_WORDS)
         .collect();
-    let mut out: HashMap<String, Mark> = HashMap::new();
+    let mut out: HashMap<FactId, Mark> = HashMap::new();
     for old in &said {
         let mut newest: Option<&Said> = None;
         for new in &said {
@@ -568,7 +568,7 @@ fn passed_and_stale(
     facts: &[&Fact],
     at: i64,
     stated: &dyn Stated,
-) -> HashMap<String, Mark> {
+) -> HashMap<FactId, Mark> {
     let mut out = HashMap::new();
     let ruled: Vec<(&Fact, Rule)> = facts
         .iter()

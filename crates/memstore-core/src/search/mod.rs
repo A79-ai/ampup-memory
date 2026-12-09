@@ -40,7 +40,7 @@ use lance_index::scalar::{
 
 use serde::{Deserialize, Serialize};
 
-use crate::{Fact, Principal, Scope, Store};
+use crate::{Fact, FactId, Principal, Scope, Store};
 
 /// The keyword-searched fields of a fact, each with its own inverted index, and the BM25F weight it has in a
 /// search (`AMPUP_MEMORY_RANK_W_<FIELD>`): what a fact says counts most, then whom it is about, its quote, and the
@@ -3767,7 +3767,7 @@ impl Col {
             Col::ValidTo => f.valid_to.map(Lit::Int),
             Col::EKey => Some(Lit::Str(Key::Entity(&f.entity, &f.predicate).text())),
             Col::Tags => crate::tags_column(&f.tags).map(Lit::Str),
-            Col::FactId => Some(Lit::Str(f.fact_id.clone())),
+            Col::FactId => Some(Lit::Str(f.fact_id.to_string())),
             Col::Sources => Some(Lit::Str(f.source_episodes.join(","))),
         }
     }
@@ -4603,7 +4603,7 @@ pub type VersionKey = (String, String);
 /// versions of the predicate; the other keys, by the key index, a chunk of keys per scan.
 /// How a version ranks among its key's ([`crate::Vis::rank`]): approved by a live decision, then not waiting
 /// behind a value it disputes, then newest.
-pub type VersionRank = (bool, bool, i64, String);
+pub type VersionRank = (bool, bool, i64, FactId);
 
 pub async fn newest_versions(
     store: &Store,
@@ -4683,7 +4683,7 @@ pub async fn newest_versions(
             // The type scan reads entities no key names.
             let v = {
                 let (approved, current, from, id) = vis.rank(&f, t);
-                (approved, current, from, id.to_string())
+                (approved, current, from, id.clone())
             };
             let key = (String::from(f.entity), f.predicate.to_string());
             if !keys.contains(&key) {
@@ -4789,11 +4789,11 @@ pub enum Cut {
     /// It ranked below the hits returned.
     Below,
     /// A newer version of the same one-valued attribute, which the caller may read, replaced it (that fact's id).
-    Superseded(String),
+    Superseded(FactId),
     /// An older record of what happened under one name: the newest [`NEWEST_RECORDS`] are kept.
     OlderRecord,
     /// It says what a better-ranked hit says, which was shown instead (that hit's id).
-    Duplicate(String),
+    Duplicate(FactId),
     /// A claim of absence that what arrived since contradicts ([`crate::absence`]).
     Contradicted,
 }
@@ -4810,7 +4810,7 @@ impl Cut {
     }
 
     /// The fact it names: the newer version, or the hit shown instead.
-    pub fn by(&self) -> Option<&str> {
+    pub fn by(&self) -> Option<&FactId> {
         match self {
             Cut::Superseded(id) | Cut::Duplicate(id) => Some(id),
             _ => None,
@@ -5343,7 +5343,7 @@ async fn search_why_once(
     }
     .max(1);
     let mut out: Vec<Hit> = vec![];
-    let mut shown: HashSet<String> = HashSet::new();
+    let mut shown: HashSet<FactId> = HashSet::new();
     let mut misses: Vec<Miss> = vec![];
     loop {
         // Enough of this pool's hits to find what's left of `k` past those already shown.
@@ -5379,14 +5379,14 @@ async fn search_why_once(
         return Ok((out, vec![]));
     }
     // What any pool missed that no pool showed, each once, as the first pool to miss it said.
-    let shown: HashSet<&str> = out
+    let shown: HashSet<&FactId> = out
         .iter()
         .flat_map(|h| std::iter::once(&h.fact).chain(&h.group))
-        .map(|f| f.fact_id.as_str())
+        .map(|f| &f.fact_id)
         .collect();
     let mut seen = HashSet::new();
     misses.retain(|m| {
-        !shown.contains(m.hit.fact.fact_id.as_str()) && seen.insert(m.hit.fact.fact_id.clone())
+        !shown.contains(&m.hit.fact.fact_id) && seen.insert(m.hit.fact.fact_id.clone())
     });
     Ok((out, bounded(misses)))
 }
@@ -5540,7 +5540,7 @@ async fn ranked(
     // keyword ranking matched for a reason: `exports` and `owned` match a query for `export owner`.
     let q_stems: HashSet<String> = stems(&ordered.join(" "));
     // Shared by `consider` and the fetch loop, which checks how many visible hits it has.
-    let hits: std::sync::Mutex<HashMap<String, Hit>> = Default::default();
+    let hits: std::sync::Mutex<HashMap<FactId, Hit>> = Default::default();
     let prepare = |fact: &Fact, commit: &str| {
         if !vis.allows(commit, fact, who, valid_at) || filter.is_some_and(|flt| !flt.matches(fact))
         {
@@ -6060,7 +6060,7 @@ async fn ranked(
         one(f)
             && newest
                 .get(&(f.entity.to_string(), f.predicate.to_string()))
-                .is_some_and(|(a, c, from, id)| (*a, *c, *from, id.as_str()) > vis.rank(f, rank_at))
+                .is_some_and(|(a, c, from, id)| (*a, *c, *from, id) > vis.rank(f, rank_at))
     };
     // Looks up the keys of one-valued hits not looked up yet; returns how many hits are current.
     let settle = async |newest: &mut HashMap<VersionKey, VersionRank>,
@@ -6167,13 +6167,13 @@ async fn ranked(
         .unwrap()
         .values()
         .filter(|h| h.signals[0] == 0.0 && h.terms_matched > 0 && !h.from_tail)
-        .map(|h| Lit::Str(h.fact.fact_id.clone()))
+        .map(|h| Lit::Str(h.fact.fact_id.to_string()))
         .collect();
     if !unscored.is_empty() && !keyword.is_empty() && !rank.classic {
-        let wanted_ids: HashSet<&str> = unscored
+        let wanted_ids: HashSet<FactId> = unscored
             .iter()
             .filter_map(|l| match l {
-                Lit::Str(s) => Some(s.as_str()),
+                Lit::Str(s) => Some(FactId::from(s)),
                 _ => None,
             })
             .collect();
@@ -6191,7 +6191,7 @@ async fn ranked(
                         let mut scorer = scorer.lock().unwrap();
                         let mut rows: Vec<(u64, Arc<FactRow>, f32)> = fetched
                             .iter()
-                            .filter(|(_, r)| wanted_ids.contains(r.fact.fact_id.as_str()))
+                            .filter(|(_, r)| wanted_ids.contains(&r.fact.fact_id))
                             .filter_map(|(id, r)| {
                                 let x = match scored.as_ref().and_then(|s| s.get(id)) {
                                     Some(x) => (*x)?,
@@ -6449,7 +6449,7 @@ async fn ranked(
         true => out.clone(),
         false => vec![],
     };
-    let mut cut: HashMap<String, Cut> = HashMap::new();
+    let mut cut: HashMap<FactId, Cut> = HashMap::new();
     // Records of what happened under one name are one running story: the newest tell where it stands now, and an
     // older one its words matched would serve a state since moved on. Of each name's, the newest
     // `NEWEST_RECORDS` hits stay, in rank order.
@@ -6493,7 +6493,7 @@ async fn ranked(
     if !rank.classic && cover > 0.0 {
         use crate::origin::Origin;
         let words = |f: &Fact| stems(&format!("{} {}", f.predicate, f.value));
-        let firm: Vec<(String, HashSet<String>)> = out
+        let firm: Vec<(FactId, HashSet<String>)> = out
             .iter()
             .filter(|h| h.origin.is_some_and(|o| o > Origin::Agent))
             .map(|h| (h.fact.fact_id.clone(), words(&h.fact)))
@@ -6544,9 +6544,10 @@ async fn ranked(
         let mut seen: HashMap<(String, String), usize> = HashMap::new();
         for h in out {
             let by_value = (h.fact.entity.to_string(), same(&h.fact.value));
+            // A group is keyed by its lead's id, beside the (entity, value) keys of the facts that say the same.
             let by_link = linked
                 .get(&h.fact.fact_id)
-                .map(|g| (String::new(), g.clone()));
+                .map(|g| (String::new(), g.to_string()));
             let (at, link) = match seen.get(&by_value) {
                 Some(i) => (Some(*i), false),
                 None => match by_link.as_ref().and_then(|k| seen.get(k)) {
@@ -6648,12 +6649,12 @@ async fn ranked(
         grouping.ms += t.elapsed().as_secs_f64() * 1000.0;
         Ok(())
     };
-    let rank_of: HashMap<String, usize> = kept
+    let rank_of: HashMap<FactId, usize> = kept
         .iter()
         .enumerate()
         .map(|(i, h)| (h.fact.fact_id.clone(), i))
         .collect();
-    let mut shown: HashSet<String> = HashSet::new();
+    let mut shown: HashSet<FactId> = HashSet::new();
     let mut groups: Vec<Hit> = vec![];
     // `GROUP_POOL`: only facts the search itself found (by keyword or meaning) join a group.
     let pooled = knob("GROUP_POOL", 0.0) > 0.0;
@@ -6702,7 +6703,7 @@ async fn ranked(
         }
         // What a dream's link folded in comes with the hit without taking a slot of its group: the hit cites it,
         // and it doesn't push out what else the thing holds.
-        let free: HashSet<String> = linked.iter().map(|d| d.fact.fact_id.clone()).collect();
+        let free: HashSet<FactId> = linked.iter().map(|d| d.fact.fact_id.clone()).collect();
         let dups = std::mem::take(&mut h.group);
         // The facts its own sources cite join it first, not those of what it folded in.
         let sources: HashSet<&str> = h
@@ -6788,15 +6789,15 @@ const GROUP_READ_AHEAD: usize = 10;
 
 /// The scored candidates (in rank order) that `shown` doesn't hold as a hit or in a hit's group, each with why: as
 /// `cut` says, else it ranked below. A dream's names of a thing are never one (they are never hits).
-fn misses_of(scored: Vec<Hit>, shown: &[Hit], mut cut: HashMap<String, Cut>) -> Vec<Miss> {
-    let shown: HashSet<&str> = shown
+fn misses_of(scored: Vec<Hit>, shown: &[Hit], mut cut: HashMap<FactId, Cut>) -> Vec<Miss> {
+    let shown: HashSet<&FactId> = shown
         .iter()
         .flat_map(|h| std::iter::once(&h.fact).chain(&h.group))
-        .map(|f| f.fact_id.as_str())
+        .map(|f| &f.fact_id)
         .collect();
     scored
         .into_iter()
-        .filter(|h| !shown.contains(h.fact.fact_id.as_str()) && !crate::dream_name(&h.fact))
+        .filter(|h| !shown.contains(&h.fact.fact_id) && !crate::dream_name(&h.fact))
         .map(|mut h| {
             h.group.clear();
             let cut = cut.remove(&h.fact.fact_id).unwrap_or(Cut::Below);
