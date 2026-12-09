@@ -33,7 +33,9 @@
 //! with the runs they were learned from, the sessions they were served in and how many it helped, summed.
 //! `"trail"?: <entries>` lists at most that many of each lesson's trail entries per side (1 to 200), of the `limit`
 //! read, each trail counting the rest it left out in `cut`: a list shows the newest few, and a read of the lesson
-//! (`key`) the rest, from the same kept answer.
+//! (`key`) the rest, from the same kept answer. `"light": true` leaves out what only a lesson's own page shows: its
+//! text (`lesson`) and how often its situation recurs (`recurrence`), most of a long list's bytes; a read of the
+//! lesson (`key`) brings them.
 //!
 //! Counted as the Advice page counts (`/browse {op: "advice_usage"}`): `"days"?: <1 to 3650>` counts only the
 //! sessions asked in the last that many days (all of them when absent), by the same cut `advice_usage` makes, so a
@@ -174,12 +176,17 @@ pub async fn run(
     let from = after.map_or(0, |a| shown.partition_point(|l| order(l) <= a));
     let to = page.map_or(shown.len(), |n| (from + n).min(shown.len()));
     let next = (to < shown.len()).then(|| cursor(shown[to - 1]));
+    let light = req["light"] == true;
     let mut lessons: Vec<Value> = shown[from..to]
         .iter()
         .map(|l| {
             let mut v = l.value()?;
             if let Some(n) = trail {
                 cut_trails(&mut v, n);
+            }
+            if light && let Some(o) = v.as_object_mut() {
+                o.remove("lesson");
+                o.remove("recurrence");
             }
             Ok(v)
         })
