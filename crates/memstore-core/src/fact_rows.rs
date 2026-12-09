@@ -610,6 +610,30 @@ impl Store {
         decoded
     }
 
+    /// The rows this store holds decoded ([`Store::fact_rows`]) of each of `batches`, `ns`'s facts batches as the table
+    /// cache holds them or as [`restored`] hands them out, by [`batch_id`]; a batch not decoded is left out. A batch's
+    /// rows are only ever those decoded from that very batch: its first column, which the decode holds weakly so that
+    /// its address is never reused while kept, and as many rows. A rewritten file (an erasure) is new batches, never
+    /// answered from the decode of the ones it replaced. Nothing is decoded or kept here.
+    pub(crate) fn decoded_of(
+        &self,
+        ns: &str,
+        batches: &[RecordBatch],
+    ) -> HashMap<usize, Arc<Vec<DecodedFact>>> {
+        let by = self.cache.facts.by_ns.lock().unwrap();
+        let Some(d) = by.get(ns) else {
+            return HashMap::new();
+        };
+        batches
+            .iter()
+            .filter_map(|b| {
+                let id = batch_id(b);
+                let c = d.chunks.get(&id)?;
+                (id != 0 && c.rows.len() == b.num_rows()).then(|| (id, c.rows.clone()))
+            })
+            .collect()
+    }
+
     /// Lets each data file of `ns`'s cached facts all of whose batches are decoded keep them without their quote and
     /// cite, read from the decoded rows instead ([`shed_rows`]).
     fn shed_facts(&self, ns: &str) {

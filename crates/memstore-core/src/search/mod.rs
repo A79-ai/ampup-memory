@@ -4352,22 +4352,6 @@ fn cites_of(filter: &Filter) -> Option<&Cited> {
     }
 }
 
-/// Rows `range` of `b`, a facts batch as the table cache holds it, decoded. A batch the cache let go of some columns of
-/// is read from the rows it keeps ([`crate::fact_rows::shed_rows`]): a slice of one has neither.
-fn decode_range(
-    b: &RecordBatch,
-    sources: &str,
-    range: std::ops::Range<usize>,
-) -> Vec<(String, Fact)> {
-    match crate::fact_rows::shed_rows(b) {
-        Some(rows) => rows[range]
-            .iter()
-            .map(|(c, f)| (c.to_string(), Fact::clone(f)))
-            .collect(),
-        None => crate::decode_facts(&b.slice(range.start, range.len()), sources),
-    }
-}
-
 /// `step` over each [`crate::cpu::STEP_ROWS`] rows of `batches` (facts batches, as the table cache holds them), each
 /// of its outputs handed to `each`. The steps run off the async workers, one after another ([`crate::cpu::run`]), and
 /// each one's outputs are handed to `each` here before the next starts: what is held is one step's outputs, never
@@ -4423,18 +4407,36 @@ async fn each_step<T: Send + 'static>(
     }
 }
 
-/// [`each_step`] over the rows of `batches` decoded, those `pick` picks (and as it gives them).
-async fn each_picked<T: Send + 'static>(
+/// [`each_step`] over the rows of `batches` (`ns`'s facts batches, as the table cache holds them) that `pick` picks,
+/// each handed to `each` as (commit id, fact, what `pick` gave for it). A batch whose rows the store holds decoded
+/// ([`Store::decoded_of`]: once any whole read of the scope took them, every one) is gone over in place and only the
+/// rows picked are copied out; any other batch is decoded a step's rows at a time, as before. Right after a rewrite of
+/// the facts table (an erasure) every row is unindexed, and each read decoded all of them for itself: a large org's
+/// dozens of reads at once queued for the CPU for minutes, each holding what it had found meanwhile.
+async fn each_picked<U: Send + 'static>(
+    store: &Store,
+    ns: &str,
     batches: Vec<RecordBatch>,
-    sources: &'static str,
-    pick: impl Fn(String, Fact) -> Option<T> + Send + Sync + 'static,
-    each: impl FnMut(T),
+    pick: impl Fn(&Fact) -> Option<U> + Send + Sync + 'static,
+    each: impl FnMut((String, Fact, U)),
 ) {
-    let step = move |b: &RecordBatch, range| {
-        decode_range(b, sources, range)
-            .into_iter()
-            .filter_map(|(commit, f)| pick(commit, f))
-            .collect()
+    let held = store.decoded_of(ns, &batches);
+    let step = move |b: &RecordBatch, range: std::ops::Range<usize>| {
+        // A batch the cache let go of some columns of is read from the rows it keeps: a slice of one has neither.
+        let rows = held
+            .get(&crate::resident::batch_id(b))
+            .cloned()
+            .or_else(|| crate::fact_rows::shed_rows(b));
+        match rows {
+            Some(rows) => rows[range]
+                .iter()
+                .filter_map(|(c, f)| pick(f).map(|u| (c.to_string(), Fact::clone(f), u)))
+                .collect(),
+            None => crate::decode_facts(&b.slice(range.start, range.len()), "source_episodes")
+                .into_iter()
+                .filter_map(|(c, f)| pick(&f).map(|u| (c, f, u)))
+                .collect(),
+        }
     };
     each_step(batches, step, each).await
 }
@@ -4565,12 +4567,11 @@ pub async fn scan_each(
     drop(tail);
     let filter = filter.clone();
     each_picked(
+        store,
+        &scope.namespace(),
         batches,
-        "source_episodes",
-        move |commit, f| {
-            ((history || f.valid_to.is_none()) && filter.matches(&f)).then_some((commit, f))
-        },
-        |(commit, f)| each(commit, f),
+        move |f| ((history || f.valid_to.is_none()) && filter.matches(f)).then_some(()),
+        |(commit, f, ())| each(commit, f),
     )
     .await;
     crate::phases::mark("fact tail read");
@@ -6268,16 +6269,17 @@ async fn ranked(
     // they are checked against what this reader may see, here, as `prepare` checks them.
     if !big_tail.is_empty() {
         let (q_stems, only) = (Arc::new(q_stems.clone()), filter.cloned());
-        let pick = move |commit: String, fact: Fact| {
-            if only.as_ref().is_some_and(|flt| !flt.matches(&fact)) {
+        let pick = move |fact: &Fact| {
+            if only.as_ref().is_some_and(|flt| !flt.matches(fact)) {
                 return None;
             }
-            let matched = stems_matched(&fact, &q_stems);
-            (matched > 0).then_some((commit, fact, matched))
+            let matched = stems_matched(fact, &q_stems);
+            (matched > 0).then_some(matched)
         };
         each_picked(
+            store,
+            &scope.namespace(),
             big_tail,
-            "source_episodes",
             pick,
             |(commit, fact, matched)| {
                 if vis.allows(&commit, &fact, who, valid_at) {
