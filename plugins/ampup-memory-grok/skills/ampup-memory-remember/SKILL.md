@@ -31,7 +31,7 @@ Where no hook records the conversation (ChatGPT, Claude Desktop, Grok Bot, an ID
 - Write it so someone can read it later on its own: what it is about (the repo, customer, project), what was
   decided or found, and why. Keep the user's words for the decision itself.
 - `source` says where it came from: `<your client>:<repo or project>:note`, such as
-  `claude-code:my-repo:note`, or the meeting or thread it records (`call:2026-10-11`).
+  `grok:my-repo:note`, or the meeting or thread it records (`call:2026-10-11`).
 - One memory per thing. If it changes later, remember the new version and say what it replaces.
 
 Then say in one line what was remembered and who can read it. The tool's answer says.

@@ -13,7 +13,6 @@ See CONTRIBUTING.md: most changes are verified this way, not with a new test.
 
 ## Checklist
 
-- [ ] `cargo fmt --all` and `cargo clippy --all-targets --locked -- -D warnings` are clean
+- [ ] `cargo fmt --all`, `cargo clippy --all-targets --locked -- -D warnings` and `python3 .github/scripts/repo-rules.py` are clean
 - [ ] `cargo test --features dylib` (or `cargo nextest run --features dylib`) passes
 - [ ] Tests are added or extended only for isolation or deletion flows (CONTRIBUTING.md, "Tests")
-- [ ] A new dependency is in `[workspace.dependencies]`, the crate that uses it, and `crates/memstore-deps`

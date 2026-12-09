@@ -75,21 +75,11 @@ jobs:
       # Settings are read by their new names (AMPUP_MEMORY_*): startup maps the old ones (MEMSTORE_*).
       - name: No setting read by its old name
         run: .github/scripts/old-env-names.sh
-      # One test binary (tests/it): a file directly in tests/ would build and link a binary of its own, and a
-      # file in tests/it/ without its `mod` line in tests/it/main.rs would never run.
-      - name: Test files are modules of tests/it
-        run: |
-          ok=true
-          for f in tests/*.rs; do
-            [ -e "$f" ] || continue
-            echo "::error file=$f::move it to tests/it/ and add its mod line to tests/it/main.rs"; ok=false
-          done
-          for f in tests/it/*.rs; do
-            m=$(basename "$f" .rs)
-            [ "$m" = main ] || grep -qx "mod $m;" tests/it/main.rs && continue
-            echo "::error file=$f::add 'mod $m;' to tests/it/main.rs"; ok=false
-          done
-          $ok
+      # The rules CLAUDE.md and CONTRIBUTING.md used to state in prose: tests/it is one binary of the allowed
+      # modules, no new in-module unit tests, a test that sets the environment runs in its own process, versions
+      # live in [workspace.dependencies], and releases never use the dylib feature. Runs locally the same way.
+      - name: Repository rules
+        run: python3 .github/scripts/repo-rules.py
       # The `dylib` feature links crates/memstore-deps instead of each dependency: its [dependencies] must be the
       # workspace's runtime dependencies, or a dev build compiles two versions of a crate.
       - name: crates/memstore-deps lists the workspace's dependencies
@@ -193,6 +183,11 @@ jobs:
           tool: nextest
       - name: Build
         run: cargo nextest run --locked --no-run
+      # The plugins' skills and README sections are generated from crates/memstore-client/src/hook_install/skills/:
+      # an edit to one side alone ships agents text the other contradicts. (The build above makes the binary: the
+      # tests run it.)
+      - name: Plugin skills are the template's
+        run: target/debug/ampup-memory skills generate --check
       # Every test, run at once, one process per test (.config/nextest.toml). The crate has no doctests (its doc
       # code blocks are text and json; Cargo.toml turns them off for cargo test too). The REST catalog flows skip
       # here: catalog-nightly.yml runs them against a local Iceberg REST catalog.
