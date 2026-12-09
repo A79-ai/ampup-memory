@@ -17532,6 +17532,8 @@ async fn mcp(
                                 .map_or(cards::DEFAULT_CHARS, |n| n as usize)
                                 .clamp(cards::MIN_CHARS, cards::MAX_CHARS),
                             dated,
+                            judge: matches!(page, Value::Null)
+                                && args["judge"].as_bool() == Some(true),
                         };
                         let cards = cards::search(reads, &store, who, &ask).await;
                         crate::phases::mark("cards search");

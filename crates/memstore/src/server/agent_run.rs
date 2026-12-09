@@ -332,6 +332,11 @@ pub(super) async fn run(
             // A brief is read as it is: refreshing one runs the summariser and writes it.
             if let Some(a) = args.as_object_mut() {
                 a.remove("refresh");
+                // A search's first page judged, as the first-prompt hook asks it: a fact the answer needs moves up
+                // though it shares no words with the question (`crate::recall_judge`).
+                if name == "search_memory" {
+                    a.insert("judge".into(), json!(true));
+                }
             }
             let t0 = Instant::now();
             tell(json!({"event": "tool", "tool": name, "args": args}));

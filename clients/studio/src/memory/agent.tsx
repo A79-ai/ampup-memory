@@ -2360,7 +2360,7 @@ function SearchSettings({
             method: "tools/call",
             params: {
               name: "search_memory",
-              arguments: { query: q, k: cfg.k, format: "json" },
+              arguments: { query: q, k: cfg.k, format: "json", judge: true },
             },
           }),
         ]}
@@ -2372,13 +2372,18 @@ function SearchSettings({
 /** One of search_memory's hits as JSON: a fact, with its score and who wrote it. */
 type Hit = Fact & { written_by?: unknown; facts?: Hit[] };
 
-/** search_memory with `format: "json"`: the facts that match, best first, each once. */
+/** search_memory with `format: "json"` and `judge: true`, as the first-prompt hook asks it: the facts that match, best first, each once. */
 async function searchHits(
   sel: Selection,
   query: string,
   k: number,
 ): Promise<Hit[]> {
-  const text = await tool(sel, "search_memory", { query, k, format: "json" });
+  const text = await tool(sel, "search_memory", {
+    query,
+    k,
+    format: "json",
+    judge: true,
+  });
   // A list of hits, or (from a server that also answers passages) `{hits, passages}`.
   const answered = JSON.parse(text || "[]") as Hit[] | { hits?: Hit[] };
   const hits = Array.isArray(answered) ? answered : (answered.hits ?? []);
