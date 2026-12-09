@@ -23,6 +23,7 @@ pub mod conflicts;
 pub mod corroboration;
 pub mod cpu;
 pub mod episode_types;
+pub mod fact_id;
 pub mod fact_rows;
 pub mod freshness;
 pub mod governance;
@@ -345,6 +346,7 @@ impl std::fmt::Display for Scope {
     }
 }
 
+pub use fact_id::FactId;
 pub use fact_rows::{DecodedFact, FactRows};
 pub use memstore_client::{check_name, naming};
 pub(crate) use retry::with_retries;
