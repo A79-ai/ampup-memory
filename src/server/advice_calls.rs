@@ -48,11 +48,29 @@ pub(super) const HOOK_ONLY: [&str; 7] = [
     "name",
 ];
 
-/// Whether a call to `/mcp` came from memstore-client 0.1.15's hooks (`memstore-hook/<version>`), which sent
-/// the hook-only arguments there; later clients send them to `/mcp/hook`. A model behind an MCP host can choose a
-/// tool's arguments but not its host's `User-Agent`. Drop once 0.1.15 is out of use.
+/// The arguments of `end_session` only memstore's own hooks may send: when the session happened (a backfill of past
+/// sessions), what its model calls used, and what its harness named the conversation. An agent's own end is dated
+/// when it ends and says nothing of its cost or name.
+pub(super) const END_HOOK_ONLY: [&str; 3] = ["occurred_at", "usage", "name"];
+
+/// Whether a request came from memstore's hook client by its `User-Agent` (`memstore-hook/<version>`; every release
+/// says `0.1.0` there, so the version tells nothing). Not proof on its own: the client's stdio MCP bridge
+/// (`ampup-memory-client mcp`, which Cursor, Codex and the others run) sent an agent's own calls with the same
+/// `User-Agent` up to client v0.1.51, so on `/mcp` it is an agent's host as often as the hook. See [`hook_end`].
 pub(super) fn from_hook(app: &str) -> bool {
     app == "memstore-hook"
+}
+
+/// Whether an `end_session` may say what only the hook client may ([`END_HOOK_ONLY`]): on `/mcp/hook` (`hook`), an
+/// address no MCP host, the client's own bridge included, is configured with, where the hooks send their ends from
+/// the release after client v0.1.51; or, from a client up to v0.1.51, whose hooks sent their ends to `/mcp`, a
+/// `memstore-hook` call without `x-memstore-hooks` (`hooked`). Only a plugin's MCP entry sets that header, so the
+/// bridges of the Claude Code and Cursor plugins are told apart from the hook; the bridge `hook install` wires into
+/// Codex and the others is not, until its client is updated (its bridge then says `ampup-memory-bridge`). Drop the
+/// second once clients up to v0.1.51 are out of use. `get_advice`'s [`HOOK_ONLY`] arguments are taken on `/mcp/hook`
+/// alone: only memstore-client 0.1.15's hooks sent them to `/mcp`.
+pub(super) fn hook_end(app: &str, hook: bool, hooked: bool) -> bool {
+    hook || (from_hook(app) && !hooked)
 }
 
 /// What an advice call's answer came to, read from what it hands back (a tool's text, or a route's JSON):

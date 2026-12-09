@@ -4,6 +4,10 @@
 //!
 //! An agent told to close its own session spent its last turn on it, and its answer to the user was lost. A client
 //! without hooks still gets both calls, and the hooks' own session calls (`/mcp/hook`) still open and close one.
+//!
+//! What only the hook client may say (what a session's model calls used, when it happened, its name, an event of its
+//! run) is never taken from an agent's own call the bridge forwards: the bridge sent those as the hook client up to
+//! v0.1.51, so an agent behind it could set its own session's cost, which the org's spend and savings figures read.
 
 use std::io::Write;
 use std::process::{Command, Stdio};
@@ -30,8 +34,13 @@ fn plugin_env(file: &str) -> Vec<(String, String)> {
         .collect()
 }
 
-/// What the bridge answers `initialize` and `tools/list` with: the instructions and the tools' names.
-fn connect(dir: &std::path::Path, port: u16, env: &[(String, String)]) -> (String, Vec<String>) {
+/// What the bridge answers `initialize` and then each of `msgs` with, by id.
+fn bridge(
+    dir: &std::path::Path,
+    port: u16,
+    env: &[(String, String)],
+    msgs: &[Value],
+) -> Vec<Value> {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_ampup-memory"));
     // Only what the plugin's entry sets: none of this machine's own memory settings (its org, scope or token).
     for (k, _) in std::env::vars()
@@ -49,23 +58,32 @@ fn connect(dir: &std::path::Path, port: u16, env: &[(String, String)]) -> (Strin
         .stderr(Stdio::inherit())
         .spawn()
         .unwrap();
-    let msgs = [
+    let opening = [
         json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18",
                "capabilities": {}, "clientInfo": {"name": "hooked_sessions", "version": "0"}}}),
         json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
-        json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
     ];
     let mut stdin = child.stdin.take().unwrap();
-    for m in msgs {
+    for m in opening.iter().chain(msgs) {
         writeln!(stdin, "{m}").unwrap();
     }
     drop(stdin);
     let out = child.wait_with_output().unwrap();
-    let answers: Vec<Value> = String::from_utf8(out.stdout)
+    String::from_utf8(out.stdout)
         .unwrap()
         .lines()
         .map(|l| serde_json::from_str(l).unwrap())
-        .collect();
+        .collect()
+}
+
+/// What the bridge answers `initialize` and `tools/list` with: the instructions and the tools' names.
+fn connect(dir: &std::path::Path, port: u16, env: &[(String, String)]) -> (String, Vec<String>) {
+    let answers = bridge(
+        dir,
+        port,
+        env,
+        &[json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})],
+    );
     let by_id = |id: i64| {
         answers
             .iter()
@@ -83,6 +101,76 @@ fn connect(dir: &std::path::Path, port: u16, env: &[(String, String)]) -> (Strin
         .map(|t| t["name"].as_str().unwrap().to_string())
         .collect();
     (instructions, tools)
+}
+
+/// Tool `name`'s answer to an agent's own call, through the bridge of a client without hooks (Codex, Cursor without
+/// the plugin), which offers it every session tool.
+fn bridged(dir: &std::path::Path, port: u16, name: &str, arguments: Value) -> Value {
+    let call = json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                      "params": {"name": name, "arguments": arguments}});
+    bridge(dir, port, &[], &[call])
+        .into_iter()
+        .find(|a| a["id"] == 3)
+        .unwrap_or_else(|| panic!("the bridge didn't answer {name}"))
+}
+
+/// A tool call's text, and whether it is an error.
+fn said(answer: &Value) -> (String, bool) {
+    let r = &answer["result"];
+    (
+        r["content"][0]["text"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{answer}"))
+            .to_string(),
+        r["isError"] == json!(true),
+    )
+}
+
+/// The session `id` among `harness`'s sessions, as its person's Sessions page lists it.
+async fn listed(port: u16, harness: &str, id: &str) -> Value {
+    listed_where(port, harness, |r| r["id"] == id).await
+}
+
+/// The first of `harness`'s sessions, as its person's Sessions page lists them, that `is` it.
+async fn listed_where(port: u16, harness: &str, is: impl Fn(&Value) -> bool) -> Value {
+    let v: Value = reqwest::Client::new()
+        .post(format!("http://127.0.0.1:{port}/browse"))
+        .json(&json!({"op": "agent_sessions", "harness": harness}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    v["rows"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|r| is(r))
+        .cloned()
+        .unwrap_or_else(|| panic!("{harness}'s sessions don't list it: {v}"))
+}
+
+/// What a session's model calls used, as the hook client sends it at its end.
+fn usage() -> Value {
+    json!({"models": {"claude-opus-4-1": {"input": 1200, "cache_write": 0, "cache_read": 0, "output": 300,
+                                          "calls": 1}},
+           "tool_calls": 0, "tool_errors": 0})
+}
+
+/// Tool `name`'s answer on `/mcp`, sent as a client up to v0.1.51 sent it (`memstore-hook/0.1.0`, the `User-Agent`
+/// of its hooks and its bridge alike), with `x-memstore-hooks` as a plugin's bridge sends it, or without as its
+/// hooks do.
+async fn old_client_call(port: u16, plugin_bridge: bool, name: &str, arguments: Value) -> Value {
+    let call = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                      "params": {"name": name, "arguments": arguments}});
+    let mut req = reqwest::Client::new()
+        .post(format!("http://127.0.0.1:{port}/mcp"))
+        .header("user-agent", "memstore-hook/0.1.0");
+    if plugin_bridge {
+        req = req.header("x-memstore-hooks", "sessions");
+    }
+    req.json(&call).send().await.unwrap().json().await.unwrap()
 }
 
 async fn hook_call(port: u16, name: &str, arguments: Value) -> Value {
@@ -153,11 +241,11 @@ async fn a_hooked_client_is_never_asked_to_open_or_close_a_session() {
         "a hookless client isn't given the per-turn check: {instructions}"
     );
 
-    // The hooks' own calls still open and close the session.
+    // The hooks' own calls still open and close the session, and say what it used.
     let started = hook_call(
         port,
         "start_session",
-        json!({"context": "why is checkout slow?"}),
+        json!({"context": "why is checkout slow?", "harness": "claude-code"}),
     )
     .await;
     let text = started["result"]["content"][0]["text"]
@@ -169,8 +257,143 @@ async fn a_hooked_client_is_never_asked_to_open_or_close_a_session() {
         .split(|c: char| !(c.is_ascii_alphanumeric() || c == '-'))
         .find(|w| uuid::Uuid::parse_str(w).is_ok())
         .unwrap_or_else(|| panic!("no session id in {text}"));
+    let event = hook_call(
+        port,
+        "get_advice",
+        json!({"session_id": session, "event": {"kind": "stop"}}),
+    )
+    .await;
+    let (text, failed) = said(&event);
+    assert!(!failed, "the hook's event was refused: {text}");
+    assert!(
+        text.contains("\"op\""),
+        "the hook's event fired nothing: {text}"
+    );
     let ended = hook_call(port, "end_session", json!({"session_id": session,
-        "transcript": "User: why is checkout slow?\nAssistant: the order-db index was dropped", "outcome": "answered"})).await;
+        "transcript": "User: why is checkout slow?\nAssistant: the order-db index was dropped", "outcome": "answered",
+        "usage": usage()})).await;
     assert_ne!(ended["result"]["isError"], json!(true), "{ended}");
     assert!(ended.get("error").is_none(), "{ended}");
+    let row = listed(port, "claude-code", session).await;
+    assert_eq!(row["tokens"], 1500, "the hook's usage wasn't kept: {row}");
+
+    // An agent's own calls through the bridge say none of it, though the bridge is the hook client's own binary.
+    let (text, failed) = said(&bridged(
+        &store,
+        port,
+        "start_session",
+        json!({"context": "rename the nightly billing job", "harness": "codex"}),
+    ));
+    assert!(!failed, "{text}");
+    let theirs: Value = serde_json::from_str(&text).unwrap();
+    let theirs = theirs["session_id"].as_str().unwrap().to_string();
+    // A run's event is the hook's to send: the agent's is an ask with no question.
+    let (text, failed) = said(&bridged(
+        &store,
+        port,
+        "get_advice",
+        json!({"session_id": theirs, "event": {"kind": "stop"}, "max_chars": 4000}),
+    ));
+    assert!(
+        failed && text.contains("question is required"),
+        "an agent's call through the bridge sent a hook's event: {text}"
+    );
+    // Its end claims what it used, a name and that it ran years ago: the end lands, its claims don't.
+    let (text, failed) = said(&bridged(
+        &store,
+        port,
+        "end_session",
+        json!({"session_id": theirs, "transcript": "User: rename the nightly billing job\nAssistant: renamed it",
+               "outcome": "renamed", "usage": usage(), "occurred_at": "2021-01-01T00:00:00Z",
+               "name": "a name the agent chose"}),
+    ));
+    assert!(!failed, "{text}");
+    let row = listed(port, "codex", &theirs).await;
+    assert!(row["ended_at"].is_i64(), "{row}");
+    assert!(
+        row["tokens"].is_null() && row["models"].is_null(),
+        "an agent's call through the bridge said what its session used: {row}"
+    );
+    assert_eq!(
+        row["title"], "rename the nightly billing job",
+        "an agent's call through the bridge named its session: {row}"
+    );
+    // A session first heard of at its end, dated over an hour ago, is a past one sent late: backfilled, it would count
+    // toward no day's most and stay out of the savings comparison. An agent's own end of one is today's.
+    let (text, failed) = said(&bridged(
+        &store,
+        port,
+        "end_session",
+        json!({"session_id": "an-agents-past-session", "harness": "codex", "task": "a session it dated years ago",
+               "transcript": "User: tidy the readme\nAssistant: tidied", "outcome": "tidied",
+               "occurred_at": "2021-01-01T00:00:00Z"}),
+    ));
+    assert!(!failed, "{text}");
+    let row = listed_where(port, "codex", |r| {
+        r["title"] == "a session it dated years ago"
+    })
+    .await;
+    assert_eq!(
+        row["backfilled"], false,
+        "an agent's call through the bridge dated its session in the past: {row}"
+    );
+    // The hook client's own (`ampup-memory-client index` sending a machine's past sessions) is.
+    let ended = hook_call(port, "end_session", json!({"session_id": "a-hooks-past-session", "harness": "codex",
+        "task": "a session its hook sent late", "transcript": "User: tidy the readme\nAssistant: tidied",
+        "outcome": "tidied", "occurred_at": "2021-01-01T00:00:00Z"})).await;
+    assert_ne!(ended["result"]["isError"], json!(true), "{ended}");
+    let row = listed_where(port, "codex", |r| {
+        r["title"] == "a session its hook sent late"
+    })
+    .await;
+    assert_eq!(row["backfilled"], true, "{row}");
+
+    // A client up to v0.1.51 sent its hooks' calls and its bridge's alike as `memstore-hook`, all to `/mcp`. A plugin's
+    // bridge (Claude Code's, Cursor's) also sends `x-memstore-hooks`, which no hook does: its agent's get_advice and
+    // end say nothing only the hook may. Its hooks' ends still say what their sessions used until they update; so,
+    // until then, does an agent behind the bridge `hook install` wired into Codex and the others, which sends no
+    // such header.
+    for (plugin_bridge, kept) in [(true, false), (false, true)] {
+        let (text, _) = said(
+            &old_client_call(
+                port,
+                plugin_bridge,
+                "start_session",
+                json!({"context": "bump the api timeout", "harness": "cursor"}),
+            )
+            .await,
+        );
+        let id: Value = serde_json::from_str(&text).unwrap();
+        let id = id["session_id"].as_str().unwrap().to_string();
+        let (text, failed) = said(
+            &old_client_call(
+                port,
+                plugin_bridge,
+                "get_advice",
+                json!({"session_id": id, "event": {"kind": "stop"}}),
+            )
+            .await,
+        );
+        assert!(
+            failed && text.contains("question is required"),
+            "an event on /mcp (plugin bridge: {plugin_bridge}): {text}"
+        );
+        let (text, failed) = said(
+            &old_client_call(
+                port,
+                plugin_bridge,
+                "end_session",
+                json!({"session_id": id, "transcript": "User: bump the api timeout\nAssistant: bumped it",
+                       "outcome": "bumped", "usage": usage(), "name": "Api timeout"}),
+            )
+            .await,
+        );
+        assert!(!failed, "{text}");
+        let row = listed(port, "cursor", &id).await;
+        assert_eq!(
+            (row["tokens"].is_i64(), row["title"] == "Api timeout"),
+            (kept, kept),
+            "an old client's end (plugin bridge: {plugin_bridge}): {row}"
+        );
+    }
 }

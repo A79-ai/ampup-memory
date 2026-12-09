@@ -132,7 +132,8 @@ fn now_secs() -> u64 {
 /// id): a quick `get_episode` never waits behind a slow search. Everything else is answered in order.
 pub async fn bridge() -> Result<()> {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
-    let mut client = std::sync::Arc::new(Client::from_env(Duration::from_secs(120)));
+    // Its own `User-Agent` ([`BRIDGE_AGENT`]): what it forwards is an agent's own call, never the hook client's.
+    let mut client = std::sync::Arc::new(Client::from_env(Duration::from_secs(120)).bridged());
     // A sign-in made while the agent runs (`/ampup-memory:login --org <org>`) is used from the next message on.
     let config_at = || {
         std::fs::metadata(crate::client::config_dir().join("config.json"))
@@ -178,7 +179,7 @@ pub async fn bridge() -> Result<()> {
         let now = config_at();
         if now != seen {
             seen = now;
-            client = std::sync::Arc::new(Client::from_env(Duration::from_secs(120)));
+            client = std::sync::Arc::new(Client::from_env(Duration::from_secs(120)).bridged());
         }
         let (client, out) = (client.clone(), out.clone());
         let answer = async move {
@@ -240,7 +241,17 @@ pub struct Client {
     /// which a hook with nothing to send (most tool calls, most Stops) never pays.
     http: std::sync::OnceLock<reqwest::Client>,
     timeout: Duration,
+    /// The `User-Agent` it sends: [`HOOK_AGENT`], or the MCP bridge's [`BRIDGE_AGENT`].
+    agent: &'static str,
 }
+
+/// The hook client's `User-Agent`. A server up to the release that added `/mcp/hook` took the hooks' own arguments
+/// (an end's `usage` and `occurred_at`) by it, and one since still does on `/mcp` for clients up to v0.1.51; this
+/// client's hooks send those to `/mcp/hook` ([`Client::hook_tool`]).
+const HOOK_AGENT: &str = concat!("memstore-hook/", env!("CARGO_PKG_VERSION"));
+/// The MCP bridge's `User-Agent`: an agent's own calls, which the server never takes a hook's arguments from. Up to
+/// v0.1.51 the bridge sent [`HOOK_AGENT`], so an agent behind it could say what its session cost.
+const BRIDGE_AGENT: &str = concat!("ampup-memory-bridge/", env!("CARGO_PKG_VERSION"));
 
 impl Client {
     /// Where the memory is and how to sign in to it: `AMPUP_MEMORY_URL` (with `AMPUP_MEMORY_TOKEN`, if set) when set;
@@ -340,16 +351,22 @@ impl Client {
             from,
             http: std::sync::OnceLock::new(),
             timeout,
+            agent: HOOK_AGENT,
         }
+    }
+
+    /// This client as the MCP bridge's: it says [`BRIDGE_AGENT`], so the server never takes an agent's call it
+    /// forwards for the hook client's.
+    fn bridged(mut self) -> Self {
+        self.agent = BRIDGE_AGENT;
+        self
     }
 
     fn http(&self) -> &reqwest::Client {
         self.http.get_or_init(|| {
             reqwest::Client::builder()
                 .timeout(self.timeout)
-                // The server takes hook-only arguments (an advice ask's `max_chars`, a tool event) from this
-                // client alone, not from an agent's own call.
-                .user_agent(concat!("memstore-hook/", env!("CARGO_PKG_VERSION")))
+                .user_agent(self.agent)
                 .build()
                 .expect("http client")
         })
@@ -637,8 +654,9 @@ impl Client {
 
     /// Tool `name` as the hooks call it, on `/mcp/hook`, where the server knows the call for a hook's and not an
     /// agent's: a `get_advice` that may keep what it carries, a `search_memory` that is recall served unasked (not
-    /// counted as what an agent asked for, `crate::fact_reuse` on the server). A server from before that route
-    /// answers 404 (or 405): it is asked on `/mcp` instead.
+    /// counted as what an agent asked for, `crate::fact_reuse` on the server), an `end_session` that says what the
+    /// session used and when it happened. A server from before that route answers 404 (or 405): it is asked on `/mcp`
+    /// instead, where it knows this client by its `User-Agent` ([`HOOK_AGENT`]).
     async fn hook_tool(&self, name: &str, args: Value) -> Result<String> {
         let call = tool_call(name, &args);
         let v = match self.post(HOOK_MCP, &call).await {
@@ -680,6 +698,7 @@ impl Client {
             from: "the outbox".into(),
             http: std::sync::OnceLock::new(),
             timeout,
+            agent: HOOK_AGENT,
         }
     }
 
@@ -4489,7 +4508,7 @@ fn head_and_tail(text: &str, max: usize, head: usize) -> String {
     format!("{first}\n[… {left} characters left out …]\n{last}")
 }
 
-/// Where the hooks call `get_advice` and recall with `search_memory` ([`Client::hook_tool`]).
+/// Where the hooks call `get_advice`, recall with `search_memory` and end their sessions ([`Client::hook_tool`]).
 const HOOK_MCP: &str = "/mcp/hook";
 
 /// `get_advice` in the session this harness opened. A session the server says has ended, or isn't
@@ -4541,13 +4560,14 @@ async fn end_session(client: &Client, input: &Value, harness: Harness) -> Result
     let seg = capture.then(|| trace_since(input, harness));
     let args = end_args(input, harness, &id, seg);
     let call = tool_call("end_session", &args);
-    let ended = match client.tool("end_session", args).await {
+    // On `/mcp/hook`: what it used (`usage`) is the hook client's to say, never an agent's own end's.
+    let ended = match client.hook_tool("end_session", args).await {
         // Signed out: the end waits in the outbox for the person to sign in again, and goes with the drain after.
         Err(e) if signed_out(&e) => {
             client.queue(
                 "end",
                 session_of(input),
-                "/mcp",
+                HOOK_MCP,
                 call,
                 Some("end_session"),
                 None,
@@ -4558,7 +4578,7 @@ async fn end_session(client: &Client, input: &Value, harness: Harness) -> Result
             client,
             "end",
             input,
-            "/mcp",
+            HOOK_MCP,
             call,
             Some("end_session"),
             ended,
@@ -4595,7 +4615,7 @@ async fn cut_task(
     args["cut"] = json!(true);
     args["to"] = json!(cut);
     client
-        .tool("end_session", args)
+        .hook_tool("end_session", args)
         .await
         .context("the task before wasn't ended")?;
     // This harness session's markers for that session, but where the next starts (the cut) and the prompts asked.

@@ -1699,7 +1699,9 @@ async fn send(client: &Client, sessions: &[Session], console: &Console) -> Index
                 let mut tries = 0;
                 loop {
                     tries += 1;
-                    match client.tool("end_session", args.clone()).await {
+                    // On `/mcp/hook`, as a hook's end: when it happened (`occurred_at`) and what it used are the
+                    // hook client's to say.
+                    match client.hook_tool("end_session", args.clone()).await {
                         Err(e) if super::worth_retrying(&e) && tries < SEND_TRIES => {
                             tokio::time::sleep(Duration::from_secs(5 * tries as u64)).await
                         }
