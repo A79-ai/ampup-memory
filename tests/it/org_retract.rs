@@ -1697,6 +1697,18 @@ async fn an_org_s_context_proposal_goes_with_its_runs() {
     let (status, v) = proposal(&alice, false).await;
     assert_eq!(status, 200, "{v}");
     assert!(v.to_string().contains(tag), "{v}");
+    // An org that keeps each person's activity to themselves keeps what was made from it from its admins too.
+    let activity =
+        |on: bool| json!({"op": "set_settings", "org": "acme", "settings": {"activity": on}});
+    let (status, v) = post(&format!("{s}/admin"), ADMIN_KEY, &[], &activity(false)).await;
+    assert_eq!(status, 200, "{v}");
+    for review in [false, true] {
+        let (status, v) = proposal(&alice, review).await;
+        assert_eq!(status, 403, "{v}");
+        assert!(!v.to_string().contains(tag), "{v}");
+    }
+    let (status, v) = post(&format!("{s}/admin"), ADMIN_KEY, &[], &activity(true)).await;
+    assert_eq!(status, 200, "{v}");
     // The runs' traces deleted (the org's admin retracts each): the proposal is served to nobody from then on.
     for source in &traces {
         let (status, v) = post(

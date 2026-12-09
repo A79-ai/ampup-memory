@@ -13093,6 +13093,14 @@ async fn directory_change(
             ))
             .into());
         }
+        // A proposal is made from people's corrections of their own runs: an org that keeps each person's activity
+        // to themselves keeps those from its admins too.
+        if !dir.shows_activity(org) {
+            return Err(Refused(format!(
+                "org {org} keeps each person's activity to themselves (its activity setting is off)"
+            ))
+            .into());
+        }
         let team = req["team"].as_str().filter(|t| !t.is_empty());
         let scope = match team {
             Some(t) if superuser => Scope::team(org, t).map_err(|e| Invalid(e.to_string()))?,

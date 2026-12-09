@@ -15,6 +15,9 @@
 //! ([`current`]), while every run it rests on is there: a trace forgotten, retracted or erased hides it at once, and
 //! the erasure that follows deletes it too (memstore-core's `records_naming`, which reads `rests_on` in its body).
 //!
+//! **Whose activity.** Corrections are people's activity: an org whose `activity` setting is off (each person's
+//! activity kept to themselves) is never reviewed, and its admins are refused its proposals.
+//!
 //! **Who decides.** An org's admin, for the org's context or a team's they read ([`decide`]): approving sets the
 //! context as their own `set_settings` would (the directory checks it), optionally edited first; rejecting keeps
 //! the context. Either way the next review reads only corrections made after.
@@ -197,9 +200,14 @@ pub async fn review(
     cx: &Extractor,
     force: bool,
 ) -> Result<Option<Value>> {
-    let Some((_, team)) = target(scope) else {
+    let Some((org, team)) = target(scope) else {
         return Ok(None);
     };
+    // People's corrections of their own runs are their activity: an org that keeps it to each person is never
+    // reviewed, so nothing made from them reaches its admins.
+    if !store.directory().await?.dir.shows_activity(org) {
+        return Ok(None);
+    }
     let last = kept(store, scope).await?;
     let after = last
         .as_ref()
