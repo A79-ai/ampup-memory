@@ -356,7 +356,7 @@ fn replayable(req: &Value) -> Option<Value> {
         "lessons" => {
             only(
                 &[
-                    "days", "limit", "page", "trail", "probe", "count", "as_usage",
+                    "days", "limit", "page", "trail", "probe", "count", "as_usage", "light",
                 ],
                 &["space", "show"],
             ) && words("space", &spaces)

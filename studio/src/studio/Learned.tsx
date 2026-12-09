@@ -69,7 +69,8 @@ interface ServedIn {
   ended_at: number | null;
 }
 
-/** One learned advice note with its trails. */
+/** One learned advice note with its trails. A list read `light` leaves out its text (`lesson`), which a read of the
+ * lesson itself (`key`) brings. */
 interface Lesson {
   key: string;
   space: "mine" | "team";
@@ -78,7 +79,7 @@ interface Lesson {
   situation: string;
   when: string;
   title: string;
-  lesson: string;
+  lesson?: string;
   note_id: string;
   learned_at: number;
   /** `served`, `held` or `not served`. */
@@ -681,7 +682,7 @@ function LessonCard({
   const id = lessonId(l);
   const whose = mine ? (l.owner && !same(l.owner, me) ? l.owner : "Yours") : "Team";
   const ratified = l.ratified ?? l.evidence?.ratified;
-  const applies = sections(l.lesson).find((x) => x.name === "When");
+  const applies = sections(l.lesson ?? "").find((x) => x.name === "When");
   const whenText = applies
     ? [...applies.prose, ...applies.items.map((i) => i.text)].join(" ")
     : l.when;
@@ -726,7 +727,7 @@ function LessonCard({
           Written by an admin, not learned from runs: {l.written_by.label}
         </p>
       )}
-      <NoteBody note={l.lesson} />
+      <NoteBody note={l.lesson ?? ""} />
       {!mine && onAdvice && (
         <p className="ap-small lr-advice">
           <button className="ap-link" onClick={() => onAdvice(l.key)}>
@@ -1275,7 +1276,7 @@ const FOLD_TITLE: Record<string, string> = {
 };
 
 function Overview({ l }: { l: Lesson }) {
-  const all = sections(l.lesson);
+  const all = sections(l.lesson ?? "");
   const use = all.find((s) => s.name === "When");
   const not = all.find((s) => s.name === "Withhold when");
   const useLines = use
@@ -1870,7 +1871,7 @@ function Editor({
   onDelete: () => Promise<void>;
   onCancel: () => void;
 }) {
-  const start = plain(l.lesson);
+  const start = plain(l.lesson ?? "");
   const [text, setText] = useState(start);
   const [summary, setSummary] = useState("");
   const [busy, setBusy] = useState<"save" | "delete" | "ratify" | null>(null);
@@ -2526,6 +2527,9 @@ export function Learned({
     const ask = (after?: string) =>
       call<Lessons>(sel, "lessons", {
         trail: 1,
+        // Without each lesson's text: the list doesn't show it, and it is most of a long list's bytes. The lesson
+        // picked is read with it (below).
+        light: true,
         ...(after ? { after } : {}),
         ...scoped(days, person),
         ...(showAs ? { show: showAs } : {}),
@@ -2596,6 +2600,29 @@ export function Learned({
 
   const picked = lesson ? all.find((l) => lessonId(l) === lesson) : undefined;
   const open = !!picked && !listOnly;
+  // The lesson picked with its text: read on its own when the list came without it (an engine that reads lists light).
+  const [whole, setWhole] = useState<{ id: string; at: Lesson; l: Lesson } | null>(null);
+  useEffect(() => {
+    if (!picked || picked.lesson != null) return;
+    let live = true;
+    call<Lessons>(sel, "lessons", {
+      key: picked.key,
+      trail: 1,
+      ...scoped(days, person),
+      ...(showAs ? { show: showAs } : {}),
+    }).then(
+      (w) => {
+        const got = w.lessons.find((x) => x.key === picked.key && same(x.owner, picked.owner));
+        if (live) setWhole({ id: lessonId(picked), at: picked, l: { ...picked, ...(got ?? {}), lesson: got?.lesson ?? "" } });
+      },
+      () => live && setWhole({ id: lessonId(picked), at: picked, l: { ...picked, lesson: "" } }),
+    );
+    return () => {
+      live = false;
+    };
+  }, [picked]);
+  const shownLesson =
+    picked && picked.lesson != null ? picked : whole && whole.at === picked ? whole.l : undefined;
 
   const groups = v?.groups ?? [];
   const whose = (owner: string | null) =>
@@ -2733,11 +2760,16 @@ export function Learned({
                 </p>
               )}
             </aside>
-            {picked && (
+            {picked && !shownLesson && (
+              <article className="lv-detail" aria-label={picked.situation}>
+                <p className="ap-pad ap-muted">Reading…</p>
+              </article>
+            )}
+            {shownLesson && (
               <Detail
-                key={lessonId(picked)}
+                key={lessonId(shownLesson)}
                 sel={sel}
-                l={picked}
+                l={shownLesson}
                 me={me}
                 admin={admin}
                 days={v.days ?? days}
