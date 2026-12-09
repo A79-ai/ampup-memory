@@ -196,6 +196,7 @@ Opting out:
 | `AMPUP_MEMORY_DAY_COMPACT_FIRST_SECS` (90) | How long after a server's warm-up the first daytime round (facts tail and the tables above) runs; every interval after that. |
 | `AMPUP_MEMORY_PURGE_GRACE` (`7d`) | How long a deleted or aged-out episode stays hidden before a scheduled purge. |
 | `AMPUP_MEMORY_DREAM_ON`, `AMPUP_MEMORY_DREAM_SECS`, `AMPUP_MEMORY_DREAM_FACTS` (20 an audience), `AMPUP_MEMORY_DREAM_CALLS` (100 an audience, a pass), `AMPUP_MEMORY_DREAM_CALLS_PER_DAY` (2000 a scope), `AMPUP_MEMORY_DREAM_LOOK_SECS` (3600), `AMPUP_MEMORY_DREAM_PARALLEL` (8), `AMPUP_MEMORY_DREAM_BUDGET` (`10m`) | Dreaming. `AMPUP_MEMORY_DREAM_ON` lists scopes; an org's scope (`org:acme`) covers its teams, and an entry starting `-` (`-team:acme/eng`, `-team:acme/*`) leaves scopes out. A night's pass that was cut off or left work goes on in later passes that day (every `AMPUP_MEMORY_DREAM_LOOK_SECS`, once the window has closed) until nothing is left or the scope's passes made `AMPUP_MEMORY_DREAM_CALLS_PER_DAY` calls that day. |
+| `AMPUP_MEMORY_DREAM_WAIT_DAYS` (7) | How long a decision the dream was unsure of waits for review. Once it has waited this long with no one applying or dismissing it, it applies on its own, recorded on Review as applied automatically (by `memstore:dream-wait`, with when and the days it waited); an admin may still undo it. `0` or `off`: it waits for a person however long. |
 
 ## Identity
 

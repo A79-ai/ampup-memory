@@ -2278,6 +2278,124 @@ async fn a_conflict_reaches_only_readers_of_both_facts_and_goes_with_either() {
 /// whoever's memory each rests on, and their own only (`view` `mine`, the default) as a member reads them. A dream
 /// pass over acme ends a team-wide value and, in Bob's own pass, his older private value. Alice, acme's admin, lists
 /// the team's ending in both views and Bob's only in the org's, and may undo it there; Bob, a member, lists neither.
+/// A decision the model was unsure of waits for a person; once it has waited `AMPUP_MEMORY_DREAM_WAIT_DAYS` with no
+/// one reviewing it, the sweep applies it, recorded as reviewed by the engine (`auto`, the days it waited), so Review
+/// shows who and when, and an admin may still undo it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dream_decision_left_waiting_applies_on_its_own() {
+    if !crate::own_process("access_flow::a_dream_decision_left_waiting_applies_on_its_own") {
+        return;
+    }
+    let (url, _asked) = stand_in_model(|prompt| {
+        if prompt.contains("Find two things") {
+            let f: Vec<String> = prompt.lines().filter_map(|l| handle(l, 'F')).collect();
+            let ends: Vec<Value> = f
+                .windows(2)
+                .map(|w| json!({"old": w[0], "by": w[1], "why": "maybe", "unsure": true}))
+                .collect();
+            json!({"ends": ends, "same": []}).to_string()
+        } else {
+            json!({"aliases": []}).to_string()
+        }
+    })
+    .await;
+    // SAFETY: alone in its process.
+    unsafe {
+        std::env::set_var("AMPUP_MEMORY_MODEL_CACHE", "off");
+        std::env::set_var("AMPUP_MEMORY_DREAM", "openai");
+        std::env::set_var("AMPUP_MEMORY_DREAM_URL", &url);
+        std::env::set_var("AMPUP_MEMORY_DREAM_KEY", "stand-in");
+        std::env::set_var("AMPUP_MEMORY_DREAM_MODEL", "stand-in");
+    }
+    let (_dir, store, s, issuer) = crate::dream_prune::serve_acme().await;
+    let acme = Scope::org("acme").unwrap();
+    let everyone = format!("group:{}", auth::acl::org_wide("acme"));
+    for (day, value) in [("2026-03-02", "gke-a"), ("2026-06-10", "gke-b")] {
+        let at = chrono::NaiveDate::parse_from_str(day, "%Y-%m-%d")
+            .unwrap()
+            .and_hms_opt(12, 0, 0)
+            .unwrap()
+            .and_utc()
+            .timestamp_micros();
+        let text = format!("billing export deploys to {value}");
+        let mut ep = Episode::new(&format!("note:{day}"), text.as_bytes(), &[&everyone]);
+        ep.occurred_at = at;
+        let mut f = Fact::new("billing export", "deploy_target", value).from_episodes(&[&ep]);
+        f.valid_from = at;
+        store
+            .commit(&acme, "writer", std::slice::from_ref(&ep), &[f])
+            .await
+            .unwrap();
+    }
+    let ex = memstore::extract::Extractor::dream_from_env()
+        .unwrap()
+        .unwrap();
+    let r = memstore::dream::pass(
+        &store,
+        &acme,
+        &ex,
+        &memstore::dream::Budget::default(),
+        false,
+    )
+    .await
+    .unwrap();
+    assert!(r.waiting >= 1, "{r:?}");
+
+    use memstore::server::dream_review::{AUTO_BY, apply_waited};
+    // Not yet a day old: it waits.
+    assert_eq!(apply_waited(&store, &acme, 1).await.unwrap(), 0);
+    // Waited long enough (no wait at all, here): applied, once.
+    let n = apply_waited(&store, &acme, 0).await.unwrap();
+    assert!(n >= 1, "nothing applied");
+    assert_eq!(
+        apply_waited(&store, &acme, 0).await.unwrap(),
+        0,
+        "applied twice"
+    );
+
+    let alice = crate::isolation::id_token(&issuer, "alice@acme.com");
+    let up = Instant::now();
+    let d = loop {
+        let (status, body) = crate::isolation::post(
+            &format!("{s}/admin"),
+            &alice,
+            &json!({"op": "dream_decisions", "org": "acme", "view": "org"}),
+        )
+        .await;
+        assert_eq!(status, 200, "{body}");
+        let l: Value = serde_json::from_str(&body).unwrap();
+        let d = l["result"]["decisions"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|d| d["kind"] == "end" && d["status"] == "applied")
+            .cloned();
+        if let Some(d) = d {
+            break d;
+        }
+        assert!(up.elapsed() < Duration::from_secs(30), "never applied: {l}");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    };
+    assert_eq!(d["reviewed"]["action"], "apply", "{d}");
+    assert_eq!(d["reviewed"]["by"], AUTO_BY, "{d}");
+    assert_eq!(d["reviewed"]["auto"], true, "{d}");
+    assert_eq!(d["reviewed"]["waited_days"], 0, "{d}");
+    assert!(
+        d["reviewed"]["at"].as_i64().unwrap() >= d["at"].as_i64().unwrap(),
+        "{d}"
+    );
+    assert_eq!(d["can_undo"], true, "{d}");
+    // An admin may still take it back.
+    let (status, body) = crate::isolation::post(
+        &format!("{s}/admin"),
+        &alice,
+        &json!({"op": "undo_dream_decision", "org": "acme", "id": d["id"]}),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains("\"undone\""), "{body}");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn an_org_admin_reviews_the_whole_orgs_dream_and_a_member_none() {
     if !crate::own_process(

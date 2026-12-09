@@ -1408,6 +1408,45 @@ pub async fn serve_with(
                 });
             }
         }
+        // Dream decisions left waiting (`crate::dream`: the model was unsure) apply on their own once they have waited
+        // `AMPUP_MEMORY_DREAM_WAIT_DAYS` (default 7) with no one applying or dismissing them, recorded as reviewed by
+        // `dream_review::AUTO_BY` so Review shows it and anyone may undo it. Looked for every few hours on the scopes
+        // dreaming is on for, whoever schedules the passes (this server or a Kubernetes job): no model call.
+        if let (Some(on), Some(days)) = (crate::dream::On::from_env(), dream_review::waited_days())
+        {
+            eprintln!("dream decisions waiting {days} days with no review apply on their own");
+            let wst = state.clone();
+            state.background("dream_waited", async move {
+                let mut walk = ScopeWalk::default();
+                loop {
+                    tokio::time::sleep(DREAM_WAITED_LOOK).await;
+                    if !wst.writer.holds() {
+                        continue;
+                    }
+                    let store = wst.writing_store();
+                    let scopes: Vec<Scope> = walk
+                        .next(&wst, &store)
+                        .await
+                        .into_iter()
+                        .filter(|s| on.covers(s))
+                        .collect();
+                    for scope in scopes {
+                        if !wst.writer.holds() {
+                            break;
+                        }
+                        crate::priority::pause_for_reads().await;
+                        let sweep = dream_review::apply_waited(&store, &scope, days);
+                        match crate::log_org::with(scope.org_name(), sweep).await {
+                            Ok(0) => {}
+                            Ok(n) => eprintln!(
+                                "dream: {n} decisions in {scope} waited {days} days for review and applied"
+                            ),
+                            Err(e) => eprintln!("dream: waited decisions in {scope} not looked at: {e:#}"),
+                        }
+                    }
+                }
+            });
+        }
         // What a person just added in Studio (`/learn`), read at once (`crate::extract::run_added`), for its
         // receipt: not when the round below next reaches its scope, which waits for every scope's backlog. The
         // server that took it says so in the ledger (`crate::extract::ADDED_WAKE`), so the one that extracts finds
@@ -5149,6 +5188,8 @@ fn ready_timeout() -> Duration {
 /// How often the server that extracts looks in the ledger for what was just added in Studio on another server
 /// ([`crate::extract::ADDED_WAKE`]).
 const ADDED_POLL: Duration = Duration::from_secs(3);
+/// How often the server looks for dream decisions that waited too long for review ([`dream_review::apply_waited`]).
+const DREAM_WAITED_LOOK: Duration = Duration::from_secs(6 * 3600);
 
 /// What this server does (`AMPUP_MEMORY_ROLE`), so index builds and the rest of the background writing can run
 /// apart from the servers answering reads: their memory spikes then never land beside a query.
