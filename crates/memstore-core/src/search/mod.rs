@@ -1489,8 +1489,8 @@ async fn recheck(
 }
 
 /// Once `parts` are the ones searches open (a re-check published them), drops what the index cache holds of the
-/// vector segments they replaced ([`cache::IndexCache::drop_replaced`]). Runs in the index's turn, so one part's
-/// moves are seen in order.
+/// vector and keyword segments they replaced ([`cache::IndexCache::drop_replaced`]). Runs in the index's turn, so one
+/// part's moves are seen in order.
 pub(crate) async fn drop_replaced(parts: &[&Option<Dataset>]) {
     let Some(index) = INDEX_CACHE.read().unwrap().clone() else {
         return;
@@ -1881,7 +1881,7 @@ pub fn memory_report() -> String {
             format!(
                 " (index {} of {} MB in {} entries: vector {vector} MB ({} partitions, largest {} MB, {} MB of it \
                  not counted by Lance), vector states {state} MB, fts {fts} MB, scalar {scalar} MB, other {other} MB; \
-                 {} entries ({} MB) evicted since start, {} of replaced vector segments dropped)",
+                 {} entries ({} MB) evicted since start, {} of replaced vector and keyword segments dropped)",
                 h.weight >> 20,
                 h.capacity >> 20,
                 h.entries,
