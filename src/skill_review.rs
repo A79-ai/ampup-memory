@@ -487,6 +487,39 @@ fn same_text(a: &str, b: &str) -> bool {
     norm(a) == norm(b)
 }
 
+/// One skill per name in each repository. A repository often keeps one skill at several paths, one for each agent
+/// that loads it (`.claude/skills/x` for Claude Code, `.agents/skills/x` for the others, a plugin and its fork). A
+/// use names only the skill and its repository ([`use_in_repo`]), so each copy would be graded by the same sessions,
+/// listed twice, reviewed twice, and a lookup by name would be ambiguous. The copy kept is Claude Code's
+/// (`.claude/skills/`), else the shortest path; the others are still read by their key.
+fn one_per_name(skills: Vec<Skill>) -> Vec<Skill> {
+    let rank = |s: &Skill| {
+        let path = s.path.as_deref().unwrap_or_default();
+        (
+            !(path.starts_with(".claude/skills/") || path.contains("/.claude/skills/")),
+            path.len(),
+            s.key.clone(),
+        )
+    };
+    let mut kept: std::collections::HashMap<(String, String), Skill> = Default::default();
+    let mut out = vec![];
+    for s in skills {
+        let Some(repo) = s.repo.as_deref().filter(|_| s.origin == Origin::Repo) else {
+            out.push(s);
+            continue;
+        };
+        let id = (repo.to_lowercase(), s.name.to_lowercase());
+        match kept.get(&id) {
+            Some(k) if rank(k) <= rank(&s) => {}
+            _ => {
+                kept.insert(id, s);
+            }
+        }
+    }
+    out.extend(kept.into_values());
+    out
+}
+
 /// Documents read at once when listing skills: a library holds hundreds, each its own read from storage.
 const READS_AT_ONCE: usize = 16;
 
@@ -523,12 +556,13 @@ pub async fn skills_of(
         .buffered(READS_AT_ONCE)
         .collect()
         .await;
-    let mut out: Vec<Skill> = read
+    let out: Vec<Skill> = read
         .into_iter()
         .collect::<Result<Vec<_>>>()?
         .into_iter()
         .flatten()
         .collect();
+    let mut out = one_per_name(out);
     out.sort_by(|a, b| (a.origin.rank(), &a.name, &a.key).cmp(&(b.origin.rank(), &b.name, &b.key)));
     // Imported skills know their twins among the repositories' skills this reader reads.
     if origin.is_none_or(|o| o == Origin::Imported) {
@@ -628,6 +662,7 @@ pub async fn listed(
             out.push(s);
         }
     }
+    let mut out = one_per_name(out);
     out.sort_by(|a, b| (a.origin.rank(), &a.name, &a.key).cmp(&(b.origin.rank(), &b.name, &b.key)));
     // Imported skills know their twins among the repositories' skills this reader reads.
     if origin.is_none_or(|o| o == Origin::Imported) {
