@@ -9504,13 +9504,14 @@ async fn handle(
         let store = state.store.read().unwrap().clone();
         let mut args = said_redacted(serde_json::from_slice(&body).unwrap_or(Value::Null));
         // When a session happened, what it used and its name are the hook client's to say, here as over MCP: anyone
-        // else's end is dated when it ends, and says nothing of its cost or name.
+        // else's end is dated when it ends, and says nothing of its cost or name. No MCP host (nor the client's bridge,
+        // which posts to `/mcp` alone) sends a model's call here; the hook client itself sends its ends over MCP.
         if !advice_calls::from_hook(&app)
             && let Some(o) = args.as_object_mut()
         {
-            o.remove("occurred_at");
-            o.remove("usage");
-            o.remove("name");
+            for k in advice_calls::END_HOOK_ONLY {
+                o.remove(k);
+            }
         }
         let began = Instant::now();
         let done = match path.as_str() {
@@ -16377,9 +16378,10 @@ async fn mcp(
                     a["harness"] = json!(app);
                 }
                 // An agent's get_advice is read-only: the arguments that keep or record what it says are the
-                // hooks' alone (`/mcp/hook`; memstore-client 0.1.15 sent them to `/mcp` as `memstore-hook`).
+                // hooks' alone, on `/mcp/hook`. Never by `User-Agent`: the client's MCP bridge forwarded an agent's
+                // own calls as `memstore-hook` (up to v0.1.51).
                 if name == "get_advice"
-                    && !(hook || advice_calls::from_hook(app))
+                    && !hook
                     && let Some(o) = a.as_object_mut()
                 {
                     for k in advice_calls::HOOK_ONLY {
@@ -16389,12 +16391,12 @@ async fn mcp(
                 // When a session happened (a backfill of past sessions), what it used and its name are the hook
                 // client's to say: an agent's own end is dated when it ends, and says nothing of its cost or name.
                 if name == "end_session"
-                    && !(hook || advice_calls::from_hook(app))
+                    && !advice_calls::hook_end(app, hook, hooked)
                     && let Some(o) = a.as_object_mut()
                 {
-                    o.remove("occurred_at");
-                    o.remove("usage");
-                    o.remove("name");
+                    for k in advice_calls::END_HOOK_ONLY {
+                        o.remove(k);
+                    }
                 }
                 a
             });
