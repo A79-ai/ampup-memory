@@ -4,6 +4,11 @@ fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     studio();
     build_id();
+    // The target, as the release names its archives: a slim build fetches the cloud build's (src/cloud_build.rs).
+    println!(
+        "cargo:rustc-env=AMPUP_MEMORY_TARGET={}",
+        std::env::var("TARGET").expect("TARGET")
+    );
     // The `dylib` feature (dev builds) links the dependencies, and with them Rust's std, dynamically. Cargo puts
     // std's directory on the library path for `cargo run` and `cargo test`; this rpath lets the binaries run outside
     // cargo too.

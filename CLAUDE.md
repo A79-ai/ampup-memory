@@ -10,6 +10,11 @@
 - A new dependency goes in `[workspace.dependencies]`, in the crate that uses it, and in `crates/memstore-deps`
   (CI checks that `memstore-deps` lists exactly the workspace's runtime dependencies).
 - The local embedding model is downloaded on first use into `~/.cache/memstore/models`.
+- The default features are the whole program (what tests, Docker, staging and Tilt build). The release's own binary is
+  the slim build, `--no-default-features --features slim`: no cloud storage backends (it runs the release's cloud build
+  when a command needs them, `src/cloud_build.rs`) and ONNX Runtime downloaded on first use
+  (`crates/memstore-core/src/search/ort_lib.rs`). CI runs clippy on it too; code behind the `cloud` feature must
+  leave it building.
 
 ## Layout
 

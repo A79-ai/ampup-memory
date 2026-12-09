@@ -5397,6 +5397,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ce5d3ddc6d3fa000eb1536d85e147bfe31aacaba692ed6a876f95cb7c855be78"
 
 [[package]]
+name = "libloading"
+version = "0.9.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a1832accd5a4ca2795ace4d05d15c4039be15b62d3b950eff99746a990e3cc10"
+dependencies = [
+ "cfg-if",
+ "windows-link",
+]
+
+[[package]]
 name = "libm"
 version = "0.2.16"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5656,6 +5666,7 @@ dependencies = [
  "csv",
  "ed25519-dalek",
  "fastembed",
+ "flate2",
  "futures",
  "htmd",
  "http-body-util",
@@ -5693,6 +5704,7 @@ dependencies = [
  "serde_json",
  "sha2 0.11.0",
  "shlex",
+ "tar",
  "tempfile",
  "tikv-jemalloc-ctl",
  "tikv-jemallocator",
@@ -5744,6 +5756,7 @@ dependencies = [
  "datafusion",
  "ed25519-dalek",
  "fastembed",
+ "flate2",
  "futures",
  "http-body-util",
  "hyper",
@@ -5759,6 +5772,7 @@ dependencies = [
  "libc",
  "memstore-client",
  "opendal 0.57.0",
+ "ort",
  "p256 0.13.2",
  "parking_lot",
  "parquet",
@@ -5773,6 +5787,7 @@ dependencies = [
  "serde_json",
  "sha2 0.11.0",
  "shlex",
+ "tar",
  "tokio",
  "toml_edit",
  "typetag",
@@ -5827,6 +5842,7 @@ dependencies = [
  "lance-tokenizer",
  "libc",
  "opendal 0.57.0",
+ "ort",
  "p256 0.13.2",
  "parking_lot",
  "parquet",
@@ -6883,6 +6899,7 @@ version = "2.0.0-rc.13"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4336a1e2b38848325241c72889086886004e589b7c74f335e60a8e8db5138a0b"
 dependencies = [
+ "libloading",
  "ndarray 0.17.2",
  "ort-sys",
  "smallvec",

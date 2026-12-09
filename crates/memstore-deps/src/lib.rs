@@ -29,6 +29,7 @@ pub use lance_linalg;
 pub use lance_tokenizer;
 pub use libc;
 pub use opendal;
+pub use ort;
 pub use p256;
 pub use parking_lot;
 pub use prometheus;

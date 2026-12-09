@@ -15,6 +15,8 @@ mod cache;
 pub mod embed;
 pub mod embed_cache;
 pub mod manage;
+#[cfg(feature = "ort-dynamic")]
+pub mod ort_lib;
 pub mod passages;
 pub mod rerank;
 pub mod rows;

@@ -15,6 +15,11 @@ macro_rules! eprintln {
     };
 }
 
+#[cfg(not(any(feature = "ort-static", feature = "ort-dynamic")))]
+compile_error!(
+    "build with `ort-static` (ONNX Runtime linked in) or `ort-dynamic` (loaded at run time)"
+);
+
 pub mod audit;
 pub mod auth;
 pub mod cell;

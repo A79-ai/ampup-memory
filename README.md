@@ -62,6 +62,12 @@ The server is too big for PyPI's 100 MiB file limit, so on its first run `ampup-
 matching GitHub release (once, into `~/.ampup-memory/bin/`) and refuses it unless it matches the sha256 the package
 was built with.
 
+Either way the server is the release's slim build, which serves a local store (`ampup-memory serve --local`)
+whole. What only some machines need is downloaded on first use, each checked against its sha256 and kept under
+`~/.ampup-memory`: ONNX Runtime, on the first embedding with the local model (searches rank by keyword until then),
+and, for a command that needs cloud storage (`AMPUP_MEMORY_PLATFORM` gcp, snowflake, databricks or rest, or a gs://,
+s3:// or abfss:// location), the same release's cloud build, which it then runs in its place.
+
 AmpUp also runs it for you: [hosted AmpUp Memory](https://memory.ampup.ai/?utm_source=github&utm_medium=readme) needs
 no install beyond the plugin, and its Starter plan is free for 30 days
 ([hosted quickstart](https://docs.ampup.ai/ampup-memory/quickstart#hosted)).

@@ -15,6 +15,11 @@
 #
 # None set: the binaries stay unsigned, as before signing existed, and it says so. Some but not all: it fails.
 #
+# MACOS_LOADS_LIBRARIES names binaries (paths, space-separated) signed with one entitlement more,
+# com.apple.security.cs.disable-library-validation: the slim ampup-memory loads ONNX Runtime at run time, Microsoft's
+# own build of it, which it downloads and checks against a pinned sha256 (crates/memstore-core/src/search/ort_lib.rs);
+# that library is signed ad hoc, not by this Developer ID, and the hardened runtime loads no other library otherwise.
+#
 # Each binary is signed with the hardened runtime and a secure timestamp, checked (a valid, strict signature from a
 # Developer ID, nothing linked from outside the system: such a library would ship unsigned), then all are notarized
 # in one zip. A rejection fails it, with notarytool's log. A bare Mach-O can't be stapled: Gatekeeper looks the
@@ -65,6 +70,17 @@ if [ -z "$identity" ]; then
 fi
 security find-identity -v -p codesigning "$kc" | grep "$identity"
 
+cat > "$tmp/loads-libraries.plist" <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>com.apple.security.cs.disable-library-validation</key>
+  <true/>
+</dict>
+</plist>
+PLIST
+
 for b in "$@"; do
   # Anything linked from outside the system would ship beside the binary, unsigned.
   extra=$(otool -L "$b" | tail -n +2 | awk '{ print $1 }' | grep -vE '^(/System/Library/|/usr/lib/)' || true)
@@ -72,7 +88,11 @@ for b in "$@"; do
     echo "::error::$b links libraries the release doesn't sign: $extra"
     exit 1
   fi
-  codesign --force --sign "$identity" --keychain "$kc" --options runtime --timestamp \
+  entitlements=()
+  for l in ${MACOS_LOADS_LIBRARIES:-}; do
+    if [ "$l" = "$b" ]; then entitlements=(--entitlements "$tmp/loads-libraries.plist"); fi
+  done
+  codesign --force --sign "$identity" --keychain "$kc" --options runtime --timestamp ${entitlements[@]+"${entitlements[@]}"} \
     --identifier "ai.ampup.$(basename "$b")" "$b"
   codesign --verify --strict --verbose=2 "$b"
   # Signed by a Developer ID, with the hardened runtime: what notarization requires.

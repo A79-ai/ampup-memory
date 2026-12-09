@@ -13,6 +13,27 @@ publish = false
 [lib]
 doctest = false
 
+# What the binary is built with; the root crate's features name these (its Cargo.toml says which build takes which).
+[features]
+# Catalogs and indexes in cloud storage: gs://, s3:// and abfss://, for Lance's indexes, Iceberg's tables and the
+# caches beside them. Without it only a local warehouse (file paths) can be opened.
+cloud = [
+  "lance/aws",
+  "lance/azure",
+  "lance/gcp",
+  "opendal/services-gcs",
+  "opendal/services-s3",
+  "opendal/services-azdls",
+  "iceberg-storage-opendal/opendal-gcs",
+  "iceberg-storage-opendal/opendal-s3",
+  "iceberg-storage-opendal/opendal-azdls",
+]
+# ONNX Runtime (the local embedder's) linked into the binary, as ort downloads it at build time.
+ort-static = ["fastembed/ort-download-binaries-rustls-tls"]
+# ONNX Runtime loaded at run time: downloaded on the first local embedding, checked against the sha256 this source
+# pins, and kept under ~/.ampup-memory (src/search/ort_lib.rs).
+ort-dynamic = ["fastembed/ort-load-dynamic", "dep:ort", "ort/load-dynamic"]
+
 [dependencies]
 memstore-client = { path = "../memstore-client" }
 aes-gcm.workspace = true
@@ -53,6 +74,10 @@ tokio.workspace = true
 typetag.workspace = true
 uuid.workspace = true
 fastembed.workspace = true
+ort = { workspace = true, optional = true }
+# The slim build's ONNX Runtime download (src/search/ort_lib.rs): a gzipped tar.
+tar.workspace = true
+flate2.workspace = true
 lance-linalg.workspace = true
 roaring.workspace = true
 jsonwebtoken.workspace = true

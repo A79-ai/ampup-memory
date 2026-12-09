@@ -1612,6 +1612,9 @@ fn main() -> Result<()> {
     // The old names (MEMSTORE_*, ~/.memstore) read as the new ones, before anything reads them.
     // SAFETY: first in main: no other thread runs yet.
     unsafe { memstore::naming::startup() };
+    // A slim build asked to reach cloud storage runs the cloud build in its place (src/cloud_build.rs).
+    #[cfg(not(feature = "cloud"))]
+    memstore::cloud_build::exec_if_needed();
     // Lance scores every index search (keyword, vector, fact and passage lists) on one pool of the CPUs it counts
     // less 2 it holds back for I/O (`LANCE_IO_CORE_RESERVATION`), which memstore's I/O, on its own runtime, doesn't
     // use: 2 threads in a pod limited to 3.5 CPUs, 1 in a smaller one. A search's four to six lists queued for

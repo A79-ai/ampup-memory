@@ -30,14 +30,17 @@ iceberg = "0.10.1"
 iceberg-catalog-rest = "0.10.1"
 # The data files' writer settings (zstd, row-group size): the parquet iceberg already builds, with its features.
 parquet = { version = "58", default-features = false, features = ["zstd"] }
-iceberg-storage-opendal = { version = "0.10.1", features = ["opendal-gcs", "opendal-azdls", "opendal-fs", "opendal-s3"] }
+# Cloud storage (gcs, azdls, s3) only with memstore-core's `cloud` feature: a local file warehouse needs fs alone.
+iceberg-storage-opendal = { version = "0.10.1", default-features = false, features = ["opendal-fs", "opendal-memory"] }
 # The embedding cache's object store (crates/memstore-core/src/search/embed_cache.rs) and the model-call cache's
 # (src/extract/cache.rs), and the writer lease's (src/server/writer.rs, which takes azdls for abfss:// catalogs):
 # the opendal iceberg-storage-opendal already builds.
-opendal = { version = "0.57", features = ["services-gcs", "services-s3", "services-fs", "services-azdls"] }
-# Only the object stores memstore keeps indexes in (a local path, gs://, s3://, abfss://). Lance's defaults add OSS,
-# COS, TOS, GooseFS, Hugging Face and geo: 113 build units, about an eighth of a cold build.
-lance = { version = "13", default-features = false, features = ["aws", "azure", "gcp"] }
+# The cloud services (gcs, s3, azdls) only with memstore-core's `cloud` feature.
+opendal = { version = "0.57", features = ["services-fs"] }
+# Only the object stores memstore keeps indexes in (a local path, and gs://, s3://, abfss:// with memstore-core's
+# `cloud` feature). Lance's defaults add OSS, COS, TOS, GooseFS, Hugging Face and geo: 113 build units, about an
+# eighth of a cold build.
+lance = { version = "13", default-features = false }
 # Named metrics written as SQL, run over a reader's visible facts: the DataFusion Lance already builds, with its features.
 datafusion = { version = "54", default-features = false, features = ["crypto_expressions", "datetime_expressions", "encoding_expressions", "nested_expressions", "regex_expressions", "sql", "string_expressions", "unicode_expressions"] }
 lance-index = "13"
@@ -79,7 +82,10 @@ tokio = { version = "1.53.2", features = ["full"] }
 # Registers memstore's own Iceberg storage (src/platform.rs); the version iceberg already builds.
 typetag = "0.2.23"
 uuid = { version = "1.27.0", features = ["v4"] }
-fastembed = { version = "7.1.1", default-features = false, features = ["ort-download-binaries-rustls-tls", "hf-hub-rustls-tls"] }
+# How ONNX Runtime is linked is memstore-core's `ort-static` or `ort-dynamic` feature.
+fastembed = { version = "7.1.1", default-features = false, features = ["hf-hub-rustls-tls"] }
+# The version fastembed builds: `ort-dynamic` points it at the library it downloads (memstore-core's search/ort_lib.rs).
+ort = { version = "=2.0.0-rc.13", default-features = false }
 lance-linalg = "13"
 lance-core = "13"
 roaring = "0.11.5"
@@ -135,7 +141,18 @@ path = "src/main.rs"
 test = false
 
 [features]
-default = ["personal"]
+# The default is the whole program: what the Docker image, staging, Tilt, `cargo run` and `cargo test` build, and
+# the release's `ampup-memory-cloud-<target>` archive. The release's own binary (the archive install.sh installs, and
+# the PyPI wheel) is the slim build, `--no-default-features --features slim`: the same program without the cloud
+# storage backends, which fetches the cloud build and runs it when a command needs them (src/cloud_build.rs), and
+# with ONNX Runtime loaded at run time (crates/memstore-core/src/search/ort_lib.rs).
+default = ["personal", "cloud", "ort-static"]
+slim = ["personal", "ort-dynamic"]
+# Catalogs and indexes in cloud storage (memstore-core's `cloud`).
+cloud = ["memstore-core/cloud"]
+# ONNX Runtime linked in, or loaded at run time (memstore-core's features of those names): exactly one.
+ort-static = ["memstore-core/ort-static"]
+ort-dynamic = ["memstore-core/ort-dynamic"]
 # `ampup-memory personal`: personal mode's setup, status, doctor, backups and restore (crates/memstore-front).
 personal = ["memstore-front/personal"]
 # `memstore cloud` and `memstore init`, the CLI of the hosted control plane (src/cloud, src/onboard.rs). A build
@@ -204,6 +221,9 @@ pdf-extract.workspace = true
 zip.workspace = true
 quick-xml.workspace = true
 htmd.workspace = true
+# The cloud build a slim one fetches when a command needs cloud storage (src/cloud_build.rs): a gzipped tar.
+tar.workspace = true
+flate2.workspace = true
 
 [dev-dependencies]
 # Leak and deletion tests read the data files' rows (tests/it/main.rs `stored_bytes`).

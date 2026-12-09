@@ -69,6 +69,9 @@ jobs:
           target: clippy
       - run: cargo fmt --all --check
       - run: cargo clippy --all-targets --locked -- -D warnings
+      # The release's slim server (no cloud storage backends, ONNX Runtime loaded at run time: Cargo.toml's
+      # features), whose code the default build above leaves out.
+      - run: cargo clippy --bin ampup-memory --no-default-features --features slim --locked -- -D warnings
       # Settings are read by their new names (AMPUP_MEMORY_*): startup maps the old ones (MEMSTORE_*).
       - name: No setting read by its old name
         run: .github/scripts/old-env-names.sh

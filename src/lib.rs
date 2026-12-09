@@ -56,6 +56,8 @@ pub mod browse;
 #[cfg(feature = "control-plane")]
 #[rustfmt::skip] // its files aren't in the public repository, where rustfmt would look for them and fail
 pub mod cloud;
+#[cfg(not(feature = "cloud"))]
+pub mod cloud_build;
 pub mod compile;
 pub mod cosign;
 pub mod decide;
