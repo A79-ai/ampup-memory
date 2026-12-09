@@ -542,7 +542,9 @@ pub(super) async fn recorded(
 }
 
 /// `POST /learn/status`: the receipt of `episode_ids` as the caller may read them (an id they can't read answers
-/// as `unknown`, as one that doesn't exist does). `done` once none is pending.
+/// as `unknown`, as one that doesn't exist does). `done` once none is pending. With `recent` instead, the
+/// Processing panel's: each item without the receipt's `entities` and `known`, which it doesn't show (each a read
+/// of the facts), and with where it stands with compile.
 pub(super) async fn status(
     state: &State,
     store: &Store,
@@ -588,15 +590,8 @@ pub(super) async fn status(
     if ids.len() > MAX_STATUS || upload_ids.len() > MAX_STATUS {
         return Err(ToolError(format!("at most {MAX_STATUS} episodes a request")).into());
     }
+    crate::phases::mark("imports listed");
     let scope = session.scope().clone();
-    // Recordings sent in parts, as their transcription stands (an episode id once filed).
-    let uploads = super::upload::states(store, &scope, &author_of(who), &upload_ids).await?;
-    let uploads_done = uploads
-        .iter()
-        .all(|u| u["status"] != "transcribing" && u["status"] != "uploading");
-    if ids.is_empty() {
-        return Ok(json!({"done": uploads_done, "items": [], "uploads": uploads}));
-    }
     let vis = session.vis();
     let seen: Vec<String> = ids
         .iter()
@@ -604,12 +599,33 @@ pub(super) async fn status(
         .cloned()
         .collect();
     let set: HashSet<String> = seen.iter().cloned().collect();
-    let reads = match set.is_empty() {
-        true => Default::default(),
-        false => store.episode_reads(session, &set).await?,
-    };
-    // The facts citing them that the caller may read, current ones: a column scan for each id, then exactly.
-    let mut facts = citing(store, session, who, &seen).await?;
+    // Read side by side, none needing another: recordings sent in parts, as their transcription stands (an episode
+    // id once filed); the episodes' reads; and the facts citing them that the caller may read, current ones (a
+    // column scan for each id, then exactly).
+    let author = author_of(who);
+    let (uploads, reads, facts) = tokio::try_join!(
+        super::upload::states(store, &scope, &author, &upload_ids),
+        async {
+            match set.is_empty() {
+                true => Ok(Default::default()),
+                false => store.episode_reads(session, &set).await,
+            }
+        },
+        async {
+            match ids.is_empty() {
+                true => Ok(vec![]),
+                false => citing(store, session, who, &seen).await,
+            }
+        },
+    )?;
+    crate::phases::mark("reads and facts read");
+    let mut facts = facts;
+    let uploads_done = uploads
+        .iter()
+        .all(|u| u["status"] != "transcribing" && u["status"] != "uploading");
+    if ids.is_empty() {
+        return Ok(json!({"done": uploads_done, "items": [], "uploads": uploads}));
+    }
     // A read that found facts, none of which shows here: the read is in the ledger this session pinned, but its
     // facts may be beyond this server's cached copy of the facts table (another server committed them, and the
     // two are refreshed apart). Read that again first, rather than tell the person the read found nothing: the
@@ -626,43 +642,58 @@ pub(super) async fn status(
         store.invalidate(&scope.namespace(), crate::FACTS);
         facts = citing(store, session, who, &seen).await?;
     }
-    // Each entity the facts are about, and whether memory knew it before: a fact about it the caller may read
-    // that cites none of these episodes.
-    let entities: Vec<String> = facts
-        .iter()
-        .map(|f| f.entity.to_string())
-        .collect::<std::collections::BTreeSet<_>>()
-        .into_iter()
-        .collect();
-    let known_before: HashSet<String> = match entities.is_empty() {
-        true => HashSet::new(),
-        false => session
-            .read_in(store, who, Col::Entity, &entities, None)
-            .await?
+    // A receipt's alone (not the Processing panel's, `recent`, which shows neither): each entity the facts are
+    // about, and whether memory knew it before (a fact about it the caller may read that cites none of these
+    // episodes); and what each stated again that memory already held (reconcile's records), as the caller may read
+    // those facts. Each a read of the facts, side by side.
+    let receipt = recent.is_none();
+    let entities: Vec<String> = match receipt {
+        true => facts
+            .iter()
+            .map(|f| f.entity.to_string())
+            .collect::<std::collections::BTreeSet<_>>()
             .into_iter()
-            .filter(|f| !f.source_episodes.iter().all(|e| set.contains(e.as_str())))
-            .map(|f| String::from(f.entity))
             .collect(),
+        false => vec![],
     };
-    // What each stated again that memory already held (reconcile's records), as the caller may read those facts.
-    let restated: BTreeMap<&str, Vec<FactId>> = seen
-        .iter()
-        .map(|id| {
-            (
-                id.as_str(),
-                vis.restated_by(id).into_iter().cloned().collect(),
-            )
-        })
-        .collect();
+    let restated: BTreeMap<&str, Vec<FactId>> = match receipt {
+        true => seen
+            .iter()
+            .map(|id| {
+                (
+                    id.as_str(),
+                    vis.restated_by(id).into_iter().cloned().collect(),
+                )
+            })
+            .collect(),
+        false => BTreeMap::new(),
+    };
     let known_ids: Vec<String> = restated.values().flatten().map(String::from).collect();
-    let known_facts = match known_ids.is_empty() {
-        true => vec![],
-        false => {
-            session
-                .read_in(store, who, Col::FactId, &known_ids, Some(i64::MAX))
-                .await?
-        }
-    };
+    let (known_before, known_facts) = tokio::try_join!(
+        async {
+            anyhow::Ok(match entities.is_empty() {
+                true => HashSet::new(),
+                false => session
+                    .read_in(store, who, Col::Entity, &entities, None)
+                    .await?
+                    .into_iter()
+                    .filter(|f| !f.source_episodes.iter().all(|e| set.contains(e.as_str())))
+                    .map(|f| String::from(f.entity))
+                    .collect::<HashSet<String>>(),
+            })
+        },
+        async {
+            match known_ids.is_empty() {
+                true => Ok(vec![]),
+                false => {
+                    session
+                        .read_in(store, who, Col::FactId, &known_ids, Some(i64::MAX))
+                        .await
+                }
+            }
+        },
+    )?;
+    crate::phases::mark("entities and restated read");
     // Where each stands with compile, for the Processing panel (`recent`) alone: read into the skill library (and
     // the skills it rests in that the caller may read), given up on, waiting (a source this server compiles), or
     // not a source here. A receipt's quick looks don't pay for it.
@@ -683,6 +714,7 @@ pub(super) async fn status(
             .map(|(id, _)| id.clone())
             .collect();
         skills = crate::compile::citing(store, session, who, &compiled).await?;
+        crate::phases::mark("compile read");
     }
     let refusals = crate::extract::refusals(&scope);
     let fact = |f: &crate::Fact| json!({"fact_id": f.fact_id, "entity": f.entity, "predicate": f.predicate, "value": f.value});
@@ -732,7 +764,9 @@ pub(super) async fn status(
                     e
                 })
                 .collect();
-            to_read(store, &scope, &eps).await?
+            let reading = to_read(store, &scope, &eps).await?;
+            crate::phases::mark("pending read");
+            reading
         }
     };
     let (mode, why) = extraction(
@@ -760,23 +794,26 @@ pub(super) async fn status(
                 "unread" => "not_read",
                 s => s,
             };
-            let mut about: BTreeMap<&str, usize> = BTreeMap::new();
-            for f in &theirs {
-                *about.entry(f.entity.as_str()).or_default() += 1;
-            }
-            let known: Vec<Value> = known_facts
-                .iter()
-                .filter(|f| restated[id.as_str()].contains(&f.fact_id))
-                .map(fact)
-                .collect();
             let mut v = json!({
                 "episode_id": id,
                 "status": state,
                 "facts": theirs.iter().map(|f| fact(f)).collect::<Vec<_>>(),
-                "entities": about.iter().map(|(e, n)| json!({"entity": e, "facts": n,
-                    "new": !known_before.contains(*e)})).collect::<Vec<_>>(),
-                "known": known,
             });
+            if receipt {
+                let mut about: BTreeMap<&str, usize> = BTreeMap::new();
+                for f in &theirs {
+                    *about.entry(f.entity.as_str()).or_default() += 1;
+                }
+                v["entities"] = about
+                    .iter()
+                    .map(|(e, n)| json!({"entity": e, "facts": n, "new": !known_before.contains(*e)}))
+                    .collect();
+                v["known"] = known_facts
+                    .iter()
+                    .filter(|f| restated[id.as_str()].contains(&f.fact_id))
+                    .map(fact)
+                    .collect();
+            }
             // Why its facts were dropped, where this server refused some of the last episode it read.
             if let Some(r) = refusals
                 .last_refused
@@ -836,11 +873,22 @@ async fn recent_imports(
         .collect();
     keyed.sort_by(|a, b| b.cmp(a));
     keyed.truncate(n);
+    // Each one's current version read side by side (a read of storage each), kept in order.
+    use futures::{StreamExt, TryStreamExt};
+    let docs: Vec<_> = futures::stream::iter(keyed)
+        .map(|(_, key)| async move {
+            anyhow::Ok(
+                session
+                    .document(store, who, &key, None)
+                    .await?
+                    .map(|d| (key, d)),
+            )
+        })
+        .buffered(MAX_STATUS)
+        .try_collect()
+        .await?;
     let (mut ids, mut listed) = (vec![], HashMap::new());
-    for (_, key) in keyed {
-        let Some((id, at, body)) = session.document(store, who, &key, None).await? else {
-            continue;
-        };
+    for (key, (id, at, body)) in docs.into_iter().flatten() {
         let rest = key.strip_prefix(&prefix).unwrap_or(&key);
         let (kind, tail) = rest.split_once('/').unwrap_or(("file", rest));
         // A page by its address (its text's first line); anything else by its key's last part.
