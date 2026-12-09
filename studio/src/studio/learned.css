@@ -1125,46 +1125,6 @@ a.lr-pr:hover {
   flex-wrap: wrap;
   align-items: center;
 }
-.lv-helpful {
-  display: inline-flex;
-  align-items: center;
-  gap: 2px;
-  padding: 3px 4px 3px 12px;
-  border: 1px solid var(--line);
-  border-radius: 999px;
-  font-size: 13px;
-}
-.lv-helpful > span:first-child {
-  margin-right: 4px;
-}
-.lv-helpful button {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  padding: 4px 8px;
-  border: 0;
-  border-radius: 999px;
-  background: transparent;
-  font: inherit;
-  cursor: pointer;
-  filter: grayscale(1);
-  opacity: 0.7;
-}
-.lv-helpful button:hover,
-.lv-helpful button.on {
-  filter: none;
-  opacity: 1;
-}
-.lv-helpful button.on {
-  background: color-mix(in srgb, var(--ok) 16%, transparent);
-}
-.lv-helpful button.on.bad {
-  background: color-mix(in srgb, var(--error) 14%, transparent);
-}
-.lv-helpful small {
-  color: var(--muted);
-  font-size: 12px;
-}
 .lv-ghost {
   display: inline-flex;
   align-items: center;

@@ -6,6 +6,7 @@ import { browse, call } from "../memory/api";
 import { ago, when } from "../memory/format";
 import { Icon } from "../memory/ui";
 import { Modal } from "../memory/modal";
+import { Vote, type Votes } from "../memory/vote";
 import { ActivityCard, counted, Diff, type Day } from "../memory/repoSkills";
 import { useOption } from "../memory/hashOptions";
 import { useOrgLabel } from "../memory/orgLabel";
@@ -119,11 +120,7 @@ interface Lesson {
   /** The team note's evidence: the sessions it was served in and withheld from, and how they went. */
   evidence?: Evidence;
   /** How many said it helped and didn't, and the reader's own vote. */
-  votes?: {
-    up: number;
-    down: number;
-    mine: "positive" | "negative" | "very_negative" | null;
-  };
+  votes?: Votes;
   /** What people did to it by hand, oldest first. */
   edits?: NoteEdit[];
   /** Taken out of what agents are served. */
@@ -1855,79 +1852,6 @@ function History({
   );
 }
 
-/** Whether this note helped the reader: their own vote, and how many said it did and didn't. */
-function Helpful({ sel, l }: { sel: Selection; l: Lesson }) {
-  const [v, setV] = useState(l.votes ?? { up: 0, down: 0, mine: null });
-  const [err, setErr] = useState<string | null>(null);
-  useEffect(() => setV(l.votes ?? { up: 0, down: 0, mine: null }), [l.votes]);
-  const vote = async (signal: "positive" | "negative") => {
-    if (v.mine === signal) return;
-    const was = v;
-    setV({
-      up:
-        v.up +
-        (signal === "positive" ? 1 : 0) -
-        (v.mine === "positive" ? 1 : 0),
-      down:
-        v.down +
-        (signal === "negative" ? 1 : 0) -
-        (v.mine === "negative" ? 1 : 0),
-      mine: signal,
-    });
-    setErr(null);
-    try {
-      const r = await call<{
-        result?: { isError?: boolean; content?: { text?: string }[] };
-        error?: { message?: string };
-      }>(sel, "mcp", {
-        method: "tools/call",
-        params: {
-          name: "feedback_memory",
-          arguments: { fact_id: `advice:${l.key}`, signal },
-        },
-      });
-      if (r.error || r.result?.isError)
-        throw new Error(
-          r.error?.message ?? r.result?.content?.[0]?.text ?? "refused",
-        );
-    } catch (e) {
-      setV(was);
-      setErr(errorText(e));
-    }
-  };
-  return (
-    <span
-      className="lv-helpful"
-      role="group"
-      aria-label="Was this helpful?"
-      title={err ?? undefined}
-    >
-      <span className="ap-muted">Helpful?</span>
-      <button
-        aria-pressed={v.mine === "positive"}
-        className={v.mine === "positive" ? "on" : undefined}
-        onClick={() => vote("positive")}
-        aria-label={`Helpful (${v.up})`}
-      >
-        👍{v.up ? <small>{v.up}</small> : null}
-      </button>
-      <button
-        aria-pressed={v.mine === "negative"}
-        className={v.mine === "negative" ? "on bad" : undefined}
-        onClick={() => vote("negative")}
-        aria-label={`Not helpful (${v.down})`}
-      >
-        👎{v.down ? <small>{v.down}</small> : null}
-      </button>
-      {err && (
-        <span className="ap-error ap-small" role="alert">
-          {err}
-        </span>
-      )}
-    </span>
-  );
-}
-
 /** A note changed as text: its markdown, why it was changed, saved as its next version; or taken out. */
 function Editor({
   l,
@@ -2424,7 +2348,7 @@ function Detail({
           <>
             {/* A vote names a note by its key, which is a person's own only to them (`advice:mine:<key>`): none
                 on another person's own note. */}
-            {(!mine || own) && <Helpful key={l.note_id} sel={sel} l={l} />}
+            {(!mine || own) && <Vote key={l.note_id} sel={sel} target={`advice:${l.key}`} votes={l.votes} />}
             {canEdit && (
               <button className="lv-ghost" onClick={() => setEditing(true)}>
                 <Icon name="edit" size={14} /> Edit

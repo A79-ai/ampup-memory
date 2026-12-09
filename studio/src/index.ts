@@ -49,6 +49,7 @@ export {
 } from "./memory/hashOptions";
 export { CopyId, EmptyState, ErrorState, Icon, Logo, Skeleton } from "./memory/ui";
 export { Markdown } from "./memory/markdown";
+export { Vote, type Votes } from "./memory/vote";
 export {
   Receipt,
   type ReceiptFact,
