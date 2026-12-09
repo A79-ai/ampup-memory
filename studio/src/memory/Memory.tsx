@@ -1176,9 +1176,11 @@ export function MemoryStudio({
               whose={optionsOf(hash).get("show") === "team" ? "team" : "all"}
               user={focus?.kind === "people" ? focus.user : undefined}
               onEpisode={(id) => go({ kind: "episode", id })}
+              // A person picked narrows the view open (All or Team), keeping its Whose.
               onUser={(user) => {
+                const show = optionsOf(location.hash).get("show");
                 go({ kind: "people", user });
-                setOptions({ show: "team" });
+                if (show === "team") setOptions({ show });
               }}
               onTrace={(id) => go({ kind: "conversation", id })}
               onAgent={() => undefined}
