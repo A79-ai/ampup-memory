@@ -10,6 +10,7 @@ import type { Selection } from "../memory/types";
 import {
   HARNESS,
   mentions,
+  noUsageNote,
   openingNote,
   openingOnly,
   readView,
@@ -1629,7 +1630,21 @@ export function Trace({
         </div>
       </header>
 
-      {spend && <SpendPanel s={spend} merged={merged} />}
+      {spend ? (
+        <SpendPanel s={spend} merged={merged} />
+      ) : (
+        !loadingParts &&
+        c.kind === "session" && (
+          <p className="tr-muted tr-small tr-nousage">
+            {noUsageNote({
+              endedBy: lastSeg?.c?.session?.ended_by,
+              running: stillOpen,
+              automated: c.session?.harness?.endsWith(":sdk"),
+              harness: c.session?.harness,
+            })}
+          </p>
+        )
+      )}
 
       {c.kind !== "answer" &&
         (fold ? (

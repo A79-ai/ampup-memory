@@ -7,7 +7,7 @@ import { Fragment, useEffect, useState } from "react";
 import { when } from "../memory/format";
 import { WentChip } from "./sessionTable";
 import { TraceTimeline } from "./traceTimeline";
-import { openingNote, type Step } from "./traceSteps";
+import { noUsageNote, openingNote, type Step } from "./traceSteps";
 
 export type Named = { key: string; category: string; situation: string };
 export type Arm = { sessions: number; with_outcome: number; went_well: number };
@@ -30,6 +30,7 @@ export type AgentRow = {
   outcome_by?: string | null;
   running?: boolean;
   automated?: boolean;
+  harness?: string | null;
   backfilled?: boolean;
   repo?: string | null;
   prs?: number;
@@ -317,29 +318,12 @@ function Tools({ tools }: { tools: Record<string, { calls: number; errors: numbe
 const toolName = (t: string) => (t.startsWith("mcp__") ? t.split("__").slice(-1)[0] || t : t);
 
 /** A session's steps as an opened row reads them: `opening`, where only its first message reached the memory. */
-export type RowRead = { steps: Step[]; opening: boolean };
+export type RowRead = { steps: Step[]; opening: boolean; endedBy?: string | null };
+
+type Got = { steps?: Step[]; opening?: boolean; endedBy?: string | null; error?: boolean } | null;
 
 /** A session's steps on one line, read when its row opens; a step picked opens the trace there. */
-function RowSteps({
-  r,
-  read,
-  onStep,
-}: {
-  r: AgentRow;
-  read: (id: string) => Promise<RowRead>;
-  onStep: (step: number) => void;
-}) {
-  const [got, setGot] = useState<{ steps?: Step[]; opening?: boolean; error?: boolean } | null>(null);
-  useEffect(() => {
-    let live = true;
-    read(r.id).then(
-      (s) => live && setGot(s),
-      () => live && setGot({ error: true }),
-    );
-    return () => {
-      live = false;
-    };
-  }, [r.id]);
+function RowSteps({ r, got, onStep }: { r: AgentRow; got: Got; onStep: (step: number) => void }) {
   const steps = got?.steps;
   // Advice the hooks handed with the first message has no step of its own: a dot on that message.
   const first = steps?.findIndex((s) => s.kind === "user") ?? -1;
@@ -376,15 +360,30 @@ function Detail({
   onTrace: (step?: number) => void;
   read?: (id: string) => Promise<RowRead>;
 }) {
+  // The session as the opened row reads it: its steps, and how it ended (why it may show no usage).
+  const [got, setGot] = useState<Got>(null);
+  useEffect(() => {
+    if (!read) return;
+    let live = true;
+    read(r.id).then(
+      (s) => live && setGot(s),
+      () => live && setGot({ error: true }),
+    );
+    return () => {
+      live = false;
+    };
+  }, [r.id]);
   return (
     <div className="trs-detail">
-      {read && <RowSteps r={r} read={read} onStep={onTrace} />}
+      {read && <RowSteps r={r} got={got} onStep={onTrace} />}
       {r.models && Object.keys(r.models).length ? (
         <Models models={r.models} />
       ) : (
         <div className="trs-detail-col">
           <span className="trs-label">Models</span>
-          <span className="ap-muted">No usage was sent for this session.</span>
+          <span className="ap-muted">
+            {noUsageNote({ endedBy: got?.endedBy, running: r.running, automated: r.automated, harness: r.harness })}
+          </span>
         </div>
       )}
       {r.tools && Object.keys(r.tools).length > 0 && <Tools tools={r.tools} />}
