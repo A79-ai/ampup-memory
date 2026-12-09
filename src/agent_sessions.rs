@@ -467,7 +467,9 @@ pub async fn run(
                         && h.chars()
                             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.')
                 })
-                .ok_or_else(|| bad("harness is an agent's name, as its sessions folder names it"))?,
+                .ok_or_else(|| {
+                    bad("harness is an agent's name, as its sessions folder names it")
+                })?,
         ),
     };
     let user = match &req["user"] {
@@ -480,7 +482,9 @@ pub async fn run(
         ),
     };
     if user.is_some() && !everyone {
-        return Err(bad("user picks a person of everyone's sessions (whose: \"all\")"));
+        return Err(bad(
+            "user picks a person of everyone's sessions (whose: \"all\")",
+        ));
     }
     let days = match &req["days"] {
         Value::Null => 30,
