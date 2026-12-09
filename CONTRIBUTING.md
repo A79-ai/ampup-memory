@@ -72,8 +72,12 @@ cargo build --features dylib
 cargo run --features dylib -- serve --local /tmp/memstore-dev   # a local store, MCP at http://127.0.0.1:8080/mcp
 ```
 
-Release builds stay static: never ship a binary built with `--features dylib`. A release build is
-`cargo build --release --bin ampup-memory --bin ampup-memory-client`, the command the release workflow runs.
+Release builds stay static: never ship a binary built with `--features dylib`. The default features are the whole
+program (what tests, Docker, staging and Tilt build). The release's own server binary is the slim build,
+`--no-default-features --features slim`: no cloud storage backends (it runs the release's cloud build when a command
+needs them, `src/cloud_build.rs`) and ONNX Runtime downloaded on first use
+(`crates/memstore-core/src/search/ort_lib.rs`). CI runs clippy on it too, so code behind the `cloud` feature must
+leave it building. `.github/workflows/release.yml` holds the exact release commands.
 
 ## The code
 
@@ -88,6 +92,11 @@ Two crates and the root:
   trait (see `qa_log::StoreQaLog`).
 - `crates/memstore-client` is what runs on a person's machine: the sign-in and contexts, and the coding agents'
   hooks and MCP bridge.
+
+Around them: `schemas/` holds the built-in scope schemas (compiled into the binary); `harness/` is the local stack
+(Apache Polaris over SeaweedFS: `docker compose -f harness/docker-compose.yml up -d`, then `source harness/env.sh`,
+or `tilt up` for the stack, a load and `ampup-memory serve` in one loop), its verification scripts and benchmarks;
+`deploy/` holds the self-hosting material (container images, GCP, IAM templates, the Snowflake Native App).
 
 A new dependency goes in `[workspace.dependencies]` in the root `Cargo.toml`, in the crate that uses it, and in
 `crates/memstore-deps` (CI checks the first and the last).
