@@ -2040,8 +2040,8 @@ async fn known(store: &Store, scope: &Scope, ep: &Episode) -> Known {
         let mut facts: Vec<Fact> = vec![];
         for h in hits {
             if h.fact.predicate == WHAT_HAPPENED {
-                if !names.contains(&h.fact.entity) {
-                    names.push(h.fact.entity);
+                if !names.iter().any(|n| *n == h.fact.entity) {
+                    names.push(h.fact.entity.into());
                 }
             } else if h.fact.valid_to.is_none() {
                 facts.push(h.fact);
@@ -3778,7 +3778,7 @@ async fn run_with(
         for (ep, facts, refused) in ok {
             let keys: Vec<(String, String)> = facts
                 .iter()
-                .map(|f| (f.entity.clone(), f.predicate.to_string()))
+                .map(|f| (f.entity.to_string(), f.predicate.to_string()))
                 .collect();
             let w = keys
                 .iter()

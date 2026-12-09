@@ -441,31 +441,38 @@ fn prune(by: &mut HashMap<String, Decoded>) {
 }
 
 /// Roughly how many bytes a decoded fact holds: its allocation (with the Arc's counts), its own strings, and its share
-/// of each string it holds with other facts ([`crate::SharedStr::heap_share`]: summed over the facts holding it, each
-/// counts once), each rounded up to the allocator's 16-byte size classes. The search index's rows are sized with it
-/// too.
+/// of each string and list it holds with other facts ([`crate::SharedStr::heap_share`], [`list_share`]: summed over the
+/// facts holding it, each counts once), each rounded up to the allocator's 16-byte size classes. The search index's
+/// rows are sized with it too.
 pub fn fact_heap_bytes(f: &Fact) -> usize {
     let heap = |n: usize| if n == 0 { 0 } else { n.div_ceil(16) * 16 };
     let text = |s: &String| heap(s.capacity());
-    let opt = |o: &Option<crate::SharedStr>| o.as_ref().map_or(0, |s| s.heap_share());
-    let list = |l: &Vec<crate::SharedStr>| {
-        heap(l.capacity() * std::mem::size_of::<crate::SharedStr>())
-            + l.iter().map(|s| s.heap_share()).sum::<usize>()
-    };
+    let opt = |o: Option<&crate::SharedStr>| o.map_or(0, |s| s.heap_share());
+    let typed = f.typed.as_ref().map_or(0, |_| {
+        heap(std::mem::size_of::<crate::TypedValue>()) + opt(f.unit())
+    });
     heap(std::mem::size_of::<Fact>() + 16)
         + text(&f.fact_id)
-        + text(&f.entity)
+        + f.entity.heap_share()
         + f.predicate.heap_share()
         + text(&f.value)
-        + list(&f.source_episodes)
-        + list(&f.tags)
-        + opt(&f.quote)
-        + opt(&f.entity_type)
-        + opt(&f.value_type)
-        + opt(&f.value_ref)
-        + opt(&f.unit)
-        + opt(&f.cite)
-        + opt(&f.time_basis)
+        + list_share(&f.source_episodes)
+        + list_share(&f.tags)
+        + opt(f.quote.as_ref())
+        + opt(f.entity_type.as_ref())
+        + opt(f.value_type.as_ref())
+        + opt(f.value_ref.as_ref())
+        + opt(f.cite.as_ref())
+        + opt(f.time_basis.as_ref())
+        + typed
+}
+
+/// A shared list's allocation (its counts and pointers) and its items' shares ([`crate::SharedStr::heap_share`]),
+/// shared out among the values holding the list, so that summed over every holder it counts once.
+pub fn list_share(l: &Arc<[crate::SharedStr]>) -> usize {
+    let alloc = (16 + std::mem::size_of_val::<[crate::SharedStr]>(l)).div_ceil(16) * 16;
+    let items: usize = l.iter().map(|s| s.heap_share()).sum();
+    (alloc + items).div_ceil(Arc::strong_count(l))
 }
 
 /// [`fact_heap_bytes`], with the row's commit and fact pointers.

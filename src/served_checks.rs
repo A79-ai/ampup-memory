@@ -320,7 +320,7 @@ pub async fn check(
     let shown: Vec<Shown> = facts
         .iter()
         .map(|f| Shown {
-            about: f.entity.clone(),
+            about: f.entity.to_string(),
             attribute: f.predicate.to_string(),
             value: f.value.clone(),
         })

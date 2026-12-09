@@ -285,7 +285,7 @@ pub fn beside(schemas: &[&Schema], facts: &[&Fact]) -> (BTreeSet<String>, BTreeS
             }
         }
         if has {
-            ids.insert(f.entity.clone());
+            ids.insert(f.entity.to_string());
         }
     }
     (ids, preds)
@@ -344,7 +344,7 @@ fn rule<'a>(schemas: &[&'a Schema], ty: Option<&str>, predicate: &str) -> Option
 /// When `f`'s plan date passed, if it has by `at`: a date at the end of its day, a time at once.
 fn passed(f: &Fact, at: i64) -> Option<i64> {
     let ts = f
-        .value_ts
+        .value_ts()
         .or_else(|| parse_time(f.value.trim()).map(|t| t.timestamp_micros()))?;
     let date = match f.value_type.as_deref() {
         Some(t) => t == ValueType::Date.as_str(),

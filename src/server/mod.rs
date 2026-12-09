@@ -15917,7 +15917,10 @@ async fn facts(
         // How many independent sources say it (`crate::corroboration`): for the reader, never for ranking.
         let group: Vec<&crate::Fact> = h.group.iter().collect();
         v["corroboration"] = json!(reads.corroboration(who, &h.fact, &group));
-        for (k, x) in [("unit", &h.fact.unit), ("time_basis", &h.fact.time_basis)] {
+        for (k, x) in [
+            ("unit", h.fact.unit()),
+            ("time_basis", h.fact.time_basis.as_ref()),
+        ] {
             if let Some(x) = x {
                 v[k] = json!(x);
             }

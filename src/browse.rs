@@ -1058,7 +1058,7 @@ async fn ls(
                         .map(|((_, k), fs)| {
                             let mut c = json!({"name": k, "kind": "entity", "path": ["entities", t, k],
                                    "entity": fs[0].entity, "count": fs.len()});
-                            if let Some(s) = shown.get(&fs[0].entity) {
+                            if let Some(s) = shown.get(fs[0].entity.as_str()) {
                                 if let Some(title) = &s.title {
                                     c["title"] = json!(title);
                                 }
@@ -1351,7 +1351,7 @@ pub(crate) fn fact_json(f: &Fact) -> Value {
     let mut v = json!({"fact_id": f.fact_id, "entity": f.entity, "predicate": f.predicate, "value": f.value,
            "valid_from": f.valid_from, "valid_to": f.valid_to, "source_episodes": f.source_episodes,
            "quote": f.quote});
-    for (k, x) in [("unit", &f.unit), ("time_basis", &f.time_basis)] {
+    for (k, x) in [("unit", f.unit()), ("time_basis", f.time_basis.as_ref())] {
         if let Some(x) = x {
             v[k] = json!(x);
         }

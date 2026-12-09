@@ -83,14 +83,10 @@ pub(super) fn memory_report() -> String {
     let opt = |o: &Option<String>| o.as_ref().map_or(0, text);
     // A fact's shared strings, its share of each ([`crate::SharedStr::heap_share`]).
     let shared = |o: &Option<crate::SharedStr>| o.as_ref().map_or(0, |s| s.heap_share());
-    let list = |l: &Vec<crate::SharedStr>| {
-        heap(l.capacity() * 8) + l.iter().map(|s| s.heap_share()).sum::<usize>()
-    };
+    let list = crate::fact_rows::list_share;
     let fact = |f: &Fact| {
-        [&f.fact_id, &f.entity, &f.value]
-            .into_iter()
-            .map(text)
-            .sum::<usize>()
+        [&f.fact_id, &f.value].into_iter().map(text).sum::<usize>()
+            + f.entity.heap_share()
             + f.predicate.heap_share()
             + list(&f.source_episodes)
             + list(&f.tags)
@@ -99,13 +95,16 @@ pub(super) fn memory_report() -> String {
                 &f.entity_type,
                 &f.value_type,
                 &f.value_ref,
-                &f.unit,
                 &f.cite,
                 &f.time_basis,
             ]
             .into_iter()
             .map(shared)
             .sum::<usize>()
+            + f.typed.as_ref().map_or(0, |_| {
+                heap(std::mem::size_of::<crate::TypedValue>())
+                    + f.unit().map_or(0, |u| u.heap_share())
+            })
     };
     let hit = |h: &search::Hit| fact(&h.fact) + opt(&h.written_by);
     let (n, bytes) = SEARCHES.held(|s| {

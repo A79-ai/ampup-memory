@@ -1105,7 +1105,12 @@ async fn read_batches(
                         } else if owned.contains(f.entity.as_str()) {
                             out.owned_facts_left += 1;
                         } else {
-                            f.tags.push(tag.as_str().into());
+                            f.tags = f
+                                .tags
+                                .iter()
+                                .cloned()
+                                .chain([tag.as_str().into()])
+                                .collect();
                             facts.push(f);
                         }
                     }

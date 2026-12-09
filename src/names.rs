@@ -45,9 +45,12 @@ pub(crate) async fn of(
         if f.predicate != NAME || f.valid_to.is_some() || name.is_empty() {
             continue;
         }
-        if newest.get(&f.entity).is_none_or(|at| f.valid_from > *at) {
-            newest.insert(f.entity.clone(), f.valid_from);
-            out.insert(f.entity.clone(), name.to_string());
+        if newest
+            .get(f.entity.as_str())
+            .is_none_or(|at| f.valid_from > *at)
+        {
+            newest.insert(f.entity.to_string(), f.valid_from);
+            out.insert(f.entity.to_string(), name.to_string());
         }
     }
     let missing: HashSet<&str> = ids

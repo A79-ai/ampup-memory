@@ -719,8 +719,13 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
     // A team lens's fact in acme (a1's, `Store::commit_lens_extracted`) drawn from Carol's org note: exported with its
     // tag, and her forget takes it like the org's own facts.
     let mut lensed = Fact::new("deal:xqcarollens", "owner", "xqcarollens");
-    lensed.source_episodes = vec![carol_org.as_str().into()];
-    lensed.tags.push("lens-a1".into());
+    lensed.source_episodes = [carol_org.as_str().into()].into();
+    lensed.tags = lensed
+        .tags
+        .iter()
+        .cloned()
+        .chain(["lens-a1".into()])
+        .collect();
     let read = memstore::Extraction {
         episode_id: carol_org.clone(),
         extractor: "lens:a1_notes@v1".into(),
@@ -1520,7 +1525,7 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
         .await
         .unwrap();
     let mut gov_fact = Fact::new("deal:xqgov", "owner", "xqgovvalue");
-    gov_fact.source_episodes = vec![gov_note.as_str().into()];
+    gov_fact.source_episodes = [gov_note.as_str().into()].into();
     store
         .commit_on(&acme, "govreview", "agent", &[], &[gov_fact])
         .await
@@ -1866,7 +1871,7 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
     let bobs = remember(s, "?org=acme", &bob, sentence).await;
     let quoted = |value: &str, from: &str, quote: &str| {
         let mut f = Fact::new("deal:xqledger", "owner", value);
-        f.source_episodes = vec![from.into()];
+        f.source_episodes = [from.into()].into();
         f.quote = Some(quote.into());
         f
     };
@@ -1882,7 +1887,12 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
         quoted("xqpriyabob", &bobs, sentence),
         {
             let mut both = quoted("xqpriyaboth", &note, sentence);
-            both.source_episodes.push(bobs.as_str().into());
+            both.source_episodes = both
+                .source_episodes
+                .iter()
+                .cloned()
+                .chain([bobs.as_str().into()])
+                .collect();
             both
         },
     ];
@@ -2991,8 +3001,13 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
     let initech = Scope::org("initech").unwrap();
     let ike_org = remember(s, "?org=initech", &ike, "xqikeorg owner note").await;
     let mut lensed = Fact::new("deal:xqteamlens", "owner", "xqteamlens");
-    lensed.source_episodes = vec![ike_org.as_str().into()];
-    lensed.tags.push("lens-t1".into());
+    lensed.source_episodes = [ike_org.as_str().into()].into();
+    lensed.tags = lensed
+        .tags
+        .iter()
+        .cloned()
+        .chain(["lens-t1".into()])
+        .collect();
     let read = memstore::Extraction {
         episode_id: ike_org.clone(),
         extractor: "lens:t1_notes@v1".into(),
@@ -3125,8 +3140,13 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
     // run finds its team is no longer the one it started for, and a team the org doesn't have is read for by none.
     let settle = memstore::extract::goals::lens::settle;
     let mut late = Fact::new("deal:xqteamlate", "owner", "xqteamlate");
-    late.source_episodes = vec![ike_org.as_str().into()];
-    late.tags.push("lens-t1".into());
+    late.source_episodes = [ike_org.as_str().into()].into();
+    late.tags = late
+        .tags
+        .iter()
+        .cloned()
+        .chain(["lens-t1".into()])
+        .collect();
     let read = memstore::Extraction {
         episode_id: ike_org.clone(),
         extractor: "lens:t1_calls@v1".into(),

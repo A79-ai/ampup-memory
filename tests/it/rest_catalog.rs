@@ -1191,7 +1191,7 @@ async fn isolation_holds_across_two_server_processes_on_a_rest_catalog() {
         &["*"],
     );
     let mut f = Fact::new(&format!("deal:{lens}"), "owner", &lens).from_episodes(&[&org_ep]);
-    f.tags = vec!["lens-a1".into()];
+    f.tags = ["lens-a1".into()].into();
     let o1_scope = Scope::org(&o1).unwrap();
     store
         .commit_lens(&o1_scope, "a1@v1", &[org_ep], &[f])

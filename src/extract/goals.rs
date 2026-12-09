@@ -1840,7 +1840,7 @@ fn settle(
             .and_then(|t| offer.checked.predicate(t, &e.predicate))
             .is_some_and(|pd| pd.value == ValueType::Money);
         if money {
-            f.unit = e.unit.as_deref().map(SharedStr::from);
+            f.set_unit(e.unit.as_deref().map(SharedStr::from));
         }
         if let Err(err) = offer.checked.normalize(&mut f) {
             dropped.push(
@@ -2375,7 +2375,7 @@ fn waves(got: Vec<Got>) -> Vec<Vec<Got>> {
             Ok(found) => found
                 .facts
                 .iter()
-                .map(|f| (f.entity.clone(), f.predicate.to_string()))
+                .map(|f| (f.entity.to_string(), f.predicate.to_string()))
                 .collect(),
             Err(_) => vec![],
         };
@@ -2579,7 +2579,7 @@ async fn record_versions(
         let mut ends: Vec<(usize, usize)> = vec![];
         let mut ended: Vec<crate::Closure> = vec![];
         for f in facts {
-            let key = (f.entity.clone(), f.predicate.to_string(), sayer);
+            let key = (f.entity.to_string(), f.predicate.to_string(), sayer);
             let earlier: Vec<(Option<(usize, usize)>, &Fact)> = known
                 .iter()
                 .filter(|k| k.entity == f.entity && k.predicate == f.predicate)
@@ -2599,7 +2599,7 @@ async fn record_versions(
             // record now names another currency is a new value).
             if earlier
                 .iter()
-                .any(|(_, k)| k.value == f.value && k.unit == f.unit && k.valid_from <= at)
+                .any(|(_, k)| k.value == f.value && k.unit() == f.unit() && k.valid_from <= at)
             {
                 continue;
             }
@@ -2624,7 +2624,7 @@ async fn record_versions(
             .iter()
             .enumerate()
             .filter(|(_, f)| f.valid_to.is_none())
-            .map(|(n, f)| ((f.entity.clone(), f.predicate.to_string(), sayer), n))
+            .map(|(n, f)| ((f.entity.to_string(), f.predicate.to_string(), sayer), n))
             .collect();
         for (r, n) in ends {
             if let Ok(found) = &mut results[r].2
@@ -2721,7 +2721,7 @@ async fn merge_repeats(
     }
     let add = |items: &mut HashMap<String, Item>, f: &Fact, about: &[String], acl: &[String]| {
         let order = items.len();
-        let it = items.entry(f.entity.clone()).or_insert_with(|| Item {
+        let it = items.entry(f.entity.to_string()).or_insert_with(|| Item {
             order,
             ..Default::default()
         });
@@ -2768,7 +2768,10 @@ async fn merge_repeats(
             .map_or_else(|| ep.acl.clone(), |e| e.acl.clone());
         let mut opened: BTreeMap<String, Vec<Option<Says>>> = BTreeMap::new();
         for f in found.facts.iter().filter(|f| is_item(&f.entity)) {
-            opened.entry(f.entity.clone()).or_default().push(says(f));
+            opened
+                .entry(f.entity.to_string())
+                .or_default()
+                .push(says(f));
         }
         let mut merged: HashMap<String, String> = HashMap::new();
         for (id, said) in &opened {
@@ -2795,8 +2798,8 @@ async fn merge_repeats(
             }
         }
         for f in found.facts.iter_mut() {
-            if let Some(id) = merged.get(&f.entity) {
-                f.entity = id.clone();
+            if let Some(id) = merged.get(f.entity.as_str()) {
+                f.entity = id.into();
             }
             if let Some(id) = merged.get(&f.value) {
                 f.value = id.clone();
@@ -2816,7 +2819,7 @@ fn described(ep: &Episode, o: &Offer, found: &Found) -> Value {
         "episode_id": ep.episode_id, "source": ep.source,
         "episode_type": o.kind.name(), "actor": o.actor,
         "facts": found.facts.iter().map(|f| json!({
-            "subject": f.entity, "predicate": f.predicate, "value": f.value, "unit": f.unit,
+            "subject": f.entity, "predicate": f.predicate, "value": f.value, "unit": f.unit(),
             "valid_from": f.valid_from, "valid_to": f.valid_to, "time_basis": f.time_basis,
             "cite": f.cite.as_deref().and_then(|c| serde_json::from_str::<Value>(c).ok()),
             "quote": f.quote,

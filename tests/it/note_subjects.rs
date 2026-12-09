@@ -76,7 +76,10 @@ async fn a_note_is_kept_on_every_thing_it_names_for_its_readers_alone() {
     for f in &kept {
         assert!(memstore::is_note_fact(f), "{f:?}");
         assert_eq!(f.predicate, "note");
-        assert_eq!(f.source_episodes, std::slice::from_ref(&note.episode_id));
+        assert_eq!(
+            &f.source_episodes[..],
+            std::slice::from_ref(&note.episode_id)
+        );
         assert_eq!(f.fact_id, format!("note:{}@{}", note.episode_id, f.entity));
     }
     store.commit(&scope, "alice", &[note], &kept).await.unwrap();

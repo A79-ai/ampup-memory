@@ -90,7 +90,7 @@ pub async fn run(
     let Some(first) = facts.first() else {
         return Err(NotFound.into());
     };
-    let entity = first.entity.clone();
+    let entity = first.entity.to_string();
     facts.sort_by(|a, b| {
         (&a.predicate, a.valid_from, &a.fact_id).cmp(&(&b.predicate, b.valid_from, &b.fact_id))
     });
@@ -196,7 +196,7 @@ pub async fn run(
             .read_in(store, who, Col::Entity, &named, Some(i64::MAX))
             .await?
             .into_iter()
-            .map(|f| f.entity)
+            .map(|f| String::from(f.entity))
             .collect()
     };
     let mut out: BTreeSet<(String, String)> = BTreeSet::new();
@@ -221,7 +221,7 @@ pub async fn run(
         .await?
     {
         if f.entity != entity && f.valid_to.is_none() && !crate::is_note_fact(&f) {
-            incoming.insert((f.predicate.to_string(), f.entity));
+            incoming.insert((f.predicate.to_string(), f.entity.into()));
         }
     }
     // The names of what it links to, in one read of their name facts the caller may read now.

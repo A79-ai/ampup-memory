@@ -360,7 +360,7 @@ pub async fn share(store: &Store, scope: &Scope, model: &Extractor) -> Result<us
         }
         // From a source about that entity (a session the hook says ran in that repository), not a value the model
         // filed under a name the source never gave it (a session in no repository is about none).
-        if !eps.iter().all(|e| e.about.contains(&f.entity)) {
+        if !eps.iter().all(|e| e.about.iter().any(|a| *a == f.entity)) {
             continue;
         }
         let origin = crate::origin::of_fact(f, |e| vis.episode_origin(e)).unwrap_or(Origin::Agent);

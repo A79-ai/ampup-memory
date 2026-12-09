@@ -69,7 +69,7 @@ async fn facts_narrow_by_where_they_came_from_and_what_they_say() {
     };
     let mut won = fact("deal:1", "stage", "won", &chat, 4);
     let mut owner = fact("deal:1", "owner", "pat", &slack, 3);
-    owner.tags = vec!["billing".into()];
+    owner.tags = ["billing".into()].into();
     let role = fact("person:pat", "role", "ae", &call, 2);
     let mut lost = fact("deal:2", "stage", "lost", &slack, 1);
     lost.valid_to = Some((1_700_000_000 + 9 * 86_400) * US);

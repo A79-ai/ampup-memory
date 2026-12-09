@@ -44,7 +44,7 @@ pub fn display_names<'a>(
     let mut best: std::collections::HashMap<&str, (usize, bool, i64, &str)> = Default::default();
     let mut out: std::collections::HashMap<String, Shown> = Default::default();
     for f in facts {
-        let s = out.entry(f.entity.clone()).or_insert(Shown {
+        let s = out.entry(f.entity.to_string()).or_insert(Shown {
             title: None,
             since: f.valid_from,
         });
@@ -1019,27 +1019,27 @@ impl Schema {
                 // A money value keeps the currency its source gave it (a CRM record's own), else the predicate's.
                 let unit = match pd.value {
                     ValueType::Money => f
-                        .unit
-                        .clone()
+                        .unit()
+                        .cloned()
                         .or_else(|| pd.unit.as_deref().map(SharedStr::from)),
                     _ => pd.unit.as_deref().map(SharedStr::from),
                 };
                 let n = parse_number(&f.value, unit.as_deref())
                     .with_context(|| format!("{}: not a number", what()))?;
                 f.value = format_number(n);
-                f.value_num = Some(n);
-                f.unit = unit;
+                f.set_value_num(Some(n));
+                f.set_unit(unit);
             }
             ValueType::Date => {
                 let d = parse_day(&f.value).with_context(|| format!("{}: not a date", what()))?;
                 f.value = d.format("%Y-%m-%d").to_string();
-                f.value_ts = Some(day_micros(d));
+                f.set_value_ts(Some(day_micros(d)));
             }
             ValueType::Timestamp => {
                 let t = parse_instant(&f.value)
                     .with_context(|| format!("{}: not a timestamp", what()))?;
                 f.value = format_instant(t);
-                f.value_ts = Some(t);
+                f.set_value_ts(Some(t));
             }
             ValueType::Bool => {
                 let b = match f.value.trim().to_ascii_lowercase().as_str() {

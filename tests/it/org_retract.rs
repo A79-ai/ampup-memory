@@ -259,7 +259,12 @@ async fn an_org_retracts_its_own_episodes_and_nobody_elses() {
     // with the version it cites as the org's own does.
     let first = ep(sent[0].0, sent[0].1);
     let mut lensed = Fact::new("deal:D1", "meeting_proposed", "Tuesday").from_episodes(&[&first]);
-    lensed.tags.push("lens-sales".into());
+    lensed.tags = lensed
+        .tags
+        .iter()
+        .cloned()
+        .chain(["lens-sales".into()])
+        .collect();
     let read = memstore::Extraction {
         episode_id: first.episode_id.clone(),
         extractor: "lens:sales_email@v7".into(),
@@ -781,7 +786,7 @@ async fn an_org_retracts_its_own_episodes_and_nobody_elses() {
     )
     .await;
     let mut f = Fact::new("policy:leave", "days", &format!("{tag} 20"));
-    f.source_episodes = vec![leave2.as_str().into(), intro.as_str().into()];
+    f.source_episodes = [leave2.as_str().into(), intro.as_str().into()].into();
     store
         .commit(&acme, "extract:test", &[], &[f])
         .await
@@ -1027,7 +1032,7 @@ async fn an_org_retracts_its_own_episodes_and_nobody_elses() {
     )
     .await;
     let mut f = Fact::new("task:bench", "status", "a benchmark task");
-    f.source_episodes = vec![run1.as_str().into()];
+    f.source_episodes = [run1.as_str().into()].into();
     store
         .commit(&acme, "extract:test", &[], &[f])
         .await

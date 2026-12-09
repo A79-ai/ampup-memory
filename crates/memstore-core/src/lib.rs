@@ -537,12 +537,12 @@ pub const NOTE: &str = "note";
 pub fn note_fact(episode_id: &str, text: &str, said_at: i64, tags: Vec<String>) -> Fact {
     Fact {
         fact_id: format!("{NOTE}:{episode_id}"),
-        entity: format!("{NOTE}:{}", &episode_id[..episode_id.len().min(16)]),
+        entity: format!("{NOTE}:{}", &episode_id[..episode_id.len().min(16)]).into(),
         predicate: NOTE.into(),
         value: text.to_string(),
         valid_from: said_at,
         valid_to: None,
-        source_episodes: vec![episode_id.into()],
+        source_episodes: [episode_id.into()].into(),
         quote: None,
         entity_type: Some(NOTE.into()),
         value_type: Some("text".into()),
@@ -564,7 +564,7 @@ pub fn note_fact_on(
 ) -> Fact {
     Fact {
         fact_id: format!("{NOTE}:{episode_id}@{entity}"),
-        entity: entity.to_string(),
+        entity: entity.into(),
         entity_type: entity.split_once(':').map(|(t, _)| t.into()),
         ..note_fact(episode_id, text, said_at, tags)
     }
@@ -811,32 +811,32 @@ impl<'a> Targets<'a> {
 
 /// A fact as stored. Servers hold every row of a large scope's facts decoded (the search index's rows and the facts
 /// table's, one copy shared: [`fact_rows`]), so its size is what a million rows cost: the fields that repeat across
-/// rows (the predicate, the typed columns, the episodes cited, the tags, and a commit's quotes and cites) are
-/// [`SharedStr`]s, one 8-byte pointer each, one allocation for equal values of a batch ([`decode_facts`]). That puts the
-/// fact at 240 bytes, 256 with its `Arc`'s counts: exactly an allocator size class, so a field more is 64 bytes a row.
+/// rows (the subject, the predicate, the typed columns, the episodes cited, the tags, and a commit's quotes and cites)
+/// are [`SharedStr`]s, one 8-byte pointer each, one allocation for equal values of a batch ([`decode_facts`]), and its
+/// lists are shared slices (equal lists of a batch one allocation, an empty one none). The number, date and unit of a
+/// typed value, set on a few rows in a hundred, are one boxed [`TypedValue`] (8 bytes, none when unset). That puts the
+/// fact at 176 bytes, 192 with its `Arc`'s counts: exactly an allocator size class, so a field more is 32 bytes a row.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Fact {
     pub fact_id: String,
-    pub entity: String,
+    pub entity: SharedStr,
     pub predicate: SharedStr,
     pub value: String,
     /// Valid time (D-3), microseconds since epoch; `valid_to = None` means still true.
     pub valid_from: i64,
     pub valid_to: Option<i64>,
-    pub source_episodes: Vec<SharedStr>,
+    pub source_episodes: Arc<[SharedStr]>,
     /// The verbatim span of a source episode that supports the fact, when extraction kept one.
     pub quote: Option<SharedStr>,
     /// Typed columns, filled from the scope's schema on write (see `schema::Schema::normalize`);
     /// all None in a scope without a schema.
     pub entity_type: Option<SharedStr>,
     pub value_type: Option<SharedStr>,
-    pub value_num: Option<f64>,
-    /// A date or timestamp value, microseconds since the epoch.
-    pub value_ts: Option<i64>,
+    /// A number's value, a date's and a number's unit ([`Fact::value_num`], [`Fact::value_ts`], [`Fact::unit`]):
+    /// None when none of them is set, so two facts with the same values compare equal however they were built.
+    pub typed: Option<Box<TypedValue>>,
     /// A ref value: the id of the entity it names.
     pub value_ref: Option<SharedStr>,
-    /// A number's unit (`%`, `USD`, `reps`), from the schema's predicate on a typed write.
-    pub unit: Option<SharedStr>,
     /// Where in its episode the fact comes from: the key moment it cites, as JSON of
     /// [`episode_types::Cite`] (a call's turn and offset, a message, a paragraph, a field).
     pub cite: Option<SharedStr>,
@@ -844,11 +844,30 @@ pub struct Fact {
     /// of when the source happened) or `inferred` (resolved from a relative date such as "next week").
     pub time_basis: Option<SharedStr>,
     /// Labels a writer gives the fact (`billing`, `incident`), lower case: what search filters on (`tags`).
-    pub tags: Vec<SharedStr>,
+    pub tags: Arc<[SharedStr]>,
 }
 
 #[cfg(target_pointer_width = "64")]
-const _: () = assert!(std::mem::size_of::<Fact>() <= 240);
+const _: () = assert!(std::mem::size_of::<Fact>() <= 176);
+
+/// The number, date and unit of a fact's typed value, read and set through [`Fact`]'s accessors. Never all unset: a
+/// fact with none of them holds no box ([`Fact::typed`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct TypedValue {
+    value_num: Option<f64>,
+    /// A date or timestamp value, microseconds since the epoch.
+    value_ts: Option<i64>,
+    /// A number's unit (`%`, `USD`, `reps`), from the schema's predicate on a typed write.
+    unit: Option<SharedStr>,
+}
+
+impl TypedValue {
+    /// The box a fact holds for these: none when none is set.
+    fn boxed(self) -> Option<Box<TypedValue>> {
+        (self.value_num.is_some() || self.value_ts.is_some() || self.unit.is_some())
+            .then(|| Box::new(self))
+    }
+}
 
 /// Most tags one fact carries.
 pub const MAX_TAGS: usize = 10;
@@ -898,6 +917,46 @@ fn lens_writer(facts: &[Fact]) -> Result<()> {
 }
 
 impl Fact {
+    /// A number value, parsed on a typed write.
+    pub fn value_num(&self) -> Option<f64> {
+        self.typed.as_ref().and_then(|t| t.value_num)
+    }
+
+    /// A date or timestamp value, microseconds since the epoch.
+    pub fn value_ts(&self) -> Option<i64> {
+        self.typed.as_ref().and_then(|t| t.value_ts)
+    }
+
+    /// A number's unit (`%`, `USD`, `reps`), from the schema's predicate on a typed write.
+    pub fn unit(&self) -> Option<&SharedStr> {
+        self.typed.as_ref().and_then(|t| t.unit.as_ref())
+    }
+
+    fn set_typed(&mut self, set: impl FnOnce(&mut TypedValue)) {
+        let mut t = self.typed.take().map_or(
+            TypedValue {
+                value_num: None,
+                value_ts: None,
+                unit: None,
+            },
+            |t| *t,
+        );
+        set(&mut t);
+        self.typed = t.boxed();
+    }
+
+    pub fn set_value_num(&mut self, v: Option<f64>) {
+        self.set_typed(|t| t.value_num = v);
+    }
+
+    pub fn set_value_ts(&mut self, v: Option<i64>) {
+        self.set_typed(|t| t.value_ts = v);
+    }
+
+    pub fn set_unit(&mut self, v: Option<SharedStr>) {
+        self.set_typed(|t| t.unit = v);
+    }
+
     /// Whether a team lens wrote this fact ([`LENS_TAG`]): what a reading of the org's own facts that doesn't go
     /// through [`Vis::allows`] (a summary, a share, a dream's weighing) leaves out.
     pub fn is_lens(&self) -> bool {
@@ -936,7 +995,6 @@ impl Fact {
             value: value.into(),
             valid_from: now_micros(),
             valid_to: None,
-            source_episodes: vec![],
             quote: None,
             ..Default::default()
         }
@@ -5416,7 +5474,7 @@ impl Committed {
         let mut sources: Vec<String> = f.source_episodes.iter().map(String::from).collect();
         sources.sort();
         (
-            f.entity.clone(),
+            f.entity.to_string(),
             f.predicate.to_string(),
             f.value.clone(),
             sources,
@@ -9089,7 +9147,7 @@ impl Store {
         let mut decided: BTreeMap<String, (Side, Vec<String>)> = BTreeMap::new();
         for b in facts.rows.iter() {
             for (commit, f) in decode_facts(b, "source_episodes") {
-                let key = (f.entity.clone(), f.predicate.to_string());
+                let key = (f.entity.to_string(), f.predicate.to_string());
                 let Some(side) = keep.get(&key) else { continue };
                 // A merge never closes a team lens's fact ([`Store::check_closures`] refuses it).
                 if f.is_lens() {
@@ -9103,7 +9161,7 @@ impl Store {
                 if !lost || ends.contains_key(&f.fact_id) {
                     continue;
                 }
-                for e in &f.source_episodes {
+                for e in f.source_episodes.iter() {
                     for v in [&main, &theirs] {
                         acl.extend(v.acls.get(e.as_str()).into_iter().flatten().cloned());
                     }
@@ -9311,7 +9369,7 @@ impl Store {
                     Arc::new(StringArray::from_iter_values(rows.iter().map(|(c, _)| *c))),
                 ),
                 ("fact_id", col(|f| f.fact_id.clone())),
-                ("entity", col(|f| f.entity.clone())),
+                ("entity", col(|f| f.entity.to_string())),
                 ("predicate", col(|f| f.predicate.to_string())),
                 ("value", col(|f| f.value.clone())),
                 ("valid_from", ts(facts.iter().map(|f| Some(f.valid_from)))),
@@ -9333,15 +9391,15 @@ impl Store {
                 (
                     "value_num",
                     Arc::new(arrow_array::Float64Array::from(
-                        facts.iter().map(|f| f.value_num).collect::<Vec<_>>(),
+                        facts.iter().map(|f| f.value_num()).collect::<Vec<_>>(),
                     )),
                 ),
-                ("value_ts", ts(facts.iter().map(|f| f.value_ts))),
+                ("value_ts", ts(facts.iter().map(|f| f.value_ts()))),
                 (
                     "value_ref",
                     opt(|f| f.value_ref.as_deref().map(String::from)),
                 ),
-                ("unit", opt(|f| f.unit.as_deref().map(String::from))),
+                ("unit", opt(|f| f.unit().map(String::from))),
                 ("cite", opt(|f| f.cite.as_deref().map(String::from))),
                 (
                     "time_basis",
@@ -14042,12 +14100,12 @@ impl Store {
             // Typed columns are filled again from the schema on write, but for a money value's currency, which
             // its source gave it ([`schema::Schema::normalize`]).
             if g.value_type.as_deref() != Some(query::schema::ValueType::Money.as_str()) {
-                g.unit = None;
+                g.set_unit(None);
             }
             g.entity_type = None;
             g.value_type = None;
-            g.value_num = None;
-            g.value_ts = None;
+            g.set_value_num(None);
+            g.set_value_ts(None);
             g.value_ref = None;
             if held.contains(&(g.predicate.to_string(), g.value.clone(), lens_of(&g))) {
                 continue;
@@ -14073,13 +14131,14 @@ impl Store {
             if !held.contains(&(query::schema::ALIAS.into(), words.clone(), None)) {
                 let mut alias = Fact::new(into, query::schema::ALIAS, &words);
                 // The org's own alias: of the org's own facts' episodes, never a lens's.
-                alias.source_episodes = old
+                let mut sources: Vec<SharedStr> = old
                     .iter()
                     .filter(|(_, f)| !f.is_lens())
-                    .flat_map(|(_, f)| f.source_episodes.clone())
+                    .flat_map(|(_, f)| f.source_episodes.iter().cloned())
                     .collect();
-                alias.source_episodes.sort();
-                alias.source_episodes.dedup();
+                sources.sort();
+                sources.dedup();
+                alias.source_episodes = sources.into();
                 if !alias.source_episodes.is_empty() {
                     moved.entry(actor.to_string()).or_default().push(alias);
                 }
@@ -17282,11 +17341,16 @@ pub fn decode_facts(b: &RecordBatch, sources: &str) -> Vec<(String, Fact)> {
     let mut one = Interner::default();
     (0..b.num_rows())
         .map(|i| {
+            let typed = TypedValue {
+                value_num: vnum[i],
+                value_ts: vts[i],
+                unit: one.opt(&unit[i]),
+            };
             (
                 commit[i].clone(),
                 Fact {
                     fact_id: fid[i].clone(),
-                    entity: ent[i].clone(),
+                    entity: one.get(&ent[i]),
                     predicate: one.get(&pred[i]),
                     value: val[i].clone(),
                     valid_from: from[i].unwrap_or_default(),
@@ -17295,31 +17359,33 @@ pub fn decode_facts(b: &RecordBatch, sources: &str) -> Vec<(String, Fact)> {
                     quote: one.opt(&quote[i]),
                     entity_type: one.opt(&etype[i]),
                     value_type: one.opt(&vtype[i]),
-                    value_num: vnum[i],
-                    value_ts: vts[i],
+                    typed: typed.boxed(),
                     value_ref: one.opt(&vref[i]),
-                    unit: one.opt(&unit[i]),
                     cite: one.opt(&cite[i]),
                     time_basis: one.opt(&basis[i]),
-                    tags: tags[i].as_deref().map(|t| one.list(t)).unwrap_or_default(),
+                    tags: one.list(tags[i].as_deref().unwrap_or_default()),
                 },
             )
         })
         .collect()
 }
 
-/// The strings of one batch's facts, each value held once ([`SharedStr`]): a batch's rows name a few predicates and
-/// types, and a commit's facts cite the same episodes, quotes and cites. Only within the one decode, so nothing
-/// outlives the rows that hold it, and what each row holds is the value it decoded.
+/// The strings of one batch's facts, each value held once ([`SharedStr`]): a batch's rows name a few subjects,
+/// predicates and types, and a commit's facts cite the same episodes, quotes and cites. Each list of a batch is held
+/// once too (a commit's facts name the same episodes). Only within the one decode, so nothing outlives the rows that
+/// hold it, and what each row holds is the value it decoded.
 #[derive(Default)]
-struct Interner<'a>(HashMap<&'a str, SharedStr>);
+struct Interner<'a> {
+    strs: HashMap<&'a str, SharedStr>,
+    lists: HashMap<&'a str, Arc<[SharedStr]>>,
+}
 
 impl<'a> Interner<'a> {
     fn get(&mut self, s: &'a str) -> SharedStr {
         if s.is_empty() {
             return SharedStr::default();
         }
-        self.0
+        self.strs
             .entry(s)
             .or_insert_with(|| SharedStr::from(s))
             .clone()
@@ -17329,12 +17395,18 @@ impl<'a> Interner<'a> {
         s.as_deref().map(|s| self.get(s))
     }
 
-    /// A comma-separated list ([`split_list`]), its vector no larger than its items.
-    fn list(&mut self, s: &'a str) -> Vec<SharedStr> {
-        let items = || s.split(',').filter(|x| !x.is_empty());
-        let mut out = Vec::with_capacity(items().count());
-        out.extend(items().map(|x| self.get(x)));
-        out
+    /// A comma-separated list ([`split_list`]): the one this decode made of the same text, else a new one.
+    fn list(&mut self, s: &'a str) -> Arc<[SharedStr]> {
+        if let Some(l) = self.lists.get(s) {
+            return l.clone();
+        }
+        let l: Arc<[SharedStr]> = s
+            .split(',')
+            .filter(|x| !x.is_empty())
+            .map(|x| self.get(x))
+            .collect();
+        self.lists.insert(s, l.clone());
+        l
     }
 }
 
@@ -17413,7 +17485,7 @@ fn validate_write(episodes: &[Episode], facts: &[Fact]) -> Result<()> {
         }
     }
     for f in facts {
-        for id in &f.source_episodes {
+        for id in f.source_episodes.iter() {
             anyhow::ensure!(
                 id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit()),
                 "source episode id must be a sha256 hex digest, got {id:?}"

@@ -556,7 +556,7 @@ fn evidence_owners<'a>(
     let mut out: HashMap<String, BTreeSet<String>> = HashMap::new();
     for f in facts.filter(|f| !private_fact(private, f)) {
         let required = owners_of(state, f);
-        for source in &f.source_episodes {
+        for source in f.source_episodes.iter() {
             out.entry(source.to_string())
                 .or_default()
                 .extend(required.clone());
@@ -577,7 +577,7 @@ fn required_for(
         return BTreeSet::new();
     }
     let mut required = owners_of(state, f);
-    for source in &f.source_episodes {
+    for source in f.source_episodes.iter() {
         if let Some(owners) = evidence.get(source.as_str()) {
             required.extend(owners.clone());
         }
@@ -1620,7 +1620,7 @@ impl Store {
         // again, and the aggregates that read it go.
         let mut citing: HashMap<&str, Vec<&Fact>> = HashMap::new();
         for (_, f) in decoded.iter().filter(|(c, _)| published.contains(c)) {
-            for e in &f.source_episodes {
+            for e in f.source_episodes.iter() {
                 citing.entry(e.as_str()).or_default().push(f);
             }
         }
@@ -2506,7 +2506,7 @@ impl Store {
         let mut held: HashMap<(String, String), BTreeSet<String>> = HashMap::new();
         for b in rows.rows.iter() {
             for (commit, f) in decode_facts(b, "source_episodes") {
-                let key = (f.entity.clone(), f.predicate.to_string());
+                let key = (f.entity.to_string(), f.predicate.to_string());
                 // `allows` is read now on purpose: what was retracted or forgotten since stays gone, even here.
                 if !wanted.contains(&key)
                     || !at_base.contains(&commit)
@@ -2796,7 +2796,8 @@ impl Store {
             .iter()
             .filter(|f| current(f))
             .flat_map(|f| {
-                std::iter::once(f.entity.clone()).chain(f.value_ref.as_deref().map(String::from))
+                std::iter::once(f.entity.to_string())
+                    .chain(f.value_ref.as_deref().map(String::from))
             })
             .collect();
         let mut counts: HashMap<&str, usize> = HashMap::new();
@@ -2811,10 +2812,10 @@ impl Store {
                 .or_else(|| entities.contains(&f.value).then(|| f.value.clone()));
             if let Some(to) = to
                 && to != f.entity
-                && linked.insert((f.entity.clone(), to.clone(), f.predicate.to_string()))
+                && linked.insert((f.entity.to_string(), to.clone(), f.predicate.to_string()))
             {
                 edges.push(GraphEdge {
-                    from: f.entity.clone(),
+                    from: f.entity.to_string(),
                     to,
                     predicate: f.predicate.to_string(),
                     pending: None,

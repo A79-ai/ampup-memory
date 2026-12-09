@@ -990,7 +990,7 @@ impl Exec<'_> {
             .visible(&Filter::In(Col::Entity, lits), time)
             .await?
             .into_iter()
-            .map(|f| f.entity)
+            .map(|f| String::from(f.entity))
             .collect();
         let mut ids = ids;
         for (id, n) in named {
@@ -1065,7 +1065,7 @@ impl Exec<'_> {
                 out.push(f);
                 continue;
             }
-            let key = (f.entity.clone(), f.predicate.to_string());
+            let key = (f.entity.to_string(), f.predicate.to_string());
             match latest.get(&key) {
                 Some(g) if self.session.vis().rank(g, t) >= self.session.vis().rank(&f, t) => {}
                 _ => {
@@ -1215,7 +1215,7 @@ impl Exec<'_> {
                 .visible(&filter, Time::Now)
                 .await?
                 .into_iter()
-                .map(|f| f.entity)
+                .map(|f| String::from(f.entity))
                 .collect();
             Ok(View::Universe(Arc::new(set)))
         })
@@ -1248,13 +1248,14 @@ impl Exec<'_> {
                 .collect();
             let mut by_entity: HashMap<String, Vec<Cur>> = HashMap::new();
             for f in self.current(facts, Time::Now).await? {
-                by_entity.entry(f.entity).or_default().push(Cur {
+                let cur = Cur {
                     typed: f.entity_type.as_deref() == Some(ty),
+                    value_num: f.value_num(),
+                    value_ts: f.value_ts(),
                     value: f.value,
                     value_ref: f.value_ref.map(String::from),
-                    value_num: f.value_num,
-                    value_ts: f.value_ts,
-                });
+                };
+                by_entity.entry(f.entity.into()).or_default().push(cur);
             }
             Ok(View::Values(Arc::new(by_entity)))
         })
@@ -1288,10 +1289,10 @@ impl Exec<'_> {
             .await?
             .into_iter()
             .map(|f| Val {
-                entity: f.entity,
+                value_num: f.value_num(),
+                entity: f.entity.into(),
                 value: f.value,
                 value_ref: f.value_ref.map(String::from),
-                value_num: f.value_num,
             })
             .collect())
     }
@@ -1307,7 +1308,7 @@ impl Exec<'_> {
                 )
                 .await?
                 .into_iter()
-                .map(|f| f.entity)
+                .map(|f| String::from(f.entity))
                 .collect();
             let mut names: BTreeMap<String, Vec<String>> = BTreeMap::new();
             if !aliased.is_empty() {
@@ -1319,7 +1320,7 @@ impl Exec<'_> {
                     )
                     .await?
                 {
-                    names.entry(f.entity).or_default().push(f.value);
+                    names.entry(f.entity.into()).or_default().push(f.value);
                 }
             }
             Ok(View::Names(Arc::new(names)))
@@ -1344,7 +1345,7 @@ impl Exec<'_> {
             .visible(&filter, time)
             .await?
             .into_iter()
-            .map(|f| f.entity)
+            .map(|f| String::from(f.entity))
             .collect())
     }
 
@@ -1394,7 +1395,10 @@ impl Exec<'_> {
                 f.push(Filter::Eq(Col::EntityType, Lit::Str(t.into())));
             }
             let found = self.visible(&Filter::and(f), q.time).await?;
-            narrow(found.into_iter().map(|f| f.entity).collect(), &mut set);
+            narrow(
+                found.into_iter().map(|f| String::from(f.entity)).collect(),
+                &mut set,
+            );
         }
         for c in &q.clauses {
             let s = Box::pin(self.clause(c, ty, q.time, depth)).await?;
@@ -1633,7 +1637,7 @@ impl Exec<'_> {
                 self.visible(&Filter::and(b), time).await?
             }
         };
-        let candidates: BTreeSet<String> = hits.iter().map(|f| f.entity.clone()).collect();
+        let candidates: BTreeSet<String> = hits.iter().map(|f| f.entity.to_string()).collect();
         let one = self
             .schema
             .as_ref()
@@ -1652,7 +1656,7 @@ impl Exec<'_> {
             .await?
             .into_iter()
             .filter(|f| check.matches(f))
-            .map(|f| f.entity)
+            .map(|f| String::from(f.entity))
             .collect())
     }
 
@@ -1693,7 +1697,7 @@ impl Exec<'_> {
                 self.visible(&Filter::and(base), time)
                     .await?
                     .into_iter()
-                    .filter(|f| ids.contains(&f.entity))
+                    .filter(|f| ids.contains(f.entity.as_str()))
                     .collect()
             }
             _ => self.visible_in(&base, Col::Entity, ids, time).await?,
@@ -1703,13 +1707,13 @@ impl Exec<'_> {
 
     /// A fact's value as JSON: a number for numbers and money, a bool for bools, else its text.
     fn json_value(&self, f: &Fact, evidence: bool) -> Value {
-        let value = match (f.value_num, f.value_type.as_deref()) {
+        let value = match (f.value_num(), f.value_type.as_deref()) {
             (Some(n), _) => json!(n),
             (_, Some("bool")) => json!(f.value == "true"),
             _ => json!(f.value),
         };
         let mut v = json!({"value": value, "valid_from": schema::format_instant(f.valid_from)});
-        if let Some(u) = &f.unit {
+        if let Some(u) = f.unit() {
             v["unit"] = json!(u);
         }
         if let Some(t) = f.valid_to {
@@ -1823,7 +1827,7 @@ impl Exec<'_> {
         let disputed = self.conflicts(&facts, q.time).await?;
         let mut by_entity: BTreeMap<String, Vec<Fact>> = BTreeMap::new();
         for f in facts {
-            by_entity.entry(f.entity.clone()).or_default().push(f);
+            by_entity.entry(f.entity.to_string()).or_default().push(f);
         }
         // Dotted selects: the referenced entities' values.
         let mut hop: HashMap<(String, String), Value> = HashMap::new();
@@ -1840,7 +1844,7 @@ impl Exec<'_> {
                 .facts_of(&targets, Some(std::slice::from_ref(&tail)), q.time)
                 .await?
             {
-                hop.insert((f.entity.clone(), tail.clone()), json!(f.value));
+                hop.insert((f.entity.to_string(), tail.clone()), json!(f.value));
             }
         }
         let mut cards = vec![];
@@ -1939,7 +1943,7 @@ impl Exec<'_> {
                 let set: BTreeSet<String> = ids.iter().cloned().collect();
                 let mut latest: HashMap<String, i64> = HashMap::new();
                 for f in self.facts_of(&set, None, q.time).await? {
-                    let e = latest.entry(f.entity).or_insert(i64::MIN);
+                    let e = latest.entry(f.entity.into()).or_insert(i64::MIN);
                     *e = (*e).max(f.valid_from);
                 }
                 ids.sort_by(|a, b| {
@@ -1958,12 +1962,12 @@ impl Exec<'_> {
                     .facts_of(&set, Some(std::slice::from_ref(&attr)), q.time)
                     .await?
                 {
-                    let k = match (f.value_num, f.value_ts) {
+                    let k = match (f.value_num(), f.value_ts()) {
                         (Some(n), _) => Lit::Num(n),
                         (_, Some(t)) => Lit::Int(t),
                         _ => Lit::Str(f.value.clone()),
                     };
-                    key.insert(f.entity, k);
+                    key.insert(f.entity.into(), k);
                 }
                 // Entities without the attribute sort last either way.
                 ids.sort_by(|a, b| match (key.get(a), key.get(b)) {
@@ -2000,7 +2004,7 @@ impl Exec<'_> {
         let mut scores = HashMap::new();
         let mut run = |hits: Vec<crate::search::Hit>| {
             for h in hits {
-                let s = scores.entry(h.fact.entity.clone()).or_insert(0.0_f32);
+                let s = scores.entry(h.fact.entity.to_string()).or_insert(0.0_f32);
                 *s = s.max(h.score);
             }
         };
@@ -2039,7 +2043,7 @@ impl Exec<'_> {
                     .await?;
                 run(hits
                     .into_iter()
-                    .filter(|h| ids.is_none_or(|s| s.contains(&h.fact.entity)))
+                    .filter(|h| ids.is_none_or(|s| s.contains(h.fact.entity.as_str())))
                     .collect());
             }
         }
@@ -2270,7 +2274,7 @@ impl Exec<'_> {
             .facts_of(&ids, Some(&[schema::NAME.to_string()]), q.time)
             .await?
             .into_iter()
-            .map(|f| (f.entity, f.value))
+            .map(|f| (String::from(f.entity), f.value))
             .collect();
         let titles = self.titles(page.iter().map(|(_, ps)| ps[0])).await?;
         let results: Vec<Value> = page
@@ -2340,7 +2344,7 @@ impl Exec<'_> {
                         part_of.contains(&(t.to_string(), f.predicate.to_string()))
                     })
                 })
-                .map(|f| f.entity)
+                .map(|f| String::from(f.entity))
                 .filter(|e| !all.contains(e))
                 .collect();
             all.extend(next.iter().cloned());
@@ -2395,7 +2399,7 @@ impl Exec<'_> {
                     .as_deref()
                     .map(String::from)
                     .unwrap_or(f.value.clone());
-                let origins = frontier.get(&f.entity).cloned().unwrap_or_default();
+                let origins = frontier.get(f.entity.as_str()).cloned().unwrap_or_default();
                 if s.entity_type(&target) == Some(ty) {
                     for o in origins {
                         out.entry(o).or_default().insert(target.clone());
@@ -2527,7 +2531,10 @@ impl Exec<'_> {
                     .await?;
                 // Search leaves out superseded one-valued facts under now/as_of itself.
                 hits.into_iter()
-                    .filter(|h| ids.as_ref().is_none_or(|s| s.contains(&h.fact.entity)))
+                    .filter(|h| {
+                        ids.as_ref()
+                            .is_none_or(|s| s.contains(h.fact.entity.as_str()))
+                    })
                     .map(|h| (h.fact, Some(h.score)))
                     .collect()
             }
@@ -2736,7 +2743,7 @@ impl Exec<'_> {
         let preds: Vec<String> = preds.into_iter().collect();
         let mut facts_of: HashMap<String, Vec<Fact>> = HashMap::new();
         for f in self.facts_of(&cited, Some(&preds), q.time).await? {
-            facts_of.entry(f.entity.clone()).or_default().push(f);
+            facts_of.entry(f.entity.to_string()).or_default().push(f);
         }
         let tails: BTreeSet<String> = paths.iter().filter_map(|(_, t)| t.clone()).collect();
         let mut target_facts: HashMap<String, Vec<Fact>> = HashMap::new();
@@ -2759,7 +2766,10 @@ impl Exec<'_> {
                 .collect();
             let tails: Vec<String> = tails.into_iter().collect();
             for f in self.facts_of(&targets, Some(&tails), q.time).await? {
-                target_facts.entry(f.entity.clone()).or_default().push(f);
+                target_facts
+                    .entry(f.entity.to_string())
+                    .or_default()
+                    .push(f);
             }
         }
         let cite = |f: &Fact| {
@@ -2906,7 +2916,10 @@ impl Exec<'_> {
         let kept = self.filtered(types, filters).await?;
         let wanted = |f: &Fact| {
             wanted(f)
-                && ty_of(f).is_none_or(|t| kept.get(&t).is_none_or(|set| set.contains(&f.entity)))
+                && ty_of(f).is_none_or(|t| {
+                    kept.get(&t)
+                        .is_none_or(|set| set.contains(f.entity.as_str()))
+                })
         };
         // Every visible version only for a metric that reads them: most read `current` alone.
         let mut history = match sql::reads_facts(sql) {
@@ -3027,7 +3040,7 @@ impl Exec<'_> {
         let mut by_key: BTreeMap<(String, String), Vec<Fact>> = BTreeMap::new();
         for f in facts {
             by_key
-                .entry((f.entity.clone(), f.predicate.to_string()))
+                .entry((f.entity.to_string(), f.predicate.to_string()))
                 .or_default()
                 .push(f);
         }
