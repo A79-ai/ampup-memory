@@ -1208,7 +1208,7 @@ pub async fn for_session(
         .rows
         .iter()
         .map(|b| {
-            let column = |c: &str| b.column_by_name(c).expect(c).as_string::<i32>();
+            let column = |c: &str| crate::text(b, c).expect(c);
             (column("episode_id"), column("source"), column("commit_id"))
         })
         .collect();

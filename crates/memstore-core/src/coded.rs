@@ -12,6 +12,13 @@
 //! rows repeat them; its subject, predicate and types repeat too. On a large org (783k facts) those six columns were
 //! 150 of the 306 MB of cached facts, and 32 MB held coded.
 //!
+//! The same holds elsewhere. An episode row names its commit (an ingest's episodes share one), its source (a
+//! document's versions share it) and its ACL (1,253 distinct lists across 254k episodes of a large org); a ledger row
+//! its scope, branch and actor (82, 22 and 327 distinct values across 238k rows); a summary row its commit, goal,
+//! subject, kind, value and audience (a run's rows share them); a fact row how its time is known (a few values). On
+//! a large org those columns were 79 MB of the cached tables as read, and 23 MB held coded. A batch whose column
+//! holds a null (older facts have no time basis) keeps that column as stored.
+//!
 //! The extraction records go further ([`HELD`]): each file is held as one batch, coded across the whole file, since
 //! an episode's records lie far apart in it; and the columns no reader of the cached records reads (when a record
 //! was written, what its read cost) are not held.
@@ -46,10 +53,33 @@ struct Held {
     whole: bool,
 }
 
-const HELD: [Held; 3] = [
+const HELD: [Held; 5] = [
     Held {
         table: crate::AGGREGATES,
-        coded: &["episodes", "aggregator", "key"],
+        coded: &[
+            "episodes",
+            "aggregator",
+            "key",
+            "commit_id",
+            "goal",
+            "subject",
+            "kind",
+            "value",
+            "audience",
+        ],
+        unheld: &[],
+        whole: false,
+    },
+    Held {
+        table: crate::EPISODES,
+        coded: &["commit_id", "source", "acl"],
+        unheld: &[],
+        whole: false,
+    },
+    // The ledger's commit ids and parents are each a row's own: only what names a scope, branch and actor is coded.
+    Held {
+        table: crate::LEDGER,
+        coded: &["scope", "branch", "actor"],
         unheld: &[],
         whole: false,
     },
@@ -64,6 +94,7 @@ const HELD: [Held; 3] = [
             "predicate",
             "entity_type",
             "value_type",
+            "time_basis",
         ],
         unheld: &[],
         whole: false,
@@ -130,6 +161,14 @@ impl<'a> Text<'a> {
 /// Column `col` of `b` as text; None if it has no such column, or it holds no text.
 pub fn text<'a>(b: &'a RecordBatch, col: &str) -> Option<Text<'a>> {
     b.column_by_name(col).and_then(|c| Text::of(c.as_ref()))
+}
+
+/// Column `col` of `b` as text; None if it has no such column. One that holds no text panics, as reading it as a
+/// `StringArray` would: for a reader that takes a missing column for rows written before it existed, never a column
+/// of another type for one it may skip.
+pub fn text_of<'a>(b: &'a RecordBatch, col: &str) -> Option<Text<'a>> {
+    b.column_by_name(col)
+        .map(|c| Text::of(c.as_ref()).unwrap_or_else(|| panic!("{col} holds no text")))
 }
 
 /// The batches of `files` a load read from storage (not those it kept from `kept`, the entry it began from), held as

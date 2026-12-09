@@ -2061,12 +2061,8 @@ impl Store {
                     .column_by_name("episode_id")
                     .expect("episode_id")
                     .as_string::<i32>();
-                let (commit, acl) = (
-                    b.column_by_name("commit_id")
-                        .expect("commit_id")
-                        .as_string::<i32>(),
-                    b.column_by_name("acl").expect("acl").as_string::<i32>(),
-                );
+                // As the table cache holds them, as stored or coded ([`Text`]).
+                let (commit, acl) = (string_column(b, "commit_id"), string_column(b, "acl"));
                 let at = b
                     .column_by_name("recorded_at")
                     .expect("recorded_at")

@@ -934,7 +934,7 @@ fn rows_label(batches: &[RecordBatch], ns: &str, skip: &HashSet<String>) -> Stri
     use arrow_array::types::TimestampMicrosecondType;
     let mut rows: Vec<[u8; 32]> = vec![];
     for batch in batches {
-        let text = |c: &str| batch.column_by_name(c).map(|c| c.as_string::<i32>());
+        let text = |c: &str| crate::text_of(batch, c);
         let Some(scope) = text("scope") else {
             continue;
         };
@@ -1358,11 +1358,9 @@ impl Mark {
 /// when its parent is the one before (the rows one batch chains). A commit whose row isn't here yet adds nothing
 /// readable, and isn't taken out.
 fn proven(rows: &[RecordBatch], ns: &str, marks: &[Mark]) -> HashSet<String> {
-    use arrow_array::Array;
-    use arrow_array::cast::AsArray;
     let mut parents: HashMap<String, Vec<String>> = HashMap::new();
     for b in rows {
-        let text = |c: &str| b.column_by_name(c).map(|c| c.as_string::<i32>());
+        let text = |c: &str| crate::text_of(b, c);
         let (Some(scope), Some(id), Some(ps)) = (text("scope"), text("commit_id"), text("parents"))
         else {
             continue;
@@ -1525,11 +1523,9 @@ fn second_look(rows: &[RecordBatch], ns: &str, after: &[Mark], before: &[Mark], 
 
 /// The commits namespace `ns` has rows of in the ledger `rows`.
 fn commits_in(rows: &[RecordBatch], ns: &str) -> HashSet<String> {
-    use arrow_array::Array;
-    use arrow_array::cast::AsArray;
     let mut out = HashSet::new();
     for b in rows {
-        let text = |c: &str| b.column_by_name(c).map(|c| c.as_string::<i32>());
+        let text = |c: &str| crate::text_of(b, c);
         let (Some(scope), Some(id)) = (text("scope"), text("commit_id")) else {
             continue;
         };
