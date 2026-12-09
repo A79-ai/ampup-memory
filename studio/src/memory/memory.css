@@ -2531,7 +2531,8 @@
     border: 0;
     border-radius: 0;
     background: none;
-    padding: 0 0 var(--s8);
+    /* As every page under Memory: its heading as far from the top and the side as a list page's (.lv-top). */
+    padding: 22px 24px var(--s8);
     min-height: 0;
   }
   .panel.studio-goals {
@@ -2540,6 +2541,13 @@
     background: none;
     padding: 0;
   }
+}
+
+/* Every page under Memory (Advice, Skills, Facts, Traces, Review) starts its heading the same distance from the top:
+   a list page's own header (.lv-top) pads it, so Skills and Traces, which open in a pane, take none from the pane. */
+.memory .pane-inner:has(> .studio.lr),
+.memory-studio[data-navigation] .memory .pane-inner:has(> .studio.lr) {
+  padding-top: 0;
 }
 
 /* With the host drawing the sections, a banner is a rounded note above the page, apart from what follows. */
