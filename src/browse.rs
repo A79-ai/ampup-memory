@@ -1797,7 +1797,24 @@ pub(crate) async fn hook_notes(
     who: &Principal,
     harness: &str,
 ) -> Result<HashMap<String, String>> {
-    let eps = episodes(store, session, who).await?;
+    let files = store.episode_files(session.scope()).await?;
+    crate::phases::mark("episode files read");
+    // Only the episodes [`filed`] would put in `sessions/<harness>` as the caller's own hook notes are copied out,
+    // told by each row's source as it lies in the table (an episode's id is of its source, so every row of one has
+    // the same): the memory's other episodes, hundreds of thousands on a large one, are passed over, not listed.
+    let theirs = |source: &str| {
+        crate::profile::author_of(source).is_some_and(|(author, rest)| {
+            author.eq_ignore_ascii_case(who.user())
+                && crate::session_record_source(source).is_none()
+                && !rest.starts_with("session:")
+                && crate::keep::hook_session_note(source)
+                && rest.split(':').next().unwrap_or(rest) == harness
+        })
+    };
+    let eps = crate::running::cpu(many_rows(&files), || {
+        episodes_in_sourced(&files, session, who, theirs)
+    });
+    crate::phases::mark("episodes listed");
     Ok(filed(&eps, who)
         .into_iter()
         .filter(|(at, _)| at.len() == 1 && at[0] == harness)
@@ -2027,6 +2044,58 @@ pub(crate) fn episodes_in(
                     about: crate::split_list(about[i].as_deref().unwrap_or("")),
                 });
             }
+        }
+    }
+    out.into_values().collect()
+}
+
+/// The episodes of [`episodes_in`] whose source `keep` takes, each as [`episodes_in`] gives it (its first row the caller
+/// may read). Rows are tested as they lie in the table and only those kept are copied out.
+fn episodes_in_sourced(
+    files: &std::collections::HashMap<String, Arc<Vec<arrow_array::RecordBatch>>>,
+    session: &Session,
+    who: &Principal,
+    keep: impl Fn(&str) -> bool,
+) -> Vec<Ep> {
+    use arrow_array::Array;
+    use arrow_array::cast::AsArray;
+    use arrow_array::types::TimestampMicrosecondType;
+    let vis = session.vis();
+    let mut out: BTreeMap<String, Ep> = BTreeMap::new();
+    for b in files.values().flat_map(|bs| bs.iter()) {
+        let text = |c: &str| crate::text(b, c).expect(c);
+        let (commit, id, source) = (text("commit_id"), text("episode_id"), text("source"));
+        let about = crate::text(b, "about");
+        let time = |c: &str| {
+            b.column_by_name(c)
+                .expect(c)
+                .as_primitive::<TimestampMicrosecondType>()
+        };
+        let (at, recorded) = (time("occurred_at"), time("recorded_at"));
+        let when = |a: &arrow_array::TimestampMicrosecondArray, i| match a.is_null(i) {
+            true => 0,
+            false => a.value(i),
+        };
+        for i in 0..b.num_rows() {
+            let e = id.value(i);
+            if out.contains_key(e)
+                || !keep(source.value(i))
+                || !vis.committed.contains(commit.value(i))
+                || !vis.can_see_episode(e, who)
+            {
+                continue;
+            }
+            let a = about.filter(|a| !a.is_null(i)).map_or("", |a| a.value(i));
+            out.insert(
+                e.to_string(),
+                Ep {
+                    id: e.to_string(),
+                    source: source.value(i).to_string(),
+                    occurred_at: when(at, i),
+                    recorded_at: when(recorded, i),
+                    about: crate::split_list(a),
+                },
+            );
         }
     }
     out.into_values().collect()
