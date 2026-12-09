@@ -549,12 +549,14 @@ export function Traces({
                 rows={own.raw}
                 onTrace={onTrace}
                 readSteps={(id) =>
-                  call<{ transcript_text?: string }>({ org: sel.org, team: sel.team }, "admin", {
-                    op: "conversation",
-                    id,
-                  }).then((c) => ({
+                  call<{ transcript_text?: string; session?: { ended_by?: string | null } | null }>(
+                    { org: sel.org, team: sel.team },
+                    "admin",
+                    { op: "conversation", id },
+                  ).then((c) => ({
                     steps: c.transcript_text ? stepsOf(c.transcript_text) : [],
                     opening: openingOnly(c.transcript_text),
+                    endedBy: c.session?.ended_by ?? null,
                   }))
                 }
               />
@@ -572,8 +574,8 @@ export function Traces({
             )}
             {scripted > 0 && !src.more.next && (
               <p className="ap-muted ap-small lv-pad">
-                {scripted === 1 ? "1 session a script started" : `${scripted.toLocaleString()} sessions scripts started`}{" "}
-                (<code>claude -p</code>, an SDK) {scripted === 1 ? "isn't" : "aren't"} listed or counted.{" "}
+                {scripted === 1 ? "1 session" : `${scripted.toLocaleString()} sessions`} run by scripts (
+                <code>claude -p</code>, an SDK) {scripted === 1 ? "is" : "are"} hidden.{" "}
                 <button className="trs-show" onClick={() => setStarted("all")}>
                   Show them too
                 </button>
