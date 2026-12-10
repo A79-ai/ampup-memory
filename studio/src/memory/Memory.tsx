@@ -13,6 +13,7 @@ import { Agent } from "./agent";
 import { ALL_PARTS, Ask, type AskParts } from "./ask";
 import { Inspector } from "./inspector";
 import { SchemaView, useOrgSchema } from "./schema";
+import { ContextView } from "./context";
 import { Tools } from "./tools";
 import { Tree } from "./tree";
 import type { Focus, Me, Selection } from "./types";
@@ -144,6 +145,8 @@ function toHash(f: Focus | null): string {
       return at("schema", encodeURIComponent(f.type ?? ""));
     case "goals":
       return at("goals");
+    case "context":
+      return at("context");
     case "handover":
       return at("handover");
     case "advice":
@@ -205,6 +208,8 @@ function fromHash(hash: string): Focus | null {
       return { kind: "schema", type: decodeURIComponent(rest) || undefined };
     case "goals":
       return { kind: "goals" };
+    case "context":
+      return { kind: "context" };
     case "handover":
       return { kind: "handover" };
     case "advice":
@@ -304,7 +309,8 @@ type Section =
   | "repo-skills"
   | "skill-proposals"
   | "tools"
-  | "goals";
+  | "goals"
+  | "context";
 /** The sections only the org's admins see. Advice is everyone's: a member sees the counts and their own sessions. */
 const ADMIN: Section[] = ["gaps", "branches", "owners"];
 /**
@@ -356,6 +362,8 @@ function sectionOf(f: Focus | null, start: Section): Section {
       return "schema";
     case "goals":
       return "goals";
+    case "context":
+      return "context";
     case "serving":
       // Serving's lookup tables sit under the Advice page's diagnostics.
       return "advice";
@@ -560,6 +568,15 @@ const SECTIONS: { group: string; items: Item[] }[] = [
         icon: "goal",
         to: { kind: "goals" },
         reads: false,
+      },
+      // Who the org and the selected team are, read first by extraction, learning and judging: everyone reads it,
+      // its admins edit it and decide what the reviews of people's corrections propose.
+      {
+        id: "context",
+        label: "Context",
+        icon: "doc",
+        to: { kind: "context" },
+        reads: true,
       },
       {
         id: "skills",
@@ -1563,6 +1580,8 @@ export function MemoryStudio({
                   </>
                 )}
               </>
+            ) : section === "context" ? (
+              <ContextView key={selKey} sel={sel} />
             ) : section === "schema" ? (
               <SchemaView
                 schema={schema}

@@ -5402,7 +5402,9 @@ pub async fn judge(
                 scope,
                 json!({"answer_id": l.answer_id}),
             );
-            match log.run(cx.complete(&prompt)).await {
+            // The scope's org and team context first ([`crate::context`]).
+            let cx = crate::context::onto(store, scope, cx).await;
+            match log.run(cx.complete(&cx.in_context(&prompt))).await {
                 Ok(reply) => match json_object(&reply) {
                     Some(v) => verdicts(&v, &s.served, &shown, outcome),
                     None => judge_failed(s, "the judge's reply has no JSON".into()),
@@ -6083,7 +6085,10 @@ pub(crate) async fn grade_tasks(
             })
             .collect();
         let grades = match g {
-            Grader::Chat(cx) => grades_chat(cx, scope, l, &requests).await?,
+            Grader::Chat(cx) => {
+                let cx = crate::context::onto(store, scope, cx).await;
+                grades_chat(&cx, scope, l, &requests).await?
+            }
             Grader::Decided(d) => grades_decided(d, &requests).await?,
         };
         for (i, (a, _)) in pairs.iter().enumerate() {
@@ -6164,7 +6169,7 @@ async fn grades_chat(
             scope,
             json!({"answer_id": l.answer_id}),
         );
-        let reply = log.run(cx.complete(&prompt)).await?;
+        let reply = log.run(cx.complete(&cx.in_context(&prompt))).await?;
         let v = json_object(&reply).unwrap_or_default();
         for r in part {
             let n = r["n"].as_u64().unwrap_or_default().to_string();
