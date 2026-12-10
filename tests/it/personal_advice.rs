@@ -12,6 +12,11 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 /// A model API (OpenAI-compatible) that sorts every task into one situation, writes one note, and routes to it.
 pub(crate) async fn model() -> String {
+    stub(answer).await
+}
+
+/// A model API (OpenAI-compatible) answering each prompt with `answer`'s reply to it.
+async fn stub(answer: fn(&str) -> String) -> String {
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
         .await
         .unwrap();
@@ -41,36 +46,7 @@ pub(crate) async fn model() -> String {
                 let req: serde_json::Value =
                     serde_json::from_slice(&buf[start..start + len]).unwrap();
                 let prompt = req["messages"][0]["content"].as_str().unwrap();
-                let reply = if prompt.starts_with("You keep the map") {
-                    let tasks: Vec<&str> = prompt
-                        .lines()
-                        .filter_map(|l| l.split_once(": ").map(|(h, _)| h))
-                        .filter(|h| {
-                            h.len() > 1
-                                && h.starts_with('T')
-                                && h[1..].bytes().all(|b| b.is_ascii_digit())
-                        })
-                        .collect();
-                    serde_json::json!({"map": {"work": {"description": "d", "situations": {"do-it": {"when": "any task"}}}},
-                        "assign": tasks.iter().map(|t| (t.to_string(), serde_json::json!(["work", "do-it"]))).collect::<serde_json::Map<_, _>>()})
-                    .to_string()
-                } else if prompt.starts_with("You write advice") {
-                    format!(
-                        "# Advice\n\n## When\nany task\n\n## Steps\n1. [how-to] check first (runs: {})\n\n## Pitfalls\nskipping the check\n",
-                        // Every run shown cited: the lesson rests on all of their people.
-                        (1..=40)
-                            .map(|n| format!("R{n}"))
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                    )
-                } else if prompt.contains("Is the advice for this very task") {
-                    // Whether routed advice fits the request: it does.
-                    "yes".to_string()
-                } else if prompt.contains("Which one line is the kind of task") {
-                    "`work/do-it`".to_string()
-                } else {
-                    "{}".to_string()
-                };
+                let reply = answer(prompt);
                 let body = serde_json::json!({
                     "choices": [{"message": {"content": reply}, "finish_reason": "stop"}],
                     "usage": {"prompt_tokens": prompt.len() / 4, "completion_tokens": reply.len() / 4}
@@ -87,6 +63,38 @@ pub(crate) async fn model() -> String {
         }
     });
     url
+}
+
+/// [`model`]'s answers: every task sorted into one situation, one note citing every run shown, routed to.
+fn answer(prompt: &str) -> String {
+    if prompt.starts_with("You keep the map") {
+        let tasks: Vec<&str> = prompt
+            .lines()
+            .filter_map(|l| l.split_once(": ").map(|(h, _)| h))
+            .filter(|h| {
+                h.len() > 1 && h.starts_with('T') && h[1..].bytes().all(|b| b.is_ascii_digit())
+            })
+            .collect();
+        serde_json::json!({"map": {"work": {"description": "d", "situations": {"do-it": {"when": "any task"}}}},
+            "assign": tasks.iter().map(|t| (t.to_string(), serde_json::json!(["work", "do-it"]))).collect::<serde_json::Map<_, _>>()})
+        .to_string()
+    } else if prompt.starts_with("You write advice") {
+        format!(
+            "# Advice\n\n## When\nany task\n\n## Steps\n1. [how-to] check first (runs: {})\n\n## Pitfalls\nskipping the check\n",
+            // Every run shown cited: the lesson rests on all of their people.
+            (1..=40)
+                .map(|n| format!("R{n}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+    } else if prompt.contains("Is the advice for this very task") {
+        // Whether routed advice fits the request: it does.
+        "yes".to_string()
+    } else if prompt.contains("Which one line is the kind of task") {
+        "`work/do-it`".to_string()
+    } else {
+        "{}".to_string()
+    }
 }
 
 #[tokio::test]
@@ -416,4 +424,110 @@ async fn a_team_note_needs_runs_from_enough_people() {
         asks(&dave).await.is_none(),
         "a note whose every run was forgotten is still served"
     );
+}
+
+/// [`stub`]'s answers for promotion: each person's own note holds the step everyone's does and one of their own (the
+/// runs it was written from name whose they are); the team's note, promoted from them, cites the shared step to both
+/// people's notes and the own step to one.
+fn promoting(prompt: &str) -> String {
+    if prompt.contains("people's own notes already hold") {
+        PROMOTED.lock().unwrap().push(prompt.to_string());
+        return "# Advice\n\n## When\nany task\n\n## Steps\n1. [how-to] check the churn table first (runs: R1, R2)\n\
+                2. [how-to] the step only one person takes (runs: R1)\n\n## Pitfalls\n- [pitfall] skipping the check \
+                (runs: R1, R2)\n"
+            .to_string();
+    }
+    if prompt.starts_with("You write advice") {
+        let who = ["alice", "bob"]
+            .into_iter()
+            .find(|p| prompt.contains(&format!("({p})")))
+            .unwrap_or("someone");
+        return format!(
+            "# Advice\n\n## When\nany task\n\n## Steps\n1. [how-to] check the churn table first (runs: R1)\n\
+             2. [how-to] the step only {who} takes (runs: R1)\n\n## Pitfalls\n- [pitfall] skipping the check (runs: R1)\n"
+        );
+    }
+    answer(prompt)
+}
+
+/// The prompts the team's notes were promoted with.
+static PROMOTED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(vec![]);
+
+/// Where the team's notes are promoted from people's own (`AMPUP_MEMORY_ADVICE_TEAM=promote`), what reaches the team
+/// is what enough people's own notes say: the promotion reads people's notes, never their runs' traces, and an item
+/// cited to fewer than `advice_learn_people` people's notes is dropped however the model cites it, so one person's
+/// own advice never reaches everyone.
+#[tokio::test]
+async fn a_promoted_team_note_holds_only_what_enough_peoples_notes_say() {
+    if !crate::own_process(
+        "personal_advice::a_promoted_team_note_holds_only_what_enough_peoples_notes_say",
+    ) {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let url = stub(promoting).await;
+    unsafe {
+        std::env::set_var("AMPUP_MEMORY_MODEL_CACHE", "off");
+        std::env::set_var("AMPUP_MEMORY_EXTRACT", "openai");
+        std::env::set_var("AMPUP_MEMORY_EXTRACT_URL", &url);
+        std::env::set_var("AMPUP_MEMORY_EXTRACT_MODEL", "stand-in");
+        std::env::set_var("AMPUP_MEMORY_ADVICE_TEAM", "promote");
+        std::env::set_var("AMPUP_MEMORY_ADVICE_LEARN_PEOPLE", "2");
+    }
+    let store = crate::local_store(&dir.path().join("store")).await;
+    let ex = extract::Extractor::from_env().unwrap().unwrap();
+    let scope = Scope::Org;
+    store.ensure_scope(&scope).await.unwrap();
+    for (who, from) in [("alice", 0usize), ("bob", 100)] {
+        let runs: Vec<_> = (from..from + 5)
+            .map(|n| {
+                serde_json::json!({"task": format!("Rank the top accounts by churn risk for week {n} ({who})"),
+                    "trace": format!("step {n}: queried the table"), "outcome": "done",
+                    "reward": if n % 5 == 0 { 1 } else { -1 }, "reason": "checked"})
+            })
+            .collect();
+        let p = Principal::new(who, &[]);
+        memstore::runs::load(&store, &scope, Some(&p), &[], &runs)
+            .await
+            .unwrap();
+        let own = memstore::advice::learn_in(&store, &scope, &ex, &[], 3, &Space::mine(who))
+            .await
+            .unwrap();
+        assert_eq!(own.notes, 1, "{who}'s own note: {own:?}");
+    }
+
+    let everyone = ["*".to_string()];
+    let done = memstore::advice::learn(&store, &scope, &ex, &everyone, 3)
+        .await
+        .unwrap();
+    assert_eq!(done.notes, 1, "{done:?}");
+    let prompts = PROMOTED.lock().unwrap().clone();
+    assert_eq!(prompts.len(), 1, "one team note, promoted once");
+    assert!(
+        prompts[0].contains("the step only alice takes")
+            && prompts[0].contains("the step only bob takes"),
+        "both people's own notes were read"
+    );
+    assert!(
+        !prompts[0].contains("queried the table"),
+        "the promotion read a run's trace, not a person's note"
+    );
+
+    let dave = Principal::new("dave", &[]);
+    let session = store.pin(&scope, memstore::MAIN).await.unwrap();
+    let (_, _, body) = session
+        .document(&store, &dave, &Space::team().note("work/do-it"), None)
+        .await
+        .unwrap()
+        .expect("the team's note is readable by the team");
+    let note = String::from_utf8_lossy(&body);
+    assert!(note.contains("check the churn table first"), "{note}");
+    assert!(
+        !note.contains("the step only one person takes"),
+        "an item one person's note says reached the team: {note}"
+    );
+    unsafe {
+        std::env::remove_var("AMPUP_MEMORY_ADVICE_TEAM");
+        std::env::remove_var("AMPUP_MEMORY_ADVICE_LEARN_PEOPLE");
+    }
 }

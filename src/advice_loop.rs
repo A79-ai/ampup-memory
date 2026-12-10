@@ -19,7 +19,12 @@
 //!    first): an admin's narrower audience is never widened by the timer. A learn commits its work as it goes, and a
 //!    learn that stopped part way (a restart) is picked up at the next round however few runs are new
 //!    (`crate::advice`'s `Progress`). A run the sort model refused is set aside, not a failed learn, and once parked it
-//!    no longer counts as new.
+//!    no longer counts as new. Where the team's notes are promoted from people's own instead
+//!    (`AMPUP_MEMORY_ADVICE_TEAM=promote`, [`crate::advice::promotes`]), the team's learn runs once a night, in the
+//!    maintenance window, whenever any run is new ([`tonight`]), and writes each note from what enough people's own
+//!    notes for that kind of task say; an admin's `learn_advice` still promotes at once.
+//! 3. **Personal.** Each person with enough new rewarded runs has their own advice learned, everyone the round they
+//!    have them (`AMPUP_MEMORY_ADVICE_PERSONAL_MAX` caps it).
 //!
 //! Where a scope asks for a person's own advice sooner (`advice_personal_runs`), the server's session sweep also
 //! learns it once a session or run of theirs is rewarded ([`personal_soon`]), at most once per person every
@@ -799,7 +804,8 @@ pub async fn round(
     // (the map's `unfinished`); once it failed here for a reason other than the API being down, not again until
     // enough are.
     let resume = unfinished && !tried.contains(RESUMED);
-    if fresh >= min || resume {
+    let night = tonight(scope, fresh, min, resume);
+    if night.is_some() {
         let acl = if audience.is_empty() {
             vec!["*".to_string()]
         } else {
@@ -822,6 +828,9 @@ pub async fn round(
                 done.learned = Some(l);
                 tried.extend(new);
                 tried.remove(RESUMED);
+                if let Some(Some(name)) = night {
+                    NIGHTLY.lock().unwrap().insert(scope.clone(), name);
+                }
             }
             Err(e) => {
                 failed(store, scope, "timer", &e).await;
@@ -968,9 +977,37 @@ pub async fn personal_soon(store: &Store, scope: &Scope, cx: &Extractor) -> Resu
     Ok(learned)
 }
 
-/// `AMPUP_MEMORY_ADVICE_PERSONAL_MAX` (default 3): the most people whose own advice one round or sweep learns.
+/// `AMPUP_MEMORY_ADVICE_PERSONAL_MAX`: the most people whose own advice one round or sweep learns; `0` learns
+/// none. Unset, everyone with enough new runs is learned the round they have them: with a cap, a busy day left people
+/// past it waiting round after round for a note their runs had earned.
 fn personal_max() -> usize {
-    env_secs("AMPUP_MEMORY_ADVICE_PERSONAL_MAX", 3) as usize
+    std::env::var("AMPUP_MEMORY_ADVICE_PERSONAL_MAX")
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(usize::MAX)
+}
+
+/// The night each scope's team advice was last promoted on ([`tonight`]), by the window's name for it.
+static NIGHTLY: LazyLock<Mutex<HashMap<Scope, String>>> = LazyLock::new(Default::default);
+
+/// Whether this round learns the team's advice: `Some` when it does, with the night to record it under once it
+/// finishes. Where the team's notes are learned from runs (the default), once `min` runs are new or a learn stopped
+/// part way (`resume`), and no night to record. Where they are promoted from people's own notes
+/// ([`crate::advice::promotes`]), once a night: while the maintenance window (`AMPUP_MEMORY_MAINTAIN_WINDOW`) is
+/// open, when any run is new or a learn stopped part way, unless this server promoted them already tonight (after a
+/// restart in the window, once more). With the window off, every round as the default does.
+fn tonight(scope: &Scope, fresh: usize, min: usize, resume: bool) -> Option<Option<String>> {
+    if !crate::advice::promotes() {
+        return (fresh >= min || resume).then_some(None);
+    }
+    use crate::server::maintenance::Window;
+    let window = Window::from_env().unwrap_or(Window::Off);
+    if window == Window::Off {
+        return (fresh >= min || resume).then_some(None);
+    }
+    let night = window.open_at(chrono::Utc::now(), None)?;
+    let done = NIGHTLY.lock().unwrap().get(scope) == Some(&night.name);
+    (!done && (fresh > 0 || resume)).then_some(Some(night.name))
 }
 
 /// `AMPUP_MEMORY_ADVICE_MIN_NEW` (default 10): the new rewarded runs a map waits for, where nothing lowers it.
@@ -1086,7 +1123,7 @@ async fn learn_person(
 
 /// Learns each person's own advice (`crate::advice::Space::mine`) from the runs and sessions they asked, for the
 /// people with at least `AMPUP_MEMORY_ADVICE_MIN_NEW` rewarded ones their map doesn't hold yet (fewer where the scope
-/// asks: [`enough`]); at most `AMPUP_MEMORY_ADVICE_PERSONAL_MAX` (default 3) people a round, and not one whose advice
+/// asks: [`enough`]); every such person a round, unless `AMPUP_MEMORY_ADVICE_PERSONAL_MAX` caps it ([`personal_max`]), and not one whose advice
 /// [`personal_soon`] is learning now ([`claim_person`]). A person's advice is written for them alone and served to
 /// them beside the team's ([`crate::advice::get_in`]); the team's is learned apart from it. Returns how many people
 /// had a note written.
