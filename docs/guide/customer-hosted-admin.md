@@ -60,6 +60,10 @@ Restart the engine, then run `auth setup --provider oidc --issuer https://idp.in
   entry isn't a host or host:port.
 - The list is the engine's, not an org's: any org on the engine may name a listed host as its provider. `auth setup`
   can't add to it.
+- People sign in from their own machines, which reach the provider too. The plugin trusts the operating system's
+  certificates (the macOS keychain, the Windows certificate store, the Linux system bundle) as well as public ones,
+  so a CA your IT has installed on their machines is enough. The engine is stricter: for an org's provider it trusts
+  public CAs and `AMPUP_MEMORY_PRIVATE_ISSUER_CA` only, never what its own machine's store holds.
 
 ## 3. Teams, groups and domains
 
