@@ -7,7 +7,7 @@
 #   - change or delete any network resource or cluster that doesn't carry the install's tag;
 #   - tag an existing resource to bring it under its control (ec2:CreateTags is allowed only while creating).
 #
-# Every action is listed with its scope and reason in docs/privileges.md.
+# Every action is listed with its scope and reason in docs/design/privileges.md.
 
 data "aws_caller_identity" "this" {}
 data "aws_partition" "this" {}
@@ -339,6 +339,8 @@ resource "aws_iam_policy" "vendor" {
     eks     = data.aws_iam_policy_document.eks.json
     ops     = data.aws_iam_policy_document.ops.json
   } : {}
+  # The description names docs/design/privileges.md by its path before the move, kept: a policy's description can't
+  # change in place, so a new one would replace every installed policy.
   name        = "${var.name}-vendor-${each.key}"
   description = "memstore vendor management: ${each.key} (docs/privileges.md)"
   policy      = each.value

@@ -1,7 +1,7 @@
 name: CLA
 
-# Contributors sign the Contributor License Agreement (CLA.md; CLA-CORPORATE.md for an entity) once, by commenting
-# on their pull request:
+# Contributors sign the Contributor License Agreement (.github/CLA.md; .github/CLA-CORPORATE.md for an entity)
+# once, by commenting on their pull request:
 #
 #   I have read the CLA Document and I hereby sign the CLA
 #
@@ -49,17 +49,17 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
-          path-to-document: https://github.com/${{ github.repository }}/blob/main/CLA.md
+          path-to-document: https://github.com/${{ github.repository }}/blob/main/.github/CLA.md
           path-to-signatures: signatures/v1/cla.json
           branch: cla-signatures
           allowlist: github-actions[bot],dependabot[bot],${{ secrets.CLA_ALLOWLIST }}
           signed-commit-message: "$contributorName signed the CLA in $owner/$repo"
           custom-notsigned-prcomment: >-
             Thank you for your contribution. Before we can accept it, we ask that $you sign our
-            [Contributor License Agreement](https://github.com/${{ github.repository }}/blob/main/CLA.md): you keep
+            [Contributor License Agreement](https://github.com/${{ github.repository }}/blob/main/.github/CLA.md): you keep
             the copyright in your work and license it to A79, Inc., the company behind AmpUp, and to everyone who
             receives the software. If you contribute for your employer, it may need to sign the
-            [Corporate CLA](https://github.com/${{ github.repository }}/blob/main/CLA-CORPORATE.md) too
-            ([CONTRIBUTING.md](https://github.com/${{ github.repository }}/blob/main/CONTRIBUTING.md#contributor-license-agreement)).
+            [Corporate CLA](https://github.com/${{ github.repository }}/blob/main/.github/CLA-CORPORATE.md) too
+            ([CONTRIBUTING.md](https://github.com/${{ github.repository }}/blob/main/.github/CONTRIBUTING.md#contributor-license-agreement)).
             To sign, post a comment on this pull request with exactly this text:
           custom-allsigned-prcomment: All contributors have signed the CLA. Thank you!

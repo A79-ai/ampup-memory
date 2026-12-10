@@ -1,6 +1,6 @@
 # cargo-about: the licenses of every crate linked into the release binaries (memstore and memstore-client), which
 # .github/scripts/third-party-notices.sh writes, with the Apache NOTICE files those crates ship and the texts in
-# licenses/ (ONNX Runtime, the default embedding model), to THIRD-PARTY-NOTICES.txt.
+# licenses/ (ONNX Runtime, the default embedding model), to licenses/THIRD-PARTY-NOTICES.txt.
 #
 # A crate under a license not accepted here fails the generation, and with it CI and the release: a new dependency
 # with an unusual license is a decision, not something that ships unnoticed. Accept a permissive license here; a

@@ -2,7 +2,8 @@
 # ONNX Runtime for Intel macOS (x86_64-apple-darwin), built from Microsoft's source as one static library, for
 # ampup-memory to link: the ort crate downloads a prebuilt ONNX Runtime for every other release platform, and has none
 # for Intel Macs (nor does Microsoft, after 1.23). The version is licenses/onnxruntime/VERSION, the one ort downloads
-# everywhere else (third-party-notices.sh checks that), so THIRD-PARTY-NOTICES.txt describes this build too.
+# everywhere else (third-party-notices.sh checks that), so licenses/THIRD-PARTY-NOTICES.txt describes this
+# build too.
 #
 #   .github/scripts/onnxruntime-x86_64-apple-darwin.sh <out-dir>
 #   ORT_LIB_LOCATION=<out-dir> cargo build --release --target x86_64-apple-darwin --bin ampup-memory

@@ -1,9 +1,12 @@
 # Local dev loop: the harness stack (Polaris + SeaweedFS in Docker), the engine built on every
 # source change, a corpus loaded into one scope and `memstore serve` with MCP at /mcp.
 #
-#   tilt up                                   # an empty memory: no corpus is loaded
-#   tilt up -- --corpus ~/my-corpus           # a corpus dir (episodes.jsonl, facts.jsonl)
-#   tilt down                                 # stops the stack; it keeps no volumes, so data goes too
+#   tilt up -f deploy/Tiltfile                          # an empty memory: no corpus is loaded
+#   tilt up -f deploy/Tiltfile -- --corpus ~/my-corpus  # a corpus dir (episodes.jsonl, facts.jsonl)
+#   tilt down -f deploy/Tiltfile                        # stops the stack; it keeps no volumes, so data goes too
+#
+# Tilt resolves paths against this file's directory, so every command runs from the repository root (dir=root)
+# and every watched path starts at it.
 #
 # Locally there is no caller identity: every request reads as group --group, so serve stays on
 # 127.0.0.1.
@@ -19,20 +22,23 @@ port = cfg.get('port', '8080')
 group = cfg.get('group', 'local')
 corpus = cfg.get('corpus', '')
 
+root = '..'
 state = 'corpora/tilt'
 B = './target/release/ampup-memory'
 # dev/env.sh points the engine at the stack; the index lives apart from ~/.cache/memstore/index.
 engine = '. dev/env.sh && export AMPUP_MEMORY_INDEX_URI=$PWD/%s/index && ' % state
 os.putenv('PATH', os.getenv('HOME') + '/.cargo/bin:' + os.getenv('PATH'))
 
-docker_compose('dev/docker-compose.yml')
+# The project keeps the name it had as harness/docker-compose.yml, so a stack already up is reused.
+docker_compose(root + '/dev/docker-compose.yml', project_name='harness')
 for svc in ['s3', 's3-init', 'polaris', 'polaris-init']:
     dc_resource(svc, labels=['stack'])
 
 local_resource(
     'build',
     'cargo build --release',
-    deps=['src', 'schemas', 'Cargo.toml', 'Cargo.lock'],
+    deps=[root + '/' + d for d in ['src', 'schemas', 'Cargo.toml', 'Cargo.lock']],
+    dir=root,
     labels=['engine'],
 )
 
@@ -41,6 +47,7 @@ local_resource(
     engine + B + ' smoke user:tilt',
     resource_deps=['build', 'polaris-init'],
     trigger_mode=TRIGGER_MODE_MANUAL,
+    dir=root,
     labels=['engine'],
 )
 
@@ -50,7 +57,7 @@ if corpus:
     load_cmd = (engine + 'set -e; C=%s; rm -rf $AMPUP_MEMORY_INDEX_URI; ' % corpus +
             B + ' load $C; ' + B + ' index ' + scope)
 else:
-    load_cmd = 'echo "no corpus given (tilt up -- --corpus <dir>): nothing loaded"'
+    load_cmd = 'echo "no corpus given (tilt up -f deploy/Tiltfile -- --corpus <dir>): nothing loaded"'
 
 # The stack keeps no volumes, so after the stack restarts trigger `load` again (the index is
 # rebuilt with it).
@@ -59,6 +66,7 @@ local_resource(
     load_cmd,
     resource_deps=['build', 'polaris-init'],
     trigger_mode=TRIGGER_MODE_MANUAL,
+    dir=root,
     labels=['data'],
 )
 
@@ -66,7 +74,8 @@ local_resource(
     'serve',
     serve_cmd=engine + 'exec ' + B + ' serve ' + scope + ' ' + port + ' ' + group,
     resource_deps=['load'],
-    deps=['target/release/ampup-memory'],
+    serve_dir=root,
+    deps=[root + '/target/release/ampup-memory'],
     readiness_probe=probe(tcp_socket=tcp_socket_action(int(port))),
     links=[link('http://localhost:%s/mcp' % port, 'MCP')],
     labels=['engine'],

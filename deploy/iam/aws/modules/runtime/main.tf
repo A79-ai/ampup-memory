@@ -1,7 +1,7 @@
 # The identities memstore runs as in the customer's AWS account, and the bucket it keeps the memory in. The
 # customer applies this (through ../../byoc or ../../byovpc), never the vendor: the vendor's role can pass these
 # roles to EKS but can't create, change or attach policies to any role. Each action is listed with its reason in
-# docs/privileges.md.
+# docs/design/privileges.md.
 #
 # The bucket is created here, so the customer owns it outright: revoking the vendor's access, or destroying the
 # vendor's cluster, leaves the data where it is. The vendor's role has no S3 data access at all.
@@ -209,7 +209,7 @@ data "aws_iam_policy_document" "agent" {
   statement {
     sid       = "EcrToken"
     actions   = ["ecr:GetAuthorizationToken"]
-    resources = ["*"] # ecr:GetAuthorizationToken has no resource type (docs/privileges.md)
+    resources = ["*"] # ecr:GetAuthorizationToken has no resource type (docs/design/privileges.md)
   }
   statement {
     sid       = "ReadImages"

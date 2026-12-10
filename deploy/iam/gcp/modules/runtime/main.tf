@@ -1,6 +1,6 @@
 # The identities memstore runs as in the customer's project, and the data stores they own. The customer applies
 # this (through ../../byoc or ../../byovpc), never the vendor: the vendor's role holds no IAM-admin permission, so
-# every grant a workload needs is made here. Each permission is listed with its reason in docs/privileges.md.
+# every grant a workload needs is made here. Each permission is listed with its reason in docs/design/privileges.md.
 #
 # The bucket and the BigQuery dataset are created here, not by the vendor, so the customer owns them outright:
 # revoking the vendor's access, or destroying the vendor's infrastructure, leaves the data where it is.

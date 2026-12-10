@@ -61,7 +61,7 @@ facts differently is breaking: on main it needs a higher `version` and `--breaki
 against the new `values`, so look at what is stored before closing one.
 
 A branch takes any change, a breaking one too; main's rules apply when it is merged. Where any entity in the scope
-has an owner ([ownership](../ownership.md)), a schema change needs all of them, so main refuses it: `--propose`
+has an owner ([ownership](../design/ownership.md)), a schema change needs all of them, so main refuses it: `--propose`
 stages it on a branch (`schema/<name>-v<version>`, or `--branch`) and proposes it, checked first as main would take
 it (`--breaking` and a higher version for a breaking change). An owner approves it in the Studio's Review or with
 `/admin` `review_proposal`, or an org admin does for all of them, and that publishes it to main. Over HTTP an org

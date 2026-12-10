@@ -1,4 +1,4 @@
-# Plans the module offline (no Google credentials; nothing is created) and checks the promises docs/privileges.md
+# Plans the module offline (no Google credentials; nothing is created) and checks the promises docs/design/privileges.md
 # makes about the vendor's service account. Run: terraform init -backend=false && terraform test   (Terraform >= 1.7)
 
 provider "google" {

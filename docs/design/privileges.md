@@ -2,7 +2,7 @@
 
 Every permission AmpUp Memory holds in a customer's GCP project or AWS account, who holds it, on what, why, and
 what stops working if the customer takes it away. The Terraform that grants them is in
-[`deploy/iam`](../deploy/iam): one module per cloud and variant.
+[`deploy/iam`](../../deploy/iam): one module per cloud and variant.
 
 | | The vendor creates | The customer brings | Module |
 |---|---|---|---|
@@ -135,7 +135,7 @@ Two more levers, for the cluster:
   `aws eks delete-access-entry --cluster-name <name> --principal-arn <vendor role ARN>`. On GKE the vendor's
   Kubernetes access comes only from the IAM permissions above, so the apply removes it.
 - **Upgrades.** The deployment agent runs inside the customer's cluster and keeps applying what the control plane
-  signs (within the [ValidatingAdmissionPolicy](../deploy/agent/README.md#what-the-agent-may-change)). To stop
+  signs (within the [ValidatingAdmissionPolicy](../../deploy/agent/README.md#what-the-agent-may-change)). To stop
   upgrades and actions as well: `kubectl -n memstore scale deployment/memstore-agent --replicas=0`. The engine
   keeps serving. Its telemetry keeps flowing out until the deployment credential is revoked in the control
   plane or the Secret is removed.
@@ -333,7 +333,7 @@ namespace or a cluster). So the modules don't try to narrow the binding. Instead
 
 **No role in the customer's project.** The agent only calls out (`GET /v1/desired`, `/v1/actions` on the control
 plane) and reads image signatures. Its Kubernetes rights are its own Role: `get` and `patch` on the engine's one
-Deployment, further limited by the ValidatingAdmissionPolicy in [`deploy/agent/k8s/agent.yaml`](../deploy/agent/k8s/agent.yaml).
+Deployment, further limited by the ValidatingAdmissionPolicy in [`deploy/agent/k8s/agent.yaml`](../../deploy/agent/k8s/agent.yaml).
 That policy is cluster-scoped and GKE IAM has no permission for admission policies, so a cluster admin of the
 customer applies it, and the vendor's identity can't change or remove it.
 

@@ -1,6 +1,6 @@
 # BYOVPC on AWS: the customer brings the VPC and subnets and this module creates every role. The vendor builds the
 # EKS cluster inside that VPC as a management role with no permission to create or change any network resource but
-# its own tagged security groups. See README.md and docs/privileges.md.
+# its own tagged security groups. See README.md and docs/design/privileges.md.
 
 module "runtime" {
   source = "../modules/runtime"

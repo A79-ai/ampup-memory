@@ -3,7 +3,7 @@
 The vendor builds memstore's VPC and EKS cluster in your account and runs the engine there, as a role this
 module creates. The vendor assumes it from its own account with an external id it issued to you. You apply this
 once, as an account administrator; the vendor's role can't change any of it. Permissions:
-[docs/privileges.md](../../../../docs/privileges.md#aws).
+[docs/design/privileges.md](../../../../docs/design/privileges.md#aws).
 
 ```sh
 cd deploy/iam/aws/byoc
@@ -41,4 +41,4 @@ kubectl -n memstore scale deployment/memstore-agent --replicas=0   # also stop u
 ```
 
 The bucket and the runtime roles stay, and the engine keeps running. See
-[Revoking access](../../../../docs/privileges.md#revoking-access).
+[Revoking access](../../../../docs/design/privileges.md#revoking-access).

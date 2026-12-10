@@ -3,7 +3,7 @@
 You bring the VPC and one subnet (in this project or a Shared VPC host project); the vendor builds memstore's GKE
 cluster (or Cloud Run services) inside it, as a service account this module creates. The vendor holds no
 permission to create or change any network resource: only `roles/compute.networkUser` on your one subnet.
-Permissions: [docs/privileges.md](../../../../docs/privileges.md#gcp).
+Permissions: [docs/design/privileges.md](../../../../docs/design/privileges.md#gcp).
 
 ```sh
 cd deploy/iam/gcp/byovpc
@@ -27,7 +27,7 @@ the subnet and host project; you need permission to set IAM there.
 The service project must be memstore's alone (`dedicated_project = true`; the network can stay in a shared host
 project): Workload Identity trusts the engine's Kubernetes service account in every GKE cluster of the service
 project. See [`../byoc`](../byoc/README.md) and
-[docs/privileges.md](../../../../docs/privileges.md#workload-identity-and-the-dedicated-project).
+[docs/design/privileges.md](../../../../docs/design/privileges.md#workload-identity-and-the-dedicated-project).
 
 After the cluster exists, `terraform apply ... -var gke_workload_identity_ready=true`. Other variables
 (`cloud_run`, `cloud_run_deployed`, `scheduled_ingest`) and installing as the vendor role alone are as in
