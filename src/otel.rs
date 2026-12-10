@@ -43,8 +43,8 @@ use sha2::{Digest, Sha256};
 pub const PATH: &str = "/v1/traces";
 /// The header that names who may read what a request sends: ACL entries, comma-separated.
 pub const READERS: &str = "x-memstore-readers";
-/// Most bytes a gzipped export may unpack to.
-const MAX_UNZIPPED: usize = 32 << 20;
+/// Most bytes a gzipped export may unpack to: what `/ingest` takes unzipped, and what the write budget charges it.
+const MAX_UNZIPPED: usize = 8 << 20;
 /// Longest turn kept, in characters: a tool's whole result is rarely what is searched for.
 const MAX_TURN: usize = 4000;
 /// Most turns kept of one conversation's part.
@@ -110,7 +110,7 @@ impl Built {
         let (body, kind) = match meta.protobuf {
             true => {
                 let r = pb::ExportTraceServiceResponse {
-                    partial_success: (!note.is_empty()).then(|| pb::PartialSuccess {
+                    partial_success: (!note.is_empty()).then_some(pb::PartialSuccess {
                         rejected_spans: 0,
                         error_message: note,
                     }),
@@ -199,7 +199,7 @@ pub fn build(raw: &[u8], meta: &Meta, namespace: &str) -> Result<Built> {
 }
 
 fn unzip(raw: &[u8], gzip: bool) -> Result<Vec<u8>> {
-    if !gzip && !raw.starts_with(&[0x1f, 0x8b]) {
+    if !gzip {
         return Ok(raw.to_vec());
     }
     let mut out = Vec::new();
@@ -969,6 +969,8 @@ mod pb {
         pub value: Option<any_value::Value>,
     }
     pub mod any_value {
+        // OTLP's own names for its value kinds.
+        #[allow(clippy::enum_variant_names)]
         #[derive(Clone, PartialEq, prost::Oneof)]
         pub enum Value {
             #[prost(string, tag = "1")]

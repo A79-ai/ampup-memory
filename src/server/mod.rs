@@ -7658,6 +7658,11 @@ async fn handle(
                 .headers()
                 .get(hyper::header::CONTENT_LENGTH)
                 .and_then(|v| v.to_str().ok()?.parse::<usize>().ok());
+            // A gzipped trace export unpacks to as much as the route takes ([`crate::otel`]): it is charged that.
+            let said = match otel_meta.as_ref().is_some_and(|m| m.gzip) {
+                true => None,
+                false => said,
+            };
             match write_budget::admit(&path, said.unwrap_or(max_body)).await {
                 Some(a) => Some(a),
                 None => return Ok(write_budget::full()),

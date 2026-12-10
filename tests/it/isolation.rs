@@ -665,19 +665,35 @@ async fn no_read_path_returns_memory_from_outside_the_callers_scope() {
     }
     let (status, raw) = send(a_ingest.clone(), "user:carol@acme.com").await;
     assert_eq!(status, 200, "{raw}");
-    // Kept, and found by the one reader it names.
-    let (_, raw) = mcp_call(
-        s,
-        "?org=acme",
-        &carol,
-        "search_memory",
-        json!({"query": format!("{TRACE} refund")}),
-    )
-    .await;
-    assert!(
-        raw.contains(TRACE),
-        "carol doesn't find the trace she may read: {raw}"
-    );
+    // Kept, and found by the one reader it names (with the next build of what she sees): its episode, by the id her
+    // search cites, is then asked for by every caller below.
+    let start = Instant::now();
+    let trace_episode = loop {
+        let (_, raw) = mcp_call(
+            s,
+            "?org=acme",
+            &carol,
+            "search_memory",
+            json!({"query": "refund my order"}),
+        )
+        .await;
+        let (text, _) = tool_text(&raw);
+        let id = text.contains(TRACE).then(|| {
+            // Its sources listed as `e1 <id> agent_trace`.
+            text.lines()
+                .map(|l| l.split_whitespace().collect::<Vec<_>>())
+                .find(|w| w.len() == 3 && w[2] == "agent_trace")
+                .map(|w| w[1].to_string())
+        });
+        if let Some(Some(id)) = id {
+            break id;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(30),
+            "carol never found the trace she may read: {text}"
+        );
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    };
     let person = |email: &str| id_token(&issuer, email);
     // Aliases take names from everyone's: an org's own admin can't give it one, or point one at it.
     for (who, org) in [("alice@acme.com", "acme"), ("gary@globex.com", "globex")] {
@@ -1635,6 +1651,7 @@ async fn no_read_path_returns_memory_from_outside_the_callers_scope() {
     let (tags, entity_ids, all_ids) = (&tags, &entity_ids, &all_ids);
     let session_episode = session_episode.as_str();
     let imported_episode = imported_episode.as_str();
+    let trace_episode = trace_episode.as_str();
     let mut checked: usize = futures::stream::iter(runs)
         .map(|(c, (org, team))| async move {
             let mut checked = 0;
@@ -1995,6 +2012,13 @@ async fn no_read_path_returns_memory_from_outside_the_callers_scope() {
             let own = is_acme_admin(c) && reads.is_some_and(|s| s.to_string() == "org:acme");
             let want = if own { vec![IMPORTED.to_string()] } else { vec![] };
             tools.push(("get_episode", json!({"episode_id": imported_episode}), want));
+            // The application's trace the org's ingest key sent for carol: she reads it in the org's memory, by its
+            // id and by its words, no one else anywhere.
+            let own = is_carol(c) && reads.is_some_and(|s| s.to_string() == "org:acme");
+            let want = if own { vec![TRACE.to_string()] } else { vec![] };
+            tools.push(("get_episode", json!({"episode_id": trace_episode}), want.clone()));
+            // (Its words, not its tag: an answer may say what was asked.)
+            tools.push(("search_memory", json!({"query": "refund my order"}), want));
             for (tool, args, want) in tools {
                 let (status, raw) = mcp_call(s, &sel, &c.bearer, tool, args.clone()).await;
                 let w = what(&format!("/mcp {tool}"));
