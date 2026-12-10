@@ -80,6 +80,25 @@ fn write_whole(path: &Path, text: &str) -> Result<()> {
     Ok(())
 }
 
+/// The skills written under `dir` for `memory`, each name with the version written: what [`apply`] would leave as it
+/// is.
+fn held(dir: &Path, memory: &str) -> serde_json::Map<String, Value> {
+    let mut out = serde_json::Map::new();
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let folder = entry.path();
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !safe(&name) || !real_dir(&folder) {
+            continue;
+        }
+        if let Some((m, v)) = mark_of(&folder)
+            && m == memory
+        {
+            out.insert(name, Value::String(v));
+        }
+    }
+    out
+}
+
 /// Writes `listed` under `dir` for `memory`, and takes away what it wrote there before that is no longer listed:
 /// (written, removed), by name.
 fn apply(dir: &Path, memory: &str, listed: &[Listed]) -> Result<(Vec<String>, Vec<String>)> {
@@ -136,8 +155,19 @@ pub(super) async fn sync(client: &Client) -> Result<()> {
     let Some(dir) = skills_dir() else {
         return Ok(());
     };
+    let memory = format!(
+        "{}|{}|{}",
+        client.url,
+        client.org.as_deref().unwrap_or_default(),
+        client.team.as_deref().unwrap_or_default()
+    );
+    // What it wrote before, so a memory whose list is the same answers that alone (one before `held` ignores it and
+    // lists them all, as before).
     let answer = match client
-        .post("/skills/review", &json!({"op": "imported"}))
+        .post(
+            "/skills/review",
+            &json!({"op": "imported", "held": held(&dir, &memory)}),
+        )
         .await
     {
         Ok(a) => a,
@@ -147,6 +177,7 @@ pub(super) async fn sync(client: &Client) -> Result<()> {
         }
         Err(e) => return Err(e),
     };
+    // The same as written, or nothing listed at all: nothing to write, and nothing taken away.
     let Some(skills) = answer["skills"].as_array() else {
         return Ok(());
     };
@@ -164,12 +195,6 @@ pub(super) async fn sync(client: &Client) -> Result<()> {
         return Ok(());
     }
     std::fs::create_dir_all(&dir).with_context(|| format!("{}", dir.display()))?;
-    let memory = format!(
-        "{}|{}|{}",
-        client.url,
-        client.org.as_deref().unwrap_or_default(),
-        client.team.as_deref().unwrap_or_default()
-    );
     let (written, removed) = apply(&dir, &memory, &listed)?;
     if !written.is_empty() || !removed.is_empty() {
         eprintln!(
