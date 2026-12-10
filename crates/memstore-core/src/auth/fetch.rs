@@ -56,7 +56,8 @@ pub enum FetchPolicy {
 /// (`AMPUP_MEMORY_PRIVATE_ISSUER_CA`). The CA is trusted on connections to those hosts alone.
 #[derive(Clone, Default)]
 pub struct PrivateIssuers {
-    /// Each as the URL parser writes a host: lowercase, punycode, IPv6 in brackets.
+    /// Each `host:port` as the URL parser writes them: lowercase, punycode, IPv6 in brackets. A listed host opens
+    /// that one port (443 unless the entry names another), not the host's every service.
     hosts: Vec<String>,
     ca: Vec<reqwest::Certificate>,
 }
@@ -71,18 +72,19 @@ impl std::fmt::Debug for PrivateIssuers {
 }
 
 impl PrivateIssuers {
-    /// `hosts`, comma-separated host names or addresses (no scheme, port, path or wildcard), and `ca_pem`,
-    /// PEM certificates. A malformed entry fails: a typo shouldn't quietly leave the provider refused.
+    /// `hosts`, comma-separated `host` or `host:port` (no scheme, path or wildcard; port 443 unless named), and
+    /// `ca_pem`, PEM certificates. A malformed entry fails: a typo shouldn't quietly leave the provider refused.
     pub fn new(hosts: &str, ca_pem: Option<&[u8]>) -> Result<Self> {
         let mut parsed = vec![];
         for h in hosts.split(',').map(str::trim).filter(|h| !h.is_empty()) {
-            anyhow::ensure!(
-                !h.contains(['/', '*', '@']) && (h.starts_with('[') || !h.contains(':')),
-                "AMPUP_MEMORY_PRIVATE_ISSUER_HOSTS: {h:?} is not a host name or address (no scheme, port, path or wildcard)"
-            );
-            let host = url::Host::parse(h.trim_end_matches('.'))
-                .with_context(|| format!("AMPUP_MEMORY_PRIVATE_ISSUER_HOSTS: {h:?}"))?;
-            parsed.push(host.to_string());
+            let bad = || {
+                anyhow::anyhow!(
+                    "AMPUP_MEMORY_PRIVATE_ISSUER_HOSTS: {h:?} is not a host or host:port (no scheme, path or wildcard)"
+                )
+            };
+            anyhow::ensure!(!h.contains(['/', '*', '@', '?', '#']), bad());
+            let url = Url::parse(&format!("https://{h}")).map_err(|_| bad())?;
+            parsed.push(listing(&url).ok_or_else(bad)?);
         }
         anyhow::ensure!(
             !parsed.is_empty() || ca_pem.is_none(),
@@ -107,12 +109,18 @@ impl PrivateIssuers {
         &self.hosts
     }
 
-    /// Whether `url`'s host is listed.
+    /// Whether `url`'s host and port are listed.
     fn lists(&self, url: &Url) -> bool {
-        url.host()
-            .map(|h| h.to_string())
-            .is_some_and(|h| self.hosts.iter().any(|l| *l == h.trim_end_matches('.')))
+        listing(url).is_some_and(|h| self.hosts.contains(&h))
     }
+}
+
+/// `url`'s `host:port` as [`PrivateIssuers`] lists it (a trailing dot dropped, the scheme's port if none is named).
+fn listing(url: &Url) -> Option<String> {
+    let host = url.host()?.to_string();
+    let host = host.trim_end_matches('.');
+    let port = url.port_or_known_default()?;
+    (!host.is_empty()).then(|| format!("{host}:{port}"))
 }
 
 impl FetchPolicy {
@@ -365,7 +373,7 @@ fn is_loopback(ip: IpAddr) -> bool {
 
 /// Whether `ip` is on a private network a listed host may be on: 10/8, 172.16/12, 192.168/16, fc00::/7
 /// (and those IPv4 ones written as IPv6), less the cloud metadata service's address in them (AWS's
-/// fd00:ec2::254). Link-local, loopback, CGNAT and the rest are no listed host's either.
+/// fd00:ec2::254, GCP's fd20:ce::254). Link-local, loopback, CGNAT and the rest are no listed host's either.
 fn private_network(ip: IpAddr) -> bool {
     let v4 = |ip: Ipv4Addr| matches!(ip.octets(), [10, ..] | [192, 168, ..] | [172, 16..=31, ..]);
     match ip {
@@ -375,6 +383,7 @@ fn private_network(ip: IpAddr) -> bool {
             None => {
                 ip.segments()[0] & 0xfe00 == 0xfc00
                     && ip != Ipv6Addr::new(0xfd00, 0xec2, 0, 0, 0, 0, 0, 0x254)
+                    && ip != Ipv6Addr::new(0xfd20, 0xce, 0, 0, 0, 0, 0, 0x254)
             }
         },
     }

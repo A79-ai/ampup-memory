@@ -951,7 +951,7 @@ async fn counting_listener(addr: &str) -> Option<(u16, Count)> {
 /// service stay refused, listed or not.
 fn listing_hosts(o: Options) -> Options {
     let listed = auth::fetch::PrivateIssuers::new(
-        "169.254.169.254, [fd00:ec2::254], 127.0.0.1, localhost, 100.64.0.1, 10.9.9.9",
+        "169.254.169.254, [fd00:ec2::254], [fd20:ce::254], 127.0.0.1, localhost, 100.64.0.1, 10.9.9.9",
         None,
     )
     .unwrap();
@@ -1003,6 +1003,9 @@ async fn an_org_admin_can_t_point_the_provider_at_internal_hosts() {
         "https://[::ffff:a9fe:a9fe]".into(),
         "https://[fe80::1]".into(),
         "https://[fd00:ec2::254]".into(),
+        "https://[fd20:ce::254]".into(),
+        // A listed host opens its one port (443 here), not its others.
+        "https://10.9.9.9:8443".into(),
         "https://224.0.0.1".into(),
         // The stand-in provider itself, which works where local providers are allowed.
         issuer.clone(),

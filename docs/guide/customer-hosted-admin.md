@@ -43,7 +43,7 @@ network. A provider only your network reaches (Keycloak, ADFS or the like on a p
 engine's operator lists its host in the engine's environment:
 
 ```bash
-AMPUP_MEMORY_PRIVATE_ISSUER_HOSTS=idp.internal.example.com     # comma-separated host names or addresses
+AMPUP_MEMORY_PRIVATE_ISSUER_HOSTS=idp.internal.example.com     # comma-separated, host or host:port (443 if none)
 AMPUP_MEMORY_PRIVATE_ISSUER_CA=/etc/ampup-memory/internal-ca.pem   # if its certificate is from your own CA
 ```
 
@@ -52,10 +52,12 @@ Restart the engine, then run `auth setup --provider oidc --issuer https://idp.in
 - A listed host may resolve to a private address (10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, fc00::/7). It is still
   read over https only, from the address that was checked. Link-local addresses, the cloud's metadata service,
   loopback and shared (100.64.0.0/10) addresses stay refused even for a listed host.
+- A listed host opens that one port (443 unless the entry names one, as in `idp.internal.example.com:8443`), not
+  the host's other services.
 - List the provider's own host, and the host of its signing keys if that's a different one. A provider whose
   document or redirect names another private host is refused.
 - The CA is trusted for listed hosts only, and the engine won't start if the CA file has no certificate or an
-  entry isn't a bare host.
+  entry isn't a host or host:port.
 - The list is the engine's, not an org's: any org on the engine may name a listed host as its provider. `auth setup`
   can't add to it.
 
