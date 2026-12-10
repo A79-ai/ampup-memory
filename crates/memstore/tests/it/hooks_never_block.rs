@@ -446,12 +446,20 @@ fn codex_prompts_open_their_session_themselves_once() {
         hook_as(port, cwd, "codex", "prompt", input, None)
     };
     prompt("deploy the api");
-    assert_eq!(prompt_openings(), 1, "the first prompt didn't open the session");
+    assert_eq!(
+        prompt_openings(),
+        1,
+        "the first prompt didn't open the session"
+    );
     until("its copy retrying the opening", || {
         markers(cwd).join("opening-codex-down").exists()
     });
     prompt("and the worker");
-    assert_eq!(prompt_openings(), 1, "a later prompt opened the session itself");
+    assert_eq!(
+        prompt_openings(),
+        1,
+        "a later prompt opened the session itself"
+    );
 }
 
 #[test]
