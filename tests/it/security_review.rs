@@ -2438,7 +2438,9 @@ async fn a_batch_costs_a_token_per_query() {
 }
 
 /// How much is under way at once is capped, each refusal answered at once with when to retry: two requests per
-/// caller (a third is 429) and three on the server (a fourth is 503), the readiness probe always answered. A
+/// caller (a third is 429) and three on the server (a fourth is 503), the readiness probe always answered. The hook
+/// client's requests hold one turn on the server: while alice's holds it, bob's hook is answered busy within a
+/// quarter second, as is his session's start on `/mcp` (in MCP), and his console read is answered. A
 /// body for an org another cell serves is read here only once its sender is known, too: an unknown sender is
 /// refused without that cell hearing of it.
 #[tokio::test(flavor = "multi_thread")]
@@ -2453,6 +2455,7 @@ async fn requests_under_way_are_capped_and_another_cell_s_body_waits_for_its_sen
     unsafe {
         std::env::set_var("AMPUP_MEMORY_MAX_IN_FLIGHT_PER_CALLER", "2");
         std::env::set_var("AMPUP_MEMORY_MAX_IN_FLIGHT", "3");
+        std::env::set_var("AMPUP_MEMORY_MAX_HOOKS", "1");
         std::env::set_var("AMPUP_MEMORY_CELL_MAP", r#"{"farco": "far"}"#);
         std::env::set_var(
             "AMPUP_MEMORY_CELL_URLS",
@@ -2512,6 +2515,62 @@ async fn requests_under_way_are_capped_and_another_cell_s_body_waits_for_its_sen
     tokio::time::sleep(Duration::from_millis(500)).await;
     let (status, _) = search_rows(&s, &alice, 1).await;
     assert_eq!(status, 200, "once alice's requests are done");
+
+    // Alice's agents hold the server's one hook turn: bob's hooks are answered busy at once, his console read isn't.
+    let hook = [
+        ("authorization", as_alice.as_str()),
+        ("x-memstore-org", "acme"),
+        ("user-agent", "memstore-hook/0.1.0"),
+    ];
+    let hooked = under_way(&s, "/mcp/hook", &hook).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let call = json!({"jsonrpc": "2.0", "id": 7, "method": "tools/call",
+                      "params": {"name": "search_memory", "arguments": {"query": "billing"}}});
+    let asked = Instant::now();
+    let r = CLIENT
+        .post(format!("{s}/mcp/hook"))
+        .bearer_auth(&bob)
+        .header("x-memstore-org", "acme")
+        .header("user-agent", "memstore-hook/0.1.0")
+        .json(&call)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        r.status().as_u16(),
+        503,
+        "bob's hook while alice's holds the turn"
+    );
+    assert!(
+        asked.elapsed() < Duration::from_secs(2),
+        "answered busy at once"
+    );
+    assert_eq!(
+        r.headers().get("retry-after").and_then(|v| v.to_str().ok()),
+        Some("10")
+    );
+    let start = json!({"jsonrpc": "2.0", "id": 8, "method": "tools/call",
+                       "params": {"name": "start_session", "arguments": {"context": "fix billing"}}});
+    let r = CLIENT
+        .post(format!("{s}/mcp"))
+        .bearer_auth(&bob)
+        .header("x-memstore-org", "acme")
+        .header("user-agent", "memstore-hook/0.1.0")
+        .json(&start)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status().as_u16(), 200, "answered in MCP");
+    let v: Value = r.json().await.unwrap();
+    assert_eq!(v["id"], 8, "{v}");
+    assert_eq!(v["result"]["isError"], true, "{v}");
+    assert_eq!(v["result"]["_meta"]["retry_after_secs"], 10, "{v}");
+    let (status, _) = search_rows(&s, &bob, 1).await;
+    assert_eq!(
+        status, 200,
+        "bob's console read never waits for a hook's turn"
+    );
+    drop(hooked);
 
     // Farco is another cell's: a body for it from nobody known is refused here, and that cell never hears of it.
     let got = answer_to(
