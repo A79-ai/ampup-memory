@@ -1,5 +1,6 @@
-// Studio's Traces page (`#/sessions`): sessions as a table, newest first, each with what it cost, how it went and the
-// advice it was given, each opening its trace as a page of its own. One page for its three views (`whose`, the link's
+// Studio's Traces page (`#/sessions`): sessions as a list, newest first, each with what it cost, how it went and the
+// advice it was given; one picked opens its trace beside the list (`?open=<entry>`), as Skills opens a skill, and
+// from there as a page of its own. One page for its three views (`whose`, the link's
 // `show`, an admin's to pick in its Filter), drawn alike, from memstore's `/browse {op: "agent_sessions"}`:
 // - `mine`: the reader's own sessions with an agent (`#/sessions/<agent>`); where the server doesn't answer that op,
 //   the agent's sessions folder, each opening its episode.
@@ -10,18 +11,18 @@
 import "./traces.css";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { ApiError, errorText } from "../transport";
-import { browse, call } from "../memory/api";
-import { openingOnly, steps as stepsOf } from "./traceSteps";
+import { browse } from "../memory/api";
 import { ago, humanize, when } from "../memory/format";
 import { useChoice, useOption } from "../memory/hashOptions";
 import type { Listing, Selection } from "../memory/types";
-import { noteName } from "./Trace";
+import { noteName, Trace } from "./Trace";
 import { TeamOverview } from "./TeamOverview";
 import { asked, plainQuestion, usePages, type Entry } from "./Admin";
 import {
   Insights,
   StatTiles,
-  TraceTable,
+  TraceHead,
+  TraceItem,
   type AgentRow,
   type Day,
   type Insight,
@@ -347,6 +348,7 @@ export function Traces({
   onTrace,
   onAgent,
   onWhose,
+  onAdvice,
 }: {
   sel: Selection;
   whose: Whose;
@@ -363,6 +365,8 @@ export function Traces({
   onAgent: (agent: string) => void;
   /** An org admin's: lists another's sessions (the Filter's Whose). None, the reader has only their own. */
   onWhose?: (whose: Whose) => void;
+  /** Opens a note on the Advice page, from the trace open beside the list. */
+  onAdvice?: (note: string) => void;
 }) {
   const mine = whose === "mine";
   const overview = whose === "overview";
@@ -393,6 +397,11 @@ export function Traces({
   const [outcome, setOutcome] = useOption("outcome");
   const [kind, setKind] = useOption("topic");
   const [started, setStarted] = useOption("started");
+  // The session whose trace is open beside the list (`?open=<entry>`); none, the list alone.
+  const [open, setOpen] = useOption("open");
+  // Narrow, the open trace takes the page; its back link returns to the list until another is picked.
+  const [listOnly, setListOnly] = useState(false);
+  useEffect(() => setListOnly(false), [open]);
   const [typed, setTyped] = useState("");
   const [q, setQ] = useState("");
   useEffect(() => {
@@ -455,7 +464,43 @@ export function Traces({
   }, [src.more.next, src.more.busy, rows]);
 
   const split = useRef<HTMLDivElement>(null);
-  useFill(split, src.ready && !src.error && !src.blocked && !table);
+  useFill(split, src.ready && !src.error && !src.blocked && !overview);
+  const picked = !!open && !listOnly;
+  // ↑ and ↓ move along the list from the row in focus; with a trace open, the one moved to opens in its place.
+  const flip = (e: React.KeyboardEvent<HTMLElement>) => {
+    if (e.key === "Escape" && open) {
+      e.preventDefault();
+      setOpen(null);
+      return;
+    }
+    if (e.key !== "ArrowDown" && e.key !== "ArrowUp") return;
+    const items = [...(column.current?.querySelectorAll<HTMLButtonElement>("button.lv-item") ?? [])];
+    const i = items.indexOf(document.activeElement as HTMLButtonElement);
+    const to = i < 0 ? undefined : items[i + (e.key === "ArrowDown" ? 1 : -1)];
+    if (!to) return;
+    e.preventDefault();
+    to.focus();
+    to.scrollIntoView({ block: "nearest" });
+    if (open && to.dataset.trace) setOpen(to.dataset.trace);
+  };
+  const detail = open ? (
+    <article className="lv-detail trc-detail" aria-label="Trace">
+      <Trace
+        key={open}
+        sel={sel}
+        id={open}
+        onUser={onUser}
+        onEpisode={onEpisode}
+        onOpen={setOpen}
+        onAdvice={onAdvice}
+        embedded={{
+          onBack: () => setListOnly(true),
+          onFull: () => onTrace(open),
+          onClose: () => setOpen(null),
+        }}
+      />
+    </article>
+  ) : null;
 
   const lede =
     whose === "mine"
@@ -541,7 +586,7 @@ export function Traces({
       ) : table ? (
         <>
           {/* Its search and filter over the tiles, as every list's: the tiles count what they leave. */}
-          <ListBar open={false}>
+          <ListBar open={picked}>
             <SearchBox value={typed} onChange={setTyped} label="Search sessions" />
             <SortFilter
               narrowed={
@@ -623,51 +668,57 @@ export function Traces({
             </SortFilter>
           </ListBar>
           <StatTiles totals={own.answer!.totals} days={own.answer!.days} byDay={own.answer!.by_day!} />
-          <Insights list={own.answer!.insights ?? []} onTopic={(k) => setKind(k)} everyone={!mine} />
-          <section className="trs-list" aria-label="Sessions">
-            {own.raw?.length ? (
-              <TraceTable
-                rows={own.raw}
-                who={who}
-                onTrace={onTrace}
-                readSteps={(id) =>
-                  call<{ transcript_text?: string; session?: { ended_by?: string | null } | null }>(
-                    { org: sel.org, team: sel.team },
-                    "admin",
-                    { op: "conversation", id },
-                  ).then((c) => ({
-                    steps: c.transcript_text ? stepsOf(c.transcript_text) : [],
-                    opening: openingOnly(c.transcript_text),
-                    endedBy: c.session?.ended_by ?? null,
-                  }))
-                }
-              />
-            ) : (
-              <p className="ap-muted lv-pad">
-                {typed || arm || outcome || kind || started ? "Nothing matches." : `No sessions in the last ${days} days.`}
-              </p>
-            )}
-            {src.more.next && (
-              <p className="lv-pad">
-                <button className="ap-btn2" onClick={src.more.load} disabled={src.more.busy}>
-                  {src.more.busy ? "Reading more…" : "Show more"}
-                </button>
-              </p>
-            )}
-            {scripted > 0 && !src.more.next && (
-              <p className="ap-muted ap-small lv-pad">
-                {scripted === 1 ? "1 session" : `${scripted.toLocaleString()} sessions`} run by scripts (
-                <code>claude -p</code>, an SDK) {scripted === 1 ? "is" : "are"} hidden.{" "}
-                <button className="trs-show" onClick={() => setStarted("all")}>
-                  Show them too
-                </button>
-              </p>
-            )}
-          </section>
+          {/* Beside an open trace, the list keeps the height they would take. */}
+          {!open && <Insights list={own.answer!.insights ?? []} onTopic={(k) => setKind(k)} everyone={!mine} />}
+          <div ref={split} className={splitClass(!!open, picked)}>
+            <aside
+              className={`lv-list lv-cols-trace-table${who ? " lv-cols-who" : ""}`}
+              aria-label="Sessions"
+              ref={column}
+              onKeyDown={flip}
+            >
+              {own.raw?.length ? (
+                <>
+                  <TraceHead who={who} />
+                  <ul className="lv-items">
+                    {own.raw.map((r) => (
+                      <TraceItem
+                        key={r.id}
+                        r={r}
+                        who={who}
+                        on={r.id === open}
+                        pick={() => {
+                          setListOnly(false);
+                          setOpen(r.id);
+                        }}
+                      />
+                    ))}
+                    {/* Reaching it reads the next page. */}
+                    <li ref={end} aria-hidden />
+                  </ul>
+                </>
+              ) : (
+                <p className="ap-muted lv-pad">
+                  {typed || arm || outcome || kind || started ? "Nothing matches." : `No sessions in the last ${days} days.`}
+                </p>
+              )}
+              {src.more.busy && <p className="ap-muted ap-small lv-pad">Reading more…</p>}
+              {scripted > 0 && !src.more.next && (
+                <p className="ap-muted ap-small lv-pad">
+                  {scripted === 1 ? "1 session" : `${scripted.toLocaleString()} sessions`} run by scripts (
+                  <code>claude -p</code>, an SDK) {scripted === 1 ? "is" : "are"} hidden.{" "}
+                  <button className="trs-show" onClick={() => setStarted("all")}>
+                    Show them too
+                  </button>
+                </p>
+              )}
+            </aside>
+            {detail}
+          </div>
         </>
       ) : (
         <>
-          <ListBar open={false}>
+          <ListBar open={picked}>
             <SearchBox value={typed} onChange={setTyped} label="Search sessions" />
             <SortFilter
               narrowed={
@@ -754,11 +805,12 @@ export function Traces({
               </div>
             ))}
           </dl>
-          <div ref={split} className={splitClass(false, false)}>
+          <div ref={split} className={splitClass(!!open, picked)}>
             <aside
               className={`lv-list lv-cols-traces${who ? " lv-cols-who" : ""}`}
               aria-label="Sessions"
               ref={column}
+              onKeyDown={flip}
             >
               {rows.length > 0 && (
                 <div className="lv-thead" aria-hidden>
@@ -774,8 +826,14 @@ export function Traces({
                   {rows.map((r) => (
                     <li key={r.id}>
                       <button
-                        className="lv-item"
-                        onClick={() => (r.episode ? onEpisode(r.episode) : onTrace(r.id))}
+                        className={`lv-item${r.id === open ? " on" : ""}`}
+                        aria-current={r.id === open || undefined}
+                        data-trace={r.episode ? undefined : r.id}
+                        onClick={() => {
+                          if (r.episode) return onEpisode(r.episode);
+                          setListOnly(false);
+                          setOpen(r.id);
+                        }}
                       >
                         <span className="lv-item-top">
                           <span className="lv-item-title">{r.title}</span>
@@ -806,6 +864,7 @@ export function Traces({
               )}
               {src.more.busy && <p className="ap-muted ap-small lv-pad">Reading more…</p>}
             </aside>
+            {detail}
           </div>
         </>
       )}
