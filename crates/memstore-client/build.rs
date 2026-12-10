@@ -1,16 +1,16 @@
 //! Embeds the plugins `ampup-memory-client hooks install` writes into OpenCode's, Kilo Code's and Amp's plugin
-//! directories (`plugins/integrations/<agent>/ampup-memory.ts`), where the checkout has them: a build without one
-//! says so when asked to install it. Also names the versions `--version` says ([`versions`]).
+//! directories (`clients/plugins/integrations/<agent>/ampup-memory.ts`), where the checkout has them: a build
+//! without one says so when asked to install it. Also names the versions `--version` says ([`versions`]).
 
 use std::path::Path;
 
 fn main() {
     versions();
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins");
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../clients/plugins");
     let integrations = root.join("integrations");
     // Only paths that exist: cargo takes a missing one as changed, and would build the client again every time.
-    // A directory counts as changed when anything under it does, so `plugins/` stands in until `integrations/` is
-    // there.
+    // A directory counts as changed when anything under it does, so `clients/plugins/` stands in until
+    // `integrations/` is there.
     let watched = if integrations.is_dir() {
         &integrations
     } else {

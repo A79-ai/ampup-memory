@@ -8,8 +8,8 @@ repository.workspace = true
 homepage.workspace = true
 publish = false
 
-# No dependencies: its binary is committed to the plugin (plugins/ampup-memory/bin/ampup-memory-client.exe), and CI
-# builds it again and checks the committed one is that build.
+# No dependencies: its binary is committed to the plugin (clients/plugins/ampup-memory/bin/ampup-memory-client.exe), and
+# CI builds it again and checks the committed one is that build.
 [[bin]]
 name = "ampup-memory-launcher"
 path = "src/main.rs"

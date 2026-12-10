@@ -21,7 +21,7 @@ The examples use `https://memory.internal.example.com` for the engine and `acme`
   "Group membership" mapper with "Full group path" off adds `groups`; and sign-in asks for `offline_access`, so keep
   it among the client's optional client scopes and keep the `offline_access` role in the realm's default roles.
 - No outbound internet is needed. Install `ampup-memory-client` from your own copy of the release
-  (`AMPUP_MEMORY_INSTALL_FROM`, see `plugins/ampup-memory/bin/install.sh`) and set `AMPUP_MEMORY_CLIENT_UPDATE=off`
+  (`AMPUP_MEMORY_INSTALL_FROM`, see `clients/plugins/ampup-memory/bin/install.sh`) and set `AMPUP_MEMORY_CLIENT_UPDATE=off`
   so it never looks for updates (without it, a sign-in waits up to 2 s for GitHub before going on).
 - Where to run the commands below: `ampup-memory` is released for macOS and Linux; from Windows, run it in WSL.
   The people who only sign in and use memory need `ampup-memory-client` alone, which runs on Windows too.

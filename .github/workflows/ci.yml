@@ -26,7 +26,7 @@ env:
 # its launch) the jobs run only when started by hand (workflow_dispatch), not on every push and pull request.
 jobs:
   # Which jobs a pull request needs, from the files it changes (.github/scripts/ci-changes.sh): documentation alone
-  # needs none of them, studio/ only the Studio build, and so on. A job is skipped only on an explicit false, so a
+  # needs none of them, clients/studio/ only the Studio build, and so on. A job is skipped only on an explicit false, so a
   # failed or empty answer runs it. Pushes to main, dispatches and schedules run everything: main's run is the only
   # place two merged pull requests are tested together. `CI ok` (last) is the one required check.
   changes:
@@ -129,7 +129,7 @@ jobs:
             exit 1
           }
 
-  # The Studio (studio/: the web page `serve --local` serves at /studio/, embedded in the binary by build.rs), built
+  # The Studio (clients/studio/: the web page `serve --local` serves at /studio/, embedded in the binary by build.rs), built
   # as a release builds it (app, library and types).
   studio:
     name: Studio (build)
@@ -145,14 +145,14 @@ jobs:
         with:
           node-version: 24.22.2
           cache: npm
-          cache-dependency-path: studio/package-lock.json
+          cache-dependency-path: clients/studio/package-lock.json
       - name: Build
         run: |
-          npm --prefix studio ci
-          npm --prefix studio run build
-          test -s studio/dist/index.html
-          du -sh studio/dist
-          find studio/dist -type f | sort
+          npm --prefix clients/studio ci
+          npm --prefix clients/studio run build
+          test -s clients/studio/dist/index.html
+          du -sh clients/studio/dist
+          find clients/studio/dist -type f | sort
 
   test:
     name: Test
@@ -276,7 +276,7 @@ jobs:
       - name: Every figure in the READMEs is in numbers.json
         run: python3 benchmarks/tools/check_numbers.py
 
-  # The plugin's Windows launcher (plugins/ampup-memory/bin/ampup-memory-client.exe) is committed and reaches users
+  # The plugin's Windows launcher (clients/plugins/ampup-memory/bin/ampup-memory-client.exe) is committed and reaches users
   # as it is: a pull request that changes it or what builds it must show it is the build of
   # crates/ampup-memory-launcher, built reproducibly (.cargo/config.toml), stripped, with no PDB. Only then: the bytes
   # also follow the runner's MSVC toolset, which changes under pull requests that touch none of it. A Linux job
@@ -294,7 +294,7 @@ jobs:
           fetch-depth: 0
       - id: diff
         run: |
-          if git diff --quiet "origin/$GITHUB_BASE_REF...HEAD" -- crates/ampup-memory-launcher plugins/ampup-memory/bin/ampup-memory-client.exe .cargo/config.toml rust-toolchain.toml; then
+          if git diff --quiet "origin/$GITHUB_BASE_REF...HEAD" -- crates/ampup-memory-launcher clients/plugins/ampup-memory/bin/ampup-memory-client.exe .cargo/config.toml rust-toolchain.toml; then
             echo "changed=false" >> "$GITHUB_OUTPUT"; echo "the launcher and what builds it are unchanged"
           else
             echo "changed=true" >> "$GITHUB_OUTPUT"
@@ -322,10 +322,10 @@ jobs:
         run: |
           cargo build -p ampup-memory-launcher --release --locked
           built=target/release/ampup-memory-launcher.exe
-          ls -l "$built"; sha256sum "$built" plugins/ampup-memory/bin/ampup-memory-client.exe
+          ls -l "$built"; sha256sum "$built" clients/plugins/ampup-memory/bin/ampup-memory-client.exe
           if grep -aqiE 'vcruntime[0-9]*\.dll' "$built"; then echo "::error::the launcher imports the Visual C++ runtime"; exit 1; fi
-          cmp -s "$built" plugins/ampup-memory/bin/ampup-memory-client.exe || {
-            echo "::error file=plugins/ampup-memory/bin/ampup-memory-client.exe::not the build of crates/ampup-memory-launcher: commit this run's ampup-memory-launcher artifact there"
+          cmp -s "$built" clients/plugins/ampup-memory/bin/ampup-memory-client.exe || {
+            echo "::error file=clients/plugins/ampup-memory/bin/ampup-memory-client.exe::not the build of crates/ampup-memory-launcher: commit this run's ampup-memory-launcher artifact there"
             exit 1
           }
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4

@@ -171,15 +171,15 @@ gcp, snowflake, databricks or rest, or a `gs://`, `s3://` or `abfss://` location
 **Python and TypeScript clients**, for calling the server from code:
 
 ```bash
-pip install ampup-memory        # Python 3.10+, sdk/python
-npm install ampup-memory        # Node 20+, sdk/typescript
+pip install ampup-memory        # Python 3.10+, clients/sdk/python
+npm install ampup-memory        # Node 20+, clients/sdk/typescript
 ```
 
 **From source.** You need `rustup` (the toolchain is pinned in `rust-toolchain.toml`), `protoc`, and Node.js for the
 Studio. Build the Studio first, or the server serves a placeholder page instead of the UI:
 
 ```bash
-npm --prefix studio ci && npm --prefix studio run build
+npm --prefix clients/studio ci && npm --prefix clients/studio run build
 cargo install --locked --path .                                        # ampup-memory
 cargo install --locked --path crates/memstore-client --root ~/.local   # ampup-memory-client
 ```
