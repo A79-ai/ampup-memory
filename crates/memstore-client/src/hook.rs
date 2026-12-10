@@ -1962,7 +1962,7 @@ async fn run_event(event: &str, harness: Harness) -> Result<()> {
     // harness's budget, too), and a Stop's or a compaction's note and kept conversation, whose commits take
     // seconds. The person at the keyboard should never notice the memory.
     let detached = std::env::var_os(DETACHED).is_some();
-    // Claude Code's background Stop hook (`asyncRewake`): where the person asked for it, it waits for them and, still
+    // Claude Code's background Stop hook (`asyncRewake`): unless the person turned it off, it waits for them and, still
     // away, wakes Claude to go ahead with what it offered. Claude Code wakes the session on exit code 2 and hands it
     // what the hook wrote to stderr ([`answer::away`]).
     if event == "stop-away" {
