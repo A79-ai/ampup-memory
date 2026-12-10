@@ -4,6 +4,7 @@
 use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::{Arc, LazyLock};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use bytes::Bytes;
@@ -398,18 +399,56 @@ pub async fn aws() -> Result<Arc<dyn Catalog>> {
 /// connections and 256 held 256–402, against 362–400 uncapped, in the same time.
 /// A request waits its turn, first come first served. A permit covers one request, never a reader's or
 /// writer's life, so a scan that is paused between reads holds none.
-static STORAGE_REQUESTS: LazyLock<Semaphore> = LazyLock::new(|| {
-    let n = std::env::var("AMPUP_MEMORY_STORAGE_REQUESTS")
+static STORAGE_REQUESTS: LazyLock<Semaphore> = LazyLock::new(|| Semaphore::new(*STORAGE_TURNS));
+
+/// [`STORAGE_REQUESTS`]' permits in all.
+static STORAGE_TURNS: LazyLock<usize> = LazyLock::new(|| {
+    std::env::var("AMPUP_MEMORY_STORAGE_REQUESTS")
         .ok()
         .and_then(|v| v.parse().ok())
         .filter(|&n: &usize| n > 0)
-        .unwrap_or(64);
-    Semaphore::new(n)
+        .unwrap_or(64)
 });
 
 async fn turn() -> SemaphorePermit<'static> {
+    let asked = Instant::now();
     // Never closed, so acquire can't fail.
-    STORAGE_REQUESTS.acquire().await.unwrap()
+    let permit = STORAGE_REQUESTS.acquire().await.unwrap();
+    waited_turn(asked.elapsed());
+    permit
+}
+
+/// A wait for a storage turn long enough to count ([`waited_turn`]).
+const SLOW_TURN: Duration = Duration::from_secs(1);
+
+/// When the last [`waited_turn`] line was said, and the waits of [`SLOW_TURN`] or longer since: how many, the longest.
+static SLOW_TURNS: std::sync::Mutex<(Option<Instant>, usize, Duration)> =
+    std::sync::Mutex::new((None, 0, Duration::ZERO));
+
+/// Counts a request's wait for its storage turn, and says at most every 10 s how many waited [`SLOW_TURN`] or longer
+/// and the longest: on a busy server a read of one small file (the team's advice map) took seconds, and no other line
+/// tells a wait for a turn from the request itself.
+fn waited_turn(waited: Duration) {
+    if waited < SLOW_TURN {
+        return;
+    }
+    let mut slow = SLOW_TURNS.lock().unwrap();
+    slow.1 += 1;
+    slow.2 = slow.2.max(waited);
+    let now = Instant::now();
+    if slow
+        .0
+        .is_some_and(|said| now.duration_since(said) < Duration::from_secs(10))
+    {
+        return;
+    }
+    eprintln!(
+        "slow storage turn: {} requests waited 1 s or more for one of the {} storage turns since the last line, the longest {} ms",
+        slow.1,
+        *STORAGE_TURNS,
+        slow.2.as_millis()
+    );
+    *slow = (Some(now), 0, Duration::ZERO);
 }
 
 /// Builds the inner factory's storage behind [`BoundedStorage`].

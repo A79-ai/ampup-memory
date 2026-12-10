@@ -2790,11 +2790,21 @@ pub(crate) async fn team_note_runs(
     log: &[std::sync::Arc<crate::qa_log::Logged>],
 ) -> Result<Option<Vec<NoteRuns>>> {
     let session = store.pin_lagging(scope, crate::MAIN).await?;
-    let Some(m) = read_map(&session, store, who, &Space::team()).await? else {
+    crate::phases::mark("team map pinned");
+    // As [`read_map`] reads it, each step marked: the body's fetch from storage apart from its parse.
+    let Some((_, _, body)) = session
+        .document(store, who, &Space::team().map(), None)
+        .await?
+    else {
+        return Ok(None);
+    };
+    crate::phases::mark("team map fetched");
+    let Ok(m) = serde_json::from_slice::<Map>(&body) else {
         return Ok(None);
     };
     crate::phases::mark("team map read");
     let bar = crate::sessions::evidence_bar(store, scope).await?;
+    crate::phases::mark("team evidence bar");
     let tallies = crate::sessions::evidence_of(log);
     let mut runs: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for (run, (c, s)) in &m.assign {
