@@ -601,7 +601,18 @@ export function Traces({
           </button>
         </p>
       ) : !src.ready ? (
-        <p className="ap-pad ap-muted">Reading the sessions…</p>
+        open ? (
+          // A trace opened by its link shows at once; the list it sits beside comes when it has been read (a
+          // list worked out again can take seconds, and the trace never needs it).
+          <div className={splitClass(true, picked)}>
+            <aside className="lv-list" aria-label="Sessions" aria-busy="true">
+              <p className="ap-pad ap-muted">Reading the sessions…</p>
+            </aside>
+            {detail}
+          </div>
+        ) : (
+          <p className="ap-pad ap-muted">Reading the sessions…</p>
+        )
       ) : table ? (
         <>
           {/* Its search and filter over the tiles, as every list's: the tiles count what they leave. */}
