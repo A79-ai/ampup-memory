@@ -146,9 +146,13 @@ fn round2(x: f64) -> f64 {
 
 /// The answer (see the module's notes).
 async fn work(store: &Store, scope: &Scope, who: &Principal, days: u64) -> Result<Value> {
-    let notes = crate::advice::team_note_runs(store, scope, who).await?;
-    // The sessions as they stand, the rows held for the next flush with them, as `agent_sessions` reads them.
+    // The sessions as they stand, the rows held for the next flush with them, as `agent_sessions` reads them: read
+    // once, for the notes' evidence too. Each read of the log waits its turn behind the scope's other reads (a busy
+    // team's hooks keep that queue long), so a second read here was a second wait of seconds.
     let log = crate::sessions::list(store, scope).await?;
+    crate::phases::mark("contributors sessions listed");
+    let notes = crate::advice::team_note_runs(store, scope, who, &log).await?;
+    crate::phases::mark("contributors notes read");
     let by_id: BTreeMap<&str, &Logged> = log.iter().map(|l| (l.answer_id.as_str(), &**l)).collect();
     let since = now_micros() - days as i64 * DAY_MICROS;
 

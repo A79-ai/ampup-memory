@@ -2781,18 +2781,21 @@ pub(crate) struct NoteRuns {
 
 /// The team's notes in `scope` that have a note written, as `who` may read the map, each with the runs it was
 /// learned from: what [`trail`] lists as `learned_from`, without its read of the sessions. None where there is no
-/// map `who` may read. Read at main's last state, as the trail is.
+/// map `who` may read. Read at main's last state, as the trail is. Whether a note is ratified is weighed on `log`,
+/// the scope's sessions as the caller listed them ([`crate::sessions::list`]), so the log is read once.
 pub(crate) async fn team_note_runs(
     store: &Store,
     scope: &Scope,
     who: &Principal,
+    log: &[std::sync::Arc<crate::qa_log::Logged>],
 ) -> Result<Option<Vec<NoteRuns>>> {
     let session = store.pin_lagging(scope, crate::MAIN).await?;
     let Some(m) = read_map(&session, store, who, &Space::team()).await? else {
         return Ok(None);
     };
+    crate::phases::mark("team map read");
     let bar = crate::sessions::evidence_bar(store, scope).await?;
-    let tallies = crate::sessions::evidence(store, scope).await?;
+    let tallies = crate::sessions::evidence_of(log);
     let mut runs: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for (run, (c, s)) in &m.assign {
         runs.entry(key(c, s)).or_default().push(run.clone());
