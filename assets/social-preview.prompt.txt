@@ -1,0 +1,15 @@
+Design a premium GitHub social preview card (a wide 16:9 banner that will be cropped to 2:1, so the top and bottom 10% must stay empty background) for an open-source developer tool called AmpUp Memory. The attached image is a rough draft: keep its brand, its logo exactly as drawn (white "A" mark with a gold four-point star in a dark circle with a thin gold ring), its color palette (deep charcoal background around #17181b, warm gold #D2A232 accent, white text, soft gray secondary text) and its information, but make it look like a polished launch graphic from a top developer-tools company.
+
+Layout: left half carries the text, right half carries the visual.
+
+Text, spelled exactly as written here, nothing else written anywhere:
+- Title: AmpUp Memory
+- Tagline: Memory for AI agents that learns from successful runs
+- Three stats in gold, each a big number with a small label under it:
+  "+28.9 pts" with label "ORCA-bench"
+  "+25.4 pts" with label "DolphinBench, held out"
+  "+19.1 pts" with label "CRMArena-Pro"
+
+Visual on the right: an elegant, glowing circular loop in gold light, suggesting an agent's runs feeding learned advice back into the next run — four small nodes on the loop with tiny clean line icons (a lightbulb for advice, a terminal for the agent working, a check mark for a successful outcome, a book for learned advice), arrows flowing clockwise, faint particles and a subtle depth-of-field glow. No words on the loop.
+
+Style: flat-plus-glow, crisp vector look, generous negative space, modern geometric sans-serif type, high contrast, readable when shrunk to 600 pixels wide. Keep all text and the logo well inside the edges (at least 7% margin left and right, and 13% top and bottom). No photos, no people, no extra logos, no watermarks, no UI screenshots.
