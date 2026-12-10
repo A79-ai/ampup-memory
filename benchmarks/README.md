@@ -33,12 +33,14 @@ interval and cost on it comes from one file, [numbers.json](numbers.json), built
 - **Better can also be cheaper.** On CRMArena-Pro, Claude Haiku 5.5 with learned notes answered 76.7% of questions
   against 57.6% without, at 49.6% lower agent cost per question. On ORCA-bench the notes arm cost 26.3% less per
   task than no memory.
-- **A few facts can stand in for the whole history.** On LongMemEval-S, about 2,600 tokens of facts extracted under
-  one goal answered 78.7% of questions; the whole history of about 103k tokens answered 77.7%. The difference is
-  within noise, and the facts cost about 1/20 of the whole history's answering cost.
-- **It is not a better recall engine.** On LoCoMo and LongMemEval, which test finding a fact again, AmpUp Memory scores
-  below the full conversation and below Mem0. [Memory recall](#memory-recall-locomo-and-longmemeval) says why that is
-  not what it is for.
+- **A few facts can stand in for the whole history.** On 399 LongMemEval-S questions with GPT-5.6 Luna answering,
+  about 2,600 tokens of facts extracted under one goal answered 78.7% of questions; the whole history of about 103k
+  tokens answered 77.7%. The difference is within noise, and the facts cost about 1/20 of the whole history's
+  answering cost.
+- **It is not a better recall engine.** On recall benchmarks, which test finding a fact again (LoCoMo and a
+  120-question LongMemEval-S sample, on Mem0's harness with Claude Opus 5.5 answering), AmpUp Memory scores below the
+  full conversation and below Mem0. That sample is a different setup from the 399 questions above.
+  [Memory recall](#memory-recall-locomo-and-longmemeval) says why that is not what it is for.
 - **The memory is in your own catalog and bucket.** It is written in Rust, runs as a single server binary, and
   stores everything as Apache Iceberg tables you run.
 
@@ -46,7 +48,7 @@ interval and cost on it comes from one file, [numbers.json](numbers.json), built
 
 <!-- generated:begin chart -->
 <p align="center">
-  <img alt="Accuracy without and with AmpUp Memory on seven public benchmarks. DolphinBench 45.9% to 80.9% (+35.0; its search fixes were found on these test requests, and held out the gain is +25.4). ORCA-bench 6.3% to 35.2% (+28.9). CRMArena-Pro 57.6% to 76.7% (+19.1). ALFWorld 79.1% to 97.8% (+18.7). SWE-ContextBench 27.6% to 30.6% (+3.0). τ²-bench banking 27.8% to 30.9% (+3.1, within noise). LongMemEval-S 77.7% to 78.7% (+1.0, within noise, at about 1/20 of the whole history&#x27;s answering cost)." src="results.svg" width="860">
+  <img alt="Accuracy without and with AmpUp Memory on seven public benchmarks. DolphinBench 45.9% to 80.9% (+35.0; its search fixes were found on these test requests, and held out the gain is +25.4). ORCA-bench 6.3% to 35.2% (+28.9). CRMArena-Pro 57.6% to 76.7% (+19.1). ALFWorld (Haiku through the OpenRouter API, not claude -p) 79.1% to 97.8% (+18.7). SWE-ContextBench 27.6% to 30.6% (+3.0). τ²-bench banking 27.8% to 30.9% (+3.1, within noise). LongMemEval-S (399 questions, facts vs the whole history, GPT-5.6 Luna answering) 77.7% to 78.7% (+1.0, within noise, at about 1/20 of the whole history&#x27;s answering cost)." src="results.svg" width="860">
 </p>
 <!-- generated:end chart -->
 
@@ -58,10 +60,10 @@ Every benchmark, with its baseline and the 95% interval of the difference:
 | [DolphinBench](#dolphinbench) † | Assistant requests done right, 460 tests both arms scored | 45.9% (Haiku reading the files) | **80.9%** | **+35.0 [+29.8, +40.2]** | 184 / 23 |
 | [ORCA-bench](#orca-bench) | Incident root causes found, 253 tasks | 6.3% (no memory) | **35.2%** | **+28.9 [+20.4, +37.5]** | 75 / 2 |
 | [CRMArena-Pro](#crmarena-pro) | CRM questions answered with SQL, 330 | 57.6% (SQL only) | **76.7%** | **+19.1 [+14.5, +23.9]** | 68 / 5 |
-| [ALFWorld](#alfworld) | Household games solved, 134 unseen | 79.1% (no memory) | **97.8%** | **+18.7 [+9.5, +28.5]** | 26 / 1 |
+| [ALFWorld](#alfworld) | Household games solved, 134 unseen, Haiku through the OpenRouter API | 79.1% (no memory) | **97.8%** | **+18.7 [+9.5, +28.5]** | 26 / 1 |
 | [SWE-ContextBench](#swe-contextbench) | Software issues resolved, 217 | 27.6% (no memory) | **30.6%** | **+3.0 [+0.2, +5.8]** | 18 / 7 |
 | [τ²-bench banking](#tau2-bench-banking) | Bank support conversations passed, 291 | 27.8% (every policy as files) | **30.9%** | +3.1 [−3.4, +10.0] \* | 37 / 28 |
-| [LongMemEval-S](#longmemeval-s) | Questions about a user's past chats, 399 | 77.7% (the whole history) | **78.7%** | +1.0 [−3.8, +5.8] \* | 48 / 44 |
+| [LongMemEval-S](#longmemeval-s) | Questions about a user's past chats, 399, answered from goal facts | 77.7% (the whole history) | **78.7%** | +1.0 [−3.8, +5.8] \* | 48 / 44 |
 
 \* Within noise: the 95% interval includes zero.<br>
 † The search fixes behind this arm were found by reading failures on these 480 test requests; the held-out run in the same sessions is 46.5 → 71.9, +25.4 [+19.7, +31.1].
