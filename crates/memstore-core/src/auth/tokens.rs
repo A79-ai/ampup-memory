@@ -491,6 +491,7 @@ impl Auth0 {
         }
         let fetch = FetchPolicy::Vetted {
             allow_loopback: local,
+            private: None,
         };
         let what = "AMPUP_MEMORY_AUTH0_ISSUER";
         let oidc = OidcConfig::discover_patiently(issuer, client_ids, fetch, what)
@@ -785,6 +786,9 @@ pub struct TokenAuth {
     /// Orgs' providers may be on this machine, over http too (a provider running locally, in tests).
     /// Never on the private network, link-local (the cloud's metadata service) and the like.
     local_issuers: bool,
+    /// Hosts on the customer's network the operator lets orgs' providers be on
+    /// (`AMPUP_MEMORY_PRIVATE_ISSUER_HOSTS`): never anything an org admin sets.
+    private_issuers: Option<Arc<super::fetch::PrivateIssuers>>,
     /// How the keys file reads ([`Self::reload_keys_file`]), for the server's `/metrics`: this one's alone.
     keys_file_metrics: crate::metrics::KeysFileMetrics,
 }
@@ -805,6 +809,7 @@ impl TokenAuth {
             auth0: None,
             org_issuers: Default::default(),
             local_issuers: false,
+            private_issuers: None,
             keys_file_metrics: Default::default(),
         })
     }
@@ -990,10 +995,19 @@ impl TokenAuth {
         self
     }
 
+    /// Let orgs' providers be on the hosts the operator listed in the customer's own network, which may resolve
+    /// to private addresses (https still; link-local and the metadata service never): see
+    /// [`super::fetch::PrivateIssuers`].
+    pub fn allow_private_issuers(mut self, private: super::fetch::PrivateIssuers) -> Self {
+        self.private_issuers = (!private.hosts().is_empty()).then(|| Arc::new(private));
+        self
+    }
+
     /// An org admin names the provider, and the server fetches from it: vetted (see [`super::fetch`]).
     fn org_fetch(&self) -> FetchPolicy {
         FetchPolicy::Vetted {
             allow_loopback: self.local_issuers,
+            private: self.private_issuers.clone(),
         }
     }
 

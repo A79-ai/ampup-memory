@@ -8,6 +8,12 @@
 //! client's resolver answers that address and nothing else, and no proxy is used), so a DNS answer that
 //! changes between the check and the connection (rebinding) can't send it elsewhere.
 //!
+//! An engine in a customer's own network may let orgs' providers be on that network: the operator lists the
+//! hosts ([`PrivateIssuers`], `AMPUP_MEMORY_PRIVATE_ISSUER_HOSTS`). A listed host may resolve to a private
+//! address (10/8, 172.16/12, 192.168/16, fc00::/7) and nothing else that isn't public: link-local, the cloud
+//! metadata service, loopback and the rest stay refused. It is still https, still pinned. The list is the
+//! operator's alone; no org admin can add to it.
+//!
 //! What goes wrong is logged here, and the caller gets [`UNREADABLE`] whatever it was: refused address,
 //! no such host, connection refused, timeout, bad status or bad JSON. The answer is then the same whether
 //! or not a host is up, so an org's admin can't use the server to map a network.
@@ -32,25 +38,96 @@ const MAX_BODY: usize = 1 << 20;
 const TIMEOUT: Duration = Duration::from_secs(10);
 
 /// How a provider's URLs are fetched.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub enum FetchPolicy {
     /// The operator configured it (the server's own provider, IAP): read as it is.
     Trusted,
     /// An org's admin named it: vetted, pinned, generic errors. `allow_loopback`
-    /// (`AMPUP_MEMORY_ALLOW_LOCAL_ISSUERS`) also lets it be on this machine, over http too.
-    Vetted { allow_loopback: bool },
+    /// (`AMPUP_MEMORY_ALLOW_LOCAL_ISSUERS`) also lets it be on this machine, over http too; `private`, on the
+    /// hosts the operator listed in the customer's network.
+    Vetted {
+        allow_loopback: bool,
+        private: Option<Arc<PrivateIssuers>>,
+    },
+}
+
+/// The hosts on its own network an engine's operator lets orgs' providers be on
+/// (`AMPUP_MEMORY_PRIVATE_ISSUER_HOSTS`), and the CA their certificates chain to, if it isn't a public one
+/// (`AMPUP_MEMORY_PRIVATE_ISSUER_CA`). The CA is trusted on connections to those hosts alone.
+#[derive(Clone, Default)]
+pub struct PrivateIssuers {
+    /// Each as the URL parser writes a host: lowercase, punycode, IPv6 in brackets.
+    hosts: Vec<String>,
+    ca: Vec<reqwest::Certificate>,
+}
+
+impl std::fmt::Debug for PrivateIssuers {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PrivateIssuers")
+            .field("hosts", &self.hosts)
+            .field("ca", &self.ca.len())
+            .finish()
+    }
+}
+
+impl PrivateIssuers {
+    /// `hosts`, comma-separated host names or addresses (no scheme, port, path or wildcard), and `ca_pem`,
+    /// PEM certificates. A malformed entry fails: a typo shouldn't quietly leave the provider refused.
+    pub fn new(hosts: &str, ca_pem: Option<&[u8]>) -> Result<Self> {
+        let mut parsed = vec![];
+        for h in hosts.split(',').map(str::trim).filter(|h| !h.is_empty()) {
+            anyhow::ensure!(
+                !h.contains(['/', '*', '@']) && (h.starts_with('[') || !h.contains(':')),
+                "AMPUP_MEMORY_PRIVATE_ISSUER_HOSTS: {h:?} is not a host name or address (no scheme, port, path or wildcard)"
+            );
+            let host = url::Host::parse(h.trim_end_matches('.'))
+                .with_context(|| format!("AMPUP_MEMORY_PRIVATE_ISSUER_HOSTS: {h:?}"))?;
+            parsed.push(host.to_string());
+        }
+        anyhow::ensure!(
+            !parsed.is_empty() || ca_pem.is_none(),
+            "AMPUP_MEMORY_PRIVATE_ISSUER_CA needs AMPUP_MEMORY_PRIVATE_ISSUER_HOSTS"
+        );
+        let ca = match ca_pem {
+            Some(pem) => {
+                let certs = reqwest::Certificate::from_pem_bundle(pem)
+                    .context("AMPUP_MEMORY_PRIVATE_ISSUER_CA")?;
+                anyhow::ensure!(
+                    !certs.is_empty(),
+                    "AMPUP_MEMORY_PRIVATE_ISSUER_CA holds no certificate"
+                );
+                certs
+            }
+            None => vec![],
+        };
+        Ok(PrivateIssuers { hosts: parsed, ca })
+    }
+
+    pub fn hosts(&self) -> &[String] {
+        &self.hosts
+    }
+
+    /// Whether `url`'s host is listed.
+    fn lists(&self, url: &Url) -> bool {
+        url.host()
+            .map(|h| h.to_string())
+            .is_some_and(|h| self.hosts.iter().any(|l| *l == h.trim_end_matches('.')))
+    }
 }
 
 impl FetchPolicy {
     /// Read `url` as JSON. `what` names it in the server's log.
     pub async fn get_json<T: serde::de::DeserializeOwned>(
-        self,
+        &self,
         url: &str,
         what: &str,
     ) -> Result<T> {
         match self {
             FetchPolicy::Trusted => trusted_get(url).await.context(what.to_string()),
-            FetchPolicy::Vetted { allow_loopback } => match vetted_get(url, allow_loopback).await {
+            FetchPolicy::Vetted {
+                allow_loopback,
+                private,
+            } => match vetted_get(url, *allow_loopback, private.as_deref()).await {
                 Ok(v) => Ok(v),
                 Err(e) => {
                     eprintln!("org identity provider: {what} at {url}: {e:#}");
@@ -81,9 +158,13 @@ async fn trusted_get<T: serde::de::DeserializeOwned>(url: &str) -> Result<T> {
         .await?)
 }
 
-async fn vetted_get<T: serde::de::DeserializeOwned>(url: &str, allow_loopback: bool) -> Result<T> {
+async fn vetted_get<T: serde::de::DeserializeOwned>(
+    url: &str,
+    allow_loopback: bool,
+    private: Option<&PrivateIssuers>,
+) -> Result<T> {
     let url = Url::parse(url).context("not a URL")?;
-    let got = vetted_fetch(url, allow_loopback, MAX_BODY, MAX_REDIRECTS, None)
+    let got = vetted_fetch(url, allow_loopback, private, MAX_BODY, MAX_REDIRECTS, None)
         .await
         .map_err(|e| match e {
             Failed::Refused(e) | Failed::Other(e) => e,
@@ -109,12 +190,16 @@ enum Failed {
 async fn vetted_fetch(
     mut url: Url,
     allow_loopback: bool,
+    private: Option<&PrivateIssuers>,
     max_body: usize,
     max_redirects: usize,
     agent: Option<&str>,
 ) -> std::result::Result<Fetched, Failed> {
     for _ in 0..=max_redirects {
-        let addr = vet(&url, allow_loopback).await.map_err(Failed::Refused)?;
+        let listed = private.filter(|p| p.lists(&url));
+        let addr = vet(&url, allow_loopback, listed.is_some())
+            .await
+            .map_err(Failed::Refused)?;
         let mut client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(TIMEOUT)
@@ -123,6 +208,10 @@ async fn vetted_fetch(
             .dns_resolver(Arc::new(Pinned(addr)));
         if let Some(a) = agent {
             client = client.user_agent(a);
+        }
+        // The operator's CA, on this hop alone, and only to a host they listed.
+        for ca in listed.map(|p| p.ca.as_slice()).unwrap_or_default() {
+            client = client.add_root_certificate(ca.clone());
         }
         let other = |e: reqwest::Error| Failed::Other(e.into());
         let mut r = client
@@ -196,7 +285,8 @@ pub async fn fetch_public(
     if parsed.scheme() == "http" {
         return Err("only https links are read".into());
     }
-    match vetted_fetch(parsed, false, max_body, PAGE_REDIRECTS, Some(agent)).await {
+    // Never the operator's private issuer hosts: those are for orgs' providers.
+    match vetted_fetch(parsed, false, None, max_body, PAGE_REDIRECTS, Some(agent)).await {
         Ok(f) => Ok(f),
         Err(Failed::Refused(e)) => {
             eprintln!("web import: {url}: {e:#}");
@@ -216,8 +306,9 @@ pub async fn fetch_public(
     }
 }
 
-/// The one address `url` may be fetched from, or why it may not be fetched at all.
-async fn vet(url: &Url, allow_loopback: bool) -> Result<SocketAddr> {
+/// The one address `url` may be fetched from, or why it may not be fetched at all. `listed`: the operator
+/// listed its host ([`PrivateIssuers`]), so it may also be on the private network ([`private_network`]).
+async fn vet(url: &Url, allow_loopback: bool, listed: bool) -> Result<SocketAddr> {
     anyhow::ensure!(
         url.username().is_empty() && url.password().is_none(),
         "credentials in the URL"
@@ -244,7 +335,8 @@ async fn vet(url: &Url, allow_loopback: bool) -> Result<SocketAddr> {
     // Every address must pass, not just one: the connection would otherwise be free to try the others.
     for ip in &addrs {
         let local = allow_loopback && is_loopback(*ip);
-        if let Some(why) = refused(*ip).filter(|_| !local) {
+        let lifted = local || (listed && private_network(*ip));
+        if let Some(why) = refused(*ip).filter(|_| !lifted) {
             anyhow::bail!("{ip} is {why}");
         }
         anyhow::ensure!(!http || local, "http to {ip}, which isn't this machine");
@@ -268,6 +360,23 @@ fn is_loopback(ip: IpAddr) -> bool {
         IpAddr::V6(v6) => {
             v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
         }
+    }
+}
+
+/// Whether `ip` is on a private network a listed host may be on: 10/8, 172.16/12, 192.168/16, fc00::/7
+/// (and those IPv4 ones written as IPv6), less the cloud metadata service's address in them (AWS's
+/// fd00:ec2::254). Link-local, loopback, CGNAT and the rest are no listed host's either.
+fn private_network(ip: IpAddr) -> bool {
+    let v4 = |ip: Ipv4Addr| matches!(ip.octets(), [10, ..] | [192, 168, ..] | [172, 16..=31, ..]);
+    match ip {
+        IpAddr::V4(ip) => v4(ip),
+        IpAddr::V6(ip) => match ip.to_ipv4_mapped() {
+            Some(m) => v4(m),
+            None => {
+                ip.segments()[0] & 0xfe00 == 0xfc00
+                    && ip != Ipv6Addr::new(0xfd00, 0xec2, 0, 0, 0, 0, 0, 0x254)
+            }
+        },
     }
 }
 
