@@ -2028,6 +2028,9 @@ impl Store {
         }
         let ns = scope.namespace();
         let vis = self.visibility(scope, MAIN).await?;
+        // The read of the ledger main's state is cached under, taken now: replaced while the tables below are read,
+        // it is gone from the cache by the time it is wanted.
+        let vis_rows = self.main_state_ledger_rows(&ns, &vis);
         crate::phases::mark("proposals main state");
         let (_, (_, episodes, _, _, _, retractions, retention, _), _) =
             self.vis_tables(&ns).await?;
@@ -2049,9 +2052,9 @@ impl Store {
         let built;
         let ledger = match sorted(ledger.heads(MAIN)) == vis.heads() {
             true => ledger,
-            false => match self.main_state_ledger_rows(&ns, &vis) {
+            false => match &vis_rows {
                 Some(rows) => {
-                    built = self.ledger_at(&ns, &rows).await;
+                    built = self.ledger_at(&ns, rows).await;
                     &built
                 }
                 None => ledger,
