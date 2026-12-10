@@ -1345,7 +1345,9 @@ impl Passed {
         }
         // An earlier pass's picks still being made are waited for (or made), not made again beside them: views and
         // appends come faster than every answer is picked on a busy log, and each pass made its own.
-        let base = self.base.lock().unwrap().clone().map(|b| {
+        // Taken out first: the lock is never held while an earlier pass's picks are made (a grow reads it in the turn).
+        let base = self.base.lock().unwrap().clone();
+        let base = base.map(|b| {
             let before = match b.before {
                 Before::Made(p) => p,
                 Before::Making(earlier) => earlier.picks(chunks),
@@ -1376,7 +1378,8 @@ impl Passed {
     /// the start, its picks not made yet), itself while another read holds it, to make them or wait for them: one
     /// nobody holds is taken whole ([`passed`]), and its picks are made from the start once.
     fn base_for_next(self: &Arc<Self>) -> Option<Base> {
-        if let Some(b) = self.base.lock().unwrap().clone() {
+        let base = self.base.lock().unwrap().clone();
+        if let Some(b) = base {
             // The pass it waits for made its picks since: those, not the pass.
             let before = match b.before {
                 Before::Making(earlier) => match earlier.picks.get() {
