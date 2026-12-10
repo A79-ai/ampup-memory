@@ -3196,10 +3196,71 @@ async fn a_repo_skill_reaches_only_its_readers_and_only_admins_review_it() {
     let (status, body) = post(&s, "/skills/review?org=acme", &alice, &retire).await;
     assert_eq!(status, 400, "{body}");
     assert!(body.to_string().contains("name one by its key"), "{body}");
+    // Bob's client loads the copy (read twice: the second is served what the first read), and once it is retired
+    // it is gone from his client at once, with the version his client says it holds.
+    let copy_of = |b: &Value| {
+        b["skills"]
+            .as_array()
+            .and_then(|a| {
+                a.iter()
+                    .find(|k| k["key"] == "imported-skills/ship-release")
+            })
+            .cloned()
+    };
+    let mut held = json!({});
+    for _ in 0..2 {
+        let (status, body) = post(
+            &s,
+            "/skills/review?org=acme",
+            &bob,
+            &json!({"op": "imported"}),
+        )
+        .await;
+        assert_eq!(status, 200, "{body}");
+        let copy = copy_of(&body).unwrap_or_else(|| panic!("{body}"));
+        assert!(
+            copy["skill_md"]
+                .as_str()
+                .is_some_and(|t| t.contains("The team's way")),
+            "{body}"
+        );
+        held = body["skills"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|k| {
+                (
+                    k["name"].as_str().unwrap().to_string(),
+                    k["episode_id"].clone(),
+                )
+            })
+            .collect::<serde_json::Map<_, _>>()
+            .into();
+    }
+    let (status, body) = post(
+        &s,
+        "/skills/review?org=acme",
+        &bob,
+        &json!({"op": "imported", "held": held}),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body, json!({"unchanged": true}), "{body}");
     let retire = json!({"op": "retire_copy", "skill": "repo-skills/acme/app/.claude/skills/ship-release/SKILL.md"});
     let (status, body) = post(&s, "/skills/review?org=acme", &alice, &retire).await;
     assert_eq!(status, 200, "{body}");
     assert_eq!(body["retired"], "imported-skills/ship-release", "{body}");
+    for args in [
+        json!({"op": "imported"}),
+        json!({"op": "imported", "held": held}),
+    ] {
+        let (status, body) = post(&s, "/skills/review?org=acme", &bob, &args).await;
+        assert_eq!(status, 200, "{body}");
+        assert!(
+            body["skills"].is_array() && copy_of(&body).is_none(),
+            "a retired copy is still loaded: {body}"
+        );
+    }
     let (status, body) = post(
         &s,
         "/skills/review?org=acme",

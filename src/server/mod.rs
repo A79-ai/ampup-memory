@@ -10101,10 +10101,14 @@ async fn handle(
             },
             scope.org_name().unwrap_or("-"),
         );
+        // What a Claude Code session's start reads (`imported`) needs neither who reviews nor what is learned: the
+        // directory isn't copied for it.
+        let light = args["op"] == "imported";
         // A review asks the learning model and writes a proposal: the memory's admins ask for one.
         let may_review = superuser
             || state.fixed()
             || (via.key.is_none()
+                && !light
                 && match scope.org_name() {
                     Some(org) => Box::pin(crate::people::directory::Directory::load(&store))
                         .await
@@ -10112,7 +10116,8 @@ async fn handle(
                     None => false,
                 });
         // What happened after a skill was loaded is read where the scope learns advice from its sessions.
-        let learns = crate::advice_loop::judging()
+        let learns = !light
+            && crate::advice_loop::judging()
             && ((state.fixed() && scope == state.scope)
                 || Box::pin(crate::people::directory::Directory::load(&store))
                     .await
@@ -11102,8 +11107,20 @@ async fn skill_review_op(
         }
         // The imported skills the caller may read, each as an agent loads it: what the client writes where Claude Code
         // loads skills from, at a session's start.
+        // `held` (the client's, each name with the version it wrote): where it is exactly what the caller reads now,
+        // `{unchanged: true}` and no text. It is only ever compared with the caller's own list, never used to pick
+        // what is read.
         "imported" => {
             let skills = rs::imported(session, store, who).await?;
+            if let Some(held) = args["held"].as_object() {
+                let same = held.len() == skills.len()
+                    && skills
+                        .iter()
+                        .all(|s| held.get(&s.name).and_then(Value::as_str) == Some(&s.episode_id));
+                if same {
+                    return Ok(json!({"unchanged": true}));
+                }
+            }
             Ok(json!({"skills": skills.iter().map(|s| json!({
                 "name": s.name, "key": s.key, "episode_id": s.episode_id, "at": s.at,
                 "skill_md": rs::as_loaded(s),
