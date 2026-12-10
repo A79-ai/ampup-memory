@@ -48,6 +48,7 @@ pub mod recent_readers;
 pub mod resident;
 pub mod shared_str;
 pub use coded::{Text, text, text_of};
+pub mod otel_calls;
 pub mod retention;
 pub mod retry;
 pub mod reuse;
@@ -9687,6 +9688,7 @@ impl Store {
             QA_LOG,
             FEEDBACK,
             scripts::SCRIPTS,
+            otel_calls::OTEL_CALLS,
             governance::TABLE,
         ]
         .map(|name| (ns.as_str(), name));

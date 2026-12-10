@@ -2345,6 +2345,34 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
     for t in ["xqscriptmixed", "xqscriptbobkeeps", "xqscriptcarols"] {
         assert!(!in_files(t).is_empty(), "{t} never stored");
     }
+    // A traced call's numbers (`memstore::otel_calls`) go with the episode they cite, as its words do.
+    let call = |id: &str, episode: &String| memstore::otel_calls::CallRow {
+        call_id: id.to_string(),
+        episode: episode.to_string(),
+        service: "shop-bot".into(),
+        conversation: "c1".into(),
+        kind: "model".into(),
+        name: "mock".into(),
+        input_tokens: 10,
+        output_tokens: 5,
+        cost: 0.001,
+        started_at: memstore::now_micros(),
+        duration_ms: 20,
+        error: false,
+    };
+    store
+        .write_otel_calls(
+            &acme,
+            &[
+                call("xqcallcarols", &carol_org),
+                call("xqcallbobkeeps", &bob_org),
+            ],
+        )
+        .await
+        .unwrap();
+    for t in ["xqcallcarols", "xqcallbobkeeps"] {
+        assert!(!in_files(t).is_empty(), "{t} never stored");
+    }
     // The server's pass that writes the fact of each note without one (`note_facts::backfill`, every second here)
     // has gone over acme since she forgot: the notes whose fact she forgot are among those it finds without one, and
     // their facts, what she forgot, are not written again (the facts she is forgotten with below count none).
@@ -2600,6 +2628,7 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
         "xqcarolconvo",
         "xqscriptmixed",
         "xqscriptcarols",
+        "xqcallcarols",
     ]) {
         assert!(
             in_files(t).is_empty(),
@@ -2624,7 +2653,7 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
     for t in acme_tags
         .iter()
         .chain(&globex_tags)
-        .chain(&["xqscriptbobkeeps"])
+        .chain(&["xqscriptbobkeeps", "xqcallbobkeeps"])
     {
         assert!(!in_files(t).is_empty(), "{t} lost by forgetting carol");
     }
