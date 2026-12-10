@@ -543,9 +543,13 @@ const HOOKED_MCP_ARGS: [&str; 3] = ["mcp", "--hooks", "sessions"];
 
 /// [`mcp_url`] for an agent whose hooks open and close its sessions: `hooks=sessions`, as [`HOOKED_MCP_ARGS`].
 fn hooked_mcp_url(url: Option<&str>, org: Option<&str>) -> Result<String> {
-    let u = mcp_url(url, org)?;
+    Ok(with_hooks(&mcp_url(url, org)?))
+}
+
+/// MCP endpoint `u` with `hooks=sessions` ([`hooked_mcp_url`]).
+fn with_hooks(u: &str) -> String {
     let sep = if u.contains('?') { '&' } else { '?' };
-    Ok(format!("{u}{sep}hooks=sessions"))
+    format!("{u}{sep}hooks=sessions")
 }
 
 /// How the agent reaches the memory's MCP server.
@@ -786,9 +790,10 @@ pub fn apply_with(
             }
         }
         Harness::Cline => {
+            // Whether its hooks run the session is `cline`'s to say: a hook file of the user's own is left as it is.
             let mcp = match signed_in {
                 true => McpEntry::Stdio,
-                false => McpEntry::Url(hooked_mcp_url(url, org)?, token.clone()),
+                false => McpEntry::Url(mcp_url(url, org)?, token.clone()),
             };
             for (path, changed, what) in cline(&home, url, org, mcp, remove, dry)? {
                 done(path, changed, &what);
@@ -2137,6 +2142,9 @@ fn cline(
 ) -> Result<Vec<(PathBuf, bool, String)>> {
     let dir = home.join("Documents/Cline/Hooks");
     let mut out = vec![];
+    // Whether our TaskStart hook opens each task's session: not where the user's own TaskStart file is left in
+    // place, and then the MCP entry leaves the agent to open and end its sessions itself.
+    let mut started = false;
     for (name, ours) in CLINE_EVENTS {
         let path = dir.join(name);
         let theirs = std::fs::read_to_string(&path)
@@ -2157,6 +2165,7 @@ fn cline(
             out.push((path, gone, "hook removed".into()));
             continue;
         }
+        started |= name == "TaskStart";
         let script = format!(
             "#!/bin/sh\n{CLINE_MARK} ({} hooks install --harness cline): replaced by the next install, removed by\n\
              # `hooks uninstall --harness cline`.\n{}\n",
@@ -2182,17 +2191,29 @@ fn cline(
     });
     let (entry, secret) = match (mcp, remove) {
         (_, true) => (None, false),
-        (McpEntry::Stdio, false) => (
-            Some(json!({"type": "stdio", "command": exe(), "args": HOOKED_MCP_ARGS})),
-            false,
-        ),
-        (McpEntry::Url(u, token), false) => (
-            Some(with_bearer(
-                json!({"type": "streamableHttp", "url": u}),
-                token.as_deref(),
-            )),
-            token.is_some(),
-        ),
+        (McpEntry::Stdio, false) => {
+            let args = match started {
+                true => HOOKED_MCP_ARGS.to_vec(),
+                false => vec!["mcp"],
+            };
+            (
+                Some(json!({"type": "stdio", "command": exe(), "args": args})),
+                false,
+            )
+        }
+        (McpEntry::Url(u, token), false) => {
+            let url = match started {
+                true => with_hooks(&u),
+                false => u,
+            };
+            (
+                Some(with_bearer(
+                    json!({"type": "streamableHttp", "url": url}),
+                    token.as_deref(),
+                )),
+                token.is_some(),
+            )
+        }
     };
     let verb = if remove { "removed" } else { "added" };
     let changed = set_server(&path, "mcpServers", entry, dry, secret)?;

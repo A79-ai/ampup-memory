@@ -200,17 +200,16 @@ async fn hook_call(port: u16, name: &str, arguments: Value) -> Value {
         .unwrap()
 }
 
-/// Codex's MCP server, as `ampup-memory hooks install --harness codex [--url <server>]` wrote it.
-fn codex_install(dir: &std::path::Path, url: Option<&str>) -> toml_edit::Table {
-    let home = home_of(dir);
+/// `ampup-memory hooks install --harness <harness> [--url <server>]`, into `dir`'s home.
+fn hooks_install(dir: &std::path::Path, harness: &str, url: Option<&str>) {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_ampup-memory"));
-    for (k, _) in std::env::vars()
-        .filter(|(k, _)| k.starts_with("AMPUP_MEMORY_") || k.starts_with("MEMSTORE_"))
-    {
+    for (k, _) in std::env::vars().filter(|(k, _)| {
+        k.starts_with("AMPUP_MEMORY_") || k.starts_with("MEMSTORE_") || k.starts_with("CLINE_")
+    }) {
         cmd.env_remove(k);
     }
-    cmd.args(["hooks", "install", "--harness", "codex"])
-        .env("HOME", &home);
+    cmd.args(["hooks", "install", "--harness", harness])
+        .env("HOME", home_of(dir));
     if let Some(u) = url {
         cmd.args(["--url", u]);
     }
@@ -220,6 +219,12 @@ fn codex_install(dir: &std::path::Path, url: Option<&str>) -> toml_edit::Table {
         "hooks install: {}",
         String::from_utf8_lossy(&out.stderr)
     );
+}
+
+/// Codex's MCP server, as `ampup-memory hooks install --harness codex [--url <server>]` wrote it.
+fn codex_install(dir: &std::path::Path, url: Option<&str>) -> toml_edit::Table {
+    hooks_install(dir, "codex", url);
+    let home = home_of(dir);
     let config: toml_edit::DocumentMut = std::fs::read_to_string(home.join(".codex/config.toml"))
         .unwrap()
         .parse()
@@ -281,6 +286,21 @@ async fn hooks_install_marks_the_agent_hooked() {
         .map(|t| t["name"].as_str().unwrap().to_string())
         .collect();
     offered(url, &tools);
+
+    // Cline runs one file a hook: where the user's own TaskStart is kept, ours never opens its sessions, so its
+    // agent is still offered start_session and end_session.
+    let hooks = home_of(&store).join("Documents/Cline/Hooks");
+    std::fs::create_dir_all(&hooks).unwrap();
+    std::fs::write(hooks.join("TaskStart"), "#!/bin/sh\necho mine\n").unwrap();
+    hooks_install(&store, "cline", None);
+    let path = ".cline/data/settings/cline_mcp_settings.json";
+    let text = std::fs::read_to_string(home_of(&store).join(path)).unwrap();
+    let settings: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(
+        settings["mcpServers"]["ampup-memory"]["args"],
+        json!(["mcp"]),
+        "{settings}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
