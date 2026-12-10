@@ -8,8 +8,8 @@
 [![PyPI](https://img.shields.io/pypi/v/ampup-memory?label=PyPI%20ampup-memory&color=brightgreen)](https://pypi.org/project/ampup-memory/)
 [![npm](https://img.shields.io/npm/v/ampup-memory?label=npm%20ampup-memory&color=brightgreen)](https://www.npmjs.com/package/ampup-memory)
 
-The memory for agents that gets better with use: it learns advice from the runs that went well and serves it
-before the next one.
+The memory for agents that gets better with use: it learns advice from successful runs and serves it before
+the next one.
 
 **[Docs](https://docs.ampup.ai/ampup-memory/overview)** · **[Website](https://www.ampup.ai/ampup-memory)** ·
 [Quickstart](https://docs.ampup.ai/ampup-memory/quickstart) · [Benchmarks](benchmarks/README.md)
@@ -42,17 +42,17 @@ flowchart LR
     task([Agent starts a task]) -->|get_advice| advice[Advice for this kind of task]
     advice --> work[Agent does the work]
     work -->|"end_session: transcript, outcome"| judged{Judged or rewarded}
-    judged -->|"runs that went well"| learned[Learned advice]
+    judged -->|"successful runs"| learned[Learned advice]
     learned --> advice
     sources[(Docs, chats, PRs, issues)] -->|extracted| facts[Facts that cite their source]
     facts -->|search_memory| work
 ```
 
 - **Advice learned from outcomes.** Before each task, the agent asks for advice and gets one skill for that kind of
-  task. Advice is learned from earlier runs that were rewarded. Until there are some, it's a procedure compiled from
-  your documents.
+  task. Advice is learned from successful past runs. Before you have run history, it compiles a procedure from your
+  docs.
 - **Facts with sources and permissions.** Notes, documents and conversations become searchable passages and facts.
-  Every fact quotes its source, and only people who can read all of its sources can see it.
+  Every fact cites its source and enforces source-level read permissions.
 - **Storage you own.** Everything is kept as Apache Iceberg tables, in a catalog and bucket you run, or on your
   laptop with `serve --local`.
 
@@ -60,7 +60,7 @@ flowchart LR
 
 |  | `CLAUDE.md` and rules files | RAG over your docs | Fact memory (Mem0, Zep) | AmpUp Memory |
 |---|---|---|---|---|
-| Gets better from how runs went | Only when you edit it | No | Not its focus | Learns advice from rewarded runs |
+| Learns from prior outcomes | Only when you edit it | No | Not its focus | Learns advice from rewarded runs |
 | Answers cite their source | No | The passages found | Varies | Every fact quotes its source |
 | Who can read what | Anyone with the repo | Per index | Per user or app | Per fact: only people who can read all its sources |
 | Where it lives | Your repo | Your vector store | Their cloud, or self-hosted | Iceberg tables in your bucket, or your laptop |
@@ -101,20 +101,17 @@ ampup-memory studio                    # opens http://127.0.0.1:8080/studio/
 **The UI is the Studio, at <http://127.0.0.1:8080/studio/>.** The local server serves it, so there's nothing else to
 install or sign in to.
 
-What to look at:
+`index --open` opens **Memory Replay**: the lookups your sessions repeated, the tokens that wasted, and advice drawn
+from your corrections.
 
-- **Memory Replay**, the page `index --open` opens: what your sessions kept going back for (the same files, lookups
-  and errors) and what that cost in tokens, the connectors your agents read most, the fact tables that would fit
-  them, and advice drawn from your own corrections.
-- **Facts** in the Studio: what the memory now knows from your sessions, grouped by the tool, service, bug or decision
-  each fact is about.
-- **Search**, its **Look up** tab: ask about your own code or decisions. You get the facts an agent would get, each
-  linked to the session it came from.
-- **Traces**: every session it read, newest first, with the advice each one was given.
-- **Skills**: the `.claude/skills` of the repositories your sessions ran in, and how often each is used.
+In the Studio:
+
+- **Facts**: what the memory learned from your sessions, grouped by what each fact is about.
+- **Search → Look up**: ask about your code or decisions and get the facts an agent would, each linked to its session.
+- **Traces**: every session, with the advice it was given.
 
 Search works as soon as the sessions are in. Facts are extracted in the background: the first appear within minutes,
-and a full month of sessions takes longer. **Advice** comes last, as the memory learns from how sessions went.
+and a full month of sessions takes longer. **Advice** comes last, as the memory learns from prior outcomes.
 
 The memory is stored on your machine, in `~/.ampup-memory`. Secret-looking strings are redacted before a session is
 sent to it, and its model calls go through your own Claude Code.
