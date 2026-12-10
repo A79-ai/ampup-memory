@@ -7061,12 +7061,18 @@ fn by_requests(graded: &[(usize, usize, bool)]) -> Option<bool> {
 /// Each situation's evidence from the scope's judged sessions: each person's latest judged session with it
 /// only, so no one person's sessions make a tally.
 pub async fn evidence(store: &Store, scope: &Scope) -> Result<BTreeMap<String, Tally>> {
+    Ok(evidence_of(&list(store, scope).await?))
+}
+
+/// [`evidence`] from sessions already listed ([`list`], newest first): for a caller that reads the list itself, so
+/// the log is read once, not once for each (each read waits its turn behind the scope's other reads).
+pub fn evidence_of(log: &[Arc<Logged>]) -> BTreeMap<String, Tally> {
     let mut out: BTreeMap<String, Tally> = BTreeMap::new();
     let mut counted: std::collections::BTreeSet<(String, String)> = Default::default();
     // Newest first.
-    for l in list(store, scope).await? {
+    for l in log {
         // An eval's test session is no evidence of what a note does, held out ([`teaches`]); any other session is.
-        let Some(s) = l.session.as_ref().filter(|_| teaches(&l)) else {
+        let Some(s) = l.session.as_ref().filter(|_| teaches(l)) else {
             continue;
         };
         let Some(v) = s
@@ -7081,7 +7087,7 @@ pub async fn evidence(store: &Store, scope: &Scope) -> Result<BTreeMap<String, T
             continue;
         }
         let outcome = v["outcome"].as_str().unwrap_or("unclear");
-        let checked = checked_outcome(&l);
+        let checked = checked_outcome(l);
         let first = |k: &String, counted: &mut std::collections::BTreeSet<(String, String)>| {
             counted.insert((k.clone(), l.asker.clone()))
         };
@@ -7126,7 +7132,7 @@ pub async fn evidence(store: &Store, scope: &Scope) -> Result<BTreeMap<String, T
             }
         }
     }
-    Ok(out)
+    out
 }
 
 #[cfg(test)]
