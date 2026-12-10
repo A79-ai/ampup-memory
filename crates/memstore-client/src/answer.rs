@@ -890,8 +890,8 @@ pub(super) async fn away(input: &Value, harness: Harness) -> Option<String> {
         log(line);
         return None;
     }
-    // Looked again last: the person may have typed while the memory was asked.
-    if moved_on(input) {
+    // Looked again last: the person may have typed while the memory was asked, or closed the session.
+    if moved_on(input) || marker("over", session_of(input)).is_some_and(|m| m.exists()) {
         return None;
     }
     if let Some(m) = marker("awayturn", session_of(input)) {
@@ -988,6 +988,8 @@ pub(super) fn after_prompt(input: &Value, prompt: &str, harness: Harness) {
     if !rejects(prompt) {
         return;
     }
+    // Going ahead while the person was away is judged on its own: its overrides turn it off, not `on`.
+    let away = id.trim().starts_with("away:");
     let demote = with_log(|l| {
         for v in l.iter_mut().rev() {
             if v["id"] == id.trim() && v["applied"] == true {
@@ -998,13 +1000,27 @@ pub(super) fn after_prompt(input: &Value, prompt: &str, harness: Harness) {
         let recent: Vec<&Value> = l
             .iter()
             .rev()
-            .filter(|v| v["applied"] == true)
+            .filter(|v| v["applied"] == true && (v["kind"] == "away") == away)
             .take(OVERRIDE_WINDOW)
             .collect();
         let overridden = recent.iter().filter(|v| v["overridden"] == true).count();
         (overridden >= OVERRIDES_TO_SHADOW, true)
     })
     .unwrap_or(false);
+    if away {
+        let d = dir();
+        if demote && away_from().0.is_some() && write_private(&d, &d.join("away"), "off").is_ok() {
+            let _ = write_private(
+                &d,
+                &d.join("demoted"),
+                &format!(
+                    "AmpUp Memory stopped going ahead while you're away: you said no to {OVERRIDES_TO_SHADOW} of the \
+                     last times it did. `/ampup-memory:autoanswer away <minutes>` turns it back on."
+                ),
+            );
+        }
+        return;
+    }
     if demote && mode() == Mode::On && save_mode(Mode::Shadow).is_ok() {
         let d = dir();
         let _ = write_private(
@@ -1114,8 +1130,13 @@ fn own_answers(
             continue;
         }
         let Some(said) = typed(e) else {
-            // A meta line (a Stop hook kept the turn going): the question it followed was answered by no one typing.
-            if e["isMeta"] == true {
+            // A meta line (a Stop hook kept the turn going) or a task's notification (a background hook woke Claude:
+            // [`away`]): the question it followed was answered by no one typing.
+            if e["isMeta"] == true
+                || result_text(&e["message"]["content"])
+                    .trim_start()
+                    .starts_with("<task-notification")
+            {
                 last_text = None;
             }
             continue;
@@ -1311,6 +1332,7 @@ pub async fn cli(arg: Option<&str>, minutes: Option<&str>) -> Result<()> {
         };
         let d = dir();
         write_private(&d, &d.join("away"), &saved)?;
+        let _ = std::fs::remove_file(d.join("demoted"));
     } else if let Some(a) = arg
         .map(str::trim)
         .filter(|a| !a.is_empty() && *a != "status")
