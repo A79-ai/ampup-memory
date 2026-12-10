@@ -2884,6 +2884,137 @@ async fn cross_scope_reads(
         }
         checked += 1;
     }
+    // A group of acme's own provider mapped to a1 makes its people a1's, lens included, for as long as the provider
+    // says so and the group is mapped: bob (a member, in no team) and gil (no member at all), only through acme's
+    // provider, only with the group, and only a1's lens.
+    let acme_idp = start_idp().await;
+    admin(
+        s,
+        json!({"op": "set_provider", "org": "acme", "provider": {"kind": "oidc", "issuer": acme_idp,
+               "client_ids": ["acme-cli"], "groups_claim": "groups"}}),
+    )
+    .await;
+    admin(
+        s,
+        json!({"op": "map_group", "org": "acme", "group": "eng", "team": "a1"}),
+    )
+    .await;
+    let grouped = |iss: &str, aud: &str, user: &str, groups: &[&str]| {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let mut header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::RS256);
+        header.kid = Some("k1".into());
+        jsonwebtoken::encode(
+            &header,
+            &json!({"iss": iss, "aud": aud, "sub": format!("sub-{user}"), "email": user, "groups": groups,
+                    "email_verified": true, "iat": now, "exp": now + 3600}),
+            &jsonwebtoken::EncodingKey::from_rsa_pem(include_bytes!("../fixtures/idp_key.pem"))
+                .unwrap(),
+        )
+        .unwrap()
+    };
+    let by_group = |user: &str| grouped(&acme_idp, "acme-cli", user, &["eng"]);
+    // The server's own provider, as a token of it names it.
+    let issuer = {
+        use base64::Engine;
+        let token = person("bob@acme.com");
+        let claims = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(token.split('.').nth(1).unwrap())
+            .unwrap();
+        serde_json::from_slice::<Value>(&claims).unwrap()["iss"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    for user in ["bob@acme.com", "gil@acme.com"] {
+        let t = Instant::now();
+        loop {
+            let (status, body) = search(by_group(user), "?org=acme").await;
+            if status == 200 && body.contains("xlensalpha1") {
+                assert!(
+                    !body.contains("xlensalpha2")
+                        && (user.starts_with("bob") || !body.contains("xlensbob")),
+                    "{user}, in a1 by a group, reading acme: {body}"
+                );
+                break;
+            }
+            assert!(
+                t.elapsed() < Duration::from_secs(20),
+                "{user} never read a1's lens by their group: {status} {body}"
+            );
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        let (status, body) = search(by_group(user), "?org=acme&team=a1").await;
+        assert!(
+            status == 200 && body.contains("xlensalpha1") && !body.contains("xlensalpha2"),
+            "{user}, in a1 by a group, reading a1: {status} {body}"
+        );
+        let (status, body) = search(by_group(user), "?org=acme&team=a2").await;
+        assert_eq!(status, 403, "{user}'s group opened a2: {body}");
+        checked += 3;
+    }
+    // Without the group, with another, or with the group in a token of the server's own provider: no lens, no a1.
+    for (bearer, what) in [
+        (
+            grouped(&acme_idp, "acme-cli", "bob@acme.com", &[]),
+            "no group",
+        ),
+        (
+            grouped(&acme_idp, "acme-cli", "bob@acme.com", &["ops"]),
+            "another group",
+        ),
+        (
+            grouped(&issuer, CLIENT_ID, "bob@acme.com", &["eng"]),
+            "the group said by the server's own provider",
+        ),
+    ] {
+        let (status, body) = search(bearer.clone(), "?org=acme").await;
+        assert!(
+            status == 200 && !body.contains("xlensalpha"),
+            "bob with {what}, reading acme: {status} {body}"
+        );
+        let (status, body) = search(bearer, "?org=acme&team=a1").await;
+        assert_eq!(status, 403, "bob with {what} opened a1: {body}");
+        checked += 2;
+    }
+    let (status, body) = search(
+        grouped(&acme_idp, "acme-cli", "gil@acme.com", &[]),
+        "?org=acme",
+    )
+    .await;
+    assert!(
+        status >= 400 && !body.contains("xlensalpha"),
+        "gil, no member and in no group, read acme: {status} {body}"
+    );
+    // Unmapped, the group gives nothing.
+    admin(
+        s,
+        json!({"op": "unmap_group", "org": "acme", "group": "eng", "team": "a1"}),
+    )
+    .await;
+    let t = Instant::now();
+    loop {
+        let (status, body) = search(by_group("bob@acme.com"), "?org=acme").await;
+        assert_eq!(status, 200, "bob reading acme: {body}");
+        if !body.contains("xlensalpha1") {
+            break;
+        }
+        assert!(
+            t.elapsed() < Duration::from_secs(20),
+            "bob still reads a1's lens by an unmapped group: {body}"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    let (status, body) = search(by_group("bob@acme.com"), "?org=acme&team=a1").await;
+    assert_eq!(status, 403, "bob opened a1 by an unmapped group: {body}");
+    let (status, body) = search(by_group("gil@acme.com"), "?org=acme").await;
+    assert!(
+        status >= 400 && !body.contains("xlensalpha"),
+        "gil read acme by an unmapped group: {status} {body}"
+    );
+    checked += 4;
     store
         .retract_fact_ids(&acme, "test", std::slice::from_ref(&a2_fact.fact_id))
         .await
@@ -2943,6 +3074,81 @@ async fn cross_scope_reads(
             .is_none_or(|t| t.lenses.is_none()),
         "a refused change set a1's lenses"
     );
+    // A team's lens facts are in its org: lenses are taken only for a team that reads its org, which a team with
+    // lenses keeps reading. a1 reads acme here; a2 does not once its reads are unset.
+    let none = lenses("sales", 7, &[]);
+    for (team, settings, want, what) in [
+        (
+            "a1",
+            lenses("sales", 7, &["calls"]),
+            200,
+            "lenses on a team that reads its org",
+        ),
+        (
+            "a1",
+            json!({"reads": []}),
+            400,
+            "its org taken from a team with lenses",
+        ),
+        (
+            "a1",
+            json!({"reads": ["team:acme/a2"]}),
+            400,
+            "another scope in place of its org",
+        ),
+        ("a1", none.clone(), 200, "its lenses emptied"),
+        ("a2", json!({"reads": []}), 200, "a2's reads unset"),
+        (
+            "a2",
+            lenses("sales", 7, &["calls"]),
+            400,
+            "lenses on a team that doesn't read its org",
+        ),
+        (
+            "a2",
+            json!({"reads": ["org:acme"], "lenses": lenses("sales", 7, &["calls"])["lenses"]}),
+            200,
+            "lenses with the org read, in one change",
+        ),
+        (
+            "a2",
+            json!({"reads": [], "lenses": none["lenses"]}),
+            200,
+            "both taken back in one change",
+        ),
+        (
+            "a2",
+            json!({"reads": ["org:acme"]}),
+            200,
+            "a2 reading its org again",
+        ),
+    ] {
+        let (status, body) = post(
+            &format!("{s}/admin"),
+            ADMIN_KEY,
+            &json!({"op": "set_settings", "org": "acme", "team": team, "settings": settings}),
+        )
+        .await;
+        assert_eq!(status, want, "{what}: {body}");
+        if want == 400 {
+            assert!(
+                body.contains("lenses"),
+                "{what}, refused for another reason: {body}"
+            );
+        }
+        checked += 1;
+    }
+    let dir = memstore::people::directory::Directory::fresh(store)
+        .await
+        .unwrap();
+    for team in ["a1", "a2"] {
+        let t = &dir.orgs["acme"].team_settings[team];
+        assert!(
+            t.lenses.as_ref().is_none_or(|l| l.lenses.is_empty())
+                && t.reads.as_deref() == Some(&["org:acme".to_string()][..]),
+            "{team}'s lenses and reads after the changes: {t:?}"
+        );
+    }
     // A caller's write never carries a lens's tag.
     let org_ep_id = before
         .episodes

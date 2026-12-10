@@ -5138,6 +5138,34 @@ fn plan_change(dir: &Directory, actor: &Actor, change: &Change) -> Result<Vec<Ev
                     }
                 }
             }
+            // A team's lens facts are in its org's scope: a session pinned to the team reads them only where the
+            // team also reads its org. Lenses a team could never read aren't taken, and a team with lenses keeps
+            // reading its org.
+            if let Some(t) = team
+                .as_deref()
+                .filter(|_| settings.lenses.is_some() || settings.reads.is_some())
+            {
+                let now = org.team_settings.get(t);
+                let lenses = settings
+                    .lenses
+                    .as_ref()
+                    .or(now.and_then(|s| s.lenses.as_ref()))
+                    .is_some_and(|l| !l.lenses.is_empty());
+                let org_scope = crate::Scope::org(org_name)?;
+                let reads_org = settings
+                    .reads
+                    .as_ref()
+                    .or(now.and_then(|s| s.reads.as_ref()))
+                    .is_some_and(|r| {
+                        r.iter()
+                            .any(|r| crate::Scope::parse(r.trim()).is_ok_and(|s| s == org_scope))
+                    });
+                if lenses && !reads_org {
+                    invalid!(
+                        "team {t} has lenses and wouldn't read org {org_name}: a lens's facts are in the org's memory, so the team reads none of them unless it also reads the org (settings: {{\"reads\": [\"org:{org_name}\"]}}, with the lenses or before them; to stop reading the org, set the team's lenses to an empty list first)"
+                    );
+                }
+            }
             for m in [
                 &settings.extract_model,
                 &settings.compile_model,
