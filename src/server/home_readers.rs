@@ -1082,9 +1082,15 @@ pub(super) fn start_keep_warm(state: &Arc<State>, scope: &Scope) {
 /// ([`reader_of`], as the warm-up reads them), each as the warm-up would ask as them. Those it no longer lists are let
 /// go ([`home::unlisted`]). Ends once the file lists no one and no one is watched; the next ask starts it again.
 /// Logs how many when that changes, never who.
+///
+/// Between its looks it looks every [`LOSS_LOOK`] whether memory lost something ([`crate::losses_told`]): every
+/// answer kept for the scope before it is gone then, and the readers' other reads are made again at once
+/// ([`after_loss`]), not at their next visit. A loss told while they are made again starts them over.
 async fn keep_warm(state: Arc<State>, scope: Scope) {
     let ns = scope.namespace();
     let mut said = None;
+    // A loss told before the loop began is the warm-up's: it primes past it.
+    let mut told = crate::losses_told(&ns);
     loop {
         match list_readers(&state, &scope).await {
             Ok(n) => {
@@ -1099,8 +1105,154 @@ async fn keep_warm(state: Arc<State>, scope: Scope) {
             }
             Err(e) => eprintln!("home readers of {scope} not read to keep them watched: {e:#}"),
         }
-        tokio::time::sleep(keep_warm_every()).await;
+        let next = Instant::now() + keep_warm_every();
+        while crate::losses_told(&ns) == told {
+            let left = next.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            tokio::time::sleep(left.min(LOSS_LOOK)).await;
+        }
+        while crate::losses_told(&ns) != told {
+            told = crate::losses_told(&ns);
+            after_loss(&state, &scope, told).await;
+        }
     }
+}
+
+/// How often [`keep_warm`] looks whether memory lost something between its looks at the readers' file.
+const LOSS_LOOK: Duration = Duration::from_secs(5);
+
+/// Memory lost something: [`crate::losses_told`] of `scope` moved to `told` (a forget, a delete, a narrowed ACL, a
+/// release, ... made here, or one a build of main's state found). Every answer kept for its readers before it is gone
+/// (never answered past a loss: [`crate::kept_answers`]), and each reader's next visit would work theirs out. Their
+/// Home is worked out ahead by its own loop ([`home::listed`]); this makes their other reads again now, as the
+/// warm-up does after a start ([`prime_readers`]) and from the same file ([`remake`]), under
+/// [`crate::kept_answers::ahead`] as the loop that makes watched readers' reads again ([`reads_ahead`]): each worked
+/// out at main's state as it is then, never carried from before the loss. Stops at the next loss told, which starts it
+/// over. Logs how many and how long, never who.
+async fn after_loss(state: &Arc<State>, scope: &Scope, told: u64) {
+    let ns = scope.namespace();
+    let t = Instant::now();
+    let lost_again = || crate::losses_told(&ns) != told;
+    match crate::kept_answers::ahead(remake(state, scope, &lost_again)).await {
+        Ok(r) => eprintln!(
+            "after a loss: made {} of {} reads of {} readers of {scope} again in {} ms{}",
+            r.made,
+            r.asked,
+            r.readers,
+            t.elapsed().as_millis(),
+            match r.stopped {
+                Some(why) => format!(" ({why})"),
+                None => String::new(),
+            }
+        ),
+        Err(e) => eprintln!("after a loss: {scope}'s readers' reads not made again: {e:#}"),
+    }
+}
+
+/// What a round of [`remake`] did.
+#[derive(Default)]
+struct Remade {
+    readers: usize,
+    asked: usize,
+    made: usize,
+    /// Why it stopped before the end, if it did.
+    stopped: Option<&'static str>,
+}
+
+/// One round of [`after_loss`]: the reads of every reader `scope`'s file lists who still reads it as they did
+/// ([`reader_of`], with the directory as it is now), as the warm-up makes them: the newest visitor first, every
+/// reader's Home's week, review counts and first reads ([`beside_home`]), then the listings of a type's entities, then
+/// the reads of the whole answer log, at most [`WHOLE_LOG_PRIMES`] of them. One reader's reads at a time across the
+/// server ([`AHEAD_TURN`]), each behind the reads someone waits on, with one heavy background job at a time
+/// ([`crate::priority::heavy_turn`]), and not while memory is short ([`crate::running::shed`]): their next visits work
+/// them out. Stops once `stop` says so.
+async fn remake(
+    state: &Arc<State>,
+    scope: &Scope,
+    stop: &(dyn Fn() -> bool + Sync),
+) -> Result<Remade> {
+    let store = state.store.read().unwrap().clone();
+    let mut written = store.recent_readers_held(scope).await?;
+    written.sort_by_key(|r| std::cmp::Reverse(r.seen));
+    sync_closures(state).await?;
+    let dir = match state.fixed() {
+        true => None,
+        false => Some(crate::people::directory::Directory::behind(&store).await?),
+    };
+    let mut once = HashSet::new();
+    let readers: Vec<Split> = written
+        .iter()
+        .filter_map(|r| {
+            let (who, via) = reader_of(state, dir.as_ref(), scope, r)?;
+            if !once.insert(format!(
+                "{}\n{via:?}",
+                crate::kept_answers::reader_key(&who)
+            )) {
+                return None;
+            }
+            let reads: Vec<Value> = r
+                .reads
+                .iter()
+                .filter_map(replayable)
+                .take(crate::recent_readers::MAX_READS)
+                .collect();
+            let (whole, reads): (Vec<Value>, Vec<Value>) = reads.into_iter().partition(whole_log);
+            let (last, first) = reads.into_iter().partition(type_listing);
+            Some((who, via, first, last, whole))
+        })
+        .collect();
+    let mut r = Remade {
+        readers: readers.len(),
+        ..Default::default()
+    };
+    let mut whole_made = 0;
+    for pass in 0..3 {
+        for (who, via, first, last, whole) in &readers {
+            let reads = [first, last, whole][pass];
+            if pass > 0 && reads.is_empty() {
+                continue;
+            }
+            if pass == 2 && whole_made >= WHOLE_LOG_PRIMES {
+                break;
+            }
+            if stop() {
+                r.stopped = Some("memory lost something again: made again from the start");
+                return Ok(r);
+            }
+            if crate::running::shed("reads_ahead") {
+                r.stopped = Some("memory is short: their next visits work them out");
+                return Ok(r);
+            }
+            let _heavy = crate::priority::heavy_turn().await;
+            let Ok(_turn) = AHEAD_TURN.acquire().await else {
+                return Ok(r);
+            };
+            crate::priority::pause_for_reads().await;
+            // No one written down reads as a superuser.
+            let every_session = every_session(&store, scope, who, via, false).await;
+            let reader = crate::browse::Reader { who, every_session };
+            r.asked += reads.len();
+            let made = match pass {
+                0 => beside_home(state, &store, scope, reader, via, reads, true)
+                    .await
+                    .map(|(_, n)| n),
+                _ => replay_reads(state, &store, scope, reader, via, reads).await,
+            };
+            match made {
+                Ok(n) => {
+                    r.made += n;
+                    crate::metrics::READS_MADE_AFTER_LOSS.inc_by(n as u64);
+                    if pass == 2 {
+                        whole_made += n;
+                    }
+                }
+                Err(e) => eprintln!("after a loss: a reader of {scope} not made again: {e:#}"),
+            }
+        }
+    }
+    Ok(r)
 }
 
 /// One look of [`keep_warm`]: how many readers the file lists who still read `scope` as they did.

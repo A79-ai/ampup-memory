@@ -678,6 +678,7 @@ pub async fn serve_with(
     metrics.register(Box::new(crate::metrics::VIS_BUILDS.clone()));
     metrics.register(Box::new(crate::metrics::PROPOSAL_READS.clone()));
     metrics.register(Box::new(crate::metrics::KEPT_ANSWERS_SERVED.clone()));
+    metrics.register(Box::new(crate::metrics::READS_MADE_AFTER_LOSS.clone()));
     metrics.register(Box::new(crate::metrics::PROPOSAL_READ_DIVERGENCE.clone()));
     metrics.register(Box::new(crate::metrics::MAIN_VISIBLE_SECONDS.clone()));
     metrics.register(Box::new(
