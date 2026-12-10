@@ -348,6 +348,8 @@ const NEEDS: Partial<Record<Section, keyof Resolved>> = {
   ask: "agent",
   learned: "lessons",
   "repo-skills": "repoSkills",
+  about: "about",
+  context: "context",
   "skill-proposals": "repoSkills",
   // A local server's own caller's, on its local port (never a keyed port's, nor a console's).
   held: "held",
@@ -811,7 +813,6 @@ export function MemoryStudio({
           (i.id !== "goals" || goals) &&
           (i.id !== "handover" || handover) &&
           (i.id !== "import" || learns) &&
-          (i.id !== "about" || transport.capabilities.about === true) &&
           (!ADMIN.includes(i.id) || admin) &&
           (!NEEDS[i.id] || can[NEEDS[i.id]!]),
       ),

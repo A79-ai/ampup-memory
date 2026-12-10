@@ -8597,6 +8597,9 @@ async fn handle(
         // - `lessons`: what the memory learned (`/lessons`): whoever reads the org;
         // - `advice_everyone`: every person's own advice at once (`advice_usage` with `"person": "*"`): the
         //   platform's operator, or a super admin, signed in as themselves, who read all of the org's memory.
+        // - `about`: the caller's own About you (`/about`): a person signed in as themselves, in the org;
+        // - `context`: the org's and its teams' context (`/browse` `context`): whoever reads the org.
+        // A server before these says neither, so a host hides those pages there.
         // `/admin` itself is refused to every key (a directory key manages its org's members only), to a provisioner
         // and on a server that identifies no one.
         let org = scope.as_ref().ok().and_then(|s| s.org_name());
@@ -8615,6 +8618,8 @@ async fn handle(
                         "review": manages && member,
                         "lessons": reads && member,
                         "advice_everyone": reads_all && reads,
+                        "about": themselves(&state, &via) && member,
+                        "context": reads && member,
                     });
                     (o.clone(), can)
                 })
