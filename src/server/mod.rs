@@ -6712,8 +6712,20 @@ async fn ingest_traces(
         let store = state.store.read().unwrap().clone();
         store.directory().await?.dir.redacts_pii(scope)
     };
-    let mut built =
-        crate::otel::build(raw, meta, namespace, pii).map_err(|e| BadRequest(format!("{e:#}")))?;
+    let bad = |e: anyhow::Error| BadRequest(format!("{e:#}"));
+    let decoded = crate::otel::decode(raw, meta, pii).map_err(bad)?;
+    // A trace whose conversation this key sent before, its late spans (a root that ended last) read through it.
+    let known = {
+        let store = state.store.read().unwrap().clone();
+        store
+            .otel_trace_conversations(scope, namespace, &decoded.unplaced())
+            .await?
+    };
+    let mut built = crate::otel::build(decoded, meta, namespace, &known).map_err(bad)?;
+    if !built.cited.is_empty() {
+        let store = state.store.read().unwrap().clone();
+        store.write_otel_spans(scope, &built.cited).await?;
+    }
     if let Some(body) = &built.ingest {
         let done = ingest_episodes(state, scope, actor, body, key, platform, local).await?;
         // The calls' numbers and the spans, each citing its episode as committed (or held already as sent);

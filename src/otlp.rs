@@ -670,46 +670,107 @@ pub fn scope_json(s: Option<&pb::InstrumentationScope>, schema_url: &str) -> Val
     Value::Object(m)
 }
 
-/// Every text a request carries that a person or a program wrote (names, attribute and event values, status
-/// messages, trace states), each replaced by `f` of it: ids, times, counts and keys are left as they are.
-pub fn map_texts(req: &mut pb::ExportTraceServiceRequest, f: &mut dyn FnMut(&str) -> String) {
-    fn any(v: &mut pb::AnyValue, f: &mut dyn FnMut(&str) -> String) {
+/// How deep the request's attribute values nest (an array or key-value list in another is one deeper).
+pub fn depth(req: &pb::ExportTraceServiceRequest) -> usize {
+    fn any(v: &pb::AnyValue) -> usize {
+        match &v.value {
+            Some(V::ArrayValue(a)) => 1 + a.values.iter().map(any).max().unwrap_or(0),
+            Some(V::KvlistValue(kv)) => 1 + kvs(&kv.values),
+            _ => 0,
+        }
+    }
+    fn kvs(kvs: &[pb::KeyValue]) -> usize {
+        kvs.iter()
+            .filter_map(|kv| kv.value.as_ref().map(any))
+            .max()
+            .unwrap_or(0)
+    }
+    let mut most = 0;
+    for r in &req.resource_spans {
+        most = most.max(r.resource.as_ref().map_or(0, |r| kvs(&r.attributes)));
+        for ss in &r.scope_spans {
+            most = most.max(ss.scope.as_ref().map_or(0, |s| kvs(&s.attributes)));
+            for s in &ss.spans {
+                most = most.max(kvs(&s.attributes));
+                most = most.max(
+                    s.events
+                        .iter()
+                        .map(|e| kvs(&e.attributes))
+                        .max()
+                        .unwrap_or(0),
+                );
+                most = most.max(
+                    s.links
+                        .iter()
+                        .map(|l| kvs(&l.attributes))
+                        .max()
+                        .unwrap_or(0),
+                );
+            }
+        }
+    }
+    most
+}
+
+/// Every text a request carries that a person or a program wrote, each replaced by `f(key, text)`: attribute values
+/// at any depth (with the attribute's key; a bytes value as its text where it is UTF-8), names and versions, event
+/// names, status messages, trace states, schema URLs and entity references (no key). Ids, times, counts and
+/// attribute keys are left as they are.
+pub fn map_texts(
+    req: &mut pb::ExportTraceServiceRequest,
+    f: &mut dyn FnMut(Option<&str>, &str) -> String,
+) {
+    fn any(key: &str, v: &mut pb::AnyValue, f: &mut dyn FnMut(Option<&str>, &str) -> String) {
         match &mut v.value {
-            Some(V::StringValue(s)) => *s = f(s),
-            Some(V::ArrayValue(a)) => a.values.iter_mut().for_each(|v| any(v, f)),
+            Some(V::StringValue(s)) => *s = f(Some(key), s),
+            Some(V::BytesValue(b)) => {
+                if let Ok(t) = std::str::from_utf8(b) {
+                    *b = f(Some(key), t).into_bytes();
+                }
+            }
+            Some(V::ArrayValue(a)) => a.values.iter_mut().for_each(|v| any(key, v, f)),
             Some(V::KvlistValue(kv)) => kvs(&mut kv.values, f),
             _ => {}
         }
     }
-    fn kvs(kvs: &mut [pb::KeyValue], f: &mut dyn FnMut(&str) -> String) {
+    fn kvs(kvs: &mut [pb::KeyValue], f: &mut dyn FnMut(Option<&str>, &str) -> String) {
         for kv in kvs {
             if let Some(v) = &mut kv.value {
-                any(v, f);
+                any(&kv.key, v, f);
             }
         }
     }
+    let text = |s: &mut String, f: &mut dyn FnMut(Option<&str>, &str) -> String| *s = f(None, s);
     for r in &mut req.resource_spans {
+        text(&mut r.schema_url, f);
         if let Some(res) = &mut r.resource {
             kvs(&mut res.attributes, f);
+            for e in &mut res.entity_refs {
+                text(&mut e.schema_url, f);
+                text(&mut e.r#type, f);
+            }
         }
         for ss in &mut r.scope_spans {
+            text(&mut ss.schema_url, f);
             if let Some(sc) = &mut ss.scope {
+                text(&mut sc.name, f);
+                text(&mut sc.version, f);
                 kvs(&mut sc.attributes, f);
             }
             for s in &mut ss.spans {
-                s.name = f(&s.name);
-                s.trace_state = f(&s.trace_state);
+                text(&mut s.name, f);
+                text(&mut s.trace_state, f);
                 kvs(&mut s.attributes, f);
                 for e in &mut s.events {
-                    e.name = f(&e.name);
+                    text(&mut e.name, f);
                     kvs(&mut e.attributes, f);
                 }
                 for l in &mut s.links {
-                    l.trace_state = f(&l.trace_state);
+                    text(&mut l.trace_state, f);
                     kvs(&mut l.attributes, f);
                 }
                 if let Some(st) = &mut s.status {
-                    st.message = f(&st.message);
+                    text(&mut st.message, f);
                 }
             }
         }

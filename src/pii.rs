@@ -93,6 +93,38 @@ pub fn ingested(text: &str, pii: bool) -> (String, Found) {
     (t, found)
 }
 
+/// The value of an attribute named `key` as it is stored: masked whole where its key names a secret, as a JSON
+/// body's `"password": "…"` is, else as [`ingested`] masks a text.
+pub fn ingested_named(key: &str, text: &str, pii: bool) -> String {
+    let mut one = serde_json::json!({ key: text });
+    // A request's or response's credential headers, as OpenTelemetry names them (`http.request.header.authorization`).
+    let header = key
+        .rsplit('.')
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase()
+        .replace('_', "-");
+    let credential_header = key.contains(".header.")
+        && matches!(
+            header.as_str(),
+            "authorization"
+                | "proxy-authorization"
+                | "cookie"
+                | "set-cookie"
+                | "x-api-key"
+                | "api-key"
+        );
+    if credential_header || mask_strings(&mut one) > 0 && one[key].as_str() == Some("[redacted]") {
+        let mut found = Found::default();
+        *found.0.entry("credential").or_default() += 1;
+        found.count();
+        return "[redacted]".into();
+    }
+    let (t, found) = ingested(text, pii);
+    found.count();
+    t
+}
+
 /// The credentials masked in each string of `v`, by key (`"password": "…"`) as well as by what the string holds.
 fn mask_strings(v: &mut serde_json::Value) -> usize {
     use serde_json::Value;

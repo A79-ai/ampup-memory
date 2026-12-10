@@ -108,6 +108,8 @@ pub struct Built {
     pub calls: Vec<(usize, crate::otel_calls::CallRow)>,
     /// Every span, whole, with the place among the body's episodes of the one it is read through.
     pub span_rows: Vec<(usize, crate::otel_spans::SpanRow)>,
+    /// Spans of a trace whose conversation's episode came before, citing it.
+    pub cited: Vec<crate::otel_spans::SpanRow>,
     /// Spans not stored, and why: the commit's to say (an episode waiting for its owners' approval).
     pub rejected: usize,
     pub why: String,
@@ -156,12 +158,45 @@ impl Built {
     }
 }
 
-/// An export as an `/ingest` body, its parts' documents under `otel/<namespace>/`: the key that sent it. Its
-/// conversations each become an episode, and the spans of none (an application's HTTP handlers and database calls,
-/// a gateway's spans with no words) one more per service, listing them; every span is kept whole, citing one of them.
-/// Texts are masked first as the episodes' are (credentials, and personal identifiers where `pii`). Errors are the
-/// sender's: a body that doesn't decode, or spans and no readers.
-pub fn build(raw: &[u8], meta: &Meta, namespace: &str, pii: bool) -> Result<Built> {
+/// The most spans one export may carry (an SDK's batch is 512 by default).
+const MAX_EXPORT_SPANS: usize = 10_000;
+/// The most bytes a span's resource, or its scope, may take as OTLP JSON: each is kept with every span.
+const MAX_SHARED_JSON: usize = 64 * 1024;
+/// The most bytes an export's spans may take as stored, each with its resource and scope.
+const MAX_STORED_BYTES: usize = 64 * 1024 * 1024;
+/// How deep attribute values may nest (an array in a key-value list in an array …).
+const MAX_DEPTH: usize = 32;
+/// How far ahead of now a span may start or end: clocks drift, never by a day.
+const MAX_AHEAD_NS: u64 = 86_400_000_000_000;
+
+/// An export, decoded, its texts masked and its spans read: what [`build`] needs, and which traces of it have no
+/// conversation in it ([`Decoded::unplaced`]), to look up before.
+pub struct Decoded {
+    spans: Vec<Span>,
+}
+
+impl Decoded {
+    /// Its traces with no AI span in this export: a trace whose conversation came in an earlier one goes with it.
+    pub fn unplaced(&self) -> Vec<String> {
+        let mut ai: HashSet<&str> = HashSet::new();
+        let mut all: BTreeMap<&str, ()> = BTreeMap::new();
+        for s in &self.spans {
+            all.insert(&s.trace, ());
+            if s.is_ai() {
+                ai.insert(&s.trace);
+            }
+        }
+        all.into_keys()
+            .filter(|t| !ai.contains(t))
+            .map(str::to_string)
+            .collect()
+    }
+}
+
+/// Decode an export and mask its texts as the episodes' are (credentials, and personal identifiers where `pii`).
+/// Errors are the sender's: a body that doesn't decode, too much of it, spans dated a day ahead or more, or spans
+/// and no readers.
+pub fn decode(raw: &[u8], meta: &Meta, pii: bool) -> Result<Decoded> {
     let raw = unzip(raw, meta.gzip)?;
     let mut req = match raw.iter().all(u8::is_ascii_whitespace) {
         true => pb::ExportTraceServiceRequest::default(),
@@ -170,21 +205,77 @@ pub fn build(raw: &[u8], meta: &Meta, namespace: &str, pii: bool) -> Result<Buil
         }
         false => crate::otlp::request_from_json(&raw)?,
     };
-    crate::otlp::map_texts(&mut req, &mut |t| match t.is_empty() {
-        true => String::new(),
-        false => crate::pii::ingested(t, pii).0,
+    let count: usize = req
+        .resource_spans
+        .iter()
+        .flat_map(|r| &r.scope_spans)
+        .map(|ss| ss.spans.len())
+        .sum();
+    if count > MAX_EXPORT_SPANS {
+        bail!("{count} spans in one export: send at most {MAX_EXPORT_SPANS} at a time");
+    }
+    if crate::otlp::depth(&req) > MAX_DEPTH {
+        bail!("attribute values nest more than {MAX_DEPTH} deep");
+    }
+    let ahead = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos() as u64)
+        .saturating_add(MAX_AHEAD_NS);
+    let late = req
+        .resource_spans
+        .iter()
+        .flat_map(|r| &r.scope_spans)
+        .flat_map(|ss| &ss.spans)
+        .find(|s| s.start_time_unix_nano > ahead || s.end_time_unix_nano > ahead);
+    if let Some(s) = late {
+        bail!(
+            "span {} is dated a day or more ahead of now: check the sender's clock",
+            crate::otlp::hex(&s.span_id)
+        );
+    }
+    crate::otlp::map_texts(&mut req, &mut |key, t| match (key, t.is_empty()) {
+        (_, true) => String::new(),
+        (Some(k), false) => crate::pii::ingested_named(k, t, pii),
+        (None, false) => crate::pii::ingested(t, pii).0,
     });
     let spans = spans_of(&req);
-    let mut built = Built {
-        spans: spans.len(),
-        ..Built::default()
-    };
+    let mut stored = 0usize;
+    for s in &spans {
+        if s.whole.resource.len() > MAX_SHARED_JSON || s.whole.scope.len() > MAX_SHARED_JSON {
+            bail!(
+                "a resource or instrumentation scope over {MAX_SHARED_JSON} bytes: it is kept with every span"
+            );
+        }
+        stored += s.whole.span.len() + s.whole.resource.len() + s.whole.scope.len();
+        if stored > MAX_STORED_BYTES {
+            bail!("an export over {MAX_STORED_BYTES} bytes as stored: send smaller batches");
+        }
+    }
     if !spans.is_empty() && meta.readers.is_empty() {
         bail!(
             "name who may read these traces in the {READERS} header (group:<id>, user:<id> or role:<name>, \
              comma-separated): OTLP carries no readers"
         );
     }
+    Ok(Decoded { spans })
+}
+
+/// An export as an `/ingest` body, its parts' documents under `otel/<namespace>/`: the key that sent it. Its
+/// conversations each become an episode, and the spans of none (an application's HTTP handlers and database calls,
+/// a gateway's spans with no words) one more per service, listing them; every span is kept whole, citing one of them.
+/// A trace of no conversation in this export whose conversation this key sent before (`known`: trace to its
+/// episode) is read through that episode.
+pub fn build(
+    decoded: Decoded,
+    meta: &Meta,
+    namespace: &str,
+    known: &std::collections::HashMap<String, String>,
+) -> Result<Built> {
+    let spans = decoded.spans;
+    let mut built = Built {
+        spans: spans.len(),
+        ..Built::default()
+    };
     let mut by_trace: BTreeMap<String, Vec<Span>> = BTreeMap::new();
     for s in spans {
         by_trace.entry(s.trace.clone()).or_default().push(s);
@@ -236,7 +327,17 @@ pub fn build(raw: &[u8], meta: &Meta, namespace: &str, pii: bool) -> Result<Buil
     let mut loose: BTreeMap<String, Vec<Span>> = BTreeMap::new();
     for (trace, spans) in by_trace {
         match conv_of.get(&trace).and_then(|k| placed.get(k)) {
-            Some(&i) => built.span_rows.extend(spans.iter().map(|s| (i, s.row()))),
+            Some(&i) => built
+                .span_rows
+                .extend(spans.iter().map(|s| (i, s.row(namespace, false)))),
+            None if known.contains_key(&trace) => {
+                built
+                    .cited
+                    .extend(spans.iter().map(|s| crate::otel_spans::SpanRow {
+                        episode: known[&trace].clone(),
+                        ..s.row(namespace, false)
+                    }))
+            }
             None => {
                 for s in spans {
                     loose.entry(s.service.clone()).or_default().push(s);
@@ -253,9 +354,11 @@ pub fn build(raw: &[u8], meta: &Meta, namespace: &str, pii: bool) -> Result<Buil
         ids.sort_unstable();
         let part = &digest(&ids.join(","))[..16];
         let start = spans.iter().map(|s| s.start).filter(|t| *t > 0).min();
-        built
-            .span_rows
-            .extend(spans.iter().map(|s| (episodes.len(), s.row())));
+        built.span_rows.extend(
+            spans
+                .iter()
+                .map(|s| (episodes.len(), s.row(namespace, true))),
+        );
         let service_name = name(&service);
         episodes.push(json!({
             "source": format!("otel:{service_name}:spans"),
@@ -417,8 +520,10 @@ struct Whole {
 
 impl Span {
     /// Its row in [`memstore_core::otel_spans`], to cite its episode once that is committed.
-    fn row(&self) -> crate::otel_spans::SpanRow {
+    fn row(&self, writer: &str, listed: bool) -> crate::otel_spans::SpanRow {
         crate::otel_spans::SpanRow {
+            writer: writer.to_string(),
+            listed,
             trace_id: self.trace.clone(),
             span_id: self.id.clone(),
             parent_span_id: self.whole.parent.clone(),
@@ -1216,6 +1321,11 @@ const MAX_TRACE_SPANS: usize = 10_000;
 /// `/browse {op: "otel_traces", days?, service?}`: the traces `who` may read that started in the last `days` (1 to
 /// 30, 1 by default), newest first, each with its service, root span, start, duration, span count and errors. A
 /// span is read where its episode is ([`memstore_core::otel_spans`]); a trace no span of which they may read is
+/// The most characters of a root span's name a trace's listing shows.
+const MAX_ROOT_NAME: usize = 200;
+/// The most bytes of spans one `otel_trace` answers with (it says `truncated` past them).
+const MAX_TRACE_BYTES: usize = 32 * 1024 * 1024;
+
 /// left out as if never sent.
 pub async fn traces(
     store: &crate::Store,
@@ -1258,16 +1368,16 @@ pub async fn traces(
             let start = spans.iter().map(|s| s.started_at).min().unwrap_or_default();
             let end = spans
                 .iter()
-                .map(|s| s.started_at * 1000 + s.duration_ns)
+                .map(|s| s.started_at.saturating_mul(1000).saturating_add(s.duration_ns))
                 .max()
                 .unwrap_or_default();
             let unique: HashSet<&str> = spans.iter().map(|s| s.span_id.as_str()).collect();
             json!({
                 "trace_id": trace,
                 "service": root.service,
-                "root": root.name,
+                "root": root.name.chars().take(MAX_ROOT_NAME).collect::<String>(),
                 "started_at": when(start.max(0) as u64 * 1000, "%Y-%m-%dT%H:%M:%S%.3fZ"),
-                "duration_ms": (end - start * 1000).max(0) as f64 / 1e6,
+                "duration_ms": end.saturating_sub(start.saturating_mul(1000)).max(0) as f64 / 1e6,
                 "spans": unique.len(),
                 "errors": spans.iter().filter(|s| s.status_code == 2).map(|s| s.span_id.as_str()).collect::<HashSet<_>>().len(),
             })
@@ -1295,12 +1405,13 @@ pub async fn trace(
         .ok_or_else(|| crate::browse::bad("trace_id is a trace's id: 32 hex digits"))?;
     let vis = store.visibility(scope, crate::MAIN).await?;
     let mut spans: Vec<Value> = Vec::new();
-    let mut truncated = false;
+    let (mut truncated, mut bytes) = (false, 0usize);
     for s in store.otel_trace_spans(scope, &id).await? {
         if !vis.can_see_episode(&s.episode, who) {
             continue;
         }
-        if spans.len() == MAX_TRACE_SPANS {
+        bytes += s.span.len() + s.resource.len() + s.scope.len();
+        if spans.len() == MAX_TRACE_SPANS || bytes > MAX_TRACE_BYTES {
             truncated = true;
             break;
         }

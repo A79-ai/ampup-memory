@@ -8,8 +8,10 @@
 //! A row cites the episode its span is read through (`episodes`): the `agent_trace` episode of the conversation it
 //! belongs to, or, for a span of no conversation, the one listing what that export carried. A reader reads a span
 //! only where they read that episode, and an erasure of the episode, or of an episode no longer stored at all,
-//! deletes the row ([`crate::offboard::ERASED_TABLES`]). An exporter's retry writes its rows again; reads keep one per
-//! span (trace and span id) and episode, the newest.
+//! deletes the row ([`crate::offboard::ERASED_TABLES`]). A row names the key that sent it (`writer`), and whether its
+//! episode lists spans of no conversation (`listed`): a span of a trace arriving after the trace's conversation is
+//! read through that conversation's episode, the one its key wrote. An exporter's retry writes its rows again; reads
+//! keep one per span (trace and span id), episode and writer, the newest.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -24,11 +26,13 @@ use crate::{Scope, Store, longs, now_micros, strings, timestamps};
 pub const OTEL_SPANS: &str = "otel_spans";
 
 /// The columns read to list spans without their bodies.
-const HEADS: [&str; 11] = [
+const HEADS: [&str; 13] = [
     "trace_id",
     "span_id",
     "parent_span_id",
     "episodes",
+    "writer",
+    "listed",
     "service",
     "name",
     "kind",
@@ -46,6 +50,9 @@ pub(crate) fn otel_spans_schema() -> Result<iceberg::spec::Schema> {
         ("parent_span_id", true, PrimitiveType::String),
         // The episode it is read through: erasing it erases the row.
         ("episodes", true, PrimitiveType::String),
+        // The key that sent it, and 1 where its episode lists spans of no conversation.
+        ("writer", true, PrimitiveType::String),
+        ("listed", true, PrimitiveType::Long),
         // The resource's `service.name`.
         ("service", true, PrimitiveType::String),
         ("name", true, PrimitiveType::String),
@@ -69,6 +76,8 @@ pub struct SpanRow {
     pub span_id: String,
     pub parent_span_id: String,
     pub episode: String,
+    pub writer: String,
+    pub listed: bool,
     pub service: String,
     pub name: String,
     pub kind: i64,
@@ -83,8 +92,9 @@ pub struct SpanRow {
 }
 
 fn rows_of(batches: &[RecordBatch], bodies: bool) -> Vec<SpanRow> {
-    let mut newest: HashMap<(String, String, String), (i64, SpanRow)> = HashMap::new();
+    let mut newest: HashMap<(String, String, String, String), (i64, SpanRow)> = HashMap::new();
     for b in batches {
+        let (writer, listed) = (strings(b, "writer"), longs(b, "listed"));
         let (trace, span, parent, eps, service, name) = (
             strings(b, "trace_id"),
             strings(b, "span_id"),
@@ -103,7 +113,12 @@ fn rows_of(batches: &[RecordBatch], bodies: bool) -> Vec<SpanRow> {
         let (json, resource, scope) = (body("span"), body("resource"), body("scope"));
         for i in 0..b.num_rows() {
             let at = recorded[i].unwrap_or_default();
-            let key = (trace[i].clone(), span[i].clone(), eps[i].clone());
+            let key = (
+                trace[i].clone(),
+                span[i].clone(),
+                eps[i].clone(),
+                writer[i].clone(),
+            );
             if newest.get(&key).is_some_and(|(t, _)| *t > at) {
                 continue;
             }
@@ -114,6 +129,8 @@ fn rows_of(batches: &[RecordBatch], bodies: bool) -> Vec<SpanRow> {
                 span_id: span[i].clone(),
                 parent_span_id: parent[i].clone(),
                 episode: eps[i].clone(),
+                writer: writer[i].clone(),
+                listed: listed[i].unwrap_or_default() == 1,
                 service: service[i].clone(),
                 name: name[i].clone(),
                 kind: kind[i].unwrap_or_default(),
@@ -182,6 +199,46 @@ impl Store {
             .collect())
     }
 
+    /// The episode of each trace of `traces` whose conversation `writer` sent before (none for a trace it sent
+    /// only spans of no conversation of, or nothing): the newest.
+    pub async fn otel_trace_conversations(
+        &self,
+        scope: &Scope,
+        writer: &str,
+        traces: &[String],
+    ) -> Result<HashMap<String, String>> {
+        let Some(table) = self.otel_spans_table(scope).await? else {
+            return Ok(HashMap::new());
+        };
+        if traces.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let wanted: std::collections::HashSet<&str> = traces.iter().map(String::as_str).collect();
+        let is = iceberg::expr::Reference::new("trace_id")
+            .is_in(traces.iter().map(iceberg::spec::Datum::string));
+        let cols = ["trace_id", "episodes", "writer", "listed", "recorded_at"];
+        let mut newest: HashMap<String, (i64, String)> = HashMap::new();
+        for b in crate::scan_rows(&table, Some(&cols), Some(is)).await? {
+            let (trace, eps, w, listed, at) = (
+                strings(&b, "trace_id"),
+                strings(&b, "episodes"),
+                strings(&b, "writer"),
+                longs(&b, "listed"),
+                timestamps(&b, "recorded_at"),
+            );
+            for i in 0..b.num_rows() {
+                if w[i] != writer || listed[i] == Some(1) || !wanted.contains(trace[i].as_str()) {
+                    continue;
+                }
+                let at = at[i].unwrap_or_default();
+                if newest.get(&trace[i]).is_none_or(|(t, _)| *t < at) {
+                    newest.insert(trace[i].clone(), (at, eps[i].clone()));
+                }
+            }
+        }
+        Ok(newest.into_iter().map(|(t, (_, e))| (t, e)).collect())
+    }
+
     /// Record `rows` in `scope`: each span read through an episode written before it.
     pub async fn write_otel_spans(&self, scope: &Scope, rows: &[SpanRow]) -> Result<()> {
         if rows.is_empty() {
@@ -206,6 +263,8 @@ impl Store {
                 ("span_id", text(&|r| &r.span_id)),
                 ("parent_span_id", text(&|r| &r.parent_span_id)),
                 ("episodes", text(&|r| &r.episode)),
+                ("writer", text(&|r| &r.writer)),
+                ("listed", long(&|r| r.listed as i64)),
                 ("service", text(&|r| &r.service)),
                 ("name", text(&|r| &r.name)),
                 ("kind", long(&|r| r.kind)),
