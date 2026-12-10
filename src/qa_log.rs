@@ -1435,12 +1435,28 @@ fn passed(scope: &Scope, view: &View, chunks: &Chunks) -> Arc<Passed> {
         crate::phases::mark("qa_log newest shared");
         return l.clone();
     }
-    // A view that only grew, over the same batches, that lets no row be read it didn't before: the same pass, and
-    // its picks, under the new view. Not copied: a read still holding the last pass (most do, making or listing its
+    // Whether the last pass's view carries into this one ([`memstore_core::ViewId::carries_into`]): the same state
+    // grown, or a newer state that only added to it (main's state is made again every few seconds while writes
+    // land). Never past a removal or an erasure: the pass is made again from the start.
+    let carries = match (&last, read_before) {
+        (Some(l), Some(_)) => match l.view.carries_into(view) {
+            Ok(()) => true,
+            Err(why) => {
+                if !l.view.same_state_as(view) {
+                    eprintln!("qa_log {scope}: the last pass not carried into a new state: {why}");
+                }
+                false
+            }
+        },
+        _ => false,
+    };
+    crate::phases::mark("qa_log carry checked");
+    // A view that carries, over the same batches, that lets no row be read it didn't before: the same pass, and its
+    // picks, under the new view. Not copied: a read still holding the last pass (most do, making or listing its
     // picks) had every answer's id, PRs and review copied in the turn, at every view's change.
     if let (Some(l), Some(n)) = (&last, read_before)
         && n == chunks.len()
-        && l.view.grown_into(view)
+        && carries
         && l.pass.same_under(view, chunks)
     {
         let picks = std::sync::OnceLock::new();
@@ -1463,7 +1479,7 @@ fn passed(scope: &Scope, view: &View, chunks: &Chunks) -> Arc<Passed> {
         return passed;
     }
     let grown = match (last, read_before) {
-        (Some(l), Some(n)) if l.view.grown_into(view) => {
+        (Some(l), Some(n)) if carries => {
             // Taken out to grow, not copied (every answer's newest row, PRs and review) when no read still holds it.
             // Whatever grows next grows from what this one leaves.
             PASSES.lock().unwrap().remove(&key);
