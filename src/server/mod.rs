@@ -6714,14 +6714,23 @@ async fn ingest_traces(
     };
     let bad = |e: anyhow::Error| BadRequest(format!("{e:#}"));
     let decoded = crate::otel::decode(raw, meta, pii).map_err(bad)?;
-    // A trace whose conversation this key sent before, its late spans (a root that ended last) read through it.
+    // Who sent the spans, to whom: a key's org and name (or the caller), and the readers it names. A trace whose
+    // conversation the same sender sent before to the same readers has its late spans (a root that ended last) read
+    // through that conversation's episode; to other readers, they are listed as any span of no conversation is.
+    let writer = crate::otel::writer(
+        &match key {
+            Some(k) => format!("key:{}/{}", k.org, k.name),
+            None => format!("caller:{actor}"),
+        },
+        meta,
+    );
     let known = {
         let store = state.store.read().unwrap().clone();
         store
-            .otel_trace_conversations(scope, namespace, &decoded.unplaced())
+            .otel_trace_conversations(scope, &writer, &decoded.unplaced())
             .await?
     };
-    let mut built = crate::otel::build(decoded, meta, namespace, &known).map_err(bad)?;
+    let mut built = crate::otel::build(decoded, meta, namespace, &writer, &known).map_err(bad)?;
     if !built.cited.is_empty() {
         let store = state.store.read().unwrap().clone();
         store.write_otel_spans(scope, &built.cited).await?;

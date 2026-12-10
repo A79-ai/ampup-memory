@@ -8,9 +8,9 @@
 //! A row cites the episode its span is read through (`episodes`): the `agent_trace` episode of the conversation it
 //! belongs to, or, for a span of no conversation, the one listing what that export carried. A reader reads a span
 //! only where they read that episode, and an erasure of the episode, or of an episode no longer stored at all,
-//! deletes the row ([`crate::offboard::ERASED_TABLES`]). A row names the key that sent it (`writer`), and whether its
+//! deletes the row ([`crate::offboard::ERASED_TABLES`]). A row names who sent it and to which readers (`writer`), and whether its
 //! episode lists spans of no conversation (`listed`): a span of a trace arriving after the trace's conversation is
-//! read through that conversation's episode, the one its key wrote. An exporter's retry writes its rows again; reads
+//! read through that conversation's episode where the same sender sent it to the same readers. An exporter's retry writes its rows again; reads
 //! keep one per span (trace and span id), episode and writer, the newest.
 
 use std::collections::HashMap;
@@ -50,7 +50,7 @@ pub(crate) fn otel_spans_schema() -> Result<iceberg::spec::Schema> {
         ("parent_span_id", true, PrimitiveType::String),
         // The episode it is read through: erasing it erases the row.
         ("episodes", true, PrimitiveType::String),
-        // The key that sent it, and 1 where its episode lists spans of no conversation.
+        // Who sent it, to which readers, and 1 where its episode lists spans of no conversation.
         ("writer", true, PrimitiveType::String),
         ("listed", true, PrimitiveType::Long),
         // The resource's `service.name`.

@@ -260,6 +260,15 @@ pub fn decode(raw: &[u8], meta: &Meta, pii: bool) -> Result<Decoded> {
     Ok(Decoded { spans })
 }
 
+/// A span row's `writer`: who sent it (`sender`, a key's `key:<org>/<name>` or the caller's `caller:<id>`) and to
+/// which readers, sorted, so a late span joins only a conversation the same sender sent to the same readers.
+pub fn writer(sender: &str, meta: &Meta) -> String {
+    let mut readers = meta.readers.clone();
+    readers.sort();
+    readers.dedup();
+    format!("{sender} to {}", readers.join(","))
+}
+
 /// An export as an `/ingest` body, its parts' documents under `otel/<namespace>/`: the key that sent it. Its
 /// conversations each become an episode, and the spans of none (an application's HTTP handlers and database calls,
 /// a gateway's spans with no words) one more per service, listing them; every span is kept whole, citing one of them.
@@ -269,6 +278,7 @@ pub fn build(
     decoded: Decoded,
     meta: &Meta,
     namespace: &str,
+    writer: &str,
     known: &std::collections::HashMap<String, String>,
 ) -> Result<Built> {
     let spans = decoded.spans;
@@ -329,13 +339,13 @@ pub fn build(
         match conv_of.get(&trace).and_then(|k| placed.get(k)) {
             Some(&i) => built
                 .span_rows
-                .extend(spans.iter().map(|s| (i, s.row(namespace, false)))),
+                .extend(spans.iter().map(|s| (i, s.row(writer, false)))),
             None if known.contains_key(&trace) => {
                 built
                     .cited
                     .extend(spans.iter().map(|s| crate::otel_spans::SpanRow {
                         episode: known[&trace].clone(),
-                        ..s.row(namespace, false)
+                        ..s.row(writer, false)
                     }))
             }
             None => {
@@ -354,11 +364,9 @@ pub fn build(
         ids.sort_unstable();
         let part = &digest(&ids.join(","))[..16];
         let start = spans.iter().map(|s| s.start).filter(|t| *t > 0).min();
-        built.span_rows.extend(
-            spans
-                .iter()
-                .map(|s| (episodes.len(), s.row(namespace, true))),
-        );
+        built
+            .span_rows
+            .extend(spans.iter().map(|s| (episodes.len(), s.row(writer, true))));
         let service_name = name(&service);
         episodes.push(json!({
             "source": format!("otel:{service_name}:spans"),
