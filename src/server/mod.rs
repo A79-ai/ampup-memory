@@ -10608,29 +10608,22 @@ async fn protected_resource(state: &State, base: &str, org: Option<&str>) -> Opt
     // A server with no sign-in of its own (a self-hosted engine whose people sign in through their org's
     // provider): asked without an org, it names the one org that has its own provider, so a client given only the
     // server's address finds where to sign in. With several such orgs it names none: the client names its org.
-    let only = match (org, auth.oidc(), auth.auth0()) {
-        (None, None, None) => {
-            let store = state.store.read().unwrap().clone();
-            match crate::people::directory::Directory::load(&store).await {
-                Ok(dir) => {
-                    let mut own = dir.orgs.iter().filter(|(_, o)| o.provider.is_some());
-                    match (own.next(), own.next()) {
-                        (Some((name, _)), None) => Some(name.clone()),
-                        _ => None,
-                    }
-                }
-                Err(e) => {
-                    eprintln!("directory unavailable: {e:#}");
-                    None
-                }
-            }
-        }
-        _ => None,
-    };
-    if let Some(o) = org.or(only.as_deref()) {
+    let own_only = auth.oidc().is_none() && auth.auth0().is_none();
+    if org.is_some() || own_only {
         let store = state.store.read().unwrap().clone();
         match crate::people::directory::Directory::load(&store).await {
             Ok(dir) => {
+                let o = match org {
+                    Some(o) => o,
+                    None => {
+                        let mut own = dir.orgs.iter().filter(|(_, o)| o.provider.is_some());
+                        match (own.next(), own.next()) {
+                            (Some((name, _)), None) => name.as_str(),
+                            // Nowhere to send the caller: no sign-in of the server's own, and no one org's.
+                            _ => return None,
+                        }
+                    }
+                };
                 if let Some(p) = dir.orgs.get(o).and_then(|x| x.provider.as_ref()) {
                     use crate::people::directory::ClientType;
                     // A confidential client's secret is never handed out, however it got into the
