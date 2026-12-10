@@ -389,6 +389,9 @@ pub struct OrgKey {
     /// An ingest key writes and retracts only sources starting with one of these; none: any.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub sources: Vec<String>,
+    /// An ingest key's readers: who reads the traces it sends when an export names none, and the most one may name.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub readers: Vec<String>,
     /// A personal key's member: requests made with it run as them.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub owner: Option<String>,

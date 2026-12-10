@@ -665,6 +665,57 @@ async fn no_read_path_returns_memory_from_outside_the_callers_scope() {
     }
     let (status, raw) = send(a_ingest.clone(), "user:carol@acme.com").await;
     assert_eq!(status, 200, "{raw}");
+    // An ingest key made with readers names them for every export it sends, as a tracing platform's project key
+    // does: the exporter sends the key alone, and what it sends reaches carol alone, as above (every other caller
+    // below is refused the trace). An export's x-memstore-readers may narrow the key's readers, never widen them:
+    // naming anyone else, or everyone, is refused. Readers go on an ingest key only, and never name everyone.
+    let a_traces = format!("msk_{}traces", uuid::Uuid::new_v4().simple());
+    for (change, want) in [
+        (
+            json!({"op": "create_key", "org": "acme", "name": "traces_all", "role": "ingest",
+                   "key": format!("msk_{}all", uuid::Uuid::new_v4().simple()), "readers": ["*"]}),
+            400,
+        ),
+        (
+            json!({"op": "create_key", "org": "acme", "name": "dash_readers", "role": "reader",
+                   "key": format!("msk_{}dr", uuid::Uuid::new_v4().simple()),
+                   "readers": ["user:carol@acme.com"]}),
+            400,
+        ),
+        (
+            json!({"op": "create_key", "org": "acme", "name": "traces", "role": "ingest",
+                   "key": a_traces, "readers": ["user:carol@acme.com"]}),
+            200,
+        ),
+    ] {
+        let (status, body) = post(&format!("{s}/admin"), ADMIN_KEY, &change).await;
+        assert_eq!(status, want, "{change}: {body}");
+    }
+    for (readers, want) in [
+        ("user:dan@acme.com", 403),
+        ("user:carol@acme.com,user:dan@acme.com", 403),
+        ("*", 403),
+        ("", 200),
+        ("user:carol@acme.com", 200),
+    ] {
+        let (status, raw) = send(a_traces.clone(), readers).await;
+        assert_eq!(
+            status, want,
+            "traces with the key's readers, naming {readers:?}: {raw}"
+        );
+    }
+    // The same bound holds the key's `/ingest`: an episode it writes reaches some of its readers only.
+    for (acl, want) in [
+        (json!(["user:dan@acme.com"]), 403),
+        (json!(["user:carol@acme.com"]), 200),
+    ] {
+        let body = json!({"episodes": [{"source": "doc:traces-key", "body": format!("{TRACE} through ingest"), "acl": acl, "occurred_at": 1_765_400_000_000_000i64}]});
+        let (status, raw) = post(&format!("{s}/ingest"), &a_traces, &body).await;
+        assert_eq!(
+            status, want,
+            "/ingest with the key's readers, acl {acl}: {raw}"
+        );
+    }
     // Kept, and found by the one reader it names (with the next build of what she sees): its episode, by the id her
     // search cites, is then asked for by every caller below.
     let start = Instant::now();

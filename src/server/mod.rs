@@ -3537,6 +3537,7 @@ async fn directory_auth(state: &State, strict: bool) -> Result<DirectoryAuth> {
                 role: k.role,
                 expires_at: k.expires_at,
                 sources: k.sources.clone(),
+                readers: k.readers.clone(),
                 owner: k.owner.clone(),
                 held: k.held,
                 sha256: k.sha256.clone(),
@@ -4900,6 +4901,18 @@ async fn ingest_episodes(
             return Err(bad(format!(
                 "episodes[{i}].acl names its readers: at least one, and not *"
             )));
+        }
+        // A key made with readers writes to some of them only, here as through `/v1/traces` ([`crate::otel::with_key_readers`]).
+        if let Some(k) = key
+            && !k.readers.is_empty()
+            && let Some(a) = acl.iter().find(|a| !k.readers.contains(a))
+        {
+            return Err(Forbidden(format!(
+                "episodes[{i}].acl: key {} writes only to {}, not {a}",
+                k.name,
+                k.readers.join(", ")
+            ))
+            .into());
         }
         // Credentials, and personal identifiers where the org asks, go before the id is made and the text stored,
         // extracted or indexed.
@@ -6722,6 +6735,9 @@ async fn ingest_traces(
     local: bool,
 ) -> Result<crate::otel::Built> {
     let namespace = key.map_or(actor, |k| k.name.as_str());
+    // To the readers the export names, each one of its key's when the key names any; naming none, to the key's.
+    let meta = &crate::otel::with_key_readers(meta, key.map_or(&[][..], |k| &k.readers))
+        .map_err(Forbidden)?;
     let pii = {
         let store = state.store.read().unwrap().clone();
         store.directory().await?.dir.redacts_pii(scope)

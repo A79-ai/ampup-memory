@@ -154,10 +154,10 @@ pub const INSTRUCTIONS: &[&str] = &["", "default", "purpose"];
 /// version: an older reader that meets it stops folding there (it serves the directory as of the change
 /// before, signs no one in, refuses directory writes, and raises `memstore_directory_blocked`). Only a
 /// change that needs it is written at it ([`SOURCES_VERSION`], [`PURGE_VERSION`], [`USERS_VERSION`],
-/// [`PERSONAL_VERSION`], [`SIGNIN_VERSION`], [`TENANTS_VERSION`]); every
+/// [`PERSONAL_VERSION`], [`SIGNIN_VERSION`], [`TENANTS_VERSION`], [`READERS_VERSION`]); every
 /// other change stays at 1, so an older reader folds on until a change it would get wrong. An op this
 /// engine doesn't know stops the fold too, whatever its version ([`OPS`]).
-pub const EVENT_VERSION: i64 = 7;
+pub const EVENT_VERSION: i64 = 8;
 
 /// The version of a change whose op is newer than this engine ([`OPS_VERSION`] and up). From this engine on,
 /// every engine stops folding at an op it doesn't know, at any version; an engine before it reads at most
@@ -290,6 +290,10 @@ pub const SIGNIN_VERSION: i64 = 6;
 /// the tenants' own ops (`member.attrs`, `platform.template`): an engine before it would fold the org without its
 /// tenant, so a platform's request naming that tenant would make it a second org.
 pub const TENANTS_VERSION: i64 = 7;
+
+/// The version of a `key.create` whose ingest key is made with readers ([`ServiceKey::readers`]): an engine before it
+/// would fold the key without them, and pass what it sends to readers its maker didn't name.
+pub const READERS_VERSION: i64 = 8;
 
 /// The longest a personal key may live, in seconds: it is a person's bearer, so it always expires.
 pub const PERSONAL_KEY_MAX_SECS: i64 = 365 * 24 * 3600;
@@ -465,6 +469,7 @@ impl Event {
                             .map(|t| format!(", expiring at {t} (seconds since epoch)"))
                             .unwrap_or_default()
                     ) + &sources_note(&k.sources)
+                        + &readers_note(&k.readers)
                 }
                 None => format!("create a key for {org}"),
             },
@@ -875,6 +880,11 @@ pub struct ServiceKey {
     /// An ingest key writes (and retracts) only sources starting with one of these; none: any source.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub sources: Vec<String>,
+    /// An ingest key's readers: who may read the traces it sends to `/v1/traces` when the export names none, and
+    /// the most it may write to, there (`x-memstore-readers`) and through `/ingest` (an episode's `acl`). None: every
+    /// write names its own.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub readers: Vec<String>,
     pub created_by: String,
     /// µs since the epoch, like every event's time.
     pub created_at: i64,
@@ -928,6 +938,9 @@ pub struct KeyDetail {
     /// The source prefixes an ingest key is held to ([`ServiceKey::sources`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sources: Vec<String>,
+    /// An ingest key's readers ([`ServiceKey::readers`]); written at [`READERS_VERSION`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub readers: Vec<String>,
     pub created_by: String,
     /// On imports from before `imported_user` was written: the row's id and the user it acted as
     /// (`ci (svc:ci)`). Read for [`KeyDetail::imported_user`] only, and never written.
@@ -1932,6 +1945,8 @@ struct SnapKey {
     expires_at: Option<i64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     sources: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    readers: Vec<String>,
     created_by: String,
     created_at: i64,
     sha256: String,
@@ -2014,7 +2029,7 @@ fn chain(prev: &str, e: &Event) -> String {
 
 /// What a snapshot's state means changes when the fold does: a snapshot of another format is never
 /// loaded (the log is replayed instead). Bump it with any change to what [`Directory::apply_events`] does.
-pub const SNAPSHOT_FORMAT: i64 = 17;
+pub const SNAPSHOT_FORMAT: i64 = 18;
 
 /// A folded snapshot of the directory log (`memory_system.directory_snapshot`): the state after the log's
 /// first `events` changes, the last of them at `at`.
@@ -2539,6 +2554,7 @@ impl Directory {
                                 role: k.role,
                                 expires_at: k.expires_at,
                                 sources: k.sources,
+                                readers: k.readers,
                                 created_by: k.created_by,
                                 created_at: e.at,
                                 sha256: k.sha256,
@@ -2609,6 +2625,7 @@ impl Directory {
                             role: k.role,
                             expires_at: k.expires_at,
                             sources: k.sources.clone(),
+                            readers: k.readers.clone(),
                             created_by: k.created_by.clone(),
                             created_at: k.created_at,
                             sha256: k.sha256.clone(),
@@ -2696,6 +2713,7 @@ impl Directory {
                             role: k.role,
                             expires_at: k.expires_at,
                             sources: k.sources,
+                            readers: k.readers,
                             created_by: k.created_by,
                             created_at: k.created_at,
                             sha256: k.sha256,
@@ -3944,6 +3962,10 @@ pub enum Change {
         /// them (`email:`, `slack:acme:`). None: any source it may write.
         #[serde(default)]
         sources: Vec<String>,
+        /// An ingest key's readers ([`ServiceKey::readers`]): who reads the traces it sends when an export names
+        /// none, and the most an export may name (`group:support`, `user:amy@example.com`, `role:admin`; never `*`).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        readers: Vec<String>,
         /// A personal key: the asker's own, acting as them ([`ServiceKey::owner`]). Any member signed in as
         /// a person makes one for themselves (never for anyone else, never with a key); it is a reader or
         /// writer of the whole org, and expires within [`PERSONAL_KEY_MAX_SECS`].
@@ -4004,7 +4026,14 @@ pub enum Change {
     },
 }
 
-/// `, writing only sources under a, b` for a key held to sources, else nothing.
+/// `, sending traces to a, b` for a key made with readers, else nothing.
+fn readers_note(readers: &[String]) -> String {
+    match readers.is_empty() {
+        true => String::new(),
+        false => format!(", sending traces to {}", readers.join(", ")),
+    }
+}
+
 fn sources_note(sources: &[String]) -> String {
     match sources.is_empty() {
         true => String::new(),
@@ -4323,6 +4352,38 @@ pub(crate) fn check_values(settings: &Settings) -> Result<()> {
         );
     }
     Ok(())
+}
+
+/// Most readers an ingest key names.
+pub const KEY_READERS_MAX: usize = 50;
+
+/// An ingest key's readers, checked as `/ingest` checks an episode's: each a `user:`, `group:` or `role:` entry, never
+/// everyone (`*`), and only on an ingest key, the one role that sends traces.
+fn key_readers(role: KeyRole, readers: &[String]) -> Result<Vec<String>> {
+    let mut out: Vec<String> = readers.iter().map(|r| r.trim().to_string()).collect();
+    if out.is_empty() {
+        return Ok(out);
+    }
+    if role != KeyRole::Ingest {
+        invalid!(
+            "readers say who reads what an ingest key sends: a {} key sends nothing",
+            role.as_str()
+        );
+    }
+    if out.len() > KEY_READERS_MAX {
+        invalid!("a key names at most {KEY_READERS_MAX} readers");
+    }
+    for r in &out {
+        if r == "*" {
+            invalid!("a key's readers name who may read, never everyone (*)");
+        }
+        if let Err(e) = crate::validate_acl_entry(r) {
+            invalid!("{e}");
+        }
+    }
+    out.sort();
+    out.dedup();
+    Ok(out)
 }
 
 /// A key's source prefixes as given, checked: an ingest key's only (they bound `/ingest` and `/retract`,
@@ -5399,11 +5460,13 @@ fn plan_change(dir: &Directory, actor: &Actor, change: &Change) -> Result<Vec<Ev
             expires_at,
             key,
             sources,
+            readers,
             personal,
             held,
             ..
         } => {
             let sources = key_sources(*role, sources)?;
+            let readers = key_readers(*role, readers)?;
             // A held key reads the whole org as a reader does; what it writes waits for approval.
             if *held && (*role != KeyRole::Reader || team.is_some() || *personal) {
                 invalid!(
@@ -5506,6 +5569,7 @@ fn plan_change(dir: &Directory, actor: &Actor, change: &Change) -> Result<Vec<Ev
                 role: *role,
                 expires_at: *expires_at,
                 sources,
+                readers,
                 created_by: user_id(me),
                 imported_from: None,
                 imported_user: None,
@@ -5521,6 +5585,9 @@ fn plan_change(dir: &Directory, actor: &Actor, change: &Change) -> Result<Vec<Ev
             e.role = Some(role.as_str().into());
             if !detail.sources.is_empty() {
                 e.version = SOURCES_VERSION;
+            }
+            if !detail.readers.is_empty() {
+                e.version = READERS_VERSION;
             }
             if detail.owner.is_some() {
                 e.user = detail.owner.clone();
@@ -5650,6 +5717,7 @@ fn plan_change(dir: &Directory, actor: &Actor, change: &Change) -> Result<Vec<Ev
                     role: *role,
                     expires_at: None,
                     sources: vec![],
+                    readers: vec![],
                     created_by: user_id(me),
                     imported_from: None,
                     imported_user: Some(user.clone()),

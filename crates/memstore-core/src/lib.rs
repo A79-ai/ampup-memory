@@ -17838,7 +17838,7 @@ fn validate_write(episodes: &[Episode], facts: &[Fact]) -> Result<()> {
 }
 
 /// ACLs are stored comma-joined, so an entry must not be able to smuggle in a second one.
-fn validate_acl_entry(a: &str) -> Result<()> {
+pub fn validate_acl_entry(a: &str) -> Result<()> {
     // A person may be an email with a plus tag; a group or a role never is.
     let ok = a == "*"
         || match a.split_once(':') {
