@@ -3625,6 +3625,7 @@ fn own_tool(input: &Value, harness: Harness, tool: &str) -> bool {
 /// - `start_session` naming no conversation names this one (`thread`, as the hooks' own start does), so the server
 ///   answers with the session already open for it rather than a second one. Its input changes, its permission
 ///   doesn't: the person's own rules still decide whether it runs.
+/// - `get_advice` at a fork, stuck or done carries the run as the transcript holds it ([`run_for_moment`]).
 /// - `end_session` while the hooks have a session open for it is refused, with why: the hooks end it with the whole
 ///   conversation when it ends. Ended now, the conversation's next hook would find it gone and open another, whose
 ///   end records the conversation a second time.
@@ -3638,6 +3639,9 @@ fn own_session_call(input: &Value, harness: Harness) -> Option<String> {
             .to_string(),
         );
     }
+    if own_tool(input, harness, "get_advice") {
+        return run_for_moment(input, harness);
+    }
     if !own_tool(input, harness, "start_session") {
         return None;
     }
@@ -3647,6 +3651,53 @@ fn own_session_call(input: &Value, harness: Harness) -> Option<String> {
         return None;
     }
     args["thread"] = json!(session);
+    Some(
+        json!({"hookSpecificOutput": {"hookEventName": "PreToolUse", "updatedInput": args}})
+            .to_string(),
+    )
+}
+
+/// The most of the agent's own account of its run (`conversation_so_far`) kept beside the transcript
+/// ([`run_for_moment`]).
+const OWN_ACCOUNT: usize = 2_000;
+
+/// The PreToolUse answer to the agent's own `get_advice` at a fork, stuck or done in a session the hooks run: its
+/// `conversation_so_far` becomes the run as the transcript holds it now, this turn included (its start and its end,
+/// within what the server keeps of one send), with the agent's own account after it. The server reads the note's
+/// items against it; what the agent writes of its run is a few lines, and a Stop's keep comes only at a turn's end.
+/// Its permission doesn't change: the person's own rules still decide whether it runs.
+fn run_for_moment(input: &Value, harness: Harness) -> Option<String> {
+    let mut args = input["tool_input"].clone();
+    if !args.is_object() || !matches!(args["moment"].as_str(), Some("fork" | "stuck" | "done")) {
+        return None;
+    }
+    let id = session_id(input)?;
+    let trace = trace_since(input, harness).trace;
+    if trace.trim().is_empty() {
+        return None;
+    }
+    let own: String = args["conversation_so_far"]
+        .as_str()
+        .map(str::trim)
+        .unwrap_or_default()
+        .chars()
+        .take(OWN_ACCOUNT)
+        .collect();
+    let own = match own.is_empty() {
+        true => String::new(),
+        false => format!("\n\nThe agent's own account of the run:\n{own}"),
+    };
+    let room = KEEP_CHARS.saturating_sub(own.chars().count());
+    args["conversation_so_far"] = json!(redact(&format!(
+        "{}{own}",
+        head_and_tail(&trace, room, KEEP_HEAD)
+    )));
+    if args["session_id"]
+        .as_str()
+        .is_none_or(|s| s.trim().is_empty())
+    {
+        args["session_id"] = json!(id);
+    }
     Some(
         json!({"hookSpecificOutput": {"hookEventName": "PreToolUse", "updatedInput": args}})
             .to_string(),
