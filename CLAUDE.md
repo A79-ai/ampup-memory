@@ -10,6 +10,10 @@ Only what the checks can't tell you. CI (`.github/workflows/ci.yml`) enforces th
 - Tests are only for memory reaching someone who must not read it, and deleted memory surviving: a change to one of
   those paths extends the `tests/it` module that covers it (`isolation`, `access_flow`, `offboarding`, `retention`,
   `org_retract`, ...). Nothing else gets a test.
+- A change to sign-in to a self-hosted engine (the client's `join`, sign-in, credentials or MCP bridge in
+  `crates/memstore-client`, or the engine's org identity providers, sign-in metadata or `users disable`): run
+  `harness/byoc-signin/check.sh`, and `harness/byoc-signin/windows-vm.sh` too when the client changed. Say in the PR
+  what passed.
 - Before changing the directory, authentication or a read path, read `docs/directory.md` and answer its §5 questions
   in the PR, and show that the caller who must be refused is refused.
 - Before you push: `cargo fmt --all --check`, `cargo clippy --all-targets --locked -- -D warnings`,
