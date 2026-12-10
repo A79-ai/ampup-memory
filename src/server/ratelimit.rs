@@ -169,9 +169,11 @@ fn cpus() -> usize {
     std::thread::available_parallelism().map_or(2, |n| n.get())
 }
 
-/// Hook requests answered at once on this server for each CPU it may use (`AMPUP_MEMORY_MAX_HOOKS`'s default). On a
-/// deployment of 3.5 CPUs a hook request under way spent about a quarter of a CPU: six at once take under half the
-/// server, and a team's own traffic had fewer than five under way in 99% of five-minute spans over a week.
+/// Hook requests answered at once on this server for each CPU it may use (`AMPUP_MEMORY_MAX_HOOKS`'s default). It
+/// bounds a burst, it doesn't promise the rest of the server stays idle: on a deployment of 3.5 CPUs, spans with 5 to
+/// 10 requests under way used 1.5 to 2.75 CPUs, and a busy hook on a large memory can take most of a CPU. A team's own
+/// traffic had fewer than five under way in 99% of five-minute spans over a week, so a lower cap would shed it; a
+/// deployment that sees hooks crowd its pages sets `AMPUP_MEMORY_MAX_HOOKS` to its CPUs or fewer.
 const HOOKS_PER_CPU: usize = 2;
 
 /// The sessions memstore's hook client starts for one person (`AMPUP_MEMORY_HOOK_START_RATE`'s default): twenty at
