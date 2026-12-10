@@ -704,6 +704,18 @@ async fn no_read_path_returns_memory_from_outside_the_callers_scope() {
             "traces with the key's readers, naming {readers:?}: {raw}"
         );
     }
+    // The same bound holds the key's `/ingest`: an episode it writes reaches some of its readers only.
+    for (acl, want) in [
+        (json!(["user:dan@acme.com"]), 403),
+        (json!(["user:carol@acme.com"]), 200),
+    ] {
+        let body = json!({"episodes": [{"source": "doc:traces-key", "body": format!("{TRACE} through ingest"), "acl": acl, "occurred_at": 1_765_400_000_000_000i64}]});
+        let (status, raw) = post(&format!("{s}/ingest"), &a_traces, &body).await;
+        assert_eq!(
+            status, want,
+            "/ingest with the key's readers, acl {acl}: {raw}"
+        );
+    }
     // Kept, and found by the one reader it names (with the next build of what she sees): its episode, by the id her
     // search cites, is then asked for by every caller below.
     let start = Instant::now();

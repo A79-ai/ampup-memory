@@ -4889,6 +4889,18 @@ async fn ingest_episodes(
                 "episodes[{i}].acl names its readers: at least one, and not *"
             )));
         }
+        // A key made with readers writes to some of them only, here as through `/v1/traces` ([`crate::otel::with_key_readers`]).
+        if let Some(k) = key
+            && !k.readers.is_empty()
+            && let Some(a) = acl.iter().find(|a| !k.readers.contains(a))
+        {
+            return Err(Forbidden(format!(
+                "episodes[{i}].acl: key {} writes only to {}, not {a}",
+                k.name,
+                k.readers.join(", ")
+            ))
+            .into());
+        }
         // Credentials, and personal identifiers where the org asks, go before the id is made and the text stored,
         // extracted or indexed.
         let (text, found) = crate::pii::ingested(text, pii);

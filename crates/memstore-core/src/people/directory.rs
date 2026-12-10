@@ -154,10 +154,10 @@ pub const INSTRUCTIONS: &[&str] = &["", "default", "purpose"];
 /// version: an older reader that meets it stops folding there (it serves the directory as of the change
 /// before, signs no one in, refuses directory writes, and raises `memstore_directory_blocked`). Only a
 /// change that needs it is written at it ([`SOURCES_VERSION`], [`PURGE_VERSION`], [`USERS_VERSION`],
-/// [`PERSONAL_VERSION`], [`SIGNIN_VERSION`], [`TENANTS_VERSION`]); every
+/// [`PERSONAL_VERSION`], [`SIGNIN_VERSION`], [`TENANTS_VERSION`], [`READERS_VERSION`]); every
 /// other change stays at 1, so an older reader folds on until a change it would get wrong. An op this
 /// engine doesn't know stops the fold too, whatever its version ([`OPS`]).
-pub const EVENT_VERSION: i64 = 7;
+pub const EVENT_VERSION: i64 = 8;
 
 /// The version of a change whose op is newer than this engine ([`OPS_VERSION`] and up). From this engine on,
 /// every engine stops folding at an op it doesn't know, at any version; an engine before it reads at most
@@ -290,6 +290,10 @@ pub const SIGNIN_VERSION: i64 = 6;
 /// the tenants' own ops (`member.attrs`, `platform.template`): an engine before it would fold the org without its
 /// tenant, so a platform's request naming that tenant would make it a second org.
 pub const TENANTS_VERSION: i64 = 7;
+
+/// The version of a `key.create` whose ingest key is made with readers ([`ServiceKey::readers`]): an engine before it
+/// would fold the key without them, and pass what it sends to readers its maker didn't name.
+pub const READERS_VERSION: i64 = 8;
 
 /// The longest a personal key may live, in seconds: it is a person's bearer, so it always expires.
 pub const PERSONAL_KEY_MAX_SECS: i64 = 365 * 24 * 3600;
@@ -877,7 +881,8 @@ pub struct ServiceKey {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub sources: Vec<String>,
     /// An ingest key's readers: who may read the traces it sends to `/v1/traces` when the export names none, and
-    /// the most an export's `x-memstore-readers` may name. None: every export names its own.
+    /// the most it may write to, there (`x-memstore-readers`) and through `/ingest` (an episode's `acl`). None: every
+    /// write names its own.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub readers: Vec<String>,
     pub created_by: String,
@@ -933,8 +938,7 @@ pub struct KeyDetail {
     /// The source prefixes an ingest key is held to ([`ServiceKey::sources`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sources: Vec<String>,
-    /// An ingest key's readers ([`ServiceKey::readers`]). Unversioned: an engine that doesn't know it folds the key
-    /// with none, and so refuses its exports that name no readers, as it always did.
+    /// An ingest key's readers ([`ServiceKey::readers`]); written at [`READERS_VERSION`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub readers: Vec<String>,
     pub created_by: String,
@@ -4022,7 +4026,7 @@ pub enum Change {
     },
 }
 
-/// `, writing only sources under a, b` for a key held to sources, else nothing.
+/// `, sending traces to a, b` for a key made with readers, else nothing.
 fn readers_note(readers: &[String]) -> String {
     match readers.is_empty() {
         true => String::new(),
@@ -4350,8 +4354,6 @@ pub(crate) fn check_values(settings: &Settings) -> Result<()> {
     Ok(())
 }
 
-/// A key's source prefixes as given, checked: an ingest key's only (they bound `/ingest` and `/retract`,
-/// which no other key reaches), each non-empty and outside the server's own families, sorted, once each.
 /// Most readers an ingest key names.
 pub const KEY_READERS_MAX: usize = 50;
 
@@ -4384,6 +4386,8 @@ fn key_readers(role: KeyRole, readers: &[String]) -> Result<Vec<String>> {
     Ok(out)
 }
 
+/// A key's source prefixes as given, checked: an ingest key's only (they bound `/ingest` and `/retract`,
+/// which no other key reaches), each non-empty and outside the server's own families, sorted, once each.
 fn key_sources(role: KeyRole, sources: &[String]) -> Result<Vec<String>> {
     let mut out: Vec<String> = sources.iter().map(|s| s.trim().to_string()).collect();
     if out.is_empty() {
@@ -5581,6 +5585,9 @@ fn plan_change(dir: &Directory, actor: &Actor, change: &Change) -> Result<Vec<Ev
             e.role = Some(role.as_str().into());
             if !detail.sources.is_empty() {
                 e.version = SOURCES_VERSION;
+            }
+            if !detail.readers.is_empty() {
+                e.version = READERS_VERSION;
             }
             if detail.owner.is_some() {
                 e.user = detail.owner.clone();
