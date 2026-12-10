@@ -3089,6 +3089,27 @@ fn hooks_busy(call: Option<&[u8]>) -> Response<Full<Bytes>> {
         .unwrap()
 }
 
+/// The answer to a hook's session start past its person's rate ([`ratelimit::Limiter::hook_start`]): the tool's own
+/// answer that the session isn't recorded, with when one more will be (`retry_after_secs`) in its `_meta`. No session
+/// id: the hook client opens none, so asks no advice and ends nothing in it, and sends no more hook calls until then
+/// (one from before this answer was given tries again at a later prompt, at most once a minute).
+fn not_recorded(body: &[u8], wait: Duration) -> Response<Full<Bytes>> {
+    let secs = wait.as_secs_f64().ceil().max(1.0) as u64;
+    let id = serde_json::from_slice::<Value>(body).map_or(Value::Null, |v| v["id"].clone());
+    let why = format!(
+        "Not recorded: more sessions were started in your name in the last minutes than people start; this one goes \
+         without memory (one more is recorded in {secs} s)"
+    );
+    let call = json!({"jsonrpc": "2.0", "id": id, "result": {
+        "content": [{"type": "text", "text": why}], "isError": true,
+        "_meta": {"retry_after_secs": secs, "not_recorded": true}}});
+    Response::builder()
+        .status(StatusCode::OK)
+        .header("content-type", "application/json")
+        .body(Full::new(Bytes::from(call.to_string())))
+        .unwrap()
+}
+
 /// What a request costs in rate-limit tokens: one for each row, episode, run, reward or fact a batch route
 /// carries (at least one), so a batch costs what its requests one at a time would.
 fn request_cost(path: &str, body: &[u8]) -> usize {
@@ -8225,6 +8246,17 @@ async fn handle(
             secs.to_string().parse().unwrap(),
         );
         return Ok(r);
+    }
+    // A session the hook client starts past this person's rate of them (`ratelimit::Limiter::hook_start`): answered at
+    // once that it isn't recorded, before a turn is taken or anything is resolved, read or written.
+    if hook_traffic
+        && path == "/mcp"
+        && a_start(&path, &body)
+        && let Some(w) = &who
+        && let Some((_, id)) = limit_key(&state, w, &via, superuser)
+        && let Err(wait) = state.limiter.hook_start(&id)
+    {
+        return Ok(not_recorded(&body, wait));
     }
     // The hook client's MCP call on `/mcp` (a session's start, an end from an older client): its turn among the hooks',
     // before anything is resolved, pinned or read, or the tool's answer saying the memory is busy.

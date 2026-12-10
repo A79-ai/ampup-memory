@@ -9,6 +9,12 @@
 //! A batch costs what its requests one at a time would: a `/search` of 100 rows takes 100 tokens (at most a
 //! full bucket, so any batch the route takes can get through once the bucket refills).
 //!
+//! `AMPUP_MEMORY_HOOK_START_RATE` (default `6/min:20`; `off`: none) holds the sessions memstore's hook client starts
+//! for each person: a burst of twenty, then six a minute. A start past it is answered at once that it isn't recorded
+//! (a tool answer with `not_recorded` and `retry_after_secs` in its `_meta`), nothing read or written: that agent's
+//! session goes without memory. People at work start a few sessions a minute at most; a script running dozens of
+//! headless agents under one person's sign-in starts dozens.
+//!
 //! The buckets live in this server's memory: each replica limits on its own, so behind a load balancer
 //! with N replicas a caller gets up to N times the limit.
 //!
@@ -91,6 +97,8 @@ impl Limit {
 pub enum Class {
     Default,
     Ingest,
+    /// Sessions memstore's hook client starts (`AMPUP_MEMORY_HOOK_START_RATE`).
+    HookStart,
 }
 
 impl Class {
@@ -98,6 +106,7 @@ impl Class {
         match self {
             Class::Default => "default",
             Class::Ingest => "ingest",
+            Class::HookStart => "hook_start",
         }
     }
 }
@@ -117,6 +126,9 @@ type Buckets = (HashMap<(Class, String), Bucket>, usize);
 pub struct Limiter {
     default: Option<Limit>,
     ingest: Option<Limit>,
+    starts: Option<Limit>,
+    /// Hook session starts past a person's rate since the last report ([`Limiter::hooks_report`]).
+    starts_refused: std::sync::atomic::AtomicUsize,
     buckets: Mutex<Buckets>,
     caps: Caps,
     /// Requests each caller has under way, by the same id as its bucket.
@@ -161,6 +173,14 @@ fn cpus() -> usize {
 /// deployment of 3.5 CPUs a hook request under way spent about a quarter of a CPU: six at once take under half the
 /// server, and a team's own traffic had fewer than five under way in 99% of five-minute spans over a week.
 const HOOKS_PER_CPU: usize = 2;
+
+/// The sessions memstore's hook client starts for one person (`AMPUP_MEMORY_HOOK_START_RATE`'s default): twenty at
+/// once, then six a minute. Over a week of a team's traffic the busiest person at work started 7 in a minute and 15 in
+/// ten; a script of three headless agents at a time, 34 in three minutes. Both fit; forty agents in a loop don't.
+const HOOK_START_RATE: Limit = Limit {
+    per_sec: 6.0 / 60.0,
+    burst: 20.0,
+};
 
 /// How long a hook request waits for a turn ([`Limiter::hook`]) before it is answered busy: the hook client gives up
 /// on a prompt's call in a few seconds, and one held up longer only waits there.
@@ -381,6 +401,8 @@ impl Limiter {
         Limiter {
             default,
             ingest,
+            starts: Some(HOOK_START_RATE),
+            starts_refused: Default::default(),
             buckets: Mutex::new((HashMap::new(), PRUNE_AT)),
             caps: Caps::default(),
             under_way: Default::default(),
@@ -418,18 +440,44 @@ impl Limiter {
         turn
     }
 
-    /// How many hook requests found no turn ([`Limiter::hook`]) since the last report, as a log line says it; None
-    /// when none did.
+    /// A hook's session start for `who` (the id its bucket has), if it is within their rate
+    /// (`AMPUP_MEMORY_HOOK_START_RATE`); else how long until one more is.
+    pub fn hook_start(&self, who: &str) -> std::result::Result<(), Duration> {
+        let taken = self.take(Class::HookStart, who, 1);
+        if taken.is_err() {
+            self.starts_refused
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        taken
+    }
+
+    /// How many hook requests found no turn ([`Limiter::hook`]) and how many hook session starts went unrecorded past
+    /// a person's rate ([`Limiter::hook_start`]) since the last report, as a log line says it; None when none did.
     pub fn hooks_report(&self) -> Option<String> {
         let shed = self
             .hooks_shed
             .swap(0, std::sync::atomic::Ordering::Relaxed);
-        (shed > 0).then(|| {
-            format!(
+        let starts = self
+            .starts_refused
+            .swap(0, std::sync::atomic::Ordering::Relaxed);
+        let mut said = vec![];
+        if shed > 0 {
+            said.push(format!(
                 "{shed} hook requests answered 503 busy (at most {} hooks at once on this server, {} a caller)",
                 self.hooks.cap, self.hooks.per_caller
-            )
-        })
+            ));
+        }
+        if starts > 0 {
+            said.push(format!(
+                "{starts} hook session starts not recorded, past a person's rate ({})",
+                self.starts.map_or("none".into(), |l| format!(
+                    "{:.0}/min, burst {}",
+                    l.per_sec * 60.0,
+                    l.burst
+                ))
+            ));
+        }
+        (!said.is_empty()).then(|| said.join("; "))
     }
 
     /// Count one more request under way for `who` (the id its bucket has); None when it already has the most
@@ -481,8 +529,15 @@ impl Limiter {
             );
         }
         let caps = Caps::from_env()?;
+        let starts = match std::env::var("AMPUP_MEMORY_HOOK_START_RATE") {
+            Ok(s) if !s.trim().is_empty() => {
+                Limit::parse(&s).context("AMPUP_MEMORY_HOOK_START_RATE")?
+            }
+            _ => Some(HOOK_START_RATE),
+        };
         Ok(Limiter {
             caps,
+            starts,
             searches: Turns::new("search", caps.searches),
             hooks: Turns::new("hook", caps.hooks),
             ..Limiter::new(default, ingest)
@@ -493,6 +548,7 @@ impl Limiter {
         match class {
             Class::Default => self.default,
             Class::Ingest => self.ingest,
+            Class::HookStart => self.starts,
         }
     }
 
