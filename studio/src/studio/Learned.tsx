@@ -8,7 +8,7 @@ import { Icon } from "../memory/ui";
 import { Modal } from "../memory/modal";
 import { Vote, type Votes } from "../memory/vote";
 import { ActivityCard, counted, Diff, type Day } from "../memory/repoSkills";
-import { useOption } from "../memory/hashOptions";
+import { useChoice, useOption } from "../memory/hashOptions";
 import { useOrgLabel } from "../memory/orgLabel";
 import type { DocVersion, Selection } from "../memory/types";
 import { RangeSeg, useAdviceScope } from "./adviceScope";
@@ -939,6 +939,7 @@ const FILTERS: [Filter, string][] = [
   ["held", "Held"],
   ["ratified", "Ratified"],
 ];
+const FILTER_IDS = FILTERS.map(([f]) => f);
 const WHOSE: [string | null, string][] = [
   [null, "All"],
   ["mine", "Mine"],
@@ -2471,7 +2472,8 @@ function Detail({
  */
 /**
  * Advice: every lesson the reader may read, filtered by whose (`?show=`: `team`, `mine`, or for an admin a person),
- * as a list to search, sort and filter; the one picked (`#/learned/<lessonId>`) opens beside it, and with none
+ * as a list to search, sort and filter (`?filter=`: `review` for Needs review, as Home's "wait for ratifying" opens
+ * it, or another of Serving's choices); the one picked (`#/learned/<lessonId>`) opens beside it, and with none
  * picked the list is the page.
  */
 export function Learned({
@@ -2500,7 +2502,7 @@ export function Learned({
   const [query, setQuery] = useState("");
   const [sort, setSort] = useState<SortBy>("helpful");
   const [desc, setDesc] = useState(true);
-  const [filter, setFilter] = useState<Filter>("all");
+  const [filter, setFilter] = useChoice<Filter>("filter", FILTER_IDS, "all");
   // Narrow, a picked lesson takes the page; its back button returns to the list until another is picked.
   const [listOnly, setListOnly] = useState(false);
   useEffect(() => setListOnly(false), [lesson]);
