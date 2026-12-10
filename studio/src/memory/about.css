@@ -1,0 +1,295 @@
+/* About you (`#/about`, about.tsx), inside the memory browser's visual system (memory.css tokens). */
+
+.memory {
+  .about-page {
+    max-width: 720px;
+    display: flex;
+    flex-direction: column;
+    gap: var(--s4);
+    padding-bottom: var(--s10);
+  }
+  .about-head h2 {
+    margin: 0 0 var(--s2);
+  }
+  .about-head p {
+    margin: 0;
+    max-width: 60ch;
+  }
+  .about-card {
+    border: 1px solid var(--line);
+    border-radius: var(--r-lg);
+    background: var(--surface);
+    padding: var(--s5);
+    display: flex;
+    flex-direction: column;
+    gap: var(--s2);
+  }
+  .about-card h3 {
+    margin: 0;
+    font-size: var(--t-md);
+  }
+  .about-card p {
+    margin: 0;
+  }
+
+  /* A switch with its label and what it does now. */
+  .about-switch {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: var(--s4);
+  }
+  .about-switch-card .about-switch-label {
+    font-size: var(--t-md);
+  }
+  .about-switch-label {
+    font-weight: 600;
+    display: block;
+    margin-bottom: var(--s1);
+  }
+  .about-card .about-switch {
+    margin-top: var(--s2);
+  }
+  .about-switch-card .about-switch {
+    margin-top: 0;
+  }
+  .about-toggle {
+    flex: none;
+    position: relative;
+    width: 40px;
+    height: 24px;
+    border-radius: 999px;
+    border: 1px solid var(--line-strong);
+    background: var(--sunken, var(--surface-2));
+    padding: 0;
+    cursor: pointer;
+    transition:
+      background 0.15s,
+      border-color 0.15s;
+  }
+  .about-toggle .about-knob {
+    position: absolute;
+    top: 2px;
+    left: 2px;
+    width: 18px;
+    height: 18px;
+    border-radius: 50%;
+    background: var(--muted);
+    transition:
+      transform 0.15s,
+      background 0.15s;
+  }
+  .about-toggle.on {
+    background: var(--ink);
+    border-color: var(--ink);
+  }
+  .about-toggle.on .about-knob {
+    transform: translateX(16px);
+    background: var(--bg);
+  }
+  .about-toggle:focus-visible {
+    outline: none;
+    box-shadow: var(--focus);
+  }
+  .about-toggle:disabled {
+    opacity: 0.5;
+    cursor: default;
+  }
+
+  /* The basics. */
+  .about-basics {
+    display: flex;
+    flex-direction: column;
+    gap: var(--s3);
+    margin-top: var(--s2);
+  }
+  .about-field {
+    display: flex;
+    flex-direction: column;
+    gap: var(--s1);
+  }
+  .about-field label {
+    font-size: var(--t-sm);
+    font-weight: 550;
+  }
+  .about-input {
+    height: 36px;
+    padding: 0 var(--s3);
+    border: 1px solid var(--line-strong);
+    border-radius: var(--r-sm);
+    background: var(--bg);
+    color: var(--ink);
+    font: inherit;
+    font-size: var(--t-base);
+    width: 100%;
+    min-width: 0;
+  }
+  .about-input::placeholder {
+    color: var(--faint);
+  }
+  .about-input:focus-visible {
+    outline: none;
+    box-shadow: var(--focus);
+  }
+  .about-input:disabled {
+    opacity: 0.7;
+  }
+  .about-actions {
+    display: flex;
+    gap: var(--s2);
+  }
+
+  /* What the agents read: the basics' line, then the lines, then adding one. */
+  .about-read-head {
+    display: flex;
+    align-items: center;
+    gap: var(--s2);
+    flex-wrap: wrap;
+  }
+  .about-tag {
+    font-size: var(--t-xs);
+    padding: 2px var(--s2);
+    border-radius: 999px;
+    background: var(--warn-soft);
+    color: var(--warn);
+  }
+  .about-read {
+    margin-top: var(--s2);
+    border: 1px solid var(--line);
+    border-radius: var(--r-sm);
+    background: var(--bg);
+  }
+  .about-read-off .about-lines-first {
+    opacity: 0.55;
+  }
+  .about-group {
+    padding: var(--s2) var(--s4);
+    font-size: var(--t-xs);
+    font-weight: 600;
+    letter-spacing: 0.02em;
+    color: var(--muted);
+    background: var(--surface-2);
+    border-bottom: 1px solid var(--line);
+  }
+  .about-group:first-child {
+    border-radius: var(--r-sm) var(--r-sm) 0 0;
+  }
+  .about-empty {
+    padding: var(--s4);
+    margin: 0;
+  }
+  .about-lines {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+  }
+  .about-line {
+    display: grid;
+    grid-template-columns: 1fr auto auto;
+    align-items: baseline;
+    gap: var(--s3);
+    padding: var(--s3) var(--s4);
+    border-bottom: 1px solid var(--line);
+  }
+  .about-line-text {
+    line-height: 1.5;
+    overflow-wrap: anywhere;
+  }
+  .about-line-basics .about-line-text {
+    font-weight: 550;
+  }
+  .about-line-meta {
+    font-size: var(--t-xs);
+    color: var(--faint);
+    white-space: nowrap;
+  }
+  .about-forget {
+    align-self: center;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 26px;
+    height: 26px;
+    border-radius: var(--r-sm);
+    border: 1px solid transparent;
+    background: none;
+    color: var(--muted);
+    cursor: pointer;
+  }
+  .about-forget:hover {
+    color: var(--error);
+    border-color: var(--line);
+  }
+  .about-forget:focus-visible {
+    outline: none;
+    box-shadow: var(--focus);
+  }
+  .about-add {
+    display: flex;
+    gap: var(--s2);
+    padding: var(--s3) var(--s4);
+  }
+
+  .about-how {
+    margin: var(--s1) 0 0;
+    padding-left: var(--s5);
+    display: flex;
+    flex-direction: column;
+    gap: var(--s1);
+    line-height: 1.5;
+  }
+
+  .about-reset {
+    flex-direction: row;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--s4);
+  }
+  .about-danger {
+    color: var(--error);
+  }
+  .btn.about-danger-solid,
+  .btn.about-danger-solid:hover {
+    background: var(--error);
+    border-color: var(--error);
+    color: var(--bg);
+  }
+  .btn.about-danger {
+    color: var(--error);
+  }
+
+  .about-status {
+    min-height: 20px;
+    font-size: var(--t-sm);
+  }
+  .about-ok {
+    color: var(--ok);
+  }
+  .about-err {
+    color: var(--error);
+  }
+
+  @media (max-width: 560px) {
+    .about-card {
+      padding: var(--s4);
+    }
+    .about-line {
+      grid-template-columns: 1fr auto;
+    }
+    .about-line-meta {
+      grid-column: 1;
+      grid-row: 2;
+    }
+    .about-forget {
+      grid-column: 2;
+      grid-row: 1 / span 2;
+    }
+    .about-add {
+      flex-direction: column;
+    }
+    .about-reset {
+      flex-direction: column;
+      align-items: flex-start;
+    }
+  }
+}
