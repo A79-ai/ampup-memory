@@ -33,6 +33,11 @@ iceberg-catalog-rest = "0.10.1"
 # The AWS catalog (AMPUP_MEMORY_PLATFORM=aws): Glue, only with memstore-core's `cloud` feature. Its update_table is
 # a compare-and-set on Glue's table VersionId, which the ledger's commits rely on.
 iceberg-catalog-glue = "0.10.1"
+# Bedrock and ECR requests signed with the role AWS's default chain finds (src/aws.rs), with the cloud feature: the
+# aws-config and SigV4 signer Lance and the Glue catalog already build.
+aws-config = "1.8"
+aws-credential-types = "1"
+aws-sigv4 = "1"
 # The data files' writer settings (zstd, row-group size): the parquet iceberg already builds, with its features.
 parquet = { version = "58", default-features = false, features = ["zstd"] }
 # Cloud storage (gcs, azdls, s3) only with memstore-core's `cloud` feature: a local file warehouse needs fs alone.
@@ -156,7 +161,7 @@ test = false
 default = ["personal", "cloud", "ort-static"]
 slim = ["personal", "ort-dynamic"]
 # Catalogs and indexes in cloud storage (memstore-core's `cloud`).
-cloud = ["memstore-core/cloud"]
+cloud = ["memstore-core/cloud", "dep:aws-config", "dep:aws-credential-types", "dep:aws-sigv4"]
 # ONNX Runtime linked in, or loaded at run time (memstore-core's features of those names): exactly one.
 ort-static = ["memstore-core/ort-static"]
 ort-dynamic = ["memstore-core/ort-dynamic"]
@@ -189,6 +194,9 @@ csv.workspace = true
 futures.workspace = true
 iceberg.workspace = true
 iceberg-catalog-rest.workspace = true
+aws-config = { workspace = true, optional = true }
+aws-credential-types = { workspace = true, optional = true }
+aws-sigv4 = { workspace = true, optional = true }
 iceberg-storage-opendal.workspace = true
 opendal.workspace = true
 lance.workspace = true

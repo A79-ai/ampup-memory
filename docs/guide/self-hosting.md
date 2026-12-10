@@ -27,6 +27,12 @@ Keep the warehouse in a general purpose bucket, not an S3 table bucket: a table 
 on by default, deletes objects no snapshot references (after 3 days, then 10 more as noncurrent), and episode bodies
 and the search index are such objects. `AWS_ENDPOINT_URL` points Glue and S3 at a stand-in (moto, LocalStack) for a
 local run.
+
+Nothing on `aws` needs a key or a model outside the account: `AMPUP_MEMORY_EXTRACT=bedrock` signs its Bedrock calls
+with the pod's role when `AWS_BEARER_TOKEN_BEDROCK` is unset, and every chat model role (extraction, compiling,
+advice, judging, grading, routing, dreaming) goes through that backend. Embeddings run in the process (the image
+carries the model), and decisions, which are OpenAI's or OpenRouter's alone, stay off, so their callers match by word
+overlap.
 A secret variable can also be given as a file: `<VAR>_FILE` (for mounted secrets) where the code reads it that way
 (`SNOWFLAKE_PAT`, the `DATABRICKS_*` credentials).
 

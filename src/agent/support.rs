@@ -269,7 +269,7 @@ const SHOWN: [&str; 19] = [
 ];
 
 /// Secrets: always listed, as `set` or `unset`, never their value.
-const SECRETS: [&str; 14] = [
+const SECRETS: [&str; 16] = [
     "AMPUP_MEMORY_ADMIN_KEY",
     "AMPUP_MEMORY_API_KEYS",
     "AMPUP_MEMORY_EMBED_KEY",
@@ -284,6 +284,8 @@ const SECRETS: [&str; 14] = [
     "SNOWFLAKE_PAT",
     "DATABRICKS_TOKEN",
     "DATABRICKS_CLIENT_SECRET",
+    "AWS_SECRET_ACCESS_KEY",
+    "AWS_BEARER_TOKEN_BEDROCK",
 ];
 
 /// Each name as the engine reads it: the container may hold a setting by its old name (`MEMSTORE_X`, read as

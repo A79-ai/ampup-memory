@@ -51,6 +51,8 @@ pub mod alerts;
 pub mod arrivals;
 pub mod audit_sink;
 pub mod auto_review;
+#[cfg(feature = "cloud")]
+pub mod aws;
 pub mod brief;
 pub mod browse;
 #[cfg(feature = "control-plane")]
