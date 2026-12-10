@@ -3,10 +3,10 @@
 
     python3 benchmarks/tools/check_numbers.py
 
-Reads README.md, benchmarks/README.md and plugins/*/README.md and pulls out every figure of the kinds a benchmark
-claim is made of: a percentage (35.2%), a signed difference (+28.9, −7.6), a 95% interval ([+20.4, +37.5]), a dollar
-amount ($0.0242), a ratio (15.9×) and a count of points (1.5 points). Each must be a value numbers.json holds, as a
-number or written in one of its texts (caveats, disclosures, notes and display strings; not session names or dates);
+Reads README.md, benchmarks/README.md and clients/plugins/*/README.md and pulls out every figure of the kinds a
+benchmark claim is made of: a percentage (35.2%), a signed difference (+28.9, −7.6), a 95% interval ([+20.4, +37.5]), a
+dollar amount ($0.0242), a ratio (15.9×) and a count of points (1.5 points). Each must be a value numbers.json holds, as
+a number or written in one of its texts (caveats, disclosures, notes and display strings; not session names or dates);
 an interval must be one of its intervals, both ends together. Within a benchmark's own section of benchmarks/README.md, only that benchmark's values (and the
 cross-benchmark ones) count. Code blocks, inline code and link targets are skipped. A figure that isn't a benchmark
 result goes in ALLOW below, with the reason.
@@ -152,7 +152,7 @@ def main():
     ledger = json.loads(LEDGER.read_text(), parse_float=Decimal)
     everything = Values()
     everything.add(ledger)
-    files = [ROOT / "README.md", ROOT / "benchmarks" / "README.md", *sorted(ROOT.glob("plugins/*/README.md"))]
+    files = [ROOT / "README.md", ROOT / "benchmarks" / "README.md", *sorted(ROOT.glob("clients/plugins/*/README.md"))]
     bad = [b for p in files for b in check(p, ledger, everything)]
     for b in bad:
         print(b)

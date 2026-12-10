@@ -212,7 +212,7 @@ ampup-memory personal origins list [--dir DIR]
 
 The AmpUp Memory browser extension (search from the toolbar, **Remember this**, **Add memory** on ChatGPT, Claude
 and Gemini) talks to the engine's keyed port; its own README, with how to load it and make its key, is
-[`plugins/integrations/browser/README.md`](../../plugins/integrations/browser/README.md). The engine refuses any request carrying an
+[`clients/plugins/integrations/browser/README.md`](../../clients/plugins/integrations/browser/README.md). The engine refuses any request carrying an
 `Origin` it isn't told about (`AMPUP_MEMORY_ALLOWED_ORIGINS`, matched exactly), and an extension's requests always
 carry its own, so allow it here:
 

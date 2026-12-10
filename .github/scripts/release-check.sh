@@ -62,12 +62,13 @@ curl -sf "$AMPUP_MEMORY_URL/" >/dev/null && ok "serve --local is up on $port" ||
   exit 1
 }
 
-# The Studio this build embeds, where the release built one (STUDIO_DIST, its studio/dist): served at /studio/ as built.
+# The Studio this build embeds, where the release built one (STUDIO_DIST, its clients/studio/dist): served at /studio/
+# as built.
 if [ -n "${STUDIO_DIST:-}" ]; then
   if curl -sf "$AMPUP_MEMORY_URL/studio/" | cmp -s - "$STUDIO_DIST/index.html"; then
     ok "serve --local serves the Studio it was built with at /studio/"
   else
-    no "/studio/ isn't $STUDIO_DIST/index.html: was studio/dist built before cargo?"
+    no "/studio/ isn't $STUDIO_DIST/index.html: was clients/studio/dist built before cargo?"
   fi
 fi
 

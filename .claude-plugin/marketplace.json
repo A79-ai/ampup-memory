@@ -5,7 +5,7 @@
   "plugins": [
     {
       "name": "ampup-memory",
-      "source": "./plugins/ampup-memory",
+      "source": "./clients/plugins/ampup-memory",
       "description": "Advice from AmpUp Memory at each Claude Code session's first prompt, sessions recorded as runs to learn from, and what the team knows recalled into new ones"
     }
   ]

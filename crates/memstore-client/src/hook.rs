@@ -1,4 +1,4 @@
-//! `memstore hook <event>`: the Claude Code plugin's hooks (`plugins/ampup-memory`). Each reads the hook's
+//! `memstore hook <event>`: the Claude Code plugin's hooks (`clients/plugins/ampup-memory`). Each reads the hook's
 //! JSON on stdin and talks to a running `memstore serve` over HTTP, as any client would:
 //!
 //! - `session-end` (PreCompact), `end` (SessionEnd) and `stop` (Stop, every [`EVERY`] prompts): the session so far, condensed to what was asked, what Claude

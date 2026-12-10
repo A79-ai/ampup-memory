@@ -1,8 +1,8 @@
 //! The Studio, the web page for looking at your memory, at `/studio/` on `serve --local` only (a hosted server's
-//! web UI is its console). `studio/` is built with Node into `studio/dist`, which build.rs embeds in the binary at
-//! compile time; a binary built without it answers `/studio/` with a page saying how to build it in
-//! (`studio/not-built.html`). The page calls this server's own routes (`/me`, `/browse`, `/search`, `/mcp`, …) from
-//! the same origin, as the one local caller.
+//! web UI is its console). `clients/studio/` is built with Node into `clients/studio/dist`, which build.rs embeds in
+//! the binary at compile time; a binary built without it answers `/studio/` with a page saying how to build it in
+//! (`clients/studio/not-built.html`). The page calls this server's own routes (`/me`, `/browse`, `/search`, `/mcp`,
+//! …) from the same origin, as the one local caller.
 //!
 //! `/studio` redirects to `/studio/`; `/studio/` and `/studio/index.html` are the app, never cached; every other
 //! path is a file of the build (the hashed ones under `assets/` cached for good) or 404. The app routes in the URL's
@@ -12,13 +12,13 @@ use http_body_util::Full;
 use hyper::body::Bytes;
 use hyper::{Method, Response, StatusCode};
 
-// `FILES`: every file of studio/dist, by its path there (build.rs).
+// `FILES`: every file of clients/studio/dist, by its path there (build.rs).
 include!(concat!(env!("OUT_DIR"), "/studio.rs"));
 
-/// What a binary built without `studio/dist` answers at `/studio/`.
+/// What a binary built without `clients/studio/dist` answers at `/studio/`.
 const NOT_BUILT: &[u8] = include_bytes!(concat!(
     env!("CARGO_MANIFEST_DIR"),
-    "/studio/not-built.html"
+    "/clients/studio/not-built.html"
 ));
 
 /// The page loads only this server's own scripts, styles, fonts and images, calls only this server, and is never

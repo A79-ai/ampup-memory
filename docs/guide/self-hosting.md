@@ -53,7 +53,7 @@ ampup-memory service install                 # or keep it running in the backgro
   requests whose `Host` or `Origin` isn't this machine are refused.
 - Look at your memory: open `http://127.0.0.1:<port>/studio/` (or run `ampup-memory studio`). The Studio is built
   into the binary; one built from source without Node.js says how to build it in
-  (`npm --prefix studio ci && npm --prefix studio run build`, then `cargo build` again). Other servers don't serve it.
+  (`npm --prefix clients/studio ci && npm --prefix clients/studio run build`, then `cargo build` again). Other servers don't serve it.
 - One process owns a directory at a time. Commands with `--local DIR` (`schema set`, `runs load`, `compile`,
   `advice`, `extract`, `load`, …) need the server stopped.
 

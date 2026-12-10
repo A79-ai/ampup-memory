@@ -1,6 +1,6 @@
 # Coding agents
 
-The plugin in [`plugins/ampup-memory`](../../plugins/ampup-memory) closes the learning loop in Claude Code with hooks, so
+The plugin in [`clients/plugins/ampup-memory`](../../clients/plugins/ampup-memory) closes the learning loop in Claude Code with hooks, so
 it never depends on the model choosing to call a tool. The same hooks install into Codex, Gemini CLI, Cursor, Copilot,
 Factory Droid, Qwen Code, Hermes, Kiro, Devin, Cline, OpenCode, Kilo Code, Amp, Antigravity and OpenHands with one
 command; Continue, Zed and Goose get the MCP server and the skills, and Aider runs through `ampup-memory-client aider`.
@@ -59,7 +59,7 @@ command; Continue, Zed and Goose get the MCP server and the skills, and Aider ru
 
 4. Check it: `/ampup-memory:status` in Claude Code, or `ampup-memory-client doctor` in a terminal.
 
-The plugin's launcher (`plugins/ampup-memory/bin/ampup-memory-client`) downloads a client from a releases repository when
+The plugin's launcher (`clients/plugins/ampup-memory/bin/ampup-memory-client`) downloads a client from a releases repository when
 none is installed, and checks once a day for a newer one. With a client built from source, set
 `AMPUP_MEMORY_CLIENT_UPDATE=off` to keep it.
 
@@ -185,9 +185,9 @@ config.
 | openhands | `~/.openhands/hooks.json`, `mcpServers` in `~/.openhands/mcp.json` (`OPENHANDS_PERSISTENCE_DIR` moves both) | session start; advice and facts at the first prompt. A project's own `.openhands/hooks.json` replaces these |
 
 Grok Bot runs no hooks that see the conversation (only those around its shell commands), so there is no
-`--harness grok` install: it takes the MCP server and the skills of `plugins/ampup-memory-grok`, which open and close
+`--harness grok` install: it takes the MCP server and the skills of `clients/plugins/ampup-memory-grok`, which open and close
 each task's session from the agent. OpenCode, Kilo Code and Amp get the plugins in
-`plugins/integrations/`, which the client carries (a build without them says so); they find the client as
+`clients/plugins/integrations/`, which the client carries (a build without them says so); they find the client as
 `AMPUP_MEMORY_CLIENT`, else `~/.local/bin/ampup-memory-client`, else on the PATH.
 
 Continue, Zed and Goose get the MCP server and the skills, and no hooks: Continue's CLI defines hooks it never runs, Zed
@@ -224,5 +224,5 @@ finds in one go, then runs `ampup-memory doctor`.
 
 Claude Desktop, ChatGPT and other MCP clients use the server directly: point them at `<server>/mcp`, or run
 `ampup-memory mcp` where the host starts a command. The
-[`ampup-memory-advice`](../../plugins/ampup-memory/skills/ampup-memory-advice/SKILL.md) skill describes the loop for them; add
+[`ampup-memory-advice`](../../clients/plugins/ampup-memory/skills/ampup-memory-advice/SKILL.md) skill describes the loop for them; add
 it as a skill or put it in the agent's instructions.
