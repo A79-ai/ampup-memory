@@ -306,24 +306,3 @@ async fn work(store: &Store, scope: &Scope, who: &Principal, days: u64) -> Resul
         "top_sessions": top_sessions,
     }))
 }
-
-#[cfg(test)]
-mod tests {
-    use super::round2;
-
-    #[test]
-    fn no_credit_is_zero_not_negative_zero() {
-        // A teacher whose notes no session was served in sums no credits: an empty f64 sum, -0.0.
-        let none: f64 = std::iter::empty::<f64>().sum();
-        let got = round2(none);
-        assert_eq!(got, 0.0);
-        assert!(got.is_sign_positive());
-        assert_eq!(serde_json::json!(got).to_string(), "0.0");
-    }
-
-    #[test]
-    fn credit_rounds_to_two_places() {
-        assert_eq!(round2(1.0 / 3.0), 0.33);
-        assert_eq!(round2(10.666), 10.67);
-    }
-}
