@@ -25,7 +25,7 @@ over the server's variables where both exist; a team's setting wins over its org
 | `AMPUP_MEMORY_MAX_EPISODES` | Cap the episodes a deployment holds. |
 | `AMPUP_MEMORY_RATE_LIMIT`, `AMPUP_MEMORY_INGEST_RATE_LIMIT` | Per-caller token buckets, e.g. `60/min:120`; `off` for none. A batch costs a token per item. |
 | `AMPUP_MEMORY_MAX_CONNECTIONS` (4096), `AMPUP_MEMORY_MAX_IN_FLIGHT` (1024) | Open connections and requests being answered at once, per port; past either a request is answered 503 with `Retry-After: 1`. `off` lifts a cap. |
-| `AMPUP_MEMORY_MAX_IN_FLIGHT_PER_CALLER` (64) | One caller's requests under way at once; past it 429. A caller's hook requests (`/mcp/hook`) count apart from the rest, so their agents can't crowd out their console and MCP calls. `off` lifts it. |
+| `AMPUP_MEMORY_MAX_IN_FLIGHT_PER_CALLER` (64) | One caller's requests under way at once; past it 429. A caller's hook requests (`/mcp/hook`) may hold five eighths of it, so their agents can't crowd out their console and MCP calls. `off` lifts it. |
 | `AMPUP_MEMORY_MAX_SEARCHES` (the CPUs the server may use, at least 2) | Searches (`search_memory`, `/search`) answered at once; the rest wait their turn in the order they came. One caller holds at most all but one of them, so another caller's search always finds a turn soon. `off` lifts it. |
 | `AMPUP_MEMORY_HEADER_TIMEOUT_SECS` (660) | How long a connection may take to send a request's headers, idle keep-alive ones too. Keep it above the load balancer's idle timeout. |
 | `AMPUP_MEMORY_SERVE_WORKSPACES=1` | Serve every workspace side by side (as `serve --workspaces`). |
