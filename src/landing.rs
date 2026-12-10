@@ -55,10 +55,17 @@ pub async fn run(store: &Store, session: &Session, who: &Principal, req: &Value)
                 Ok((n as usize).min(MAX_SESSIONS))
             })?,
     };
-    // Every episode the caller reads, as the sessions listing reads them: a whole listing, so it waits its turn.
-    let _turn = crate::browse::whole_listing_turn().await?;
-    let eps = crate::browse::episodes(store, session, who).await?;
     let me = who.user();
+    // Only the caller's own session records and kept notes are copied out, told by each row's source as it lies in
+    // the table (the loop below keeps exactly these): the memory's other episodes, hundreds of thousands on a large
+    // one, are passed over, not listed.
+    let theirs = |source: &str| {
+        crate::profile::author_of(source).is_some_and(|(author, rest)| {
+            author.eq_ignore_ascii_case(me)
+                && (crate::keep::is_kept(rest) || rest.starts_with(crate::SESSION_SOURCE))
+        })
+    };
+    let eps = crate::browse::episodes_sourced(store, session, who, theirs).await?;
 
     // The caller's own session records by session, and their own kept notes, that landed since `since`.
     let mut by_session: BTreeMap<&str, Landed> = BTreeMap::new();
@@ -111,6 +118,7 @@ pub async fn run(store: &Store, session: &Session, who: &Principal, req: &Value)
         .chain(kept.iter().map(|e| e.id.clone()))
         .collect();
     let reads = store.episode_reads(session, &ids).await?;
+    crate::phases::mark("landing reads read");
     let cited = Filter::Cites(Cited {
         label: "landing".into(),
         ids: Arc::new(ids.iter().cloned().collect::<BTreeSet<_>>()),
@@ -136,7 +144,9 @@ pub async fn run(store: &Store, session: &Session, who: &Principal, req: &Value)
         .filter_map(|s| s.episodes.iter().max_by_key(|e| (e.recorded_at, &e.id)))
         .map(|e| e.id.clone())
         .collect();
+    crate::phases::mark("landing facts read");
     let bodies = store.episode_bodies(session.scope(), records).await?;
+    crate::phases::mark("landing titles read");
 
     let mut read_n = 0;
     let sessions: Vec<Value> = landed

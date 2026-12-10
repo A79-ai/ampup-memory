@@ -2014,6 +2014,22 @@ pub(crate) async fn episodes(store: &Store, session: &Session, who: &Principal) 
     Ok(eps)
 }
 
+/// The episodes of [`episodes`] whose source `keep` takes ([`episodes_in_sourced`]): only those are copied out.
+pub(crate) async fn episodes_sourced(
+    store: &Store,
+    session: &Session,
+    who: &Principal,
+    keep: impl Fn(&str) -> bool + Send,
+) -> Result<Vec<Ep>> {
+    let files = store.episode_files(session.scope()).await?;
+    crate::phases::mark("episode files read");
+    let eps = crate::running::cpu(many_rows(&files), || {
+        episodes_in_sourced(&files, session, who, keep)
+    });
+    crate::phases::mark("episodes listed");
+    Ok(eps)
+}
+
 /// [`episodes`] of the episodes table's files as already read ([`Store::episode_files`]).
 pub(crate) fn episodes_in(
     files: &std::collections::HashMap<String, Arc<Vec<arrow_array::RecordBatch>>>,
