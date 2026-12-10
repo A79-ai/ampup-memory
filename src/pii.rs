@@ -155,15 +155,36 @@ fn credential_header(key: &str) -> bool {
         )
 }
 
-/// An attribute or JSON key named for a secret, read by the words of all its parts (`snake_case`, `kebab-case`,
-/// `camelCase`, dotted: `secret.value` is one): one is a secret's name (`password`, `token`, `secret`, `cookie`, ...) or two are (`api_key`,
-/// `privateKey`, `secretAccessKey`), and the last word isn't one that names something about a secret instead
-/// (`api_key_name`, `api_key_id`, `token_count`, `llm.token_count.prompt`). `max_tokens` and `prompt_tokens` name no secret.
+/// An attribute or JSON key named for a secret. Each dotted part is read by its words (`snake_case`, `kebab-case`,
+/// `camelCase`): a part names one where a word is a secret's name (`password`, `token`, `secret`, `cookie`, ...) or
+/// two are (`api_key`, `privateKey`, `secretAccessKey`), and its own last word doesn't name something about a secret
+/// instead (`api_key_name`, `api_key_id`, `token_count`). The key's last word must not either: `secret.value` and
+/// `usage.api_key` name a secret, `api_key.id` and `llm.token_count.prompt` don't. `max_tokens` names none.
 fn secret_attribute(key: &str) -> bool {
+    const ABOUT: [&str; 16] = [
+        "name", "id", "ids", "count", "counts", "usage", "type", "length", "len", "ttl", "expiry",
+        "expires", "at", "url", "uri", "details",
+    ];
+    let parts: Vec<Vec<String>> = key.split('.').map(words_of).collect();
+    if parts
+        .iter()
+        .flatten()
+        .last()
+        .is_none_or(|w| ABOUT.contains(&w.as_str()))
+    {
+        return false;
+    }
+    parts
+        .iter()
+        .any(|p| names_secret(p) && p.last().is_some_and(|w| !ABOUT.contains(&w.as_str())))
+}
+
+/// The lower-cased words of one part of a key: split at `_`, `-` and a `camelCase` capital.
+fn words_of(part: &str) -> Vec<String> {
     let mut words: Vec<String> = vec![];
     let mut word = String::new();
     let mut prev_lower = false;
-    for c in key.chars() {
+    for c in part.chars() {
         if (!c.is_ascii_alphanumeric() || (c.is_ascii_uppercase() && prev_lower))
             && !word.is_empty()
         {
@@ -177,18 +198,12 @@ fn secret_attribute(key: &str) -> bool {
     if !word.is_empty() {
         words.push(word);
     }
-    const ABOUT: [&str; 14] = [
-        "name", "id", "ids", "count", "type", "length", "len", "ttl", "expiry", "expires", "at",
-        "url", "uri", "details",
-    ];
-    if words.last().is_none_or(|w| ABOUT.contains(&w.as_str()))
-        || words
-            .iter()
-            .any(|w| ["count", "counts", "usage"].contains(&w.as_str()))
-    {
-        return false;
-    }
-    const ONE: [&str; 11] = [
+    words
+}
+
+/// Whether these words name a secret: one is a secret's name, or two together are (`api key`).
+fn names_secret(words: &[String]) -> bool {
+    const ONE: [&str; 13] = [
         "password",
         "passwd",
         "passphrase",
@@ -200,23 +215,22 @@ fn secret_attribute(key: &str) -> bool {
         "credentials",
         "cookie",
         "privatekey",
+        "accesskey",
+        "secretkey",
     ];
-    words
-        .iter()
-        .any(|w| ONE.contains(&w.as_str()) || w == "accesskey" || w == "secretkey")
-        || words.windows(2).any(|p| {
-            p[1] == "key"
-                && [
-                    "api",
-                    "private",
-                    "access",
-                    "secret",
-                    "signing",
-                    "encryption",
-                    "master",
-                ]
-                .contains(&p[0].as_str())
-        })
+    const BEFORE_KEY: [&str; 7] = [
+        "api",
+        "private",
+        "access",
+        "secret",
+        "signing",
+        "encryption",
+        "master",
+    ];
+    words.iter().any(|w| ONE.contains(&w.as_str()))
+        || words
+            .windows(2)
+            .any(|p| p[1] == "key" && BEFORE_KEY.contains(&p[0].as_str()))
 }
 
 /// `text` with each PEM private key's body masked (`-----BEGIN ... PRIVATE KEY-----` to its `END` line), and how
