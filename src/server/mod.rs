@@ -12618,21 +12618,32 @@ async fn directory_change(
             *state.shown_at.lock().unwrap() = Some(Instant::now());
         }
         // An admin key and an operator see every org; a person sees the orgs they belong to. A read, decided by the
-        // directory requests are signed in by (`Directory::behind`): this server's own changes show at once. With
-        // `fresh`, the directory as the catalog holds it now: a read that follows a change made through another
-        // server (the org's own cell) sees it, where the held one may trail it by a few seconds.
-        let dir = match req["fresh"] == true {
-            true => Directory::fresh(&store).await?,
-            false => Directory::behind(&store).await?,
+        // directory requests are signed in by (`Store::directory_behind`): this server's own changes show at once.
+        // With `fresh`, the changes this server sent to an org's cell too: the fold is loaded again when one came back
+        // since it was loaded (`cell::directory_changed_elsewhere`), so a read that follows a change made here for
+        // another cell's org sees it. Not a catalog read on every call (a table load, 100-250 ms): other servers'
+        // changes show within the directory lag, as they do in sign-ins.
+        let folded = match req["fresh"] == true {
+            true => {
+                store
+                    .directory_behind_since(cell::directory_changed_elsewhere())
+                    .await?
+            }
+            false => store.directory_behind().await?,
         };
         crate::phases::mark("directory read");
+        // Read where it is held, not copied: a copy is made only to put the keys' last uses in.
+        let used;
         let dir = match keys {
             true => {
-                let dir = dir.with_usage(&state.key_usage(&store).await);
+                used = folded
+                    .dir
+                    .clone()
+                    .with_usage(&state.key_usage(&store).await);
                 crate::phases::mark("key usage read");
-                dir
+                &used
             }
-            false => dir,
+            false => &folded.dir,
         };
         let access = dir.access(who.user(), via);
         let mine = |o: &str| superuser || via.operator || access.contains_key(o);
