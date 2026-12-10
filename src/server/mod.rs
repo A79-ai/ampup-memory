@@ -6709,38 +6709,84 @@ async fn ingest_traces(
     local: bool,
 ) -> Result<crate::otel::Built> {
     let namespace = key.map_or(actor, |k| k.name.as_str());
-    let built =
-        crate::otel::build(raw, meta, namespace).map_err(|e| BadRequest(format!("{e:#}")))?;
+    let pii = {
+        let store = state.store.read().unwrap().clone();
+        store.directory().await?.dir.redacts_pii(scope)
+    };
+    let bad = |e: anyhow::Error| BadRequest(format!("{e:#}"));
+    let decoded = crate::otel::decode(raw, meta, pii).map_err(bad)?;
+    // Who sent the spans, to whom: a key's org and name (or the caller), and the readers it names. A trace whose
+    // conversation the same sender sent before to the same readers has its late spans (a root that ended last) read
+    // through that conversation's episode; to other readers, they are listed as any span of no conversation is.
+    let writer = crate::otel::writer(
+        &match key {
+            Some(k) => format!("key:{}/{}", k.org, k.name),
+            None => format!("caller:{actor}"),
+        },
+        meta,
+    );
+    let known = {
+        let store = state.store.read().unwrap().clone();
+        store
+            .otel_trace_conversations(scope, &writer, &decoded.unplaced())
+            .await?
+    };
+    let mut built = crate::otel::build(decoded, meta, namespace, &writer, &known).map_err(bad)?;
+    if !built.cited.is_empty() {
+        let store = state.store.read().unwrap().clone();
+        store.write_otel_spans(scope, &built.cited).await?;
+    }
     if let Some(body) = &built.ingest {
         let done = ingest_episodes(state, scope, actor, body, key, platform, local).await?;
-        // The calls' numbers, each citing its conversation's episode as committed (or held already as sent); those
-        // of one waiting for owners' approval wait with it, unwritten.
+        // The calls' numbers and the spans, each citing its episode as committed (or held already as sent);
+        // those of one waiting for owners' approval wait with it, unwritten, and are answered as not stored.
         let ids: Vec<&str> = done["episode_ids"]
             .as_array()
             .map(|a| a.iter().filter_map(Value::as_str).collect())
             .unwrap_or_default();
-        let held: Vec<&str> = done["held_for_owners"]
+        let held = done["held_for_owners"]
             .as_array()
-            .map(|a| a.iter().filter_map(Value::as_str).collect())
-            .unwrap_or_default();
-        let rows: Vec<crate::otel_calls::CallRow> =
-            match held.is_empty() && ids.len() == built.conversations {
-                true => built
-                    .calls
-                    .iter()
-                    .map(|(i, row)| crate::otel_calls::CallRow {
-                        episode: ids[*i].to_string(),
-                        ..row.clone()
-                    })
-                    .collect(),
-                false => vec![],
+            .is_some_and(|a| !a.is_empty());
+        let placed = !held && ids.len() == built.ingest_episodes;
+        let calls: Vec<crate::otel_calls::CallRow> = match placed {
+            true => built
+                .calls
+                .iter()
+                .map(|(i, row)| crate::otel_calls::CallRow {
+                    episode: ids[*i].to_string(),
+                    ..row.clone()
+                })
+                .collect(),
+            false => vec![],
+        };
+        let spans: Vec<crate::otel_spans::SpanRow> = match placed {
+            true => built
+                .span_rows
+                .iter()
+                .map(|(i, row)| crate::otel_spans::SpanRow {
+                    episode: ids[*i].to_string(),
+                    ..row.clone()
+                })
+                .collect(),
+            false => vec![],
+        };
+        if !placed {
+            built.rejected = built.span_rows.len();
+            built.why = match held {
+                true => "who may read them waits for the owners' approval; send them again once it is given".into(),
+                false => "their episodes were not all stored; send them again".into(),
             };
+        }
         let store = state.store.read().unwrap().clone();
-        store.write_otel_calls(scope, &rows).await?;
+        store.write_otel_calls(scope, &calls).await?;
+        store.write_otel_spans(scope, &spans).await?;
     }
     eprintln!(
-        "traces by {actor} into {scope}: {} spans, {} kept in {} conversations",
-        built.spans, built.kept, built.conversations
+        "traces by {actor} into {scope}: {} spans, {} stored, {} in {} conversations",
+        built.spans,
+        built.spans - built.rejected,
+        built.kept,
+        built.conversations
     );
     Ok(built)
 }

@@ -843,6 +843,31 @@ async fn old_messages_age_out_for_everyone_and_a_purge_removes_them() {
         .await
         .unwrap();
     assert!(!in_files("xqcallold").is_empty() && !in_files("xqcallyoung").is_empty());
+    // A span (`memstore::otel_spans`) goes with the episode it is read through, its whole body with it.
+    let span = |id: &str, episode: &String| {
+        memstore::otel_spans::SpanRow {
+        trace_id: "ab".repeat(16),
+        span_id: id.to_string(),
+        episode: episode.to_string(),
+        service: "shop-bot".into(),
+        name: "chat mock".into(),
+        kind: 3,
+        started_at: memstore::now_micros(),
+        duration_ns: 20_000_000,
+        span: format!(r#"{{"spanId":"{id}","name":"chat mock","attributes":[{{"key":"gen_ai.prompt","value":{{"stringValue":"{id} body"}}}}]}}"#),
+        resource: r#"{"resource":{"attributes":[{"key":"service.name","value":{"stringValue":"shop-bot"}}]}}"#.into(),
+        scope: "{}".into(),
+        ..Default::default()
+    }
+    };
+    store
+        .write_otel_spans(
+            &acme,
+            &[span("xqspanold", &old), span("xqspanyoung", &young)],
+        )
+        .await
+        .unwrap();
+    assert!(!in_files("xqspanold").is_empty() && !in_files("xqspanyoung").is_empty());
     // Until a purge the aged-out messages are still stored; the purge removes them from every file, the record of
     // the conflict the old one's fact was in with them, and nothing else.
     assert!(!in_files("xqoldslack").is_empty() && !in_files("xqlensold").is_empty());
@@ -866,6 +891,7 @@ async fn old_messages_age_out_for_everyone_and_a_purge_removes_them() {
         "xqgovvalue",
         "xqscriptold",
         "xqcallold",
+        "xqspanold",
         &old_fact,
     ] {
         assert_eq!(in_files(t), Vec::<PathBuf>::new(), "{t}");
@@ -893,6 +919,7 @@ async fn old_messages_age_out_for_everyone_and_a_purge_removes_them() {
         "xqteamslack",
         "xqscriptyoung",
         "xqcallyoung",
+        "xqspanyoung",
     ] {
         assert!(!in_files(t).is_empty(), "{t} went with the purge");
     }

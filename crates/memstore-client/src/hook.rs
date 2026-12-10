@@ -6503,13 +6503,24 @@ fn shorten_to(body: &str, max: usize, head: usize) -> String {
 /// like, as one word or as JSON (`"token": "…"`) and YAML (`password: …`) write it. A word is read piece by piece
 /// between quotes, brackets and commas, so a secret inside JSON is found as one standing alone would be.
 pub fn redact(text: &str) -> String {
+    redact_with(text, true)
+}
+
+/// [`redact`] without its guess at a random-looking word: only credentials known by their form (a key's prefix, a
+/// JWT, `Authorization: Bearer …`, a URL's password) or by what names them (`api_key: …`). What tracing platforms
+/// mask in a trace's values, so an id that merely looks random (`chatcmpl-…`, `user_…`) stays readable.
+pub fn redact_known(text: &str) -> String {
+    redact_with(text, false)
+}
+
+fn redact_with(text: &str, shapes: bool) -> String {
     let mut out = String::with_capacity(text.len());
     let mut word = String::new();
     let mut named = Named::No;
     for c in text.chars().chain(std::iter::once(' ')) {
         if c.is_whitespace() {
             if !word.is_empty() {
-                out.push_str(&redact_word(&word, &mut named));
+                out.push_str(&redact_word(&word, &mut named, shapes));
                 word.clear();
             }
             out.push(c);
@@ -6608,7 +6619,7 @@ fn secret_key(k: &str) -> bool {
     SECRET_KEYS.iter().any(|s| k.contains(s))
 }
 
-fn redact_word(w: &str, named: &mut Named) -> String {
+fn redact_word(w: &str, named: &mut Named, shapes: bool) -> String {
     const SPLIT: &[char] = &[
         '"', '\'', '`', ',', ';', '(', ')', '[', ']', '{', '}', '<', '>',
     ];
@@ -6662,7 +6673,7 @@ fn redact_word(w: &str, named: &mut Named) -> String {
             out.push_str(if code { p } else { "[redacted]" });
             continue;
         }
-        let (r, n) = redact_piece(p);
+        let (r, n) = redact_piece(p, shapes);
         *named = n;
         out.push_str(&r);
     }
@@ -6670,7 +6681,7 @@ fn redact_word(w: &str, named: &mut Named) -> String {
 }
 
 /// One piece of a word, with whether it names a secret.
-fn redact_piece(w: &str) -> (String, Named) {
+fn redact_piece(w: &str, shapes: bool) -> (String, Named) {
     // A URL's password: `scheme://user:password@host`.
     if let Some(s) = w.find("://") {
         let auth = &w[s + 3..];
@@ -6736,9 +6747,14 @@ fn redact_piece(w: &str) -> (String, Named) {
         "AIza",
         "glpat-",
         "eyJ",
+        "SG.",
+        "xai-",
+        "dapi",
+        "1//0",
     ];
     let keyish = core.len() >= 20 && prefixes.iter().any(|p| core.starts_with(p));
-    let random = core.len() >= 32
+    let random = shapes
+        && core.len() >= 32
         && !core.starts_with(['/', '~', '.'])
         && core
             .chars()

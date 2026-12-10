@@ -360,6 +360,13 @@ pub async fn cited(
             }
         }
     }
+    // Spans are many and their bodies long: only the column citing an episode is read.
+    for e in store.otel_span_episodes(scope).await? {
+        if ids.contains(&e) {
+            out.entry(e)
+                .or_insert_with(|| format!("cited_{}", crate::otel_spans::OTEL_SPANS));
+        }
+    }
     for b in store.rows(&ns, EPISODES).await?.rows.iter() {
         for d in crate::optional_strings(b, "document").into_iter().flatten() {
             for w in d.split(|c: char| !c.is_ascii_hexdigit()) {
@@ -926,6 +933,7 @@ async fn apply_held(store: &Store, scope: &Scope, plan: &Plan) -> Result<Applied
         FEEDBACK,
         crate::scripts::SCRIPTS,
         crate::otel_calls::OTEL_CALLS,
+        crate::otel_spans::OTEL_SPANS,
     ] {
         store.invalidate(&ns, t);
     }
