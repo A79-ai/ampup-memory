@@ -149,14 +149,15 @@ const BUSY_TRIES = 5;
 const BUSY_WAIT_MAX_SECS = 5;
 
 /**
- * How long to wait before sending again a call the server refused as busy (429 or 503 with `Retry-After`): it
- * turned the call away before doing any of it (too many of this caller's requests under way, the server's own
- * cap, a full write budget), so sending it again is safe, writes too. `null` when the reply is anything else,
- * or asks for a wait longer than [`BUSY_WAIT_MAX_SECS`]. A little jitter keeps a page's reads from all coming back
- * in the same instant.
+ * How long to wait before sending again a call the server refused as busy (a 429 with `Retry-After`): it turned
+ * the call away before doing any of it (too many of this caller's requests under way, a full write budget, a
+ * listing shed while memory is short), so sending it again is safe, writes too. Not a 503: some come from part
+ * way through a route (a throttled catalog). `null` when the reply is anything else, or asks for a wait longer
+ * than [`BUSY_WAIT_MAX_SECS`] (a daily cap). A little jitter keeps a page's reads from all coming back in the same
+ * instant.
  */
 function busyWait(res: Response): number | null {
-  if (res.status !== 429 && res.status !== 503) return null;
+  if (res.status !== 429) return null;
   const secs = Number(res.headers.get("retry-after"));
   if (!Number.isFinite(secs) || secs <= 0 || secs > BUSY_WAIT_MAX_SECS) return null;
   return secs * 1000 + Math.random() * 500;
