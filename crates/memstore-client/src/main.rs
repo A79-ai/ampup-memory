@@ -125,29 +125,34 @@ enum Cmd {
     },
     /// Index the Claude Code sessions on this machine that started in the last N days: send the ones the memory
     /// doesn't have yet to it, as the hooks would have at their end, and work out Memory Replay: what your sessions
-    /// went back for again (files, commands, errors, lookups) and what that cost, the connectors they read most, the
-    /// fact tables that would keep those answers, and advice from your own corrections, the last two written by
-    /// Claude on the memory's server or through your own Claude Code (--notes-with)
+    /// went back for again (files, commands, errors, lookups) and what that cost, and the connectors they read most.
+    /// With --open (or --report-only) it also writes the Memory Replay page, with the fact tables that would keep
+    /// those connectors' answers and advice from your own corrections, written by Claude on the memory's server or
+    /// through your own Claude Code (--notes-with); without, no model is asked
     Index {
         /// How far back, in days: Claude Code keeps 30 by default, so the default reads all it has
         #[arg(long, default_value_t = 30)]
         days: u64,
-        /// Write the report only: send nothing to the memory
+        /// Write the Memory Replay page only: send nothing to the memory (its advice and fact tables only with
+        /// --notes-with claude, as nothing goes to the memory's server)
         #[arg(long)]
         report_only: bool,
-        /// 0: ask no model, so there is no advice, fact table or connector question. Any other number asks one; it
-        /// once capped the notes on the repeats, which are no longer written
+        /// 0: ask no model, even with --open, so the page has no advice, fact table or connector question. Any other
+        /// number asks one where the page is written; it once capped the notes on the repeats, which are no longer
+        /// written
         #[arg(long, default_value_t = 12)]
         notes: usize,
         /// The model that writes the advice, the fact tables and the connector questions (`haiku` or `sonnet` on the
         /// memory's server; any model your Claude Code takes with --notes-with claude)
         #[arg(long, env = "AMPUP_MEMORY_INDEX_MODEL", default_value = "sonnet")]
         model: String,
-        /// Whose model writes them: `memory` (the memory's server, on its own account: nothing to set up) or `claude`
-        /// (Claude Code here, `claude -p`, on your sign-in or CLAUDE_CODE_OAUTH_TOKEN from `claude setup-token`)
+        /// Whose model writes them, where the page is written (--open, --report-only): `memory` (the memory's server,
+        /// on its own account: nothing to set up) or `claude` (Claude Code here, `claude -p`, on your sign-in or
+        /// CLAUDE_CODE_OAUTH_TOKEN from `claude setup-token`)
         #[arg(long, value_enum, default_value = "memory")]
         notes_with: hook::index::NotesWith,
-        /// Say how many sessions it would send and the tokens it would take, and do nothing
+        /// Say how many sessions it would send and the tokens it would take (a model's only with --open or
+        /// --report-only), and do nothing
         #[arg(long)]
         estimate: bool,
         /// Your own skills (~/.claude/skills) to import as the team's, by folder name, comma-separated (`all`: every
@@ -157,8 +162,8 @@ enum Cmd {
         /// Who reads the skills --personal-skills imports: `me` (you alone, the default), `org`, or `group:<name>`
         #[arg(long, default_value = "me")]
         share: String,
-        /// Also write the Memory Replay page, with the advice and fact tables, and open it in the browser (its counts
-        /// show in the org's console either way)
+        /// Also write the Memory Replay page and open it in the browser, asking a model for its advice and fact
+        /// tables (only then: they show nowhere else). Its counts show in the org's console either way
         #[arg(long)]
         open: bool,
         /// Accepted from older plugins, and the default now: nothing is opened
