@@ -1361,8 +1361,8 @@ pub async fn serve_with(
                     let mut looked: HashSet<Scope> = HashSet::new();
                     // Looks that failed in a row: tried again soon a few times, then at the hour.
                     let mut failed: HashMap<Scope, u32> = HashMap::new();
-                    // Since when each scope's extraction has held its look: an hour at most (`look`). A round reads on
-                    // while episodes keep coming in, so on a busy day it may not stop for hours; past the hour the pass
+                    // Since when each scope's extraction has held its look: [`DREAM_HELD`] at most. A round reads on
+                    // while episodes keep coming in, so on a busy day it may not stop for hours; past that the pass
                     // runs on what is read, and what is still being read waits for the next one.
                     let mut held: HashMap<Scope, std::time::Instant> = HashMap::new();
                     let mut wait = DREAM_SOON;
@@ -1400,7 +1400,7 @@ pub async fn serve_with(
                                 held.remove(&scope);
                             } else {
                                 let since = *held.entry(scope.clone()).or_insert_with(std::time::Instant::now);
-                                if since.elapsed() < look.min(gate.every) {
+                                if since.elapsed() < DREAM_HELD.min(look) {
                                     wait = DREAM_SOON;
                                     if skipped.insert(scope.clone(), "extracting") != Some("extracting") {
                                         eprintln!(
@@ -6131,6 +6131,11 @@ const DREAM_SOON: Duration = Duration::from_secs(120);
 
 /// Looks at a scope that failed in a row before the dream loop goes back to its hourly look there.
 const DREAM_SOON_TRIES: u32 = 3;
+
+/// How long a scope's extraction may hold its dream look: short of the time between deploys, which on a busy day
+/// is well under an hour, and a server's first round reads for half an hour or more. A pass during a round only leaves
+/// the facts being read for the next pass.
+const DREAM_HELD: Duration = Duration::from_secs(600);
 
 /// The scopes a background loop (extraction, compiling) goes over each round. Not only those requests
 /// selected since this server started (`served`, which a restart empties): every org and team in the
