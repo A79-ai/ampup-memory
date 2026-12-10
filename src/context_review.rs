@@ -39,6 +39,8 @@ const KEY: &str = "context-proposals/current";
 const SOURCE: &str = crate::CONTEXT_REVIEW_SOURCE;
 /// Whom a proposal is kept for: nobody reads it as a document, only [`current`] serves it.
 const KEEPER: &str = "context-review@memstore.invalid";
+/// Who an admin's review counts as among a review's people: all of them together.
+const REVIEWERS: &str = "(an admin's review)";
 /// The fewest corrections a review needs.
 pub const MIN_CORRECTIONS: usize = 3;
 /// The fewest people those corrections come from.
@@ -81,9 +83,16 @@ fn correction(l: &Logged) -> Option<Correction> {
     }
     let reason = reason.trim();
     let rests_on = l.episodes.last()?.clone();
+    // An admin's review is theirs, not the run's asker's: reviews count as one person together (the row doesn't
+    // say which admin), so one admin reviewing several people's runs never meets the bar on their own.
+    let by = if reviewed {
+        REVIEWERS.to_string()
+    } else {
+        l.asker.clone()
+    };
     (!reason.is_empty()).then(|| Correction {
         id: l.answer_id.clone(),
-        by: l.asker.clone(),
+        by,
         task: cut(&l.question, EXCERPT).to_string(),
         reward,
         reason: cut(reason, EXCERPT).to_string(),
