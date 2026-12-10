@@ -1,6 +1,6 @@
 <p align="center"><img src="assets/logo.svg" alt="AmpUp Memory logo" width="96" height="96"></p>
 
-# AmpUp Memory
+# AmpUp Memory: Learn from Agent Trajectories
 
 [![CI](https://github.com/A79-ai/ampup-memory/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/A79-ai/ampup-memory/actions/workflows/ci.yml?query=branch%3Amain)
 [![License: Apache-2.0](https://img.shields.io/github/license/A79-ai/ampup-memory)](LICENSE)
