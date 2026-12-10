@@ -1243,6 +1243,8 @@ pub async fn judge(
     if todo.is_empty() {
         return Ok(done);
     }
+    // The scope's org and team context, first in each run's prompt ([`crate::context`]).
+    let cx = &crate::context::onto(store, scope, cx).await;
     // A run's trace is the last episode its entry names: `crate::qa_log::log_run` adds it after the episodes
     // of the facts the run used. The engine reads it whatever its ACL.
     let traces: Vec<String> = todo
@@ -1268,7 +1270,9 @@ pub async fn judge(
             serde_json::json!({"answer_id": l.answer_id}),
         );
         calls.push(async move {
-            let r = log.run(cx.complete_with(&prompt, 1_000)).await;
+            let r = log
+                .run(cx.complete_with(&cx.in_context(&prompt), 1_000))
+                .await;
             (l.answer_id.clone(), r)
         });
     }

@@ -1,13 +1,14 @@
 // Studio's Traces page (`#/sessions`): sessions as a list, newest first, each with what it cost, how it went and the
 // advice it was given; one picked opens its trace beside the list (`?open=<entry>`), as Skills opens a skill, and
-// from there as a page of its own. One page for its three views (`whose`, the link's
-// `show`, an admin's to pick in its Filter), drawn alike, from memstore's `/browse {op: "agent_sessions"}`:
+// from there as a page of its own. One page for its views (`whose`, the link's `show`): an org admin's two tabs,
+// Sessions and Overview, and in Sessions three views to pick in its Filter, drawn alike, from memstore's `/browse
+// {op: "agent_sessions"}`:
 // - `mine`: the reader's own sessions with an agent (`#/sessions/<agent>`); where the server doesn't answer that op,
 //   the agent's sessions folder, each opening its episode.
 // - `all` and `team` (an org admin's): every person's sessions with every agent (`whose: "all"`), a person to pick
 //   (the link's `user`). Where the server doesn't list everyone's that way yet, the answer log's (`/admin {op:
 //   "activity"}`, Admin.tsx), as a plain list.
-// - `overview` (an org admin's): the whole team side by side, TeamOverview.tsx.
+// - `overview` (an org admin's, the Overview tab): the whole team side by side, TeamOverview.tsx.
 import "./traces.css";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { ApiError, errorText } from "../transport";
@@ -42,11 +43,11 @@ import {
 
 /** Whose sessions: the reader's own, everyone's, the team's person by person, or the team side by side. */
 export type Whose = "mine" | "all" | "team" | "overview";
+/** The Sessions tab's views, an admin's to pick in its Filter. */
 const WHOSE: [Whose, string][] = [
   ["all", "All"],
   ["mine", "Mine"],
   ["team", "Team"],
-  ["overview", "Overview"],
 ];
 
 /** A session as its row shows it. */
@@ -363,7 +364,10 @@ export function Traces({
   onTrace: (id: string, step?: number) => void;
   /** Lists another agent's sessions (`mine`). */
   onAgent: (agent: string) => void;
-  /** An org admin's: lists another's sessions (the Filter's Whose). None, the reader has only their own. */
+  /**
+   * An org admin's: lists another's sessions (the Filter's Whose), or opens the Overview (its tab). None, the reader
+   * has only their own, and no tabs.
+   */
   onWhose?: (whose: Whose) => void;
   /** Opens a note on the Advice page, from the trace open beside the list. */
   onAdvice?: (note: string) => void;
@@ -522,6 +526,26 @@ export function Traces({
           <p className="ap-muted">{lede}</p>
         </div>
       </header>
+      {onWhose && (
+        <div className="trc-views" role="tablist" aria-label="Traces">
+          <button
+            role="tab"
+            aria-selected={!overview}
+            className={`lv-tab${overview ? "" : " on"}`}
+            onClick={() => overview && onWhose("all")}
+          >
+            Sessions
+          </button>
+          <button
+            role="tab"
+            aria-selected={overview}
+            className={`lv-tab${overview ? " on" : ""}`}
+            onClick={() => !overview && onWhose("overview")}
+          >
+            Overview
+          </button>
+        </div>
+      )}
       {overview ? (
         <>
           <ListBar open={false}>
@@ -533,11 +557,6 @@ export function Traces({
                 setDays(30);
               }}
             >
-              {onWhose && (
-                <FilterSection title="Whose">
-                  <Seg label="Whose" items={WHOSE} on={whose} set={(w) => w !== whose && onWhose(w)} />
-                </FilterSection>
-              )}
               <FilterSection title="Started by">
                 <Seg label="Started by" items={STARTED} on={started} set={(v) => setStarted(v || null)} />
               </FilterSection>

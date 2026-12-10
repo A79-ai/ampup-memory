@@ -40,6 +40,10 @@ const PRIVATE: &str = "xmineprivate";
 /// The tag of a session's transcript (`start_session` … `end_session`): its owner's alone.
 const SESSION: &str = "xsessionprivate";
 
+/// The tag of an application's agent trace an ingest key sent over OTLP (`/v1/traces`), naming carol alone as its
+/// reader: hers alone.
+const TRACE: &str = "xoteltrace";
+
 /// The tag of a run imported as an org's (`POST /runs {import}`): its trace is the org's admins' alone.
 const IMPORTED: &str = "ximportedrun";
 
@@ -630,6 +634,66 @@ async fn no_read_path_returns_memory_from_outside_the_callers_scope() {
         !failed && text.contains("visible to user:carol@acme.com"),
         "{raw}"
     );
+    // An application's agent traces, sent over OTLP (`/v1/traces`) with the org's ingest key, reach only the readers
+    // the sender names in `x-memstore-readers`: here carol alone. OTLP carries no readers, so a batch naming none, or
+    // everyone, is refused, and only an ingest key sends one: not a reader key, another org's writer key or a person.
+    let export = otlp_export(TRACE);
+    let send = |bearer: String, readers: &'static str| {
+        let export = export.clone();
+        async move {
+            let r = CLIENT
+                .post(format!("{s}/v1/traces"))
+                .bearer_auth(bearer)
+                .header("content-type", "application/json")
+                .header("x-memstore-readers", readers)
+                .body(export.to_string())
+                .send()
+                .await
+                .unwrap();
+            (r.status().as_u16(), r.text().await.unwrap())
+        }
+    };
+    for (bearer, readers, want) in [
+        (a_ingest.clone(), "", 400),
+        (a_ingest.clone(), "*", 400),
+        (a_reader.clone(), "user:carol@acme.com", 403),
+        (b_writer.clone(), "user:carol@acme.com", 403),
+        (carol.clone(), "user:carol@acme.com", 403),
+    ] {
+        let (status, raw) = send(bearer, readers).await;
+        assert_eq!(status, want, "traces for {readers:?}: {raw}");
+    }
+    let (status, raw) = send(a_ingest.clone(), "user:carol@acme.com").await;
+    assert_eq!(status, 200, "{raw}");
+    // Kept, and found by the one reader it names (with the next build of what she sees): its episode, by the id her
+    // search cites, is then asked for by every caller below.
+    let start = Instant::now();
+    let trace_episode = loop {
+        let (_, raw) = mcp_call(
+            s,
+            "?org=acme",
+            &carol,
+            "search_memory",
+            json!({"query": "refund my order"}),
+        )
+        .await;
+        let (text, _) = tool_text(&raw);
+        let id = text.contains(TRACE).then(|| {
+            // Its sources listed as `e1 <id> agent_trace`.
+            text.lines()
+                .map(|l| l.split_whitespace().collect::<Vec<_>>())
+                .find(|w| w.len() == 3 && w[2] == "agent_trace")
+                .map(|w| w[1].to_string())
+        });
+        if let Some(Some(id)) = id {
+            break id;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(30),
+            "carol never found the trace she may read: {text}"
+        );
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    };
     let person = |email: &str| id_token(&issuer, email);
     // Aliases take names from everyone's: an org's own admin can't give it one, or point one at it.
     for (who, org) in [("alice@acme.com", "acme"), ("gary@globex.com", "globex")] {
@@ -1587,6 +1651,7 @@ async fn no_read_path_returns_memory_from_outside_the_callers_scope() {
     let (tags, entity_ids, all_ids) = (&tags, &entity_ids, &all_ids);
     let session_episode = session_episode.as_str();
     let imported_episode = imported_episode.as_str();
+    let trace_episode = trace_episode.as_str();
     let mut checked: usize = futures::stream::iter(runs)
         .map(|(c, (org, team))| async move {
             let mut checked = 0;
@@ -1611,6 +1676,7 @@ async fn no_read_path_returns_memory_from_outside_the_callers_scope() {
                 if !is_carol(c) {
                     foreign.push(PRIVATE.to_string());
                     foreign.push(SESSION.to_string());
+                    foreign.push(TRACE.to_string());
                 }
                 if !is_acme_admin(c) {
                     foreign.push(IMPORTED.to_string());
@@ -1809,6 +1875,17 @@ async fn no_read_path_returns_memory_from_outside_the_callers_scope() {
                 );
                 checked += 1;
             }
+            // The numbers of applications' traces (`otel_calls`): only those of a trace the caller reads. Carol's
+            // trace's service is named by its tag, so a row of it reaching anyone else is a leak.
+            let (status, answer) =
+                post(&format!("{s}/browse{sel}"), &c.bearer, &json!({"op": "otel_calls"})).await;
+            let w = what("/browse otel_calls");
+            assert_clean(&w, &answer, &foreign_browse, &[]);
+            if is_carol(c) && reads_browse.is_some_and(|s| s.to_string() == "org:acme") {
+                assert_eq!(status, 200, "{w}: {answer}");
+                assert_sees(&w, &answer, std::slice::from_ref(&TRACE.to_string()));
+            }
+            checked += 1;
             for (id, home, tag) in &tags.episodes {
                 let (reads, foreign) = (reads_browse, &foreign_browse);
                 let own = reads.is_some_and(|s| &s.to_string() == home);
@@ -1946,6 +2023,13 @@ async fn no_read_path_returns_memory_from_outside_the_callers_scope() {
             let own = is_acme_admin(c) && reads.is_some_and(|s| s.to_string() == "org:acme");
             let want = if own { vec![IMPORTED.to_string()] } else { vec![] };
             tools.push(("get_episode", json!({"episode_id": imported_episode}), want));
+            // The application's trace the org's ingest key sent for carol: she reads it in the org's memory, by its
+            // id and by its words, no one else anywhere.
+            let own = is_carol(c) && reads.is_some_and(|s| s.to_string() == "org:acme");
+            let want = if own { vec![TRACE.to_string()] } else { vec![] };
+            tools.push(("get_episode", json!({"episode_id": trace_episode}), want.clone()));
+            // (Its words, not its tag: an answer may say what was asked.)
+            tools.push(("search_memory", json!({"query": "refund my order"}), want));
             for (tool, args, want) in tools {
                 let (status, raw) = mcp_call(s, &sel, &c.bearer, tool, args.clone()).await;
                 let w = what(&format!("/mcp {tool}"));
@@ -2344,6 +2428,7 @@ async fn pinned_reads(
                 if !is_carol(c) {
                     foreign.push(PRIVATE.to_string());
                     foreign.push(SESSION.to_string());
+                    foreign.push(TRACE.to_string());
                 }
                 if !is_acme_admin(c) {
                     foreign.push(IMPORTED.to_string());
@@ -3200,6 +3285,7 @@ async fn cross_scope_reads(
                 if !is_carol(c) {
                     foreign.push(PRIVATE.to_string());
                     foreign.push(SESSION.to_string());
+                    foreign.push(TRACE.to_string());
                 }
                 if !is_acme_admin(c) {
                     foreign.push(IMPORTED.to_string());
@@ -3269,6 +3355,10 @@ async fn cross_scope_reads(
                         // Carol's own note, found by her alone (`assert_clean` above): where she wrote it.
                         if tag == PRIVATE {
                             home.push("team:acme/a1".to_string());
+                        }
+                        // The trace the org's ingest key sent for her: in the org's memory.
+                        if tag == TRACE {
+                            home.push("org:acme".to_string());
                         }
                         match fans {
                             true => assert!(
@@ -4959,8 +5049,8 @@ async fn a_persons_profile_reaches_no_one_else() {
             &[],
         );
     }
-    // A start with nothing asked hands none of her notes, and says they come with the session's first ask, which
-    // hands them (an agent's ask, and the hooks').
+    // A start with nothing asked hands her profile as her About you (`memstore::about`, first whatever the task) and
+    // says her notes come with the session's first ask, which hands them (an agent's ask, and the hooks').
     for path in ["/mcp", "/mcp/hook"] {
         let (_, raw) = mcp_call(
             s,
@@ -4972,7 +5062,7 @@ async fn a_persons_profile_reaches_no_one_else() {
         .await;
         let (text, _) = tool_text(&raw);
         assert!(
-            !text.contains("xprofcarol") && text.contains("remembered_later"),
+            text.contains("xprofcarol") && text.contains("remembered_later"),
             "carol's context-less start: {text}"
         );
         let sid = serde_json::from_str::<Value>(&text).unwrap()["session_id"]
@@ -6686,4 +6776,31 @@ async fn an_org_fact_holds_only_what_enough_peoples_memories_show() {
         !answer.contains(SENTENCE),
         "the org fact outlived Ana's forget: {answer}"
     );
+}
+
+/// An OTLP/JSON export of one agent trace: a user asking, a tool call, the model answering, all tagged `tag`.
+fn otlp_export(tag: &str) -> Value {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos() as u64;
+    let s = |k: &str, v: &str| json!({"key": k, "value": {"stringValue": v}});
+    let messages = |role: &str, text: &str| {
+        json!([{"role": role, "parts": [{"type": "text", "content": text}]}]).to_string()
+    };
+    json!({"resourceSpans": [{
+        // Named by its tag too: its calls' numbers (`otel_calls`) carry the service's name and no words.
+        "resource": {"attributes": [s("service.name", &format!("{tag}-bot"))]},
+        "scopeSpans": [{"spans": [
+            {"traceId": "5b8efff798038103d269b633813fc60c", "spanId": "eee19b7ec3c1b174", "name": "chat mock",
+             "startTimeUnixNano": now.to_string(), "endTimeUnixNano": (now + 1_000_000).to_string(),
+             "attributes": [s("gen_ai.operation.name", "chat"), s("gen_ai.request.model", "mock"),
+                            s("gen_ai.input.messages", &messages("user", &format!("{tag} refund my order"))),
+                            s("gen_ai.output.messages", &messages("assistant", &format!("{tag} refunded")))]},
+            {"traceId": "5b8efff798038103d269b633813fc60c", "spanId": "eee19b7ec3c1b175", "name": "execute_tool lookup",
+             "startTimeUnixNano": now.to_string(), "endTimeUnixNano": now.to_string(),
+             "attributes": [s("gen_ai.operation.name", "execute_tool"), s("gen_ai.tool.name", "lookup"),
+                            s("gen_ai.tool.call.result", &format!("{tag} 12 days"))]}
+        ]}]
+    }]})
 }

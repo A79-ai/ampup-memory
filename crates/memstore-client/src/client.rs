@@ -1031,6 +1031,20 @@ pub async fn join(
     };
     // An alias of one of theirs is that org, kept under its own name.
     let own = org.and_then(|o| member_org(&me, o));
+    // Signed in through an org's own provider (a self-hosted engine's people): that provider vouches for them in
+    // that org alone, so they can't ask to join it or another; its admins let them in.
+    if let Some(through) = signed_in
+        && member_org(&me, through).is_none()
+    {
+        anyhow::bail!(
+            "{} signed in through {through}'s identity provider, but isn't a member of {through} on {server}: an admin \
+             of {through} lets them in, by adding them (`ampup-memory member add {}`), by mapping a group of theirs in \
+             the identity provider to a team (`ampup-memory auth map-group`), or by adding their email's domain \
+             (`ampup-memory auth domain add`). Then sign in again",
+            creds.user,
+            creds.user
+        );
+    }
     let org = match (org, own) {
         (_, Some(own)) => own,
         (Some(o), None) => return request_join(server, signed_in, o, &creds.user, &me).await,

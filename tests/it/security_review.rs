@@ -946,6 +946,21 @@ async fn counting_listener(addr: &str) -> Option<(u16, Count)> {
     Some((port, n))
 }
 
+/// The operator lets orgs' providers be on these hosts of its own network (`AMPUP_MEMORY_PRIVATE_ISSUER_HOSTS`): a
+/// private address is all a listed host is let reach, over https. Loopback, CGNAT, link-local and the metadata
+/// service stay refused, listed or not.
+fn listing_hosts(o: Options) -> Options {
+    let listed = auth::fetch::PrivateIssuers::new(
+        "169.254.169.254, [fd00:ec2::254], [fd20:ce::254], 127.0.0.1, localhost, 100.64.0.1, 10.9.9.9",
+        None,
+    )
+    .unwrap();
+    Options {
+        token_auth: o.token_auth.map(|t| t.allow_private_issuers(listed)),
+        ..o
+    }
+}
+
 /// acme's admin points acme's provider at hosts only the server can reach. Each is refused
 /// before anything is fetched (a host that is up sees no connection), quickly (an unreachable private
 /// address doesn't wait for a timeout), and in the same words whether the host is up, down or never
@@ -953,8 +968,10 @@ async fn counting_listener(addr: &str) -> Option<(u16, Count)> {
 /// the server's own provider for her first token takes as long as the machine makes it.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_org_admin_can_t_point_the_provider_at_internal_hosts() {
-    // As deployed: no AMPUP_MEMORY_ALLOW_LOCAL_ISSUERS.
-    let (s, issuer, _dir) = start_with(false).await;
+    // As deployed: no AMPUP_MEMORY_ALLOW_LOCAL_ISSUERS. Some hosts listed as private issuers: the
+    // metadata service, loopback and CGNAT among them, which stay refused; the private addresses below
+    // aren't listed.
+    let (s, issuer, _dir) = start_tuned(false, listing_hosts).await;
     let alice = id_token(&issuer, "alice@acme.com");
     let (status, body) = post(&s, "/me", &alice, &json!({})).await;
     assert_eq!(status, 200, "{body}");
@@ -986,6 +1003,9 @@ async fn an_org_admin_can_t_point_the_provider_at_internal_hosts() {
         "https://[::ffff:a9fe:a9fe]".into(),
         "https://[fe80::1]".into(),
         "https://[fd00:ec2::254]".into(),
+        "https://[fd20:ce::254]".into(),
+        // A listed host opens its one port (443 here), not its others.
+        "https://10.9.9.9:8443".into(),
         "https://224.0.0.1".into(),
         // The stand-in provider itself, which works where local providers are allowed.
         issuer.clone(),
@@ -1033,7 +1053,8 @@ async fn an_org_admin_can_t_point_the_provider_at_internal_hosts() {
 /// whether the host is up, down or has no name, so the import maps nothing; nothing is filed.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_member_can_t_import_a_page_from_internal_hosts() {
-    let (s, issuer, _dir) = start_with(false).await;
+    // The operator's private issuer hosts are for orgs' providers, never for imports.
+    let (s, issuer, _dir) = start_tuned(false, listing_hosts).await;
     let bob = id_token(&issuer, "bob@acme.com");
     let (status, body) = post(&s, "/me", &bob, &json!({})).await;
     assert_eq!(status, 200, "{body}");
@@ -1063,6 +1084,8 @@ async fn a_member_can_t_import_a_page_from_internal_hosts() {
         "https://[fd00:ec2::254]/".into(),
         "https://[fe80::1]/".into(),
         "https://no-such-host.invalid/".into(),
+        // A host listed as a private issuer.
+        "https://10.9.9.9/".into(),
     ];
     // Five a request, as many as one fetches.
     let mut refused: Vec<Value> = vec![];
@@ -1166,6 +1189,105 @@ async fn a_forgotten_import_leaves_its_owner_s_import_panel_and_no_one_else_sees
         let mine = panel(&bob).await;
         assert!(mine.contains(&kept) && !mine.contains(&gone), "{mine:?}");
         assert_eq!(panel(&carol).await, vec![hers.clone()]);
+    }
+}
+
+/// What agents paid connectors to read (`connector_answers`, kept between reads) is each reader's own, the admin's
+/// every person's, and a session its owner forgets leaves it at once: on the next read and the one after (answered
+/// from what was kept), for its owner and the admin alike.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_forgotten_session_leaves_the_connectors_panel_for_everyone() {
+    let (s, issuer, _dir, catalog) = start_on(false).await;
+    let (alice, bob, carol) = (
+        id_token(&issuer, "alice@acme.com"),
+        id_token(&issuer, "bob@acme.com"),
+        id_token(&issuer, "carol@acme.com"),
+    );
+    let tool = async |who: &str, name: &str, args: Value| {
+        let call = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                          "params": {"name": name, "arguments": args}});
+        let (status, body) = post(&s, "/mcp", who, &call).await;
+        assert_eq!(status, 200, "{body}");
+        assert_ne!(body["result"]["isError"], json!(true), "{name}: {body}");
+        body["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string()
+    };
+    let started = tool(
+        &carol,
+        "start_session",
+        json!({"question": "plan the quillmore launch"}),
+    )
+    .await;
+    let sid = serde_json::from_str::<Value>(&started).unwrap()["session_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let transcript = "User: plan the quillmore launch\n  tool mcp__quillconn__read_plan {\"id\":\"1\"}\n    -> \
+                      [4200 tok] the plan\nClaude: launch planned";
+    tool(
+        &carol,
+        "end_session",
+        json!({"session_id": sid, "transcript": transcript, "outcome": "planned"}),
+    )
+    .await;
+    memstore::sessions::flush().await.unwrap();
+    let panel = async |who: &str| {
+        let (status, body) = post(
+            &s,
+            "/browse?org=acme",
+            who,
+            &json!({"op": "connector_answers", "days": 7}),
+        )
+        .await;
+        assert_eq!(status, 200, "{body}");
+        body.to_string().contains("quillconn")
+    };
+    let start = Instant::now();
+    while !panel(&carol).await {
+        assert!(
+            start.elapsed() < Duration::from_secs(30),
+            "carol's connector never listed"
+        );
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    // Each reads it twice (the second answered from what the first kept): carol her own, the admin everyone's, bob
+    // none of carol's.
+    for _ in 0..2 {
+        assert!(panel(&carol).await && panel(&alice).await);
+        assert!(!panel(&bob).await, "bob read carol's connector answers");
+    }
+    // Carol forgets the session's record.
+    let store = Store::new(catalog);
+    let scope = Scope::org("acme").unwrap();
+    let start = Instant::now();
+    let record = loop {
+        let log = memstore::qa_log::list(&store, &scope, None).await.unwrap();
+        if let Some(e) = log
+            .iter()
+            .find(|l| l.answer_id == sid)
+            .and_then(|l| l.episodes.first())
+        {
+            break e.to_string();
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(30),
+            "the session's record never logged"
+        );
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    };
+    tool(&carol, "forget_memory", json!({"episode_id": record})).await;
+    for _ in 0..2 {
+        assert!(
+            !panel(&carol).await,
+            "carol's forgotten session still listed for her"
+        );
+        assert!(
+            !panel(&alice).await,
+            "carol's forgotten session still listed for the admin"
+        );
+        assert!(!panel(&bob).await);
     }
 }
 
@@ -3196,10 +3318,71 @@ async fn a_repo_skill_reaches_only_its_readers_and_only_admins_review_it() {
     let (status, body) = post(&s, "/skills/review?org=acme", &alice, &retire).await;
     assert_eq!(status, 400, "{body}");
     assert!(body.to_string().contains("name one by its key"), "{body}");
+    // Bob's client loads the copy (read twice: the second is served what the first read), and once it is retired
+    // it is gone from his client at once, with the version his client says it holds.
+    let copy_of = |b: &Value| {
+        b["skills"]
+            .as_array()
+            .and_then(|a| {
+                a.iter()
+                    .find(|k| k["key"] == "imported-skills/ship-release")
+            })
+            .cloned()
+    };
+    let mut held = json!({});
+    for _ in 0..2 {
+        let (status, body) = post(
+            &s,
+            "/skills/review?org=acme",
+            &bob,
+            &json!({"op": "imported"}),
+        )
+        .await;
+        assert_eq!(status, 200, "{body}");
+        let copy = copy_of(&body).unwrap_or_else(|| panic!("{body}"));
+        assert!(
+            copy["skill_md"]
+                .as_str()
+                .is_some_and(|t| t.contains("The team's way")),
+            "{body}"
+        );
+        held = body["skills"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|k| {
+                (
+                    k["name"].as_str().unwrap().to_string(),
+                    k["episode_id"].clone(),
+                )
+            })
+            .collect::<serde_json::Map<_, _>>()
+            .into();
+    }
+    let (status, body) = post(
+        &s,
+        "/skills/review?org=acme",
+        &bob,
+        &json!({"op": "imported", "held": held}),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body, json!({"unchanged": true}), "{body}");
     let retire = json!({"op": "retire_copy", "skill": "repo-skills/acme/app/.claude/skills/ship-release/SKILL.md"});
     let (status, body) = post(&s, "/skills/review?org=acme", &alice, &retire).await;
     assert_eq!(status, 200, "{body}");
     assert_eq!(body["retired"], "imported-skills/ship-release", "{body}");
+    for args in [
+        json!({"op": "imported"}),
+        json!({"op": "imported", "held": held}),
+    ] {
+        let (status, body) = post(&s, "/skills/review?org=acme", &bob, &args).await;
+        assert_eq!(status, 200, "{body}");
+        assert!(
+            body["skills"].is_array() && copy_of(&body).is_none(),
+            "a retired copy is still loaded: {body}"
+        );
+    }
     let (status, body) = post(
         &s,
         "/skills/review?org=acme",

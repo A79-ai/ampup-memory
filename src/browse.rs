@@ -106,9 +106,10 @@ pub struct Reader<'a> {
 }
 
 /// The `/browse` ops, as the Studio's read latency names them (`memstore_studio_read_seconds`): one of these, else
-/// `other`, never the caller's own text. `home` and `scopes` the server answers itself; the rest [`run`] does.
-const OPS: [&str; 17] = [
+/// `other`, never the caller's own text. `home`, `scopes` and `context` the server answers itself; the rest [`run`] does.
+const OPS: [&str; 19] = [
     "home",
+    "context",
     "scopes",
     "facts",
     "advice",
@@ -125,6 +126,7 @@ const OPS: [&str; 17] = [
     "landing",
     "connector_answers",
     "agent_sessions",
+    "otel_calls",
 ];
 
 /// A `/browse` request's op as a metric's label ([`OPS`]); a request naming none is an `ls`, as [`run`] takes it.
@@ -201,7 +203,10 @@ pub async fn run(
                     .filter(|d| (1..=365).contains(d))
                     .ok_or_else(|| bad("days is a whole number of days, 1 to 365"))?,
             };
-            crate::savings::run(store, session.scope(), days).await
+            log_kept(&SAVINGS, store, session.scope(), reader, days, |store, scope, _, days| async move {
+                crate::savings::run(&store, &scope, days).await
+            })
+            .await
         }
         // What memory saved by being reused, as an estimate (`crate::fact_reuse`): every person's reads, so the
         // memory's admins alone.
@@ -228,13 +233,30 @@ pub async fn run(
                     .filter(|d| (1..=crate::connector_answers::MAX_DAYS).contains(d))
                     .ok_or_else(|| bad("days is a whole number of days, 1 to 365"))?,
             };
-            crate::connector_answers::run(store, session.scope(), reader, days).await
+            log_kept(
+                &CONNECTORS,
+                store,
+                session.scope(),
+                reader,
+                days,
+                |store, scope, (who, every), days| async move {
+                    let reader = Reader {
+                        who: &who,
+                        every_session: every,
+                    };
+                    crate::connector_answers::run(&store, &scope, reader, days).await
+                },
+            )
+            .await
         }
         // One agent's sessions, a row per conversation with what it cost and how it went (`crate::agent_sessions`):
         // the reader's own alone.
         "agent_sessions" => crate::agent_sessions::run(store, session, reader, req).await,
         // What it learned, lesson by lesson, with where each came from and where it was served (`/lessons`).
         "lessons" => crate::lessons::run(store, session, reader, req).await,
+        // What an application's agents cost and how they behaved, from the traces it sent over OTLP
+        // (`crate::otel::insights`): only the calls of traces the reader may read.
+        "otel_calls" => crate::otel::insights(store, session.scope(), reader.who, req).await,
         "ls" => {
             let path: Vec<String> = match &req["path"] {
                 Value::Null => vec![],
@@ -477,6 +499,57 @@ impl Narrow {
         }
         Ok(facts)
     }
+}
+
+/// Each reader's savings panel (`savings`), by memory state and answer log.
+static SAVINGS: std::sync::LazyLock<crate::kept_answers::Kept<Value>> =
+    std::sync::LazyLock::new(|| {
+        crate::kept_answers::Kept::summary(100)
+            .however_old()
+            .sized("savings", crate::kept_answers::value_bytes)
+    });
+
+/// Each reader's connectors panel (`connector_answers`), by memory state and answer log.
+static CONNECTORS: std::sync::LazyLock<crate::kept_answers::Kept<Value>> =
+    std::sync::LazyLock::new(|| {
+        crate::kept_answers::Kept::summary(200)
+            .however_old()
+            .sized("connector answers", crate::kept_answers::value_bytes)
+    });
+
+/// A Studio panel over the answer log's sessions in a window of `days` (`savings`, `connector_answers`), as `reader`
+/// reads it: kept by the reader exactly, whether they read every session, and the window, at the memory state and
+/// answer log it was worked out at. While main only moved on, the last is answered at once and the next worked out
+/// in the background, so a read never waits for its turn at the log behind the agents' own reads of it
+/// ([`crate::qa_log::list`]); a loss, or rows the log lost, works it out on that read.
+async fn log_kept<F, Fut>(
+    kept: &'static crate::kept_answers::Kept<Value>,
+    store: &Store,
+    scope: &crate::Scope,
+    reader: Reader<'_>,
+    days: u64,
+    work: F,
+) -> Result<Value>
+where
+    F: FnOnce(Store, crate::Scope, (Principal, bool), u64) -> Fut,
+    Fut: std::future::Future<Output = Result<Value>> + Send + 'static,
+{
+    let mark = crate::kept_answers::Mark::read(store, scope).await?;
+    let now = store.lagging_visibility(scope, crate::MAIN).await?;
+    let log = crate::kept_answers::Log::read(store, scope).await?;
+    let at = crate::kept_answers::At::with_log(mark, &now, log).windowed();
+    let key = format!(
+        "{}\n{}\n{days}",
+        crate::kept_answers::reader_key(reader.who),
+        reader.every_session,
+    );
+    let (store2, scope2, who) = (store.clone(), scope.clone(), reader.who.clone());
+    let answer = kept
+        .get(&scope.namespace(), &key, at, true, || {
+            work(store2, scope2, (who, reader.every_session), days)
+        })
+        .await?;
+    Ok((*answer).clone())
 }
 
 /// Each reader's advice page (`advice_usage`), by memory state and answer log.

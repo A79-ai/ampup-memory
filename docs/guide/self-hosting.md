@@ -228,6 +228,13 @@ default credentials; S3 with the standard `AWS_*` credentials and `AWS_ENDPOINT`
 
 Setup steps for a specific cloud (Terraform, Cloud Run, Kubernetes manifests) are not part of this guide yet.
 
+## People and sign-in
+
+An engine with no sign-in of its own (no `AMPUP_MEMORY_OIDC_ISSUER`, no Auth0) signs people in through its org's own
+identity provider: asked where to sign in without an org named, it names the one org that has a provider, so
+`/ampup-memory:login <engine>` and `ampup-memory-client join <engine>` need only the engine's address. Setting up the
+org, its provider, teams, group mapping and members from the CLI: [customer-hosted-admin.md](customer-hosted-admin.md).
+
 ## Model providers
 
 Extraction, compiling, advice, judging, routing and dreaming all call a model through one backend

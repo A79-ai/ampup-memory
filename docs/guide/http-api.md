@@ -188,7 +188,7 @@ as if it didn't exist.
 | `POST /digest/preview` | A person's weekly digest, sending nothing: `{person?, week?}` (`last` by default); the caller's own, or an org admin's for a member |
 | `GET /digest/unsubscribe?t=…`, `POST /digest/unsubscribe` | A digest's unsubscribe link: the page asks; a POST (`t=…`, `subscribe=on` to subscribe again) changes it, one-click (RFC 8058) too |
 | `GET /metrics` | Prometheus text; the admin key only on the public port, or anyone on `AMPUP_MEMORY_METRICS_PORT` |
-| `GET /.well-known/oauth-protected-resource` | The identity provider and CLI client id, for OAuth sign-in (RFC 9728) |
+| `GET /.well-known/oauth-protected-resource` | The identity provider and CLI client id, for OAuth sign-in (RFC 9728): `?org=` names an org's own provider; a server with no sign-in of its own names its one org with a provider unasked |
 
 The CLI's people commands (`ampup-memory org`, `team`, `member`, `apikey`, `audit`) call `/admin` when signed in. On
 `serve --local` the one caller is its org's admin: an op without `org` acts on the org served, and the directory's,

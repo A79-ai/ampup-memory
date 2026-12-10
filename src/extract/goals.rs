@@ -624,8 +624,10 @@ impl Extractor {
                         // A reply with no facts to read costs the episode a try, and a later run asks again: the cache
                         // keeps only one [`read_reply`] reads.
                         // A few windows' requests at a time, in order: one episode's windows don't take every slot.
-                        let asks: Vec<_> = p
-                            .prompts
+                        // The scope's org and team context first ([`crate::context`]).
+                        let prompts: Vec<String> =
+                            p.prompts.iter().map(|q| self.in_context(q)).collect();
+                        let asks: Vec<_> = prompts
                             .iter()
                             .map(|prompt| {
                                 self.complete_if(prompt, MAX_REPLY_TOKENS, |r| {
@@ -2051,6 +2053,7 @@ pub(super) async fn run(
     mut report: Option<&mut Vec<Value>>,
     only: Option<&HashSet<String>>,
 ) -> Result<Run> {
+    let ex = &crate::context::onto(store, scope, ex).await;
     let base = store.schema(scope, branch).await?;
     let mut done = Run::default();
     let (mut engine, none): (Option<HashSet<FactId>>, HashSet<FactId>) = (None, HashSet::new());
@@ -2878,6 +2881,7 @@ pub async fn backfill(
     ex: &Extractor,
     opts: &Backfill,
 ) -> Result<BackfillRun> {
+    let ex = &crate::context::onto(store, scope, ex).await;
     // Its versions are the schemas set with an `extract` section, each offered with the schema it was made with;
     // the newest must be the schema as it stands.
     anyhow::ensure!(
