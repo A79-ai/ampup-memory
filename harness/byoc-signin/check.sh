@@ -55,7 +55,8 @@ wait_http() { # url: until anything answers
   echo "nothing answered at $1" >&2; return 1
 }
 
-# The provider, the engine (token identity, an operator key, a provider on this machine allowed) and the operator.
+# The provider, the engine (token identity, an operator key, a provider on this machine allowed, the provider's host
+# listed for acme alone) and the operator.
 echo admin > "$W/persona"
 MOCK_IDP_TTL=${MOCK_IDP_TTL:-75} uv run -q --script "$HERE/mock_idp.py" "$IPORT" "$W/persona" 2> "$W/idp.log" &
 pids+=($!)
@@ -63,6 +64,7 @@ mkdir -p "$W/warehouse"
 AMPUP_MEMORY_CONFIG_DIR=$W/op "$BIN" keys new "$W/keys.json" --user svc:operator --admin > "$W/opkey.txt" || exit 1
 AMPUP_MEMORY_PLATFORM=local AMPUP_MEMORY_WAREHOUSE=file://$W/warehouse AMPUP_MEMORY_INDEX_URI=$W/index \
   AMPUP_MEMORY_CALLER_IDENTITY=token AMPUP_MEMORY_API_KEYS=$W/keys.json AMPUP_MEMORY_ALLOW_LOCAL_ISSUERS=1 \
+  AMPUP_MEMORY_PRIVATE_ISSUER_HOSTS="acme=127.0.0.1:$IPORT" \
   AMPUP_MEMORY_PUBLIC_URL=$ENGINE AMPUP_MEMORY_SECRET_KEY=$(openssl rand -base64 32) AMPUP_MEMORY_SERVE_BIND=127.0.0.1 \
   "$BIN" serve org "$EPORT" > "$W/engine.log" 2>&1 &
 pids+=($!)
@@ -131,6 +133,12 @@ check "  ...whose still-valid token is refused at once" '401|Unauthorized|unauth
 check "  ...while the admin is still served" "$ok" "$(mcp admin)"
 op users enable eng1@example.com > /dev/null 2>&1
 check "  ...and enabling lets them back in" "$ok" "$(mcp eng)"
+
+# Last, as it adds a second org: the provider's host is listed for acme alone, so another org can't make it its own.
+op create-org beta --admin admin@example.com > /dev/null 2>&1
+check "another org can't use a provider host listed for acme alone" "403.*couldn't be read" \
+  "$(op auth setup --org beta --provider oidc --issuer "$IDP" --client-id beta-cli --public-client 2>&1)"
+check "  ...and the engine's log says why" "listed for other orgs' providers alone" "$(grep 'org=beta' "$W/engine.log")"
 
 [ "$failed" = 0 ] && echo "all checks passed" || echo "some checks failed (rerun with --keep for the logs)"
 exit $failed
