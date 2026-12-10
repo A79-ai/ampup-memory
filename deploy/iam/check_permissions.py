@@ -78,7 +78,7 @@ def check_gcp(project):
         elif level == "NOT_SUPPORTED":
             bad.append(f"{path}: {perm} can't be used in a custom role")
         elif level != "SUPPORTED":
-            print(f"note: {path}: {perm} is {level} in custom roles (allowed; see docs/privileges.md)")
+            print(f"note: {path}: {perm} is {level} in custom roles (allowed; see docs/design/privileges.md)")
     print(f"gcp: {len(perms)} permissions checked")
     return bad
 

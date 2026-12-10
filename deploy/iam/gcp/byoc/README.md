@@ -2,7 +2,7 @@
 
 The vendor builds memstore's VPC, GKE cluster (or Cloud Run services) and workloads in your project, as a
 service account this module creates. You apply this once, as a project owner; the vendor's account can't change
-any of it. Permissions: [docs/privileges.md](../../../../docs/privileges.md#gcp).
+any of it. Permissions: [docs/design/privileges.md](../../../../docs/design/privileges.md#gcp).
 
 ```sh
 cd deploy/iam/gcp/byoc
@@ -20,13 +20,13 @@ terraform output -raw terraform_vars      # for deploy/gcp/terraform: -var exist
 
 The bucket (and with `cloud_run = true` the `<name>_api` dataset) is made here and stays yours; the vendor adopts
 it by name and can't create, change or delete it. See
-[Who creates the bucket and the dataset](../../../../docs/privileges.md#who-creates-the-bucket-and-the-dataset).
+[Who creates the bucket and the dataset](../../../../docs/design/privileges.md#who-creates-the-bucket-and-the-dataset).
 
 **Use a project for memstore alone.** Workload Identity trusts the engine's Kubernetes service account
 (`memstore/memstore`) in every GKE cluster of the project, so anyone who can create a cluster there could run a pod
 as the engine. The module refuses to plan until you set `dedicated_project = true`, confirming no one else can
 create GKE clusters or Cloud Run services in the project. The vendor itself can create only the cluster named
-`<name>`. See [Workload Identity and the dedicated project](../../../../docs/privileges.md#workload-identity-and-the-dedicated-project).
+`<name>`. See [Workload Identity and the dedicated project](../../../../docs/design/privileges.md#workload-identity-and-the-dedicated-project).
 
 Once the vendor has created the GKE cluster, bind the engine and agent pods to their accounts (Workload Identity
 names the cluster's identity pool, which exists only then):
@@ -47,7 +47,7 @@ With `cloud_run = true`, `terraform_vars` lets the vendor install on its role al
 created, no grant made; each checked instead). The org is then yours to create
 (`memstore org create <org> --admin <you> --direct`). The `init_flags` output carries the same for the hosted
 service's onboarding wizard, which is not part of this repo. See
-[Installing as the vendor role alone](../../../../docs/privileges.md#installing-as-the-vendor-role-alone).
+[Installing as the vendor role alone](../../../../docs/design/privileges.md#installing-as-the-vendor-role-alone).
 
 | Variable | Default | |
 |---|---|---|
@@ -64,7 +64,7 @@ service's onboarding wizard, which is not part of this repo. See
 | `k8s_namespace`, `engine_k8s_service_account`, `agent_k8s_service_account` | `memstore`, `memstore`, `memstore-agent` | Must match the manifests |
 
 **Revoke:** `terraform apply ... -var vendor_access_enabled=false`. The bucket, dataset and runtime accounts stay.
-See [Revoking access](../../../../docs/privileges.md#revoking-access).
+See [Revoking access](../../../../docs/design/privileges.md#revoking-access).
 
 GCP keeps a deleted custom role id reserved for up to 37 days (`memstore_vendor_base`, …); to reinstall sooner, use
 another `name`.

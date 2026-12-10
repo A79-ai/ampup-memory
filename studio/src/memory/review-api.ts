@@ -1,4 +1,4 @@
-// Owner review: the transport's `review`, memstore's governance ops on `/admin` (docs/ownership.md). memstore answers `{org, scope, result}`; `result` is what each op
+// Owner review: the transport's `review`, memstore's governance ops on `/admin` (docs/design/ownership.md). memstore answers `{org, scope, result}`; `result` is what each op
 // returns and what the page reads.
 import { call } from "./api";
 import type { Selection } from "./types";

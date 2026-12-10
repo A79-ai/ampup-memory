@@ -1,7 +1,7 @@
 # What the vendor can do in your project
 
 One page, so a security review can read it alone. Every permission with its scope and reason is in
-[privileges.md](../privileges.md); this is what they add up to.
+[privileges.md](../design/privileges.md); this is what they add up to.
 
 ## Identities
 

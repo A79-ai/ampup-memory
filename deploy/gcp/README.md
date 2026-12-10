@@ -74,9 +74,9 @@ BigQuery surface (remote functions, inbox, `remember`, `ask`). Every name carrie
 To adopt a bucket and dataset you already own (as `deploy/iam`'s templates make them), pass
 `-var existing_bucket=B -var existing_dataset=D` and leave `bucket` unset: the module reads and checks them and
 never creates, changes or deletes them; its routines and inbox go in that dataset. See
-[Who creates the bucket and the dataset](../../docs/privileges.md#who-creates-the-bucket-and-the-dataset).
+[Who creates the bucket and the dataset](../../docs/design/privileges.md#who-creates-the-bucket-and-the-dataset).
 
 To run on a template's vendor role alone, also pass `-var existing_engine_sa=… -var existing_ingest_sa=…` (the
 template's `terraform_vars` output gives all four): the module then enables no API, creates no account and makes
 no grant, and its `template_grants` check warns until the template's second apply. See
-[Installing as the vendor role alone](../../docs/privileges.md#installing-as-the-vendor-role-alone).
+[Installing as the vendor role alone](../../docs/design/privileges.md#installing-as-the-vendor-role-alone).

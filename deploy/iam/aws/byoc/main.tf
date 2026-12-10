@@ -1,6 +1,6 @@
 # BYOC on AWS: the vendor builds memstore's VPC and its EKS cluster in the customer's account, as a management role
 # this module creates, and runs the engine there. The customer applies this module once; the vendor never holds a
-# permission to change it. See README.md and docs/privileges.md.
+# permission to change it. See README.md and docs/design/privileges.md.
 
 module "runtime" {
   source = "../modules/runtime"

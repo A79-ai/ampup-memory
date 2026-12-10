@@ -301,9 +301,9 @@ There is no key rotation: to rotate, change the key everywhere, then run `auth s
 ## 5. Threat model for future changes (paste into agent and PR prompts)
 
 > Before writing code that changes the directory, a key, a role, an identity source or a read path,
-> answer each of these in the PR description. Use `docs/directory.md`.
+> answer each of these in the PR description. Use `docs/design/directory.md`.
 >
-> 1. **Which callers** (from the matrix in `docs/directory.md` §2) can now do something they couldn't
+> 1. **Which callers** (from the matrix in `docs/design/directory.md` §2) can now do something they couldn't
 >    before? Which can no longer? Fill in the new row or column of the matrix.
 > 2. **Where is the check**, and does it run inside the CAS (`plan`, or a closure passed to
 >    `append_directory_with`)? A check made outside it is a TOCTOU.

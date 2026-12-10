@@ -221,16 +221,16 @@ jobs:
           mkdir -p "$home"
           HOME=$home AMPUP_MEMORY_EMBED=local target/release/ampup-memory embed "release check"
           ls -l "$home/.ampup-memory/onnxruntime"/* 2>/dev/null || echo "ONNX Runtime is linked into this build"
-      # The committed THIRD-PARTY-NOTICES.txt must be what the script makes of this Cargo.lock (a crate under a
-      # license about.toml doesn't accept fails it too), checked on the Linux builds; the release publishes nothing
-      # unless every build passed.
+      # The committed licenses/THIRD-PARTY-NOTICES.txt must be what the script makes of this Cargo.lock (a crate
+      # under a license licenses/about.toml doesn't accept fails it too), checked on the Linux builds; the release
+      # publishes nothing unless every build passed.
       - name: Third-party notices are current
         if: runner.os == 'Linux'
         run: |
           .github/scripts/third-party-notices.sh "$RUNNER_TEMP/THIRD-PARTY-NOTICES.txt"
-          cmp -s THIRD-PARTY-NOTICES.txt "$RUNNER_TEMP/THIRD-PARTY-NOTICES.txt" || {
-            diff -u THIRD-PARTY-NOTICES.txt "$RUNNER_TEMP/THIRD-PARTY-NOTICES.txt" | head -40
-            echo "::error file=THIRD-PARTY-NOTICES.txt::stale: run .github/scripts/third-party-notices.sh THIRD-PARTY-NOTICES.txt"
+          cmp -s licenses/THIRD-PARTY-NOTICES.txt "$RUNNER_TEMP/THIRD-PARTY-NOTICES.txt" || {
+            diff -u licenses/THIRD-PARTY-NOTICES.txt "$RUNNER_TEMP/THIRD-PARTY-NOTICES.txt" | head -40
+            echo "::error file=licenses/THIRD-PARTY-NOTICES.txt::stale: run .github/scripts/third-party-notices.sh licenses/THIRD-PARTY-NOTICES.txt"
             exit 1
           }
       - name: Package
@@ -239,9 +239,11 @@ jobs:
           TARGET: ${{ matrix.target }}
         run: |
           # The binaries beside the license, the notice and the third-party notices, all at the archive's top, each
-          # binary with a link by its old name (memstore, memstore-client).
+          # binary with a link by its old name (memstore, memstore-client). docs are their names in the archive, srcs
+          # where they are in the repository.
           docs=(LICENSE NOTICE THIRD-PARTY-NOTICES.txt)
-          for f in "${docs[@]}"; do test -s "$f" || { echo "::error::$f is missing"; exit 1; }; done
+          srcs=(LICENSE NOTICE licenses/THIRD-PARTY-NOTICES.txt)
+          for f in "${srcs[@]}"; do test -s "$f" || { echo "::error::$f is missing"; exit 1; }; done
           pkg=$RUNNER_TEMP/pkg
           mkdir -p "$pkg"
           if [ "$KIND" = client ]; then bins=(ampup-memory-client); else bins=(ampup-memory ampup-memory-client); fi
@@ -252,7 +254,7 @@ jobs:
             ln -s "$b" "$pkg/$old"
             names+=("$b" "$old")
           done
-          cp "${docs[@]}" "$pkg/"
+          cp "${srcs[@]}" "$pkg/"
           sum() { if command -v sha256sum >/dev/null; then sha256sum "$1" > "$1.sha256"; else shasum -a 256 "$1" > "$1.sha256"; fi; cat "$1.sha256"; }
           name=ampup-memory; [ "$KIND" = client ] && name=ampup-memory-client
           asset=$name-$TARGET.tar.gz
@@ -304,7 +306,7 @@ jobs:
           esac
           wheel=$(python3 packaging/pypi/wheel.py target/release/ampup-memory-client ampup-memory-cli "$GITHUB_REF_NAME" \
             "$platform" wheels --server="ampup-memory-$TARGET.tar.gz.sha256" --alias=memstore-client \
-            LICENSE NOTICE THIRD-PARTY-NOTICES.txt)
+            LICENSE NOTICE licenses/THIRD-PARTY-NOTICES.txt)
           ls -l "$wheel"
           # At most 90 MiB: PyPI takes no file over 100 MiB, so a wheel growing towards it (a few MB with the launcher;
           # the slim server's binary in it instead would be ~65 MiB) fails here, with room to spare, before the release
@@ -431,10 +433,10 @@ jobs:
         env:
           TARGET: ${{ matrix.target }}
         run: |
-          docs=(LICENSE NOTICE THIRD-PARTY-NOTICES.txt)
+          docs=(LICENSE NOTICE THIRD-PARTY-NOTICES.txt) srcs=(LICENSE NOTICE licenses/THIRD-PARTY-NOTICES.txt)
           pkg=$RUNNER_TEMP/cloud
           mkdir -p "$pkg"
-          cp target/release/ampup-memory "${docs[@]}" "$pkg/"
+          cp target/release/ampup-memory "${srcs[@]}" "$pkg/"
           asset=ampup-memory-cloud-$TARGET.tar.gz
           tar -czf "$asset" -C "$pkg" ampup-memory "${docs[@]}"
           tar -tzvf "$asset"
@@ -543,7 +545,7 @@ jobs:
         run: |
           pkg=$RUNNER_TEMP/pkg
           mkdir -p "$pkg"
-          cp target/release/ampup-memory-client.exe LICENSE NOTICE THIRD-PARTY-NOTICES.txt "$pkg/"
+          cp target/release/ampup-memory-client.exe LICENSE NOTICE licenses/THIRD-PARTY-NOTICES.txt "$pkg/"
           asset=ampup-memory-client-x86_64-pc-windows-msvc.tar.gz
           tar -czf "$asset" -C "$pkg" ampup-memory-client.exe LICENSE NOTICE THIRD-PARTY-NOTICES.txt
           tar -tzvf "$asset"

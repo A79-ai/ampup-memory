@@ -1,5 +1,5 @@
 //! A scope's schema changed through its owners' review. A schema change needs every owner in its scope
-//! (docs/ownership.md), so where an entity has an owner main refuses one: it is staged on a branch, made from main
+//! (docs/design/ownership.md), so where an entity has an owner main refuses one: it is staged on a branch, made from main
 //! where it isn't there, and proposed. An owner's approval (an org admin's decides for all of them) publishes it.
 
 use crate::governance::Review;

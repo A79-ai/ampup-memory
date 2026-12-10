@@ -1,18 +1,19 @@
 #!/usr/bin/env bash
 # The third-party notices of the release binaries (memstore and memstore-client): every crate they link on the
-# release platforms with its license text (cargo-about, about.toml and about.hbs), the NOTICE files those crates ship,
-# and the texts in licenses/: ONNX Runtime, which ort links into memstore (on Intel macOS, built from the same source
-# by onnxruntime-x86_64-apple-darwin.sh), and the default embedding model.
+# release platforms with its license text (cargo-about, licenses/about.toml and about.hbs), the NOTICE files those
+# crates ship, and the texts in licenses/: ONNX Runtime, which ort links into memstore (on Intel macOS, built from the
+# same source by onnxruntime-x86_64-apple-darwin.sh), and the default embedding model.
 #
 #   .github/scripts/third-party-notices.sh <out-file>
 #
-# Writes <out-file> and nothing else in the repository; THIRD-PARTY-NOTICES.txt at the root is this script's output,
+# Writes <out-file> and nothing else in the repository; licenses/THIRD-PARTY-NOTICES.txt is this script's output,
 # committed (CI checks it is current). Run from anywhere; needs cargo (the repo's pinned toolchain), python3, curl
 # and the network (crates.io, and GitHub for cargo-about and the license files clarified from crates' repositories).
 #
 # Fails, rather than writing an incomplete file, when:
-#   - a crate's license isn't accepted in about.toml (a new dependency under an unusual license),
-#   - a clarification in about.toml no longer matches its crate (a new version: look at its license files again),
+#   - a crate's license isn't accepted in licenses/about.toml (a new dependency under an unusual license),
+#   - a clarification in licenses/about.toml no longer matches its crate (a new version: look at its license files
+#     again),
 #   - ort now downloads another ONNX Runtime than licenses/onnxruntime/VERSION names,
 #   - the default embedding model is no longer the one licenses/models describes.
 #
@@ -98,13 +99,15 @@ trap 'rm -rf "$work"' EXIT
 # --fail: a crate whose license can't be read or isn't accepted. A clarification that no longer matches is only a
 # warning to cargo-about (it falls back to scanning the crate), so it is checked here.
 # --features slim on top of the defaults: the crates of both release servers (the cloud build and the slim one).
-if ! "$about" generate --locked --fail --features slim -c about.toml -o "$work/crates.txt" about.hbs 2> "$work/log"; then
+if ! "$about" generate --locked --fail --features slim -c licenses/about.toml -o "$work/crates.txt" licenses/about.hbs \
+  2> "$work/log"; then
   cat "$work/log" >&2
   exit 1
 fi
 if grep -q "failed to validate all files specified in clarification" "$work/log"; then
   grep "clarification" "$work/log" >&2
-  echo "a clarification in about.toml no longer matches its crate: check the crate's license files and update it" >&2
+  echo "a clarification in licenses/about.toml no longer matches its crate: check the crate's license files and" \
+    "update it" >&2
   exit 1
 fi
 

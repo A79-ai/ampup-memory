@@ -3,7 +3,7 @@
 You bring the VPC and private subnets; the vendor builds memstore's EKS cluster inside them, as a role this module
 creates. The vendor may add security groups (tagged `memstore-install = <name>`) to your VPC and change only
 those: no VPC, subnet, route, gateway or address permission. Permissions:
-[docs/privileges.md](../../../../docs/privileges.md#aws).
+[docs/design/privileges.md](../../../../docs/design/privileges.md#aws).
 
 ```sh
 cd deploy/iam/aws/byovpc

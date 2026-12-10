@@ -7,7 +7,7 @@
 #     BigQuery table data, or read a secret's value;
 #   - no deletion of data stores: the bucket and dataset belong to the customer (../runtime), not to it.
 #
-# Every permission is listed with its scope and reason in docs/privileges.md. Together with ../runtime it is all
+# Every permission is listed with its scope and reason in docs/design/privileges.md. Together with ../runtime it is all
 # deploy/gcp/terraform (existing_engine_sa) needs, as does the hosted service's onboarding wizard (not part of this
 # repo): they enable no API, create no service account and make no grant, and check (read) what this module made.
 
@@ -102,7 +102,7 @@ resource "google_service_account" "vendor" {
   account_id   = "${var.name}-vendor"
   display_name = "memstore vendor management (${var.name})"
   description  = "Impersonated by the memstore vendor to build and upgrade memstore here. Disabled while vendor access is off."
-  # Disabled, it can mint no token, and Google should refuse tokens already minted (docs/privileges.md, Revoking).
+  # Disabled, it can mint no token, and Google should refuse tokens already minted (docs/design/privileges.md, Revoking).
   disabled = !var.vendor_access_enabled
 }
 
@@ -161,7 +161,7 @@ resource "google_project_iam_member" "cluster" {
 
 # Cloud Run gives IAM conditions no resource attributes, and a create can only be granted on the project, so this
 # is project-wide: the vendor can manage every Cloud Run service and job in the project. Use a project for memstore
-# alone (docs/privileges.md). It holds no IAM and no execution, so it can't open a service to callers or run a job.
+# alone (docs/design/privileges.md). It holds no IAM and no execution, so it can't open a service to callers or run a job.
 
 resource "google_project_iam_custom_role" "run" {
   count       = var.cloud_run ? 1 : 0

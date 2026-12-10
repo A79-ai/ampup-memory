@@ -1,6 +1,6 @@
 # BYOC on GCP: the vendor builds memstore's VPC, its GKE cluster (or Cloud Run services) and runs the engine in
 # them, in the customer's project, as a management service account this module creates. The customer applies
-# this module once; the vendor never holds a permission to change it. See README.md and docs/privileges.md.
+# this module once; the vendor never holds a permission to change it. See README.md and docs/design/privileges.md.
 
 data "google_project" "this" {
   project_id = var.project
@@ -8,7 +8,7 @@ data "google_project" "this" {
 
 # Workload Identity names the project's one identity pool: a pod running as memstore/memstore in ANY GKE cluster of
 # this project would be the engine. GKE has no binding that names one cluster and one service account, and Cloud
-# Run grants can't be narrowed by name, so the project must be memstore's alone (docs/privileges.md).
+# Run grants can't be narrowed by name, so the project must be memstore's alone (docs/design/privileges.md).
 resource "terraform_data" "dedicated_project" {
   count = var.gke || var.cloud_run ? 1 : 0
   lifecycle {

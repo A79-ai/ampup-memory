@@ -1,4 +1,4 @@
-# Plans the module offline (no AWS credentials; nothing is created) and checks the promises docs/privileges.md
+# Plans the module offline (no AWS credentials; nothing is created) and checks the promises docs/design/privileges.md
 # makes about the vendor role. Run: terraform init -backend=false && terraform test   (Terraform >= 1.7)
 
 provider "aws" {

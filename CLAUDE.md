@@ -14,7 +14,7 @@ Only what the checks can't tell you. CI (`.github/workflows/ci.yml`) enforces th
   `crates/memstore-client`, or the engine's org identity providers, sign-in metadata or `users disable`): run
   `dev/byoc-signin/check.sh`, and `dev/byoc-signin/windows-vm.sh` too when the client changed. Say in the PR
   what passed.
-- Before changing the directory, authentication or a read path, read `docs/directory.md` and answer its §5 questions
+- Before changing the directory, authentication or a read path, read `docs/design/directory.md` and answer its §5 questions
   in the PR, and show that the caller who must be refused is refused.
 - Before you push: `cargo fmt --all --check`, `cargo clippy --all-targets --locked -- -D warnings`,
   `python3 .github/scripts/repo-rules.py` and `cargo test --features dylib`.

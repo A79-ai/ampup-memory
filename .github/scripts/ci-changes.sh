@@ -6,7 +6,7 @@
 # push to main, dispatch and schedule all of them, since main's run is the only place two merged pull requests meet.
 # - rust (Lint, Test): any path outside the documentation list and the areas with their own job below. A path not
 #   named anywhere here runs it, so a new directory is covered before anyone lists it.
-# - notices (Third-party notices): what THIRD-PARTY-NOTICES.txt is made from.
+# - notices (Third-party notices): what licenses/THIRD-PARTY-NOTICES.txt is made from.
 # - studio (Studio build): studio/.
 # - iam (IAM templates): the terraform modules.
 # - numbers (Benchmark numbers): benchmarks/ and the READMEs that quote its results (README.md, plugins/*/README.md).
@@ -21,7 +21,7 @@ grep -qE '^\.github/(workflows/ci\.yml|scripts/ci-changes\.sh|actions/)' <<<"$fi
 
 docs='^(docs/|benchmarks/|\.github/ISSUE_TEMPLATE/|\.github/[^/]+\.md$|[^/]+\.md$|LICENSE$|NOTICE$)'
 own='^(studio/|deploy/iam/|deploy/gcp/terraform/|sdk/)'
-notices='(^|/)Cargo\.(toml|lock)$|^about\.(toml|hbs)$|^licenses/|^THIRD-PARTY-NOTICES\.txt$|^\.github/scripts/third-party-notices\.sh$'
+notices='(^|/)Cargo\.(toml|lock)$|^licenses/|^\.github/scripts/third-party-notices\.sh$'
 
 has() { grep -qE "$1" <<<"$files" && echo true || echo false; }
 echo "rust=$(grep -vE "$docs" <<<"$files" | grep -vE "$own" | grep -q . && echo true || echo false)"

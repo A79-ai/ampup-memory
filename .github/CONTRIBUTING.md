@@ -1,9 +1,9 @@
 # Contributing to AmpUp Memory
 
 Thanks for helping. This file covers building, testing and sending a change. For what AmpUp Memory is and how to
-run it, start with the [README](README.md).
+run it, start with the [README](../README.md).
 
-AmpUp Memory is licensed under the [Apache License 2.0](LICENSE). Before we can accept a contribution, each of its
+AmpUp Memory is licensed under the [Apache License 2.0](../LICENSE). Before we can accept a contribution, each of its
 authors signs our [Contributor License Agreement](#contributor-license-agreement), once. Please follow the
 [Code of Conduct](CODE_OF_CONDUCT.md). Report security issues privately, as [SECURITY.md](SECURITY.md) describes,
 never in a public issue.
@@ -95,8 +95,8 @@ Two crates and the root:
 
 Around them: `schemas/` holds the built-in scope schemas (compiled into the binary); `dev/` is the local stack
 (Apache Polaris over SeaweedFS: `docker compose -f dev/docker-compose.yml up -d`, then `source dev/env.sh`,
-or `tilt up` for the stack, a load and `ampup-memory serve` in one loop), its verification scripts and benchmarks;
-`packaging/pypi/` builds the `ampup-memory-cli` wheel the release publishes to PyPI;
+or `tilt up -f deploy/Tiltfile` for the stack, a load and `ampup-memory serve` in one loop), its verification
+scripts and benchmarks; `packaging/pypi/` builds the `ampup-memory-cli` wheel the release publishes to PyPI;
 `deploy/` holds the self-hosting material (container images, GCP, IAM templates, the Snowflake Native App).
 
 A new dependency goes in `[workspace.dependencies]` in the root `Cargo.toml`, in the crate that uses it, and in

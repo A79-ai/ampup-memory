@@ -323,7 +323,7 @@ The docs are at **[docs.ampup.ai](https://docs.ampup.ai/ampup-memory/overview)**
 
 ## Contribute
 
-See [CONTRIBUTING.md](CONTRIBUTING.md); contributions need the [CLA](CLA.md). To build, you need the toolchain in
+See [CONTRIBUTING.md](.github/CONTRIBUTING.md); contributions need the [CLA](.github/CLA.md). To build, you need the toolchain in
 [Other ways to install](#other-ways-to-install), from source. Then:
 
 ```bash

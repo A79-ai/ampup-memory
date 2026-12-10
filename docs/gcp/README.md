@@ -69,10 +69,10 @@ deployment credential is accepted by the control plane.
 ## Steps 2 and 3
 
 Step 2 is in [`deploy/iam/gcp/byoc/README.md`](../../deploy/iam/gcp/byoc/README.md) (or `byovpc`); every
-permission it grants, who holds it, why, and what breaks without it is in [privileges.md](../privileges.md).
+permission it grants, who holds it, why, and what breaks without it is in [privileges.md](../design/privileges.md).
 Step 3 is in [`deploy/gcp/README.md`](../../deploy/gcp/README.md), "Production". The template's `terraform_vars`
 output is what step 3 takes, so the install adopts your bucket and dataset and runs on the vendor role alone (see
-[Installing as the vendor role alone](../privileges.md#installing-as-the-vendor-role-alone)).
+[Installing as the vendor role alone](../design/privileges.md#installing-as-the-vendor-role-alone)).
 
 ## What the vendor can and can't do
 

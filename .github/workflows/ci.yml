@@ -96,9 +96,9 @@ jobs:
         if: always()
         run: df -h / | tail -1
 
-  # THIRD-PARTY-NOTICES.txt (in every release archive) must be what .github/scripts/third-party-notices.sh makes of
-  # this Cargo.lock: a dependency added, removed or bumped without regenerating it fails here, as does a dependency
-  # under a license about.toml doesn't accept. No build: only cargo metadata and the crate sources.
+  # licenses/THIRD-PARTY-NOTICES.txt (in every release archive) must be what .github/scripts/third-party-notices.sh
+  # makes of this Cargo.lock: a dependency added, removed or bumped without regenerating it fails here, as does a
+  # dependency under a license licenses/about.toml doesn't accept. No build: only cargo metadata and the crate sources.
   notices:
     name: Third-party notices
     needs: changes
@@ -123,9 +123,9 @@ jobs:
       - name: THIRD-PARTY-NOTICES.txt is current
         run: |
           .github/scripts/third-party-notices.sh "$RUNNER_TEMP/THIRD-PARTY-NOTICES.txt"
-          cmp -s THIRD-PARTY-NOTICES.txt "$RUNNER_TEMP/THIRD-PARTY-NOTICES.txt" || {
-            diff -u THIRD-PARTY-NOTICES.txt "$RUNNER_TEMP/THIRD-PARTY-NOTICES.txt" | head -60
-            echo "::error file=THIRD-PARTY-NOTICES.txt::stale: run .github/scripts/third-party-notices.sh THIRD-PARTY-NOTICES.txt and commit it"
+          cmp -s licenses/THIRD-PARTY-NOTICES.txt "$RUNNER_TEMP/THIRD-PARTY-NOTICES.txt" || {
+            diff -u licenses/THIRD-PARTY-NOTICES.txt "$RUNNER_TEMP/THIRD-PARTY-NOTICES.txt" | head -60
+            echo "::error file=licenses/THIRD-PARTY-NOTICES.txt::stale: run .github/scripts/third-party-notices.sh licenses/THIRD-PARTY-NOTICES.txt and commit it"
             exit 1
           }
 

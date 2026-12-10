@@ -8,11 +8,11 @@
 What you ran locally and what you saw: the flow you drove against a real `ampup-memory serve` and store
 (`serve --local` is fine), and for a bug, the reproduction before the fix and the same steps after it.
 For a permission or auth change, also show that the caller who must be refused is refused.
-See CONTRIBUTING.md: most changes are verified this way, not with a new test.
+See .github/CONTRIBUTING.md: most changes are verified this way, not with a new test.
 -->
 
 ## Checklist
 
 - [ ] `cargo fmt --all`, `cargo clippy --all-targets --locked -- -D warnings` and `python3 .github/scripts/repo-rules.py` are clean
 - [ ] `cargo test --features dylib` (or `cargo nextest run --features dylib`) passes
-- [ ] Tests are added or extended only for isolation or deletion flows (CONTRIBUTING.md, "Tests")
+- [ ] Tests are added or extended only for isolation or deletion flows (.github/CONTRIBUTING.md, "Tests")

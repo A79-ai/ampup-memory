@@ -36,7 +36,7 @@ USER root
 RUN ln -s ampup-memory /usr/local/bin/memstore
 COPY --from=build /models /models
 # The licenses of what the image holds: AmpUp Memory's, the crates and ONNX Runtime it links, and the model.
-COPY --from=build /src/LICENSE /src/NOTICE /src/THIRD-PARTY-NOTICES.txt /usr/share/doc/memstore/
+COPY --from=build /src/LICENSE /src/NOTICE /src/licenses/THIRD-PARTY-NOTICES.txt /usr/share/doc/memstore/
 ENV AMPUP_MEMORY_MODEL_DIR=/models
 USER nonroot
 ENTRYPOINT ["/usr/local/bin/ampup-memory"]

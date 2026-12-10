@@ -21,7 +21,7 @@ These are `POST /admin` operations for signed-in people. Pass `org` and optional
 
 ### Facts in conflict
 
-Two open facts of one thing and attribute that holds one value at a time, with different values from different sources, are in conflict ([conflicts](../crates/memstore-core/src/conflicts.rs)): both stay, and where the org or team turns `conflicts` on, a read that serves one says what the other says. Their owners settle them.
+Two open facts of one thing and attribute that holds one value at a time, with different values from different sources, are in conflict ([conflicts](../../crates/memstore-core/src/conflicts.rs)): both stay, and where the org or team turns `conflicts` on, a read that serves one says what the other says. Their owners settle them.
 
 | Operation | Additional fields | Behavior |
 | --- | --- | --- |
