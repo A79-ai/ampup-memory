@@ -33,6 +33,12 @@ resources that do. The cluster is named `<name>` (default `memstore`); only that
 | `image_repository_arns` | none | The vendor's ECR repositories the agent reads signatures from |
 | `secret_prefix`, `glue_database_prefix` | `memstore-`, `memory_` | Secrets and Glue databases the engine may use (its databases are `memory_<scope>`, one install per account's Glue catalog) |
 
+Before the engine first calls an Anthropic model on Bedrock, an account admin does two one-time steps. First, submit
+Anthropic's use-case form in the Bedrock console's model catalog. Second, invoke the model once, which subscribes the
+account to its AWS Marketplace offer and needs `aws-marketplace:ViewSubscriptions` and `aws-marketplace:Subscribe`. The
+engine's role gets neither: until those steps are done, extraction fails with a 404 (no use-case form) or a 403 naming
+those Marketplace actions, and it retries on the next run.
+
 **Revoke:**
 
 ```sh
