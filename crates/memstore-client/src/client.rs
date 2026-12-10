@@ -540,11 +540,27 @@ pub async fn login(server: Option<&str>, opts: &LoginOptions) -> Result<Credenti
             .as_deref()
             .map(|o| format!("?org={o}"))
             .unwrap_or_default();
-        let meta = get_json(&format!(
-            "{server}/.well-known/oauth-protected-resource{query}"
-        ))
-        .await
-        .with_context(|| {
+        let url = format!("{server}/.well-known/oauth-protected-resource{query}");
+        // A memory server with nowhere to send this sign-in answers 404 "no sign-in configured": say what is
+        // missing rather than that it isn't a memory server.
+        if let Ok(r) = http().get(&url).send().await
+            && r.status() == reqwest::StatusCode::NOT_FOUND
+            && r.json::<Value>()
+                .await
+                .is_ok_and(|b| b["error"] == "no sign-in configured")
+        {
+            anyhow::bail!(match opts.org.as_deref() {
+                Some(org) => format!(
+                    "{server} has no sign-in for org {org}: there is no such org there, or its identity provider \
+                     isn't connected yet. Ask whoever runs the server (they connect it with \
+                     `ampup-memory auth setup --org {org}`)"
+                ),
+                None => format!(
+                    "{server} doesn't say which org to sign in to: name yours (`join {server} --org <org>`)"
+                ),
+            });
+        }
+        let meta = get_json(&url).await.with_context(|| {
             let plugin = crate::local::default_server()
                 .filter(|d| d.trim_end_matches('/') != server.trim_end_matches('/'))
                 .map(|d| format!(" (the plugin's own is {d}: `join --org <org>` signs in to it)"))
