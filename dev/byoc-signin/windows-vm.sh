@@ -3,7 +3,7 @@
 # GCP, copies the client there and runs check.sh's client steps on it over IAP ssh. The VM is deleted when this exits,
 # and GCP deletes it after 3 h whatever happens. The engine and the mock provider stay on this machine.
 #
-#   GCP_PROJECT=<project> [GCP_ZONE=us-central1-a] [GCP_SUBNET=<subnet>] [GCP_TAGS=<tags>] harness/byoc-signin/windows-vm.sh
+#   GCP_PROJECT=<project> [GCP_ZONE=us-central1-a] [GCP_SUBNET=<subnet>] [GCP_TAGS=<tags>] dev/byoc-signin/windows-vm.sh
 #
 # Needs gcloud signed in, an IAP ssh firewall rule reaching the VM (35.235.240.0/20 on port 22; GCP_TAGS picks the
 # rule's target tag), and a key at ~/.ssh/google_compute_engine (or SSH_KEY). The client is cross-built with mingw

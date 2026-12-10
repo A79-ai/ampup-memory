@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Storage and search verification on the local Docker stack (harness/docker-compose.yml), on synthetic corpora from
+# Storage and search verification on the local Docker stack (dev/docker-compose.yml), on synthetic corpora from
 # `memstore gen`: runs every check and writes reports/m7.0.json.
 # Exit code is 0 only when every check passes. Run from the repo root.
 set -uo pipefail
@@ -22,9 +22,9 @@ check() { # name, command...
 # Up and initialised: the one-shot polaris-init container (which needs a healthy Polaris and
 # bucket) has exited 0. `up --wait` would count that clean exit as a failure.
 stack_up() {
-  (cd harness && docker compose up -d >/dev/null 2>&1) || return 1
+  (cd dev && docker compose up -d >/dev/null 2>&1) || return 1
   for _ in $(seq 120); do
-    case $(cd harness && docker compose ps -a polaris-init --format '{{.State}} {{.ExitCode}}') in
+    case $(cd dev && docker compose ps -a polaris-init --format '{{.State}} {{.ExitCode}}') in
       "exited 0") return 0 ;;
       exited*) return 1 ;;
     esac
@@ -50,28 +50,28 @@ import json,sys; m=json.load(sys.stdin); print("hubs above p99.9:", m["hubs_abov
 assert m["hubs_above_p999"] >= 100'
 }
 gold_eval_on_stack() {
-  source harness/env.sh
+  source dev/env.sh
   # A fresh warehouse per run: wipe and recreate the stack's catalog contents.
-  (cd harness && docker compose down -v >/dev/null 2>&1) && stack_up || return 1
+  (cd dev && docker compose down -v >/dev/null 2>&1) && stack_up || return 1
   $B load "$C/c10000" 5000 && $B eval "$C/c10000"
 }
 # A row deleted by another engine (an erasure) must vanish from search at once, before the
 # index catches up, and the index update must drop its stale rows.
 search_after_delete() {
-  source harness/env.sh
+  source dev/env.sh
   export AMPUP_MEMORY_INDEX_URI="$PWD/$C/index-verify"
   local fact before
   fact=$(grep '"entity":"p000042","predicate":"role"' "$C/c10000/facts.jsonl" | grep '"valid_to":null' | sed -E 's/.*"fact_id":"([^"]+)".*/\1/')
   before=$($B search org anyone p000042 role | head -1)
   echo "before: $before"; [[ "$before" == *"p000042 role"* ]] || return 1
-  uv run -q --with 'pyiceberg[pyarrow,s3fs]' python harness/delete_fact.py memory_org "$fact" || return 1
+  uv run -q --with 'pyiceberg[pyarrow,s3fs]' python dev/delete_fact.py memory_org "$fact" || return 1
   ! $B search org anyone p000042 role | grep -q "p000042 role" || { echo "deleted row served from stale index"; return 1; }
   $B index org && ! $B search org anyone p000042 role | grep -q "p000042 role"
 }
 # Lexical search through the Lance index (plus unindexed tail): recall@10 >= 0.95 on the
 # single-hop, as-of and freshness gold questions, p95 under 200 ms.
 search_on_stack() {
-  source harness/env.sh
+  source dev/env.sh
   export AMPUP_MEMORY_INDEX_URI="$PWD/$C/index-verify"
   rm -rf "$AMPUP_MEMORY_INDEX_URI"
   $B index org && $B eval "$C/c10000" | python3 -c '

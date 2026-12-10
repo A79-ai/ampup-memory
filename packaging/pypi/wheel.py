@@ -2,18 +2,18 @@
 """Wraps built binaries in a wheel for one platform, so `pip install <name>` (or `uv tool install`, `pipx install`)
 puts them on PATH.
 
-    harness/wheel.py <binary> <name> <release tag> <platform tag> <out dir> [--with=<binary>...] [--alias=<command>]
-        [--server=<ampup-memory-<target>.tar.gz.sha256>] [<license file>...]
+    packaging/pypi/wheel.py <binary> <name> <release tag> <platform tag> <out dir> [--with=<binary>...]
+        [--alias=<command>] [--server=<ampup-memory-<target>.tar.gz.sha256>] [<license file>...]
 
 The tag is the release's (`client-v0.1.0`, `v0.2.0`, `v0.1.0-rc.13`); the wheel's version is its PEP 440 form
 (`0.1.0`, `0.2.0`, `0.1.0rc13`). Each binary goes in the wheel's scripts by its own name: pip, pipx and uv install
 them into the environment's bin/ and on PATH as they are (no Python launcher in between). `--with` adds another
 binary. `--server` adds `ampup-memory`, the server and CLI, not as its binary, which at ~300 MB is over PyPI's
-100 MiB file limit, but as a launcher (harness/ampup_memory_cli, a console script) that downloads the release's
-`ampup-memory-<target>.tar.gz` on its first run and runs the binary in it: the release tag, the archive's name and
-its sha256, from the checksum file the release publishes beside it, are baked into the wheel (release.json), and the
-launcher refuses an archive that doesn't match them (so a release's archives must never change once its wheels are
-on PyPI). The server's wheel is ampup-memory-client with `--server`. License files (LICENSE, NOTICE,
+100 MiB file limit, but as a launcher (packaging/pypi/ampup_memory_cli, a console script) that downloads the
+release's `ampup-memory-<target>.tar.gz` on its first run and runs the binary in it: the release tag, the archive's
+name and its sha256, from the checksum file the release publishes beside it, are baked into the wheel (release.json),
+and the launcher refuses an archive that doesn't match them (so a release's archives must never change once its wheels
+are on PyPI). The server's wheel is ampup-memory-client with `--server`. License files (LICENSE, NOTICE,
 THIRD-PARTY-NOTICES.txt) go in the wheel's .dist-info/licenses/, which pip installs with the package's metadata.
 `--alias` adds the first binary again under a second name (the name it had before a rename: `memstore-client` for
 `ampup-memory-client`), a copy, as a wheel can't hold a link and what looks for the old name may want the file
@@ -85,7 +85,10 @@ def main() -> None:
     )
     if description:
         metadata += f"Description-Content-Type: text/markdown\n\n{description}"
-    wheel = f"Wheel-Version: 1.0\nGenerator: ampup-memory harness/wheel.py\nRoot-Is-Purelib: false\nTag: py3-none-{platform}\n"
+    wheel = (
+        "Wheel-Version: 1.0\nGenerator: ampup-memory packaging/pypi/wheel.py\nRoot-Is-Purelib: false\n"
+        f"Tag: py3-none-{platform}\n"
+    )
     files = [(f"{dist}.data/scripts/{exe}", open(b, "rb").read(), 0o755) for b, exe in zip(binaries, exes)]
     files += [(f"{dist}.data/scripts/{alias}", open(binary, "rb").read(), 0o755) for alias in aliases]
     for sums in servers:

@@ -21,11 +21,11 @@ corpus = cfg.get('corpus', '')
 
 state = 'corpora/tilt'
 B = './target/release/ampup-memory'
-# harness/env.sh points the engine at the stack; the index lives apart from ~/.cache/memstore/index.
-engine = '. harness/env.sh && export AMPUP_MEMORY_INDEX_URI=$PWD/%s/index && ' % state
+# dev/env.sh points the engine at the stack; the index lives apart from ~/.cache/memstore/index.
+engine = '. dev/env.sh && export AMPUP_MEMORY_INDEX_URI=$PWD/%s/index && ' % state
 os.putenv('PATH', os.getenv('HOME') + '/.cargo/bin:' + os.getenv('PATH'))
 
-docker_compose('harness/docker-compose.yml')
+docker_compose('dev/docker-compose.yml')
 for svc in ['s3', 's3-init', 'polaris', 'polaris-init']:
     dc_resource(svc, labels=['stack'])
 

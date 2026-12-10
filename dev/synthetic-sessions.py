@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Writes made-up Claude Code sessions for screenshots and demos of Memory Replay and the Studio.
 
-    python3 scripts/synthetic-sessions.py OUT_DIR
+    python3 dev/synthetic-sessions.py OUT_DIR
     CLAUDE_CONFIG_DIR=OUT_DIR AMPUP_MEMORY_CONFIG_DIR=$(mktemp -d) \
         ampup-memory-client index --report-only --notes 0 --days 14
 

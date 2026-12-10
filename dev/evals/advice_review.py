@@ -2,7 +2,7 @@
 done and what it did next in the real session, so a person (or a judge, once validated against people) can label it
 relevant or not, and acted on or not. Prints the run's numbers; `--sheet` writes the sheet as Markdown.
 
-    python3 harness/evals/advice_review.py runs/advice.jsonl --sheet runs/advice.md
+    python3 dev/evals/advice_review.py runs/advice.jsonl --sheet runs/advice.md
 """
 import argparse, json, os, re, sys
 

@@ -1,6 +1,8 @@
 # Standalone stack for the verification harness: Apache Polaris as the Iceberg REST
 # catalog over an S3-compatible store. Only the seams the engine uses today are here; Keycloak (OIDC/SCIM),
 # Redpanda (events), and OpenTelemetry/Prometheus join when those seams are built.
+# The project name it had as harness/docker-compose.yml, so a stack already up (its containers and volumes) is this one.
+name: harness
 services:
   s3:
     # SeaweedFS's S3 gateway. RustFS (the first choice, since MinIO no longer publishes public

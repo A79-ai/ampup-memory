@@ -6,8 +6,8 @@ provider and no hosted console. A real engine and a mock OIDC provider run on th
 domain and an admin. Then each person signs in with `ampup-memory-client join <engine> --no-browser`.
 
 ```bash
-harness/byoc-signin/check.sh                                   # the client on this machine, about 1 minute
-GCP_PROJECT=<project> harness/byoc-signin/windows-vm.sh        # the client on a throwaway Windows VM, about 15 minutes
+dev/byoc-signin/check.sh                                   # the client on this machine, about 1 minute
+GCP_PROJECT=<project> dev/byoc-signin/windows-vm.sh        # the client on a throwaway Windows VM, about 15 minutes
 ```
 
 What it checks, each printed as `pass` or `FAIL`; the exit code is 0 only when all pass:

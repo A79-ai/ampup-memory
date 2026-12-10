@@ -1,9 +1,9 @@
 """`ampup-memory` as the ampup-memory-cli wheel installs it: the server's binary (~300 MB) is over PyPI's 100 MiB
 file limit, so the wheel holds this launcher in its place. On its first run it downloads the server of the wheel's
 own release (`ampup-memory-<target>.tar.gz` from the GitHub release), checks it against the release's `.sha256` and
-the checksum harness/wheel.py baked into the wheel (release.json beside this file), refusing it unless both match,
-keeps the binary in `~/.ampup-memory/bin/<tag>/`, and runs it with the same arguments; later runs run that binary
-straight away. Standard library only, and Python 3.8's.
+the checksum packaging/pypi/wheel.py baked into the wheel (release.json beside this file), refusing it unless both
+match, keeps the binary in `~/.ampup-memory/bin/<tag>/`, and runs it with the same arguments; later runs run that
+binary straight away. Standard library only, and Python 3.8's.
 
     AMPUP_MEMORY_INSTALL_FROM  a directory holding the release's files, read instead of downloading them (the release
                                workflow checks a wheel this way before its release is published; checked the same)
