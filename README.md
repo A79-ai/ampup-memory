@@ -105,8 +105,8 @@ What to look at:
   them, and advice drawn from your own corrections.
 - **Facts** in the Studio: what the memory now knows from your sessions, grouped by the tool, service, bug or decision
   each fact is about.
-- **Ask**: ask about your own code or decisions. You get the facts an agent would get, each linked to the session it
-  came from.
+- **Search**, its **Look up** tab: ask about your own code or decisions. You get the facts an agent would get, each
+  linked to the session it came from.
 - **Traces**: every session it read, newest first, with the advice each one was given.
 - **Skills**: the `.claude/skills` of the repositories your sessions ran in, and how often each is used.
 
