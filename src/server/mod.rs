@@ -1361,6 +1361,10 @@ pub async fn serve_with(
                     let mut looked: HashSet<Scope> = HashSet::new();
                     // Looks that failed in a row: tried again soon a few times, then at the hour.
                     let mut failed: HashMap<Scope, u32> = HashMap::new();
+                    // Since when each scope's extraction has held its look: an hour at most (`look`). A round reads on
+                    // while episodes keep coming in, so on a busy day it may not stop for hours; past the hour the pass
+                    // runs on what is read, and what is still being read waits for the next one.
+                    let mut held: HashMap<Scope, std::time::Instant> = HashMap::new();
                     let mut wait = DREAM_SOON;
                     loop {
                         tokio::time::sleep(wait).await;
@@ -1392,16 +1396,25 @@ pub async fn serve_with(
                             // looked at again soon, not at the hour: with episodes coming in all day, extraction is
                             // busy at many an hourly look, and a scope that waits an hour each time misses the quiet
                             // minutes between its rounds.
-                            if !ready.lock().unwrap().contains(&scope) {
-                                wait = DREAM_SOON;
-                                if skipped.insert(scope.clone(), "extracting") != Some("extracting")
-                                {
-                                    eprintln!(
-                                        "dreamed over {scope}: {}",
-                                        json!({"result": "skipped", "skipped_for": "extracting"})
-                                    );
+                            if ready.lock().unwrap().contains(&scope) {
+                                held.remove(&scope);
+                            } else {
+                                let since = *held.entry(scope.clone()).or_insert_with(std::time::Instant::now);
+                                if since.elapsed() < look.min(gate.every) {
+                                    wait = DREAM_SOON;
+                                    if skipped.insert(scope.clone(), "extracting") != Some("extracting") {
+                                        eprintln!(
+                                            "dreamed over {scope}: {}",
+                                            json!({"result": "skipped", "skipped_for": "extracting"})
+                                        );
+                                    }
+                                    continue;
                                 }
-                                continue;
+                                held.remove(&scope);
+                                eprintln!(
+                                    "dreaming over {scope} while its extraction reads on: it held the look {} s",
+                                    since.elapsed().as_secs()
+                                );
                             }
                             // After interactive reads under way, a while at most (`crate::priority`).
                             crate::priority::pause_for_reads().await;
