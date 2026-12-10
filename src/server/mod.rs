@@ -7982,6 +7982,17 @@ async fn handle(
                             home_readers::admin_read(&state, org, &who, &via, superuser, &req);
                         }
                     }
+                    let mut v = v;
+                    // Where the directory stood once it was done (this server's own changes are in the one it holds at
+                    // once): a `show` with it as `directory_at`, on any server, sees whatever this changed.
+                    if let Value::Object(m) = &mut v
+                        && !m.contains_key(DIRECTORY_AT)
+                    {
+                        let store = state.store.read().unwrap().clone();
+                        if let Some(f) = store.directory_held().await {
+                            m.insert(DIRECTORY_AT.into(), json!(f.last_at));
+                        }
+                    }
                     reply(StatusCode::OK, v)
                 }
                 // A dream job asked for an org past its limits (`dream_jobs::handle`).
@@ -11906,6 +11917,11 @@ fn op_label(op: &str) -> &'static str {
         .unwrap_or("admin op")
 }
 
+/// An `/admin` answer's position in the directory (`Folded::last_at` of the directory the server held once the op was
+/// done: its own changes are in it), and what `show` may be asked to be at least as new as. Every later change is
+/// after it, so a fold that has reached it holds the change and every one before it.
+const DIRECTORY_AT: &str = "directory_at";
+
 /// What an org's directory holds, as `show {org}`'s view has it: what `show` may be asked for alone (`fields`),
 /// never its usage, which counts the org's memory on its cell.
 const ORG_FIELDS: &[&str] = &[
@@ -12619,17 +12635,20 @@ async fn directory_change(
         }
         // An admin key and an operator see every org; a person sees the orgs they belong to. A read, decided by the
         // directory requests are signed in by (`Store::directory_behind`): this server's own changes show at once.
-        // With `fresh`, the changes this server sent to an org's cell too: the fold is loaded again when one came back
-        // since it was loaded (`cell::directory_changed_elsewhere`), so a read that follows a change made here for
-        // another cell's org sees it. Not a catalog read on every call (a table load, 100-250 ms): other servers'
-        // changes show within the directory lag, as they do in sign-ins.
-        let folded = match req["fresh"] == true {
-            true => {
-                store
-                    .directory_behind_since(cell::directory_changed_elsewhere())
-                    .await?
-            }
-            false => store.directory_behind().await?,
+        // With `fresh`, the directory as the catalog holds it now: a read that follows a change made through another
+        // server (another replica, or the org's own cell) sees it, where the held one may trail it by the directory
+        // lag. That is a catalog read (a table load, 100-250 ms on a cloud catalog). With `directory_at` (what a
+        // change's answer said, [`DIRECTORY_AT`]), the held directory when it holds that change and every one
+        // before it, else the catalog read now: the caller's change shows, wherever it was made, without a catalog
+        // read on every call. Other changes show within the lag, as in sign-ins.
+        let at = req[DIRECTORY_AT].as_i64();
+        let folded = match (at, req["fresh"] == true) {
+            (Some(at), _) => match store.directory_behind().await? {
+                f if f.last_at >= at => f,
+                _ => store.directory_loaded_after(Some(Instant::now())).await?,
+            },
+            (None, true) => store.directory_loaded_after(Some(Instant::now())).await?,
+            (None, false) => store.directory_behind().await?,
         };
         crate::phases::mark("directory read");
         // Read where it is held, not copied: a copy is made only to put the keys' last uses in.

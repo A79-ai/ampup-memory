@@ -219,42 +219,6 @@ const ADMIN_READS: &[&str] = &[
     "dream_decisions",
 ];
 
-/// When an `/admin` request that may have changed the directory last came back from another cell, here on the
-/// default cell: the change is in the catalog then, but in this server's fold only once it loads the directory
-/// again. None before the first. One per process, as the fold is.
-static CHANGED_ELSEWHERE: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
-
-/// When the last `/admin` request this server sent to another cell that may have changed the directory (any op but
-/// a read) came back, answered or not ([`CHANGED_ELSEWHERE`]): a fold loaded after then holds what it changed.
-pub fn directory_changed_elsewhere() -> Option<Instant> {
-    *CHANGED_ELSEWHERE.lock().unwrap()
-}
-
-/// Whether a request sent to another cell may change the directory there: an `/admin` op that isn't a read.
-fn directory_change(path: &str, body: &[u8]) -> bool {
-    path == "/admin"
-        && serde_json::from_slice::<serde_json::Value>(body)
-            .ok()
-            .and_then(|v| {
-                v["op"]
-                    .as_str()
-                    .map(|op| !ADMIN_READS.contains(&op) && op != "standing")
-            })
-            .unwrap_or(true)
-}
-
-/// Notes the time in [`CHANGED_ELSEWHERE`] when dropped, however the forward ended (answered, failed, timed out, or
-/// its caller gone): the change may have been committed whatever the answer here.
-struct Stamp(bool);
-
-impl Drop for Stamp {
-    fn drop(&mut self) {
-        if self.0 {
-            *CHANGED_ELSEWHERE.lock().unwrap() = Some(Instant::now());
-        }
-    }
-}
-
 /// Whether a request is one of the console's reads: `/me`, the Explorer's `/browse` and its lists (`/lessons`
 /// among them), and the `/admin` ops in [`ADMIN_READS`]. Only these are given up on ([`READ_DEADLINE`]): asked
 /// again, they change nothing. Every other route, and an `/admin` op that isn't listed, is waited on.
@@ -343,9 +307,6 @@ async fn send(
     for h in HOP {
         headers.remove(h);
     }
-    // Stamped once the cell is done with it, before its caller is answered: a directory read the caller makes next
-    // loads the directory again (`directory_changed_elsewhere`).
-    let _stamp = Stamp(directory_change(uri.path(), &body));
     // Taken by then, a failure here may have reached the cell: never served a second time here.
     let gone = || {
         reply(

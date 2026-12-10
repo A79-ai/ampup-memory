@@ -10208,20 +10208,6 @@ impl Store {
         self.directory().await
     }
 
-    /// As [`Store::directory_behind`], but never a fold loaded before `since`: one that old is loaded again first. For
-    /// a read that must see a change this server knows was committed at `since` through another server.
-    pub async fn directory_behind_since(
-        &self,
-        since: Option<Instant>,
-    ) -> Result<Arc<directory::Folded>> {
-        match since {
-            Some(_) if self.directory_fold_after(since).is_none() => {
-                self.directory_loaded_after(since).await
-            }
-            _ => self.directory_behind().await,
-        }
-    }
-
     /// How far behind other servers [`Store::directory_behind`] may serve the directory: `AMPUP_MEMORY_DIRECTORY_LAG_MS`,
     /// default 5000, never less than the max staleness.
     pub fn directory_lag(&self) -> Duration {
