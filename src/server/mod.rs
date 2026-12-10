@@ -10096,6 +10096,14 @@ async fn handle(
         let who = who.expect("public port");
         let store = state.store.read().unwrap().clone();
         let args = serde_json::from_slice::<Value>(&body).unwrap_or_default();
+        // The Processing panel on main, noted beside its reader so a new server works it out for them before it is
+        // ready: its size alone (`recent`), which names nothing.
+        if view.is_main()
+            && let Some(n) = learn::panel(&args)
+        {
+            let q = json!({"op": "learn_recent", "recent": n});
+            home_readers::read(&state, &scope, &who, &via, superuser, &q, None);
+        }
         let receipt = learn::status(&state, &store, &session, &who, &args).await;
         return Ok(match receipt {
             Ok(v) => {
