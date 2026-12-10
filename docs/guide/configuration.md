@@ -213,7 +213,7 @@ Opting out:
 | `AMPUP_MEMORY_DIRECTORY=required` | Every caller must select an org. |
 | `AMPUP_MEMORY_DISABLED_FILE`, `AMPUP_MEMORY_TEAM_CSV` | A server's own disabled-users list and team csv. |
 | `AMPUP_MEMORY_ALLOW_LOCAL_ISSUERS=1` | Allow an identity provider on this machine (development). |
-| `AMPUP_MEMORY_PRIVATE_ISSUER_HOSTS` | Comma-separated hosts in your own network an org's identity provider may be on, each `host` or `host:port` (443 if none; no scheme or path): such a host may resolve to a private address (10/8, 172.16/12, 192.168/16, fc00::/7), still over https only. Link-local, the cloud metadata service, loopback and 100.64/10 stay refused. For every org on the server; `auth setup` can't change it. See [customer-hosted-admin.md](customer-hosted-admin.md). |
+| `AMPUP_MEMORY_PRIVATE_ISSUER_HOSTS` | Comma-separated hosts in your own network an org's identity provider may be on, each `host` or `host:port` (443 if none; no scheme or path) for every org, or `org=host[:port]` for that org alone (another org's provider is refused it; list a shared host once per org). Such a host may resolve to a private address (10/8, 172.16/12, 192.168/16, fc00::/7), still over https only. Link-local, the cloud metadata service, loopback and 100.64/10 stay refused. `auth setup` can't change it. See [customer-hosted-admin.md](customer-hosted-admin.md). |
 | `AMPUP_MEMORY_PRIVATE_ISSUER_CA` | A PEM file of the CA those hosts' certificates chain to, when it isn't a public one. Trusted for the listed hosts only; needs `AMPUP_MEMORY_PRIVATE_ISSUER_HOSTS`. |
 | `AMPUP_MEMORY_AUDIT_FLUSH_SECS` (60) | How often the audit buffer is written. |
 

@@ -3705,10 +3705,10 @@ async fn token_auth_from_env() -> Result<auth::TokenAuth> {
         &var("AMPUP_MEMORY_PRIVATE_ISSUER_HOSTS").unwrap_or_default(),
         ca.as_deref(),
     )?;
-    if !private.hosts().is_empty() {
+    if !private.is_empty() {
         eprintln!(
-            "orgs' identity providers may be on these private hosts: {}",
-            private.hosts().join(", ")
+            "orgs' identity providers may be on these private hosts (for every org, or the one named): {}",
+            private.describe().join(", ")
         );
         auth = auth.allow_private_issuers(private);
     }
@@ -14823,7 +14823,7 @@ async fn directory_change(
             );
             return Err(Refused(msg).into());
         }
-        if let Err(e) = auth.check_issuer(issuer).await {
+        if let Err(e) = auth.check_issuer(issuer, change.org()).await {
             return Err(
                 Refused(format!("can't use {issuer} as an identity provider: {e:#}")).into(),
             );
