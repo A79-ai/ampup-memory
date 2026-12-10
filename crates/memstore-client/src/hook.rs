@@ -1455,17 +1455,19 @@ impl Harness {
     /// Whether a session's first prompt waits for the memory (its 4 s) rather than answering at once with what a
     /// copy fetched before. These agents run no hook between a prompt and the next one but the turn's stop, so what
     /// a copy fetches for the first prompt would reach the model a turn late; some (Grok Bot) may run no start hook
-    /// either, and then the first prompt opens the session. The agents this client hooked first keep answering at
-    /// once.
+    /// either, and then the first prompt opens the session. Codex runs its start hook with the first prompt, so the
+    /// start's copy never answered in time. The agents this client hooked first keep answering at once.
     pub(crate) fn first_prompt_waits(self) -> bool {
         !matches!(
             self,
-            Harness::ClaudeCode
-                | Harness::Codex
-                | Harness::Gemini
-                | Harness::Cursor
-                | Harness::Copilot
+            Harness::ClaudeCode | Harness::Gemini | Harness::Cursor | Harness::Copilot
         )
+    }
+
+    /// Whether its start hook runs with the first prompt (Codex): the start's opening has only begun when the first
+    /// prompt asks for the session, so the prompt opens it itself ([`advise`]).
+    pub(crate) fn starts_with_prompt(self) -> bool {
+        self == Harness::Codex
     }
 
     /// How the transcript names the agent: Claude Code's "Claude", else its label.
@@ -4394,11 +4396,16 @@ async fn advise(
     harness: Harness,
     prompt: &str,
 ) -> Result<Option<String>> {
+    // A first prompt that runs with its session's start ([`Harness::starts_with_prompt`]) opens the session itself
+    // rather than wait for the start's opening: the server answers the later of the two with the session the earlier
+    // opened in this conversation (its `thread`), and [`open_session`] ends one opened twice at once.
+    let opens_now = harness.starts_with_prompt() && std::env::var_os(DETACHED).is_none();
     // A session its start began opening moments ago (one write, seconds on a remote catalog) is waited for a
     // little: its first prompt is where what the user asked to be remembered reaches the agent.
-    let opening = marker("opening", session_of(input))
-        .and_then(|m| std::fs::metadata(m).and_then(|md| md.modified()).ok())
-        .is_some_and(|t| t.elapsed().is_ok_and(|e| e < OPENING_STALE));
+    let opening = !opens_now
+        && marker("opening", session_of(input))
+            .and_then(|m| std::fs::metadata(m).and_then(|md| md.modified()).ok())
+            .is_some_and(|t| t.elapsed().is_ok_and(|e| e < OPENING_STALE));
     let mut found = session_id(input);
     let waited = std::time::Instant::now();
     while found.is_none() && opening && waited.elapsed() < opening_wait() {
@@ -4419,7 +4426,7 @@ async fn advise(
                 .and_then(|md| md.modified())
                 .map_or(true, |t| t.elapsed().is_ok_and(|e| e > OPENING_STALE))
         };
-        if let Some(m) = marker("opening", session_of(input)).filter(stale) {
+        if let Some(m) = marker("opening", session_of(input)).filter(|m| opens_now || stale(m)) {
             let _ = std::fs::write(m, "");
             // Where the first prompt waits, it opens the session itself, with the prompt as its context: the start
             // advice is this prompt's.
