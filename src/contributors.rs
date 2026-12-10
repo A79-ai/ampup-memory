@@ -263,8 +263,10 @@ struct Teacher {
     sessions: BTreeMap<String, Credit>,
 }
 
+/// `x` to two places. A sum of no credits is -0.0 (an empty `f64` sum starts there), which would show as "-0":
+/// adding 0.0 makes it 0.
 fn round2(x: f64) -> f64 {
-    (x * 100.0).round() / 100.0
+    (x * 100.0).round() / 100.0 + 0.0
 }
 
 /// The answer (see the module's notes).
