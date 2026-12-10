@@ -390,7 +390,8 @@ impl Registry {
         }
         #[cfg(not(feature = "cloud"))]
         anyhow::bail!(
-            "registry auth ecr signs with the pod's AWS role, which only the cloud build does"
+            "registry auth ecr for {} signs with the pod's AWS role, which only the cloud build does",
+            self.host
         )
     }
 
