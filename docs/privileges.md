@@ -492,11 +492,13 @@ account, driven by the vendor role, is what will show any permission that is mis
 - **Disabling a GCP service account** to cut off access tokens already minted: expected, not confirmed or timed here.
 - **AWS Pod Identity trust** with session-tag conditions on `sts:TagSession`; **EKS tag-on-create** for node
   groups and add-ons may also want `eks:TagResource` on those resources.
-- **The AWS engine adapter (`AMPUP_MEMORY_PLATFORM=aws`) has run only against a stand-in for AWS (moto).** Its
-  Glue databases are `memory_<scope>`, which the default `glue_database_prefix` (`memory_`) covers; whether
-  `GetDatabases` lists them under a prefix-scoped grant is unconfirmed. Bedrock is signed with the role's credentials (SigV4)
-  when `AWS_BEARER_TOKEN_BEDROCK` is unset; checked against a stand-in, not Bedrock itself. The agent's `ecr` registry auth (an
-  `ecr:GetAuthorizationToken` token taken with its pod's role) has run against stand-ins for ECR, not ECR itself.
+- **The AWS engine adapter (`AMPUP_MEMORY_PLATFORM=aws`) has run on real S3, Glue, Bedrock and ECR, under roles
+  holding only the grants above, but not on EKS:** a local stand-in served the role's session as the Pod Identity agent
+  would. `GetDatabases` under the prefix-scoped grant lists only `memory_*` databases, and others are refused. Concurrent
+  writers to one scope lost no commits (Glue refused the conflicting ones, and the engine retried them). Extraction ran through the
+  `us.` Haiku inference profile, signed with the role's credentials, while direct foundation-model calls stayed refused.
+  The agent's `ecr` registry auth verified a signed image and refused unsigned, wrong-key and unauthorised pulls. EKS Pod
+  Identity itself is unconfirmed.
 - **Not covered:** a load balancer in front of the engine (GCP Ingress, an AWS ALB) and ECS
   instead of EKS.
 - **`deploy/gcp/terraform` as the vendor role** ([above](#installing-as-the-vendor-role-alone))
