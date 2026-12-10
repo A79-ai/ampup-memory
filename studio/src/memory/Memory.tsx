@@ -65,8 +65,9 @@ import "../theme.css";
 //   #/tools/<tool>              the Tools, a tool picked
 //   #/schema/<type>             the Schema, a type picked
 //   #/goals                     the Goals
-//   #/ask/<parts>/<question>    Search › Look up: a question, and which of facts (f), advice (a), episodes (e) it uses
-//   #/playground                Ask: an agent answers on arms (its conversation isn't in the link)
+//   #/lookup/<parts>/<question> Search › Look up: a question, and which of facts (f), advice (a), episodes (e) it uses
+//   #/ask                       Ask: an agent answers on arms (its conversation isn't in the link). Its links from
+//                               before were `#/playground`, and Look up's `#/ask/<parts>/<question>`: both still open.
 //   #/handover                  Handover
 //   #/sessions?show=&user=      Traces: the reader's own (`mine`), everyone's (`all`) or the team's (`team`), a person
 //                               picked; `#/sessions/<agent>` the reader's own with one agent. An admin's opens on `all`.
@@ -169,11 +170,11 @@ function toHash(f: Focus | null): string {
       return at("conversation", encodeURIComponent(f.id));
     case "ask":
       return at(
-        "ask",
+        "lookup",
         `${encodeURIComponent(f.parts ?? "fae")}/${encodeURIComponent(f.question)}`,
       );
     case "agent":
-      return at("playground");
+      return at("ask");
     case "review":
       return at("review", encodeURIComponent(f.proposal ?? ""));
     case "graph":
@@ -251,7 +252,10 @@ function fromHash(hash: string): Focus | null {
       return { kind: "facts", entity: segs.length ? segs : undefined };
     case "held":
       return { kind: "held" };
-    case "ask": {
+    case "ask":
+    case "lookup": {
+      // `#/ask` is the Ask page, as the sidebar names it; with a question after it, a Look up's link from before.
+      if (name === "ask" && !rest) return { kind: "agent" };
       const i = rest.indexOf("/");
       return i < 0
         ? {
