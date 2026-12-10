@@ -17,7 +17,8 @@
 //!   and page, the lessons, what each source taught, the Skills list, and an admin's Traces, its Overview and Not
 //!   answered), as they
 //!   asked them ([`read`], [`admin_read`], [`replayable`]), in fixed shapes alone: never a name, a key, a cursor or a
-//!   path into memory. An admin's read is made again through `/admin`, as they are signed in there, which checks
+//!   path into memory. What the sources taught asked by prefixes that name a repo or a channel (the console's Sources
+//!   page) is held by this server alone ([`named_sources`]), never written, and made again only after a loss. An admin's read is made again through `/admin`, as they are signed in there, which checks
 //!   again that they may make it. The dream's decisions and the conflicts count need no record: Home's parts read
 //!   them through the same kept answers, under the same reader, so a primed Home primes them.
 //! - **Primed.** At start, each scope's readers who still read it as they did (the directory still gives them the
@@ -257,7 +258,108 @@ pub(super) fn read(
         && typed_in(&q, schema)
     {
         note(state, scope, who, via, superuser, Some(q));
+    } else if let Some(q) = named_sources(req)
+        && let Some((id, _)) = reader_id(state, scope, who, via, superuser, false)
+    {
+        note_named(scope, &id, q);
     }
+}
+
+/// What the sources taught, asked by prefixes of which one names more than a connector's kind (a repo, a channel:
+/// `github:acme/app`), as the console's Sources page asks it once the org's connectors answered: never written down
+/// ([`replayable`]), so a server that just started works it out on its first ask. Held by this server alone
+/// ([`NAMED`]), to be made again right after a loss ([`after_loss`]) as the reads written down are.
+fn named_sources(req: &Value) -> Option<Value> {
+    let o = req.as_object()?;
+    if o.get("op")? != "sources"
+        || !o
+            .keys()
+            .all(|k| ["op", "top", "prefixes"].contains(&k.as_str()))
+        || !o.get("top").is_none_or(|t| t.is_null() || t.is_u64())
+    {
+        return None;
+    }
+    let prefixes = o.get("prefixes")?.as_array()?;
+    let fits = |p: &Value| p.as_str().is_some_and(|p| !p.is_empty() && p.len() <= 256);
+    (!prefixes.is_empty()
+        && prefixes.len() <= MAX_KIND_PREFIXES
+        && prefixes.iter().all(fits)
+        && !prefixes
+            .iter()
+            .all(|p| p.as_str().is_some_and(connector_kind)))
+    .then(|| req.clone())
+}
+
+/// The reads [`named_sources`] passes, by scope namespace and then by reader ([`reader_id`]), newest first: held in
+/// this server's memory alone, never written down. A server that starts holds none. One whose remade answer finds
+/// nothing under a prefix it names (the repo or channel forgotten, deleted, or no longer the reader's) is let go then
+/// ([`remake_named`]), so no name outlives a loss of what it named.
+static NAMED: LazyLock<Mutex<HashMap<String, Held>>> = LazyLock::new(Default::default);
+
+/// A scope's reads in [`NAMED`], by reader ([`reader_id`]).
+type Held = HashMap<String, Vec<Value>>;
+
+/// At most this many of a reader's reads in [`NAMED`] (the console asks one: its connectors' prefixes as they are).
+const MAX_NAMED: usize = 2;
+
+/// At most this many readers of a scope in [`NAMED`]: past it, a new reader's read isn't held.
+const MAX_NAMED_READERS: usize = 64;
+
+/// `q` held for reader `id` of `scope` ([`NAMED`]).
+fn note_named(scope: &Scope, id: &str, q: Value) {
+    let mut all = NAMED.lock().unwrap();
+    let readers = all.entry(scope.namespace()).or_default();
+    if !readers.contains_key(id) && readers.len() >= MAX_NAMED_READERS {
+        return;
+    }
+    let reads = readers.entry(id.to_string()).or_default();
+    reads.retain(|r| *r != q);
+    reads.insert(0, q);
+    reads.truncate(MAX_NAMED);
+}
+
+/// Makes reader `id`'s held reads ([`NAMED`]) of `scope` again as `who`, at main's state as it is now: how many were
+/// made. One whose answer has no episode under a prefix that names more than a connector's kind is let go.
+async fn remake_named(
+    store: &Store,
+    scope: &Scope,
+    who: &Principal,
+    id: &str,
+    reads: &[Value],
+) -> usize {
+    let mut made = 0;
+    for q in reads {
+        crate::priority::pause_for_reads().await;
+        let answer = match crate::workspace::read_session(store, scope, None, None).await {
+            Ok(session) => crate::learned_from::run(store, &session, who, q).await,
+            Err(e) => Err(e),
+        };
+        let gone = match answer {
+            Ok(v) => {
+                made += 1;
+                v["sources"].as_array().is_some_and(|all| {
+                    all.iter().any(|t| {
+                        t["episodes"] == 0
+                            && t["source"].as_str().is_some_and(|p| !connector_kind(p))
+                    })
+                })
+            }
+            Err(e) => {
+                eprintln!("after a loss: a read of {scope} not made again: {e:#}");
+                false
+            }
+        };
+        if gone
+            && let Some(held) = NAMED
+                .lock()
+                .unwrap()
+                .get_mut(&scope.namespace())
+                .and_then(|r| r.get_mut(id))
+        {
+            held.retain(|r| r != q);
+        }
+    }
+    made
 }
 
 /// A read of org `org`'s memory through `/admin` by `who` (as `/admin` signs them in, before any scope is chosen):
@@ -590,6 +692,43 @@ async fn replay(
     Ok(())
 }
 
+/// Who `who` is written down as, reading `scope` signed in by `via` (`admin`: through `/admin`), as [`note`] writes
+/// them (`user`, a line, and how they read; with how they read apart): none for one never written down (a superuser,
+/// an operator, a key's or a platform's sign-in, one whose groups aren't those a warm-up would work out for them),
+/// counted by why.
+fn reader_id(
+    state: &Arc<State>,
+    scope: &Scope,
+    who: &Principal,
+    via: &SignIn,
+    superuser: bool,
+    admin: bool,
+) -> Option<(String, Value)> {
+    use std::sync::atomic::Ordering::Relaxed;
+    // A superuser, or a reader of everything other than a super admin's own sign-in (an operator's), isn't written
+    // down.
+    if superuser || (who.reads_all() && !super_admin_reads(via)) {
+        NOT_WRITTEN.all.fetch_add(1, Relaxed);
+        return None;
+    }
+    let Some(sign_in) = SignedIn::of(via) else {
+        NOT_WRITTEN.not_a_person.fetch_add(1, Relaxed);
+        return None;
+    };
+    // Nor one whose groups aren't those a warm-up would work out for them (a scope the request named itself, say):
+    // nothing primed for them could match their ask.
+    let derived = match admin {
+        true => signed_in_as(state, who.user(), via),
+        false => principal_of(state, who.user(), via, scope),
+    };
+    if crate::kept_answers::reader_key(&derived) != crate::kept_answers::reader_key(who) {
+        NOT_WRITTEN.other_key.fetch_add(1, Relaxed);
+        return None;
+    }
+    let value = serde_json::to_value(&ReadsAs { sign_in }).ok()?;
+    Some((format!("{}\n{value}", who.user()), value))
+}
+
 /// [`seen`] and [`read`]: `who` noted as they read `scope`, with `read` among their reads.
 fn note(
     state: &Arc<State>,
@@ -603,32 +742,10 @@ fn note(
     FLUSHING.call_once(|| {
         tokio::spawn(crate::loads::by("home_readers", flush(state.clone())));
     });
-    use std::sync::atomic::Ordering::Relaxed;
-    // A superuser, or a reader of everything other than a super admin's own sign-in (an operator's), isn't written
-    // down.
-    if superuser || (who.reads_all() && !super_admin_reads(via)) {
-        NOT_WRITTEN.all.fetch_add(1, Relaxed);
-        return;
-    }
-    let Some(sign_in) = SignedIn::of(via) else {
-        NOT_WRITTEN.not_a_person.fetch_add(1, Relaxed);
+    let admin = read.as_ref().is_some_and(admin_op);
+    let Some((id, value)) = reader_id(state, scope, who, via, superuser, admin) else {
         return;
     };
-    // Nor one whose groups aren't those a warm-up would work out for them (a scope the request named itself, say):
-    // nothing primed for them could match their ask.
-    let derived = match read.as_ref().is_some_and(admin_op) {
-        true => signed_in_as(state, who.user(), via),
-        false => principal_of(state, who.user(), via, scope),
-    };
-    if crate::kept_answers::reader_key(&derived) != crate::kept_answers::reader_key(who) {
-        NOT_WRITTEN.other_key.fetch_add(1, Relaxed);
-        return;
-    }
-    let reads_as = ReadsAs { sign_in };
-    let Ok(value) = serde_json::to_value(&reads_as) else {
-        return;
-    };
-    let id = format!("{}\n{value}", who.user());
     let reader = RecentReader {
         user: who.user().to_string(),
         seen: crate::now_micros(),
@@ -1211,6 +1328,8 @@ async fn remake(
         false => Some(crate::people::directory::Directory::behind(&store).await?),
     };
     let mut once = HashSet::new();
+    // Beside each reader, who they are written down as and the reads this server holds for them alone ([`NAMED`]).
+    let mut held = vec![];
     let readers: Vec<Split> = written
         .iter()
         .filter_map(|r| {
@@ -1229,6 +1348,14 @@ async fn remake(
                 .collect();
             let (whole, reads): (Vec<Value>, Vec<Value>) = reads.into_iter().partition(whole_log);
             let (last, first) = reads.into_iter().partition(type_listing);
+            let id = format!("{}\n{}", r.user, r.reads_as);
+            let named = NAMED
+                .lock()
+                .unwrap()
+                .get(&scope.namespace())
+                .and_then(|n| n.get(&id).cloned())
+                .unwrap_or_default();
+            held.push((id, named));
             Some((who, via, first, last, whole))
         })
         .collect();
@@ -1238,9 +1365,14 @@ async fn remake(
     };
     let mut whole_made = 0;
     for pass in 0..3 {
-        for (who, via, first, last, whole) in &readers {
+        for ((who, via, first, last, whole), (id, named)) in readers.iter().zip(&held) {
             let reads = [first, last, whole][pass];
-            if pass > 0 && reads.is_empty() {
+            // The reads held for them alone go with their type listings.
+            let named: &[Value] = match pass {
+                1 => named,
+                _ => &[],
+            };
+            if pass > 0 && reads.is_empty() && named.is_empty() {
                 continue;
             }
             if pass == 2 && whole_made >= WHOLE_LOG_PRIMES {
@@ -1262,12 +1394,19 @@ async fn remake(
             // No one written down reads as a superuser.
             let every_session = every_session(&store, scope, who, via, false).await;
             let reader = crate::browse::Reader { who, every_session };
-            r.asked += reads.len();
+            r.asked += reads.len() + named.len();
             let made = match pass {
                 0 => beside_home(state, &store, scope, reader, via, reads, true)
                     .await
                     .map(|(_, n)| n),
                 _ => replay_reads(state, &store, scope, reader, via, reads).await,
+            };
+            let made = match named.is_empty() {
+                true => made,
+                false => {
+                    let n = remake_named(&store, scope, who, id, named).await;
+                    made.map(|m| m + n)
+                }
             };
             match made {
                 Ok(n) => {

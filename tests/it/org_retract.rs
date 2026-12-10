@@ -1994,3 +1994,176 @@ async fn reads_made_again_after_a_delete_hold_none_of_it_and_are_their_readers_a
         "carol, out of acme, listed its sources: {status} {l}"
     );
 }
+
+/// The console's Sources page asks what each source taught by prefixes that name a repo or a channel: never written
+/// down beside its reader, it is held by the server alone and made again right after a loss. Alice and Bob open Home
+/// and ask what `doc:` and the `email:xqnamed` thread taught; the connector deletes the thread. The server makes their
+/// read again, and each one's next ask is answered from it, holding none of the thread; the prefix is never in the
+/// readers' file.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sources_read_by_name_made_again_after_a_delete_holds_none_of_it_and_is_never_written() {
+    if !crate::own_process(
+        "org_retract::a_sources_read_by_name_made_again_after_a_delete_holds_none_of_it_and_is_never_written",
+    ) {
+        return;
+    }
+    // SAFETY: this process runs this test alone, and nothing reads the environment yet.
+    unsafe {
+        // Readers are written down every second; the loop that makes watched readers' reads again is off, so what
+        // is answered from below was made by the round after the loss.
+        std::env::set_var("AMPUP_MEMORY_HOME_READERS_SECS", "1");
+        std::env::set_var("AMPUP_MEMORY_READS_AHEAD_SECS", "0");
+    }
+    let issuer = start_idp().await;
+    let dir = tempfile::tempdir().unwrap();
+    let catalog = platform::local(&format!("file://{}", dir.path().display()))
+        .await
+        .unwrap();
+    let store =
+        Store::new(catalog.clone()).with_index_base(dir.path().join("index").display().to_string());
+    store.ensure_scope(&Scope::Org).await.unwrap();
+    let keys = json!([{"id": "platform", "sha256": auth::hex(&sha2::Sha256::digest(ADMIN_KEY.as_bytes())),
+                       "user": "svc:platform", "admin": true}]);
+    let auth = TokenAuth::new(Some(&keys.to_string()), None)
+        .unwrap()
+        .allow_local_issuers()
+        .with_oidc(
+            OidcConfig::discover(&issuer, vec![CLIENT_ID.into()])
+                .await
+                .unwrap(),
+        );
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(serve_with(
+        port,
+        Scope::Org,
+        vec![],
+        Options {
+            listener: Some(listener),
+            catalog: Some(catalog.clone()),
+            index_base: Some(store.index_base().to_string()),
+            token_auth: Some(auth),
+            directory_only: true,
+            ..Default::default()
+        },
+    ));
+    let s = format!("http://127.0.0.1:{port}");
+    let up = Instant::now();
+    while reqwest::get(&s).await.is_err() {
+        assert!(
+            up.elapsed() < Duration::from_secs(30),
+            "server never came up"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    for change in [
+        json!({"op": "create_org", "org": "acme", "admin": "alice@acme.com"}),
+        json!({"op": "invite", "org": "acme", "members": [{"user": "bob@acme.com"}, {"user": "carol@acme.com"}]}),
+    ] {
+        let (status, body) = post(&format!("{s}/admin"), ADMIN_KEY, &[], &change).await;
+        assert_eq!(status, 200, "{change}: {body}");
+    }
+    let feed = format!("msk_{}feed", uuid::Uuid::new_v4().simple());
+    let change =
+        json!({"op": "create_key", "org": "acme", "name": "feed", "role": "ingest", "key": feed});
+    let (status, body) = post(&format!("{s}/admin"), ADMIN_KEY, &[], &change).await;
+    assert_eq!(status, 200, "{change}: {body}");
+    let [alice, bob] = ["alice@acme.com", "bob@acme.com"].map(|u| id_token(&issuer, u));
+    let in_acme = [("x-memstore-org", "acme")];
+    let acme = Scope::org("acme").unwrap();
+    let (kept, gone) = ("doc:xqnamed", "email:xqnamed");
+    for source in [kept, gone] {
+        let (status, v) = post(
+            &format!("{s}/ingest"),
+            &feed,
+            &[],
+            &batch(source, &format!("the {source} body"), &["group:acme.all"]),
+        )
+        .await;
+        assert_eq!(status, 200, "{v}");
+    }
+    let sources = json!({"op": "sources", "prefixes": ["doc:", gone], "top": 3});
+    // How many episodes the answer counts under `prefix`.
+    let episodes = |a: &Value, prefix: &str| {
+        a["sources"]
+            .as_array()
+            .and_then(|all| all.iter().find(|t| t["source"] == prefix))
+            .and_then(|t| t["episodes"].as_u64())
+    };
+    let ask = async |bearer: &str| post(&format!("{s}/browse"), bearer, &in_acme, &sources).await;
+    for (who, bearer) in [("alice", &alice), ("bob", &bob)] {
+        let t = Instant::now();
+        loop {
+            let (status, h) = post(
+                &format!("{s}/browse"),
+                bearer,
+                &in_acme,
+                &json!({"op": "home"}),
+            )
+            .await;
+            assert_eq!(status, 200, "{who}'s Home: {h}");
+            let (status, a) = ask(bearer).await;
+            assert_eq!(status, 200, "{who}'s sources: {a}");
+            if episodes(&a, gone) == Some(1) && episodes(&a, "doc:") == Some(1) {
+                break;
+            }
+            assert!(
+                t.elapsed() < Duration::from_secs(60),
+                "{who}'s sources never counted the thread: {a}"
+            );
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    }
+    let t = Instant::now();
+    loop {
+        let readers = store.recent_readers(&acme).await.unwrap();
+        if ["alice@acme.com", "bob@acme.com"]
+            .iter()
+            .all(|u| readers.iter().any(|r| r.user == *u))
+        {
+            break;
+        }
+        assert!(
+            t.elapsed() < Duration::from_secs(30),
+            "the readers aren't written down"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    let made = memstore::metrics::READS_MADE_AFTER_LOSS.get();
+    let (status, v) = post(
+        &format!("{s}/retract"),
+        &feed,
+        &[],
+        &json!({"source": gone}),
+    )
+    .await;
+    assert_eq!((status, &v["retracted"]), (200, &json!(1)), "{v}");
+    let t = Instant::now();
+    while memstore::metrics::READS_MADE_AFTER_LOSS.get() < made + 2 {
+        assert!(
+            t.elapsed() < Duration::from_secs(60),
+            "the server never made its readers' reads again after the delete"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    for (who, bearer) in [("alice", &alice), ("bob", &bob)] {
+        let served = memstore::metrics::KEPT_ANSWERS_SERVED.get();
+        let (status, a) = ask(bearer).await;
+        assert_eq!(status, 200, "{who}'s sources: {a}");
+        assert!(
+            memstore::metrics::KEPT_ANSWERS_SERVED.get() > served,
+            "{who}'s first ask after the delete wasn't answered from what was made again for them"
+        );
+        assert_eq!(
+            (episodes(&a, "doc:"), episodes(&a, gone)),
+            (Some(1), Some(0)),
+            "{who}'s sources after the delete: {a}"
+        );
+    }
+    // Never written down: the readers' file names no repo, channel or thread.
+    let written = serde_json::to_string(&store.recent_readers(&acme).await.unwrap()).unwrap();
+    assert!(
+        !written.contains("xqnamed"),
+        "the readers' file names it: {written}"
+    );
+}
