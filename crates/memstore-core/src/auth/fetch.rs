@@ -211,6 +211,9 @@ async fn vetted_fetch(
         let mut client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(TIMEOUT)
+            // An org admin names this URL, so the machine's own roots stay out: public roots, and the
+            // operator's CA for a host they listed, are all it trusts.
+            .tls_built_in_native_certs(false)
             // A proxy would resolve the name itself, after the check.
             .no_proxy()
             .dns_resolver(Arc::new(Pinned(addr)));
@@ -404,6 +407,8 @@ fn refused_v4(ip: Ipv4Addr) -> Option<&'static str> {
         [100, b, ..] if (64..128).contains(&b) => "shared address space (CGNAT, 100.64.0.0/10)",
         [127, ..] => "loopback (127.0.0.0/8)",
         [169, 254, ..] => "link-local (169.254.0.0/16, the cloud metadata service's)",
+        // A public address, but Azure's VMs reach their host's wireserver (metadata, extensions) on it.
+        [168, 63, 129, 16] => "Azure's wireserver (168.63.129.16)",
         [172, b, ..] if (16..32).contains(&b) => "private (172.16.0.0/12)",
         [192, 0, 0, _] => "IETF protocol assignments (192.0.0.0/24)",
         [192, 0, 2, _] | [198, 51, 100, _] | [203, 0, 113, _] => "documentation",

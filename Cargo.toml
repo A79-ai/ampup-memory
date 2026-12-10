@@ -82,7 +82,10 @@ rustls-native-certs = "0.8.4"
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "tls12"] }
 tower = { version = "0.5.3", default-features = false, features = ["util"] }
 x509-parser = "0.18.1"
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+# The bundled public roots and the operating system's own, so a company's internal CA (one its IT added to the
+# machine) is trusted wherever a person signs in or reaches a self-hosted engine. The engine's fetch of an org's
+# identity provider turns the system's off (auth/fetch.rs).
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "rustls-tls-native-roots"] }
 sentry = { version = "0.49.3", default-features = false, features = ["backtrace", "contexts", "panic", "reqwest", "rustls"] }
 sentry-anyhow = "0.49.3"
 url = "2"
