@@ -1388,11 +1388,12 @@ pub async fn serve_with(
                                 continue;
                             }
                             let owed = !looked.contains(&scope);
-                            // Its extraction hasn't caught up: a pass would weigh half of what is being read.
+                            // Its extraction hasn't caught up: a pass would weigh half of what is being read. It is
+                            // looked at again soon, not at the hour: with episodes coming in all day, extraction is
+                            // busy at many an hourly look, and a scope that waits an hour each time misses the quiet
+                            // minutes between its rounds.
                             if !ready.lock().unwrap().contains(&scope) {
-                                if owed {
-                                    wait = DREAM_SOON;
-                                }
+                                wait = DREAM_SOON;
                                 if skipped.insert(scope.clone(), "extracting") != Some("extracting")
                                 {
                                     eprintln!(
