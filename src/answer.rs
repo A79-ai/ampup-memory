@@ -485,7 +485,7 @@ pub fn closing(message: &str) -> String {
 /// The decision for `asked`, as the hook reads it: `op` (`answer` or `none`), `text` (the line for the agent),
 /// `answers` (an ask's, by question) or `proceed` (an offer's reason to go on), `because` (the notes it rests on),
 /// `why` (why none), and for shadow mode `predicted` (what the person would choose, answered or not), `p_choice`,
-/// `p_settled`, `p_note` and `note` (the note most likely to settle it). From the person's `notes` that may bear on
+/// `p_settled`, `p_note` and `note` (the note most likely to settle it); for an offer, `p_offer` (that it is one). From the person's `notes` that may bear on
 /// it, by `decider`, at `at`. No model: none, `no_model`.
 pub async fn decide(decider: Option<&Decider>, asked: &Asked, notes: &[String], at: f64) -> Value {
     let none = |why: String| json!({"op": "none", "text": "", "why": why, "confidence": 0.0});
@@ -549,6 +549,12 @@ pub async fn decide(decider: Option<&Decider>, asked: &Asked, notes: &[String], 
         true => {
             let kind = answers.get("kind");
             let reply = answers.get("reply");
+            // How sure it is that the message offers to go on with steps it named, apart from whether the person
+            // would say yes: a hook that goes ahead only once the person has been away for a while asks only this.
+            out["p_offer"] = json!(match kind {
+                Some(k) if k.chose("offer", 0.0) => probability(kind),
+                _ => 0.0,
+            });
             let p = probability(reply).min(probability(kind));
             if !kind.is_some_and(|k| k.chose("offer", 0.0)) {
                 (None, p, Some("open_question"))

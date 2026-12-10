@@ -1962,6 +1962,17 @@ async fn run_event(event: &str, harness: Harness) -> Result<()> {
     // harness's budget, too), and a Stop's or a compaction's note and kept conversation, whose commits take
     // seconds. The person at the keyboard should never notice the memory.
     let detached = std::env::var_os(DETACHED).is_some();
+    // Claude Code's background Stop hook (`asyncRewake`): where the person asked for it, it waits for them and, still
+    // away, wakes Claude to go ahead with what it offered. Claude Code wakes the session on exit code 2 and hands it
+    // what the hook wrote to stderr ([`answer::away`]).
+    if event == "stop-away" {
+        if let Some(go) = answer::away(&input, harness).await {
+            eprint!("{go}");
+            let _ = std::io::Write::flush(&mut std::io::stderr());
+            std::process::exit(2);
+        }
+        return Ok(());
+    }
     // The person's prompt after an answer the memory gave for them: a no marks it overridden ([`answer`]).
     if event == "prompt" && !detached {
         answer::after_prompt(&input, prompt_of(&input), harness);
@@ -2425,7 +2436,7 @@ async fn run_event(event: &str, harness: Harness) -> Result<()> {
         }
         other => {
             bail!(
-                "no hook {other:?}: session-start, prompt, pre-tool, post-tool, stop, session-end, end or status"
+                "no hook {other:?}: session-start, prompt, pre-tool, post-tool, stop, stop-away, session-end, end or status"
             )
         }
     }
