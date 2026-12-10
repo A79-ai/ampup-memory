@@ -19,7 +19,9 @@ The examples use `https://memory.internal.example.com` for the engine and `acme`
   optional claims; Cognito puts them in `cognito:groups` (`--groups-claim cognito:groups` below).
 - No outbound internet is needed. Install `ampup-memory-client` from your own copy of the release
   (`AMPUP_MEMORY_INSTALL_FROM`, see `plugins/ampup-memory/bin/install.sh`) and set `AMPUP_MEMORY_CLIENT_UPDATE=off`
-  so it never looks for updates.
+  so it never looks for updates (without it, a sign-in waits up to 2 s for GitHub before going on).
+- Where to run the commands below: `ampup-memory` is released for macOS and Linux; from Windows, run it in WSL.
+  The people who only sign in and use memory need `ampup-memory-client` alone, which runs on Windows too.
 
 ## 2. Set up the org (once)
 

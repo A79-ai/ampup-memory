@@ -74,7 +74,10 @@ fn stamp() -> PathBuf {
 /// The newest client release: its tag (`client-v0.1.7`) and version, from GitHub's list of the repository's releases
 /// (its newest 100 releases, server and client together).
 async fn latest() -> Option<(String, (u64, u64, u64))> {
+    // A network that drops traffic to GitHub (an engine in a closed network) would hold a sign-in the whole 10 s;
+    // a reachable GitHub connects in well under 2 s, so a sign-in there waits at most that long.
     let http = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(2))
         .timeout(Duration::from_secs(10))
         .user_agent(crate::naming::CLIENT_BIN)
         .build()
