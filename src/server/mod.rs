@@ -10717,11 +10717,23 @@ async fn handle(
                 // its context and its proposals are decided by those in it, as `decide_context` has it.
                 let in_team = scope.team_name().is_some()
                     && (superuser || !dir.reads_only(who.user(), &via, &scope));
+                let team = scope
+                    .team_name()
+                    .map(|t| t.split_once('/').map_or(t, |(_, t)| t));
+                // A team's own admin (`set_team_admin`) edits its context and decides its proposals, nothing of the org's.
+                let team_admin = match (org, team) {
+                    (Some(o), Some(t)) => dir.is_team_admin(who.user(), &via, o, t),
+                    _ => false,
+                };
+                let edits_team = (admin && in_team) || team_admin;
                 let (org_text, team_text) = dir.context(&scope);
                 let proposals = match org {
-                    Some(o) if admin && dir.shows_activity(o) => {
-                        let mut p = json!({"org": crate::context_review::current(&store, &Scope::org(o)?).await?});
-                        if in_team {
+                    Some(o) if (admin || team_admin) && dir.shows_activity(o) => {
+                        let mut p = json!({});
+                        if admin {
+                            p["org"] = json!(crate::context_review::current(&store, &Scope::org(o)?).await?);
+                        }
+                        if edits_team {
                             p["team"] = json!(crate::context_review::current(&store, &scope).await?);
                         }
                         Some(p)
@@ -10735,9 +10747,9 @@ async fn handle(
                     "team_context": team_text,
                     "max_bytes": crate::people::directory::MAX_CONTEXT,
                     "may_edit": admin,
-                    "may_edit_team": admin && in_team,
+                    "may_edit_team": edits_team,
                     "proposals": proposals,
-                    "proposals_off": admin && org.is_some_and(|o| !dir.shows_activity(o)),
+                    "proposals_off": (admin || team_admin) && org.is_some_and(|o| !dir.shows_activity(o)),
                 }))
             }
             .await;
@@ -10749,6 +10761,63 @@ async fn handle(
                 Err(e) => {
                     eprintln!("context read failed: {e:#}");
                     crate::report::failure("context read", &e);
+                    reply(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        json!({"error": "browse failed"}),
+                    )
+                }
+            });
+        }
+        // The org's and this team's context as it was: every change of it, newest first, read from the directory's own
+        // log (`org.settings`, which keeps each change's time, actor and text). Only to those who may change it, as
+        // `context` has it (the org's to its admins, the team's to its admins and the org's admins in it): text taken
+        // out of a context stays out for everyone else. Only this incarnation's: an org or team made again under an old
+        // name starts with none of the old one's.
+        if req["op"] == "context_history" {
+            let done = async {
+                let dir = crate::people::directory::Directory::load(&store).await?;
+                let Some(org) = scope.org_name() else {
+                    return anyhow::Ok(
+                        json!({"org": null, "team": null, "org_history": [], "team_history": []}),
+                    );
+                };
+                let team = scope
+                    .team_name()
+                    .map(|t| t.split_once('/').map_or(t, |(_, t)| t).to_string());
+                let admin = superuser || (via.key.is_none() && dir.is_admin(who.user(), &via, org));
+                let in_team =
+                    team.is_some() && (superuser || !dir.reads_only(who.user(), &via, &scope));
+                let edits_team = (admin && in_team)
+                    || team
+                        .as_deref()
+                        .is_some_and(|t| dir.is_team_admin(who.user(), &via, org, t));
+                let (mut org_history, mut team_history) = if admin || edits_team {
+                    crate::context::history(&store, &dir, org, team.as_deref()).await?
+                } else {
+                    (Vec::new(), Vec::new())
+                };
+                if !admin {
+                    org_history.clear();
+                }
+                if !edits_team {
+                    team_history.clear();
+                }
+                anyhow::Ok(json!({
+                    "org": org,
+                    "team": team,
+                    "org_history": org_history,
+                    "team_history": team_history,
+                }))
+            }
+            .await;
+            return Ok(match done {
+                Ok(v) => {
+                    crate::usage::METER.op(crate::usage::Op::Read, who.user());
+                    reply(StatusCode::OK, v)
+                }
+                Err(e) => {
+                    eprintln!("context history read failed: {e:#}");
+                    crate::report::failure("context history read", &e);
                     reply(
                         StatusCode::INTERNAL_SERVER_ERROR,
                         json!({"error": "browse failed"}),
@@ -13673,14 +13742,20 @@ async fn directory_change(
     }
     if req["op"] == "context_proposal" || req["op"] == "decide_context" {
         // A proposed change to the org's or a team's context (`crate::context_review`): its admins see it and decide
-        // it, never a service key; a team's, only an admin who reads the team. `context_proposal` with `review: true`
-        // reviews the scope's corrections now, whatever the time since the last review.
+        // it, never a service key; a team's, an org admin who reads the team, or that team's own admin
+        // (`set_team_admin`). `context_proposal` with `review: true` reviews the scope's corrections now, whatever the
+        // time since the last review.
         let org = req["org"].as_str().unwrap_or_default();
         crate::check_name("org", org).map_err(|e| Invalid(e.to_string()))?;
         let dir = Directory::load(&store).await?;
-        if !superuser && (via.key.is_some() || !dir.is_admin(who.user(), via, org)) {
+        let team_admin = req["team"]
+            .as_str()
+            .filter(|t| !t.is_empty())
+            .is_some_and(|t| dir.is_team_admin(who.user(), via, org, t));
+        if !superuser && (via.key.is_some() || !(team_admin || dir.is_admin(who.user(), via, org)))
+        {
             return Err(Refused(format!(
-                "{} may not see or decide org {org}'s context proposals (only its admins may)",
+                "{} may not see or decide org {org}'s context proposals (only its admins may, and a team's own admins its team's)",
                 who.user()
             ))
             .into());
@@ -13752,6 +13827,7 @@ async fn directory_change(
                     context: Some(context.clone()),
                     ..Default::default()
                 },
+                from_proposal: true,
             };
             apply(&store, &actor, &change).await?;
         }

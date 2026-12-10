@@ -557,6 +557,16 @@ pub enum TeamCmd {
         #[arg(long)]
         org: Option<String>,
     },
+    /// Make a member of a team its admin (they edit its context and decide its proposals), or no longer (--remove)
+    Admin {
+        team: String,
+        user: String,
+        /// Take their admin away
+        #[arg(long)]
+        remove: bool,
+        #[arg(long)]
+        org: Option<String>,
+    },
     /// Pilot from a csv (`email,name,manager,role,team`), no IdP: print each person's closure
     Check { csv: PathBuf },
     /// Pilot: issue one API key per person into the keys file (`AMPUP_MEMORY_API_KEYS`), printing each once
@@ -1014,6 +1024,7 @@ pub fn needs_catalog(cmd: &PeopleCmd, direct: bool) -> Result<bool> {
                     | TeamCmd::List { .. }
                     | TeamCmd::Add { .. }
                     | TeamCmd::Remove { .. }
+                    | TeamCmd::Admin { .. }
             )
             | PeopleCmd::Member(_)
             | PeopleCmd::Apikey(_)
@@ -1451,6 +1462,7 @@ pub async fn run(cmd: &PeopleCmd, store: Option<&Store>) -> Result<()> {
                         org: org.clone(),
                         team: team.clone(),
                         settings,
+                        from_proposal: false,
                     },
                     false,
                 )
@@ -1497,7 +1509,17 @@ pub async fn run(cmd: &PeopleCmd, store: Option<&Store>) -> Result<()> {
                     .flatten()
                     .filter_map(|u| u.as_str())
                     .collect();
-                println!("{t}\t{}", m.join(", "));
+                let admins: Vec<&str> = view["team_admins"][t]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|u| u.as_str())
+                    .collect();
+                if admins.is_empty() {
+                    println!("{t}\t{}", m.join(", "));
+                } else {
+                    println!("{t}\t{}\tadmins: {}", m.join(", "), admins.join(", "));
+                }
             }
         }
         PeopleCmd::Member(MemberCmd::List { org }) => {
@@ -1522,6 +1544,23 @@ pub async fn run(cmd: &PeopleCmd, store: Option<&Store>) -> Result<()> {
                     org: org_of(org)?,
                     team: team.clone(),
                     users: users.clone(),
+                },
+                false,
+            )
+            .await?;
+        }
+        PeopleCmd::Team(TeamCmd::Admin {
+            team,
+            user,
+            remove,
+            org,
+        }) => {
+            to.change(
+                Change::SetTeamAdmin {
+                    org: org_of(org)?,
+                    team: team.clone(),
+                    user: user.clone(),
+                    admin: !remove,
                 },
                 false,
             )
@@ -2954,7 +2993,8 @@ async fn pilot(cmd: &TeamCmd) -> Result<()> {
         | TeamCmd::Delete { .. }
         | TeamCmd::List { .. }
         | TeamCmd::Add { .. }
-        | TeamCmd::Remove { .. } => unreachable!("directory commands"),
+        | TeamCmd::Remove { .. }
+        | TeamCmd::Admin { .. } => unreachable!("directory commands"),
         TeamCmd::Check { csv } => {
             let team = Team::parse(&read(csv)?)?;
             for (email, closure) in team.closures() {

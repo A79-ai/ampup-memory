@@ -106,10 +106,12 @@ pub struct Reader<'a> {
 }
 
 /// The `/browse` ops, as the Studio's read latency names them (`memstore_studio_read_seconds`): one of these, else
-/// `other`, never the caller's own text. `home`, `scopes` and `context` the server answers itself; the rest [`run`] does.
-const OPS: [&str; 21] = [
+/// `other`, never the caller's own text. `home`, `scopes`, `context` and `context_history` the server answers itself; the
+/// rest [`run`] does.
+const OPS: [&str; 22] = [
     "home",
     "context",
+    "context_history",
     "scopes",
     "facts",
     "advice",

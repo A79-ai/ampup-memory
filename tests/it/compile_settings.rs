@@ -158,6 +158,7 @@ async fn compile_settings_change_only_the_scopes_that_set_them() {
         org: "acme".into(),
         team: team.map(String::from),
         settings,
+        from_proposal: false,
     };
     for c in [
         Change::CreateOrg {
