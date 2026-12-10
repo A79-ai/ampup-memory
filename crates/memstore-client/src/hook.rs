@@ -4398,8 +4398,11 @@ async fn advise(
 ) -> Result<Option<String>> {
     // A first prompt that runs with its session's start ([`Harness::starts_with_prompt`]) opens the session itself
     // rather than wait for the start's opening: the server answers the later of the two with the session the earlier
-    // opened in this conversation (its `thread`), and [`open_session`] ends one opened twice at once.
-    let opens_now = harness.starts_with_prompt() && std::env::var_os(DETACHED).is_none();
+    // opened in this conversation (its `thread`), and [`open_session`] ends one opened twice at once. Once: a memory
+    // that failed it is tried again as for any other agent, not by every prompt.
+    let opens_now = harness.starts_with_prompt()
+        && std::env::var_os(DETACHED).is_none()
+        && first("opens", session_of(input));
     // A session its start began opening moments ago (one write, seconds on a remote catalog) is waited for a
     // little: its first prompt is where what the user asked to be remembered reaches the agent.
     let opening = !opens_now
@@ -4831,6 +4834,7 @@ async fn cut_task(
     let session = session_of(input);
     for kind in [
         "session", "advised", "asked", "kept", "keptto", "opening", "handed", "lined", "decided",
+        "opens",
     ] {
         if let Some(m) = marker(kind, session) {
             let _ = std::fs::remove_file(m);
@@ -5044,7 +5048,7 @@ fn ended(input: &Value) -> bool {
 fn forget_session(input: &Value) {
     for kind in [
         "session", "advised", "asked", "prompts", "from", "kept", "keptto", "opening", "handed",
-        "lined", "said",
+        "lined", "said", "opens",
     ] {
         if let Some(m) = marker(kind, session_of(input)) {
             let _ = std::fs::remove_file(m);

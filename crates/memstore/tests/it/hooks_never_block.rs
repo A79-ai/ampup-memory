@@ -416,6 +416,44 @@ fn codex_first_prompt_hands_on_its_session_though_the_start_runs_with_it() {
     assert!(said.contains("AmpUp Memory session: s-1"), "{said}");
 }
 
+/// A memory that refuses Codex's first prompt's opening: the next prompt doesn't open the session again itself, as it
+/// would on every prompt, each waiting on the memory; a copy retries it, as for any other agent.
+#[test]
+fn codex_prompts_open_their_session_themselves_once() {
+    let home = temp_home();
+    std::fs::create_dir_all(home.path().join("tmp")).unwrap();
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(vec![]));
+    let port = flaky_memory(
+        std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        seen.clone(),
+    );
+    let cwd = home.path();
+    // The openings a prompt asked for itself, with the prompt as context (a copy's carries none).
+    let prompt_openings = || {
+        seen.lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, _, c)| {
+                c["params"]["name"] == "start_session"
+                    && c["params"]["arguments"]["context"]
+                        .as_str()
+                        .is_some_and(|s| !s.is_empty())
+            })
+            .count()
+    };
+    let prompt = |text: &str| {
+        let input = input("codex-down", cwd, json!({"prompt": text}));
+        hook_as(port, cwd, "codex", "prompt", input, None)
+    };
+    prompt("deploy the api");
+    assert_eq!(prompt_openings(), 1, "the first prompt didn't open the session");
+    until("its copy retrying the opening", || {
+        markers(cwd).join("opening-codex-down").exists()
+    });
+    prompt("and the worker");
+    assert_eq!(prompt_openings(), 1, "a later prompt opened the session itself");
+}
+
 #[test]
 fn a_first_prompt_hands_on_the_open_session_and_its_advice() {
     let home = temp_home();
