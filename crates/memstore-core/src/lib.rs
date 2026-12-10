@@ -90,6 +90,12 @@ pub const PERSONAL_ADVICE_SOURCE: &str = "advice:mine:";
 /// id, so a purge of a note takes every version naming it ([`is_profile_source`]).
 pub const PROFILE_SOURCE_TAIL: &str = "memstore:profile";
 
+/// What follows a person in the source of their About you settings (`mcp:remember_memory:<them>:memstore:about`,
+/// `memstore::about`): what they wrote about themselves to hand their agents (name, what to call them, their work)
+/// and their two switches. No note may take it; it names no other episode, and forgetting the person deletes it with
+/// everything else under their name.
+pub const ABOUT_SOURCE_TAIL: &str = "memstore:about";
+
 /// What follows a person in the source of their notes dream's records (`mcp:remember_memory:<them>:memstore:dream`,
 /// `memstore::notes_dream`): no note may take it. A record names the notes and sessions it rests on by id, and may
 /// quote a session, so a purge of any of them takes it, as it takes a profile version ([`is_profile_source`]).
@@ -113,6 +119,9 @@ pub const SERVED_PREFIX: &str = "served/";
 /// the episodes it rests on (the skill's version, the transcripts of the sessions it read), so an erasure of any of
 /// them takes it too (the erasure's `records_naming`).
 pub const SKILL_REVIEW_SOURCE: &str = "compile:skill-review";
+/// The source an org's or team's proposed context is kept under (`memstore::context_review`): the engine's own,
+/// naming the runs it rests on in its body alone.
+pub const CONTEXT_REVIEW_SOURCE: &str = "compile:context-review";
 
 /// What follows a person in the source of their session records (`mcp:remember_memory:<them>:memstore:session:<id>`,
 /// its conversation so far `…:<id>:conversation`, `memstore::sessions`): a session is no note, and no note may take

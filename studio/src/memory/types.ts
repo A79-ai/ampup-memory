@@ -140,6 +140,8 @@ export type Focus =
   | { kind: "home" }
   /** Import: add files (text, PDF, Word, recordings) or pasted text to the memory. */
   | { kind: "import" }
+  /** About you: what the reader's agents should know of them (about.tsx). */
+  | { kind: "about" }
   /** Repo skills: a connected repository's own skills, how they did, and the revisions proposed for them. */
   | { kind: "repo-skills"; skill?: string }
   /** Revisions proposed: every skill whose newest review proposes a change. */
@@ -152,6 +154,8 @@ export type Focus =
   | { kind: "tools"; tool?: string }
   | { kind: "schema"; type?: string }
   | { kind: "goals" }
+  /** Context: who the org and the selected team are, in markdown, read first by extraction, learning and judging. */
+  | { kind: "context" }
   | { kind: "handover" }
   | { kind: "advice" }
   /** What it learned, a lesson picked (`lessonId` in studio/Learned.tsx). */

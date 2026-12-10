@@ -73,7 +73,8 @@ export type Area =
   | "admin"
   | "review"
   | "learn"
-  | "skills";
+  | "skills"
+  | "about";
 
 /**
  * Whether a transport reaches what a group of sections needs: `true`, `false` (the sections are hidden), or
@@ -102,6 +103,8 @@ export interface Capabilities {
   learn?: boolean;
   /** A connected repository's skills, graded and reviewed (`skills`): Repo skills. */
   repoSkills?: boolean;
+  /** The reader's own About you (`about`, memstore's `/about`): About you. */
+  about?: boolean;
   /**
    * What apps paired to a local memory wrote, waiting for approval: Waiting, through `admin`'s `held_list`,
    * `held_approve` and `held_reject`. A local server's own caller's alone, on its local port; a console has none.

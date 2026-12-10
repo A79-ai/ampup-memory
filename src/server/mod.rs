@@ -2087,6 +2087,57 @@ pub async fn serve_with(
         Ok(None) => {}
         Err(e) => eprintln!("skills aren't reviewed: {e:#}"),
     }
+    // Each scope's context is reviewed against how people corrected the judging of its runs and sessions
+    // (`crate::context_review`): where enough corrections came from enough people, the learning model proposes a
+    // revision of the scope's context for its admins to approve, at most once a day a scope. Nothing changes the
+    // context until an admin approves. Without a learning model, or with AMPUP_MEMORY_CONTEXT_REVIEW_SECS=0, none.
+    match (
+        crate::extract::Extractor::advice_from_env(),
+        crate::context_review::every(),
+    ) {
+        (Ok(Some(cx)), Some(every)) => {
+            let st = state.clone();
+            eprintln!(
+                "reviewing org and team context with {} every {}s",
+                cx.model(),
+                every.as_secs()
+            );
+            let lst = state.clone();
+            lst.background("context_review", async move {
+                let mut walk = ScopeWalk::waiting(Duration::from_secs(26 * 3600))
+                    .every(Duration::from_secs(600))
+                    .rechecked(Duration::from_secs(3600));
+                loop {
+                    tokio::time::sleep(every).await;
+                    if !st.writer.holds() {
+                        continue;
+                    }
+                    let running = crate::running::running("context_review round");
+                    let store = st.writing_store();
+                    for scope in walk.next(&st, &store).await {
+                        if !st.writer.holds() {
+                            break;
+                        }
+                        if scope.org_name().is_none() || crate::limits::paused(scope.org_name()) {
+                            continue;
+                        }
+                        running.step(format!("context_review {scope}"));
+                        let round = crate::context_review::review(&store, &scope, &cx, false);
+                        match crate::log_org::with(scope.org_name(), round).await {
+                            Ok(Some(p)) => eprintln!(
+                                "context review {scope}: {} from {} corrections",
+                                p["verdict"], p["corrections"]
+                            ),
+                            Ok(None) => walk.settled(&scope),
+                            Err(e) => eprintln!("context review {scope}: failed: {e:#}"),
+                        }
+                    }
+                }
+            });
+        }
+        (Err(e), _) => eprintln!("context isn't reviewed: {e:#}"),
+        _ => {}
+    }
     // Table maintenance (`Store::maintain_over`): every commit adds an Iceberg snapshot to its table's
     // metadata, and past the catalog's limit on metadata size every write fails, so old snapshots are
     // expired on a timer: a first round a minute after start, then every `AMPUP_MEMORY_MAINTAIN_SECS`
@@ -3629,6 +3680,24 @@ async fn token_auth_from_env() -> Result<auth::TokenAuth> {
     if var("AMPUP_MEMORY_ALLOW_LOCAL_ISSUERS").is_some_and(|v| v == "1") {
         auth = auth.allow_local_issuers();
     }
+    let ca = match var("AMPUP_MEMORY_PRIVATE_ISSUER_CA") {
+        Some(path) => Some(
+            std::fs::read(&path)
+                .with_context(|| format!("AMPUP_MEMORY_PRIVATE_ISSUER_CA {path}"))?,
+        ),
+        None => None,
+    };
+    let private = auth::fetch::PrivateIssuers::new(
+        &var("AMPUP_MEMORY_PRIVATE_ISSUER_HOSTS").unwrap_or_default(),
+        ca.as_deref(),
+    )?;
+    if !private.hosts().is_empty() {
+        eprintln!(
+            "orgs' identity providers may be on these private hosts: {}",
+            private.hosts().join(", ")
+        );
+        auth = auth.allow_private_issuers(private);
+    }
     if let Some(issuer) = var("AMPUP_MEMORY_OIDC_ISSUER") {
         let audiences = crate::split_list(&var("AMPUP_MEMORY_OIDC_AUDIENCE").unwrap_or_default());
         auth = auth.with_oidc(auth::OidcConfig::discover(&issuer, audiences).await?);
@@ -5040,8 +5109,9 @@ const RESERVED_SOURCES: [&str; 6] = [
 /// the schema has no type for ([`crate::schema_growth::DOC`]), the revisions proposed for a repository's skills
 /// ([`crate::skill_review::PROPOSALS`]), and the skills its people imported ([`crate::skill_review::IMPORTED`]: only
 /// `/skills/review`'s `import` writes one).
-const RESERVED_DOCUMENTS: [&str; 12] = [
+const RESERVED_DOCUMENTS: [&str; 13] = [
     "goals/",
+    crate::context_review::PROPOSALS,
     crate::skill_review::PROPOSALS,
     crate::skill_review::IMPORTED,
     crate::compile::SKILLS,
@@ -7348,6 +7418,8 @@ async fn handle(
     let closure = !internal && path == "/closure";
     let acl_feed = !internal && path == "/acl";
     let me = !internal && path == "/me";
+    // A person's About you (`crate::about`): theirs alone, read and changed by them.
+    let about_route = !internal && path == "/about";
     let doctor = !internal && path == "/doctor";
     let admin = !internal && path == "/admin";
     let team_csv = !internal && path == "/team";
@@ -7536,6 +7608,7 @@ async fn handle(
         && !closure
         && !acl_feed
         && !me
+        && !about_route
         && !doctor
         && !admin
         && !team_csv
@@ -8837,6 +8910,50 @@ async fn handle(
             .await,
         );
         return Ok(reply(status, v));
+    }
+    if about_route {
+        let Some(who) = who else {
+            return Ok(reply(StatusCode::NOT_FOUND, json!({"error": "not here"})));
+        };
+        // Theirs alone: a person signed in as themselves, never a key (a key is no one's About you, and one made
+        // from a person's sign-in reads as them only for what they let it).
+        if !themselves(&state, &via) || !via.may_read() {
+            return Ok(reply(
+                StatusCode::FORBIDDEN,
+                json!({"error": format!("{} has no About you: it is for a person signed in as themselves", who.user())}),
+            ));
+        }
+        let args: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+        let op = args["op"].as_str().unwrap_or("get");
+        let writes = writes_for(
+            &state,
+            &via,
+            &scope,
+            sel_org.as_deref(),
+            sel_team.as_deref(),
+        );
+        if op != "get" && (!view.is_main() || !via.may_write() || writes != Writes::Scope) {
+            return Ok(reply(
+                StatusCode::FORBIDDEN,
+                json!({"error": format!("{scope}'s About you isn't changed here: {}", reads_only_why(&who, &via, None))}),
+            ));
+        }
+        let store = state.store.read().unwrap().clone();
+        return Ok(
+            match about_op(&state, &store, &scope, &who, op, &args).await {
+                Ok(v) => reply(StatusCode::OK, v),
+                Err(e) => match e.downcast_ref::<ToolError>() {
+                    Some(m) => reply(StatusCode::BAD_REQUEST, json!({"error": m.0})),
+                    None => {
+                        eprintln!("about {op} failed: {e:#}");
+                        reply(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            json!({"error": "About you failed"}),
+                        )
+                    }
+                },
+            },
+        );
     }
     if remember_route || forget_route || close_route || facts_route || learn_route {
         let Some(who) = who else {
@@ -10386,6 +10503,59 @@ async fn handle(
                 StatusCode::OK,
                 json!({"scopes": scopes, "scope": scope.to_string()}),
             ));
+        }
+        // The org's and this team's context (`crate::context`), as everyone who reads this memory may read it: its
+        // admins may edit it (`set_settings`) and, where the org shows people's activity to them, see and decide what
+        // the reviews of people's corrections propose (`crate::context_review`); everyone else reads it as it is.
+        if req["op"] == "context" {
+            let done = async {
+                let dir = crate::people::directory::Directory::load(&store).await?;
+                let org = scope.org_name();
+                let admin = org.is_some_and(|o| {
+                    superuser || (via.key.is_none() && dir.is_admin(who.user(), &via, o))
+                });
+                // A team an org admin reads without being in it (the org `reads` it) is theirs to read, not to run:
+                // its context and its proposals are decided by those in it, as `decide_context` has it.
+                let in_team = scope.team_name().is_some()
+                    && (superuser || !dir.reads_only(who.user(), &via, &scope));
+                let (org_text, team_text) = dir.context(&scope);
+                let proposals = match org {
+                    Some(o) if admin && dir.shows_activity(o) => {
+                        let mut p = json!({"org": crate::context_review::current(&store, &Scope::org(o)?).await?});
+                        if in_team {
+                            p["team"] = json!(crate::context_review::current(&store, &scope).await?);
+                        }
+                        Some(p)
+                    }
+                    _ => None,
+                };
+                anyhow::Ok(json!({
+                    "org": org,
+                    "team": scope.team_name().map(|t| t.split_once('/').map_or(t, |(_, t)| t)),
+                    "org_context": org_text,
+                    "team_context": team_text,
+                    "max_bytes": crate::people::directory::MAX_CONTEXT,
+                    "may_edit": admin,
+                    "may_edit_team": admin && in_team,
+                    "proposals": proposals,
+                    "proposals_off": admin && org.is_some_and(|o| !dir.shows_activity(o)),
+                }))
+            }
+            .await;
+            return Ok(match done {
+                Ok(v) => {
+                    crate::usage::METER.op(crate::usage::Op::Read, who.user());
+                    reply(StatusCode::OK, v)
+                }
+                Err(e) => {
+                    eprintln!("context read failed: {e:#}");
+                    crate::report::failure("context read", &e);
+                    reply(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        json!({"error": "browse failed"}),
+                    )
+                }
+            });
         }
         let every_session = every_session(&store, &scope, &who, &via, superuser).await;
         let reader = crate::browse::Reader {
@@ -13301,6 +13471,102 @@ async fn directory_change(
         eprintln!("review: {} gave {id} in {scope} {reward:+}", who.user());
         return Ok(json!({"org": org, "scope": scope.to_string(), "id": id,
                          "reward": l.reward, "reward_reason": l.reward_reason}));
+    }
+    if req["op"] == "context_proposal" || req["op"] == "decide_context" {
+        // A proposed change to the org's or a team's context (`crate::context_review`): its admins see it and decide
+        // it, never a service key; a team's, only an admin who reads the team. `context_proposal` with `review: true`
+        // reviews the scope's corrections now, whatever the time since the last review.
+        let org = req["org"].as_str().unwrap_or_default();
+        crate::check_name("org", org).map_err(|e| Invalid(e.to_string()))?;
+        let dir = Directory::load(&store).await?;
+        if !superuser && (via.key.is_some() || !dir.is_admin(who.user(), via, org)) {
+            return Err(Refused(format!(
+                "{} may not see or decide org {org}'s context proposals (only its admins may)",
+                who.user()
+            ))
+            .into());
+        }
+        // A proposal is made from people's corrections of their own runs: an org that keeps each person's activity
+        // to themselves keeps those from its admins too.
+        if !dir.shows_activity(org) {
+            return Err(Refused(format!(
+                "org {org} keeps each person's activity to themselves (its activity setting is off)"
+            ))
+            .into());
+        }
+        let team = req["team"].as_str().filter(|t| !t.is_empty());
+        let scope = match team {
+            Some(t) if superuser => Scope::team(org, t).map_err(|e| Invalid(e.to_string()))?,
+            Some(t) => dir
+                .resolve(who.user(), via, Some(org), Some(t))
+                .map_err(|e| Refused(format!("{e:#}")))?,
+            None => Scope::org(org).map_err(|e| Invalid(e.to_string()))?,
+        };
+        if !cell::mine(&scope) {
+            return Err(Refused(format!(
+                "{org} is served by its own cell: select it (?org={org} or x-memstore-org) for its context proposals"
+            ))
+            .into());
+        }
+        let refused = |e: anyhow::Error| match e.downcast_ref::<crate::context_review::Refused>() {
+            Some(r) => Refused(r.0.clone()).into(),
+            None => e,
+        };
+        if req["op"] == "context_proposal" {
+            if req["review"] == true {
+                let Some(cx) = crate::extract::Extractor::advice_from_env()? else {
+                    return Err(
+                        Refused("this server has no learning model to review with".into()).into(),
+                    );
+                };
+                crate::context_review::review(&store, &scope, &cx, true).await?;
+            }
+            let p = crate::context_review::current(&store, &scope).await?;
+            return Ok(json!({"org": org, "scope": scope.to_string(), "proposal": p}));
+        }
+        let decision = match req["decision"].as_str() {
+            Some("approve") => {
+                crate::context_review::Decision::Approve(req["context"].as_str().map(String::from))
+            }
+            Some("reject") => crate::context_review::Decision::Reject,
+            _ => return Err(Invalid("decision is \"approve\" or \"reject\"".into()).into()),
+        };
+        let set = crate::context_review::decide(&store, &scope, &decision)
+            .await
+            .map_err(refused)?;
+        if let Some(context) = &set {
+            // Set as this admin's own change: the directory checks it as it checks theirs.
+            let actor = Actor {
+                user: who.user().to_string(),
+                superuser,
+                via: via.clone(),
+                owner: false,
+                file_keys: state
+                    .token_auth()
+                    .map(|a| a.file_key_hashes())
+                    .unwrap_or_default(),
+            };
+            let change = Change::SetSettings {
+                org: org.to_string(),
+                team: team.map(String::from),
+                settings: crate::people::directory::Settings {
+                    context: Some(context.clone()),
+                    ..Default::default()
+                },
+            };
+            apply(&store, &actor, &change).await?;
+        }
+        let decided = if set.is_some() {
+            "approved"
+        } else {
+            "rejected"
+        };
+        crate::context_review::decided(&store, &scope, who.user(), decided).await?;
+        eprintln!(
+            "context review: {} {decided} {scope}'s proposal",
+            who.user()
+        );
+        return Ok(json!({"org": org, "scope": scope.to_string(), "decided": decided}));
     }
     if req["op"] == "advice_trail" {
         // Where each of the team's notes was proposed, used and validated: who ran what, so the org's admins
@@ -17243,15 +17509,16 @@ async fn mcp(
                             start_session(state, session, &store, who, via, args, agent)
                         )),
                         Box::pin(async {
-                            let remembered = crate::keep::for_session(session, &store, who, state.fixed())
-                                .await
-                                .unwrap_or_else(|e| {
-                                    eprintln!(
-                                        "start_session: reading what {} asked to be remembered failed: {e:#}",
-                                        who.user()
-                                    );
-                                    Default::default()
-                                });
+                            let (mut about_you, remembered) =
+                                crate::keep::with_about(session, &store, who, state.fixed())
+                                    .await
+                                    .unwrap_or_else(|e| {
+                                        eprintln!(
+                                            "start_session: reading what {} asked to be remembered failed: {e:#}",
+                                            who.user()
+                                        );
+                                        Default::default()
+                                    });
                             // With what the user asked, only the notes that bear on it. With nothing asked yet (the
                             // hooks open a session before its first prompt), none: they would be the newest,
                             // whatever the task. The answer says how many there are, and the session's first
@@ -17272,7 +17539,16 @@ async fn mcp(
                                 ),
                             };
                             crate::phases::mark("notes: picked");
-                            Ok::<_, anyhow::Error>(notes)
+                            // Their About you first, whatever the task (`crate::about`), only to themselves: a key
+                            // acting for them is handed their notes as before, never their About you.
+                            if !themselves(state, via) {
+                                about_you.clear();
+                            }
+                            let ((mine, team), later) = notes;
+                            Ok::<_, anyhow::Error>((
+                                (crate::keep::about_first(about_you, mine), team),
+                                later,
+                            ))
                         }),
                     );
                     let started = started
@@ -21756,6 +22032,162 @@ async fn forget(
         ))
         .into())
     }
+}
+
+/// A person's About you (`/about`), one `op` of: `get` (their basics, switches and lines), `set` (`about`: basics
+/// and switches), `add` (`text`: a line, written as a note of theirs), `forget` (`notes`: a line's notes) and
+/// `reset` (every line's notes, their profile and their About you, forgotten). Only ever their own: each reads and
+/// writes under `who`'s own source.
+async fn about_op(
+    state: &State,
+    store: &Store,
+    scope: &Scope,
+    who: &Principal,
+    op: &str,
+    args: &Value,
+) -> Result<Value> {
+    let me = who.user();
+    let one = state.fixed();
+    let get = async || -> Result<Value> {
+        let session = crate::profile::fresh(store, scope).await?;
+        let about = crate::about::of(&session, store, me, one).await?;
+        let lines = crate::about::lines(&session, store, me, one).await?;
+        let folds = crate::profile::on(store, scope).await;
+        Ok(json!({
+            "scope": scope.to_string(),
+            "about": about,
+            "line": about.line(),
+            // Whether their notes are folded into a profile now: the scope's setting and their own switch.
+            "learning": folds && about.learn,
+            "learning_allowed": folds,
+            // `first`: a line of their profile, handed first at a session's start (where `at_start` is on); else a note
+            // of theirs, handed when a task it bears on comes up.
+            "lines": lines
+                .iter()
+                .map(|l| json!({"text": l.text, "at": l.at, "notes": l.notes, "first": l.line}))
+                .collect::<Vec<_>>(),
+        }))
+    };
+    match op {
+        "get" => get().await,
+        "set" => {
+            let about: crate::about::About = serde_json::from_value(args["about"].clone())
+                .map_err(|e| ToolError(format!("about: {e}")))?;
+            let about = about.tidied().map_err(ToolError)?;
+            crate::about::write(store, scope, me, one, &about).await?;
+            get().await
+        }
+        "add" => {
+            let text = args["text"].as_str().unwrap_or_default().trim();
+            if text.is_empty() || text.chars().count() > crate::keep::HANDED_CHARS {
+                return Err(ToolError(format!(
+                    "text is a line of at most {} characters",
+                    crate::keep::HANDED_CHARS
+                ))
+                .into());
+            }
+            // Each line a note of its own (one source would make each a new version of the last), theirs alone.
+            let note = json!({
+                "source": format!("{}:about:{}", crate::origin::LEARNED, crate::now_micros()),
+                "body": text,
+                "mine": true,
+            });
+            commit_learned(state, store, scope, who, &note).await?;
+            crate::profile::noted(store.clone(), scope.clone(), me.to_string(), one);
+            get().await
+        }
+        "forget" | "reset" => {
+            let notes: Vec<String> = match op {
+                "forget" => args["notes"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|n| n.as_str().map(str::to_string))
+                    .collect(),
+                _ => {
+                    let session = crate::profile::fresh(store, scope).await?;
+                    let mut all: Vec<String> = crate::about::lines(&session, store, me, one)
+                        .await?
+                        .into_iter()
+                        .flat_map(|l| l.notes)
+                        .collect();
+                    // And every note their profile names, said or replaced.
+                    all.extend(crate::profile::cited_by(&session, store, me, one).await?);
+                    all.sort();
+                    all.dedup();
+                    all
+                }
+            };
+            if op == "forget" && notes.is_empty() {
+                return Err(ToolError("notes: the line's notes to forget".into()).into());
+            }
+            for id in &notes {
+                // Only their own: `forget` refuses a note someone else remembered. A reset passes over one gone
+                // already (forgotten meanwhile) and goes on with the rest.
+                match forget(state, store, scope, who, id).await {
+                    Ok(_) => {}
+                    Err(e) if op == "reset" && e.downcast_ref::<ToolError>().is_some() => {}
+                    Err(e) => return Err(e),
+                }
+            }
+            if op == "reset" {
+                // The lines are their newest notes: forget until none is left (older ones would come up next).
+                for _ in 0..50 {
+                    let session = crate::profile::fresh(store, scope).await?;
+                    let left: Vec<String> = crate::about::lines(&session, store, me, one)
+                        .await?
+                        .into_iter()
+                        .flat_map(|l| l.notes)
+                        .collect();
+                    if left.is_empty() {
+                        break;
+                    }
+                    let mut gone = 0;
+                    for id in &left {
+                        if forget(state, store, scope, who, id).await.is_ok() {
+                            gone += 1;
+                        }
+                    }
+                    if gone == 0 {
+                        break;
+                    }
+                }
+                crate::profile::forget_all(store, scope, me).await?;
+                // Their switches stay as they set them: a reset clears what it holds, not whether it learns.
+                let session = crate::profile::fresh(store, scope).await?;
+                let kept = crate::about::of(&session, store, me, one).await?;
+                let switches = crate::about::About {
+                    at_start: kept.at_start,
+                    learn: kept.learn,
+                    ..Default::default()
+                };
+                match (switches.at_start, switches.learn) {
+                    (true, true) => {
+                        crate::about::forget_versions(store, scope, me, None).await?;
+                    }
+                    // `write` forgets every other version.
+                    _ => {
+                        crate::about::write(store, scope, me, one, &switches).await?;
+                    }
+                }
+            }
+            get().await
+        }
+        _ => Err(ToolError(format!("op {op:?}: get, set, add, forget or reset")).into()),
+    }
+}
+
+/// Whether the caller is a person signed in as themselves (or a server's one caller), whom their About you
+/// (`crate::about`) is for: never a key (an org's, the keys file's, a recorder or platform acting for someone, or a
+/// provisioner), which is no one's About you and reads none.
+fn themselves(state: &State, via: &SignIn) -> bool {
+    state.fixed()
+        || (via.person
+            && via.key.is_none()
+            && !via.recorded
+            && via.platform.is_none()
+            && via.provisioner.is_none()
+            && !via.operator)
 }
 
 /// Who remembered an episode, from its source (see [`provenance`]): a service key's `key:<org>/<name>`, else

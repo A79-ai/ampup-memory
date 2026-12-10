@@ -26,6 +26,7 @@ import {
 import { LookupList, OUTCOMES, type Lookup } from "./lookups";
 import { distinctPrs, prState, PrRows, RepoChip, type SessionPr } from "./prs";
 import { TraceTimeline } from "./traceTimeline";
+import { Judge } from "./judge";
 import { isSearch, searchArgs, Why } from "../memory/why";
 import { COMPARE_MIN, count, type Arm, type ModelUse } from "./traceStats";
 import { cutAt, headline, withShortUrls } from "./urls";
@@ -1795,6 +1796,7 @@ export function Trace({
           </section>
         ))}
 
+      {!(ranIn || links.length > 0 || showWent) && <Judge sel={sel} id={id} reward={c.reward} card />}
       {(ranIn || links.length > 0 || showWent) && (
         <section className="tr-card" aria-labelledby="tr-changed-h">
           <h2 id="tr-changed-h">{ranIn || links.length ? "What it changed" : "How it went"}</h2>
@@ -1806,6 +1808,7 @@ export function Trace({
               {rewardSaid && <p className="tr-text tr-muted">{rewardSaid}</p>}
             </div>
           )}
+          <Judge sel={sel} id={id} reward={c.reward} />
           {(ranIn || links.length > 0) && (
             <div className="tr-where">
               {ranIn && (

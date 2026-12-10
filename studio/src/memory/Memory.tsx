@@ -13,6 +13,7 @@ import { Agent } from "./agent";
 import { ALL_PARTS, Ask, type AskParts } from "./ask";
 import { Inspector } from "./inspector";
 import { SchemaView, useOrgSchema } from "./schema";
+import { ContextView } from "./context";
 import { Tools } from "./tools";
 import { Tree } from "./tree";
 import type { Focus, Me, Selection } from "./types";
@@ -28,6 +29,7 @@ import { RepoSkills, SkillReviewCard } from "./repoSkills";
 import { NotAnswered, Owners } from "../studio/Admin";
 import { SCOPE_OPTIONS } from "../studio/adviceScope";
 import { Learned } from "../studio/Learned";
+import { AboutYouPage } from "./about";
 import { FactsPage } from "../studio/FactsPage";
 import { Trace } from "../studio/Trace";
 import { Traces, type Whose } from "../studio/Traces";
@@ -53,6 +55,7 @@ import "../theme.css";
 // The focus lives in the address bar's hash, named for the page it opens, so a view can be linked to, read at a
 // glance and survives a reload:
 //   #/home                      Home (what changed, what it answered, what needs you)
+//   #/about                     About you (what the reader's agents should know of them, handed first)
 //   #/import                    Import (add files or text to the memory: Add to memory as a page)
 //   #/repo-skills[/<key>]       Repo skills (a connected repository's SKILL.md files, graded; one, and its proposal)
 //   #/explorer/sources/slack/C09  a folder    #/entity/entities/deal/42  an entity
@@ -122,6 +125,8 @@ function toHash(f: Focus | null): string {
       return at("home");
     case "import":
       return at("import");
+    case "about":
+      return at("about");
     case "repo-skills":
     case "skill-proposals":
       return at(f.kind, f.skill ? encodeURIComponent(f.skill) : "");
@@ -144,6 +149,8 @@ function toHash(f: Focus | null): string {
       return at("schema", encodeURIComponent(f.type ?? ""));
     case "goals":
       return at("goals");
+    case "context":
+      return at("context");
     case "handover":
       return at("handover");
     case "advice":
@@ -188,6 +195,8 @@ function fromHash(hash: string): Focus | null {
   switch (name) {
     case "home":
       return { kind: "home" };
+    case "about":
+      return { kind: "about" };
     case "explorer":
       return { kind: "folder", path: segs };
     case "sessions":
@@ -205,6 +214,8 @@ function fromHash(hash: string): Focus | null {
       return { kind: "schema", type: decodeURIComponent(rest) || undefined };
     case "goals":
       return { kind: "goals" };
+    case "context":
+      return { kind: "context" };
     case "handover":
       return { kind: "handover" };
     case "advice":
@@ -283,6 +294,7 @@ function navigate(url: string) {
  */
 type Section =
   | "home"
+  | "about"
   | "held"
   | "import"
   | "handover"
@@ -304,7 +316,8 @@ type Section =
   | "repo-skills"
   | "skill-proposals"
   | "tools"
-  | "goals";
+  | "goals"
+  | "context";
 /** The sections only the org's admins see. Advice is everyone's: a member sees the counts and their own sessions. */
 const ADMIN: Section[] = ["gaps", "branches", "owners"];
 /**
@@ -344,6 +357,8 @@ function sectionOf(f: Focus | null, start: Section): Section {
       return "held";
     case "import":
       return "import";
+    case "about":
+      return "about";
     case "repo-skills":
     case "skill-proposals":
       return f.kind;
@@ -356,6 +371,8 @@ function sectionOf(f: Focus | null, start: Section): Section {
       return "schema";
     case "goals":
       return "goals";
+    case "context":
+      return "context";
     case "serving":
       // Serving's lookup tables sit under the Advice page's diagnostics.
       return "advice";
@@ -412,6 +429,14 @@ const SECTIONS: { group: string; items: Item[] }[] = [
         label: "Home",
         icon: "home",
         to: { kind: "home" },
+        reads: true,
+      },
+      // What the reader's agents should know of them, handed first at every session's start: theirs alone.
+      {
+        id: "about",
+        label: "About you",
+        icon: "user",
+        to: { kind: "about" },
         reads: true,
       },
       // What paired apps asked to remember, waiting for the person's approval: a local memory's.
@@ -560,6 +585,15 @@ const SECTIONS: { group: string; items: Item[] }[] = [
         icon: "goal",
         to: { kind: "goals" },
         reads: false,
+      },
+      // Who the org and the selected team are, read first by extraction, learning and judging: everyone reads it,
+      // its admins edit it and decide what the reviews of people's corrections propose.
+      {
+        id: "context",
+        label: "Context",
+        icon: "doc",
+        to: { kind: "context" },
+        reads: true,
       },
       {
         id: "skills",
@@ -773,6 +807,7 @@ export function MemoryStudio({
           (i.id !== "goals" || goals) &&
           (i.id !== "handover" || handover) &&
           (i.id !== "import" || learns) &&
+          (i.id !== "about" || transport.capabilities.about === true) &&
           (!ADMIN.includes(i.id) || admin) &&
           (!NEEDS[i.id] || can[NEEDS[i.id]!]),
       ),
@@ -1404,6 +1439,8 @@ export function MemoryStudio({
                   onOpen={go}
                 />
               </>
+            ) : section === "about" ? (
+              <AboutYouPage key={selKey} sel={sel} />
             ) : section === "import" ? (
               <div className="import-page">
                 <h2>Import</h2>
@@ -1563,6 +1600,8 @@ export function MemoryStudio({
                   </>
                 )}
               </>
+            ) : section === "context" ? (
+              <ContextView key={selKey} sel={sel} />
             ) : section === "schema" ? (
               <SchemaView
                 schema={schema}

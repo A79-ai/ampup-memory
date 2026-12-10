@@ -59,7 +59,7 @@ impl OidcConfig {
         let until = std::time::Instant::now() + DISCOVERY_PATIENCE;
         let mut apart = std::time::Duration::from_secs(1);
         loop {
-            match Self::document(issuer, fetch).await {
+            match Self::document(issuer, &fetch).await {
                 Ok(doc) => return Self::from_document(issuer, audiences, fetch, &doc),
                 Err(e) if std::time::Instant::now() + apart < until => {
                     eprintln!(
@@ -82,12 +82,12 @@ impl OidcConfig {
         audiences: Vec<String>,
         fetch: FetchPolicy,
     ) -> Result<Self> {
-        let doc = Self::document(issuer, fetch).await?;
+        let doc = Self::document(issuer, &fetch).await?;
         Self::from_document(issuer, audiences, fetch, &doc)
     }
 
     /// `<issuer>/.well-known/openid-configuration`, read.
-    async fn document(issuer: &str, fetch: FetchPolicy) -> Result<serde_json::Value> {
+    async fn document(issuer: &str, fetch: &FetchPolicy) -> Result<serde_json::Value> {
         let issuer = issuer.trim_end_matches('/');
         fetch
             .get_json(
@@ -107,7 +107,7 @@ impl OidcConfig {
         let issuer = issuer.trim_end_matches('/').to_string();
         let jwks_uri = match doc["jwks_uri"].as_str() {
             Some(u) => u.to_string(),
-            None if fetch == FetchPolicy::Trusted => {
+            None if matches!(fetch, FetchPolicy::Trusted) => {
                 anyhow::bail!("discovery document has no jwks_uri")
             }
             None => {
