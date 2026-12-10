@@ -32,6 +32,13 @@
 //!   were handed no advice. A situation first, else its kind; none for a kind with fewer than [`INSIGHT_MIN`]
 //!   sessions saying so, or that stands out by less than [`COSTLIER`] or [`WORSE`]. And the tool that fails most
 //!   often, where the hook client counted failures ([`FAILS_MORE`]). Counts alone: the page words them.
+//! - **Per person** (`by_person`, everyone's only): the rows the narrowing kept, summed by whose they are, in the
+//!   same pass as the totals and kept with them: sessions, cost, tokens, turns, tool calls, how they went, their 3
+//!   most frequent kinds of task, their newest session, and their PRs ([`PrTally`]). A PR several of a person's
+//!   sessions touched counts once for them. `prs` is the same over everyone (a PR once, whoever touched it), with
+//!   the merges by day and the newest reverts and regressions.
+//! - **A row's PRs** (`pull_requests`): each PR its parts opened or pushed to, once, and where it stands
+//!   ([`pr_state`]); `prs` is how many.
 
 use std::collections::BTreeMap;
 
@@ -177,6 +184,16 @@ impl<'a> Row<'a> {
             .find_map(|p| crate::session_topics::of(p, t))
     }
 
+    /// The PRs its parts opened or pushed to, each once, with the events of all of them
+    /// ([`crate::session_prs::merge`]).
+    fn prs(&self) -> Vec<crate::session_prs::Pr> {
+        let mut out = vec![];
+        for s in self.parts.iter().filter_map(|p| p.session.as_ref()) {
+            crate::session_prs::merge(&mut out, s.prs.to_vec());
+        }
+        out
+    }
+
     /// The team notes its parts were served (or, held out, withheld), each once, in the order they came.
     fn notes(&self) -> Vec<&'a String> {
         let mut out: Vec<&String> = vec![];
@@ -297,6 +314,150 @@ fn shown(l: &Logged, harness: Option<&str>) -> bool {
         && !crate::sessions::discarded(l)
         && crate::sessions::split(l).is_none()
         && (!l.question.trim().is_empty() || l.goal.is_some() || !l.episodes.is_empty())
+}
+
+/// How many of the newest reverts and regressions the answer lists.
+const REVERTS_SHOWN: usize = 10;
+
+/// A PR's name across sessions: `repo#number`, else `repo@branch` while its number isn't known.
+fn pr_id(p: &crate::session_prs::Pr) -> String {
+    let repo = p.repo.to_ascii_lowercase();
+    match (p.number, &p.branch) {
+        (Some(n), _) => format!("{repo}#{n}"),
+        (None, b) => format!("{repo}@{}", b.as_deref().unwrap_or_default()),
+    }
+}
+
+/// Where a PR stands by its events: `reverted` or `regression` (with when, and the PR that undid it), else
+/// `merged` (when), else `closed` (unmerged), else `open` (nothing came of it yet).
+fn pr_state(p: &crate::session_prs::Pr) -> (&'static str, Option<i64>, Option<u64>) {
+    for kind in ["reverted", "regression", "merged", "closed"] {
+        if let Some(e) = p.events.iter().find(|e| e.kind == kind) {
+            return (kind, Some(e.at), e.by);
+        }
+    }
+    ("open", None, None)
+}
+
+/// One PR as a person's sessions (or everyone's) touched it: when the first of them began, and what came of it.
+#[derive(Default)]
+struct PrSeen {
+    repo: String,
+    number: Option<u64>,
+    branch: Option<String>,
+    first_session: i64,
+    /// The session that first touched it, and whose it is.
+    session: String,
+    user: String,
+    merged: Option<i64>,
+    closed: bool,
+    /// `reverted` or `regression`, when, and by which PR.
+    undone: Option<(&'static str, i64, Option<u64>)>,
+}
+
+/// PRs, each once, as one person's sessions (or everyone's) touched them.
+#[derive(Default)]
+struct PrTally(BTreeMap<String, PrSeen>);
+
+impl PrTally {
+    /// Adds the PRs of row `r` (begun at `at`, `id`, whose `user`).
+    fn add(&mut self, prs: &[crate::session_prs::Pr], at: i64, id: &str, user: &str) {
+        for p in prs {
+            let e = self.0.entry(pr_id(p)).or_insert_with(|| PrSeen {
+                repo: p.repo.clone(),
+                first_session: at,
+                session: id.to_string(),
+                user: user.to_string(),
+                ..Default::default()
+            });
+            if at < e.first_session {
+                e.first_session = at;
+                e.session = id.to_string();
+                e.user = user.to_string();
+            }
+            e.number = e.number.or(p.number);
+            if e.branch.is_none() {
+                e.branch = p.branch.clone();
+            }
+            for ev in &p.events {
+                match ev.kind.as_str() {
+                    "merged" => e.merged = Some(e.merged.map_or(ev.at, |m| m.min(ev.at))),
+                    "closed" => e.closed = true,
+                    k @ ("reverted" | "regression") if e.undone.is_none() => {
+                        let k = if k == "reverted" {
+                            "reverted"
+                        } else {
+                            "regression"
+                        };
+                        e.undone = Some((k, ev.at, ev.by));
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    /// What they came to at `now`: opened, merged, closed unmerged, reverted (or a regression), merged and standing
+    /// [`crate::session_prs::STANDING_DAYS`] days, the median hours from the first session on a PR to its merge,
+    /// and the repositories.
+    fn summary(&self, now: i64) -> Value {
+        let stood = crate::session_prs::STANDING_DAYS * DAY_MICROS;
+        let all = self.0.values();
+        let merged = all.clone().filter(|p| p.merged.is_some()).count();
+        let closed = all
+            .clone()
+            .filter(|p| p.closed && p.merged.is_none())
+            .count();
+        let undone = all.clone().filter(|p| p.undone.is_some()).count();
+        let standing = all
+            .clone()
+            .filter(|p| p.undone.is_none() && p.merged.is_some_and(|m| now - m >= stood))
+            .count();
+        let mut hours: Vec<f64> = all
+            .clone()
+            .filter_map(|p| {
+                p.merged
+                    .map(|m| (m - p.first_session).max(0) as f64 / 3.6e9)
+            })
+            .collect();
+        let repos: std::collections::BTreeSet<String> =
+            all.map(|p| p.repo.to_ascii_lowercase()).collect();
+        json!({"opened": self.0.len(), "merged": merged, "closed": closed, "reverted": undone,
+               "standing": standing, "median_hours_to_merge": median(&mut hours), "repos": repos})
+    }
+
+    /// The newest reverts and regressions, each with the PR that undid it and the session that first touched it.
+    fn reverts(&self) -> Vec<Value> {
+        let mut out: Vec<&PrSeen> = self.0.values().filter(|p| p.undone.is_some()).collect();
+        out.sort_by_key(|p| std::cmp::Reverse(p.undone.map(|u| u.1)));
+        out.into_iter()
+            .take(REVERTS_SHOWN)
+            .map(|p| {
+                let (kind, at, by) = p.undone.expect("undone");
+                json!({"repo": p.repo, "number": p.number, "branch": p.branch, "kind": kind, "at": at,
+                       "by": by, "user": p.user, "session": p.session})
+            })
+            .collect()
+    }
+}
+
+/// One person's sessions over the window, as `by_person` sums them.
+#[derive(Default)]
+struct PersonSum {
+    sessions: u64,
+    with_usage: u64,
+    priced: u64,
+    cost: f64,
+    tokens: u64,
+    turns: u64,
+    tool_calls: u64,
+    checked: u64,
+    tool_errors: u64,
+    with_outcome: u64,
+    went_well: u64,
+    kinds: BTreeMap<String, usize>,
+    last: i64,
+    prs: PrTally,
 }
 
 /// What a kind of task's sessions came to, for [`insights`].
@@ -810,6 +971,10 @@ async fn whole(
     let (mut tokens, mut turns) = (0u64, 0u64);
     // Per arm: sessions, with an outcome, went well.
     let mut arms = [[0u64; 3]; 2];
+    // Everyone's: by person, and their PRs over everyone.
+    let mut people_sums: BTreeMap<String, PersonSum> = BTreeMap::new();
+    let mut team_prs = PrTally::default();
+    let mut merged_days = vec![0u64; n_days];
     for r in &rows {
         let i = ((r.first().asked_at - first_day).div_euclid(DAY_MICROS))
             .clamp(0, n_days as i64 - 1) as usize;
@@ -839,6 +1004,37 @@ async fn whole(
             tokens = tokens.saturating_add(u.tokens());
             turns = turns.saturating_add(u.calls());
         }
+        if everyone {
+            let f = r.first();
+            let user = crate::auth::acl::norm_id(&f.asker);
+            let prs = r.prs();
+            team_prs.add(&prs, f.asked_at, &f.answer_id, &user);
+            let p = people_sums.entry(user.clone()).or_default();
+            p.sessions += 1;
+            p.last = p.last.max(f.asked_at);
+            if let Some(ok) = ok {
+                p.with_outcome += 1;
+                p.went_well += ok as u64;
+            }
+            if let (Some(u), Some((c, all))) = (&usage, cost) {
+                p.with_usage += 1;
+                p.tokens = p.tokens.saturating_add(u.tokens());
+                p.turns = p.turns.saturating_add(u.calls());
+                p.tool_calls += u.tool_calls;
+                if let Some(e) = u.tool_errors {
+                    p.checked += u.tool_calls;
+                    p.tool_errors += e;
+                }
+                if all {
+                    p.priced += 1;
+                    p.cost += c;
+                }
+            }
+            if let Some(k) = r.kind(&topics).filter(|k| !k.is_empty()) {
+                *p.kinds.entry(k.to_string()).or_default() += 1;
+            }
+            p.prs.add(&prs, f.asked_at, &f.answer_id, &user);
+        }
         // The arms as the savings report counts them: a person's ended sessions only.
         if !crate::sessions::automated(r.first())
             && !crate::sessions::backfilled(r.first())
@@ -865,6 +1061,46 @@ async fn whole(
         })
         .collect();
     let arm = |a: [u64; 3]| json!({"sessions": a[0], "with_outcome": a[1], "went_well": a[2]});
+    // Everyone's: each person, most sessions first; and the PRs over everyone, with the merges by day.
+    let (by_person, prs) = match everyone {
+        false => (Value::Null, Value::Null),
+        true => {
+            let mut list: Vec<(String, PersonSum)> = people_sums.into_iter().collect();
+            list.sort_by(|a, b| b.1.sessions.cmp(&a.1.sessions).then_with(|| a.0.cmp(&b.0)));
+            let list: Vec<Value> = list
+                .into_iter()
+                .map(|(user, p)| {
+                    let mut kinds: Vec<(String, usize)> = p.kinds.into_iter().collect();
+                    kinds.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+                    let kinds: Vec<Value> = kinds
+                        .into_iter()
+                        .take(3)
+                        .map(|(k, n)| {
+                            let mut v = named(&k);
+                            v["sessions"] = json!(n);
+                            v
+                        })
+                        .collect();
+                    json!({"user": user, "sessions": p.sessions, "with_usage": p.with_usage,
+                           "priced": p.priced, "cost_usd": (p.priced > 0).then_some(p.cost),
+                           "tokens": p.tokens, "turns": p.turns, "tool_calls": p.tool_calls,
+                           "tool_calls_checked": p.checked, "tool_errors": p.tool_errors,
+                           "with_outcome": p.with_outcome, "went_well": p.went_well,
+                           "kinds": kinds, "last_at": p.last, "prs": p.prs.summary(now)})
+                })
+                .collect();
+            for p in team_prs.0.values() {
+                if let Some(m) = p.merged.filter(|m| *m >= first_day) {
+                    let i = ((m - first_day).div_euclid(DAY_MICROS)).clamp(0, n_days as i64 - 1);
+                    merged_days[i as usize] += 1;
+                }
+            }
+            let mut prs = team_prs.summary(now);
+            prs["merged_by_day"] = json!(merged_days);
+            prs["reverts"] = json!(team_prs.reverts());
+            (json!(list), prs)
+        }
+    };
 
     let listed: Vec<Listed> = rows
         .iter()
@@ -876,6 +1112,7 @@ async fn whole(
             let usage = r.usage().as_ref().map(crate::pricing::summary);
             let thread = s.and_then(|s| s.thread.as_deref().map(String::from));
             let last = r.parts.last().expect("a part");
+            let prs = r.prs();
             let mut row = json!({
                 "id": f.answer_id,
                 "thread": thread,
@@ -894,7 +1131,12 @@ async fn whole(
                 "notes": r.notes().into_iter().map(|k| named(k)).collect::<Vec<_>>(),
                 "outcome": match ok { Some(true) => "went_well", Some(false) => "went_wrong", None => "none" },
                 "outcome_by": by,
-                "prs": r.parts.iter().filter_map(|p| p.session.as_ref()).map(|s| s.prs.len()).sum::<usize>(),
+                "prs": prs.len(),
+                "pull_requests": prs.iter().map(|p| {
+                    let (state, at, by) = pr_state(p);
+                    json!({"repo": p.repo, "number": p.number, "branch": p.branch, "how": p.how,
+                           "state": state, "at": at, "by": by})
+                }).collect::<Vec<_>>(),
             });
             if everyone {
                 row["user"] = json!(f.asker);
@@ -937,6 +1179,8 @@ async fn whole(
         "by_day": by_day,
         "kinds": kinds,
         "insights": insights,
+        "by_person": by_person,
+        "prs": prs,
         }),
         rows: listed,
     })

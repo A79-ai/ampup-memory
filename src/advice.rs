@@ -2771,6 +2771,48 @@ pub async fn trail(
     )
 }
 
+/// A team note as [`crate::contributors`] credits it: the runs it was learned from (`<session>#<offset>`, as the
+/// map assigns them) and whether it is ratified ([`team_ratified`]).
+pub(crate) struct NoteRuns {
+    pub key: String,
+    pub runs: Vec<String>,
+    pub ratified: bool,
+}
+
+/// The team's notes in `scope` that have a note written, as `who` may read the map, each with the runs it was
+/// learned from: what [`trail`] lists as `learned_from`, without its read of the sessions. None where there is no
+/// map `who` may read. Read at main's last state, as the trail is.
+pub(crate) async fn team_note_runs(
+    store: &Store,
+    scope: &Scope,
+    who: &Principal,
+) -> Result<Option<Vec<NoteRuns>>> {
+    let session = store.pin_lagging(scope, crate::MAIN).await?;
+    let Some(m) = read_map(&session, store, who, &Space::team()).await? else {
+        return Ok(None);
+    };
+    let bar = crate::sessions::evidence_bar(store, scope).await?;
+    let tallies = crate::sessions::evidence(store, scope).await?;
+    let mut runs: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (run, (c, s)) in &m.assign {
+        runs.entry(key(c, s)).or_default().push(run.clone());
+    }
+    Ok(Some(
+        runs.into_iter()
+            .filter(|(k, _)| m.notes.contains_key(k))
+            .map(|(k, runs)| NoteRuns {
+                ratified: team_ratified(
+                    m.ratified.contains_key(&k),
+                    m.unbacked(&k).is_some(),
+                    tallies.get(&k).is_some_and(|t| t.ratified(bar)),
+                ),
+                key: k,
+                runs,
+            })
+            .collect(),
+    ))
+}
+
 /// The runs and sessions of each kind a light trail of one note lists, newest first (what its page shows).
 const TRAIL_SHOWN: usize = 20;
 

@@ -266,7 +266,7 @@ function fromHash(hash: string): Focus | null {
 function tracesWhoseOf(hash: string, admin: boolean, agent: boolean): Whose {
   if (!admin) return "mine";
   const show = optionsOf(hash).get("show");
-  if (show === "mine" || show === "all" || show === "team") return show;
+  if (show === "mine" || show === "all" || show === "team" || show === "overview") return show;
   return agent ? "mine" : "all";
 }
 

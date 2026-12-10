@@ -6,6 +6,7 @@
 // - `all` and `team` (an org admin's): every person's sessions with every agent (`whose: "all"`), a person to pick
 //   (the link's `user`). Where the server doesn't list everyone's that way yet, the answer log's (`/admin {op:
 //   "activity"}`, Admin.tsx), as a plain list.
+// - `overview` (an org admin's): the whole team side by side, TeamOverview.tsx.
 import "./traces.css";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { ApiError, errorText } from "../transport";
@@ -15,6 +16,7 @@ import { ago, humanize, when } from "../memory/format";
 import { useChoice, useOption } from "../memory/hashOptions";
 import type { Listing, Selection } from "../memory/types";
 import { noteName } from "./Trace";
+import { TeamOverview } from "./TeamOverview";
 import { asked, plainQuestion, usePages, type Entry } from "./Admin";
 import {
   Insights,
@@ -37,12 +39,13 @@ import {
   useFill,
 } from "./listKit";
 
-/** Whose sessions: the reader's own, everyone's, or the team's person by person. */
-export type Whose = "mine" | "all" | "team";
+/** Whose sessions: the reader's own, everyone's, the team's person by person, or the team side by side. */
+export type Whose = "mine" | "all" | "team" | "overview";
 const WHOSE: [Whose, string][] = [
   ["all", "All"],
   ["mine", "Mine"],
   ["team", "Team"],
+  ["overview", "Overview"],
 ];
 
 /** A session as its row shows it. */
@@ -362,6 +365,7 @@ export function Traces({
   onWhose?: (whose: Whose) => void;
 }) {
   const mine = whose === "mine";
+  const overview = whose === "overview";
   // The agents the reader has sessions with: the folders under `sessions/` (the ended days aside).
   const scope = JSON.stringify([sel.org, sel.team, sel.branch]);
   const [agents, setAgents] = useState<{ key: string; names: string[] } | null>(null);
@@ -396,14 +400,14 @@ export function Traces({
     return () => clearTimeout(t);
   }, [typed]);
 
-  const own = useSessions(sel, mine || !!onWhose, !mine, mine ? "" : user, agent, days, q, arm, outcome, kind, started);
+  const own = useSessions(sel, !overview && (mine || !!onWhose), !mine, mine ? "" : user, agent, days, q, arm, outcome, kind, started);
   // The sessions a script started, left out of the list (a person's alone is the default).
   const scripted = !started ? (own.answer?.automated_sessions ?? 0) : 0;
   // Where the server says what each session used and cost (it sends its days), the page is a table.
   const table = !!own.answer?.by_day;
   const kinds = own.answer?.kinds ?? [];
   // Everyone's from the answer log: where the server lists only the reader's own (or this reader isn't an admin).
-  const older = !mine && (own.older || !onWhose);
+  const older = !mine && !overview && (own.older || !onWhose);
   const all = useEveryone(sel, older, days, mine ? "" : user);
   const src = older ? all : own;
 
@@ -458,7 +462,9 @@ export function Traces({
       ? "Your sessions with your agents, newest first, with the advice each was given."
       : whose === "all"
         ? "Everyone's sessions and runs, newest first, with the advice each was given."
-        : "The team's sessions and runs, person by person, with the advice each was given.";
+        : whose === "overview"
+          ? "The team side by side: who uses the agent, whose sessions taught advice that helped others, and what shipped."
+          : "The team's sessions and runs, person by person, with the advice each was given.";
   const people = mine ? [] : older ? all.people : (own.answer?.people ?? []);
   // Whose each session is, a column of its own: in everyone's list, no person picked.
   const who = whose !== "mine" && !user;
@@ -471,7 +477,33 @@ export function Traces({
           <p className="ap-muted">{lede}</p>
         </div>
       </header>
-      {mine && names && !names.length && !named ? (
+      {overview ? (
+        <>
+          <ListBar open={false}>
+            <SearchBox value={typed} onChange={setTyped} label="Search people" />
+            <SortFilter
+              narrowed={!!started || days !== 30}
+              onClear={() => {
+                setStarted(null);
+                setDays(30);
+              }}
+            >
+              {onWhose && (
+                <FilterSection title="Whose">
+                  <Seg label="Whose" items={WHOSE} on={whose} set={(w) => w !== whose && onWhose(w)} />
+                </FilterSection>
+              )}
+              <FilterSection title="Started by">
+                <Seg label="Started by" items={STARTED} on={started} set={(v) => setStarted(v || null)} />
+              </FilterSection>
+              <FilterSection title="Period">
+                <Seg label="Period" items={PERIODS} on={String(days)} set={(v) => setDays(Number(v) as Days)} />
+              </FilterSection>
+            </SortFilter>
+          </ListBar>
+          <TeamOverview sel={sel} days={days} started={started} q={typed} onUser={onUser} onTrace={onTrace} />
+        </>
+      ) : mine && names && !names.length && !named ? (
         <>
           {/* An admin's Whose stays, so everyone's sessions are a click away when their own are none. */}
           {onWhose && (

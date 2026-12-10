@@ -11809,6 +11809,7 @@ const LOCAL_ADMIN_OPS: &[&str] = &[
     "review_conversation",
     "advice_trail",
     "advice_traces",
+    "contributors",
     "branch_diff",
     "merge_branch",
     "clear_empty_sessions",
@@ -13103,6 +13104,39 @@ async fn directory_change(
                 crate::advice::trail(&store, &scope, who, req["key"].as_str(), light).await?
             }
         };
+        v["org"] = json!(org);
+        v["scope"] = json!(scope.to_string());
+        return Ok(v);
+    }
+    if req["op"] == "contributors" {
+        // Whose sessions taught the team's advice that helped other people (`crate::contributors`): it names who ran
+        // what, as the advice trail does, so the org's admins alone (and the operator), and only where the org shows
+        // people's activity.
+        let org = req["org"].as_str().unwrap_or_default();
+        crate::check_name("org", org).map_err(|e| Invalid(e.to_string()))?;
+        let dir = Directory::load(&store).await?;
+        if !superuser && !dir.is_admin(who.user(), via, org) {
+            return Err(Refused(format!(
+                "{} may not read org {org}'s contributors (only its admins may)",
+                who.user()
+            ))
+            .into());
+        }
+        if !dir.shows_activity(org) {
+            return Err(Refused(format!(
+                "org {org} keeps each person's activity to themselves (its activity setting is off)"
+            ))
+            .into());
+        }
+        // A team is isolated from the rest of its org, its admins included: only its own readers.
+        let scope = match req["team"].as_str().filter(|t| !t.is_empty()) {
+            Some(t) if superuser => Scope::team(org, t).map_err(|e| Invalid(e.to_string()))?,
+            Some(t) => dir
+                .resolve(who.user(), via, Some(org), Some(t))
+                .map_err(|e| Refused(format!("{e:#}")))?,
+            None => Scope::org(org).map_err(|e| Invalid(e.to_string()))?,
+        };
+        let mut v = crate::contributors::run(&store, &scope, who, &req).await?;
         v["org"] = json!(org);
         v["scope"] = json!(scope.to_string());
         return Ok(v);
