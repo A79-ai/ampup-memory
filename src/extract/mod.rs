@@ -457,6 +457,9 @@ enum Auth {
     /// A Google access token, fetched as needed: gcloud's application default credentials, or the
     /// metadata server on Cloud Run and GKE (`platform::google_token`).
     Google,
+    /// Signed with SigV4 for `bedrock` in this region, with the credentials AWS's default chain finds (an EKS
+    /// Pod Identity association, IRSA, an instance role): Bedrock with no API key (`crate::aws`).
+    Aws { region: String },
 }
 
 /// A model behind an API, and the prompt it is given.
@@ -872,17 +875,24 @@ impl Extractor {
                 cli_for = Some(cli);
                 (Api::Command, String::new(), model, Auth::Key(None))
             }
-            // Converse with a Bedrock API key (`AWS_BEARER_TOKEN_BEDROCK`), in `<prefix>_REGION` or
-            // `AWS_REGION`.
+            // Converse in `<prefix>_REGION` or `AWS_REGION`, with a Bedrock API key (`AWS_BEARER_TOKEN_BEDROCK`), or
+            // without one signed with SigV4 by the role AWS's default chain finds (a pod's, through EKS Pod
+            // Identity): no key in a customer's account.
             "bedrock" => {
                 let region = region
                     .or_else(|| var("AWS_REGION"))
                     .unwrap_or_else(|| "us-east-1".into());
+                let auth = match var("AWS_BEARER_TOKEN_BEDROCK") {
+                    Some(t) => Auth::Key(Some(t)),
+                    None => Auth::Aws {
+                        region: region.clone(),
+                    },
+                };
                 (
                     Api::Bedrock,
                     format!("https://bedrock-runtime.{region}.amazonaws.com"),
                     "us.anthropic.claude-haiku-4-5-20251001-v1:0",
-                    Auth::Key(var("AWS_BEARER_TOKEN_BEDROCK")),
+                    auth,
                 )
             }
             // Gemini on Vertex AI through its OpenAI-compatible endpoint, in `GCP_PROJECT`, with a Google
@@ -1065,6 +1075,7 @@ impl Extractor {
         let key = match &self.auth {
             Auth::Key(k) => k.clone(),
             Auth::Google => Some(google_token().await?),
+            Auth::Aws { .. } => None,
         };
         let (v, _) = self
             .send(&format!("{base}/chat/completions"), &body, key.as_deref())
@@ -1099,6 +1110,7 @@ impl Extractor {
         let key = match &self.auth {
             Auth::Key(k) => k.clone(),
             Auth::Google => Some(google_token().await?),
+            Auth::Aws { .. } => None,
         };
         let url = format!("{base}/chat/completions");
         let mut res = self
@@ -1428,7 +1440,12 @@ impl Extractor {
                     }
                     body["system"] = json!(parts);
                 }
-                (format!("{}/model/{}/converse", self.url, self.model), body)
+                // The model's id as a path segment: `:` escaped, as the AWS SDKs send it (and sign it).
+                let model = match self.auth {
+                    Auth::Aws { .. } => self.model.replace(':', "%3A"),
+                    _ => self.model.clone(),
+                };
+                (format!("{}/model/{model}/converse", self.url), body)
             }
             // The context size goes with every request, the same each time so the model is loaded once; and a
             // cap on the reply, so a small model that repeats itself stops.
@@ -1501,6 +1518,7 @@ impl Extractor {
             Auth::Key(k) => k.clone(),
             // A token-fetch failure is the API being unreachable for now, not the episode's fault.
             Auth::Google => Some(google_token().await?),
+            Auth::Aws { .. } => None,
         };
         let asked = std::time::Instant::now();
         let (v, raw) = if self.batch {
@@ -1687,11 +1705,31 @@ impl Extractor {
         }
     }
 
+    /// [`Extractor::post`]'s request, signed where the auth is [`Auth::Aws`]. Credentials that can't be had are the
+    /// API being unreachable for now, not the request's fault.
+    async fn signed(&self, req: reqwest::RequestBuilder) -> Result<reqwest::Request> {
+        #[allow(unused_mut)]
+        let mut req = req.build()?;
+        if let Auth::Aws { region } = &self.auth {
+            #[cfg(feature = "cloud")]
+            crate::aws::sign_request(&mut req, "bedrock", region).await?;
+            #[cfg(not(feature = "cloud"))]
+            anyhow::bail!(
+                "Bedrock in {region} without AWS_BEARER_TOKEN_BEDROCK signs with the role's credentials, which only \
+                 the cloud build does"
+            );
+        }
+        Ok(req)
+    }
+
     /// One synchronous call: the reply's JSON, and its body as the API sent it.
     async fn send(&self, url: &str, body: &Value, key: Option<&str>) -> Result<(Value, String)> {
-        let req = self.post(url, body, key);
+        let req = self.signed(self.post(url, body, key)).await?;
         let down = |e: reqwest::Error| anyhow::Error::new(e).context(format!("POST {url}"));
-        let res = match req.try_clone().expect("a string body clones").send().await {
+        let res = match HTTP
+            .execute(req.try_clone().expect("a string body clones"))
+            .await
+        {
             Ok(r) => r,
             // No connection, or no answer in time: the API is down, and the episodes wait for it.
             Err(e) if e.is_connect() || e.is_timeout() => return Err(down(e)),
@@ -1700,7 +1738,7 @@ impl Extractor {
             // stopping as if the API were down (one compile batch was reset every time it was sent).
             Err(_) => {
                 tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-                match req.send().await {
+                match HTTP.execute(req).await {
                     Ok(r) => r,
                     Err(e) if e.is_connect() || e.is_timeout() => return Err(down(e)),
                     Err(e) => {

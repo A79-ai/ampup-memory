@@ -70,7 +70,7 @@ Backends and their defaults:
 | `anthropic` | Anthropic Messages | `claude-haiku-5-5` (learning and compiling: `claude-opus-5-5`) | `ANTHROPIC_API_KEY` |
 | `gemini` | Google's OpenAI-compatible Gemini API | `gemini-3.8-flash` (learning and compiling: `gemini-pro-latest`) | `GEMINI_API_KEY`, else `GOOGLE_API_KEY` |
 | `claude`, `codex`, `command` | The CLI you are signed in to, run once a call with no tools ([models.md](models.md)) | `haiku` (learning: `opus`) for `claude`; the CLI's own for the rest | none |
-| `bedrock` | Amazon Bedrock Converse, in `AMPUP_MEMORY_EXTRACT_REGION` or `AWS_REGION` (`us-east-1`) | `us.anthropic.claude-haiku-4-5-20251001-v1:0` | `AWS_BEARER_TOKEN_BEDROCK` |
+| `bedrock` | Amazon Bedrock Converse, in `AMPUP_MEMORY_EXTRACT_REGION` or `AWS_REGION` (`us-east-1`) | `us.anthropic.claude-haiku-4-5-20251001-v1:0` | `AWS_BEARER_TOKEN_BEDROCK`, else SigV4 with the credentials AWS's default chain finds (the pod's role on EKS) |
 | `vertex` | Vertex AI's OpenAI-compatible endpoint in `GCP_PROJECT` | `google/gemini-2.5-flash` | Google application default credentials |
 | `cortex` | Snowflake Cortex on `SNOWFLAKE_ACCOUNT` | `claude-sonnet-4-5` | `SNOWFLAKE_PAT` |
 
