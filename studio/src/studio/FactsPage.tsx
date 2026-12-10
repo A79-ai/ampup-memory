@@ -53,6 +53,12 @@ const MORE = 300;
 /** The most entities read for one type: a page of the engine's largest, five times over. */
 const PER_TYPE = 5000;
 
+/** The folder `ls entities` files untyped entities under: those whose id names no type (`billing deploy`, not
+ *  `deal:42`), as goal-blind extraction names what it reads where no schema types it. It is no type. */
+const UNTYPED = "_";
+/** A type as the page names it: the untyped folder as "Untyped" (the Schema page's word), not as `_`. */
+const typeName = (t: string) => (t === UNTYPED ? "Untyped" : humanize(t));
+
 /** Every entity of a type the reader may read, page by page (the engine lists at most 1,000 at once). */
 async function entitiesOf(type: string, sel: Selection): Promise<Row[]> {
   const rows: Row[] = [];
@@ -231,7 +237,7 @@ export function FactsPage({
     return types
       .filter((t) => (!type || t.name === type) && (!q || of.has(t.name)))
       .sort((a, b) => {
-        if (sort === "name") return way * humanize(a.name).localeCompare(humanize(b.name));
+        if (sort === "name") return way * typeName(a.name).localeCompare(typeName(b.name));
         const of = (t: TypeRow) =>
           (sort === "facts" ? t.facts : t.newest) ?? (summed ? 0 : t.entities);
         return way * (of(b) - of(a)) || b.entities - a.entities || a.name.localeCompare(b.name);
@@ -265,7 +271,12 @@ export function FactsPage({
     }),
     [rows, types, summed],
   );
-  const top = [...types].sort((a, b) => b.entities - a.entities)[0];
+  // The types an id names: untyped entities aren't one (a memory no schema types holds only those).
+  const typed = types.filter((t) => t.name !== UNTYPED);
+  const untyped = typed.length < types.length;
+  const top = [...typed].sort((a, b) => b.entities - a.entities)[0];
+  // With no type to group by, the untyped entities are the list itself: no `Untyped` row to open them under.
+  const flat = typed.length === 0;
 
   // The entity the link names; none, the list alone.
   const picked = entity;
@@ -273,11 +284,11 @@ export function FactsPage({
   const split = useRef<HTMLDivElement>(null);
   useFill(split, !!cur && !cur.error && types.length > 0);
   // Which types are open: one opened or closed by hand stays so until the search or the type filter changes; the
-  // rest are open while searching, when one type is all the list holds, and for the entity picked.
+  // rest are open while searching, when one type is all the list holds, and for the entity picked; a flat list always.
   const [toggled, setToggled] = useState<Record<string, boolean>>({});
   useEffect(() => setToggled({}), [q, type]);
   const isOpen = (t: string) =>
-    toggled[t] ?? (!!q || groups.length === 1 || picked?.[1] === t);
+    flat || (toggled[t] ?? (!!q || groups.length === 1 || picked?.[1] === t));
   // The types whose entities the page needs now: those open (each type while searching), the one filtered to and the
   // picked entity's; every type from an engine that doesn't add up each type's facts (the tiles are added up from
   // the entities then).
@@ -288,12 +299,13 @@ export function FactsPage({
         .filter(
           (t) =>
             !summed ||
+            flat ||
             !!q ||
             t === type ||
             picked?.[1] === t ||
             (toggled[t] ?? groups.length === 1),
         ),
-    [types, summed, q, type, picked?.join("/"), toggled, groups.length],
+    [types, summed, flat, q, type, picked?.join("/"), toggled, groups.length],
   );
   useEffect(() => {
     if (!cur || cur.error) return;
@@ -351,22 +363,24 @@ export function FactsPage({
                 setType("");
               }}
             >
-              <FilterSection title="Type">
-                <Pick
-                  label="Type"
-                  items={[
-                    ["", "All types"],
-                    ...types.map(
-                      (t): [string, string] => [
-                        t.name,
-                        `${humanize(t.name)} (${t.entities.toLocaleString()})`,
-                      ],
-                    ),
-                  ]}
-                  on={type}
-                  set={setType}
-                />
-              </FilterSection>
+              {typed.length ? (
+                <FilterSection title="Type">
+                  <Pick
+                    label="Type"
+                    items={[
+                      ["", "All types"],
+                      ...types.map(
+                        (t): [string, string] => [
+                          t.name,
+                          `${typeName(t.name)} (${t.entities.toLocaleString()})`,
+                        ],
+                      ),
+                    ]}
+                    on={type}
+                    set={setType}
+                  />
+                </FilterSection>
+              ) : null}
             </SortFilter>
           </ListBar>
           <dl className="lv-tiles">
@@ -382,18 +396,22 @@ export function FactsPage({
               <dd>
                 {totals.entities.toLocaleString()}{" "}
                 <small>
-                  of {types.length.toLocaleString()}{" "}
-                  {types.length === 1 ? "type" : "types"}
+                  {typed.length
+                    ? `of ${typed.length.toLocaleString()} ${typed.length === 1 ? "type" : "types"}${
+                        untyped ? " and untyped" : ""
+                      }`
+                    : "untyped"}
                 </small>
               </dd>
             </div>
-            <div>
-              <dt>Most entities</dt>
-              <dd>
-                {top ? humanize(top.name) : "—"}{" "}
-                <small>{top ? top.entities.toLocaleString() : ""}</small>
-              </dd>
-            </div>
+            {top ? (
+              <div>
+                <dt>Most entities</dt>
+                <dd>
+                  {humanize(top.name)} <small>{top.entities.toLocaleString()}</small>
+                </dd>
+              </div>
+            ) : null}
             <div>
               <dt>New this week</dt>
               <dd>
@@ -418,40 +436,42 @@ export function FactsPage({
                     const id = `fp-type-${g.name}`;
                     return (
                       <li key={g.name} className="fp-group">
-                        <button
-                          className="lv-item fp-type"
-                          aria-expanded={open}
-                          aria-controls={id}
-                          onClick={() => setToggled((t) => ({ ...t, [g.name]: !open }))}
-                        >
-                          <span className="lv-item-top">
-                            <span className="lv-item-title">
-                              <span className={`fp-caret${open ? " open" : ""}`} aria-hidden>
-                                <Icon name="chevron" size={12} />
-                              </span>
-                              {humanize(g.name)}
-                              <span className="fp-type-count">
-                                {(q ? g.items.length : g.entities).toLocaleString()}
+                        {flat ? null : (
+                          <button
+                            className="lv-item fp-type"
+                            aria-expanded={open}
+                            aria-controls={id}
+                            onClick={() => setToggled((t) => ({ ...t, [g.name]: !open }))}
+                          >
+                            <span className="lv-item-top">
+                              <span className="lv-item-title">
+                                <span className={`fp-caret${open ? " open" : ""}`} aria-hidden>
+                                  <Icon name="chevron" size={12} />
+                                </span>
+                                {typeName(g.name)}
+                                <span className="fp-type-count">
+                                  {(q ? g.items.length : g.entities).toLocaleString()}
+                                </span>
                               </span>
                             </span>
-                          </span>
-                          <span className="lv-item-meta">
-                            <span className="lv-c lv-c-num ap-muted">
-                              {g.facts != null ? (
-                                <>
-                                  {g.facts.toLocaleString()}
-                                  <span className="lv-k"> {g.facts === 1 ? "fact" : "facts"}</span>
-                                </>
-                              ) : g.failed ? (
-                                "—"
-                              ) : (
-                                "…"
-                              )}
+                            <span className="lv-item-meta">
+                              <span className="lv-c lv-c-num ap-muted">
+                                {g.facts != null ? (
+                                  <>
+                                    {g.facts.toLocaleString()}
+                                    <span className="lv-k"> {g.facts === 1 ? "fact" : "facts"}</span>
+                                  </>
+                                ) : g.failed ? (
+                                  "—"
+                                ) : (
+                                  "…"
+                                )}
+                              </span>
                             </span>
-                          </span>
-                        </button>
+                          </button>
+                        )}
                         {open && (
-                          <ul className="fp-type-items" id={id}>
+                          <ul className={`fp-type-items${flat ? " fp-flat" : ""}`} id={id}>
                             {g.failed ? (
                               <li className="ap-small fp-type-note">
                                 <span className="ap-error">Couldn’t read these.</span>{" "}

@@ -79,3 +79,10 @@
 .fp-type-note {
   padding: 8px 12px 10px 34px;
 }
+/* No type to group by (only untyped entities): the entities are the list, with no type's name to sit under. */
+.fp-flat .lv-item-title {
+  padding-left: 0;
+}
+.fp-flat .fp-type-note {
+  padding-left: 12px;
+}
