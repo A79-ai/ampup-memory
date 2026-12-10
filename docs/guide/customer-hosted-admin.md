@@ -17,6 +17,9 @@ The examples use `https://memory.internal.example.com` for the engine and `acme`
   `AMPUP_MEMORY_LOGIN_PORT` for your people). Its ID token should carry `email`, `email_verified` and a groups claim.
   Okta adds groups when the app's groups claim filter is set; Entra ID when "groups" is added to the ID token's
   optional claims; Cognito puts them in `cognito:groups` (`--groups-claim cognito:groups` below).
+  Keycloak: the issuer is `https://<host>/realms/<realm>`; the redirect URI `http://127.0.0.1/*` takes any port; a
+  "Group membership" mapper with "Full group path" off adds `groups`; and sign-in asks for `offline_access`, so keep
+  it among the client's optional client scopes and keep the `offline_access` role in the realm's default roles.
 - No outbound internet is needed. Install `ampup-memory-client` from your own copy of the release
   (`AMPUP_MEMORY_INSTALL_FROM`, see `plugins/ampup-memory/bin/install.sh`) and set `AMPUP_MEMORY_CLIENT_UPDATE=off`
   so it never looks for updates (without it, a sign-in waits up to 2 s for GitHub before going on).

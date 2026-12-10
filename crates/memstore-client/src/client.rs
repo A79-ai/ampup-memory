@@ -641,7 +641,9 @@ pub async fn login(server: Option<&str>, opts: &LoginOptions) -> Result<Credenti
     if !opts.no_browser {
         open_browser(url.as_str());
     }
-    let code = tokio::task::spawn_blocking(move || wait_for_code(listener, &state)).await??;
+    // The browser's tab waits on `browser` until the code is exchanged, so it says "signed in" only once it is.
+    let (code, mut browser) =
+        tokio::task::spawn_blocking(move || wait_for_code(listener, &state)).await??;
 
     let mut form = vec![
         ("grant_type", "authorization_code".to_string()),
@@ -653,7 +655,26 @@ pub async fn login(server: Option<&str>, opts: &LoginOptions) -> Result<Credenti
     if let Some(s) = &client_secret {
         form.push(("client_secret", s.clone()));
     }
-    let tokens = token_request(&token_endpoint, &form).await?;
+    let tokens = token_request(&token_endpoint, &form).await;
+    answer_browser(
+        &mut browser,
+        if tokens.is_ok() {
+            "Signed in to AmpUp Memory. You can close this tab."
+        } else {
+            "Sign-in was refused: the terminal says why."
+        },
+    );
+    let tokens = tokens.map_err(|e| {
+        // Keycloak's words when the person or the app may not have a refresh token that outlives the browser's session.
+        if e.to_string().to_lowercase().contains("offline") {
+            e.context(
+                "the identity provider must let this app and person have offline tokens (in Keycloak: the \
+                 offline_access realm role, which the realm's default roles hold)",
+            )
+        } else {
+            e
+        }
+    })?;
     let mut creds = Credentials {
         issuer: issuer.clone(),
         token_endpoint,
@@ -845,8 +866,12 @@ fn open_browser(url: &str) {
     }
 }
 
-/// Wait (up to five minutes) for the provider to redirect the browser back with a code for `state`.
-fn wait_for_code(listener: std::net::TcpListener, state: &str) -> Result<String> {
+/// Wait (up to five minutes) for the provider to redirect the browser back with a code for `state`: the code,
+/// and the browser's connection, for [`answer_browser`] once the code has been exchanged. A refusal is answered here.
+fn wait_for_code(
+    listener: std::net::TcpListener,
+    state: &str,
+) -> Result<(String, std::net::TcpStream)> {
     listener.set_nonblocking(false)?;
     let deadline = std::time::Instant::now() + Duration::from_secs(300);
     loop {
@@ -868,28 +893,43 @@ fn wait_for_code(listener: std::net::TcpListener, state: &str) -> Result<String>
             continue;
         }
         let q: BTreeMap<String, String> = url.query_pairs().into_owned().collect();
-        let (ok, msg) = match (q.get("code"), q.get("state"), q.get("error")) {
-            (_, _, Some(e)) => (
-                Err(anyhow::anyhow!("sign-in refused: {e}")),
-                "Sign-in was refused.",
-            ),
-            (Some(c), Some(s), None) if s == state => (
-                Ok(c.clone()),
-                "Signed in to AmpUp Memory. You can close this tab.",
-            ),
+        let refused = match (q.get("code"), q.get("state"), q.get("error")) {
+            (_, _, Some(e)) => {
+                // The provider's reason goes to the terminal only: the page doesn't show what the URL says.
+                let mut why = format!("sign-in refused: {e}");
+                if let Some(d) = q.get("error_description") {
+                    why.push_str(&format!(" ({d})"));
+                }
+                if e == "invalid_scope" {
+                    why.push_str(
+                        ": the identity provider's app for AmpUp Memory must allow the scopes openid, email and \
+                         offline_access (in Keycloak, offline_access is one of the client's optional client scopes)",
+                    );
+                }
+                (
+                    anyhow::anyhow!(why),
+                    "Sign-in was refused: the terminal says why.",
+                )
+            }
+            (Some(c), Some(s), None) if s == state => return Ok((c.clone(), conn)),
             _ => (
-                Err(anyhow::anyhow!("sign-in answer doesn't match this request")),
+                anyhow::anyhow!("sign-in answer doesn't match this request"),
                 "That sign-in answer wasn't for this request.",
             ),
         };
-        let page = format!("<html><body><p>{msg}</p></body></html>");
-        let _ = write!(
-            conn,
-            "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{page}",
-            page.len()
-        );
-        return ok;
+        answer_browser(&mut conn, refused.1);
+        return Err(refused.0);
     }
+}
+
+/// The page the browser's tab shows at the end of a sign-in.
+fn answer_browser(conn: &mut std::net::TcpStream, msg: &str) {
+    let page = format!("<html><body><p>{msg}</p></body></html>");
+    let _ = write!(
+        conn,
+        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{page}",
+        page.len()
+    );
 }
 
 /// A request to the context's server as the signed-in user, selecting the context's org and team.
