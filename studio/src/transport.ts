@@ -103,8 +103,16 @@ export interface Capabilities {
   learn?: boolean;
   /** A connected repository's skills, graded and reviewed (`skills`): Repo skills. */
   repoSkills?: boolean;
-  /** The reader's own About you (`about`, memstore's `/about`): About you. */
-  about?: boolean;
+  /**
+   * The reader's own About you (`about`, memstore's `/about`): About you. `"probe"`: where `/me` says the org has it
+   * (a server before About you says nothing, and the page is hidden there).
+   */
+  about?: Capability;
+  /**
+   * The org's and its teams' context (`browse` `context`): Context. Unset: shown. `"probe"`: where `/me` says the org
+   * has it (a server before the context says nothing, and the page is hidden there).
+   */
+  context?: Capability;
   /**
    * What apps paired to a local memory wrote, waiting for approval: Waiting, through `admin`'s `held_list`,
    * `held_approve` and `held_reject`. A local server's own caller's alone, on its local port; a console has none.
@@ -312,6 +320,10 @@ export type Resolved = {
   held: boolean;
   /** May change the memory: false for a viewer of the org. */
   write: boolean;
+  /** About you: given, or `/me` says the org has it. */
+  about: boolean;
+  /** Context: unless given as false, or probed and `/me` doesn't say the org has it. */
+  context: boolean;
 };
 
 /**
@@ -329,6 +341,8 @@ interface MeCapabilities {
       review?: boolean;
       lessons?: boolean;
       advice_everyone?: boolean;
+      about?: boolean;
+      context?: boolean;
     }
   >;
 }
@@ -348,6 +362,9 @@ async function told(
       can?: Record<keyof typeof PROBES, boolean>;
       write: boolean;
       everyone: boolean;
+      /** The pages `/me` says the org has; none where it doesn't say. */
+      about: boolean;
+      context: boolean;
     }
   | undefined
 > {
@@ -364,9 +381,11 @@ async function told(
   const write = inOrg(me?.memberships)?.role !== "viewer";
   const c = inOrg(me?.capabilities);
   if (!me?.capabilities || typeof me.capabilities !== "object")
-    return { write, everyone: false };
+    return { write, everyone: false, about: false, context: false };
   return {
     everyone: c?.advice_everyone === true,
+    about: c?.about === true,
+    context: c?.context === true,
     can: {
       admin: c?.admin === true && c.activity !== false,
       review: c?.review === true,
@@ -385,7 +404,10 @@ export async function probe(t: Transport, sel: Selection): Promise<Resolved> {
   const keys = Object.keys(PROBES) as (keyof typeof PROBES)[];
   const write = caps.write ?? "probe";
   const said =
-    write === "probe" || keys.some((k) => caps[k] === "probe")
+    write === "probe" ||
+    keys.some((k) => caps[k] === "probe") ||
+    caps.about === "probe" ||
+    caps.context === "probe"
       ? await told(t, sel)
       : undefined;
   const one = async (k: keyof typeof PROBES): Promise<boolean> => {
@@ -423,6 +445,9 @@ export async function probe(t: Transport, sel: Selection): Promise<Resolved> {
     repoSkills: caps.repoSkills ?? false,
     held: mayHold,
     write: write === "probe" ? (said?.write ?? true) : write,
+    about: caps.about === "probe" ? (said?.about ?? false) : caps.about === true,
+    context:
+      caps.context === "probe" ? (said?.context ?? false) : caps.context !== false,
   };
 }
 
@@ -440,6 +465,8 @@ export function given(t: Transport): Resolved {
     repoSkills: c.repoSkills ?? false,
     held: c.held === true,
     write: c.write !== false,
+    about: c.about === true,
+    context: c.context === undefined || c.context === true,
   };
 }
 
