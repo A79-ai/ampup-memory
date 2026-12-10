@@ -237,6 +237,17 @@ fn handed(used: &str) -> Option<&str> {
     used.strip_prefix(crate::advice::SKILL)
 }
 
+/// The compiled skills advice handed session `s` in full (`skill:<slug>` among its skills), each once, in the order
+/// handed: served to it as a note is, at any step, but kept apart from its `served`, which the judge reads as notes.
+/// What counts what a session was served counts these beside its notes. None in the holdout arm, which is handed
+/// nothing of the team's.
+pub fn handed_in(s: &crate::qa_log::SessionPart) -> impl Iterator<Item = &str> {
+    s.skills
+        .iter()
+        .map(String::as_str)
+        .filter(|u| handed(u).is_some())
+}
+
 /// A use as a session's row keeps it: the skill's name, and the repository the session ran in when it names one
 /// (`name@owner/repo`), so two repositories' skills of the same name are each graded by their own sessions.
 pub fn use_in_repo(name: &str, repo: Option<&str>) -> String {

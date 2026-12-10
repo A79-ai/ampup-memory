@@ -321,6 +321,8 @@ interface AdviceUsage {
     held?: boolean;
     mine?: boolean;
     owner?: string | null;
+    /** A compiled skill advice handed in full, with no note of its own: never ratified, so none waits. */
+    skill?: boolean;
   }[];
 }
 
@@ -570,7 +572,7 @@ export function Home({
     return {
       times: used.reduce((n, a) => n + a.used, 0),
       notes: used.length,
-      waiting: advice.advice.filter((a) => !a.mine && a.used > 0 && !a.ratified && !a.held).length,
+      waiting: advice.advice.filter((a) => !a.mine && !a.skill && a.used > 0 && !a.ratified && !a.held).length,
     };
   }, [one, advice]);
 
@@ -814,9 +816,11 @@ export function Home({
                       a={a}
                       max={used[0]?.used ?? 1}
                       href={
-                        can.lessons && !a.mine
-                          ? href({ kind: "learned", lesson: a.key })
-                          : href({ kind: "advice" })
+                        a.skill
+                          ? skillsAt
+                          : can.lessons && !a.mine
+                            ? href({ kind: "learned", lesson: a.key })
+                            : href({ kind: "advice" })
                       }
                     />
                   ))}
@@ -1360,7 +1364,9 @@ function MostRow({ a, max, href }: { a: AdviceUsage["advice"][number]; max: numb
     <li>
       <a className="hm-most-row" href={href}>
         <span className="hm-most-name">
-          <span className={`hm-tag ${a.mine ? "hm-tag-mine" : ""}`}>{a.mine ? "Yours" : "Advice"}</span>
+          <span className={`hm-tag ${a.mine ? "hm-tag-mine" : ""}`}>
+            {a.mine ? "Yours" : a.skill ? "Skill" : "Advice"}
+          </span>
           <span className="hm-most-title">{name}</span>
         </span>
         <span className="hm-most-use">

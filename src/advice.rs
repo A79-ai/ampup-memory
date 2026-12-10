@@ -2863,7 +2863,8 @@ pub const EVERYONE: &str = "*";
 /// each with its `owner`; with [`EVERYONE`], every person's own notes the scope holds do, each with its `owner` (the
 /// operator's view, for support; the caller checks that too), and a `note` names each person's own note by that key.
 /// Counts are the scope's for everyone; no one else's session, question or name is in them. Programs'
-/// sessions ([`crate::sessions::automated`]) are left out.
+/// sessions ([`crate::sessions::automated`]) are left out. Beside the notes, the compiled skills advice handed
+/// sessions with no note of their own, each marked `skill` ([`skills_used`]).
 pub async fn usage(
     store: &Store,
     scope: &Scope,
@@ -3013,6 +3014,9 @@ pub async fn usage(
             }
         }
     }
+    if note.is_none_or(|n| n.starts_with(SKILL)) {
+        out.extend(skills_used(&session, store, who, every, &log, note).await?);
+    }
     // Two people's own notes may share a key (`mine:<situation>`): their owners tell them apart.
     out.sort_by(|a, b| {
         b["used"]
@@ -3026,6 +3030,79 @@ pub async fn usage(
         v["everyone"] = json!(true);
     }
     Ok(v)
+}
+
+/// [`usage`]'s rows for the compiled skills advice handed sessions in `log` in full, with no note of their own
+/// (`skill:<slug>`, [`crate::skill_review::handed_in`]), counted as a note's are: each used in a session, marked
+/// `skill`. Only the skills `who` may read now, so none is named to a reader its sources aren't, nor once it is
+/// gone; only those used (or `note`, the one asked for). Never ratified, as a skill isn't: none waits for it.
+async fn skills_used(
+    session: &Session,
+    store: &Store,
+    who: &Principal,
+    every: bool,
+    log: &[Arc<crate::qa_log::Logged>],
+    note: Option<&str>,
+) -> Result<Vec<Value>> {
+    let mut by: BTreeMap<&str, Vec<&crate::qa_log::Logged>> = BTreeMap::new();
+    for l in log {
+        if let Some(s) = l.session.as_ref() {
+            for k in crate::skill_review::handed_in(s) {
+                by.entry(k).or_default().push(l);
+            }
+        }
+    }
+    if by.is_empty() && note.is_none() {
+        return Ok(vec![]);
+    }
+    let origin = Some(crate::skill_review::Origin::Compiled);
+    let mut out = vec![];
+    for sk in crate::skill_review::listed(session, store, who, origin, false).await? {
+        let k = format!("{SKILL}{}", sk.name);
+        let ls = by.get(k.as_str()).map(Vec::as_slice).unwrap_or_default();
+        if note.is_some_and(|n| n != k) || (ls.is_empty() && note.is_none()) {
+            continue;
+        }
+        let (mut ok, mut bad, mut last, mut listed) = (0usize, 0usize, None::<i64>, 0usize);
+        let mut people: BTreeSet<&str> = BTreeSet::new();
+        let mut sessions = vec![];
+        for l in ls {
+            let (went, by) = session_outcome(l);
+            people.insert(&l.asker);
+            match went {
+                Some(true) => ok += 1,
+                Some(false) => bad += 1,
+                None => {}
+            }
+            // When others last used it, and which sessions, are theirs: a member hears only of their own.
+            if every || l.asker == who.user() {
+                last = last.max(Some(l.asked_at));
+                if listed < USAGE_SESSIONS {
+                    listed += 1;
+                    if note.is_some() {
+                        let mut e = json!({"id": l.answer_id, "question": l.question,
+                                           "at": l.asked_at, "went_well": went, "by": by});
+                        if every {
+                            e["user"] = json!(l.asker);
+                        }
+                        sessions.push(e);
+                    }
+                }
+            }
+        }
+        sessions.sort_by_key(|e| std::cmp::Reverse(e["at"].as_i64()));
+        let used = ls.len();
+        let mut v = json!({"key": k, "skill": true, "situation": sk.title.as_deref().unwrap_or(&sk.name),
+            "when": sk.description, "note_id": sk.episode_id, "learned_at": sk.at, "used": used, "recalled": 0,
+            "people": people.len(), "went_well": ok, "went_wrong": bad, "no_outcome": used - ok - bad,
+            "last_used_at": last, "ratified": false, "untested": false, "approved": false,
+            "sessions_count": listed});
+        if note.is_some() {
+            v["sessions"] = json!(sessions);
+        }
+        out.push(v);
+    }
+    Ok(out)
 }
 
 /// Every person whose own advice space (`advice-mine/<hash>/`, [`Space::mine`]) `session` holds a map in that `who`

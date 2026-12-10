@@ -111,6 +111,8 @@ pub(crate) fn view(
         p.episodes.extend(l.episodes.iter().cloned());
         if let Some(s) = &l.session {
             p.advice.extend(s.served.iter().cloned());
+            p.advice
+                .extend(crate::skill_review::handed_in(s).map(String::from));
         }
         p.last = p.last.max(l.updated_at.max(l.asked_at));
     }
@@ -314,8 +316,8 @@ fn gap(l: &Logged) -> Option<&'static str> {
 #[derive(Default)]
 struct Tally {
     sessions: usize,
-    /// Sessions served at least one note (their `served`, kept since sessions began), or handed one of the person's
-    /// own notes' learned preferences.
+    /// Sessions served at least one note (their `served`, kept since sessions began) or compiled skill
+    /// ([`crate::skill_review::handed_in`]), or handed one of the person's own notes' learned preferences.
     sessions_served: usize,
     /// Sessions in the holdout arm that had advice withheld.
     sessions_withheld: usize,
@@ -328,9 +330,12 @@ impl Tally {
     fn session(&mut self, l: &Logged) {
         let Some(s) = &l.session else { return };
         self.sessions += 1;
-        // A session handed only a note's learned preferences was served it too.
-        self.sessions_served +=
-            usize::from(!s.served.is_empty() || !crate::advice_lookups::recalled(s).is_empty());
+        // A session handed only a note's learned preferences, or only a compiled skill, was served it too.
+        self.sessions_served += usize::from(
+            !s.served.is_empty()
+                || crate::skill_review::handed_in(s).next().is_some()
+                || !crate::advice_lookups::recalled(s).is_empty(),
+        );
         self.sessions_withheld += usize::from(!s.withheld.is_empty());
     }
 
@@ -383,7 +388,14 @@ fn serving<'a>(entries: impl Iterator<Item = &'a Logged>, since: i64) -> Value {
         people.entry(l.asker.clone()).or_default().session(l);
         harnesses.entry(harness.clone()).or_default().session(l);
         let handed = crate::advice_lookups::recalled(s);
-        for k in s.served.iter().map(String::as_str).chain(handed) {
+        let skills = crate::skill_review::handed_in(s);
+        for k in s
+            .served
+            .iter()
+            .map(String::as_str)
+            .chain(handed)
+            .chain(skills)
+        {
             top_served
                 .entry(k.to_string())
                 .or_default()

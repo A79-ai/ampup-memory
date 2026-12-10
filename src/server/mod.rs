@@ -20782,7 +20782,20 @@ async fn end_session(
         let t = args["transcript"].as_str().unwrap_or_default();
         crate::sessions::keep_later(store, scope, &l, &signed, t, true);
     }
-    let served = l.session.map(|s| s.served).unwrap_or_default();
+    // The notes it was served, then the compiled skills advice handed it in full, at whichever step.
+    let mut served: Vec<&str> = vec![];
+    if let Some(s) = &l.session {
+        for k in s
+            .served
+            .iter()
+            .map(String::as_str)
+            .chain(crate::skill_review::handed_in(s))
+        {
+            if !served.contains(&k) {
+                served.push(k);
+            }
+        }
+    }
     Ok(json!({"session_id": id, "ended": true, "served": served}))
 }
 
