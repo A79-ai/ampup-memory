@@ -256,6 +256,15 @@
   color: var(--ink);
 }
 
+/* An org admin's tabs, Sessions and Overview: Advice's tabs (.lv-tab), under the heading and in line with it. */
+.trc-views {
+  display: flex;
+  gap: 26px;
+  margin: 12px 24px 0;
+  border-bottom: 1px solid var(--line);
+  overflow-x: auto;
+}
+
 /* Traces' Overview (TeamOverview.tsx): the tiles, then a section per table, each under its heading. */
 .tov-sec {
   padding: 4px 24px 22px;

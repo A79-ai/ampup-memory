@@ -328,11 +328,6 @@ export function TeamOverview({
     ],
     ["PRs merged", merged.toLocaleString(), "PRs from agent sessions"],
     [
-      "Spend per merged PR",
-      merged && t.cost_usd != null ? money(t.cost_usd / merged) : "—",
-      merged ? "all spend ÷ merged PRs" : "no PR merged yet",
-    ],
-    [
       "Sessions helped",
       contrib.data ? contrib.data.helped_sessions.toLocaleString() : "—",
       contrib.error ? "couldn't be read" : "by a teammate's advice",
