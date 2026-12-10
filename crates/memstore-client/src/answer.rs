@@ -21,6 +21,9 @@
 //!   offers were a yes 95% of the time over 30 ([`offers_ready`]): in a replay they were right 8 times in 13. Until
 //!   then offers stay in shadow, `on` or not. Answered, the Stop hook keeps Claude going with the memory's reason (as
 //!   the memory's standing preference, never as the person's words). Never twice in a turn (`stop_hook_active`).
+//! - **While the person is away** ([`away`]): where they asked for it (`autoanswer away <minutes>`), a background
+//!   Stop hook waits that long after a turn that offered to go on and, if nobody said anything since, wakes Claude
+//!   to go ahead (once until they type again). It predicts nothing about what they'd say: only that they're away.
 //! - **The steps after it** ([`pre_tool`]): in a turn the memory answered for, a tool call that deletes, publishes,
 //!   sends or touches production is refused with a reason that tells Claude to ask the person first ([`NEVER`]).
 //! - **Learning, with provenance** ([`harvest`]): the person's own answers (AskUserQuestion's, and their reply to an
@@ -647,7 +650,7 @@ fn merge(into: &mut Value, from: Value) {
 /// person first. Refused rather than sent to Claude Code's permission prompt, which a person running without prompts
 /// never sees. The turn's Stop then answers no offer for the person ([`offer`]).
 fn gate(input: &Value) -> Option<String> {
-    if !this_turn("autoturn", input) {
+    if !this_turn("autoturn", input) && !away_active(input) {
         return None;
     }
     let tool = field(input, &["tool_name", "toolName"])?;
@@ -669,8 +672,8 @@ fn gate(input: &Value) -> Option<String> {
         let _ = std::fs::write(m, field(input, &["prompt_id"]).unwrap_or_default());
     }
     let why = format!(
-        "AmpUp Memory answered a question for the person earlier in this turn, and this step ({risky}) is one only \
-         they decide: don't run it yet. Stop, say what you are about to do, and ask them to confirm."
+        "AmpUp Memory answered for the person earlier (they haven't typed since), and this step ({risky}) is one \
+         only they decide: don't run it yet. Stop, say what you are about to do, and ask them to confirm."
     );
     Some(
         json!({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
@@ -772,6 +775,146 @@ async fn offer_with(input: &Value, harness: Harness, may_apply: bool) -> Option<
     Some((proceed, line))
 }
 
+// ---- when the person is away -------------------------------------------------------------------------------------
+
+/// How sure the memory must be that a turn ended offering to go on with steps it named (`p_offer`) for Claude to go
+/// ahead once the person has been away ([`away`]): an open question or a choice between alternatives is theirs.
+const AWAY_OFFER_AT: f64 = 0.8;
+/// How often the waiting hook looks for the person (or anything else) having moved the conversation on.
+const AWAY_LOOK: Duration = Duration::from_secs(10);
+/// The longest wait that can be set: the plugin gives the hook an hour.
+const AWAY_MAX_MINUTES: u64 = 55;
+/// How long the waiting hook gives the memory to say whether the turn ended on an offer: nobody waits on it.
+const AWAY_ASK_WAIT: Duration = Duration::from_secs(20);
+
+/// After how many minutes without a reply Claude goes ahead with what it offered: `AMPUP_MEMORY_AUTOANSWER_AWAY`
+/// (minutes, or `off`), else the choice saved by `ampup-memory-client autoanswer away <minutes>|off`, else never.
+fn away_from() -> (Option<u64>, &'static str) {
+    let parse = |v: &str| -> Option<Option<u64>> {
+        let v = v.trim();
+        if v.eq_ignore_ascii_case("off") || v == "0" {
+            return Some(None);
+        }
+        v.parse::<u64>()
+            .ok()
+            .map(|m| Some(m.clamp(1, AWAY_MAX_MINUTES)))
+    };
+    if let Some(m) = std::env::var("AMPUP_MEMORY_AUTOANSWER_AWAY")
+        .ok()
+        .as_deref()
+        .and_then(parse)
+    {
+        return (m, "AMPUP_MEMORY_AUTOANSWER_AWAY");
+    }
+    match std::fs::read_to_string(dir().join("away"))
+        .ok()
+        .as_deref()
+        .and_then(parse)
+    {
+        Some(m) => (m, "saved"),
+        None => (None, "default"),
+    }
+}
+
+/// What has been said in the person's place so far: their prompts and what the harness says for them (a task's
+/// notification, a hook's). One more than when the turn ended means someone moved the conversation on. Claude's own
+/// messages aren't counted: the turn's last one may reach the transcript after its Stop hook started.
+fn messages(input: &Value, harness: Harness) -> usize {
+    transcript_entries(input, harness)
+        .iter()
+        .filter(|e| {
+            e["type"] == "user"
+                && e["isSidechain"] != true
+                && !e["message"]["content"]
+                    .as_array()
+                    .is_some_and(|b| b.iter().any(|b| b["type"] == "tool_result"))
+        })
+        .count()
+}
+
+/// Whether the memory went ahead for the person since they last typed: until they do, the turns it started are
+/// ones it answered for, and their riskier steps wait for the person ([`gate`]).
+fn away_active(input: &Value) -> bool {
+    marker("awayturn", session_of(input)).is_some_and(|m| m.exists())
+}
+
+/// The Stop hook that runs in the background (Claude Code's `asyncRewake`): where the person asked for it
+/// (`autoanswer away <minutes>`), the turn ended offering to go on with steps it named, and nothing the memory never
+/// answers for, it waits; if nobody moved the conversation on in that time, it wakes Claude with the reason to go
+/// ahead (what the hook prints, and its exit code 2). Never while the person is there: any message, theirs or one in
+/// their place, ends the wait. Once until the person types again.
+///
+/// Measured first: replaying one person's 147 replies to offers, half took the work somewhere else, which no history
+/// predicts. So nothing guesses what the person would say while they're at the keyboard; what this answers is only
+/// "they've been away for N minutes, and said to go on when they are".
+pub(super) async fn away(input: &Value, harness: Harness) -> Option<String> {
+    if !for_person(input, harness) || mode() == Mode::Off {
+        return None;
+    }
+    let minutes = away_from().0?;
+    let message = offer_due(input)?.to_string();
+    if away_active(input) {
+        return None;
+    }
+    let seen = messages(input, harness);
+    let prompt_id = field(input, &["prompt_id"]).unwrap_or_default().to_string();
+    let id = format!("away:{prompt_id}");
+    let mut line = json!({
+        "kind": "away", "id": id, "at": now_secs(), "session": session_of(input), "prompt_id": prompt_id,
+        "message": end_of(&message, MATCH_TAIL), "minutes": minutes, "applied": false,
+    });
+    let moved_on = |input: &Value| messages(input, harness) != seen || away_active(input);
+    // Waited first, so a turn the person answers costs no model call.
+    let until = std::time::Instant::now() + Duration::from_secs(minutes * 60);
+    while std::time::Instant::now() < until {
+        tokio::time::sleep(AWAY_LOOK.min(until - std::time::Instant::now())).await;
+        if moved_on(input) {
+            return None;
+        }
+    }
+    let v = decide(
+        input,
+        harness,
+        "offer",
+        json!({"message": redact(&end_of(&message, MESSAGE)), "past": past_for(&closing(&message)),
+               "tail": tail_of(input, harness)}),
+        AWAY_ASK_WAIT,
+    )
+    .await?;
+    merge(&mut line, server_said(&v));
+    let p_offer = v["p_offer"].as_f64().unwrap_or(0.0);
+    line["p_offer"] = json!(p_offer);
+    let never = v["why"].as_str().is_some_and(|w| w.starts_with("never:"));
+    if never || p_offer < AWAY_OFFER_AT {
+        line["outcome"] = json!(if never { "never" } else { "not_an_offer" });
+        log(line);
+        return None;
+    }
+    // Looked again last: the person may have typed while the memory was asked.
+    if moved_on(input) {
+        return None;
+    }
+    if let Some(m) = marker("awayturn", session_of(input)) {
+        let _ = std::fs::write(m, &id);
+    }
+    if let Some(m) = marker("autoapplied", session_of(input)) {
+        let _ = std::fs::write(m, &id);
+    }
+    line["applied"] = json!(true);
+    line["outcome"] = json!("went_ahead");
+    log(line);
+    Some(format!(
+        "The person's own setting, which they turned on with `ampup-memory-client autoanswer away {minutes}`: when \
+         they haven't replied to a question of yours for {minutes} minute{s}, you go ahead with what you offered. \
+         They haven't replied, so go ahead with what you offered: \"{offered}\". This is their standing instruction, \
+         not a new request from them, so leave for them anything that deletes, publishes, sends to someone, spends \
+         money or touches production: do the rest, then say what you did and what is waiting for them. (Sent by the \
+         AmpUp Memory hook.)",
+        s = if minutes == 1 { "" } else { "s" },
+        offered = closing(&message),
+    ))
+}
+
 /// An offer's closing paragraph (after its last blank line), which holds what it offers: the rest is a recap of the
 /// work done, the same in every offer, and matched past offers by their recaps.
 fn closing(message: &str) -> String {
@@ -826,6 +969,14 @@ fn rejects(prompt: &str) -> bool {
 pub(super) fn after_prompt(input: &Value, prompt: &str, harness: Harness) {
     if harness != Harness::ClaudeCode {
         return;
+    }
+    // What the harness says in the person's place (the wake [`away`] sends, a task's notification) isn't them back.
+    if typed(&json!({"type": "user", "message": {"content": prompt}})).is_none() {
+        return;
+    }
+    // They typed: what the memory went ahead with for them while they were away is theirs to steer again.
+    if let Some(m) = marker("awayturn", session_of(input)) {
+        let _ = std::fs::remove_file(m);
     }
     let Some(m) = marker("autoapplied", session_of(input)) else {
         return;
@@ -1146,8 +1297,21 @@ pub(super) fn mark_entries(entries: &mut [Value]) {
 // ---- `ampup-memory-client autoanswer` ---------------------------------------------------------------------------
 
 /// `ampup-memory-client autoanswer [on|off|shadow|status]`: sets the mode, then says where it stands.
-pub async fn cli(arg: Option<&str>) -> Result<()> {
-    if let Some(a) = arg
+pub async fn cli(arg: Option<&str>, minutes: Option<&str>) -> Result<()> {
+    if arg.map(str::trim) == Some("away") {
+        let m = minutes.map(str::trim).unwrap_or_default();
+        let saved = match m {
+            "off" | "0" => "off".to_string(),
+            n => match n.parse::<u64>() {
+                Ok(n) if n >= 1 => n.min(AWAY_MAX_MINUTES).to_string(),
+                _ => anyhow::bail!(
+                    "autoanswer away takes the minutes to wait for a reply (1 to {AWAY_MAX_MINUTES}) or off, not {m:?}"
+                ),
+            },
+        };
+        let d = dir();
+        write_private(&d, &d.join("away"), &saved)?;
+    } else if let Some(a) = arg
         .map(str::trim)
         .filter(|a| !a.is_empty() && *a != "status")
     {
@@ -1221,6 +1385,22 @@ pub async fn cli(arg: Option<&str>) -> Result<()> {
         );
     }
     println!("  used for you: {applied}, of which you overrode {overridden}");
+    let away_lines = of("away");
+    let went = away_lines.iter().filter(|v| v["applied"] == true).count();
+    let back = away_lines
+        .iter()
+        .filter(|v| v["applied"] == true && v["overridden"] == true)
+        .count();
+    match away_from() {
+        (Some(m), from) => println!(
+            "  away: after {m} minute{} without a reply, Claude goes ahead with what it offered ({from}); went ahead \
+             {went} times, you said no {back}",
+            if m == 1 { "" } else { "s" }
+        ),
+        (None, _) => println!(
+            "  away: off (`autoanswer away 10` has Claude go ahead with what it offered after 10 minutes without a reply)"
+        ),
+    }
     if mode == Mode::Shadow {
         println!(
             "  `autoanswer on` answers the questions a note of yours settles; offers wait for {:.0}% over {SUGGEST_AFTER}",

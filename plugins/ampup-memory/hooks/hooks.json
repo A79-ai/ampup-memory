@@ -13,7 +13,8 @@
       { "hooks": [ { "type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}/bin/ampup-memory-client\" hook post-tool", "timeout": 8 } ] }
     ],
     "Stop": [
-      { "hooks": [ { "type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}/bin/ampup-memory-client\" hook stop", "timeout": 15 } ] }
+      { "hooks": [ { "type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}/bin/ampup-memory-client\" hook stop", "timeout": 15 } ] },
+      { "hooks": [ { "type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}/bin/ampup-memory-client\" hook stop-away", "asyncRewake": true, "timeout": 3600 } ] }
     ],
     "PreCompact": [
       { "hooks": [ { "type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}/bin/ampup-memory-client\" hook session-end", "timeout": 15 } ] }
