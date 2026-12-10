@@ -19,7 +19,7 @@ use iceberg_storage_opendal::{OpenDalResolvingStorageFactory, OpenDalStorageFact
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Semaphore, SemaphorePermit};
 
-/// Build the catalog named by `AMPUP_MEMORY_PLATFORM` (gcp | snowflake | databricks | rest | local).
+/// Build the catalog named by `AMPUP_MEMORY_PLATFORM` (gcp | aws | snowflake | databricks | rest | local).
 const SPCS_TOKEN: &str = "/snowflake/session/token";
 
 /// `SNOWFLAKE_PAT`, or the file `SNOWFLAKE_PAT_FILE` names (SPCS mounts secret references as files).
@@ -214,6 +214,9 @@ async fn open_from_env() -> Result<(Arc<dyn Catalog>, Option<std::time::Duration
         held.insert(warehouse, c.clone());
         return Ok((c, None));
     }
+    if platform == "aws" {
+        return Ok((aws().await?, None));
+    }
     let mut lasts = None;
     let props = match platform.as_str() {
         "gcp" => {
@@ -313,6 +316,8 @@ pub fn cloud_build_needed(location: &str) -> Result<()> {
 /// `s3.endpoint`), named `name`. Storage is resolved per table location (gs://, s3://, abfss://, file://),
 /// with a cap on the requests in flight ([`STORAGE_REQUESTS`]).
 pub async fn rest(name: &str, props: HashMap<String, String>) -> Result<Arc<dyn Catalog>> {
+    // S3 requests are signed by reqsign, which takes its crypto from the process.
+    crate::install_crypto();
     if let Some(w) = props.get("warehouse") {
         cloud_build_needed(w)?;
     }
@@ -323,6 +328,64 @@ pub async fn rest(name: &str, props: HashMap<String, String>) -> Result<Arc<dyn 
         .load(name, props)
         .await?;
     Ok(Arc::new(catalog))
+}
+
+/// AWS: an Iceberg catalog in Glue over an S3 bucket, both reached with the credentials AWS's default chain finds
+/// (an EKS Pod Identity association, IRSA, an instance profile, or keys in the environment): no key is configured
+/// here. Settings: `S3_BUCKET` (or a full `AMPUP_MEMORY_WAREHOUSE`, `s3://<bucket>[/<prefix>]`), `AWS_REGION`, and
+/// `GLUE_CATALOG_ID` when the catalog is another account's. `AWS_ENDPOINT_URL` points both at a stand-in (moto,
+/// LocalStack) for local runs.
+///
+/// Each namespace is a Glue database (`memory_org`, `memory_user_<id>`, ...). The ledger's commits are
+/// compare-and-sets: Glue's `UpdateTable` is sent with the `VersionId` of the table the commit was checked against,
+/// and Glue refuses it when the table has changed since (iceberg-catalog-glue's `update_table`).
+pub async fn aws() -> Result<Arc<dyn Catalog>> {
+    // S3 requests are signed by reqsign, which takes its crypto from the process.
+    crate::install_crypto();
+    #[cfg(feature = "cloud")]
+    {
+        use iceberg_catalog_glue::{
+            AWS_REGION_NAME, GLUE_CATALOG_PROP_CATALOG_ID, GLUE_CATALOG_PROP_URI,
+            GLUE_CATALOG_PROP_WAREHOUSE, GlueCatalogBuilder,
+        };
+        let warehouse = match std::env::var("AMPUP_MEMORY_WAREHOUSE") {
+            Ok(w) if !w.is_empty() => w,
+            _ => format!("s3://{}", env("S3_BUCKET")?),
+        };
+        if !warehouse.starts_with("s3://") {
+            bail!(
+                "AMPUP_MEMORY_PLATFORM=aws keeps memory in S3: the warehouse must be s3://<bucket>, not {warehouse}"
+            );
+        }
+        let region = std::env::var("AWS_REGION")
+            .or_else(|_| std::env::var("AWS_DEFAULT_REGION"))
+            .context("AMPUP_MEMORY_PLATFORM=aws needs AWS_REGION")?;
+        let mut props = HashMap::from([
+            (GLUE_CATALOG_PROP_WAREHOUSE.to_string(), warehouse),
+            (AWS_REGION_NAME.to_string(), region.clone()),
+            (iceberg::io::S3_REGION.to_string(), region),
+        ]);
+        if let Some(id) = secret("GLUE_CATALOG_ID") {
+            props.insert(GLUE_CATALOG_PROP_CATALOG_ID.into(), id);
+        }
+        // A stand-in for AWS: Glue's endpoint, which the catalog also takes as S3's, addressed by path.
+        if let Some(url) = secret("AWS_ENDPOINT_URL") {
+            props.insert(GLUE_CATALOG_PROP_URI.into(), url);
+            props.insert(iceberg::io::S3_PATH_STYLE_ACCESS.into(), "true".into());
+        }
+        let catalog = GlueCatalogBuilder::default()
+            .with_storage_factory(Arc::new(BoundedStorageFactory(
+                OpenDalResolvingStorageFactory::new(),
+            )))
+            .load("aws", props)
+            .await?;
+        Ok(Arc::new(catalog))
+    }
+    #[cfg(not(feature = "cloud"))]
+    {
+        cloud_build_needed("s3://")?;
+        unreachable!("a build without `cloud` refuses s3://")
+    }
 }
 
 /// Object-store requests in flight at once in this process, every catalog and table together:

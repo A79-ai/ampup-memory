@@ -5,8 +5,8 @@ server is one binary, `ampup-memory serve`. Search indexes are Lance datasets de
 
 ## Catalogs
 
-`AMPUP_MEMORY_PLATFORM` picks the catalog. Every non-local platform speaks the Iceberg REST catalog protocol; an adapter
-only supplies the address, auth and storage properties.
+`AMPUP_MEMORY_PLATFORM` picks the catalog. Every non-local platform but `aws` speaks the Iceberg REST catalog protocol;
+an adapter only supplies the address, auth and storage properties.
 
 | `AMPUP_MEMORY_PLATFORM` | Catalog | Settings |
 |---|---|---|
@@ -14,10 +14,19 @@ only supplies the address, auth and storage properties.
 | `local` | in-memory catalog over a local warehouse | `AMPUP_MEMORY_WAREHOUSE` |
 | `rest` | any Iceberg REST catalog (Apache Polaris, the Iceberg REST fixture, …) | `AMPUP_MEMORY_REST_URI`, `AMPUP_MEMORY_WAREHOUSE`, `AMPUP_MEMORY_REST_PROPS` |
 | `gcp` | BigLake metastore Iceberg REST over Cloud Storage | `GCP_PROJECT`, `GCS_BUCKET` |
+| `aws` | AWS Glue Data Catalog over S3, with the credentials AWS's default chain finds (EKS Pod Identity, IRSA, an instance role; no key is set for memstore) | `S3_BUCKET` (or `AMPUP_MEMORY_WAREHOUSE`, `s3://<bucket>[/<prefix>]`), `AWS_REGION`, `GLUE_CATALOG_ID` (another account's catalog) |
 | `snowflake` | Snowflake Horizon Iceberg REST, vended credentials | `SNOWFLAKE_ACCOUNT`, `SNOWFLAKE_DATABASE`, `SNOWFLAKE_ROLE`, `SNOWFLAKE_PAT` |
 | `databricks` | Databricks Unity Catalog Iceberg REST | `DATABRICKS_HOST`, `DATABRICKS_CATALOG`, `DATABRICKS_TOKEN` or `DATABRICKS_CLIENT_ID` + `DATABRICKS_CLIENT_SECRET` |
 
 Storage is resolved per table location: `gs://`, `s3://`, `abfss://` (Azure Data Lake Storage Gen2) and `file://`.
+
+On `aws` each scope's namespace is a Glue database named `memory_<scope>` (`memory_system`, `memory_org`,
+`memory_user_<id>`), a table's files are under `<warehouse>/<database>.db/<table>`, and a commit is Glue's
+`UpdateTable` with the `VersionId` the commit was checked against, which Glue refuses when the table changed since.
+Keep the warehouse in a general purpose bucket, not an S3 table bucket: a table bucket's unreferenced file removal,
+on by default, deletes objects no snapshot references (after 3 days, then 10 more as noncurrent), and episode bodies
+and the search index are such objects. `AWS_ENDPOINT_URL` points Glue and S3 at a stand-in (moto, LocalStack) for a
+local run.
 A secret variable can also be given as a file: `<VAR>_FILE` (for mounted secrets) where the code reads it that way
 (`SNOWFLAKE_PAT`, the `DATABRICKS_*` credentials).
 

@@ -29,6 +29,10 @@
 //!
 //! Without `AMPUP_MEMORY_TEST_REST_URI` each test prints that it was skipped and passes without running. Every
 //! test makes orgs and tags of its own, so tests (and runs) share one fixture.
+//!
+//! With `AMPUP_MEMORY_TEST_CATALOG=glue` the same flows run on the AWS catalog instead (`AMPUP_MEMORY_PLATFORM=aws`:
+//! Glue over S3), against a stand-in for AWS that answers both at `AMPUP_MEMORY_TEST_REST_URI`, such as moto
+//! (`moto_server -p 5055`, a bucket made first). The catalog's own purges are then the engine's, through Glue.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -61,6 +65,8 @@ struct Rest {
     index: String,
     /// More catalog props, `key=value;...` (`AMPUP_MEMORY_TEST_REST_PROPS`: a catalog's credential and scope).
     extra: String,
+    /// The AWS catalog (Glue) in place of the REST catalog: `uri` is then the stand-in for AWS.
+    glue: bool,
 }
 
 impl Rest {
@@ -92,6 +98,7 @@ impl Rest {
             key: var("AMPUP_MEMORY_TEST_S3_KEY", "admin"),
             secret: var("AMPUP_MEMORY_TEST_S3_SECRET", "password"),
             extra: var("AMPUP_MEMORY_TEST_REST_PROPS", ""),
+            glue: std::env::var("AMPUP_MEMORY_TEST_CATALOG").is_ok_and(|c| c == "glue"),
         };
         // The search index (Lance) reads its S3 settings from the environment, in this process and in the
         // servers it starts. Set once, before any store of this process opens an index.
@@ -103,6 +110,10 @@ impl Rest {
             std::env::set_var("AWS_REGION", "us-east-1");
             std::env::set_var("AWS_ENDPOINT", &rest.s3_endpoint);
             std::env::set_var("AWS_ALLOW_HTTP", "true");
+            if rest.glue {
+                std::env::set_var("AWS_ENDPOINT_URL", &rest.uri);
+                std::env::set_var("AMPUP_MEMORY_WAREHOUSE", &rest.warehouse);
+            }
         });
         Some(rest)
     }
@@ -127,6 +138,9 @@ impl Rest {
     }
 
     async fn catalog(&self) -> Arc<dyn iceberg::Catalog> {
+        if self.glue {
+            return platform::aws().await.unwrap();
+        }
         let mut props: HashMap<String, String> = self.storage_props().into_iter().collect();
         props.insert("uri".into(), self.uri.clone());
         props.insert("warehouse".into(), self.warehouse.clone());
@@ -269,9 +283,14 @@ async fn serve_env(
         .into_iter()
         .map(|(k, v)| format!("{k}={v}"))
         .collect();
-    let child = Command::new(env!("CARGO_BIN_EXE_ampup-memory"))
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_ampup-memory"));
+    if rest.glue {
+        cmd.env("AMPUP_MEMORY_PLATFORM", "aws");
+    } else {
+        cmd.env("AMPUP_MEMORY_PLATFORM", "rest");
+    }
+    let child = cmd
         .args(["serve", "org", &port.to_string()])
-        .env("AMPUP_MEMORY_PLATFORM", "rest")
         .env("AMPUP_MEMORY_REST_URI", uri)
         .env("AMPUP_MEMORY_WAREHOUSE", &rest.warehouse)
         .env("AMPUP_MEMORY_REST_PROPS", props.join(";"))
@@ -874,7 +893,8 @@ async fn forget_and_org_delete_remove_the_bytes_from_object_storage() {
 
     // A catalog that can rewrite tables but is throttled while the forget or the delete checks it can: not
     // refused as a catalog that can't, but answered busy (503) with the catalog's own wait, nothing changed.
-    {
+    // (A REST catalog's 429, through a throttling proxy; Glue is reached with AWS's SDK, which retries its own.)
+    if !rest.glue {
         let throttled = serve(&rest, &throttling(&rest.uri).await, dir.path(), &issuer).await;
         for (who, req) in [
             (
@@ -1310,7 +1330,17 @@ async fn a_forgotten_or_aged_out_episode_leaves_no_shared_home_answer() {
     ];
     let sa = serve_env(&rest, &rest.uri, dir.path(), &issuer, &sharing).await;
     let a = sa.url.as_str();
-    let answers = [rest.key_of(&format!("{}/memory_system/_answers", rest.warehouse))];
+    // Beside the system tables: `<warehouse>/memory_system` on the REST fixture, `<warehouse>/memory_system.db` on Glue.
+    let ledger = store
+        .catalog()
+        .load_table(&iceberg::TableIdent::new(
+            iceberg::NamespaceIdent::new("memory_system".into()),
+            "ledger".into(),
+        ))
+        .await
+        .unwrap();
+    let system = ledger.metadata().location().rsplit_once('/').unwrap().0;
+    let answers = [rest.key_of(&format!("{system}/_answers"))];
     let org = fresh("shared");
     admin(
         a,

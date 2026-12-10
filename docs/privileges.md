@@ -430,7 +430,7 @@ can't assume it even if an association names it.
 |---|---|---|---|---|
 | `s3:ListBucket` | the memory bucket | none | List table and index files | The engine can't read memory |
 | `s3:AbortMultipartUpload`, `DeleteObject`, `GetObject`, `PutObject` | the memory bucket's objects | none | Iceberg data and metadata, episode bodies, the Lance index | Same |
-| `glue:CreateDatabase`, `DeleteDatabase`, `GetDatabase`, `GetDatabases`, `UpdateDatabase`, `CreateTable`, `DeleteTable`, `GetTable`, `GetTables`, `UpdateTable` | the account's catalog, `database/<glue_database_prefix>*`, `table/<glue_database_prefix>*/*` | none | The Iceberg catalog on Glue (planned AWS adapter); `UpdateTable` is the commit | No commits |
+| `glue:CreateDatabase`, `DeleteDatabase`, `GetDatabase`, `GetDatabases`, `UpdateDatabase`, `CreateTable`, `DeleteTable`, `GetTable`, `GetTables`, `UpdateTable` | the account's catalog, `database/<glue_database_prefix>*`, `table/<glue_database_prefix>*/*` | none | The Iceberg catalog on Glue (`AMPUP_MEMORY_PLATFORM=aws`); `UpdateTable` is the commit | No commits |
 | `secretsmanager:DescribeSecret`, `GetSecretValue` | `secret:<secret_prefix>*` | none | The deployment credential and model API keys | Engine can't start with them |
 | `bedrock:InvokeModel`, `InvokeModelWithResponseStream` | `bedrock_model_arns` (none by default) | none | Extraction and answers on Bedrock with the role's own credentials (planned AWS adapter) | No Bedrock calls |
 | `kms:Decrypt`, `GenerateDataKey` (only with `kms_key_arn`) | that key | `kms:ViaService = s3.<region>.amazonaws.com` | SSE-KMS on the bucket | The engine can't read or write memory |
@@ -491,9 +491,10 @@ account, driven by the vendor role, is what will show any permission that is mis
 - **Disabling a GCP service account** to cut off access tokens already minted: expected, not confirmed or timed here.
 - **AWS Pod Identity trust** with session-tag conditions on `sts:TagSession`; **EKS tag-on-create** for node
   groups and add-ons may also want `eks:TagResource` on those resources.
-- **The AWS engine adapter isn't built.** The engine role is what that adapter will need; its Glue
-  namespaces must use `glue_database_prefix`, and today's Bedrock path authenticates with an API key
-  (`AWS_BEARER_TOKEN_BEDROCK`), not the role. The agent can't yet authenticate to ECR (`gcp-metadata`,
+- **The AWS engine adapter (`AMPUP_MEMORY_PLATFORM=aws`) has run only against a stand-in for AWS (moto).** Its
+  Glue databases are `memory_<scope>`, which the default `glue_database_prefix` (`memory_`) covers; whether
+  `GetDatabases` lists them under a prefix-scoped grant is unconfirmed. Today's Bedrock path authenticates with an
+  API key (`AWS_BEARER_TOKEN_BEDROCK`), not the role. The agent can't yet authenticate to ECR (`gcp-metadata`,
   `anonymous` and `none` only).
 - **Not covered:** a load balancer in front of the engine (GCP Ingress, an AWS ALB) and ECS
   instead of EKS.
