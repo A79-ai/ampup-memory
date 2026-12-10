@@ -1047,8 +1047,8 @@ struct AgentArgs {
     #[arg(long, env = "AMPUP_MEMORY_AGENT_ALLOW_UNSIGNED", action = clap::ArgAction::SetTrue,
           value_parser = clap::builder::BoolishValueParser::new())]
     allow_unsigned_images: bool,
-    /// How signatures are read from the registry: gcp-metadata, anonymous or none (default:
-    /// gcp-metadata for *-docker.pkg.dev and gcr.io, else anonymous)
+    /// How signatures are read from the registry: gcp-metadata, ecr, anonymous or none (default:
+    /// gcp-metadata for *-docker.pkg.dev and gcr.io, ecr for *.dkr.ecr.<region>.amazonaws.com, else anonymous)
     #[arg(long, env = "AMPUP_MEMORY_AGENT_REGISTRY_AUTH")]
     registry_auth: Option<String>,
     /// The registry's API, instead of https://<the repository's host> (https, or http to this machine)
