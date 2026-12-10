@@ -13,6 +13,7 @@ module "runtime" {
   kms_key_arn                = var.kms_key_arn
   secret_prefix              = var.secret_prefix
   glue_database_prefix       = var.glue_database_prefix
+  bedrock_models             = var.bedrock_models
   bedrock_model_arns         = var.bedrock_model_arns
   image_repository_arns      = var.image_repository_arns
   k8s_namespace              = var.k8s_namespace

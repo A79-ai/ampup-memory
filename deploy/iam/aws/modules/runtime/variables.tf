@@ -28,8 +28,12 @@ variable "glue_database_prefix" {
   description = "Glue databases (Iceberg namespaces) the engine may create and use start with this."
   type        = string
 }
+variable "bedrock_models" {
+  description = "Bedrock model ids the engine may invoke: a cross-region inference profile (us.anthropic.claude-haiku-4-5-20251001-v1:0, the engine's default) or a foundation model in this region; empty for none."
+  type        = list(string)
+}
 variable "bedrock_model_arns" {
-  description = "Bedrock foundation-model and inference-profile ARNs the engine may invoke; empty for none."
+  description = "Further Bedrock ARNs the engine may invoke as they are (an application inference profile, a provisioned model); empty for none."
   type        = list(string)
 }
 variable "image_repository_arns" {

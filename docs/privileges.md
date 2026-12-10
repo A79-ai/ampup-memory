@@ -432,7 +432,8 @@ can't assume it even if an association names it.
 | `s3:AbortMultipartUpload`, `DeleteObject`, `GetObject`, `PutObject` | the memory bucket's objects | none | Iceberg data and metadata, episode bodies, the Lance index | Same |
 | `glue:CreateDatabase`, `DeleteDatabase`, `GetDatabase`, `GetDatabases`, `UpdateDatabase`, `CreateTable`, `DeleteTable`, `GetTable`, `GetTables`, `UpdateTable` | the account's catalog, `database/<glue_database_prefix>*`, `table/<glue_database_prefix>*/*` | none | The Iceberg catalog on Glue (`AMPUP_MEMORY_PLATFORM=aws`); `UpdateTable` is the commit | No commits |
 | `secretsmanager:DescribeSecret`, `GetSecretValue` | `secret:<secret_prefix>*` | none | The deployment credential and model API keys | Engine can't start with them |
-| `bedrock:InvokeModel`, `InvokeModelWithResponseStream` | `bedrock_model_arns` (none by default) | none | Extraction and answers on Bedrock with the role's own credentials (`AMPUP_MEMORY_EXTRACT=bedrock`) | No Bedrock calls |
+| `bedrock:InvokeModel`, `InvokeModelWithResponseStream` | the inference profiles in `bedrock_models` (this account and region), its plain model ids (this region) and `bedrock_model_arns`; none by default | none | Extraction and answers on Bedrock with the role's own credentials (`AMPUP_MEMORY_EXTRACT=bedrock`) | No Bedrock calls |
+| `bedrock:InvokeModel`, `InvokeModelWithResponseStream` | each profile's foundation model, in any region (none named for a `global.` profile) | `bedrock:InferenceProfileArn` is one of those profiles | A cross-region profile invokes its model in the region it routes to | Calls through a profile are refused |
 | `kms:Decrypt`, `GenerateDataKey` (only with `kms_key_arn`) | that key | `kms:ViaService = s3.<region>.amazonaws.com` | SSE-KMS on the bucket | The engine can't read or write memory |
 
 The bucket's policy also denies every S3 action over plain HTTP (`Deny`, `s3:*`, `aws:SecureTransport = false`).

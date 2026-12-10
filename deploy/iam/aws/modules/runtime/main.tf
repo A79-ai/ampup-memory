@@ -18,6 +18,24 @@ locals {
   cluster   = "arn:${local.partition}:eks:${local.region}:${local.account}:cluster/${var.cluster_name}"
   managed   = "arn:${local.partition}:iam::aws:policy"
   tags      = merge(var.tags, { (var.tag_key) = var.tag_value })
+
+  # Bedrock: a cross-region inference profile (us., eu., apac., global., ...: what the engine calls by default) is
+  # invoked on the profile in this account and region, and Bedrock then invokes its foundation model in whichever
+  # region of the profile it routes to (none named for a global profile). The model is granted only through the
+  # profile; an id without a geography prefix is a foundation model in this region.
+  bedrock_profile_ids = [for m in var.bedrock_models : m if can(regex("^(us|us-gov|eu|apac|ca|jp|au|global)\\.", m))]
+  bedrock_direct_ids  = [for m in var.bedrock_models : m if !contains(local.bedrock_profile_ids, m)]
+  bedrock_profiles    = [for m in local.bedrock_profile_ids : "arn:${local.partition}:bedrock:${local.region}:${local.account}:inference-profile/${m}"]
+  bedrock_direct = concat(
+    [for m in local.bedrock_direct_ids : "arn:${local.partition}:bedrock:${local.region}::foundation-model/${m}"],
+    var.bedrock_model_arns,
+  )
+  bedrock_routed = distinct(flatten([
+    for m in local.bedrock_profile_ids : concat(
+      ["arn:${local.partition}:bedrock:*::foundation-model/${regex("^[a-z-]+\\.(.+)$", m)[0]}"],
+      startswith(m, "global.") ? ["arn:${local.partition}:bedrock:::foundation-model/${regex("^[a-z-]+\\.(.+)$", m)[0]}"] : [],
+    )
+  ]))
 }
 
 # --- the memory bucket (customer-owned) -------------------------------------------------------------------------
@@ -164,11 +182,24 @@ data "aws_iam_policy_document" "engine" {
     resources = ["arn:${local.partition}:secretsmanager:${local.region}:${local.account}:secret:${var.secret_prefix}*"]
   }
   dynamic "statement" {
-    for_each = length(var.bedrock_model_arns) > 0 ? [1] : []
+    for_each = length(local.bedrock_profiles) + length(local.bedrock_direct) > 0 ? [1] : []
     content {
       sid       = "Bedrock"
       actions   = ["bedrock:InvokeModel", "bedrock:InvokeModelWithResponseStream"]
-      resources = var.bedrock_model_arns
+      resources = concat(local.bedrock_profiles, local.bedrock_direct)
+    }
+  }
+  dynamic "statement" {
+    for_each = length(local.bedrock_profiles) > 0 ? [1] : []
+    content {
+      sid       = "BedrockThroughProfile"
+      actions   = ["bedrock:InvokeModel", "bedrock:InvokeModelWithResponseStream"]
+      resources = local.bedrock_routed
+      condition {
+        test     = "StringEquals"
+        variable = "bedrock:InferenceProfileArn"
+        values   = local.bedrock_profiles
+      }
     }
   }
   dynamic "statement" {
