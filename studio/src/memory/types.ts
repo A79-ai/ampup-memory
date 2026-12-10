@@ -152,6 +152,8 @@ export type Focus =
   | { kind: "tools"; tool?: string }
   | { kind: "schema"; type?: string }
   | { kind: "goals" }
+  /** Context: who the org and the selected team are, in markdown, read first by extraction, learning and judging. */
+  | { kind: "context" }
   | { kind: "handover" }
   | { kind: "advice" }
   /** What it learned, a lesson picked (`lessonId` in studio/Learned.tsx). */

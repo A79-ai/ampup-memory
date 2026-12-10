@@ -10211,6 +10211,59 @@ async fn handle(
                 json!({"scopes": scopes, "scope": scope.to_string()}),
             ));
         }
+        // The org's and this team's context (`crate::context`), as everyone who reads this memory may read it: its
+        // admins may edit it (`set_settings`) and, where the org shows people's activity to them, see and decide what
+        // the reviews of people's corrections propose (`crate::context_review`); everyone else reads it as it is.
+        if req["op"] == "context" {
+            let done = async {
+                let dir = crate::people::directory::Directory::load(&store).await?;
+                let org = scope.org_name();
+                let admin = org.is_some_and(|o| {
+                    superuser || (via.key.is_none() && dir.is_admin(who.user(), &via, o))
+                });
+                // A team an org admin reads without being in it (the org `reads` it) is theirs to read, not to run:
+                // its context and its proposals are decided by those in it, as `decide_context` has it.
+                let in_team = scope.team_name().is_some()
+                    && (superuser || !dir.reads_only(who.user(), &via, &scope));
+                let (org_text, team_text) = dir.context(&scope);
+                let proposals = match org {
+                    Some(o) if admin && dir.shows_activity(o) => {
+                        let mut p = json!({"org": crate::context_review::current(&store, &Scope::org(o)?).await?});
+                        if in_team {
+                            p["team"] = json!(crate::context_review::current(&store, &scope).await?);
+                        }
+                        Some(p)
+                    }
+                    _ => None,
+                };
+                anyhow::Ok(json!({
+                    "org": org,
+                    "team": scope.team_name().map(|t| t.split_once('/').map_or(t, |(_, t)| t)),
+                    "org_context": org_text,
+                    "team_context": team_text,
+                    "max_bytes": crate::people::directory::MAX_CONTEXT,
+                    "may_edit": admin,
+                    "may_edit_team": admin && in_team,
+                    "proposals": proposals,
+                    "proposals_off": admin && org.is_some_and(|o| !dir.shows_activity(o)),
+                }))
+            }
+            .await;
+            return Ok(match done {
+                Ok(v) => {
+                    crate::usage::METER.op(crate::usage::Op::Read, who.user());
+                    reply(StatusCode::OK, v)
+                }
+                Err(e) => {
+                    eprintln!("context read failed: {e:#}");
+                    crate::report::failure("context read", &e);
+                    reply(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        json!({"error": "browse failed"}),
+                    )
+                }
+            });
+        }
         let every_session = every_session(&store, &scope, &who, &via, superuser).await;
         let reader = crate::browse::Reader {
             who: &who,
