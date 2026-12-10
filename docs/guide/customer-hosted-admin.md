@@ -67,6 +67,8 @@ Restart the engine, then run `auth setup --provider oidc --issuer https://idp.in
   org's `auth setup` naming it (as its provider, its signing keys or a redirect) is refused like any provider the
   engine can't read. List a host once per org that shares it (`acme=idp...,globex=idp...`). An entry without an org
   (`idp.internal.example.com`) is for every org on the engine: fine for an engine that serves one org.
+- An entry names a host, not an address: list the name your org's provider is reached by, as its issuer and its
+  keys' URL write it.
 - Narrowing an entry takes effect at the restart: an org's provider set up while the host was listed for it signs
   no one in afterwards. The entry names the org, so an org deleted and created again under the same name keeps it.
 - The list is the engine's, not an org's. `auth setup` can't add to it.

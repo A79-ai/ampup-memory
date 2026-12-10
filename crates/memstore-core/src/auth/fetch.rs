@@ -113,10 +113,16 @@ impl PrivateIssuers {
                 None => (None, entry),
             };
             anyhow::ensure!(
-                !h.is_empty() && !h.contains(['/', '*', '@', '?', '#', '=']),
+                !h.is_empty()
+                    && !h.ends_with(':')
+                    && !h.contains(['/', '\\', '*', '@', '?', '#', '=']),
                 bad()
             );
             let url = Url::parse(&format!("https://{h}")).map_err(|_| bad())?;
+            anyhow::ensure!(
+                url.path() == "/" && url.query().is_none() && url.fragment().is_none(),
+                bad()
+            );
             let host = listing(&url).ok_or_else(bad)?;
             parsed.push(Listed { org, host });
         }

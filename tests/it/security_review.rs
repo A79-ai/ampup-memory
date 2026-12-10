@@ -1438,6 +1438,16 @@ async fn a_host_listed_for_one_org_is_refused_as_another_org_s_provider() {
         "globex took acme's host once acme had read it: {body}"
     );
     assert_eq!(refusal(&body, &shared), refusal(&unreadable, &down));
+    // Gary may set globex's provider: one on this machine that isn't listed for another org.
+    let globex_idp = start_idp().await;
+    let (status, body) = post(
+        &s,
+        "/admin",
+        &gary,
+        &provider_of("globex", &globex_idp, "globex-cli"),
+    )
+    .await;
+    assert_eq!(status, 200, "globex's own provider: {body}");
 }
 
 /// A host listed for every org, then for acme alone: globex's provider there (set while it was every org's)
@@ -1486,9 +1496,10 @@ async fn a_host_listed_for_one_org_signs_no_one_in_to_another() {
         "acme: {status} {me}"
     );
     let (status, me) = me_in(&narrowed, &gary_own, "globex").await;
-    assert!(
-        status != 200 || me["scope"].is_null(),
-        "signed in to globex through a host listed for acme alone: {status} {me}"
+    assert_eq!(
+        (status, &me),
+        (401, &json!({"error": "unauthorized"})),
+        "globex's sign-in through a host listed for acme alone"
     );
 }
 

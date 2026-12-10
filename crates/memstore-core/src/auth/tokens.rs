@@ -1180,35 +1180,42 @@ impl TokenAuth {
         if mine.is_empty() {
             return self.authenticate(token).await;
         }
-        // Read as each org's provider: an org whose read is refused (a private host listed for other orgs
-        // alone) vouches for no one, even when another org's read of the same issuer worked.
-        let mut config = None;
-        let mut readable: Vec<&str> = vec![];
+        // Read and checked as each org's provider: an org whose read is refused (a private host listed for other
+        // orgs alone, for the document or the keys) vouches for no one, even when another org's read of the same
+        // issuer worked. Each org's keys are read, and read again, under its own permission.
+        let mut orgs: Vec<&str> = mine.iter().map(|p| p.org.as_str()).collect();
+        orgs.dedup();
+        let mut verified = None;
+        let mut vouching: Vec<&str> = vec![];
         let mut failed = None;
-        for org in mine.iter().map(|p| p.org.as_str()) {
-            if readable.contains(&org) {
+        for org in orgs {
+            if vouching.contains(&org) {
                 continue;
             }
-            match self.org_issuer(&iss, org).await {
-                Ok(c) => {
-                    config.get_or_insert(c);
-                    readable.push(org);
+            let audiences: Vec<String> = mine
+                .iter()
+                .filter(|p| p.org == org)
+                .flat_map(|p| p.client_ids.iter().cloned())
+                .collect();
+            let checked = match self.org_issuer(&iss, org).await {
+                Ok(config) => config.verify_for(token, &audiences).await,
+                Err(e) => Err(e),
+            };
+            match checked {
+                Ok(v) => {
+                    verified.get_or_insert(v);
+                    vouching.push(org);
                 }
                 Err(e) => failed = Some(e),
             }
         }
-        let Some(config) = config else {
+        let Some((user, claims)) = verified else {
             return Err(failed.unwrap_or_else(|| anyhow::anyhow!("{iss} couldn't be read")));
         };
         let mine: Vec<&OrgProvider> = mine
             .into_iter()
-            .filter(|p| readable.contains(&p.org.as_str()))
+            .filter(|p| vouching.contains(&p.org.as_str()))
             .collect();
-        let audiences: Vec<String> = mine
-            .iter()
-            .flat_map(|p| p.client_ids.iter().cloned())
-            .collect();
-        let (user, claims) = config.verify_for(token, &audiences).await?;
         let aud: Vec<&str> = match &claims["aud"] {
             serde_json::Value::String(a) => vec![a.as_str()],
             serde_json::Value::Array(a) => a.iter().filter_map(|v| v.as_str()).collect(),
