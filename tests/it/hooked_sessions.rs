@@ -34,11 +34,12 @@ fn plugin_env(file: &str) -> Vec<(String, String)> {
         .collect()
 }
 
-/// What the bridge answers `initialize` and then each of `msgs` with, by id.
+/// What the bridge (`ampup-memory <args>`) answers `initialize` and then each of `msgs` with, by id.
 fn bridge(
     dir: &std::path::Path,
     port: u16,
     env: &[(String, String)],
+    args: &[&str],
     msgs: &[Value],
 ) -> Vec<Value> {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_ampup-memory"));
@@ -49,7 +50,7 @@ fn bridge(
         cmd.env_remove(k);
     }
     let mut child = cmd
-        .arg("mcp")
+        .args(args)
         .env("HOME", home_of(dir))
         .env("AMPUP_MEMORY_URL", format!("http://127.0.0.1:{port}"))
         .envs(env.iter().map(|(k, v)| (k, v)))
@@ -78,10 +79,21 @@ fn bridge(
 
 /// What the bridge answers `initialize` and `tools/list` with: the instructions and the tools' names.
 fn connect(dir: &std::path::Path, port: u16, env: &[(String, String)]) -> (String, Vec<String>) {
+    connect_with(dir, port, env, &["mcp"])
+}
+
+/// [`connect`], the bridge run as `ampup-memory <args>`.
+fn connect_with(
+    dir: &std::path::Path,
+    port: u16,
+    env: &[(String, String)],
+    args: &[&str],
+) -> (String, Vec<String>) {
     let answers = bridge(
         dir,
         port,
         env,
+        args,
         &[json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})],
     );
     let by_id = |id: i64| {
@@ -108,7 +120,7 @@ fn connect(dir: &std::path::Path, port: u16, env: &[(String, String)]) -> (Strin
 fn bridged(dir: &std::path::Path, port: u16, name: &str, arguments: Value) -> Value {
     let call = json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call",
                       "params": {"name": name, "arguments": arguments}});
-    bridge(dir, port, &[], &[call])
+    bridge(dir, port, &[], &["mcp"], &[call])
         .into_iter()
         .find(|a| a["id"] == 3)
         .unwrap_or_else(|| panic!("the bridge didn't answer {name}"))
@@ -186,6 +198,88 @@ async fn hook_call(port: u16, name: &str, arguments: Value) -> Value {
         .json()
         .await
         .unwrap()
+}
+
+/// Codex's MCP server, as `ampup-memory hooks install --harness codex [--url <server>]` wrote it.
+fn codex_install(dir: &std::path::Path, url: Option<&str>) -> toml_edit::Table {
+    let home = home_of(dir);
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_ampup-memory"));
+    for (k, _) in std::env::vars()
+        .filter(|(k, _)| k.starts_with("AMPUP_MEMORY_") || k.starts_with("MEMSTORE_"))
+    {
+        cmd.env_remove(k);
+    }
+    cmd.args(["hooks", "install", "--harness", "codex"]).env("HOME", &home);
+    if let Some(u) = url {
+        cmd.args(["--url", u]);
+    }
+    let out = cmd.output().unwrap();
+    assert!(
+        out.status.success(),
+        "hooks install: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let config: toml_edit::DocumentMut = std::fs::read_to_string(home.join(".codex/config.toml"))
+        .unwrap()
+        .parse()
+        .unwrap();
+    config["mcp_servers"]["ampup-memory"]
+        .as_table()
+        .unwrap()
+        .clone()
+}
+
+/// An agent `hooks install` sets up (Codex here) has hooks that open and close its sessions, so its MCP entry tells
+/// the server so, by its stdio command and by its URL alike: the agent is never offered start_session or end_session.
+#[tokio::test(flavor = "multi_thread")]
+async fn hooks_install_marks_the_agent_hooked() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = dir.path().join("store");
+    let port = free_port();
+    let _server = serve_local(&store, port, &[]).await;
+    let offered = |how: &str, tools: &[String]| {
+        assert!(
+            tools.iter().any(|t| t == "remember_memory"),
+            "{how}: {tools:?}"
+        );
+        for call in ["start_session", "end_session"] {
+            assert!(
+                !tools.iter().any(|t| t == call),
+                "{how} is offered {call}: {tools:?}"
+            );
+        }
+    };
+
+    let entry = codex_install(&store, None);
+    let args: Vec<&str> = entry["args"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no stdio args: {entry}"))
+        .iter()
+        .map(|a| a.as_str().unwrap())
+        .collect();
+    let (_, tools) = connect_with(&store, port, &[], &args);
+    offered("the stdio entry", &tools);
+
+    let entry = codex_install(&store, Some(&format!("http://127.0.0.1:{port}")));
+    let url = entry["url"]
+        .as_str()
+        .unwrap_or_else(|| panic!("no url: {entry}"));
+    let list: Value = reqwest::Client::new()
+        .post(url)
+        .json(&json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let tools: Vec<String> = list["result"]["tools"]
+        .as_array()
+        .unwrap_or_else(|| panic!("tools/list at {url}: {list}"))
+        .iter()
+        .map(|t| t["name"].as_str().unwrap().to_string())
+        .collect();
+    offered(url, &tools);
 }
 
 #[tokio::test(flavor = "multi_thread")]

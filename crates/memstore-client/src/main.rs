@@ -90,7 +90,11 @@ enum Cmd {
         session: Option<String>,
     },
     /// The server's MCP endpoint over stdio, signed in as `join` left you. AMPUP_MEMORY_URL and AMPUP_MEMORY_TOKEN override
-    Mcp,
+    Mcp {
+        /// sessions: the agent's hooks open and close its sessions (as AMPUP_MEMORY_HOOKS)
+        #[arg(long)]
+        hooks: Option<String>,
+    },
     /// Aider with the team memory: `ampup-memory-client aider [Aider's arguments]` opens a session and recalls
     /// (for `--message`, the advice and facts for the task) into a file Aider reads, runs `aider`
     /// (AMPUP_MEMORY_AIDER names another command), then ends the session with what Aider added to its chat history
@@ -308,7 +312,7 @@ async fn run() -> Result<()> {
             org.as_deref(),
             dry_run,
         ),
-        Cmd::Mcp => hook::bridge().await,
+        Cmd::Mcp { hooks } => hook::bridge(hooks.as_deref()).await,
         Cmd::Aider { args } => std::process::exit(hook::aider::run(&args)?),
         Cmd::Index {
             days,
