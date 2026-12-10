@@ -75,29 +75,31 @@ cargo run --features dylib -- serve --local /tmp/memstore-dev   # a local store,
 Release builds stay static: never ship a binary built with `--features dylib`. The default features are the whole
 program (what tests, Docker, staging and Tilt build). The release's own server binary is the slim build,
 `--no-default-features --features slim`: no cloud storage backends (it runs the release's cloud build when a command
-needs them, `src/cloud_build.rs`) and ONNX Runtime downloaded on first use
+needs them, `crates/memstore/src/cloud_build.rs`) and ONNX Runtime downloaded on first use
 (`crates/memstore-core/src/search/ort_lib.rs`). CI runs clippy on it too, so code behind the `cloud` feature must
 leave it building. `.github/workflows/release.yml` holds the exact release commands.
 
 ## The code
 
-Two crates and the root:
+Every crate is under `crates/`; the root `Cargo.toml` is only the workspace (its shared dependency versions,
+profiles and patches). The three that matter most:
 
 - `crates/memstore-core` is the store: `Store` (its `lib.rs`), storage, search, query, auth, people, offboarding,
   usage, workspaces, audit, metrics, episode types, platform and retention.
-- The root `memstore` crate (its binary `ampup-memory`) is what runs on it: the server, agent, advice, sessions, extraction, hooks, telemetry
-  and the CLI. Core never depends on `memstore`, and `memstore` re-exports core (`pub use memstore_core::*`), so
-  `crate::X` and `memstore::X` paths reach core items from either side. An edit in `memstore` doesn't rebuild core:
-  put new code there unless the store itself needs it. A method on `Store` defined in `memstore` is an extension
-  trait (see `qa_log::StoreQaLog`).
+- `crates/memstore` (the `memstore` crate, its binary `ampup-memory`) is what runs on it: the server, agent, advice,
+  sessions, extraction, hooks, telemetry and the CLI. Core never depends on `memstore`, and `memstore` re-exports
+  core (`pub use memstore_core::*`), so `crate::X` and `memstore::X` paths reach core items from either side. An edit
+  in `memstore` doesn't rebuild core: put new code there unless the store itself needs it. A method on `Store` defined
+  in `memstore` is an extension trait (see `qa_log::StoreQaLog`).
 - `crates/memstore-client` is what runs on a person's machine: the sign-in and contexts, and the coding agents'
   hooks and MCP bridge.
 
-Around them: `schemas/` holds the built-in scope schemas (compiled into the binary); `tools/dev/` is the local stack
-(Apache Polaris over SeaweedFS: `docker compose -f tools/dev/docker-compose.yml up -d`, then `source tools/dev/env.sh`,
-or `tilt up -f tools/deploy/Tiltfile` for the stack, a load and `ampup-memory serve` in one loop), its verification
-scripts and benchmarks; `tools/packaging/pypi/` builds the `ampup-memory-cli` wheel the release publishes to PyPI;
-`tools/deploy/` holds the self-hosting material (container images, GCP, IAM templates, the Snowflake Native App).
+Around them: `crates/memstore/schemas/` holds the built-in scope schemas (compiled into the binary); `tools/dev/` is
+the local stack (Apache Polaris over SeaweedFS: `docker compose -f tools/dev/docker-compose.yml up -d`, then
+`source tools/dev/env.sh`, or `tilt up -f tools/deploy/Tiltfile` for the stack, a load and `ampup-memory serve` in one
+loop), its verification scripts and benchmarks; `tools/packaging/pypi/` builds the `ampup-memory-cli` wheel the
+release publishes to PyPI; `tools/deploy/` holds the self-hosting material (container images, GCP, IAM templates, the
+Snowflake Native App).
 
 A new dependency goes in `[workspace.dependencies]` in the root `Cargo.toml`, in the crate that uses it, and in
 `crates/memstore-deps` (CI checks the first and the last).
@@ -106,9 +108,9 @@ A new dependency goes in `[workspace.dependencies]` in the root `Cargo.toml`, in
 
 The test suite is deliberately small. It holds only the tests for what can't be undone once it ships:
 
-- **memory reaching someone who must not read it:** `tests/it/` `isolation`, `access_flow`, `security_review`,
-  `local_serve`, and `rest_catalog`'s isolation flow (and the IAM templates' least-privilege runs, where `tools/deploy/`
-  has them);
+- **memory reaching someone who must not read it:** `crates/memstore/tests/it/` `isolation`, `access_flow`,
+  `security_review`, `local_serve`, and `rest_catalog`'s isolation flow (and the IAM templates' least-privilege
+  runs, where `tools/deploy/` has them);
 - **memory that was deleted surviving:** `offboarding`, `retention`, `org_retract`, and `rest_catalog`'s forget
   and delete flow.
 
@@ -122,10 +124,11 @@ integration (no load, latency, CLI, agent or feature tests), unless a maintainer
 
 Those tests drive a user flow end to end (a real `ampup-memory serve` over HTTP and a real store on a local catalog),
 not a function in isolation, and no new in-module unit tests: the files that hold some today keep at most what they
-have. `tests/it/` is one test binary: a new flow is a file there plus a `mod` line in `tests/it/main.rs`, never a file
-directly in `tests/`, and a new module is added to `TEST_MODULES` in `.github/scripts/repo-rules.py` with a
-maintainer's OK. A test that sets a process-wide environment variable calls `crate::own_process` first, so the other
-tests never see it. `python3 .github/scripts/repo-rules.py` checks all of this, locally as in CI.
+have. `crates/memstore/tests/it/` is one test binary: a new flow is a file there plus a `mod` line in its `main.rs`,
+never a file directly in `crates/memstore/tests/`, and a new module is added to `TEST_MODULES` in
+`.github/scripts/repo-rules.py` with a maintainer's OK. A test that sets a process-wide environment variable calls
+`crate::own_process` first, so the other tests never see it. `python3 .github/scripts/repo-rules.py` checks all of
+this, locally as in CI.
 
 Run the whole suite before you push; it must pass:
 
@@ -143,15 +146,15 @@ cargo nextest run --features dylib --profile ci   # what CI runs: every test eve
 
 ### REST catalog tests
 
-`tests/it/rest_catalog.rs` runs the replica, offboarding and isolation flows against a real Iceberg REST catalog
-over object storage. Without the fixture those tests skip. To run them, start Apache Iceberg's REST fixture and
-MinIO with Docker:
+`crates/memstore/tests/it/rest_catalog.rs` runs the replica, offboarding and isolation flows against a real Iceberg
+REST catalog over object storage. Without the fixture those tests skip. To run them, start Apache Iceberg's REST
+fixture and MinIO with Docker:
 
 ```sh
-docker compose -f tests/fixtures/rest-catalog/docker-compose.yml up -d --wait
-source tests/fixtures/rest-catalog/env.sh
+docker compose -f crates/memstore/tests/fixtures/rest-catalog/docker-compose.yml up -d --wait
+source crates/memstore/tests/fixtures/rest-catalog/env.sh
 cargo test --features dylib --test it rest_catalog::
-docker compose -f tests/fixtures/rest-catalog/docker-compose.yml down
+docker compose -f crates/memstore/tests/fixtures/rest-catalog/docker-compose.yml down
 ```
 
 CI runs them nightly (`.github/workflows/catalog-nightly.yml`).

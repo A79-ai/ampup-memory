@@ -2,9 +2,9 @@
 //! type and cardinality. A schema is data (JSON), not code: it is committed into the scope like any
 //! write (`Store::set_schema`), so one engine serves scopes with different schemas, a branch can
 //! try a new schema without touching main, and nothing in the engine knows about any one domain.
-//! `schemas/` ships five: `sales`, `engineering` (the kinds the warehouse extraction emits), `corpus` (the
-//! synthetic test corpus), `software_team` and `personal` (one person's own memory). A scope without a schema
-//! stays untyped, as before.
+//! `crates/memstore/schemas/` ships five: `sales`, `engineering` (the kinds the warehouse extraction emits),
+//! `corpus` (the synthetic test corpus), `software_team` and `personal` (one person's own memory). A scope without a
+//! schema stays untyped, as before.
 //!
 //! A typed fact's entity names its type: `deal:42` (type `deal`), an id starting with a type's
 //! `id_prefix` followed by a digit (`p000123` with prefix `p`), or the schema's `default_type`.
@@ -511,25 +511,25 @@ pub enum Card {
     Many,
 }
 
-/// The schemas in `schemas/`, built in so `memstore schema set org sales` needs no file.
+/// The schemas in `crates/memstore/schemas/`, built in so `memstore schema set org sales` needs no file.
 pub fn builtin(name: &str) -> Option<&'static str> {
     match name {
-        "sales" => Some(include_str!("../../../../schemas/sales.json")),
-        "engineering" => Some(include_str!("../../../../schemas/engineering.json")),
-        "corpus" => Some(include_str!("../../../../schemas/corpus.json")),
-        "software_team" => Some(include_str!("../../../../schemas/software_team.json")),
-        "personal" => Some(include_str!("../../../../schemas/personal.json")),
+        "sales" => Some(include_str!("../../../memstore/schemas/sales.json")),
+        "engineering" => Some(include_str!("../../../memstore/schemas/engineering.json")),
+        "corpus" => Some(include_str!("../../../memstore/schemas/corpus.json")),
+        "software_team" => Some(include_str!("../../../memstore/schemas/software_team.json")),
+        "personal" => Some(include_str!("../../../memstore/schemas/personal.json")),
         _ => None,
     }
 }
 
-/// The earlier versions of built-in schema `name`, as each shipped (`schemas/past/`): a memory whose schema is one of
+/// The earlier versions of built-in schema `name`, as each shipped (`crates/memstore/schemas/past/`): a memory whose schema is one of
 /// them, unchanged, has the built-in and nothing of its own, so the engine moves it to the newest version.
 pub fn builtin_past(name: &str) -> &'static [&'static str] {
     match name {
         "personal" => &[
-            include_str!("../../../../schemas/past/personal-v1.json"),
-            include_str!("../../../../schemas/past/personal-v2.json"),
+            include_str!("../../../memstore/schemas/past/personal-v1.json"),
+            include_str!("../../../memstore/schemas/past/personal-v2.json"),
         ],
         _ => &[],
     }

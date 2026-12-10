@@ -37,7 +37,7 @@ for svc in ['s3', 's3-init', 'polaris', 'polaris-init']:
 local_resource(
     'build',
     'cargo build --release',
-    deps=[root + '/' + d for d in ['src', 'schemas', 'Cargo.toml', 'Cargo.lock']],
+    deps=[root + '/' + d for d in ['crates', 'Cargo.toml', 'Cargo.lock']],
     dir=root,
     labels=['engine'],
 )

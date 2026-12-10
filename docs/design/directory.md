@@ -327,7 +327,7 @@ There is no key rotation: to rotate, change the key everywhere, then run `auth s
 >    new depend on `AMPUP_MEMORY_SECRET_KEY` or the keys file being the same everywhere?
 > 10. **Wire.** Do older CLIs or newer servers break, or silently mean something else? State the deploy
 >     order.
-> 11. **Tests.** Which flow in `tests/` covers it? What is the refused-caller step? Show that it fails
+> 11. **Tests.** Which flow in `crates/memstore/tests/` covers it? What is the refused-caller step? Show that it fails
 >     without the fix.
 
 ## 6. Simplification candidates (not implemented)

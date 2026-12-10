@@ -26,7 +26,8 @@
 # Iceberg, HTTP, TLS, serde) is glue, where size wins.
 #
 # Panics stay unwinding (no panic = "abort", which would drop __eh_frame and __gcc_except_tab): each connection is a
-# task of its own (src/server/mod.rs), and a request that panics must end that connection, not the server.
+# task of its own (crates/memstore/src/server/mod.rs), and a request that panics must end that connection, not the
+# server.
 
 [profile.release.package."*"]
 opt-level = "s"

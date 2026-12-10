@@ -23,7 +23,8 @@ export function schemaTypes(schema: Schema | null | undefined): Map<string, OrgT
 
 /**
  * The entity types each built-in episode type's catalog declares (memstore's
- * `crates/memstore-core/src/episode_types/<type>/catalog.json`; `doc` and `chat_history` read `schemas/engineering.json`).
+ * `crates/memstore-core/src/episode_types/<type>/catalog.json`; `doc` and `chat_history` read
+ * `crates/memstore/schemas/engineering.json`).
  * Extraction of that episode type writes them whatever the scope's schema declares, so a type the schema lacks
  * came from one.
  */

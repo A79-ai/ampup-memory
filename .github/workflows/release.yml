@@ -32,7 +32,7 @@ name: Release
 # On the first local embedding it downloads ONNX Runtime from Microsoft's release, checked against the sha256 pinned in
 # crates/memstore-core/src/search/ort_lib.rs; when a command needs GCS, S3 or Azure it downloads this release's
 # `ampup-memory-cloud-<target>.tar.gz` (the full build), checked against the `.sha256` beside it, and runs that
-# (src/cloud_build.rs). Docker images, staging and Tilt build the full feature set and download nothing.
+# (crates/memstore/src/cloud_build.rs). Docker images, staging and Tilt build the full feature set and download nothing.
 #
 # Every archive carries LICENSE, NOTICE and THIRD-PARTY-NOTICES.txt: the licenses of every crate linked into the
 # binaries, ONNX Runtime's and the embedding model's, kept current by .github/scripts/third-party-notices.sh.
@@ -147,8 +147,9 @@ jobs:
         # fifth smaller than with the release profile alone.
         # The server is the slim build, the release's own ampup-memory (`slim`: no cloud storage backends, ONNX
         # Runtime downloaded on its first local embedding), which fetches the cloud build (the `cloud` job below)
-        # when a command needs cloud storage (src/cloud_build.rs). Intel macOS keeps ONNX Runtime linked in
-        # (Microsoft builds none to download for it). A client release builds it too, to check the client against.
+        # when a command needs cloud storage (crates/memstore/src/cloud_build.rs). Intel macOS keeps ONNX Runtime
+        # linked in (Microsoft builds none to download for it). A client release builds it too, to check the client
+        # against.
         env:
           AMPUP_MEMORY_RELEASE: ${{ steps.kind.outputs.version }}
           TARGET: ${{ matrix.target }}
@@ -344,8 +345,8 @@ jobs:
 
   # A server release's cloud build: ampup-memory with the default features (every storage backend, ONNX Runtime linked
   # in), published as ampup-memory-cloud-<target>.tar.gz beside its .sha256, which the slim server downloads, checks
-  # and runs when a command needs cloud storage (src/cloud_build.rs). Its own job, on the release settings the server
-  # was built with before the slim build (release.toml, 16 codegen units), so each build has a job's three hours to
+  # and runs when a command needs cloud storage (crates/memstore/src/cloud_build.rs). Its own job, on the release
+  # settings the server was built with before the slim build (release.toml, 16 codegen units), so each build has a job's three hours to
   # itself: the slim build's one unit per crate takes about twice as long. Every platform, as `build` is: one shape
   # for all, and Linux's build job gets shorter too. It runs for every release, its steps for a server release alone:
   # a skipped job would skip publish and every job after it.
@@ -449,8 +450,8 @@ jobs:
           path: ampup-memory-cloud-${{ matrix.target }}.tar.gz*
           retention-days: 1 # only carries the build to this run's publish job; the release keeps the files
 
-  # What src/cloud_build.rs does for a command that needs cloud storage, against the two jobs' archives before they
-  # are published (served from here): the slim server downloads the cloud build, checks its sha256, keeps it in
+  # What crates/memstore/src/cloud_build.rs does for a command that needs cloud storage, against the two jobs'
+  # archives before they are published (served from here): the slim server downloads the cloud build, checks its sha256, keeps it in
   # ~/.ampup-memory/cloud/<version>/ and runs it in its own place. On each platform's own runner (Intel macOS under
   # Rosetta). Every release, its steps for a server release alone, as `cloud`.
   cloud-check:
@@ -655,7 +656,7 @@ jobs:
           .github/scripts/release-check.sh "$server" "$client/ampup-memory-client"
           .github/scripts/release-check.sh "$server" "$client/memstore-client"
           # A server release: its slim server fetches the release's cloud build when a command needs cloud storage
-          # (src/cloud_build.rs), from the published release, as a user's would.
+          # (crates/memstore/src/cloud_build.rs), from the published release, as a user's would.
           case "$GITHUB_REF_NAME" in
             v*)
               home=$RUNNER_TEMP/cloud-home

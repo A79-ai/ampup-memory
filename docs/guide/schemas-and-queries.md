@@ -31,8 +31,8 @@ default, where a newer value replaces the older; or `many`, where values accumul
 - `guidance` lines tell agents how the domain's questions map onto the types; they appear in `query_memory`'s
   description.
 - `metrics` name stored `count` queries an agent can run by name.
-- Five ship built in: `sales`, `engineering`, `corpus`, `software_team` and `personal` (`schemas/`). Any JSON file in
-  the same shape works. `personal` is one person's own memory: `person:me` (the person whose memory it is) and the
+- Five ship built in: `sales`, `engineering`, `corpus`, `software_team` and `personal`
+  (`crates/memstore/schemas/`). Any JSON file in the same shape works. `personal` is one person's own memory: `person:me` (the person whose memory it is) and the
   people they know, with their occupation, employer, home, relation to them, preferences, health, routines, goals,
   opinions, events and what they own, plus the places, organizations, projects and topics in their life, read from
   their AI assistants' chat histories (`chatgpt:`, `claude:`, `gemini:`, the person's own turns only), their notes

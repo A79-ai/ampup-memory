@@ -1,7 +1,8 @@
 // An entity's page, past its header: each fact with where it came from and who may read it, what the entity is
 // connected to, what is in dispute on it, and a way to correct a fact. Everything comes from memstore's
-// `/browse {op: "entity"}` (src/entity_page.rs) and the conflict ops of `/review` (src/server/conflict_ops.rs),
-// read as the signed-in person: a fact, an episode, a link or a conflict they can't read isn't here, nor counted.
+// `/browse {op: "entity"}` (crates/memstore/src/entity_page.rs) and the conflict ops of `/review`
+// (crates/memstore/src/server/conflict_ops.rs), read as the signed-in person: a fact, an episode, a link or a conflict
+// they can't read isn't here, nor counted.
 import { useEffect, useMemo, useState } from "react";
 import { transport } from "../transport";
 import { ApiError, call } from "./api";

@@ -8,8 +8,8 @@ import type { Selection } from "./types";
 import "./about.css";
 
 // About you (`#/about`): what the reader's agents should know of them, handed first at every session's start,
-// whatever its task (memstore's `/about`, `src/about.rs`). Theirs alone: no one else reads it here, an org's admins
-// neither. Its basics are theirs to write; its lines are their profile's (or, with none, their newest notes): they add
+// whatever its task (memstore's `/about`, `crates/memstore/src/about.rs`). Theirs alone: no one else reads it here,
+// an org's admins neither. Its basics are theirs to write; its lines are their profile's (or, with none, their newest notes): they add
 // and forget lines, and the memory adds some where it learns from their sessions. Two switches: handed at the start,
 // and learned from their sessions. Reset clears what it holds and keeps the switches.
 

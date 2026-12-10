@@ -13,7 +13,7 @@ publish = false
 [lib]
 doctest = false
 
-# What the binary is built with; the root crate's features name these (its Cargo.toml says which build takes which).
+# What the binary is built with; crates/memstore's features name these (its Cargo.toml says which build takes which).
 [features]
 # Catalogs and indexes in cloud storage: gs://, s3:// and abfss://, for Lance's indexes, Iceberg's tables and the
 # caches beside them. Without it only a local warehouse (file paths) can be opened.

@@ -194,10 +194,10 @@ it): Slack reads history far more slowly for apps installed in other workspaces 
 ### Any Iceberg REST catalog over S3
 
 This is the configuration the repository's catalog tests run (Apache Iceberg's REST fixture on MinIO,
-`tests/fixtures/rest-catalog/`):
+`crates/memstore/tests/fixtures/rest-catalog/`):
 
 ```bash
-docker compose -f tests/fixtures/rest-catalog/docker-compose.yml up -d --wait
+docker compose -f crates/memstore/tests/fixtures/rest-catalog/docker-compose.yml up -d --wait
 
 AMPUP_MEMORY_PLATFORM=rest \
 AMPUP_MEMORY_REST_URI=http://localhost:18181 \
@@ -330,8 +330,8 @@ its onboarding wizard are not part of this repo, and the `ampup-memory agent` de
 
 ```bash
 cargo test                                  # local in-memory catalog, servers inside the test process
-cargo test --test it <file>::               # one file's flows (tests/it/ is one test binary)
+cargo test --test it <file>::               # one file's flows (crates/memstore/tests/it/ is one test binary)
 ```
 
-The REST-catalog flows in `tests/it/rest_catalog.rs` run against the fixture above with
-`source tests/fixtures/rest-catalog/env.sh`; without `AMPUP_MEMORY_TEST_REST_URI` they skip.
+The REST-catalog flows in `crates/memstore/tests/it/rest_catalog.rs` run against the fixture above with
+`source crates/memstore/tests/fixtures/rest-catalog/env.sh`; without `AMPUP_MEMORY_TEST_REST_URI` they skip.

@@ -48,7 +48,7 @@ impl EpisodeType for ChatHistory {
         &["chatgpt:", "claude:", "gemini:"]
     }
     fn catalog_json(&self) -> &'static str {
-        include_str!("../../../../../schemas/engineering.json")
+        include_str!("../../../../memstore/schemas/engineering.json")
     }
     fn instructions(&self) -> &'static str {
         "A person's conversation with an AI assistant, their turns only. Write what it shows that stays true about \

@@ -14,6 +14,8 @@ import sys
 import tomllib
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
+# The server crate's integration tests, from ROOT.
+TESTS = "crates/memstore/tests"
 
 # Tests exist only for what can't be undone once it ships: memory reaching someone who must not read it, and memory
 # that was deleted surviving. A change to one of those paths extends the module that covers it; nothing else gets a
@@ -28,8 +30,8 @@ TEST_MODULES = {
     "session_end_keeps_everything", "train_log",
 }
 
-# Tests drive a user flow end to end (tests/it), not a function in isolation: these files hold the in-module tests
-# the tree has today, at most this many test attributes each. No other source file gets one.
+# Tests drive a user flow end to end (crates/memstore/tests/it), not a function in isolation: these files hold the
+# in-module tests the tree has today, at most this many test attributes each. No other source file gets one.
 UNIT_TESTS = {
     "crates/memstore-client/src/naming.rs": 6,
     "crates/memstore-core/src/lib.rs": 2,
@@ -38,11 +40,11 @@ UNIT_TESTS = {
     "crates/memstore-core/src/search/candidate_tests.rs": 2,
     "crates/memstore-core/src/search/mod.rs": 5,
     "crates/memstore-core/src/search/rows.rs": 5,
-    "src/agent/support.rs": 2,
-    "src/extract/goals.rs": 2,
-    "src/lessons.rs": 2,
-    "src/server/mod.rs": 8,
-    "src/sessions.rs": 7,
+    "crates/memstore/src/agent/support.rs": 2,
+    "crates/memstore/src/extract/goals.rs": 2,
+    "crates/memstore/src/lessons.rs": 2,
+    "crates/memstore/src/server/mod.rs": 8,
+    "crates/memstore/src/sessions.rs": 7,
 }
 
 errors = []
@@ -57,17 +59,17 @@ def rel(p):
 
 
 def test_layout():
-    """tests/it is one test binary: a file directly in tests/ links a binary of its own, and a file in tests/it
+    """TESTS/it is one test binary: a file directly in TESTS links a binary of its own, and a file in TESTS/it
     without its `mod` line never runs."""
-    for f in sorted((ROOT / "tests").glob("*.rs")):
-        error(rel(f), "move it to tests/it/ and add its mod line to tests/it/main.rs")
-    main = (ROOT / "tests/it/main.rs").read_text()
-    for f in sorted((ROOT / "tests/it").glob("*.rs")):
+    for f in sorted((ROOT / TESTS).glob("*.rs")):
+        error(rel(f), f"move it to {TESTS}/it/ and add its mod line to {TESTS}/it/main.rs")
+    main = (ROOT / TESTS / "it/main.rs").read_text()
+    for f in sorted((ROOT / TESTS / "it").glob("*.rs")):
         m = f.stem
         if m == "main":
             continue
         if not re.search(rf"^mod {m};$", main, re.M):
-            error(rel(f), f"add 'mod {m};' to tests/it/main.rs")
+            error(rel(f), f"add 'mod {m};' to {TESTS}/it/main.rs")
         if m not in TEST_MODULES:
             error(rel(f), "a new test module: tests are only for isolation and deletion flows, and a change to one "
                   "extends the module that covers it. Verify other changes by running them against a real "
@@ -79,13 +81,13 @@ TEST_ATTR = re.compile(r"#\[\s*(?:cfg\(\s*test\s*\)|test|tokio::test)\b")
 
 
 def unit_tests():
-    for d in ["src", *[p.as_posix() for p in (ROOT / "crates").glob("*/src")]]:
+    for d in sorted(p.as_posix() for p in (ROOT / "crates").glob("*/src")):
         for f in sorted((ROOT / d).rglob("*.rs")):
             n = len(TEST_ATTR.findall(f.read_text()))
             allowed = UNIT_TESTS.get(rel(f), 0)
             if n > allowed:
                 error(rel(f), f"{n} test attributes where {allowed} may be: no in-module unit tests. Drive the flow "
-                      "end to end in tests/it (isolation and deletion flows only), or verify the change by "
+                      f"end to end in {TESTS}/it (isolation and deletion flows only), or verify the change by "
                       "running it")
 
 
@@ -128,14 +130,14 @@ def bodies(src):
 def own_process():
     """`cargo test` runs every test of tests/it in one process: a test that sets a process-wide environment variable
     calls `crate::own_process` first, so no other test sees it."""
-    for f in sorted((ROOT / "tests/it").glob("*.rs")):
+    for f in sorted((ROOT / TESTS / "it").glob("*.rs")):
         for name, body in bodies(f.read_text()):
             setter = re.search(r"\benv::(?:set_var|remove_var)\b", body)
             # Directly, or through a helper given the test's own name (`Rest::from_env("name")` calls it).
             own = re.search(rf'\bown_process\(|"(?:{f.stem}::)?{name}"', body)
             if setter and (not own or own.start() > setter.start()):
                 error(rel(f), f"{name} sets an environment variable: call `crate::own_process(\"{f.stem}::{name}\")` "
-                      "first and return when it says false (tests/it/main.rs)")
+                      f"first and return when it says false ({TESTS}/it/main.rs)")
 
 
 def workspace_deps():
