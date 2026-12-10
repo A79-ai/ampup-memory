@@ -21,8 +21,9 @@
 //! - **Asked not to wait** (`wait: false`, Studio's Overview). A first read nothing is kept for takes seconds (13-27 s
 //!   on dev), longer than a console's forward waits under load: such a read is answered the kept answer, or one
 //!   worked out within [`AT_ONCE`], else `{"working": true, "days"}` at once while it is worked out on (one at a time,
-//!   [`crate::kept_answers::Kept`]), and asked again for it. A failure is answered to the ask after it. A read that
-//!   doesn't say waits for the answer, as before.
+//!   [`crate::kept_answers::Kept`]), and asked again for it: answered once worked out, while fresh and nothing was
+//!   lost or changed since (else read again), and a failure to the ask after it. A read that doesn't say waits for
+//!   the answer, as before.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, LazyLock, Mutex};
@@ -76,12 +77,25 @@ const AT_ONCE: Duration = Duration::from_secs(1);
 /// How long the outcome of a read no one asked for again is held: past it, the next ask starts afresh.
 const ASKED_FOR: Duration = Duration::from_secs(600);
 
+/// How long after a read asked not to wait was worked out its answer is answered to the next ask from it (the page
+/// asks again every few seconds): older, the next ask reads it through [`kept`] again, which checks it against
+/// main's state as it is now.
+const HELD_FRESH: Duration = Duration::from_secs(15);
+
 /// A read asked not to wait, still under way or its outcome not yet asked for: when it began, the scope's loss count
-/// then, and its task.
+/// and [`crate::kept_answers::generation`] then, and its task (its outcome, and when it had it).
 struct Asked {
     began: Instant,
     losses: u64,
-    task: tokio::task::JoinHandle<Result<Arc<Value>>>,
+    generation: u64,
+    task: tokio::task::JoinHandle<(Result<Arc<Value>>, Instant)>,
+}
+
+impl Asked {
+    /// Whether the scope lost nothing and changed nothing here since the read began.
+    fn unchanged(&self, ns: &str) -> bool {
+        self.losses == crate::losses(ns) && self.generation == crate::kept_answers::generation(ns)
+    }
 }
 
 /// The reads asked not to wait, by scope, reader and window ([`at_once`]).
@@ -89,8 +103,9 @@ static ASKED: LazyLock<Mutex<HashMap<String, Asked>>> = LazyLock::new(Default::d
 
 /// The answer for a read asked not to wait: [`kept`], on a task of its own, so an ask that stops waiting leaves its
 /// state's reads and work under way for the next. `None` while it is: asked again, it is that same read's answer
-/// (or failure) once it has one. An answer from before a loss counted since is never answered: the next ask starts
-/// afresh, its work then waiting for the kept answer's own (which is never worked out twice at once).
+/// (or failure) once it has one, if it had it within [`HELD_FRESH`] and the scope lost and changed nothing since the
+/// read began; else the next ask reads it afresh, its work then waiting for the kept answer's own (never worked
+/// out twice at once).
 async fn at_once(
     store: &Store,
     scope: &Scope,
@@ -99,45 +114,56 @@ async fn at_once(
 ) -> Result<Option<Arc<Value>>> {
     let ns = scope.namespace();
     let key = format!("{ns}\n{}\n{days}", crate::kept_answers::reader_key(who));
+    let start = || {
+        let (losses, generation) = (crate::losses(&ns), crate::kept_answers::generation(&ns));
+        let (store, scope, who) = (store.clone(), scope.clone(), who.clone());
+        // As the request's own reads are made: its loads counted as its, served past endings as it is.
+        let read = crate::loads::by(
+            crate::loads::caller(),
+            crate::lagging_past_endings(
+                crate::lags_past_endings(),
+                crate::phases::carry("", async move {
+                    (kept(&store, &scope, &who, days).await, Instant::now())
+                }),
+            ),
+        );
+        Asked {
+            began: Instant::now(),
+            losses,
+            generation,
+            task: tokio::spawn(read),
+        }
+    };
     let found = {
         let mut asked = ASKED.lock().unwrap();
         asked.retain(|_, a| a.began.elapsed() < ASKED_FOR || !a.task.is_finished());
-        asked
-            .remove(&key)
-            .filter(|a| !a.task.is_finished() || a.losses == crate::losses(&ns))
+        asked.remove(&key)
     };
     let mut a = match found {
-        Some(a) => a,
-        None => {
-            let losses = crate::losses(&ns);
-            let (store, scope, who) = (store.clone(), scope.clone(), who.clone());
-            // As the request's own reads are made: its loads counted as its, served past endings as it is.
-            let read = crate::loads::by(
-                crate::loads::caller(),
-                crate::lagging_past_endings(
-                    crate::lags_past_endings(),
-                    crate::phases::carry("", async move { kept(&store, &scope, &who, days).await }),
-                ),
-            );
-            Asked {
-                began: Instant::now(),
-                losses,
-                task: tokio::spawn(read),
+        // Worked out since the last ask: its failure, once; its answer while fresh and nothing changed since.
+        Some(mut a) if a.task.is_finished() => match (&mut a.task).await {
+            Ok((Err(e), _)) => return Err(e),
+            Ok((Ok(v), done)) if done.elapsed() < HELD_FRESH && a.unchanged(&ns) => {
+                crate::phases::mark("contributors worked out since the last ask");
+                return Ok(Some(v));
             }
-        }
+            Ok(_) => start(),
+            Err(e) => return Err(anyhow::anyhow!("contributors' read stopped: {e}")),
+        },
+        Some(a) => a,
+        None => start(),
     };
     match tokio::time::timeout(AT_ONCE, &mut a.task).await {
-        Ok(got) => {
+        Ok(Ok((Err(e), _))) => Err(e),
+        Ok(Ok((Ok(v), _))) if a.unchanged(&ns) => {
             crate::phases::mark("contributors answered");
-            match got {
-                Ok(_) if a.losses != crate::losses(&ns) => {
-                    crate::phases::mark("contributors lost something since: asked again");
-                    Ok(None)
-                }
-                Ok(got) => got.map(Some),
-                Err(e) => Err(anyhow::anyhow!("contributors' read stopped: {e}")),
-            }
+            Ok(Some(v))
         }
+        Ok(Ok(_)) => {
+            crate::phases::mark("contributors changed since: asked again");
+            Ok(None)
+        }
+        Ok(Err(e)) => Err(anyhow::anyhow!("contributors' read stopped: {e}")),
         Err(_) => {
             crate::phases::mark("contributors being worked out: answered working");
             ASKED.lock().unwrap().insert(key, a);
