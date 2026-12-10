@@ -401,7 +401,11 @@ doesn't ask)."
     },
     /// The server's MCP endpoint over stdio, signed in as the CLI is (`ampup-memory join`): for MCP clients
     /// that start a command, such as the Claude Code plugin. AMPUP_MEMORY_URL and AMPUP_MEMORY_TOKEN override
-    Mcp,
+    Mcp {
+        /// sessions: the agent's hooks open and close its sessions (as AMPUP_MEMORY_HOOKS)
+        #[arg(long)]
+        hooks: Option<String>,
+    },
     /// Aider with the team memory: `ampup-memory aider [Aider's arguments]` opens a session and recalls (for
     /// `--message`, the advice and facts for the task) into a file Aider reads, runs `aider` (AMPUP_MEMORY_AIDER
     /// names another command), then ends the session with what Aider added to its chat history
@@ -3110,7 +3114,7 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
             }
             return Ok(());
         }
-        Cmd::Mcp => return memstore::hook::bridge().await,
+        Cmd::Mcp { hooks } => return memstore::hook::bridge(hooks.as_deref()).await,
         Cmd::Aider { args } => std::process::exit(memstore::hook::aider::run(args)?),
         Cmd::Export { what } => return memstore::hook::obsidian::run(what).await,
         Cmd::Doctor => return memstore::hook::doctor().await,
@@ -3955,7 +3959,7 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
         | Cmd::FactChecksEval { .. }
         | Cmd::AnswerReplay { .. }
         | Cmd::Hook { .. }
-        | Cmd::Mcp
+        | Cmd::Mcp { .. }
         | Cmd::Aider { .. }
         | Cmd::Export { .. }
         | Cmd::Doctor

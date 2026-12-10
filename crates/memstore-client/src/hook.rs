@@ -141,11 +141,12 @@ fn now_secs() -> u64 {
 /// would send it, signed in as the CLI is, and the answer written back on its own line; a notification's
 /// empty answer writes nothing. A request that fails is answered with a JSON-RPC error, so the client sees
 /// why instead of hanging. Tool calls run at once, each answered when it is done (JSON-RPC matches answers by
-/// id): a quick `get_episode` never waits behind a slow search. Everything else is answered in order.
-pub async fn bridge() -> Result<()> {
+/// id): a quick `get_episode` never waits behind a slow search. Everything else is answered in order. `hooks`
+/// (`sessions`: the agent's hooks open and close its sessions) is what `hooks install` passes as `mcp --hooks`.
+pub async fn bridge(hooks: Option<&str>) -> Result<()> {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
     // Its own `User-Agent` ([`BRIDGE_AGENT`]): what it forwards is an agent's own call, never the hook client's.
-    let mut client = std::sync::Arc::new(Client::from_env(Duration::from_secs(120)).bridged());
+    let mut client = std::sync::Arc::new(Client::from_env(Duration::from_secs(120)).bridged(hooks));
     // A sign-in made while the agent runs (`/ampup-memory:login --org <org>`) is used from the next message on.
     let config_at = || {
         std::fs::metadata(crate::client::config_dir().join("config.json"))
@@ -191,7 +192,7 @@ pub async fn bridge() -> Result<()> {
         let now = config_at();
         if now != seen {
             seen = now;
-            client = std::sync::Arc::new(Client::from_env(Duration::from_secs(120)).bridged());
+            client = std::sync::Arc::new(Client::from_env(Duration::from_secs(120)).bridged(hooks));
         }
         let (client, out) = (client.clone(), out.clone());
         let answer = async move {
@@ -368,9 +369,12 @@ impl Client {
     }
 
     /// This client as the MCP bridge's: it says [`BRIDGE_AGENT`], so the server never takes an agent's call it
-    /// forwards for the hook client's.
-    fn bridged(mut self) -> Self {
+    /// forwards for the hook client's. `hooks` (`mcp --hooks`) is sent as `AMPUP_MEMORY_HOOKS` would be.
+    fn bridged(mut self, hooks: Option<&str>) -> Self {
         self.agent = BRIDGE_AGENT;
+        if let Some(h) = hooks {
+            self.hooks = Some(h.to_string());
+        }
         self
     }
 

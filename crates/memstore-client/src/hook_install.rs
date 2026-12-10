@@ -537,6 +537,21 @@ fn mcp_url(url: Option<&str>, org: Option<&str>) -> Result<String> {
     })
 }
 
+/// The stdio MCP entry's arguments for an agent whose hooks open and close its sessions: `--hooks sessions` tells the
+/// server so, and it neither offers the agent start_session or end_session nor tells it to call them.
+const HOOKED_MCP_ARGS: [&str; 3] = ["mcp", "--hooks", "sessions"];
+
+/// [`mcp_url`] for an agent whose hooks open and close its sessions: `hooks=sessions`, as [`HOOKED_MCP_ARGS`].
+fn hooked_mcp_url(url: Option<&str>, org: Option<&str>) -> Result<String> {
+    Ok(with_hooks(&mcp_url(url, org)?))
+}
+
+/// MCP endpoint `u` with `hooks=sessions` ([`hooked_mcp_url`]).
+fn with_hooks(u: &str) -> String {
+    let sep = if u.contains('?') { '&' } else { '?' };
+    format!("{u}{sep}hooks=sessions")
+}
+
 /// How the agent reaches the memory's MCP server.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Mcp {
@@ -575,7 +590,7 @@ pub fn apply_with(
     let url = if signed_in { None } else { url };
     let org = if signed_in { None } else { org };
     // The stdio entry each harness takes: the command and its arguments.
-    let stdio = json!({"command": exe(), "args": ["mcp"]});
+    let stdio = json!({"command": exe(), "args": HOOKED_MCP_ARGS});
     if let Some(u) = url {
         let p = reqwest::Url::parse(u).with_context(|| format!("--url {u} is not a URL"))?;
         if !matches!(p.scheme(), "http" | "https") || p.host_str().is_none() {
@@ -624,9 +639,9 @@ pub fn apply_with(
             done(path, changed, &format!("hooks {verb}"));
             let path = home.join(".factory/mcp.json");
             let entry = match signed_in {
-                true => json!({"type": "stdio", "command": exe(), "args": ["mcp"]}),
+                true => json!({"type": "stdio", "command": exe(), "args": HOOKED_MCP_ARGS}),
                 false => with_bearer(
-                    json!({"type": "http", "url": mcp_url(url, org)?}),
+                    json!({"type": "http", "url": hooked_mcp_url(url, org)?}),
                     token.as_deref(),
                 ),
             };
@@ -648,7 +663,10 @@ pub fn apply_with(
             if !remove {
                 let entry = match signed_in {
                     true => stdio.clone(),
-                    false => with_bearer(json!({"httpUrl": mcp_url(url, org)?}), token.as_deref()),
+                    false => with_bearer(
+                        json!({"httpUrl": hooked_mcp_url(url, org)?}),
+                        token.as_deref(),
+                    ),
                 };
                 servers.insert(MCP_SERVER.into(), entry);
             }
@@ -672,7 +690,7 @@ pub fn apply_with(
             let entry = match signed_in {
                 true => stdio.clone(),
                 false => {
-                    let mut e = json!({"url": mcp_url(url, org)?, "transport": "http"});
+                    let mut e = json!({"url": hooked_mcp_url(url, org)?, "transport": "http"});
                     if token.is_some() {
                         e["headers"] =
                             json!({"Authorization": format!("Bearer ${{env:{}}}", token_var())});
@@ -703,7 +721,7 @@ pub fn apply_with(
             let entry = match signed_in {
                 true => stdio.clone(),
                 false => {
-                    let mut e = json!({"url": mcp_url(url, org)?});
+                    let mut e = json!({"url": hooked_mcp_url(url, org)?});
                     if token.is_some() {
                         e["headers"] =
                             json!({"Authorization": format!("Bearer ${{{}}}", token_var())});
@@ -727,10 +745,13 @@ pub fn apply_with(
             done(path, changed, &format!("plugin {verb}"));
             let path = json_config(&dir, config);
             let entry = match signed_in {
-                true => json!({"type": "local", "command": [exe(), "mcp"], "enabled": true}),
+                true => {
+                    let mut command = vec![exe()];
+                    command.extend(HOOKED_MCP_ARGS.map(String::from));
+                    json!({"type": "local", "command": command, "enabled": true})
+                }
                 false => {
-                    let mut e =
-                        json!({"type": "remote", "url": mcp_url(url, org)?, "enabled": true});
+                    let mut e = json!({"type": "remote", "url": hooked_mcp_url(url, org)?, "enabled": true});
                     if token.is_some() {
                         e["headers"] =
                             json!({"Authorization": format!("Bearer {{env:{}}}", token_var())});
@@ -748,7 +769,7 @@ pub fn apply_with(
             let path = xdg_config(&home).join("amp/settings.json");
             let entry = match signed_in {
                 true => stdio.clone(),
-                false => with_bearer(json!({"url": mcp_url(url, org)?}), token.as_deref()),
+                false => with_bearer(json!({"url": hooked_mcp_url(url, org)?}), token.as_deref()),
             };
             let changed = set_server(
                 &path,
@@ -762,13 +783,14 @@ pub fn apply_with(
         Harness::Hermes => {
             let mcp = match signed_in {
                 true => McpEntry::Stdio,
-                false => McpEntry::Url(mcp_url(url, org)?, token.clone()),
+                false => McpEntry::Url(hooked_mcp_url(url, org)?, token.clone()),
             };
             for (path, changed, what) in hermes(&home, url, org, mcp, remove, dry)? {
                 done(path, changed, &what);
             }
         }
         Harness::Cline => {
+            // Whether its hooks run the session is `cline`'s to say: a hook file of the user's own is left as it is.
             let mcp = match signed_in {
                 true => McpEntry::Stdio,
                 false => McpEntry::Url(mcp_url(url, org)?, token.clone()),
@@ -789,17 +811,17 @@ pub fn apply_with(
             // Its MCP file (`openhands mcp add`'s), which reads no variable: a token is written in.
             let path = openhands_home(&home).join("mcp.json");
             let entry = match signed_in {
-                true => json!({"command": exe(), "args": ["mcp"], "transport": "stdio"}),
+                true => json!({"command": exe(), "args": HOOKED_MCP_ARGS, "transport": "stdio"}),
                 false => match &token {
                     Some(_) => with_bearer(
-                        json!({"url": mcp_url(url, org)?, "transport": "http"}),
+                        json!({"url": hooked_mcp_url(url, org)?, "transport": "http"}),
                         token.as_deref(),
                     ),
                     // A server on this machine takes no sign-in; another one, OpenHands' own (OAuth).
                     None => match on_this_machine(&mcp_url(url, org)?) {
-                        true => json!({"url": mcp_url(url, org)?, "transport": "http"}),
+                        true => json!({"url": hooked_mcp_url(url, org)?, "transport": "http"}),
                         false => {
-                            json!({"url": mcp_url(url, org)?, "transport": "http", "auth": "oauth"})
+                            json!({"url": hooked_mcp_url(url, org)?, "transport": "http", "auth": "oauth"})
                         }
                     },
                 },
@@ -916,11 +938,10 @@ pub fn apply_with(
                 let mut t = toml_edit::Table::new();
                 if signed_in {
                     t["command"] = toml_edit::value(exe());
-                    let mut args = toml_edit::Array::new();
-                    args.push("mcp");
+                    let args: toml_edit::Array = HOOKED_MCP_ARGS.into_iter().collect();
                     t["args"] = toml_edit::value(args);
                 } else {
-                    t["url"] = toml_edit::value(mcp_url(url, org)?);
+                    t["url"] = toml_edit::value(hooked_mcp_url(url, org)?);
                     t["bearer_token_env_var"] = toml_edit::value(token_var().as_ref());
                 }
                 servers.insert(MCP_SERVER, toml_edit::Item::Table(t));
@@ -937,7 +958,7 @@ pub fn apply_with(
             if !remove {
                 let mut entry = match signed_in {
                     true => stdio.clone(),
-                    false => json!({"httpUrl": mcp_url(url, org)?}),
+                    false => json!({"httpUrl": hooked_mcp_url(url, org)?}),
                 };
                 if let Some(t) = &token {
                     entry["headers"] = json!({"Authorization": format!("Bearer {t}")});
@@ -967,7 +988,7 @@ pub fn apply_with(
             let path = home.join(".gemini/config/mcp_config.json");
             let entry = match signed_in {
                 true => stdio.clone(),
-                false => with_bearer(json!({"url": mcp_url(url, org)?}), token.as_deref()),
+                false => with_bearer(json!({"url": hooked_mcp_url(url, org)?}), token.as_deref()),
             };
             let changed = set_server(
                 &path,
@@ -996,7 +1017,7 @@ pub fn apply_with(
                     MCP_SERVER.into(),
                     match signed_in {
                         true => stdio.clone(),
-                        false => json!({"url": mcp_url(url, org)?,
+                        false => json!({"url": hooked_mcp_url(url, org)?,
                                         "headers": {"Authorization": format!("Bearer ${{env:{}}}", token_var())}}),
                     },
                 );
@@ -1040,9 +1061,11 @@ pub fn apply_with(
             if !remove {
                 let mut entry = match signed_in {
                     true => {
-                        json!({"type": "local", "command": exe(), "args": ["mcp"], "tools": ["*"]})
+                        json!({"type": "local", "command": exe(), "args": HOOKED_MCP_ARGS, "tools": ["*"]})
                     }
-                    false => json!({"type": "http", "url": mcp_url(url, org)?, "tools": ["*"]}),
+                    false => {
+                        json!({"type": "http", "url": hooked_mcp_url(url, org)?, "tools": ["*"]})
+                    }
                 };
                 if let Some(t) = &token {
                     entry["headers"] = json!({"Authorization": format!("Bearer {t}")});
@@ -1605,9 +1628,11 @@ fn hermes(
     }
     let entry = match (&mcp, remove) {
         (_, true) => None,
-        (McpEntry::Stdio, false) => {
-            Some(format!("{{command: {}, args: [mcp]}}", yaml_quoted(&exe())))
-        }
+        (McpEntry::Stdio, false) => Some(format!(
+            "{{command: {}, args: [{}]}}",
+            yaml_quoted(&exe()),
+            HOOKED_MCP_ARGS.map(yaml_quoted).join(", ")
+        )),
         (McpEntry::Url(u, token), false) => Some(match token {
             Some(t) => format!(
                 "{{url: {}, headers: {{Authorization: {}}}}}",
@@ -2117,6 +2142,9 @@ fn cline(
 ) -> Result<Vec<(PathBuf, bool, String)>> {
     let dir = home.join("Documents/Cline/Hooks");
     let mut out = vec![];
+    // Whether our TaskStart hook opens each task's session: not where the user's own TaskStart file is left in
+    // place, and then the MCP entry leaves the agent to open and end its sessions itself.
+    let mut started = false;
     for (name, ours) in CLINE_EVENTS {
         let path = dir.join(name);
         let theirs = std::fs::read_to_string(&path)
@@ -2137,6 +2165,7 @@ fn cline(
             out.push((path, gone, "hook removed".into()));
             continue;
         }
+        started |= name == "TaskStart";
         let script = format!(
             "#!/bin/sh\n{CLINE_MARK} ({} hooks install --harness cline): replaced by the next install, removed by\n\
              # `hooks uninstall --harness cline`.\n{}\n",
@@ -2162,17 +2191,29 @@ fn cline(
     });
     let (entry, secret) = match (mcp, remove) {
         (_, true) => (None, false),
-        (McpEntry::Stdio, false) => (
-            Some(json!({"type": "stdio", "command": exe(), "args": ["mcp"]})),
-            false,
-        ),
-        (McpEntry::Url(u, token), false) => (
-            Some(with_bearer(
-                json!({"type": "streamableHttp", "url": u}),
-                token.as_deref(),
-            )),
-            token.is_some(),
-        ),
+        (McpEntry::Stdio, false) => {
+            let args = match started {
+                true => HOOKED_MCP_ARGS.to_vec(),
+                false => vec!["mcp"],
+            };
+            (
+                Some(json!({"type": "stdio", "command": exe(), "args": args})),
+                false,
+            )
+        }
+        (McpEntry::Url(u, token), false) => {
+            let url = match started {
+                true => with_hooks(&u),
+                false => u,
+            };
+            (
+                Some(with_bearer(
+                    json!({"type": "streamableHttp", "url": url}),
+                    token.as_deref(),
+                )),
+                token.is_some(),
+            )
+        }
     };
     let verb = if remove { "removed" } else { "added" };
     let changed = set_server(&path, "mcpServers", entry, dry, secret)?;
