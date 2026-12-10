@@ -159,7 +159,7 @@ fn credential_header(key: &str) -> bool {
 /// `camelCase`): a part names one where a word is a secret's name (`password`, `token`, `secret`, `cookie`, ...) or
 /// two are (`api_key`, `privateKey`, `secretAccessKey`), and its own last word doesn't name something about a secret
 /// instead (`api_key_name`, `api_key_id`, `token_count`). The key's last word must not either: `secret.value` and
-/// `usage.api_key` name a secret, `api_key.id` and `llm.token_count.prompt` don't. `max_tokens` names none.
+/// `usage.api_key` and `openai.api.key` name a secret, `api_key.id` and `llm.token_count.prompt` don't. `max_tokens` names none.
 fn secret_attribute(key: &str) -> bool {
     const ABOUT: [&str; 16] = [
         "name", "id", "ids", "count", "counts", "usage", "type", "length", "len", "ttl", "expiry",
@@ -174,9 +174,12 @@ fn secret_attribute(key: &str) -> bool {
     {
         return false;
     }
+    // A pair may straddle a dot (`openai.api.key`, `private.key.value`): the key's last word already isn't an ABOUT one.
+    let all: Vec<String> = parts.iter().flatten().cloned().collect();
     parts
         .iter()
         .any(|p| names_secret(p) && p.last().is_some_and(|w| !ABOUT.contains(&w.as_str())))
+        || all.windows(2).any(|w| names_secret(w) && w[1] == "key")
 }
 
 /// The lower-cased words of one part of a key: split at `_`, `-` and a `camelCase` capital.
