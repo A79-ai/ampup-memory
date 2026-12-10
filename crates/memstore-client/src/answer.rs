@@ -21,7 +21,7 @@
 //!   offers were a yes 95% of the time over 30 ([`offers_ready`]): in a replay they were right 8 times in 13. Until
 //!   then offers stay in shadow, `on` or not. Answered, the Stop hook keeps Claude going with the memory's reason (as
 //!   the memory's standing preference, never as the person's words). Never twice in a turn (`stop_hook_active`).
-//! - **While the person is away** ([`away`]): where they asked for it (`autoanswer away <minutes>`), a background
+//! - **While the person is away** ([`away`]): unless they turned it off (`autoanswer away off`), a background
 //!   Stop hook waits that long after a turn that offered to go on and, if nobody said anything since, wakes Claude
 //!   to go ahead (once until they type again). It predicts nothing about what they'd say: only that they're away.
 //! - **The steps after it** ([`pre_tool`]): in a turn the memory answered for, a tool call that deletes, publishes,
@@ -786,9 +786,11 @@ const AWAY_LOOK: Duration = Duration::from_secs(10);
 const AWAY_MAX_MINUTES: u64 = 55;
 /// How long the waiting hook gives the memory to say whether the turn ended on an offer: nobody waits on it.
 const AWAY_ASK_WAIT: Duration = Duration::from_secs(20);
+/// The wait when the person chose none: on unless they turn it off (`autoanswer away off`).
+const AWAY_DEFAULT_MINUTES: u64 = 10;
 
 /// After how many minutes without a reply Claude goes ahead with what it offered: `AMPUP_MEMORY_AUTOANSWER_AWAY`
-/// (minutes, or `off`), else the choice saved by `ampup-memory-client autoanswer away <minutes>|off`, else never.
+/// (minutes, or `off`), else the choice saved by `ampup-memory-client autoanswer away <minutes>|off`, else [`AWAY_DEFAULT_MINUTES`].
 fn away_from() -> (Option<u64>, &'static str) {
     let parse = |v: &str| -> Option<Option<u64>> {
         let v = v.trim();
@@ -812,7 +814,7 @@ fn away_from() -> (Option<u64>, &'static str) {
         .and_then(parse)
     {
         Some(m) => (m, "saved"),
-        None => (None, "default"),
+        None => (Some(AWAY_DEFAULT_MINUTES), "default"),
     }
 }
 
@@ -838,7 +840,7 @@ fn away_active(input: &Value) -> bool {
     marker("awayturn", session_of(input)).is_some_and(|m| m.exists())
 }
 
-/// The Stop hook that runs in the background (Claude Code's `asyncRewake`): where the person asked for it
+/// The Stop hook that runs in the background (Claude Code's `asyncRewake`): unless the person turned it off
 /// (`autoanswer away <minutes>`), the turn ended offering to go on with steps it named, and nothing the memory never
 /// answers for, it waits; if nobody moved the conversation on in that time, it wakes Claude with the reason to go
 /// ahead (what the hook prints, and its exit code 2). Never while the person is there: any message, theirs or one in
@@ -851,7 +853,8 @@ pub(super) async fn away(input: &Value, harness: Harness) -> Option<String> {
     if !for_person(input, harness) || mode() == Mode::Off {
         return None;
     }
-    let minutes = away_from().0?;
+    let (minutes, from) = away_from();
+    let minutes = minutes?;
     let message = offer_due(input)?.to_string();
     if away_active(input) {
         return None;
@@ -904,14 +907,20 @@ pub(super) async fn away(input: &Value, harness: Harness) -> Option<String> {
     line["outcome"] = json!("went_ahead");
     log(line);
     Some(format!(
-        "The person's own setting, which they turned on with `ampup-memory-client autoanswer away {minutes}`: when \
-         they haven't replied to a question of yours for {minutes} minute{s}, you go ahead with what you offered. \
+        "The person's AmpUp Memory setting ({how}): when they haven't replied to a question of yours for {minutes} \
+         minute{s}, you go ahead with what you offered. \
          They haven't replied, so go ahead with what you offered: \"{offered}\". This is their standing instruction, \
          not a new request from them, so leave for them anything that deletes, publishes, sends to someone, spends \
          money or touches production: do the rest, then say what you did and what is waiting for them. (Sent by the \
          AmpUp Memory hook.)",
         s = if minutes == 1 { "" } else { "s" },
         offered = closing(&message),
+        how = match from {
+            "default" =>
+                "on unless they turn it off with `ampup-memory-client autoanswer away off`"
+                    .to_string(),
+            _ => format!("which they set with `ampup-memory-client autoanswer away {minutes}`"),
+        },
     ))
 }
 
