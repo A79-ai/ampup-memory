@@ -336,6 +336,7 @@ pub async fn cited(
         (QA_LOG, "episodes"),
         (FEEDBACK, "episodes"),
         (crate::scripts::SCRIPTS, "episodes"),
+        (crate::otel_calls::OTEL_CALLS, "episodes"),
     ] {
         for b in store.side_rows(&ns, table).await?.iter() {
             if b.column_by_name(col).is_none() {
@@ -924,6 +925,7 @@ async fn apply_held(store: &Store, scope: &Scope, plan: &Plan) -> Result<Applied
         QA_LOG,
         FEEDBACK,
         crate::scripts::SCRIPTS,
+        crate::otel_calls::OTEL_CALLS,
     ] {
         store.invalidate(&ns, t);
     }

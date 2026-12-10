@@ -4876,6 +4876,8 @@ async fn ingest_episodes(
     // What main holds already just as sent (a connector sending its records again) isn't written again: taken,
     // with nothing to write. Each write of one would make the next read look again at what it holds.
     let as_is = store.held_as_is(scope, &episodes, &replaces).await?;
+    // Their ids in the request's order, for the answer.
+    let order: Vec<String> = episodes.iter().map(|e| e.episode_id.clone()).collect();
     let (same, episodes): (Vec<Episode>, Vec<Episode>) = episodes
         .into_iter()
         .partition(|e| as_is.same.contains(&e.episode_id));
@@ -4916,7 +4918,10 @@ async fn ingest_episodes(
     crate::usage::METER.ingested(scope.org_name(), sizes);
     let mut out = json!({
         "committed": episodes.len() + same.len(),
-        "episode_ids": episodes.iter().chain(&same).map(|e| e.episode_id.as_str()).collect::<Vec<_>>(),
+        "episode_ids": order
+            .iter()
+            .filter(|id| !held.iter().any(|h| &h.episode_id == *id))
+            .collect::<Vec<_>>(),
     });
     if redacted.total() > 0 {
         out["redacted"] = json!(redacted.0);
@@ -6636,7 +6641,31 @@ async fn ingest_traces(
     let built =
         crate::otel::build(raw, meta, namespace).map_err(|e| BadRequest(format!("{e:#}")))?;
     if let Some(body) = &built.ingest {
-        ingest_episodes(state, scope, actor, body, key, platform, local).await?;
+        let done = ingest_episodes(state, scope, actor, body, key, platform, local).await?;
+        // The calls' numbers, each citing its conversation's episode as committed (or held already as sent); those
+        // of one waiting for owners' approval wait with it, unwritten.
+        let ids: Vec<&str> = done["episode_ids"]
+            .as_array()
+            .map(|a| a.iter().filter_map(Value::as_str).collect())
+            .unwrap_or_default();
+        let held: Vec<&str> = done["held_for_owners"]
+            .as_array()
+            .map(|a| a.iter().filter_map(Value::as_str).collect())
+            .unwrap_or_default();
+        let rows: Vec<crate::otel_calls::CallRow> =
+            match held.is_empty() && ids.len() == built.conversations {
+                true => built
+                    .calls
+                    .iter()
+                    .map(|(i, row)| crate::otel_calls::CallRow {
+                        episode: ids[*i].to_string(),
+                        ..row.clone()
+                    })
+                    .collect(),
+                false => vec![],
+            };
+        let store = state.store.read().unwrap().clone();
+        store.write_otel_calls(scope, &rows).await?;
     }
     eprintln!(
         "traces by {actor} into {scope}: {} spans, {} kept in {} conversations",

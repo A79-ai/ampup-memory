@@ -93,6 +93,9 @@ pub struct Built {
     pub spans: usize,
     pub kept: usize,
     pub conversations: usize,
+    /// Its model and tool calls, each with the place of the conversation it is in among the body's episodes: the
+    /// episode's id is the commit's to say.
+    pub calls: Vec<(usize, crate::otel_calls::CallRow)>,
 }
 
 impl Built {
@@ -176,6 +179,9 @@ pub fn build(raw: &[u8], meta: &Meta, namespace: &str) -> Result<Built> {
         ids.sort_unstable();
         let part = &digest(&ids.join(","))[..16];
         let (service, conv) = (name(&service), name(&conv));
+        for s in spans.iter().filter(|s| s.is_call() || s.is_tool()) {
+            built.calls.push((episodes.len(), s.call(&service, &conv)));
+        }
         let start = spans.iter().map(|s| s.start).filter(|t| *t > 0).min();
         episodes.push(json!({
             "source": format!("otel:{service}:{conv}"),
@@ -222,6 +228,32 @@ const CONVERSATION: [&str; 7] = [
     "ai.telemetry.metadata.conversationId",
     "ai.telemetry.metadata.sessionId",
     "session_id",
+];
+
+/// Where each dialect says a call's tokens and cost.
+const INPUT_TOKENS: [&str; 5] = [
+    "gen_ai.usage.input_tokens",
+    "gen_ai.usage.prompt_tokens",
+    "ai.usage.promptTokens",
+    "ai.usage.inputTokens",
+    "llm.token_count.prompt",
+];
+const OUTPUT_TOKENS: [&str; 5] = [
+    "gen_ai.usage.output_tokens",
+    "gen_ai.usage.completion_tokens",
+    "ai.usage.completionTokens",
+    "ai.usage.outputTokens",
+    "llm.token_count.completion",
+];
+const TOTAL_TOKENS: [&str; 3] = [
+    "gen_ai.usage.total_tokens",
+    "ai.usage.totalTokens",
+    "llm.token_count.total",
+];
+const COST: [&str; 3] = [
+    "gen_ai.usage.total_cost",
+    "gen_ai.usage.cost",
+    "llm.cost.total",
 ];
 
 /// One span, in any of the wire forms.
@@ -273,6 +305,49 @@ impl Span {
                 && (self.attrs.contains_key("gen_ai.prompt")
                     || self.attrs.contains_key("gen_ai.completion")
                     || self.attrs.contains_key("gen_ai.usage.input_tokens")))
+    }
+    /// Its tokens in and out: where only a total is said, it counts as in.
+    fn tokens_in_out(&self) -> (f64, f64) {
+        let (i, o) = (self.number(&INPUT_TOKENS), self.number(&OUTPUT_TOKENS));
+        match i + o {
+            0.0 => (self.number(&TOTAL_TOKENS), 0.0),
+            _ => (i, o),
+        }
+    }
+    fn tokens(&self) -> f64 {
+        let (i, o) = self.tokens_in_out();
+        i + o
+    }
+    fn tool(&self) -> String {
+        ["gen_ai.tool.name", "ai.toolCall.name", "tool.name"]
+            .iter()
+            .find_map(|k| self.attr(k))
+            .unwrap_or_else(|| self.name.trim_start_matches("execute_tool ").to_string())
+    }
+    /// Its row of numbers ([`crate::otel_calls`]), in the conversation `conv` of `service` (names as stored).
+    fn call(&self, service: &str, conv: &str) -> crate::otel_calls::CallRow {
+        let (input, output) = self.tokens_in_out();
+        let tool = self.is_tool() && !self.is_call();
+        crate::otel_calls::CallRow {
+            call_id: format!("{}:{}", self.trace, self.id),
+            episode: String::new(),
+            service: service.to_string(),
+            conversation: conv.to_string(),
+            kind: if tool { "tool" } else { "model" }.to_string(),
+            name: first(
+                &match tool {
+                    true => self.tool(),
+                    false => self.model().unwrap_or_default(),
+                },
+                MAX_NAME,
+            ),
+            input_tokens: input as i64,
+            output_tokens: output as i64,
+            cost: self.number(&COST),
+            started_at: (self.start / 1000) as i64,
+            duration_ms: (self.end.saturating_sub(self.start) / 1_000_000) as i64,
+            error: self.error.is_some(),
+        }
     }
     fn is_tool(&self) -> bool {
         self.op() == "execute_tool" || self.name == "ai.toolCall" || self.kind() == "TOOL"
@@ -330,24 +405,8 @@ fn render(service: &str, spans: &[Span]) -> Option<String> {
     for s in spans {
         if s.is_call() {
             calls += 1;
-            tokens += s.number(&[
-                "gen_ai.usage.input_tokens",
-                "gen_ai.usage.prompt_tokens",
-                "ai.usage.promptTokens",
-                "ai.usage.inputTokens",
-                "llm.token_count.prompt",
-            ]) + s.number(&[
-                "gen_ai.usage.output_tokens",
-                "gen_ai.usage.completion_tokens",
-                "ai.usage.completionTokens",
-                "ai.usage.outputTokens",
-                "llm.token_count.completion",
-            ]);
-            cost += s.number(&[
-                "gen_ai.usage.total_cost",
-                "gen_ai.usage.cost",
-                "llm.cost.total",
-            ]);
+            tokens += s.tokens();
+            cost += s.number(&COST);
         }
         if let Some(m) = s.model()
             && !models.contains(&m)
@@ -361,10 +420,7 @@ fn render(service: &str, spans: &[Span]) -> Option<String> {
         }
         if s.is_tool() {
             tools += 1;
-            let tool = ["gen_ai.tool.name", "ai.toolCall.name", "tool.name"]
-                .iter()
-                .find_map(|k| s.attr(k))
-                .unwrap_or_else(|| s.name.trim_start_matches("execute_tool ").to_string());
+            let tool = s.tool();
             let args = [
                 "gen_ai.tool.call.arguments",
                 "ai.toolCall.args",
@@ -999,4 +1055,179 @@ mod pb {
         #[prost(message, repeated, tag = "1")]
         pub values: Vec<KeyValue>,
     }
+}
+
+/// Most conversations an insights answer lists.
+const MAX_LISTED: usize = 50;
+
+/// `/browse {op: "otel_calls"}`: what an application's agents cost and how they behaved, from the numbers of the
+/// traces it sent ([`crate::otel_calls`]) that `who` may read, those of a trace they can't read left out as if never
+/// sent. Over the last `days` (default 30, at most 365), of one `service` when named: totals; the costliest
+/// conversations; per model its calls, tokens, reported cost, latency (p50, p95) and failures; per tool its calls,
+/// failures and latency.
+pub async fn insights(
+    store: &crate::Store,
+    scope: &crate::Scope,
+    who: &crate::Principal,
+    req: &Value,
+) -> Result<Value> {
+    let bad = |m: &str| crate::browse::bad(m.to_string());
+    let days = match &req["days"] {
+        Value::Null => 30,
+        v => v
+            .as_u64()
+            .filter(|d| (1..=365).contains(d))
+            .ok_or_else(|| bad("days is a whole number of days, 1 to 365"))?,
+    };
+    let service = match &req["service"] {
+        Value::Null => None,
+        v => Some(
+            v.as_str()
+                .filter(|s| !s.is_empty() && s.len() <= MAX_NAME)
+                .ok_or_else(|| bad("service is a service's name"))?,
+        ),
+    };
+    let since = crate::now_micros() - days as i64 * 86_400_000_000;
+    let vis = store.visibility(scope, crate::MAIN).await?;
+    let calls: Vec<crate::otel_calls::CallRow> = store
+        .otel_calls(scope)
+        .await?
+        .into_iter()
+        .filter(|c| c.started_at >= since && service.is_none_or(|s| c.service == s))
+        .filter(|c| vis.can_see_episode(&c.episode, who))
+        .collect();
+    Ok(summarize(&calls, days))
+}
+
+/// [`insights`]' answer, from the calls the reader may read.
+fn summarize(calls: &[crate::otel_calls::CallRow], days: u64) -> Value {
+    #[derive(Default)]
+    struct Sum {
+        calls: u64,
+        tool_calls: u64,
+        input: i64,
+        output: i64,
+        cost: f64,
+        errors: u64,
+        first: i64,
+        last_end: i64,
+        episode: String,
+        ms: Vec<i64>,
+    }
+    impl Sum {
+        fn add(&mut self, c: &crate::otel_calls::CallRow) {
+            match c.kind.as_str() {
+                "tool" => self.tool_calls += 1,
+                _ => self.calls += 1,
+            }
+            self.input += c.input_tokens;
+            self.output += c.output_tokens;
+            self.cost += c.cost;
+            self.errors += c.error as u64;
+            if self.first == 0 || c.started_at < self.first {
+                self.first = c.started_at;
+            }
+            self.last_end = self.last_end.max(c.started_at + c.duration_ms * 1000);
+            self.episode = c.episode.clone();
+            self.ms.push(c.duration_ms);
+        }
+        fn pct(&mut self, p: f64) -> i64 {
+            self.ms.sort_unstable();
+            match self.ms.len() {
+                0 => 0,
+                n => self.ms[((n - 1) as f64 * p).round() as usize],
+            }
+        }
+    }
+    let round = |c: f64| (c * 1e6).round() / 1e6;
+    let mut total = Sum::default();
+    let mut convs: BTreeMap<(&str, &str), Sum> = BTreeMap::new();
+    let mut models: BTreeMap<&str, Sum> = BTreeMap::new();
+    let mut tools: BTreeMap<&str, Sum> = BTreeMap::new();
+    for c in calls {
+        total.add(c);
+        convs
+            .entry((&c.service, &c.conversation))
+            .or_default()
+            .add(c);
+        match c.kind.as_str() {
+            "tool" => tools.entry(&c.name).or_default().add(c),
+            _ => models.entry(&c.name).or_default().add(c),
+        }
+    }
+    let conversations = convs.len();
+    let mut convs: Vec<((&str, &str), Sum)> = convs.into_iter().collect();
+    convs.sort_by(|a, b| {
+        b.1.cost
+            .total_cmp(&a.1.cost)
+            .then(b.1.last_end.cmp(&a.1.last_end))
+    });
+    let listed: Vec<Value> = convs
+        .into_iter()
+        .take(MAX_LISTED)
+        .map(|((service, conversation), s)| {
+            json!({
+                "service": service,
+                "conversation": conversation,
+                // Its newest part, for `get_episode`.
+                "episode": s.episode,
+                "started_at": when(s.first.max(0) as u64 * 1000, "%Y-%m-%dT%H:%M:%SZ"),
+                "seconds": ((s.last_end - s.first).max(0) as f64 / 1e6 * 10.0).round() / 10.0,
+                "model_calls": s.calls,
+                "tool_calls": s.tool_calls,
+                "tokens": s.input + s.output,
+                "cost": round(s.cost),
+                "errors": s.errors,
+            })
+        })
+        .collect();
+    let mut models: Vec<Value> = models
+        .into_iter()
+        .map(|(name, mut s)| {
+            json!({
+                "model": name,
+                "calls": s.calls,
+                "input_tokens": s.input,
+                "output_tokens": s.output,
+                "cost": round(s.cost),
+                "p50_ms": s.pct(0.5),
+                "p95_ms": s.pct(0.95),
+                "errors": s.errors,
+            })
+        })
+        .collect();
+    models.sort_by(|a, b| b["calls"].as_u64().cmp(&a["calls"].as_u64()));
+    let mut tools: Vec<Value> = tools
+        .into_iter()
+        .map(|(name, mut s)| {
+            json!({
+                "tool": name,
+                "calls": s.tool_calls,
+                "errors": s.errors,
+                "p50_ms": s.pct(0.5),
+                "p95_ms": s.pct(0.95),
+            })
+        })
+        .collect();
+    tools.sort_by(|a, b| {
+        b["errors"]
+            .as_u64()
+            .cmp(&a["errors"].as_u64())
+            .then(b["calls"].as_u64().cmp(&a["calls"].as_u64()))
+    });
+    json!({
+        "days": days,
+        "totals": {
+            "conversations": conversations,
+            "model_calls": total.calls,
+            "tool_calls": total.tool_calls,
+            "input_tokens": total.input,
+            "output_tokens": total.output,
+            "cost": round(total.cost),
+            "errors": total.errors,
+        },
+        "conversations": listed,
+        "models": models,
+        "tools": tools,
+    })
 }

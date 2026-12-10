@@ -74,7 +74,7 @@ pub const MAINTAINED_AT_PROP: &str = "memstore.maintained-at";
 /// Every table of a scope, in the order `serve`'s nightly window rewrites them: what cites an episode (facts and
 /// what hangs off them, summaries, logged answers, feedback) before the episodes themselves, so a pass that stops
 /// halfway finds the same episodes again the next night, as an erasure does ([`Store::erase_in`]).
-pub const SCOPE_TABLES: [&str; 16] = [
+pub const SCOPE_TABLES: [&str; 17] = [
     FACTS,
     QUOTES,
     CLOSURES,
@@ -83,6 +83,7 @@ pub const SCOPE_TABLES: [&str; 16] = [
     QA_LOG,
     FEEDBACK,
     crate::scripts::SCRIPTS,
+    crate::otel_calls::OTEL_CALLS,
     EXTRACTIONS,
     SCHEMAS,
     RETENTION,
@@ -2902,7 +2903,10 @@ impl Store {
         // A logged answer or feedback citing an episode no longer stored at all (logged while an earlier erasure
         // ran) goes too: what is stored is read once the tables before them are rewritten.
         if erasing
-            && (name == QA_LOG || name == FEEDBACK || name == crate::scripts::SCRIPTS)
+            && (name == QA_LOG
+                || name == FEEDBACK
+                || name == crate::scripts::SCRIPTS
+                || name == crate::otel_calls::OTEL_CALLS)
             && let Some(e) = erasure.as_mut()
             && e.stored.is_none()
         {
@@ -3048,7 +3052,7 @@ impl Store {
 type RowsGone<'a> = dyn Fn(&str, &str) -> bool + Send + Sync + 'a;
 
 /// The tables an erasure rewrites, in its order: what cites an episode first, the episodes last.
-pub const ERASED_TABLES: [&str; 10] = [
+pub const ERASED_TABLES: [&str; 11] = [
     FACTS,
     QUOTES,
     CLOSURES,
@@ -3056,6 +3060,7 @@ pub const ERASED_TABLES: [&str; 10] = [
     QA_LOG,
     FEEDBACK,
     crate::scripts::SCRIPTS,
+    crate::otel_calls::OTEL_CALLS,
     EXTRACTIONS,
     crate::governance::TABLE,
     EPISODES,
@@ -3203,7 +3208,8 @@ impl<'a> Erasure<'a> {
                         .collect())
                 }))
             }
-            FEEDBACK | crate::scripts::SCRIPTS => {
+            // And a traced call goes with the trace it is rendered in.
+            FEEDBACK | crate::scripts::SCRIPTS | crate::otel_calls::OTEL_CALLS => {
                 let stored = self.stored.as_ref();
                 Some(Box::new(move |b| {
                     Ok(strings(b, "episodes")
