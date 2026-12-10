@@ -63,9 +63,9 @@ variable "secret_prefix" {
   default     = "memstore-"
 }
 variable "glue_database_prefix" {
-  description = "Glue databases (Iceberg namespaces) the engine may create and use start with this."
+  description = "Glue databases (Iceberg namespaces) the engine may create and use start with this. The engine names its databases memory_<scope> (memory_system, memory_org, memory_user_<id>, ...), so the prefix must match those."
   type        = string
-  default     = "memstore"
+  default     = "memory_"
 }
 variable "bedrock_model_arns" {
   description = "Bedrock foundation-model and inference-profile ARNs the engine may invoke; empty for none."

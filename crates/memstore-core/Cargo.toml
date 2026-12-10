@@ -27,6 +27,7 @@ cloud = [
   "iceberg-storage-opendal/opendal-gcs",
   "iceberg-storage-opendal/opendal-s3",
   "iceberg-storage-opendal/opendal-azdls",
+  "dep:iceberg-catalog-glue",
 ]
 # ONNX Runtime (the local embedder's) linked into the binary, as ort downloads it at build time.
 ort-static = ["fastembed/ort-download-binaries-rustls-tls"]
@@ -52,6 +53,7 @@ csv.workspace = true
 futures.workspace = true
 iceberg.workspace = true
 iceberg-catalog-rest.workspace = true
+iceberg-catalog-glue = { workspace = true, optional = true }
 iceberg-storage-opendal.workspace = true
 parquet.workspace = true
 opendal.workspace = true

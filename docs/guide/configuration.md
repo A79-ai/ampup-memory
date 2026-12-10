@@ -8,7 +8,7 @@ over the server's variables where both exist; a team's setting wins over its org
 
 | Variable | What it does |
 |---|---|
-| `AMPUP_MEMORY_PLATFORM` | The catalog: `local`, `rest`, `gcp`, `snowflake`, `databricks` ([self-hosting.md](self-hosting.md)). Not needed with `serve --local`. |
+| `AMPUP_MEMORY_PLATFORM` | The catalog: `local`, `rest`, `gcp`, `aws`, `snowflake`, `databricks` ([self-hosting.md](self-hosting.md)). Not needed with `serve --local`. |
 | `AMPUP_MEMORY_WAREHOUSE`, `AMPUP_MEMORY_REST_URI`, `AMPUP_MEMORY_REST_PROPS` | The `rest` (and `local`) catalog. |
 | `AMPUP_MEMORY_INDEX_URI` | Where search indexes live: a path, `gs://…`, `s3://…` (`~/.cache/memstore/index`). |
 | `AMPUP_MEMORY_SERVE_BIND` | The address to listen on (127.0.0.1). `serve --local` refuses anything else. |

@@ -30,7 +30,7 @@ resources that do. The cluster is named `<name>` (default `memstore`); only that
 | `kms_key_arn`, `cluster_kms_key_arn` | none | Your KMS keys for the bucket and for EKS Secrets |
 | `bedrock_model_arns` | none | Models the engine may invoke |
 | `image_repository_arns` | none | The vendor's ECR repositories the agent reads signatures from |
-| `secret_prefix`, `glue_database_prefix` | `memstore-`, `memstore` | Secrets and Glue databases the engine may use |
+| `secret_prefix`, `glue_database_prefix` | `memstore-`, `memory_` | Secrets and Glue databases the engine may use (its databases are `memory_<scope>`, one install per account's Glue catalog) |
 
 **Revoke:**
 

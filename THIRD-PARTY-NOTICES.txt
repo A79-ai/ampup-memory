@@ -81,6 +81,7 @@ aws-credential-types 1.3.0 (Apache-2.0) https://github.com/smithy-lang/smithy-rs
 aws-lc-rs 1.18.1 (ISC AND (Apache-2.0 OR ISC)) https://github.com/aws/aws-lc-rs
 aws-lc-sys 0.45.0 (ISC AND (Apache-2.0 OR ISC) AND Apache-2.0 AND MIT AND BSD-3-Clause AND (Apache-2.0 OR ISC OR MIT) AND (Apache-2.0 OR ISC OR MIT-0)) https://github.com/aws/aws-lc-rs
 aws-runtime 1.10.0 (Apache-2.0) https://github.com/smithy-lang/smithy-rs
+aws-sdk-glue 1.177.0 (Apache-2.0) https://github.com/awslabs/aws-sdk-rust
 aws-sdk-sso 1.114.0 (Apache-2.0) https://github.com/awslabs/aws-sdk-rust
 aws-sdk-ssooidc 1.116.0 (Apache-2.0) https://github.com/awslabs/aws-sdk-rust
 aws-sdk-sts 1.119.0 (Apache-2.0) https://github.com/awslabs/aws-sdk-rust
@@ -344,6 +345,7 @@ i18n-embed-fl 0.10.1 (MIT) https://github.com/kellpossible/cargo-i18n/tree/maste
 i18n-embed-impl 0.8.4 (MIT) https://github.com/kellpossible/cargo-i18n/tree/master/i18n-embed
 iana-time-zone 0.1.65 (MIT OR Apache-2.0) https://github.com/strawlab/iana-time-zone
 iceberg 0.10.1 (Apache-2.0) https://github.com/apache/iceberg-rust
+iceberg-catalog-glue 0.10.1 (Apache-2.0) https://github.com/apache/iceberg-rust
 iceberg-catalog-rest 0.10.1 (Apache-2.0) https://github.com/apache/iceberg-rust
 iceberg-storage-opendal 0.10.1 (Apache-2.0) https://github.com/apache/iceberg-rust
 icu_collections 2.3.0 (Unicode-3.0) https://github.com/unicode-org/icu4x
@@ -5937,6 +5939,7 @@ Used by:
   reqsign-core 3.3.4
   reqsign-file-read-tokio 3.0.9
   reqsign-google 3.4.0
+  iceberg-catalog-glue 0.10.1
   crc-fast 1.10.0
   crypto-primes 0.7.2
   esaxx-rs 0.1.10
@@ -7679,6 +7682,7 @@ Used by:
 --------------------------------------------------------------------------------
 Apache License 2.0 (Apache-2.0)
 Used by:
+  aws-sdk-glue 1.177.0
   aws-sdk-sso 1.114.0
   aws-sdk-ssooidc 1.116.0
   aws-sdk-sts 1.119.0
@@ -21677,6 +21681,7 @@ The Apache Software Foundation (http://www.apache.org/).
 --------------------------------------------------------------------------------
 Used by:
   iceberg 0.10.1
+  iceberg-catalog-glue 0.10.1
   iceberg-catalog-rest 0.10.1
   iceberg-storage-opendal 0.10.1
 --------------------------------------------------------------------------------
