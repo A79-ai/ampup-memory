@@ -1754,3 +1754,90 @@ async fn a_logged_answer_citing_a_deleted_episode_leaves_the_carried_listing() {
         ids(&listed)
     );
 }
+
+/// A newer version superseding an episode is no loss to main's memory (its readers read the newer version), so the
+/// log's listing is carried into that state rather than made again; but an answer citing only the old version is no
+/// longer read. The listing carried must leave it out just as one made from the start does (a store of its own on the
+/// same catalog, whose batches are its own, makes its listing from the start; it is listed after the store under test,
+/// which then makes its next listing from the start too), and list what was added since.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_answer_citing_a_superseded_version_leaves_the_carried_listing() {
+    let dir = tempfile::tempdir().unwrap();
+    let catalog = platform::local(&format!("file://{}", dir.path().display()))
+        .await
+        .unwrap();
+    let store = Store::new(catalog.clone());
+    let acme = Scope::org("xqsuper").unwrap();
+    store.ensure_scope(&acme).await.unwrap();
+    let carol = memstore::Principal::new("carol@acme.com", &[]);
+    let acl = ["user:carol@acme.com"];
+    let old = Episode::new("doc:xqsuper", b"xqsuper the launch is in May", &acl);
+    let fact = Fact::new("project:xqsuper", "launch", "May").from_episodes(&[&old]);
+    let fact_id = fact.fact_id.to_string();
+    store
+        .commit(&acme, "test", std::slice::from_ref(&old), &[fact])
+        .await
+        .unwrap();
+    let log = |q: &str, cites: Vec<String>| {
+        let (store, acme, carol) = (store.clone(), acme.clone(), carol.clone());
+        let q = q.to_string();
+        async move {
+            memstore::qa_log::log(
+                &store,
+                &acme,
+                &carol,
+                &json!({"question": q, "cited": cites}),
+            )
+            .await
+            .unwrap()
+        }
+    };
+    let ids = |l: Vec<std::sync::Arc<memstore::qa_log::Logged>>| -> Vec<String> {
+        let mut v: Vec<String> = l.iter().map(|l| l.answer_id.clone()).collect();
+        v.sort();
+        v
+    };
+    let listed = |s: Store| {
+        let acme = acme.clone();
+        async move { ids(memstore::qa_log::list(&s, &acme, None).await.unwrap()) }
+    };
+    let fresh = || listed(Store::new(catalog.clone()));
+    let cited = log("xqsuper when is the launch?", vec![fact_id]).await;
+    let kept = log("xqsuper who owns the launch?", vec![]).await;
+    // A state that only added memory (an unrelated note, past the state's refresh): carried, and the same as fresh.
+    listed(store.clone()).await;
+    store
+        .commit(
+            &acme,
+            "test",
+            &[Episode::new("note:xqsuper", b"xqsuper unrelated", &acl)],
+            &[],
+        )
+        .await
+        .unwrap();
+    tokio::time::sleep(std::time::Duration::from_secs(6)).await;
+    let added = log("xqsuper anything new?", vec![]).await;
+    let now = listed(store.clone()).await;
+    assert!(
+        [&cited, &kept, &added].iter().all(|i| now.contains(i)),
+        "{now:?}"
+    );
+    assert_eq!(now, fresh().await);
+    // A newer version supersedes the one the answer cites: no loss, yet the answer is no longer listed.
+    listed(store.clone()).await;
+    let newer = Episode::new("doc:xqsuper", b"xqsuper the launch is in June", &acl);
+    store
+        .commit(&acme, "test", std::slice::from_ref(&newer), &[])
+        .await
+        .unwrap();
+    store
+        .supersede(&acme, "test", &[AclTarget::Episode(old.episode_id.clone())])
+        .await
+        .unwrap();
+    let now = listed(store.clone()).await;
+    assert!(
+        !now.contains(&cited) && now.contains(&kept) && now.contains(&added),
+        "the answer citing the superseded version is still listed: {now:?}"
+    );
+    assert_eq!(now, fresh().await);
+}
