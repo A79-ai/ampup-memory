@@ -1310,7 +1310,9 @@ pub async fn serve_with(
         // each night; this loop runs one only while the window is closed, when the night had none (a restart, the
         // window closing before the scope's turn) or the night's passes left work: those go on hourly until nothing is
         // left or the day's `AMPUP_MEMORY_DREAM_CALLS_PER_DAY` calls are spent. The gate reads the dreamer's passes in
-        // the ledger and the day's record they write, so both share it, across restarts too.
+        // the ledger and the day's record they write, so both share it, across restarts too; and the loop's first
+        // look comes a couple of minutes after a start (`DREAM_SOON`), so a deploy picks a pass up where the last
+        // server's left it rather than an hour later.
         match (
             if crate::dream::internal_scheduler()? {
                 crate::dream::On::from_env()
@@ -1351,27 +1353,53 @@ pub async fn serve_with(
                     // Why each scope's last look skipped: a skip is said when its reason changes (the day's passes
                     // finished, or spent the day's calls), not at every look.
                     let mut skipped: HashMap<Scope, &'static str> = HashMap::new();
+                    // A deploy doesn't set dreaming back an hour. A pass's work is in the store (each batch committed,
+                    // the day's record), so all a restart loses is this loop's clock: it looks [`DREAM_SOON`] after a
+                    // start, not an hour after, and again that soon until each scope's look has reached its gate since
+                    // (a look that found this server without the writer lease yet, the scope's extraction not caught
+                    // up, or the last server's pass still holding the scope's lock is no look). Then every `look`.
+                    let mut looked: HashSet<Scope> = HashSet::new();
+                    // Looks that failed in a row: tried again soon a few times, then at the hour.
+                    let mut failed: HashMap<Scope, u32> = HashMap::new();
+                    let mut wait = DREAM_SOON;
                     loop {
-                        tokio::time::sleep(look.min(gate.every)).await;
+                        tokio::time::sleep(wait).await;
+                        wait = look.min(gate.every);
                         if !dst.writer.holds() {
+                            wait = DREAM_SOON;
                             continue;
                         }
                         let round = crate::running::running("dream round");
                         let store = dst.writing_store();
-                        let scopes: Vec<Scope> = {
-                            let all = walk.next(&dst, &store).await;
-                            let ready = ready.lock().unwrap();
-                            all.into_iter()
-                                .filter(|s| on.covers(s) && ready.contains(s))
-                                .collect()
-                        };
+                        let scopes: Vec<Scope> = walk
+                            .next(&dst, &store)
+                            .await
+                            .into_iter()
+                            .filter(|s| on.covers(s))
+                            .collect();
                         // One scope at a time: a pass is a few model calls, a night, and more only while a backlog
                         // waits.
                         for scope in scopes {
                             if !dst.writer.holds() {
+                                wait = DREAM_SOON;
                                 break;
                             }
                             if crate::limits::paused(scope.org_name()) {
+                                continue;
+                            }
+                            let owed = !looked.contains(&scope);
+                            // Its extraction hasn't caught up: a pass would weigh half of what is being read.
+                            if !ready.lock().unwrap().contains(&scope) {
+                                if owed {
+                                    wait = DREAM_SOON;
+                                }
+                                if skipped.insert(scope.clone(), "extracting") != Some("extracting")
+                                {
+                                    eprintln!(
+                                        "dreamed over {scope}: {}",
+                                        json!({"result": "skipped", "skipped_for": "extracting"})
+                                    );
+                                }
                                 continue;
                             }
                             // After interactive reads under way, a while at most (`crate::priority`).
@@ -1386,6 +1414,8 @@ pub async fn serve_with(
                             let tick = crate::dream::tick(&store, &scope, &dx, &gate);
                             match crate::log_org::with(scope.org_name(), tick).await {
                                 Ok(r) => {
+                                    looked.insert(scope.clone());
+                                    failed.remove(&scope);
                                     if r.skipped && r.released == 0 {
                                         walk.settled(&scope);
                                     }
@@ -1401,7 +1431,17 @@ pub async fn serve_with(
                                         eprintln!("dreamed over {scope}: {}", r.counts());
                                     }
                                 }
-                                Err(e) => eprintln!("dreaming over {scope} failed: {e:#}"),
+                                Err(e) => {
+                                    // Not looked at since the start: tried again soon (the last server's pass may
+                                    // still have held the scope's lock), a few times.
+                                    let n = failed.entry(scope.clone()).or_default();
+                                    *n += 1;
+                                    if owed && *n < DREAM_SOON_TRIES {
+                                        wait = DREAM_SOON;
+                                    }
+                                    skipped.remove(&scope);
+                                    eprintln!("dreaming over {scope} failed: {e:#}")
+                                }
                             }
                         }
                     }
@@ -5911,6 +5951,14 @@ fn warm_days() -> i64 {
         .and_then(|v| v.parse().ok())
         .unwrap_or(7)
 }
+
+/// How soon the dream loop looks after a start, and again while a scope's look hasn't reached its gate since: long
+/// enough for the writer lease to change hands, a first extraction round to find the scope caught up, and a start's
+/// burst of reads (each loop's first walk, a release due at every scope) to be over.
+const DREAM_SOON: Duration = Duration::from_secs(120);
+
+/// Looks at a scope that failed in a row before the dream loop goes back to its hourly look there.
+const DREAM_SOON_TRIES: u32 = 3;
 
 /// The scopes a background loop (extraction, compiling) goes over each round. Not only those requests
 /// selected since this server started (`served`, which a restart empties): every org and team in the
