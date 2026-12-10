@@ -740,6 +740,8 @@ pub async fn opened(
             return Err(e);
         }
     };
+    // The compiled skills the opening handed it, as a later step's are ([`advise`]).
+    handed(s, &served);
     if let Some(lookup) = looked_up(&served) {
         crate::advice_lookups::keep(Arc::make_mut(&mut s.lookups), lookup);
     }

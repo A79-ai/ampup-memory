@@ -2025,8 +2025,11 @@ async fn week(
         json!({
             "times": used.iter().map(|x| n(&x["used"])).sum::<u64>(),
             "notes": used.len(),
-            // A person's own note is never ratified: none waits.
-            "waiting": used.iter().filter(|x| x["mine"] != true && x["ratified"] != true && x["held"] != true).count(),
+            // A person's own note is never ratified, nor is a compiled skill: none waits.
+            "waiting": used
+                .iter()
+                .filter(|x| x["mine"] != true && x["skill"] != true && x["ratified"] != true && x["held"] != true)
+                .count(),
         })
     });
     let sources = sources.ok().map(|s| {

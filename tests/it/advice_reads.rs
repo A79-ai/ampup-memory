@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use memstore::auth::{self, OidcConfig, TokenAuth};
 use memstore::server::{Options, serve_with};
-use memstore::{Episode, Scope, Store, platform};
+use memstore::{AclTarget, Episode, Scope, Store, platform};
 use serde_json::{Value, json};
 use sha2::Digest;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -24,7 +24,7 @@ use crate::isolation::{
 };
 
 /// The words questions ask by, each in exactly one line's text.
-const WORDS: [&str; 4] = ["xdeadlock", "xonboard", "xsecret", "xtriage"];
+const WORDS: [&str; 5] = ["xdeadlock", "xonboard", "xsecret", "xtriage", "xcarolacme"];
 
 /// A routing model (OpenAI-compatible) that answers with the key of the line whose text holds the word the question
 /// asks by, or `none`, and records every prompt.
@@ -169,6 +169,7 @@ async fn advice_routes_over_the_scopes_a_scope_reads_as_the_caller_may_read_them
         std::env::set_var("AMPUP_MEMORY_ADVICE_ROUTE_KEY", "stand-in");
         std::env::set_var("AMPUP_MEMORY_MODEL_CACHE", "off");
         std::env::set_var("AMPUP_MEMORY_ADVICE_EVIDENCE", "3");
+        std::env::set_var("AMPUP_MEMORY_SESSION_FLUSH_SECS", "1");
     }
     let issuer = start_idp().await;
     let dir = tempfile::tempdir().unwrap();
@@ -246,6 +247,12 @@ async fn advice_routes_over_the_scopes_a_scope_reads_as_the_caller_may_read_them
     let eng = Scope::team("acme", "eng").unwrap();
     store.ensure_scope(&acme).await.unwrap();
     store.ensure_scope(&eng).await.unwrap();
+    let carols_acme = skill(
+        "carols-acme-fix",
+        "CAROL-ACME-TEXT",
+        &["user:carol@acme.com"],
+    );
+    let carols_acme_id = carols_acme.episode_id.clone();
     store
         .commit(
             &acme,
@@ -256,6 +263,12 @@ async fn advice_routes_over_the_scopes_a_scope_reads_as_the_caller_may_read_them
                     "index~all",
                     &[("onboard-a-customer", "a new customer is set up xonboard")],
                     &["*"],
+                ),
+                carols_acme,
+                index(
+                    "index~carol",
+                    &[("carols-acme-fix", "an acme fix only carol reads xcarolacme")],
+                    &["user:carol@acme.com"],
                 ),
             ],
             &[],
@@ -455,6 +468,89 @@ async fn advice_routes_over_the_scopes_a_scope_reads_as_the_caller_may_read_them
             break;
         }
         assert!(up.elapsed() < Duration::from_secs(30), "{got}");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+
+    // A skill advice hands carol in her session, at a step after its start, is what the session was served, and the
+    // advice page counts it for her; to bob, who may not read it, the page never names it.
+    let (status, body) = post(
+        &format!("{s}/sessions"),
+        &carol,
+        &json!({"context": "a session"}),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    let id = serde_json::from_str::<Value>(&body).unwrap()["session_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (status, body) = post(
+        &format!("{s}/advice"),
+        &carol,
+        &json!({"session_id": id, "question": "the xcarolacme fix"}),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains("CAROL-ACME-TEXT"), "{body}");
+    let (status, body) = post(
+        &format!("{s}/sessions/end"),
+        &carol,
+        &json!({"session_id": id, "transcript": "Asked for the fix. Applied it.", "outcome": "fixed"}),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    let ended: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(ended["served"], json!(["skill:carols-acme-fix"]), "{ended}");
+    let browse = |bearer: String, op: Value| async move {
+        let (status, body) = post(&format!("{s}/browse"), &bearer, &op).await;
+        assert_eq!(status, 200, "{body}");
+        body
+    };
+    let usage = |bearer: String| browse(bearer, json!({"op": "advice_usage", "days": 30}));
+    let one = json!({"op": "advice_usage", "note": "skill:carols-acme-fix"});
+    let up = Instant::now();
+    loop {
+        let page: Value = serde_json::from_str(&usage(carol.clone()).await).unwrap();
+        let row = page["advice"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["key"] == "skill:carols-acme-fix")
+            .cloned();
+        if let Some(row) = row.filter(|r| r["used"] == 1) {
+            assert_eq!(row["skill"], true, "{row}");
+            assert_eq!(row["ratified"], false, "{row}");
+            break;
+        }
+        assert!(up.elapsed() < Duration::from_secs(60), "{page}");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    for bearer in [&bob, &acme_reader] {
+        for page in [
+            usage(bearer.clone()).await,
+            browse(bearer.clone(), one.clone()).await,
+        ] {
+            assert!(
+                !page.contains("carols-acme-fix") && !page.contains("CAROL-ACME"),
+                "{page}"
+            );
+        }
+    }
+    // Deleted, the skill is named to no one, carol included, though it was served in her session.
+    store
+        .retract_episodes(&acme, "test", &AclTarget::Episode(carols_acme_id))
+        .await
+        .unwrap();
+    let up = Instant::now();
+    loop {
+        let (all, page) = (
+            usage(carol.clone()).await,
+            browse(carol.clone(), one.clone()).await,
+        );
+        if !all.contains("carols-acme-fix") && !page.contains("carols-acme-fix") {
+            break;
+        }
+        assert!(up.elapsed() < Duration::from_secs(30), "{all}\n{page}");
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
 }
