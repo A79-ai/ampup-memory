@@ -747,8 +747,7 @@ pub fn apply_with(
                     json!({"type": "local", "command": command, "enabled": true})
                 }
                 false => {
-                    let mut e =
-                        json!({"type": "remote", "url": hooked_mcp_url(url, org)?, "enabled": true});
+                    let mut e = json!({"type": "remote", "url": hooked_mcp_url(url, org)?, "enabled": true});
                     if token.is_some() {
                         e["headers"] =
                             json!({"Authorization": format!("Bearer {{env:{}}}", token_var())});
@@ -1624,13 +1623,11 @@ fn hermes(
     }
     let entry = match (&mcp, remove) {
         (_, true) => None,
-        (McpEntry::Stdio, false) => {
-            Some(format!(
-                "{{command: {}, args: [{}]}}",
-                yaml_quoted(&exe()),
-                HOOKED_MCP_ARGS.map(yaml_quoted).join(", ")
-            ))
-        }
+        (McpEntry::Stdio, false) => Some(format!(
+            "{{command: {}, args: [{}]}}",
+            yaml_quoted(&exe()),
+            HOOKED_MCP_ARGS.map(yaml_quoted).join(", ")
+        )),
         (McpEntry::Url(u, token), false) => Some(match token {
             Some(t) => format!(
                 "{{url: {}, headers: {{Authorization: {}}}}}",

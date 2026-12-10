@@ -209,7 +209,8 @@ fn codex_install(dir: &std::path::Path, url: Option<&str>) -> toml_edit::Table {
     {
         cmd.env_remove(k);
     }
-    cmd.args(["hooks", "install", "--harness", "codex"]).env("HOME", &home);
+    cmd.args(["hooks", "install", "--harness", "codex"])
+        .env("HOME", &home);
     if let Some(u) = url {
         cmd.args(["--url", u]);
     }
