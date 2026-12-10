@@ -552,6 +552,24 @@ fn with_hooks(u: &str) -> String {
     format!("{u}{sep}hooks=sessions")
 }
 
+/// Codex runs no hook a person hasn't trusted, and asks again once an install changes them.
+const CODEX_TRUST: &str = "Codex skips new hooks until you trust them: run /hooks in Codex (in its app, Settings → \
+                           Hooks) and trust AmpUp Memory's";
+
+/// For `doctor`: [`CODEX_TRUST`] when AmpUp Memory's Codex hooks are installed but none has run since they were
+/// written, so Codex is likely still waiting for the person to trust them.
+pub fn codex_hooks_waiting() -> Option<&'static str> {
+    let hooks = home().ok()?.join(".codex/hooks.json");
+    let ours = std::fs::read_to_string(&hooks)
+        .ok()?
+        .contains(" hook session-start --harness codex");
+    let written = std::fs::metadata(&hooks).and_then(|m| m.modified()).ok()?;
+    let ran = std::fs::metadata(crate::hook::ran_marker(Harness::Codex))
+        .and_then(|m| m.modified())
+        .ok();
+    (ours && ran.is_none_or(|r| r < written)).then_some(CODEX_TRUST)
+}
+
 /// How the agent reaches the memory's MCP server.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Mcp {
@@ -1276,6 +1294,9 @@ pub fn cli(
             true => println!("note: {}: {}", c.path.display(), c.what),
             false => println!("{lead} {}: {}", c.path.display(), c.what),
         }
+    }
+    if h == Harness::Codex && !remove && changes.iter().any(|c| c.path.ends_with("hooks.json")) {
+        println!("note: {CODEX_TRUST}");
     }
     let token = std::env::var("AMPUP_MEMORY_TOKEN").is_ok_and(|t| !t.is_empty());
     if !remove && writes_token(h) && token {
