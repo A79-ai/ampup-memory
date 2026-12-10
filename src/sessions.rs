@@ -990,6 +990,34 @@ pub async fn bodies(
     }
     Ok(out)
 }
+
+/// When each of episodes `ids` of `scope` happened ([`Store::episode_times`]), as [`bodies`] reads them: a session's
+/// transcript still held for the next flush read from here, so one just sent is dated from the moment it is.
+pub async fn times(
+    store: &Store,
+    scope: &Scope,
+    ids: Vec<String>,
+) -> Result<std::collections::HashMap<String, i64>> {
+    let (server, ns) = (store.server_id(), scope.namespace());
+    let mut out = std::collections::HashMap::new();
+    let mut rest = vec![];
+    {
+        let held = TRANSCRIPTS.lock().unwrap();
+        for id in ids {
+            match held.by_id.get(&(server, ns.clone(), id.clone())) {
+                Some(t) => {
+                    out.insert(id, t.ep.occurred_at);
+                }
+                None => rest.push(id),
+            }
+        }
+    }
+    if !rest.is_empty() {
+        out.extend(store.episode_times(scope, &rest).await?);
+    }
+    Ok(out)
+}
+
 static VERSIONS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// What sessions hold in this process, for the server's memory log: rows not committed yet and their bytes,
