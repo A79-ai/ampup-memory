@@ -494,8 +494,8 @@ account, driven by the vendor role, is what will show any permission that is mis
 - **The AWS engine adapter (`AMPUP_MEMORY_PLATFORM=aws`) has run only against a stand-in for AWS (moto).** Its
   Glue databases are `memory_<scope>`, which the default `glue_database_prefix` (`memory_`) covers; whether
   `GetDatabases` lists them under a prefix-scoped grant is unconfirmed. Bedrock is signed with the role's credentials (SigV4)
-  when `AWS_BEARER_TOKEN_BEDROCK` is unset; checked against a stand-in, not Bedrock itself. The agent can't yet authenticate to ECR (`gcp-metadata`,
-  `anonymous` and `none` only).
+  when `AWS_BEARER_TOKEN_BEDROCK` is unset; checked against a stand-in, not Bedrock itself. The agent's `ecr` registry auth (an
+  `ecr:GetAuthorizationToken` token taken with its pod's role) has run against stand-ins for ECR, not ECR itself.
 - **Not covered:** a load balancer in front of the engine (GCP Ingress, an AWS ALB) and ECS
   instead of EKS.
 - **`deploy/gcp/terraform` as the vendor role** ([above](#installing-as-the-vendor-role-alone))

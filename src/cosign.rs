@@ -13,8 +13,8 @@
 //! `--sign-container-identity` writes something else, and such a signature is refused.)
 //!
 //! The registry is read over the OCI distribution API with the agent's own small client: a bearer token
-//! from the GKE metadata server (Artifact Registry, GCR), the anonymous token handshake (a public
-//! registry), or nothing.
+//! from the GKE metadata server (Artifact Registry, GCR), an ECR authorization token taken with the pod's AWS
+//! role (Amazon ECR), the anonymous token handshake (a public registry), or nothing.
 
 use std::time::Duration;
 
@@ -104,6 +104,9 @@ pub enum RegistryAuth {
     /// An access token for the pod's Google service account from the GKE metadata server, as a bearer
     /// token (and as the password of the token handshake, if the registry asks for one).
     GcpMetadata,
+    /// Amazon ECR: an authorization token from `ecr:GetAuthorizationToken` in the registry's region, asked with
+    /// the credentials AWS's default chain finds (the pod's role through EKS Pod Identity), sent as basic auth.
+    Ecr,
     /// The registry's token handshake with no credentials: a public repository.
     Anonymous,
     /// No authorization at all.
@@ -114,17 +117,20 @@ impl RegistryAuth {
     pub fn parse(s: &str) -> Result<Self> {
         match s {
             "gcp-metadata" => Ok(RegistryAuth::GcpMetadata),
+            "ecr" => Ok(RegistryAuth::Ecr),
             "anonymous" => Ok(RegistryAuth::Anonymous),
             "none" => Ok(RegistryAuth::None),
-            _ => anyhow::bail!("registry auth is gcp-metadata, anonymous or none, not {s}"),
+            _ => anyhow::bail!("registry auth is gcp-metadata, ecr, anonymous or none, not {s}"),
         }
     }
 
-    /// The default for a registry host: the metadata server's token for Artifact Registry and GCR,
-    /// the anonymous handshake for any other.
+    /// The default for a registry host: the metadata server's token for Artifact Registry and GCR, an ECR
+    /// token for a private ECR registry, the anonymous handshake for any other (ECR Public among them).
     pub fn default_for(host: &str) -> Self {
         if host.ends_with("-docker.pkg.dev") || host == "gcr.io" || host.ends_with(".gcr.io") {
             RegistryAuth::GcpMetadata
+        } else if ecr_region(host).is_some() {
+            RegistryAuth::Ecr
         } else {
             RegistryAuth::Anonymous
         }
@@ -159,10 +165,28 @@ pub fn split_repository(repository: &str) -> (String, String) {
     }
 }
 
+/// The region of a private ECR registry's host, `<account>.dkr.ecr.<region>.amazonaws.com` (or `.amazonaws.com.cn`,
+/// or `dkr-ecr-fips`); None for any other host.
+pub fn ecr_region(host: &str) -> Option<&str> {
+    let host = host.split(':').next().unwrap_or(host);
+    let labels: Vec<&str> = host.split('.').collect();
+    let at = labels
+        .iter()
+        .position(|l| *l == "ecr" || *l == "dkr-ecr-fips" || *l == "ecr-fips")?;
+    let region = labels.get(at + 1)?;
+    let rest = &labels[at + 2..];
+    (labels.len() >= 4
+        && (rest == ["amazonaws", "com"] || rest == ["amazonaws", "com", "cn"])
+        && !region.is_empty())
+    .then_some(*region)
+}
+
 /// One repository on one registry, read with the OCI distribution API.
 pub struct Registry {
     /// `https://<host>`, or another endpoint for the same registry (https, or http to this machine).
     api: String,
+    /// The registry's host, as the repository names it (an ECR registry's region is in it).
+    host: String,
     path: String,
     auth: RegistryAuth,
     /// The GCE metadata server's host (`GCE_METADATA_HOST`, else `metadata.google.internal`).
@@ -179,6 +203,9 @@ struct Session {
     gcp: Option<String>,
     /// The bearer token sent: the access token, or the one the handshake gave. Never logged.
     bearer: Option<String>,
+    /// The basic credential sent in its place (an ECR authorization token, `base64(AWS:<password>)`). Never
+    /// logged.
+    basic: Option<String>,
     handshook: bool,
 }
 
@@ -198,6 +225,7 @@ impl Registry {
         };
         Ok(Registry {
             api,
+            host: host.clone(),
             path,
             auth: auth.unwrap_or_else(|| RegistryAuth::default_for(&host)),
             metadata_host: metadata_host
@@ -239,6 +267,11 @@ impl Registry {
             let t = self.metadata_token().await.map_err(Refusal::Unreachable)?;
             s.gcp = Some(t.clone());
             s.bearer = Some(t);
+        }
+        if self.auth == RegistryAuth::Ecr {
+            s.basic = Some(self.ecr_token().await.map_err(Refusal::Unreachable)?);
+            // ECR answers a token it refuses with a basic challenge, not a handshake to make.
+            s.handshook = true;
         }
         let tag = format!("sha256-{hex}.sig");
         let (status, manifest) = self
@@ -316,6 +349,51 @@ impl Registry {
             .context("the metadata server gave no access token")
     }
 
+    /// An ECR authorization token for this registry's region: `ecr:GetAuthorizationToken`, signed with the
+    /// credentials AWS's default chain finds (`AWS_ENDPOINT_URL_ECR` or `AWS_ENDPOINT_URL` names a stand-in).
+    async fn ecr_token(&self) -> Result<String> {
+        #[cfg(feature = "cloud")]
+        {
+            let region = ecr_region(&self.host)
+                .map(String::from)
+                .or_else(crate::aws::region)
+                .context("an ECR registry's region: the host names none and AWS_REGION is unset")?;
+            let api = crate::aws::endpoint_override("ECR")
+                .unwrap_or_else(|| format!("https://api.ecr.{region}.amazonaws.com"));
+            let mut req = self
+                .client
+                .post(format!("{api}/"))
+                .header("content-type", "application/x-amz-json-1.1")
+                .header(
+                    "x-amz-target",
+                    "AmazonEC2ContainerRegistry_V20150921.GetAuthorizationToken",
+                )
+                .body("{}")
+                .build()?;
+            crate::aws::sign_request(&mut req, "ecr", &region).await?;
+            let resp = self
+                .client
+                .execute(req)
+                .await
+                .context("ECR's GetAuthorizationToken")?;
+            let status = resp.status();
+            anyhow::ensure!(
+                status.is_success(),
+                "ECR answered {status} for an authorization token (the role needs ecr:GetAuthorizationToken)"
+            );
+            let v: Value = resp.json().await.context("ECR's authorization token")?;
+            v["authorizationData"][0]["authorizationToken"]
+                .as_str()
+                .filter(|t| !t.is_empty())
+                .map(String::from)
+                .context("ECR gave no authorization token")
+        }
+        #[cfg(not(feature = "cloud"))]
+        anyhow::bail!(
+            "registry auth ecr signs with the pod's AWS role, which only the cloud build does"
+        )
+    }
+
     /// `GET /v2/<path>/<what>`: its status and body (at most `max` bytes). A 401 with a bearer
     /// challenge is answered with the token handshake once, then the request is made again.
     async fn get(
@@ -333,6 +411,8 @@ impl Registry {
             }
             if let Some(t) = &s.bearer {
                 req = req.bearer_auth(t);
+            } else if let Some(t) = &s.basic {
+                req = req.header("authorization", format!("Basic {t}"));
             }
             let resp = req.send().await.with_context(|| url.clone())?;
             let status = resp.status().as_u16();

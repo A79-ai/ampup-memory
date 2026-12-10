@@ -95,7 +95,8 @@ How the agent reads the registry (`MEMSTORE_AGENT_REGISTRY_AUTH`):
 | Value | How |
 |---|---|
 | `gcp-metadata` | Default for `*-docker.pkg.dev` and `gcr.io`. An access token from the GKE metadata server, sent as a bearer token, and as the password of the registry's token handshake if it asks for one. The agent's Kubernetes service account needs Workload Identity to a Google service account with `roles/artifactregistry.reader` on the signature repository |
-| `anonymous` | Default for any other registry. The registry's anonymous token handshake (`WWW-Authenticate: Bearer`), for a public repository |
+| `ecr` | Default for a private Amazon ECR registry (`<account>.dkr.ecr.<region>.amazonaws.com`). An authorization token from `ecr:GetAuthorizationToken` in the registry's region, asked with the credentials AWS's default chain finds (the agent pod's role through EKS Pod Identity, or IRSA), sent as basic auth. No key is set. The agent's role needs `ecr:GetAuthorizationToken` (on `*`) and `ecr:BatchGetImage` and `ecr:GetDownloadUrlForLayer` on the signature repository; a repository in another account also needs a repository policy that lets the role read it |
+| `anonymous` | Default for any other registry (ECR Public among them). The registry's anonymous token handshake (`WWW-Authenticate: Bearer`), for a public repository |
 | `none` | No authorization |
 
 ## On Kubernetes
@@ -108,6 +109,8 @@ then `kubectl apply -f deploy/agent/k8s/agent.yaml`.
 The public key is a ConfigMap mounted at `/etc/memstore-cosign` (a public key isn't a secret). For
 `gcp-metadata`, annotate the ServiceAccount with the Google service account it acts as
 (`iam.gke.io/gcp-service-account`), and give that one `roles/artifactregistry.reader` on the repository the signatures are in.
+For `ecr`, associate the agent's ServiceAccount with an IAM role (an EKS Pod Identity association) that has the
+ECR permissions above; `AWS_ENDPOINT_URL_ECR` points the token request at a stand-in.
 
 The agent runs as its own Deployment, not as a sidecar in the engine's pod. Upgrading the engine
 replaces the engine's pods, and with a rolling update the old and new pods run side by side, so a
@@ -131,7 +134,7 @@ agents never run at once.
 | `MEMSTORE_AGENT_TARGET` | `kubernetes`. `cloud-run` and `snowflake` are not built yet |
 | `MEMSTORE_AGENT_COSIGN_KEY` | A PEM P-256 public key: images must carry a cosign signature by it (see above) |
 | `MEMSTORE_AGENT_ALLOW_UNSIGNED` | `1`: with no key, apply images with no signature check (warned of) |
-| `MEMSTORE_AGENT_REGISTRY_AUTH` | `gcp-metadata`, `anonymous` or `none` (default by the registry's host) |
+| `MEMSTORE_AGENT_REGISTRY_AUTH` | `gcp-metadata`, `ecr`, `anonymous` or `none` (default by the registry's host) |
 | `MEMSTORE_AGENT_SIGNATURE_REPOSITORY` | Where the `.sig` manifests are, when images were signed with `COSIGN_REPOSITORY` (default: the image repository) |
 | `MEMSTORE_AGENT_ENGINE_URL` | The engine, for support diagnostics (default: the origin of the health URL) |
 | `MEMSTORE_AGENT_ADMIN_KEY_FILE` | The operator's admin key for the engine. Support diagnostics read `/telemetry` and `/metrics` with it, and support sessions are written to the engine's audit with it (see [Support sessions](#support-sessions)) |
