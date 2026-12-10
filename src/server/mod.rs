@@ -3044,7 +3044,7 @@ async fn begin(
         if hook.1 {
             match state.limiter.hook(&id).await {
                 Some(t) => {
-                    ratelimit::hold(t);
+                    ratelimit::hold(&id, t);
                 }
                 None => return Err(Box::new(hooks_busy(None))),
             }
@@ -8274,7 +8274,7 @@ async fn handle(
     {
         match state.limiter.hook(&id).await {
             Some(t) => {
-                ratelimit::hold(t);
+                ratelimit::hold(&id, t);
             }
             None => return Ok(hooks_busy(Some(&body))),
         }
@@ -9468,6 +9468,8 @@ async fn handle(
     // It pins again (as here, without that) when it works its parts out itself.
     let home_on_main = view.is_main() && home::asked(&path, &body);
     let pinning = crate::behind_own_writes(home_on_main, pinning);
+    // A hook's turn is CPU it may spend: a pin that waits (on a build of main, a table read) gives it back meanwhile.
+    let pinning = ratelimit::turn_free_while_pinning(pinning);
     // A session's start from a caller not counted at the cap here: their entries are counted beside the pin, and one
     // at the cap is refused as soon as that count says so, without waiting for the pin (a new server's first count
     // of them, or another server's writes since). The start counts them first thing anyway, so it waits for the
@@ -9495,6 +9497,21 @@ async fn handle(
         }
         _ => pinning.await,
     };
+    // The hook's turn, given back while it pinned, taken again before its work goes on: or, none free in time, the
+    // answer that the memory is busy, as at first.
+    if let Some(h) = ratelimit::held()
+        && h.given_back()
+    {
+        crate::phases::mark("pinned without a hook turn");
+        if !state.limiter.turn_back(&h).await {
+            return Ok(if hook_turn_now {
+                hooks_busy(None)
+            } else {
+                hooks_busy(Some(&body))
+            });
+        }
+        crate::phases::mark("hook turn back");
+    }
     let session = match pinned {
         Ok(s) => {
             crate::phases::mark("pinned");

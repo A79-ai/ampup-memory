@@ -38,7 +38,8 @@
 //!   hook client answered at once on this server (`/mcp/hook`, and its calls elsewhere by its `User-Agent`), and all
 //!   but one of them at most one caller's. Past it a hook request waits at most a quarter second for a turn, then is
 //!   answered busy (503 with `Retry-After`; on `/mcp`, a tool answer saying so): a burst of one person's agents gets
-//!   no advice for a while rather than slowing everyone's console and MCP reads, which never wait for these turns.
+//!   no advice for a while rather than slowing everyone's console and MCP reads, which never wait for these turns. A
+//!   turn is CPU: a hook whose pin waits gives its turn back meanwhile ([`turn_free_while_pinning`]).
 //! - `AMPUP_MEMORY_HEADER_TIMEOUT_SECS` (default 660): how long a connection may take to send a request's headers,
 //!   idle ones included. Longer than load balancers keep idle connections to a backend (600 s), so the balancer
 //!   always closes first; a server reached directly can take less.
@@ -138,6 +139,8 @@ pub struct Limiter {
     /// how many found none free.
     hooks: Turns,
     hooks_shed: std::sync::atomic::AtomicUsize,
+    /// Of those, how many had waited for their pin without a turn first ([`Limiter::turn_back`]).
+    hooks_shed_after_pin: std::sync::atomic::AtomicUsize,
 }
 
 /// How much a server takes on at once: see the module's notes. None: no cap.
@@ -346,7 +349,15 @@ impl Drop for Turn {
 
 tokio::task_local! {
     /// The hook turn the request this task answers holds ([`hold`]).
-    static HELD: Mutex<Option<Arc<Turn>>>;
+    static HELD: Mutex<Option<Arc<Held>>>;
+}
+
+/// A hook request's turn ([`hold`]): given back while the request waits on what spends no CPU of its own (its pin:
+/// a build of main, a table read), and taken again before its work goes on ([`Limiter::turn_back`]).
+pub struct Held {
+    /// The id its caller's bucket has: whose lane the turn is taken in.
+    who: String,
+    turn: Mutex<Option<Turn>>,
 }
 
 /// `f`, a request's answer, in which a hook's turn is held ([`hold`]) until the answer and the work it hands on
@@ -357,15 +368,46 @@ pub async fn holding<F: std::future::Future>(f: F) -> F::Output {
 
 /// Holds hook turn `t` for the request this task answers ([`holding`]): kept by what this returns, and by the work
 /// the request leaves running after its answer that takes it ([`held`]).
-pub fn hold(t: Turn) -> Arc<Turn> {
-    let t = Arc::new(t);
+pub fn hold(who: &str, t: Turn) -> Arc<Held> {
+    let t = Arc::new(Held {
+        who: who.to_string(),
+        turn: Mutex::new(Some(t)),
+    });
     let _ = HELD.try_with(|h| *h.lock().unwrap() = Some(t.clone()));
     t
 }
 
+/// `pin`, the request's pin, with the hook turn the request this task answers holds ([`hold`]) given back once the
+/// pin has taken [`PIN_KEEPS_TURN`]: the pin waits on what spends no CPU of its own (a build of main, a table read),
+/// so hooks waiting on a slow one don't fill the turns and nobody's hook is answered busy for them. The request
+/// takes it again ([`Limiter::turn_back`]) before its work goes on. A pin quicker than that keeps it, so a hook
+/// doesn't queue twice for its turn on a quick pin.
+pub async fn turn_free_while_pinning<F: std::future::Future>(pin: F) -> F::Output {
+    let mut pin = std::pin::pin!(pin);
+    tokio::select! {
+        biased;
+        out = &mut pin => return out,
+        _ = tokio::time::sleep(PIN_KEEPS_TURN) => {}
+    }
+    if let Some(h) = held() {
+        drop(h.turn.lock().unwrap().take());
+    }
+    pin.await
+}
+
+/// How long a hook's pin may take before its turn is given back meanwhile ([`turn_free_while_pinning`]).
+const PIN_KEEPS_TURN: Duration = Duration::from_millis(50);
+
+impl Held {
+    /// Whether its turn was given back ([`turn_free_while_pinning`]) and is not taken again yet.
+    pub fn given_back(&self) -> bool {
+        self.turn.lock().unwrap().is_none()
+    }
+}
+
 /// The hook turn the request this task answers holds, if any: work it leaves running after its answer (a hook's
 /// `get_advice` step past its wait) keeps it until done, so the CPU it spends stays counted.
-pub fn held() -> Option<Arc<Turn>> {
+pub fn held() -> Option<Arc<Held>> {
     HELD.try_with(|h| h.lock().unwrap().clone()).ok().flatten()
 }
 
@@ -411,6 +453,7 @@ impl Limiter {
             searches: Turns::new("search", Caps::default().searches),
             hooks: Turns::new("hook", Caps::default().hooks),
             hooks_shed: Default::default(),
+            hooks_shed_after_pin: Default::default(),
         }
     }
 
@@ -442,6 +485,18 @@ impl Limiter {
         turn
     }
 
+    /// Takes back the hook turn `h` gave back ([`turn_free_while_pinning`]), at most [`HOOK_WAIT`] away as any hook's; false: none
+    /// was free in time, and the request is answered busy at once, as one that found none at first.
+    pub async fn turn_back(&self, h: &Held) -> bool {
+        let Some(t) = self.hook(&h.who).await else {
+            self.hooks_shed_after_pin
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return false;
+        };
+        *h.turn.lock().unwrap() = Some(t);
+        true
+    }
+
     /// A hook's session start for `who` (the id its bucket has), if it is within their rate
     /// (`AMPUP_MEMORY_HOOK_START_RATE`); else how long until one more is.
     pub fn hook_start(&self, who: &str) -> std::result::Result<(), Duration> {
@@ -459,13 +514,17 @@ impl Limiter {
         let shed = self
             .hooks_shed
             .swap(0, std::sync::atomic::Ordering::Relaxed);
+        let after_pin = self
+            .hooks_shed_after_pin
+            .swap(0, std::sync::atomic::Ordering::Relaxed);
         let starts = self
             .starts_refused
             .swap(0, std::sync::atomic::Ordering::Relaxed);
         let mut said = vec![];
         if shed > 0 {
             said.push(format!(
-                "{shed} hook requests answered 503 busy (at most {} hooks at once on this server, {} a caller)",
+                "{shed} hook requests answered 503 busy ({after_pin} of them after their pin; at most {} hooks at once on \
+                 this server, {} a caller)",
                 self.hooks.cap, self.hooks.per_caller
             ));
         }
