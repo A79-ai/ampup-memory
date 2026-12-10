@@ -1167,13 +1167,13 @@ export function MemoryStudio({
               admin={admin}
               lesson={focus?.kind === "learned" ? focus.lesson : undefined}
               onLesson={(lesson) => {
-                // Picking a lesson keeps whose lessons are shown.
-                const show = optionsOf(location.hash).get("show");
-                inAdvice({ kind: "learned", lesson }, { show });
+                // Picking a lesson keeps whose lessons are shown, and the list's filter.
+                const now = optionsOf(location.hash);
+                inAdvice({ kind: "learned", lesson }, { show: now.get("show"), filter: now.get("filter") });
               }}
               onClose={() => {
-                const show = optionsOf(location.hash).get("show");
-                inAdvice({ kind: "advice" }, { show });
+                const now = optionsOf(location.hash);
+                inAdvice({ kind: "advice" }, { show: now.get("show"), filter: now.get("filter") });
               }}
               onTrace={(id) => go({ kind: "conversation", id })}
             />

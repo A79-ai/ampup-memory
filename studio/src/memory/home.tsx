@@ -639,7 +639,8 @@ export function Home({
       !!served && {
         key: "advice",
         short: ["advice to ratify", "advice to ratify"],
-        href: href({ kind: "advice" }),
+        // Advice's Needs review, over the same week the count is.
+        href: href({ kind: "advice" }, { filter: "review", days: "7" }),
         n: served.waiting,
         one: "piece of team advice served this week waits for ratifying",
         many: "pieces of team advice served this week wait for ratifying",
