@@ -2379,12 +2379,17 @@ pub async fn serve_with(
             }
         });
     }
-    // What this server spent of the catalog's read quota, and on what, once a minute (`crate::loads`).
-    tokio::spawn(async {
+    // What this server spent of the catalog's read quota, and on what, once a minute (`crate::loads`), and the hook
+    // requests it answered busy (`ratelimit::Limiter::hook`).
+    let st = state.clone();
+    tokio::spawn(async move {
         loop {
             tokio::time::sleep(Duration::from_secs(60)).await;
             if let Some(r) = crate::loads::report() {
                 eprintln!("catalog in the last minute: {r}");
+            }
+            if let Some(r) = st.limiter.hooks_report() {
+                eprintln!("hooks in the last minute: {r}");
             }
             if let Some(r) = crate::priority::report() {
                 eprintln!("in the last minute: {r}");
@@ -2843,7 +2848,11 @@ async fn listen(
                                             crate::one_state_per_request(
                                                 crate::lagging_past_endings(
                                                     false,
-                                                    Box::pin(handle(state.clone(), req, internal)),
+                                                    Box::pin(ratelimit::holding(handle(
+                                                        state.clone(),
+                                                        req,
+                                                        internal,
+                                                    ))),
                                                 ),
                                             ),
                                         ))
@@ -3005,17 +3014,27 @@ type Refuse<'a> = dyn Fn(Option<(String, i64)>, &str, u16, audit::Reason) + Sync
 
 /// One more request under way for `a` (`AMPUP_MEMORY_MAX_IN_FLIGHT_PER_CALLER`), counted by the same id as its rate
 /// limit; when it already has the most a caller may, the 429 that answers it, recorded as a rate limit is.
+/// A request of memstore's hook client's (`hook.0`) counts against its caller's hooks' share; one that takes its hook
+/// turn now (`hook.1`, [`ratelimit::Limiter::hook`]) is answered busy at once when it finds none.
 async fn begin(
     state: &State,
     a: &Authed,
-    hook: bool,
+    hook: (bool, bool),
     org: Option<&str>,
     refused: &Refuse<'_>,
 ) -> Result<Option<ratelimit::UnderWay>, Box<Response<Full<Bytes>>>> {
     let Some((class, id)) = limit_key(state, &a.who, &a.via, a.admin) else {
         return Ok(None);
     };
-    if let Some(u) = state.limiter.begin(&id, hook) {
+    if let Some(u) = state.limiter.begin(&id, hook.0) {
+        if hook.1 {
+            match state.limiter.hook(&id).await {
+                Some(t) => {
+                    ratelimit::hold(t);
+                }
+                None => return Err(Box::new(hooks_busy(None))),
+            }
+        }
         return Ok(Some(u));
     }
     let org = member_org(state, Some(&a.who), &a.via, org).await;
@@ -3026,6 +3045,35 @@ async fn begin(
         .with_label_values(&[class.as_str()])
         .inc();
     Err(Box::new(busy(StatusCode::TOO_MANY_REQUESTS)))
+}
+
+/// The answer to a hook request that found no turn among the hooks' ([`ratelimit::Limiter::hook`]): 503 with when to
+/// ask again; for an MCP call on `/mcp` (`call`, its body), the tool's own answer saying so, as a session's start at the
+/// day's most entries is answered ([`capped_start`]), since an MCP host can take an HTTP error for the connection
+/// failing. The hook client takes either as the memory busy and sends nothing more until then. Nothing is read,
+/// recorded or counted for it but the shed count the server logs each minute.
+fn hooks_busy(call: Option<&[u8]>) -> Response<Full<Bytes>> {
+    let secs = ratelimit::HOOK_RETRY_SECS;
+    let why =
+        format!("the memory is busy with hooks: no advice this time (asked again in {secs} s)");
+    let answer = Response::builder().header("content-type", "application/json");
+    if let Some(body) = call {
+        let id = serde_json::from_slice::<Value>(body).map_or(Value::Null, |v| v["id"].clone());
+        let call = json!({"jsonrpc": "2.0", "id": id, "result": {
+            "content": [{"type": "text", "text": why}], "isError": true,
+            "_meta": {"retry_after_secs": secs, "busy": true}}});
+        return answer
+            .status(StatusCode::OK)
+            .body(Full::new(Bytes::from(call.to_string())))
+            .unwrap();
+    }
+    answer
+        .status(StatusCode::SERVICE_UNAVAILABLE)
+        .header(hyper::header::RETRY_AFTER, secs.to_string())
+        .body(Full::new(Bytes::from(
+            json!({"error": why, "retry_after_secs": secs}).to_string(),
+        )))
+        .unwrap()
 }
 
 /// What a request costs in rate-limit tokens: one for each row, episode, run, reward or fact a batch route
@@ -7697,6 +7745,12 @@ async fn handle(
     let (source, caller_token, via_iap) = state.pick(req.headers());
     // The app the call came from, for the advice log (`advice_calls`).
     let app = advice_calls::app_of(req.headers());
+    // Memstore's hook client's requests, which take turns among the hooks' on this server (`ratelimit::Limiter::hook`):
+    // `/mcp/hook`, and its calls elsewhere by its `User-Agent`, but for a plugin's MCP bridge (an agent's calls, told
+    // apart by `x-memstore-hooks` as [`advice_calls::hook_end`] does).
+    let hook_traffic = !internal && advice_calls::hook_end(&app, hook, view.hooked);
+    // Its MCP calls on `/mcp` take their turn once the body says they are tool calls, answered in MCP; the rest now.
+    let hook_turn_now = hook_traffic && (hook || path != "/mcp");
     // `/remember` carries a hook's whole session, `/transcripts` a part of one's transcript.
     let max_body = if ingest || remember_route || learn_route || transcripts_route || seed_route {
         MAX_INGEST_BODY
@@ -7781,7 +7835,15 @@ async fn handle(
         if let Some(v) = refusal_voucher(&a.via) {
             let _ = voucher.set(v);
         }
-        match begin(&state, a, hook, sel_org.as_deref(), &refused).await {
+        match begin(
+            &state,
+            a,
+            (hook_traffic, hook_turn_now),
+            sel_org.as_deref(),
+            &refused,
+        )
+        .await
+        {
             Ok(u) => _under_way = u,
             Err(r) => return Ok(*r),
         }
@@ -8074,7 +8136,15 @@ async fn handle(
         if let Some(v) = refusal_voucher(&a.via) {
             let _ = voucher.set(v);
         }
-        match begin(&state, a, hook, sel_org.as_deref(), &refused).await {
+        match begin(
+            &state,
+            a,
+            (hook_traffic, hook_turn_now),
+            sel_org.as_deref(),
+            &refused,
+        )
+        .await
+        {
             Ok(u) => _under_way = u,
             Err(r) => return Ok(*r),
         }
@@ -8126,6 +8196,21 @@ async fn handle(
             secs.to_string().parse().unwrap(),
         );
         return Ok(r);
+    }
+    // The hook client's MCP call on `/mcp` (a session's start, an end from an older client): its turn among the hooks',
+    // before anything is resolved, pinned or read, or the tool's answer saying the memory is busy.
+    if hook_traffic
+        && !hook_turn_now
+        && tool_call(&body).is_some()
+        && let Some(w) = &who
+        && let Some((_, id)) = limit_key(&state, w, &via, superuser)
+    {
+        match state.limiter.hook(&id).await {
+            Some(t) => {
+                ratelimit::hold(t);
+            }
+            None => return Ok(hooks_busy(Some(&body))),
+        }
     }
     // `x-memstore-as` from anyone but a recorder key, and a recorder key without it, are refused.
     if let Some(r) = recorder_refusal(
@@ -20200,7 +20285,11 @@ async fn advise_tool(
             let (checked_tx, checked) = tokio::sync::oneshot::channel();
             let step = crate::phases::carry("step: ", crate::advice_route::carry_repo(step));
             let step = STOP_CHECKED.scope(std::sync::Mutex::new(stop.then_some(checked_tx)), step);
+            // The hook's turn, held until its step is done, past the call's answer: the CPU the step goes on spending
+            // stays counted among the hooks'.
+            let held = ratelimit::held();
             crate::log_org::spawn(crate::advice_lookups::carry(async move {
+                let _held = held;
                 let out = step.await;
                 if let Err((text, resolved, (store, session, who, args))) = tx.send(out) {
                     let id = resolved.or_else(|| {

@@ -19,15 +19,20 @@
 //!   answered 503 with `Retry-After`, before its body is read. The probes (`/ready`, `/health`, `/healthz`) are
 //!   always answered.
 //! - `AMPUP_MEMORY_MAX_IN_FLIGHT_PER_CALLER` (default 64): requests one caller (the same key or person as the rate)
-//!   has under way at once, of which memstore's hook client's (`/mcp/hook`) may hold five eighths: a person's agents
-//!   can't crowd out their console and MCP calls, and what one person has under way stays the cap. Past it a request
-//!   is answered 429 with `Retry-After`, before its body is read.
+//!   has under way at once, of which memstore's hook client's (`/mcp/hook` and its other calls) may hold five eighths:
+//!   a person's agents can't crowd out their console and MCP calls, and what one person has under way stays the cap.
+//!   Past it a request is answered 429 with `Retry-After`, before its body is read.
 //! - `AMPUP_MEMORY_MAX_SEARCHES` (default: the CPUs this server may use, at least 2): searches (`search_memory`,
 //!   `/search`) answered at once, and all but one of them at most one caller's. The rest wait their turn, in the
 //!   order they came, rather than all scan at once and each take many times as long: a caller's burst of twenty
 //!   searches no longer holds up everyone else's. Within those turns, a search's CPU-bound steps (a scan of facts no
 //!   index holds yet, as while an index is rebuilt) run off the async workers, at most one fewer than the CPUs at once
 //!   and never more than this cap (`memstore_core::cpu`), so they leave a core to every other request.
+//! - `AMPUP_MEMORY_MAX_HOOKS` (default: two for each CPU this server may use, at least four): requests of memstore's
+//!   hook client answered at once on this server (`/mcp/hook`, and its calls elsewhere by its `User-Agent`), and all
+//!   but one of them at most one caller's. Past it a hook request waits at most a quarter second for a turn, then is
+//!   answered busy (503 with `Retry-After`; on `/mcp`, a tool answer saying so): a burst of one person's agents gets
+//!   no advice for a while rather than slowing everyone's console and MCP reads, which never wait for these turns.
 //! - `AMPUP_MEMORY_HEADER_TIMEOUT_SECS` (default 660): how long a connection may take to send a request's headers,
 //!   idle ones included. Longer than load balancers keep idle connections to a backend (600 s), so the balancer
 //!   always closes first; a server reached directly can take less.
@@ -116,7 +121,11 @@ pub struct Limiter {
     caps: Caps,
     /// Requests each caller has under way, by the same id as its bucket.
     under_way: Arc<Mutex<HashMap<String, usize>>>,
-    searches: Searches,
+    searches: Turns,
+    /// Hook requests answered at once on this server (`AMPUP_MEMORY_MAX_HOOKS`), each caller's share of them, and
+    /// how many found none free.
+    hooks: Turns,
+    hooks_shed: std::sync::atomic::AtomicUsize,
 }
 
 /// How much a server takes on at once: see the module's notes. None: no cap.
@@ -127,6 +136,7 @@ pub struct Caps {
     pub per_caller: Option<usize>,
     pub header_timeout: Option<Duration>,
     pub searches: Option<usize>,
+    pub hooks: Option<usize>,
 }
 
 impl Default for Caps {
@@ -136,14 +146,29 @@ impl Default for Caps {
             in_flight: Some(1024),
             per_caller: Some(64),
             header_timeout: Some(Duration::from_secs(660)),
-            searches: Some(
-                std::thread::available_parallelism()
-                    .map_or(2, |n| n.get())
-                    .max(2),
-            ),
+            searches: Some(cpus().max(2)),
+            hooks: Some((HOOKS_PER_CPU * cpus()).max(4)),
         }
     }
 }
+
+/// The CPUs this server may use (a container's CPU limit, rounded down).
+fn cpus() -> usize {
+    std::thread::available_parallelism().map_or(2, |n| n.get())
+}
+
+/// Hook requests answered at once on this server for each CPU it may use (`AMPUP_MEMORY_MAX_HOOKS`'s default). On a
+/// deployment of 3.5 CPUs a hook request under way spent about a quarter of a CPU: six at once take under half the
+/// server, and a team's own traffic had fewer than five under way in 99% of five-minute spans over a week.
+const HOOKS_PER_CPU: usize = 2;
+
+/// How long a hook request waits for a turn ([`Limiter::hook`]) before it is answered busy: the hook client gives up
+/// on a prompt's call in a few seconds, and one held up longer only waits there.
+const HOOK_WAIT: Duration = Duration::from_millis(250);
+
+/// How long a hook request answered busy is told to wait (`Retry-After`): long enough that a burst of one person's
+/// agents goes quiet for a while, short enough that their next session's hooks find the memory again.
+pub const HOOK_RETRY_SECS: u64 = 10;
 
 impl Caps {
     /// From `AMPUP_MEMORY_MAX_CONNECTIONS`, `AMPUP_MEMORY_MAX_IN_FLIGHT`, `AMPUP_MEMORY_MAX_IN_FLIGHT_PER_CALLER` and
@@ -169,10 +194,14 @@ impl Caps {
             header_timeout: cap("AMPUP_MEMORY_HEADER_TIMEOUT_SECS", secs)?
                 .map(|s| Duration::from_secs(s as u64)),
             searches: cap("AMPUP_MEMORY_MAX_SEARCHES", d.searches)?,
+            hooks: cap("AMPUP_MEMORY_MAX_HOOKS", d.hooks)?,
         })
     }
 }
 
+/// Turns of searches (`AMPUP_MEMORY_MAX_SEARCHES`) or of hook requests (`AMPUP_MEMORY_MAX_HOOKS`, [`Limiter::hook`]): how
+/// many are answered at once on this server, and each caller's share of them.
+///
 /// Searches answered at once on this server (`AMPUP_MEMORY_MAX_SEARCHES`), and each caller's share of them. A search
 /// scans vector and keyword indexes on every core it can get: twenty at once on a few cores each take many times
 /// as long as one, and the scans thrash each other's caches. Past the cap a search waits, in the order they came;
@@ -180,16 +209,19 @@ impl Caps {
 /// never has more than that many searches running or queued for a turn: another caller's search waits behind
 /// at most that many of each other caller's, and with one caller bursting it starts at once. A search takes its
 /// turn once and holds it to its end: none waits for a turn while holding one.
-struct Searches {
+struct Turns {
+    /// What waits for a turn, as its log line says it: `search`, `hook`.
+    what: &'static str,
     all: Option<Arc<tokio::sync::Semaphore>>,
     cap: usize,
     per_caller: usize,
     lanes: Arc<Mutex<HashMap<String, Arc<tokio::sync::Semaphore>>>>,
 }
 
-impl Searches {
-    fn new(cap: Option<usize>) -> Self {
-        Searches {
+impl Turns {
+    fn new(what: &'static str, cap: Option<usize>) -> Self {
+        Turns {
+            what,
             all: cap.map(|n| Arc::new(tokio::sync::Semaphore::new(n))),
             cap: cap.unwrap_or_default(),
             per_caller: cap.map_or(0, |n| n.saturating_sub(1).max(1)),
@@ -197,9 +229,9 @@ impl Searches {
         }
     }
 
-    async fn enter(&self, who: &str) -> SearchTurn {
+    async fn enter(&self, who: &str) -> Turn {
         let Some(all) = &self.all else {
-            return SearchTurn::default();
+            return Turn::default();
         };
         let t = Instant::now();
         let lane = {
@@ -232,7 +264,8 @@ impl Searches {
             by.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
             let by: Vec<String> = by.into_iter().map(|(k, n)| format!("{k} {n}")).collect();
             eprintln!(
-                "search: waited {} ms for a turn for {} ({} at once on this server, {} a caller; under way by caller: {})",
+                "{}: waited {} ms for a turn for {} ({} at once on this server, {} a caller; under way by caller: {})",
+                self.what,
                 waited.as_millis(),
                 said(who),
                 self.cap,
@@ -240,7 +273,7 @@ impl Searches {
                 by.join(", ")
             );
         }
-        SearchTurn {
+        Turn {
             any,
             mine,
             lane: Some((who.to_string(), self.lanes.clone(), self.per_caller)),
@@ -259,9 +292,9 @@ fn said(lane: &str) -> String {
 /// A wait for a search's turn this long is logged.
 const SEARCH_WAIT_SAID: Duration = Duration::from_secs(1);
 
-/// A search's turn ([`Searches`]): held until dropped.
+/// A turn ([`Turns`]): a search's or a hook's, held until dropped.
 #[derive(Default)]
-pub struct SearchTurn {
+pub struct Turn {
     any: Option<tokio::sync::OwnedSemaphorePermit>,
     mine: Option<tokio::sync::OwnedSemaphorePermit>,
     #[allow(clippy::type_complexity)]
@@ -272,7 +305,7 @@ pub struct SearchTurn {
     )>,
 }
 
-impl Drop for SearchTurn {
+impl Drop for Turn {
     fn drop(&mut self) {
         self.any.take();
         self.mine.take();
@@ -287,6 +320,31 @@ impl Drop for SearchTurn {
             }
         }
     }
+}
+
+tokio::task_local! {
+    /// The hook turn the request this task answers holds ([`hold`]).
+    static HELD: Mutex<Option<Arc<Turn>>>;
+}
+
+/// `f`, a request's answer, in which a hook's turn is held ([`hold`]) until the answer and the work it hands on
+/// ([`held`]) are done.
+pub async fn holding<F: std::future::Future>(f: F) -> F::Output {
+    HELD.scope(Mutex::new(None), f).await
+}
+
+/// Holds hook turn `t` for the request this task answers ([`holding`]): kept by what this returns, and by the work
+/// the request leaves running after its answer that takes it ([`held`]).
+pub fn hold(t: Turn) -> Arc<Turn> {
+    let t = Arc::new(t);
+    let _ = HELD.try_with(|h| *h.lock().unwrap() = Some(t.clone()));
+    t
+}
+
+/// The hook turn the request this task answers holds, if any: work it leaves running after its answer (a hook's
+/// `get_advice` step past its wait) keeps it until done, so the CPU it spends stays counted.
+pub fn held() -> Option<Arc<Turn>> {
+    HELD.try_with(|h| h.lock().unwrap().clone()).ok().flatten()
 }
 
 /// One of a caller's requests under way: counted until dropped.
@@ -311,7 +369,7 @@ impl Drop for UnderWay {
 }
 
 /// The share of a caller's requests under way (`AMPUP_MEMORY_MAX_IN_FLIGHT_PER_CALLER`) memstore's hook client's
-/// (`/mcp/hook`) may hold: five eighths, at least one.
+/// (`/mcp/hook` and its other calls) may hold: five eighths, at least one.
 const HOOK_SHARE: (usize, usize) = (5, 8);
 
 fn hook_cap(cap: usize) -> usize {
@@ -326,17 +384,52 @@ impl Limiter {
             buckets: Mutex::new((HashMap::new(), PRUNE_AT)),
             caps: Caps::default(),
             under_way: Default::default(),
-            searches: Searches::new(Caps::default().searches),
+            searches: Turns::new("search", Caps::default().searches),
+            hooks: Turns::new("hook", Caps::default().hooks),
+            hooks_shed: Default::default(),
         }
     }
 
-    /// A turn to search for `who` (the id its bucket has, or who they are), once one is free: see [`Searches`].
-    pub async fn search(&self, who: &str) -> SearchTurn {
+    /// A turn to search for `who` (the id its bucket has, or who they are), once one is free: see [`Turns`].
+    pub async fn search(&self, who: &str) -> Turn {
         self.searches.enter(who).await
     }
 
     pub fn caps(&self) -> Caps {
         self.caps
+    }
+
+    /// A turn for a hook request of `who`'s (the id its bucket has), at most [`HOOK_WAIT`] away: memstore's hook
+    /// client's requests hold at most `AMPUP_MEMORY_MAX_HOOKS` of the server at once, all but one of them at most one
+    /// caller's, so a burst of one person's agents leaves the server's CPUs to the console and MCP reads (which never
+    /// wait for a hook's turn) and leaves a turn to everyone else's hooks. None: none was free in time, and the
+    /// request is answered busy at once ([`HOOK_RETRY_SECS`]).
+    pub async fn hook(&self, who: &str) -> Option<Turn> {
+        if self.hooks.all.is_none() {
+            return Some(Turn::default());
+        }
+        let turn = tokio::time::timeout(HOOK_WAIT, self.hooks.enter(who))
+            .await
+            .ok();
+        if turn.is_none() {
+            self.hooks_shed
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        turn
+    }
+
+    /// How many hook requests found no turn ([`Limiter::hook`]) since the last report, as a log line says it; None
+    /// when none did.
+    pub fn hooks_report(&self) -> Option<String> {
+        let shed = self
+            .hooks_shed
+            .swap(0, std::sync::atomic::Ordering::Relaxed);
+        (shed > 0).then(|| {
+            format!(
+                "{shed} hook requests answered 503 busy (at most {} hooks at once on this server, {} a caller)",
+                self.hooks.cap, self.hooks.per_caller
+            )
+        })
     }
 
     /// Count one more request under way for `who` (the id its bucket has); None when it already has the most
@@ -390,7 +483,8 @@ impl Limiter {
         let caps = Caps::from_env()?;
         Ok(Limiter {
             caps,
-            searches: Searches::new(caps.searches),
+            searches: Turns::new("search", caps.searches),
+            hooks: Turns::new("hook", caps.hooks),
             ..Limiter::new(default, ingest)
         })
     }
