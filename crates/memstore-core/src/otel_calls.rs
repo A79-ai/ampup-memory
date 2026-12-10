@@ -5,7 +5,8 @@
 //! A row holds numbers and names only, never words of the conversation, and cites the `agent_trace` episode its
 //! call is rendered in (`episodes`): a reader reads a row only where they read that episode, and an erasure of the
 //! episode, or of an episode no longer stored at all, deletes the row ([`crate::offboard::ERASED_TABLES`]). An
-//! exporter's retry writes its rows again; reads keep one per call (`call_id`, the trace's and span's ids).
+//! exporter's retry writes its rows again; reads keep one per call (`call_id`, the trace's and span's ids) and
+//! episode.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -80,10 +81,12 @@ fn bools(b: &RecordBatch, col: &str) -> Vec<bool> {
 }
 
 impl Store {
-    /// Every traced call of `scope`, one per call (the newest row of each), oldest first.
+    /// Every traced call of `scope`, one per call and episode it is rendered in (the newest row of each), oldest
+    /// first. The same span ids sent again in another conversation (another sender's, other readers) are rows of
+    /// their own: each read only where its own episode is.
     pub async fn otel_calls(&self, scope: &Scope) -> Result<Vec<CallRow>> {
         let rows = self.side_rows(&scope.namespace(), OTEL_CALLS).await?;
-        let mut newest: HashMap<String, (i64, CallRow)> = HashMap::new();
+        let mut newest: HashMap<(String, String), (i64, CallRow)> = HashMap::new();
         for b in rows.iter() {
             let (id, eps, service, conv, kind, name) = (
                 strings(b, "call_id"),
@@ -102,7 +105,8 @@ impl Store {
             let (started, recorded) = (timestamps(b, "started_at"), timestamps(b, "recorded_at"));
             for i in 0..b.num_rows() {
                 let at = recorded[i].unwrap_or_default();
-                if newest.get(&id[i]).is_some_and(|(t, _)| *t > at) {
+                let key = (id[i].clone(), eps[i].clone());
+                if newest.get(&key).is_some_and(|(t, _)| *t > at) {
                     continue;
                 }
                 let row = CallRow {
@@ -119,7 +123,7 @@ impl Store {
                     duration_ms: duration[i].unwrap_or_default(),
                     error: error[i],
                 };
-                newest.insert(id[i].clone(), (at, row));
+                newest.insert(key, (at, row));
             }
         }
         let mut all: Vec<CallRow> = newest.into_values().map(|(_, r)| r).collect();
