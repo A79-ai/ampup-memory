@@ -468,12 +468,19 @@ pub struct Asked {
 const FIRST_CHARS: usize = 300;
 const CONVERSATION_CHARS: usize = 1_500;
 
+/// Where a session's first request was asked, in the words the fit check reads, whether it comes as the session's
+/// opening ([`Asked::opening`]) or as a lookup in it ([`Asked::in_session`]): one request, one place, so the two ask
+/// the fit check one question and get one verdict. Worded apart ("the first request of this session" at the
+/// opening), they were two prompts, each answered once and replayed from the model-call cache: on one local server a
+/// skill for "deploy the billing service" was judged off the task at every opening and served by every get_advice.
+const FIRST_REQUEST: &str = "the session's first request, from the user";
+
 impl Asked {
     /// `question` asked in a session whose first request (its task, once named) is `first`, with the conversation
     /// so far, if any.
     pub fn in_session(first: &str, question: &str, conversation: Option<&str>) -> Self {
         let place = if first_of(first, question) {
-            "the session's first request, from the user".to_string()
+            FIRST_REQUEST.to_string()
         } else {
             format!(
                 "a later message from the user in this session, whose first request was: {}",
@@ -534,10 +541,10 @@ impl Asked {
         }
     }
 
-    /// A session's opening request (`start_session`'s context).
+    /// A session's opening request (`start_session`'s context): its first request, placed as a lookup of it is.
     pub fn opening() -> Self {
         Asked {
-            place: "the first request of this session".into(),
+            place: FIRST_REQUEST.into(),
             conversation: None,
             no_user_message: false,
         }
