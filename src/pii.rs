@@ -93,18 +93,57 @@ pub fn ingested(text: &str, pii: bool) -> (String, Found) {
     (t, found)
 }
 
-/// The value of an attribute named `key` as it is stored: masked whole where its key names a secret, as a JSON
-/// body's `"password": "…"` is, else as [`ingested`] masks a text.
-pub fn ingested_named(key: &str, text: &str, pii: bool) -> String {
-    let mut one = serde_json::json!({ key: text });
-    // A request's or response's credential headers, as OpenTelemetry names them (`http.request.header.authorization`).
+/// A span's text as `otel_spans` keeps it, masked as tracing platforms mask a trace's values (LangSmith's secret
+/// preset): credentials known by their form or by what names them, the value of a credential header or of an
+/// attribute named for a secret (`api_key`, `db.password`), and personal identifiers where `pii`. Nothing is masked
+/// for looking random, so ids (`gen_ai.response.id`, a user's id) stay as sent. The episode a conversation's spans
+/// make for memory is masked in full on its own way in ([`ingested`]).
+pub fn span_text(key: Option<&str>, text: &str, pii: bool) -> String {
+    let mut found = Found::default();
+    let out = if key.is_some_and(|k| credential_header(k) || secret_attribute(k))
+        && !never_secret(text)
+    {
+        *found.0.entry("credential").or_default() += 1;
+        "[redacted]".to_string()
+    } else {
+        let masked = match serde_json::from_str::<serde_json::Value>(text) {
+            Ok(mut v @ (serde_json::Value::Object(_) | serde_json::Value::Array(_))) => {
+                let n = mask_strings_with(&mut v, false);
+                (n > 0).then(|| (v.to_string(), n))
+            }
+            _ => {
+                let (t, n) = credentials_with(text, false);
+                (n > 0).then_some((t, n))
+            }
+        };
+        let t = match masked {
+            Some((t, n)) => {
+                *found.0.entry("credential").or_default() += n;
+                t
+            }
+            None => text.to_string(),
+        };
+        if pii {
+            let (t, more) = redact(&t);
+            found.add(&more);
+            t
+        } else {
+            t
+        }
+    };
+    found.count();
+    out
+}
+
+/// A request's or response's credential header, as OpenTelemetry names it (`http.request.header.authorization`).
+fn credential_header(key: &str) -> bool {
     let header = key
         .rsplit('.')
         .next()
         .unwrap_or_default()
         .to_ascii_lowercase()
         .replace('_', "-");
-    let credential_header = key.contains(".header.")
+    key.contains(".header.")
         && matches!(
             header.as_str(),
             "authorization"
@@ -113,30 +152,114 @@ pub fn ingested_named(key: &str, text: &str, pii: bool) -> String {
                 | "set-cookie"
                 | "x-api-key"
                 | "api-key"
-        );
-    if credential_header || mask_strings(&mut one) > 0 && one[key].as_str() == Some("[redacted]") {
-        let mut found = Found::default();
-        *found.0.entry("credential").or_default() += 1;
-        found.count();
-        return "[redacted]".into();
+        )
+}
+
+/// An attribute or JSON key named for a secret, read by the words of its last part (`snake_case`, `kebab-case` or
+/// `camelCase`): one is a secret's name (`password`, `token`, `secret`, `cookie`, ...) or two are (`api_key`,
+/// `privateKey`, `secretAccessKey`), and the last word isn't one that names something about a secret instead
+/// (`api_key_name`, `api_key_id`, `token_count`). `max_tokens` and `prompt_tokens` name no secret.
+fn secret_attribute(key: &str) -> bool {
+    let last = key.rsplit('.').next().unwrap_or_default();
+    let mut words: Vec<String> = vec![];
+    let mut word = String::new();
+    let mut prev_lower = false;
+    for c in last.chars() {
+        if (!c.is_ascii_alphanumeric() || (c.is_ascii_uppercase() && prev_lower))
+            && !word.is_empty()
+        {
+            words.push(std::mem::take(&mut word));
+        }
+        if c.is_ascii_alphanumeric() {
+            word.push(c.to_ascii_lowercase());
+        }
+        prev_lower = c.is_ascii_lowercase() || c.is_ascii_digit();
     }
-    let (t, found) = ingested(text, pii);
-    found.count();
-    t
+    if !word.is_empty() {
+        words.push(word);
+    }
+    const ABOUT: [&str; 14] = [
+        "name", "id", "ids", "count", "type", "length", "len", "ttl", "expiry", "expires", "at",
+        "url", "uri", "details",
+    ];
+    if words.last().is_none_or(|w| ABOUT.contains(&w.as_str())) {
+        return false;
+    }
+    const ONE: [&str; 11] = [
+        "password",
+        "passwd",
+        "passphrase",
+        "secret",
+        "token",
+        "apikey",
+        "authorization",
+        "credential",
+        "credentials",
+        "cookie",
+        "privatekey",
+    ];
+    words
+        .iter()
+        .any(|w| ONE.contains(&w.as_str()) || w == "accesskey" || w == "secretkey")
+        || words.windows(2).any(|p| {
+            p[1] == "key"
+                && [
+                    "api",
+                    "private",
+                    "access",
+                    "secret",
+                    "signing",
+                    "encryption",
+                    "master",
+                ]
+                .contains(&p[0].as_str())
+        })
+}
+
+/// `text` with each PEM private key's body masked (`-----BEGIN ... PRIVATE KEY-----` to its `END` line), and how
+/// many: a key's base64 lines are known by the lines around them, not by their look.
+fn private_keys(text: &str) -> (String, usize) {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    let mut n = 0;
+    while let Some(b) = rest.find("-----BEGIN ") {
+        let Some(i) = rest[b + 11..].find("-----") else {
+            break;
+        };
+        let body = b + 11 + i + 5;
+        out.push_str(&rest[..body]);
+        if !rest[b..body].contains("PRIVATE KEY") {
+            rest = &rest[body..];
+            continue;
+        }
+        out.push_str("[redacted]");
+        n += 1;
+        rest = rest[body..]
+            .find("-----END ")
+            .map_or("", |e| &rest[body + e..]);
+    }
+    out.push_str(rest);
+    (out, n)
 }
 
 /// The credentials masked in each string of `v`, by key (`"password": "…"`) as well as by what the string holds.
 fn mask_strings(v: &mut serde_json::Value) -> usize {
+    mask_strings_with(v, true)
+}
+
+/// [`mask_strings`], guessing at random-looking words where `shapes`; where not, a key names a secret only as
+/// [`secret_attribute`] says.
+fn mask_strings_with(v: &mut serde_json::Value, shapes: bool) -> usize {
     use serde_json::Value;
     match v {
         Value::String(s) => {
-            let (t, n) = credentials(s);
+            let (t, n) = credentials_with(s, shapes);
             if n > 0 {
                 *s = t;
             }
             n
         }
-        Value::Array(a) => a.iter_mut().map(mask_strings).sum(),
+        Value::Array(a) => a.iter_mut().map(|v| mask_strings_with(v, shapes)).sum(),
         Value::Object(o) => o
             .iter_mut()
             .map(|(k, v)| match v {
@@ -145,12 +268,16 @@ fn mask_strings(v: &mut serde_json::Value) -> usize {
                     if s.len() >= 4
                         && !s.contains(char::is_whitespace)
                         && !never_secret(s)
-                        && credentials(&format!("{k}: Zq8xVb3kLm9P")).1 > 0 =>
+                        && if shapes {
+                            credentials(&format!("{k}: Zq8xVb3kLm9P")).1 > 0
+                        } else {
+                            secret_attribute(k)
+                        } =>
                 {
                     *s = "[redacted]".into();
                     1
                 }
-                _ => mask_strings(v),
+                _ => mask_strings_with(v, shapes),
             })
             .sum(),
         _ => 0,
@@ -161,7 +288,23 @@ fn mask_strings(v: &mut serde_json::Value) -> usize {
 /// rules mask that can't be a credential is kept: a number (`max_tokens: 4096`), `true`, `false` or `null`, a short
 /// lower-case route (`token: /mcp`), and one masked already (`[redacted]`, which a second pass would wrap again).
 fn credentials(text: &str) -> (String, usize) {
-    let out = crate::hook::redact(text);
+    credentials_with(text, true)
+}
+
+/// [`credentials`], with [`crate::hook::redact_known`] where not `shapes`.
+fn credentials_with(text: &str, shapes: bool) -> (String, usize) {
+    let (keyless, keys) = private_keys(text);
+    let (t, n) = words_masked(&keyless, shapes);
+    (t, n + keys)
+}
+
+/// [`credentials_with`] once a text's private keys are masked: its words, as the hook rules mask them.
+fn words_masked(text: &str, shapes: bool) -> (String, usize) {
+    let out = if shapes {
+        crate::hook::redact(text)
+    } else {
+        crate::hook::redact_known(text)
+    };
     if out == text {
         return (out, 0);
     }

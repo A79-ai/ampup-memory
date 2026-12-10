@@ -2,8 +2,9 @@
 //! `<namespace>.otel_spans`. A row keeps the span as OTLP JSON (`span`: its ids, parent, kind, flags, trace state,
 //! times, every attribute, event and link, its status and dropped counts), its resource and instrumentation scope
 //! (`resource`, `scope`, each with its schema URL), and, beside them for reading, its trace, span and parent ids, the
-//! service, name, kind, status, start and duration. Its texts are as the trace's episodes hold them: credentials
-//! masked, and personal identifiers where the org asks.
+//! service, name, kind, status, start and duration. Its texts are as sent but for secrets, masked as tracing
+//! platforms mask a trace's (credentials known by their form or by what names them; personal identifiers where the
+//! org asks): ids are never masked for looking random.
 //!
 //! A row cites the episode its span is read through (`episodes`): the `agent_trace` episode of the conversation it
 //! belongs to, or, for a span of no conversation, the one listing what that export carried. A reader reads a span

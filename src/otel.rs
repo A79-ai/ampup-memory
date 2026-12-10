@@ -16,8 +16,11 @@
 //!   answered as a success.
 //! - **Every span, whole.** Each span is stored as it was sent, with its resource and instrumentation scope
 //!   ([`memstore_core::otel_spans`]): parent, kind, flags, trace state, times, every attribute, event and link, its
-//!   status and dropped counts. Its texts are masked as an episode's are (credentials, and personal identifiers where
-//!   the org asks); nothing else is changed or left out. `/browse otel_trace` reads a trace back as OTLP JSON, and
+//!   status and dropped counts. Its texts are masked as tracing platforms mask a trace's values
+//!   ([`crate::pii::span_text`]): a credential known by its form (a key's prefix, a JWT, `Bearer …`, a URL's
+//!   password), the value of a credential header or of an attribute named for a secret, and personal identifiers
+//!   where the org asks. Ids are kept as sent, and nothing else is changed or left out. The conversation's episode is
+//!   masked in full on its way into memory. `/browse otel_trace` reads a trace back as OTLP JSON, and
 //!   `/browse otel_traces` lists them. A span not stored is counted in the answer's `partialSuccess`, with why.
 //! - **Conversations.** The spans an AI agent made carry an AI attribute in one of the dialects in use:
 //!   OpenTelemetry's GenAI conventions (`gen_ai.*`: the current `gen_ai.input.messages` and the older
@@ -193,7 +196,7 @@ impl Decoded {
     }
 }
 
-/// Decode an export and mask its texts as the episodes' are (credentials, and personal identifiers where `pii`).
+/// Decode an export and mask its texts as [`crate::pii::span_text`] does (secrets, and personal identifiers where `pii`).
 /// Errors are the sender's: a body that doesn't decode, too much of it, spans dated a day ahead or more, or spans
 /// and no readers.
 pub fn decode(raw: &[u8], meta: &Meta, pii: bool) -> Result<Decoded> {
@@ -233,10 +236,9 @@ pub fn decode(raw: &[u8], meta: &Meta, pii: bool) -> Result<Decoded> {
             crate::otlp::hex(&s.span_id)
         );
     }
-    crate::otlp::map_texts(&mut req, &mut |key, t| match (key, t.is_empty()) {
-        (_, true) => String::new(),
-        (Some(k), false) => crate::pii::ingested_named(k, t, pii),
-        (None, false) => crate::pii::ingested(t, pii).0,
+    crate::otlp::map_texts(&mut req, &mut |key, t| match t.is_empty() {
+        true => String::new(),
+        false => crate::pii::span_text(key, t, pii),
     });
     let spans = spans_of(&req);
     let mut stored = 0usize;
