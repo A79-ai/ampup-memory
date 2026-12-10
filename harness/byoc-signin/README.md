@@ -20,6 +20,8 @@ What it checks, each printed as `pass` or `FAIL`; the exit code is 0 only when a
 - A sign-in that is about to end refreshes on the next call.
 - `ampup-memory users disable` cuts a member off at once, while their token is still valid, and `users enable`
   lets them back in.
+- The provider's host is listed for acme alone (`AMPUP_MEMORY_PRIVATE_ISSUER_HOSTS=acme=...`): a second org's
+  `auth setup` naming it is refused, and the engine's log says why.
 
 `client.sh` is the client's half: `check.sh` runs it here, or pipes it over ssh to another machine (`--ssh`), carrying
 the engine's and the provider's ports there with `ssh -R`. `windows-vm.sh` builds the client for Windows with mingw,

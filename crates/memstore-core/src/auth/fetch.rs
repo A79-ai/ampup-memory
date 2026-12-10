@@ -12,7 +12,9 @@
 //! hosts ([`PrivateIssuers`], `AMPUP_MEMORY_PRIVATE_ISSUER_HOSTS`). A listed host may resolve to a private
 //! address (10/8, 172.16/12, 192.168/16, fc00::/7) and nothing else that isn't public: link-local, the cloud
 //! metadata service, loopback and the rest stay refused. It is still https, still pinned. The list is the
-//! operator's alone; no org admin can add to it.
+//! operator's alone; no org admin can add to it. An entry may name the org it is for (`acme=host`): then that
+//! host is that org's alone, and any other org's fetch from it is refused, whatever the host is (on this machine
+//! too, where local providers are allowed).
 //!
 //! What goes wrong is logged here, and the caller gets [`UNREADABLE`] whatever it was: refused address,
 //! no such host, connection refused, timeout, bad status or bad JSON. The answer is then the same whether
@@ -44,47 +46,85 @@ pub enum FetchPolicy {
     Trusted,
     /// An org's admin named it: vetted, pinned, generic errors. `allow_loopback`
     /// (`AMPUP_MEMORY_ALLOW_LOCAL_ISSUERS`) also lets it be on this machine, over http too; `private`, on the
-    /// hosts the operator listed in the customer's network.
+    /// hosts the operator listed in the customer's network for `org` (the org whose provider it is) or for
+    /// every org.
     Vetted {
         allow_loopback: bool,
         private: Option<Arc<PrivateIssuers>>,
+        org: Option<String>,
     },
 }
 
 /// The hosts on its own network an engine's operator lets orgs' providers be on
-/// (`AMPUP_MEMORY_PRIVATE_ISSUER_HOSTS`), and the CA their certificates chain to, if it isn't a public one
-/// (`AMPUP_MEMORY_PRIVATE_ISSUER_CA`). The CA is trusted on connections to those hosts alone.
+/// (`AMPUP_MEMORY_PRIVATE_ISSUER_HOSTS`), each for every org or for the orgs its entries name, and the CA their
+/// certificates chain to, if it isn't a public one (`AMPUP_MEMORY_PRIVATE_ISSUER_CA`). The CA is trusted on
+/// connections to those hosts alone.
 #[derive(Clone, Default)]
 pub struct PrivateIssuers {
-    /// Each `host:port` as the URL parser writes them: lowercase, punycode, IPv6 in brackets. A listed host opens
-    /// that one port (443 unless the entry names another), not the host's every service.
-    hosts: Vec<String>,
+    hosts: Vec<Listed>,
     ca: Vec<reqwest::Certificate>,
+}
+
+/// One entry of the list.
+#[derive(Clone, Debug, PartialEq)]
+struct Listed {
+    /// The org it is for (`org=host`); none, every org's.
+    org: Option<String>,
+    /// `host:port` as the URL parser writes them: lowercase, punycode, IPv6 in brackets. A listed host opens
+    /// that one port (443 unless the entry names another), not the host's every service.
+    host: String,
 }
 
 impl std::fmt::Debug for PrivateIssuers {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PrivateIssuers")
-            .field("hosts", &self.hosts)
+            .field("hosts", &self.describe())
             .field("ca", &self.ca.len())
             .finish()
     }
 }
 
 impl PrivateIssuers {
-    /// `hosts`, comma-separated `host` or `host:port` (no scheme, path or wildcard; port 443 unless named), and
-    /// `ca_pem`, PEM certificates. A malformed entry fails: a typo shouldn't quietly leave the provider refused.
+    /// `hosts`, comma-separated entries, each `host` or `host:port` (no scheme, path or wildcard; port 443 unless
+    /// named) for every org, or `org=host` / `org=host:port` for that org alone (a host for two orgs is listed once
+    /// for each); and `ca_pem`, PEM certificates. A malformed entry fails: a typo shouldn't quietly leave the
+    /// provider refused. An org that doesn't exist (yet) is no error.
     pub fn new(hosts: &str, ca_pem: Option<&[u8]>) -> Result<Self> {
         let mut parsed = vec![];
-        for h in hosts.split(',').map(str::trim).filter(|h| !h.is_empty()) {
+        for entry in hosts.split(',').map(str::trim).filter(|h| !h.is_empty()) {
             let bad = || {
                 anyhow::anyhow!(
-                    "AMPUP_MEMORY_PRIVATE_ISSUER_HOSTS: {h:?} is not a host or host:port (no scheme, path or wildcard)"
+                    "AMPUP_MEMORY_PRIVATE_ISSUER_HOSTS: {entry:?} is not a host, host:port, org=host or org=host:port \
+                     (no scheme, path or wildcard)"
                 )
             };
-            anyhow::ensure!(!h.contains(['/', '*', '@', '?', '#']), bad());
+            let (org, h) = match entry.split_once('=') {
+                Some((org, h)) => {
+                    let org = org.trim();
+                    anyhow::ensure!(
+                        !org.is_empty()
+                            && org
+                                .chars()
+                                .all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c)),
+                        bad()
+                    );
+                    (Some(org.to_string()), h.trim())
+                }
+                None => (None, entry),
+            };
+            anyhow::ensure!(
+                !h.is_empty()
+                    && !h.ends_with(':')
+                    && !h.contains(['/', '\\', '*', '@', '?', '#', '=']),
+                bad()
+            );
             let url = Url::parse(&format!("https://{h}")).map_err(|_| bad())?;
-            parsed.push(listing(&url).ok_or_else(bad)?);
+            anyhow::ensure!(
+                url.path() == "/" && url.query().is_none() && url.fragment().is_none(),
+                bad()
+            );
+            let host = listing(&url).ok_or_else(bad)?;
+            parsed.push(Listed { org, host });
         }
         anyhow::ensure!(
             !parsed.is_empty() || ca_pem.is_none(),
@@ -105,13 +145,34 @@ impl PrivateIssuers {
         Ok(PrivateIssuers { hosts: parsed, ca })
     }
 
-    pub fn hosts(&self) -> &[String] {
-        &self.hosts
+    pub fn is_empty(&self) -> bool {
+        self.hosts.is_empty()
     }
 
-    /// Whether `url`'s host and port are listed.
-    fn lists(&self, url: &Url) -> bool {
-        listing(url).is_some_and(|h| self.hosts.contains(&h))
+    /// Each entry as the server's log shows it: `host:port`, or `host:port (org)`.
+    pub fn describe(&self) -> Vec<String> {
+        self.hosts
+            .iter()
+            .map(|l| match &l.org {
+                Some(o) => format!("{} ({o})", l.host),
+                None => l.host.clone(),
+            })
+            .collect()
+    }
+
+    /// Whether `url`'s host and port are listed for `org`'s provider: by an entry for every org, or for it.
+    fn lists(&self, url: &Url, org: Option<&str>) -> bool {
+        listing(url).is_some_and(|h| {
+            self.hosts
+                .iter()
+                .any(|l| l.host == h && (l.org.is_none() || l.org.as_deref() == org))
+        })
+    }
+
+    /// Whether `url`'s host and port are listed for other orgs alone, so `org`'s provider may not be there.
+    fn kept_from(&self, url: &Url, org: Option<&str>) -> bool {
+        listing(url).is_some_and(|h| self.hosts.iter().any(|l| l.host == h))
+            && !self.lists(url, org)
     }
 }
 
@@ -135,7 +196,8 @@ impl FetchPolicy {
             FetchPolicy::Vetted {
                 allow_loopback,
                 private,
-            } => match vetted_get(url, *allow_loopback, private.as_deref()).await {
+                org,
+            } => match vetted_get(url, *allow_loopback, private.as_deref(), org.as_deref()).await {
                 Ok(v) => Ok(v),
                 Err(e) => {
                     eprintln!("org identity provider: {what} at {url}: {e:#}");
@@ -170,13 +232,22 @@ async fn vetted_get<T: serde::de::DeserializeOwned>(
     url: &str,
     allow_loopback: bool,
     private: Option<&PrivateIssuers>,
+    org: Option<&str>,
 ) -> Result<T> {
     let url = Url::parse(url).context("not a URL")?;
-    let got = vetted_fetch(url, allow_loopback, private, MAX_BODY, MAX_REDIRECTS, None)
-        .await
-        .map_err(|e| match e {
-            Failed::Refused(e) | Failed::Other(e) => e,
-        })?;
+    let got = vetted_fetch(
+        url,
+        allow_loopback,
+        private,
+        org,
+        MAX_BODY,
+        MAX_REDIRECTS,
+        None,
+    )
+    .await
+    .map_err(|e| match e {
+        Failed::Refused(e) | Failed::Other(e) => e,
+    })?;
     Ok(serde_json::from_slice(&got.body)?)
 }
 
@@ -194,17 +265,26 @@ enum Failed {
 }
 
 /// Fetch `url` and each redirect, every hop vetted ([`vet`]) and its connection pinned to the vetted address:
-/// at most `max_body` bytes and `max_redirects` redirects.
+/// at most `max_body` bytes and `max_redirects` redirects. `org`: whose provider it is, for the hosts listed
+/// for some orgs alone.
 async fn vetted_fetch(
     mut url: Url,
     allow_loopback: bool,
     private: Option<&PrivateIssuers>,
+    org: Option<&str>,
     max_body: usize,
     max_redirects: usize,
     agent: Option<&str>,
 ) -> std::result::Result<Fetched, Failed> {
     for _ in 0..=max_redirects {
-        let listed = private.filter(|p| p.lists(&url));
+        // A host listed for other orgs alone is theirs: refused before it is resolved, wherever it is.
+        if private.is_some_and(|p| p.kept_from(&url, org)) {
+            return Err(Failed::Refused(anyhow::anyhow!(
+                "{} is listed for other orgs' providers alone (AMPUP_MEMORY_PRIVATE_ISSUER_HOSTS)",
+                url.host_str().unwrap_or_default()
+            )));
+        }
+        let listed = private.filter(|p| p.lists(&url, org));
         let addr = vet(&url, allow_loopback, listed.is_some())
             .await
             .map_err(Failed::Refused)?;
@@ -297,7 +377,17 @@ pub async fn fetch_public(
         return Err("only https links are read".into());
     }
     // Never the operator's private issuer hosts: those are for orgs' providers.
-    match vetted_fetch(parsed, false, None, max_body, PAGE_REDIRECTS, Some(agent)).await {
+    match vetted_fetch(
+        parsed,
+        false,
+        None,
+        None,
+        max_body,
+        PAGE_REDIRECTS,
+        Some(agent),
+    )
+    .await
+    {
         Ok(f) => Ok(f),
         Err(Failed::Refused(e)) => {
             eprintln!("web import: {url}: {e:#}");

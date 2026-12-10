@@ -1372,6 +1372,137 @@ async fn start_tricky_idp(up: u16) -> (String, std::sync::Arc<std::sync::Mutex<I
     (base, answered)
 }
 
+/// The operator lists `hosts` as private issuer hosts (`AMPUP_MEMORY_PRIVATE_ISSUER_HOSTS`).
+fn listing(hosts: &str) -> impl FnOnce(Options) -> Options {
+    let listed = auth::fetch::PrivateIssuers::new(hosts, None).unwrap();
+    move |o| Options {
+        token_auth: o.token_auth.map(|t| t.allow_private_issuers(listed)),
+        ..o
+    }
+}
+
+/// `org`'s provider: `issuer`, with its own client `client`.
+fn provider_of(org: &str, issuer: &str, client: &str) -> Value {
+    json!({"op": "set_provider", "org": org, "provider": {"kind": "oidc", "issuer": issuer,
+           "client_ids": [client], "groups_claim": "groups", "required": false}})
+}
+
+/// A host the operator listed for acme alone (`acme=host:port`) is acme's: globex's admin can't make it
+/// globex's provider, before or after acme has, in the words any provider the server can't read gets. Providers
+/// on this machine are allowed here (as these tests run them), so the entry alone keeps globex out.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_host_listed_for_one_org_is_refused_as_another_org_s_provider() {
+    let shared = start_idp().await;
+    let host = shared.trim_start_matches("http://");
+    let (s, issuer, _dir) = start_tuned(true, listing(&format!("acme={host}"))).await;
+    let alice = id_token(&issuer, "alice@acme.com");
+    let gary = id_token(&issuer, "gary@globex.com");
+    let down = format!("http://127.0.0.1:{}", free_port());
+    let (status, unreadable) = post(
+        &s,
+        "/admin",
+        &gary,
+        &provider_of("globex", &down, "globex-cli"),
+    )
+    .await;
+    assert_eq!(status, 403, "{unreadable}");
+    let (status, body) = post(
+        &s,
+        "/admin",
+        &gary,
+        &provider_of("globex", &shared, "globex-cli"),
+    )
+    .await;
+    assert_eq!(
+        status, 403,
+        "globex took a host listed for acme alone: {body}"
+    );
+    assert_eq!(refusal(&body, &shared), refusal(&unreadable, &down));
+    let (status, body) = post(
+        &s,
+        "/admin",
+        &alice,
+        &provider_of("acme", &shared, "acme-cli"),
+    )
+    .await;
+    assert_eq!(status, 200, "acme's own host: {body}");
+    let (status, body) = post(
+        &s,
+        "/admin",
+        &gary,
+        &provider_of("globex", &shared, "globex-cli"),
+    )
+    .await;
+    assert_eq!(
+        status, 403,
+        "globex took acme's host once acme had read it: {body}"
+    );
+    assert_eq!(refusal(&body, &shared), refusal(&unreadable, &down));
+    // Gary may set globex's provider: one on this machine that isn't listed for another org.
+    let globex_idp = start_idp().await;
+    let (status, body) = post(
+        &s,
+        "/admin",
+        &gary,
+        &provider_of("globex", &globex_idp, "globex-cli"),
+    )
+    .await;
+    assert_eq!(status, 200, "globex's own provider: {body}");
+}
+
+/// A host listed for every org, then for acme alone: globex's provider there (set while it was every org's)
+/// signs no one in to globex once the operator has narrowed the entry, even after acme's sign-in has read the
+/// same issuer. Acme's people still sign in through it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_host_listed_for_one_org_signs_no_one_in_to_another() {
+    let shared = start_idp().await;
+    let host = shared.trim_start_matches("http://").to_string();
+    let (s, issuer, dir, catalog) = start_on_tuned(true, listing(&host)).await;
+    let alice = id_token(&issuer, "alice@acme.com");
+    let gary = id_token(&issuer, "gary@globex.com");
+    for (admin, org) in [(&alice, "acme"), (&gary, "globex")] {
+        let (status, body) = post(
+            &s,
+            "/admin",
+            admin,
+            &provider_of(org, &shared, &format!("{org}-cli")),
+        )
+        .await;
+        assert_eq!(status, 200, "{org}: {body}");
+    }
+    let bob = id_token_for(&shared, "bob@acme.com", "acme-cli");
+    let gary_own = id_token_for(&shared, "gary@globex.com", "globex-cli");
+    for (bearer, org) in [(&bob, "acme"), (&gary_own, "globex")] {
+        let (status, me) = me_in(&s, bearer, org).await;
+        assert!(
+            status == 200 && me["scope"].is_string(),
+            "{org}, listed for every org: {status} {me}"
+        );
+    }
+    // The operator narrows the entry to acme, and the server starts again with it.
+    let narrowed = serve_on(
+        &catalog,
+        dir.path(),
+        "keys-narrowed.json",
+        &keys_file_rows(),
+        &issuer,
+        true,
+        listing(&format!("acme={host}")),
+    )
+    .await;
+    let (status, me) = me_in(&narrowed, &bob, "acme").await;
+    assert!(
+        status == 200 && me["scope"].is_string(),
+        "acme: {status} {me}"
+    );
+    let (status, me) = me_in(&narrowed, &gary_own, "globex").await;
+    assert_eq!(
+        (status, &me),
+        (401, &json!({"error": "unauthorized"})),
+        "globex's sign-in through a host listed for acme alone"
+    );
+}
+
 /// With providers on this machine allowed (as these tests run them), a provider's own answers
 /// still can't send the server to the private network or the metadata service: not through the keys'
 /// URL its discovery document names (maybe on another host), nor through a redirect. Each hop is vetted

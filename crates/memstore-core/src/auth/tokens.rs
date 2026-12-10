@@ -492,6 +492,7 @@ impl Auth0 {
         let fetch = FetchPolicy::Vetted {
             allow_loopback: local,
             private: None,
+            org: None,
         };
         let what = "AMPUP_MEMORY_AUTH0_ISSUER";
         let oidc = OidcConfig::discover_patiently(issuer, client_ids, fetch, what)
@@ -999,15 +1000,17 @@ impl TokenAuth {
     /// to private addresses (https still; link-local and the metadata service never): see
     /// [`super::fetch::PrivateIssuers`].
     pub fn allow_private_issuers(mut self, private: super::fetch::PrivateIssuers) -> Self {
-        self.private_issuers = (!private.hosts().is_empty()).then(|| Arc::new(private));
+        self.private_issuers = (!private.is_empty()).then(|| Arc::new(private));
         self
     }
 
-    /// An org admin names the provider, and the server fetches from it: vetted (see [`super::fetch`]).
-    fn org_fetch(&self) -> FetchPolicy {
+    /// An org admin names the provider, and the server fetches from it: vetted (see [`super::fetch`]), as
+    /// `org`'s provider (a private host listed for other orgs alone is refused it).
+    fn org_fetch(&self, org: &str) -> FetchPolicy {
         FetchPolicy::Vetted {
             allow_loopback: self.local_issuers,
             private: self.private_issuers.clone(),
+            org: Some(org.to_string()),
         }
     }
 
@@ -1177,12 +1180,42 @@ impl TokenAuth {
         if mine.is_empty() {
             return self.authenticate(token).await;
         }
-        let config = self.org_issuer(&iss).await?;
-        let audiences: Vec<String> = mine
-            .iter()
-            .flat_map(|p| p.client_ids.iter().cloned())
+        // Read and checked as each org's provider: an org whose read is refused (a private host listed for other
+        // orgs alone, for the document or the keys) vouches for no one, even when another org's read of the same
+        // issuer worked. Each org's keys are read, and read again, under its own permission.
+        let mut orgs: Vec<&str> = mine.iter().map(|p| p.org.as_str()).collect();
+        orgs.dedup();
+        let mut verified = None;
+        let mut vouching: Vec<&str> = vec![];
+        let mut failed = None;
+        for org in orgs {
+            if vouching.contains(&org) {
+                continue;
+            }
+            let audiences: Vec<String> = mine
+                .iter()
+                .filter(|p| p.org == org)
+                .flat_map(|p| p.client_ids.iter().cloned())
+                .collect();
+            let checked = match self.org_issuer(&iss, org).await {
+                Ok(config) => config.verify_for(token, &audiences).await,
+                Err(e) => Err(e),
+            };
+            match checked {
+                Ok(v) => {
+                    verified.get_or_insert(v);
+                    vouching.push(org);
+                }
+                Err(e) => failed = Some(e),
+            }
+        }
+        let Some((user, claims)) = verified else {
+            return Err(failed.unwrap_or_else(|| anyhow::anyhow!("{iss} couldn't be read")));
+        };
+        let mine: Vec<&OrgProvider> = mine
+            .into_iter()
+            .filter(|p| vouching.contains(&p.org.as_str()))
             .collect();
-        let (user, claims) = config.verify_for(token, &audiences).await?;
         let aud: Vec<&str> = match &claims["aud"] {
             serde_json::Value::String(a) => vec![a.as_str()],
             serde_json::Value::Array(a) => a.iter().filter_map(|v| v.as_str()).collect(),
@@ -1215,9 +1248,11 @@ impl TokenAuth {
         })
     }
 
-    /// An org provider's keys, read once per issuer.
-    async fn org_issuer(&self, issuer: &str) -> Result<Arc<OidcConfig>> {
-        match self.org_issuers.lock().unwrap().get(issuer) {
+    /// An org provider's keys, read once per org and issuer: as that org's provider, which a private host listed for
+    /// other orgs alone refuses ([`Self::org_fetch`]).
+    async fn org_issuer(&self, issuer: &str, org: &str) -> Result<Arc<OidcConfig>> {
+        let cached = issuer_key(org, issuer);
+        match self.org_issuers.lock().unwrap().get(&cached) {
             Some(Issuer::Ready(c)) => return Ok(c.clone()),
             Some(Issuer::Failed(at)) if at.elapsed() < ISSUER_RETRY => {
                 anyhow::bail!("{issuer} couldn't be read lately")
@@ -1225,31 +1260,33 @@ impl TokenAuth {
             _ => {}
         }
         // Read without holding the lock: one slow provider doesn't hold up the others.
-        let read = OidcConfig::discover_issuer(issuer, vec![], self.org_fetch())
+        let read = OidcConfig::discover_issuer(issuer, vec![], self.org_fetch(org))
             .await
             .map(Arc::new);
         let entry = match &read {
             Ok(c) => Issuer::Ready(c.clone()),
             Err(_) => Issuer::Failed(std::time::Instant::now()),
         };
-        self.org_issuers
-            .lock()
-            .unwrap()
-            .insert(issuer.to_string(), entry);
+        self.org_issuers.lock().unwrap().insert(cached, entry);
         read
     }
 
     /// Check that an org's provider can be used: its discovery document and keys are readable. What
     /// went wrong is logged; the error says only [`super::fetch::UNREADABLE`].
-    pub async fn check_issuer(&self, issuer: &str) -> Result<()> {
-        let c = OidcConfig::discover_issuer(issuer, vec![], self.org_fetch()).await?;
+    pub async fn check_issuer(&self, issuer: &str, org: &str) -> Result<()> {
+        let c = OidcConfig::discover_issuer(issuer, vec![], self.org_fetch(org)).await?;
         c.read_keys().await?;
         self.org_issuers
             .lock()
             .unwrap()
-            .insert(c.issuer.clone(), Issuer::Ready(Arc::new(c)));
+            .insert(issuer_key(org, &c.issuer), Issuer::Ready(Arc::new(c)));
         Ok(())
     }
+}
+
+/// [`TokenAuth::org_issuers`]' key: an issuer as one org's provider reads it.
+fn issuer_key(org: &str, issuer: &str) -> String {
+    format!("{org}\n{issuer}")
 }
 
 pub fn hex(b: &[u8]) -> String {
