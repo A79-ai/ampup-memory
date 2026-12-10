@@ -7273,6 +7273,8 @@ async fn handle(
     let closure = !internal && path == "/closure";
     let acl_feed = !internal && path == "/acl";
     let me = !internal && path == "/me";
+    // A person's About you (`crate::about`): theirs alone, read and changed by them.
+    let about_route = !internal && path == "/about";
     let doctor = !internal && path == "/doctor";
     let admin = !internal && path == "/admin";
     let team_csv = !internal && path == "/team";
@@ -7454,6 +7456,7 @@ async fn handle(
         && !closure
         && !acl_feed
         && !me
+        && !about_route
         && !doctor
         && !admin
         && !team_csv
@@ -8727,6 +8730,50 @@ async fn handle(
             .await,
         );
         return Ok(reply(status, v));
+    }
+    if about_route {
+        let Some(who) = who else {
+            return Ok(reply(StatusCode::NOT_FOUND, json!({"error": "not here"})));
+        };
+        // Theirs alone: a person signed in as themselves, never a key (a key is no one's About you, and one made
+        // from a person's sign-in reads as them only for what they let it).
+        if !themselves(&state, &via) || !via.may_read() {
+            return Ok(reply(
+                StatusCode::FORBIDDEN,
+                json!({"error": format!("{} has no About you: it is for a person signed in as themselves", who.user())}),
+            ));
+        }
+        let args: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+        let op = args["op"].as_str().unwrap_or("get");
+        let writes = writes_for(
+            &state,
+            &via,
+            &scope,
+            sel_org.as_deref(),
+            sel_team.as_deref(),
+        );
+        if op != "get" && (!view.is_main() || !via.may_write() || writes != Writes::Scope) {
+            return Ok(reply(
+                StatusCode::FORBIDDEN,
+                json!({"error": format!("{scope}'s About you isn't changed here: {}", reads_only_why(&who, &via, None))}),
+            ));
+        }
+        let store = state.store.read().unwrap().clone();
+        return Ok(
+            match about_op(&state, &store, &scope, &who, op, &args).await {
+                Ok(v) => reply(StatusCode::OK, v),
+                Err(e) => match e.downcast_ref::<ToolError>() {
+                    Some(m) => reply(StatusCode::BAD_REQUEST, json!({"error": m.0})),
+                    None => {
+                        eprintln!("about {op} failed: {e:#}");
+                        reply(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            json!({"error": "About you failed"}),
+                        )
+                    }
+                },
+            },
+        );
     }
     if remember_route || forget_route || close_route || facts_route || learn_route {
         let Some(who) = who else {
@@ -17118,15 +17165,16 @@ async fn mcp(
                             start_session(state, session, &store, who, via, args, agent)
                         )),
                         Box::pin(async {
-                            let remembered = crate::keep::for_session(session, &store, who, state.fixed())
-                                .await
-                                .unwrap_or_else(|e| {
-                                    eprintln!(
-                                        "start_session: reading what {} asked to be remembered failed: {e:#}",
-                                        who.user()
-                                    );
-                                    Default::default()
-                                });
+                            let (mut about_you, remembered) =
+                                crate::keep::with_about(session, &store, who, state.fixed())
+                                    .await
+                                    .unwrap_or_else(|e| {
+                                        eprintln!(
+                                            "start_session: reading what {} asked to be remembered failed: {e:#}",
+                                            who.user()
+                                        );
+                                        Default::default()
+                                    });
                             // With what the user asked, only the notes that bear on it. With nothing asked yet (the
                             // hooks open a session before its first prompt), none: they would be the newest,
                             // whatever the task. The answer says how many there are, and the session's first
@@ -17147,7 +17195,16 @@ async fn mcp(
                                 ),
                             };
                             crate::phases::mark("notes: picked");
-                            Ok::<_, anyhow::Error>(notes)
+                            // Their About you first, whatever the task (`crate::about`), only to themselves: a key
+                            // acting for them is handed their notes as before, never their About you.
+                            if !themselves(state, via) {
+                                about_you.clear();
+                            }
+                            let ((mine, team), later) = notes;
+                            Ok::<_, anyhow::Error>((
+                                (crate::keep::about_first(about_you, mine), team),
+                                later,
+                            ))
                         }),
                     );
                     let started = started
@@ -21631,6 +21688,157 @@ async fn forget(
         ))
         .into())
     }
+}
+
+/// A person's About you (`/about`), one `op` of: `get` (their basics, switches and lines), `set` (`about`: basics
+/// and switches), `add` (`text`: a line, written as a note of theirs), `forget` (`notes`: a line's notes) and
+/// `reset` (every line's notes, their profile and their About you, forgotten). Only ever their own: each reads and
+/// writes under `who`'s own source.
+async fn about_op(
+    state: &State,
+    store: &Store,
+    scope: &Scope,
+    who: &Principal,
+    op: &str,
+    args: &Value,
+) -> Result<Value> {
+    let me = who.user();
+    let one = state.fixed();
+    let get = async || -> Result<Value> {
+        let session = crate::profile::fresh(store, scope).await?;
+        let about = crate::about::of(&session, store, me, one).await?;
+        let lines = crate::about::lines(&session, store, me, one).await?;
+        let folds = crate::profile::on(store, scope).await;
+        Ok(json!({
+            "scope": scope.to_string(),
+            "about": about,
+            "line": about.line(),
+            // Whether their notes are folded into a profile now: the scope's setting and their own switch.
+            "learning": folds && about.learn,
+            "learning_allowed": folds,
+            "lines": lines.iter().map(|l| json!({"text": l.text, "at": l.at, "notes": l.notes})).collect::<Vec<_>>(),
+        }))
+    };
+    match op {
+        "get" => get().await,
+        "set" => {
+            let about: crate::about::About = serde_json::from_value(args["about"].clone())
+                .map_err(|e| ToolError(format!("about: {e}")))?;
+            let about = about.tidied().map_err(ToolError)?;
+            crate::about::write(store, scope, me, one, &about).await?;
+            get().await
+        }
+        "add" => {
+            let text = args["text"].as_str().unwrap_or_default().trim();
+            if text.is_empty() || text.chars().count() > crate::keep::HANDED_CHARS {
+                return Err(ToolError(format!(
+                    "text is a line of at most {} characters",
+                    crate::keep::HANDED_CHARS
+                ))
+                .into());
+            }
+            // Each line a note of its own (one source would make each a new version of the last), theirs alone.
+            let note = json!({
+                "source": format!("{}:about:{}", crate::origin::LEARNED, crate::now_micros()),
+                "body": text,
+                "mine": true,
+            });
+            commit_learned(state, store, scope, who, &note).await?;
+            crate::profile::noted(store.clone(), scope.clone(), me.to_string(), one);
+            get().await
+        }
+        "forget" | "reset" => {
+            let notes: Vec<String> = match op {
+                "forget" => args["notes"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|n| n.as_str().map(str::to_string))
+                    .collect(),
+                _ => {
+                    let session = crate::profile::fresh(store, scope).await?;
+                    let mut all: Vec<String> = crate::about::lines(&session, store, me, one)
+                        .await?
+                        .into_iter()
+                        .flat_map(|l| l.notes)
+                        .collect();
+                    // And every note their profile names, said or replaced.
+                    all.extend(crate::profile::cited_by(&session, store, me, one).await?);
+                    all.sort();
+                    all.dedup();
+                    all
+                }
+            };
+            if op == "forget" && notes.is_empty() {
+                return Err(ToolError("notes: the line's notes to forget".into()).into());
+            }
+            for id in &notes {
+                // Only their own: `forget` refuses a note someone else remembered. A reset passes over one gone
+                // already (forgotten meanwhile) and goes on with the rest.
+                match forget(state, store, scope, who, id).await {
+                    Ok(_) => {}
+                    Err(e) if op == "reset" && e.downcast_ref::<ToolError>().is_some() => {}
+                    Err(e) => return Err(e),
+                }
+            }
+            if op == "reset" {
+                // The lines are their newest notes: forget until none is left (older ones would come up next).
+                for _ in 0..50 {
+                    let session = crate::profile::fresh(store, scope).await?;
+                    let left: Vec<String> = crate::about::lines(&session, store, me, one)
+                        .await?
+                        .into_iter()
+                        .flat_map(|l| l.notes)
+                        .collect();
+                    if left.is_empty() {
+                        break;
+                    }
+                    let mut gone = 0;
+                    for id in &left {
+                        if forget(state, store, scope, who, id).await.is_ok() {
+                            gone += 1;
+                        }
+                    }
+                    if gone == 0 {
+                        break;
+                    }
+                }
+                crate::profile::forget_all(store, scope, me).await?;
+                // Their switches stay as they set them: a reset clears what it holds, not whether it learns.
+                let session = crate::profile::fresh(store, scope).await?;
+                let kept = crate::about::of(&session, store, me, one).await?;
+                let switches = crate::about::About {
+                    at_start: kept.at_start,
+                    learn: kept.learn,
+                    ..Default::default()
+                };
+                match (switches.at_start, switches.learn) {
+                    (true, true) => {
+                        crate::about::forget_versions(store, scope, me, None).await?;
+                    }
+                    // `write` forgets every other version.
+                    _ => {
+                        crate::about::write(store, scope, me, one, &switches).await?;
+                    }
+                }
+            }
+            get().await
+        }
+        _ => Err(ToolError(format!("op {op:?}: get, set, add, forget or reset")).into()),
+    }
+}
+
+/// Whether the caller is a person signed in as themselves (or a server's one caller), whom their About you
+/// (`crate::about`) is for: never a key (an org's, the keys file's, a recorder or platform acting for someone, or a
+/// provisioner), which is no one's About you and reads none.
+fn themselves(state: &State, via: &SignIn) -> bool {
+    state.fixed()
+        || (via.person
+            && via.key.is_none()
+            && !via.recorded
+            && via.platform.is_none()
+            && via.provisioner.is_none()
+            && !via.operator)
 }
 
 /// Who remembered an episode, from its source (see [`provenance`]): a service key's `key:<org>/<name>`, else

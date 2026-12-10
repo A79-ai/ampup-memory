@@ -28,7 +28,8 @@
 //! - **Cadence**: right after a person's [`FOLD_AT`]th note the profile hasn't read, else once a day for any. A fold
 //!   makes at most [`FOLD_CALLS`] model calls of at most [`FOLD_BATCH`] notes; a failed call leaves the profile as
 //!   it was, and that person's profile isn't folded again for an hour.
-//! - **Off by default**: the team or org setting `profile` (`set_settings`), else the server's `AMPUP_MEMORY_PROFILE`.
+//! - **Off by default**: the team or org setting `profile` (`set_settings`), else the server's `AMPUP_MEMORY_PROFILE`;
+//!   and never for a person who turned learning off in About you ([`crate::about`]).
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{LazyLock, Mutex};
@@ -415,6 +416,7 @@ pub(crate) async fn handed(
             at: l.said,
             text: l.text.clone(),
             notes: l.notes.clone(),
+            line: true,
         })
         .collect();
     let mut raw: Vec<String> = vec![];
@@ -436,6 +438,7 @@ pub(crate) async fn handed(
             at: *at,
             text: t.clone(),
             notes: vec![id.clone()],
+            line: false,
         });
     }
     out.sort_by_key(|h| std::cmp::Reverse(h.at));
@@ -680,6 +683,32 @@ async fn write(
     Ok(id)
 }
 
+/// Every version of `author`'s profile forgotten (About you's reset, `crate::about`).
+pub async fn forget_all(store: &Store, scope: &Scope, author: &str) -> Result<usize> {
+    let _turn = turn(scope, author).lock_owned().await;
+    hide_others(store, scope, author, None).await
+}
+
+/// Every note `author`'s newest readable profile names (said or replaced), for About you's reset.
+pub async fn cited_by(
+    session: &Session,
+    store: &Store,
+    author: &str,
+    one_caller: bool,
+) -> Result<Vec<String>> {
+    let theirs = scan(session, store, one_caller, Some(author))
+        .await?
+        .remove(author)
+        .unwrap_or_default();
+    let Some((id, _)) = &theirs.profile else {
+        return Ok(vec![]);
+    };
+    Ok(load(store, session.scope(), id)
+        .await?
+        .map(|p| p.cited().into_iter().map(str::to_string).collect())
+        .unwrap_or_default())
+}
+
 /// Forget every version of `author`'s profile but `keep`.
 async fn hide_others(
     store: &Store,
@@ -748,6 +777,19 @@ pub async fn fold_once(
     one_caller: bool,
     model: &Extractor,
 ) -> Option<Result<Folded>> {
+    // A person who turned learning off in About you (`crate::about`) has no profile folded for them; one whose
+    // About you can't be read now isn't folded this time.
+    let learns = async {
+        let session = fresh(store, scope).await?;
+        anyhow::Ok(
+            crate::about::of(&session, store, author, one_caller)
+                .await?
+                .learn,
+        )
+    };
+    if !learns.await.unwrap_or(false) {
+        return None;
+    }
     let key = format!("{scope}\u{0}{author}");
     {
         let mut f = FOLDING.lock().unwrap();
