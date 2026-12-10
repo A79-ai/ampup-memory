@@ -80,5 +80,5 @@ command line runs through the shell, reads the prompt on stdin and writes the re
 `AMPUP_MEMORY_LLM_MODEL` in its environment where that is set. Where the engine needs JSON, the prompt asks for it
 and the reply is parsed as any model's is.
 
-The `ask_memory` agent and server-side index notes need a model that takes tool calls. They aren't available on a
-CLI: use a key, or Ollama, for those.
+The `ask_memory` agent and `index`'s Memory Replay asked of the server (`POST /index/notes`) need a model that takes
+tool calls. They aren't available on a CLI: use a key, or Ollama, for those.

@@ -124,10 +124,10 @@ enum Cmd {
         refresh: bool,
     },
     /// Index the Claude Code sessions on this machine that started in the last N days: send the ones the memory
-    /// doesn't have yet to it, as the hooks would have at their end, and write Memory Replay, a page of what your
-    /// sessions went back for again (files, commands, errors, lookups) with the notes that would have spared them,
-    /// written by Claude through your own Claude Code (`claude -p`: its login, or CLAUDE_CODE_OAUTH_TOKEN from
-    /// `claude setup-token`)
+    /// doesn't have yet to it, as the hooks would have at their end, and work out Memory Replay: what your sessions
+    /// went back for again (files, commands, errors, lookups) and what that cost, the connectors they read most, the
+    /// fact tables that would keep those answers, and advice from your own corrections, the last two written by
+    /// Claude on the memory's server or through your own Claude Code (--notes-with)
     Index {
         /// How far back, in days: Claude Code keeps 30 by default, so the default reads all it has
         #[arg(long, default_value_t = 30)]
@@ -135,14 +135,16 @@ enum Cmd {
         /// Write the report only: send nothing to the memory
         #[arg(long)]
         report_only: bool,
-        /// At most this many notes Claude writes (0: none, and Claude isn't run)
+        /// 0: ask no model, so there is no advice, fact table or connector question. Any other number asks one; it
+        /// once capped the notes on the repeats, which are no longer written
         #[arg(long, default_value_t = 12)]
         notes: usize,
-        /// The model the notes are written with
+        /// The model that writes the advice, the fact tables and the connector questions (`haiku` or `sonnet` on the
+        /// memory's server; any model your Claude Code takes with --notes-with claude)
         #[arg(long, env = "AMPUP_MEMORY_INDEX_MODEL", default_value = "sonnet")]
         model: String,
-        /// Whose model writes the notes: `memory` (the memory's server, on its own account: nothing to set up) or
-        /// `claude` (Claude Code here, on your sign-in or a `claude setup-token` token)
+        /// Whose model writes them: `memory` (the memory's server, on its own account: nothing to set up) or `claude`
+        /// (Claude Code here, `claude -p`, on your sign-in or CLAUDE_CODE_OAUTH_TOKEN from `claude setup-token`)
         #[arg(long, value_enum, default_value = "memory")]
         notes_with: hook::index::NotesWith,
         /// Say how many sessions it would send and the tokens it would take, and do nothing
@@ -155,8 +157,8 @@ enum Cmd {
         /// Who reads the skills --personal-skills imports: `me` (you alone, the default), `org`, or `group:<name>`
         #[arg(long, default_value = "me")]
         share: String,
-        /// Also write the Memory Replay page and open it in the browser (what it found shows in the org's console
-        /// either way)
+        /// Also write the Memory Replay page, with the advice and fact tables, and open it in the browser (its counts
+        /// show in the org's console either way)
         #[arg(long)]
         open: bool,
         /// Accepted from older plugins, and the default now: nothing is opened
