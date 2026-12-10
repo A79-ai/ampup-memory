@@ -101,11 +101,15 @@ install or sign in to.
 `index --open` opens **Memory Replay**: the lookups your sessions repeated, the tokens that wasted, and advice drawn
 from your corrections.
 
+<p align="center"><img src="assets/readme/memory-replay.png" alt="Memory Replay: 18 sessions replayed, 127k tokens of tool output read, 78k of them read again after an earlier session had them, led by src/billing/invoices.py in 9 sessions" width="760"><br><sub>Memory Replay, from sample sessions</sub></p>
+
 In the Studio:
 
 - **Facts**: what the memory learned from your sessions, grouped by what each fact is about.
 - **Search → Look up**: ask about your code or decisions and get the facts an agent would, each linked to its session.
 - **Traces**: every session, with the advice it was given.
+
+<p align="center"><img src="assets/readme/studio-facts.png" alt="The Studio's Facts page: the billing deploy entity with two facts, each quoting the note it came from" width="760"><br><sub>The Studio's Facts page, from sample data</sub></p>
 
 Search works as soon as the sessions are in. Facts are extracted in the background: the first appear within minutes,
 and a full month of sessions takes longer. **Advice** comes last, as the memory learns from prior outcomes.
@@ -200,9 +204,13 @@ claude mcp add --transport http ampup-memory http://localhost:8080/mcp
 Codex, Bedrock, Vertex AI, any OpenAI-compatible endpoint and Ollama also work
 ([models](https://docs.ampup.ai/ampup-memory/configuration#models)).
 
-Remember something, search for it, and run a session that asks for advice and is rewarded at the end:
+Remember a note, and the memory compiles it into a procedure within about a minute. Then a session asks for advice
+and is rewarded at the end:
 
 ```bash
+# AMPUP_MEMORY_COMPILE_SOURCES names what gets compiled into procedures; by default nothing does.
+AMPUP_MEMORY_LLM=claude AMPUP_MEMORY_COMPILE_SOURCES=mcp:remember_memory: ampup-memory serve --local
+
 curl -s localhost:8080/remember -d '{"source": "note:deploy", "body": "Deploy billing with ./deploy.sh billing. Never from a laptop on Fridays."}'
 curl -s localhost:8080/query -d '{"data": [[0, {"find": "passages", "text": "deploy billing"}]]}'
 
@@ -211,8 +219,19 @@ curl -s localhost:8080/advice -d '{"session_id": "<id>", "question": "deploy the
 curl -s localhost:8080/sessions/end -d '{"session_id": "<id>", "transcript": "…", "outcome": "deployed", "reward": 1}'
 ```
 
-A new memory has no advice until it has rewarded runs to learn from or documents to compile. The
-[quickstart](https://docs.ampup.ai/ampup-memory/quickstart) walks through both, and
+What `/advice` returned for that one note (trimmed; `…` marks what was cut):
+
+```markdown
+## Procedure: Deploy the billing service
+**Use when:** You need to deploy the billing service.
+1. **check-not-on-laptop-on-friday**: Before running the deploy on a Friday, check that you are not on a laptop. Billing must never be deployed from a laptop on Fridays. …
+2. **do-not-deploy-from-laptop-on-friday**: Edge case: if it is Friday and the only machine available is a laptop, do not deploy billing from it. …
+3. **deploy-billing**: Deploy billing by running `./deploy.sh billing`. …
+**Sources:** mcp:remember_memory:service caller:note:deploy
+```
+
+That procedure comes from your notes. Rewarded runs teach the memory more: what worked, and the pitfalls of what
+didn't. The [quickstart](https://docs.ampup.ai/ampup-memory/quickstart) walks through both, and
 [the HTTP API](https://docs.ampup.ai/ampup-memory/http-api) lists every route. The same from Python:
 
 ```python
@@ -223,7 +242,7 @@ mem.remember("note:deploy", "Deploy billing with ./deploy.sh billing.")
 print(mem.query({"find": "passages", "text": "deploy billing"})["results"])
 
 run = mem.session("deploy the billing service")  # the learning loop: advice per task, rewarded at the end
-print(run.opening["advice"])
+print(run.advice()["advice"])  # the procedure above
 run.end("deployed", reward=1)
 ```
 
