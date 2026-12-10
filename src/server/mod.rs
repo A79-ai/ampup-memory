@@ -3629,6 +3629,24 @@ async fn token_auth_from_env() -> Result<auth::TokenAuth> {
     if var("AMPUP_MEMORY_ALLOW_LOCAL_ISSUERS").is_some_and(|v| v == "1") {
         auth = auth.allow_local_issuers();
     }
+    let ca = match var("AMPUP_MEMORY_PRIVATE_ISSUER_CA") {
+        Some(path) => Some(
+            std::fs::read(&path)
+                .with_context(|| format!("AMPUP_MEMORY_PRIVATE_ISSUER_CA {path}"))?,
+        ),
+        None => None,
+    };
+    let private = auth::fetch::PrivateIssuers::new(
+        &var("AMPUP_MEMORY_PRIVATE_ISSUER_HOSTS").unwrap_or_default(),
+        ca.as_deref(),
+    )?;
+    if !private.hosts().is_empty() {
+        eprintln!(
+            "orgs' identity providers may be on these private hosts: {}",
+            private.hosts().join(", ")
+        );
+        auth = auth.allow_private_issuers(private);
+    }
     if let Some(issuer) = var("AMPUP_MEMORY_OIDC_ISSUER") {
         let audiences = crate::split_list(&var("AMPUP_MEMORY_OIDC_AUDIENCE").unwrap_or_default());
         auth = auth.with_oidc(auth::OidcConfig::discover(&issuer, audiences).await?);
