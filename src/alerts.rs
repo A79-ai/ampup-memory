@@ -48,8 +48,9 @@ pub const P99_MIN_REQUESTS: u64 = 100;
 /// Routes `p99_latency` doesn't time: writes, whose time is the object store's commit (seconds, more when a
 /// bulk ingest queues them), the operator's console and the server's own plumbing. A slow write shows as
 /// `extraction_backlog` or `store_commit_failures`, not as a slow read.
-pub const UNTIMED_ROUTES: [&str; 10] = [
+pub const UNTIMED_ROUTES: [&str; 11] = [
     "/ingest",
+    "/v1/traces",
     "/admin",
     "/acl",
     "/retract",

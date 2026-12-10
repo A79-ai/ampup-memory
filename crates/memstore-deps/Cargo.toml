@@ -93,3 +93,4 @@ p256.workspace = true
 age.workspace = true
 tar.workspace = true
 flate2.workspace = true
+prost.workspace = true

@@ -55,6 +55,8 @@ hyper-util = { version = "0.1.21", features = ["tokio", "client-legacy", "http1"
 # from ACME or its own local CA, and the LAN addresses that CA's leaf names.
 axum = { version = "0.8", default-features = false, features = ["http1", "http2", "tokio", "json", "query"] }
 hex = "0.4.3"
+# OTLP/HTTP protobuf traces (src/otel.rs): the prost lance already builds, its messages declared there.
+prost = "0.14.4"
 http = "1.5.0"
 humantime = "2.4.0"
 if-addrs = "0.15.0"
@@ -224,6 +226,7 @@ htmd.workspace = true
 # The cloud build a slim one fetches when a command needs cloud storage (src/cloud_build.rs): a gzipped tar.
 tar.workspace = true
 flate2.workspace = true
+prost.workspace = true
 
 [dev-dependencies]
 # Leak and deletion tests read the data files' rows (tests/it/main.rs `stored_bytes`).
