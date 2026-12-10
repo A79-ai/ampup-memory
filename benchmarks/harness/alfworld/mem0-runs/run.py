@@ -32,7 +32,7 @@ SHARED = REPO / 'shared'   # the files every arm shares (prompt, worker, schedul
 # Traces, rows and pre-rendered advice/ go here (default: <arm folder>/out).
 OUT = Path(os.environ.get('ALFWORLD_OUT', HARNESS / 'out')).resolve()
 # The frozen AmpUp run's final memstore rows and traces (memstore.jsonl, traces.tar.gz), as
-# offline/alfworld_artifact.py export + reproduce write them.
+# the frozen run's final rows and traces (ALFWORLD_FROZEN_DIR).
 FROZEN = Path(os.environ.get('ALFWORLD_FROZEN_DIR', REPO / 'offline' / 'out' / 'results' / 'alfworld' / '2026-10-31-frozen')).resolve()
 sys.path.insert(0, str(HARNESS))
 sys.path.insert(0, str(SHARED))

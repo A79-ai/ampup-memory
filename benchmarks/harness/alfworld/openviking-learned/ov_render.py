@@ -49,7 +49,7 @@ def cut(text):
             break
         kept += line
     return kept + CUT
-FROZEN = Path(os.environ.get('ALFWORLD_FROZEN_DIR', REPO / 'offline' / 'out' / 'results' / 'alfworld' / '2026-10-31-frozen')).resolve()   # offline/alfworld_artifact.py output
+FROZEN = Path(os.environ.get('ALFWORLD_FROZEN_DIR', REPO / 'offline' / 'out' / 'results' / 'alfworld' / '2026-10-31-frozen')).resolve()   # the frozen run's rows and traces
 
 
 def export(ws):
