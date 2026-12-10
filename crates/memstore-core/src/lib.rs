@@ -2547,6 +2547,19 @@ pub fn losses(ns: &str) -> u64 {
     *LOSSES.lock().unwrap().entry(ns.to_string()).or_insert(0)
 }
 
+/// How many of [`LOSSES`] were told ([`on_loss`]): a removal made here, or one a build of main's state found against
+/// the state before it. Not a first build's, which can't tell a loss from none (a process just started, or its state
+/// let go), and is counted only so nothing kept before is answered past it.
+static TOLD: std::sync::LazyLock<Mutex<HashMap<String, u64>>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// Scope namespace `ns`'s told losses ([`TOLD`]): what moves it took something away a reader may have read, so the
+/// answers kept before it are gone and a reader's next asks work theirs out. For what works them out ahead of those
+/// asks once memory lost something; never for deciding whether a kept answer may be answered ([`losses`] does).
+pub fn losses_told(ns: &str) -> u64 {
+    TOLD.lock().unwrap().get(ns).copied().unwrap_or(0)
+}
+
 /// What else is told of each loss ([`on_loss`]): once set, called with every loss counted, after it is counted.
 static ON_LOSS: std::sync::OnceLock<fn(&str, bool)> = std::sync::OnceLock::new();
 
@@ -2571,8 +2584,7 @@ pub fn count_lost(ns: &str) {
 
 /// [`lost`], telling [`on_loss`] only when `tell`.
 fn count_loss(ns: &str, under: bool, tell: bool) {
-    {
-        let mut all = LOSSES.lock().unwrap();
+    let bump = |all: &mut HashMap<String, u64>| {
         *all.entry(ns.to_string()).or_insert(0) += 1;
         if under {
             for (k, n) in all.iter_mut() {
@@ -2583,6 +2595,10 @@ fn count_loss(ns: &str, under: bool, tell: bool) {
                 }
             }
         }
+    };
+    bump(&mut LOSSES.lock().unwrap());
+    if tell {
+        bump(&mut TOLD.lock().unwrap());
     }
     // Told after the count moved: a copy put once its writer read the count unmoved is purged here (see
     // `on_loss`'s caller).
