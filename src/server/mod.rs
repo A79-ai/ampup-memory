@@ -7983,9 +7983,13 @@ async fn handle(
                         }
                     }
                     let mut v = v;
-                    // Where the directory stood once it was done (this server's own changes are in the one it holds at
-                    // once): a `show` with it as `directory_at`, on any server, sees whatever this changed.
+                    // An op that may have changed the directory: where it stood once the op was done (this server's
+                    // own changes are in the one it holds at once), so a `show` with it as `directory_at`, on any
+                    // server, sees whatever this changed. Not on reads, which answer only what was asked.
+                    let op = req["op"].as_str().unwrap_or_default();
+                    let read = cell::ADMIN_READS.contains(&op) || matches!(op, "standing" | "orgs");
                     if let Value::Object(m) = &mut v
+                        && !read
                         && !m.contains_key(DIRECTORY_AT)
                     {
                         let store = state.store.read().unwrap().clone();

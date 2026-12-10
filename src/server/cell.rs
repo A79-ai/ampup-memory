@@ -199,7 +199,7 @@ fn reads_to(url: &str) -> std::sync::Arc<tokio::sync::Semaphore> {
 }
 
 /// The `/admin` ops the console reads with (its review and admin pages): none of them changes anything.
-const ADMIN_READS: &[&str] = &[
+pub(super) const ADMIN_READS: &[&str] = &[
     "show",
     "get_schema",
     "audit",
