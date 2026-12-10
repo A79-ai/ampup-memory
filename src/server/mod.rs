@@ -8247,10 +8247,10 @@ async fn handle(
             match directory_change(&state, &who, &via, superuser, &body).await {
                 Ok(v) => {
                     record_signin(&state, &who, &via, org);
-                    // A Studio list of the org's activity, noted beside its reader for a new server to make again, as
-                    // a read of the org an alias names.
+                    // A Studio list of the org's activity, or its Overview's contributors, noted beside its reader for
+                    // a new server to make again, as a read of the org an alias names.
                     if let Some(named) = named.as_deref()
-                        && req["op"] == "activity"
+                        && matches!(req["op"].as_str(), Some("activity" | "contributors"))
                     {
                         let store = state.store.read().unwrap().clone();
                         if let Ok(f) = store.directory_behind().await

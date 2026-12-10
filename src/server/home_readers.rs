@@ -14,7 +14,8 @@
 //!   readers who still read the scope (left, disabled or aged-out ones go), and checks the file again after it.
 //! - **Their reads.** Beside each reader, the other Studio reads they made on main that answer from a kept answer
 //!   (the listings, the Team page's counts by source and a schema type's records with their facts, the advice list
-//!   and page, the lessons, what each source taught, the Skills list, and an admin's Traces and Not answered), as they
+//!   and page, the lessons, what each source taught, the Skills list, and an admin's Traces, its Overview and Not
+//!   answered), as they
 //!   asked them ([`read`], [`admin_read`], [`replayable`]), in fixed shapes alone: never a name, a key, a cursor or a
 //!   path into memory. An admin's read is made again through `/admin`, as they are signed in there, which checks
 //!   again that they may make it. The dream's decisions and the conflicts count need no record: Home's parts read
@@ -22,7 +23,9 @@
 //! - **Primed.** At start, each scope's readers who still read it as they did (the directory still gives them the
 //!   scope, they aren't disabled) have their Home, their count and list of proposals and those reads worked out, as they ask
 //!   them, [`prime_at_once`] readers at a time: every reader's Home first, then their other reads, and their listings
-//!   of one type's entities (the costliest) last. A scope with readers has its skills' summaries read beside them.
+//!   of one type's entities (the costliest) last. After all of it, in the background (`/ready` never waits for them),
+//!   one at a time, their reads of the whole answer log (Traces' Overview, [`prime_whole_log`]), at most
+//!   [`WHOLE_LOG_PRIMES`] on a server. A scope with readers has its skills' summaries read beside them.
 //!   The scopes the server is for (its served scope, and on an org's own cell that org and its teams, one with
 //!   readers written down even when nothing was written to it lately) are warmed first and primed as soon as their
 //!   Home is, before `/ready`, up to its bound. Every other scope's priming shares
@@ -30,7 +33,8 @@
 //!   warm-up's bound on `/ready`; what is left goes on in the background. Those not written down any more (they
 //!   left, or are disabled) are taken out of the file then.
 //! - **Made again ahead.** While a reader's Home is worked out ahead (they asked for it, or were primed, in the last
-//!   half hour: [`home::watched_users`]), their reads beside it, and their Home's week, are made again every few
+//!   half hour: [`home::watched_users`]), their reads beside it (but those of the whole answer log, kept however old
+//!   and worked out again as they are read), and their Home's week, are made again every few
 //!   minutes ([`reads_ahead`]), from the file as above, one reader at a time across the server and behind the reads
 //!   someone waits on, and kept as worked out ahead ([`crate::kept_answers::ahead`]): a visit is answered from them
 //!   without starting any work in the background. Their numbers then lag what was added since by at most the loop's
@@ -256,7 +260,7 @@ pub(super) fn read(
 
 /// A read of org `org`'s memory through `/admin` by `who` (as `/admin` signs them in, before any scope is chosen):
 /// noted beside them as a read of the org's scope when it is one a warm-up makes again ([`replayable`]: the lists of
-/// Traces and Not answered). `org` is the org's own name, an alias the request named already taken as it.
+/// Traces and Not answered, and the Overview's contributors). `org` is the org's own name, an alias the request named already taken as it.
 pub(super) fn admin_read(
     state: &Arc<State>,
     org: &str,
@@ -278,7 +282,77 @@ pub(super) fn admin_read(
 /// Whether `q` ([`replayable`]) is read through `/admin`, as its reader is signed in before a scope is chosen
 /// ([`signed_in_as`]), rather than through a read of the scope ([`principal_of`]).
 fn admin_op(q: &Value) -> bool {
-    q["op"] == "activity"
+    q["op"] == "activity" || q["op"] == "contributors"
+}
+
+/// Whether `q` ([`replayable`]) reads the scope's whole answer log, and so takes seconds to work out where the other
+/// reads take a fraction of one (12-27 s for a busy org's 30 days): Traces' Overview, its contributors and everyone's
+/// sessions. Primed by the warm-up after every other read, in the background ([`prime_whole_log`]), at most
+/// [`WHOLE_LOG_PRIMES`] of them on a server, and never made again by the loop ([`reads_ahead`]): each is kept however old
+/// ([`crate::kept_answers::Kept::however_old`]), so once primed a visit is answered from it at once while the next is
+/// worked out, and the loop would only work the whole log out again every few minutes.
+fn whole_log(q: &Value) -> bool {
+    q["op"] == "contributors" || q["op"] == "agent_sessions"
+}
+
+/// How many reads of the whole answer log ([`whole_log`]) a server's warm-up makes again, every scope's and both kinds
+/// together: half of the 16 answers each kind keeps across the server, so those primed leave room for what is read,
+/// and never push one another out. Only those made count: one refused (an admin since demoted) takes no turn.
+const WHOLE_LOG_PRIMES: usize = 8;
+
+/// How many reads of the whole answer log this server's warm-up made again ([`WHOLE_LOG_PRIMES`]).
+static WHOLE_LOG_PRIMED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// A reader the warm-up primes ([`prime_readers`]): who they are, how they signed in, and their reads in the order it
+/// makes them: the first, the listings of a type, and those of the whole answer log ([`whole_log`]).
+type Split = (Principal, SignIn, Vec<Value>, Vec<Value>, Vec<Value>);
+
+/// The reads of the whole answer log ([`whole_log`]) of `scope`'s readers whose Home the warm-up primed (`primed`, of
+/// `readers`), made again as each of them once every other read of theirs was: in the background (`/ready` never waits
+/// for them), one at a time, each after the reads someone waits on and not while memory is short, until
+/// [`WHOLE_LOG_PRIMES`] were made on this server. Logs how many and how long, never who.
+async fn prime_whole_log(
+    state: Arc<State>,
+    scope: Scope,
+    readers: Arc<Vec<Split>>,
+    primed: Vec<usize>,
+) {
+    let t = Instant::now();
+    let (mut made, mut asked) = (0, 0);
+    for i in primed {
+        let (who, via, _, _, whole) = &readers[i];
+        for q in whole {
+            asked += 1;
+            if crate::running::shed("home_prime")
+                || WHOLE_LOG_PRIMED.load(std::sync::atomic::Ordering::Relaxed) >= WHOLE_LOG_PRIMES
+            {
+                continue;
+            }
+            // One heavy background job at a time (`crate::priority::heavy_turn`).
+            let _turn = crate::priority::heavy_turn().await;
+            let _running = crate::running::running(format!("prime {scope}: a reader's Overview"));
+            let store = state.store.read().unwrap().clone();
+            let every_session = every_session(&store, &scope, who, via, false).await;
+            let reader = crate::browse::Reader { who, every_session };
+            let reads = std::slice::from_ref(q);
+            match crate::kept_answers::ahead(replay_reads(
+                &state, &store, &scope, reader, via, reads,
+            ))
+            .await
+            {
+                // Counted only when made: a read refused now (an admin since demoted) takes no one's turn.
+                Ok(n) => {
+                    made += n;
+                    WHOLE_LOG_PRIMED.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+                }
+                Err(e) => eprintln!("warm-up: a reader's Overview of {scope} not primed: {e:#}"),
+            }
+        }
+    }
+    eprintln!(
+        "warm-up: primed {made} of {asked} reads of the whole answer log by recent readers of {scope} in the background in {} ms",
+        t.elapsed().as_millis()
+    );
 }
 
 /// Whether `q` names only types `schema` defines: a listing of one type's entities (`ls` at `entities/<type>`) is made
@@ -302,8 +376,10 @@ fn typed_in(q: &Value, schema: Option<&crate::query::schema::Schema>) -> bool {
 /// connector's kind alone, [`connector_kind`]), what reuse, memory (`savings`) and the connectors agents paid for
 /// (`connector_answers`) came to over a window, the Skills list (its origin, whether only those
 /// proposed), and the org's activity as Traces and Not answered list it (`light`, its window, page size and whether
-/// only what wasn't answered: never one person's, one entry, a team's or a later page), and the Processing panel of
-/// the reader's own latest imports (`learn_recent`, its size). Anything else isn't recorded.
+/// only what wasn't answered: never one person's, one entry, a team's or a later page), Traces' Overview over the
+/// window it opens on (the org's `contributors` and everyone's `agent_sessions`, a person's, a program's or both:
+/// never one person's, one agent's, a narrowed list or another window), and the Processing panel of the reader's own
+/// latest imports (`learn_recent`, its size). Anything else isn't recorded.
 fn replayable(req: &Value) -> Option<Value> {
     let o = req.as_object()?;
     let op = o.get("op")?.as_str()?;
@@ -383,6 +459,40 @@ fn replayable(req: &Value) -> Option<Value> {
         }
         "skills_list" => {
             only(&["proposed"], &["origin"]) && words("origin", &["repo", "compiled", "imported"])
+        }
+        // Traces' Overview of the org (not a team's) over the window it opens on, 30 days: who taught the advice that
+        // helped others. The org is the scope it is recorded under, never kept in the read.
+        "contributors" => {
+            let org_wide = o
+                .get("team")
+                .is_none_or(|t| t.is_null() || t.as_str() == Some(""));
+            let first_window = o
+                .get("days")
+                .is_none_or(|d| d.is_null() || d.as_u64() == Some(30));
+            let fields = o
+                .keys()
+                .all(|k| ["op", "org", "team", "days"].contains(&k.as_str()));
+            return (org_wide && first_window && fields)
+                .then(|| json!({"op": "contributors", "days": 30}));
+        }
+        // Everyone's sessions over the window Traces opens on, 30 days, as its Overview reads them (a page of one): a
+        // person's, a program's or both. Never one person's, one agent's, a narrowed list or Traces' own list (whose
+        // first page is the same kept answer, primed with it).
+        "agent_sessions" => {
+            if o.get("whose").and_then(Value::as_str) != Some("all")
+                || !o
+                    .get("days")
+                    .is_none_or(|d| d.is_null() || d.as_u64() == Some(30))
+                || o.get("limit").and_then(Value::as_u64) != Some(1)
+                || !only(&["days", "limit", "automated"], &["whose"])
+            {
+                return None;
+            }
+            let mut q = json!({"op": "agent_sessions", "whose": "all", "days": 30, "limit": 1});
+            if let Some(a) = o.get("automated").and_then(Value::as_bool) {
+                q["automated"] = json!(a);
+            }
+            return Some(q);
         }
         // The org is the scope it is recorded under, never kept in the read.
         "activity" => {
@@ -1105,10 +1215,12 @@ async fn make_ahead(state: &Arc<State>, scope: &Scope) -> Result<(usize, usize, 
         )) {
             continue;
         }
+        // Not the reads of the whole answer log: primed once, they are worked out again as they are read.
         let reads: Vec<Value> = r
             .reads
             .iter()
             .filter_map(replayable)
+            .filter(|q| !whole_log(q))
             .take(crate::recent_readers::MAX_READS)
             .collect();
         readers += 1;
@@ -1257,13 +1369,15 @@ pub(super) async fn prime_readers(
             // opens first), then their other reads, and the listings of a type's entities last (each a pass over
             // every fact, they were most of a large memory's priming, and a reader's Home waited behind another's
             // dozen of them). Past the deadline each pass goes on in the background, as before.
-            type Split = (Principal, SignIn, Vec<Value>, Vec<Value>);
+            // The reads of the whole answer log ([`whole_log`]) apart: made after all of it, without holding `/ready`.
             let readers: Arc<Vec<Split>> = Arc::new(
                 readers
                     .into_iter()
                     .map(|(who, via, reads)| {
+                        let (whole, reads): (Vec<Value>, Vec<Value>) =
+                            reads.into_iter().partition(whole_log);
                         let (last, first) = reads.into_iter().partition(type_listing);
-                        (who, via, first, last)
+                        (who, via, first, last, whole)
                     })
                     .collect(),
             );
@@ -1278,7 +1392,7 @@ pub(super) async fn prime_readers(
                         readers.clone(),
                     );
                     async move {
-                        let (who, via, _, _) = &readers[i];
+                        let (who, via, _, _, _) = &readers[i];
                         // Not while memory is short (`crate::running::shed`): their first ask works it out.
                         if crate::running::shed("home_prime") {
                             return false;
@@ -1323,7 +1437,7 @@ pub(super) async fn prime_readers(
                         readers.clone(),
                     );
                     async move {
-                        let (who, via, first, _) = &readers[i];
+                        let (who, via, first, _, _) = &readers[i];
                         if crate::running::shed("home_prime") {
                             return;
                         }
@@ -1350,7 +1464,7 @@ pub(super) async fn prime_readers(
                     }
                 })
                 .await;
-            futures::stream::iter(primed)
+            futures::stream::iter(primed.clone())
                 .for_each_concurrent(at_once, |i| {
                     let (state, scope, reads_done, readers) = (
                         state.clone(),
@@ -1359,7 +1473,7 @@ pub(super) async fn prime_readers(
                         readers.clone(),
                     );
                     async move {
-                        let (who, via, _, last) = &readers[i];
+                        let (who, via, _, last, _) = &readers[i];
                         if last.is_empty() || crate::running::shed("home_prime") {
                             return;
                         }
@@ -1382,7 +1496,13 @@ pub(super) async fn prime_readers(
                         }
                     }
                 })
-                .await
+                .await;
+            if primed.iter().any(|i| !readers[*i].4.is_empty()) {
+                tokio::spawn(crate::loads::by(
+                    "home_prime",
+                    prime_whole_log(state, scope, readers.clone(), primed),
+                ));
+            }
         }
     };
     // Past the budget the rest go on in the background, and the warm-up goes on to the next scope.
