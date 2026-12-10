@@ -6,7 +6,9 @@
 //! the key writes its own org's (or team's) memory, only sources its key may write, personal identifiers and
 //! credentials redacted, the org's caps and limits. OTLP says nothing of who may read what it carries, so the sender
 //! names the readers in a header, [`READERS`] (`group:support,user:amy@example.com`), as `/ingest` names them per
-//! episode: at least one, never `*`. A batch with spans and no readers is refused.
+//! episode: at least one, never `*`. An ingest key made with readers names them for every export it sends, as a
+//! tracing platform's project key does, and the header may then only narrow them ([`with_key_readers`]). A batch
+//! with spans and no readers is refused.
 //!
 //! What is read:
 //!
@@ -260,6 +262,29 @@ pub fn decode(raw: &[u8], meta: &Meta, pii: bool) -> Result<Decoded> {
         );
     }
     Ok(Decoded { spans })
+}
+
+/// The readers an export goes to, given its key's ([`memstore_core::people::directory::ServiceKey::readers`]): those it
+/// names in [`READERS`], each of which must be one of the key's when the key names any, or the key's when it names
+/// none. A key with no readers leaves the export's as they are, so each export must name its own. Err: a reader the
+/// key may not send to.
+pub fn with_key_readers(meta: &Meta, key: &[String]) -> std::result::Result<Meta, String> {
+    if key.is_empty() {
+        return Ok(meta.clone());
+    }
+    if meta.readers.is_empty() {
+        return Ok(Meta {
+            readers: key.to_vec(),
+            ..meta.clone()
+        });
+    }
+    match meta.readers.iter().find(|r| !key.contains(r)) {
+        Some(r) => Err(format!(
+            "this ingest key sends traces only to {}: {READERS} may name some of them, not {r}",
+            key.join(", ")
+        )),
+        None => Ok(meta.clone()),
+    }
 }
 
 /// A span row's `writer`: who sent it (`sender`, a key's `key:<org>/<name>` or the caller's `caller:<id>`) and to

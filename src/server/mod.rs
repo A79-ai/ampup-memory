@@ -3524,6 +3524,7 @@ async fn directory_auth(state: &State, strict: bool) -> Result<DirectoryAuth> {
                 role: k.role,
                 expires_at: k.expires_at,
                 sources: k.sources.clone(),
+                readers: k.readers.clone(),
                 owner: k.owner.clone(),
                 held: k.held,
                 sha256: k.sha256.clone(),
@@ -6709,6 +6710,9 @@ async fn ingest_traces(
     local: bool,
 ) -> Result<crate::otel::Built> {
     let namespace = key.map_or(actor, |k| k.name.as_str());
+    // To the readers the export names, each one of its key's when the key names any; naming none, to the key's.
+    let meta = &crate::otel::with_key_readers(meta, key.map_or(&[][..], |k| &k.readers))
+        .map_err(Forbidden)?;
     let pii = {
         let store = state.store.read().unwrap().clone();
         store.directory().await?.dir.redacts_pii(scope)

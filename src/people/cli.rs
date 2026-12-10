@@ -827,14 +827,19 @@ pub enum ApikeyCmd {
         /// retracts only sources starting with one of them (default: any source)
         #[arg(long)]
         sources: Option<String>,
+        /// An ingest key's readers, comma-separated (e.g. group:support,user:amy@example.com): who reads the
+        /// OpenTelemetry traces it sends to /v1/traces, so an exporter needs only the key. An export's
+        /// x-memstore-readers header may then name some of them, never others (default: each export names its own)
+        #[arg(long)]
+        readers: Option<String>,
         /// Your own key, acting as you: it reads (and, as a writer, writes) what you do, your teams and
         /// private notes included, and never administers. Any member makes one; it stops when you leave
         /// the org, and always expires (default 90d, at most 365d)
-        #[arg(long, conflicts_with_all = ["team", "sources"])]
+        #[arg(long, conflicts_with_all = ["team", "sources", "readers"])]
         personal: bool,
         /// A local server's own key, made through it as its one caller (e.g. http://127.0.0.1:8080): a reader or
         /// writer key of its whole memory, taken on its keyed port (`serve --local --keyed-port`) only
-        #[arg(long, value_name = "URL", conflicts_with_all = ["team", "sources", "personal"])]
+        #[arg(long, value_name = "URL", conflicts_with_all = ["team", "sources", "readers", "personal"])]
         local_server: Option<String>,
         /// With --local-server, a reader key whose writes are held: what it remembers and the sessions it records
         /// wait for your approval (`ampup-memory held`) before they join the memory. For an app paired from elsewhere
@@ -1594,6 +1599,7 @@ async fn apikey(to: &Target<'_>, cmd: &ApikeyCmd) -> Result<()> {
             role,
             expires,
             sources,
+            readers,
             personal,
             local_server,
             held,
@@ -1629,6 +1635,10 @@ async fn apikey(to: &Target<'_>, cmd: &ApikeyCmd) -> Result<()> {
                 expires_at,
                 key: directory::NewKey(key.clone()),
                 sources: sources
+                    .as_deref()
+                    .map(crate::split_list)
+                    .unwrap_or_default(),
+                readers: readers
                     .as_deref()
                     .map(crate::split_list)
                     .unwrap_or_default(),
