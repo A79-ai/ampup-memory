@@ -1,6 +1,6 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="860" height="506" viewBox="0 0 860 506" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" role="img" aria-labelledby="t d">
+<svg xmlns="http://www.w3.org/2000/svg" width="860" height="520" viewBox="0 0 860 520" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" role="img" aria-labelledby="t d">
 <title id="t">Accuracy without and with AmpUp Memory on seven public benchmarks</title>
-<desc id="d">DolphinBench: 45.9% baseline, 80.9% with AmpUp Memory (+35.0 points); ORCA-bench: 6.3% baseline, 35.2% with AmpUp Memory (+28.9 points); CRMArena-Pro: 57.6% baseline, 76.7% with AmpUp Memory (+19.1 points); ALFWorld: 79.1% baseline, 97.8% with AmpUp Memory (+18.7 points); SWE-ContextBench: 27.6% baseline, 30.6% with AmpUp Memory (+3.0 points); τ²-bench banking: 27.8% baseline, 30.9% with AmpUp Memory (+3.1 points, within noise); LongMemEval-S: 77.7% baseline, 78.7% with AmpUp Memory (+1.0 points, within noise, at about 1/20 of the whole history&#x27;s answering cost). The search fixes behind this arm were found by reading failures on these 480 test requests; the held-out run in the same sessions is 46.5 → 71.9, +25.4 [+19.7, +31.1].</desc>
+<desc id="d">DolphinBench: 45.9% baseline, 80.9% with AmpUp Memory (+35.0 points); ORCA-bench: 6.3% baseline, 35.2% with AmpUp Memory (+28.9 points); CRMArena-Pro: 57.6% baseline, 76.7% with AmpUp Memory (+19.1 points); ALFWorld (Haiku through the OpenRouter API, not claude -p): 79.1% baseline, 97.8% with AmpUp Memory (+18.7 points); SWE-ContextBench: 27.6% baseline, 30.6% with AmpUp Memory (+3.0 points); τ²-bench banking: 27.8% baseline, 30.9% with AmpUp Memory (+3.1 points, within noise); LongMemEval-S (399 questions, facts vs the whole history, GPT-5.6 Luna answering): 77.7% baseline, 78.7% with AmpUp Memory (+1.0 points, within noise, at about 1/20 of the whole history&#x27;s answering cost). The search fixes behind this arm were found by reading failures on these 480 test requests; the held-out run in the same sessions is 46.5 → 71.9, +25.4 [+19.7, +31.1].</desc>
 <style>
 .t1{fill:#1f2328}.t2{fill:#59636e}.mu{fill:#818b98}.grid{stroke:#d1d9e0}.base{fill:#818b98}.ours{fill:#2a78d6}.link{stroke:#9ec2ee}.ring{stroke:#ffffff}
 @media (prefers-color-scheme: dark){.t1{fill:#f0f6fc}.t2{fill:#9198a1}.mu{fill:#7d8590}.grid{stroke:#30363d}.base{fill:#7d8590}.ours{fill:#3987e5}.link{stroke:#1f4b80}.ring{stroke:#0d1117}}
@@ -10,16 +10,16 @@ text{font-size:13px}.h{font-size:15px;font-weight:600}.n{font-weight:600}.v{font
 <circle class="base" cx="6" cy="48" r="5"/><text class="t2" x="17" y="52">Baseline</text>
 <circle class="ours" cx="96" cy="48" r="6"/><text class="t2" x="108" y="52">With AmpUp Memory</text>
 <text class="t2" x="860" y="52" text-anchor="end">gain, points</text>
-<line class="grid" x1="300.0" x2="300.0" y1="68" y2="428" stroke-width="1"/>
-<text class="mu v" x="300.0" y="448" text-anchor="middle">0%</text>
-<line class="grid" x1="407.5" x2="407.5" y1="68" y2="428" stroke-width="1"/>
-<text class="mu v" x="407.5" y="448" text-anchor="middle">25%</text>
-<line class="grid" x1="515.0" x2="515.0" y1="68" y2="428" stroke-width="1"/>
-<text class="mu v" x="515.0" y="448" text-anchor="middle">50%</text>
-<line class="grid" x1="622.5" x2="622.5" y1="68" y2="428" stroke-width="1"/>
-<text class="mu v" x="622.5" y="448" text-anchor="middle">75%</text>
-<line class="grid" x1="730.0" x2="730.0" y1="68" y2="428" stroke-width="1"/>
-<text class="mu v" x="730.0" y="448" text-anchor="middle">100%</text>
+<line class="grid" x1="300.0" x2="300.0" y1="68" y2="442" stroke-width="1"/>
+<text class="mu v" x="300.0" y="462" text-anchor="middle">0%</text>
+<line class="grid" x1="407.5" x2="407.5" y1="68" y2="442" stroke-width="1"/>
+<text class="mu v" x="407.5" y="462" text-anchor="middle">25%</text>
+<line class="grid" x1="515.0" x2="515.0" y1="68" y2="442" stroke-width="1"/>
+<text class="mu v" x="515.0" y="462" text-anchor="middle">50%</text>
+<line class="grid" x1="622.5" x2="622.5" y1="68" y2="442" stroke-width="1"/>
+<text class="mu v" x="622.5" y="462" text-anchor="middle">75%</text>
+<line class="grid" x1="730.0" x2="730.0" y1="68" y2="442" stroke-width="1"/>
+<text class="mu v" x="730.0" y="462" text-anchor="middle">100%</text>
 <text class="t1 n" x="0" y="84">DolphinBench</text><text class="t2" x="0" y="101" style="font-size:12px">assistant requests · vs reading the files †</text>
 <line class="link" x1="497.4" x2="647.9" y1="86" y2="86" stroke-width="2" stroke-linecap="round"/>
 <circle class="base ring" cx="497.4" cy="86" r="5" stroke-width="2"/>
@@ -42,34 +42,35 @@ text{font-size:13px}.h{font-size:15px;font-weight:600}.n{font-weight:600}.v{font
 <text class="t1 v" x="640.8" y="194">76.7</text>
 <text class="t1 d" x="860" y="194" text-anchor="end">+19.1</text>
 <text class="t1 n" x="0" y="240">ALFWorld</text><text class="t2" x="0" y="257" style="font-size:12px">household games · vs no memory</text>
+<text class="t2" x="0" y="271" style="font-size:12px">Haiku through the OpenRouter API, not claude -p</text>
 <line class="link" x1="640.1" x2="720.5" y1="242" y2="242" stroke-width="2" stroke-linecap="round"/>
 <circle class="base ring" cx="640.1" cy="242" r="5" stroke-width="2"/>
 <circle class="ours ring" cx="720.5" cy="242" r="6.5" stroke-width="2"/>
 <text class="t2 v" x="630.1" y="246" text-anchor="end">79.1</text>
 <text class="t1 v" x="731.5" y="246">97.8</text>
 <text class="t1 d" x="860" y="246" text-anchor="end">+18.7</text>
-<text class="t1 n" x="0" y="292">SWE-ContextBench</text><text class="t2" x="0" y="309" style="font-size:12px">GitHub issues resolved · vs no memory</text>
-<line class="link" x1="418.7" x2="431.6" y1="294" y2="294" stroke-width="2" stroke-linecap="round"/>
-<circle class="base ring" cx="418.7" cy="294" r="5" stroke-width="2"/>
-<circle class="ours ring" cx="431.6" cy="294" r="6.5" stroke-width="2"/>
-<text class="t2 v" x="408.7" y="298" text-anchor="end">27.6</text>
-<text class="t1 v" x="442.6" y="298">30.6</text>
-<text class="t1 d" x="860" y="298" text-anchor="end">+3.0</text>
-<text class="t1 n" x="0" y="344">τ²-bench banking</text><text class="t2" x="0" y="361" style="font-size:12px">bank support tasks · vs every policy as files</text>
-<line class="link" x1="419.5" x2="432.9" y1="346" y2="346" stroke-width="2" stroke-linecap="round"/>
-<circle class="base ring" cx="419.5" cy="346" r="5" stroke-width="2"/>
-<circle class="ours ring" cx="432.9" cy="346" r="6.5" stroke-width="2"/>
-<text class="t2 v" x="409.5" y="350" text-anchor="end">27.8</text>
-<text class="t1 v" x="443.9" y="350">30.9</text>
-<text class="mu d" x="860" y="350" text-anchor="end">+3.1*</text>
-<text class="t1 n" x="0" y="396">LongMemEval-S</text><text class="t2" x="0" y="413" style="font-size:12px">past-chat questions · vs the whole history</text>
-<text class="t2" x="0" y="427" style="font-size:12px">at about 1/20 of the whole history&#x27;s answering cost</text>
-<line class="link" x1="634.1" x2="638.4" y1="398" y2="398" stroke-width="2" stroke-linecap="round"/>
-<circle class="base ring" cx="634.1" cy="398" r="5" stroke-width="2"/>
-<circle class="ours ring" cx="638.4" cy="398" r="6.5" stroke-width="2"/>
-<text class="t2 v" x="624.1" y="402" text-anchor="end">77.7</text>
-<text class="t1 v" x="649.4" y="402">78.7</text>
-<text class="mu d" x="860" y="402" text-anchor="end">+1.0*</text>
-<text class="mu" x="0" y="482" style="font-size:11px">* within noise (95% interval includes zero). Intervals, costs and method for each benchmark are below the chart.</text>
-<text class="mu" x="0" y="498" style="font-size:11px">† The search fixes behind this arm were found on these test requests. Held out, the gain is +25.4 [+19.7, +31.1].</text>
+<text class="t1 n" x="0" y="306">SWE-ContextBench</text><text class="t2" x="0" y="323" style="font-size:12px">GitHub issues resolved · vs no memory</text>
+<line class="link" x1="418.7" x2="431.6" y1="308" y2="308" stroke-width="2" stroke-linecap="round"/>
+<circle class="base ring" cx="418.7" cy="308" r="5" stroke-width="2"/>
+<circle class="ours ring" cx="431.6" cy="308" r="6.5" stroke-width="2"/>
+<text class="t2 v" x="408.7" y="312" text-anchor="end">27.6</text>
+<text class="t1 v" x="442.6" y="312">30.6</text>
+<text class="t1 d" x="860" y="312" text-anchor="end">+3.0</text>
+<text class="t1 n" x="0" y="358">τ²-bench banking</text><text class="t2" x="0" y="375" style="font-size:12px">bank support tasks · vs every policy as files</text>
+<line class="link" x1="419.5" x2="432.9" y1="360" y2="360" stroke-width="2" stroke-linecap="round"/>
+<circle class="base ring" cx="419.5" cy="360" r="5" stroke-width="2"/>
+<circle class="ours ring" cx="432.9" cy="360" r="6.5" stroke-width="2"/>
+<text class="t2 v" x="409.5" y="364" text-anchor="end">27.8</text>
+<text class="t1 v" x="443.9" y="364">30.9</text>
+<text class="mu d" x="860" y="364" text-anchor="end">+3.1*</text>
+<text class="t1 n" x="0" y="410">LongMemEval-S</text><text class="t2" x="0" y="427" style="font-size:12px">399 questions · facts vs the whole history</text>
+<text class="t2" x="0" y="441" style="font-size:12px">at about 1/20 of the whole history&#x27;s answering cost</text>
+<line class="link" x1="634.1" x2="638.4" y1="412" y2="412" stroke-width="2" stroke-linecap="round"/>
+<circle class="base ring" cx="634.1" cy="412" r="5" stroke-width="2"/>
+<circle class="ours ring" cx="638.4" cy="412" r="6.5" stroke-width="2"/>
+<text class="t2 v" x="624.1" y="416" text-anchor="end">77.7</text>
+<text class="t1 v" x="649.4" y="416">78.7</text>
+<text class="mu d" x="860" y="416" text-anchor="end">+1.0*</text>
+<text class="mu" x="0" y="496" style="font-size:11px">* within noise (95% interval includes zero). Intervals, costs and method for each benchmark are below the chart.</text>
+<text class="mu" x="0" y="512" style="font-size:11px">† The search fixes behind this arm were found on these test requests. Held out, the gain is +25.4 [+19.7, +31.1].</text>
 </svg>

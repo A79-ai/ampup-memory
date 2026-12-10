@@ -164,12 +164,13 @@ SUMMARY = [
     ("dolphinbench", "dolphinbench", "DolphinBench", "Assistant requests done right, {n} tests both arms scored",
      "Haiku reading the files"),
     ("crmarena-pro", "crmarena-pro", "CRMArena-Pro", "CRM questions answered with SQL, {n}", "SQL only"),
-    ("alfworld", "alfworld", "ALFWorld", "Household games solved, {n} unseen", "no memory"),
+    ("alfworld", "alfworld", "ALFWorld", "Household games solved, {n} unseen, Haiku through the OpenRouter API",
+     "no memory"),
     ("swe-context-bench", "swe-contextbench", "SWE-ContextBench", "Software issues resolved, {n}", "no memory"),
     ("tau2-banking", "tau2-bench-banking", "τ²-bench banking", "Bank support conversations passed, {n}",
      "every policy as files"),
-    ("longmemeval-s", "longmemeval-s", "LongMemEval-S", "Questions about a user's past chats, {n}",
-     "the whole history"),
+    ("longmemeval-s", "longmemeval-s", "LongMemEval-S", "Questions about a user's past chats, {n}, answered from "
+     "goal facts", "the whole history"),
 ]
 CHART = {   # the chart's second line for each benchmark
     "orca-bench": "incident root causes · vs no memory",
@@ -178,7 +179,14 @@ CHART = {   # the chart's second line for each benchmark
     "alfworld": "household games · vs no memory",
     "swe-context-bench": "GitHub issues resolved · vs no memory",
     "tau2-banking": "bank support tasks · vs every policy as files",
-    "longmemeval-s": "past-chat questions · vs the whole history",
+    "longmemeval-s": "{n} questions · facts vs the whole history",
+}
+# The setup a headline ran in, where the READMEs also show the benchmark in another setup ({n}: its task count): the
+# root README's comparison runs ALFWorld through `claude -p`, and the recall table is a 120-question LongMemEval-S
+# sample on Mem0's harness. Plain text: it goes into the chart and its alt text.
+SETUP = {
+    "alfworld": "Haiku through the OpenRouter API, not claude -p",
+    "longmemeval-s": "{n} questions, facts vs the whole history, GPT-5.6 Luna answering",
 }
 DAGGER = "dolphinbench"
 
@@ -188,6 +196,15 @@ def chart_note(d, slug):
     if slug == "longmemeval-s":
         return "at " + d["benchmarks"][slug]["extra_facts"]["answer_cost_ratio_display"]
     return ""   # its headline carries the disclosure (numbers.json `disclosure`)
+
+
+def setup(d, slug):
+    return SETUP[slug].format(n=d["benchmarks"][slug]["headline"]["n"]) if slug in SETUP else ""
+
+
+def named(d, slug, name):
+    """A benchmark's name, with the setup its headline ran in where the READMEs also show another."""
+    return f"{name} ({setup(d, slug)})" if setup(d, slug) else name
 
 
 def ordered(d):
@@ -218,7 +235,7 @@ def alt_text(d):
     for slug, _, name, _, _ in ordered(d):
         h = d["benchmarks"][slug]["headline"]
         held = comparison(d["benchmarks"][DAGGER], "haiku-files-r4session", "haiku-procedures-notes-round4")
-        parts.append(f"{name} {pct(h['baseline'])} to {pct(h['value'])} ({signed(h['diff'])}"
+        parts.append(f"{named(d, slug, name)} {pct(h['baseline'])} to {pct(h['value'])} ({signed(h['diff'])}"
                      + (", within noise" if noisy(h) else "")
                      + (f"; its search fixes were found on these test requests, and held out the gain is "
                         f"{signed(held['diff'])}" if slug == DAGGER else "")
@@ -233,13 +250,17 @@ def chart_block(d, src):
 def svg(d):
     rows = ordered(d)
     x = lambda v: f"{300 + float(v) * 4.3:.1f}"   # 0% at 300, 100% at 730
-    top, step = 84, 52
-    last = top + step * (len(rows) - 1)
+    top, step, extra = 84, 52, 14   # a row with a third line under its name takes `extra` more
+    third = lambda slug: chart_note(d, slug) or setup(d, slug)
+    ys = [top]
+    for slug, *_ in rows[:-1]:
+        ys.append(ys[-1] + step + (extra if third(slug) else 0))
+    last = ys[-1]
     grid_bottom = last + 32
     axis = grid_bottom + 20
     height = axis + 58
     desc = "; ".join(
-        f"{name}: {pct(h['baseline'])} baseline, {pct(h['value'])} with AmpUp Memory ({signed(h['diff'])} points"
+        f"{named(d, slug, name)}: {pct(h['baseline'])} baseline, {pct(h['value'])} with AmpUp Memory ({signed(h['diff'])} points"
         + (", within noise" if noisy(h) else "") + (f", {chart_note(d, slug)}" if chart_note(d, slug) else "") + ")"
         for slug, _, name, _, _ in rows for h in [d["benchmarks"][slug]["headline"]])
     o = [f'<svg xmlns="http://www.w3.org/2000/svg" width="860" height="{height}" viewBox="0 0 860 {height}" '
@@ -262,14 +283,13 @@ def svg(d):
     for p in (0, 25, 50, 75, 100):
         o.append(f'<line class="grid" x1="{x(p)}" x2="{x(p)}" y1="68" y2="{grid_bottom}" stroke-width="1"/>')
         o.append(f'<text class="mu v" x="{x(p)}" y="{axis}" text-anchor="middle">{p}%</text>')
-    for i, (slug, _, name, _, _) in enumerate(rows):
+    for y, (slug, _, name, _, _) in zip(ys, rows):
         h = d["benchmarks"][slug]["headline"]
-        y = top + step * i
         bx, ox = x(h["baseline"]), x(h["value"])
         o.append(f'<text class="t1 n" x="0" y="{y}">{escape(name)}</text><text class="t2" x="0" y="{y + 17}" '
-                 f'style="font-size:12px">{escape(CHART[slug])}</text>')
-        if chart_note(d, slug):
-            o.append(f'<text class="t2" x="0" y="{y + 31}" style="font-size:12px">{escape(chart_note(d, slug))}</text>')
+                 f'style="font-size:12px">{escape(CHART[slug].format(n=h["n"]))}</text>')
+        if third(slug):
+            o.append(f'<text class="t2" x="0" y="{y + 31}" style="font-size:12px">{escape(third(slug))}</text>')
         o.append(f'<line class="link" x1="{bx}" x2="{ox}" y1="{y + 2}" y2="{y + 2}" stroke-width="2" '
                  'stroke-linecap="round"/>')
         o.append(f'<circle class="base ring" cx="{bx}" cy="{y + 2}" r="5" stroke-width="2"/>')
@@ -429,8 +449,8 @@ def benchmark_blocks(d):
 
 
 COMPARE = [
-    # benchmark (link anchor, what it measures), the session, and (baseline arm, arm) for AmpUp Memory, Mem0 and
-    # OpenViking; None where that memory wasn't run on the benchmark
+    # benchmark (link anchor, what it measures), the session ({base}: the baseline's score), and (baseline arm, arm)
+    # for AmpUp Memory, Mem0 and OpenViking; None where that memory wasn't run on the benchmark
     ("orca-bench", "orca-bench", "ORCA-bench", "vs no memory",
      ("haiku-none", "haiku-ampup-notes"), ("haiku-none", "haiku-mem0-runs"),
      ("haiku-none", "haiku-openviking-learned")),
@@ -443,7 +463,7 @@ COMPARE = [
      ("haiku-none", "haiku-ampup-notes"), None, ("haiku-none", "haiku-openviking-learned")),
     ("tau2-banking", "tau2-bench-banking", "τ²-bench banking", "vs every policy as files",
      ("haiku-files", "haiku-ampup-nogoal-notes"), None, ("haiku-files", "haiku-openviking-learned")),
-    ("alfworld", "alfworld", "ALFWorld", "vs no memory, `claude -p` session",
+    ("alfworld", "alfworld", "ALFWorld", "through `claude -p`, vs no memory at {base}",
      ("claudep-none", "claudep-ampup"), ("claudep-none", "claudep-mem0-runs"),
      ("claudep-none", "claudep-openviking-learned")),
 ]
@@ -462,10 +482,18 @@ def compare_table(d):
     out = []
     for slug, anchor, name, versus, ours, mem0, ov in COMPARE:
         b = d["benchmarks"][slug]
+        versus = versus.format(base=pct(comparison(b, *ours)["baseline"]))
         out.append([f"[{name}](benchmarks/README.md#{anchor}), {versus}", cell(b, ours, True), cell(b, mem0),
                     cell(b, ov)])
+    # ALFWorld ran through two connections; the chart shows the other one, so say which is which.
+    b = d["benchmarks"]["alfworld"]
+    h, cp = b["headline"], comparison(b, "claudep-none", "claudep-ampup")
+    alfworld = (f"ALFWorld ran the same games two ways. Through the OpenRouter API, the chart's run, Haiku alone solves "
+                f"{pct(h['baseline'])} and with AmpUp Memory {pct(h['value'])}, {signed(h['diff'])}. Through "
+                f"`claude -p` on a Claude Code subscription, the run in this table and the one where OpenViking ran beside its baseline, Haiku alone "
+                f"already solves {pct(cp['baseline'])} and with AmpUp Memory {pct(cp['value'])}, {signed(cp['diff'])}.")
     return (table(["Benchmark", "AmpUp Memory", "Mem0 Platform", "OpenViking, learning from the same runs"], out)
-            + "\n\n\\* Within noise: the 95% interval includes zero.")
+            + "\n\n\\* Within noise: the 95% interval includes zero.\n\n" + alfworld)
 
 
 FILES = {

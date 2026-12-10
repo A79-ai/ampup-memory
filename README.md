@@ -16,7 +16,7 @@ before the next one.
 
 <!-- generated:begin chart -->
 <p align="center">
-  <img alt="Accuracy without and with AmpUp Memory on seven public benchmarks. DolphinBench 45.9% to 80.9% (+35.0; its search fixes were found on these test requests, and held out the gain is +25.4). ORCA-bench 6.3% to 35.2% (+28.9). CRMArena-Pro 57.6% to 76.7% (+19.1). ALFWorld 79.1% to 97.8% (+18.7). SWE-ContextBench 27.6% to 30.6% (+3.0). τ²-bench banking 27.8% to 30.9% (+3.1, within noise). LongMemEval-S 77.7% to 78.7% (+1.0, within noise, at about 1/20 of the whole history&#x27;s answering cost)." src="benchmarks/results.svg" width="860">
+  <img alt="Accuracy without and with AmpUp Memory on seven public benchmarks. DolphinBench 45.9% to 80.9% (+35.0; its search fixes were found on these test requests, and held out the gain is +25.4). ORCA-bench 6.3% to 35.2% (+28.9). CRMArena-Pro 57.6% to 76.7% (+19.1). ALFWorld (Haiku through the OpenRouter API, not claude -p) 79.1% to 97.8% (+18.7). SWE-ContextBench 27.6% to 30.6% (+3.0). τ²-bench banking 27.8% to 30.9% (+3.1, within noise). LongMemEval-S (399 questions, facts vs the whole history, GPT-5.6 Luna answering) 77.7% to 78.7% (+1.0, within noise, at about 1/20 of the whole history&#x27;s answering cost)." src="benchmarks/results.svg" width="860">
 </p>
 <!-- generated:end chart -->
 
@@ -26,8 +26,11 @@ before the next one.
   +19.1 [+14.5, +23.9].
 - **DolphinBench:** 45.9% to 80.9%, +35.0, with search fixes found by reading failures on the same test requests.
   Held out, the gain is +25.4 [+19.7, +31.1].
-- **Not a recall engine:** on LoCoMo and LongMemEval, which test finding a fact again, it scores below the full
-  conversation and below Mem0 ([why](benchmarks/README.md#memory-recall-locomo-and-longmemeval)).
+- **Not a recall engine:** on recall benchmarks, which test finding a fact again (LoCoMo and a 120-question
+  LongMemEval-S sample, on Mem0's harness with Claude Opus 5.5 answering), it scores below the full conversation and
+  below Mem0 ([why](benchmarks/README.md#memory-recall-locomo-and-longmemeval)). The chart's LongMemEval-S is another
+  setup: 399 questions with GPT-5.6 Luna answering, where facts extracted under one goal tie the whole history at
+  about 1/20 of its answering cost.
 
 Every result, with its method, intervals, per-task scores and the harness that ran it, is in
 [benchmarks](benchmarks/README.md).
@@ -197,15 +200,20 @@ didn't run beside their baseline are left out here and shown, marked, on the [be
 | [CRMArena-Pro](benchmarks/README.md#crmarena-pro), vs SQL only | **+19.1 [+14.5, +23.9]** | not beside its baseline | not beside its baseline |
 | [SWE-ContextBench](benchmarks/README.md#swe-contextbench), vs no memory | **+3.0 [+0.2, +5.8]** | not run | +1.6 [−1.2, +4.6] \* |
 | [τ²-bench banking](benchmarks/README.md#tau2-bench-banking), vs every policy as files | +3.1 [−3.4, +10.0] \* | not run | −6.2 [−12.4, 0.0] \* |
-| [ALFWorld](benchmarks/README.md#alfworld), vs no memory, `claude -p` session | **+6.0 [+2.2, +10.4]** | not beside its baseline | −9.0 [−17.5, −1.5] |
+| [ALFWorld](benchmarks/README.md#alfworld), through `claude -p`, vs no memory at 91.8% | **+6.0 [+2.2, +10.4]** | not beside its baseline | −9.0 [−17.5, −1.5] |
 
 \* Within noise: the 95% interval includes zero.
+
+ALFWorld ran the same games two ways. Through the OpenRouter API, the chart's run, Haiku alone solves 79.1% and with AmpUp Memory 97.8%, +18.7. Through `claude -p` on a Claude Code subscription, the run in this table and the one where OpenViking ran beside its baseline, Haiku alone already solves 91.8% and with AmpUp Memory 97.8%, +6.0.
 <!-- generated:end compare -->
 
-On recall benchmarks AmpUp Memory does not beat the full conversation or Mem0: LoCoMo 97.1% against Mem0's 97.5% and
-the full conversation's 97.8%, and a 120-question LongMemEval sample 89.2% against 95.8% and 96.7%, each arm in its own
-session. Those benchmarks ask whether a fact can be found again. AmpUp Memory is built to learn from outcomes, which
-they don't measure.
+On recall benchmarks, run on Mem0's own harness with Claude Opus 5.5 answering and judging, AmpUp Memory does not beat
+the full conversation or Mem0: LoCoMo 97.1% against Mem0's 97.5% and the full conversation's 97.8%, and a 120-question
+LongMemEval-S sample 89.2% against 95.8% and 96.7%, each arm in its own session. Those benchmarks ask whether a fact
+can be found again. AmpUp Memory is built to learn from outcomes, which they don't measure. That sample is a different
+setup from the chart's LongMemEval-S result: there, on 399 questions with GPT-5.6 Luna answering and GPT-4o judging,
+the whole history scores 77.7% and facts extracted under one goal 78.7%, within noise of each other, at about 1/20 of
+the whole history's answering cost.
 
 ## Docs
 
