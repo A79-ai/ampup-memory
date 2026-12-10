@@ -42,7 +42,7 @@ COLLECTION = 'alfworld-runs'
 ARM = 'mem0-runs'
 LIMIT = 3500   # the frozen manifest's memory_max_characters
 CUT = '[…] (cut to fit: get_advice returns the whole answer)\n'
-FROZEN = Path(os.environ.get('ALFWORLD_FROZEN_DIR', REPO / 'offline' / 'out' / 'results' / 'alfworld' / '2026-10-31-frozen')).resolve()   # offline/alfworld_artifact.py output
+FROZEN = Path(os.environ.get('ALFWORLD_FROZEN_DIR', REPO / 'offline' / 'out' / 'results' / 'alfworld' / '2026-10-31-frozen')).resolve()   # the frozen run's rows and traces
 POOL = M.POOL   # memories asked for per search, as the other mem0 arms (30); at most 3 attempts fit the budget
 
 
