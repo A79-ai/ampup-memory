@@ -277,10 +277,12 @@ pub(super) async fn send(client: &Client, input: &Value, harness: Harness) -> Re
         {
             continue;
         }
-        let entries: Vec<Value> = text
+        let mut entries: Vec<Value> = text
             .lines()
             .filter_map(|l| serde_json::from_str(l).ok())
             .collect();
+        // An answer the memory gave for the person is sent as the memory's, not theirs.
+        super::answer::mark_entries(&mut entries);
         let found = calls(&entries);
         if found.is_empty() {
             continue;

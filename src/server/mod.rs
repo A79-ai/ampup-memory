@@ -10121,9 +10121,9 @@ async fn handle(
                 args["keep"].as_bool() != Some(false),
                 crate::sessions::name_arg(&args),
                 usage_arg(&args),
+                (&args["answer"], state.fixed()),
             ))
-            .await
-            .map(|f| json!(f));
+            .await;
             logged(fired.as_ref().map_err(|_| ()), Some(id));
             return Ok(match fired {
                 Ok(f) => reply(StatusCode::OK, f),
@@ -20383,6 +20383,7 @@ async fn get_advice_step(
                 args["keep"].as_bool() != Some(false),
                 crate::sessions::name_arg(args),
                 usage_arg(args),
+                (&args["answer"], state.fixed()),
             ))
             .await
             .map(|f| serde_json::to_string_pretty(&f).unwrap_or_default())
@@ -20563,7 +20564,8 @@ async fn session_fire(
     keep: bool,
     name: Option<String>,
     usage: Option<crate::session_usage::Usage>,
-) -> Result<crate::sessions::Fired> {
+    (answer, one_caller): (&Value, bool),
+) -> Result<Value> {
     if !via.may_write() {
         return Err(crate::runs::Refused(reads_only_why(who, via, None)).into());
     }
@@ -20571,6 +20573,25 @@ async fn session_fire(
     let mut l = crate::sessions::active_in(store, session.scope(), who, id, read).await?;
     crate::phases::mark("session read");
     recorder_writes(via, &l)?;
+    // A question the agent asked its person: answered for them if the server can, and nothing kept
+    // (`crate::answer`). A recorder key's session isn't the person's to answer for.
+    if matches!(event.kind.as_str(), "ask" | "offer") {
+        if crate::sessions::recorded(&l) {
+            return Ok(json!({"op": "none", "text": "", "why": "recorded", "confidence": 0.0}));
+        }
+        let answered = Box::pin(crate::answer::respond(
+            session,
+            store,
+            who,
+            one_caller,
+            &event.kind,
+            answer,
+        ))
+        .await
+        .map_err(|e| crate::runs::Refused(format!("{e:#}")))?;
+        crate::phases::mark("answered");
+        return Ok(answered);
+    }
     // A stop that sends a part answers once it is kept ([`get_advice_tool`]).
     if event.kind == "stop" && part.is_none() {
         stop_checked();
@@ -20600,14 +20621,15 @@ async fn session_fire(
         }
     }
     if event.kind == "stop" {
-        return crate::sessions::stopped(&l).map(|f| crate::sessions::Fired { kept_to, ..f });
+        return crate::sessions::stopped(&l)
+            .map(|f| json!(crate::sessions::Fired { kept_to, ..f }));
     }
     let Some(router) = crate::extract::Extractor::route_from_env()? else {
         return Err(ToolError(NO_ROUTER.into()).into());
     };
     let fired = crate::sessions::fire(store, session.scope(), who, &router, l, event).await;
     crate::phases::mark("fired");
-    fired
+    fired.map(|f| json!(f))
 }
 
 /// What a session's model calls used so far (`usage`, shaped as `end_session`'s), sent by its hook client with the

@@ -4017,7 +4017,8 @@ pub async fn revisit(
 /// or a stop.
 #[derive(Clone, Debug, Default)]
 pub struct Event {
-    /// `pre_tool`, `post_tool` or `stop`.
+    /// `pre_tool`, `post_tool` or `stop`; or `ask` or `offer`, a question the agent asked its person, which the
+    /// server answers for them if it can (`crate::answer`, from `get_advice`'s `answer`).
     pub kind: String,
     pub tool: Option<String>,
     /// The tool's arguments as text (JSON), cut to [`EVENT_TEXT`].
@@ -4036,9 +4037,9 @@ impl Event {
             return Ok(None);
         }
         let kind = v["kind"].as_str().unwrap_or_default().trim();
-        if !matches!(kind, "pre_tool" | "post_tool" | "stop") {
+        if !matches!(kind, "pre_tool" | "post_tool" | "stop" | "ask" | "offer") {
             return Err(refuse(format!(
-                "event.kind is pre_tool, post_tool or stop, not {kind:?}"
+                "event.kind is pre_tool, post_tool, stop, ask or offer, not {kind:?}"
             )));
         }
         let as_text = |k: &str| -> Option<String> {
