@@ -11,7 +11,7 @@
 //! run (no `gcloud`, not signed in).
 //!
 //! The checks are one table, [`CHECKS`], and `--explain` prints it as the docs page (`docs/gcp/preflight.md`), so
-//! the guide and the code can't drift. What they look for comes from what the IAM templates (`deploy/iam/gcp`) and
+//! the guide and the code can't drift. What they look for comes from what the IAM templates (`tools/deploy/iam/gcp`) and
 //! the plan's apply (`provision.rs`) already declare: the APIs, the names, the permissions.
 
 use std::fmt;
@@ -28,14 +28,14 @@ use crate::provision::{Cmd, Runner};
 // The fixes that apply or enroll the install: `memstore init` too where it is built in (the `control-plane`
 // feature).
 const APPLY_AGAIN: &str = if cfg!(feature = "control-plane") {
-    "apply deploy/gcp/terraform again, or ampup-memory init --apply"
+    "apply tools/deploy/gcp/terraform again, or ampup-memory init --apply"
 } else {
-    "apply deploy/gcp/terraform again"
+    "apply tools/deploy/gcp/terraform again"
 };
 const APPLY: &str = if cfg!(feature = "control-plane") {
-    "ampup-memory init --apply <session>, or terraform apply in deploy/gcp/terraform"
+    "ampup-memory init --apply <session>, or terraform apply in tools/deploy/gcp/terraform"
 } else {
-    "terraform apply in deploy/gcp/terraform"
+    "terraform apply in tools/deploy/gcp/terraform"
 };
 const ENROLL: &str = if cfg!(feature = "control-plane") {
     "the install enrolled: `ampup-memory init`, or `ampup-memory deployment enroll`; or --credential <file>"
@@ -94,7 +94,7 @@ impl Target {
         self.name.replace('-', "_")
     }
 
-    /// The APIs the templates enable (`deploy/iam/gcp/*/main.tf`, `google_project_service.apis`) plus the ones
+    /// The APIs the templates enable (`tools/deploy/iam/gcp/*/main.tf`, `google_project_service.apis`) plus the ones
     /// the plan's apply checks (`provision::apis`).
     fn apis(&self) -> Vec<&'static str> {
         let mut v = vec![
@@ -305,7 +305,7 @@ const CONSTRAINTS: &[(&str, &str)] = &[
     ),
 ];
 
-/// What applying `deploy/iam/gcp/{byoc,byovpc}` needs on the project.
+/// What applying `tools/deploy/iam/gcp/{byoc,byovpc}` needs on the project.
 const TEMPLATE_PERMISSIONS: &[&str] = &[
     "resourcemanager.projects.setIamPolicy",
     "serviceusage.services.enable",
@@ -1156,7 +1156,7 @@ pub async fn run(t: &Target, runner: &mut dyn Runner, quiet: bool) -> Result<Rep
                         missing.join(", ")
                     ),
                 )
-                .required("whoever applies deploy/iam/gcp has them all: Owner, or Editor plus Project IAM Admin, Role Administrator and Service Account Admin")
+                .required("whoever applies tools/deploy/iam/gcp has them all: Owner, or Editor plus Project IAM Admin, Role Administrator and Service Account Admin")
                 .fix(format!(
                     "gcloud projects add-iam-policy-binding {} --member user:<who applies> --role roles/owner",
                     t.project

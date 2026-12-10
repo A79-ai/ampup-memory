@@ -19,7 +19,7 @@ Skipped, as PyPI never takes a version twice and keeps every file it took:
   older one without saying so).
 
 And it fails, uploading nothing, where a server wheel's launcher holds a sha256 (ampup_memory_cli/release.json, from
-packaging/pypi/wheel.py) that isn't the one the GitHub release publishes for its archive: that wheel would refuse to
+tools/packaging/pypi/wheel.py) that isn't the one the GitHub release publishes for its archive: that wheel would refuse to
 install the server, and PyPI would keep it. A wheel already on PyPI isn't checked again (the upload skips it).
 
 The same version as PyPI's newest isn't skipped: a run again uploads what the first didn't (the upload skips files

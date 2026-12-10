@@ -1,6 +1,6 @@
 //! Applying a deployment plan in the customer's own cloud (`init` below: the apply step of a managed onboarding,
 //! whose wizard is the hosted control plane's and whose CLI command, `memstore init`, is built only with the
-//! `control-plane` feature; self-hosters use `deploy/gcp/terraform`, which this mirrors). [`Cmd`], [`Runner`] and
+//! `control-plane` feature; self-hosters use `tools/deploy/gcp/terraform`, which this mirrors). [`Cmd`], [`Runner`] and
 //! [`Shell`] are also what `memstore preflight` runs its read-only checks through.
 //!
 //! Each row of the plan is a resource: check whether it exists, adopt it once
@@ -8,11 +8,11 @@
 //! person running `init`, with their own auth, and each command is printed before it runs, so they see exactly
 //! what is done in their project. A [`Runner`] runs the commands: [`Shell`] for real, a fake in tests.
 //!
-//! The GCP rows mirror `deploy/gcp/terraform` (the production module): the same names, flags, environment and
+//! The GCP rows mirror `tools/deploy/gcp/terraform` (the production module): the same names, flags, environment and
 //! grants, less what the plan doesn't list (the inbox, `remember`/`ask` and scheduled ingest).
 //!
 //! The bucket and the BigQuery dataset may be the customer's own ([`Existing`], `--existing-bucket` and
-//! `--existing-dataset`), as the IAM templates in `deploy/iam` make them: then `init` only checks that each exists, is
+//! `--existing-dataset`), as the IAM templates in `tools/deploy/iam` make them: then `init` only checks that each exists, is
 //! readable and is as memstore needs it, and never creates, changes or grants on it; the customer's side does that.
 //!
 //! With `--iam-template <name>` the whole install runs on that template's vendor role: the template enabled the APIs,
@@ -177,12 +177,12 @@ pub const MARKER: &str = "Created by memstore init; replaced on each apply.";
 
 /// The dataset `init` creates when the customer brings none (the IAM templates' `<name>_api`, name `memstore`).
 pub const DATASET: &str = "memstore_api";
-/// The template's custom roles (`deploy/iam/gcp/modules/runtime`) that `init --iam-template` checks the engine holds
+/// The template's custom roles (`tools/deploy/iam/gcp/modules/runtime`) that `init --iam-template` checks the engine holds
 /// on the project, besides `roles/bigquery.jobUser`; each is `<name with _>_<suffix>`.
 const TEMPLATE_ENGINE_ROLES: [&str; 3] = ["engine_catalog", "model_predict", "bq_connection_use"];
 /// The group every caller is in (the Terraform module's `audience` default).
 const AUDIENCE: &str = "everyone";
-/// The engine's project roles (`deploy/gcp/terraform`, `google_project_iam_member.engine`).
+/// The engine's project roles (`tools/deploy/gcp/terraform`, `google_project_iam_member.engine`).
 const ENGINE_ROLES: [&str; 3] = [
     "roles/biglake.editor",
     "roles/bigquery.jobUser",
@@ -225,7 +225,7 @@ const FUNCTIONS: [(&str, &str, &str, &str, Option<u32>); 3] = [
 pub struct Existing {
     pub bucket: Option<String>,
     pub dataset: Option<String>,
-    /// The `name` of the `deploy/iam/gcp` template applied in the project: run on its vendor role alone.
+    /// The `name` of the `tools/deploy/iam/gcp` template applied in the project: run on its vendor role alone.
     pub iam_template: Option<String>,
 }
 
@@ -323,7 +323,7 @@ impl Gcp {
             unconfirmed.push(("--iam-template", t.clone()));
         }
         if let Some(t) = &template {
-            // As deploy/iam/gcp validates its `name`.
+            // As tools/deploy/iam/gcp validates its `name`.
             anyhow::ensure!(
                 (3..=21).contains(&t.len())
                     && t.as_bytes()[0].is_ascii_lowercase()
@@ -413,7 +413,7 @@ impl Gcp {
     /// `vars` added; then `retry`.
     fn template_fix(&self, vars: &str, retry: &str) -> String {
         format!(
-            "terraform -chdir=deploy/iam/gcp/byoc apply -var project={} -var region={} -var name={} -var cloud_run=true \
+            "terraform -chdir=tools/deploy/iam/gcp/byoc apply -var project={} -var region={} -var name={} -var cloud_run=true \
              -var scheduled_ingest=false{vars}   # (or byovpc; with the -var flags it was applied with) by the project's \
              owner: the vendor role can't enable APIs, create accounts or grant; then {retry}",
             self.project, self.region, self.name
@@ -1188,7 +1188,7 @@ impl<'a> Apply<'a> {
         Err(Failed {
             reason: format!("{what} can't be read as {member}: {}", gist(&out.stderr)),
             fix: format!(
-                "{}   # by its owner (the IAM templates in deploy/iam grant the vendor account this); then {}",
+                "{}   # by its owner (the IAM templates in tools/deploy/iam grant the vendor account this); then {}",
                 grant(&member),
                 self.retry
             ),
@@ -1279,7 +1279,7 @@ impl<'a> Apply<'a> {
                     self.gcp.project
                 ),
                 fix: format!(
-                    "{cmd}   # by the project's owner (or apply deploy/iam/gcp/byoc or byovpc with -var cloud_run=true); then {}",
+                    "{cmd}   # by the project's owner (or apply tools/deploy/iam/gcp/byoc or byovpc with -var cloud_run=true); then {}",
                     self.retry
                 ),
             });
@@ -1350,7 +1350,7 @@ impl<'a> Apply<'a> {
                         g.project
                     ),
                     fix: format!(
-                        "{}   # by the project's owner, or apply deploy/iam/gcp/byoc (or byovpc) with -var bucket={}; then {}",
+                        "{}   # by the project's owner, or apply tools/deploy/iam/gcp/byoc (or byovpc) with -var bucket={}; then {}",
                         g.bucket_create(),
                         g.bucket,
                         self.retry
@@ -1701,7 +1701,7 @@ impl<'a> Apply<'a> {
                         "{what} doesn't exist; init doesn't create a dataset it was told is yours"
                     ),
                     fix: format!(
-                        "{}   # by the project's owner, or apply deploy/iam/gcp/byoc (or byovpc) with -var cloud_run=true; then {}",
+                        "{}   # by the project's owner, or apply tools/deploy/iam/gcp/byoc (or byovpc) with -var cloud_run=true; then {}",
                         g.dataset_create(),
                         self.retry
                     ),

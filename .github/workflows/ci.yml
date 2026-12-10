@@ -96,9 +96,9 @@ jobs:
         if: always()
         run: df -h / | tail -1
 
-  # licenses/THIRD-PARTY-NOTICES.txt (in every release archive) must be what .github/scripts/third-party-notices.sh
+  # tools/packaging/licenses/THIRD-PARTY-NOTICES.txt (in every release archive) must be what .github/scripts/third-party-notices.sh
   # makes of this Cargo.lock: a dependency added, removed or bumped without regenerating it fails here, as does a
-  # dependency under a license licenses/about.toml doesn't accept. No build: only cargo metadata and the crate sources.
+  # dependency under a license tools/packaging/licenses/about.toml doesn't accept. No build: only cargo metadata and the crate sources.
   notices:
     name: Third-party notices
     needs: changes
@@ -123,9 +123,9 @@ jobs:
       - name: THIRD-PARTY-NOTICES.txt is current
         run: |
           .github/scripts/third-party-notices.sh "$RUNNER_TEMP/THIRD-PARTY-NOTICES.txt"
-          cmp -s licenses/THIRD-PARTY-NOTICES.txt "$RUNNER_TEMP/THIRD-PARTY-NOTICES.txt" || {
-            diff -u licenses/THIRD-PARTY-NOTICES.txt "$RUNNER_TEMP/THIRD-PARTY-NOTICES.txt" | head -60
-            echo "::error file=licenses/THIRD-PARTY-NOTICES.txt::stale: run .github/scripts/third-party-notices.sh licenses/THIRD-PARTY-NOTICES.txt and commit it"
+          cmp -s tools/packaging/licenses/THIRD-PARTY-NOTICES.txt "$RUNNER_TEMP/THIRD-PARTY-NOTICES.txt" || {
+            diff -u tools/packaging/licenses/THIRD-PARTY-NOTICES.txt "$RUNNER_TEMP/THIRD-PARTY-NOTICES.txt" | head -60
+            echo "::error file=tools/packaging/licenses/THIRD-PARTY-NOTICES.txt::stale: run .github/scripts/third-party-notices.sh tools/packaging/licenses/THIRD-PARTY-NOTICES.txt and commit it"
             exit 1
           }
 
@@ -167,8 +167,8 @@ jobs:
       # Pure local fixtures and fake servers: the search benchmark's failure gates, without latency measurements or
       # a live organization. Skipped where the benchmark isn't in the tree.
       - name: Search benchmark regression tests
-        if: hashFiles('dev/test_search_cpu_bench.py') != ''
-        run: python3 -m unittest discover -s dev -p test_search_cpu_bench.py
+        if: hashFiles('tools/dev/test_search_cpu_bench.py') != ''
+        run: python3 -m unittest discover -s tools/dev -p test_search_cpu_bench.py
       - uses: ./.github/actions/rust
         with:
           target: test
@@ -201,7 +201,7 @@ jobs:
         if: always()
         run: df -h / | tail -1
 
-  # The BYOC / BYOVPC IAM templates (deploy/iam) and the GCP module (deploy/gcp/terraform): format, validate, the
+  # The BYOC / BYOVPC IAM templates (tools/deploy/iam) and the GCP module (tools/deploy/gcp/terraform): format, validate, the
   # offline plan tests that check what the vendor's role may and may not do, and every AWS action against AWS's
   # published service reference. No cloud credentials: nothing is planned against a real account. Whichever of those
   # modules isn't in the tree is left out, and with none of them the job passes with nothing to check.
@@ -219,7 +219,7 @@ jobs:
         id: modules
         run: |
           found=()
-          for m in deploy/iam/*/modules/*/ deploy/iam/*/byoc deploy/iam/*/byovpc deploy/gcp/terraform; do
+          for m in tools/deploy/iam/*/modules/*/ tools/deploy/iam/*/byoc tools/deploy/iam/*/byovpc tools/deploy/gcp/terraform; do
             [ -d "$m" ] && found+=("${m%/}")
           done
           echo "list=${found[*]}" >> "$GITHUB_OUTPUT"
@@ -236,7 +236,7 @@ jobs:
           TF_MODULES: ${{ steps.modules.outputs.list }}
         run: |
           read -ra modules <<< "$TF_MODULES"
-          for d in deploy/iam deploy/gcp/terraform; do [ ! -d "$d" ] || terraform fmt -check -recursive "$d"; done
+          for d in tools/deploy/iam tools/deploy/gcp/terraform; do [ ! -d "$d" ] || terraform fmt -check -recursive "$d"; done
           check() {
             terraform -chdir="$1" init -backend=false -input=false && terraform -chdir="$1" validate \
               && { [ ! -d "$1/tests" ] || terraform -chdir="$1" test; }
@@ -255,8 +255,8 @@ jobs:
           done
           $ok
       - name: AWS actions exist in AWS's service reference
-        if: hashFiles('deploy/iam/check_permissions.py') != ''
-        run: python3 deploy/iam/check_permissions.py
+        if: hashFiles('tools/deploy/iam/check_permissions.py') != ''
+        run: python3 tools/deploy/iam/check_permissions.py
 
   # Every benchmark figure the READMEs print comes from benchmarks/numbers.json: the tables, the chart and its alt
   # text are what benchmarks/tools/render.py makes of it, and check_numbers.py fails on a percentage, difference,

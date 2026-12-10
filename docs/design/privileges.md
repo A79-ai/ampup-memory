@@ -2,12 +2,12 @@
 
 Every permission AmpUp Memory holds in a customer's GCP project or AWS account, who holds it, on what, why, and
 what stops working if the customer takes it away. The Terraform that grants them is in
-[`deploy/iam`](../../deploy/iam): one module per cloud and variant.
+[`tools/deploy/iam`](../../tools/deploy/iam): one module per cloud and variant.
 
 | | The vendor creates | The customer brings | Module |
 |---|---|---|---|
-| **BYOC** | the VPC, the cluster (GKE or EKS) and the workloads | the project or account | `deploy/iam/gcp/byoc`, `deploy/iam/aws/byoc` |
-| **BYOVPC** | the cluster and the workloads, inside the customer's network | the VPC and subnets (GCP: one subnet, optionally in a Shared VPC host project) | `deploy/iam/gcp/byovpc`, `deploy/iam/aws/byovpc` |
+| **BYOC** | the VPC, the cluster (GKE or EKS) and the workloads | the project or account | `tools/deploy/iam/gcp/byoc`, `tools/deploy/iam/aws/byoc` |
+| **BYOVPC** | the cluster and the workloads, inside the customer's network | the VPC and subnets (GCP: one subnet, optionally in a Shared VPC host project) | `tools/deploy/iam/gcp/byovpc`, `tools/deploy/iam/aws/byovpc` |
 
 In both variants the customer applies the module, and the module creates every identity, every grant and the
 data stores. The vendor's role never holds an IAM-admin permission, so it can't widen its own access or anyone
@@ -47,19 +47,19 @@ module creates them, and the install **adopts** them by name:
 
 | Variant | Bucket | BigQuery dataset | Who creates them |
 |---|---|---|---|
-| `deploy/iam/gcp/byoc`, `byovpc` | `var.bucket` | `<name>_api` (`memstore_api` by default), only with `cloud_run = true` | the customer, applying the template |
-| `deploy/gcp/terraform` with `existing_bucket`, `existing_dataset` | adopted (`data` sources) | adopted | nobody: the module checks and uses them |
+| `tools/deploy/iam/gcp/byoc`, `byovpc` | `var.bucket` | `<name>_api` (`memstore_api` by default), only with `cloud_run = true` | the customer, applying the template |
+| `tools/deploy/gcp/terraform` with `existing_bucket`, `existing_dataset` | adopted (`data` sources) | adopted | nobody: the module checks and uses them |
 | the same, with the template's accounts too (`existing_engine_sa`, `existing_ingest_sa`) | adopted | adopted | nobody, and the whole install runs on the vendor role: see [Installing as the vendor role alone](#installing-as-the-vendor-role-alone) |
-| `deploy/gcp/terraform` without them (`bucket`) | created | created | whoever runs it (a project owner, not the vendor role) |
+| `tools/deploy/gcp/terraform` without them (`bucket`) | created | created | whoever runs it (a project owner, not the vendor role) |
 
 The template's `terraform_vars` output is those inputs, ready to pass:
 
 ```sh
-terraform -chdir=deploy/iam/gcp/byoc output -raw terraform_vars
+terraform -chdir=tools/deploy/iam/gcp/byoc output -raw terraform_vars
 #   -var project=acme-memstore -var region=us-central1 -var name=ampup-memory -var existing_bucket=acme-memstore-memory
 #   -var existing_dataset=memstore_api -var existing_engine_sa=memstore-engine@acme-memstore.iam.gserviceaccount.com
 #   -var existing_ingest_sa=memstore-ingest@acme-memstore.iam.gserviceaccount.com
-terraform -chdir=deploy/gcp/terraform apply -var image=<engine image> $(terraform -chdir=deploy/iam/gcp/byoc output -raw terraform_vars)
+terraform -chdir=tools/deploy/gcp/terraform apply -var image=<engine image> $(terraform -chdir=tools/deploy/iam/gcp/byoc output -raw terraform_vars)
 ```
 
 (Without `cloud_run = true` the template makes no dataset and its outputs are the bucket alone. Its `init_flags`
@@ -68,12 +68,12 @@ repo.)
 
 Routines the hosted onboarding wizard creates carry its marker as their description
 (`Created by ampup-memory init; replaced on each apply.`); in an adopted dataset it replaces only routines carrying
-it, and stops rather than replace a `search`, `episode` or `_whoami` without it. `deploy/gcp/terraform` manages
+it, and stops rather than replace a `search`, `episode` or `_whoami` without it. `tools/deploy/gcp/terraform` manages
 only the routines in its own state. The BigQuery connection is created by the install and named after `name`.
 
 Adopting checks and never changes. The bucket must exist, be readable as whoever runs the module, and have uniform
 bucket-level access with public access prevented; the dataset must exist, be readable, and be in `var.region` (the
-remote functions call the connection there). Otherwise `deploy/gcp/terraform` refuses at plan (its `data` sources
+remote functions call the connection there). Otherwise `tools/deploy/gcp/terraform` refuses at plan (its `data` sources
 fail to read, or their postconditions fail with the command that fixes it, for the resource's owner to run:
 `gcloud storage buckets update …` when public, `bq mk --dataset …` when in another region). An account that can't
 read them needs a read grant (`roles/storage.bucketViewer` on the bucket, `roles/bigquery.metadataViewer` on the
@@ -87,7 +87,7 @@ template's `name` (its `terraform_vars` does).
 
 ## Installing as the vendor role alone
 
-With the template applied with `cloud_run = true`, `deploy/gcp/terraform` with `existing_engine_sa` and
+With the template applied with `cloud_run = true`, `tools/deploy/gcp/terraform` with `existing_engine_sa` and
 `existing_ingest_sa` (in the template's `terraform_vars`) runs on `<name>-vendor@` and needs no project owner. The
 template has already done what needs one, so the module doesn't redo it:
 
@@ -103,7 +103,7 @@ The module runs scheduled ingest, so the template is applied with `scheduled_ing
 module refuses `existing_engine_sa` without `existing_ingest_sa`). In order:
 
 1. The customer applies the template, then gives the vendor `vendor_service_account` and `terraform_vars`.
-2. The vendor runs `terraform apply` in `deploy/gcp/terraform` as `<name>-vendor@`. It creates the catalog, the
+2. The vendor runs `terraform apply` in `tools/deploy/gcp/terraform` as `<name>-vendor@`. It creates the catalog, the
    service, the jobs, the connection, the routines, the inbox, the scheduler and `_bin/ingest.sh`; the
    `template_grants` check warns that the engine refuses callers until step 3.
 3. The customer applies the template again with `after_vendor_deploys` added (`-var cloud_run_deployed=true
@@ -135,7 +135,7 @@ Two more levers, for the cluster:
   `aws eks delete-access-entry --cluster-name <name> --principal-arn <vendor role ARN>`. On GKE the vendor's
   Kubernetes access comes only from the IAM permissions above, so the apply removes it.
 - **Upgrades.** The deployment agent runs inside the customer's cluster and keeps applying what the control plane
-  signs (within the [ValidatingAdmissionPolicy](../../deploy/agent/README.md#what-the-agent-may-change)). To stop
+  signs (within the [ValidatingAdmissionPolicy](../../tools/deploy/agent/README.md#what-the-agent-may-change)). To stop
   upgrades and actions as well: `kubectl -n memstore scale deployment/memstore-agent --replicas=0`. The engine
   keeps serving. Its telemetry keeps flowing out until the deployment credential is revoked in the control
   plane or the Secret is removed.
@@ -162,7 +162,7 @@ Impersonated by `var.vendor_principal` (`roles/iam.serviceAccountTokenCreator` o
 | `container.clusters.list` | project | Terraform and `gcloud` list clusters (read-only). Create, update, delete and credentials are in `<name>_vendor_cluster`, below | Plans that list clusters fail |
 | `container.operations.get`, `.list` | project | Wait for cluster operations | Cluster changes time out unconfirmed |
 | `container.namespaces.create`, `.get` | every namespace (GKE IAM has no per-namespace scope) | The `ampup-memory` namespace | First install fails |
-| `container.serviceAccounts.create`, `.delete`, `.get`, `.update` | every namespace | The engine's and the agent's Kubernetes service accounts (`deploy/agent/k8s/agent.yaml`) | Install fails |
+| `container.serviceAccounts.create`, `.delete`, `.get`, `.update` | every namespace | The engine's and the agent's Kubernetes service accounts (`tools/deploy/agent/k8s/agent.yaml`) | Install fails |
 | `container.roles.create`, `.delete`, `.get`, `.update`, `.bind`, `.escalate` | every namespace | The agent's Role (get/patch on the engine's Deployment only). Kubernetes refuses to create a Role granting rights the creator lacks unless it holds `escalate`; `bind` lets it bind that Role. `.escalate` is a TESTING-stage permission in custom roles | Agent can't be installed |
 | `container.roleBindings.create`, `.delete`, `.get`, `.update` | every namespace | Bind the agent's Role to its service account | Agent can't act |
 | `container.configMaps.create`, `.delete`, `.get`, `.update` | every namespace | Engine configuration; the agent's cosign public key | Install fails |
@@ -178,12 +178,12 @@ With `cloud_run = true` it also holds:
 | Permissions | Scope | Why | If revoked |
 |---|---|---|---|
 | `run.operations.get` | project | Wait for Cloud Run deploys | Deploys unconfirmed |
-| `cloudscheduler.jobs.create`, `.delete`, `.enable`, `.get`, `.pause`, `.update` (only with `scheduled_ingest`, the default) | project | The scheduled-ingest trigger (`deploy/gcp/terraform`) | No scheduled ingest changes |
+| `cloudscheduler.jobs.create`, `.delete`, `.enable`, `.get`, `.pause`, `.update` (only with `scheduled_ingest`, the default) | project | The scheduled-ingest trigger (`tools/deploy/gcp/terraform`) | No scheduled ingest changes |
 | `bigquery.connections.create`, `.delete`, `.get`, `.update` | project | The CLOUD_RESOURCE connection the remote functions call through | No BigQuery surface |
 | `bigquery.connections.delegate` | project | Required to create a remote function on the connection | Remote functions can't be created |
-| `bigquery.jobs.create` | project | Run the DDL that creates the routines and the inbox (`deploy/gcp/sql`) | SQL surface can't be (re)created |
+| `bigquery.jobs.create` | project | Run the DDL that creates the routines and the inbox (`tools/deploy/gcp/sql`) | SQL surface can't be (re)created |
 | `biglake.catalogs.create`, `.get` | project | The BigLake Iceberg catalog over the memory bucket. No catalog update or delete | No catalog: the engine can't start on a new install |
-| `serviceusage.services.list` | project | Read which APIs are enabled, so the hosted onboarding wizard (not part of this repo) checks the template enabled them rather than enabling any (no `serviceusage.services.enable`). `deploy/gcp/terraform` doesn't read it | the hosted wizard stops at its first row |
+| `serviceusage.services.list` | project | Read which APIs are enabled, so the hosted onboarding wizard (not part of this repo) checks the template enabled them rather than enabling any (no `serviceusage.services.enable`). `tools/deploy/gcp/terraform` doesn't read it | the hosted wizard stops at its first row |
 | `resourcemanager.projects.getIamPolicy` | project | Read the project's IAM policy, so the hosted onboarding wizard (not part of this repo) checks the template's grants to the engine and the connection's account rather than making them. Read-only: the vendor still can't change a policy | the hosted wizard stops at the service account |
 
 **`<name>_vendor_cluster`** (GKE), project, condition:
@@ -203,7 +203,7 @@ the project. That is one reason the project must be AmpUp Memory's own. (The ear
 |---|---|---|
 | `run.services.create`, `.delete`, `.get`, `.update` | The engine service | No installs or upgrades on Cloud Run |
 | `run.jobs.create`, `.delete`, `.get`, `.update` | The load and ingest jobs. No `run`, `runWithOverrides` or `setIamPolicy`: the vendor can't execute a job or open a service to callers | Jobs can't be changed |
-| `run.services.getIamPolicy` | Read the engine service's policy: it must not be public, and the template's grants on it must be there (`deploy/gcp/terraform`'s `template_grants` check, and the hosted onboarding wizard). Read-only | the `template_grants` check can't confirm the grants (the hosted wizard stops at the Cloud Run service) |
+| `run.services.getIamPolicy` | Read the engine service's policy: it must not be public, and the template's grants on it must be there (`tools/deploy/gcp/terraform`'s `template_grants` check, and the hosted onboarding wizard). Read-only | the `template_grants` check can't confirm the grants (the hosted wizard stops at the Cloud Run service) |
 
 **`<name>_vendor_secrets`**, project, condition: the resource is a secret or a secret version, and its name starts
 with `projects/<project number>/secrets/<secret_prefix>`.
@@ -263,7 +263,7 @@ grants Google's service agents what Shared VPC requires: `roles/compute.networkU
 | `<name>_engine_objects`: `storage.objects.create`, `.delete`, `.get`, `.list` | the memory bucket | Iceberg data and metadata, episode bodies, the Lance search index under `_index/` | The engine can't read or write memory |
 | `<name>_engine_catalog`: `biglake.catalogs.get`; `biglake.namespaces.create`, `.delete`, `.get`, `.list`, `.update`; `biglake.tables.create`, `.delete`, `.get`, `.list`, `.lock`, `.update` | project (BigLake has no documented name conditions) | The Iceberg REST catalog (`src/platform.rs`, `gcp_props`): commit snapshots, create scopes' namespaces and tables, drop them on `workspace delete`. `roles/biglake.editor` minus catalog create/update/delete and IAM reads | No commits, no reads of table metadata |
 | `<name>_model_predict`: `aiplatform.endpoints.predict` | project (publisher models have no per-model IAM) | `ask` answers through Gemini `generateContent`; extraction with `AMPUP_MEMORY_EXTRACT=vertex` | No Gemini answers or extraction |
-| `roles/secretmanager.secretAccessor` | condition: secret id starts with `<secret_prefix>` | Model API keys (`ANTHROPIC_API_KEY`) and the deployment credential, mounted from Secret Manager (`deploy/gcp/trial`) | Engine can't start with those secrets |
+| `roles/secretmanager.secretAccessor` | condition: secret id starts with `<secret_prefix>` | Model API keys (`ANTHROPIC_API_KEY`) and the deployment credential, mounted from Secret Manager (`tools/deploy/gcp/trial`) | Engine can't start with those secrets |
 | Workload Identity: `roles/iam.workloadIdentityUser` for `<project>.svc.id.goog[memstore/memstore]` | this account; matches that namespace and service account in **every** GKE cluster of the project (see below) | The engine's pods act as this account on GKE (set with `gke_workload_identity_ready = true` once the cluster exists) | Engine pods have no Google identity |
 
 With `cloud_run = true` also:
@@ -282,11 +282,11 @@ rights, never more).
 
 ### Ingest `<name>-ingest@` (Cloud Run with `scheduled_ingest`, the default)
 
-Set `scheduled_ingest = false` (for an install that runs no scheduled ingest; `deploy/gcp/terraform` always runs it) and none of this exists.
+Set `scheduled_ingest = false` (for an install that runs no scheduled ingest; `tools/deploy/gcp/terraform` always runs it) and none of this exists.
 
 | Permissions | Scope | Why | If revoked |
 |---|---|---|---|
-| `<name>_engine_objects` | the memory bucket | Stage a batch under `_corpora/` and remove it after the load (`deploy/gcp/ingest.sh`) | No scheduled ingest |
+| `<name>_engine_objects` | the memory bucket | Stage a batch under `_corpora/` and remove it after the load (`tools/deploy/gcp/ingest.sh`) | No scheduled ingest |
 | `roles/bigquery.jobUser` | project | The extraction queries | Same |
 | `roles/bigquery.dataEditor` | the `<name>_api` dataset | Read and mark the inbox | Same |
 | `<name>_bq_connection_use` | project | `AI.GENERATE` through the connection | Same |
@@ -333,7 +333,7 @@ namespace or a cluster). So the modules don't try to narrow the binding. Instead
 
 **No role in the customer's project.** The agent only calls out (`GET /v1/desired`, `/v1/actions` on the control
 plane) and reads image signatures. Its Kubernetes rights are its own Role: `get` and `patch` on the engine's one
-Deployment, further limited by the ValidatingAdmissionPolicy in [`deploy/agent/k8s/agent.yaml`](../../deploy/agent/k8s/agent.yaml).
+Deployment, further limited by the ValidatingAdmissionPolicy in [`tools/deploy/agent/k8s/agent.yaml`](../../tools/deploy/agent/k8s/agent.yaml).
 That policy is cluster-scoped and GKE IAM has no permission for admission policies, so a cluster admin of the
 customer applies it, and the vendor's identity can't change or remove it.
 
@@ -349,7 +349,7 @@ Workload Identity binds it to `memstore/memstore-agent` (with `gke_workload_iden
 
 The engine image and its cosign signatures are in the vendor's Artifact Registry. The vendor grants
 `roles/artifactregistry.reader` on those repositories to the customer's `agent_service_account` (to read
-signatures, `deploy/agent/README.md`) and `nodes_service_account` (to pull the image). Nothing in the customer's
+signatures, `tools/deploy/agent/README.md`) and `nodes_service_account` (to pull the image). Nothing in the customer's
 project is needed for this.
 
 ## AWS
@@ -465,7 +465,7 @@ No action is a wildcard. `Resource "*"` is used only for:
   `ecr:GetAuthorizationToken` (no resource type);
 - the bucket policy's `Deny` of `s3:*` without TLS, which only takes rights away.
 
-The offline tests in `deploy/iam/*/*/tests` fail if a vendor policy gains a wildcard action, a `Resource "*"` on
+The offline tests in `tools/deploy/iam/*/*/tests` fail if a vendor policy gains a wildcard action, a `Resource "*"` on
 any other action, a data-access or IAM-admin action, or untagged `ec2:CreateTags`; on GCP, if a vendor role gains
 `setIamPolicy`, object access outside `_bin/`, a secret read, table data, or (BYOVPC) a network permission; if any
 condition has a negated (fail-open) clause; if the vendor gains a `serviceusage` permission other than listing; if a Cloud Run grant is made anywhere but the engine service and the
@@ -476,7 +476,7 @@ two jobs; if cluster lifecycle permissions leave the cluster-name condition; or 
 
 The modules pass `terraform validate` and offline plan tests, and every AWS action and GCP permission name was
 checked against AWS's service reference and `gcloud iam list-testable-permissions`
-(`deploy/iam/check_permissions.py`). None of it has been applied: an install in a scratch project and a scratch
+(`tools/deploy/iam/check_permissions.py`). None of it has been applied: an install in a scratch project and a scratch
 account, driven by the vendor role, is what will show any permission that is missing. The likeliest gaps:
 
 - **Fail-closed conditions on creates.** GKE, Secret Manager and Compute Engine support resource attributes, but
@@ -498,7 +498,7 @@ account, driven by the vendor role, is what will show any permission that is mis
   `ecr:GetAuthorizationToken` token taken with its pod's role) has run against stand-ins for ECR, not ECR itself.
 - **Not covered:** a load balancer in front of the engine (GCP Ingress, an AWS ALB) and ECS
   instead of EKS.
-- **`deploy/gcp/terraform` as the vendor role** ([above](#installing-as-the-vendor-role-alone))
+- **`tools/deploy/gcp/terraform` as the vendor role** ([above](#installing-as-the-vendor-role-alone))
   is tested with offline plans (`terraform test`); not yet run in a project. In particular: whether creating a new
   Cloud Run service reads or sets its IAM policy anyway; whether creating the BigQuery connection needs more than
   `bigquery.connections.create`. (The engine, started before the template's second apply, refuses

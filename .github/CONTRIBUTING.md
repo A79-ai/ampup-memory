@@ -93,11 +93,11 @@ Two crates and the root:
 - `crates/memstore-client` is what runs on a person's machine: the sign-in and contexts, and the coding agents'
   hooks and MCP bridge.
 
-Around them: `schemas/` holds the built-in scope schemas (compiled into the binary); `dev/` is the local stack
-(Apache Polaris over SeaweedFS: `docker compose -f dev/docker-compose.yml up -d`, then `source dev/env.sh`,
-or `tilt up -f deploy/Tiltfile` for the stack, a load and `ampup-memory serve` in one loop), its verification
-scripts and benchmarks; `packaging/pypi/` builds the `ampup-memory-cli` wheel the release publishes to PyPI;
-`deploy/` holds the self-hosting material (container images, GCP, IAM templates, the Snowflake Native App).
+Around them: `schemas/` holds the built-in scope schemas (compiled into the binary); `tools/dev/` is the local stack
+(Apache Polaris over SeaweedFS: `docker compose -f tools/dev/docker-compose.yml up -d`, then `source tools/dev/env.sh`,
+or `tilt up -f tools/deploy/Tiltfile` for the stack, a load and `ampup-memory serve` in one loop), its verification
+scripts and benchmarks; `tools/packaging/pypi/` builds the `ampup-memory-cli` wheel the release publishes to PyPI;
+`tools/deploy/` holds the self-hosting material (container images, GCP, IAM templates, the Snowflake Native App).
 
 A new dependency goes in `[workspace.dependencies]` in the root `Cargo.toml`, in the crate that uses it, and in
 `crates/memstore-deps` (CI checks the first and the last).
@@ -107,7 +107,7 @@ A new dependency goes in `[workspace.dependencies]` in the root `Cargo.toml`, in
 The test suite is deliberately small. It holds only the tests for what can't be undone once it ships:
 
 - **memory reaching someone who must not read it:** `tests/it/` `isolation`, `access_flow`, `security_review`,
-  `local_serve`, and `rest_catalog`'s isolation flow (and the IAM templates' least-privilege runs, where `deploy/`
+  `local_serve`, and `rest_catalog`'s isolation flow (and the IAM templates' least-privilege runs, where `tools/deploy/`
   has them);
 - **memory that was deleted surviving:** `offboarding`, `retention`, `org_retract`, and `rest_catalog`'s forget
   and delete flow.

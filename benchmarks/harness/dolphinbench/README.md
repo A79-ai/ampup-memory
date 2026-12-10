@@ -87,7 +87,7 @@ Things to know before comparing these numbers:
 | `AMPUP_BENCH_HOME`, `AMPUP_BENCH_CHECKOUTS`, `CLAUDE_TOKEN_DIR` | harness folders (see `common/evals/__init__.py`) |
 | `CLAUDE_BIN`, `CODEX_BIN` | the agent CLIs (defaults: `claude`, `codex` on PATH) |
 | `MEMSTORE_BIN` | the AmpUp Memory binary (default: `ampup-memory` on PATH, then `memstore`) |
-| `AMPUP_MEMORY_PLATFORM`, `MEMSTORE_REST_URI`, `MEMSTORE_EMBED` and the store's other `MEMSTORE_*` / `AMPUP_MEMORY_*` settings | the catalog and embeddings the memory arms serve from (`serve ... --workspaces` refuses to start without `AMPUP_MEMORY_PLATFORM`; the ampup-memory repo's `dev/env.sh` sets these for its local stack) |
+| `AMPUP_MEMORY_PLATFORM`, `MEMSTORE_REST_URI`, `MEMSTORE_EMBED` and the store's other `MEMSTORE_*` / `AMPUP_MEMORY_*` settings | the catalog and embeddings the memory arms serve from (`serve ... --workspaces` refuses to start without `AMPUP_MEMORY_PLATFORM`; the ampup-memory repo's `tools/dev/env.sh` sets these for its local stack) |
 | `MEMSTORE_ADVICE_ROUTE` (set per arm), `OPENROUTER_API_KEY` | get_advice routing through OpenRouter (`aip` and the climb arms) |
 | `MODEL_URL`, `MODEL_KEY` | the model endpoint `advice learn` and `advice route` call; the published runs pointed it at `evals/claude_shim.py` |
 | `DOLPHINBENCH_DEFER_GRADE`, `DOLPHINBENCH_JUDGE_WORKERS`, `DOLPHINBENCH_JUDGE_RATE_WAIT` | grading after the run, judge concurrency, waiting when the judge is rate-limited (429) |
@@ -115,8 +115,8 @@ python3 -m evals run dolphinbench --arms files,memstore --model haiku55-claude-c
 - **`memstore`, `aip`, the `climb-*` arms and the Sonnet `climb-*` arms**
   - These serve a goal build through `ampup-memory serve org <port> bench --workspaces`, which needs an Iceberg REST
     catalog.
-  - The simplest local one is the ampup-memory repo's `dev/docker-compose.yml` + `dev/polaris-init.sh`,
-    sourced through `dev/env.sh` (Polaris + an S3-compatible store). `ampup-memory serve --local` holds a
+  - The simplest local one is the ampup-memory repo's `tools/dev/docker-compose.yml` + `tools/dev/polaris-init.sh`,
+    sourced through `tools/dev/env.sh` (Polaris + an S3-compatible store). `ampup-memory serve --local` holds a
     single store. The workspace arms need the catalog.
   - Make the build with `python3 -m evals.adapters.dolphinbench corpus`, then `python3 -m evals build dolphinbench`.
     This calls models: Haiku 5.5 for extraction and Opus 5.5 for compiling. The published build's spend was not
