@@ -903,6 +903,11 @@ async fn read_batches(
         org.team_name().is_none(),
         "{org} is a team: a lens reads its org's scope"
     );
+    // Read for the team: its org's context and its own ([`crate::context`]).
+    let ex = &match org.org_name().map(|o| crate::Scope::team(o, team)) {
+        Some(Ok(t)) => crate::context::onto(store, &t, ex).await,
+        _ => crate::context::onto(store, org, ex).await,
+    };
     if opts.max_usd.is_some() && opts.price.is_none() {
         bail!("a dollar budget needs a price (AMPUP_MEMORY_EXTRACT_PRICE)");
     }

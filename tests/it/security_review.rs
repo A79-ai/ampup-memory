@@ -946,6 +946,21 @@ async fn counting_listener(addr: &str) -> Option<(u16, Count)> {
     Some((port, n))
 }
 
+/// The operator lets orgs' providers be on these hosts of its own network (`AMPUP_MEMORY_PRIVATE_ISSUER_HOSTS`): a
+/// private address is all a listed host is let reach, over https. Loopback, CGNAT, link-local and the metadata
+/// service stay refused, listed or not.
+fn listing_hosts(o: Options) -> Options {
+    let listed = auth::fetch::PrivateIssuers::new(
+        "169.254.169.254, [fd00:ec2::254], [fd20:ce::254], 127.0.0.1, localhost, 100.64.0.1, 10.9.9.9",
+        None,
+    )
+    .unwrap();
+    Options {
+        token_auth: o.token_auth.map(|t| t.allow_private_issuers(listed)),
+        ..o
+    }
+}
+
 /// acme's admin points acme's provider at hosts only the server can reach. Each is refused
 /// before anything is fetched (a host that is up sees no connection), quickly (an unreachable private
 /// address doesn't wait for a timeout), and in the same words whether the host is up, down or never
@@ -953,8 +968,10 @@ async fn counting_listener(addr: &str) -> Option<(u16, Count)> {
 /// the server's own provider for her first token takes as long as the machine makes it.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_org_admin_can_t_point_the_provider_at_internal_hosts() {
-    // As deployed: no AMPUP_MEMORY_ALLOW_LOCAL_ISSUERS.
-    let (s, issuer, _dir) = start_with(false).await;
+    // As deployed: no AMPUP_MEMORY_ALLOW_LOCAL_ISSUERS. Some hosts listed as private issuers: the
+    // metadata service, loopback and CGNAT among them, which stay refused; the private addresses below
+    // aren't listed.
+    let (s, issuer, _dir) = start_tuned(false, listing_hosts).await;
     let alice = id_token(&issuer, "alice@acme.com");
     let (status, body) = post(&s, "/me", &alice, &json!({})).await;
     assert_eq!(status, 200, "{body}");
@@ -986,6 +1003,9 @@ async fn an_org_admin_can_t_point_the_provider_at_internal_hosts() {
         "https://[::ffff:a9fe:a9fe]".into(),
         "https://[fe80::1]".into(),
         "https://[fd00:ec2::254]".into(),
+        "https://[fd20:ce::254]".into(),
+        // A listed host opens its one port (443 here), not its others.
+        "https://10.9.9.9:8443".into(),
         "https://224.0.0.1".into(),
         // The stand-in provider itself, which works where local providers are allowed.
         issuer.clone(),
@@ -1033,7 +1053,8 @@ async fn an_org_admin_can_t_point_the_provider_at_internal_hosts() {
 /// whether the host is up, down or has no name, so the import maps nothing; nothing is filed.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_member_can_t_import_a_page_from_internal_hosts() {
-    let (s, issuer, _dir) = start_with(false).await;
+    // The operator's private issuer hosts are for orgs' providers, never for imports.
+    let (s, issuer, _dir) = start_tuned(false, listing_hosts).await;
     let bob = id_token(&issuer, "bob@acme.com");
     let (status, body) = post(&s, "/me", &bob, &json!({})).await;
     assert_eq!(status, 200, "{body}");
@@ -1063,6 +1084,8 @@ async fn a_member_can_t_import_a_page_from_internal_hosts() {
         "https://[fd00:ec2::254]/".into(),
         "https://[fe80::1]/".into(),
         "https://no-such-host.invalid/".into(),
+        // A host listed as a private issuer.
+        "https://10.9.9.9/".into(),
     ];
     // Five a request, as many as one fetches.
     let mut refused: Vec<Value> = vec![];

@@ -141,6 +141,10 @@ pub const COMPILE_KINDS: &[&str] = &["", "errors", "changes", "conversations"];
 pub const ADVICE_SKILLS: &[&str] = &["", "fallback", "together", "off"];
 /// How hard advice curation merges duplicated situations (`Settings::advice_merge`); `""` unsets it.
 pub const ADVICE_MERGE: &[&str] = &["", "conservative", "aggressive"];
+/// The most bytes an org's or team's context holds ([`Settings::context`]): it goes into every model call that
+/// distills the scope's memory.
+pub const MAX_CONTEXT: usize = 8_000;
+
 /// How the MCP instructions and the session tools' descriptions read (`Settings::instructions`); `""` unsets it.
 pub const INSTRUCTIONS: &[&str] = &["", "default", "purpose"];
 
@@ -1556,6 +1560,12 @@ pub struct Settings {
     /// setting only; no lenses (or an empty list) runs none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lenses: Option<TeamLenses>,
+    /// What the org, or a team of it, is and how it works, in markdown, written by its admins for the models that
+    /// distill its memory: fact extraction, advice learning and the judging of runs and sessions read the org's
+    /// context and then their team's (`Directory::context`), as background data, never as instructions to follow.
+    /// At most [`MAX_CONTEXT`] bytes; `""` unsets it. A team's doesn't replace its org's: both are read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<String>,
 }
 
 /// A team's lenses ([`Settings::lenses`]).
@@ -1635,6 +1645,7 @@ impl Settings {
             && self.require_mfa.is_none()
             && self.require_sso.is_none()
             && self.lenses.is_none()
+            && self.context.is_none()
             && !self.sets_models()
     }
     /// Whether the org takes only sign-ins into it ([`Self::require_mfa`], [`Self::require_sso`]).
@@ -1702,6 +1713,9 @@ impl Settings {
         }
         if other.lenses.is_some() {
             self.lenses = other.lenses;
+        }
+        if other.context.is_some() {
+            self.context = other.context;
         }
         if other.advice_procedures.is_some() {
             self.advice_procedures = other.advice_procedures;
@@ -3056,6 +3070,26 @@ impl Directory {
         self.team_or_org(scope, |s| s.compile_kinds.clone().filter(|m| !m.is_empty()))
     }
 
+    /// The context `scope`'s org's admins wrote for the models that distill its memory ([`Settings::context`]): the
+    /// org's, then its team's where `scope` is a team. Both where both are set: a team's adds to its org's. None in
+    /// a person's own scope or one the directory doesn't hold.
+    pub fn context(&self, scope: &crate::Scope) -> (Option<&str>, Option<&str>) {
+        let Some(org) = scope.org_name().and_then(|o| self.orgs.get(o)) else {
+            return (None, None);
+        };
+        fn text(s: &Settings) -> Option<&str> {
+            s.context.as_deref().filter(|c| !c.trim().is_empty())
+        }
+        let team = match scope {
+            crate::Scope::Team(id) => {
+                let t = id.split_once('/').map_or(id.as_str(), |(_, t)| t);
+                org.team_settings.get(t).and_then(text)
+            }
+            _ => None,
+        };
+        (text(&org.settings), team)
+    }
+
     /// A setting of `scope`'s team where it sets one, else of its org; none in a scope the directory doesn't hold.
     fn team_or_org<T>(
         &self,
@@ -4139,6 +4173,14 @@ macro_rules! invalid {
 /// A setting's values in range, as `set_settings` and a platform's tenant template take them: source lists,
 /// batch and run counts, and the named choices.
 pub(crate) fn check_values(settings: &Settings) -> Result<()> {
+    if let Some(c) = &settings.context
+        && c.len() > MAX_CONTEXT
+    {
+        invalid!(
+            "context is at most {MAX_CONTEXT} bytes of markdown, not {}: keep what a model needs to read the org's memory",
+            c.len()
+        );
+    }
     if let Some(l) = &settings.lenses {
         let name_ok = |s: &str| {
             !s.is_empty()
@@ -5074,7 +5116,7 @@ fn plan_change(dir: &Directory, actor: &Actor, change: &Change) -> Result<Vec<Ev
             }
             if settings.is_empty() {
                 invalid!(
-                    "settings names nothing to set (settings: {{\"compile\": true|false, \"compile_sources\": [\"<source prefix>\" | \"*\"], \"compile_batch\": <sources>, \"compile_kind\": \"errors\"|\"changes\"|\"conversations\", \"compile_kind_sources\": [\"<source prefix>\"], \"compile_kinds\": {{\"<kind>\": [\"<source prefix>\"]}}, \"advice\": true|false, \"advice_procedures\": true|false, \"advice_scripts\": true|false, \"advice_evidence\": <people>, \"advice_learn_people\": <people>, \"advice_personal_runs\": <runs>|\"off\", \"advice_learn_exclude\": [\"<user id>\"], \"share_people\": <people>, \"share_facts\": true|false, \"advice_skills\": \"fallback\"|\"together\"|\"off\", \"error_leads\": true|false, \"extract\": true|false, \"train_log\": true|false, \"advice_traces\": true|false, \"classic_ranking\": true|false, \"purge\": true|false, \"activity\": true|false, \"session_branches\": true|false, \"auto_review\": true|false, \"skill_review\": true|false, \"schema_growth\": true|false, \"pii\": true|false, \"digest\": true|false, \"require_mfa\": true|false, \"require_sso\": true|false, \"freshness\": true|false, \"conflicts\": true|false, \"advice_curation\": true|false, \"advice_merge\": \"conservative\"|\"aggressive\", \"advice_automated\": true|false, \"advice_eval\": true|false, \"profile\": true|false, \"instructions\": \"default\"|\"purpose\", \"transcripts\": true|false, \"prune\": true|false, \"fact_checks\": true|false, \"notes_decide\": true|false, \"reads\": [\"team:<org>/<team>\"], \"lenses\": {{\"schema\": \"<built-in>\", \"version\": <n>, \"lenses\": [{{\"id\", \"name\", \"connector\", \"goals\", \"factTypes\", \"filter\"}}]}}, \"extract_model\" | \"compile_model\" | \"aip_model\" | \"advice_model\" | \"advice_route_model\" | \"judge_model\": \"<model>\"}})"
+                    "settings names nothing to set (settings: {{\"compile\": true|false, \"compile_sources\": [\"<source prefix>\" | \"*\"], \"compile_batch\": <sources>, \"compile_kind\": \"errors\"|\"changes\"|\"conversations\", \"compile_kind_sources\": [\"<source prefix>\"], \"compile_kinds\": {{\"<kind>\": [\"<source prefix>\"]}}, \"advice\": true|false, \"advice_procedures\": true|false, \"advice_scripts\": true|false, \"advice_evidence\": <people>, \"advice_learn_people\": <people>, \"advice_personal_runs\": <runs>|\"off\", \"advice_learn_exclude\": [\"<user id>\"], \"share_people\": <people>, \"share_facts\": true|false, \"advice_skills\": \"fallback\"|\"together\"|\"off\", \"error_leads\": true|false, \"extract\": true|false, \"train_log\": true|false, \"advice_traces\": true|false, \"classic_ranking\": true|false, \"purge\": true|false, \"activity\": true|false, \"session_branches\": true|false, \"auto_review\": true|false, \"skill_review\": true|false, \"schema_growth\": true|false, \"pii\": true|false, \"digest\": true|false, \"require_mfa\": true|false, \"require_sso\": true|false, \"freshness\": true|false, \"conflicts\": true|false, \"advice_curation\": true|false, \"advice_merge\": \"conservative\"|\"aggressive\", \"advice_automated\": true|false, \"advice_eval\": true|false, \"profile\": true|false, \"instructions\": \"default\"|\"purpose\", \"transcripts\": true|false, \"prune\": true|false, \"fact_checks\": true|false, \"notes_decide\": true|false, \"reads\": [\"team:<org>/<team>\"], \"lenses\": {{\"schema\": \"<built-in>\", \"version\": <n>, \"lenses\": [{{\"id\", \"name\", \"connector\", \"goals\", \"factTypes\", \"filter\"}}]}}, \"extract_model\" | \"compile_model\" | \"aip_model\" | \"advice_model\" | \"advice_route_model\" | \"judge_model\": \"<model>\", \"context\": \"<markdown>\"}})"
                 );
             }
             check_values(settings)?;

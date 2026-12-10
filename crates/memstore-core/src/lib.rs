@@ -118,6 +118,9 @@ pub const SERVED_PREFIX: &str = "served/";
 /// the episodes it rests on (the skill's version, the transcripts of the sessions it read), so an erasure of any of
 /// them takes it too (the erasure's `records_naming`).
 pub const SKILL_REVIEW_SOURCE: &str = "compile:skill-review";
+/// The source an org's or team's proposed context is kept under (`memstore::context_review`): the engine's own,
+/// naming the runs it rests on in its body alone.
+pub const CONTEXT_REVIEW_SOURCE: &str = "compile:context-review";
 
 /// What follows a person in the source of their session records (`mcp:remember_memory:<them>:memstore:session:<id>`,
 /// its conversation so far `…:<id>:conversation`, `memstore::sessions`): a session is no note, and no note may take
