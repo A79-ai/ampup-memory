@@ -363,7 +363,7 @@ function hero() {
   $('s-pct').textContent = fmt(re);
   $('s-pct-l').textContent = `read again after an earlier session had it (${pct < 1 && re ? '<1' : Math.round(pct)}%)`;
   // The verdict is what the numbers say: a window too short or too quiet to show much says so, and how to see more.
-  const longer = DATA.days < 30 ? ` Run it over a longer window (<code>/ampup-memory:index 30</code>) to see what your agents keep learning again.` : '';
+  const longer = DATA.days < 30 ? ` Run it over a longer window (<code>ampup-memory-client index --days 30 --open</code>) to see what your agents keep learning again.` : '';
   const biggest = DATA.by_kind[0], topKey = biggest && (DATA.top[biggest.kind] || [])[0];
   if (!re) {
     $('verdict').textContent = `No session went back for something an earlier one had found.`;

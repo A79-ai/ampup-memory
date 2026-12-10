@@ -19,8 +19,9 @@
 //!    skills (`~/.claude/skills`) are only listed by `--estimate`, each new to the memory or not, and imported only
 //!    when named (`--personal-skills`), read by them alone unless they share them (`--share org`, `--share group:<g>`).
 //! 4. Ask: the repeats get no note any more (the page lists them, with what they cost). A model is asked three
-//!    things instead ([`insights`]), unless `--notes 0`: the advice other teams' agents could use in the person's
-//!    own corrections (the messages they sent that read as one), the fact tables that fit the connectors their agents
+//!    things instead ([`insights`]), only where the page is written (`--open`, `--report-only`: what they write is
+//!    shown nowhere else) and not with `--notes 0`: the advice other teams' agents could use in the person's own
+//!    corrections (the messages they sent that read as one), the fact tables that fit the connectors their agents
 //!    read most (from samples of their calls), and what the agents took from the connectors' costly calls. Each is
 //!    redacted first, an email address kept to its domain. Whose model: Claude on the memory's server, on its own
 //!    account (`--notes-with memory`, the default: `POST /index/notes`; nothing where sending is off), or the
@@ -29,11 +30,17 @@
 //!    nothing it runs is kept as a session. Each ask has [`NOTES_WAIT`]; past that it is stopped and the page says so.
 //!
 //! 5. Console: where the server names its org's console (`/doctor`'s `console`, or `AMPUP_MEMORY_CONSOLE_URL`), the
-//!    run's counts go there too ([`Console`]): the estimate, then how many sessions were sent. Counts and codes
-//!    alone, so the console can show a person their first index without them saying anything.
+//!    run's counts go there too ([`Console`]), as `{days, found, toSend, kept, short, state, ...}`: the estimate
+//!    (`estimated`, with `tokens: {read, modelIn, modelOut}`: what the memory reads of the sessions sent, what the
+//!    model is asked and about what it writes back, 0 where no model would be asked; `notesIn`/`notesOut` repeat the
+//!    last two for consoles that read only those), then while sessions are sent (`running`, `{sent, failed}`), then
+//!    how it ended (`done` or `failed`: `{sent, failed, replay, sources}`, and `asked` where the model was asked:
+//!    `{by: memory|claude, advice, factTables, questions, error: null|sign_in|failed}`). Counts and codes alone, so
+//!    the console can show a person their first index without them saying anything.
 //!
 //! The report is one HTML page (`index.html`, the data in it), written under the client's config directory with
-//! `--open` (and opened in the browser) or `--report-only`; otherwise what it found is the console's to show.
+//! `--open` (and opened in the browser) or `--report-only`; otherwise what it found is the console's to show, and no
+//! model is asked.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -55,7 +62,8 @@ pub struct Options {
     /// Send the sessions the hooks didn't keep to the memory.
     pub send: bool,
     /// 0: no model is asked, so the page has no advice, fact tables or connector questions. Any other number asks
-    /// one: it once counted the repeats' notes, which are no longer written.
+    /// one where the page is written (`open`, or `send` off): it once counted the repeats' notes, which are no longer
+    /// written.
     pub notes: usize,
     /// The model that writes the advice, the fact tables and the connector questions.
     pub model: String,
@@ -68,7 +76,8 @@ pub struct Options {
     pub personal_skills: Vec<String>,
     /// Who reads those: `me`, `org` or `group:<name>`.
     pub share: String,
-    /// Open the report in the browser.
+    /// Write the report and open it in the browser: with `send` off it is written too. Only a run that writes it
+    /// asks a model for its advice, fact tables and connector questions.
     pub open: bool,
 }
 
@@ -362,12 +371,20 @@ pub async fn run(opts: Options) -> Result<()> {
         &sessions, &repeats, items, &written, &indexed, opts.days, now,
     );
     data["holds"] = held.clone();
-    // Feedback advice and connectors' schemas, written where the notes are.
+    // The page is written where it is asked for (`--open`) or is all there is (`--report-only`): a person who indexes
+    // sees what it found in the org's console, never sent off to a local file.
+    let page = opts.open || !opts.send;
+    // Feedback advice and connectors' schemas, written where the notes are: only for the page, the one place they
+    // are shown, so a run that writes none asks no model.
     // Nothing goes to the memory's server where sending is off (`--report-only`, AMPUP_MEMORY_CAPTURE=off): the
     // passes run through the person's own Claude Code, or not at all.
     let sends = indexed.skipped.is_none();
     data["insights"] = match opts.notes {
         0 => json!({"skipped": "no model asked (--notes 0)"}),
+        _ if !page => {
+            json!({"skipped": "no model asked, as no page is written: `index --open` asks for them and \
+             shows them on the Memory Replay page"})
+        }
         _ if !sends && opts.notes_with == NotesWith::Memory => json!({"skipped": format!(
             "nothing was sent to your memory ({}), so its server was asked nothing: run with --notes-with claude \
              to have your own Claude Code write them", indexed.skipped.as_deref().unwrap_or_default())}),
@@ -394,9 +411,7 @@ pub async fn run(opts: Options) -> Result<()> {
         (true, NotesWith::Memory) => json!("memory"),
         (true, NotesWith::Claude) => json!("claude"),
     };
-    // The page is written where it is asked for (`--open`) or is all there is (`--report-only`): a person who indexes
-    // sees what it found in the org's console, never sent off to a local file.
-    let path = match opts.open || !opts.send {
+    let path = match page {
         true => Some(write_page(&data)?),
         false => None,
     };
@@ -414,14 +429,6 @@ pub async fn run(opts: Options) -> Result<()> {
         .collect();
     reached.sort_by_key(|r| std::cmp::Reverse(r.1));
     if indexed.skipped.is_none() {
-        // The notes' outcome as a code: how many were written, or that they weren't.
-        let unwritten = written.starts_with("not written:");
-        let n = written
-            .split_whitespace()
-            .next()
-            .and_then(|w| w.parse::<u64>().ok())
-            .unwrap_or(0);
-        let total = data["items"].as_array().map_or(0, Vec::len);
         // What the memory turned out to hold already (an earlier index sent it) wasn't this run's to send.
         let mut more = json!({
             "toSend": indexed.sent + indexed.failed,
@@ -451,15 +458,28 @@ pub async fn run(opts: Options) -> Result<()> {
                 .map(|(k, n)| json!({ "kind": k, "sessions": n }))
                 .collect::<Vec<_>>(),
         });
-        if opts.notes > 0 && total > 0 {
-            more["notes"] = json!({
+        // What the model wrote, where it was asked (the page is written): counts and a code, never what it wrote nor
+        // its error's text. No `asked` where no model was.
+        let ins = &data["insights"];
+        if ins["skipped"].is_null() {
+            let passes = [&ins["feedback"], &ins["schemas"], &ins["questions"]];
+            more["asked"] = json!({
                 "by": match opts.notes_with { NotesWith::Memory => "memory", NotesWith::Claude => "claude" },
-                "written": n,
-                "total": total,
-                "error": match (unwritten, opts.notes_with) {
-                    (false, _) => Value::Null,
-                    (true, NotesWith::Claude) => json!("sign_in"),
-                    (true, NotesWith::Memory) => json!("failed"),
+                "advice": ins["feedback"]["advice"].as_array().map_or(0, Vec::len),
+                "factTables": fact_tables(&ins["schemas"]),
+                // Costly connector calls labelled with the question each answered.
+                "questions": ins["questions"]["labelled"].as_u64().unwrap_or(0),
+                // Any pass that came back with nothing but an error. Through Claude Code with none answered, that is
+                // most often its sign-in (`sign_in`); one answered, the sign-in worked, so the rest just `failed`, as
+                // on the memory's server.
+                "error": match (
+                    passes.iter().any(|p| p["error"].is_string()),
+                    passes.iter().any(|p| p["used"].is_object()),
+                    opts.notes_with,
+                ) {
+                    (false, _, _) => Value::Null,
+                    (true, false, NotesWith::Claude) => json!("sign_in"),
+                    (true, _, _) => json!("failed"),
                 },
             });
         }
@@ -542,7 +562,7 @@ pub async fn run(opts: Options) -> Result<()> {
     if let Some(line) = &personal {
         println!("Your skills: {line}");
     }
-    say_written(&data["insights"], &opts, path.is_some());
+    say_written(&data["insights"], &opts);
     say_questions(&data["insights"]["questions"]);
     if let Some(path) = &path {
         println!("Report: {}", path.display());
@@ -560,9 +580,19 @@ pub async fn run(opts: Options) -> Result<()> {
     Ok(())
 }
 
+/// The connectors the model wrote fact tables for (a connector it skipped has none).
+fn fact_tables(schemas: &Value) -> usize {
+    schemas["connectors"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|c| c["tables"].as_array().is_some_and(|t| !t.is_empty()))
+        .count()
+}
+
 /// What the model wrote for the page (advice, fact tables), by whom, and the tokens all its asks took; or why it
-/// wasn't asked.
-fn say_written(ins: &Value, opts: &Options, page: bool) {
+/// wasn't asked. It is asked only where the page is written.
+fn say_written(ins: &Value, opts: &Options) {
     if let Some(why) = ins["skipped"].as_str() {
         println!("Advice and fact tables: not written: {why}.");
         return;
@@ -582,23 +612,9 @@ fn say_written(ins: &Value, opts: &Options, page: bool) {
     };
     let tables = match sc["error"].as_str() {
         Some(e) => format!("fact tables not written ({})", clip(e, 200)),
-        None => format!(
-            "fact tables: for {} connectors",
-            sc["connectors"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter(|c| c["tables"].as_array().is_some_and(|t| !t.is_empty()))
-                .count()
-        ),
+        None => format!("fact tables: for {} connectors", fact_tables(sc)),
     };
-    println!(
-        "Written by {by}: {advice}; {tables}{}.",
-        match page {
-            true => ", on the page",
-            false => " (--open shows them on the Memory Replay page)",
-        }
-    );
+    println!("Written by {by}: {advice}; {tables}, on the page.");
     let used: Vec<&Value> = [fb, sc, &ins["questions"]]
         .into_iter()
         .map(|p| &p["used"])
@@ -1500,10 +1516,20 @@ fn repeats(sessions: &[Session]) -> Vec<Repeat<'_>> {
     out
 }
 
+/// Tokens a model's answer takes, about, per thing it answers about: a lesson of advice (title, when, do, why, the
+/// quotes it comes from), a connector's fact tables (tables, predicates and 3 to 5 example rows) and a costly call's
+/// label (twelve short fields). Read off the answers' schemas, not measured: for the estimate before it is asked.
+const ADVICE_OUT_TOKENS: u64 = 150;
+const TABLES_OUT_TOKENS: u64 = 600;
+const LABEL_OUT_TOKENS: u64 = 120;
+/// The lessons of advice one answer gives, at most (the prompt says so).
+const ADVICE_MAX: usize = 12;
+
 /// What `index` would read, send and spend, said before it runs (`--estimate`): the sessions, those it would send
-/// and those too short to, and the tokens: what the model that writes the advice and fact tables is asked (on whose
-/// model `--notes-with` names) and what the memory reads of the sessions sent (on the memory's own account, whoever
-/// writes them). About four characters a token.
+/// and those too short to, and the tokens: what the model that writes the advice and fact tables is asked and about
+/// what it writes back (on whose model `--notes-with` names; none where no page would be written, the one place they
+/// show), and what the memory reads of the sessions sent (on the memory's own account, whoever writes them). About
+/// four characters a token.
 fn say_estimate(sessions: &[Session], opts: &Options) -> Value {
     let here = std::env::var("CLAUDE_CODE_SESSION_ID").unwrap_or_default();
     let todo: Vec<&Session> = sessions
@@ -1516,9 +1542,15 @@ fn say_estimate(sessions: &[Session], opts: &Options) -> Value {
         .filter_map(|s| s.end.as_ref())
         .map(|e| e["transcript"].as_str().map_or(0, str::len))
         .sum();
-    // What the model is asked (`insights`), priced as it would be sent: the prompts and their answers' schemas.
+    // What the model is asked (`insights`), priced as it would be sent: the prompts and their answers' schemas; and
+    // what it writes back. Asked only where the page is written, as `run` does.
+    let page = opts.open || !opts.send;
     let asks = match (opts.notes, opts.send, opts.notes_with) {
         (0, _, _) => Err("no model asked (--notes 0)"),
+        _ if !page => Err(
+            "no model is asked for advice or fact tables, as no page is written (--open writes the Memory Replay page \
+             with them, and adds the model's tokens)",
+        ),
         (_, false, NotesWith::Memory) => Err(
             "its server writes no advice or fact tables (--notes-with claude has your own Claude Code write them)",
         ),
@@ -1530,10 +1562,17 @@ fn say_estimate(sessions: &[Session], opts: &Options) -> Value {
                 0 => 0,
                 _ => (prompt.unwrap_or_default().len() + schema.to_string().len()) as u64 / 4,
             };
+            // Out: a best guess from the answers' shapes. Every costly call gets a label and every connector its
+            // tables (or a line why not); the advice is fewer lessons than messages, so its share is the most it
+            // writes ([`ADVICE_MAX`]).
+            let out = fb.len().min(ADVICE_MAX) as u64 * ADVICE_OUT_TOKENS
+                + sc.len() as u64 * TABLES_OUT_TOKENS
+                + qa.len() as u64 * LABEL_OUT_TOKENS;
             Ok((
                 size(feedback_prompt(&fb), feedback_schema(), fb.len())
                     + size(schema_prompt(&sc), schema_schema(), sc.len())
                     + size(questions_prompt(&qa), questions_schema(), qa.len()),
+                out,
                 (fb.len(), sc.len(), qa.len()),
             ))
         }
@@ -1559,22 +1598,26 @@ fn say_estimate(sessions: &[Session], opts: &Options) -> Value {
     };
     match &asks {
         Err(why) => println!("Tokens, about: {read}; {why}."),
-        Ok((tokens, (fb, sc, qa))) => println!(
-            "Tokens, about: Claude on {by} reads ~{} for advice from {fb} of your messages, fact tables for {sc} \
-             connectors and what your agents took from {qa} costly connector calls, plus what it writes back; \
-             {read}.",
-            short(*tokens)
+        Ok((tokens, out, (fb, sc, qa))) => println!(
+            "Tokens, about: Claude on {by} reads ~{} and writes ~{} for advice from {fb} of your messages, fact \
+             tables for {sc} connectors and what your agents took from {qa} costly connector calls; {read}.",
+            short(*tokens),
+            short(*out)
         ),
     }
     println!("Estimate only: no session was sent and no model was asked.");
+    let (model_in, model_out) = asks.map_or((0, 0), |a| (a.0, a.1));
     json!({
         "days": opts.days,
         "found": sessions.len(),
         "toSend": todo.len(),
         "kept": sessions.iter().filter(|s| s.kept).count(),
         "short": short_n,
-        // The keys the console reads: what the model is asked, in; what it writes back isn't counted ahead.
-        "tokens": {"read": sent_chars as u64 / 4, "notesIn": asks.map_or(0, |a| a.0), "notesOut": 0},
+        // What the model is asked (`modelIn`) and writes back (`modelOut`, the estimate from the answers' shapes
+        // above, not measured), 0 where no model would be asked. `notesIn`/`notesOut` repeat them for consoles from
+        // before `modelIn`: drop them once the console reads `modelIn`.
+        "tokens": {"read": sent_chars as u64 / 4, "modelIn": model_in, "modelOut": model_out,
+                   "notesIn": model_in, "notesOut": model_out},
     })
 }
 
