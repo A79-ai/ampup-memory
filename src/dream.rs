@@ -102,8 +102,9 @@
 //! calls (default [`CALLS_PER_DAY`]), so a backlog drains a day's calls at a time and a scope that caught up makes no
 //! more until the next night. What the day's passes spent, and what the last one left, is a record of its own
 //! ([`DAY_RECORD`]), written with every batch and at each pass's end: a restart reads it, so it neither ends the
-//! night early nor starts the day's budget again. A thing at its endings' cap ([`ENDS_PER_THING`]) waits until they
-//! age out, rather than being asked again by every pass for endings the code would refuse ([`Report::capped`]). What the code refused of what the model proposed is counted by
+//! night early nor starts the day's budget again, and the server's look comes a couple of minutes after its start, not
+//! an hour after, so a deploy picks up a pass where the last server's stopped. A thing at its endings' cap
+//! ([`ENDS_PER_THING`]) waits until they age out, rather than being asked again by every pass for endings the code would refuse ([`Report::capped`]). What the code refused of what the model proposed is counted by
 //! rule ([`Report::refused_by`]). Everything a pass commits,
 //! every batch, is one actor, `dream:<model>@<version>`, and `retract-facts --extractor dream:<model>@<version>`
 //! takes back its endings, links, aliases and records at once. `memstore dream <scope> --dry-run` prints what a pass would do and commits nothing.
