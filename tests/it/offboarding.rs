@@ -2373,6 +2373,36 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
     for t in ["xqcallcarols", "xqcallbobkeeps"] {
         assert!(!in_files(t).is_empty(), "{t} never stored");
     }
+    // A span (`memstore::otel_spans`) goes with the episode it is read through, its whole body with it.
+    let span = |id: &str, episode: &String| {
+        memstore::otel_spans::SpanRow {
+        trace_id: "ab".repeat(16),
+        span_id: id.to_string(),
+        episode: episode.to_string(),
+        service: "shop-bot".into(),
+        name: "chat mock".into(),
+        kind: 3,
+        started_at: memstore::now_micros(),
+        duration_ns: 20_000_000,
+        span: format!(r#"{{"spanId":"{id}","name":"chat mock","attributes":[{{"key":"gen_ai.prompt","value":{{"stringValue":"{id} body"}}}}]}}"#),
+        resource: r#"{"resource":{"attributes":[{"key":"service.name","value":{"stringValue":"shop-bot"}}]}}"#.into(),
+        scope: "{}".into(),
+        ..Default::default()
+    }
+    };
+    store
+        .write_otel_spans(
+            &acme,
+            &[
+                span("xqspancarols", &carol_org),
+                span("xqspanbobkeeps", &bob_org),
+            ],
+        )
+        .await
+        .unwrap();
+    for t in ["xqspancarols", "xqspanbobkeeps"] {
+        assert!(!in_files(t).is_empty(), "{t} never stored");
+    }
     // The server's pass that writes the fact of each note without one (`note_facts::backfill`, every second here)
     // has gone over acme since she forgot: the notes whose fact she forgot are among those it finds without one, and
     // their facts, what she forgot, are not written again (the facts she is forgotten with below count none).
@@ -2629,6 +2659,7 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
         "xqscriptmixed",
         "xqscriptcarols",
         "xqcallcarols",
+        "xqspancarols",
     ]) {
         assert!(
             in_files(t).is_empty(),
@@ -2650,11 +2681,11 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
             "{tag}'s text hash still stored"
         );
     }
-    for t in acme_tags
-        .iter()
-        .chain(&globex_tags)
-        .chain(&["xqscriptbobkeeps", "xqcallbobkeeps"])
-    {
+    for t in acme_tags.iter().chain(&globex_tags).chain(&[
+        "xqscriptbobkeeps",
+        "xqcallbobkeeps",
+        "xqspanbobkeeps",
+    ]) {
         assert!(!in_files(t).is_empty(), "{t} lost by forgetting carol");
     }
     assert_eq!(

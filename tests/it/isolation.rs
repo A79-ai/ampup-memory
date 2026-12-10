@@ -1886,6 +1886,39 @@ async fn no_read_path_returns_memory_from_outside_the_callers_scope() {
                 assert_sees(&w, &answer, std::slice::from_ref(&TRACE.to_string()));
             }
             checked += 1;
+            // Its spans, whole (`otel_spans`): listed, and read by trace, only where the caller reads the
+            // episode each is read through; the span of no conversation too.
+            let (status, answer) = post(
+                &format!("{s}/browse{sel}"),
+                &c.bearer,
+                &json!({"op": "otel_traces"}),
+            )
+            .await;
+            let w = what("/browse otel_traces");
+            assert_clean(&w, &answer, &foreign_browse, &[]);
+            if is_carol(c) && reads_browse.is_some_and(|s| s.to_string() == "org:acme") {
+                assert_eq!(status, 200, "{w}: {answer}");
+                assert_sees(&w, &answer, std::slice::from_ref(&TRACE.to_string()));
+            }
+            checked += 1;
+            for trace in [
+                "5b8efff798038103d269b633813fc60c",
+                "6c9fa0c0f1e2d3b4a5968778695a4b3c",
+            ] {
+                let (status, answer) = post(
+                    &format!("{s}/browse{sel}"),
+                    &c.bearer,
+                    &json!({"op": "otel_trace", "trace_id": trace}),
+                )
+                .await;
+                let w = what("/browse otel_trace");
+                assert_clean(&w, &answer, &foreign_browse, &[]);
+                if is_carol(c) && reads_browse.is_some_and(|s| s.to_string() == "org:acme") {
+                    assert_eq!(status, 200, "{w}: {answer}");
+                    assert_sees(&w, &answer, std::slice::from_ref(&TRACE.to_string()));
+                }
+                checked += 1;
+            }
             for (id, home, tag) in &tags.episodes {
                 let (reads, foreign) = (reads_browse, &foreign_browse);
                 let own = reads.is_some_and(|s| &s.to_string() == home);
@@ -6800,7 +6833,12 @@ fn otlp_export(tag: &str) -> Value {
             {"traceId": "5b8efff798038103d269b633813fc60c", "spanId": "eee19b7ec3c1b175", "name": "execute_tool lookup",
              "startTimeUnixNano": now.to_string(), "endTimeUnixNano": now.to_string(),
              "attributes": [s("gen_ai.operation.name", "execute_tool"), s("gen_ai.tool.name", "lookup"),
-                            s("gen_ai.tool.call.result", &format!("{tag} 12 days"))]}
+                            s("gen_ai.tool.call.result", &format!("{tag} 12 days"))]},
+            // A span of no conversation: kept whole (`otel_spans`) and listed in an episode of its own.
+            {"traceId": "6c9fa0c0f1e2d3b4a5968778695a4b3c", "spanId": "eee19b7ec3c1b176",
+             "name": format!("{tag} GET /orders"), "kind": 2,
+             "startTimeUnixNano": now.to_string(), "endTimeUnixNano": (now + 2_000_000).to_string(),
+             "attributes": [s("http.route", &format!("/orders/{tag}"))]}
         ]}]
     }]})
 }

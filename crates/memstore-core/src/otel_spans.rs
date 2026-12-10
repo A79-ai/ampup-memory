@@ -1,0 +1,231 @@
+//! The spans of applications' traces (`/v1/traces`), every one whole: one row per span as sent, stored per scope in
+//! `<namespace>.otel_spans`. A row keeps the span as OTLP JSON (`span`: its ids, parent, kind, flags, trace state,
+//! times, every attribute, event and link, its status and dropped counts), its resource and instrumentation scope
+//! (`resource`, `scope`, each with its schema URL), and, beside them for reading, its trace, span and parent ids, the
+//! service, name, kind, status, start and duration. Its texts are as the trace's episodes hold them: credentials
+//! masked, and personal identifiers where the org asks.
+//!
+//! A row cites the episode its span is read through (`episodes`): the `agent_trace` episode of the conversation it
+//! belongs to, or, for a span of no conversation, the one listing what that export carried. A reader reads a span
+//! only where they read that episode, and an erasure of the episode, or of an episode no longer stored at all,
+//! deletes the row ([`crate::offboard::ERASED_TABLES`]). An exporter's retry writes its rows again; reads keep one per
+//! span (trace and span id) and episode, the newest.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use anyhow::{Context, Result};
+use arrow_array::{ArrayRef, Int64Array, RecordBatch, StringArray};
+use iceberg::spec::PrimitiveType;
+
+use crate::{Scope, Store, longs, now_micros, strings, timestamps};
+
+/// The table of a scope's spans.
+pub const OTEL_SPANS: &str = "otel_spans";
+
+/// The columns read to list spans without their bodies.
+const HEADS: [&str; 11] = [
+    "trace_id",
+    "span_id",
+    "parent_span_id",
+    "episodes",
+    "service",
+    "name",
+    "kind",
+    "status_code",
+    "started_at",
+    "duration_ns",
+    "recorded_at",
+];
+
+pub(crate) fn otel_spans_schema() -> Result<iceberg::spec::Schema> {
+    crate::schema(&[
+        // Lowercase hex, as OTLP JSON writes them; the parent's is empty for a trace's root.
+        ("trace_id", true, PrimitiveType::String),
+        ("span_id", true, PrimitiveType::String),
+        ("parent_span_id", true, PrimitiveType::String),
+        // The episode it is read through: erasing it erases the row.
+        ("episodes", true, PrimitiveType::String),
+        // The resource's `service.name`.
+        ("service", true, PrimitiveType::String),
+        ("name", true, PrimitiveType::String),
+        // OTLP's numbers: kind 1 internal … 5 consumer; status 0 unset, 1 ok, 2 error.
+        ("kind", true, PrimitiveType::Long),
+        ("status_code", true, PrimitiveType::Long),
+        ("started_at", true, PrimitiveType::Timestamptz),
+        ("duration_ns", true, PrimitiveType::Long),
+        // The span, its resource and its scope, as OTLP JSON: all the span was sent with.
+        ("span", true, PrimitiveType::String),
+        ("resource", true, PrimitiveType::String),
+        ("scope", true, PrimitiveType::String),
+        ("recorded_at", true, PrimitiveType::Timestamptz),
+    ])
+}
+
+/// One span.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SpanRow {
+    pub trace_id: String,
+    pub span_id: String,
+    pub parent_span_id: String,
+    pub episode: String,
+    pub service: String,
+    pub name: String,
+    pub kind: i64,
+    pub status_code: i64,
+    /// µs since the epoch.
+    pub started_at: i64,
+    pub duration_ns: i64,
+    /// OTLP JSON; empty where the rows were read without them ([`Store::otel_span_heads`]).
+    pub span: String,
+    pub resource: String,
+    pub scope: String,
+}
+
+fn rows_of(batches: &[RecordBatch], bodies: bool) -> Vec<SpanRow> {
+    let mut newest: HashMap<(String, String, String), (i64, SpanRow)> = HashMap::new();
+    for b in batches {
+        let (trace, span, parent, eps, service, name) = (
+            strings(b, "trace_id"),
+            strings(b, "span_id"),
+            strings(b, "parent_span_id"),
+            strings(b, "episodes"),
+            strings(b, "service"),
+            strings(b, "name"),
+        );
+        let (kind, status, duration) = (
+            longs(b, "kind"),
+            longs(b, "status_code"),
+            longs(b, "duration_ns"),
+        );
+        let (started, recorded) = (timestamps(b, "started_at"), timestamps(b, "recorded_at"));
+        let body = |c: &str| bodies.then(|| strings(b, c));
+        let (json, resource, scope) = (body("span"), body("resource"), body("scope"));
+        for i in 0..b.num_rows() {
+            let at = recorded[i].unwrap_or_default();
+            let key = (trace[i].clone(), span[i].clone(), eps[i].clone());
+            if newest.get(&key).is_some_and(|(t, _)| *t > at) {
+                continue;
+            }
+            let pick =
+                |c: &Option<Vec<String>>| c.as_ref().map(|c| c[i].clone()).unwrap_or_default();
+            let row = SpanRow {
+                trace_id: trace[i].clone(),
+                span_id: span[i].clone(),
+                parent_span_id: parent[i].clone(),
+                episode: eps[i].clone(),
+                service: service[i].clone(),
+                name: name[i].clone(),
+                kind: kind[i].unwrap_or_default(),
+                status_code: status[i].unwrap_or_default(),
+                started_at: started[i].unwrap_or_default(),
+                duration_ns: duration[i].unwrap_or_default(),
+                span: pick(&json),
+                resource: pick(&resource),
+                scope: pick(&scope),
+            };
+            newest.insert(key, (at, row));
+        }
+    }
+    let mut all: Vec<SpanRow> = newest.into_values().map(|(_, r)| r).collect();
+    all.sort_by(|a, b| (a.started_at, &a.span_id).cmp(&(b.started_at, &b.span_id)));
+    all
+}
+
+impl Store {
+    async fn otel_spans_table(&self, scope: &Scope) -> Result<Option<iceberg::table::Table>> {
+        let ns = scope.namespace();
+        let ident =
+            iceberg::TableIdent::new(iceberg::NamespaceIdent::new(ns.clone()), OTEL_SPANS.into());
+        match self.has_table(&ident).await? {
+            true => Ok(Some(self.table(&ns, OTEL_SPANS).await?)),
+            false => Ok(None),
+        }
+    }
+
+    /// The spans of `scope` that started at or after `since` (µs), without their bodies: one per span and episode
+    /// it is read through (the newest row of each), oldest first.
+    pub async fn otel_span_heads(&self, scope: &Scope, since: i64) -> Result<Vec<SpanRow>> {
+        let Some(table) = self.otel_spans_table(scope).await? else {
+            return Ok(vec![]);
+        };
+        let after = iceberg::expr::Reference::new("started_at")
+            .greater_than_or_equal_to(iceberg::spec::Datum::timestamptz_micros(since));
+        let batches = crate::scan_rows(&table, Some(&HEADS), Some(after)).await?;
+        Ok(rows_of(&batches, false))
+            .map(|r| r.into_iter().filter(|s| s.started_at >= since).collect())
+    }
+
+    /// Every episode a span of `scope` is read through, once each.
+    pub async fn otel_span_episodes(&self, scope: &Scope) -> Result<Vec<String>> {
+        let Some(table) = self.otel_spans_table(scope).await? else {
+            return Ok(vec![]);
+        };
+        let mut seen = std::collections::HashSet::new();
+        for b in crate::scan_rows(&table, Some(&["episodes"]), None).await? {
+            seen.extend(strings(&b, "episodes"));
+        }
+        Ok(seen.into_iter().collect())
+    }
+
+    /// Every span of the trace `trace_id` in `scope`, whole: one per span and episode it is read through.
+    pub async fn otel_trace_spans(&self, scope: &Scope, trace_id: &str) -> Result<Vec<SpanRow>> {
+        let Some(table) = self.otel_spans_table(scope).await? else {
+            return Ok(vec![]);
+        };
+        let is = iceberg::expr::Reference::new("trace_id")
+            .equal_to(iceberg::spec::Datum::string(trace_id));
+        let batches = crate::scan_rows(&table, None, Some(is)).await?;
+        Ok(rows_of(&batches, true)
+            .into_iter()
+            .filter(|s| s.trace_id == trace_id)
+            .collect())
+    }
+
+    /// Record `rows` in `scope`: each span read through an episode written before it.
+    pub async fn write_otel_spans(&self, scope: &Scope, rows: &[SpanRow]) -> Result<()> {
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let ns = scope.namespace();
+        self.ensure_table(&ns, OTEL_SPANS, otel_spans_schema()?)
+            .await?;
+        let table = self.write_target(&ns, OTEL_SPANS).await?;
+        let now = now_micros();
+        let text = |f: &dyn Fn(&SpanRow) -> &str| -> ArrayRef {
+            Arc::new(StringArray::from(rows.iter().map(f).collect::<Vec<_>>()))
+        };
+        let long = |f: &dyn Fn(&SpanRow) -> i64| -> ArrayRef {
+            Arc::new(Int64Array::from(rows.iter().map(f).collect::<Vec<_>>()))
+        };
+        crate::append(
+            &*self.catalog(),
+            &table,
+            vec![
+                ("trace_id", text(&|r| &r.trace_id)),
+                ("span_id", text(&|r| &r.span_id)),
+                ("parent_span_id", text(&|r| &r.parent_span_id)),
+                ("episodes", text(&|r| &r.episode)),
+                ("service", text(&|r| &r.service)),
+                ("name", text(&|r| &r.name)),
+                ("kind", long(&|r| r.kind)),
+                ("status_code", long(&|r| r.status_code)),
+                (
+                    "started_at",
+                    crate::ts(rows.iter().map(|r| Some(r.started_at))),
+                ),
+                ("duration_ns", long(&|r| r.duration_ns)),
+                ("span", text(&|r| &r.span)),
+                ("resource", text(&|r| &r.resource)),
+                ("scope", text(&|r| &r.scope)),
+                ("recorded_at", crate::ts(rows.iter().map(|_| Some(now)))),
+            ],
+            crate::OnConflict::Recommit,
+        )
+        .await
+        .with_context(|| format!("record the spans of {scope}"))?;
+        self.forget_missing(&ns, OTEL_SPANS);
+        self.invalidate(&ns, OTEL_SPANS);
+        Ok(())
+    }
+}

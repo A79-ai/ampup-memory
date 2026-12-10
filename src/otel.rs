@@ -6,37 +6,47 @@
 //! the key writes its own org's (or team's) memory, only sources its key may write, personal identifiers and
 //! credentials redacted, the org's caps and limits. OTLP says nothing of who may read what it carries, so the sender
 //! names the readers in a header, [`READERS`] (`group:support,user:amy@example.com`), as `/ingest` names them per
-//! episode: at least one, never `*`. A batch with spans worth keeping and no readers is refused.
+//! episode: at least one, never `*`. A batch with spans and no readers is refused.
 //!
 //! What is read:
 //!
 //! - **The wire.** OTLP/HTTP in protobuf (`application/x-protobuf`) or JSON (`application/json`: hex ids, 64-bit
-//!   integers as strings or numbers, lowerCamelCase or the protobuf's own field names), gzipped or not. Unknown
-//!   fields are passed over. An export with no spans (OpenRouter's "test connection") is answered as a success.
-//! - **The spans an AI agent made.** A span is kept when it carries an AI attribute in one of the dialects in use:
+//!   integers as strings or numbers, lowerCamelCase or the protobuf's own field names), gzipped or not, every field
+//!   of opentelemetry-proto's traces ([`crate::otlp`]). An export with no spans (OpenRouter's "test connection") is
+//!   answered as a success.
+//! - **Every span, whole.** Each span is stored as it was sent, with its resource and instrumentation scope
+//!   ([`memstore_core::otel_spans`]): parent, kind, flags, trace state, times, every attribute, event and link, its
+//!   status and dropped counts. Its texts are masked as an episode's are (credentials, and personal identifiers where
+//!   the org asks); nothing else is changed or left out. `/browse otel_trace` reads a trace back as OTLP JSON, and
+//!   `/browse otel_traces` lists them. A span not stored is counted in the answer's `partialSuccess`, with why.
+//! - **Conversations.** The spans an AI agent made carry an AI attribute in one of the dialects in use:
 //!   OpenTelemetry's GenAI conventions (`gen_ai.*`: the current `gen_ai.input.messages` and the older
 //!   `gen_ai.prompt` / `gen_ai.completion` OpenRouter sends), Vercel's AI SDK (`ai.*`) and OpenInference
-//!   (`llm.*`, `openinference.span.kind`). Everything else a trace holds (HTTP handlers, database calls) is skipped,
-//!   and a trace with no AI span is skipped whole.
-//! - **Conversations.** A trace's spans are grouped with the other traces of its conversation, named by
-//!   `gen_ai.conversation.id`, `session.id` or the AI SDK's runtime context (`ai.settings.context.sessionId`); a trace with none is a
-//!   conversation of its own. Each conversation becomes one episode of type `agent_trace`
-//!   ([`memstore_core::episode_types::agent_trace`]): its turns in time order (the system's instructions, what the
-//!   user said, what the model answered, each tool call with its arguments and result), each said once however
-//!   many model calls repeated it, with a line on the models, calls, tokens, cost, time and errors.
+//!   (`llm.*`, `openinference.span.kind`). A trace's AI spans are grouped with the other traces of its
+//!   conversation, named by `gen_ai.conversation.id`, `session.id` or the AI SDK's runtime context
+//!   (`ai.settings.context.sessionId`); a trace with none is a conversation of its own. Each conversation becomes one
+//!   episode of type `agent_trace` ([`memstore_core::episode_types::agent_trace`]): its turns in time order (the
+//!   system's instructions, what the user said, what the model answered, each tool call with its arguments and
+//!   result), each said once however many model calls repeated it, with a line on the models, calls, tokens, cost,
+//!   time and errors. Every span of its traces, AI or not, is read through it.
+//! - **Spans of no conversation** (an application's HTTP handlers and database calls, a gateway's spans with no
+//!   words) are listed, by service, in one more `agent_trace` episode per export: each trace a tree of its spans'
+//!   names, kinds, times and errors, so a reader finds a trace by what ran in it. They are read through it.
 //!
 //! Spans of one conversation arrive in many exports, out of order. Each export's spans of a conversation are a part of
 //! it, never merged into an earlier part (two replicas, or two exports at once, would lose spans): document
 //! `otel/<key>/<service>/<conversation>/<part>`, the part named by its spans' ids, so an exporter's retry is the same
 //! part and replaces it, and one key never shadows what another key sent. The source is
-//! `otel:<service>:<conversation>`. A model doesn't read traces (`agent_trace` uses none), and a conversation with no
-//! words in it (an AI gateway's spans carry only the model, tokens and cost) isn't kept.
+//! `otel:<service>:<conversation>` (`otel:<service>:spans` for a listing). A model doesn't read traces (`agent_trace`
+//! uses none).
 
 use std::collections::{BTreeMap, HashSet};
 use std::io::Read as _;
 
 use anyhow::{Context, Result, bail};
 use serde_json::{Map, Value, json};
+
+use crate::otlp::pb;
 use sha2::{Digest, Sha256};
 
 /// Where OTLP/HTTP sends traces.
@@ -96,25 +106,31 @@ pub struct Built {
     /// Its model and tool calls, each with the place of the conversation it is in among the body's episodes: the
     /// episode's id is the commit's to say.
     pub calls: Vec<(usize, crate::otel_calls::CallRow)>,
+    /// Every span, whole, with the place among the body's episodes of the one it is read through.
+    pub span_rows: Vec<(usize, crate::otel_spans::SpanRow)>,
+    /// Spans not stored, and why: the commit's to say (an episode waiting for its owners' approval).
+    pub rejected: usize,
+    pub why: String,
+    /// How many episodes the body holds.
+    pub ingest_episodes: usize,
 }
 
 impl Built {
-    /// OTLP's answer: success, with a warning naming what wasn't kept.
+    /// OTLP's answer: success, or a partial success counting the spans not stored and saying why.
     pub fn reply(&self, meta: &Meta) -> hyper::Response<http_body_util::Full<bytes::Bytes>> {
-        let skipped = self.spans - self.kept;
-        let note = match (self.conversations, skipped) {
-            (_, 0) => String::new(),
-            (n, s) => format!(
-                "kept {n} conversation{} ({} spans); {s} spans carried no AI attributes, or no words, and were skipped",
+        let note = match self.rejected {
+            0 => String::new(),
+            n => format!(
+                "{n} span{} not stored: {}",
                 if n == 1 { "" } else { "s" },
-                self.kept
+                self.why
             ),
         };
         let (body, kind) = match meta.protobuf {
             true => {
                 let r = pb::ExportTraceServiceResponse {
                     partial_success: (!note.is_empty()).then_some(pb::PartialSuccess {
-                        rejected_spans: 0,
+                        rejected_spans: self.rejected as i64,
                         error_message: note,
                     }),
                 };
@@ -123,7 +139,10 @@ impl Built {
             false => {
                 let v = match note.is_empty() {
                     true => json!({}),
-                    false => json!({"partialSuccess": {"errorMessage": note}}),
+                    false => json!({"partialSuccess": {
+                        "rejectedSpans": self.rejected.to_string(),
+                        "errorMessage": note,
+                    }}),
                 };
                 (v.to_string().into_bytes(), "application/json")
             }
@@ -137,37 +156,57 @@ impl Built {
     }
 }
 
-/// An export's conversations as an `/ingest` body, its parts' documents under `otel/<namespace>/`: the key that sent
-/// it. Errors are the sender's: a body that doesn't decode, or spans to keep and no readers.
-pub fn build(raw: &[u8], meta: &Meta, namespace: &str) -> Result<Built> {
+/// An export as an `/ingest` body, its parts' documents under `otel/<namespace>/`: the key that sent it. Its
+/// conversations each become an episode, and the spans of none (an application's HTTP handlers and database calls,
+/// a gateway's spans with no words) one more per service, listing them; every span is kept whole, citing one of them.
+/// Texts are masked first as the episodes' are (credentials, and personal identifiers where `pii`). Errors are the
+/// sender's: a body that doesn't decode, or spans and no readers.
+pub fn build(raw: &[u8], meta: &Meta, namespace: &str, pii: bool) -> Result<Built> {
     let raw = unzip(raw, meta.gzip)?;
-    let spans = match raw.iter().all(u8::is_ascii_whitespace) {
-        true => vec![],
-        false if meta.protobuf => from_protobuf(&raw)?,
-        false => from_json(&raw)?,
+    let mut req = match raw.iter().all(u8::is_ascii_whitespace) {
+        true => pb::ExportTraceServiceRequest::default(),
+        false if meta.protobuf => {
+            prost::Message::decode(raw.as_slice()).context("body is not an OTLP protobuf export")?
+        }
+        false => crate::otlp::request_from_json(&raw)?,
     };
+    crate::otlp::map_texts(&mut req, &mut |t| match t.is_empty() {
+        true => String::new(),
+        false => crate::pii::ingested(t, pii).0,
+    });
+    let spans = spans_of(&req);
     let mut built = Built {
         spans: spans.len(),
         ..Built::default()
     };
+    if !spans.is_empty() && meta.readers.is_empty() {
+        bail!(
+            "name who may read these traces in the {READERS} header (group:<id>, user:<id> or role:<name>, \
+             comma-separated): OTLP carries no readers"
+        );
+    }
     let mut by_trace: BTreeMap<String, Vec<Span>> = BTreeMap::new();
     for s in spans {
         by_trace.entry(s.trace.clone()).or_default().push(s);
     }
     // Each trace with an AI span, its AI spans alone, under its conversation.
     let mut convs: BTreeMap<(String, String), Vec<Span>> = BTreeMap::new();
-    for (trace, spans) in by_trace {
+    let mut conv_of: BTreeMap<String, (String, String)> = BTreeMap::new();
+    for (trace, spans) in &by_trace {
         let conv = spans
             .iter()
             .find_map(|s| CONVERSATION.iter().find_map(|k| text(s.attrs.get(*k))))
-            .unwrap_or(trace);
-        let ai: Vec<Span> = spans.into_iter().filter(Span::is_ai).collect();
+            .unwrap_or_else(|| trace.clone());
+        let ai: Vec<Span> = spans.iter().filter(|s| s.is_ai()).cloned().collect();
         if let Some(first) = ai.first() {
-            let service = first.service.clone();
-            convs.entry((service, conv)).or_default().extend(ai);
+            let key = (first.service.clone(), conv);
+            conv_of.insert(trace.clone(), key.clone());
+            convs.entry(key).or_default().extend(ai);
         }
     }
     let mut episodes = Vec::new();
+    // The episode each conversation is in, once it has one.
+    let mut placed: BTreeMap<(String, String), usize> = BTreeMap::new();
     for ((service, conv), mut spans) in convs {
         spans.sort_by_key(|s| (s.start, s.end));
         let Some(body) = render(&service, &spans) else {
@@ -178,6 +217,7 @@ pub fn build(raw: &[u8], meta: &Meta, namespace: &str) -> Result<Built> {
         let mut ids: Vec<&str> = spans.iter().map(|s| s.id.as_str()).collect();
         ids.sort_unstable();
         let part = &digest(&ids.join(","))[..16];
+        placed.insert((service.clone(), conv.clone()), episodes.len());
         let (service, conv) = (name(&service), name(&conv));
         for s in spans.iter().filter(|s| s.is_call() || s.is_tool()) {
             built.calls.push((episodes.len(), s.call(&service, &conv)));
@@ -192,17 +232,111 @@ pub fn build(raw: &[u8], meta: &Meta, namespace: &str) -> Result<Built> {
             "acl": meta.readers,
         }));
     }
-    if !episodes.is_empty() {
-        if meta.readers.is_empty() {
-            bail!(
-                "name who may read these traces in the {READERS} header (group:<id>, user:<id> or role:<name>, \
-                 comma-separated): OTLP carries no readers"
-            );
+    // Every span in its trace's conversation's episode; those of none, by service, in a listing of their own.
+    let mut loose: BTreeMap<String, Vec<Span>> = BTreeMap::new();
+    for (trace, spans) in by_trace {
+        match conv_of.get(&trace).and_then(|k| placed.get(k)) {
+            Some(&i) => built.span_rows.extend(spans.iter().map(|s| (i, s.row()))),
+            None => {
+                for s in spans {
+                    loose.entry(s.service.clone()).or_default().push(s);
+                }
+            }
         }
+    }
+    for (service, mut spans) in loose {
+        spans.sort_by_key(|s| (s.start, s.end));
+        let mut ids: Vec<String> = spans
+            .iter()
+            .map(|s| format!("{}:{}", s.trace, s.id))
+            .collect();
+        ids.sort_unstable();
+        let part = &digest(&ids.join(","))[..16];
+        let start = spans.iter().map(|s| s.start).filter(|t| *t > 0).min();
+        built
+            .span_rows
+            .extend(spans.iter().map(|s| (episodes.len(), s.row())));
+        let service_name = name(&service);
+        episodes.push(json!({
+            "source": format!("otel:{service_name}:spans"),
+            "document": format!("otel/{}/{service_name}/spans/{part}", name(namespace)),
+            "body": listing(&service, &spans),
+            "occurred_at": start.map_or_else(crate::now_micros, |t| (t / 1000) as i64),
+            "acl": meta.readers,
+        }));
+    }
+    if !episodes.is_empty() {
+        built.ingest_episodes = episodes.len();
         built.ingest = Some(json!({"episodes": episodes}).to_string().into_bytes());
     }
     Ok(built)
 }
+
+/// Spans of no conversation as the body of an `agent_trace` episode: by trace, each a tree of its spans with
+/// their kinds, times and errors, so a reader finds the trace by what ran in it.
+fn listing(service: &str, spans: &[Span]) -> String {
+    let mut traces: BTreeMap<&str, Vec<&Span>> = BTreeMap::new();
+    for s in spans {
+        traces.entry(s.trace.as_str()).or_default().push(s);
+    }
+    let errors = spans.iter().filter(|s| s.error.is_some()).count();
+    let day = spans
+        .iter()
+        .map(|s| s.start)
+        .filter(|t| *t > 0)
+        .min()
+        .map(|t| when(t, "%Y-%m-%d"))
+        .unwrap_or_default();
+    let mut out = format!(
+        "# Spans from {service}\n\nTrace spans from {service}, {day}. {} span{} in {} trace{}, {errors} with an error.\n",
+        spans.len(),
+        if spans.len() == 1 { "" } else { "s" },
+        traces.len(),
+        if traces.len() == 1 { "" } else { "s" },
+    );
+    let mut lines = 0;
+    for (trace, spans) in traces {
+        let ids: HashSet<&str> = spans.iter().map(|s| s.id.as_str()).collect();
+        let mut children: BTreeMap<&str, Vec<&Span>> = BTreeMap::new();
+        let mut roots = Vec::new();
+        for s in &spans {
+            match ids.contains(s.whole.parent.as_str()) {
+                true => children.entry(s.whole.parent.as_str()).or_default().push(s),
+                false => roots.push(*s),
+            }
+        }
+        out.push_str(&format!("\n## Trace {trace}\n\n"));
+        let mut stack: Vec<(&Span, usize)> = roots.into_iter().rev().map(|s| (s, 0)).collect();
+        while let Some((s, depth)) = stack.pop() {
+            lines += 1;
+            if lines > MAX_TURNS {
+                out.push_str("- …\n");
+                return out;
+            }
+            let ms = s.end.saturating_sub(s.start) as f64 / 1e6;
+            let error = s
+                .error
+                .as_ref()
+                .map(|e| format!(", error: {}", first(e, 200)))
+                .unwrap_or_default();
+            out.push_str(&format!(
+                "{}- {} ({}, {ms:.1} ms{error})\n",
+                "  ".repeat(depth.min(12)),
+                first(&s.name, 200),
+                KINDS.get(s.whole.kind as usize).copied().unwrap_or("span"),
+            ));
+            for c in children.get(s.id.as_str()).into_iter().flatten().rev() {
+                stack.push((c, depth + 1));
+            }
+        }
+    }
+    out
+}
+
+/// OTLP's span kinds by number, as a listing names them.
+const KINDS: [&str; 6] = [
+    "span", "internal", "server", "client", "producer", "consumer",
+];
 
 fn unzip(raw: &[u8], gzip: bool) -> Result<Vec<u8>> {
     if !gzip {
@@ -267,9 +401,40 @@ struct Span {
     attrs: Map<String, Value>,
     error: Option<String>,
     service: String,
+    whole: Whole,
+}
+
+/// What is kept of a span beyond what its episode says: all of it ([`memstore_core::otel_spans`]).
+#[derive(Clone, Debug, Default)]
+struct Whole {
+    parent: String,
+    kind: i64,
+    status: i64,
+    span: String,
+    resource: std::sync::Arc<String>,
+    scope: std::sync::Arc<String>,
 }
 
 impl Span {
+    /// Its row in [`memstore_core::otel_spans`], to cite its episode once that is committed.
+    fn row(&self) -> crate::otel_spans::SpanRow {
+        crate::otel_spans::SpanRow {
+            trace_id: self.trace.clone(),
+            span_id: self.id.clone(),
+            parent_span_id: self.whole.parent.clone(),
+            episode: String::new(),
+            service: self.service.clone(),
+            name: self.name.clone(),
+            kind: self.whole.kind,
+            status_code: self.whole.status,
+            started_at: (self.start / 1000) as i64,
+            duration_ns: self.end.saturating_sub(self.start) as i64,
+            span: self.whole.span.clone(),
+            resource: self.whole.resource.to_string(),
+            scope: self.whole.scope.to_string(),
+        }
+    }
+
     fn attr(&self, k: &str) -> Option<String> {
         text(self.attrs.get(k))
     }
@@ -792,122 +957,25 @@ fn name(s: &str) -> String {
 
 // The wire: OTLP JSON.
 
-fn from_json(raw: &[u8]) -> Result<Vec<Span>> {
-    let v: Value = serde_json::from_slice(raw)
-        .context("body is neither OTLP JSON nor, by its content type, protobuf")?;
+/// An export's spans, each with what is kept of it whole ([`Whole`]).
+fn spans_of(req: &pb::ExportTraceServiceRequest) -> Vec<Span> {
     let mut out = Vec::new();
-    for r in list(&v, &["resourceSpans", "resource_spans"]) {
-        let res = attrs(&list(field(r, &["resource"]), &["attributes"]));
+    for r in &req.resource_spans {
+        let res = pb_attrs(
+            r.resource
+                .as_ref()
+                .map(|r| r.attributes.as_slice())
+                .unwrap_or_default(),
+        );
         let service = text(res.get("service.name")).unwrap_or_else(|| "app".into());
-        for ss in list(r, &["scopeSpans", "scope_spans"]) {
-            for s in list(ss, &["spans"]) {
-                let status = field(s, &["status"]);
-                let error =
-                    (matches!(field(status, &["code"]), Value::Number(n) if n.as_i64() == Some(2))
-                        || field(status, &["code"]).as_str() == Some("STATUS_CODE_ERROR"))
-                    .then(|| {
-                        text(Some(field(status, &["message"]))).unwrap_or_else(|| "error".into())
-                    });
-                out.push(Span {
-                    trace: id(field(s, &["traceId", "trace_id"])),
-                    id: id(field(s, &["spanId", "span_id"])),
-                    name: text(Some(field(s, &["name"]))).unwrap_or_default(),
-                    start: nanos(field(s, &["startTimeUnixNano", "start_time_unix_nano"])),
-                    end: nanos(field(s, &["endTimeUnixNano", "end_time_unix_nano"])),
-                    attrs: attrs(&list(s, &["attributes"])),
-                    error,
-                    service: service.clone(),
-                });
-            }
-        }
-    }
-    Ok(out)
-}
-
-static NULL: Value = Value::Null;
-
-fn field<'a>(v: &'a Value, keys: &[&str]) -> &'a Value {
-    keys.iter().find_map(|k| v.get(*k)).unwrap_or(&NULL)
-}
-
-fn list<'a>(v: &'a Value, keys: &[&str]) -> Vec<&'a Value> {
-    field(v, keys)
-        .as_array()
-        .map(|a| a.iter().collect())
-        .unwrap_or_default()
-}
-
-fn id(v: &Value) -> String {
-    v.as_str().unwrap_or_default().to_ascii_lowercase()
-}
-
-fn nanos(v: &Value) -> u64 {
-    match v {
-        Value::String(s) => s.parse().unwrap_or(0),
-        Value::Number(n) => n.as_u64().unwrap_or(0),
-        _ => 0,
-    }
-}
-
-fn attrs(kvs: &[&Value]) -> Map<String, Value> {
-    kvs.iter()
-        .filter_map(|kv| {
-            Some((
-                kv.get("key")?.as_str()?.to_string(),
-                any(field(kv, &["value"])),
-            ))
-        })
-        .collect()
-}
-
-fn any(v: &Value) -> Value {
-    let get = |k: &[&str]| keys_of(v, k);
-    if let Some(s) = get(&["stringValue", "string_value"]) {
-        return s.clone();
-    }
-    if let Some(b) = get(&["boolValue", "bool_value"]) {
-        return b.clone();
-    }
-    if let Some(i) = get(&["intValue", "int_value"]) {
-        return match i {
-            Value::String(s) => s
-                .parse::<i64>()
-                .map(Value::from)
-                .unwrap_or_else(|_| i.clone()),
-            _ => i.clone(),
-        };
-    }
-    if let Some(d) = get(&["doubleValue", "double_value"]) {
-        return d.clone();
-    }
-    if let Some(a) = get(&["arrayValue", "array_value"]) {
-        return Value::Array(list(a, &["values"]).into_iter().map(any).collect());
-    }
-    if let Some(kv) = get(&["kvlistValue", "kvlist_value"]) {
-        return Value::Object(attrs(&list(kv, &["values"])));
-    }
-    if let Some(b) = get(&["bytesValue", "bytes_value"]) {
-        return b.clone();
-    }
-    Value::Null
-}
-
-fn keys_of<'a>(v: &'a Value, keys: &[&str]) -> Option<&'a Value> {
-    keys.iter().find_map(|k| v.get(*k))
-}
-
-// The wire: OTLP protobuf. Only the fields read are declared; prost passes over the rest.
-
-fn from_protobuf(raw: &[u8]) -> Result<Vec<Span>> {
-    let req: pb::ExportTraceServiceRequest =
-        prost::Message::decode(raw).context("body is not an OTLP protobuf export")?;
-    let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
-    let mut out = Vec::new();
-    for r in req.resource_spans {
-        let res = pb_attrs(r.resource.map(|r| r.attributes).unwrap_or_default());
-        let service = text(res.get("service.name")).unwrap_or_else(|| "app".into());
-        for ss in r.scope_spans {
-            for s in ss.spans {
+        let resource = std::sync::Arc::new(
+            crate::otlp::resource_json(r.resource.as_ref(), &r.schema_url).to_string(),
+        );
+        for ss in &r.scope_spans {
+            let scope = std::sync::Arc::new(
+                crate::otlp::scope_json(ss.scope.as_ref(), &ss.schema_url).to_string(),
+            );
+            for s in &ss.spans {
                 let error = s.status.as_ref().filter(|st| st.code == 2).map(|st| {
                     match st.message.is_empty() {
                         true => "error".to_string(),
@@ -915,145 +983,53 @@ fn from_protobuf(raw: &[u8]) -> Result<Vec<Span>> {
                     }
                 });
                 out.push(Span {
-                    trace: hex(&s.trace_id),
-                    id: hex(&s.span_id),
-                    name: s.name,
+                    trace: crate::otlp::hex(&s.trace_id),
+                    id: crate::otlp::hex(&s.span_id),
+                    name: s.name.clone(),
                     start: s.start_time_unix_nano,
                     end: s.end_time_unix_nano,
-                    attrs: pb_attrs(s.attributes),
+                    attrs: pb_attrs(&s.attributes),
                     error,
                     service: service.clone(),
+                    whole: Whole {
+                        parent: crate::otlp::hex(&s.parent_span_id),
+                        kind: s.kind as i64,
+                        status: s.status.as_ref().map_or(0, |st| st.code as i64),
+                        span: crate::otlp::span_json(s).to_string(),
+                        resource: resource.clone(),
+                        scope: scope.clone(),
+                    },
                 });
             }
         }
     }
-    Ok(out)
+    out
 }
 
-fn pb_attrs(kvs: Vec<pb::KeyValue>) -> Map<String, Value> {
-    kvs.into_iter()
-        .map(|kv| (kv.key, kv.value.map(pb_any).unwrap_or(Value::Null)))
+fn pb_attrs(kvs: &[pb::KeyValue]) -> Map<String, Value> {
+    kvs.iter()
+        .map(|kv| {
+            (
+                kv.key.clone(),
+                kv.value.as_ref().map(pb_any).unwrap_or(Value::Null),
+            )
+        })
         .collect()
 }
 
-fn pb_any(v: pb::AnyValue) -> Value {
+fn pb_any(v: &pb::AnyValue) -> Value {
     use pb::any_value::Value as V;
-    match v.value {
-        Some(V::StringValue(s)) => Value::String(s),
-        Some(V::BoolValue(b)) => Value::Bool(b),
-        Some(V::IntValue(i)) => Value::from(i),
+    match &v.value {
+        Some(V::StringValue(s)) => Value::String(s.clone()),
+        Some(V::BoolValue(b)) => Value::Bool(*b),
+        Some(V::IntValue(i)) => Value::from(*i),
         Some(V::DoubleValue(d)) => {
-            serde_json::Number::from_f64(d).map_or(Value::Null, Value::Number)
+            serde_json::Number::from_f64(*d).map_or(Value::Null, Value::Number)
         }
-        Some(V::ArrayValue(a)) => Value::Array(a.values.into_iter().map(pb_any).collect()),
-        Some(V::KvlistValue(kv)) => Value::Object(pb_attrs(kv.values)),
-        Some(V::BytesValue(b)) => Value::String(b.iter().map(|x| format!("{x:02x}")).collect()),
+        Some(V::ArrayValue(a)) => Value::Array(a.values.iter().map(pb_any).collect()),
+        Some(V::KvlistValue(kv)) => Value::Object(pb_attrs(&kv.values)),
+        Some(V::BytesValue(b)) => Value::String(crate::otlp::hex(b)),
         None => Value::Null,
-    }
-}
-
-/// The OTLP trace messages this server reads, by their field numbers in opentelemetry-proto.
-mod pb {
-    #[derive(Clone, PartialEq, prost::Message)]
-    pub struct ExportTraceServiceRequest {
-        #[prost(message, repeated, tag = "1")]
-        pub resource_spans: Vec<ResourceSpans>,
-    }
-    #[derive(Clone, PartialEq, prost::Message)]
-    pub struct ExportTraceServiceResponse {
-        #[prost(message, optional, tag = "1")]
-        pub partial_success: Option<PartialSuccess>,
-    }
-    #[derive(Clone, PartialEq, prost::Message)]
-    pub struct PartialSuccess {
-        #[prost(int64, tag = "1")]
-        pub rejected_spans: i64,
-        #[prost(string, tag = "2")]
-        pub error_message: String,
-    }
-    #[derive(Clone, PartialEq, prost::Message)]
-    pub struct ResourceSpans {
-        #[prost(message, optional, tag = "1")]
-        pub resource: Option<Resource>,
-        #[prost(message, repeated, tag = "2")]
-        pub scope_spans: Vec<ScopeSpans>,
-    }
-    #[derive(Clone, PartialEq, prost::Message)]
-    pub struct Resource {
-        #[prost(message, repeated, tag = "1")]
-        pub attributes: Vec<KeyValue>,
-    }
-    #[derive(Clone, PartialEq, prost::Message)]
-    pub struct ScopeSpans {
-        #[prost(message, repeated, tag = "2")]
-        pub spans: Vec<Span>,
-    }
-    #[derive(Clone, PartialEq, prost::Message)]
-    pub struct Span {
-        #[prost(bytes = "vec", tag = "1")]
-        pub trace_id: Vec<u8>,
-        #[prost(bytes = "vec", tag = "2")]
-        pub span_id: Vec<u8>,
-        #[prost(string, tag = "5")]
-        pub name: String,
-        #[prost(fixed64, tag = "7")]
-        pub start_time_unix_nano: u64,
-        #[prost(fixed64, tag = "8")]
-        pub end_time_unix_nano: u64,
-        #[prost(message, repeated, tag = "9")]
-        pub attributes: Vec<KeyValue>,
-        #[prost(message, optional, tag = "15")]
-        pub status: Option<Status>,
-    }
-    #[derive(Clone, PartialEq, prost::Message)]
-    pub struct Status {
-        #[prost(string, tag = "2")]
-        pub message: String,
-        #[prost(int32, tag = "3")]
-        pub code: i32,
-    }
-    #[derive(Clone, PartialEq, prost::Message)]
-    pub struct KeyValue {
-        #[prost(string, tag = "1")]
-        pub key: String,
-        #[prost(message, optional, tag = "2")]
-        pub value: Option<AnyValue>,
-    }
-    #[derive(Clone, PartialEq, prost::Message)]
-    pub struct AnyValue {
-        #[prost(oneof = "any_value::Value", tags = "1, 2, 3, 4, 5, 6, 7")]
-        pub value: Option<any_value::Value>,
-    }
-    pub mod any_value {
-        // OTLP's own names for its value kinds.
-        #[allow(clippy::enum_variant_names)]
-        #[derive(Clone, PartialEq, prost::Oneof)]
-        pub enum Value {
-            #[prost(string, tag = "1")]
-            StringValue(String),
-            #[prost(bool, tag = "2")]
-            BoolValue(bool),
-            #[prost(int64, tag = "3")]
-            IntValue(i64),
-            #[prost(double, tag = "4")]
-            DoubleValue(f64),
-            #[prost(message, tag = "5")]
-            ArrayValue(super::ArrayValue),
-            #[prost(message, tag = "6")]
-            KvlistValue(super::KeyValueList),
-            #[prost(bytes = "vec", tag = "7")]
-            BytesValue(Vec<u8>),
-        }
-    }
-    #[derive(Clone, PartialEq, prost::Message)]
-    pub struct ArrayValue {
-        #[prost(message, repeated, tag = "1")]
-        pub values: Vec<AnyValue>,
-    }
-    #[derive(Clone, PartialEq, prost::Message)]
-    pub struct KeyValueList {
-        #[prost(message, repeated, tag = "1")]
-        pub values: Vec<KeyValue>,
     }
 }
 
@@ -1230,4 +1206,111 @@ fn summarize(calls: &[crate::otel_calls::CallRow], days: u64) -> Value {
         "models": models,
         "tools": tools,
     })
+}
+
+/// Most traces a list answers with, newest first.
+const MAX_TRACES: usize = 200;
+/// Most spans one trace's answer holds.
+const MAX_TRACE_SPANS: usize = 10_000;
+
+/// `/browse {op: "otel_traces", days?, service?}`: the traces `who` may read that started in the last `days` (1 to
+/// 30, 1 by default), newest first, each with its service, root span, start, duration, span count and errors. A
+/// span is read where its episode is ([`memstore_core::otel_spans`]); a trace no span of which they may read is
+/// left out as if never sent.
+pub async fn traces(
+    store: &crate::Store,
+    scope: &crate::Scope,
+    who: &crate::Principal,
+    req: &Value,
+) -> Result<Value> {
+    let bad = |m: &str| crate::browse::bad(m.to_string());
+    let days = match &req["days"] {
+        Value::Null => 1,
+        v => v
+            .as_u64()
+            .filter(|d| (1..=30).contains(d))
+            .ok_or_else(|| bad("days is a whole number of days, 1 to 30"))?,
+    };
+    let service = match &req["service"] {
+        Value::Null => None,
+        v => Some(
+            v.as_str()
+                .filter(|s| !s.is_empty() && s.len() <= 256)
+                .ok_or_else(|| bad("service is a service's name"))?,
+        ),
+    };
+    let since = crate::now_micros() - days as i64 * 86_400_000_000;
+    let vis = store.visibility(scope, crate::MAIN).await?;
+    let mut by_trace: BTreeMap<String, Vec<crate::otel_spans::SpanRow>> = BTreeMap::new();
+    for s in store.otel_span_heads(scope, since).await? {
+        if service.is_none_or(|v| s.service == v) && vis.can_see_episode(&s.episode, who) {
+            by_trace.entry(s.trace_id.clone()).or_default().push(s);
+        }
+    }
+    let mut list: Vec<Value> = by_trace
+        .into_iter()
+        .map(|(trace, spans)| {
+            let ids: HashSet<&str> = spans.iter().map(|s| s.span_id.as_str()).collect();
+            let root = spans
+                .iter()
+                .find(|s| !ids.contains(s.parent_span_id.as_str()))
+                .unwrap_or(&spans[0]);
+            let start = spans.iter().map(|s| s.started_at).min().unwrap_or_default();
+            let end = spans
+                .iter()
+                .map(|s| s.started_at * 1000 + s.duration_ns)
+                .max()
+                .unwrap_or_default();
+            let unique: HashSet<&str> = spans.iter().map(|s| s.span_id.as_str()).collect();
+            json!({
+                "trace_id": trace,
+                "service": root.service,
+                "root": root.name,
+                "started_at": when(start.max(0) as u64 * 1000, "%Y-%m-%dT%H:%M:%S%.3fZ"),
+                "duration_ms": (end - start * 1000).max(0) as f64 / 1e6,
+                "spans": unique.len(),
+                "errors": spans.iter().filter(|s| s.status_code == 2).map(|s| s.span_id.as_str()).collect::<HashSet<_>>().len(),
+            })
+        })
+        .collect();
+    list.sort_by(|a, b| b["started_at"].as_str().cmp(&a["started_at"].as_str()));
+    let total = list.len();
+    list.truncate(MAX_TRACES);
+    Ok(json!({"days": days, "traces": list, "total": total}))
+}
+
+/// `/browse {op: "otel_trace", trace_id}`: every span of one trace that `who` may read, whole, as it was sent (OTLP
+/// JSON: `span`, with its `resource` and `scope`), in start order, each with the episode it is read through. A span
+/// two senders sent (the same ids under other readers) is listed once per copy the reader may read.
+pub async fn trace(
+    store: &crate::Store,
+    scope: &crate::Scope,
+    who: &crate::Principal,
+    req: &Value,
+) -> Result<Value> {
+    let id = req["trace_id"]
+        .as_str()
+        .map(|t| t.trim().to_ascii_lowercase())
+        .filter(|t| t.len() == 32 && t.bytes().all(|c| c.is_ascii_hexdigit()))
+        .ok_or_else(|| crate::browse::bad("trace_id is a trace's id: 32 hex digits"))?;
+    let vis = store.visibility(scope, crate::MAIN).await?;
+    let mut spans: Vec<Value> = Vec::new();
+    let mut truncated = false;
+    for s in store.otel_trace_spans(scope, &id).await? {
+        if !vis.can_see_episode(&s.episode, who) {
+            continue;
+        }
+        if spans.len() == MAX_TRACE_SPANS {
+            truncated = true;
+            break;
+        }
+        let parse = |t: &str| serde_json::from_str::<Value>(t).unwrap_or(Value::Null);
+        spans.push(json!({
+            "episode": s.episode,
+            "span": parse(&s.span),
+            "resource": parse(&s.resource),
+            "scope": parse(&s.scope),
+        }));
+    }
+    Ok(json!({"trace_id": id, "spans": spans, "truncated": truncated}))
 }

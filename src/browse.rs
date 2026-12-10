@@ -107,7 +107,7 @@ pub struct Reader<'a> {
 
 /// The `/browse` ops, as the Studio's read latency names them (`memstore_studio_read_seconds`): one of these, else
 /// `other`, never the caller's own text. `home`, `scopes` and `context` the server answers itself; the rest [`run`] does.
-const OPS: [&str; 19] = [
+const OPS: [&str; 21] = [
     "home",
     "context",
     "scopes",
@@ -127,6 +127,8 @@ const OPS: [&str; 19] = [
     "connector_answers",
     "agent_sessions",
     "otel_calls",
+    "otel_traces",
+    "otel_trace",
 ];
 
 /// A `/browse` request's op as a metric's label ([`OPS`]); a request naming none is an `ls`, as [`run`] takes it.
@@ -257,6 +259,8 @@ pub async fn run(
         // What an application's agents cost and how they behaved, from the traces it sent over OTLP
         // (`crate::otel::insights`): only the calls of traces the reader may read.
         "otel_calls" => crate::otel::insights(store, session.scope(), reader.who, req).await,
+        "otel_traces" => crate::otel::traces(store, session.scope(), reader.who, req).await,
+        "otel_trace" => crate::otel::trace(store, session.scope(), reader.who, req).await,
         "ls" => {
             let path: Vec<String> = match &req["path"] {
                 Value::Null => vec![],
