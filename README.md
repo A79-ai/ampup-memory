@@ -25,7 +25,7 @@ before the next one.
 - **CRMArena-Pro:** CRM questions answered right 57.6% → 76.7% (**+19.1** pts, 95% CI [+14.5, +23.9]) at 49.6% lower
   cost per question (Claude Haiku 5.5 with SQL, advice learned from 660 runs).
 - **DolphinBench:** assistant requests done right 46.5% → 71.9% (**+25.4** pts, 95% CI [+19.7, +31.1]) on held-out
-  test requests (Claude Haiku 5.5, advice learned from 180 runs).
+  test requests, at a higher $0.0096 per task against $0.00722 (Claude Haiku 5.5, advice learned from 180 runs).
 - **Not a recall engine:** built to improve across runs, not to recall one fact from a chat; Mem0 scores higher on
   LoCoMo and LongMemEval ([why](#how-it-compares)).
 
