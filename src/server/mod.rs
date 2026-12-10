@@ -2951,17 +2951,6 @@ impl std::error::Error for NeedsSessionUser {}
 /// A refusal for the audit: the org it is recorded under, the caller, the status and why ([`handle`]'s).
 type Refuse<'a> = dyn Fn(Option<(String, i64)>, &str, u16, audit::Reason) + Sync + 'a;
 
-/// The count a request under way is held against: the caller's rate-limit id, and for memstore's own hook client
-/// (`/mcp/hook`) that id apart. A person's agents' hooks (a search on every prompt, each waiting its turn) can
-/// then fill only their own share, never the one the same person's console pages and MCP calls read in.
-fn under_way_lane(id: &str, hook: bool) -> String {
-    if hook {
-        format!("{id} hooks")
-    } else {
-        id.to_string()
-    }
-}
-
 /// One more request under way for `a` (`AMPUP_MEMORY_MAX_IN_FLIGHT_PER_CALLER`), counted by the same id as its rate
 /// limit; when it already has the most a caller may, the 429 that answers it, recorded as a rate limit is.
 async fn begin(
@@ -2974,7 +2963,7 @@ async fn begin(
     let Some((class, id)) = limit_key(state, &a.who, &a.via, a.admin) else {
         return Ok(None);
     };
-    if let Some(u) = state.limiter.begin(&under_way_lane(&id, hook)) {
+    if let Some(u) = state.limiter.begin(&id, hook) {
         return Ok(Some(u));
     }
     let org = member_org(state, Some(&a.who), &a.via, org).await;
