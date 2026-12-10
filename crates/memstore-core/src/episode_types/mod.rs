@@ -22,6 +22,7 @@ use serde::{Deserialize, Serialize};
 use crate::Episode;
 use crate::query::schema::Schema;
 
+pub mod agent_trace;
 pub mod chat_history;
 pub mod crm_update;
 pub mod doc;
@@ -215,6 +216,7 @@ static ALL: LazyLock<Vec<&'static dyn EpisodeType>> = LazyLock::new(|| {
         &crm_update::CrmUpdate,
         &incident::Incident,
         &chat_history::ChatHistory,
+        &agent_trace::AgentTrace,
         &doc::Doc,
     ]
 });

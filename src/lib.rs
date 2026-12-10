@@ -94,6 +94,7 @@ pub mod agent_sessions;
 pub mod connector_answers;
 pub mod contributors;
 pub mod fact_reuse;
+pub mod otel;
 pub mod people;
 pub mod pii;
 pub mod preflight;

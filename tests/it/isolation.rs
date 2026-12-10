@@ -40,6 +40,10 @@ const PRIVATE: &str = "xmineprivate";
 /// The tag of a session's transcript (`start_session` … `end_session`): its owner's alone.
 const SESSION: &str = "xsessionprivate";
 
+/// The tag of an application's agent trace an ingest key sent over OTLP (`/v1/traces`), naming carol alone as its
+/// reader: hers alone.
+const TRACE: &str = "xoteltrace";
+
 /// The tag of a run imported as an org's (`POST /runs {import}`): its trace is the org's admins' alone.
 const IMPORTED: &str = "ximportedrun";
 
@@ -629,6 +633,50 @@ async fn no_read_path_returns_memory_from_outside_the_callers_scope() {
     assert!(
         !failed && text.contains("visible to user:carol@acme.com"),
         "{raw}"
+    );
+    // An application's agent traces, sent over OTLP (`/v1/traces`) with the org's ingest key, reach only the readers
+    // the sender names in `x-memstore-readers`: here carol alone. OTLP carries no readers, so a batch naming none, or
+    // everyone, is refused, and only an ingest key sends one: not a reader key, another org's writer key or a person.
+    let export = otlp_export(TRACE);
+    let send = |bearer: String, readers: &'static str| {
+        let export = export.clone();
+        async move {
+            let r = CLIENT
+                .post(format!("{s}/v1/traces"))
+                .bearer_auth(bearer)
+                .header("content-type", "application/json")
+                .header("x-memstore-readers", readers)
+                .body(export.to_string())
+                .send()
+                .await
+                .unwrap();
+            (r.status().as_u16(), r.text().await.unwrap())
+        }
+    };
+    for (bearer, readers, want) in [
+        (a_ingest.clone(), "", 400),
+        (a_ingest.clone(), "*", 400),
+        (a_reader.clone(), "user:carol@acme.com", 403),
+        (b_writer.clone(), "user:carol@acme.com", 403),
+        (carol.clone(), "user:carol@acme.com", 403),
+    ] {
+        let (status, raw) = send(bearer, readers).await;
+        assert_eq!(status, want, "traces for {readers:?}: {raw}");
+    }
+    let (status, raw) = send(a_ingest.clone(), "user:carol@acme.com").await;
+    assert_eq!(status, 200, "{raw}");
+    // Kept, and found by the one reader it names.
+    let (_, raw) = mcp_call(
+        s,
+        "?org=acme",
+        &carol,
+        "search_memory",
+        json!({"query": format!("{TRACE} refund")}),
+    )
+    .await;
+    assert!(
+        raw.contains(TRACE),
+        "carol doesn't find the trace she may read: {raw}"
     );
     let person = |email: &str| id_token(&issuer, email);
     // Aliases take names from everyone's: an org's own admin can't give it one, or point one at it.
@@ -1611,6 +1659,7 @@ async fn no_read_path_returns_memory_from_outside_the_callers_scope() {
                 if !is_carol(c) {
                     foreign.push(PRIVATE.to_string());
                     foreign.push(SESSION.to_string());
+                    foreign.push(TRACE.to_string());
                 }
                 if !is_acme_admin(c) {
                     foreign.push(IMPORTED.to_string());
@@ -2344,6 +2393,7 @@ async fn pinned_reads(
                 if !is_carol(c) {
                     foreign.push(PRIVATE.to_string());
                     foreign.push(SESSION.to_string());
+                    foreign.push(TRACE.to_string());
                 }
                 if !is_acme_admin(c) {
                     foreign.push(IMPORTED.to_string());
@@ -3200,6 +3250,7 @@ async fn cross_scope_reads(
                 if !is_carol(c) {
                     foreign.push(PRIVATE.to_string());
                     foreign.push(SESSION.to_string());
+                    foreign.push(TRACE.to_string());
                 }
                 if !is_acme_admin(c) {
                     foreign.push(IMPORTED.to_string());
@@ -3269,6 +3320,10 @@ async fn cross_scope_reads(
                         // Carol's own note, found by her alone (`assert_clean` above): where she wrote it.
                         if tag == PRIVATE {
                             home.push("team:acme/a1".to_string());
+                        }
+                        // The trace the org's ingest key sent for her: in the org's memory.
+                        if tag == TRACE {
+                            home.push("org:acme".to_string());
                         }
                         match fans {
                             true => assert!(
@@ -6686,4 +6741,30 @@ async fn an_org_fact_holds_only_what_enough_peoples_memories_show() {
         !answer.contains(SENTENCE),
         "the org fact outlived Ana's forget: {answer}"
     );
+}
+
+/// An OTLP/JSON export of one agent trace: a user asking, a tool call, the model answering, all tagged `tag`.
+fn otlp_export(tag: &str) -> Value {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos() as u64;
+    let s = |k: &str, v: &str| json!({"key": k, "value": {"stringValue": v}});
+    let messages = |role: &str, text: &str| {
+        json!([{"role": role, "parts": [{"type": "text", "content": text}]}]).to_string()
+    };
+    json!({"resourceSpans": [{
+        "resource": {"attributes": [s("service.name", "shop-bot")]},
+        "scopeSpans": [{"spans": [
+            {"traceId": "5b8efff798038103d269b633813fc60c", "spanId": "eee19b7ec3c1b174", "name": "chat mock",
+             "startTimeUnixNano": now.to_string(), "endTimeUnixNano": (now + 1_000_000).to_string(),
+             "attributes": [s("gen_ai.operation.name", "chat"), s("gen_ai.request.model", "mock"),
+                            s("gen_ai.input.messages", &messages("user", &format!("{tag} refund my order"))),
+                            s("gen_ai.output.messages", &messages("assistant", &format!("{tag} refunded")))]},
+            {"traceId": "5b8efff798038103d269b633813fc60c", "spanId": "eee19b7ec3c1b175", "name": "execute_tool lookup",
+             "startTimeUnixNano": now.to_string(), "endTimeUnixNano": now.to_string(),
+             "attributes": [s("gen_ai.operation.name", "execute_tool"), s("gen_ai.tool.name", "lookup"),
+                            s("gen_ai.tool.call.result", &format!("{tag} 12 days"))]}
+        ]}]
+    }]})
 }

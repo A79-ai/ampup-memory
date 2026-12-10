@@ -6618,6 +6618,52 @@ fn retract_reply(done: Result<Value>) -> (StatusCode, Value) {
 }
 
 /// What `/ingest` answers for a batch's outcome.
+/// `/v1/traces`: an OTLP export's conversations, written as `/ingest` writes episodes, under the key's own name
+/// ([`crate::otel::build`]). An export with nothing to keep writes nothing.
+#[allow(clippy::too_many_arguments)]
+async fn ingest_traces(
+    state: &State,
+    scope: &Scope,
+    actor: &str,
+    raw: &[u8],
+    meta: &crate::otel::Meta,
+    key: Option<&auth::OrgKey>,
+    platform: bool,
+    local: bool,
+) -> Result<crate::otel::Built> {
+    let namespace = key.map_or(actor, |k| k.name.as_str());
+    let built =
+        crate::otel::build(raw, meta, namespace).map_err(|e| BadRequest(format!("{e:#}")))?;
+    if let Some(body) = &built.ingest {
+        ingest_episodes(state, scope, actor, body, key, platform, local).await?;
+    }
+    eprintln!(
+        "traces by {actor} into {scope}: {} spans, {} kept in {} conversations",
+        built.spans, built.kept, built.conversations
+    );
+    Ok(built)
+}
+
+/// OTLP's answer to an export: [`crate::otel::Built::reply`], or `/ingest`'s refusal.
+fn traces_reply(
+    done: Result<crate::otel::Built>,
+    meta: &crate::otel::Meta,
+) -> Response<Full<Bytes>> {
+    match done {
+        Ok(b) => b.reply(meta),
+        Err(e) => {
+            let (status, v) = ingest_reply(Err(e));
+            let mut r = Response::new(Full::new(Bytes::from(v.to_string())));
+            *r.status_mut() = status;
+            r.headers_mut().insert(
+                hyper::header::CONTENT_TYPE,
+                hyper::header::HeaderValue::from_static("application/json"),
+            );
+            r
+        }
+    }
+}
+
 fn ingest_reply(done: Result<Value>) -> (StatusCode, Value) {
     match done {
         Ok(v) => (StatusCode::OK, v),
@@ -7277,7 +7323,10 @@ async fn handle(
     let team_csv = !internal && path == "/team";
     let team_clear = team_csv && req.method() == hyper::Method::DELETE;
     let installations = !internal && path == "/installations";
-    let ingest = !internal && path == "/ingest";
+    // `/v1/traces`: OpenTelemetry traces, held to everything `/ingest` holds a write to ([`crate::otel`]).
+    let otlp = !internal && path == crate::otel::PATH;
+    let otel_meta = otlp.then(|| crate::otel::Meta::of(req.headers()));
+    let ingest = !internal && (path == "/ingest" || otlp);
     let remember_route = !internal && path == "/remember";
     // The Studio's "Add to memory" (`learn`): files and text added by hand, and what was learned from them.
     let learn_route = !internal && path == "/learn";
@@ -7439,9 +7488,13 @@ async fn handle(
         ));
     }
     if ingest && req.method() != hyper::Method::POST {
+        let error = match otlp {
+            true => "POST an OTLP export to /v1/traces",
+            false => "POST episodes to /ingest",
+        };
         return Ok(reply(
             StatusCode::METHOD_NOT_ALLOWED,
-            json!({"error": "POST episodes to /ingest"}),
+            json!({ "error": error }),
         ));
     }
     if path != "/search"
@@ -7635,9 +7688,17 @@ async fn handle(
             .into())
         } else {
             match operator_ingest_scope(&state, sel_org.as_deref(), sel_team.as_deref()).await {
-                Ok(scope) => {
-                    ingest_episodes(&state, &scope, &actor, &body, None, false, false).await
-                }
+                Ok(scope) => match &otel_meta {
+                    Some(meta) => {
+                        let done =
+                            ingest_traces(&state, &scope, &actor, &body, meta, None, false, false)
+                                .await;
+                        return Ok(traces_reply(done, meta));
+                    }
+                    None => {
+                        ingest_episodes(&state, &scope, &actor, &body, None, false, false).await
+                    }
+                },
                 Err(e) => Err(e),
             }
         };
@@ -8690,13 +8751,28 @@ async fn handle(
                 json!({"error": "ingest writes to main as it is now: drop the branch and snapshot (at)"}),
             ));
         }
-        record_use(&state, person.as_ref(), &via, &scope, "/ingest", true).await;
+        let route = if otlp { crate::otel::PATH } else { "/ingest" };
+        record_use(&state, person.as_ref(), &via, &scope, route, true).await;
         if let Some(r) = stopped(&state, "ingest") {
             return Ok(r);
         }
         // The org's own limits (`crate::limits`): past its expiry it takes no new memory.
         if let Some(l) = crate::limits::write_gate(scope.org_name()) {
             return Ok(reply(limit_status(&l), l.body()));
+        }
+        if let Some(meta) = &otel_meta {
+            let done = ingest_traces(
+                &state,
+                &scope,
+                &who,
+                &body,
+                meta,
+                via.key.as_ref(),
+                tenant_ingest,
+                local_ingest,
+            )
+            .await;
+            return Ok(traces_reply(done, meta));
         }
         let (status, v) = ingest_reply(
             ingest_episodes(
