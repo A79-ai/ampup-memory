@@ -21716,7 +21716,12 @@ async fn about_op(
             // Whether their notes are folded into a profile now: the scope's setting and their own switch.
             "learning": folds && about.learn,
             "learning_allowed": folds,
-            "lines": lines.iter().map(|l| json!({"text": l.text, "at": l.at, "notes": l.notes})).collect::<Vec<_>>(),
+            // `first`: a line of their profile, handed first at a session's start (where `at_start` is on); else a note
+            // of theirs, handed when a task it bears on comes up.
+            "lines": lines
+                .iter()
+                .map(|l| json!({"text": l.text, "at": l.at, "notes": l.notes, "first": l.line}))
+                .collect::<Vec<_>>(),
         }))
     };
     match op {
