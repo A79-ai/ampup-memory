@@ -943,10 +943,9 @@ pub async fn last_run(
         return Ok(None);
     }
     let Some(at) = store
-        .ledger_rows_held(scope)
+        .ledger_rows_held(scope, &passes)
         .await?
         .into_iter()
-        .filter(|(c, _, _, _)| passes.contains(c.as_str()))
         .map(|(_, _, _, t)| t)
         .max()
     else {
@@ -1952,7 +1951,7 @@ async fn look(store: &Store, scope: &Scope, actor: &str, gate: &Gate) -> Result<
         if !passes.is_empty() {
             // The held ledger may lag the state: one missing a pass's commit is read again as it is now, so a pass
             // that ran is never taken for one still due.
-            let mut rows = store.ledger_rows_held(scope).await?;
+            let mut rows = store.ledger_rows_held(scope, &passes).await?;
             let held: HashSet<&str> = rows.iter().map(|(c, _, _, _)| c.as_str()).collect();
             if !passes.iter().all(|c| held.contains(c)) {
                 rows = store.ledger_rows(scope).await?;

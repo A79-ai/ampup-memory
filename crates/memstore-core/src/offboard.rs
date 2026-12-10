@@ -603,7 +603,7 @@ impl Store {
             self.rows(SYSTEM_NS, LEDGER),
             self.side_rows(&ns, AGGREGATES)
         )?;
-        let ledger = self.ledger_of(&ledger.rows, &ns);
+        let ledger = self.ledger_at(&ns, &ledger.rows).await;
         let mut views: Vec<HashSet<String>> = ledger
             .branches()
             .into_iter()

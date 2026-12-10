@@ -1059,7 +1059,7 @@ impl Store {
             return Ok(ledger);
         }
         let snap = self.ledger_now().await?;
-        Ok(Arc::new(self.ledger_of(&snap.rows, &scope.namespace())))
+        Ok(self.ledger_at(&scope.namespace(), &snap.rows).await)
     }
 
     /// Records `event` on main. With `expected`, only while main's heads are still those (an owner's change,
