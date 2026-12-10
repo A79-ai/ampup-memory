@@ -100,8 +100,8 @@ pub fn ingested(text: &str, pii: bool) -> (String, Found) {
 /// make for memory is masked in full on its own way in ([`ingested`]).
 pub fn span_text(key: Option<&str>, text: &str, pii: bool) -> String {
     let mut found = Found::default();
-    let out = if key.is_some_and(|k| credential_header(k) || secret_attribute(k))
-        && !never_secret(text)
+    let out = if key.is_some_and(credential_header)
+        || key.is_some_and(secret_attribute) && !never_secret(text)
     {
         *found.0.entry("credential").or_default() += 1;
         "[redacted]".to_string()
@@ -155,16 +155,15 @@ fn credential_header(key: &str) -> bool {
         )
 }
 
-/// An attribute or JSON key named for a secret, read by the words of its last part (`snake_case`, `kebab-case` or
-/// `camelCase`): one is a secret's name (`password`, `token`, `secret`, `cookie`, ...) or two are (`api_key`,
+/// An attribute or JSON key named for a secret, read by the words of all its parts (`snake_case`, `kebab-case`,
+/// `camelCase`, dotted: `secret.value` is one): one is a secret's name (`password`, `token`, `secret`, `cookie`, ...) or two are (`api_key`,
 /// `privateKey`, `secretAccessKey`), and the last word isn't one that names something about a secret instead
-/// (`api_key_name`, `api_key_id`, `token_count`). `max_tokens` and `prompt_tokens` name no secret.
+/// (`api_key_name`, `api_key_id`, `token_count`, `llm.token_count.prompt`). `max_tokens` and `prompt_tokens` name no secret.
 fn secret_attribute(key: &str) -> bool {
-    let last = key.rsplit('.').next().unwrap_or_default();
     let mut words: Vec<String> = vec![];
     let mut word = String::new();
     let mut prev_lower = false;
-    for c in last.chars() {
+    for c in key.chars() {
         if (!c.is_ascii_alphanumeric() || (c.is_ascii_uppercase() && prev_lower))
             && !word.is_empty()
         {
@@ -182,7 +181,11 @@ fn secret_attribute(key: &str) -> bool {
         "name", "id", "ids", "count", "type", "length", "len", "ttl", "expiry", "expires", "at",
         "url", "uri", "details",
     ];
-    if words.last().is_none_or(|w| ABOUT.contains(&w.as_str())) {
+    if words.last().is_none_or(|w| ABOUT.contains(&w.as_str()))
+        || words
+            .iter()
+            .any(|w| ["count", "counts", "usage"].contains(&w.as_str()))
+    {
         return false;
     }
     const ONE: [&str; 11] = [
