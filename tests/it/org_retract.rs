@@ -1697,6 +1697,61 @@ async fn an_org_s_context_proposal_goes_with_its_runs() {
     let (status, v) = proposal(&alice, false).await;
     assert_eq!(status, 200, "{v}");
     assert!(v.to_string().contains(tag), "{v}");
+    // Studio's Context page (`/browse` `context`): Bob reads the org's context, but may not edit it, and is shown no
+    // proposal; Alice may edit it and is shown the proposal.
+    let context = async |who: &str| {
+        post(
+            &format!("{s}/browse"),
+            who,
+            &in_acme,
+            &json!({"op": "context"}),
+        )
+        .await
+    };
+    let (status, v) = context(&bob).await;
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(
+        (&v["may_edit"], &v["proposals"]),
+        (&json!(false), &Value::Null),
+        "{v}"
+    );
+    assert!(!v.to_string().contains(tag), "{v}");
+    let (status, v) = context(&alice).await;
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(v["may_edit"], true, "{v}");
+    assert!(v["proposals"]["org"].to_string().contains(tag), "{v}");
+    // A team Alice only reads (her org reads it; she is not in it) is its own people's to run: she reads its context,
+    // but neither edits it nor sees what is proposed for it, as `decide_context` refuses her there.
+    for change in [
+        json!({"op": "create_team", "org": "acme", "team": "eng"}),
+        json!({"op": "add_to_team", "org": "acme", "team": "eng", "users": ["bob@acme.com"]}),
+        json!({"op": "set_settings", "org": "acme", "settings": {"reads": ["team:acme/eng"]}}),
+    ] {
+        let (status, body) = post(&format!("{s}/admin"), ADMIN_KEY, &[], &change).await;
+        assert_eq!(status, 200, "{change}: {body}");
+    }
+    let in_eng = [("x-memstore-org", "acme"), ("x-memstore-team", "eng")];
+    let t = Instant::now();
+    let v = loop {
+        let (status, v) = post(
+            &format!("{s}/browse"),
+            &alice,
+            &in_eng,
+            &json!({"op": "context"}),
+        )
+        .await;
+        if status == 200 || t.elapsed() > Duration::from_secs(15) {
+            assert_eq!(status, 200, "{v}");
+            break v;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    };
+    assert_eq!(
+        (&v["team"], &v["may_edit_team"]),
+        (&json!("eng"), &json!(false)),
+        "{v}"
+    );
+    assert!(v["proposals"].get("team").is_none(), "{v}");
     // An org that keeps each person's activity to themselves keeps what was made from it from its admins too.
     let activity =
         |on: bool| json!({"op": "set_settings", "org": "acme", "settings": {"activity": on}});
@@ -1707,6 +1762,14 @@ async fn an_org_s_context_proposal_goes_with_its_runs() {
         assert_eq!(status, 403, "{v}");
         assert!(!v.to_string().contains(tag), "{v}");
     }
+    let (status, v) = context(&alice).await;
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(
+        (&v["proposals"], &v["proposals_off"]),
+        (&Value::Null, &json!(true)),
+        "{v}"
+    );
+    assert!(!v.to_string().contains(tag), "{v}");
     let (status, v) = post(&format!("{s}/admin"), ADMIN_KEY, &[], &activity(true)).await;
     assert_eq!(status, 200, "{v}");
     // The runs' traces deleted (the org's admin retracts each): the proposal is served to nobody from then on.
