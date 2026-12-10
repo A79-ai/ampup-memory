@@ -5373,6 +5373,10 @@ pub async fn judge(
         None if after.is_empty() => {
             json!({"unscored": NOTHING_TO_READ})
         }
+        // Stopped by the harness's usage limit, not by how the work went: unsettled, there is nothing to judge.
+        Some((_, b)) if outcome.is_none() && cut_off_by_limit(b) => {
+            json!({"unscored": CUT_OFF_BY_LIMIT})
+        }
         _ => {
             let notes = if notes.is_empty() {
                 "(no notes)".to_string()
@@ -6284,6 +6288,41 @@ const MAX_REJUDGED: usize = 50;
 /// model was asked, and none will be.
 const NOTHING_TO_READ: &str = "no transcript, and nothing after the session shows how it went";
 
+/// Why a session that ended on its harness's usage-limit notice is left unjudged ([`cut_off_by_limit`]).
+const CUT_OFF_BY_LIMIT: &str = "cut off by the harness's usage limit before the work ended";
+
+/// How a harness says the person's usage limit stopped the session (Claude Code's "You've hit your 5-hour limit ·
+/// resets 4:20pm", its older "Claude AI usage limit reached|<time>", Codex's "You've hit your usage limit"), as the
+/// line starts, lowercased.
+const LIMIT_NOTICES: [&str; 7] = [
+    "you've hit your",
+    "you have hit your",
+    "claude ai usage limit reached",
+    "usage limit reached",
+    "5-hour limit reached",
+    "weekly limit reached",
+    "you've reached your usage limit",
+];
+
+/// Whether transcript episode `body` ends on a harness's usage-limit notice ([`LIMIT_NOTICES`]): the last thing in
+/// its trace, said by the agent's side, is that notice alone. The person never saw the work finish or fail, so how it
+/// went says nothing about the advice it was given.
+fn cut_off_by_limit(body: &str) -> bool {
+    let trace = body.rsplit_once("\nOutcome: ").map_or(body, |(t, _)| t);
+    let Some(last) = trace.lines().map(str::trim).rfind(|l| !l.is_empty()) else {
+        return false;
+    };
+    if last.starts_with("User:") {
+        return false;
+    }
+    let said = last
+        .split_once(": ")
+        .map_or(last, |(_, s)| s)
+        .replace('\u{2019}', "'")
+        .to_lowercase();
+    said.chars().count() <= 200 && LIMIT_NOTICES.iter().any(|n| said.starts_with(n))
+}
+
 /// How many times the judge is asked about a session before its failing to answer stands ([`judge_failed`]).
 const JUDGE_TRIES: u64 = 5;
 
@@ -6319,7 +6358,8 @@ fn failed_tries(v: &Value) -> Option<u64> {
     let why = v.get("unscored")?.as_str()?;
     match v.get("tries").and_then(Value::as_u64) {
         Some(n) => Some(n),
-        None => (why != NOTHING_TO_READ && why != "no transcript").then_some(1),
+        None => (why != NOTHING_TO_READ && why != CUT_OFF_BY_LIMIT && why != "no transcript")
+            .then_some(1),
     }
 }
 
