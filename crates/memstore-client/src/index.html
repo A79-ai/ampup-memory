@@ -300,8 +300,8 @@ details.explain[open] > summary { margin-bottom: 14px }
           <rect x="106" y="14" width="64" height="64" fill="var(--note)" stroke="var(--note-edge)" stroke-width="2" transform="rotate(4 138 46)"/>
           <g stroke="var(--note-ink)" stroke-width="2"><path d="M40 30h40M40 42h32M40 54h38M116 34h40M116 46h30M116 58h36"/></g>
         </svg>
-        <h3>It writes sticky notes</h3>
-        <p>Each repeat becomes a short note: advice, a skill, a fact. Your next session starts with the notes it needs, so it doesn't pay to learn the same thing again.</p>
+        <h3>Your memory keeps what they learned</h3>
+        <p>Each session sent to your memory is read for what it decided and found out: facts, advice, skills. Your next session starts with what it needs, so it doesn't pay to learn the same thing again.</p>
       </div>
     </div>
   </details>
@@ -339,7 +339,7 @@ details.explain[open] > summary { margin-bottom: 14px }
   </section>
 
   <footer class="foot">
-    <p><b>How these numbers are counted.</b> Tokens are estimated as characters ÷ 4 of what tools returned to the agent, not what you were billed. A repeat is the same file, the same command, the same error or the same lookup in a later session of the same repo. An error's cost is what it returned; the five steps after it rank which errors get a note, but count only as themselves, so nothing is counted twice. Git status checks and similar quick commands are left out. Headless runs (<code>claude -p</code>, SDK runs) are excluded.</p>
+    <p><b>How these numbers are counted.</b> Tokens are estimated as characters ÷ 4 of what tools returned to the agent, not what you were billed. A repeat is the same file, the same command, the same error or the same lookup in a later session of the same repo. An error's cost is what it returned; the five steps after it rank which errors come first, but count only as themselves, so nothing is counted twice. Git status checks and similar quick commands are left out. Headless runs (<code>claude -p</code>, SDK runs) are excluded.</p>
     <p id="gen"></p>
   </footer>
 </main>
@@ -367,7 +367,7 @@ function hero() {
   const biggest = DATA.by_kind[0], topKey = biggest && (DATA.top[biggest.kind] || [])[0];
   if (!re) {
     $('verdict').textContent = `No session went back for something an earlier one had found.`;
-    $('lede').innerHTML = `In the ${win}, ${plural(DATA.sessions, 'session')} read ${fmt(DATA.tool_tokens)} tokens of tool output, and none of it was a repeat worth a note.${longer}`;
+    $('lede').innerHTML = `In the ${win}, ${plural(DATA.sessions, 'session')} read ${fmt(DATA.tool_tokens)} tokens of tool output, and none of it was something an earlier session had already read.${longer}`;
   } else if (DATA.sessions < 10 || re < 5000) {
     $('verdict').textContent = `Little was paid for twice in the ${win}.`;
     $('lede').innerHTML = `${plural(DATA.sessions, 'session')} read ${fmt(DATA.tool_tokens)} tokens of tool output; ${fmt(re)} of it was something an earlier session had already read.${longer}`;
@@ -377,7 +377,7 @@ function hero() {
   }
   $('gen').textContent = `Generated ${DATA.generated} UTC from ${DATA.sessions} Claude Code sessions, ${DATA.prompts.toLocaleString()} prompts and ${DATA.calls.toLocaleString()} tool calls. Main repos: ${DATA.repos.map(r => r[0]).join(', ')}.`;
   const I = DATA.indexed;
-  // Who wrote the notes, as it happened: the memory's server, the person's Claude Code, or nobody.
+  // Who wrote the advice and fact tables, as it happened: the memory's server, the person's Claude Code, or nobody.
   const by = { memory: ", and the advice and fact tables were written by Claude on your memory's server, from redacted samples", claude: ', and the advice and fact tables were written by your own Claude Code' }[DATA.notes_by] || '';
   const sent = I.skipped
     ? `Nothing was sent to your memory (${esc(I.skipped)}).`

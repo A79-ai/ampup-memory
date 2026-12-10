@@ -356,8 +356,8 @@ pub(super) fn take(who: &Principal, n: usize) -> Result<(), String> {
     let max = max_per_day();
     if mine.len() + n > max {
         return Err(format!(
-            "{} has had index notes written {max} times today, the most a day: run index again tomorrow, or \
-             write them through your own Claude Code (--notes-with claude)",
+            "{} has asked this server's model for index's Memory Replay {max} times today, the most a day: run \
+             index again tomorrow, or have your own Claude Code write it (--notes-with claude)",
             who.user()
         ));
     }

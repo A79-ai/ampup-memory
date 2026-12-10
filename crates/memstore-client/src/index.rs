@@ -7,7 +7,7 @@
 //! 2. Spot: a repeat is a later session of the same repository going back for what an earlier one already had: the
 //!    same file read, command run, error hit, lookup (a web page, a search, another MCP server's tool), search of the
 //!    code or sub-agent question. Its cost is what the tool returned again (characters ÷ 4), once; the five steps
-//!    after an error rank which errors get a note but are counted only as themselves. Quick checks (`git status`, `ls`, `pwd`, ...) are no repeat.
+//!    after an error rank which errors come first but are counted only as themselves. Quick checks (`git status`, `ls`, `pwd`, ...) are no repeat.
 //! 3. Remember: each session the hooks didn't already keep (their context names no `AmpUp Memory session:`) is ended
 //!    into the memory as the hooks would have ended it (`end_session` under the harness's own session id: the
 //!    server opens it by that name, and a session sent before is found again, never twice), so the memory extracts
@@ -18,10 +18,15 @@
 //!    them (a member updates only those they imported, an admin any). Never one the memory wrote there (the team's) nor AmpUp Memory's own. The person's own
 //!    skills (`~/.claude/skills`) are only listed by `--estimate`, each new to the memory or not, and imported only
 //!    when named (`--personal-skills`), read by them alone unless they share them (`--share org`, `--share group:<g>`).
-//! 4. Notes: the biggest repeats are handed to Claude through the person's own Claude Code (`claude -p`, which
-//!    signs in as Claude Code does: `CLAUDE_CODE_OAUTH_TOKEN` from `claude setup-token`, else their login), never
-//!    with hooks, plugins or tools, and nothing it runs is kept as a session. What it is given is redacted first.
-//!    It has [`NOTES_WAIT`] to answer; past that it is stopped and the report says the notes timed out.
+//! 4. Ask: the repeats get no note any more (the page lists them, with what they cost). A model is asked three
+//!    things instead ([`insights`]), unless `--notes 0`: the advice other teams' agents could use in the person's
+//!    own corrections (the messages they sent that read as one), the fact tables that fit the connectors their agents
+//!    read most (from samples of their calls), and what the agents took from the connectors' costly calls. Each is
+//!    redacted first, an email address kept to its domain. Whose model: Claude on the memory's server, on its own
+//!    account (`--notes-with memory`, the default: `POST /index/notes`; nothing where sending is off), or the
+//!    person's own Claude Code (`--notes-with claude`: `claude -p`, which signs in as Claude Code does:
+//!    `CLAUDE_CODE_OAUTH_TOKEN` from `claude setup-token`, else their login), never with hooks, plugins or tools, and
+//!    nothing it runs is kept as a session. Each ask has [`NOTES_WAIT`]; past that it is stopped and the page says so.
 //!
 //! 5. Console: where the server names its org's console (`/doctor`'s `console`, or `AMPUP_MEMORY_CONSOLE_URL`), the
 //!    run's counts go there too ([`Console`]): the estimate, then how many sessions were sent. Counts and codes
@@ -49,9 +54,10 @@ pub struct Options {
     pub days: u64,
     /// Send the sessions the hooks didn't keep to the memory.
     pub send: bool,
-    /// At most this many notes written by Claude (0: none).
+    /// 0: no model is asked, so the page has no advice, fact tables or connector questions. Any other number asks
+    /// one: it once counted the repeats' notes, which are no longer written.
     pub notes: usize,
-    /// The model they are written with.
+    /// The model that writes the advice, the fact tables and the connector questions.
     pub model: String,
     /// Whose model writes them.
     pub notes_with: NotesWith,
@@ -66,7 +72,7 @@ pub struct Options {
     pub open: bool,
 }
 
-/// Whose model writes the notes.
+/// Whose model writes the advice, the fact tables and the connector questions (the flag keeps its old name).
 #[derive(Clone, Copy, PartialEq, Eq, Debug, clap::ValueEnum)]
 pub enum NotesWith {
     /// The memory's server, on its own model account: nothing to set up.
@@ -74,9 +80,6 @@ pub enum NotesWith {
     /// Claude Code on this machine (`claude -p`), on the person's own sign-in or `claude setup-token` token.
     Claude,
 }
-
-/// Tokens a note's answer takes, about: for the estimate before it is written.
-const NOTE_OUT_TOKENS: u64 = 250;
 
 /// The kinds of repeat, in the page's order, with its label.
 const KINDS: [(&str, &str); 6] = [
@@ -160,9 +163,9 @@ const SMALL_ANSWER: u64 = 150;
 const KEY_MAX: usize = 200;
 /// The steps after an error its cost counts.
 const AFTER_ERROR: usize = 5;
-/// What a note's writer sees of one occurrence's result.
+/// What a model is shown of one call's result, at most.
 const SAMPLE_MAX: usize = 1_500;
-/// How long Claude may take to write the notes before it is stopped.
+/// How long a model may take to answer one of index's asks before it is stopped.
 const NOTES_WAIT: Duration = Duration::from_secs(300);
 /// Arcs on the timeline, at most.
 const ARCS_MAX: usize = 3_000;
@@ -294,7 +297,7 @@ pub async fn run(opts: Options) -> Result<()> {
     let client = Client::from_env(Duration::from_secs(60));
     let mut console = Console::of(&client).await;
     if opts.estimate {
-        console.run = say_estimate(&sessions, &repeats, &opts);
+        console.run = say_estimate(&sessions, &opts);
         say_personal_skills(&client).await;
         console.tell("estimated", Value::Null).await;
         return Ok(());
@@ -346,7 +349,7 @@ pub async fn run(opts: Options) -> Result<()> {
     };
 
     // The repeats' notes are no longer written: the page shows connectors, their fact tables and advice instead.
-    let (items, written, used) = notes(
+    let (items, written, _) = notes(
         &client,
         &sessions,
         &repeats,
@@ -366,8 +369,8 @@ pub async fn run(opts: Options) -> Result<()> {
     data["insights"] = match opts.notes {
         0 => json!({"skipped": "no model asked (--notes 0)"}),
         _ if !sends && opts.notes_with == NotesWith::Memory => json!({"skipped": format!(
-            "nothing was sent to your memory ({}), so its server wrote nothing: run with --notes-with claude to \
-             have your own Claude Code write them", indexed.skipped.as_deref().unwrap_or_default())}),
+            "nothing was sent to your memory ({}), so its server was asked nothing: run with --notes-with claude \
+             to have your own Claude Code write them", indexed.skipped.as_deref().unwrap_or_default())}),
         _ => {
             insights(
                 &client,
@@ -539,18 +542,8 @@ pub async fn run(opts: Options) -> Result<()> {
     if let Some(line) = &personal {
         println!("Your skills: {line}");
     }
-    println!("Notes: {written}");
+    say_written(&data["insights"], &opts, path.is_some());
     say_questions(&data["insights"]["questions"]);
-    if let (Some(i), Some(o)) = (used["in"].as_u64(), used["out"].as_u64()) {
-        println!(
-            "Tokens the notes took: {} in, {} out{}.",
-            short(i),
-            short(o),
-            used["cost_usd"]
-                .as_f64()
-                .map_or(String::new(), |c| format!(" (${c:.2})"))
-        );
-    }
     if let Some(path) = &path {
         println!("Report: {}", path.display());
     }
@@ -565,6 +558,65 @@ pub async fn run(opts: Options) -> Result<()> {
         open(path);
     }
     Ok(())
+}
+
+/// What the model wrote for the page (advice, fact tables), by whom, and the tokens all its asks took; or why it
+/// wasn't asked.
+fn say_written(ins: &Value, opts: &Options, page: bool) {
+    if let Some(why) = ins["skipped"].as_str() {
+        println!("Advice and fact tables: not written: {why}.");
+        return;
+    }
+    let by = match opts.notes_with {
+        NotesWith::Memory => format!("Claude ({}) on the memory's server", opts.model),
+        NotesWith::Claude => format!("Claude ({}) through your Claude Code sign-in", opts.model),
+    };
+    let (fb, sc) = (&ins["feedback"], &ins["schemas"]);
+    let advice = match fb["error"].as_str() {
+        Some(e) => format!("advice not written ({})", clip(e, 200)),
+        None => format!(
+            "advice: {} from {} of your messages",
+            fb["advice"].as_array().map_or(0, Vec::len),
+            fb["candidates"].as_u64().unwrap_or(0)
+        ),
+    };
+    let tables = match sc["error"].as_str() {
+        Some(e) => format!("fact tables not written ({})", clip(e, 200)),
+        None => format!(
+            "fact tables: for {} connectors",
+            sc["connectors"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|c| c["tables"].as_array().is_some_and(|t| !t.is_empty()))
+                .count()
+        ),
+    };
+    println!(
+        "Written by {by}: {advice}; {tables}{}.",
+        match page {
+            true => ", on the page",
+            false => " (--open shows them on the Memory Replay page)",
+        }
+    );
+    let used: Vec<&Value> = [fb, sc, &ins["questions"]]
+        .into_iter()
+        .map(|p| &p["used"])
+        .filter(|u| u["in"].is_u64())
+        .collect();
+    if !used.is_empty() {
+        let sum = |k: &str| used.iter().filter_map(|u| u[k].as_u64()).sum::<u64>();
+        let cost: f64 = used.iter().filter_map(|u| u["cost_usd"].as_f64()).sum();
+        println!(
+            "Tokens the model took: {} in, {} out{}.",
+            short(sum("in")),
+            short(sum("out")),
+            match used.iter().any(|u| u["cost_usd"].is_f64()) {
+                true => format!(" (${cost:.2})"),
+                false => String::new(),
+            }
+        );
+    }
 }
 
 /// Where Claude Code keeps its sessions.
@@ -1449,9 +1501,10 @@ fn repeats(sessions: &[Session]) -> Vec<Repeat<'_>> {
 }
 
 /// What `index` would read, send and spend, said before it runs (`--estimate`): the sessions, those it would send
-/// and those too short to, and the tokens: the notes' (on the model that writes them) and what the memory reads of
-/// the sessions sent (on the memory's own account, whichever writes the notes). About four characters a token.
-fn say_estimate(sessions: &[Session], repeats: &[Repeat], opts: &Options) -> Value {
+/// and those too short to, and the tokens: what the model that writes the advice and fact tables is asked (on whose
+/// model `--notes-with` names) and what the memory reads of the sessions sent (on the memory's own account, whoever
+/// writes them). About four characters a token.
+fn say_estimate(sessions: &[Session], opts: &Options) -> Value {
     let here = std::env::var("CLAUDE_CODE_SESSION_ID").unwrap_or_default();
     let todo: Vec<&Session> = sessions
         .iter()
@@ -1463,21 +1516,31 @@ fn say_estimate(sessions: &[Session], repeats: &[Repeat], opts: &Options) -> Val
         .filter_map(|s| s.end.as_ref())
         .map(|e| e["transcript"].as_str().map_or(0, str::len))
         .sum();
-    let top = top_of(repeats, opts.notes);
-    let (notes_in, notes_out) = match top.is_empty() {
-        true => (0, 0),
-        false => {
-            let prompt = notes_prompt(&asked_of(&top)).unwrap_or_default();
-            let schema = notes_schema().to_string();
-            (
-                (prompt.len() + schema.len()) as u64 / 4,
-                top.len() as u64 * NOTE_OUT_TOKENS,
-            )
+    // What the model is asked (`insights`), priced as it would be sent: the prompts and their answers' schemas.
+    let asks = match (opts.notes, opts.send, opts.notes_with) {
+        (0, _, _) => Err("no model asked (--notes 0)"),
+        (_, false, NotesWith::Memory) => Err(
+            "its server writes no advice or fact tables (--notes-with claude has your own Claude Code write them)",
+        ),
+        _ => {
+            let fb = feedback_asked(sessions);
+            let sc = schema_asked(sessions, &connectors(sessions));
+            let (qa, _, _) = questions_asked(sessions);
+            let size = |prompt: Result<String>, schema: Value, n: usize| match n {
+                0 => 0,
+                _ => (prompt.unwrap_or_default().len() + schema.to_string().len()) as u64 / 4,
+            };
+            Ok((
+                size(feedback_prompt(&fb), feedback_schema(), fb.len())
+                    + size(schema_prompt(&sc), schema_schema(), sc.len())
+                    + size(questions_prompt(&qa), questions_schema(), qa.len()),
+                (fb.len(), sc.len(), qa.len()),
+            ))
         }
     };
     let by = match opts.notes_with {
         NotesWith::Memory => "the memory's server (nothing to set up)",
-        NotesWith::Claude => "your own Claude Code sign-in",
+        NotesWith::Claude => "your own Claude Code (your sign-in, your plan)",
     };
     println!(
         "Last {} days: {} Claude Code sessions. Would send {} to the memory ({} kept already, {} too short to keep).",
@@ -1487,23 +1550,31 @@ fn say_estimate(sessions: &[Session], repeats: &[Repeat], opts: &Options) -> Val
         sessions.iter().filter(|s| s.kept).count(),
         short_n
     );
-    println!(
-        "Tokens, about: {} notes written on {} take ~{} in and ~{} out; the memory reads ~{} of the sessions sent, \
-         on its own account.",
-        top.len(),
-        by,
-        short(notes_in),
-        short(notes_out),
-        short(sent_chars as u64 / 4)
-    );
-    println!("Estimate only: no session was sent and no notes were written.");
+    let read = match opts.send {
+        true => format!(
+            "the memory reads ~{} of the sessions sent, on its own account",
+            short(sent_chars as u64 / 4)
+        ),
+        false => "nothing is sent to the memory (--report-only)".into(),
+    };
+    match &asks {
+        Err(why) => println!("Tokens, about: {read}; {why}."),
+        Ok((tokens, (fb, sc, qa))) => println!(
+            "Tokens, about: Claude on {by} reads ~{} for advice from {fb} of your messages, fact tables for {sc} \
+             connectors and what your agents took from {qa} costly connector calls, plus what it writes back; \
+             {read}.",
+            short(*tokens)
+        ),
+    }
+    println!("Estimate only: no session was sent and no model was asked.");
     json!({
         "days": opts.days,
         "found": sessions.len(),
         "toSend": todo.len(),
         "kept": sessions.iter().filter(|s| s.kept).count(),
         "short": short_n,
-        "tokens": {"read": sent_chars as u64 / 4, "notesIn": notes_in, "notesOut": notes_out},
+        // The keys the console reads: what the model is asked, in; what it writes back isn't counted ahead.
+        "tokens": {"read": sent_chars as u64 / 4, "notesIn": asks.map_or(0, |a| a.0), "notesOut": 0},
     })
 }
 
