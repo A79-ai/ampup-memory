@@ -42,7 +42,9 @@
 //! - **Kept watched.** While the file lists a reader who still reads the scope as they did, their Home is kept
 //!   watched ([`keep_warm`], [`home::listed`]): past the half hour above, it is worked out again only when their ask
 //!   couldn't be answered from the one kept, or it grew old, not every few minutes; their other reads are left to
-//!   their kept answers. One the file no longer lists is let go.
+//!   their kept answers, until memory loses something: every answer kept before a loss is gone, and their other
+//!   reads are made again at once ([`after_loss`]), as the warm-up makes them, not at their next visit. One the file
+//!   no longer lists is let go.
 //! - **Never another's.** A Home worked out here is kept under its reader's key (who they are, every group they read
 //!   as now, how they signed in, and their standing as the directory says now), as every Home worked out ahead is:
 //!   only an ask whose own key is the same is answered from it. Their other reads are made as the reader, through
@@ -1084,8 +1086,8 @@ pub(super) fn start_keep_warm(state: &Arc<State>, scope: &Scope) {
 /// Logs how many when that changes, never who.
 ///
 /// Between its looks it looks every [`LOSS_LOOK`] whether memory lost something ([`crate::losses_told`]): every
-/// answer kept for the scope before it is gone then, and the readers' other reads are made again at once
-/// ([`after_loss`]), not at their next visit. A loss told while they are made again starts them over.
+/// answer kept for the scope before it is gone then, and the readers' other reads are made again at once, on a task of
+/// their own ([`start_after_loss`]), not at their next visit. A loss told while they are made again starts them over.
 async fn keep_warm(state: Arc<State>, scope: Scope) {
     let ns = scope.namespace();
     let mut said = None;
@@ -1113,11 +1115,38 @@ async fn keep_warm(state: Arc<State>, scope: Scope) {
             }
             tokio::time::sleep(left.min(LOSS_LOOK)).await;
         }
-        while crate::losses_told(&ns) != told {
+        if crate::losses_told(&ns) != told {
             told = crate::losses_told(&ns);
-            after_loss(&state, &scope, told).await;
+            start_after_loss(&state, &scope);
         }
     }
+}
+
+/// The scopes whose round after a loss ([`after_loss`]) runs, by namespace.
+static AFTER_LOSS: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Default::default);
+
+/// Starts `scope`'s round after a loss ([`after_loss`]) on a task of its own, so [`keep_warm`]'s looks go on while it
+/// runs, unless one runs: that one sees the loss, stops, and starts over. Once a round ends with no loss told since it
+/// began, the task ends.
+fn start_after_loss(state: &Arc<State>, scope: &Scope) {
+    let ns = scope.namespace();
+    if !AFTER_LOSS.lock().unwrap().insert(ns.clone()) {
+        return;
+    }
+    let (state, scope) = (state.clone(), scope.clone());
+    // Its loads step aside for interactive reads, as the loop that makes watched readers' reads again does.
+    tokio::spawn(crate::loads::by("reads_ahead", async move {
+        loop {
+            let told = crate::losses_told(&ns);
+            after_loss(&state, &scope, told).await;
+            // Looked at under the lock a start takes: a loss told after this look starts a round of its own.
+            let mut running = AFTER_LOSS.lock().unwrap();
+            if crate::losses_told(&ns) == told {
+                running.remove(&ns);
+                return;
+            }
+        }
+    }));
 }
 
 /// How often [`keep_warm`] looks whether memory lost something between its looks at the readers' file.
@@ -1130,7 +1159,7 @@ const LOSS_LOOK: Duration = Duration::from_secs(5);
 /// warm-up does after a start ([`prime_readers`]) and from the same file ([`remake`]), under
 /// [`crate::kept_answers::ahead`] as the loop that makes watched readers' reads again ([`reads_ahead`]): each worked
 /// out at main's state as it is then, never carried from before the loss. Stops at the next loss told, which starts it
-/// over. Logs how many and how long, never who.
+/// over ([`start_after_loss`]). Logs how many and how long, never who.
 async fn after_loss(state: &Arc<State>, scope: &Scope, told: u64) {
     let ns = scope.namespace();
     let t = Instant::now();
