@@ -480,6 +480,9 @@ pub struct Extractor {
     usage: Arc<Usage>,
     /// The CLI run for each call, where the API is [`Api::Command`].
     cli: Option<command::Cli>,
+    /// The scope's org and team context ([`crate::context`]), rendered: what each distilling prompt puts first
+    /// ([`Extractor::in_context`]). Empty where none is set, and not part of [`Extractor::id`].
+    context: Arc<str>,
 }
 
 tokio::task_local! {
@@ -979,6 +982,7 @@ impl Extractor {
             model,
             batch,
             aip_model: None,
+            context: Arc::from(""),
             backend,
             usage: Arc::default(),
             cli: cli_for,
@@ -993,6 +997,31 @@ impl Extractor {
     /// kept under.
     pub(crate) fn backend(&self) -> &str {
         &self.backend
+    }
+
+    /// The same, carrying `context` (a rendered [`crate::context`] preamble) for the prompts that distill memory.
+    /// Usage is shared with this one's, as a clone's is.
+    pub fn with_context(&self, context: String) -> Self {
+        Extractor {
+            context: Arc::from(context),
+            ..self.clone()
+        }
+    }
+
+    /// The rendered context it carries ([`Extractor::with_context`]), empty where none.
+    pub fn context(&self) -> &str {
+        &self.context
+    }
+
+    /// `prompt` with the scope's context first, where it carries one ([`Extractor::with_context`]). Only for
+    /// prompts that distill a scope's memory (extracting, learning advice, judging and grading): a routing or read
+    /// call doesn't take it.
+    pub fn in_context(&self, prompt: &str) -> String {
+        if self.context.is_empty() {
+            prompt.to_string()
+        } else {
+            format!("{}{prompt}", self.context)
+        }
     }
 
     /// The same, with AIP graphs on `model` (an org's `aip_model`) instead of `AMPUP_MEMORY_AIP_MODEL`.
@@ -1917,7 +1946,7 @@ impl Extractor {
             "{}{named}{fence}\n{text}\n{fence}\n",
             prompt().replace("FENCE", &fence)
         );
-        let reply = self.complete(&prompt).await?;
+        let reply = self.complete(&self.in_context(&prompt)).await?;
         Ok(parse(&reply, text, ep, what_happened()))
     }
 }
@@ -2490,7 +2519,7 @@ impl Extractor {
         prompt.push_str(&facts);
         prompt.push_str(&fence);
         prompt.push('\n');
-        let reply = self.complete(&prompt).await?;
+        let reply = self.complete(&self.in_context(&prompt)).await?;
         let verdicts = verdicts(&reply);
         // A value a person's live decision approved is theirs to change: a new text that says otherwise is in
         // conflict with it where the scope keeps conflicts, and else kept beside it, never ending it. So is a fact
@@ -3544,6 +3573,8 @@ async fn run_with(
     mut dry: Option<&mut Vec<Value>>,
     records: bool,
 ) -> Result<Run> {
+    // The scope's org and team context, first in each prompt that reads its episodes ([`crate::context`]).
+    let ex = &crate::context::onto(store, scope, ex).await;
     let schema = store.schema(scope, MAIN).await?;
     // A scope a strict schema types is read with the schema offered, as its contract reads (an open schema, or
     // none, with the generic prompt): every generic fact would be refused there. It is another prompt, so another

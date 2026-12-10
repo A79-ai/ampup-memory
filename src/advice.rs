@@ -366,7 +366,7 @@ async fn converse(cx: &Extractor, d: Option<&Deciding>, scope: &Scope, map: &mut
             let prompt = CONVERSE_PROMPT
                 .replace("{fence}", &f)
                 .replace("{situations}", &situations);
-            log.run(cx.complete_if(&prompt, 4_000, has_json))
+            log.run(cx.complete_if(&cx.in_context(&prompt), 4_000, has_json))
                 .await
                 .and_then(|reply| {
                     let v = json_object(&reply)
@@ -3451,7 +3451,7 @@ async fn sort(
             let ids: Vec<&str> = batch.iter().map(|r| r.id.as_str()).collect();
             let log = train_log::Ctx::new("advice_sort", scope, json!({"run_ids": ids}));
             let asked = log
-                .run(cx.complete_if(&prompt, 16_000, has_json))
+                .run(cx.complete_if(&cx.in_context(&prompt), 16_000, has_json))
                 .await
                 .and_then(|reply| {
                     json_object(&reply)
@@ -4085,7 +4085,7 @@ async fn reflect(
         let log =
             train_log::Ctx::new("advice_reflect", scope, json!({"run_ids": [answer]})).replays();
         let what = match log
-            .run(rx.complete_if(&prompt, 1_500, |r| !r.trim().is_empty()))
+            .run(rx.complete_if(&rx.in_context(&prompt), 1_500, |r| !r.trim().is_empty()))
             .await
         {
             Ok(w) => cut(w.trim(), REFLECT_MAX).to_string(),
@@ -4436,7 +4436,7 @@ async fn note(
                "runs_wrong": shown.iter().filter(|r| !r.right).count()}),
     );
     let reply = log
-        .run(cx.complete_if(&prompt, 16_000, |r| as_note(r).is_some()))
+        .run(cx.complete_if(&cx.in_context(&prompt), 16_000, |r| as_note(r).is_some()))
         .await?;
     let today = chrono::Utc::now().date_naive();
     let backed = as_note(&reply).map(|n| gated(n, &shown, min_people, had_procedures));
@@ -4854,7 +4854,9 @@ async fn edit(
         json!({"situation": this, "run_ids": shown.iter().map(|r| r.id.as_str()).collect::<Vec<_>>()}),
     );
     let reply = log
-        .run(cx.complete_if(&prompt, 8_000, |r| curate::edits(r).is_some()))
+        .run(cx.complete_if(&cx.in_context(&prompt), 8_000, |r| {
+            curate::edits(r).is_some()
+        }))
         .await?;
     let Some(edits) = curate::edits(&reply) else {
         log.verdict(json!({"well_formed": false})).await;
@@ -6093,6 +6095,8 @@ async fn learn_space(
     space: &Space,
     pass: &Pass,
 ) -> Result<Learned> {
+    // The scope's org and team context, first in each prompt that learns its advice ([`crate::context`]).
+    let cx = &crate::context::onto(store, scope, cx).await;
     if owner_gone(store, scope, space).await? {
         return Ok(Learned::default());
     }
@@ -6735,7 +6739,8 @@ async fn learn_space(
     // Long runs are read whole by the router's model, a chat model, before a note is written from them ([`reflect`]).
     let reflector = reflects()
         .then(|| Extractor::route_from_env().ok().flatten())
-        .flatten();
+        .flatten()
+        .map(|r| r.with_context(cx.context().to_string()));
     let reflector = reflector.as_ref();
     let mut calls = vec![];
     let judged = &tally;
@@ -7310,7 +7315,9 @@ async fn dedupe(
         .replace("{situations}", &situations);
     let log = train_log::Ctx::new("advice_merge", scope, json!({"situations": n}));
     let proposed = match log
-        .run(cx.complete_if(&prompt, 4_000, |r| curate::same_groups(r).is_some()))
+        .run(cx.complete_if(&cx.in_context(&prompt), 4_000, |r| {
+            curate::same_groups(r).is_some()
+        }))
         .await
     {
         Ok(r) => curate::same_groups(&r),

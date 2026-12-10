@@ -820,6 +820,29 @@ async fn old_messages_age_out_for_everyone_and_a_purge_removes_them() {
         .await
         .unwrap();
     assert!(!in_files("xqscriptold").is_empty() && !in_files("xqscriptyoung").is_empty());
+    // A traced call's numbers (`memstore::otel_calls`) go with the trace they are rendered in, as its words do.
+    let call = |id: &str, episode: &String| memstore::otel_calls::CallRow {
+        call_id: id.to_string(),
+        episode: episode.to_string(),
+        service: "shop-bot".into(),
+        conversation: "c1".into(),
+        kind: "model".into(),
+        name: "mock".into(),
+        input_tokens: 10,
+        output_tokens: 5,
+        cost: 0.001,
+        started_at: memstore::now_micros(),
+        duration_ms: 20,
+        error: false,
+    };
+    store
+        .write_otel_calls(
+            &acme,
+            &[call("xqcallold", &old), call("xqcallyoung", &young)],
+        )
+        .await
+        .unwrap();
+    assert!(!in_files("xqcallold").is_empty() && !in_files("xqcallyoung").is_empty());
     // Until a purge the aged-out messages are still stored; the purge removes them from every file, the record of
     // the conflict the old one's fact was in with them, and nothing else.
     assert!(!in_files("xqoldslack").is_empty() && !in_files("xqlensold").is_empty());
@@ -842,6 +865,7 @@ async fn old_messages_age_out_for_everyone_and_a_purge_removes_them() {
         "xqlateslack",
         "xqgovvalue",
         "xqscriptold",
+        "xqcallold",
         &old_fact,
     ] {
         assert_eq!(in_files(t), Vec::<PathBuf>::new(), "{t}");
@@ -868,6 +892,7 @@ async fn old_messages_age_out_for_everyone_and_a_purge_removes_them() {
         "xqoldnote",
         "xqteamslack",
         "xqscriptyoung",
+        "xqcallyoung",
     ] {
         assert!(!in_files(t).is_empty(), "{t} went with the purge");
     }

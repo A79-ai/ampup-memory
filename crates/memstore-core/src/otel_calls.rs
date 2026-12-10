@@ -1,0 +1,189 @@
+//! The numbers of applications' agent traces (`/v1/traces`): one row per model call and per tool call, with its
+//! model or tool, tokens, the cost its sender reported, when it ran, how long it took and whether it failed, stored
+//! per scope in `<namespace>.otel_calls`.
+//!
+//! A row holds numbers and names only, never words of the conversation, and cites the `agent_trace` episode its
+//! call is rendered in (`episodes`): a reader reads a row only where they read that episode, and an erasure of the
+//! episode, or of an episode no longer stored at all, deletes the row ([`crate::offboard::ERASED_TABLES`]). An
+//! exporter's retry writes its rows again; reads keep one per call (`call_id`, the trace's and span's ids) and
+//! episode.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use anyhow::{Context, Result};
+use arrow_array::cast::AsArray;
+use arrow_array::{
+    Array, ArrayRef, BooleanArray, Float64Array, Int64Array, RecordBatch, StringArray,
+};
+use iceberg::spec::PrimitiveType;
+
+use crate::{Scope, Store, longs, now_micros, strings, timestamps};
+
+/// The table of a scope's traced calls.
+pub const OTEL_CALLS: &str = "otel_calls";
+
+pub(crate) fn otel_calls_schema() -> Result<iceberg::spec::Schema> {
+    crate::schema(&[
+        // `<trace id>:<span id>`: one call, however often it is sent.
+        ("call_id", true, PrimitiveType::String),
+        // The `agent_trace` episode it is rendered in: erasing it erases the row.
+        ("episodes", true, PrimitiveType::String),
+        ("service", true, PrimitiveType::String),
+        ("conversation", true, PrimitiveType::String),
+        // "model" or "tool".
+        ("call_type", true, PrimitiveType::String),
+        // The model a call asked (or answered from); the tool a tool call ran.
+        ("name", true, PrimitiveType::String),
+        ("input_tokens", true, PrimitiveType::Long),
+        ("output_tokens", true, PrimitiveType::Long),
+        // What the sender reported it cost, in dollars: 0 where it said nothing.
+        ("cost", true, PrimitiveType::Double),
+        ("started_at", true, PrimitiveType::Timestamptz),
+        ("duration_ms", true, PrimitiveType::Long),
+        ("error", true, PrimitiveType::Boolean),
+        ("recorded_at", true, PrimitiveType::Timestamptz),
+    ])
+}
+
+/// One traced call.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct CallRow {
+    pub call_id: String,
+    pub episode: String,
+    pub service: String,
+    pub conversation: String,
+    /// "model" or "tool".
+    pub kind: String,
+    pub name: String,
+    pub input_tokens: i64,
+    pub output_tokens: i64,
+    pub cost: f64,
+    /// µs since the epoch.
+    pub started_at: i64,
+    pub duration_ms: i64,
+    pub error: bool,
+}
+
+fn doubles(b: &RecordBatch, col: &str) -> Vec<f64> {
+    let a = b
+        .column_by_name(col)
+        .expect(col)
+        .as_primitive::<arrow_array::types::Float64Type>();
+    (0..a.len())
+        .map(|i| if a.is_null(i) { 0.0 } else { a.value(i) })
+        .collect()
+}
+
+fn bools(b: &RecordBatch, col: &str) -> Vec<bool> {
+    let a = b.column_by_name(col).expect(col).as_boolean();
+    (0..a.len()).map(|i| !a.is_null(i) && a.value(i)).collect()
+}
+
+impl Store {
+    /// Every traced call of `scope`, one per call and episode it is rendered in (the newest row of each), oldest
+    /// first. The same span ids sent again in another conversation (another sender's, other readers) are rows of
+    /// their own: each read only where its own episode is.
+    pub async fn otel_calls(&self, scope: &Scope) -> Result<Vec<CallRow>> {
+        let rows = self.side_rows(&scope.namespace(), OTEL_CALLS).await?;
+        let mut newest: HashMap<(String, String), (i64, CallRow)> = HashMap::new();
+        for b in rows.iter() {
+            let (id, eps, service, conv, kind, name) = (
+                strings(b, "call_id"),
+                strings(b, "episodes"),
+                strings(b, "service"),
+                strings(b, "conversation"),
+                strings(b, "call_type"),
+                strings(b, "name"),
+            );
+            let (input, output, duration) = (
+                longs(b, "input_tokens"),
+                longs(b, "output_tokens"),
+                longs(b, "duration_ms"),
+            );
+            let (cost, error) = (doubles(b, "cost"), bools(b, "error"));
+            let (started, recorded) = (timestamps(b, "started_at"), timestamps(b, "recorded_at"));
+            for i in 0..b.num_rows() {
+                let at = recorded[i].unwrap_or_default();
+                let key = (id[i].clone(), eps[i].clone());
+                if newest.get(&key).is_some_and(|(t, _)| *t > at) {
+                    continue;
+                }
+                let row = CallRow {
+                    call_id: id[i].clone(),
+                    episode: eps[i].clone(),
+                    service: service[i].clone(),
+                    conversation: conv[i].clone(),
+                    kind: kind[i].clone(),
+                    name: name[i].clone(),
+                    input_tokens: input[i].unwrap_or_default(),
+                    output_tokens: output[i].unwrap_or_default(),
+                    cost: cost[i],
+                    started_at: started[i].unwrap_or_default(),
+                    duration_ms: duration[i].unwrap_or_default(),
+                    error: error[i],
+                };
+                newest.insert(key, (at, row));
+            }
+        }
+        let mut all: Vec<CallRow> = newest.into_values().map(|(_, r)| r).collect();
+        all.sort_by(|a, b| (a.started_at, &a.call_id).cmp(&(b.started_at, &b.call_id)));
+        Ok(all)
+    }
+
+    /// Record `rows` in `scope`: each an `agent_trace` episode's call, written after the episode is.
+    pub async fn write_otel_calls(&self, scope: &Scope, rows: &[CallRow]) -> Result<()> {
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let ns = scope.namespace();
+        self.ensure_table(&ns, OTEL_CALLS, otel_calls_schema()?)
+            .await?;
+        let table = self.write_target(&ns, OTEL_CALLS).await?;
+        let now = now_micros();
+        let text = |f: &dyn Fn(&CallRow) -> &str| -> ArrayRef {
+            Arc::new(StringArray::from(rows.iter().map(f).collect::<Vec<_>>()))
+        };
+        let long = |f: &dyn Fn(&CallRow) -> i64| -> ArrayRef {
+            Arc::new(Int64Array::from(rows.iter().map(f).collect::<Vec<_>>()))
+        };
+        crate::append(
+            &*self.catalog(),
+            &table,
+            vec![
+                ("call_id", text(&|r| &r.call_id)),
+                ("episodes", text(&|r| &r.episode)),
+                ("service", text(&|r| &r.service)),
+                ("conversation", text(&|r| &r.conversation)),
+                ("call_type", text(&|r| &r.kind)),
+                ("name", text(&|r| &r.name)),
+                ("input_tokens", long(&|r| r.input_tokens)),
+                ("output_tokens", long(&|r| r.output_tokens)),
+                (
+                    "cost",
+                    Arc::new(Float64Array::from(
+                        rows.iter().map(|r| r.cost).collect::<Vec<_>>(),
+                    )),
+                ),
+                (
+                    "started_at",
+                    crate::ts(rows.iter().map(|r| Some(r.started_at))),
+                ),
+                ("duration_ms", long(&|r| r.duration_ms)),
+                (
+                    "error",
+                    Arc::new(BooleanArray::from(
+                        rows.iter().map(|r| r.error).collect::<Vec<_>>(),
+                    )),
+                ),
+                ("recorded_at", crate::ts(rows.iter().map(|_| Some(now)))),
+            ],
+            crate::OnConflict::Recommit,
+        )
+        .await
+        .with_context(|| format!("record the traced calls of {scope}"))?;
+        self.forget_missing(&ns, OTEL_CALLS);
+        self.invalidate(&ns, OTEL_CALLS);
+        Ok(())
+    }
+}

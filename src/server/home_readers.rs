@@ -289,7 +289,8 @@ fn typed_in(q: &Value, schema: Option<&crate::query::schema::Schema>) -> bool {
     }
 }
 
-/// A Studio read (`/browse`, `/lessons`, `/advice/list`, the MCP `list_advice`, the Skills list, `/admin`'s activity) a
+/// A Studio read (`/browse`, `/lessons`, `/advice/list`, the MCP `list_advice`, the Skills list, `/admin`'s activity,
+/// Import's Processing panel) a
 /// warm-up may make again as its reader: one that answers from a kept answer, in one of a few fixed shapes, as it was
 /// asked. Only these fields, each a number, a boolean or one of a few fixed words, never a name, a key, a cursor or a
 /// path into memory (so nothing recorded outlives what it named): the top of the entities (with each type's records
@@ -297,9 +298,11 @@ fn typed_in(q: &Value, schema: Option<&crate::query::schema::Schema>) -> bool {
 /// facts (`facts`; the type a word, made again only when the scope's schema defines it, [`typed_in`]), the advice list
 /// by its space (the rest only filters what is kept), the advice page over some days, the lessons (their space, days,
 /// page, trail entries and how they are shown), what the sources taught (`top`, and `prefixes` only when each is a
-/// connector's kind alone, [`connector_kind`]), what reuse saved over a window (`reuse`), the Skills list (its origin, whether only those
+/// connector's kind alone, [`connector_kind`]), what reuse, memory (`savings`) and the connectors agents paid for
+/// (`connector_answers`) came to over a window, the Skills list (its origin, whether only those
 /// proposed), and the org's activity as Traces and Not answered list it (`light`, its window, page size and whether
-/// only what wasn't answered: never one person's, one entry, a team's or a later page). Anything else isn't recorded.
+/// only what wasn't answered: never one person's, one entry, a team's or a later page), and the Processing panel of
+/// the reader's own latest imports (`learn_recent`, its size). Anything else isn't recorded.
 fn replayable(req: &Value) -> Option<Value> {
     let o = req.as_object()?;
     let op = o.get("op")?.as_str()?;
@@ -351,8 +354,10 @@ fn replayable(req: &Value) -> Option<Value> {
             );
         }
         "advice_usage" => only(&["days"], &[]),
-        // What reuse saved (the memory's admins'): its window alone.
-        "reuse" => only(&["days"], &[]),
+        // Import's Processing panel (`/learn/status {recent}`): its size alone.
+        "learn_recent" => only(&["recent"], &[]) && o.get("recent").is_some_and(Value::is_u64),
+        // What reuse saved, what memory saved and what agents paid connectors to read: each its window alone.
+        "reuse" | "savings" | "connector_answers" => only(&["days"], &[]),
         "lessons" => {
             only(
                 &[
@@ -454,6 +459,10 @@ async fn replay(
         anyhow::bail!("a type the schema no longer defines");
     }
     match q["op"].as_str() {
+        Some("learn_recent") => {
+            let n = q["recent"].as_u64().unwrap_or(12) as usize;
+            super::learn::prime_panel(store, session, reader.who, n).await?;
+        }
         Some("skills_list") => {
             let origin = q["origin"]
                 .as_str()

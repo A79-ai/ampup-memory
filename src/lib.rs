@@ -61,6 +61,8 @@ pub mod cloud;
 #[cfg(not(feature = "cloud"))]
 pub mod cloud_build;
 pub mod compile;
+pub mod context;
+pub mod context_review;
 pub mod cosign;
 pub mod decide;
 pub mod deployment;
@@ -92,10 +94,12 @@ pub mod notes_dream;
 #[cfg(feature = "control-plane")]
 #[rustfmt::skip] // its files aren't in the public repository, where rustfmt would look for them and fail
 pub mod onboard;
+pub mod about;
 pub mod agent_sessions;
 pub mod connector_answers;
 pub mod contributors;
 pub mod fact_reuse;
+pub mod otel;
 pub mod people;
 pub mod pii;
 pub mod preflight;

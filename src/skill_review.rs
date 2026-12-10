@@ -1904,14 +1904,129 @@ pub fn import_name(path: &str, body: &str) -> Option<String> {
 
 /// The imported skills `who` may read, each in full: what a person's coding agent is given to load (the client
 /// writes them where it loads skills from) and the `skills` tool serves.
+///
+/// Every Claude Code session's start asks for them, so they are read from the caller's pinned visibility state alone
+/// once each version was read: which version of each skill they read is worked out for them on every call
+/// ([`crate::Vis::version_at`]), and only that version's text is served, from [`HELD_IMPORTED`] when it was read
+/// before. No storage read when nothing changed.
 pub async fn imported(session: &Session, store: &Store, who: &Principal) -> Result<Vec<Skill>> {
+    use futures::StreamExt;
     // Every one, a repository skill's twin too: a repository's skill is on disk only in a checkout of it, and the copy
-    // is what the agent loads everywhere else (a session in the repository counts toward the repository's alone).
+    // is what the agent loads everywhere else (a session in the repository counts toward the repository's alone). So
+    // neither the repositories' skills (twins) nor their state (archived) is read: they change nothing served here.
+    let ns = session.scope().namespace();
+    // Read before any body is: what was taken away while bodies are read is never kept.
+    let mark = held_mark(&ns);
+    let vis = session.vis();
+    let seen: Vec<(String, String, i64)> = session
+        .documents(who, IMPORTED, None)
+        .into_iter()
+        .filter(|k| !crate::compile::is_index(k))
+        .filter_map(|k| {
+            let (t, id) = vis.version_at(&k, who, None)?;
+            let id = id.to_string();
+            Some((k, id, t))
+        })
+        .collect();
+    let mut out = vec![];
+    let mut missing = vec![];
+    {
+        let mut held = HELD_IMPORTED.lock().unwrap();
+        held.settle(&ns, mark, vis);
+        for (key, id, t) in seen {
+            match held.skills.get(&(ns.clone(), key.clone(), id.clone())) {
+                Some(s) => out.push(s.clone()),
+                None => missing.push((key, id, t)),
+            }
+        }
+    }
+    if !missing.is_empty() {
+        let read: Vec<Result<Option<Skill>>> =
+            futures::stream::iter(missing.into_iter().map(|(key, id, t)| async move {
+                Ok(match session.episode_body(store, who, &id).await? {
+                    Some(body) => Skill::of(&key, id, t, &body),
+                    None => None,
+                })
+            }))
+            .buffered(READS_AT_ONCE)
+            .collect()
+            .await;
+        let read: Vec<Skill> = read
+            .into_iter()
+            .collect::<Result<Vec<_>>>()?
+            .into_iter()
+            .flatten()
+            .collect();
+        let mut held = HELD_IMPORTED.lock().unwrap();
+        // Kept only while nothing was taken away since the mark: else the next call reads them again.
+        if held.marks.get(&ns) == Some(&mark) && held_mark(&ns) == mark {
+            for s in &read {
+                held.keep(&ns, s.clone());
+            }
+        }
+        out.extend(read);
+    }
+    out.sort_by(|a, b| (&a.name, &a.key).cmp(&(&b.name, &b.key)));
     // One a name: what the client writes is a folder a name.
-    Ok(mine_first(
-        skills_of(session, store, who, Some(Origin::Imported)).await?,
-        who,
-    ))
+    Ok(mine_first(out, who))
+}
+
+/// Each imported skill version read for [`imported`], text and all, by scope namespace, document key and episode: a
+/// version's text never changes, so it is read from storage once. One is served only to a caller whose visibility
+/// gives them that version ([`crate::Vis::version_at`], worked out on each call), so a caller is never served a
+/// version they don't read, whoever's call read it first. A version gone from its scope (retracted, superseded,
+/// erased or forgotten: [`crate::Vis::is_gone`]) goes at that scope's next call, and every version of a scope goes once
+/// it lost anything ([`crate::losses`]) or this server changed its imported skills ([`crate::kept_answers::changed`]).
+static HELD_IMPORTED: std::sync::LazyLock<std::sync::Mutex<HeldImported>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// Most text [`HELD_IMPORTED`] holds, every scope's together: past it, all of it is read again.
+const MAX_HELD_IMPORTED_BYTES: usize = 4 << 20;
+
+#[derive(Default)]
+struct HeldImported {
+    skills: std::collections::HashMap<(String, String, String), Skill>,
+    /// Each scope's [`held_mark`] its versions were read under.
+    marks: std::collections::HashMap<String, (u64, u64)>,
+    bytes: usize,
+}
+
+/// What, moved, drops a scope's held versions: its loss count and this server's changes to its imported skills.
+fn held_mark(ns: &str) -> (u64, u64) {
+    (crate::losses(ns), crate::kept_answers::generation(ns))
+}
+
+impl HeldImported {
+    /// Scope `ns`'s versions as of `mark` and `vis`: all of them dropped when the mark moved, and those gone from it.
+    fn settle(&mut self, ns: &str, mark: (u64, u64), vis: &crate::Vis) {
+        let moved = self.marks.get(ns) != Some(&mark);
+        let mut freed = 0;
+        self.skills.retain(|(n, _, id), s| {
+            let keep = n != ns || (!moved && !vis.is_gone(id));
+            if !keep {
+                freed += s.body.len();
+            }
+            keep
+        });
+        self.bytes -= freed;
+        self.marks.insert(ns.to_string(), mark);
+    }
+
+    fn keep(&mut self, ns: &str, skill: Skill) {
+        let size = skill.body.len();
+        if size > MAX_HELD_IMPORTED_BYTES {
+            return;
+        }
+        if self.bytes + size > MAX_HELD_IMPORTED_BYTES {
+            self.skills.clear();
+            self.bytes = 0;
+        }
+        let id = (ns.to_string(), skill.key.clone(), skill.episode_id.clone());
+        if let Some(was) = self.skills.insert(id, skill) {
+            self.bytes -= was.body.len();
+        }
+        self.bytes += size;
+    }
 }
 
 /// Every version of document `key`, whoever may read it, newest first.

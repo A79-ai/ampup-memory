@@ -1218,15 +1218,17 @@ pub async fn list_where(
     // logged a moment ago is listed, and nothing taken away is.
     let view = store.lagging_view(scope, MAIN).await?;
     crate::phases::mark("qa_log view");
-    let (decoded, picks) = {
+    let (decoded, pass) = {
         // One decode and one pass of a scope's log at a time ([`turn`]); the listing below only shares what they hold.
         let (_turn, rows) = rows_in_turn(store, scope).await?;
         let decoded = decoded(store, scope, rows).await?;
         // A pass over every row of the log, 0.8 s on staging ampup's 83k: off the async workers
         // ([`crate::running::cpu`]).
-        let picks = passed(scope, &view, &decoded);
-        (decoded, picks)
+        let pass = passed(scope, &view, &decoded);
+        (decoded, pass)
     };
+    // Its entries, newest first, made of the pass once the turn is let go ([`Passed::picks`]).
+    let picks = pass.picks(&decoded);
     Ok(listed(&decoded, &picks, goal, keep))
 }
 
@@ -1280,7 +1282,29 @@ struct Passed {
     view: crate::ViewId,
     batches: Vec<std::sync::Weak<Vec<Row>>>,
     pass: Arc<Pass>,
-    picks: Arc<Vec<Pick>>,
+    /// Made of the pass by the first read that lists it, after it let the turn go ([`Passed::picks`]).
+    picks: std::sync::OnceLock<Arc<Vec<Pick>>>,
+}
+
+impl Passed {
+    /// The pass's entries of `chunks` (the batches it read, as the read that found it holds them), newest first: as
+    /// one read made them, else made here. Made after the turn is let go, not in it: every answer of the log sorted
+    /// and merged (most of a turn when the pass only grew by a few rows), where each read listing the log at once
+    /// (an agent's hook and a Studio page alike) waited for it in line.
+    fn picks(&self, chunks: &[Arc<Vec<Row>>]) -> Arc<Vec<Pick>> {
+        if let Some(p) = self.picks.get() {
+            return p.clone();
+        }
+        // Made once: a read that finds them being made waits for them, off the async workers as the making is.
+        let many = self.pass.newest.len() >= crate::running::CPU_ROWS;
+        let p = crate::running::cpu(many, || {
+            self.picks
+                .get_or_init(|| Arc::new(self.pass.picks(chunks)))
+                .clone()
+        });
+        crate::phases::mark("qa_log entries");
+        p
+    }
 }
 
 /// Each scope's last pass over its log. The pass over every row (0.4-1 s on staging ampup's log) was made by every
@@ -1295,7 +1319,7 @@ static PASSES: std::sync::LazyLock<std::sync::Mutex<HashMap<String, Arc<Passed>>
     std::sync::LazyLock::new(Default::default);
 
 /// The answers `view` lets be read of `chunks`, `scope`'s log, from its last pass when it may be ([`PASSES`]).
-fn passed(scope: &Scope, view: &View, chunks: &Chunks) -> Arc<Vec<Pick>> {
+fn passed(scope: &Scope, view: &View, chunks: &Chunks) -> Arc<Passed> {
     let key = scope.to_string();
     let last = PASSES.lock().unwrap().get(&key).cloned();
     // How many of `chunks` the last pass read, when they are its batches still, in the same order.
@@ -1312,11 +1336,17 @@ fn passed(scope: &Scope, view: &View, chunks: &Chunks) -> Arc<Vec<Pick>> {
         && l.view.is(view)
     {
         crate::phases::mark("qa_log newest shared");
-        return l.picks.clone();
+        return l.clone();
     }
-    let grown = match (&last, read_before) {
+    let grown = match (last, read_before) {
         (Some(l), Some(n)) if l.view.grown_into(view) => {
-            let mut pass = (*l.pass).clone();
+            // Taken out to grow, not copied (every answer's newest row, PRs and review) when no read still holds it.
+            // Whatever grows next grows from what this one leaves.
+            PASSES.lock().unwrap().remove(&key);
+            let mut pass = match Arc::try_unwrap(l) {
+                Ok(l) => Arc::try_unwrap(l.pass).unwrap_or_else(|p| (*p).clone()),
+                Err(l) => (*l.pass).clone(),
+            };
             pass.grow(view, chunks, n).then_some(pass)
         }
         _ => None,
@@ -1337,17 +1367,14 @@ fn passed(scope: &Scope, view: &View, chunks: &Chunks) -> Arc<Vec<Pick>> {
             p
         }
     };
-    let picks = Arc::new(pass.picks(chunks));
-    PASSES.lock().unwrap().insert(
-        key,
-        Arc::new(Passed {
-            view: view.id(),
-            batches: chunks.iter().map(Arc::downgrade).collect(),
-            pass: Arc::new(pass),
-            picks: picks.clone(),
-        }),
-    );
-    picks
+    let passed = Arc::new(Passed {
+        view: view.id(),
+        batches: chunks.iter().map(Arc::downgrade).collect(),
+        pass: Arc::new(pass),
+        picks: std::sync::OnceLock::new(),
+    });
+    PASSES.lock().unwrap().insert(key, passed.clone());
+    passed
 }
 
 /// Loads the log's rows of `scope` and decodes those not decoded before, as [`list`] reads them, without listing:
@@ -1574,7 +1601,8 @@ pub fn memory_report() -> String {
     let passes: Vec<Arc<Passed>> = PASSES.lock().unwrap().values().cloned().collect();
     let merged: Vec<&Arc<Logged>> = passes
         .iter()
-        .flat_map(|p| p.picks.iter().filter_map(|p| p.merged.as_ref()))
+        .flat_map(|p| p.picks.get().into_iter().flat_map(|p| p.iter()))
+        .filter_map(|p| p.merged.as_ref())
         .collect();
     let merged_bytes: usize = merged.iter().map(|l| logged_bytes(l)).sum();
     crate::metrics::sized_part("qa_log decoded", decoded + merged_bytes);

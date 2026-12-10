@@ -74,7 +74,7 @@ pub const MAINTAINED_AT_PROP: &str = "memstore.maintained-at";
 /// Every table of a scope, in the order `serve`'s nightly window rewrites them: what cites an episode (facts and
 /// what hangs off them, summaries, logged answers, feedback) before the episodes themselves, so a pass that stops
 /// halfway finds the same episodes again the next night, as an erasure does ([`Store::erase_in`]).
-pub const SCOPE_TABLES: [&str; 16] = [
+pub const SCOPE_TABLES: [&str; 17] = [
     FACTS,
     QUOTES,
     CLOSURES,
@@ -83,6 +83,7 @@ pub const SCOPE_TABLES: [&str; 16] = [
     QA_LOG,
     FEEDBACK,
     crate::scripts::SCRIPTS,
+    crate::otel_calls::OTEL_CALLS,
     EXTRACTIONS,
     SCHEMAS,
     RETENTION,
@@ -603,7 +604,7 @@ impl Store {
             self.rows(SYSTEM_NS, LEDGER),
             self.side_rows(&ns, AGGREGATES)
         )?;
-        let ledger = self.ledger_of(&ledger.rows, &ns);
+        let ledger = self.ledger_at(&ns, &ledger.rows).await;
         let mut views: Vec<HashSet<String>> = ledger
             .branches()
             .into_iter()
@@ -2643,7 +2644,7 @@ impl Store {
     /// ([`crate::corroboration`]), naming an episode `gone` holds or a fact `dropped` holds; of what a note's
     /// writer was served ([`crate::is_served_source`]), naming an episode `gone` holds as their note
     /// (`served/<note>`) or among what was served, which only the body says; and a skill's proposed revision
-    /// ([`crate::SKILL_REVIEW_SOURCE`]) naming an episode it rests on that `gone` holds, which only its body says. One of the latter whose body is gone is
+    /// ([`crate::SKILL_REVIEW_SOURCE`]) or a proposed context ([`crate::CONTEXT_REVIEW_SOURCE`]) naming an episode it rests on that `gone` holds, which only its body says. One of the latter whose body is gone is
     /// one an erasure stopped before its rows went: it goes too.
     async fn records_naming(
         &self,
@@ -2679,8 +2680,10 @@ impl Store {
                     continue;
                 }
                 if !crate::is_served_source(&source) {
-                    // A skill's proposed revision names what it rests on in its body alone.
-                    if source == crate::SKILL_REVIEW_SOURCE {
+                    // A skill's proposed revision, and a proposed context, name what they rest on in their body alone.
+                    if source == crate::SKILL_REVIEW_SOURCE
+                        || source == crate::CONTEXT_REVIEW_SOURCE
+                    {
                         records.push(id);
                     }
                     continue;
@@ -2902,7 +2905,10 @@ impl Store {
         // A logged answer or feedback citing an episode no longer stored at all (logged while an earlier erasure
         // ran) goes too: what is stored is read once the tables before them are rewritten.
         if erasing
-            && (name == QA_LOG || name == FEEDBACK || name == crate::scripts::SCRIPTS)
+            && (name == QA_LOG
+                || name == FEEDBACK
+                || name == crate::scripts::SCRIPTS
+                || name == crate::otel_calls::OTEL_CALLS)
             && let Some(e) = erasure.as_mut()
             && e.stored.is_none()
         {
@@ -3048,7 +3054,7 @@ impl Store {
 type RowsGone<'a> = dyn Fn(&str, &str) -> bool + Send + Sync + 'a;
 
 /// The tables an erasure rewrites, in its order: what cites an episode first, the episodes last.
-pub const ERASED_TABLES: [&str; 10] = [
+pub const ERASED_TABLES: [&str; 11] = [
     FACTS,
     QUOTES,
     CLOSURES,
@@ -3056,6 +3062,7 @@ pub const ERASED_TABLES: [&str; 10] = [
     QA_LOG,
     FEEDBACK,
     crate::scripts::SCRIPTS,
+    crate::otel_calls::OTEL_CALLS,
     EXTRACTIONS,
     crate::governance::TABLE,
     EPISODES,
@@ -3203,7 +3210,8 @@ impl<'a> Erasure<'a> {
                         .collect())
                 }))
             }
-            FEEDBACK | crate::scripts::SCRIPTS => {
+            // And a traced call goes with the trace it is rendered in.
+            FEEDBACK | crate::scripts::SCRIPTS | crate::otel_calls::OTEL_CALLS => {
                 let stored = self.stored.as_ref();
                 Some(Box::new(move |b| {
                     Ok(strings(b, "episodes")
