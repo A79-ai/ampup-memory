@@ -29,7 +29,8 @@ B = './target/release/ampup-memory'
 engine = '. dev/env.sh && export AMPUP_MEMORY_INDEX_URI=$PWD/%s/index && ' % state
 os.putenv('PATH', os.getenv('HOME') + '/.cargo/bin:' + os.getenv('PATH'))
 
-docker_compose(root + '/dev/docker-compose.yml')
+# The project keeps the name it had as harness/docker-compose.yml, so a stack already up is reused.
+docker_compose(root + '/dev/docker-compose.yml', project_name='harness')
 for svc in ['s3', 's3-init', 'polaris', 'polaris-init']:
     dc_resource(svc, labels=['stack'])
 
