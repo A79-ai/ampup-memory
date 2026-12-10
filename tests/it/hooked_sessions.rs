@@ -452,16 +452,19 @@ async fn a_hooked_client_is_never_asked_to_open_or_close_a_session() {
         row["backfilled"], false,
         "an agent's call through the bridge dated its session in the past: {row}"
     );
-    // The hook client's own (`ampup-memory-client index` sending a machine's past sessions) is.
+    // The hook client's own (`ampup-memory-client index` sending a machine's past sessions) is, listed on the day it
+    // ran, not the day it was sent.
+    let ran = chrono::Utc::now() - chrono::Duration::days(3);
     let ended = hook_call(port, "end_session", json!({"session_id": "a-hooks-past-session", "harness": "codex",
         "task": "a session its hook sent late", "transcript": "User: tidy the readme\nAssistant: tidied",
-        "outcome": "tidied", "occurred_at": "2021-01-01T00:00:00Z"})).await;
+        "outcome": "tidied", "occurred_at": ran.to_rfc3339()})).await;
     assert_ne!(ended["result"]["isError"], json!(true), "{ended}");
     let row = listed_where(port, "codex", |r| {
         r["title"] == "a session its hook sent late"
     })
     .await;
     assert_eq!(row["backfilled"], true, "{row}");
+    assert_eq!(row["asked_at"], ran.timestamp_micros(), "{row}");
 
     // A client up to v0.1.51 sent its hooks' calls and its bridge's alike as `memstore-hook`, all to `/mcp`. A plugin's
     // bridge (Claude Code's, Cursor's) also sends `x-memstore-hooks`, which no hook does: its agent's get_advice and

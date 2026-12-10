@@ -667,6 +667,17 @@ pub async fn transcript(
         return Ok(None);
     };
     let mut v = entry(l);
+    // A backfilled session is dated when it ran, as Traces lists it ([`crate::agent_sessions::ran_at`]): how long it
+    // ran the server never heard, so it ends then too, not weeks later when it was sent.
+    if let Some(t) = crate::agent_sessions::ran_at(store, scope, [&**l])
+        .await?
+        .remove(&l.answer_id)
+    {
+        v["asked_at"] = json!(t);
+        if v["session"]["ended_at"].is_i64() {
+            v["session"]["ended_at"] = json!(t);
+        }
+    }
     // What this part's model calls used and cost (its own, not its conversation's other parts'), if its hook said.
     if let Some(u) = l.session.as_ref().and_then(|s| s.usage.as_ref()) {
         v["session"]["usage"] = crate::pricing::summary(u);

@@ -23,6 +23,9 @@
 //!   model found none fitted.
 //! - Left out: sessions ended discarded or empty, and an eval's split sessions. A program's (`automated`) and a
 //!   backfilled past one are listed, marked.
+//! - **When.** A row is listed, windowed, counted by day and paged by when it began (`asked_at`): its first part's
+//!   start, or for a backfilled one (a past session sent long after it ran, [`crate::sessions::BACKFILL`]) when it
+//!   ran, its conversation's episode's date ([`ran_at`]), not the day it was sent.
 //! - **A program's sessions** (`claude -p`, an SDK run: [`crate::sessions::automated`]) are listed with a person's
 //!   unless the request says `automated`: `false` keeps a person's alone, `true` a program's alone. It narrows the
 //!   window itself, before the kinds, the insights and the totals, so all of them count what the list shows.
@@ -77,6 +80,8 @@ const FAILS_AT_LEAST: f64 = 0.05;
 /// One conversation: its parts, oldest first.
 struct Row<'a> {
     parts: Vec<&'a Logged>,
+    /// When it began: its first part's start, or when a backfilled one ran ([`ran_at`]).
+    at: i64,
 }
 
 impl<'a> Row<'a> {
@@ -839,6 +844,34 @@ async fn whole_kept(
         .await
 }
 
+/// When each backfilled session of `logged` ran, by its id: a past session `ampup-memory-client index` sent long after
+/// it ran is logged when it was sent, its transcript's episode dated when it ran (`end_session`'s `occurred_at`,
+/// [`crate::sessions::end`]). The row's own times stay the server's, which the day's most, grading and whether it is
+/// still its person's read. Its transcript is its last episode (as the judge reads it), held for the next flush or
+/// committed on main ([`crate::sessions::times`]); never a date after it was sent. Only the transcripts of the rows
+/// given: those the reader already reads.
+pub(crate) async fn ran_at<'a>(
+    store: &Store,
+    scope: &crate::Scope,
+    logged: impl IntoIterator<Item = &'a Logged>,
+) -> Result<std::collections::HashMap<String, i64>> {
+    let of: BTreeMap<String, &Logged> = logged
+        .into_iter()
+        .filter(|l| crate::sessions::backfilled(l))
+        .filter_map(|l| Some((l.episodes.last()?.clone(), l)))
+        .collect();
+    if of.is_empty() {
+        return Ok(Default::default());
+    }
+    let ids: Vec<String> = of.keys().cloned().collect();
+    Ok(crate::sessions::times(store, scope, ids)
+        .await?
+        .into_iter()
+        .filter(|(_, t)| *t > 0)
+        .filter_map(|(e, t)| of.get(&e).map(|l| (l.answer_id.clone(), t.min(l.asked_at))))
+        .collect())
+}
+
 /// The answer to `asked` but its page ([`run`]).
 async fn whole(
     store: &Store,
@@ -896,10 +929,21 @@ async fn whole(
                     _ => tasks.push(vec![p]),
                 }
             }
-            tasks.into_iter().map(|parts| Row { parts })
+            tasks.into_iter().map(|parts| Row {
+                at: parts[0].asked_at,
+                parts,
+            })
         })
-        .filter(|r| r.first().asked_at >= since)
+        .filter(|r| r.at >= since)
         .collect();
+    // A backfilled one began when it ran, before it was sent: the window is the days it ran in.
+    let ran = ran_at(store, scope, rows.iter().map(|r| r.first())).await?;
+    for r in &mut rows {
+        if let Some(t) = ran.get(r.first().answer_id.as_str()) {
+            r.at = *t;
+        }
+    }
+    rows.retain(|r| r.at >= since);
     // Everyone's: the window's people, whichever is picked, then the one picked alone.
     let people: Option<Vec<String>> = everyone.then(|| {
         let set: std::collections::BTreeSet<String> = rows
@@ -918,9 +962,7 @@ async fn whole(
     if let Some(a) = automated {
         rows.retain(|r| crate::sessions::automated(r.first()) == a);
     }
-    rows.sort_by(|a, b| {
-        (b.first().asked_at, &b.first().answer_id).cmp(&(a.first().asked_at, &a.first().answer_id))
-    });
+    rows.sort_by(|a, b| (b.at, &b.first().answer_id).cmp(&(a.at, &a.first().answer_id)));
 
     let topics = crate::advice::topics(session, store, who).await?;
     let named = |k: &str| crate::session_topics::named(&topics, k);
@@ -976,8 +1018,7 @@ async fn whole(
     let mut team_prs = PrTally::default();
     let mut merged_days = vec![0u64; n_days];
     for r in &rows {
-        let i = ((r.first().asked_at - first_day).div_euclid(DAY_MICROS))
-            .clamp(0, n_days as i64 - 1) as usize;
+        let i = ((r.at - first_day).div_euclid(DAY_MICROS)).clamp(0, n_days as i64 - 1) as usize;
         let ok = r.outcome().0;
         let usage = r.usage();
         let cost = usage.as_ref().map(crate::pricing::cost);
@@ -1008,10 +1049,10 @@ async fn whole(
             let f = r.first();
             let user = crate::auth::acl::norm_id(&f.asker);
             let prs = r.prs();
-            team_prs.add(&prs, f.asked_at, &f.answer_id, &user);
+            team_prs.add(&prs, r.at, &f.answer_id, &user);
             let p = people_sums.entry(user.clone()).or_default();
             p.sessions += 1;
-            p.last = p.last.max(f.asked_at);
+            p.last = p.last.max(r.at);
             if let Some(ok) = ok {
                 p.with_outcome += 1;
                 p.went_well += ok as u64;
@@ -1033,7 +1074,7 @@ async fn whole(
             if let Some(k) = r.kind(&topics).filter(|k| !k.is_empty()) {
                 *p.kinds.entry(k.to_string()).or_default() += 1;
             }
-            p.prs.add(&prs, f.asked_at, &f.answer_id, &user);
+            p.prs.add(&prs, r.at, &f.answer_id, &user);
         }
         // The arms as the savings report counts them: a person's ended sessions only.
         if !crate::sessions::automated(r.first())
@@ -1118,8 +1159,12 @@ async fn whole(
                 "thread": thread,
                 "title": r.title(),
                 "name": r.name(),
-                "asked_at": f.asked_at,
-                "ended_at": last.session.as_ref().and_then(|s| s.ended_at),
+                "asked_at": r.at,
+                // A backfilled one dated when it ran ends then too: how long it ran the server never heard.
+                "ended_at": last.session.as_ref().and_then(|s| s.ended_at).map(|e| match r.at < f.asked_at {
+                    true => r.at,
+                    false => e,
+                }),
                 "parts": r.parts.len(),
                 "repo": s.and_then(|s| s.repo.clone()),
                 "harness": s.and_then(|s| s.harness.clone()),
@@ -1146,7 +1191,7 @@ async fn whole(
                 row[k] = usage.as_ref().map_or(Value::Null, |u| u[k].clone());
             }
             Listed {
-                asked_at: f.asked_at,
+                asked_at: r.at,
                 id: f.answer_id.clone(),
                 thread,
                 row,
