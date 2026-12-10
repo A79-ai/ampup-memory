@@ -167,7 +167,7 @@ python3 -m evals run dolphinbench --arms files,memstore --model haiku55-claude-c
     notes recorded this.
 - **The memory store.** The published goal build `69e797f228` lived in a shared catalog that no longer exists. A
   rebuild gives another id and other facts and procedures.
-- **The headline session's commits.** `main-test-480` (81.3%) and `sonnet-test-480` ran on harness commits that were
+- **The in-sample session's commits.** `main-test-480` (81.3%) and `sonnet-test-480` ran on harness commits that were
   never merged to the main line. The arms and code shipped here are the main-line versions.
 - **The Mem0 and OpenViking arms are branch only.**
   - They come from a branch that was never merged.
