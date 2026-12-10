@@ -104,6 +104,51 @@ function useRead<T>(key: string, read: () => Promise<T>) {
   return { data: cur?.data, error: cur?.error, ready: !!cur, retry: () => setN((x) => x + 1) };
 }
 
+/** How often, and how many times, the page asks again for an answer the server said it is still working out. */
+const ASK_AGAIN_MS = 3000;
+const ASK_AGAIN_TIMES = 40;
+
+/**
+ * [`useRead`] for a read the server may answer `{working: true}` while it works the answer out (a first read of the
+ * contributors since the server started takes many seconds): asked again every few seconds until it answers, at most
+ * [`ASK_AGAIN_TIMES`] times, then said to be taking too long. `working`: still being worked out.
+ */
+function useWorkedOut<T>(key: string, read: () => Promise<T | { working: true }>) {
+  const [got, setGot] = useState<{ key: string; data?: T; error?: unknown; working?: boolean } | null>(null);
+  const [n, setN] = useState(0);
+  useEffect(() => {
+    let live = true;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const ask = (left: number) =>
+      read().then(
+        (data) => {
+          if (!live) return;
+          if (!(data && (data as { working?: unknown }).working === true)) return setGot({ key, data: data as T });
+          if (left > 0) {
+            setGot({ key, working: true });
+            timer = setTimeout(() => ask(left - 1), ASK_AGAIN_MS);
+          } else {
+            setGot({ key, error: new Error("The server is taking longer than usual to work this out.") });
+          }
+        },
+        (error: unknown) => live && setGot({ key, error }),
+      );
+    ask(ASK_AGAIN_TIMES);
+    return () => {
+      live = false;
+      clearTimeout(timer);
+    };
+  }, [key, n]);
+  const cur = got?.key === key ? got : null;
+  return {
+    data: cur?.data,
+    error: cur?.error,
+    ready: !!cur && !cur.working,
+    working: !!cur?.working,
+    retry: () => setN((x) => x + 1),
+  };
+}
+
 const pct = (a: number, b: number) => `${Math.round((100 * a) / b)}%`;
 /** A share of `of`, once `of` is at least [`RATE_MIN`]; else the raw counts. */
 const rate = (a: number, of: number) =>
@@ -266,8 +311,13 @@ export function TeamOverview({
       sel,
     ),
   );
-  const contrib = useRead<Contributors>(`${scope}:${days}`, () =>
-    call<Contributors>({ org: sel.org, team: sel.team }, "admin", { op: "contributors", days }),
+  // Not waited on: a first read the server hasn't kept takes many seconds, so it answers `working` and is asked again.
+  const contrib = useWorkedOut<Contributors>(`${scope}:${days}`, () =>
+    call<Contributors | { working: true }>({ org: sel.org, team: sel.team }, "admin", {
+      op: "contributors",
+      days,
+      wait: false,
+    }),
   );
 
   const w = q.trim().toLowerCase();
@@ -330,7 +380,7 @@ export function TeamOverview({
     [
       "Sessions helped",
       contrib.data ? contrib.data.helped_sessions.toLocaleString() : "—",
-      contrib.error ? "couldn't be read" : "by a teammate's advice",
+      contrib.error ? "couldn't be read" : contrib.working ? "being worked out" : "by a teammate's advice",
       "Sessions in the window a team note helped, learned at least partly from someone else's sessions.",
     ],
     [
@@ -373,6 +423,8 @@ export function TeamOverview({
               Try again
             </button>
           </p>
+        ) : contrib.working ? (
+          <p className="ap-muted">Working out who taught what…</p>
         ) : !contrib.ready ? (
           <p className="ap-muted">Reading the team&rsquo;s advice…</p>
         ) : noAdvice ? (
@@ -586,7 +638,13 @@ export function TeamOverview({
           )
         ) : (
           <p className="ap-muted">
-            {contrib.data ? "Not enough shared advice yet." : contrib.error ? "Couldn't be read." : "Reading…"}
+            {contrib.data
+              ? "Not enough shared advice yet."
+              : contrib.error
+                ? "Couldn't be read."
+                : contrib.working
+                  ? "Working out who taught what…"
+                  : "Reading…"}
           </p>
         )}
       </Section>

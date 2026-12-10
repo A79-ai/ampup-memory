@@ -17,8 +17,16 @@
 //!   so rather than ranking zeros.
 //!
 //! Kept as `agent_sessions` is ([`crate::kept_answers`]): by the reader, the window, main's state and the answer log.
+//!
+//! - **Asked not to wait** (`wait: false`, Studio's Overview). A first read nothing is kept for takes seconds (13-27 s
+//!   on dev), longer than a console's forward waits under load: such a read is answered the kept answer, or one
+//!   worked out within [`AT_ONCE`], else `{"working": true, "days"}` at once while it is worked out on (one at a time,
+//!   [`crate::kept_answers::Kept`]), and asked again for it. A failure is answered to the ask after it. A read that
+//!   doesn't say waits for the answer, as before.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use serde_json::{Value, json};
@@ -45,8 +53,97 @@ pub async fn run(store: &Store, scope: &Scope, who: &Principal, req: &Value) -> 
             .filter(|d| (1..=MAX_DAYS).contains(d))
             .ok_or_else(|| crate::browse::bad("days is a whole number of days, 1 to 365"))?,
     };
-    let kept = kept(store, scope, who, days).await?;
+    let wait = match &req["wait"] {
+        Value::Null => true,
+        v => v
+            .as_bool()
+            .ok_or_else(|| crate::browse::bad("wait is true or false"))?,
+    };
+    let kept = match wait {
+        true => kept(store, scope, who, days).await?,
+        false => match at_once(store, scope, who, days).await? {
+            Some(kept) => kept,
+            None => return Ok(json!({"working": true, "days": days})),
+        },
+    };
     Ok((*kept).clone())
+}
+
+/// How long a read asked not to wait waits for its answer before it says it is being worked out: a kept one answers
+/// within it (0.2 s on dev), as Home's first ask waits.
+const AT_ONCE: Duration = Duration::from_secs(1);
+
+/// How long the outcome of a read no one asked for again is held: past it, the next ask starts afresh.
+const ASKED_FOR: Duration = Duration::from_secs(600);
+
+/// A read asked not to wait, still under way or its outcome not yet asked for: when it began, the scope's loss count
+/// then, and its task.
+struct Asked {
+    began: Instant,
+    losses: u64,
+    task: tokio::task::JoinHandle<Result<Arc<Value>>>,
+}
+
+/// The reads asked not to wait, by scope, reader and window ([`at_once`]).
+static ASKED: LazyLock<Mutex<HashMap<String, Asked>>> = LazyLock::new(Default::default);
+
+/// The answer for a read asked not to wait: [`kept`], on a task of its own, so an ask that stops waiting leaves its
+/// state's reads and work under way for the next. `None` while it is: asked again, it is that same read's answer
+/// (or failure) once it has one. An answer from before a loss counted since is never answered: the next ask starts
+/// afresh, its work then waiting for the kept answer's own (which is never worked out twice at once).
+async fn at_once(
+    store: &Store,
+    scope: &Scope,
+    who: &Principal,
+    days: u64,
+) -> Result<Option<Arc<Value>>> {
+    let ns = scope.namespace();
+    let key = format!("{ns}\n{}\n{days}", crate::kept_answers::reader_key(who));
+    let found = {
+        let mut asked = ASKED.lock().unwrap();
+        asked.retain(|_, a| a.began.elapsed() < ASKED_FOR || !a.task.is_finished());
+        asked
+            .remove(&key)
+            .filter(|a| !a.task.is_finished() || a.losses == crate::losses(&ns))
+    };
+    let mut a = match found {
+        Some(a) => a,
+        None => {
+            let losses = crate::losses(&ns);
+            let (store, scope, who) = (store.clone(), scope.clone(), who.clone());
+            // As the request's own reads are made: its loads counted as its, served past endings as it is.
+            let read = crate::loads::by(
+                crate::loads::caller(),
+                crate::lagging_past_endings(
+                    crate::lags_past_endings(),
+                    crate::phases::carry("", async move { kept(&store, &scope, &who, days).await }),
+                ),
+            );
+            Asked {
+                began: Instant::now(),
+                losses,
+                task: tokio::spawn(read),
+            }
+        }
+    };
+    match tokio::time::timeout(AT_ONCE, &mut a.task).await {
+        Ok(got) => {
+            crate::phases::mark("contributors answered");
+            match got {
+                Ok(_) if a.losses != crate::losses(&ns) => {
+                    crate::phases::mark("contributors lost something since: asked again");
+                    Ok(None)
+                }
+                Ok(got) => got.map(Some),
+                Err(e) => Err(anyhow::anyhow!("contributors' read stopped: {e}")),
+            }
+        }
+        Err(_) => {
+            crate::phases::mark("contributors being worked out: answered working");
+            ASKED.lock().unwrap().insert(key, a);
+            Ok(None)
+        }
+    }
 }
 
 /// The answers kept ([`kept`]).
