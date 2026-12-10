@@ -13,8 +13,8 @@ before it runs.
 | | You run | What it does | Writes to your project |
 |---|---|---|---|
 | 1 | `ampup-memory preflight gcp --project …` | checks the project and names every blocker with its fix | nothing |
-| 2 | `terraform apply` in `deploy/iam/gcp/byoc` (or `byovpc`) | creates the vendor's management identity, the runtime identities, the bucket | yes, as you |
-| 3 | `terraform apply` in `deploy/gcp/terraform` | installs the engine, as the vendor identity from step 2 | yes, as the vendor role |
+| 2 | `terraform apply` in `tools/deploy/iam/gcp/byoc` (or `byovpc`) | creates the vendor's management identity, the runtime identities, the bucket | yes, as you |
+| 3 | `terraform apply` in `tools/deploy/gcp/terraform` | installs the engine, as the vendor identity from step 2 | yes, as the vendor role |
 | 4 | `ampup-memory preflight gcp --installed --cosign-key …` | checks the running engine: Ready, private, healthy, its image signed by the vendor's key, the data stores private, the enrollment live | nothing |
 | 5 | policy, support, offboarding | see [operations](operations.md) | as you choose |
 
@@ -68,9 +68,9 @@ deployment credential is accepted by the control plane.
 
 ## Steps 2 and 3
 
-Step 2 is in [`deploy/iam/gcp/byoc/README.md`](../../deploy/iam/gcp/byoc/README.md) (or `byovpc`); every
+Step 2 is in [`tools/deploy/iam/gcp/byoc/README.md`](../../tools/deploy/iam/gcp/byoc/README.md) (or `byovpc`); every
 permission it grants, who holds it, why, and what breaks without it is in [privileges.md](../design/privileges.md).
-Step 3 is in [`deploy/gcp/README.md`](../../deploy/gcp/README.md), "Production". The template's `terraform_vars`
+Step 3 is in [`tools/deploy/gcp/README.md`](../../tools/deploy/gcp/README.md), "Production". The template's `terraform_vars`
 output is what step 3 takes, so the install adopts your bucket and dataset and runs on the vendor role alone (see
 [Installing as the vendor role alone](../design/privileges.md#installing-as-the-vendor-role-alone)).
 

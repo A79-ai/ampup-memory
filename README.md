@@ -1,4 +1,4 @@
-<p align="center"><img src="assets/logo.svg" alt="AmpUp Memory logo" width="96" height="96"></p>
+<p align="center"><img src="docs/assets/logo.svg" alt="AmpUp Memory logo" width="96" height="96"></p>
 
 # AmpUp Memory: Learn from Agent Trajectories
 
@@ -101,7 +101,7 @@ install or sign in to.
 `index --open` opens **Memory Replay**: the lookups your sessions repeated, the tokens that wasted, and advice drawn
 from your corrections.
 
-<p align="center"><img src="assets/readme/memory-replay.png" alt="Memory Replay: 18 sessions replayed, 127k tokens of tool output read, 78k of them read again after an earlier session had them, led by src/billing/invoices.py in 9 sessions" width="760"><br><sub>Memory Replay, from sample sessions</sub></p>
+<p align="center"><img src="docs/assets/readme/memory-replay.png" alt="Memory Replay: 18 sessions replayed, 127k tokens of tool output read, 78k of them read again after an earlier session had them, led by src/billing/invoices.py in 9 sessions" width="760"><br><sub>Memory Replay, from sample sessions</sub></p>
 
 In the Studio:
 
@@ -109,7 +109,7 @@ In the Studio:
 - **Search → Look up**: ask about your code or decisions and get the facts an agent would, each linked to its session.
 - **Traces**: every session, with the advice it was given.
 
-<p align="center"><img src="assets/readme/studio-facts.png" alt="The Studio's Facts page: the billing deploy entity with two facts, each quoting the note it came from" width="760"><br><sub>The Studio's Facts page, from sample data</sub></p>
+<p align="center"><img src="docs/assets/readme/studio-facts.png" alt="The Studio's Facts page: the billing deploy entity with two facts, each quoting the note it came from" width="760"><br><sub>The Studio's Facts page, from sample data</sub></p>
 
 Search works as soon as the sessions are in. Facts are extracted in the background: the first appear within minutes,
 and a full month of sessions takes longer. **Advice** comes last, as the memory learns from prior outcomes.

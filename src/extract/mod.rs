@@ -8,7 +8,7 @@
 //! repo's CLAUDE.md and rules, a person's agent memory files, under [`STARTER`]) are read goal-blind everywhere: they
 //! are few and small, and a new team's first sessions recall them. The engine's own documents (compiled skills, learned advice) are never read ([`typed`]).
 //!
-//! The prompt and the grounding rule are the GCP ingest's (`deploy/gcp/ingest.sh`): nine kinds of fact a
+//! The prompt and the grounding rule are the GCP ingest's (`tools/deploy/gcp/ingest.sh`): nine kinds of fact a
 //! teammate would want remembered, each with a verbatim quote of at least 12 characters that occurs in the
 //! text. A fact whose quote isn't in the text, or whose feature or value shares no word with it, is
 //! dropped, so a model can't add what the source didn't say.

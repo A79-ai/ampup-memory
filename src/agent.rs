@@ -152,7 +152,7 @@ pub struct Embedding {
 
 /// The variables an [`Embedding`] is passed in. These, and the flags' (`MEMSTORE_FLAG_*`), keep memstore's names:
 /// they are what the engine's container holds whatever image it runs (one from before the rename reads only
-/// these), and what deploy/agent/k8s/agent.yaml's admission policy lets the agent change. The engine reads them
+/// these), and what tools/deploy/agent/k8s/agent.yaml's admission policy lets the agent change. The engine reads them
 /// as `AMPUP_MEMORY_*` (memstore_client::naming).
 pub const EMBED_VARS: [&str; 3] = [
     "MEMSTORE_EMBED",

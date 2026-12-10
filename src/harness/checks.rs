@@ -1,5 +1,5 @@
 //! M7 (portable core) checks. Each runs against whatever catalog the store is on, takes its
-//! sizes as parameters (the spec's full sizes are the defaults in `dev/verify-m7.sh`), and
+//! sizes as parameters (the spec's full sizes are the defaults in `tools/dev/verify-m7.sh`), and
 //! returns a report or fails with the first broken invariant.
 
 use std::collections::{BTreeSet, HashMap, HashSet};

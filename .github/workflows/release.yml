@@ -7,7 +7,7 @@ name: Release
 #     curl -fsSL https://raw.githubusercontent.com/A79-ai/ampup-memory/main/install.sh | sh
 #   and on PyPI as `ampup-memory-cli`, a wheel per platform (the pypi job at the end) with ampup-memory-client and,
 #   as the server's binary is over PyPI's 100 MiB file limit, a launcher in its place, which downloads this release's
-#   archive on its first run and refuses it unless it matches the sha256 baked into the wheel (packaging/pypi/wheel.py):
+#   archive on its first run and refuses it unless it matches the sha256 baked into the wheel (tools/packaging/pypi/wheel.py):
 #     uv tool install ampup-memory-cli    (or pipx install, pip install; uvx --from ampup-memory-cli ampup-memory ...)
 # - `client-v*` (the client): ampup-memory-client alone (what the Claude Code, Cursor and Codex plugins run, a few
 #   MB), per platform, installed with AMPUP_MEMORY_INSTALL=client.
@@ -105,7 +105,7 @@ jobs:
         uses: actions/cache@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
         with:
           path: ${{ runner.temp }}/onnxruntime
-          key: onnxruntime-x86_64-apple-darwin-${{ hashFiles('licenses/onnxruntime/VERSION', '.github/scripts/onnxruntime-x86_64-apple-darwin.sh') }}
+          key: onnxruntime-x86_64-apple-darwin-${{ hashFiles('tools/packaging/licenses/onnxruntime/VERSION', '.github/scripts/onnxruntime-x86_64-apple-darwin.sh') }}
       - name: ONNX Runtime for Intel macOS
         if: matrix.target == 'x86_64-apple-darwin'
         run: |
@@ -221,16 +221,16 @@ jobs:
           mkdir -p "$home"
           HOME=$home AMPUP_MEMORY_EMBED=local target/release/ampup-memory embed "release check"
           ls -l "$home/.ampup-memory/onnxruntime"/* 2>/dev/null || echo "ONNX Runtime is linked into this build"
-      # The committed licenses/THIRD-PARTY-NOTICES.txt must be what the script makes of this Cargo.lock (a crate
-      # under a license licenses/about.toml doesn't accept fails it too), checked on the Linux builds; the release
+      # The committed tools/packaging/licenses/THIRD-PARTY-NOTICES.txt must be what the script makes of this Cargo.lock (a crate
+      # under a license tools/packaging/licenses/about.toml doesn't accept fails it too), checked on the Linux builds; the release
       # publishes nothing unless every build passed.
       - name: Third-party notices are current
         if: runner.os == 'Linux'
         run: |
           .github/scripts/third-party-notices.sh "$RUNNER_TEMP/THIRD-PARTY-NOTICES.txt"
-          cmp -s licenses/THIRD-PARTY-NOTICES.txt "$RUNNER_TEMP/THIRD-PARTY-NOTICES.txt" || {
-            diff -u licenses/THIRD-PARTY-NOTICES.txt "$RUNNER_TEMP/THIRD-PARTY-NOTICES.txt" | head -40
-            echo "::error file=licenses/THIRD-PARTY-NOTICES.txt::stale: run .github/scripts/third-party-notices.sh licenses/THIRD-PARTY-NOTICES.txt"
+          cmp -s tools/packaging/licenses/THIRD-PARTY-NOTICES.txt "$RUNNER_TEMP/THIRD-PARTY-NOTICES.txt" || {
+            diff -u tools/packaging/licenses/THIRD-PARTY-NOTICES.txt "$RUNNER_TEMP/THIRD-PARTY-NOTICES.txt" | head -40
+            echo "::error file=tools/packaging/licenses/THIRD-PARTY-NOTICES.txt::stale: run .github/scripts/third-party-notices.sh tools/packaging/licenses/THIRD-PARTY-NOTICES.txt"
             exit 1
           }
       - name: Package
@@ -242,7 +242,7 @@ jobs:
           # binary with a link by its old name (memstore, memstore-client). docs are their names in the archive, srcs
           # where they are in the repository.
           docs=(LICENSE NOTICE THIRD-PARTY-NOTICES.txt)
-          srcs=(LICENSE NOTICE licenses/THIRD-PARTY-NOTICES.txt)
+          srcs=(LICENSE NOTICE tools/packaging/licenses/THIRD-PARTY-NOTICES.txt)
           for f in "${srcs[@]}"; do test -s "$f" || { echo "::error::$f is missing"; exit 1; }; done
           pkg=$RUNNER_TEMP/pkg
           mkdir -p "$pkg"
@@ -281,7 +281,7 @@ jobs:
           retention-days: 1 # only carries the build to this run's publish job; the release keeps the files
       # A server release as a Python package too: ampup-memory-cli, a wheel per platform with ampup-memory-client (and
       # again as memstore-client, its old name, as the client's wheel had it) and, for ampup-memory, a launcher that
-      # downloads the archive above from the release on its first run, its sha256 baked in (packaging/pypi/wheel.py: the
+      # downloads the archive above from the release on its first run, its sha256 baked in (tools/packaging/pypi/wheel.py: the
       # server's binary is over PyPI's 100 MiB file limit). Installed in a fresh venv and checked as the build was,
       # the launcher reading the archive from here (AMPUP_MEMORY_INSTALL_FROM: the release isn't published yet) and
       # checking it as it will the download, before the pypi job below may upload it (PyPI never takes a version twice).
@@ -304,9 +304,9 @@ jobs:
               platform=macosx_${major}_${minor}_$(lipo -archs "$bin")
               ;;
           esac
-          wheel=$(python3 packaging/pypi/wheel.py target/release/ampup-memory-client ampup-memory-cli "$GITHUB_REF_NAME" \
+          wheel=$(python3 tools/packaging/pypi/wheel.py target/release/ampup-memory-client ampup-memory-cli "$GITHUB_REF_NAME" \
             "$platform" wheels --server="ampup-memory-$TARGET.tar.gz.sha256" --alias=memstore-client \
-            LICENSE NOTICE licenses/THIRD-PARTY-NOTICES.txt)
+            LICENSE NOTICE tools/packaging/licenses/THIRD-PARTY-NOTICES.txt)
           ls -l "$wheel"
           # At most 90 MiB: PyPI takes no file over 100 MiB, so a wheel growing towards it (a few MB with the launcher;
           # the slim server's binary in it instead would be ~65 MiB) fails here, with room to spare, before the release
@@ -377,7 +377,7 @@ jobs:
         uses: actions/cache@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
         with:
           path: ${{ runner.temp }}/onnxruntime
-          key: onnxruntime-x86_64-apple-darwin-${{ hashFiles('licenses/onnxruntime/VERSION', '.github/scripts/onnxruntime-x86_64-apple-darwin.sh') }}
+          key: onnxruntime-x86_64-apple-darwin-${{ hashFiles('tools/packaging/licenses/onnxruntime/VERSION', '.github/scripts/onnxruntime-x86_64-apple-darwin.sh') }}
       - name: ONNX Runtime for Intel macOS
         if: startsWith(github.ref, 'refs/tags/v') && matrix.target == 'x86_64-apple-darwin'
         run: |
@@ -433,7 +433,7 @@ jobs:
         env:
           TARGET: ${{ matrix.target }}
         run: |
-          docs=(LICENSE NOTICE THIRD-PARTY-NOTICES.txt) srcs=(LICENSE NOTICE licenses/THIRD-PARTY-NOTICES.txt)
+          docs=(LICENSE NOTICE THIRD-PARTY-NOTICES.txt) srcs=(LICENSE NOTICE tools/packaging/licenses/THIRD-PARTY-NOTICES.txt)
           pkg=$RUNNER_TEMP/cloud
           mkdir -p "$pkg"
           cp target/release/ampup-memory "${srcs[@]}" "$pkg/"
@@ -545,7 +545,7 @@ jobs:
         run: |
           pkg=$RUNNER_TEMP/pkg
           mkdir -p "$pkg"
-          cp target/release/ampup-memory-client.exe LICENSE NOTICE licenses/THIRD-PARTY-NOTICES.txt "$pkg/"
+          cp target/release/ampup-memory-client.exe LICENSE NOTICE tools/packaging/licenses/THIRD-PARTY-NOTICES.txt "$pkg/"
           asset=ampup-memory-client-x86_64-pc-windows-msvc.tar.gz
           tar -czf "$asset" -C "$pkg" ampup-memory-client.exe LICENSE NOTICE THIRD-PARTY-NOTICES.txt
           tar -tzvf "$asset"
@@ -588,7 +588,7 @@ jobs:
           if gh release view "$GITHUB_REF_NAME" > /dev/null 2>&1; then
             files=(dist/* install.sh)
             # A server release whose wheels are on PyPI keeps the archives it has: each wheel refuses any archive but
-            # the one whose sha256 it was built with (packaging/pypi/wheel.py). Archives it lacks (a build that failed
+            # the one whose sha256 it was built with (tools/packaging/pypi/wheel.py). Archives it lacks (a build that failed
             # the first time) are added.
             if [[ $GITHUB_REF_NAME == v* ]] &&
               curl -fsS -o /dev/null "https://pypi.org/pypi/ampup-memory-cli/${GITHUB_REF_NAME#v}/json" 2>/dev/null; then

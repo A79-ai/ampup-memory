@@ -22789,7 +22789,7 @@ fn org_connector(via: &SignIn, scope: &Scope) -> bool {
 
 /// Where `remember_memory` and `/remember` write for this caller. An org's or team's memory the directory gave
 /// the caller takes their writes, inbox or not: the inbox is one per deployment, drained into the default org's
-/// memory (`deploy/gcp/ingest.sh`), so an org's writes never go there. Else the inbox where there is one; else the
+/// memory (`tools/deploy/gcp/ingest.sh`), so an org's writes never go there. Else the inbox where there is one; else the
 /// served scope on a single person's store ([`Options::writes_here`]). The default org is the catalog's existing
 /// memory, whose episodes carry their sources' ACLs: it is written through ingest (or the inbox) only.
 fn writes_for(
@@ -22876,7 +22876,7 @@ fn remember_acl(
     }
 }
 
-/// `ask_memory`: the SQL `ask` (deploy/gcp/sql/ask.sql) as the caller, answered by Gemini.
+/// `ask_memory`: the SQL `ask` (tools/deploy/gcp/sql/ask.sql) as the caller, answered by Gemini.
 async fn ask(session: &Session, store: &Store, who: &Principal, args: &Value) -> Result<String> {
     let q = args["question"].as_str().unwrap_or_default();
     if q.trim().is_empty() {
