@@ -22,7 +22,7 @@ Never relabel cumulative changes as isolated experiments.
 Example, using the retained root and its saved executables:
 
 ```sh
-python3 harness/search_cpu_bench.py run \
+python3 dev/search_cpu_bench.py run \
   --root /absolute/path/to/output/retrieval-cpu-v1 \
   --binary baseline=/absolute/path/to/bin/baseline \
   --binary candidate_reuse=/absolute/path/to/bin/candidate_reuse \
@@ -56,8 +56,8 @@ stores, so the benchmark does not mutate a live organization.
 `report` regenerates a completed run's report from retained raw rows:
 
 ```sh
-python3 harness/search_cpu_bench.py report /absolute/path/to/run
-python3 -m unittest discover -s harness -p test_search_cpu_bench.py
+python3 dev/search_cpu_bench.py report /absolute/path/to/run
+python3 -m unittest discover -s dev -p test_search_cpu_bench.py
 ```
 
 ## Automated regression coverage

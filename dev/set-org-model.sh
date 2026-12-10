@@ -2,7 +2,7 @@
 # Set (or clear) the model an org learns advice, routes get_advice, or judges runs with.
 # Needs the OPERATOR key: org admins and the provisioner key are refused (a model spends the platform's budget).
 #
-#   MEMSTORE_URL=https://... MEMSTORE_OPERATOR_KEY=... scripts/set-org-model.sh ORG [ROLE] [MODEL]
+#   MEMSTORE_URL=https://... MEMSTORE_OPERATOR_KEY=... dev/set-org-model.sh ORG [ROLE] [MODEL]
 #
 # ROLE  advice (default) | route | judge | extract | compile | aip
 # MODEL defaults to Opus, the server's own learning default; pass anthropic/claude-haiku-5.5 explicitly to

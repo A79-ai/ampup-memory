@@ -4,8 +4,8 @@
 # engine's address alone. Checks who gets in and who is refused, the plugin's MCP bridge, token refresh, and that a
 # disabled person is cut off at once. Exit code 0 only when every check passes. Run from anywhere:
 #
-#   harness/byoc-signin/check.sh                 the client on this machine
-#   harness/byoc-signin/windows-vm.sh            the client on a throwaway Windows VM (it calls this with --ssh)
+#   dev/byoc-signin/check.sh                 the client on this machine
+#   dev/byoc-signin/windows-vm.sh            the client on a throwaway Windows VM (it calls this with --ssh)
 #
 # --ssh <host> [--ssh-config <file>] --remote-cli <path> [--remote-bash <cmd>]: run the client's steps on <host> over
 # ssh, which carries the engine's and the provider's ports there (ssh -R), so the client reaches 127.0.0.1 as here.

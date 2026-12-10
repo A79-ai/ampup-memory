@@ -11,8 +11,8 @@ Nothing is remembered: AMPUP_MEMORY_CAPTURE=off, which the hooks send as `keep: 
 replayed prompts say either (a server older than that keeps them as the signed-in user's notes: don't replay against
 one). The session id is new. Use the server and org the hook client is signed in to (`ampup-memory-client doctor`).
 
-    python3 harness/evals/advice_replay.py list ~/.claude/projects/-Users-me-myrepo/*.jsonl
-    python3 harness/evals/advice_replay.py run --out runs/advice.jsonl SESSION.jsonl ...
+    python3 dev/evals/advice_replay.py list ~/.claude/projects/-Users-me-myrepo/*.jsonl
+    python3 dev/evals/advice_replay.py run --out runs/advice.jsonl SESSION.jsonl ...
 
 `run` writes one JSON line per hook that delivered something, and a line per session with its counts.
 """

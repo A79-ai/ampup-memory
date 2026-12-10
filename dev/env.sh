@@ -1,4 +1,4 @@
-# Engine settings for the standalone harness stack: `source harness/env.sh`.
+# Engine settings for the standalone harness stack: `source dev/env.sh`.
 export AMPUP_MEMORY_PLATFORM=rest
 export AMPUP_MEMORY_REST_URI=http://localhost:8181/api/catalog
 export AMPUP_MEMORY_WAREHOUSE=memstore

@@ -93,9 +93,10 @@ Two crates and the root:
 - `crates/memstore-client` is what runs on a person's machine: the sign-in and contexts, and the coding agents'
   hooks and MCP bridge.
 
-Around them: `schemas/` holds the built-in scope schemas (compiled into the binary); `harness/` is the local stack
-(Apache Polaris over SeaweedFS: `docker compose -f harness/docker-compose.yml up -d`, then `source harness/env.sh`,
+Around them: `schemas/` holds the built-in scope schemas (compiled into the binary); `dev/` is the local stack
+(Apache Polaris over SeaweedFS: `docker compose -f dev/docker-compose.yml up -d`, then `source dev/env.sh`,
 or `tilt up` for the stack, a load and `ampup-memory serve` in one loop), its verification scripts and benchmarks;
+`packaging/pypi/` builds the `ampup-memory-cli` wheel the release publishes to PyPI;
 `deploy/` holds the self-hosting material (container images, GCP, IAM templates, the Snowflake Native App).
 
 A new dependency goes in `[workspace.dependencies]` in the root `Cargo.toml`, in the crate that uses it, and in

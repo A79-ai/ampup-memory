@@ -7,7 +7,7 @@ name: Release
 #     curl -fsSL https://raw.githubusercontent.com/A79-ai/ampup-memory/main/install.sh | sh
 #   and on PyPI as `ampup-memory-cli`, a wheel per platform (the pypi job at the end) with ampup-memory-client and,
 #   as the server's binary is over PyPI's 100 MiB file limit, a launcher in its place, which downloads this release's
-#   archive on its first run and refuses it unless it matches the sha256 baked into the wheel (harness/wheel.py):
+#   archive on its first run and refuses it unless it matches the sha256 baked into the wheel (packaging/pypi/wheel.py):
 #     uv tool install ampup-memory-cli    (or pipx install, pip install; uvx --from ampup-memory-cli ampup-memory ...)
 # - `client-v*` (the client): ampup-memory-client alone (what the Claude Code, Cursor and Codex plugins run, a few
 #   MB), per platform, installed with AMPUP_MEMORY_INSTALL=client.
@@ -279,7 +279,7 @@ jobs:
           retention-days: 1 # only carries the build to this run's publish job; the release keeps the files
       # A server release as a Python package too: ampup-memory-cli, a wheel per platform with ampup-memory-client (and
       # again as memstore-client, its old name, as the client's wheel had it) and, for ampup-memory, a launcher that
-      # downloads the archive above from the release on its first run, with its sha256 baked in (harness/wheel.py: the
+      # downloads the archive above from the release on its first run, its sha256 baked in (packaging/pypi/wheel.py: the
       # server's binary is over PyPI's 100 MiB file limit). Installed in a fresh venv and checked as the build was,
       # the launcher reading the archive from here (AMPUP_MEMORY_INSTALL_FROM: the release isn't published yet) and
       # checking it as it will the download, before the pypi job below may upload it (PyPI never takes a version twice).
@@ -302,7 +302,7 @@ jobs:
               platform=macosx_${major}_${minor}_$(lipo -archs "$bin")
               ;;
           esac
-          wheel=$(python3 harness/wheel.py target/release/ampup-memory-client ampup-memory-cli "$GITHUB_REF_NAME" \
+          wheel=$(python3 packaging/pypi/wheel.py target/release/ampup-memory-client ampup-memory-cli "$GITHUB_REF_NAME" \
             "$platform" wheels --server="ampup-memory-$TARGET.tar.gz.sha256" --alias=memstore-client \
             LICENSE NOTICE THIRD-PARTY-NOTICES.txt)
           ls -l "$wheel"
@@ -586,8 +586,8 @@ jobs:
           if gh release view "$GITHUB_REF_NAME" > /dev/null 2>&1; then
             files=(dist/* install.sh)
             # A server release whose wheels are on PyPI keeps the archives it has: each wheel refuses any archive but
-            # the one whose sha256 it was built with (harness/wheel.py). Archives it lacks (a build that failed the
-            # first time) are added.
+            # the one whose sha256 it was built with (packaging/pypi/wheel.py). Archives it lacks (a build that failed
+            # the first time) are added.
             if [[ $GITHUB_REF_NAME == v* ]] &&
               curl -fsS -o /dev/null "https://pypi.org/pypi/ampup-memory-cli/${GITHUB_REF_NAME#v}/json" 2>/dev/null; then
               have=$(gh release view "$GITHUB_REF_NAME" --json assets --jq '.assets[].name')

@@ -6,7 +6,7 @@ ulimit -n "$(ulimit -Hn)" 2>/dev/null || true
 B=./target/release/ampup-memory
 mkdir -p reports
 cargo build --release -q || exit 1
-source harness/env.sh
+source dev/env.sh
 out=reports/writes.jsonl
 : > "$out"
 run() { # label writers commits facts [shared]

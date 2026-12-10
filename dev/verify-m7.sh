@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Portable-core verification: runs every portable-core check (`memstore check`, src/harness/checks.rs) on synthetic
-# `memstore gen` corpora against the local Docker stack (harness/docker-compose.yml) and writes
+# `memstore gen` corpora against the local Docker stack (dev/docker-compose.yml) and writes
 # reports/m7.json. Exit code is 0 only when every check passes. The default sizes (M7_EPISODES, a million
 # episodes) want a large Linux machine (16 vCPU); they are env-tunable for a laptop.
 set -uo pipefail
@@ -12,7 +12,7 @@ C=corpora
 N=${M7_EPISODES:-1000000}
 mkdir -p reports "$C"
 cargo build --release -q || exit 1
-source harness/env.sh
+source dev/env.sh
 results=()
 check() { # name, command...
   local name=$1; shift
@@ -22,9 +22,9 @@ check() { # name, command...
   results+=("$(python3 -c 'import json,sys; print(json.dumps({"check":sys.argv[1],"status":sys.argv[2],"output":sys.argv[3][-3000:]}))' "$name" "$status" "$out")")
 }
 stack_reset() {
-  (cd harness && docker compose down -v >/dev/null 2>&1 && docker compose up -d >/dev/null 2>&1) || return 1
+  (cd dev && docker compose down -v >/dev/null 2>&1 && docker compose up -d >/dev/null 2>&1) || return 1
   for _ in $(seq 120); do
-    case $(cd harness && docker compose ps -a polaris-init --format '{{.State}} {{.ExitCode}}') in
+    case $(cd dev && docker compose ps -a polaris-init --format '{{.State}} {{.ExitCode}}') in
       "exited 0") return 0 ;; exited*) return 1 ;; esac
     sleep 1
   done

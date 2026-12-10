@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # W1: freshness. Commit a fact with a unique token (`memstore put`), then poll a running `memstore serve`
 # until /search returns it. Prints one JSON line per write: commit time, and visible-after-ack time.
-#   harness/evals/w1_fresh.sh <scope> <serve url> [writes] [group]
+#   dev/evals/w1_fresh.sh <scope> <serve url> [writes] [group]
 # group: who the probe facts are shared with (default local, the group `memstore serve --local` reads as).
 set -euo pipefail
 scope=$1 url=$2 n=${3:-30} group=${4:-local}

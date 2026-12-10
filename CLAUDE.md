@@ -12,7 +12,7 @@ Only what the checks can't tell you. CI (`.github/workflows/ci.yml`) enforces th
   `org_retract`, ...). Nothing else gets a test.
 - A change to sign-in to a self-hosted engine (the client's `join`, sign-in, credentials or MCP bridge in
   `crates/memstore-client`, or the engine's org identity providers, sign-in metadata or `users disable`): run
-  `harness/byoc-signin/check.sh`, and `harness/byoc-signin/windows-vm.sh` too when the client changed. Say in the PR
+  `dev/byoc-signin/check.sh`, and `dev/byoc-signin/windows-vm.sh` too when the client changed. Say in the PR
   what passed.
 - Before changing the directory, authentication or a read path, read `docs/directory.md` and answer its §5 questions
   in the PR, and show that the caller who must be refused is refused.
