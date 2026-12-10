@@ -109,11 +109,20 @@ export class LocalTransport implements Transport {
   ): Promise<T> {
     const q =
       sel.branch && sel.branch !== "main" ? `?branch=${encodeURIComponent(sel.branch)}` : "";
-    const res = await fetch(`${this.base}${path}${q}`, {
-      method,
-      headers: body === undefined ? {} : { "content-type": "application/json" },
-      body: body === undefined ? undefined : JSON.stringify(body),
-    });
+    for (let tries = 1; ; tries++) {
+      const res = await fetch(`${this.base}${path}${q}`, {
+        method,
+        headers: body === undefined ? {} : { "content-type": "application/json" },
+        body: body === undefined ? undefined : JSON.stringify(body),
+      });
+      const wait = tries < BUSY_TRIES ? busyWait(res) : null;
+      if (wait === null) return this.answer<T>(res);
+      await res.body?.cancel();
+      await new Promise((r) => setTimeout(r, wait));
+    }
+  }
+
+  private async answer<T>(res: Response): Promise<T> {
     const text = await res.text();
     let data: Record<string, unknown>;
     try {
@@ -132,6 +141,25 @@ export class LocalTransport implements Transport {
     }
     return data as T;
   }
+}
+
+/** How many times a call refused as busy is sent in all before its refusal is shown. */
+const BUSY_TRIES = 5;
+/** The longest wait a busy refusal may ask for and still be waited out here: past it (a daily cap), it is shown. */
+const BUSY_WAIT_MAX_SECS = 5;
+
+/**
+ * How long to wait before sending again a call the server refused as busy (429 or 503 with `Retry-After`): it
+ * turned the call away before doing any of it (too many of this caller's requests under way, the server's own
+ * cap, a full write budget), so sending it again is safe, writes too. `null` when the reply is anything else,
+ * or asks for a wait longer than [`BUSY_WAIT_MAX_SECS`]. A little jitter keeps a page's reads from all coming back
+ * in the same instant.
+ */
+function busyWait(res: Response): number | null {
+  if (res.status !== 429 && res.status !== 503) return null;
+  const secs = Number(res.headers.get("retry-after"));
+  if (!Number.isFinite(secs) || secs <= 0 || secs > BUSY_WAIT_MAX_SECS) return null;
+  return secs * 1000 + Math.random() * 500;
 }
 
 /** An `admin` call's body as memstore's `/admin` takes it (the pages' names for two of its ops differ). */
