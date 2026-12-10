@@ -1214,22 +1214,48 @@ pub async fn list_where(
     goal: Option<&str>,
     keep: impl Fn(&Logged) -> bool,
 ) -> Result<Vec<Arc<Logged>>> {
+    let (decoded, pass) = pass_now(store, scope).await?;
+    // Its entries, newest first, made of the pass once the turn is let go ([`Passed::picks`]).
+    let picks = pass.picks(&decoded);
+    Ok(listed(&decoded, &picks, goal, keep))
+}
+
+/// [`list`]'s entries of answers `ids` only (each answer's entry as `list` gives it, newest first), without making
+/// the listing of every answer: a session's steps read their own session by its id, many times a minute each.
+pub async fn list_ids(store: &Store, scope: &Scope, ids: &[&str]) -> Result<Vec<Arc<Logged>>> {
+    let (decoded, pass) = pass_now(store, scope).await?;
+    let mut out: Vec<Arc<Logged>> = ids
+        .iter()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .filter_map(|id| pass.pass.newest.get_key_value(*id))
+        .map(|(id, (_, at))| {
+            let p = pass.pass.pick(&decoded, id, *at);
+            p.merged
+                .unwrap_or_else(|| decoded[at.0][at.1].logged.clone())
+        })
+        .collect();
+    out.sort_by(|a, b| {
+        b.asked_at
+            .cmp(&a.asked_at)
+            .then_with(|| a.answer_id.cmp(&b.answer_id))
+    });
+    Ok(out)
+}
+
+/// `scope`'s decoded log and its pass as main's view lets it be read now ([`passed`]).
+async fn pass_now(store: &Store, scope: &Scope) -> Result<(Chunks, Arc<Passed>)> {
     // Main's last state may serve while the next is built: what was recorded since comes with it, so an entry
     // logged a moment ago is listed, and nothing taken away is.
     let view = store.lagging_view(scope, MAIN).await?;
     crate::phases::mark("qa_log view");
-    let (decoded, pass) = {
-        // One decode and one pass of a scope's log at a time ([`turn`]); the listing below only shares what they hold.
-        let (_turn, rows) = rows_in_turn(store, scope).await?;
-        let decoded = decoded(store, scope, rows).await?;
-        // A pass over every row of the log, 0.8 s on staging ampup's 83k: off the async workers
-        // ([`crate::running::cpu`]).
-        let pass = passed(scope, &view, &decoded);
-        (decoded, pass)
-    };
-    // Its entries, newest first, made of the pass once the turn is let go ([`Passed::picks`]).
-    let picks = pass.picks(&decoded);
-    Ok(listed(&decoded, &picks, goal, keep))
+    // One decode and one pass of a scope's log at a time ([`turn`]); a listing only shares what they hold.
+    let (_turn, rows) = rows_in_turn(store, scope).await?;
+    let decoded = decoded(store, scope, rows).await?;
+    // A pass over every row of the log, 0.8 s on staging ampup's 83k: off the async workers
+    // ([`crate::running::cpu`]).
+    let pass = passed(scope, &view, &decoded);
+    Ok((decoded, pass))
 }
 
 /// `scope`'s log rows and its turn ([`turn`]), the rows loaded before it, so the reads that wait for the turn share one
@@ -1284,6 +1310,25 @@ struct Passed {
     pass: Arc<Pass>,
     /// Made of the pass by the first read that lists it, after it let the turn go ([`Passed::picks`]).
     picks: std::sync::OnceLock<Arc<Vec<Pick>>>,
+    /// What its picks are made from when it grew from a pass that had them (or had what to make them from): those
+    /// picks and where the rows read since that changed an answer are ([`Pass::picks_from`]). Let go once they are
+    /// made.
+    base: std::sync::Mutex<Option<Base>>,
+}
+
+/// The picks of an earlier pass of the same log and view lineage, and where the rows read since that may have changed
+/// an answer are.
+#[derive(Clone)]
+struct Base {
+    before: Before,
+    changed: Arc<Vec<At>>,
+}
+
+/// An earlier pass's picks: made, or that pass, whose picks a read holding it is making (or will make).
+#[derive(Clone)]
+enum Before {
+    Made(Arc<Vec<Pick>>),
+    Making(Arc<Passed>),
 }
 
 impl Passed {
@@ -1291,19 +1336,68 @@ impl Passed {
     /// one read made them, else made here. Made after the turn is let go, not in it: every answer of the log sorted
     /// and merged (most of a turn when the pass only grew by a few rows), where each read listing the log at once
     /// (an agent's hook and a Studio page alike) waited for it in line.
+    ///
+    /// From the last pass's picks where this pass grew from it ([`Base`]): only the answers its new rows changed are
+    /// picked again (none at all where it only knows more of main's state). Else every answer is.
     fn picks(&self, chunks: &[Arc<Vec<Row>>]) -> Arc<Vec<Pick>> {
         if let Some(p) = self.picks.get() {
             return p.clone();
         }
+        // An earlier pass's picks still being made are waited for (or made), not made again beside them: views and
+        // appends come faster than every answer is picked on a busy log, and each pass made its own.
+        let base = self.base.lock().unwrap().clone().map(|b| {
+            let before = match b.before {
+                Before::Made(p) => p,
+                Before::Making(earlier) => earlier.picks(chunks),
+            };
+            (before, b.changed)
+        });
         // Made once: a read that finds them being made waits for them, off the async workers as the making is.
-        let many = self.pass.newest.len() >= crate::running::CPU_ROWS;
+        let many = base.is_none() && self.pass.newest.len() >= crate::running::CPU_ROWS;
         let p = crate::running::cpu(many, || {
             self.picks
-                .get_or_init(|| Arc::new(self.pass.picks(chunks)))
+                .get_or_init(|| match base {
+                    Some((before, changed)) if changed.is_empty() => before,
+                    Some((before, changed)) => {
+                        Arc::new(self.pass.picks_from(chunks, &before, &changed))
+                    }
+                    None => Arc::new(self.pass.picks(chunks)),
+                })
                 .clone()
         });
+        // Only once they are made: a pass growing from this one meanwhile takes the base instead ([`passed`]).
+        self.base.lock().unwrap().take();
         crate::phases::mark("qa_log entries");
         p
+    }
+
+    /// What a pass grown from this one makes its picks from: its own picks' base where they aren't made yet, else
+    /// its picks (read in that order: the base goes only once the picks are made). Where it has neither (made from
+    /// the start, its picks not made yet), itself while another read holds it, to make them or wait for them: one
+    /// nobody holds is taken whole ([`passed`]), and its picks are made from the start once.
+    fn base_for_next(self: &Arc<Self>) -> Option<Base> {
+        if let Some(b) = self.base.lock().unwrap().clone() {
+            // The pass it waits for made its picks since: those, not the pass.
+            let before = match b.before {
+                Before::Making(earlier) => match earlier.picks.get() {
+                    Some(p) => Before::Made(p.clone()),
+                    None => Before::Making(earlier),
+                },
+                made => made,
+            };
+            return Some(Base { before, ..b });
+        }
+        let changed = Arc::new(Vec::new());
+        if let Some(p) = self.picks.get() {
+            return Some(Base {
+                before: Before::Made(p.clone()),
+                changed,
+            });
+        }
+        (Arc::strong_count(self) > 1).then(|| Base {
+            before: Before::Making(self.clone()),
+            changed,
+        })
     }
 }
 
@@ -1338,33 +1432,71 @@ fn passed(scope: &Scope, view: &View, chunks: &Chunks) -> Arc<Passed> {
         crate::phases::mark("qa_log newest shared");
         return l.clone();
     }
+    // A view that only grew, over the same batches, that lets no row be read it didn't before: the same pass, and
+    // its picks, under the new view. Not copied: a read still holding the last pass (most do, making or listing its
+    // picks) had every answer's id, PRs and review copied in the turn, at every view's change.
+    if let (Some(l), Some(n)) = (&last, read_before)
+        && n == chunks.len()
+        && l.view.grown_into(view)
+        && l.pass.same_under(view, chunks)
+    {
+        let picks = std::sync::OnceLock::new();
+        let base = match l.picks.get() {
+            Some(p) => {
+                let _ = picks.set(p.clone());
+                None
+            }
+            None => l.base_for_next(),
+        };
+        let passed = Arc::new(Passed {
+            view: view.id(),
+            batches: l.batches.clone(),
+            pass: l.pass.clone(),
+            picks,
+            base: std::sync::Mutex::new(base),
+        });
+        PASSES.lock().unwrap().insert(key, passed.clone());
+        crate::phases::mark("qa_log newest carried");
+        return passed;
+    }
     let grown = match (last, read_before) {
         (Some(l), Some(n)) if l.view.grown_into(view) => {
             // Taken out to grow, not copied (every answer's newest row, PRs and review) when no read still holds it.
             // Whatever grows next grows from what this one leaves.
             PASSES.lock().unwrap().remove(&key);
+            let base = l.base_for_next();
             let mut pass = match Arc::try_unwrap(l) {
                 Ok(l) => Arc::try_unwrap(l.pass).unwrap_or_else(|p| (*p).clone()),
                 Err(l) => (*l.pass).clone(),
             };
-            pass.grow(view, chunks, n).then_some(pass)
+            let mut changed = base.as_ref().map(|b| b.changed.to_vec());
+            let base = pass.grow(view, chunks, n, changed.as_mut()).then(|| {
+                base.zip(changed)
+                    // Past a quarter of the answers changed, picking them all again costs about as much.
+                    .filter(|(_, c)| c.len() <= pass.newest.len() / 4)
+                    .map(|(b, c)| Base {
+                        before: b.before,
+                        changed: Arc::new(c),
+                    })
+            });
+            base.map(|b| (pass, b))
         }
         _ => None,
     };
-    let pass = match grown {
-        Some(p) => {
+    let (pass, base) = match grown {
+        Some((p, b)) => {
             crate::phases::mark("qa_log newest added");
-            p
+            (p, b)
         }
         None => {
             let many = chunks.iter().map(|c| c.len()).sum::<usize>() >= crate::running::CPU_ROWS;
             let p = crate::running::cpu(many, || {
                 let mut p = Pass::default();
-                p.grow(view, chunks, 0);
+                p.grow(view, chunks, 0, None);
                 p
             });
             crate::phases::mark("qa_log newest");
-            p
+            (p, None)
         }
     };
     let passed = Arc::new(Passed {
@@ -1372,6 +1504,7 @@ fn passed(scope: &Scope, view: &View, chunks: &Chunks) -> Arc<Passed> {
         batches: chunks.iter().map(Arc::downgrade).collect(),
         pass: Arc::new(pass),
         picks: std::sync::OnceLock::new(),
+        base: std::sync::Mutex::new(base),
     });
     PASSES.lock().unwrap().insert(key, passed.clone());
     passed
@@ -1962,6 +2095,7 @@ fn decode(rows: &[arrow_array::RecordBatch], pool: &mut Pool) -> Vec<Row> {
 
 /// An answer as a [`Pass`] chose it: its newest row (by batch and row), and, only where the PRs every row of it
 /// holds or its newest review change that row, the entry with them, built once for every listing of the pass.
+#[derive(Clone)]
 struct Pick {
     row: (usize, usize),
     merged: Option<Arc<Logged>>,
@@ -1989,6 +2123,18 @@ fn listed(
 
 /// Where a row is in the log: its batch and its place in it. Rows are in the order written, as these sort.
 type At = (usize, usize);
+
+/// What a pass makes of a row ([`Pass::as_read`]).
+enum Seen {
+    /// Nothing: it cites a retracted fact, or its answer was taken away.
+    Skipped,
+    /// Its answer goes whole: it cites an episode taken away.
+    Takes,
+    /// Not yet: the view doesn't know its commit, or an episode it cites is gone.
+    Unread,
+    /// It counts toward its answer.
+    Read,
+}
 
 /// A pass over a log's rows as a view lets them be read: each answer's newest row, its PRs and its newest review.
 #[derive(Clone, Default)]
@@ -2018,52 +2164,57 @@ struct Pass {
 impl Pass {
     /// Reads `chunks` from batch `from` on, and the rows it couldn't read before, as `view` lets them be read: false
     /// when a row read now holds PRs written before others already merged (their order would differ from one pass
-    /// over every row), and the pass must be made again from the start.
-    fn grow(&mut self, view: &View, chunks: &[Arc<Vec<Row>>], from: usize) -> bool {
+    /// over every row), and the pass must be made again from the start. Where each row that changed what an answer
+    /// is goes in `changed`, when given: only those answers' picks differ from the last pass's ([`Pass::picks_from`]).
+    fn grow(
+        &mut self,
+        view: &View,
+        chunks: &[Arc<Vec<Row>>],
+        from: usize,
+        mut changed: Option<&mut Vec<At>>,
+    ) -> bool {
         let row = |at: At| &chunks[at.0][at.1];
         for at in std::mem::take(&mut self.unread) {
-            if !self.read(view, row(at), at, true) {
-                return false;
+            match self.read(view, row(at), at, true) {
+                None => return false,
+                Some(true) => changed.iter_mut().for_each(|c| c.push(at)),
+                Some(false) => {}
             }
         }
         for (b, rows) in chunks.iter().enumerate().skip(from) {
             for i in 0..rows.len() {
-                self.read(view, &rows[i], (b, i), false);
+                if self.read(view, &rows[i], (b, i), false) == Some(true) {
+                    changed.iter_mut().for_each(|c| c.push((b, i)));
+                }
             }
         }
         true
     }
 
-    /// Reads row `r` at `at`; `late`: after rows written after it (one the view couldn't read before). False when it
-    /// holds PRs and is late.
-    fn read(&mut self, view: &View, r: &Row, at: At, late: bool) -> bool {
+    /// Reads row `r` at `at`; `late`: after rows written after it (one the view couldn't read before). None when it
+    /// holds PRs and is late; else whether it may have changed its answer (its newest row, PRs or review, or its
+    /// being gone).
+    fn read(&mut self, view: &View, r: &Row, at: At, late: bool) -> Option<bool> {
         let l = &r.logged;
-        // An answer citing a retracted fact is gone with it, for this state and any that grows from it.
-        if l.cited.iter().any(|f| view.vis.retracted_facts.contains(f)) {
-            return true;
-        }
         let id = l.answer_id.as_str();
-        if self.taken.contains(id) {
-            return true;
-        }
-        // One citing an episode taken away goes whole, its earlier rows too, wherever they come in the log.
-        if view.is_committed(&r.commit) && l.episodes.iter().any(|e| view.is_taken(e)) {
-            self.taken.insert(id.to_string());
-            self.newest.remove(id);
-            self.prs.remove(id);
-            self.reviews.remove(id);
-            return true;
-        }
-        // An answer citing an episode retracted or erased since is gone with it, even one logged while the erasure
-        // ran (its rows are swept by the next erasure in the scope); one whose commit or episode the view doesn't
-        // know may be read by a later view.
-        if !view.is_committed(&r.commit) || l.episodes.iter().any(|e| view.is_gone(e)) {
-            self.unread.push(at);
-            return true;
+        match self.as_read(view, r) {
+            Seen::Skipped => return Some(false),
+            Seen::Takes => {
+                self.taken.insert(id.to_string());
+                self.newest.remove(id);
+                self.prs.remove(id);
+                self.reviews.remove(id);
+                return Some(true);
+            }
+            Seen::Unread => {
+                self.unread.push(at);
+                return Some(false);
+            }
+            Seen::Read => {}
         }
         if let Some(p) = &r.prs {
             if late {
-                return false;
+                return None;
             }
             crate::session_prs::merge(self.prs.entry(id.to_string()).or_default(), p.to_vec());
         }
@@ -2085,7 +2236,41 @@ impl Pass {
         {
             self.newest.insert(id.to_string(), (rank, at));
         }
-        true
+        Some(true)
+    }
+
+    /// What [`Pass::read`] makes of row `r` under `view`, before it changes anything.
+    fn as_read(&self, view: &View, r: &Row) -> Seen {
+        let l = &r.logged;
+        // An answer citing a retracted fact is gone with it, for this state and any that grows from it.
+        if l.cited.iter().any(|f| view.vis.retracted_facts.contains(f)) {
+            return Seen::Skipped;
+        }
+        if self.taken.contains(l.answer_id.as_str()) {
+            return Seen::Skipped;
+        }
+        // One citing an episode taken away goes whole, its earlier rows too, wherever they come in the log.
+        if view.is_committed(&r.commit) && l.episodes.iter().any(|e| view.is_taken(e)) {
+            return Seen::Takes;
+        }
+        // An answer citing an episode retracted or erased since is gone with it, even one logged while the erasure
+        // ran (its rows are swept by the next erasure in the scope); one whose commit or episode the view doesn't
+        // know may be read by a later view.
+        if !view.is_committed(&r.commit) || l.episodes.iter().any(|e| view.is_gone(e)) {
+            return Seen::Unread;
+        }
+        Seen::Read
+    }
+
+    /// Whether growing this pass to `view` over the same batches would change no answer: none of the rows it couldn't
+    /// read before is read now, nor takes its answer away. Then it serves `view` as it is, not copied to grow.
+    fn same_under(&self, view: &View, chunks: &[Arc<Vec<Row>>]) -> bool {
+        self.unread.iter().all(|at| {
+            matches!(
+                self.as_read(view, &chunks[at.0][at.1]),
+                Seen::Skipped | Seen::Unread
+            )
+        })
     }
 
     /// Each answer as chosen, newest asked first (by answer id between two asked at once).
@@ -2096,36 +2281,84 @@ impl Pass {
         let mut out: Vec<(i64, Pick)> = ids
             .into_iter()
             .map(|(id, at)| {
-                let l = &chunks[at.0][at.1].logged;
-                // The PRs every row holds, merged into the newest row's ([`crate::session_prs::merge`]), and the
-                // newest review over its reward: an entry of its own only where either changes the row.
-                let prs = match (l.session.as_ref(), self.prs.get(id)) {
-                    (Some(s), Some(prs)) => {
-                        let mut all = s.prs.to_vec();
-                        crate::session_prs::merge(&mut all, prs.clone());
-                        (all != *s.prs).then_some(all)
-                    }
-                    _ => None,
-                };
-                let review = self.reviews.get(id).filter(|(_, _, r, why)| {
-                    l.reward != Some(*r) || l.reward_reason.as_deref() != Some(why.as_str())
-                });
-                let merged = (prs.is_some() || review.is_some()).then(|| {
-                    let mut m = Logged::clone(l);
-                    if let (Some(s), Some(prs)) = (m.session.as_mut(), prs) {
-                        s.prs = Arc::new(prs);
-                    }
-                    if let Some((_, _, r, why)) = review {
-                        m.reward = Some(*r);
-                        m.reward_reason = Some(why.as_str().into());
-                    }
-                    Arc::new(m)
-                });
-                (l.asked_at, Pick { row: at, merged })
+                (
+                    chunks[at.0][at.1].logged.asked_at,
+                    self.pick(chunks, id, at),
+                )
             })
             .collect();
         out.sort_by_key(|(asked, _)| std::cmp::Reverse(*asked));
         out.into_iter().map(|(_, p)| p).collect()
+    }
+
+    /// [`Pass::picks`], made from `before`, the picks of a pass this one grew from (the same batches first, and only
+    /// rows added since), and `changed`, where the rows read since that may have changed an answer are: only those
+    /// answers are picked again and put in place, the rest kept as they were, each where it was. Never re-sorts the
+    /// log: each read after a write made every answer's pick again and sorted them all, the busy hooks' every step.
+    fn picks_from(&self, chunks: &[Arc<Vec<Row>>], before: &[Pick], changed: &[At]) -> Vec<Pick> {
+        let logged = |at: At| &chunks[at.0][at.1].logged;
+        let ids: HashSet<&str> = changed
+            .iter()
+            .map(|at| logged(*at).answer_id.as_str())
+            .collect();
+        // Those answers as chosen now, in the order listed (an answer gone since has none).
+        let mut made: Vec<(std::cmp::Reverse<i64>, &str, Pick)> = ids
+            .iter()
+            .filter_map(|id| self.newest.get_key_value(*id))
+            .map(|(id, (_, at))| {
+                (
+                    std::cmp::Reverse(logged(*at).asked_at),
+                    id.as_str(),
+                    self.pick(chunks, id, *at),
+                )
+            })
+            .collect();
+        made.sort_unstable_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)));
+        let mut made = made.into_iter().peekable();
+        let mut out = Vec::with_capacity(self.newest.len());
+        for p in before {
+            let l = logged(p.row);
+            if ids.contains(l.answer_id.as_str()) {
+                continue;
+            }
+            let k = (std::cmp::Reverse(l.asked_at), l.answer_id.as_str());
+            while let Some(m) = made.next_if(|m| (m.0, m.1) < k) {
+                out.push(m.2);
+            }
+            out.push(p.clone());
+        }
+        out.extend(made.map(|m| m.2));
+        out
+    }
+
+    /// Answer `id` as chosen, its newest row at `at`.
+    fn pick(&self, chunks: &[Arc<Vec<Row>>], id: &str, at: At) -> Pick {
+        let l = &chunks[at.0][at.1].logged;
+        // The PRs every row holds, merged into the newest row's ([`crate::session_prs::merge`]), and the newest
+        // review over its reward: an entry of its own only where either changes the row.
+        let prs = match (l.session.as_ref(), self.prs.get(id)) {
+            (Some(s), Some(prs)) => {
+                let mut all = s.prs.to_vec();
+                crate::session_prs::merge(&mut all, prs.clone());
+                (all != *s.prs).then_some(all)
+            }
+            _ => None,
+        };
+        let review = self.reviews.get(id).filter(|(_, _, r, why)| {
+            l.reward != Some(*r) || l.reward_reason.as_deref() != Some(why.as_str())
+        });
+        let merged = (prs.is_some() || review.is_some()).then(|| {
+            let mut m = Logged::clone(l);
+            if let (Some(s), Some(prs)) = (m.session.as_mut(), prs) {
+                s.prs = Arc::new(prs);
+            }
+            if let Some((_, _, r, why)) = review {
+                m.reward = Some(*r);
+                m.reward_reason = Some(why.as_str().into());
+            }
+            Arc::new(m)
+        });
+        Pick { row: at, merged }
     }
 }
 
