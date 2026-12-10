@@ -85,6 +85,7 @@ ampup-memory team create sales --org acme
 ampup-memory auth map-group eng-all --team engineering --org acme   # people in the IdP group join the team
 ampup-memory auth domain add example.com --team engineering --org acme   # verified emails there join the org
 ampup-memory team list --org acme
+ampup-memory team admin engineering ana@example.com --org acme   # ana edits the team's context; --remove takes it away
 ```
 
 With groups mapped, adding someone to the group in your identity provider puts them in the team at their next

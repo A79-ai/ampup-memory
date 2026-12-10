@@ -38,6 +38,18 @@ type ContextRead = {
   proposals_off: boolean;
 };
 
+/** One change of a context, as `/browse` `{op: "context_history"}` lists them, newest first. */
+type Change = {
+  at: number;
+  by: string;
+  /** `edit`: an admin's own text; `proposal`: a proposed change an admin approved. */
+  from: "edit" | "proposal";
+  context: string;
+};
+
+/** `/browse` `{op: "context_history"}`: every change of the org's context and the selected team's. */
+type HistoryRead = { org_history: Change[]; team_history: Change[] };
+
 const bytes = (s: string) => new TextEncoder().encode(s).length;
 
 /** The lines `after` adds to `before` and the ones it drops, in order: enough to read a short context's change. */
@@ -77,10 +89,13 @@ function lineDiff(before: string, after: string): { kind: "same" | "add" | "drop
  */
 export function ContextView({ sel }: { sel: Selection }) {
   const [data, setData] = useState<ContextRead | null>(null);
+  const [history, setHistory] = useState<HistoryRead | null>(null);
   const [error, setError] = useState<string | null>(null);
   const load = useCallback(() => {
     setError(null);
     call<ContextRead>(sel, "browse", { op: "context" }).then(setData, (e) => setError(errorText(e)));
+    // A server before the history answers none: the page goes without it.
+    call<HistoryRead>(sel, "browse", { op: "context_history" }).then(setHistory, () => setHistory(null));
   }, [sel]);
   useEffect(() => {
     setData(null);
@@ -116,6 +131,7 @@ export function ContextView({ sel }: { sel: Selection }) {
           max={data.max_bytes}
           editable={!!data.may_edit_team}
           proposal={data.proposals?.team ?? null}
+          history={history?.team_history ?? null}
           onChanged={load}
           sel={sel}
         />
@@ -128,6 +144,7 @@ export function ContextView({ sel }: { sel: Selection }) {
         max={data.max_bytes}
         editable={data.may_edit}
         proposal={data.proposals?.org ?? null}
+        history={history?.org_history ?? null}
         onChanged={load}
         sel={sel}
       />
@@ -148,7 +165,7 @@ function Head({ editable }: { editable: boolean }) {
       <p className="muted">
         Who your org and each team are, in markdown. Models read it before they extract facts, learn advice or judge a
         run. A team's context adds to the org's.
-        {!editable && " Only your org's admins can change it."}
+        {!editable && " Your org's admins change it, and a team's own admins its team's."}
       </p>
     </header>
   );
@@ -162,6 +179,7 @@ function ContextCard({
   max,
   editable,
   proposal,
+  history,
   onChanged,
   sel,
 }: {
@@ -172,6 +190,7 @@ function ContextCard({
   max: number;
   editable: boolean;
   proposal: Proposal | null;
+  history: Change[] | null;
   onChanged: () => void;
   sel: Selection;
 }) {
@@ -180,6 +199,7 @@ function ContextCard({
   const [busy, setBusy] = useState(false);
   const [failed, setFailed] = useState<string | null>(null);
   const [approving, setApproving] = useState(false);
+  const [showHistory, setShowHistory] = useState(false);
   useEffect(() => setDraft(text), [text]);
   const size = bytes(draft);
   const changed = draft !== text;
@@ -208,7 +228,7 @@ function ContextCard({
     <section className="cx-card" aria-label={title}>
       {pending && (
         <div className="cx-proposal" role="region" aria-label="Proposed change">
-          <div className="cx-eyebrow">Proposed from people's corrections · waiting for an org admin</div>
+          <div className="cx-eyebrow">Proposed from people's corrections · waiting for an admin</div>
           <div className="cx-proposal-title">{pending.summary || "A revision of this context"}</div>
           {pending.why && <p className="cx-proposal-why">{pending.why}</p>}
           <p className="muted cx-small">
@@ -256,9 +276,30 @@ function ContextCard({
           <button role="tab" aria-selected={tab === "preview"} onClick={() => setTab("preview")}>
             Preview
           </button>
+          {history && history.length > 0 && (
+            <button
+              className="cx-history-toggle"
+              aria-expanded={showHistory}
+              onClick={() => setShowHistory((v) => !v)}
+            >
+              History · {history.length}
+            </button>
+          )}
           {!editable && <span className="cx-readonly">Read-only</span>}
         </div>
       </div>
+      {showHistory && history && (
+        <History
+          changes={history}
+          editable={editable}
+          onRestore={(text) => {
+            setDraft(text);
+            setTab("write");
+            setApproving(false);
+            setShowHistory(false);
+          }}
+        />
+      )}
       {tab === "write" && editable ? (
         <textarea
           className="cx-text"
@@ -317,5 +358,65 @@ function ContextCard({
         </div>
       )}
     </section>
+  );
+}
+
+/**
+ * Every change of one context, newest first: who made it and when, an admin's edit or an approved proposal, and what
+ * it changed from the one before. An admin restores one by putting its text in the editor, to save as a new change.
+ */
+function History({
+  changes,
+  editable,
+  onRestore,
+}: {
+  changes: Change[];
+  editable: boolean;
+  onRestore: (text: string) => void;
+}) {
+  const [open, setOpen] = useState<number | null>(null);
+  return (
+    <ol className="cx-history" aria-label="History">
+      {changes.map((c, k) => {
+        const before = changes[k + 1]?.context ?? "";
+        const when = new Date(c.at / 1000);
+        return (
+          <li key={`${c.at}-${k}`} className="cx-change">
+            <button
+              className="cx-change-head"
+              aria-expanded={open === k}
+              onClick={() => setOpen(open === k ? null : k)}
+            >
+              <span className="cx-change-what">
+                {c.from === "proposal" ? "Approved a proposed change" : c.context ? "Edited" : "Cleared"}
+                {k === 0 && <span className="cx-current">Current</span>}
+              </span>
+              <span className="muted cx-small">
+                {c.by} · {when.toLocaleDateString()} {when.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}
+              </span>
+            </button>
+            {open === k && (
+              <div className="cx-change-body">
+                <div className="cx-diff">
+                  {lineDiff(before, c.context).map((l, i) => (
+                    <div key={i} className={`cx-diff-${l.kind}`}>
+                      {l.kind === "add" ? "+ " : l.kind === "drop" ? "− " : "  "}
+                      {l.text}
+                    </div>
+                  ))}
+                </div>
+                {editable && k > 0 && (
+                  <div className="cx-actions">
+                    <button className="btn" onClick={() => onRestore(c.context)}>
+                      Restore this version
+                    </button>
+                  </div>
+                )}
+              </div>
+            )}
+          </li>
+        );
+      })}
+    </ol>
   );
 }

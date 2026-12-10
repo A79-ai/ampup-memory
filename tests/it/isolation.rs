@@ -7099,3 +7099,244 @@ fn otlp_export(tag: &str) -> Value {
         ]}]
     }]})
 }
+
+/// A team's admin (`set_team_admin`) changes its own context and nothing else: not another team's, not the org's, no
+/// other setting, not as a key, and not who its admins are. Leaving the team ends it, and coming back doesn't bring it
+/// back; a team deleted and made again starts with no admin and none of the old team's context history.
+#[tokio::test]
+async fn a_team_admin_changes_only_its_own_teams_context() {
+    use memstore::Scope;
+    use memstore::people::directory::{self, Actor, Change, Directory, Role, Settings, SignIn};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let store = crate::local_store(tmp.path()).await;
+    let person = |user: &str| Actor {
+        user: user.into(),
+        via: SignIn {
+            person: true,
+            ..SignIn::default()
+        },
+        ..Actor::default()
+    };
+    let operator = Actor {
+        user: "ops".into(),
+        superuser: true,
+        ..Actor::default()
+    };
+    let (alice, bob, carol, dave) = (
+        person("alice"),
+        person("bob"),
+        person("carol"),
+        person("dave"),
+    );
+    let apply = |who: &Actor, c: Change| {
+        let store = store.clone();
+        let who = who.clone();
+        async move { directory::apply(&store, &who, &c).await }
+    };
+    let context = |team: Option<&str>, text: &str| Change::SetSettings {
+        org: "acme".into(),
+        team: team.map(String::from),
+        settings: Settings {
+            context: Some(text.into()),
+            ..Settings::default()
+        },
+        from_proposal: false,
+    };
+    let admin_of = |team: &str, user: &str, admin: bool| Change::SetTeamAdmin {
+        org: "acme".into(),
+        team: team.into(),
+        user: user.into(),
+        admin,
+    };
+    let add = |team: &str, users: &[&str]| Change::AddToTeam {
+        org: "acme".into(),
+        team: team.into(),
+        users: users.iter().map(|u| u.to_string()).collect(),
+    };
+    apply(
+        &operator,
+        Change::CreateOrg {
+            org: "acme".into(),
+            admin: Some("alice".into()),
+            auth0_org: None,
+        },
+    )
+    .await
+    .unwrap();
+    for t in ["eng", "ops"] {
+        apply(
+            &alice,
+            Change::CreateTeam {
+                org: "acme".into(),
+                team: t.into(),
+            },
+        )
+        .await
+        .unwrap();
+    }
+    apply(&alice, add("eng", &["bob", "carol"])).await.unwrap();
+    apply(&alice, add("ops", &["dave"])).await.unwrap();
+
+    // Only someone in the team can be its admin, and only an org admin makes one.
+    assert!(apply(&alice, admin_of("eng", "dave", true)).await.is_err());
+    assert!(apply(&bob, admin_of("eng", "bob", true)).await.is_err());
+    apply(&alice, admin_of("eng", "bob", true)).await.unwrap();
+    apply(&alice, admin_of("ops", "dave", true)).await.unwrap();
+    assert!(apply(&bob, admin_of("eng", "carol", true)).await.is_err());
+
+    // Bob sets eng's context.
+    apply(&bob, context(Some("eng"), "# Eng\n\nWe ship on Tuesdays."))
+        .await
+        .unwrap();
+    let eng = Scope::team("acme", "eng").unwrap();
+    let d = Directory::load(&store).await.unwrap();
+    assert_eq!(d.context(&eng).1, Some("# Eng\n\nWe ship on Tuesdays."));
+
+    // Refused: a member who is no admin, another team's admin, the org's context, any other setting, a key's sign-in.
+    assert!(
+        apply(&carol, context(Some("eng"), "carol's"))
+            .await
+            .is_err()
+    );
+    assert!(apply(&dave, context(Some("eng"), "dave's")).await.is_err());
+    assert!(apply(&bob, context(None, "bob's org")).await.is_err());
+    let more = Change::SetSettings {
+        org: "acme".into(),
+        team: Some("eng".into()),
+        settings: Settings {
+            context: Some("ok".into()),
+            extract: Some(false),
+            ..Settings::default()
+        },
+        from_proposal: false,
+    };
+    assert!(apply(&bob, more).await.is_err());
+    let not_a_person = Actor {
+        user: "bob".into(),
+        ..Actor::default()
+    };
+    assert!(
+        apply(&not_a_person, context(Some("eng"), "as a key"))
+            .await
+            .is_err()
+    );
+    let d = Directory::load(&store).await.unwrap();
+    assert_eq!(d.context(&eng).1, Some("# Eng\n\nWe ship on Tuesdays."));
+    assert_eq!(d.context(&eng).0, None);
+
+    // Bob leaves eng: his admin ends, and coming back doesn't bring it back.
+    apply(
+        &alice,
+        Change::RemoveFromTeam {
+            org: "acme".into(),
+            team: "eng".into(),
+            users: vec!["bob".into()],
+        },
+    )
+    .await
+    .unwrap();
+    assert!(
+        apply(&bob, context(Some("eng"), "after leaving"))
+            .await
+            .is_err()
+    );
+    apply(&alice, add("eng", &["bob"])).await.unwrap();
+    assert!(
+        apply(&bob, context(Some("eng"), "back again"))
+            .await
+            .is_err()
+    );
+
+    // Made a viewer and back, an admin stays unmade.
+    apply(&alice, admin_of("eng", "carol", true)).await.unwrap();
+    for role in [Role::Viewer, Role::Member] {
+        apply(
+            &alice,
+            Change::AddMember {
+                org: "acme".into(),
+                user: "carol".into(),
+                role,
+            },
+        )
+        .await
+        .unwrap();
+    }
+    assert!(
+        apply(&carol, context(Some("eng"), "carol again"))
+            .await
+            .is_err()
+    );
+
+    // Ops' history, then ops deleted and made again: no admin, and none of the old team's history.
+    apply(
+        &dave,
+        context(Some("ops"), "# Ops\n\nOn call rotates weekly."),
+    )
+    .await
+    .unwrap();
+    let d = Directory::load(&store).await.unwrap();
+    let (_, ops_history) = memstore::context::history(&store, &d, "acme", Some("ops"))
+        .await
+        .unwrap();
+    assert_eq!(ops_history.len(), 1);
+    assert_eq!(ops_history[0]["by"], "dave");
+    assert_eq!(ops_history[0]["from"], "edit");
+    apply(
+        &alice,
+        Change::DeleteTeam {
+            org: "acme".into(),
+            team: "ops".into(),
+        },
+    )
+    .await
+    .unwrap();
+    apply(
+        &alice,
+        Change::CreateTeam {
+            org: "acme".into(),
+            team: "ops".into(),
+        },
+    )
+    .await
+    .unwrap();
+    apply(&alice, add("ops", &["dave"])).await.unwrap();
+    assert!(
+        apply(&dave, context(Some("ops"), "the new ops"))
+            .await
+            .is_err()
+    );
+    let d = Directory::load(&store).await.unwrap();
+    let (_, ops_history) = memstore::context::history(&store, &d, "acme", Some("ops"))
+        .await
+        .unwrap();
+    assert!(ops_history.is_empty(), "{ops_history:?}");
+
+    // An approved proposal is told apart from an edit in the org's history, newest first.
+    apply(&alice, context(None, "# Acme")).await.unwrap();
+    apply(
+        &alice,
+        Change::SetSettings {
+            org: "acme".into(),
+            team: None,
+            settings: Settings {
+                context: Some("# Acme\n\nWe sell to hospitals.".into()),
+                ..Settings::default()
+            },
+            from_proposal: true,
+        },
+    )
+    .await
+    .unwrap();
+    let d = Directory::load(&store).await.unwrap();
+    let (org_history, eng_history) = memstore::context::history(&store, &d, "acme", Some("eng"))
+        .await
+        .unwrap();
+    let froms: Vec<&str> = org_history
+        .iter()
+        .map(|h| h["from"].as_str().unwrap())
+        .collect();
+    assert_eq!(froms, ["proposal", "edit"]);
+    assert_eq!(org_history[0]["by"], "alice");
+    assert_eq!(eng_history.len(), 1);
+}

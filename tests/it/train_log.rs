@@ -658,6 +658,7 @@ async fn only_an_org_the_operator_turned_on_is_logged() {
             train_log: Some(true),
             ..Settings::default()
         },
+        from_proposal: false,
     };
     // The org's own admin is refused; the operator is not.
     let admin = Actor {

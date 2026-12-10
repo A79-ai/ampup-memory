@@ -25,3 +25,12 @@
 .memory .cx-diff-add { background: var(--ok-soft); color: var(--ok); }
 .memory .cx-diff-drop { background: var(--error-soft); color: var(--error); text-decoration: line-through; }
 .memory .cx-diff-same { color: var(--muted); }
+.memory .cx-history-toggle { height: 30px; padding: 0 12px; border: 0; border-radius: 6px; background: transparent; color: var(--muted); font: inherit; cursor: pointer; }
+.memory .cx-history-toggle[aria-expanded="true"] { background: var(--sunken); color: var(--ink); font-weight: 600; }
+.memory .cx-history { list-style: none; margin: 0; padding: 0; border-bottom: 1px solid var(--line); background: var(--sunken); max-height: 420px; overflow: auto; }
+.memory .cx-change + .cx-change { border-top: 1px solid var(--line); }
+.memory .cx-change-head { width: 100%; display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; padding: 10px 14px; border: 0; background: transparent; color: var(--ink); font: inherit; text-align: left; cursor: pointer; }
+.memory .cx-change-head:hover { background: var(--surface); }
+.memory .cx-change-what { display: flex; align-items: center; gap: 8px; font-weight: 500; }
+.memory .cx-current { font-size: 11px; color: var(--ok); background: var(--ok-soft); border-radius: 999px; padding: 2px 8px; }
+.memory .cx-change-body { display: flex; flex-direction: column; gap: 8px; padding: 0 14px 12px; }
