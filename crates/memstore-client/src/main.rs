@@ -195,6 +195,13 @@ enum Cmd {
         #[command(subcommand)]
         what: hook::obsidian::ExportCmd,
     },
+    /// Whether the memory answers for you when Claude asks you something (a question, or an offer to go on): `on`,
+    /// `off` or `shadow` (the default: it answers to itself and is scored against what you answered), then where it
+    /// stands (`/ampup-memory:autoanswer`)
+    Autoanswer {
+        /// on, off, shadow or status
+        mode: Option<String>,
+    },
     /// Install the newest release over this binary, if it is newer (a session's start runs this in the background)
     #[command(hide = true)]
     Update,
@@ -366,6 +373,7 @@ async fn run() -> Result<()> {
                 },
         } => skills::push(&paths, dry_run, allow_duplicates, &share).await,
         Cmd::Export { what } => hook::obsidian::run(&what).await,
+        Cmd::Autoanswer { mode } => hook::answer::cli(mode.as_deref()).await,
         Cmd::Update => {
             update::now(VERSION).await;
             Ok(())

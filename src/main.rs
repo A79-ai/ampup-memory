@@ -141,6 +141,16 @@ enum Cmd {
         /// transcript: "User: ...\nClaude: ..."}`; other fields are passed through
         cases: PathBuf,
     },
+    /// Replay a person's answered questions through `crate::answer`'s decider, in time order, each with only the
+    /// earlier ones as their past answers: one JSON line a case, then a summary by threshold (`crate::answer::replay`)
+    #[command(hide = true)]
+    AnswerReplay {
+        /// JSON lines, each `{at, kind: ask|offer, answer: {questions|message, tail}, chosen, recommended}`
+        cases: PathBuf,
+        /// The person's notes, one a line (what they asked to be remembered)
+        #[arg(long)]
+        notes: Option<PathBuf>,
+    },
     /// Answer a corpus's gold questions through the fact-key API
     Eval {
         dir: PathBuf,
@@ -3105,6 +3115,7 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
         Cmd::Export { what } => return memstore::hook::obsidian::run(what).await,
         Cmd::Doctor => return memstore::hook::doctor().await,
         Cmd::FactChecksEval { cases } => return fact_checks_eval(cases).await,
+        Cmd::AnswerReplay { cases, notes } => return answer_replay(cases, notes.as_deref()).await,
         Cmd::SupportBundle {
             engine,
             admin_key_file,
@@ -3942,6 +3953,7 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
         Cmd::People(p) => memstore::people::cli::run(&p, Some(&store)).await?,
         Cmd::VerifyCorpus { .. }
         | Cmd::FactChecksEval { .. }
+        | Cmd::AnswerReplay { .. }
         | Cmd::Hook { .. }
         | Cmd::Mcp
         | Cmd::Aider { .. }
@@ -4837,6 +4849,36 @@ async fn serve_local(
 }
 
 /// `fact-checks-eval`: each case's facts put to the decisions model as the served-fact checks put them.
+async fn answer_replay(
+    cases: &std::path::Path,
+    notes: Option<&std::path::Path>,
+) -> anyhow::Result<()> {
+    let mut all = vec![];
+    for line in std::fs::read_to_string(cases)?
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+    {
+        let c: serde_json::Value = serde_json::from_str(line)?;
+        all.push(memstore::answer::Case {
+            at: c["at"].as_str().unwrap_or_default().to_string(),
+            kind: c["kind"].as_str().unwrap_or("ask").to_string(),
+            answer: c["answer"].clone(),
+            chosen: c["chosen"].as_str().unwrap_or_default().to_string(),
+            recommended: c["recommended"].as_str().map(str::to_string),
+        });
+    }
+    let notes: Vec<String> = match notes {
+        Some(p) => std::fs::read_to_string(p)?
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .map(str::to_string)
+            .collect(),
+        None => vec![],
+    };
+    memstore::answer::replay(all, &notes).await
+}
+
 async fn fact_checks_eval(cases: &std::path::Path) -> anyhow::Result<()> {
     use memstore::served_checks::{Shown, conversation, judge};
     let d = memstore::decide::Decider::from_env()?.ok_or_else(|| {

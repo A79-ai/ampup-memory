@@ -24,6 +24,16 @@
 //!   with `decide`: the session's note is re-read for it, and goes out only if a decisions model finds it relevant
 //!   and useful to what the agent is doing. It reaches the agent with the session's next hook. The agent's own
 //!   call stays as simple as before.
+//! - Answering for the person ([`answer`]): an AskUserQuestion (`pre-tool`) and a turn that ends offering to go on
+//!   (`stop`, its `last_assistant_message` ending in a question) go to `get_advice` as an `ask` or `offer` event, and
+//!   a decisions model answers from the person's notes and past answers, or abstains. Off, shadow (the default: a
+//!   copy asks and logs the answer, scored against what the person answered; nobody waits) or on (the hook waits
+//!   and uses an answer a note of the person's settles; offers only once the person's own log shows them right 95%
+//!   of the time over 30) (`AMPUP_MEMORY_AUTOANSWER`, `ampup-memory-client autoanswer`). Used, the dialog is answered (`updatedInput`)
+//!   or Claude goes on (a Stop `block`), the person sees a line saying so, and in that turn a step that deletes,
+//!   publishes, sends or touches production is refused until the person confirms it. What the memory answered is
+//!   never read back as the person's: it is marked in every transcript the hooks send, and kept apart from their own
+//!   answers, which the Stop's copy collects for the next ask.
 //! - `end` (SessionEnd) also ends the memstore session (`end_session`) with its trace: each prompt, each answer
 //!   (short) and each tool call with the start of its result, secrets redacted, and its last answer as the
 //!   outcome, so the advice served in it can be judged and learned from. Claude Code gives SessionEnd hooks
@@ -108,6 +118,8 @@ const DETACHED: &str = "AMPUP_MEMORY_HOOK_DETACHED";
 mod advice_traces;
 #[path = "aider.rs"]
 pub mod aider;
+#[path = "answer.rs"]
+pub mod answer;
 #[path = "index.rs"]
 pub mod index;
 #[path = "obsidian.rs"]
@@ -1946,6 +1958,10 @@ async fn run_event(event: &str, harness: Harness) -> Result<()> {
     // harness's budget, too), and a Stop's or a compaction's note and kept conversation, whose commits take
     // seconds. The person at the keyboard should never notice the memory.
     let detached = std::env::var_os(DETACHED).is_some();
+    // The person's prompt after an answer the memory gave for them: a no marks it overridden ([`answer`]).
+    if event == "prompt" && !detached {
+        answer::after_prompt(&input, prompt_of(&input), harness);
+    }
     // A rating the person typed is recorded here and goes no further: the agent never sees it.
     if event == "prompt"
         && !detached
@@ -1963,12 +1979,48 @@ async fn run_event(event: &str, harness: Harness) -> Result<()> {
         println!("{out}");
         return Ok(());
     }
-    // Said to the person, once a session, after a turn of real work: how to rate it.
-    if event == "stop"
+    // A question Claude asks the person (AskUserQuestion), answered for them where the memory is sure, and a riskier
+    // step in a turn it answered for, sent back to them ([`answer`]): both before `has_work`, which only lets a tool
+    // call through to the memory in a session served a note, and both waited on, as an answer one hook late is none.
+    if event == "pre-tool"
         && !detached
-        && let Some(hint) = rate_hint(&input, harness)
+        && let Some(out) = answer::pre_tool(&input, harness).await
     {
-        println!("{}", json!({ "systemMessage": hint }));
+        println!("{out}");
+        return Ok(());
+    }
+    // In shadow, a copy asks the memory what it would answer and logs it: nobody waits on an answer not used.
+    if matches!(event, "pre-tool" | "stop") && !detached && answer::shadows(&input, harness, event)
+    {
+        let _ = detach(&raw, "answer-shadow", harness);
+    }
+    if event == "answer-shadow" {
+        if detached {
+            answer::shadow(&input, harness).await;
+        }
+        return Ok(());
+    }
+    // At a Stop, one line of output: Claude kept going where the memory answers an offer to go on for the person
+    // ([`answer::offer`]), and what the person is told (that, being back in shadow, or once a session after a turn of
+    // real work how to rate it: not while the turn goes on).
+    if event == "stop" && !detached {
+        let went_on = answer::offer(&input, harness).await;
+        let mut said: Vec<String> = answer::demoted_notice().into_iter().collect();
+        let mut out = json!({});
+        match went_on {
+            Some((reason, line)) => {
+                out["decision"] = json!("block");
+                out["reason"] = json!(reason);
+                said.push(line);
+            }
+            None => said.extend(rate_hint(&input, harness)),
+        }
+        if !said.is_empty() {
+            out["systemMessage"] = json!(said.join("\n"));
+        }
+        if out.as_object().is_some_and(|o| !o.is_empty()) {
+            println!("{out}");
+        }
     }
     if ["end", "stop", "session-end"].contains(&event)
         && !detached
@@ -2093,6 +2145,9 @@ async fn run_event(event: &str, harness: Harness) -> Result<()> {
             remembered
         }
         "stop" if detached => {
+            // What the person answered themselves since the last Stop, kept for the memory's next answer for them.
+            answer::harvest(&input, harness);
+            answer::backfill(harness);
             let keep = keep_due(&input);
             let (remembered, kept, advised, traced, transcribed) = tokio::join!(
                 remember_session(&client, &input, EVERY, harness),
@@ -5186,7 +5241,10 @@ fn entries_of(transcript: &str, harness: Harness) -> Vec<Value> {
             .map(|l| serde_json::from_str(l).unwrap_or(Value::Null))
             .collect(),
     };
-    lines.into_iter().map(|v| as_claude(v, harness)).collect()
+    let mut entries: Vec<Value> = lines.into_iter().map(|v| as_claude(v, harness)).collect();
+    // An answer the memory gave for the person is never read back as theirs ([`answer::mark_entries`]).
+    answer::mark_entries(&mut entries);
+    entries
 }
 
 /// The messages of a transcript that is one JSON document: Gemini CLI's saved chats (`{messages: [...]}`), Cline's
