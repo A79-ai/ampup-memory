@@ -19,7 +19,8 @@
 //!   answered 503 with `Retry-After`, before its body is read. The probes (`/ready`, `/health`, `/healthz`) are
 //!   always answered.
 //! - `AMPUP_MEMORY_MAX_IN_FLIGHT_PER_CALLER` (default 64): requests one caller (the same key or person as the rate)
-//!   has under way at once. Past it a request is answered 429 with `Retry-After`, before its body is read.
+//!   has under way at once, memstore's hook client's (`/mcp/hook`) counted apart from the rest of the same
+//!   caller's. Past it a request is answered 429 with `Retry-After`, before its body is read.
 //! - `AMPUP_MEMORY_MAX_SEARCHES` (default: the CPUs this server may use, at least 2): searches (`search_memory`,
 //!   `/search`) answered at once, and all but one of them at most one caller's. The rest wait their turn, in the
 //!   order they came, rather than all scan at once and each take many times as long: a caller's burst of twenty
