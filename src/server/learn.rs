@@ -544,7 +544,7 @@ pub(super) async fn recorded(
 /// `POST /learn/status`: the receipt of `episode_ids` as the caller may read them (an id they can't read answers
 /// as `unknown`, as one that doesn't exist does). `done` once none is pending. With `recent` instead, the
 /// Processing panel's: each item without the receipt's `entities` and `known`, which it doesn't show (each a read
-/// of the facts), and with where it stands with compile.
+/// of the facts), and with where it stands with compile: on main as it is now, kept ([`recent_kept`]).
 pub(super) async fn status(
     state: &State,
     store: &Store,
@@ -552,6 +552,111 @@ pub(super) async fn status(
     who: &Principal,
     args: &Value,
 ) -> Result<Value> {
+    let panel = args["recent"].is_u64()
+        && args["episode_ids"].as_array().is_none_or(Vec::is_empty)
+        && args["upload_ids"].as_array().is_none_or(Vec::is_empty);
+    let v = match panel {
+        true => recent_kept(store, session, who, args).await?,
+        false => worked(store, session, who, args).await?,
+    };
+    // On a server that doesn't extract (it doesn't hold the writer lease), what the one that does commits shows here
+    // only once this one's cached tables are read again: while a person waits on a receipt, that is at its next
+    // look, not when they next age out. A kept answer still pending asks the same.
+    if v["pending"] == true && !state.writer.holds() {
+        fresh(store, session.scope());
+    }
+    let mut v = v;
+    if let Some(o) = v.as_object_mut() {
+        o.remove("pending");
+    }
+    Ok(v)
+}
+
+/// The Processing panel's answers ([`recent_kept`]), by reader and memory state.
+static RECENT: LazyLock<crate::kept_answers::Kept<Value>> = LazyLock::new(|| {
+    crate::kept_answers::Kept::summary(200)
+        .however_old()
+        .sized("imports", crate::kept_answers::value_bytes)
+});
+
+/// `{recent: n}` (Studio's Processing panel, read every few seconds while an import is in flight): worked out it
+/// reads each import, the extraction ledger and the facts citing them, a second or two on a large memory, so on main
+/// as it is now it is kept ([`crate::kept_answers`]) by the reader exactly and `n`, and by which of their imports
+/// are the latest (each one's current version): one added or replaced since is worked out on that read. While only
+/// the rest moved (their reads, the facts, anyone's writes) the last answer is answered at once and the next worked
+/// out in the background, as lessons are; never past a loss (an import forgotten, an ACL narrowed, facts erased).
+async fn recent_kept(
+    store: &Store,
+    session: &Session,
+    who: &Principal,
+    args: &Value,
+) -> Result<Value> {
+    let n = args["recent"]
+        .as_u64()
+        .map_or(1, |n| (n as usize).clamp(1, MAX_STATUS));
+    let at = match session.on_main_now() {
+        true => {
+            let mark = crate::kept_answers::Mark::read(store, session.scope()).await?;
+            let now = store
+                .lagging_visibility(session.scope(), crate::MAIN)
+                .await?;
+            std::ptr::eq(session.vis(), &*now).then(|| {
+                let mut at = crate::kept_answers::At::of(mark, &now);
+                at.pinned = latest_imports(session, who, n)
+                    .into_iter()
+                    .map(|(key, id)| format!("{key} {id}"))
+                    .collect();
+                at
+            })
+        }
+        false => None,
+    };
+    crate::phases::mark("imports state");
+    let Some(at) = at else {
+        return worked(store, session, who, args).await;
+    };
+    let key = format!("{}\n{n}", crate::kept_answers::reader_key(who));
+    let (store2, session2, who2, args2) = (
+        store.clone(),
+        session.clone(),
+        who.clone(),
+        json!({"recent": n}),
+    );
+    let v = RECENT
+        .get(
+            &session.scope().namespace(),
+            &key,
+            at,
+            true,
+            || async move { worked(&store2, &session2, &who2, &args2).await },
+        )
+        .await?;
+    crate::phases::mark("imports answered");
+    Ok((*v).clone())
+}
+
+/// The caller's own latest `n` imports, newest first, each by its key and current version's episode, as
+/// [`recent_imports`] finds them, read from the pinned state alone (no body).
+fn latest_imports(session: &Session, who: &Principal, n: usize) -> Vec<(String, String)> {
+    let prefix = format!("{DOCUMENTS}{}/", author_of(who));
+    let mut keyed: Vec<(i64, String)> = session
+        .documents(who, &prefix, None)
+        .into_iter()
+        .filter_map(|k| session.version_number(who, &k, None).map(|(_, t)| (t, k)))
+        .collect();
+    keyed.sort_by(|a, b| b.cmp(a));
+    keyed.truncate(n);
+    keyed
+        .into_iter()
+        .filter_map(|(_, k)| {
+            let id = session.vis().version_at(&k, who, None)?.1.to_string();
+            Some((k, id))
+        })
+        .collect()
+}
+
+/// [`status`] worked out: its answer, with `pending` (taken out before it is sent) when an item is still pending.
+async fn worked(store: &Store, session: &Session, who: &Principal, args: &Value) -> Result<Value> {
     let ids: Vec<String> = args["episode_ids"]
         .as_array()
         .into_iter()
@@ -855,16 +960,10 @@ pub(super) async fn status(
             v
         })
         .collect();
-    // On a server that doesn't extract (it doesn't hold the writer lease), what the one that does commits shows here
-    // only once this one's cached tables are read again: while a person waits on a receipt, that is at its next
-    // look, not when they next age out.
     let compiling = compile_of.values().any(|c| *c == "pending");
-    if pending && !state.writer.holds() {
-        fresh(store, &scope);
-    }
     Ok(
         json!({"done": !pending && uploads_done, "compiling": compiling, "extraction": mode, "items": items,
-               "uploads": uploads}),
+               "uploads": uploads, "pending": pending}),
     )
 }
 

@@ -1114,6 +1114,61 @@ async fn a_member_can_t_import_a_page_from_internal_hosts() {
     assert_eq!(recent["items"], json!([]), "{recent}");
 }
 
+/// A member's Processing panel (`/learn/status {recent}`, kept between polls) lists their own imports alone, never
+/// another member's, and an import they forget leaves it at once: on the next poll, and the one after (answered from
+/// what was kept), whether or not the panel read it while it was there.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_forgotten_import_leaves_its_owner_s_import_panel_and_no_one_else_sees_it() {
+    let (s, issuer, _dir) = start_with(false).await;
+    let (bob, carol) = (
+        id_token(&issuer, "bob@acme.com"),
+        id_token(&issuer, "carol@acme.com"),
+    );
+    let add = async |who: &str, text: &str| {
+        let (status, body) = post(
+            &s,
+            "/learn",
+            who,
+            &json!({"items": [{"kind": "paste", "text": text}], "for": "me"}),
+        )
+        .await;
+        assert_eq!(status, 200, "{body}");
+        body["added"][0]["episode_id"].as_str().unwrap().to_string()
+    };
+    let panel = async |who: &str| {
+        let (status, body) = post(&s, "/learn/status", who, &json!({"recent": 12})).await;
+        assert_eq!(status, 200, "{body}");
+        body["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| i["episode_id"].as_str().unwrap().to_string())
+            .collect::<Vec<_>>()
+    };
+    let kept = add(&bob, "The quarry renewal closes in May.").await;
+    let gone = add(&bob, "The marshfield invoice is disputed.").await;
+    let hers = add(&carol, "The larkspur pilot starts Monday.").await;
+    // Each reads their own, twice (the second answered from what the first kept).
+    for _ in 0..2 {
+        let mine = panel(&bob).await;
+        assert!(
+            mine.contains(&kept) && mine.contains(&gone) && !mine.contains(&hers),
+            "{mine:?}"
+        );
+        assert_eq!(panel(&carol).await, vec![hers.clone()]);
+    }
+    let call = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                      "params": {"name": "forget_memory", "arguments": {"episode_id": gone}}});
+    let (status, body) = post(&s, "/mcp", &bob, &call).await;
+    assert_eq!(status, 200, "{body}");
+    assert_ne!(body["result"]["isError"], json!(true), "{body}");
+    for _ in 0..2 {
+        let mine = panel(&bob).await;
+        assert!(mine.contains(&kept) && !mine.contains(&gone), "{mine:?}");
+        assert_eq!(panel(&carol).await, vec![hers.clone()]);
+    }
+}
+
 /// A stand-in provider whose discovery documents, under `/<case>/`, each try to send the server
 /// somewhere else: through their keys' URL, or a redirect. `/good/` is a working provider, reached by a
 /// redirect from `/hop/`. `up`: a port this machine listens on, sent to as `0.0.0.0` (which reaches it, and
