@@ -10605,7 +10605,29 @@ async fn protected_resource(state: &State, base: &str, org: Option<&str>) -> Opt
         }
         m
     };
-    if let Some(o) = org {
+    // A server with no sign-in of its own (a self-hosted engine whose people sign in through their org's
+    // provider): asked without an org, it names the one org that has its own provider, so a client given only the
+    // server's address finds where to sign in. With several such orgs it names none: the client names its org.
+    let only = match (org, auth.oidc(), auth.auth0()) {
+        (None, None, None) => {
+            let store = state.store.read().unwrap().clone();
+            match crate::people::directory::Directory::load(&store).await {
+                Ok(dir) => {
+                    let mut own = dir.orgs.iter().filter(|(_, o)| o.provider.is_some());
+                    match (own.next(), own.next()) {
+                        (Some((name, _)), None) => Some(name.clone()),
+                        _ => None,
+                    }
+                }
+                Err(e) => {
+                    eprintln!("directory unavailable: {e:#}");
+                    None
+                }
+            }
+        }
+        _ => None,
+    };
+    if let Some(o) = org.or(only.as_deref()) {
         let store = state.store.read().unwrap().clone();
         match crate::people::directory::Directory::load(&store).await {
             Ok(dir) => {

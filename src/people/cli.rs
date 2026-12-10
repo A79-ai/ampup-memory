@@ -630,21 +630,23 @@ pub enum KeysCmd {
 
 #[derive(Subcommand)]
 pub enum UsersCmd {
-    /// Refuse every request as this user from now on (a deprovisioned account)
+    /// Refuse every request as this user from now on, on every replica (a deprovisioned account). The
+    /// server operator's: an admin key's. `users disable [<server>] <user>`: the server is the context's unless named
     Disable {
-        /// The server, e.g. http://127.0.0.1:8080
-        url: String,
-        user: String,
-        /// An admin API key (or AMPUP_MEMORY_ADMIN_KEY)
+        /// `[<server>] <user>`: the server (e.g. http://127.0.0.1:8080), else the context's; then the user
+        #[arg(num_args = 1..=2, required = true, value_names = ["SERVER", "USER"])]
+        args: Vec<String>,
+        /// The server's admin API key (or AMPUP_MEMORY_ADMIN_KEY); else the sign-in kept for the server, which
+        /// must be that key's (`auth login --api-key`)
         #[arg(long, env = "AMPUP_MEMORY_ADMIN_KEY", hide_env_values = true)]
-        key: String,
+        key: Option<String>,
     },
     /// Let a disabled user back in
     Enable {
-        url: String,
-        user: String,
+        #[arg(num_args = 1..=2, required = true, value_names = ["SERVER", "USER"])]
+        args: Vec<String>,
         #[arg(long, env = "AMPUP_MEMORY_ADMIN_KEY", hide_env_values = true)]
-        key: String,
+        key: Option<String>,
     },
     /// Forget a person: remove them from the org and its teams, and delete what they wrote there
     /// (their remember_memory episodes, with the facts citing them) from storage, leaving a tombstone in
@@ -2013,18 +2015,41 @@ async fn export(to: &Target<'_>, org: &str, out: &std::path::Path) -> Result<()>
 }
 
 async fn users(cmd: &UsersCmd) -> Result<()> {
-    let (url, user, key, disabled) = match cmd {
-        UsersCmd::Disable { url, user, key } => (url, user, key, true),
-        UsersCmd::Enable { url, user, key } => (url, user, key, false),
+    let (args, key, disabled) = match cmd {
+        UsersCmd::Disable { args, key } => (args, key, true),
+        UsersCmd::Enable { args, key } => (args, key, false),
         UsersCmd::Forget { .. } => unreachable!("forget goes to the directory"),
     };
-    admin_post(
-        url,
-        "/closure",
-        key,
-        json!({"user": user, "disabled": disabled}),
-    )
-    .await?;
+    let (url, user) = match args.as_slice() {
+        [url, user] => (url.trim_end_matches('/').to_string(), user),
+        [user] => (
+            Config::load()?.get("server").context(
+                "no server: name it (users disable <server> <user>), or `ampup-memory config set server <url>`",
+            )?,
+            user,
+        ),
+        _ => anyhow::bail!("users disable [<server>] <user>"),
+    };
+    let body = json!({"user": user, "disabled": disabled});
+    match key {
+        Some(key) => {
+            admin_post(&url, "/closure", key, body).await?;
+        }
+        // The sign-in kept for the server: refused unless it is the operator's admin key.
+        None => {
+            let mut creds = Credentials::load(Some(&url))?.with_context(|| {
+                format!("not signed in to {url}: pass the server's admin key (--key, or AMPUP_MEMORY_ADMIN_KEY)")
+            })?;
+            let bearer = creds.bearer().await?;
+            admin_post(&url, "/closure", &bearer, body).await.map_err(|e| {
+                e.context(format!(
+                    "disabling a user is the server operator's: pass the server's admin key (--key, or \
+                     AMPUP_MEMORY_ADMIN_KEY), or sign in to {url} with it (auth login --api-key); {} is signed in now",
+                    creds.user
+                ))
+            })?;
+        }
+    }
     println!("{user} {}", if disabled { "disabled" } else { "enabled" });
     Ok(())
 }
