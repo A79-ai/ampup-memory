@@ -42,10 +42,18 @@ function JudgeBody({
   const [error, setError] = useState<string | null>(null);
   useEffect(() => {
     let live = true;
-    call<{ may_edit?: boolean; org?: string }>(sel, "browse", {
-      op: "context",
-    }).then(
-      (v) => live && (setMay(!!v.may_edit), setOrg(v.org || sel.org)),
+    call<{ may_edit?: boolean; may_edit_team?: boolean; org?: string }>(
+      sel,
+      "browse",
+      {
+        op: "context",
+      },
+    ).then(
+      (v) =>
+        // A team trace is marked by an admin in the team; one who only reads the team is refused there.
+        live &&
+        (setMay(!!(sel.team ? v.may_edit_team : v.may_edit)),
+        setOrg(v.org || sel.org)),
       () => live && setMay(false),
     );
     return () => {

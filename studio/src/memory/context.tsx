@@ -313,7 +313,7 @@ function ContextCard({
       )}
       {!editable && (
         <div className="cx-foot muted cx-small">
-          Think something here is wrong? Mark a trace's reward and say why: admins see suggestions built from those.
+          Think something here is wrong? Tell your org's admins. When people rate how their agents' runs went and say why, those reasons suggest changes here too.
         </div>
       )}
     </section>
