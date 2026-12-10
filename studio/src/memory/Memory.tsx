@@ -1634,6 +1634,7 @@ export function MemoryStudio({
                         go({ kind: "folder", path: ["sessions", a] })
                       }
                       onWhose={admin ? tracesWhose : undefined}
+                      onAdvice={(lesson) => go({ kind: "learned", lesson })}
                     />
                   ) : (
                     folder

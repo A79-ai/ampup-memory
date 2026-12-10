@@ -30,6 +30,7 @@ import { isSearch, searchArgs, Why } from "../memory/why";
 import { COMPARE_MIN, count, type Arm, type ModelUse } from "./traceStats";
 import { cutAt, headline, withShortUrls } from "./urls";
 import { UrlText } from "./UrlText";
+import { CloseButton } from "./listKit";
 
 // One conversation from the answer log (`admin {op: "conversation"}`), as a tidy stack read top to bottom: what it
 // is (its name, or its first message, who ran it, with what and for how long), what it cost, memory's effect on it
@@ -996,6 +997,31 @@ function SituationLine({ s }: { s: NonNullable<AdviceEffect["situation"]> }) {
   );
 }
 
+/** What a trace shown beside the Traces list does with its bar. */
+export type Embedded = {
+  /** Narrow, back to the list (the trace stays picked). */
+  onBack: () => void;
+  /** Opens it as a page of its own (`#/conversation/<entry>`). */
+  onFull: () => void;
+  /** Closes it, the list alone. */
+  onClose: () => void;
+};
+
+/** A trace's bar beside the list: back to it (narrow), open as a page, close. */
+function PanelBar({ onBack, onFull, onClose }: Embedded) {
+  return (
+    <div className="tr-panel-bar">
+      <button type="button" className="ap-link lv-back" onClick={onBack}>
+        ← All traces
+      </button>
+      <button type="button" className="ap-btn2 tr-panel-full" onClick={onFull}>
+        Open full page
+      </button>
+      <CloseButton onClose={onClose} />
+    </div>
+  );
+}
+
 export function Trace({
   sel,
   id,
@@ -1004,6 +1030,7 @@ export function Trace({
   onOpen,
   onAdvice,
   onTraces,
+  embedded,
 }: {
   sel: Selection;
   id: string;
@@ -1015,6 +1042,9 @@ export function Trace({
   onAdvice?: (note: string) => void;
   /** Opens the list of traces (the breadcrumb's first link; `#/sessions` without it). */
   onTraces?: () => void;
+  /** Shown beside the Traces list rather than as a page: a bar to open it as one or close it, in place of the
+   * breadcrumb. */
+  embedded?: Embedded;
 }) {
   const [got, setGot] = useState<{ id: string; c?: Conversation; error?: unknown } | null>(null);
   useEffect(() => {
@@ -1195,6 +1225,7 @@ export function Trace({
   if (got?.error)
     return (
       <div className="studio tr">
+        {embedded && <PanelBar {...embedded} />}
         <p className="tr-bad" role="alert">
           {errorText(got.error)}
         </p>
@@ -1203,6 +1234,7 @@ export function Trace({
   if (!c)
     return (
       <div className="studio tr">
+        {embedded && <PanelBar {...embedded} />}
         <p className="tr-muted">Reading the session…</p>
       </div>
     );
@@ -1574,17 +1606,21 @@ export function Trace({
   const breadcrumb = cutAt(title, 60);
   return (
     <article className="studio tr">
-      <nav aria-label="Breadcrumb" className="tr-crumbs">
-        <PageLink href="#/sessions" go={onTraces}>
-          Traces
-        </PageLink>
-        <span aria-hidden="true">/</span>
-        <PageLink href={`#/sessions?show=all&user=${encodeURIComponent(c.user)}`} go={() => onUser(c.user)}>
-          <span title={c.user}>{person}</span>
-        </PageLink>
-        <span aria-hidden="true">/</span>
-        <span aria-current="page">{breadcrumb}</span>
-      </nav>
+      {embedded ? (
+        <PanelBar {...embedded} />
+      ) : (
+        <nav aria-label="Breadcrumb" className="tr-crumbs">
+          <PageLink href="#/sessions" go={onTraces}>
+            Traces
+          </PageLink>
+          <span aria-hidden="true">/</span>
+          <PageLink href={`#/sessions?show=all&user=${encodeURIComponent(c.user)}`} go={() => onUser(c.user)}>
+            <span title={c.user}>{person}</span>
+          </PageLink>
+          <span aria-hidden="true">/</span>
+          <span aria-current="page">{breadcrumb}</span>
+        </nav>
+      )}
 
       <header className="tr-head">
         <div className="tr-head-top">

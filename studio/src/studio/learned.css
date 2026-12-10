@@ -736,6 +736,14 @@ a.lr-pr:hover {
 .lv-cols-traces.lv-cols-who {
   --lv-cols: minmax(0, 2.6fr) minmax(0, 1fr) minmax(0, 1.3fr) minmax(0, 1.7fr) 96px;
 }
+/* Traces where the server says what each session used and cost: request, topic, outcome, turns, tools, tokens, cost,
+   advice, when. */
+.lv-cols-trace-table {
+  --lv-cols: minmax(0, 3fr) minmax(0, 1.3fr) 96px 48px 48px 60px 60px 84px 40px;
+}
+.lv-cols-trace-table.lv-cols-who {
+  --lv-cols: minmax(0, 2.6fr) minmax(0, 1fr) minmax(0, 1.2fr) 96px 48px 48px 60px 60px 84px 40px;
+}
 @container lv-list (min-width: 820px) {
   .lv-list .lv-thead {
     display: grid;

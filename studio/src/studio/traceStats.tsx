@@ -1,13 +1,10 @@
 // The reader's own sessions with an agent as numbers (Traces.tsx's `mine` view, from `/browse {op:
-// "agent_sessions"}`): tiles over the window, each with its days as bars, then a table of the sessions, each
-// opening to what its models cost and the advice it was handed. A figure nothing has said yet reads "—" with why,
+// "agent_sessions"}`): tiles over the window, each with its days as bars, then the sessions as a list, each opening
+// its trace beside it (Traces.tsx). A figure nothing has said yet reads "—" with why,
 // never 0: a new memory has sessions before it has outcomes, usage or a holdout to compare.
 import "./traces.css";
-import { Fragment, useEffect, useState } from "react";
 import { when } from "../memory/format";
 import { WentChip } from "./sessionTable";
-import { TraceTimeline } from "./traceTimeline";
-import { noUsageNote, openingNote, type Step } from "./traceSteps";
 
 export type Named = { key: string; category: string; situation: string };
 export type Arm = { sessions: number; with_outcome: number; went_well: number };
@@ -258,268 +255,96 @@ function Outcome({ r }: { r: AgentRow }) {
   if (r.running) return <WentChip went="open" />;
   if (r.outcome === "went_well") return <WentChip went={true} />;
   if (r.outcome === "went_wrong") return <WentChip went={false} />;
-  return <span className="ap-muted ap-small">—</span>;
+  return <span className="ap-muted lv-t">—</span>;
 }
 
 function AdviceCell({ r }: { r: AgentRow }) {
   if (r.arm === "holdout") return <span className="lv-tag">Held out</span>;
-  if (!r.notes.length) return <span className="ap-muted ap-small">None</span>;
+  if (!r.notes.length) return <span className="ap-muted">No advice</span>;
   return (
-    <span title={r.notes.map(topicName).join("\n")}>{r.notes.length === 1 ? "1 note" : `${r.notes.length} notes`}</span>
+    <span className="lv-tag lv-tag-team" title={r.notes.map(topicName).join("\n")}>
+      {r.notes.length === 1 ? "1 note" : `${r.notes.length} notes`}
+    </span>
   );
 }
 
 const num = (n: number | null | undefined, f: (n: number) => string = (n) => n.toLocaleString()) =>
   n == null ? <span className="ap-muted">—</span> : f(n);
 
-/** What a session's models used and cost, and how much of what they read came from the cache. */
-function Models({ models }: { models: Record<string, ModelUse> }) {
-  const list = Object.entries(models).sort((a, b) => (b[1].cost_usd ?? 0) - (a[1].cost_usd ?? 0));
-  const read = list.reduce((s, [, m]) => s + m.input + m.cache_write + m.cache_read, 0);
-  const cached = list.reduce((s, [, m]) => s + m.cache_read, 0);
-  return (
-    <div className="trs-detail-col">
-      <span className="trs-label">Models</span>
-      {list.map(([name, m]) => (
-        <div key={name} className="trs-model">
-          <span
-            title={`${m.calls.toLocaleString()} calls · ${(m.input + m.cache_write + m.cache_read + m.output).toLocaleString()} tokens`}
-          >
-            {name}
-          </span>
-          <span className="trs-mono">{m.cost_usd == null ? "unpriced" : money(m.cost_usd)}</span>
-        </div>
-      ))}
-      {read > 0 && <span className="ap-muted ap-small">{pct(cached, read)} of input read from the cache</span>}
-    </div>
-  );
-}
-
-/** A session's tools, most called first: calls, and how many failed. */
-function Tools({ tools }: { tools: Record<string, { calls: number; errors: number }> }) {
-  const list = Object.entries(tools).sort((a, b) => b[1].calls - a[1].calls);
-  const rest = list.slice(5).reduce((n, [, t]) => n + t.calls, 0);
-  return (
-    <div className="trs-detail-col">
-      <span className="trs-label">Tools</span>
-      {list.slice(0, 5).map(([name, t]) => (
-        <div key={name} className="trs-model">
-          <span title={name}>{toolName(name)}</span>
-          <span className="trs-mono">
-            {t.calls}
-            {t.errors > 0 && <span className="trs-err"> · {t.errors} failed</span>}
-          </span>
-        </div>
-      ))}
-      {rest > 0 && <span className="ap-muted ap-small">{`${rest} calls to ${list.length - 5} more`}</span>}
-    </div>
-  );
-}
-
 /** A tool as a person reads it: an MCP tool by its own name (`mcp__plugin_x_y__search_memory`: search_memory). */
 const toolName = (t: string) => (t.startsWith("mcp__") ? t.split("__").slice(-1)[0] || t : t);
 
-/** A session's steps as an opened row reads them: `opening`, where only its first message reached the memory. */
-export type RowRead = { steps: Step[]; opening: boolean; endedBy?: string | null };
-
-type Got = { steps?: Step[]; opening?: boolean; endedBy?: string | null; error?: boolean } | null;
-
-/** A session's steps on one line, read when its row opens; a step picked opens the trace there. */
-function RowSteps({ r, got, onStep }: { r: AgentRow; got: Got; onStep: (step: number) => void }) {
-  const steps = got?.steps;
-  // Advice the hooks handed with the first message has no step of its own: a dot on that message.
-  const first = steps?.findIndex((s) => s.kind === "user") ?? -1;
-  const given =
-    steps && first >= 0 && r.arm !== "holdout" && r.notes.length
-      ? new Map([[first, r.notes.map(topicName)]])
-      : undefined;
+/** The list's header, as wide as the list lays its rows out in columns (`lv-cols-trace-table`). */
+export function TraceHead({ who }: { who: boolean }) {
   return (
-    <div className="trs-detail-col trs-steps">
-      <span className="trs-label">Steps</span>
-      {!got ? (
-        <span className="ap-muted ap-small">Reading the session…</span>
-      ) : got.error ? (
-        <span className="ap-muted ap-small">Its steps couldn't be read.</span>
-      ) : got.opening ? (
-        <span className="ap-muted ap-small">{openingNote(r.automated)}</span>
-      ) : steps && steps.length > 1 ? (
-        <TraceTimeline all={steps} breaks={[]} given={given} compact onPick={(i) => onStep(i + 1)} />
-      ) : (
-        <span className="ap-muted ap-small">
-          {r.running ? "Still open: its steps show once it ends." : "No transcript was kept for this session."}
-        </span>
-      )}
+    <div className="lv-thead" aria-hidden>
+      <span>Request</span>
+      {who && <span>Person</span>}
+      <span>Topic</span>
+      <span>Outcome</span>
+      <span className="lv-c-num" title="Model replies">
+        Turns
+      </span>
+      <span className="lv-c-num">Tools</span>
+      <span className="lv-c-num">Tokens</span>
+      <span className="lv-c-num">Cost</span>
+      <span>Advice</span>
+      <span>When</span>
     </div>
   );
 }
 
-function Detail({
+/** A session in the list: what was asked and when, then how it went, what it cost and the advice it had. Wide, its
+ * parts line up under `TraceHead`; beside an open trace, it stacks: the request, then outcome, cost and advice. */
+export function TraceItem({
   r,
-  onTrace,
-  read,
+  who,
+  on,
+  pick,
 }: {
   r: AgentRow;
-  onTrace: (step?: number) => void;
-  read?: (id: string) => Promise<RowRead>;
+  who: boolean;
+  on: boolean;
+  pick: () => void;
 }) {
-  // The session as the opened row reads it: its steps, and how it ended (why it may show no usage).
-  const [got, setGot] = useState<Got>(null);
-  useEffect(() => {
-    if (!read) return;
-    let live = true;
-    read(r.id).then(
-      (s) => live && setGot(s),
-      () => live && setGot({ error: true }),
-    );
-    return () => {
-      live = false;
-    };
-  }, [r.id]);
   return (
-    <div className="trs-detail">
-      {read && <RowSteps r={r} got={got} onStep={onTrace} />}
-      {r.models && Object.keys(r.models).length ? (
-        <Models models={r.models} />
-      ) : (
-        <div className="trs-detail-col">
-          <span className="trs-label">Models</span>
-          <span className="ap-muted">
-            {noUsageNote({ endedBy: got?.endedBy, running: r.running, automated: r.automated, harness: r.harness })}
+    <li>
+      <button className={`lv-item${on ? " on" : ""}`} aria-current={on || undefined} data-trace={r.id} onClick={pick}>
+        <span className="lv-item-top">
+          <span className="lv-item-title" title={r.title}>
+            {r.title || "(no request)"}
+            {(r.automated || r.backfilled) && (
+              <span className="ap-muted ap-small"> · {r.automated ? "a script's" : "backfilled"}</span>
+            )}
           </span>
-        </div>
-      )}
-      {r.tools && Object.keys(r.tools).length > 0 && <Tools tools={r.tools} />}
-      <div className="trs-detail-col">
-        <span className="trs-label">How it went</span>
-        <span>
-          {r.running
-            ? "Still open."
-            : r.outcome === "went_well"
-              ? "Went well"
-              : r.outcome === "went_wrong"
-                ? "Went wrong"
-                : "Nothing has said yet."}
-          {r.outcome_by && r.outcome !== "none" ? `, by ${r.outcome_by}.` : r.outcome !== "none" ? "." : ""}
+          <span className="lv-item-ago" title={when(r.asked_at)}>
+            {since(r.asked_at)}
+          </span>
         </span>
-        {(r.prs ?? 0) > 0 && (
-          <span className="ap-muted ap-small">
-            {r.prs === 1 ? "1 pull request" : `${r.prs} pull requests`}
-            {r.repo ? ` in ${r.repo}` : ""}
+        <span className="lv-item-meta">
+          {who && (
+            <span className="lv-c ap-muted trc-who" title={r.user}>
+              {r.user ?? ""}
+            </span>
+          )}
+          <span className="lv-c lv-c-t ap-muted" title={r.kind ? topicName(r.kind) : undefined}>
+            {r.kind ? topicName(r.kind) : "—"}
           </span>
-        )}
-        {!r.prs && r.repo && <span className="ap-muted ap-small">In {r.repo}</span>}
-      </div>
-      <div className="trs-detail-col">
-        <span className="trs-label">Advice</span>
-        {r.arm === "holdout" ? (
-          <span>Held out, to compare: {r.notes.length ? `${r.notes.length} withheld` : "none withheld"}.</span>
-        ) : r.notes.length ? (
-          <ul className="trs-notes">
-            {r.notes.map((n) => (
-              <li key={n.key}>{topicName(n)}</li>
-            ))}
-          </ul>
-        ) : (
-          <span className="ap-muted">None served.</span>
-        )}
-        <button type="button" className="ap-btn trs-open" onClick={() => onTrace()}>
-          Open the full trace →
-        </button>
-      </div>
-    </div>
-  );
-}
-
-/** The sessions as a table, newest first; a row opens beneath itself to what it cost and the advice it had. */
-export function TraceTable({
-  rows,
-  who = false,
-  onTrace,
-  readSteps,
-}: {
-  rows: AgentRow[];
-  /** Whose each session is, a column of its own (everyone's list, no person picked). */
-  who?: boolean;
-  /** Opens a session's trace, at one of its steps (1-based) when one is picked. */
-  onTrace: (id: string, step?: number) => void;
-  /** Reads a session's steps, for the strip an opened row shows. */
-  readSteps?: (id: string) => Promise<RowRead>;
-}) {
-  const [open, setOpen] = useState<string | null>(null);
-  return (
-    <table className="lv-table trs-table">
-      <thead>
-        <tr>
-          <th className="trs-c-when">When</th>
-          <th>Request</th>
-          {who && <th className="trs-c-who">Person</th>}
-          <th className="trs-c-topic">Topic</th>
-          <th className="trs-c-outcome">Outcome</th>
-          <th className="lv-num trs-c-turns" title="Model replies">
-            Turns
-          </th>
-          <th className="lv-num trs-c-tools">Tools</th>
-          <th className="lv-num trs-c-tokens">Tokens</th>
-          <th className="lv-num trs-c-cost">Cost</th>
-          <th className="trs-c-advice">Advice</th>
-        </tr>
-      </thead>
-      <tbody>
-        {rows.map((r) => {
-          const on = open === r.id;
-          return (
-            <Fragment key={r.id}>
-              <tr className={on ? "trs-row trs-row-open" : "trs-row"} onClick={() => setOpen(on ? null : r.id)}>
-                <td className="ap-muted ap-small trs-when trs-c-when" title={when(r.asked_at)}>
-                  {since(r.asked_at)}
-                </td>
-                <td className="trs-req">
-                  <button
-                    className="trs-req-btn"
-                    aria-expanded={on}
-                    title={r.title}
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      setOpen(on ? null : r.id);
-                    }}
-                  >
-                    {r.title || "(no request)"}
-                  </button>
-                  {(r.automated || r.backfilled) && (
-                    <span className="ap-muted ap-small"> · {r.automated ? "a script's" : "backfilled"}</span>
-                  )}
-                </td>
-                {who && (
-                  <td className="ap-muted ap-small trs-who trs-c-who" title={r.user}>
-                    {r.user ?? ""}
-                  </td>
-                )}
-                <td className="ap-muted ap-small trs-topic trs-c-topic" title={r.kind ? topicName(r.kind) : undefined}>
-                  {r.kind ? topicName(r.kind) : "—"}
-                </td>
-                <td className="trs-c-outcome">
-                  <Outcome r={r} />
-                </td>
-                <td className="lv-num trs-mono trs-c-turns">{num(r.turns)}</td>
-                <td className="lv-num trs-mono trs-c-tools">{num(r.tool_calls)}</td>
-                <td className="lv-num trs-mono trs-c-tokens">{num(r.tokens, count)}</td>
-                <td className="lv-num trs-mono trs-c-cost">{num(r.cost_usd, money)}</td>
-                <td className="trs-c-advice">
-                  <AdviceCell r={r} />
-                </td>
-              </tr>
-              {on && (
-                <tr className="trs-detail-row">
-                  <td colSpan={who ? 10 : 9}>
-                    <Detail r={r} onTrace={(step) => onTrace(r.id, step)} read={readSteps} />
-                  </td>
-                </tr>
-              )}
-            </Fragment>
-          );
-        })}
-      </tbody>
-    </table>
+          <span className="lv-c">
+            <Outcome r={r} />
+          </span>
+          <span className="lv-c lv-c-t lv-c-num trs-mono">{num(r.turns)}</span>
+          <span className="lv-c lv-c-t lv-c-num trs-mono">{num(r.tool_calls)}</span>
+          <span className="lv-c lv-c-t lv-c-num trs-mono">{num(r.tokens, count)}</span>
+          <span className="lv-c lv-c-num trs-mono">
+            {r.cost_usd == null ? <span className="lv-t ap-muted">—</span> : money(r.cost_usd)}
+          </span>
+          <span className="lv-c lv-c-end">
+            <AdviceCell r={r} />
+          </span>
+        </span>
+      </button>
+    </li>
   );
 }
 

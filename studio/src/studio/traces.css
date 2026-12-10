@@ -46,8 +46,8 @@
   }
 }
 
-/* The reader's own sessions as numbers (traceStats.tsx): tiles over the window, each with its days as bars, then a
-   table whose rows open beneath themselves. */
+/* The reader's own sessions as numbers (traceStats.tsx): tiles over the window, each with its days as bars, then the
+   sessions as a list, each opening its trace beside it. */
 .trs-tiles {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
@@ -131,143 +131,37 @@
   background: var(--ink);
 }
 
-.trs-table {
-  table-layout: fixed;
-}
-.trs-table .trs-c-when {
-  width: 64px;
-}
-.trs-when {
-  white-space: nowrap;
-}
-.trs-table .trs-c-who {
-  width: 15%;
-}
-.trs-table .trs-c-topic {
-  width: 18%;
-}
-.trs-table .trs-c-outcome {
-  width: 104px;
-}
-.trs-table .trs-c-turns,
-.trs-table .trs-c-tools {
-  width: 60px;
-}
-.trs-table .trs-c-tokens,
-.trs-table .trs-c-cost {
-  width: 72px;
-}
-.trs-table .trs-c-advice {
-  width: 100px;
-}
-.trs-table td.trs-c-advice {
-  white-space: nowrap;
-}
-.trs-table th:first-child,
-.trs-table td:first-child {
-  padding-left: 24px;
-}
-.trs-table th:last-child,
-.trs-table td:last-child {
-  padding-right: 24px;
-}
-.trs-row {
-  cursor: pointer;
-}
-.trs-row:hover,
-.trs-row-open {
-  background: var(--surface-2, var(--surface));
-}
-.trs-row-open > td {
-  border-bottom-color: transparent;
-}
-.trs-req,
-.trs-topic,
-.trs-who {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.trs-req-btn {
-  max-width: 100%;
-  overflow: hidden;
-  padding: 0;
-  color: var(--ink);
-  font: inherit;
-  font-weight: 500;
-  text-align: left;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  background: none;
-  border: 0;
-  cursor: pointer;
-}
 .trs-mono {
   font-family: var(--mono, ui-monospace, SFMono-Regular, Menlo, monospace);
   font-size: 12px;
   font-variant-numeric: tabular-nums;
 }
-.trs-detail-row > td {
-  padding: 4px 24px 18px;
-  background: var(--surface-2, var(--surface));
+
+/* A trace open beside the list (Trace.tsx `embedded`): its own padding, under a bar to open it as a page or close it. */
+.lv-detail.trc-detail {
+  padding: 0;
 }
-.trs-detail {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
-  gap: 20px;
+.trc-detail > .tr {
+  padding-top: 16px;
 }
-.trs-steps {
-  grid-column: 1 / -1;
-}
-.trs-detail-col {
+.tr-panel-bar {
   display: flex;
-  flex-direction: column;
-  gap: 6px;
-  min-width: 0;
-  font-size: 13px;
+  align-items: center;
+  gap: 8px;
 }
-.trs-label {
-  color: var(--muted);
-  font-size: 11px;
-  font-weight: 500;
-  letter-spacing: 0.06em;
-  text-transform: uppercase;
+.tr-panel-bar > .lv-back {
+  margin-bottom: 0;
 }
-.trs-model {
-  display: flex;
-  justify-content: space-between;
-  gap: 12px;
+.tr-panel-full {
+  margin-left: auto;
 }
-.trs-model > span:first-child {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.trs-notes {
-  margin: 0;
-  padding-left: 16px;
-}
-/* A button, light on dark, so it shows beside the row's details (a link's colour was lost among them). */
-.trs-open {
-  align-self: flex-start;
-  margin-top: 8px;
-  color: var(--accent-ink) !important;
-}
-@media (max-width: 900px) {
-  .trs-detail {
-    grid-template-columns: minmax(0, 1fr);
-  }
-  .trs-table .trs-c-topic,
-  .trs-table .trs-c-turns,
-  .trs-table .trs-c-tokens {
-    display: none;
-  }
-}
-.trs-table .lv-tag {
-  white-space: nowrap;
+/* The page's heading, at the column's size. */
+.trc-detail .tr-title {
+  font-size: 22px;
+  line-height: 1.25;
 }
 
-/* The kinds of task worth a look, between the tiles and the table. */
+/* The kinds of task worth a look, between the tiles and the list. */
 .trs-ins {
   padding: 0 24px 18px;
 }
