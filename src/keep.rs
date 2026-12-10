@@ -1162,7 +1162,7 @@ pub(crate) fn stems(text: &str) -> HashSet<String> {
 }
 
 /// How many of each a session is handed: the newest.
-const HANDED: usize = 20;
+pub(crate) const HANDED: usize = 20;
 /// The longest note of their own a session is handed: a session's own note (a hook's) is longer, and isn't one.
 pub(crate) const HANDED_CHARS: usize = 600;
 
@@ -1173,6 +1173,8 @@ pub(crate) struct Handed {
     pub at: i64,
     pub text: String,
     pub notes: Vec<String>,
+    /// A line of their profile (`crate::profile`), handed first as About you (`crate::about`), not a note.
+    pub line: bool,
 }
 
 /// What `who` asked to be remembered and what their team shares, newest first, to hand them at a session's start:
@@ -1186,6 +1188,17 @@ pub async fn for_session(
     who: &crate::Principal,
     one_caller: bool,
 ) -> Result<(Vec<String>, Vec<String>)> {
+    Ok(with_about(session, store, who, one_caller).await?.1)
+}
+
+/// [`for_session`], and before it their About you (`crate::about`) as a session's start hands it first, whatever
+/// its task: what they wrote of themselves and their profile's lines, none where they turned it off.
+pub async fn with_about(
+    session: &crate::Session,
+    store: &crate::Store,
+    who: &crate::Principal,
+    one_caller: bool,
+) -> Result<(Vec<String>, (Vec<String>, Vec<String>))> {
     let prefix = format!("{}:", crate::REMEMBER_SOURCE);
     let own = format!("{prefix}{}:", who.user());
     let shared_source = format!("{prefix}{SHARER}:shared");
@@ -1199,6 +1212,8 @@ pub async fn for_session(
     let (mut mine, mut team): (HashMap<String, i64>, HashMap<String, i64>) = Default::default();
     // Their profile's newest version (`crate::profile`): by the server, under their own source, theirs alone.
     let mut profile: Option<(String, i64)> = None;
+    // Their About you's newest version (`crate::about`): by the server, under their own source, theirs alone.
+    let mut about: Option<(String, i64)> = None;
     // Only their own rows and the share pass's are read: every one this keeps has one of those sources. Each row's
     // source is compared where it lies, and only those rows' other columns are copied, not every row's (251k on a
     // busy deployment, 0.7 s and more a start).
@@ -1232,7 +1247,9 @@ pub async fn for_session(
             // profile.
             if source != shared_source
                 && source.strip_prefix(&own).is_some_and(|rest| {
-                    rest != crate::profile::SOURCE_TAIL && !crate::profile::is_note(rest)
+                    rest != crate::profile::SOURCE_TAIL
+                        && rest != crate::about::SOURCE_TAIL
+                        && !crate::profile::is_note(rest)
                 })
             {
                 continue;
@@ -1247,6 +1264,14 @@ pub async fn for_session(
                     continue;
                 }
                 &mut team
+            } else if source.strip_prefix(&own) == Some(crate::about::SOURCE_TAIL) {
+                let t = at.unwrap_or_default();
+                if crate::about::theirs(vis, who.user(), one_caller, id, document, commit)
+                    && about.as_ref().is_none_or(|(_, a)| t > *a)
+                {
+                    about = Some((id.clone(), t));
+                }
+                continue;
             } else if source.strip_prefix(&own) == Some(crate::profile::SOURCE_TAIL) {
                 let t = at.unwrap_or_default();
                 if document.is_some_and(|d| d.starts_with(crate::profile::PREFIX))
@@ -1279,8 +1304,14 @@ pub async fn for_session(
         }
     }
     crate::phases::mark("notes: scanned");
+    // Their About you: handed first unless they turned it off, and with it off neither their basics nor their
+    // profile's lines are (their newest notes are, as without a profile).
+    let about = match &about {
+        Some((id, _)) => crate::about::body(store, session.scope(), id).await?,
+        None => crate::about::About::default(),
+    };
     let folded = match &profile {
-        Some((id, _)) if crate::profile::on(store, session.scope()).await => {
+        Some((id, _)) if about.at_start && crate::profile::on(store, session.scope()).await => {
             crate::profile::handed(session, store, &mine, id).await?
         }
         _ => None,
@@ -1336,6 +1367,7 @@ pub async fn for_session(
                 at: *at,
                 text: t,
                 notes: vec![id.clone()],
+                line: false,
             });
             kept.push(read);
             if out.len() == HANDED {
@@ -1367,6 +1399,7 @@ pub async fn for_session(
                             at: *at,
                             text: t,
                             notes: vec![id.clone()],
+                            line: false,
                         },
                         read,
                     )),
@@ -1393,11 +1426,30 @@ pub async fn for_session(
         let handed = crate::absence::handed(store, session, who, &notes, now, memo).await;
         hs.iter()
             .zip(handed)
-            .filter_map(|(h, t)| Some((Said::of(&h.text), format!("({}) {}", day(h.at), t?))))
+            .filter_map(|(h, t)| {
+                Some((Said::of(&h.text), format!("({}) {}", day(h.at), t?), h.line))
+            })
             .take(HANDED)
             .collect::<Vec<_>>()
     };
-    let (noted, mut mine): (Vec<Said>, Vec<String>) = checked(entries).await.into_iter().unzip();
+    let entries = checked(entries).await;
+    // About you, handed first at a session's start whatever its task: what they wrote of themselves, then their
+    // profile's lines. Off, neither is.
+    let about_you: Vec<String> = match about.at_start {
+        true => about
+            .line()
+            .into_iter()
+            .chain(
+                entries
+                    .iter()
+                    .filter(|(_, _, l)| *l)
+                    .map(|(_, t, _)| t.clone()),
+            )
+            .collect(),
+        false => vec![],
+    };
+    let (noted, mut mine): (Vec<Said>, Vec<String>) =
+        entries.into_iter().map(|(n, t, _)| (n, t)).unzip();
     crate::phases::mark("notes: checked");
     // The preferences their own advice learned from how they reacted to the work, where no note says them already.
     let mut learned: Vec<Said> = vec![];
@@ -1417,9 +1469,9 @@ pub async fn for_session(
             !noted.iter().chain(&learned).any(|m| m.says(&read))
         })
         .collect();
-    let team = checked(team).await.into_iter().map(|(_, t)| t).collect();
+    let team = checked(team).await.into_iter().map(|(_, t, _)| t).collect();
     crate::phases::mark("notes: team checked");
-    Ok((mine, team))
+    Ok((about_you, (mine, team)))
 }
 
 /// The notes `who` wrote (`remember_memory`, the server's keep, a session's note; a run's trace and their profile
@@ -1703,6 +1755,17 @@ pub fn within(room: usize, (mine, team): (Vec<String>, Vec<String>)) -> (Vec<Str
     };
     let mine = take(mine);
     (mine, take(team))
+}
+
+/// `mine` with their About you (`about`, [`with_about`]) before it, each line once.
+pub fn about_first(about: Vec<String>, mine: Vec<String>) -> Vec<String> {
+    let mut out = about;
+    for m in mine {
+        if !out.contains(&m) {
+            out.push(m);
+        }
+    }
+    out
 }
 
 /// `out` (`start_session`'s answer) with what the user and their team asked to be remembered, within [`NOTES`].

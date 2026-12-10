@@ -517,7 +517,7 @@ pub(super) async fn start(
         }
         _ => None,
     };
-    let remembered = crate::keep::for_session(session, store, who, state.fixed())
+    let (mut about_you, remembered) = crate::keep::with_about(session, store, who, state.fixed())
         .await
         .unwrap_or_else(|e| {
             eprintln!("held start_session: reading the remembered notes failed: {e:#}");
@@ -533,6 +533,11 @@ pub(super) async fn start(
             Some((remembered.0.len(), remembered.1.len())),
         ),
     };
+    // Their About you first, whatever the task (`crate::about`), only to themselves.
+    if !super::themselves(state, via) {
+        about_you.clear();
+    }
+    let notes = (crate::keep::about_first(about_you, notes.0), notes.1);
     let mut out = json!({
         "session_id": item.id,
         "held": match auto {

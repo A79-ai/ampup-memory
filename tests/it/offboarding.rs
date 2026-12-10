@@ -4425,3 +4425,228 @@ async fn a_tenant_user_is_forgotten_and_a_tenant_deleted_for_good() {
     assert_eq!(status, 403, "{body}");
     assert!(body.contains("member_removed"), "{body}");
 }
+
+/// A person's About you (`memstore::about`, `/about`) is theirs alone and goes with them. Carol writes her basics and
+/// five lines in acme, which folds profiles: a session of hers starts with them, whatever its task. Bob, a member, and
+/// Alice, acme's admin, read none of it (their own About you, their sessions' starts), and a service key has none.
+/// She forgets a line: it leaves her About you and her sessions' starts. She resets: nothing of it is read again. Then
+/// acme's admin forgets Carol: her basics and lines are in no file of the warehouse or the index.
+#[tokio::test(flavor = "multi_thread")]
+async fn about_you_is_its_owners_alone_and_goes_with_them() {
+    if !crate::own_process("offboarding::about_you_is_its_owners_alone_and_goes_with_them") {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let warehouse = dir.path().join("warehouse");
+    let index_dir = dir.path().join("index");
+    std::fs::create_dir_all(&warehouse).unwrap();
+    let model = crate::isolation::profile_model(String::new(), Default::default()).await;
+    // SAFETY: this test runs in a process of its own (`own_process`), before any store or server.
+    unsafe {
+        std::env::set_var("AMPUP_MEMORY_INDEX_URI", &index_dir);
+        std::env::set_var("AMPUP_MEMORY_EXTRACT", "openai");
+        std::env::set_var("AMPUP_MEMORY_EXTRACT_URL", &model);
+        std::env::set_var("AMPUP_MEMORY_MODEL_CACHE", "off");
+        std::env::set_var("AMPUP_MEMORY_KEEP", "off");
+        std::env::set_var("AMPUP_MEMORY_DECIDE", "off");
+    }
+    let roots = [warehouse.as_path(), index_dir.as_path()];
+    let in_files =
+        |tag: &str| -> Vec<PathBuf> { roots.iter().flat_map(|r| files_with(r, tag)).collect() };
+    let issuer = start_idp().await;
+    let catalog = platform::local(&format!("file://{}", warehouse.display()))
+        .await
+        .unwrap();
+    let store = Store::new(catalog.clone());
+    store.ensure_scope(&Scope::Org).await.unwrap();
+    let keys = json!([{"id": "platform", "sha256": auth::hex(&sha2::Sha256::digest(ADMIN_KEY.as_bytes())),
+                       "user": "svc:platform", "admin": true}]);
+    let token_auth = TokenAuth::new(Some(&keys.to_string()), None)
+        .unwrap()
+        .allow_local_issuers()
+        .with_oidc(
+            OidcConfig::discover(&issuer, vec![CLIENT_ID.into()])
+                .await
+                .unwrap(),
+        );
+    let port = free_port();
+    tokio::spawn(serve_with(
+        port,
+        Scope::Org,
+        vec![],
+        Options {
+            catalog: Some(catalog.clone()),
+            token_auth: Some(token_auth),
+            ..Default::default()
+        },
+    ));
+    let s = format!("http://127.0.0.1:{port}");
+    let s = s.as_str();
+    let up = Instant::now();
+    while reqwest::get(s).await.is_err() {
+        assert!(
+            up.elapsed() < Duration::from_secs(30),
+            "server never came up"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    for change in [
+        json!({"op": "create_org", "org": "acme", "admin": "alice@acme.com"}),
+        json!({"op": "invite", "org": "acme", "members": [{"user": "bob@acme.com"}, {"user": "carol@acme.com"}]}),
+        json!({"op": "set_settings", "org": "acme", "settings": {"profile": true}}),
+    ] {
+        admin(s, change).await;
+    }
+    let [alice, bob, carol] =
+        ["alice@acme.com", "bob@acme.com", "carol@acme.com"].map(|u| id_token(&issuer, u));
+    let about = async |bearer: &str, body: Value| -> (u16, Value) {
+        let (status, raw) = post(&format!("{s}/about?org=acme"), bearer, &body).await;
+        (status, serde_json::from_str(&raw).unwrap_or(Value::Null))
+    };
+    let start = async |bearer: &str, task: &str| -> String {
+        let call = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                          "params": {"name": "start_session", "arguments": {"harness": "test", "context": task}}});
+        let (_, raw) = post(&format!("{s}/mcp?org=acme"), bearer, &call).await;
+        let v: Value = serde_json::from_str(&raw).unwrap();
+        v["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string()
+    };
+
+    // Her basics, and five lines (the fifth folds her profile).
+    let (status, v) = about(
+        &carol,
+        json!({"op": "set", "about": {"name": "xaboutname Carol", "work": "support lead"}}),
+    )
+    .await;
+    assert_eq!(status, 200, "{v}");
+    let tags = ["xabline0", "xabline1", "xabline2", "xabline3", "xabline4"];
+    for t in tags {
+        let (status, v) = about(
+            &carol,
+            json!({"op": "add", "text": format!("{t}: I want replies that lead with the answer")}),
+        )
+        .await;
+        assert_eq!(status, 200, "{v}");
+    }
+    let doc = memstore::profile::document("carol@acme.com");
+    let acme = Scope::org("acme").unwrap();
+    let carol_reads = memstore::Principal::new("carol@acme.com", &[]);
+    let profile = || async {
+        store
+            .pin(&acme, memstore::MAIN)
+            .await
+            .unwrap()
+            .document(&store, &carol_reads, &doc, None)
+            .await
+            .unwrap()
+    };
+    let t = Instant::now();
+    while profile().await.is_none() {
+        assert!(
+            t.elapsed() < Duration::from_secs(60),
+            "her profile was never folded"
+        );
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    // A session of hers starts with them, whatever its task.
+    let handed = start(&carol, "plan the team offsite").await;
+    assert!(
+        handed.contains("xaboutname") && handed.contains("xabline0"),
+        "{handed}"
+    );
+    let (_, v) = about(&carol, json!({"op": "get"})).await;
+    assert!(v.to_string().contains("xabline4"), "{v}");
+
+    // No one else reads it: a member, the org's admin, a service key.
+    for bearer in [&bob, &alice] {
+        let (status, v) = about(bearer, json!({"op": "get"})).await;
+        assert_eq!(status, 200, "{v}");
+        assert!(!v.to_string().contains("xab"), "{v}");
+        let handed = start(bearer, "plan the team offsite").await;
+        assert!(!handed.contains("xab"), "{handed}");
+    }
+    let writer = "msk_aboutwriterkey0123456789abcdef0123";
+    admin(
+        s,
+        json!({"op": "create_key", "org": "acme", "name": "writer", "role": "writer", "key": writer}),
+    )
+    .await;
+    for key in [ADMIN_KEY, writer] {
+        let (status, v) = about(key, json!({"op": "get"})).await;
+        assert_eq!(status, 403, "{v}");
+        let (status, v) = about(key, json!({"op": "set", "about": {"name": "xabkeywrote"}})).await;
+        assert_eq!(status, 403, "{v}");
+    }
+    // Nor changes it: what Bob forgets by her line's notes is refused (they aren't his), and hers stay.
+    let (_, v) = about(&carol, json!({"op": "get"})).await;
+    let line = |v: &Value, tag: &str| -> Value {
+        v["lines"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|l| l["text"].as_str().unwrap_or_default().contains(tag))
+            .unwrap_or_else(|| panic!("no line with {tag}: {v}"))["notes"]
+            .clone()
+    };
+    let notes = line(&v, "xabline2");
+    let (status, b) = about(&bob, json!({"op": "forget", "notes": notes})).await;
+    assert_eq!(status, 400, "{b}");
+    let (_, v) = about(&carol, json!({"op": "get"})).await;
+    assert!(v.to_string().contains("xabline2"), "{v}");
+
+    // She forgets a line: it leaves her About you and her sessions' starts.
+    let (status, v) = about(&carol, json!({"op": "forget", "notes": notes})).await;
+    assert_eq!(status, 200, "{v}");
+    let t = Instant::now();
+    loop {
+        let (_, v) = about(&carol, json!({"op": "get"})).await;
+        let handed = start(&carol, "plan the team offsite").await;
+        if !v.to_string().contains("xabline2") && !handed.contains("xabline2") {
+            assert!(v.to_string().contains("xabline0"), "{v}");
+            break;
+        }
+        assert!(
+            t.elapsed() < Duration::from_secs(20),
+            "a forgotten line stayed: {v} {handed}"
+        );
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+
+    // She turns learning off, then resets: nothing of it is read again, by her or her sessions, and learning
+    // stays off.
+    let (status, v) = about(
+        &carol,
+        json!({"op": "set", "about": {"name": "xaboutname Carol", "learn": false}}),
+    )
+    .await;
+    assert_eq!(status, 200, "{v}");
+    let (status, v) = about(&carol, json!({"op": "reset"})).await;
+    assert_eq!(status, 200, "{v}");
+    assert!(!v.to_string().contains("xab"), "{v}");
+    assert_eq!(v["about"]["learn"], json!(false), "{v}");
+    let handed = start(&carol, "plan the team offsite").await;
+    assert!(!handed.contains("xab"), "{handed}");
+    let t = Instant::now();
+    while let Some((_, _, body)) = profile().await {
+        assert!(
+            t.elapsed() < Duration::from_secs(10),
+            "her profile after a reset: {}",
+            String::from_utf8_lossy(&body)
+        );
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+
+    // Acme's admin forgets Carol: none of it is stored.
+    let (status, body) = admin_as(
+        s,
+        &alice,
+        json!({"op": "forget_user", "user": "carol@acme.com", "org": "acme"}),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    for t in ["xaboutname"].iter().chain(&tags) {
+        assert_eq!(in_files(t), Vec::<PathBuf>::new(), "{t} still stored");
+    }
+}

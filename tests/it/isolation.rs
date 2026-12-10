@@ -5038,8 +5038,8 @@ async fn a_persons_profile_reaches_no_one_else() {
             &[],
         );
     }
-    // A start with nothing asked hands none of her notes, and says they come with the session's first ask, which
-    // hands them (an agent's ask, and the hooks').
+    // A start with nothing asked hands her profile as her About you (`memstore::about`, first whatever the task) and
+    // says her notes come with the session's first ask, which hands them (an agent's ask, and the hooks').
     for path in ["/mcp", "/mcp/hook"] {
         let (_, raw) = mcp_call(
             s,
@@ -5051,7 +5051,7 @@ async fn a_persons_profile_reaches_no_one_else() {
         .await;
         let (text, _) = tool_text(&raw);
         assert!(
-            !text.contains("xprofcarol") && text.contains("remembered_later"),
+            text.contains("xprofcarol") && text.contains("remembered_later"),
             "carol's context-less start: {text}"
         );
         let sid = serde_json::from_str::<Value>(&text).unwrap()["session_id"]

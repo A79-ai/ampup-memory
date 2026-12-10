@@ -29,6 +29,7 @@ export class LocalTransport implements Transport {
     settings: false,
     learn: true,
     repoSkills: true,
+    about: true,
     // What its paired apps wrote, waiting: the server answers its own caller on its local port only.
     held: "probe",
     // A fact taken back by id: the server answers its own caller on its local port only.
@@ -80,6 +81,8 @@ export class LocalTransport implements Transport {
       }
       case "skills":
         return this.send<T>("POST", "/skills/review", sel, body);
+      case "about":
+        return this.send<T>("POST", "/about", sel, body);
     }
   }
 
