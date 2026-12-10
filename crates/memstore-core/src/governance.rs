@@ -2014,7 +2014,8 @@ impl Store {
     /// set the retention; an episode main superseded or released that the branch wrote again (current again there);
     /// an episode a commit of main wrote that main's state leaves out (an extractor's
     /// withdrawal took it, but a branch still reads that row's ACL); and every proposal when main's state was built
-    /// from another ledger than `ledger` (the caller's) and the one its tables hold now (a write landed between).
+    /// from another ledger than `ledger` (the caller's), the one its tables hold now and the read it is cached under
+    /// (replaced meanwhile).
     async fn evidence_on_main(
         &self,
         scope: &Scope,
@@ -2040,6 +2041,21 @@ impl Store {
                 read = self.ledger_held(scope).await?;
                 &read
             }
+        };
+        // A write landed between the state's read of the ledger and the held one (a burst of commits, or the state's
+        // build waited on a slow one): then the ledger of the very read the state is cached under, so that main's
+        // state and the branches' heads are read at one moment. Without it every proposal here was read from its
+        // branch's state, each a full build of the scope's memory (~250 MB) a scope keeps two of.
+        let built;
+        let ledger = match sorted(ledger.heads(MAIN)) == vis.heads() {
+            true => ledger,
+            false => match self.main_state_ledger_rows(&ns, &vis) {
+                Some(rows) => {
+                    built = self.ledger_at(&ns, &rows).await;
+                    &built
+                }
+                None => ledger,
+            },
         };
         if sorted(ledger.heads(MAIN)) != vis.heads() {
             return Ok(told);

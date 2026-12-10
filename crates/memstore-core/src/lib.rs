@@ -11209,6 +11209,22 @@ impl Store {
         self.visibility_at(scope, branch, None).await
     }
 
+    /// The read of the ledger table main's state `vis` of `ns` is cached under, while it is the one cached: the read
+    /// it was built from, or a later one holding the same rows of this scope ([`ledger_print`]). None once another
+    /// state replaced it.
+    pub(crate) fn main_state_ledger_rows(
+        &self,
+        ns: &str,
+        vis: &Arc<Vis>,
+    ) -> Option<Arc<Vec<RecordBatch>>> {
+        self.vis
+            .lock()
+            .unwrap()
+            .get(&(ns.to_string(), MAIN.to_string()))
+            .filter(|(_, v)| Arc::ptr_eq(v, vis))
+            .map(|(stamp, _)| stamp[0].clone())
+    }
+
     /// [`Store::visibility`] from the tables as they are now, not as this store last read them: what another
     /// writer retracted, closed or set a moment ago counts. A cached read serves rows up to the hard staleness
     /// limit old, so a path that hands out or acts on what is gone (an export, a change matched against
