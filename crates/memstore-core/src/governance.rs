@@ -1242,26 +1242,54 @@ impl Store {
     /// reads them as they are now ([`Store::entity_owners`]). Forcing both reloads at every Studio page load
     /// spent the catalog's read quota, and a ledger reloaded for one reader is one every reader here waits on.
     ///
-    /// Folded once per snapshot of the two tables as held ([`Store::ledger_held`]): Home's conflicts asked for them at
-    /// every open, two seconds on a busy deployment.
+    /// Folded once while the governance rows and those of them main sees stay the same ([`Store::governed_held`]):
+    /// Home's conflicts asked for them at every open, two seconds on a busy deployment.
     pub async fn entity_owners_held(&self, scope: &Scope) -> Result<Vec<Owner>> {
+        let (_, governed) = self.governed_held(scope).await?;
+        Ok((*governed.owners).clone())
+    }
+
+    /// The fold of the governance table over the scope's ledger as this server holds them, for the pages that only
+    /// show it (owners, the branches proposals are on): kept with the held ledger ([`Store::ledger_held`]) and carried
+    /// to the next while the governance rows, and which of them main sees, are the same. A fold parses every event and
+    /// places each by a pass over the scope's whole ledger; a busy memory's ledger moves at every commit, and each move
+    /// folded again (most of a Review read's second).
+    pub(crate) async fn governed_held(
+        &self,
+        scope: &Scope,
+    ) -> Result<(Arc<Ledger>, Arc<Governed>)> {
         let ns = scope.namespace();
         let ledger = self.ledger_held(scope).await?;
         crate::phases::mark("owners ledger");
         let rows = self.side_rows(&ns, TABLE).await?;
-        if let Some(owners) = self.owners_held(&ns, &ledger, &rows) {
-            return Ok((*owners).clone());
+        let kept = self.governed_kept(&ns, &ledger);
+        if let Some((g, true)) = &kept
+            && Arc::ptr_eq(&g.rows, &rows)
+            && !governance_oracle()
+        {
+            return Ok((ledger, g.clone()));
         }
         // What main sees, kept with the held ledger and carried to the next: not a walk of main's whole graph.
         let visible = self.main_visible_held(&ns, &ledger).await;
-        let owners: Arc<Vec<Owner>> = Arc::new(
-            fold_seen(&rows, &ledger, &visible)?
-                .owners
-                .into_values()
-                .collect(),
-        );
-        self.keep_owners(&ns, &ledger, rows, owners.clone());
-        Ok((*owners).clone())
+        let seen = seen_rows(&rows, &visible);
+        if let Some((g, _)) = kept
+            && Arc::ptr_eq(&g.rows, &rows)
+            && g.seen == seen
+        {
+            if governance_oracle() {
+                let state = fold_seen(&rows, &ledger, &visible)?;
+                assert!(
+                    g.same_as(&Governed::of(rows.clone(), seen, &state)),
+                    "governance oracle: the fold kept differs from one worked out anew"
+                );
+            }
+            self.keep_governed(&ns, &ledger, g.clone());
+            return Ok((ledger, g));
+        }
+        let state = fold_seen(&rows, &ledger, &visible)?;
+        let g = Arc::new(Governed::of(rows, seen, &state));
+        self.keep_governed(&ns, &ledger, g.clone());
+        Ok((ledger, g))
     }
 
     pub(crate) async fn check_owned_subject_merge(
@@ -2614,19 +2642,13 @@ impl Store {
         &self,
         scope: &Scope,
     ) -> Result<Vec<(String, Vec<String>)>> {
-        let ns = scope.namespace();
-        let ledger = self.ledger_held(scope).await?;
-        let rows = self.side_rows(&ns, TABLE).await?;
-        let visible = self.main_visible_held(&ns, &ledger).await;
-        let state = fold_seen(&rows, &ledger, &visible)?;
-        let branches: BTreeSet<&str> = state
-            .proposals
-            .values()
-            .map(|p| p.branch.as_str())
-            .collect();
-        Ok(branches
-            .into_iter()
-            .map(|b| (b.to_string(), sorted(ledger.heads(b))))
+        let (ledger, governed) = self.governed_held(scope).await?;
+        // Each branch's heads from the commit graph, numbered once per held ledger: not a pass over every row each.
+        ledger.graph();
+        Ok(governed
+            .proposal_branches
+            .iter()
+            .map(|b| (b.clone(), sorted(ledger.heads(b))))
             .collect())
     }
 
@@ -4038,6 +4060,89 @@ fn episode_signature(b: &RecordBatch, i: usize) -> EpisodeSignature {
 /// The governance state main's ledger holds: its events folded in ledger order.
 fn fold(rows: &[RecordBatch], ledger: &Ledger) -> Result<State> {
     fold_seen(rows, ledger, &ledger.main_visible())
+}
+
+/// What the pages that only show governance read of a fold ([`Store::governed_held`]), with what it was folded from:
+/// the governance table's rows (held, so their batches are never another's while this is kept) and which of them
+/// main saw. A fold reads nothing else of the ledger than where those rows' commits fall in it, which never moves
+/// once recorded: the same rows, seen the same, fold the same.
+pub(crate) struct Governed {
+    rows: Arc<Vec<RecordBatch>>,
+    /// The rows of `rows` main saw, by their place in them (batch after batch).
+    seen: Vec<u32>,
+    /// Who owns what.
+    pub(crate) owners: Arc<Vec<Owner>>,
+    /// Each branch a proposal is on, once, sorted.
+    pub(crate) proposal_branches: Vec<String>,
+}
+
+impl Governed {
+    fn of(rows: Arc<Vec<RecordBatch>>, seen: Vec<u32>, state: &State) -> Governed {
+        let branches: BTreeSet<&str> = state
+            .proposals
+            .values()
+            .map(|p| p.branch.as_str())
+            .collect();
+        Governed {
+            rows,
+            seen,
+            owners: Arc::new(state.owners.values().cloned().collect()),
+            proposal_branches: branches.into_iter().map(String::from).collect(),
+        }
+    }
+
+    /// The governance rows it was folded from.
+    pub(crate) fn rows(&self) -> &Arc<Vec<RecordBatch>> {
+        &self.rows
+    }
+
+    /// About the bytes it holds besides the governance rows (held by the table cache too).
+    pub(crate) fn approx_bytes(&self) -> usize {
+        self.seen.len() * 4
+            + self.owners.len() * (std::mem::size_of::<Owner>() + 96)
+            + self
+                .proposal_branches
+                .iter()
+                .map(|b| b.len() + 24)
+                .sum::<usize>()
+    }
+
+    /// Whether it says what `other` does (the governance oracle's check of a kept fold).
+    fn same_as(&self, other: &Governed) -> bool {
+        let owners = |g: &Governed| -> Vec<(String, String, String, i64)> {
+            g.owners
+                .iter()
+                .map(|o| {
+                    (
+                        o.entity.clone(),
+                        o.user.clone(),
+                        o.revision.clone(),
+                        o.since,
+                    )
+                })
+                .collect()
+        };
+        owners(self) == owners(other) && self.proposal_branches == other.proposal_branches
+    }
+}
+
+/// The rows of governance `rows` whose commit main sees (`visible`), by their place in them: those a fold reads.
+fn seen_rows(rows: &[RecordBatch], visible: &HashSet<String>) -> Vec<u32> {
+    let mut seen = vec![];
+    let mut at = 0u32;
+    for b in rows {
+        let Some(commit) = text_column(b, "commit_id") else {
+            at += b.num_rows() as u32;
+            continue;
+        };
+        for i in 0..b.num_rows() {
+            if visible.contains(commit.value(i)) {
+                seen.push(at);
+            }
+            at += 1;
+        }
+    }
+    seen
 }
 
 /// [`fold`], given what main sees in `ledger` (`visible`).

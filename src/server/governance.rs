@@ -158,16 +158,21 @@ pub(super) async fn handle(
     Ok(json!({"org": org, "scope": scope.to_string(), "result": result}))
 }
 
-/// Each reader's proposals, by memory state.
+/// Each reader's proposals, by memory state. A Studio page's read, as the count Home shows beside it ([`WAITING`]):
+/// answered however old while memory lost nothing since (a proposal's own branch moving is a loss here: its heads
+/// are pinned), the next worked out in the background ([`crate::kept_answers::Kept::however_old`]). Worked out on
+/// the request once ten minutes had passed, a Review page opened every few hours waited seconds on it each time.
 static PROPOSALS: std::sync::LazyLock<
     crate::kept_answers::Kept<Vec<crate::governance::ProposalSummary>>,
 > = std::sync::LazyLock::new(|| {
-    crate::kept_answers::Kept::new(500).sized("proposals", |l| {
-        l.capacity() * std::mem::size_of::<crate::governance::ProposalSummary>()
-            + l.iter()
-                .map(crate::kept_answers::serialized_bytes)
-                .sum::<usize>()
-    })
+    crate::kept_answers::Kept::new(500)
+        .however_old()
+        .sized("proposals", |l| {
+            l.capacity() * std::mem::size_of::<crate::governance::ProposalSummary>()
+                + l.iter()
+                    .map(crate::kept_answers::serialized_bytes)
+                    .sum::<usize>()
+        })
 });
 
 /// Every proposal `reader` may see, newest activity first ([`Store::list_proposals`]), kept by memory state: each
