@@ -552,10 +552,7 @@ pub(super) async fn status(
     who: &Principal,
     args: &Value,
 ) -> Result<Value> {
-    let panel = args["recent"].is_u64()
-        && args["episode_ids"].as_array().is_none_or(Vec::is_empty)
-        && args["upload_ids"].as_array().is_none_or(Vec::is_empty);
-    let v = match panel {
+    let v = match panel(args).is_some() {
         true => recent_kept(store, session, who, args).await?,
         false => worked(store, session, who, args).await?,
     };
@@ -570,6 +567,26 @@ pub(super) async fn status(
         o.remove("pending");
     }
     Ok(v)
+}
+
+/// The size of the Processing panel `args` asks for (`{recent: n}`, naming no episode or upload), when it asks for it.
+pub(super) fn panel(args: &Value) -> Option<usize> {
+    let n = args["recent"].as_u64()?;
+    (args["episode_ids"].as_array().is_none_or(Vec::is_empty)
+        && args["upload_ids"].as_array().is_none_or(Vec::is_empty))
+    .then(|| (n as usize).clamp(1, MAX_STATUS))
+}
+
+/// The Processing panel of `n` as `who` reads it, worked out ahead ([`super::home_readers`]): kept as their next
+/// poll finds it ([`recent_kept`]).
+pub(super) async fn prime_panel(
+    store: &Store,
+    session: &Session,
+    who: &Principal,
+    n: usize,
+) -> Result<()> {
+    recent_kept(store, session, who, &json!({"recent": n})).await?;
+    Ok(())
 }
 
 /// The Processing panel's answers ([`recent_kept`]), by reader and memory state.
