@@ -1640,3 +1640,90 @@ async fn the_nightly_window_purges_the_profile_versions_naming_what_it_purges() 
         "{body}"
     );
 }
+
+/// The log's listing is carried from one read to the next as the log grows (only the entries an append changed are
+/// picked again): an entry citing an episode deleted since is gone from the next read all the same, by the listing and
+/// by a read of that one entry, and stays gone as the log grows after.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_logged_answer_citing_a_deleted_episode_leaves_the_carried_listing() {
+    let dir = tempfile::tempdir().unwrap();
+    let catalog = platform::local(&format!("file://{}", dir.path().display()))
+        .await
+        .unwrap();
+    let store = Store::new(catalog);
+    let acme = Scope::org("xqpicks").unwrap();
+    store.ensure_scope(&acme).await.unwrap();
+    let carol = memstore::Principal::new("carol@acme.com", &[]);
+    let cited = Episode::new(
+        "note:xqpicks",
+        b"xqpicks the launch slipped a week",
+        &["user:carol@acme.com"],
+    );
+    let fact = Fact::new("project:xqpicks", "launch", "slipped").from_episodes(&[&cited]);
+    let fact_id = fact.fact_id.to_string();
+    store
+        .commit(&acme, "test", std::slice::from_ref(&cited), &[fact])
+        .await
+        .unwrap();
+    let log = |q: &str, cites: Vec<String>| {
+        let (store, acme, carol) = (store.clone(), acme.clone(), carol.clone());
+        let q = q.to_string();
+        async move {
+            memstore::qa_log::log(
+                &store,
+                &acme,
+                &carol,
+                &json!({"question": q, "cited": cites}),
+            )
+            .await
+            .unwrap()
+        }
+    };
+    let ids = |l: &[std::sync::Arc<memstore::qa_log::Logged>]| -> Vec<String> {
+        l.iter().map(|l| l.answer_id.clone()).collect()
+    };
+    let deleted = log("xqpicks when is the launch?", vec![fact_id]).await;
+    let kept = log("xqpicks who owns the launch?", vec![]).await;
+    let listed = memstore::qa_log::list(&store, &acme, None).await.unwrap();
+    assert!(ids(&listed).contains(&deleted) && ids(&listed).contains(&kept));
+    // A read after an append, carried from the one before.
+    let later = log("xqpicks what changed this week?", vec![]).await;
+    let listed = memstore::qa_log::list(&store, &acme, None).await.unwrap();
+    assert!(
+        [&deleted, &kept, &later]
+            .iter()
+            .all(|i| ids(&listed).contains(i)),
+        "{:?}",
+        ids(&listed)
+    );
+    let one = memstore::qa_log::list_ids(&store, &acme, &[deleted.as_str()])
+        .await
+        .unwrap();
+    assert_eq!(ids(&one), vec![deleted.clone()]);
+    // Its episode deleted: neither read lists it, nor does one after the log grows again.
+    store
+        .retract_episodes(
+            &acme,
+            "connector",
+            &AclTarget::Episode(cited.episode_id.clone()),
+        )
+        .await
+        .unwrap();
+    let listed = memstore::qa_log::list(&store, &acme, None).await.unwrap();
+    assert!(
+        !ids(&listed).contains(&deleted) && ids(&listed).contains(&kept),
+        "{:?}",
+        ids(&listed)
+    );
+    let one = memstore::qa_log::list_ids(&store, &acme, &[deleted.as_str()])
+        .await
+        .unwrap();
+    assert!(one.is_empty(), "{:?}", ids(&one));
+    let last = log("xqpicks anything else?", vec![]).await;
+    let listed = memstore::qa_log::list(&store, &acme, None).await.unwrap();
+    assert!(
+        !ids(&listed).contains(&deleted) && ids(&listed).contains(&last),
+        "{:?}",
+        ids(&listed)
+    );
+}

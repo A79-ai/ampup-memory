@@ -772,7 +772,7 @@ pub async fn open_named(
         format!("{id}.{hash}")
     };
     let ours = |l: &Logged| l.answer_id == id || l.answer_id == own;
-    let (sessions, read) = read_where(store, scope, ours, ours).await?;
+    let (sessions, read) = read_where(store, scope, Some(&[id, &own]), ours, ours).await?;
     if sessions.iter().any(|l| l.answer_id == id) {
         return Ok((id.to_string(), read));
     }
@@ -2019,7 +2019,19 @@ pub async fn list_where(
     scope: &Scope,
     keep: impl Fn(&Logged) -> bool,
 ) -> Result<Vec<Arc<Logged>>> {
-    let (all, held, pending, _) = log_and_held(store, scope, &keep, &keep).await?;
+    let (all, held, pending, _) = log_and_held(store, scope, None, &keep, &keep).await?;
+    over(store, scope, all, held, pending).await
+}
+
+/// [`list_where`] of sessions `ids` only: the log's entries of those alone are read
+/// ([`crate::qa_log::list_ids`]), not the listing of every session.
+async fn list_ids_where(
+    store: &Store,
+    scope: &Scope,
+    ids: &[&str],
+    keep: impl Fn(&Logged) -> bool,
+) -> Result<Vec<Arc<Logged>>> {
+    let (all, held, pending, _) = log_and_held(store, scope, Some(ids), &keep, &keep).await?;
     over(store, scope, all, held, pending).await
 }
 
@@ -2033,16 +2045,17 @@ pub struct Read {
     settled: u64,
 }
 
-/// [`list_where`], and what it read of the log ([`Read`]). `keep` keeps the log's entries; `held` (kept by `keep`
-/// too) the rows held for the next flush that go over them.
+/// [`list_where`], and what it read of the log ([`Read`]). `keep` keeps the log's entries (of sessions `ids` only,
+/// when given: `keep` keeps no other); `held` (kept by `keep` too) the rows held for the next flush that go over them.
 async fn read_where(
     store: &Store,
     scope: &Scope,
+    ids: Option<&[&str]>,
     keep: impl Fn(&Logged) -> bool,
     held: impl Fn(&Logged) -> bool,
 ) -> Result<(Vec<Arc<Logged>>, Read)> {
     let (all, held, pending, settled) =
-        log_and_held(store, scope, &keep, |l: &Logged| keep(l) && held(l)).await?;
+        log_and_held(store, scope, ids, &keep, |l: &Logged| keep(l) && held(l)).await?;
     let read = Read {
         log: all.clone(),
         settled,
@@ -2050,12 +2063,13 @@ async fn read_where(
     Ok((over(store, scope, all, held, pending).await?, read))
 }
 
-/// The log's entries `keep` keeps and the rows held for the next flush `held` keeps, with the transcripts held, all
-/// read under one [`SETTLING`] read, and [`SETTLED`] then.
+/// The log's entries `keep` keeps (of sessions `ids` only, when given) and the rows held for the next flush `held`
+/// keeps, with the transcripts held, all read under one [`SETTLING`] read, and [`SETTLED`] then.
 #[allow(clippy::type_complexity)]
 async fn log_and_held(
     store: &Store,
     scope: &Scope,
+    ids: Option<&[&str]>,
     keep: impl Fn(&Logged) -> bool,
     held: impl Fn(&Logged) -> bool,
 ) -> Result<(
@@ -2065,26 +2079,34 @@ async fn log_and_held(
     u64,
 )> {
     let settling = SETTLING.read().await;
-    let all = crate::qa_log::list_where(store, scope, None, &keep).await?;
+    let all = match ids {
+        Some(ids) => crate::qa_log::list_ids(store, scope, ids)
+            .await?
+            .into_iter()
+            .filter(|l| keep(l))
+            .collect(),
+        None => crate::qa_log::list_where(store, scope, None, &keep).await?,
+    };
     let settled = SETTLED.load(std::sync::atomic::Ordering::SeqCst);
     let (held, pending) = held_now(store, scope, held);
     drop(settling);
     Ok((all, held, pending, settled))
 }
 
-/// [`list_where`] again, from what `read` took of the log, where no flush has dropped a row from the buffer since
+/// [`list_ids_where`] again, from what `read` took of the log, where no flush has dropped a row from the buffer since
 /// (the held rows read now go over it, as a read of the log now would have them); else the log is read again. `keep`
-/// keeps only sessions `read`'s own keep kept.
+/// keeps only sessions `ids` that `read`'s own keep kept.
 async fn again_where(
     store: &Store,
     scope: &Scope,
     read: Read,
+    ids: &[&str],
     keep: impl Fn(&Logged) -> bool,
 ) -> Result<Vec<Arc<Logged>>> {
     let settling = SETTLING.read().await;
     if SETTLED.load(std::sync::atomic::Ordering::SeqCst) != read.settled {
         drop(settling);
-        return list_where(store, scope, keep).await;
+        return list_ids_where(store, scope, ids, keep).await;
     }
     let all: Vec<Arc<Logged>> = read.log.into_iter().filter(|l| keep(l)).collect();
     let (held, pending) = held_now(store, scope, &keep);
@@ -2134,24 +2156,33 @@ async fn over(
                 .any(|e| !pending.contains(e) && view.is_gone(e))
         })
         .collect();
-    for mut h in held {
-        match all.iter_mut().find(|l| l.answer_id == h.answer_id) {
-            Some(l) if ended_final(l) && !ended_final(&h) => {}
-            Some(l) => {
-                // The PRs another pod's rows added since this one was read stay ([`crate::session_prs::merge`]).
-                if let (Some(s), Some(was)) = (h.session.as_mut(), l.session.as_ref()) {
-                    crate::session_prs::merge(Arc::make_mut(&mut s.prs), was.prs.to_vec());
-                }
-                // So does a review written since ([`crate::qa_log::review`]).
-                if crate::qa_log::reviewed(l) && !crate::qa_log::reviewed(&h) {
-                    h.reward = l.reward;
-                    h.reward_reason = l.reward_reason.clone();
-                }
-                *l = Arc::new(h)
-            }
-            None => all.push(Arc::new(h)),
+    // Each held row over its session's entry, found by id in one walk of the log's (a person's every session, walked
+    // again for each held row, was most of a start's read of their recent sessions).
+    let at: std::collections::HashMap<String, usize> = held
+        .iter()
+        .enumerate()
+        .map(|(i, h)| (h.answer_id.clone(), i))
+        .collect();
+    let mut held: Vec<Option<Logged>> = held.into_iter().map(Some).collect();
+    for l in all.iter_mut() {
+        let Some(mut h) = at.get(&l.answer_id).and_then(|i| held[*i].take()) else {
+            continue;
+        };
+        if ended_final(l) && !ended_final(&h) {
+            continue;
         }
+        // The PRs another pod's rows added since this one was read stay ([`crate::session_prs::merge`]).
+        if let (Some(s), Some(was)) = (h.session.as_mut(), l.session.as_ref()) {
+            crate::session_prs::merge(Arc::make_mut(&mut s.prs), was.prs.to_vec());
+        }
+        // So does a review written since ([`crate::qa_log::review`]).
+        if crate::qa_log::reviewed(l) && !crate::qa_log::reviewed(&h) {
+            h.reward = l.reward;
+            h.reward_reason = l.reward_reason.clone();
+        }
+        *l = Arc::new(h)
     }
+    all.extend(held.into_iter().flatten().map(Arc::new));
     all.sort_by_key(|l| std::cmp::Reverse(l.asked_at));
     Ok(all)
 }
@@ -2181,7 +2212,7 @@ pub async fn open_in_thread(
     };
     // The log's entries of all of them ([`start`] counts them next); the rows held for the next flush only of the
     // thread's, as before: nothing else is listed here.
-    let (all, read) = read_where(store, scope, today, ours).await?;
+    let (all, read) = read_where(store, scope, None, today, ours).await?;
     let open = all
         .into_iter()
         .filter(|l| {
@@ -2212,8 +2243,8 @@ pub async fn find_in(
     let mine =
         |l: &Logged| l.answer_id == id && l.asker == who.user() && l.kind.as_deref() == Some(KIND);
     match read {
-        Some(r) => again_where(store, scope, r, mine).await?,
-        None => list_where(store, scope, mine).await?,
+        Some(r) => again_where(store, scope, r, &[id], mine).await?,
+        None => list_ids_where(store, scope, &[id], mine).await?,
     }
     .into_iter()
     .find(|l| mine(l))

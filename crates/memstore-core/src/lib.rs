@@ -16612,8 +16612,8 @@ async fn install(
                 &mut files,
                 reusable.as_ref().map(|p| &p.files),
             );
-            let rows = files.values().flat_map(|b| b.iter().cloned()).collect();
-            (Arc::new(rows), files, planned)
+            let before = reusable.as_ref().map_or(&[][..], |p| &p.snap.rows[..]);
+            (Arc::new(in_order(&files, before)), files, planned)
         }
     };
     // The generation is read under the entries' lock: an own write's [`Store::invalidate`] bumps it and then marks
@@ -16635,7 +16635,7 @@ async fn install(
             }
         }
         if same {
-            rows = Arc::new(files.values().flat_map(|b| b.iter().cloned()).collect());
+            rows = Arc::new(in_order(&files, &cur.snap.rows));
         }
     }
     // What readers decoded of the batches kept, from the entry held now and the one this load began from.
@@ -16665,6 +16665,37 @@ async fn install(
         },
     );
     Ok(snap)
+}
+
+/// `files`' batches in a lasting order: the files `before` (the rows cached before) holds in the order it has them,
+/// then the others by path. Not the map's order, which a load's new map shuffles: a reader that keeps what it worked
+/// out of the rows by their place (the QA log's pass, [`resident::batch_id`]) finds an append's rows after those it
+/// read, rather than the whole table moved.
+fn in_order(
+    files: &HashMap<String, Arc<Vec<RecordBatch>>>,
+    before: &[RecordBatch],
+) -> Vec<RecordBatch> {
+    let of: HashMap<usize, &str> = files
+        .iter()
+        .flat_map(|(p, bs)| bs.iter().map(move |b| (resident::batch_id(b), p.as_str())))
+        .collect();
+    let mut placed: HashSet<&str> = HashSet::new();
+    let mut order: Vec<&str> = before
+        .iter()
+        .filter_map(|b| of.get(&resident::batch_id(b)).copied())
+        .filter(|p| placed.insert(p))
+        .collect();
+    let mut rest: Vec<&str> = files
+        .keys()
+        .map(String::as_str)
+        .filter(|p| !placed.contains(p))
+        .collect();
+    rest.sort_unstable();
+    order.extend(rest);
+    order
+        .into_iter()
+        .flat_map(|p| files[p].iter().cloned())
+        .collect()
 }
 
 /// A facts table's metadata and its planned data files, from `base` (the scope's last plan) where every snapshot
