@@ -12736,6 +12736,16 @@ impl Store {
                     .join(", ")
             );
         }
+        // A newer version's retirement of its older ones, made from the last state: said however quick, so its cost
+        // can be told apart from the full build it replaced ([`Vis::retired`]).
+        if took < *SLOW_BUILD && steps.iter().any(|(n, _)| *n == "retired") {
+            eprintln!(
+                "visibility of {} {}: versions retired from the last state in {} ms",
+                key.0,
+                key.1,
+                took.as_millis()
+            );
+        }
         // Main's memory lost something: what was kept past new writes from before goes.
         if key.1 == MAIN && prev_removals != Some(vis.removals) {
             query::drop_lasting(&scope_ns, vis.removals);

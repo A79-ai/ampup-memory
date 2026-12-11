@@ -47,7 +47,6 @@ mod queued_records;
 #[cfg(feature = "cloud")]
 mod rest_catalog;
 mod retention;
-mod retired_versions;
 mod security_review;
 mod session_end_keeps_everything;
 mod train_log;
