@@ -143,7 +143,7 @@ jobs:
       # packaged.
       - name: Build
         # --version names the release, which the plugin compares with the latest to keep the client current.
-        # .cargo/release.toml: the dependencies that do no numeric work optimized for size, which makes the server a
+        # tools/packaging/release.toml: the dependencies that do no numeric work optimized for size, which makes the server a
         # fifth smaller than with the release profile alone.
         # The server is the slim build, the release's own ampup-memory (`slim`: no cloud storage backends, ONNX
         # Runtime downloaded on its first local embedding), which fetches the cloud build (the `cloud` job below)
@@ -170,19 +170,19 @@ jobs:
           # (no speed traded, as moving crates to "s" would); the build is slower, its largest crates no longer split
           # across cores: 33 minutes for aarch64 Linux, 37 for x86_64 and 138 for Apple Silicon macOS (its job 2 h 22
           # min of the 3 h it may take). The cloud build, its own job, keeps 16 units.
-          cargo build --release --config .cargo/release.toml --locked "${cross[@]}" --bin ampup-memory "${slim[@]}" \
+          cargo build --release --config tools/packaging/release.toml --locked "${cross[@]}" --bin ampup-memory "${slim[@]}" \
             --config profile.release.codegen-units=1
           if [ "$TARGET" = x86_64-apple-darwin ]; then
-            cargo build --release --config .cargo/release.toml --locked "${cross[@]}" --bin ampup-memory-client
+            cargo build --release --config tools/packaging/release.toml --locked "${cross[@]}" --bin ampup-memory-client
             # Where every other platform's build is, for the steps below.
             cp "$out/ampup-memory" "$out/ampup-memory-client" target/release/
             file target/release/ampup-memory target/release/ampup-memory-client
           elif [ "$RUNNER_OS" = Linux ]; then
             # The client for glibc 2.28 (the `.2.28` suffix is cargo-zigbuild's), where every other build is.
-            cargo zigbuild --release --config .cargo/release.toml --locked --target "$TARGET.2.28" --bin ampup-memory-client
+            cargo zigbuild --release --config tools/packaging/release.toml --locked --target "$TARGET.2.28" --bin ampup-memory-client
             cp "target/$TARGET/release/ampup-memory-client" target/release/
           else
-            cargo build --release --config .cargo/release.toml --locked --bin ampup-memory-client
+            cargo build --release --config tools/packaging/release.toml --locked --bin ampup-memory-client
           fi
           ls -l target/release/ampup-memory target/release/ampup-memory-client
       # Stripped before signing (stripping a signed binary breaks its signature), and both checked as they ship.
@@ -411,7 +411,7 @@ jobs:
             cross=(--target "$TARGET")
             export MACOSX_DEPLOYMENT_TARGET=13.4
           fi
-          cargo build --release --config .cargo/release.toml --locked "${cross[@]}" --bin ampup-memory --bin ampup-memory-client
+          cargo build --release --config tools/packaging/release.toml --locked "${cross[@]}" --bin ampup-memory --bin ampup-memory-client
           if [ ${#cross[@]} -gt 0 ]; then
             cp "target/$TARGET/release/ampup-memory" "target/$TARGET/release/ampup-memory-client" target/release/
           fi

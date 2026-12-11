@@ -1,3 +1,5 @@
+# gitleaks' allowlist for this repo. Nothing runs gitleaks in CI; when you run it, from the repo root, point it here:
+#   gitleaks git --gitleaks-ignore-path tools/dev/.gitleaksignore
 # Known throwaway test key: a 2048-bit RSA key generated for the integration tests only (crates/memstore/tests/it
 # signs test JWTs with it and serves its modulus, crates/memstore/tests/fixtures/idp_key.n, from a local fake JWKS).
 # Nothing trusts it.

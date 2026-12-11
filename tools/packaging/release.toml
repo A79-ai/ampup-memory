@@ -1,7 +1,7 @@
 # How a release is built: what .github/workflows/release.yml adds to the release profile, so the ampup-memory
 # binary fits a PyPI wheel (PyPI takes no file over 100 MiB).
 #
-#   cargo build --release --config .cargo/release.toml --bin ampup-memory
+#   cargo build --release --config tools/packaging/release.toml --bin ampup-memory
 #
 # Not in Cargo.toml's release profile, because staging deploys, the Docker image and Tilt build that profile too, and
 # they don't need the smaller binary.
