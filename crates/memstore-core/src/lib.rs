@@ -1479,6 +1479,16 @@ pub struct Snapshot {
     pub rows: Arc<Vec<RecordBatch>>,
 }
 
+impl Snapshot {
+    /// The sequence number of the table snapshot these rows are (0 for none): a later one is a later snapshot.
+    pub fn sequence_number(&self) -> i64 {
+        self.table
+            .metadata()
+            .current_snapshot()
+            .map_or(0, |s| s.sequence_number())
+    }
+}
+
 #[derive(Clone)]
 struct CacheEntry {
     snap: Snapshot,
@@ -6424,9 +6434,26 @@ impl Store {
     /// when the cache is older than the hard staleness limit. Readers blocked on one table share
     /// one load.
     pub async fn rows(&self, ns: &str, name: &str) -> Result<Snapshot> {
+        self.rows_from(ns, name, None).await
+    }
+
+    /// [`Store::rows`], of the table's snapshot with sequence number `seq` or a later one: rows held of an earlier
+    /// snapshot are not served, and the read waits for the table's next load, as a read past the hard staleness
+    /// limit does. For a read whose answer is kept as of a state that names the table's snapshot (the facts
+    /// table's, as its plan has it: [`Store::facts_mark`]), which the rows held may lag: they are refreshed apart
+    /// from the plan, and only when they are read.
+    pub async fn rows_at_least(&self, ns: &str, name: &str, seq: i64) -> Result<Snapshot> {
+        self.rows_from(ns, name, Some(seq)).await
+    }
+
+    /// [`Store::rows`], of snapshot `at_least` or a later one when given ([`Store::rows_at_least`]).
+    async fn rows_from(&self, ns: &str, name: &str, at_least: Option<i64>) -> Result<Snapshot> {
         let key = format!("{ns}.{name}");
         self.touch(ns);
-        if let Some(snap) = self.cached_rows(ns, name, &key) {
+        let new_enough = |s: &Snapshot| at_least.is_none_or(|seq| s.sequence_number() >= seq);
+        if let Some(snap) = self.cached_rows(ns, name, &key)
+            && new_enough(&snap)
+        {
             return Ok(snap);
         }
         // A read behind own writes takes the rows an own write made stale, as it would those another server's write
@@ -6435,14 +6462,16 @@ impl Store {
             && let Some(e) = self.cache.entries.lock().unwrap().get(&key)
             && e.fetched.is_none()
             && e.loaded.elapsed() < self.hard_staleness
+            && new_enough(&e.snap)
         {
             return Ok(e.snap.clone());
         }
-        // Why this read waits, for its slow line: no rows yet, an own write since they were read, or older than
-        // the hard limit.
+        // Why this read waits, for its slow line: no rows yet, an own write since they were read, older than the
+        // hard limit, or of an earlier snapshot than the one asked for.
         let why = match self.cache.entries.lock().unwrap().get(&key) {
             None => "not cached",
             Some(e) if e.fetched.is_none() => "written here since",
+            Some(e) if !new_enough(&e.snap) => "of an earlier snapshot than asked for",
             Some(_) => "past the hard staleness limit",
         };
         // A loop's read waits for its turn before it takes the load's lock, not holding it.
@@ -6452,7 +6481,9 @@ impl Store {
         let _turn = loading.lock().await;
         let waited = started.elapsed();
         // The reader ahead may have just loaded it.
-        if let Some(snap) = self.cached_rows(ns, name, &key) {
+        if let Some(snap) = self.cached_rows(ns, name, &key)
+            && new_enough(&snap)
+        {
             slow_table_read(&key, why, waited, None);
             return Ok(snap);
         }

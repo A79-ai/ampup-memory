@@ -57,13 +57,30 @@ struct Tally<'a> {
 
 /// Each reader's answer, by memory state ([`crate::kept_answers`]): a page's summary (a console shows it beside
 /// each connected source, and asks again every minute), answered at once on a return visit however long after
-/// while the next is worked out, never past a loss ([`crate::kept_answers::Kept::however_old`]).
-static KEPT: std::sync::LazyLock<crate::kept_answers::Kept<Value>> =
+/// while the next is worked out, never past a loss ([`crate::kept_answers::Kept::however_old`]). Worked out from the
+/// facts table's rows of the snapshot its state names or a later one, and kept only then ([`Tallied::caught_up`]).
+static KEPT: std::sync::LazyLock<crate::kept_answers::Kept<Tallied>> =
     std::sync::LazyLock::new(|| {
         crate::kept_answers::Kept::summary(500)
             .however_old()
-            .sized("learned from", crate::kept_answers::value_bytes)
+            .keeping_only(|t: &Tallied| t.caught_up)
+            .sized("learned from", |t: &Tallied| {
+                crate::kept_answers::value_bytes(&t.answer)
+            })
     });
+
+/// An answer worked out for [`KEPT`].
+struct Tallied {
+    answer: Value,
+    /// Whether the facts table's rows it read are of the snapshot the state it was asked at names
+    /// ([`crate::kept_answers::Mark`]) or a later one. The state names the snapshot of the table's plan, and the rows
+    /// held are refreshed apart from it, only by the reads that read them: rows that lag it hold none of the facts
+    /// written since, though the state may hold their episodes. Kept as the state's, such an answer would be answered
+    /// until main moved on again (the next write, however long after), counting a new source's episodes and none of
+    /// its facts. So the tally waits for rows of that snapshot ([`crate::Store::rows_at_least`]), and an answer that
+    /// still read earlier ones is answered to the asks that waited for it, never kept.
+    caught_up: bool,
+}
 
 /// Answers `{op: "sources", prefixes?, top?, since?}` as `who`: on main as it is now, kept by memory state (it reads
 /// every episode and every fact the caller may read), by the reader (who, and every group they read as) and what
@@ -115,13 +132,18 @@ async fn answer(store: &Store, session: &Session, who: &Principal, req: &Value) 
             let now = store
                 .lagging_visibility(session.scope(), crate::MAIN)
                 .await?;
-            std::ptr::eq(session.vis(), &*now).then(|| crate::kept_answers::At::of(mark, &now))
+            std::ptr::eq(session.vis(), &*now).then(|| {
+                (
+                    mark.facts_sequence(),
+                    crate::kept_answers::At::of(mark, &now),
+                )
+            })
         }
         false => None,
     };
     crate::phases::mark("sources state");
-    let Some(at) = at else {
-        return tally(store, session, who, &ask).await;
+    let Some((named, at)) = at else {
+        return Ok(tally(store, session, who, &ask, None).await?.0);
     };
     let key = format!(
         "{}\n{}\n{}\n{}",
@@ -139,11 +161,17 @@ async fn answer(store: &Store, session: &Session, who: &Principal, req: &Value) 
             &key,
             at,
             true,
-            || async move { tally(&store2, &session2, &who2, &ask).await },
+            || async move {
+                let (answer, read) = tally(&store2, &session2, &who2, &ask, Some(named)).await?;
+                Ok(Tallied {
+                    answer,
+                    caught_up: read >= named,
+                })
+            },
         )
         .await?;
     crate::phases::mark("sources answered");
-    Ok((*answer).clone())
+    Ok(answer.answer.clone())
 }
 
 /// What a `sources` request asks.
@@ -239,14 +267,25 @@ struct Read<'a> {
 /// The answer to `ask`, worked out from every episode and fact `who` reads in `session`: the episodes read in place
 /// from the table's rows as cached, the facts through the sources' index of the facts table ([`index`]), each row the
 /// index can't vouch for checked as every read checks it ([`crate::Reading::allows_row`]), none decoded. With the
-/// [`oracle`] on, checked against every fact row read in place, and against the rows decoded.
-async fn tally(store: &Store, session: &Session, who: &Principal, ask: &Ask) -> Result<Value> {
+/// [`oracle`] on, checked against every fact row read in place, and against the rows decoded. The facts table's rows
+/// of snapshot `at_least` or a later one when given ([`crate::Store::rows_at_least`]); also returns the sequence
+/// number of the snapshot it read them of.
+async fn tally(
+    store: &Store,
+    session: &Session,
+    who: &Principal,
+    ask: &Ask,
+    at_least: Option<i64>,
+) -> Result<(Value, i64)> {
     let started = std::time::Instant::now();
     let ns = session.scope().namespace();
-    let (files, facts) = tokio::try_join!(
-        store.episode_files(session.scope()),
-        store.rows(&ns, crate::FACTS)
-    )?;
+    let facts = async {
+        match at_least {
+            Some(seq) => store.rows_at_least(&ns, crate::FACTS, seq).await,
+            None => store.rows(&ns, crate::FACTS).await,
+        }
+    };
+    let (files, facts) = tokio::try_join!(store.episode_files(session.scope()), facts)?;
     let reading = session.vis().reading(who);
     let loaded = started.elapsed();
     let (held, built) = index::prepared(&ns, &facts.rows, session.vis());
@@ -303,7 +342,7 @@ async fn tally(store: &Store, session: &Session, who: &Principal, ask: &Ask) -> 
             (folded - read).as_millis(),
         );
     }
-    Ok(answer)
+    Ok((answer, facts.sequence_number()))
 }
 
 /// `answer`, checked against the tally of every fact row read in place, as every read reads them ([`facts_in_place`]):
