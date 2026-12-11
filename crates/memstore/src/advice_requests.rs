@@ -99,8 +99,12 @@ pub async fn queued_since(store: &Store, since: i64) -> Result<(BTreeSet<String>
 /// The requests queued in `scope` and not applied yet, oldest first, each with its id.
 pub async fn pending(store: &Store, scope: &Scope) -> Result<Vec<(String, Request)>> {
     // Read fresh: the request was committed by another server, which this one's cached tables may not show yet.
-    store.invalidate(crate::SYSTEM_NS, "ledger");
-    store.invalidate(&scope.namespace(), crate::EPISODES);
+    // Loaded again here, not marked stale, so no other reader waits for the load ([`Store::reload`]).
+    let ns = scope.namespace();
+    tokio::try_join!(
+        store.reload(crate::SYSTEM_NS, "ledger"),
+        store.reload(&ns, crate::EPISODES)
+    )?;
     let session = store.pin(scope, MAIN).await?;
     let mut out = vec![];
     for key in session.engine_documents(PREFIX) {
