@@ -9475,12 +9475,24 @@ async fn handle(
     let pinning = crate::behind_own_writes(home_on_main, pinning);
     // A hook's turn is CPU it may spend: a pin that waits (on a build of main, a table read) gives it back meanwhile.
     let pinning = ratelimit::turn_free_while_pinning(pinning);
+    // An MCP message that reads no memory (`initialize`, `ping`, `tools/list`, a notification) is answered from main's
+    // last state built here, however far behind it is ([`Store::last_built`]): it waits for no table load after a
+    // write here and no build after a retraction, each of which kept a client's connect waiting seconds.
+    let no_memory = match path == "/mcp" && view.is_main() {
+        true => mcp_reads_no_memory(&body),
+        false => None,
+    };
+    let last = no_memory.and_then(|m| {
+        crate::phases::mark(m);
+        store.last_built(&scope)
+    });
     // A session's start from a caller not counted at the cap here: their entries are counted beside the pin, and one
     // at the cap is refused as soon as that count says so, without waiting for the pin (a new server's first count
     // of them, or another server's writes since). The start counts them first thing anyway, so it waits for the
     // count either way, and its own count then reads the log this one loaded.
-    let pinned = match &who {
-        Some(who) if a_start(&path, &body) => {
+    let pinned = match (&who, last) {
+        (_, Some(s)) => Ok(s),
+        (Some(who), None) if a_start(&path, &body) => {
             let counting = crate::qa_log::count_entries(&store, &scope, who.user(), Instant::now());
             let (mut pinning, mut counting) = (Box::pin(pinning), Box::pin(counting));
             let (mut counted, mut pinned) = (false, None);
@@ -9500,7 +9512,7 @@ async fn handle(
             }
             pinned.expect("pinned")
         }
-        _ => pinning.await,
+        (_, None) => pinning.await,
     };
     // The hook's turn, given back while it pinned, taken again before its work goes on: or, none free in time, the
     // answer that the memory is busy, as at first.
@@ -11865,6 +11877,25 @@ const NO_READ_ROW: [&str; 6] = [
     "/mcp log_answer",
     "/mcp get_advice",
 ];
+
+/// The mark of an MCP message that reads no memory, so needn't wait for main's state to be current: `initialize`,
+/// `ping` and `tools/list` (which say what is offered, never memory's words), and a notification (no id: `mcp` runs
+/// nothing for it). None for anything else, a tool call above all.
+fn mcp_reads_no_memory(body: &[u8]) -> Option<&'static str> {
+    let c: Value = serde_json::from_slice(body).ok()?;
+    if !c.is_object() {
+        return None;
+    }
+    if c.get("id").is_none() {
+        return Some("mcp notification");
+    }
+    match c["method"].as_str()? {
+        "initialize" => Some("mcp initialize"),
+        "ping" => Some("mcp ping"),
+        "tools/list" => Some("mcp tools/list"),
+        _ => None,
+    }
+}
 
 /// The MCP tool call a request makes: the path it is recorded under (a tool the server doesn't offer is
 /// `/mcp other`, so the audit never holds a caller's text), and whether it writes.

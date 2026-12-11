@@ -6933,18 +6933,39 @@ impl Store {
             // table here, in the writer's turn. The next read loads it, as before.
             let prev = self.cache.entries.lock().unwrap().get(&key).cloned();
             // Nor a table a rewrite has marked (`refresh_once` refuses the ledger's then): the next read waits it out.
-            if prev
-                .as_ref()
-                .is_none_or(|p| p.schema_id != after.metadata().current_schema_id())
-                || after
+            let skipped = match &prev {
+                None => Some("not cached"),
+                Some(p) if p.schema_id != after.metadata().current_schema_id() => {
+                    Some("its schema changed")
+                }
+                _ if after
                     .metadata()
                     .properties()
-                    .contains_key(offboard::REWRITE_PROP)
-            {
+                    .contains_key(offboard::REWRITE_PROP) =>
+                {
+                    Some("a rewrite marked it")
+                }
+                _ => None,
+            };
+            if let Some(why) = skipped {
+                left_stale(&key, why);
                 return;
             }
-            if let Err(e) = install(&self.cache, key, prev, after.clone(), before + 1).await {
+            if let Err(e) = install(&self.cache, key.clone(), prev, after.clone(), before + 1).await
+            {
                 eprintln!("memstore: caching the rows written to {ns}.{name} failed: {e:#}");
+            }
+            // Fresh unless another own write was noted since this one began: the next read of the table then waits
+            // for its load (a pin's `written here since`).
+            let stale = self
+                .cache
+                .entries
+                .lock()
+                .unwrap()
+                .get(&key)
+                .is_none_or(|e| e.fetched.is_none());
+            if stale {
+                left_stale(&key, "another own write noted since it began");
             }
         };
         tokio::join!(rows, plan);
@@ -10293,6 +10314,22 @@ impl Store {
         })
     }
 
+    /// Main's last state built here, however far behind the tables it is, for a request that reads no memory: an
+    /// MCP `initialize`, `ping` or `tools/list`, which says what is offered (tool names, the schema's predicates,
+    /// whether any skill is compiled), never a fact's, an episode's or a document's words. It waits for no table load
+    /// and no build. None before the first build here: such a request pins as any read does.
+    pub fn last_built(&self, scope: &Scope) -> Option<Session> {
+        let key = (scope.namespace(), MAIN.to_string());
+        let (_, vis) = self.vis.lock().unwrap().get(&key).cloned()?;
+        Some(Session {
+            scope: scope.clone(),
+            branch: MAIN.to_string(),
+            vis,
+            at: None,
+            index: None,
+        })
+    }
+
     /// Whether this process holds a visibility state of `branch` of `scope`, however old: none before its first
     /// build here, or after the state was let go. That build counts a loss ([`losses`]).
     pub fn holds_visibility(&self, scope: &Scope, branch: &str) -> bool {
@@ -11843,6 +11880,11 @@ impl Store {
     ) -> Result<(Arc<Vis>, Arc<Added>)> {
         let ns = scope.namespace();
         let (mut read_at, tables, read_done) = self.vis_tables(&ns).await?;
+        // A pin that waited on a table's load (one written here since, or past the hard limit) says so in its
+        // slow-request line, apart from a build it waited on.
+        if read_done.duration_since(read_at) >= Duration::from_millis(100) {
+            crate::phases::mark("visibility tables loaded");
+        }
         let (
             mut ledger,
             mut episodes,
@@ -11897,6 +11939,18 @@ impl Store {
             true => self.vis.lock().unwrap().get(&key).cloned(),
             false => None,
         };
+        // Said in a slow-request line: this server wrote the scope since its last state, so the read builds first.
+        if let Some((_, l)) = &last
+            && !may_be_behind_own_writes()
+            && self
+                .written
+                .lock()
+                .unwrap()
+                .get(&ns)
+                .is_some_and(|w| *w >= l.built_at)
+        {
+            crate::phases::mark("main built first: written here since its last state");
+        }
         if let Some(every) = vis_refresh_every()
             && let Some((built_from, last)) = last
             && last.built_at.elapsed() < VIS_LAG_LIMIT
@@ -11970,6 +12024,8 @@ impl Store {
                 }
                 Err(why) => {
                     metrics::VIS_LAG_REFUSED.with_label_values(&[why]).inc();
+                    crate::phases::mark("main built first");
+                    crate::phases::mark(why);
                     static SAID: std::sync::LazyLock<Mutex<Instant>> =
                         std::sync::LazyLock::new(|| {
                             Mutex::new(Instant::now() - Duration::from_secs(60))
@@ -11997,6 +12053,11 @@ impl Store {
             Ok(g) => (g, false),
             Err(_) => (held.gate.clone().lock_owned().await, true),
         };
+        crate::phases::mark(if waited {
+            "visibility build waited for"
+        } else {
+            "visibility build began"
+        });
         // A branch other than main's waits for any other such branch's build ([`Store::side_builds`]): held by
         // the build itself, below, so a reader giving up mid-build lets no other start beside it.
         // A pinned state, likewise, waits while [`PINNED_BUILDS`] others are built.
@@ -17101,6 +17162,20 @@ async fn refresh_once(
         return Err(Rewriting.into());
     }
     install(cache, key, prev, table, started_generation).await
+}
+
+/// Says, at most every 10 s, that an own write to `key` left its cached rows stale (`why`), so the next read of it
+/// waits for a load: the cause of a pin's `written here since` table read.
+fn left_stale(key: &str, why: &str) {
+    static SAID: std::sync::LazyLock<Mutex<Option<Instant>>> =
+        std::sync::LazyLock::new(|| Mutex::new(None));
+    let mut said = SAID.lock().unwrap();
+    if said.is_none_or(|t| t.elapsed() >= Duration::from_secs(10)) {
+        *said = Some(Instant::now());
+        eprintln!(
+            "own write to {key} left its cached rows stale ({why}): its next read loads them"
+        );
+    }
 }
 
 /// Caches `table`'s rows under `key`: from `prev`'s files, reading only the files appended since, as fresh when the
