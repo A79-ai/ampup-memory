@@ -1215,10 +1215,15 @@ async fn load_index(base: &str, scope: &Scope) -> Result<OpenIndex> {
         None => (None, None),
     };
     let t0 = std::time::Instant::now();
-    futures::future::join_all(open.iter().chain(&closed).map(warm_keywords)).await;
+    futures::future::join_all(
+        open.iter()
+            .chain(&closed)
+            .map(|ds| async move { tokio::join!(warm_keywords(ds), warm_vectors(ds)) }),
+    )
+    .await;
     if t0.elapsed() > std::time::Duration::from_secs(1) {
         eprintln!(
-            "memstore: keyword index of {} loaded in {} ms before reads use it",
+            "memstore: keyword and vector indexes of {} loaded in {} ms before reads use them",
             scope.namespace(),
             t0.elapsed().as_millis()
         );
@@ -1244,6 +1249,32 @@ async fn load_index(base: &str, scope: &Scope) -> Result<OpenIndex> {
 async fn warm_keywords(ds: &Dataset) {
     let names: Vec<&str> = FTS_FIELDS.iter().map(|(col, _, _)| *col).collect();
     warm_keyword_indexes(ds, &names).await;
+}
+
+/// Load a part's vector index partitions into the index cache before reads use it, as [`warm_keywords`] does its
+/// postings (`AMPUP_MEMORY_INDEX_PREWARM=0` leaves them to the searches). An update or merge replaces a part's
+/// vector segments every few minutes on a busy memory, and the first searches after it read the new segment's
+/// partitions from object storage one probe at a time: a vector list took 2-7 s where the keyword list beside it took
+/// 40-90 ms (staging, Dec 2026). Here they are read in a few large reads while reads still use the index they have;
+/// partitions already held are skipped. Not when the index cache is full: what it would load would evict what
+/// searches hold. Best effort: what doesn't load is loaded by the searches that need it.
+pub(crate) async fn warm_vectors(ds: &Dataset) {
+    if index_knob("PREWARM", 1) == 0 || index_cache_full() {
+        return;
+    }
+    if !ds
+        .load_indices()
+        .await
+        .is_ok_and(|ix| ix.iter().any(|i| i.name == "vec"))
+    {
+        return;
+    }
+    if let Err(e) = ds.prewarm_index("vec").await {
+        eprintln!(
+            "memstore: vector index of {} left to load on use: {e}",
+            ds.uri()
+        );
+    }
 }
 
 /// [`warm_keywords`] for the keyword indexes `names` of `ds` (a passage index has one, `passages_text`).

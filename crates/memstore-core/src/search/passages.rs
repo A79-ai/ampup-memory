@@ -1516,10 +1516,14 @@ async fn recheck(
                     // median and up to 5.7 s for a trimmed prompt on a production deployment's passages, against 25 ms loaded.
                     if let Some(ds) = &ds {
                         let t0 = std::time::Instant::now();
-                        search::warm_keyword_indexes(ds, &["passages_text"]).await;
+                        tokio::join!(
+                            search::warm_keyword_indexes(ds, &["passages_text"]),
+                            search::warm_vectors(ds)
+                        );
                         if t0.elapsed() > std::time::Duration::from_secs(1) {
                             eprintln!(
-                                "memstore: passage keyword index of {scope} loaded in {} ms before reads use it",
+                                "memstore: passage keyword and vector indexes of {scope} loaded in {} ms before reads \
+                                 use them",
                                 t0.elapsed().as_millis()
                             );
                         }
