@@ -248,7 +248,7 @@ RECALL_LEAD = "From the team memory (memstore)"
 
 class Servers:
     """One `memstore serve --workspaces` per distinct serve environment (an arm's `serve.env`), against the
-    catalog the MEMSTORE_* environment names (a local one: the ampup-memory repo's harness/env.sh). Extraction
+    catalog the MEMSTORE_* environment names (a local one: the ampup-memory repo's tools/dev/env.sh). Extraction
     and compiling are off; reads are pinned to a snapshot, which memstore serves read-only."""
 
     def __init__(self, log_dir):

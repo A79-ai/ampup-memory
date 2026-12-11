@@ -44,8 +44,6 @@ of the games, not 79.1%. The transports do not compare, so the published table u
 - `openviking-runs/`, `mem0-runs/`: one arm each on the frozen protocol. A render script pre-ranks the memory each
   game gets into `<out>/advice/<arm>/`, then `run.py valid_unseen` plays the games and `run.py export` writes the rows.
 - `openviking-learned/`, `mem0-runs-claude-p/`: the unpublished `claude -p` variants.
-- `offline/alfworld_artifact.py`: packs a frozen run's output folder (`export`) and rebuilds the result rows and paper
-  tables from it without model calls (`reproduce --check`).
 
 `.manifest.tsv` maps each file to the source it came from and says what changed.
 
@@ -63,7 +61,6 @@ of the games, not 79.1%. The transports do not compare, so the published table u
 | `ALFWORLD_FROZEN_DIR` | arm scripts | the frozen run's final `memstore.jsonl` and `traces.tar.gz` (default `offline/out/results/alfworld/2026-10-31-frozen`) |
 | `ALFWORLD_CHECKED_DIR` | arm scripts | optional run folder whose preflight checked the image; unset skips that check |
 | `ALFWORLD_TRAINING_RUNS` | `openviking-learned/ov_records.py` | `training-runs.jsonl` (default `frozen-ampup/`) |
-| `ALFWORLD_ARTIFACT_ROOT`, `AMPUP_MEMORY_SRC` | `offline/alfworld_artifact.py` | output root and engine checkout |
 | `CLAUDE_CODE_OAUTH_TOKEN` | `claude -p` variants (`evals.claude_shim`) | Claude Code subscription token |
 
 ## Running
@@ -99,9 +96,8 @@ These commands have not been run end to end from this tree.
    image above, extract the `assets.json` archives into `frozen-ampup/data/`, then copy `frozen-ampup/env_worker.py`
    and `data/` into the container with `docker cp`.
 
-3. Run the comparison arms. They score against the frozen run's final rows and traces. Build those with
-   `offline/alfworld_artifact.py export --source <frozen-ampup output>` and then `reproduce`, or point
-   `ALFWORLD_FROZEN_DIR` at a folder that already holds `memstore.jsonl` and `traces.tar.gz`. The usage lines at the
+3. Run the comparison arms. They score against the frozen run's final rows and traces: point
+   `ALFWORLD_FROZEN_DIR` at a folder that holds the run's `memstore.jsonl` and `traces.tar.gz`. The usage lines at the
    top of each arm's `run.py` and render script give the order: start `shared/or_proxy.py`, render the advice, run
    `valid_unseen`, then `export`. Mem0 needs a Mem0 Platform account (`MEM0_API_KEY`). OpenViking needs the
    `openviking` package that `harness/common/evals/builds/openviking.py` drives.
@@ -116,12 +112,8 @@ These commands have not been run end to end from this tree.
   Neither build is public. The public `ampup-memory` binary replaces both, so a rerun tests today's engine, not the
   exact bytes behind 97.8%.
 - **The frozen evidence stays private.** The archives behind the published rows stay private: provider call logs,
-  the frozen memory store, the evaluation manifest with private pins, and the rendered advice files. Without them:
-  - `offline/alfworld_artifact.py reproduce --check` has nothing to check against.
-  - The comparison arms need your own frozen-ampup run, not the published one.
-
-  `export` also lists diagnostic files from the frozen run's folder that this tree does not ship (heating diagnosis,
-  routing regression, calibration). On a fresh run that list needs trimming.
+  the frozen memory store, the evaluation manifest with private pins, and the rendered advice files. Without them, the comparison arms need
+  your own frozen-ampup run, not the published one.
 - **Mem0** runs on the hosted Mem0 Platform, so it needs your own account and its results can drift with the service.
 - **The image.** The original container's base image was recorded only by a local id. `shared/Dockerfile` is the
   2026-11-02 rebuild, pinned by digest. Its image id differs from the published runs' image id, so the arms'

@@ -31,8 +31,8 @@ default, where a newer value replaces the older; or `many`, where values accumul
 - `guidance` lines tell agents how the domain's questions map onto the types; they appear in `query_memory`'s
   description.
 - `metrics` name stored `count` queries an agent can run by name.
-- Five ship built in: `sales`, `engineering`, `corpus`, `software_team` and `personal` (`schemas/`). Any JSON file in
-  the same shape works. `personal` is one person's own memory: `person:me` (the person whose memory it is) and the
+- Five ship built in: `sales`, `engineering`, `corpus`, `software_team` and `personal`
+  (`crates/memstore/schemas/`). Any JSON file in the same shape works. `personal` is one person's own memory: `person:me` (the person whose memory it is) and the
   people they know, with their occupation, employer, home, relation to them, preferences, health, routines, goals,
   opinions, events and what they own, plus the places, organizations, projects and topics in their life, read from
   their AI assistants' chat histories (`chatgpt:`, `claude:`, `gemini:`, the person's own turns only), their notes
@@ -61,7 +61,7 @@ facts differently is breaking: on main it needs a higher `version` and `--breaki
 against the new `values`, so look at what is stored before closing one.
 
 A branch takes any change, a breaking one too; main's rules apply when it is merged. Where any entity in the scope
-has an owner ([ownership](../ownership.md)), a schema change needs all of them, so main refuses it: `--propose`
+has an owner ([ownership](../design/ownership.md)), a schema change needs all of them, so main refuses it: `--propose`
 stages it on a branch (`schema/<name>-v<version>`, or `--branch`) and proposes it, checked first as main would take
 it (`--breaking` and a higher version for a breaking change). An owner approves it in the Studio's Review or with
 `/admin` `review_proposal`, or an org admin does for all of them, and that publishes it to main. Over HTTP an org

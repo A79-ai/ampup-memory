@@ -1,7 +1,7 @@
 //! ONNX Runtime for the local embedder, loaded at run time (the `ort-dynamic` feature, which the release's slim
 //! binary is built with): ONNX Runtime is ~18 MB of a binary that links it, and only someone embedding with the local
 //! model needs it. On the first local embedding it is downloaded from Microsoft's release of the version ort is built
-//! for ([`VERSION`], licenses/onnxruntime/VERSION), refused unless its sha256 is the one pinned here, and kept in
+//! for ([`VERSION`], tools/packaging/licenses/onnxruntime/VERSION), refused unless its sha256 is the one pinned here, and kept in
 //! `~/.ampup-memory/onnxruntime/<version>/`; every later start loads it from there with no network. Until it loads
 //! (no network yet, or `HF_HUB_OFFLINE` set), searches rank by keyword alone, as they do while the model itself
 //! isn't fetched (`super::embed`).
@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 
-/// The ONNX Runtime release ort 2.0.0-rc.13 is built for (licenses/onnxruntime/VERSION, which
+/// The ONNX Runtime release ort 2.0.0-rc.13 is built for (tools/packaging/licenses/onnxruntime/VERSION, which
 /// .github/scripts/third-party-notices.sh checks against what ort downloads for a static build).
 pub const VERSION: &str = "1.28.0";
 

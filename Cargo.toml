@@ -1,9 +1,18 @@
 [workspace]
-members = ["crates/memstore-core", "crates/memstore-client", "crates/memstore-front", "crates/ampup-memory-launcher"]
+# The server (crates/memstore, the `ampup-memory` binary) and the crates it is built from.
+members = [
+    "crates/memstore",
+    "crates/memstore-core",
+    "crates/memstore-client",
+    "crates/memstore-front",
+    "crates/ampup-memory-launcher",
+]
 # Third-party crates patched in (crates/vendor/*/README.md says why): built as dependencies, not linted or tested here.
 exclude = ["crates/vendor"]
 # `cargo test`, `cargo clippy` and `cargo build` cover every crate.
-default-members = [".", "crates/memstore-core", "crates/memstore-client", "crates/memstore-front"]
+default-members = ["crates/memstore", "crates/memstore-core", "crates/memstore-client", "crates/memstore-front"]
+# What the root package's edition 2024 chose before the root was a virtual workspace (which has no edition).
+resolver = "3"
 
 # Shared by every crate (`license.workspace = true` and so on).
 [workspace.package]
@@ -33,8 +42,8 @@ iceberg-catalog-rest = "0.10.1"
 # The AWS catalog (AMPUP_MEMORY_PLATFORM=aws): Glue, only with memstore-core's `cloud` feature. Its update_table is
 # a compare-and-set on Glue's table VersionId, which the ledger's commits rely on.
 iceberg-catalog-glue = "0.10.1"
-# Bedrock and ECR requests signed with the role AWS's default chain finds (src/aws.rs), with the cloud feature: the
-# aws-config and SigV4 signer Lance and the Glue catalog already build.
+# Bedrock and ECR requests signed with the role AWS's default chain finds (crates/memstore/src/aws.rs), with the
+# cloud feature: the aws-config and SigV4 signer Lance and the Glue catalog already build.
 aws-config = "1.8"
 aws-credential-types = "1"
 aws-sigv4 = "1"
@@ -43,8 +52,8 @@ parquet = { version = "58", default-features = false, features = ["zstd"] }
 # Cloud storage (gcs, azdls, s3) only with memstore-core's `cloud` feature: a local file warehouse needs fs alone.
 iceberg-storage-opendal = { version = "0.10.1", default-features = false, features = ["opendal-fs", "opendal-memory"] }
 # The embedding cache's object store (crates/memstore-core/src/search/embed_cache.rs) and the model-call cache's
-# (src/extract/cache.rs), and the writer lease's (src/server/writer.rs, which takes azdls for abfss:// catalogs):
-# the opendal iceberg-storage-opendal already builds.
+# (crates/memstore/src/extract/cache.rs), and the writer lease's (crates/memstore/src/server/writer.rs, which takes
+# azdls for abfss:// catalogs): the opendal iceberg-storage-opendal already builds.
 # The cloud services (gcs, s3, azdls) only with memstore-core's `cloud` feature.
 opendal = { version = "0.57", features = ["services-fs"] }
 # Only the object stores memstore keeps indexes in (a local path, and gs://, s3://, abfss:// with memstore-core's
@@ -65,7 +74,7 @@ hyper-util = { version = "0.1.21", features = ["tokio", "client-legacy", "http1"
 # from ACME or its own local CA, and the LAN addresses that CA's leaf names.
 axum = { version = "0.8", default-features = false, features = ["http1", "http2", "tokio", "json", "query"] }
 hex = "0.4.3"
-# OTLP/HTTP protobuf traces (src/otel.rs): the prost lance already builds, its messages declared there.
+# OTLP/HTTP protobuf traces (crates/memstore/src/otel.rs): the prost lance already builds, its messages declared there.
 prost = "0.14.4"
 http = "1.5.0"
 humantime = "2.4.0"
@@ -94,7 +103,7 @@ serde = { version = "1.0.229", features = ["derive", "rc"] }
 serde_json = "1.0.151"
 sha2 = "0.11.0"
 tokio = { version = "1.53.2", features = ["full"] }
-# Registers memstore's own Iceberg storage (src/platform.rs); the version iceberg already builds.
+# Registers memstore's own Iceberg storage (crates/memstore-core/src/platform.rs); the version iceberg already builds.
 typetag = "0.2.23"
 uuid = { version = "1.27.0", features = ["v4"] }
 # How ONNX Runtime is linked is memstore-core's `ort-static` or `ort-dynamic` feature.
@@ -113,12 +122,12 @@ rand = "0.8"
 parking_lot = "0.12"
 # The index cache every index dataset shares (crates/memstore-core/src/search/cache.rs): the version Lance already builds.
 quick_cache = "0.6"
-# statvfs, for the disk_usage alert (src/alerts.rs).
+# statvfs, for the disk_usage alert (crates/memstore/src/alerts.rs).
 libc = "0.2"
 tikv-jemalloc-ctl = { version = "0.6", features = ["stats"] }
-# profiling: compiled in, sampling only when _RJEM_MALLOC_CONF=prof:true (src/heap_profile.rs).
+# profiling: compiled in, sampling only when _RJEM_MALLOC_CONF=prof:true (crates/memstore/src/heap_profile.rs).
 tikv-jemallocator = { version = "0.6", features = ["profiling"] }
-# Names the heap profile's allocation sites (src/heap_profile.rs): the version sentry already builds.
+# Names the heap profile's allocation sites (crates/memstore/src/heap_profile.rs): the version sentry already builds.
 backtrace = "0.3.76"
 prometheus = { version = "0.14", default-features = false }
 schemars = { version = "1", features = ["chrono04"] }
@@ -127,129 +136,12 @@ ed25519-dalek = { version = "2.2", features = ["rand_core"] }
 p256 = { version = "0.13", features = ["jwk", "pem"] }
 rsa = { version = "0.10", features = ["encoding"] }
 tempfile = "3.27.0"
-# Text out of the PDFs and Word files added in Studio (src/doc_text.rs).
+# Text out of the PDFs and Word files added in Studio (crates/memstore/src/doc_text.rs).
 pdf-extract = "0.12"
 zip = { version = "9", default-features = false, features = ["deflate"] }
 quick-xml = "0.42"
-# A web page added in Studio, as Markdown (src/doc_text.rs).
+# A web page added in Studio, as Markdown (crates/memstore/src/doc_text.rs).
 htmd = "0.6"
-
-[package]
-name = "memstore"
-version = "0.1.0"
-edition = "2024"
-description = "AmpUp Memory: a memory store and server for AI agents and the teams that run them"
-license.workspace = true
-repository.workspace = true
-homepage.workspace = true
-# Released as binaries (GitHub Releases), not to crates.io: the crates depend on each other by path alone.
-publish = false
-
-# No doctests (the doc code blocks are text and json), and the binary has no unit tests of its own: without
-# these `cargo test` would run rustdoc over the crate and link an empty test binary as big as the server.
-[lib]
-doctest = false
-
-[[bin]]
-name = "ampup-memory"
-path = "src/main.rs"
-test = false
-
-[features]
-# The default is the whole program: what the Docker image, staging, Tilt, `cargo run` and `cargo test` build, and
-# the release's `ampup-memory-cloud-<target>` archive. The release's own binary (the archive install.sh installs, and
-# the PyPI wheel) is the slim build, `--no-default-features --features slim`: the same program without the cloud
-# storage backends, which fetches the cloud build and runs it when a command needs them (src/cloud_build.rs), and
-# with ONNX Runtime loaded at run time (crates/memstore-core/src/search/ort_lib.rs).
-default = ["personal", "cloud", "ort-static"]
-slim = ["personal", "ort-dynamic"]
-# Catalogs and indexes in cloud storage (memstore-core's `cloud`).
-cloud = ["memstore-core/cloud", "dep:aws-config", "dep:aws-credential-types", "dep:aws-sigv4"]
-# ONNX Runtime linked in, or loaded at run time (memstore-core's features of those names): exactly one.
-ort-static = ["memstore-core/ort-static"]
-ort-dynamic = ["memstore-core/ort-dynamic"]
-# `ampup-memory personal`: personal mode's setup, status, doctor, backups and restore (crates/memstore-front).
-personal = ["memstore-front/personal"]
-# `memstore cloud` and `memstore init`, the CLI of the hosted control plane (src/cloud, src/onboard.rs). A build
-# without them is the self-hosted engine; a checkout without those files builds only without them.
-control-plane = []
-# Dev builds: link the dependencies from one dylib (crates/memstore-deps). Release builds stay static.
-dylib = ["dep:memstore-deps"]
-
-[dependencies]
-memstore-core = { path = "crates/memstore-core" }
-memstore-client = { path = "crates/memstore-client" }
-memstore-front = { path = "crates/memstore-front" }
-memstore-deps = { path = "crates/memstore-deps", optional = true }
-aes-gcm.workspace = true
-base64.workspace = true
-anyhow.workspace = true
-arrow-arith.workspace = true
-arrow-array.workspace = true
-arrow-schema.workspace = true
-arrow-select.workspace = true
-async-trait.workspace = true
-bytes.workspace = true
-chrono.workspace = true
-chrono-tz.workspace = true
-clap.workspace = true
-csv.workspace = true
-futures.workspace = true
-iceberg.workspace = true
-iceberg-catalog-rest.workspace = true
-aws-config = { workspace = true, optional = true }
-aws-credential-types = { workspace = true, optional = true }
-aws-sigv4 = { workspace = true, optional = true }
-iceberg-storage-opendal.workspace = true
-opendal.workspace = true
-lance.workspace = true
-lance-index.workspace = true
-lance-tokenizer.workspace = true
-toml_edit.workspace = true
-shlex.workspace = true
-http-body-util.workspace = true
-hyper.workspace = true
-hyper-util.workspace = true
-reqwest.workspace = true
-sentry.workspace = true
-sentry-anyhow.workspace = true
-url.workspace = true
-serde.workspace = true
-serde_json.workspace = true
-sha2.workspace = true
-tokio.workspace = true
-typetag.workspace = true
-uuid.workspace = true
-fastembed.workspace = true
-lance-linalg.workspace = true
-lance-core.workspace = true
-roaring.workspace = true
-jsonwebtoken.workspace = true
-rand.workspace = true
-parking_lot.workspace = true
-libc.workspace = true
-tikv-jemalloc-ctl.workspace = true
-tikv-jemallocator.workspace = true
-backtrace.workspace = true
-prometheus.workspace = true
-schemars.workspace = true
-ed25519-dalek.workspace = true
-p256.workspace = true
-pdf-extract.workspace = true
-zip.workspace = true
-quick-xml.workspace = true
-htmd.workspace = true
-# The cloud build a slim one fetches when a command needs cloud storage (src/cloud_build.rs): a gzipped tar.
-tar.workspace = true
-flate2.workspace = true
-prost.workspace = true
-
-[dev-dependencies]
-# Leak and deletion tests read the data files' rows (tests/it/main.rs `stored_bytes`).
-parquet.workspace = true
-rand.workspace = true
-rsa.workspace = true
-tempfile.workspace = true
 
 [profile.dev]
 debug = false

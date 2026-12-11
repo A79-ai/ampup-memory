@@ -33,10 +33,10 @@ You need:
 - `protoc` (the Protocol Buffers compiler) on your `PATH`, as the CI builds install it
   (`brew install protobuf`, `apt install protobuf-compiler`).
 - macOS (Apple Silicon or Intel) or Linux on arm64 or x86_64. The ONNX Runtime behind local embeddings is
-  downloaded prebuilt during the build; there is none for Intel macOS, where CONTRIBUTING.md builds it first.
+  downloaded prebuilt during the build; there is none for Intel macOS, where .github/CONTRIBUTING.md builds it first.
 
 ```bash
-cargo install --locked --path .                                    # ampup-memory: server and CLI
+cargo install --locked --path crates/memstore                      # ampup-memory: server and CLI
 cargo install --locked --path crates/memstore-client --root ~/.local   # ampup-memory-client: hooks and MCP bridge
 ```
 

@@ -26,4 +26,4 @@ body:
     attributes:
       label: Contributing
       options:
-        - label: I'd like to build this myself (CONTRIBUTING.md has how)
+        - label: I'd like to build this myself (.github/CONTRIBUTING.md has how)

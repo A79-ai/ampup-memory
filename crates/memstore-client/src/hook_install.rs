@@ -1154,7 +1154,8 @@ fn json_config(dir: &Path, name: &str) -> PathBuf {
 /// The plugin file an agent that takes plugins loads: what `hooks install` writes into its plugin directory.
 const PLUGIN_FILE: &str = "ampup-memory.ts";
 
-/// The plugins this build carries (`plugins/integrations/`), embedded when it was built: None where it had none.
+/// The plugins this build carries (`clients/plugins/integrations/`), embedded when it was built: None where it had
+/// none.
 mod plugins {
     include!(concat!(env!("OUT_DIR"), "/plugins.rs"));
 }

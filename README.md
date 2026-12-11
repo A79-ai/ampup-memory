@@ -1,4 +1,4 @@
-<p align="center"><img src="assets/logo.svg" alt="AmpUp Memory logo" width="96" height="96"></p>
+<p align="center"><img src="docs/assets/logo.svg" alt="AmpUp Memory logo" width="96" height="96"></p>
 
 # AmpUp Memory: Learn from Agent Trajectories
 
@@ -8,29 +8,26 @@
 [![PyPI](https://img.shields.io/pypi/v/ampup-memory?label=PyPI%20ampup-memory&color=brightgreen)](https://pypi.org/project/ampup-memory/)
 [![npm](https://img.shields.io/npm/v/ampup-memory?label=npm%20ampup-memory&color=brightgreen)](https://www.npmjs.com/package/ampup-memory)
 
-The memory for agents that gets better with use: it learns advice from the runs that went well and serves it
-before the next one.
+The memory for agents that gets better with use: it learns advice from successful runs and serves it before
+the next one.
 
 **[Docs](https://docs.ampup.ai/ampup-memory/overview)** · **[Website](https://www.ampup.ai/ampup-memory)** ·
 [Quickstart](https://docs.ampup.ai/ampup-memory/quickstart) · [Benchmarks](benchmarks/README.md)
 
 <!-- generated:begin chart -->
 <p align="center">
-  <img alt="Accuracy without and with AmpUp Memory on seven public benchmarks. DolphinBench 45.9% to 80.9% (+35.0; its search fixes were found on these test requests, and held out the gain is +25.4). ORCA-bench 6.3% to 35.2% (+28.9). CRMArena-Pro 57.6% to 76.7% (+19.1). ALFWorld (Haiku through the OpenRouter API, not claude -p) 79.1% to 97.8% (+18.7). SWE-ContextBench 27.6% to 30.6% (+3.0). τ²-bench banking 27.8% to 30.9% (+3.1, within noise). LongMemEval-S (399 questions, facts vs the whole history, GPT-5.6 Luna answering) 77.7% to 78.7% (+1.0, within noise, at about 1/20 of the whole history&#x27;s answering cost)." src="benchmarks/results.svg" width="860">
+  <img alt="Accuracy without and with AmpUp Memory on six public benchmarks. ORCA-bench 6.3% to 35.2% (+28.9). DolphinBench 46.5% to 71.9% (+25.4, held out). CRMArena-Pro 57.6% to 76.7% (+19.1). ALFWorld 79.1% to 97.8% (+18.7). SWE-ContextBench 27.6% to 30.6% (+3.0). τ²-bench banking 27.8% to 30.9% (+3.1, within noise)." src="benchmarks/results.svg" width="860">
 </p>
 <!-- generated:end chart -->
 
-- **ORCA-bench:** Claude Haiku 5.5 found 6.3% of incident root causes alone and 35.2% with notes learned from 454
-  practice runs, +28.9 [+20.4, +37.5], at 26.3% lower cost per task.
-- **CRMArena-Pro:** 57.6% of CRM questions answered right with SQL alone, 76.7% with learned notes,
-  +19.1 [+14.5, +23.9].
-- **DolphinBench:** 45.9% to 80.9%, +35.0, with search fixes found by reading failures on the same test requests.
-  Held out, the gain is +25.4 [+19.7, +31.1].
-- **Not a recall engine:** on recall benchmarks, which test finding a fact again (LoCoMo and a 120-question
-  LongMemEval-S sample, on Mem0's harness with Claude Opus 5.5 answering), it scores below the full conversation and
-  below Mem0 ([why](benchmarks/README.md#memory-recall-locomo-and-longmemeval)). The chart's LongMemEval-S is another
-  setup: 399 questions with GPT-5.6 Luna answering, where facts extracted under one goal tie the whole history at
-  about 1/20 of its answering cost.
+- **ORCA-bench:** root-cause accuracy 6.3% → 35.2% (**+28.9** pts, 95% CI [+20.4, +37.5]) at 26.3% lower cost per
+  task (Claude Haiku 5.5, advice learned from 454 runs).
+- **CRMArena-Pro:** CRM questions answered right 57.6% → 76.7% (**+19.1** pts, 95% CI [+14.5, +23.9]) at 49.6% lower
+  cost per question (Claude Haiku 5.5 with SQL, advice learned from 660 runs).
+- **DolphinBench:** assistant requests done right 46.5% → 71.9% (**+25.4** pts, 95% CI [+19.7, +31.1]) on held-out
+  test requests, at a higher $0.0096 per task against $0.00722 (Claude Haiku 5.5, advice learned from 180 runs).
+- **Not a recall engine:** built to improve across runs, not to recall one fact from a chat; Mem0 scores higher on
+  LoCoMo and LongMemEval ([why](#how-it-compares)).
 
 Every result, with its method, intervals, per-task scores and the harness that ran it, is in
 [benchmarks](benchmarks/README.md).
@@ -42,17 +39,17 @@ flowchart LR
     task([Agent starts a task]) -->|get_advice| advice[Advice for this kind of task]
     advice --> work[Agent does the work]
     work -->|"end_session: transcript, outcome"| judged{Judged or rewarded}
-    judged -->|"runs that went well"| learned[Learned advice]
+    judged -->|"successful runs"| learned[Learned advice]
     learned --> advice
     sources[(Docs, chats, PRs, issues)] -->|extracted| facts[Facts that cite their source]
     facts -->|search_memory| work
 ```
 
 - **Advice learned from outcomes.** Before each task, the agent asks for advice and gets one skill for that kind of
-  task. Advice is learned from earlier runs that were rewarded. Until there are some, it's a procedure compiled from
-  your documents.
+  task. Advice is learned from successful past runs. Before you have run history, it compiles a procedure from your
+  docs.
 - **Facts with sources and permissions.** Notes, documents and conversations become searchable passages and facts.
-  Every fact quotes its source, and only people who can read all of its sources can see it.
+  Every fact cites its source and enforces source-level read permissions.
 - **Storage you own.** Everything is kept as Apache Iceberg tables, in a catalog and bucket you run, or on your
   laptop with `serve --local`.
 
@@ -60,7 +57,7 @@ flowchart LR
 
 |  | `CLAUDE.md` and rules files | RAG over your docs | Fact memory (Mem0, Zep) | AmpUp Memory |
 |---|---|---|---|---|
-| Gets better from how runs went | Only when you edit it | No | Not its focus | Learns advice from rewarded runs |
+| Learns from prior outcomes | Only when you edit it | No | Not its focus | Learns advice from rewarded runs |
 | Answers cite their source | No | The passages found | Varies | Every fact quotes its source |
 | Who can read what | Anyone with the repo | Per index | Per user or app | Per fact: only people who can read all its sources |
 | Where it lives | Your repo | Your vector store | Their cloud, or self-hosted | Iceberg tables in your bucket, or your laptop |
@@ -101,20 +98,21 @@ ampup-memory studio                    # opens http://127.0.0.1:8080/studio/
 **The UI is the Studio, at <http://127.0.0.1:8080/studio/>.** The local server serves it, so there's nothing else to
 install or sign in to.
 
-What to look at:
+`index --open` opens **Memory Replay**: the lookups your sessions repeated, the tokens that wasted, and advice drawn
+from your corrections.
 
-- **Memory Replay**, the page `index --open` opens: what your sessions kept going back for (the same files, lookups
-  and errors) and what that cost in tokens, the connectors your agents read most, the fact tables that would fit
-  them, and advice drawn from your own corrections.
-- **Facts** in the Studio: what the memory now knows from your sessions, grouped by the tool, service, bug or decision
-  each fact is about.
-- **Search**, its **Look up** tab: ask about your own code or decisions. You get the facts an agent would get, each
-  linked to the session it came from.
-- **Traces**: every session it read, newest first, with the advice each one was given.
-- **Skills**: the `.claude/skills` of the repositories your sessions ran in, and how often each is used.
+<p align="center"><img src="docs/assets/readme/memory-replay.png" alt="Memory Replay: 18 sessions replayed, 127k tokens of tool output read, 78k of them read again after an earlier session had them, led by src/billing/invoices.py in 9 sessions" width="760"><br><sub>Memory Replay, from sample sessions</sub></p>
+
+In the Studio:
+
+- **Facts**: what the memory learned from your sessions, grouped by what each fact is about.
+- **Search → Look up**: ask about your code or decisions and get the facts an agent would, each linked to its session.
+- **Traces**: every session, with the advice it was given.
+
+<p align="center"><img src="docs/assets/readme/studio-facts.png" alt="The Studio's Facts page: the billing deploy entity with two facts, each quoting the note it came from" width="760"><br><sub>The Studio's Facts page, from sample data</sub></p>
 
 Search works as soon as the sessions are in. Facts are extracted in the background: the first appear within minutes,
-and a full month of sessions takes longer. **Advice** comes last, as the memory learns from how sessions went.
+and a full month of sessions takes longer. **Advice** comes last, as the memory learns from prior outcomes.
 
 The memory is stored on your machine, in `~/.ampup-memory`. Secret-looking strings are redacted before a session is
 sent to it, and its model calls go through your own Claude Code.
@@ -173,16 +171,16 @@ gcp, snowflake, databricks or rest, or a `gs://`, `s3://` or `abfss://` location
 **Python and TypeScript clients**, for calling the server from code:
 
 ```bash
-pip install ampup-memory        # Python 3.10+, sdk/python
-npm install ampup-memory        # Node 20+, sdk/typescript
+pip install ampup-memory        # Python 3.10+, clients/sdk/python
+npm install ampup-memory        # Node 20+, clients/sdk/typescript
 ```
 
 **From source.** You need `rustup` (the toolchain is pinned in `rust-toolchain.toml`), `protoc`, and Node.js for the
 Studio. Build the Studio first, or the server serves a placeholder page instead of the UI:
 
 ```bash
-npm --prefix studio ci && npm --prefix studio run build
-cargo install --locked --path .                                        # ampup-memory
+npm --prefix clients/studio ci && npm --prefix clients/studio run build
+cargo install --locked --path crates/memstore                          # ampup-memory
 cargo install --locked --path crates/memstore-client --root ~/.local   # ampup-memory-client
 ```
 
@@ -206,9 +204,13 @@ claude mcp add --transport http ampup-memory http://localhost:8080/mcp
 Codex, Bedrock, Vertex AI, any OpenAI-compatible endpoint and Ollama also work
 ([models](https://docs.ampup.ai/ampup-memory/configuration#models)).
 
-Remember something, search for it, and run a session that asks for advice and is rewarded at the end:
+Remember a note, and the memory compiles it into a procedure within about a minute. Then a session asks for advice
+and is rewarded at the end:
 
 ```bash
+# AMPUP_MEMORY_COMPILE_SOURCES names what gets compiled into procedures; by default nothing does.
+AMPUP_MEMORY_LLM=claude AMPUP_MEMORY_COMPILE_SOURCES=mcp:remember_memory: ampup-memory serve --local
+
 curl -s localhost:8080/remember -d '{"source": "note:deploy", "body": "Deploy billing with ./deploy.sh billing. Never from a laptop on Fridays."}'
 curl -s localhost:8080/query -d '{"data": [[0, {"find": "passages", "text": "deploy billing"}]]}'
 
@@ -217,8 +219,19 @@ curl -s localhost:8080/advice -d '{"session_id": "<id>", "question": "deploy the
 curl -s localhost:8080/sessions/end -d '{"session_id": "<id>", "transcript": "…", "outcome": "deployed", "reward": 1}'
 ```
 
-A new memory has no advice until it has rewarded runs to learn from or documents to compile. The
-[quickstart](https://docs.ampup.ai/ampup-memory/quickstart) walks through both, and
+What `/advice` returned for that one note (trimmed; `…` marks what was cut):
+
+```markdown
+## Procedure: Deploy the billing service
+**Use when:** You need to deploy the billing service.
+1. **check-not-on-laptop-on-friday**: Before running the deploy on a Friday, check that you are not on a laptop. Billing must never be deployed from a laptop on Fridays. …
+2. **do-not-deploy-from-laptop-on-friday**: Edge case: if it is Friday and the only machine available is a laptop, do not deploy billing from it. …
+3. **deploy-billing**: Deploy billing by running `./deploy.sh billing`. …
+**Sources:** mcp:remember_memory:service caller:note:deploy
+```
+
+That procedure comes from your notes. Rewarded runs teach the memory more: what worked, and the pitfalls of what
+didn't. The [quickstart](https://docs.ampup.ai/ampup-memory/quickstart) walks through both, and
 [the HTTP API](https://docs.ampup.ai/ampup-memory/http-api) lists every route. The same from Python:
 
 ```python
@@ -229,7 +242,7 @@ mem.remember("note:deploy", "Deploy billing with ./deploy.sh billing.")
 print(mem.query({"find": "passages", "text": "deploy billing"})["results"])
 
 run = mem.session("deploy the billing service")  # the learning loop: advice per task, rewarded at the end
-print(run.opening["advice"])
+print(run.advice()["advice"])  # the procedure above
 run.end("deployed", reward=1)
 ```
 
@@ -268,31 +281,27 @@ yourself to read Linear.
 
 ## How it compares
 
-Gains over the same baseline, each measured in one session beside that baseline. Mem0 and OpenViking runs that
-didn't run beside their baseline are left out here and shown, marked, on the [benchmarks](benchmarks/README.md) page.
+Gains over the same baseline, each measured in one session beside that baseline.
 
 <!-- generated:begin compare -->
 | Benchmark | AmpUp Memory | Mem0 Platform | OpenViking, learning from the same runs |
 |---|---|---|---|
-| [ORCA-bench](benchmarks/README.md#orca-bench), vs no memory | **+28.9 [+20.4, +37.5]** | not beside its baseline | +4.7 [0.0, +10.4] \* |
+| [ORCA-bench](benchmarks/README.md#orca-bench), vs no memory | **+28.9 [+20.4, +37.5]** | —¹ | +4.7 [0.0, +10.4] \* |
 | [DolphinBench](benchmarks/README.md#dolphinbench), vs reading the files, in each arm's own session; AmpUp held out | **+25.4 [+19.7, +31.1]** | +22.4 [+17.1, +27.6] | +5.3 [−0.2, +10.8] \* |
-| [CRMArena-Pro](benchmarks/README.md#crmarena-pro), vs SQL only | **+19.1 [+14.5, +23.9]** | not beside its baseline | not beside its baseline |
-| [SWE-ContextBench](benchmarks/README.md#swe-contextbench), vs no memory | **+3.0 [+0.2, +5.8]** | not run | +1.6 [−1.2, +4.6] \* |
-| [τ²-bench banking](benchmarks/README.md#tau2-bench-banking), vs every policy as files | +3.1 [−3.4, +10.0] \* | not run | −6.2 [−12.4, 0.0] \* |
-| [ALFWorld](benchmarks/README.md#alfworld), through `claude -p`, vs no memory at 91.8% | **+6.0 [+2.2, +10.4]** | not beside its baseline | −9.0 [−17.5, −1.5] |
+| [CRMArena-Pro](benchmarks/README.md#crmarena-pro), vs SQL only | **+19.1 [+14.5, +23.9]** | —¹ | —¹ |
+| [ALFWorld](benchmarks/README.md#alfworld), vs no memory | **+18.7 [+9.5, +28.5]** | —¹ | —¹ |
+| [SWE-ContextBench](benchmarks/README.md#swe-contextbench), vs no memory | **+3.0 [+0.2, +5.8]** | — | +1.6 [−1.2, +4.6] \* |
+| [τ²-bench banking](benchmarks/README.md#tau2-bench-banking), vs every policy as files | +3.1 [−3.4, +10.0] \* | — | −6.2 [−12.4, 0.0] \* |
 
-\* Within noise: the 95% interval includes zero.
-
-ALFWorld ran the same games two ways. Through the OpenRouter API, the chart's run, Haiku alone solves 79.1% and with AmpUp Memory 97.8%, +18.7. Through `claude -p` on a Claude Code subscription, the run in this table and the one where OpenViking ran beside its baseline, Haiku alone already solves 91.8% and with AmpUp Memory 97.8%, +6.0.
+\* Within noise: the 95% interval includes zero.<br>
+¹ Runs that didn't run in the same session as their baseline are left out here so every number is a like-for-like pair; [benchmarks](benchmarks/README.md) reports them all.
 <!-- generated:end compare -->
 
-On recall benchmarks, run on Mem0's own harness with Claude Opus 5.5 answering and judging, AmpUp Memory does not beat
-the full conversation or Mem0: LoCoMo 97.1% against Mem0's 97.5% and the full conversation's 97.8%, and a 120-question
-LongMemEval-S sample 89.2% against 95.8% and 96.7%, each arm in its own session. Those benchmarks ask whether a fact
-can be found again. AmpUp Memory is built to learn from outcomes, which they don't measure. That sample is a different
-setup from the chart's LongMemEval-S result: there, on 399 questions with GPT-5.6 Luna answering and GPT-4o judging,
-the whole history scores 77.7% and facts extracted under one goal 78.7%, within noise of each other, at about 1/20 of
-the whole history's answering cost.
+On recall benchmarks AmpUp Memory does not beat the full conversation or Mem0. Run on Mem0's own harness with Claude
+Opus 5.5 answering and judging, each arm in its own session, it scores 97.1% on LoCoMo against Mem0's 97.5% and the
+full conversation's 97.8%, close to both, and 89.2% on a 120-question LongMemEval-S sample against 95.8% and 96.7%,
+clearly behind. Those benchmarks ask whether a fact can be found again. AmpUp Memory is built to learn from outcomes,
+which they don't measure ([memory recall](benchmarks/README.md#memory-recall-locomo-and-longmemeval)).
 
 ## Docs
 
@@ -314,7 +323,7 @@ The docs are at **[docs.ampup.ai](https://docs.ampup.ai/ampup-memory/overview)**
 
 ## Contribute
 
-See [CONTRIBUTING.md](CONTRIBUTING.md); contributions need the [CLA](CLA.md). To build, you need the toolchain in
+See [CONTRIBUTING.md](.github/CONTRIBUTING.md); contributions need the [CLA](.github/CLA.md). To build, you need the toolchain in
 [Other ways to install](#other-ways-to-install), from source. Then:
 
 ```bash

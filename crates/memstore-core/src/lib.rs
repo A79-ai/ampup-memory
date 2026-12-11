@@ -2019,7 +2019,21 @@ pub struct View {
 /// A view as something worked out from it read it ([`View::id`]): its state, held without keeping it alive, and what
 /// was added since the state was built.
 #[derive(Clone)]
-pub struct ViewId(std::sync::Weak<Vis>, Arc<Added>);
+pub struct ViewId(std::sync::Weak<Vis>, Arc<Added>, Lineage);
+
+/// What a state's reads rested on that [`Vis::removals`] doesn't vouch for, held without keeping it alive: a newer
+/// version superseding an episode, a fact retracted with it, or an episode retracted that only what was added since
+/// the state was built held, is no loss to the branch, yet what cited them is read no more. Each part is shared by the states made since while it stays the same ([`Vis::with_parts_of`] and
+/// a state extended from the last share it), so the same allocation still held by a newer state is the proof nothing
+/// in it changed.
+#[derive(Clone)]
+struct Lineage {
+    build: u64,
+    removals: u64,
+    retracted: std::sync::Weak<shared::Counted<HashSet<String>>>,
+    superseded: std::sync::Weak<shared::Counted<HashMap<String, String>>>,
+    retracted_facts: std::sync::Weak<shared::Counted<HashSet<FactId>>>,
+}
 
 impl ViewId {
     /// Whether `view` is the view this was taken from: the same state and the same additions read since. Never for a
@@ -2045,12 +2059,76 @@ impl ViewId {
     fn same_state(&self, view: &View) -> bool {
         self.0.upgrade().is_some_and(|v| Arc::ptr_eq(&v, &view.vis))
     }
+
+    /// Whether `view` is of the state this view was (whatever was added since to either).
+    pub fn same_state_as(&self, view: &View) -> bool {
+        self.same_state(view)
+    }
+
+    /// Whether `view` reads every row this view read just as it did, and perhaps more: [`ViewId::grown_into`], or a
+    /// newer state of the branch that only added to this one's. What was worked out of this view row by row (which
+    /// rows a commit, an episode or a fact lets be read: the QA log's pass) then holds for `view`, but for the rows
+    /// this view couldn't read, which are looked at again. Never where anything this view read went:
+    /// - a state made after this one ([`Vis::build`]): a reader holding an earlier view is not given what a later one
+    ///   read;
+    /// - [`Vis::removals`] the same: no episode or fact the state held deleted, released, aged out or forgotten, no
+    ///   ACL narrowed, no commit withdrawn, the retention and schema the same, since;
+    /// - what that leaves out ([`Vis::lost_since`]): no episode retracted, no newer version superseding one, no fact
+    ///   retracted, nor any brought back (the same parts, [`Lineage`]), and nothing added to this view since its
+    ///   state was built gone from `view`.
+    ///
+    /// `Err` says why not, for the log.
+    pub fn carries_into(&self, view: &View) -> std::result::Result<(), &'static str> {
+        if self.grown_into(view) {
+            return Ok(());
+        }
+        let (was, new) = (&self.2, &*view.vis);
+        // A reader that took its view before the state was made again: what the newer one read is not all its own.
+        if new.build <= was.build {
+            return Err("an older state, or the same one read before");
+        }
+        if was.removals != new.removals {
+            return Err("memory lost something");
+        }
+        fn same<T>(held: &std::sync::Weak<T>, now: &Arc<T>) -> bool {
+            held.upgrade().is_some_and(|h| Arc::ptr_eq(&h, now))
+        }
+        // An episode retracted that only the view's additions held is no loss to `removals` either.
+        if !same(&was.retracted, &new.retracted) {
+            return Err("an episode retracted or brought back");
+        }
+        if !same(&was.superseded, &new.superseded) {
+            return Err("a version superseded or brought back");
+        }
+        if !same(&was.retracted_facts, &new.retracted_facts) {
+            return Err("a fact retracted or brought back");
+        }
+        let added = &*self.1;
+        if !added.commits.iter().all(|c| view.is_committed(c)) {
+            return Err("a commit it added withdrawn");
+        }
+        if added
+            .episodes
+            .keys()
+            .any(|e| view.is_gone(e) || view.is_taken(e))
+        {
+            return Err("an episode it added gone");
+        }
+        Ok(())
+    }
 }
 
 impl View {
     /// This view's identity, for what is worked out from it alone and may be used again while it is the view read.
     pub fn id(&self) -> ViewId {
-        ViewId(Arc::downgrade(&self.vis), self.added.clone())
+        let lineage = Lineage {
+            build: self.vis.build,
+            removals: self.vis.removals,
+            retracted: Arc::downgrade(&self.vis.retracted),
+            superseded: Arc::downgrade(&self.vis.superseded),
+            retracted_facts: Arc::downgrade(&self.vis.retracted_facts),
+        };
+        ViewId(Arc::downgrade(&self.vis), self.added.clone(), lineage)
     }
 
     /// Whether `commit` is on main: in the state, or committed since.
@@ -2469,6 +2547,19 @@ pub fn losses(ns: &str) -> u64 {
     *LOSSES.lock().unwrap().entry(ns.to_string()).or_insert(0)
 }
 
+/// How many of [`LOSSES`] were told ([`on_loss`]): a removal made here, or one a build of main's state found against
+/// the state before it. Not a first build's, which can't tell a loss from none (a process just started, or its state
+/// let go), and is counted only so nothing kept before is answered past it.
+static TOLD: std::sync::LazyLock<Mutex<HashMap<String, u64>>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// Scope namespace `ns`'s told losses ([`TOLD`]): what moves it took something away a reader may have read, so the
+/// answers kept before it are gone and a reader's next asks work theirs out. For what works them out ahead of those
+/// asks once memory lost something; never for deciding whether a kept answer may be answered ([`losses`] does).
+pub fn losses_told(ns: &str) -> u64 {
+    TOLD.lock().unwrap().get(ns).copied().unwrap_or(0)
+}
+
 /// What else is told of each loss ([`on_loss`]): once set, called with every loss counted, after it is counted.
 static ON_LOSS: std::sync::OnceLock<fn(&str, bool)> = std::sync::OnceLock::new();
 
@@ -2493,8 +2584,7 @@ pub fn count_lost(ns: &str) {
 
 /// [`lost`], telling [`on_loss`] only when `tell`.
 fn count_loss(ns: &str, under: bool, tell: bool) {
-    {
-        let mut all = LOSSES.lock().unwrap();
+    let bump = |all: &mut HashMap<String, u64>| {
         *all.entry(ns.to_string()).or_insert(0) += 1;
         if under {
             for (k, n) in all.iter_mut() {
@@ -2505,6 +2595,10 @@ fn count_loss(ns: &str, under: bool, tell: bool) {
                 }
             }
         }
+    };
+    bump(&mut LOSSES.lock().unwrap());
+    if tell {
+        bump(&mut TOLD.lock().unwrap());
     }
     // Told after the count moved: a copy put once its writer read the count unmoved is purged here (see
     // `on_loss`'s caller).
@@ -17760,7 +17854,7 @@ fn validate_write(episodes: &[Episode], facts: &[Fact]) -> Result<()> {
 }
 
 /// ACLs are stored comma-joined, so an entry must not be able to smuggle in a second one.
-fn validate_acl_entry(a: &str) -> Result<()> {
+pub fn validate_acl_entry(a: &str) -> Result<()> {
     // A person may be an email with a plus tag; a group or a role never is.
     let ok = a == "*"
         || match a.split_once(':') {

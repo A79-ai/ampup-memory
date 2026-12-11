@@ -536,6 +536,18 @@ pub static KEPT_ANSWERS_SERVED: std::sync::LazyLock<IntCounter> = std::sync::Laz
     .unwrap()
 });
 
+/// Studio reads of the readers a scope's file lists made again on a server once memory lost something there, ahead of
+/// their next visits (`home_readers`' round after a loss): what a visit right after a loss is answered from.
+pub static READS_MADE_AFTER_LOSS: std::sync::LazyLock<IntCounter> = std::sync::LazyLock::new(
+    || {
+        IntCounter::new(
+        "memstore_reads_made_after_loss_total",
+        "Studio reads of a scope's recent readers made again ahead of their visits once memory lost something",
+    )
+    .unwrap()
+    },
+);
+
 /// Proposals whose readability a list worked out, by from what: `main` (main's visibility state and the rows their
 /// branches wrote) or `branch` (their branch's own state, built for it).
 pub static PROPOSAL_READS: std::sync::LazyLock<prometheus::IntCounterVec> =

@@ -1,20 +1,21 @@
 #!/usr/bin/env bash
 # The third-party notices of the release binaries (memstore and memstore-client): every crate they link on the
-# release platforms with its license text (cargo-about, about.toml and about.hbs), the NOTICE files those crates ship,
-# and the texts in licenses/: ONNX Runtime, which ort links into memstore (on Intel macOS, built from the same source
-# by onnxruntime-x86_64-apple-darwin.sh), and the default embedding model.
+# release platforms with its license text (cargo-about, tools/packaging/licenses/about.toml and about.hbs), the NOTICE files those
+# crates ship, and the texts in tools/packaging/licenses/: ONNX Runtime, which ort links into memstore (on Intel macOS, built from the
+# same source by onnxruntime-x86_64-apple-darwin.sh), and the default embedding model.
 #
 #   .github/scripts/third-party-notices.sh <out-file>
 #
-# Writes <out-file> and nothing else in the repository; THIRD-PARTY-NOTICES.txt at the root is this script's output,
+# Writes <out-file> and nothing else in the repository; tools/packaging/licenses/THIRD-PARTY-NOTICES.txt is this script's output,
 # committed (CI checks it is current). Run from anywhere; needs cargo (the repo's pinned toolchain), python3, curl
 # and the network (crates.io, and GitHub for cargo-about and the license files clarified from crates' repositories).
 #
 # Fails, rather than writing an incomplete file, when:
-#   - a crate's license isn't accepted in about.toml (a new dependency under an unusual license),
-#   - a clarification in about.toml no longer matches its crate (a new version: look at its license files again),
-#   - ort now downloads another ONNX Runtime than licenses/onnxruntime/VERSION names,
-#   - the default embedding model is no longer the one licenses/models describes.
+#   - a crate's license isn't accepted in tools/packaging/licenses/about.toml (a new dependency under an unusual license),
+#   - a clarification in tools/packaging/licenses/about.toml no longer matches its crate (a new version: look at its license files
+#     again),
+#   - ort now downloads another ONNX Runtime than tools/packaging/licenses/onnxruntime/VERSION names,
+#   - the default embedding model is no longer the one tools/packaging/licenses/models describes.
 #
 # cargo-about: $CARGO_ABOUT if set, else `cargo-about` on PATH if it is the pinned version, else the pinned release
 # downloaded (checksum checked) into ~/.cache/memstore, else built with `cargo install`.
@@ -68,15 +69,15 @@ cargo_about() {
 }
 
 # The ONNX Runtime the ort-sys in Cargo.lock downloads for the release platforms (its dist.tsv names one version for
-# all of them), and the default local embedding model: what licenses/ describes must still be what ships.
+# all of them), and the default local embedding model: what tools/packaging/licenses/ describes must still be what ships.
 cargo fetch --locked --quiet
 ortsys=$(cargo metadata --format-version 1 --locked |
   python3 -I -c 'import json, sys; print(next(p["manifest_path"] for p in json.load(sys.stdin)["packages"] if p["name"] == "ort-sys"))')
 ort=$(grep -E '^(x86_64-unknown-linux-gnu|aarch64-unknown-linux-gnu|aarch64-apple-darwin)	' "$(dirname "$ortsys")/build/download/dist.tsv" |
   sed -E 's|.*/ms@([0-9.]+)/.*|\1|' | sort -u)
-want=$(cat licenses/onnxruntime/VERSION)
+want=$(cat tools/packaging/licenses/onnxruntime/VERSION)
 [ "$ort" = "$want" ] || {
-  echo "ort downloads ONNX Runtime $ort, but licenses/onnxruntime holds $want's notices: fetch LICENSE and" >&2
+  echo "ort downloads ONNX Runtime $ort, but tools/packaging/licenses/onnxruntime holds $want's notices: fetch LICENSE and" >&2
   echo "ThirdPartyNotices.txt from https://github.com/microsoft/onnxruntime/tree/v$ort and update VERSION" >&2
   exit 1
 }
@@ -87,8 +88,8 @@ dyn=$(sed -nE 's/^pub const VERSION: &str = "(.*)";/\1/p' crates/memstore-core/s
   exit 1
 }
 model=$(sed -nE 's/^pub const DEFAULT_LOCAL_MODEL: &str = "(.*)";/\1/p' crates/memstore-core/src/search/embed.rs)
-[ "$model" = "$(cat licenses/models/MODEL)" ] || {
-  echo "the default embedding model is now '$model', not the one licenses/models describes: update licenses/models" >&2
+[ "$model" = "$(cat tools/packaging/licenses/models/MODEL)" ] || {
+  echo "the default embedding model is now '$model', not the one tools/packaging/licenses/models describes: update tools/packaging/licenses/models" >&2
   exit 1
 }
 
@@ -98,13 +99,15 @@ trap 'rm -rf "$work"' EXIT
 # --fail: a crate whose license can't be read or isn't accepted. A clarification that no longer matches is only a
 # warning to cargo-about (it falls back to scanning the crate), so it is checked here.
 # --features slim on top of the defaults: the crates of both release servers (the cloud build and the slim one).
-if ! "$about" generate --locked --fail --features slim -c about.toml -o "$work/crates.txt" about.hbs 2> "$work/log"; then
+if ! "$about" generate --locked --fail --features slim -c tools/packaging/licenses/about.toml -o "$work/crates.txt" tools/packaging/licenses/about.hbs \
+  2> "$work/log"; then
   cat "$work/log" >&2
   exit 1
 fi
 if grep -q "failed to validate all files specified in clarification" "$work/log"; then
   grep "clarification" "$work/log" >&2
-  echo "a clarification in about.toml no longer matches its crate: check the crate's license files and update it" >&2
+  echo "a clarification in tools/packaging/licenses/about.toml no longer matches its crate: check the crate's license files and" \
+    "update it" >&2
   exit 1
 fi
 
@@ -145,7 +148,7 @@ for body, users in sorted(notices.values(), key=lambda n: sorted(n[1])[0]):
     parts.append(f"{'-' * 80}\nUsed by:\n{used}\n{'-' * 80}\n\n{body}\n")
 text += section("4. NOTICE FILES OF THE RUST CRATES", "\n".join(parts))
 
-ort = read("licenses/onnxruntime/VERSION").strip()
+ort = read("tools/packaging/licenses/onnxruntime/VERSION").strip()
 text += section(
     "5. ONNX RUNTIME",
     f"ampup-memory uses ONNX Runtime {ort} (Copyright (c) Microsoft Corporation, MIT License). The cloud build links\n"
@@ -154,10 +157,10 @@ text += section(
     "build there too); the slim build downloads Microsoft's own release of it on first use.\n"
     f"Source: https://github.com/microsoft/onnxruntime/tree/v{ort}\n"
     "Its license, then its own third-party notices (the libraries compiled into it), follow.\n\n"
-    f"{'-' * 80}\nONNX Runtime LICENSE\n{'-' * 80}\n\n{read('licenses/onnxruntime/LICENSE').rstrip()}\n\n"
-    f"{'-' * 80}\nONNX Runtime ThirdPartyNotices.txt\n{'-' * 80}\n\n{read('licenses/onnxruntime/ThirdPartyNotices.txt').rstrip()}",
+    f"{'-' * 80}\nONNX Runtime LICENSE\n{'-' * 80}\n\n{read('tools/packaging/licenses/onnxruntime/LICENSE').rstrip()}\n\n"
+    f"{'-' * 80}\nONNX Runtime ThirdPartyNotices.txt\n{'-' * 80}\n\n{read('tools/packaging/licenses/onnxruntime/ThirdPartyNotices.txt').rstrip()}",
 )
-text += section("6. EMBEDDING MODEL", read("licenses/models/README.txt").rstrip() + "\n\n" + read("licenses/models/LICENSE").rstrip())
+text += section("6. EMBEDDING MODEL", read("tools/packaging/licenses/models/README.txt").rstrip() + "\n\n" + read("tools/packaging/licenses/models/LICENSE").rstrip())
 
 open(out, "w", encoding="utf-8").write(text)
 EOF

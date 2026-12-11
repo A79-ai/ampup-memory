@@ -154,10 +154,10 @@ pub const INSTRUCTIONS: &[&str] = &["", "default", "purpose"];
 /// version: an older reader that meets it stops folding there (it serves the directory as of the change
 /// before, signs no one in, refuses directory writes, and raises `memstore_directory_blocked`). Only a
 /// change that needs it is written at it ([`SOURCES_VERSION`], [`PURGE_VERSION`], [`USERS_VERSION`],
-/// [`PERSONAL_VERSION`], [`SIGNIN_VERSION`], [`TENANTS_VERSION`]); every
+/// [`PERSONAL_VERSION`], [`SIGNIN_VERSION`], [`TENANTS_VERSION`], [`READERS_VERSION`]); every
 /// other change stays at 1, so an older reader folds on until a change it would get wrong. An op this
 /// engine doesn't know stops the fold too, whatever its version ([`OPS`]).
-pub const EVENT_VERSION: i64 = 7;
+pub const EVENT_VERSION: i64 = 8;
 
 /// The version of a change whose op is newer than this engine ([`OPS_VERSION`] and up). From this engine on,
 /// every engine stops folding at an op it doesn't know, at any version; an engine before it reads at most
@@ -291,6 +291,10 @@ pub const SIGNIN_VERSION: i64 = 6;
 /// tenant, so a platform's request naming that tenant would make it a second org.
 pub const TENANTS_VERSION: i64 = 7;
 
+/// The version of a `key.create` whose ingest key is made with readers ([`ServiceKey::readers`]): an engine before it
+/// would fold the key without them, and pass what it sends to readers its maker didn't name.
+pub const READERS_VERSION: i64 = 8;
+
 /// The longest a personal key may live, in seconds: it is a person's bearer, so it always expires.
 pub const PERSONAL_KEY_MAX_SECS: i64 = 365 * 24 * 3600;
 
@@ -371,6 +375,10 @@ impl Event {
             "member.remove" => format!("remove {user} from {org}"),
             "member.request" => format!("{user} asked to join {org}"),
             "member.decline" => format!("turn {user} away from {org}"),
+            "team.add" if self.role.as_deref() == Some("admin") => {
+                format!("make {user} an admin of {org}/{team}")
+            }
+            "team.add" if self.role.is_some() => format!("{user} is no admin of {org}/{team}"),
             "team.add" => format!("add {user} to {org}/{team}"),
             "team.remove" => format!("remove {user} from {org}/{team}"),
             "org.profile" => format!("set the memory profile of {org}"),
@@ -465,6 +473,7 @@ impl Event {
                             .map(|t| format!(", expiring at {t} (seconds since epoch)"))
                             .unwrap_or_default()
                     ) + &sources_note(&k.sources)
+                        + &readers_note(&k.readers)
                 }
                 None => format!("create a key for {org}"),
             },
@@ -597,6 +606,11 @@ pub struct Org {
     pub settings: Settings,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub team_settings: BTreeMap<String, Settings>,
+    /// Each team's admins (`set_team_admin`): members of the team who also change its own context and decide what
+    /// its reviews propose for it ([`Directory::is_team_admin`]), nothing else of the org's. Leaving the team, or the
+    /// org, ends it; a team deleted and made again starts with none.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub team_admins: BTreeMap<String, BTreeSet<String>>,
     /// People an admin removed: a domain or a group doesn't bring them back (an invite does).
     #[serde(skip)]
     pub(crate) removed: BTreeSet<String>,
@@ -875,6 +889,11 @@ pub struct ServiceKey {
     /// An ingest key writes (and retracts) only sources starting with one of these; none: any source.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub sources: Vec<String>,
+    /// An ingest key's readers: who may read the traces it sends to `/v1/traces` when the export names none, and
+    /// the most it may write to, there (`x-memstore-readers`) and through `/ingest` (an episode's `acl`). None: every
+    /// write names its own.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub readers: Vec<String>,
     pub created_by: String,
     /// µs since the epoch, like every event's time.
     pub created_at: i64,
@@ -928,6 +947,9 @@ pub struct KeyDetail {
     /// The source prefixes an ingest key is held to ([`ServiceKey::sources`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sources: Vec<String>,
+    /// An ingest key's readers ([`ServiceKey::readers`]); written at [`READERS_VERSION`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub readers: Vec<String>,
     pub created_by: String,
     /// On imports from before `imported_user` was written: the row's id and the user it acted as
     /// (`ci (svc:ci)`). Read for [`KeyDetail::imported_user`] only, and never written.
@@ -1908,6 +1930,8 @@ struct SnapOrg {
     settings: Settings,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     team_settings: BTreeMap<String, Settings>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    team_admins: BTreeMap<String, BTreeSet<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     display_name: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
@@ -1932,6 +1956,8 @@ struct SnapKey {
     expires_at: Option<i64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     sources: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    readers: Vec<String>,
     created_by: String,
     created_at: i64,
     sha256: String,
@@ -2014,7 +2040,7 @@ fn chain(prev: &str, e: &Event) -> String {
 
 /// What a snapshot's state means changes when the fold does: a snapshot of another format is never
 /// loaded (the log is replayed instead). Bump it with any change to what [`Directory::apply_events`] does.
-pub const SNAPSHOT_FORMAT: i64 = 17;
+pub const SNAPSHOT_FORMAT: i64 = 19;
 
 /// A folded snapshot of the directory log (`memory_system.directory_snapshot`): the state after the log's
 /// first `events` changes, the last of them at `at`.
@@ -2366,6 +2392,7 @@ impl Directory {
                 }
                 ("team.delete", Some(t), _) => {
                     org.teams.remove(t);
+                    org.team_admins.remove(t);
                     org.team_made_at.remove(t);
                     org.team_settings.remove(t);
                     // A team made again later is a new team: its old keys don't come back with it.
@@ -2376,6 +2403,12 @@ impl Directory {
                     org.removed.remove(&u);
                     org.pending.remove(&u);
                     org.declined.remove(&u);
+                    // A viewer runs no team: made one, they stop being its admin, and a later role doesn't bring it back.
+                    if role == Some(Role::Viewer) {
+                        for admins in org.team_admins.values_mut() {
+                            admins.remove(&u);
+                        }
+                    }
                     org.members.insert(u, role.unwrap_or_default());
                 }
                 ("member.request", _, Some(u)) => {
@@ -2423,15 +2456,36 @@ impl Directory {
                     for m in org.teams.values_mut() {
                         m.remove(&u);
                     }
+                    for a in org.team_admins.values_mut() {
+                        a.remove(&u);
+                    }
                 }
                 ("team.add", Some(t), Some(u)) if org.members.contains_key(&u) => {
                     if let Some(m) = org.teams.get_mut(t) {
+                        // A role says whether they are the team's admin (`set_team_admin`); none leaves it as it was.
+                        match e.role.as_deref() {
+                            Some("admin") => {
+                                org.team_admins
+                                    .entry(t.into())
+                                    .or_default()
+                                    .insert(u.clone());
+                            }
+                            Some(_) => {
+                                if let Some(a) = org.team_admins.get_mut(t) {
+                                    a.remove(&u);
+                                }
+                            }
+                            None => {}
+                        }
                         m.insert(u);
                     }
                 }
                 ("team.remove", Some(t), Some(u)) => {
                     if let Some(m) = org.teams.get_mut(t) {
                         m.remove(&u);
+                    }
+                    if let Some(a) = org.team_admins.get_mut(t) {
+                        a.remove(&u);
                     }
                 }
                 ("member.forget", _, Some(u)) => {
@@ -2539,6 +2593,7 @@ impl Directory {
                                 role: k.role,
                                 expires_at: k.expires_at,
                                 sources: k.sources,
+                                readers: k.readers,
                                 created_by: k.created_by,
                                 created_at: e.at,
                                 sha256: k.sha256,
@@ -2609,6 +2664,7 @@ impl Directory {
                             role: k.role,
                             expires_at: k.expires_at,
                             sources: k.sources.clone(),
+                            readers: k.readers.clone(),
                             created_by: k.created_by.clone(),
                             created_at: k.created_at,
                             sha256: k.sha256.clone(),
@@ -2644,6 +2700,7 @@ impl Directory {
                     workspace: o.workspace.clone(),
                     settings: o.own_settings.clone(),
                     team_settings: o.team_settings.clone(),
+                    team_admins: o.team_admins.clone(),
                     display_name: o.display_name.clone(),
                     aliases: o.aliases.clone(),
                     tenant: o.tenant.clone(),
@@ -2696,6 +2753,7 @@ impl Directory {
                             role: k.role,
                             expires_at: k.expires_at,
                             sources: k.sources,
+                            readers: k.readers,
                             created_by: k.created_by,
                             created_at: k.created_at,
                             sha256: k.sha256,
@@ -2732,6 +2790,7 @@ impl Directory {
                     workspace: o.workspace,
                     settings: Default::default(),
                     team_settings: o.team_settings,
+                    team_admins: o.team_admins,
                     own_settings: o.settings,
                     own_limits: o.limits,
                     display_name: o.display_name,
@@ -3564,6 +3623,28 @@ impl Directory {
         self.access(user, via).get(org).map(|a| a.role) == Some(Role::Admin)
     }
 
+    /// Whether `user` is an admin of `org`'s team `team` (`set_team_admin`), signed in as themselves: a person, not a
+    /// key, in the team now (however they are: by name, a group or a domain) and no viewer of the org. A team admin
+    /// changes only the team's own context and decides its context proposals; an org admin may do that anyway.
+    pub fn is_team_admin(&self, user: &str, via: &SignIn, org: &str, team: &str) -> bool {
+        if via.key.is_some() || !via.person {
+            return false;
+        }
+        let Some(o) = self.orgs.get(org) else {
+            return false;
+        };
+        if !o
+            .team_admins
+            .get(team)
+            .is_some_and(|a| a.contains(&user_id(user)))
+        {
+            return false;
+        }
+        self.access(user, via)
+            .get(org)
+            .is_some_and(|a| a.role != Role::Viewer && a.teams.contains(team))
+    }
+
     /// Whether `user` only reads `scope` ([`SignIn::read_only`]): its org holds them as a viewer, or it is a team
     /// they are not in, opened because their org's memory reads it ([`Directory::resolve_reading`]). Their own scope
     /// (`scope=mine`, no org's) too, when every org that holds them holds them as a viewer.
@@ -3759,6 +3840,10 @@ pub struct SyncMember {
     pub teams: Vec<String>,
 }
 
+/// The key an `org.settings` change's detail carries beside its settings when the context it sets is an approved
+/// proposal (`"proposal"`); an admin's own edit carries none.
+pub const CONTEXT_FROM: &str = "context_from";
+
 /// A change someone asks for. One is made per request, so `SetSettings`' size beside the others costs nothing.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
@@ -3807,6 +3892,14 @@ pub enum Change {
         org: String,
         team: String,
         users: Vec<String>,
+    },
+    /// Make a member of a team its admin, or no longer (`admin: false`): a team's admins change its own context and
+    /// decide its context proposals. Only the org's admins make one.
+    SetTeamAdmin {
+        org: String,
+        team: String,
+        user: String,
+        admin: bool,
     },
     RemoveFromTeam {
         org: String,
@@ -3881,6 +3974,10 @@ pub enum Change {
         #[serde(default)]
         team: Option<String>,
         settings: Settings,
+        /// Set by the engine alone, never by a caller: the context it sets is a proposal an admin approved
+        /// (`decide_context`), which the change records (`context_from`) for the context's history.
+        #[serde(skip)]
+        from_proposal: bool,
     },
     /// Make the org's members, roles and teams what an IdP export says. Teams it names are created;
     /// members it doesn't list are removed, unless `keep_absent`.
@@ -3944,6 +4041,10 @@ pub enum Change {
         /// them (`email:`, `slack:acme:`). None: any source it may write.
         #[serde(default)]
         sources: Vec<String>,
+        /// An ingest key's readers ([`ServiceKey::readers`]): who reads the traces it sends when an export names
+        /// none, and the most an export may name (`group:support`, `user:amy@example.com`, `role:admin`; never `*`).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        readers: Vec<String>,
         /// A personal key: the asker's own, acting as them ([`ServiceKey::owner`]). Any member signed in as
         /// a person makes one for themselves (never for anyone else, never with a key); it is a reader or
         /// writer of the whole org, and expires within [`PERSONAL_KEY_MAX_SECS`].
@@ -4004,7 +4105,14 @@ pub enum Change {
     },
 }
 
-/// `, writing only sources under a, b` for a key held to sources, else nothing.
+/// `, sending traces to a, b` for a key made with readers, else nothing.
+fn readers_note(readers: &[String]) -> String {
+    match readers.is_empty() {
+        true => String::new(),
+        false => format!(", sending traces to {}", readers.join(", ")),
+    }
+}
+
 fn sources_note(sources: &[String]) -> String {
     match sources.is_empty() {
         true => String::new(),
@@ -4077,6 +4185,7 @@ impl Change {
             | Change::AddMember { org, .. }
             | Change::RemoveMember { org, .. }
             | Change::AddToTeam { org, .. }
+            | Change::SetTeamAdmin { org, .. }
             | Change::RemoveFromTeam { org, .. }
             | Change::Invite { org, .. }
             | Change::RequestJoin { org }
@@ -4323,6 +4432,38 @@ pub(crate) fn check_values(settings: &Settings) -> Result<()> {
         );
     }
     Ok(())
+}
+
+/// Most readers an ingest key names.
+pub const KEY_READERS_MAX: usize = 50;
+
+/// An ingest key's readers, checked as `/ingest` checks an episode's: each a `user:`, `group:` or `role:` entry, never
+/// everyone (`*`), and only on an ingest key, the one role that sends traces.
+fn key_readers(role: KeyRole, readers: &[String]) -> Result<Vec<String>> {
+    let mut out: Vec<String> = readers.iter().map(|r| r.trim().to_string()).collect();
+    if out.is_empty() {
+        return Ok(out);
+    }
+    if role != KeyRole::Ingest {
+        invalid!(
+            "readers say who reads what an ingest key sends: a {} key sends nothing",
+            role.as_str()
+        );
+    }
+    if out.len() > KEY_READERS_MAX {
+        invalid!("a key names at most {KEY_READERS_MAX} readers");
+    }
+    for r in &out {
+        if r == "*" {
+            invalid!("a key's readers name who may read, never everyone (*)");
+        }
+        if let Err(e) = crate::validate_acl_entry(r) {
+            invalid!("{e}");
+        }
+    }
+    out.sort();
+    out.dedup();
+    Ok(out)
 }
 
 /// A key's source prefixes as given, checked: an ingest key's only (they bound `/ingest` and `/retract`,
@@ -4673,6 +4814,7 @@ fn plan_change(dir: &Directory, actor: &Actor, change: &Change) -> Result<Vec<Ev
         && !imports
         && !asks
         && !own_key
+        && !team_context(dir, actor, change)
         && (owner_only || !dir.is_admin(me, &actor.via, org_name))
     {
         refuse!(
@@ -4844,6 +4986,17 @@ fn plan_change(dir: &Directory, actor: &Actor, change: &Change) -> Result<Vec<Ev
                 out.push(ev("team.add").team(team).user(&u));
             }
             out
+        }
+        Change::SetTeamAdmin {
+            team, user, admin, ..
+        } => {
+            has_team(team)?;
+            let u = user_id(user);
+            if !org.teams.get(team.as_str()).is_some_and(|m| m.contains(&u)) {
+                invalid!("{u} is not in team {org_name}/{team}: add them to it first");
+            }
+            let role = if *admin { Role::Admin } else { Role::Member };
+            vec![ev("team.add").team(team).user(&u).role(role)]
         }
         Change::RemoveFromTeam { team, users, .. } => {
             has_team(team)?;
@@ -5075,7 +5228,12 @@ fn plan_change(dir: &Directory, actor: &Actor, change: &Change) -> Result<Vec<Ev
                 vec![ev("org.settings").detail(&json!({NAMES_KEY: n}).to_string())]
             }
         }
-        Change::SetSettings { team, settings, .. } => {
+        Change::SetSettings {
+            team,
+            settings,
+            from_proposal,
+            ..
+        } => {
             if team.is_some() && settings.activity.is_some() {
                 invalid!("activity is the org's setting, not a team's: set it without a team");
             }
@@ -5225,7 +5383,15 @@ fn plan_change(dir: &Directory, actor: &Actor, change: &Change) -> Result<Vec<Ev
                     );
                 }
             }
-            let mut e = ev("org.settings").detail(&serde_json::to_string(settings)?);
+            let detail = if *from_proposal && settings.context.is_some() {
+                // Beside the settings, not one of them: a fold reads Settings and leaves it be.
+                let mut d = serde_json::to_value(settings)?;
+                d[CONTEXT_FROM] = json!("proposal");
+                d.to_string()
+            } else {
+                serde_json::to_string(settings)?
+            };
+            let mut e = ev("org.settings").detail(&detail);
             if sets_signin {
                 e.version = SIGNIN_VERSION;
             }
@@ -5399,11 +5565,13 @@ fn plan_change(dir: &Directory, actor: &Actor, change: &Change) -> Result<Vec<Ev
             expires_at,
             key,
             sources,
+            readers,
             personal,
             held,
             ..
         } => {
             let sources = key_sources(*role, sources)?;
+            let readers = key_readers(*role, readers)?;
             // A held key reads the whole org as a reader does; what it writes waits for approval.
             if *held && (*role != KeyRole::Reader || team.is_some() || *personal) {
                 invalid!(
@@ -5506,6 +5674,7 @@ fn plan_change(dir: &Directory, actor: &Actor, change: &Change) -> Result<Vec<Ev
                 role: *role,
                 expires_at: *expires_at,
                 sources,
+                readers,
                 created_by: user_id(me),
                 imported_from: None,
                 imported_user: None,
@@ -5521,6 +5690,9 @@ fn plan_change(dir: &Directory, actor: &Actor, change: &Change) -> Result<Vec<Ev
             e.role = Some(role.as_str().into());
             if !detail.sources.is_empty() {
                 e.version = SOURCES_VERSION;
+            }
+            if !detail.readers.is_empty() {
+                e.version = READERS_VERSION;
             }
             if detail.owner.is_some() {
                 e.user = detail.owner.clone();
@@ -5650,6 +5822,7 @@ fn plan_change(dir: &Directory, actor: &Actor, change: &Change) -> Result<Vec<Ev
                     role: *role,
                     expires_at: None,
                     sources: vec![],
+                    readers: vec![],
                     created_by: user_id(me),
                     imported_from: None,
                     imported_user: Some(user.clone()),
@@ -5730,6 +5903,27 @@ pub fn secure_issuer(issuer: &str) -> bool {
         }
         Err(_) => false,
     }
+}
+
+/// Whether `change` sets only a team's own context, by one of that team's admins ([`Directory::is_team_admin`]): the one
+/// change a team admin makes. Every other setting, the org's context and any other team's stay its org admins'.
+fn team_context(dir: &Directory, actor: &Actor, change: &Change) -> bool {
+    let Change::SetSettings {
+        org,
+        team: Some(team),
+        settings,
+        ..
+    } = change
+    else {
+        return false;
+    };
+    let only_context = Settings {
+        context: settings.context.clone(),
+        ..Default::default()
+    };
+    settings.context.is_some()
+        && *settings == only_context
+        && dir.is_team_admin(&actor.user, &actor.via, org, team)
 }
 
 /// Make `change` as `actor`: check it, write its events, and create the memory of any org or team it

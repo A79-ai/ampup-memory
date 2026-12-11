@@ -1,0 +1,88 @@
+/* Studio's Facts page (FactsPage.tsx): Advice's layout (learned.css), its list's Sort & filter (listKit.tsx). */
+/* The entity's close, in its column's corner (wide); narrow, "All entities" instead. */
+.fp-detail-bar {
+  display: flex;
+  justify-content: flex-end;
+  margin-bottom: -30px;
+  position: relative;
+  z-index: 1;
+}
+@media (max-width: 860px) {
+  .fp-detail-bar {
+    justify-content: flex-start;
+    margin-bottom: 0;
+  }
+}
+/* The entity's page as the Explorer draws it, in Advice's detail column. */
+.fp-entity {
+  background: transparent;
+}
+/* A long name (an email) wraps in the list's column. */
+.fp-list .lv-item-title {
+  overflow-wrap: anywhere;
+}
+/* The list grouped by type, as the Explorer's `entities/` folder: a row per type, its caret opening its entities
+   under it. */
+.fp-list .lv-items {
+  padding-bottom: 12px;
+}
+.fp-group {
+  list-style: none;
+}
+/* Stacked (an entity open beside the list, a small window), a type's facts sit on its line; as a table, in their
+   column. */
+.fp-type {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.fp-type > .lv-item-top {
+  flex: 1;
+  min-width: 0;
+}
+.fp-type > .lv-item-meta {
+  margin-top: 0;
+}
+.fp-type .lv-item-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-weight: 500;
+}
+.fp-caret {
+  display: inline-grid;
+  place-items: center;
+  width: 16px;
+  color: var(--muted);
+  flex: none;
+}
+.fp-caret svg {
+  transition: transform 0.15s;
+}
+.fp-caret.open svg {
+  transform: rotate(90deg);
+}
+.fp-type-count {
+  color: var(--muted);
+  font-size: 13px;
+  font-weight: 400;
+}
+.fp-type-items {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+/* An entity sits under its type's name, past the caret. */
+.fp-type-items .lv-item-title {
+  padding-left: 22px;
+}
+.fp-type-note {
+  padding: 8px 12px 10px 34px;
+}
+/* No type to group by (only untyped entities): the entities are the list, with no type's name to sit under. */
+.fp-flat .lv-item-title {
+  padding-left: 0;
+}
+.fp-flat .fp-type-note {
+  padding-left: 12px;
+}

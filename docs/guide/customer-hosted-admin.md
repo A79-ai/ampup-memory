@@ -21,7 +21,7 @@ The examples use `https://memory.internal.example.com` for the engine and `acme`
   "Group membership" mapper with "Full group path" off adds `groups`; and sign-in asks for `offline_access`, so keep
   it among the client's optional client scopes and keep the `offline_access` role in the realm's default roles.
 - No outbound internet is needed. Install `ampup-memory-client` from your own copy of the release
-  (`AMPUP_MEMORY_INSTALL_FROM`, see `plugins/ampup-memory/bin/install.sh`) and set `AMPUP_MEMORY_CLIENT_UPDATE=off`
+  (`AMPUP_MEMORY_INSTALL_FROM`, see `clients/plugins/ampup-memory/bin/install.sh`) and set `AMPUP_MEMORY_CLIENT_UPDATE=off`
   so it never looks for updates (without it, a sign-in waits up to 2 s for GitHub before going on).
 - Where to run the commands below: `ampup-memory` is released for macOS and Linux; from Windows, run it in WSL.
   The people who only sign in and use memory need `ampup-memory-client` alone, which runs on Windows too.
@@ -48,7 +48,7 @@ network. A provider only your network reaches (Keycloak, ADFS or the like on a p
 engine's operator lists its host in the engine's environment:
 
 ```bash
-AMPUP_MEMORY_PRIVATE_ISSUER_HOSTS=idp.internal.example.com     # comma-separated, host or host:port (443 if none)
+AMPUP_MEMORY_PRIVATE_ISSUER_HOSTS=acme=idp.internal.example.com   # comma-separated, [org=]host[:port] (443 if no port)
 AMPUP_MEMORY_PRIVATE_ISSUER_CA=/etc/ampup-memory/internal-ca.pem   # if its certificate is from your own CA
 ```
 
@@ -63,8 +63,15 @@ Restart the engine, then run `auth setup --provider oidc --issuer https://idp.in
   document or redirect names another private host is refused.
 - The CA is trusted for listed hosts only, and the engine won't start if the CA file has no certificate or an
   entry isn't a host or host:port.
-- The list is the engine's, not an org's: any org on the engine may name a listed host as its provider. `auth setup`
-  can't add to it.
+- Name the org an entry is for (`acme=idp.internal.example.com`): then that host is that org's alone, and another
+  org's `auth setup` naming it (as its provider, its signing keys or a redirect) is refused like any provider the
+  engine can't read. List a host once per org that shares it (`acme=idp...,globex=idp...`). An entry without an org
+  (`idp.internal.example.com`) is for every org on the engine: fine for an engine that serves one org.
+- An entry names a host, not an address: list the name your org's provider is reached by, as its issuer and its
+  keys' URL write it.
+- Narrowing an entry takes effect at the restart: an org's provider set up while the host was listed for it signs
+  no one in afterwards. The entry names the org, so an org deleted and created again under the same name keeps it.
+- The list is the engine's, not an org's. `auth setup` can't add to it.
 - People sign in from their own machines, which reach the provider too. The plugin trusts the operating system's
   certificates (the macOS keychain, the Windows certificate store, the Linux system bundle) as well as public ones,
   so a CA your IT has installed on their machines is enough. The engine is stricter: for an org's provider it trusts
@@ -78,6 +85,7 @@ ampup-memory team create sales --org acme
 ampup-memory auth map-group eng-all --team engineering --org acme   # people in the IdP group join the team
 ampup-memory auth domain add example.com --team engineering --org acme   # verified emails there join the org
 ampup-memory team list --org acme
+ampup-memory team admin engineering ana@example.com --org acme   # ana edits the team's context; --remove takes it away
 ```
 
 With groups mapped, adding someone to the group in your identity provider puts them in the team at their next

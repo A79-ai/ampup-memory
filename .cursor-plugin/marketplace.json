@@ -4,12 +4,12 @@
   "plugins": [
     {
       "name": "ampup-memory",
-      "source": "plugins/ampup-memory",
+      "source": "clients/plugins/ampup-memory",
       "description": "AmpUp Memory, team memory for Cursor: recall at a session's start, sessions recorded as runs to learn from, and skills to search, follow advice, see where things stand and remember"
     },
     {
       "name": "ampup-memory-grok",
-      "source": "plugins/ampup-memory-grok",
+      "source": "clients/plugins/ampup-memory-grok",
       "description": "AmpUp Memory, team memory for Grok Bot: the memory's tools over its hosted MCP server, and skills that run each task as a session, search the memory and remember what lasts"
     }
   ]

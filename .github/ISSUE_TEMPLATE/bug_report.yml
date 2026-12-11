@@ -6,7 +6,7 @@ body:
     attributes:
       value: |
         Thanks for reporting it. A security issue (memory reaching someone who must not read it, deleted memory
-        surviving, an auth bypass) doesn't belong here: report it privately, as SECURITY.md describes.
+        surviving, an auth bypass) doesn't belong here: report it privately, as .github/SECURITY.md describes.
   - type: textarea
     id: what
     attributes:

@@ -162,7 +162,7 @@ else
       fi
     fi
     [ -n "$version" ] || {
-      echo "$repo has no release with $asset yet (https://github.com/$repo/releases): build from source instead, as CONTRIBUTING.md describes (cargo build --release)" >&2
+      echo "$repo has no release with $asset yet (https://github.com/$repo/releases): build from source instead, as .github/CONTRIBUTING.md describes (cargo build --release)" >&2
       exit 1
     }
   fi

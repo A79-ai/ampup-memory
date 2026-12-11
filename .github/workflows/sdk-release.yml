@@ -1,12 +1,12 @@
 name: SDK release
 
-# The Python and TypeScript clients in sdk/, published as `ampup-memory` to PyPI and to npm.
-# - A merge to main that touches sdk/ publishes the next version: the newest published one's patch plus one, or the
-#   packages' own version when the PR raised it above that (bump both sdk/python/pyproject.toml and
-#   sdk/typescript/package.json for a minor or major release). The run writes the version into the packages it builds;
+# The Python and TypeScript clients in clients/sdk/, published as `ampup-memory` to PyPI and to npm.
+# - A merge to main that touches clients/sdk/ publishes the next version: the newest published one's patch plus one, or the
+#   packages' own version when the PR raised it above that (bump both clients/sdk/python/pyproject.toml and
+#   clients/sdk/typescript/package.json for a minor or major release). The run writes the version into the packages it builds;
 #   the files in the repository keep the last version a PR set.
 # - A tag `sdk-vX.Y.Z` pushed by an admin publishes X.Y.Z, which both packages must already say.
-# - A pull request touching sdk/, or a dispatch on any other branch, builds and checks without publishing.
+# - A pull request touching clients/sdk/, or a dispatch on any other branch, builds and checks without publishing.
 # .github/scripts/sdk-version.sh decides which.
 #
 # Each package is built, installed into a clean environment and imported before anything is uploaded. npm takes the
@@ -19,12 +19,12 @@ name: SDK release
 on:
   push:
     branches: [main]
-    paths: ["sdk/**"]
+    paths: ["clients/sdk/**"]
     tags: ["sdk-v*"]
   # A pull request that changes the SDKs, or how they are released, gets the build and checks: its ref is neither
   # main nor a tag, so nothing publishes.
   pull_request:
-    paths: ["sdk/**", ".github/workflows/sdk-release.yml", ".github/scripts/sdk-version.sh"]
+    paths: ["clients/sdk/**", ".github/workflows/sdk-release.yml", ".github/scripts/sdk-version.sh"]
   workflow_dispatch:
 
 permissions:
@@ -56,7 +56,7 @@ jobs:
         run: |
           python3 -m venv "$RUNNER_TEMP/build"
           "$RUNNER_TEMP/build/bin/pip" install --quiet build
-          "$RUNNER_TEMP/build/bin/python" -m build --outdir dist/python sdk/python
+          "$RUNNER_TEMP/build/bin/python" -m build --outdir dist/python clients/sdk/python
           python3 -m venv "$RUNNER_TEMP/check"
           "$RUNNER_TEMP/check/bin/pip" install --quiet dist/python/*.whl
           cd "$RUNNER_TEMP"
@@ -67,11 +67,11 @@ jobs:
           print("imported", ampup_memory.__name__, sorted(ampup_memory.__all__))'
       - name: TypeScript package
         run: |
-          cd sdk/typescript
+          cd clients/sdk/typescript
           npm ci
           npm run build
-          mkdir -p ../../dist/npm
-          npm pack --pack-destination ../../dist/npm
+          mkdir -p ../../../dist/npm
+          npm pack --pack-destination ../../../dist/npm
           check="$RUNNER_TEMP/npm-check"
           mkdir -p "$check" && cd "$check"
           npm init -y >/dev/null

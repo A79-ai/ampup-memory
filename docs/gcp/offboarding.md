@@ -32,7 +32,7 @@ Revoke the deployment in the console, so it stops expecting it and no upgrade is
 With the module you installed with:
 
 ```sh
-terraform -chdir=deploy/gcp/terraform destroy <the same -var flags as the install>
+terraform -chdir=tools/deploy/gcp/terraform destroy <the same -var flags as the install>
 ```
 
 or, for an install made by the hosted service's onboarding wizard (not part of this repo), delete what it
@@ -52,14 +52,14 @@ The BigLake catalog refuses to delete while it holds tables; empty it first or l
 Revoke and keep the data stores and runtime identities:
 
 ```sh
-terraform -chdir=deploy/iam/gcp/byoc apply -var vendor_access_enabled=false <the same -var flags>
+terraform -chdir=tools/deploy/iam/gcp/byoc apply -var vendor_access_enabled=false <the same -var flags>
 ```
 
 Or destroy the template, which removes the identities and roles and **refuses** to delete the bucket and the
 dataset (`force_destroy = false`): delete those yourself when you mean to.
 
 ```sh
-terraform -chdir=deploy/iam/gcp/byoc destroy <the same -var flags>
+terraform -chdir=tools/deploy/iam/gcp/byoc destroy <the same -var flags>
 gcloud storage rm -r gs://<bucket>            # only when you mean to
 bq rm -r -d <project>:<name>_api              # only when you mean to
 ```

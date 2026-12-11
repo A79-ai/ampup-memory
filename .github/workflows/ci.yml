@@ -26,7 +26,7 @@ env:
 # its launch) the jobs run only when started by hand (workflow_dispatch), not on every push and pull request.
 jobs:
   # Which jobs a pull request needs, from the files it changes (.github/scripts/ci-changes.sh): documentation alone
-  # needs none of them, studio/ only the Studio build, and so on. A job is skipped only on an explicit false, so a
+  # needs none of them, clients/studio/ only the Studio build, and so on. A job is skipped only on an explicit false, so a
   # failed or empty answer runs it. Pushes to main, dispatches and schedules run everything: main's run is the only
   # place two merged pull requests are tested together. `CI ok` (last) is the one required check.
   changes:
@@ -69,13 +69,13 @@ jobs:
           target: clippy
       - run: cargo fmt --all --check
       - run: cargo clippy --all-targets --locked -- -D warnings
-      # The release's slim server (no cloud storage backends, ONNX Runtime loaded at run time: Cargo.toml's
+      # The release's slim server (no cloud storage backends, ONNX Runtime loaded at run time: crates/memstore/Cargo.toml's
       # features), whose code the default build above leaves out.
       - run: cargo clippy --bin ampup-memory --no-default-features --features slim --locked -- -D warnings
       # Settings are read by their new names (AMPUP_MEMORY_*): startup maps the old ones (MEMSTORE_*).
       - name: No setting read by its old name
         run: .github/scripts/old-env-names.sh
-      # The rules CLAUDE.md and CONTRIBUTING.md used to state in prose: tests/it is one binary of the allowed
+      # The rules CLAUDE.md and CONTRIBUTING.md used to state in prose: crates/memstore/tests/it is one binary of the allowed
       # modules, no new in-module unit tests, a test that sets the environment runs in its own process, versions
       # live in [workspace.dependencies], and releases never use the dylib feature. Runs locally the same way.
       - name: Repository rules
@@ -96,9 +96,9 @@ jobs:
         if: always()
         run: df -h / | tail -1
 
-  # THIRD-PARTY-NOTICES.txt (in every release archive) must be what .github/scripts/third-party-notices.sh makes of
-  # this Cargo.lock: a dependency added, removed or bumped without regenerating it fails here, as does a dependency
-  # under a license about.toml doesn't accept. No build: only cargo metadata and the crate sources.
+  # tools/packaging/licenses/THIRD-PARTY-NOTICES.txt (in every release archive) must be what .github/scripts/third-party-notices.sh
+  # makes of this Cargo.lock: a dependency added, removed or bumped without regenerating it fails here, as does a
+  # dependency under a license tools/packaging/licenses/about.toml doesn't accept. No build: only cargo metadata and the crate sources.
   notices:
     name: Third-party notices
     needs: changes
@@ -123,13 +123,13 @@ jobs:
       - name: THIRD-PARTY-NOTICES.txt is current
         run: |
           .github/scripts/third-party-notices.sh "$RUNNER_TEMP/THIRD-PARTY-NOTICES.txt"
-          cmp -s THIRD-PARTY-NOTICES.txt "$RUNNER_TEMP/THIRD-PARTY-NOTICES.txt" || {
-            diff -u THIRD-PARTY-NOTICES.txt "$RUNNER_TEMP/THIRD-PARTY-NOTICES.txt" | head -60
-            echo "::error file=THIRD-PARTY-NOTICES.txt::stale: run .github/scripts/third-party-notices.sh THIRD-PARTY-NOTICES.txt and commit it"
+          cmp -s tools/packaging/licenses/THIRD-PARTY-NOTICES.txt "$RUNNER_TEMP/THIRD-PARTY-NOTICES.txt" || {
+            diff -u tools/packaging/licenses/THIRD-PARTY-NOTICES.txt "$RUNNER_TEMP/THIRD-PARTY-NOTICES.txt" | head -60
+            echo "::error file=tools/packaging/licenses/THIRD-PARTY-NOTICES.txt::stale: run .github/scripts/third-party-notices.sh tools/packaging/licenses/THIRD-PARTY-NOTICES.txt and commit it"
             exit 1
           }
 
-  # The Studio (studio/: the web page `serve --local` serves at /studio/, embedded in the binary by build.rs), built
+  # The Studio (clients/studio/: the web page `serve --local` serves at /studio/, embedded in the binary by build.rs), built
   # as a release builds it (app, library and types).
   studio:
     name: Studio (build)
@@ -145,14 +145,14 @@ jobs:
         with:
           node-version: 24.22.2
           cache: npm
-          cache-dependency-path: studio/package-lock.json
+          cache-dependency-path: clients/studio/package-lock.json
       - name: Build
         run: |
-          npm --prefix studio ci
-          npm --prefix studio run build
-          test -s studio/dist/index.html
-          du -sh studio/dist
-          find studio/dist -type f | sort
+          npm --prefix clients/studio ci
+          npm --prefix clients/studio run build
+          test -s clients/studio/dist/index.html
+          du -sh clients/studio/dist
+          find clients/studio/dist -type f | sort
 
   test:
     name: Test
@@ -167,8 +167,8 @@ jobs:
       # Pure local fixtures and fake servers: the search benchmark's failure gates, without latency measurements or
       # a live organization. Skipped where the benchmark isn't in the tree.
       - name: Search benchmark regression tests
-        if: hashFiles('harness/test_search_cpu_bench.py') != ''
-        run: python3 -m unittest discover -s harness -p test_search_cpu_bench.py
+        if: hashFiles('tools/dev/test_search_cpu_bench.py') != ''
+        run: python3 -m unittest discover -s tools/dev -p test_search_cpu_bench.py
       - uses: ./.github/actions/rust
         with:
           target: test
@@ -189,7 +189,7 @@ jobs:
       - name: Plugin skills are the template's
         run: target/debug/ampup-memory skills generate --check
       # Every test, run at once, one process per test (.config/nextest.toml). The crate has no doctests (its doc
-      # code blocks are text and json; Cargo.toml turns them off for cargo test too). The REST catalog flows skip
+      # code blocks are text and json; crates/memstore/Cargo.toml turns them off for cargo test too). The REST catalog flows skip
       # here: catalog-nightly.yml runs them against a local Iceberg REST catalog.
       # AMPUP_MEMORY_CHECK_PLAN: every table refresh that reads only the manifests appended since the last one is
       # checked against a full plan of the table, so a divergence fails the test that hit it.
@@ -201,7 +201,7 @@ jobs:
         if: always()
         run: df -h / | tail -1
 
-  # The BYOC / BYOVPC IAM templates (deploy/iam) and the GCP module (deploy/gcp/terraform): format, validate, the
+  # The BYOC / BYOVPC IAM templates (tools/deploy/iam) and the GCP module (tools/deploy/gcp/terraform): format, validate, the
   # offline plan tests that check what the vendor's role may and may not do, and every AWS action against AWS's
   # published service reference. No cloud credentials: nothing is planned against a real account. Whichever of those
   # modules isn't in the tree is left out, and with none of them the job passes with nothing to check.
@@ -219,7 +219,7 @@ jobs:
         id: modules
         run: |
           found=()
-          for m in deploy/iam/*/modules/*/ deploy/iam/*/byoc deploy/iam/*/byovpc deploy/gcp/terraform; do
+          for m in tools/deploy/iam/*/modules/*/ tools/deploy/iam/*/byoc tools/deploy/iam/*/byovpc tools/deploy/gcp/terraform; do
             [ -d "$m" ] && found+=("${m%/}")
           done
           echo "list=${found[*]}" >> "$GITHUB_OUTPUT"
@@ -236,7 +236,7 @@ jobs:
           TF_MODULES: ${{ steps.modules.outputs.list }}
         run: |
           read -ra modules <<< "$TF_MODULES"
-          for d in deploy/iam deploy/gcp/terraform; do [ ! -d "$d" ] || terraform fmt -check -recursive "$d"; done
+          for d in tools/deploy/iam tools/deploy/gcp/terraform; do [ ! -d "$d" ] || terraform fmt -check -recursive "$d"; done
           check() {
             terraform -chdir="$1" init -backend=false -input=false && terraform -chdir="$1" validate \
               && { [ ! -d "$1/tests" ] || terraform -chdir="$1" test; }
@@ -255,8 +255,8 @@ jobs:
           done
           $ok
       - name: AWS actions exist in AWS's service reference
-        if: hashFiles('deploy/iam/check_permissions.py') != ''
-        run: python3 deploy/iam/check_permissions.py
+        if: hashFiles('tools/deploy/iam/check_permissions.py') != ''
+        run: python3 tools/deploy/iam/check_permissions.py
 
   # Every benchmark figure the READMEs print comes from benchmarks/numbers.json: the tables, the chart and its alt
   # text are what benchmarks/tools/render.py makes of it, and check_numbers.py fails on a percentage, difference,
@@ -276,7 +276,7 @@ jobs:
       - name: Every figure in the READMEs is in numbers.json
         run: python3 benchmarks/tools/check_numbers.py
 
-  # The plugin's Windows launcher (plugins/ampup-memory/bin/ampup-memory-client.exe) is committed and reaches users
+  # The plugin's Windows launcher (clients/plugins/ampup-memory/bin/ampup-memory-client.exe) is committed and reaches users
   # as it is: a pull request that changes it or what builds it must show it is the build of
   # crates/ampup-memory-launcher, built reproducibly (.cargo/config.toml), stripped, with no PDB. Only then: the bytes
   # also follow the runner's MSVC toolset, which changes under pull requests that touch none of it. A Linux job
@@ -294,7 +294,7 @@ jobs:
           fetch-depth: 0
       - id: diff
         run: |
-          if git diff --quiet "origin/$GITHUB_BASE_REF...HEAD" -- crates/ampup-memory-launcher plugins/ampup-memory/bin/ampup-memory-client.exe .cargo/config.toml rust-toolchain.toml; then
+          if git diff --quiet "origin/$GITHUB_BASE_REF...HEAD" -- crates/ampup-memory-launcher clients/plugins/ampup-memory/bin/ampup-memory-client.exe .cargo/config.toml rust-toolchain.toml; then
             echo "changed=false" >> "$GITHUB_OUTPUT"; echo "the launcher and what builds it are unchanged"
           else
             echo "changed=true" >> "$GITHUB_OUTPUT"
@@ -322,10 +322,10 @@ jobs:
         run: |
           cargo build -p ampup-memory-launcher --release --locked
           built=target/release/ampup-memory-launcher.exe
-          ls -l "$built"; sha256sum "$built" plugins/ampup-memory/bin/ampup-memory-client.exe
+          ls -l "$built"; sha256sum "$built" clients/plugins/ampup-memory/bin/ampup-memory-client.exe
           if grep -aqiE 'vcruntime[0-9]*\.dll' "$built"; then echo "::error::the launcher imports the Visual C++ runtime"; exit 1; fi
-          cmp -s "$built" plugins/ampup-memory/bin/ampup-memory-client.exe || {
-            echo "::error file=plugins/ampup-memory/bin/ampup-memory-client.exe::not the build of crates/ampup-memory-launcher: commit this run's ampup-memory-launcher artifact there"
+          cmp -s "$built" clients/plugins/ampup-memory/bin/ampup-memory-client.exe || {
+            echo "::error file=clients/plugins/ampup-memory/bin/ampup-memory-client.exe::not the build of crates/ampup-memory-launcher: commit this run's ampup-memory-launcher artifact there"
             exit 1
           }
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4

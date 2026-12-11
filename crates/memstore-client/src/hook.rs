@@ -1,4 +1,4 @@
-//! `memstore hook <event>`: the Claude Code plugin's hooks (`plugins/ampup-memory`). Each reads the hook's
+//! `memstore hook <event>`: the Claude Code plugin's hooks (`clients/plugins/ampup-memory`). Each reads the hook's
 //! JSON on stdin and talks to a running `memstore serve` over HTTP, as any client would:
 //!
 //! - `session-end` (PreCompact), `end` (SessionEnd) and `stop` (Stop, every [`EVERY`] prompts): the session so far, condensed to what was asked, what Claude
@@ -486,6 +486,21 @@ impl Client {
             Some(sc) => format!("{}{path}?scope={sc}", self.url),
             None => format!("{}{path}", self.url),
         };
+        // The memory said it is busy: a hook sends nothing until then, and goes on as if it were down (no advice,
+        // its write kept in the outbox for when it said).
+        if IN_HOOK.load(std::sync::atomic::Ordering::Relaxed)
+            && let Some(until) = self.busy_until()
+        {
+            let left = until.saturating_sub(unix_now());
+            return Err(Unreached(
+                format!(
+                    "{path} not sent: {} said it is busy, for {left} s more",
+                    self.url
+                ),
+                Some(left),
+            )
+            .into());
+        }
         let mut req = match body {
             Some(b) => self
                 .http()
@@ -538,6 +553,9 @@ impl Client {
             let said = retry_after.or_else(|| {
                 serde_json::from_str::<Value>(&text).ok()?["retry_after_secs"].as_u64()
             });
+            if let Some(secs) = said.filter(|_| [429, 503].contains(&status.as_u16())) {
+                self.busy_for(secs);
+            }
             return Err(Unreached(
                 format!("{}{path}: {status}{}", self.url, said_of(&text)),
                 said,
@@ -570,7 +588,48 @@ impl Client {
         }
         let v = self.post("/mcp", &tool_call(name, &args)).await?;
         self.capped_in(name, &v)?;
-        self.capped_by(name, tool_answer(name, &v))
+        self.busy_by(self.capped_by(name, tool_answer(name, &v)))
+    }
+
+    /// `answer` as is, remembering first when the memory said it is busy in the tool's own answer (`retry_after_secs`
+    /// in its `_meta` or its error's data: a hook's call past the server's hook turns, a session's start not recorded
+    /// past this person's rate), so the next hooks send nothing until then ([`Client::busy_until`]).
+    fn busy_by(&self, answer: Result<String>) -> Result<String> {
+        if let Err(e) = &answer
+            && let Some(secs) = said_wait(e)
+        {
+            self.busy_for(secs);
+        }
+        answer
+    }
+
+    /// Where this caller's "busy until" is kept: one file per server, org, team and scope, as [`Client::capped_file`].
+    fn busy_file(&self) -> std::path::PathBuf {
+        let capped = self.capped_file();
+        crate::client::config_dir()
+            .join("busy")
+            .join(capped.file_name().unwrap_or_default())
+    }
+
+    /// Until when (unix seconds) the memory said it is busy for this caller, while that is ahead.
+    fn busy_until(&self) -> Option<u64> {
+        let until: u64 = std::fs::read_to_string(self.busy_file())
+            .ok()?
+            .trim()
+            .parse()
+            .ok()?;
+        (until > unix_now()).then_some(until)
+    }
+
+    /// Sends no hook's call for `secs` (at most [`BUSY_MOST_SECS`]), unless it is already waiting longer.
+    fn busy_for(&self, secs: u64) {
+        let until = unix_now() + secs.clamp(1, BUSY_MOST_SECS);
+        if self.busy_until().is_some_and(|u| u >= until) {
+            return;
+        }
+        let file = self.busy_file();
+        let dir = file.parent().map(Path::to_path_buf).unwrap_or_default();
+        let _ = write_private(&dir, &file, &until.to_string());
     }
 
     /// A [`Capped`] refusal when the tool answered an error saying this caller is at a most a day (`daily_cap` in the
@@ -686,7 +745,7 @@ impl Client {
             v => v?,
         };
         self.capped_in(name, &v)?;
-        self.capped_by(name, tool_answer(name, &v))
+        self.busy_by(self.capped_by(name, tool_answer(name, &v)))
     }
 
     /// A client for where an outbox item was going (its server, org, team and scope), signed in with that
@@ -751,6 +810,13 @@ impl Client {
         }
     }
 }
+
+/// The longest the hooks send nothing after the memory said it is busy, whatever it said: five minutes.
+const BUSY_MOST_SECS: u64 = 300;
+
+/// Whether this process runs a hook ([`run_in`]): only a hook sends nothing while the memory said it is busy
+/// ([`Client::busy_until`]). The CLI's own commands and the MCP bridge's calls (an agent's, which it waits on) go.
+static IN_HOOK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// The longest a caller backs off at the day's most entries, whatever the memory said: an hour.
 const CAPPED_MOST_SECS: u64 = 3_600;
@@ -990,6 +1056,13 @@ async fn send_outbox(budget: Duration) {
             .as_ref()
             .and_then(|v| v["next_at"].as_u64())
             .is_some_and(|at| at > unix_now())
+        {
+            continue;
+        }
+        // Going to a memory that said it is busy: it waits as it is, untried, its tries uncounted.
+        if queued
+            .as_ref()
+            .is_some_and(|q| Client::pinned(q, Duration::ZERO).busy_until().is_some())
         {
             continue;
         }
@@ -1920,6 +1993,7 @@ pub async fn run_in(event: &str, harness: Harness) -> Result<()> {
     if event == "status" {
         return status_report().await;
     }
+    IN_HOOK.store(true, std::sync::atomic::Ordering::Relaxed);
     let r = run_event(event, harness).await;
     // An end detached into a copy of this process is recorded again by the copy, as it went.
     record(event, harness, &r);
@@ -1962,7 +2036,7 @@ async fn run_event(event: &str, harness: Harness) -> Result<()> {
     // harness's budget, too), and a Stop's or a compaction's note and kept conversation, whose commits take
     // seconds. The person at the keyboard should never notice the memory.
     let detached = std::env::var_os(DETACHED).is_some();
-    // Claude Code's background Stop hook (`asyncRewake`): where the person asked for it, it waits for them and, still
+    // Claude Code's background Stop hook (`asyncRewake`): unless the person turned it off, it waits for them and, still
     // away, wakes Claude to go ahead with what it offered. Claude Code wakes the session on exit code 2 and hands it
     // what the hook wrote to stderr ([`answer::away`]).
     if event == "stop-away" {

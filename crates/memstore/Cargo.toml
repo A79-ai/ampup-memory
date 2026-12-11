@@ -1,0 +1,119 @@
+[package]
+name = "memstore"
+version = "0.1.0"
+edition = "2024"
+description = "AmpUp Memory: a memory store and server for AI agents and the teams that run them"
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+# Released as binaries (GitHub Releases), not to crates.io: the crates depend on each other by path alone.
+publish = false
+# `cargo run` from the repository's root runs the server, not the client the other crates build.
+default-run = "ampup-memory"
+
+# No doctests (the doc code blocks are text and json), and the binary has no unit tests of its own: without
+# these `cargo test` would run rustdoc over the crate and link an empty test binary as big as the server.
+[lib]
+doctest = false
+
+[[bin]]
+name = "ampup-memory"
+path = "src/main.rs"
+test = false
+
+[features]
+# The default is the whole program: what the Docker image, staging, Tilt, `cargo run` and `cargo test` build, and
+# the release's `ampup-memory-cloud-<target>` archive. The release's own binary (the archive install.sh installs, and
+# the PyPI wheel) is the slim build, `--no-default-features --features slim`: the same program without the cloud
+# storage backends, which fetches the cloud build and runs it when a command needs them (src/cloud_build.rs), and
+# with ONNX Runtime loaded at run time (crates/memstore-core/src/search/ort_lib.rs).
+default = ["personal", "cloud", "ort-static"]
+slim = ["personal", "ort-dynamic"]
+# Catalogs and indexes in cloud storage (memstore-core's `cloud`).
+cloud = ["memstore-core/cloud", "dep:aws-config", "dep:aws-credential-types", "dep:aws-sigv4"]
+# ONNX Runtime linked in, or loaded at run time (memstore-core's features of those names): exactly one.
+ort-static = ["memstore-core/ort-static"]
+ort-dynamic = ["memstore-core/ort-dynamic"]
+# `ampup-memory personal`: personal mode's setup, status, doctor, backups and restore (crates/memstore-front).
+personal = ["memstore-front/personal"]
+# `memstore cloud` and `memstore init`, the CLI of the hosted control plane (src/cloud, src/onboard.rs). A build
+# without them is the self-hosted engine; a checkout without those files builds only without them.
+control-plane = []
+# Dev builds: link the dependencies from one dylib (crates/memstore-deps). Release builds stay static.
+dylib = ["dep:memstore-deps"]
+
+[dependencies]
+memstore-core = { path = "../memstore-core" }
+memstore-client = { path = "../memstore-client" }
+memstore-front = { path = "../memstore-front" }
+memstore-deps = { path = "../memstore-deps", optional = true }
+aes-gcm.workspace = true
+base64.workspace = true
+anyhow.workspace = true
+arrow-arith.workspace = true
+arrow-array.workspace = true
+arrow-schema.workspace = true
+arrow-select.workspace = true
+async-trait.workspace = true
+bytes.workspace = true
+chrono.workspace = true
+chrono-tz.workspace = true
+clap.workspace = true
+csv.workspace = true
+futures.workspace = true
+iceberg.workspace = true
+iceberg-catalog-rest.workspace = true
+aws-config = { workspace = true, optional = true }
+aws-credential-types = { workspace = true, optional = true }
+aws-sigv4 = { workspace = true, optional = true }
+iceberg-storage-opendal.workspace = true
+opendal.workspace = true
+lance.workspace = true
+lance-index.workspace = true
+lance-tokenizer.workspace = true
+toml_edit.workspace = true
+shlex.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+reqwest.workspace = true
+sentry.workspace = true
+sentry-anyhow.workspace = true
+url.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio.workspace = true
+typetag.workspace = true
+uuid.workspace = true
+fastembed.workspace = true
+lance-linalg.workspace = true
+lance-core.workspace = true
+roaring.workspace = true
+jsonwebtoken.workspace = true
+rand.workspace = true
+parking_lot.workspace = true
+libc.workspace = true
+tikv-jemalloc-ctl.workspace = true
+tikv-jemallocator.workspace = true
+backtrace.workspace = true
+prometheus.workspace = true
+schemars.workspace = true
+ed25519-dalek.workspace = true
+p256.workspace = true
+pdf-extract.workspace = true
+zip.workspace = true
+quick-xml.workspace = true
+htmd.workspace = true
+# The cloud build a slim one fetches when a command needs cloud storage (src/cloud_build.rs): a gzipped tar.
+tar.workspace = true
+flate2.workspace = true
+prost.workspace = true
+
+[dev-dependencies]
+# Leak and deletion tests read the data files' rows (tests/it/main.rs `stored_bytes`).
+parquet.workspace = true
+rand.workspace = true
+rsa.workspace = true
+tempfile.workspace = true
+

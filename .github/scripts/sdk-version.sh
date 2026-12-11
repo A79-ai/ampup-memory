@@ -3,8 +3,8 @@
 #   .github/scripts/sdk-version.sh <git ref>      # prints version= and publish= lines (for $GITHUB_OUTPUT)
 #
 # - refs/tags/sdk-vX.Y.Z: publishes X.Y.Z, which both packages must already say.
-# - refs/heads/main (a merge that touched sdk/): publishes the next version. That is the packages' own version when a
-#   PR raised it above the newest published one (a minor or major release), else the newest one's patch plus one.
+# - refs/heads/main (a merge that touched clients/sdk/): publishes the next version. That is the packages' own version
+#   when a PR raised it above the newest published one (a minor or major release), else the newest one's patch plus one.
 # - anything else: builds and checks the packages' own version, publishing nothing.
 # The newest published version is the highest of PyPI's, npm's and the repository's sdk-v* tags (a checkout with
 # fetch-depth: 0). The registries count because a merge's release is not tagged: release tags are admins' alone, and
@@ -14,10 +14,10 @@ set -euo pipefail
 ref=${1:?usage: sdk-version.sh <git ref>}
 root=$(git rev-parse --show-toplevel)
 py=$(python3 -c 'import sys, tomllib; print(tomllib.load(open(sys.argv[1], "rb"))["project"]["version"])' \
-  "$root/sdk/python/pyproject.toml")
-ts=$(node -p 'require(process.argv[1]).version' "$root/sdk/typescript/package.json")
+  "$root/clients/sdk/python/pyproject.toml")
+ts=$(node -p 'require(process.argv[1]).version' "$root/clients/sdk/typescript/package.json")
 [ "$py" = "$ts" ] || {
-  echo "::error file=sdk/typescript/package.json::ampup-memory is $py in sdk/python but $ts in sdk/typescript" >&2
+  echo "::error file=clients/sdk/typescript/package.json::ampup-memory is $py in clients/sdk/python but $ts in clients/sdk/typescript" >&2
   exit 1
 }
 
@@ -37,7 +37,7 @@ case "$ref" in
   refs/tags/sdk-v*)
     version=${ref#refs/tags/sdk-v}
     [ "$py" = "$version" ] || {
-      echo "::error file=sdk/python/pyproject.toml::version $py, but the tag is sdk-v$version" >&2
+      echo "::error file=clients/sdk/python/pyproject.toml::version $py, but the tag is sdk-v$version" >&2
       exit 1
     }
     publish=true ;;
@@ -49,7 +49,7 @@ case "$ref" in
       version="$major.$minor.$((patch + 1))"
     fi
     if [ "$version" != "$py" ]; then
-      python3 - "$root/sdk/python/pyproject.toml" "$version" <<'EOF'
+      python3 - "$root/clients/sdk/python/pyproject.toml" "$version" <<'EOF'
 import re, sys
 path, version = sys.argv[1], sys.argv[2]
 text = open(path).read()
@@ -58,7 +58,7 @@ if n != 1:
     sys.exit(f"{path}: no version line")
 open(path, "w").write(new)
 EOF
-      (cd "$root/sdk/typescript" && npm version "$version" --no-git-tag-version --allow-same-version >/dev/null)
+      (cd "$root/clients/sdk/typescript" && npm version "$version" --no-git-tag-version --allow-same-version >/dev/null)
     fi
     publish=true ;;
   *)

@@ -1,0 +1,36 @@
+.memory .cx-page { display: flex; flex-direction: column; gap: 18px; max-width: 1040px; }
+.memory .cx-head h1 { margin: 0 0 6px; font-size: 22px; display: flex; align-items: center; gap: 8px; }
+.memory .cx-head p { margin: 0; max-width: 720px; line-height: 1.5; }
+.memory .cx-note { margin: 0; padding: 10px 14px; border: 1px solid var(--line); border-radius: 10px; background: var(--sunken); color: var(--ink-2); }
+.memory .cx-small { font-size: 12px; }
+.memory .cx-card { border: 1px solid var(--line); border-radius: 12px; background: var(--surface); display: flex; flex-direction: column; overflow: hidden; }
+.memory .cx-bar { display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; padding: 10px 14px; border-bottom: 1px solid var(--line); }
+.memory .cx-title { font-weight: 600; }
+.memory .cx-tabs { display: flex; align-items: center; gap: 4px; }
+.memory .cx-tabs button[role="tab"] { height: 30px; padding: 0 12px; border: 0; border-radius: 6px; background: transparent; color: var(--muted); font: inherit; cursor: pointer; }
+.memory .cx-tabs button[aria-selected="true"] { background: var(--sunken); color: var(--ink); font-weight: 600; }
+.memory .cx-readonly { font-size: 12px; color: var(--ink-2); background: var(--sunken); border-radius: 999px; padding: 3px 10px; margin-left: 6px; }
+.memory .cx-text { border: 0; outline: none; resize: vertical; min-height: 260px; padding: 16px 18px; font-family: var(--mono, ui-monospace, monospace); font-size: 13px; line-height: 1.65; color: var(--ink); background: var(--surface); }
+.memory .cx-preview { padding: 14px 20px; line-height: 1.6; }
+.memory .cx-empty { padding: 14px 20px; margin: 0; }
+.memory .cx-foot { display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; padding: 10px 14px; border-top: 1px solid var(--line); font-size: 12px; }
+.memory .cx-over { color: var(--error); }
+.memory .cx-actions { display: flex; gap: 8px; flex-wrap: wrap; }
+.memory .cx-proposal { display: flex; flex-direction: column; gap: 8px; padding: 14px 16px; background: var(--warn-soft); border-bottom: 1px solid var(--line); }
+.memory .cx-eyebrow { font-size: 11px; font-weight: 600; letter-spacing: .06em; text-transform: uppercase; color: var(--warn); }
+.memory .cx-proposal-title { font-weight: 600; }
+.memory .cx-proposal-why { margin: 0; color: var(--ink-2); line-height: 1.5; }
+.memory .cx-diff { border: 1px solid var(--line); border-radius: 8px; background: var(--surface); font-family: var(--mono, ui-monospace, monospace); font-size: 12.5px; line-height: 1.6; overflow: auto; max-height: 280px; }
+.memory .cx-diff > div { padding: 1px 10px; white-space: pre-wrap; }
+.memory .cx-diff-add { background: var(--ok-soft); color: var(--ok); }
+.memory .cx-diff-drop { background: var(--error-soft); color: var(--error); text-decoration: line-through; }
+.memory .cx-diff-same { color: var(--muted); }
+.memory .cx-history-toggle { height: 30px; padding: 0 12px; border: 0; border-radius: 6px; background: transparent; color: var(--muted); font: inherit; cursor: pointer; }
+.memory .cx-history-toggle[aria-expanded="true"] { background: var(--sunken); color: var(--ink); font-weight: 600; }
+.memory .cx-history { list-style: none; margin: 0; padding: 0; border-bottom: 1px solid var(--line); background: var(--sunken); max-height: 420px; overflow: auto; }
+.memory .cx-change + .cx-change { border-top: 1px solid var(--line); }
+.memory .cx-change-head { width: 100%; display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; padding: 10px 14px; border: 0; background: transparent; color: var(--ink); font: inherit; text-align: left; cursor: pointer; }
+.memory .cx-change-head:hover { background: var(--surface); }
+.memory .cx-change-what { display: flex; align-items: center; gap: 8px; font-weight: 500; }
+.memory .cx-current { font-size: 11px; color: var(--ok); background: var(--ok-soft); border-radius: 999px; padding: 2px 8px; }
+.memory .cx-change-body { display: flex; flex-direction: column; gap: 8px; padding: 0 14px 12px; }
