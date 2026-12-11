@@ -27,9 +27,9 @@ use super::{
 };
 use crate::{FactId, Principal, Scope, Store};
 
-/// Whether a scope that doesn't say ranks by the graph (`AMPUP_MEMORY_RANK_GRAPH`): off unless set.
+/// Whether a scope that doesn't say ranks by the graph (`AMPUP_MEMORY_RANK_GRAPH`): on unless set to 0.
 pub fn from_env() -> bool {
-    knob("GRAPH", 0.0) > 0.0
+    knob("GRAPH", 1.0) > 0.0
 }
 
 /// The reciprocal-rank constant of the graph ranking (`AMPUP_MEMORY_RANK_GRAPH_K`): Graphiti's 1, so a list's first
