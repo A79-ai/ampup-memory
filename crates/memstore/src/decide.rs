@@ -285,7 +285,38 @@ impl Decider {
             // Not for an org past its model allowance or its expiry (`crate::limits`): the question waits.
             crate::extract::model_gate()?;
             let started = std::time::Instant::now();
-            let v = self.send(&body).await?;
+            // Its span ([`memstore_core::genai_trace`]): the request as the user message, the answers as the reply.
+            let provider = match self.api {
+                Api::OpenRouter => "openrouter",
+                Api::OpenAi => "openai",
+            };
+            let mut span = memstore_core::genai_trace::Call::start("chat", provider, &self.model);
+            span.set("memstore.decisions", true);
+            if span.on() {
+                span.prompt(&serde_json::to_string_pretty(&body).unwrap_or_default());
+            }
+            let v = match self.send(&body).await {
+                Ok(v) => v,
+                Err(e) => {
+                    span.fail(&e);
+                    return Err(e);
+                }
+            };
+            if span.on() {
+                let (read, wrote) = (
+                    v["usage"]["prompt_tokens"].as_u64().unwrap_or_default(),
+                    v["usage"]["completion_tokens"].as_u64().unwrap_or_default(),
+                );
+                span.usage(read, wrote);
+                span.cost(v["usage"]["cost"].as_f64());
+                span.response_model(v["model"].as_str());
+                span.answer(
+                    &serde_json::to_string_pretty(&v["answers"]).unwrap_or_default(),
+                    Some("stop"),
+                );
+                span.ok();
+            }
+            drop(span);
             crate::limits::count(
                 &self.model,
                 v["usage"]["prompt_tokens"].as_u64().unwrap_or_default()
