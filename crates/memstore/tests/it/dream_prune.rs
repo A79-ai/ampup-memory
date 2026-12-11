@@ -1290,6 +1290,47 @@ async fn an_older_versions_pruned_passage_stays_hidden_from_everyone_and_goes_wi
 /// build's visibility oracle compares every state made from the last one with a full build of the same tables and
 /// fails the read on any difference; the rounds that must be made so are checked to be, and those that must be
 /// built in full to be. `AMPUP_MEMORY_TEST_SEED` replays a seed the failure printed.
+/// A team purged by another server and made again under its name is a new, empty team to this one: nothing of the
+/// old team's memory is read from the state this server held of it. The ledger keeps the old team's rows until its
+/// next compaction, so the tables read hold nothing the state held but those rows, and no batch it didn't.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_purged_teams_memory_is_not_read_once_the_team_is_made_again() {
+    use memstore::{Episode, MAIN, Principal, Scope, Store};
+    let dir = tempfile::tempdir().unwrap();
+    let catalog = memstore::platform::local_dir(dir.path()).await.unwrap();
+    let store = Store::new(catalog.clone());
+    let other = Store::new(catalog);
+    let team = Scope::team("xqshrink", "xqteam").unwrap();
+    store.ensure_scope(&team).await.unwrap();
+    let alice = Principal::new("alice", &[]);
+    let gone = Episode::new("note:xqgone", b"xqgone goes with its team", &["user:alice"]);
+    store
+        .commit(&team, "agent", std::slice::from_ref(&gone), &[])
+        .await
+        .unwrap();
+    store.fresh_visibility(&team, MAIN).await.unwrap();
+    let session = store.pin(&team, MAIN).await.unwrap();
+    assert!(session.can_read_episode(&gone.episode_id, &alice));
+    memstore::offboard::purge_team_memory(&other, "xqshrink", "xqteam")
+        .await
+        .unwrap();
+    other.ensure_scope(&team).await.unwrap();
+    store.fresh_visibility(&team, MAIN).await.unwrap();
+    let session = store.pin(&team, MAIN).await.unwrap();
+    assert!(
+        !session.can_read_episode(&gone.episode_id, &alice),
+        "a purged team's episode is still read"
+    );
+    assert_eq!(
+        session
+            .vis()
+            .episode_type_counts(&alice)
+            .values()
+            .sum::<usize>(),
+        0
+    );
+}
+
 mod retired_states {
     use std::collections::{BTreeMap, BTreeSet};
 
