@@ -78,7 +78,9 @@ fn block(b: &Value, cap: usize) -> Option<Value> {
             let input = if input.chars().count() > cap {
                 json!(redact(&capped(&input, cap)))
             } else {
-                serde_json::from_str::<Value>(&redact(&input)).unwrap_or(json!(null))
+                // A key's header with no `END` after it is masked to the end, which cuts the JSON: kept as text.
+                let r = redact(&input);
+                serde_json::from_str::<Value>(&r).unwrap_or_else(|_| json!(r))
             };
             json!({"type": t, "id": b["id"], "name": b["name"], "input": input})
         }
