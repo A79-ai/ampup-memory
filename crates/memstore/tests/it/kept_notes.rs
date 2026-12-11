@@ -1078,9 +1078,46 @@ async fn preferences_are_kept_from_what_people_type() {
             .all(|p| p[1] == "ended" || p.as_array().is_some_and(|p| p.len() == 2)),
         "carol's sessions are filed below an agent's folder: {paths:?}"
     );
-    let gone = sessions
+    assert!(!sessions.is_empty(), "carol lists no session");
+    // What her sessions taught as they landed (Get started's `landing`), asked twice (the second from what was kept):
+    // once she forgets a session's record, her next read is the one worked out afresh (asked for one fewer, which
+    // was never kept), not what was kept before.
+    async fn landing(rig: &Rig, bearer: &str, limit: u64) -> Value {
+        let (status, mut body) = post(
+            &format!("{}/browse", rig.s),
+            bearer,
+            &[("x-memstore-org", "acme")],
+            &json!({"op": "landing", "limit": limit}),
+        )
+        .await;
+        assert_eq!(status, 200, "{body}");
+        body.as_object_mut().unwrap().remove("now");
+        body
+    }
+    let before = landing(&rig, &carol, 200).await;
+    assert_eq!(before, landing(&rig, &carol, 200).await);
+    assert!(
+        before["received"].as_u64().is_some_and(|n| n > 0),
+        "carol's landing lists none of her sessions: {before}"
+    );
+    // An ended session's record: what `landing` lists a session by.
+    let mut ended = vec![];
+    for day in paths
+        .iter()
+        .filter(|p| p[1] == "ended" && p.as_array().unwrap().len() == 3)
+    {
+        let listed = rig.browse(&carol, day.clone()).await;
+        ended.extend(
+            listed["children"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|c| c["episode_id"].as_str().map(String::from)),
+        );
+    }
+    let gone = ended
         .first()
-        .unwrap_or_else(|| panic!("carol lists no session"))
+        .unwrap_or_else(|| panic!("carol lists no ended session: {paths:?}"))
         .clone();
     let (said, failed) = rig
         .tool(&carol, None, "forget_memory", json!({"episode_id": gone}))
@@ -1090,6 +1127,16 @@ async fn preferences_are_kept_from_what_people_type() {
     assert!(
         !after.contains(&gone),
         "carol lists her forgotten session {gone} right after: {after:?}"
+    );
+    let landed = landing(&rig, &carol, 200).await;
+    assert_eq!(
+        landed,
+        landing(&rig, &carol, 199).await,
+        "carol's landing right after she forgot {gone} isn't the one worked out afresh"
+    );
+    assert_ne!(
+        landed, before,
+        "carol's landing right after she forgot {gone} is what was kept before it"
     );
 }
 

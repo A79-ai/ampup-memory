@@ -14,10 +14,9 @@
 //!   readers who still read the scope (left, disabled or aged-out ones go), and checks the file again after it.
 //! - **Their reads.** Beside each reader, the other Studio reads they made on main that answer from a kept answer
 //!   (the listings, the Team page's counts by source and a schema type's records with their facts, the advice list
-//!   and page, the lessons, what each source taught, the Skills list, and an admin's Traces, its Overview and Not
-//!   answered), as they
-//!   asked them ([`read`], [`admin_read`], [`replayable`]), in fixed shapes alone: never a name, a key, a cursor or a
-//!   path into memory. What the sources taught asked by prefixes that name a repo or a channel (the console's Sources
+//!   and page, the lessons, what each source taught, the Skills list, Get started's landing, and an admin's Traces,
+//!   its Overview and Not answered), as they asked them ([`read`], [`admin_read`], [`replayable`]), in fixed shapes
+//!   alone: never a name, a key, a cursor or a path into memory. What the sources taught asked by prefixes that name a repo or a channel (the console's Sources
 //!   page) is held by this server alone ([`named_sources`]), never written, and made again only after a loss. An admin's read is made again through `/admin`, as they are signed in there, which checks
 //!   again that they may make it. The dream's decisions and the conflicts count need no record: Home's parts read
 //!   them through the same kept answers, under the same reader, so a primed Home primes them.
@@ -483,7 +482,8 @@ fn typed_in(q: &Value, schema: Option<&crate::query::schema::Schema>) -> bool {
 /// only what wasn't answered: never one person's, one entry, a team's or a later page), Traces' Overview over the
 /// window it opens on (the org's `contributors` and everyone's `agent_sessions`, a person's, a program's or both:
 /// never one person's, one agent's, a narrowed list or another window), and the Processing panel of the reader's own
-/// latest imports (`learn_recent`, its size). Anything else isn't recorded.
+/// latest imports (`learn_recent`, its size), and what the reader's own sessions taught as they landed (`landing`, its
+/// size). Anything else isn't recorded.
 fn replayable(req: &Value) -> Option<Value> {
     let o = req.as_object()?;
     let op = o.get("op")?.as_str()?;
@@ -535,6 +535,9 @@ fn replayable(req: &Value) -> Option<Value> {
             );
         }
         "advice_usage" => only(&["days"], &[]),
+        // Get started's checklist: what the reader's own sessions taught as they landed (`crate::landing`), by how
+        // many it lists alone. Never one from a time (`since`).
+        "landing" => only(&["limit"], &[]),
         // Import's Processing panel (`/learn/status {recent}`): its size alone.
         "learn_recent" => only(&["recent"], &[]) && o.get("recent").is_some_and(Value::is_u64),
         // What reuse saved, what memory saved and what agents paid connectors to read: each its window alone.
