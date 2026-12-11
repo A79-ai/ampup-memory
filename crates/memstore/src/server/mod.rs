@@ -16265,6 +16265,7 @@ async fn passage_pool(
         diverse: true,
         group: 0,
         classic: false,
+        graph: false,
         widen_until: None,
     };
     let filter = search::passages::PassageFilter {
@@ -16414,6 +16415,7 @@ async fn unmentioned(
         diverse: false,
         group: 0,
         classic: false,
+        graph: false,
         widen_until: None,
     };
     // Each name at once, and its facts and source text at once: each is a search of its own, with an embedding of
@@ -16614,10 +16616,15 @@ async fn facts(
     let session: &Session = &reads;
     let now = session.now();
     // The scope's admins may have asked for the earlier ranking (`Settings::classic_ranking`).
-    let classic = store
-        .directory()
-        .await
-        .is_ok_and(|d| d.dir.ranks_classic(session.scope()));
+    let (classic, graph) = match store.directory().await {
+        Ok(d) => (
+            d.dir.ranks_classic(session.scope()),
+            d.dir.ranks_by_graph(session.scope()),
+        ),
+        Err(_) => (false, search::graph::from_env()),
+    };
+    // The scope's admins may have asked for the graph too (`Settings::graph_ranking`); the classic ranking wins.
+    let graph = graph && !classic;
     // Newer facts rank a little higher, as of `rank_at`, else `valid_at` when it is a time, else as of the
     // session's time.
     let rank = search::Rank {
@@ -16634,6 +16641,7 @@ async fn facts(
             false => search::knob("GROUP", search::GROUP as f32) as usize,
         },
         classic,
+        graph,
         // Past the hits this page shows, a deeper pool's are only for the judge, which doesn't run past
         // `judged_until`. An explanation reads every pool's misses, as before.
         widen_until: judged_until
@@ -16823,8 +16831,17 @@ async fn facts(
         origin_json(&mut v, h.origin, h.fact.valid_from);
         // Only the best of what matched poorly (`weak_match`): the score ranks this answer's facts against each
         // other, so the nearest facts to a query nothing matches still score high.
-        if weak_match(h.terms_matched, h.distance) {
+        // A fact the graph ranking found by a link (`search::graph`) is there for the link, not for how it matched.
+        if weak_match(h.terms_matched, h.distance)
+            && h.parts.walk == 0.0
+            && h.parts.graph_distance.is_none()
+        {
             v["weak"] = json!(true);
+        }
+        // With the graph ranking and a query that names an entity: 0 for its facts, 1 for those of what is one link
+        // from it, so a reader can show them apart from the rest.
+        if let Some(d) = h.parts.graph_distance {
+            v["graph"] = json!({"distance": d, "score": h.score - h.parts.lift});
         }
         // How many independent sources say it (`crate::corroboration`): for the reader, never for ranking.
         let group: Vec<&crate::Fact> = h.group.iter().collect();
@@ -16935,6 +16952,11 @@ fn why_json(h: &search::Hit, rank: usize, terms: usize) -> Value {
     }
     if h.recency != 1.0 {
         v["signals"]["recency"] = json!({"scale": h.recency});
+    }
+    // The graph ranking's third list and distance (`search::graph`).
+    if p.walk > 0.0 || p.graph_distance.is_some() {
+        v["signals"]["walk"] =
+            json!({"part": p.walk, "distance": p.graph_distance, "lift": p.lift});
     }
     v
 }

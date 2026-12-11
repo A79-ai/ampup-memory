@@ -329,6 +329,7 @@ pub(super) async fn search(
         // Results are grouped per entity below.
         group: 0,
         classic: false,
+        graph: false,
         widen_until: None,
     };
     // Whole records and names as they stood when the search asks about: then, the window's end, or now.

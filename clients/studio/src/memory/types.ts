@@ -69,6 +69,11 @@ export type Fact = {
   score?: number;
   /** The search's mark on a hit that is not a close match; absent when it is one (or from a server before it). */
   weak?: boolean;
+  /**
+   * With the graph ranking, on a hit of a search that names an entity: 0 for that entity's facts, 1 for those of
+   * what is one link from it; `score`, its merged score before the groups were set apart. Absent on the rest.
+   */
+  graph?: { distance: number; score?: number };
 };
 
 export type EntityView = { path: string[]; entity: string; facts: Fact[] };

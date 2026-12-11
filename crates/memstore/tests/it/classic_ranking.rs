@@ -10,6 +10,16 @@
 //!   scaled, and the older fact leads on the tie.
 //! - `plain`, in the same org, ranks as it did all along.
 //! - Set off again, `classic` ranks as it did before it was set.
+//!
+//! `graph_ranking`, the same way: teams `graph` and `plain` hold one pull request, what links to it, other pull
+//! requests of its repository, and a topic whose only link to it comes from a note the reader may not read.
+//!
+//! - Unset, no hit carries a distance from what a search names: searching the pull request's link finds it first,
+//!   as it always has.
+//! - Set on `graph`, the same search finds the pull request's facts first (distance 0), then the facts of what links
+//!   to it or from it (distance 1: the topic that discusses it, its author), then the rest, other pull requests
+//!   among them. A link the reader may not read brings nothing in. `plain` ranks as it did.
+//! - Set off again, `graph` ranks as `plain` does.
 
 use std::time::{Duration, Instant};
 
@@ -295,4 +305,247 @@ async fn a_team_that_asks_for_classic_ranking_gets_it_and_no_other_team_does() {
     .await;
     until(s, &classic, then, "classic, set off", |r| *r == before).await;
     assert_eq!(rankings(s, &plain, then).await, plain_before);
+}
+
+const PR_LINK: &str = "https://github.com/octo/widgets/pull/42";
+const PR: &str = "pr:octo/widgets#42";
+const AUTHOR: &str = "person:dana@example.com";
+const DISCUSSES: &str = "topic:upload_reviews";
+/// Linked to the pull request only by a note `carol` alone may read.
+const HIDDEN: &str = "topic:quiet_plan";
+
+/// A pull request and its surroundings in `scope`: its title and author, a topic that discusses it, its author's
+/// title, two other pull requests of its repository, and a topic linked to it by a note only carol may read.
+async fn seed_graph(store: &Store, scope: &Scope) {
+    store.ensure_scope(scope).await.unwrap();
+    let pr = Episode::new(
+        "github:octo/widgets#42",
+        b"pull 42: add attachment upload, by dana",
+        &["*"],
+    );
+    let review = Episode::new(
+        "note:upload-review",
+        b"reviewers want the upload split in chunks",
+        &["*"],
+    );
+    let people = Episode::new("note:people", b"dana is a staff engineer", &["*"]);
+    let others = Episode::new(
+        "github:octo/widgets",
+        b"pulls 41 and 43 of octo/widgets",
+        &["*"],
+    );
+    let quiet = Episode::new(
+        "note:quiet",
+        b"the quiet plan is about pull 42",
+        &["user:carol@acme.com"],
+    );
+    let open = Episode::new("note:quiet-open", b"the quiet plan ships in spring", &["*"]);
+    let fact = |entity: &str, predicate: &str, value: &str, to: Option<&str>, ep: &Episode| {
+        let mut f = Fact::new(entity, predicate, value).from_episodes(&[ep]);
+        f.value_ref = to.map(Into::into);
+        f
+    };
+    let facts = [
+        fact(PR, "title", "add attachment upload", None, &pr),
+        fact(PR, "author", AUTHOR, Some(AUTHOR), &pr),
+        fact(DISCUSSES, "discusses", PR, Some(PR), &review),
+        fact(
+            DISCUSSES,
+            "summary",
+            "reviewers want it split in chunks",
+            None,
+            &review,
+        ),
+        fact(AUTHOR, "title", "staff engineer", None, &people),
+        fact(
+            "pr:octo/widgets#41",
+            "title",
+            "attachment preview",
+            None,
+            &others,
+        ),
+        fact(
+            "pr:octo/widgets#43",
+            "title",
+            "upload progress bar",
+            None,
+            &others,
+        ),
+        fact(HIDDEN, "mentions", PR, Some(PR), &quiet),
+        fact(HIDDEN, "ships", "spring", None, &open),
+    ];
+    store
+        .commit(
+            scope,
+            "test",
+            &[pr, review, people, others, quiet, open],
+            &facts,
+        )
+        .await
+        .unwrap();
+    memstore::search::update(store, scope).await.unwrap();
+}
+
+/// Each hit of `/search` for the pull request's link as `key` sees it: its entity, and its distance from the pull
+/// request when the hit carries one.
+async fn by_graph(s: &str, key: &str) -> Vec<(String, Option<u64>)> {
+    let (status, body) = post(
+        &format!("{s}/search"),
+        key,
+        &json!({"data": [[0, PR_LINK, 20]]}),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    let v: Value = serde_json::from_str(&body).unwrap();
+    v["data"][0][1]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|h| {
+            (
+                h["entity"].as_str().unwrap().to_string(),
+                h["graph"]["distance"].as_u64(),
+            )
+        })
+        .collect()
+}
+
+/// Waits until `check` holds for what `key` finds (the server reads the directory up to a few seconds old).
+async fn until_graph(
+    s: &str,
+    key: &str,
+    what: &str,
+    check: impl Fn(&[(String, Option<u64>)]) -> bool,
+) -> Vec<(String, Option<u64>)> {
+    let t = Instant::now();
+    loop {
+        let got = by_graph(s, key).await;
+        if check(&got) {
+            return got;
+        }
+        assert!(t.elapsed() < Duration::from_secs(30), "{what}: {got:?}");
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_team_that_asks_for_graph_ranking_finds_what_links_to_what_it_names_next() {
+    let dir = tempfile::tempdir().unwrap();
+    let catalog = platform::local(&format!("file://{}", dir.path().display()))
+        .await
+        .unwrap();
+    let store =
+        Store::new(catalog.clone()).with_index_base(dir.path().join("index").display().to_string());
+    store.ensure_scope(&Scope::Org).await.unwrap();
+    let keys = json!([{"id": "platform", "sha256": auth::hex(&sha2::Sha256::digest(ADMIN_KEY.as_bytes())),
+                       "user": "svc:platform", "admin": true}]);
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(serve_with(
+        port,
+        Scope::Org,
+        vec![],
+        Options {
+            listener: Some(listener),
+            catalog: Some(catalog),
+            index_base: Some(store.index_base().to_string()),
+            token_auth: Some(TokenAuth::new(Some(&keys.to_string()), None).unwrap()),
+            ..Default::default()
+        },
+    ));
+    let s = format!("http://127.0.0.1:{port}");
+    let s = s.as_str();
+    let up = Instant::now();
+    while CLIENT.get(s).send().await.is_err() {
+        assert!(
+            up.elapsed() < Duration::from_secs(30),
+            "server never came up"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    for change in [
+        json!({"op": "create_org", "org": "acme", "admin": "alice@acme.com"}),
+        json!({"op": "create_team", "org": "acme", "team": "graph"}),
+        json!({"op": "create_team", "org": "acme", "team": "plain"}),
+    ] {
+        admin(s, change).await;
+    }
+    let key = |team: &str| {
+        let k = format!("msk_{}{team}", uuid::Uuid::new_v4().simple());
+        let change = json!({"op": "create_key", "org": "acme", "name": format!("ci_{team}"),
+                            "team": team, "role": "reader", "key": k});
+        (k, change)
+    };
+    let (graph, c1) = key("graph");
+    let (plain, c2) = key("plain");
+    for c in [c1, c2] {
+        admin(s, c).await;
+    }
+    for team in ["graph", "plain"] {
+        seed_graph(&store, &Scope::team("acme", team).unwrap()).await;
+    }
+
+    // Unset: the pull request first, as before, and no hit says how far it is from it.
+    let unset = |r: &[(String, Option<u64>)]| {
+        r.first().map(|(e, _)| e.as_str()) == Some(PR) && r.iter().all(|(_, d)| d.is_none())
+    };
+    let before = until_graph(s, &graph, "graph, unset", unset).await;
+    let plain_before = until_graph(s, &plain, "plain", unset).await;
+    assert_eq!(
+        before, plain_before,
+        "two teams, the same facts, one ranking"
+    );
+
+    admin(
+        s,
+        json!({"op": "set_settings", "org": "acme", "team": "graph",
+               "settings": {"graph_ranking": true}}),
+    )
+    .await;
+    let got = until_graph(s, &graph, "graph, set", |r| {
+        r.iter().any(|(_, d)| d.is_some())
+    })
+    .await;
+    // The pull request's facts, then what links to it or from it, then the rest: distances never go back down.
+    let distance = |d: &Option<u64>| d.unwrap_or(2);
+    assert_eq!(got.first(), Some(&(PR.to_string(), Some(0))), "{got:?}");
+    assert!(
+        got.windows(2)
+            .all(|w| distance(&w[0].1) <= distance(&w[1].1)),
+        "{got:?}"
+    );
+    let linked: std::collections::BTreeSet<&str> = got
+        .iter()
+        .filter(|(_, d)| *d == Some(1))
+        .map(|(e, _)| e.as_str())
+        .collect();
+    assert_eq!(linked, [AUTHOR, DISCUSSES].into(), "{got:?}");
+    // The other pull requests of the repository come after, not linked to it.
+    for other in ["pr:octo/widgets#41", "pr:octo/widgets#43"] {
+        assert!(
+            got.iter().any(|(e, d)| e == other && d.is_none()),
+            "{other}: {got:?}"
+        );
+    }
+    // A link only carol may read brings nothing in: the topic is found, if at all, as any other fact is.
+    assert!(
+        got.iter().all(|(e, d)| e != HIDDEN || d.is_none()),
+        "{got:?}"
+    );
+    // The other team in the org ranks as it did.
+    assert_eq!(
+        by_graph(s, &plain).await,
+        plain_before,
+        "plain moved when graph was set"
+    );
+
+    // Set off, graph ranks as it did before it was set.
+    admin(
+        s,
+        json!({"op": "set_settings", "org": "acme", "team": "graph",
+               "settings": {"graph_ranking": false}}),
+    )
+    .await;
+    until_graph(s, &graph, "graph, set off", |r| r == before.as_slice()).await;
 }

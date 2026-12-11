@@ -2313,6 +2313,14 @@
     }
   }
 
+  /* A search ranked by the graph, in its groups: what it names, what is linked to that, the rest. */
+  .search-group + .search-group {
+    margin-top: var(--s5);
+  }
+  .search-group > .eyebrow {
+    margin: 0 0 var(--s2);
+  }
+
   /* A search's facets (Retrieval › Facts): when the facts were stated, what they cite, their entity's type. */
   .facets {
     display: flex;

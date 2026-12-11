@@ -193,6 +193,12 @@ Queries are JSON, the same over `POST /query`, MCP `query_memory` and `ampup-mem
   window as candidates and ranks them first.
 - A search takes the best 300 rows of each list, so its first hits are the same at every `k`.
 - `AMPUP_MEMORY_RANK_<knob>` overrides each weight for experiments.
+- **Graph** (`graph_ranking`, a team or org setting; unset, `AMPUP_MEMORY_RANK_GRAPH`; off by default), as Graphiti
+  ranks: keyword and meaning are fused by reciprocal rank with k = 1, and merged the same way with a third list, the
+  facts one link from where a walk starts. It starts at the entity a search names by link or id (a pull request's
+  or an issue's URL, `owner/repo#N`), else at the entities behind the 5 best hits, and lists what their facts link
+  to and what links to them, never through a fact the reader can't read. When a search names an entity, its facts
+  come first, then those one link from it, then the rest; each hit says which (`graph.distance` 0 or 1).
 
 ## Supersession, closures and stale values
 
