@@ -272,35 +272,59 @@ pub(super) async fn waiting_kept(
 }
 
 /// The entity graph of `scope` as `reader` sees it ([`Store::entity_graph`]), each node named where its id says
-/// nothing (a meeting by its call's title).
+/// nothing (a meeting by its call's title). Drawn from the facts table's rows of snapshot `named` (the state's it is
+/// kept at) or a later one.
 async fn graph(
     store: &Store,
     scope: &Scope,
     reader: &Principal,
     max: usize,
     keep: Option<&str>,
-) -> Result<Value> {
+    named: i64,
+) -> Result<Drawn> {
     let graph = store
-        .held(store.entity_graph(scope, reader, max, keep))
+        .held(store.entity_graph(scope, reader, max, keep, Some(named)))
         .await?;
+    let caught_up = graph.facts_read >= named;
     let graph = serde_json::to_value(graph)?;
     // The episodes, every one the reader may read, only when a node needs naming, on main's last state.
     let mut ids = vec![];
     crate::names::ids_in(&graph, &mut ids);
-    if ids.is_empty() {
-        return Ok(graph);
-    }
-    let session = store.pin_lagging(scope, crate::MAIN).await?;
-    let eps = crate::browse::episodes(store, &session, reader).await?;
-    crate::names::attach(store, &session, reader, graph, &eps).await
+    let graph = match ids.is_empty() {
+        true => graph,
+        false => {
+            let session = store.pin_lagging(scope, crate::MAIN).await?;
+            let eps = crate::browse::episodes(store, &session, reader).await?;
+            crate::names::attach(store, &session, reader, graph, &eps).await?
+        }
+    };
+    Ok(Drawn { graph, caught_up })
 }
 
 /// Each reader's last graph, by scope, reader (user and every group they read as), `limit` and `entity`: never
-/// shared between readers.
-static GRAPHS: std::sync::LazyLock<crate::kept_answers::Kept<Value>> =
+/// shared between readers. Drawn from the facts table's rows of the snapshot its state names or a later one, and
+/// kept only then ([`Drawn::caught_up`]).
+static GRAPHS: std::sync::LazyLock<crate::kept_answers::Kept<Drawn>> =
     std::sync::LazyLock::new(|| {
-        crate::kept_answers::Kept::new(500).sized("graphs", crate::kept_answers::value_bytes)
+        crate::kept_answers::Kept::new(500)
+            .keeping_only(|d: &Drawn| d.caught_up)
+            .sized("graphs", |d: &Drawn| {
+                crate::kept_answers::value_bytes(&d.graph)
+            })
     });
+
+/// A graph drawn for [`GRAPHS`].
+struct Drawn {
+    graph: Value,
+    /// Whether the facts table's rows it was drawn from are of the snapshot the state it was asked at names
+    /// ([`crate::kept_answers::Mark`]) or a later one. The state names the snapshot of the table's plan, and the rows
+    /// held are refreshed apart from it, only by the reads that read them: rows that lag it hold none of the facts
+    /// written since. Kept as the state's, such a graph would leave out what they say (a new thing, a new link) until
+    /// main moved on again (the next write, however long after). So it is drawn from rows of that snapshot
+    /// ([`crate::Store::rows_at_least`]), and one still drawn from earlier ones is answered to the asks that waited
+    /// for it, never kept.
+    caught_up: bool,
+}
 
 /// [`graph`], kept by memory state ([`crate::kept_answers`]): building it reads and decodes every fact the reader
 /// may read, seconds in a large org. At the same state it is the same graph. Once main moved on, the kept one
@@ -315,13 +339,14 @@ async fn graph_kept(
     keep: Option<&str>,
 ) -> Result<Value> {
     let mark = crate::kept_answers::Mark::read(store, scope).await?;
+    let named = mark.facts_sequence();
     let vis = store.lagging_visibility(scope, crate::MAIN).await?;
     let key = format!(
         "{}\n{max}\n{}",
         crate::kept_answers::reader_key(reader),
         keep.unwrap_or_default()
     );
-    let graph = GRAPHS
+    let drawn = GRAPHS
         .get(
             &scope.namespace(),
             &key,
@@ -330,9 +355,9 @@ async fn graph_kept(
             || {
                 let (store, scope, reader) = (store.clone(), scope.clone(), reader.clone());
                 let keep = keep.map(String::from);
-                async move { graph(&store, &scope, &reader, max, keep.as_deref()).await }
+                async move { graph(&store, &scope, &reader, max, keep.as_deref(), named).await }
             },
         )
         .await?;
-    Ok((*graph).clone())
+    Ok(drawn.graph.clone())
 }
