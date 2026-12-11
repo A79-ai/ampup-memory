@@ -6595,7 +6595,8 @@ fn shorten_to(body: &str, max: usize, head: usize) -> String {
 /// Words that look like credentials, replaced by `[redacted]`: known key prefixes, JWTs, long random-looking
 /// strings (hex digests such as commit ids stay, and so do paths), and the value of `password=`, `token:` and the
 /// like, as one word or as JSON (`"token": "…"`) and YAML (`password: …`) write it. A word is read piece by piece
-/// between quotes, brackets and commas, so a secret inside JSON is found as one standing alone would be.
+/// between quotes, brackets and commas, so a secret inside JSON is found as one standing alone would be. A PEM
+/// private key's body goes first, whole ([`private_keys`]).
 pub fn redact(text: &str) -> String {
     redact_with(text, true)
 }
@@ -6608,6 +6609,9 @@ pub fn redact_known(text: &str) -> String {
 }
 
 fn redact_with(text: &str, shapes: bool) -> String {
+    // Before the words: masked as the value of what names it (`"private_key": "-----BEGIN …`), a key's `-----BEGIN`
+    // is gone, and its body, one word of `\n`-joined lines in JSON, is no longer known for one.
+    let (text, _) = private_keys(text);
     let mut out = String::with_capacity(text.len());
     let mut word = String::new();
     let mut named = Named::No;
@@ -6624,6 +6628,32 @@ fn redact_with(text: &str, shapes: bool) -> String {
     }
     out.pop();
     out
+}
+
+/// `text` with each PEM private key's body masked (`-----BEGIN ... PRIVATE KEY-----` to its `END` line), and how
+/// many: a key's base64 lines are known by the lines around them, not by their look.
+pub fn private_keys(text: &str) -> (String, usize) {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    let mut n = 0;
+    while let Some(b) = rest.find("-----BEGIN ") {
+        let Some(i) = rest[b + 11..].find("-----") else {
+            break;
+        };
+        let body = b + 11 + i + 5;
+        out.push_str(&rest[..body]);
+        if !rest[b..body].contains("PRIVATE KEY") {
+            rest = &rest[body..];
+            continue;
+        }
+        out.push_str("[redacted]");
+        n += 1;
+        rest = rest[body..]
+            .find("-----END ")
+            .map_or("", |e| &rest[body + e..]);
+    }
+    out.push_str(rest);
+    (out, n)
 }
 
 /// Whether what came last named a secret: `token` (its `:` or `=` still to come), `token:` (its value next), or

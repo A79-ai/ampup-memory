@@ -236,32 +236,6 @@ fn names_secret(words: &[String]) -> bool {
             .any(|p| p[1] == "key" && BEFORE_KEY.contains(&p[0].as_str()))
 }
 
-/// `text` with each PEM private key's body masked (`-----BEGIN ... PRIVATE KEY-----` to its `END` line), and how
-/// many: a key's base64 lines are known by the lines around them, not by their look.
-fn private_keys(text: &str) -> (String, usize) {
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    let mut n = 0;
-    while let Some(b) = rest.find("-----BEGIN ") {
-        let Some(i) = rest[b + 11..].find("-----") else {
-            break;
-        };
-        let body = b + 11 + i + 5;
-        out.push_str(&rest[..body]);
-        if !rest[b..body].contains("PRIVATE KEY") {
-            rest = &rest[body..];
-            continue;
-        }
-        out.push_str("[redacted]");
-        n += 1;
-        rest = rest[body..]
-            .find("-----END ")
-            .map_or("", |e| &rest[body + e..]);
-    }
-    out.push_str(rest);
-    (out, n)
-}
-
 /// The credentials masked in each string of `v`, by key (`"password": "…"`) as well as by what the string holds.
 fn mask_strings(v: &mut serde_json::Value) -> usize {
     mask_strings_with(v, true)
@@ -313,7 +287,7 @@ fn credentials(text: &str) -> (String, usize) {
 
 /// [`credentials`], with [`crate::hook::redact_known`] where not `shapes`.
 fn credentials_with(text: &str, shapes: bool) -> (String, usize) {
-    let (keyless, keys) = private_keys(text);
+    let (keyless, keys) = crate::hook::private_keys(text);
     let (t, n) = words_masked(&keyless, shapes);
     (t, n + keys)
 }
