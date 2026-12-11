@@ -22,6 +22,8 @@ compile_error!(
 
 pub mod audit;
 pub mod auth;
+#[cfg(feature = "cloud")]
+pub mod aws_credentials;
 pub mod cell;
 pub mod coded;
 pub mod conflicts;

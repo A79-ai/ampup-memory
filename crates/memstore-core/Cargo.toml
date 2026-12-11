@@ -28,6 +28,10 @@ cloud = [
   "iceberg-storage-opendal/opendal-s3",
   "iceberg-storage-opendal/opendal-azdls",
   "dep:iceberg-catalog-glue",
+  "dep:aws-config",
+  "dep:aws-credential-types",
+  "dep:reqsign-core",
+  "dep:reqsign-aws-v4",
 ]
 # ONNX Runtime (the local embedder's) linked into the binary, as ort downloads it at build time.
 ort-static = ["fastembed/ort-download-binaries-rustls-tls"]
@@ -54,6 +58,10 @@ futures.workspace = true
 iceberg.workspace = true
 iceberg-catalog-rest.workspace = true
 iceberg-catalog-glue = { workspace = true, optional = true }
+aws-config = { workspace = true, optional = true }
+aws-credential-types = { workspace = true, optional = true }
+reqsign-core = { workspace = true, optional = true }
+reqsign-aws-v4 = { workspace = true, optional = true }
 iceberg-storage-opendal.workspace = true
 parquet.workspace = true
 opendal.workspace = true
