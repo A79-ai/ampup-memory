@@ -247,9 +247,17 @@ flagged.
 ## Dreaming (opt-in)
 
 A dream pass catches what write-time reconcile misses: an older value backfilled after a newer one, the same
-attribute under two predicate names, two facts saying the same thing, one thing under several names.
+attribute under two predicate names, two facts saying the same thing, one thing under several names, one thing
+filed under two spellings of its id.
 
 - It writes only new rows: closures, links between duplicate facts, `_alias` facts. Nothing is deleted.
+- Two ids of one type whose keys differ only in spelling (case, `_`, `-`, `/`, `#`: `pr:acme_webapp_412` from a
+  chat thread and `pr:acme/webapp#412` from a connector) are merged, without asking a model: the facts about one,
+  and references to it, are copied onto the other and ended where they were, so links, search and the thing's page
+  read one thing. The id kept is the one in the form the type's description states (`Ids are
+  pr:<owner>/<repo>#<number>.`); where exactly one id takes that form the merge applies at once, otherwise it waits
+  for review, and two ids that name the thing differently (`_name`, `name`, `title`) are left apart. Ids whose keys
+  differ (`#412`, `#413`) are never merged, however alike their names.
 - It runs per audience: everyone (`*`) first, then each group and role, then each person's own memory (`user:`),
   so the model never sees another audience's facts. A narrower audience weighs only the parts that hold a fact of
   its own: what everyone may read is weighed once, in everyone's pass, and its decisions hold for everyone.

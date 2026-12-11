@@ -2568,3 +2568,322 @@ async fn an_org_admin_reviews_the_whole_orgs_dream_and_a_member_none() {
     .await;
     assert_ne!(status, 200, "bob, a member, applied a decision: {body}");
 }
+
+/// One pull request filed under two spellings of its id (`pr:acme_webapp_412`, as a chat thread's extraction wrote
+/// it, and `pr:acme/webapp#412`, the form the schema states): a dream pass merges them for the audience whose facts
+/// they are, and for no one else. What the org read of the other id, and the thread's reference to it, read under the
+/// stated form; Bob's private note about the other id is never moved by the org's pass, nor read by anyone else. Two
+/// topics whose ids differ only in spelling, neither form telling which to keep, wait for a person; two that name
+/// the thing differently are not proposed. Undone in Review, the two ids are as they were and no pass merges them
+/// again; applied, they are one again. Withdrawing the extractor that wrote a moved fact, or a forget of the episode
+/// it came from, takes its copy with it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dream_merges_an_id_spelled_two_ways_for_its_audience_alone() {
+    if !crate::own_process(
+        "access_flow::a_dream_merges_an_id_spelled_two_ways_for_its_audience_alone",
+    ) {
+        return;
+    }
+    // The model is never asked: a merge is code's alone, and the pass has no calls to make.
+    let (url, asked) = eager_model().await;
+    // SAFETY: alone in its process.
+    unsafe {
+        std::env::set_var("AMPUP_MEMORY_MODEL_CACHE", "off");
+        std::env::set_var("AMPUP_MEMORY_DREAM", "openai");
+        std::env::set_var("AMPUP_MEMORY_DREAM_URL", &url);
+        std::env::set_var("AMPUP_MEMORY_DREAM_KEY", "stand-in");
+        std::env::set_var("AMPUP_MEMORY_DREAM_MODEL", "stand-in");
+    }
+    let (_dir, store, s, issuer) = crate::dream_prune::serve_acme().await;
+    let acme = Scope::org("acme").unwrap();
+    let schema: memstore::query::schema::Schema = serde_json::from_value(json!({
+        "name": "merges", "mode": "open", "types": {
+            "pr": {"description": "A pull request. Ids are pr:<owner>/<repo>#<number>.",
+                   "predicates": {"title": {"type": "string"}}},
+            "thread": {"description": "A chat thread.",
+                       "predicates": {"discussed": {"type": "ref", "card": "many", "to": ["pr"]}}},
+            "topic": {"description": "What a thread is about. Ids are topic:<slug>."}
+        }
+    }))
+    .unwrap();
+    store
+        .set_schema(&acme, memstore::MAIN, "admin", &schema, false)
+        .await
+        .unwrap();
+    let everyone = format!("group:{}", auth::acl::org_wide("acme"));
+    let bob_acl = "user:bob@acme.com".to_string();
+    let note = |day: &'static str,
+                text: &'static str,
+                acl: String,
+                by: &'static str,
+                facts: Vec<(&'static str, &'static str, &'static str)>| {
+        let (store, acme) = (store.clone(), acme.clone());
+        async move {
+            let at = chrono::NaiveDate::parse_from_str(day, "%Y-%m-%d")
+                .unwrap()
+                .and_hms_opt(12, 0, 0)
+                .unwrap()
+                .and_utc()
+                .timestamp_micros();
+            let mut ep = Episode::new(&format!("note:{day}"), text.as_bytes(), &[&acl]);
+            ep.occurred_at = at;
+            let facts: Vec<Fact> = facts
+                .iter()
+                .map(|(e, p, v)| {
+                    let mut f = Fact::new(e, p, v).from_episodes(&[&ep]);
+                    f.valid_from = at;
+                    f
+                })
+                .collect();
+            store
+                .commit(&acme, by, std::slice::from_ref(&ep), &facts)
+                .await
+                .unwrap();
+            ep
+        }
+    };
+    note(
+        "2026-03-02",
+        "pull request acme/webapp 412 merged",
+        everyone.clone(),
+        "writer",
+        vec![("pr:acme/webapp#412", "title", "Rank linked things first")],
+    )
+    .await;
+    // What a chat thread's extraction read of the pull request, under its own spelling of the id; and the thread's
+    // link to it, another writer's.
+    note(
+        "2026-03-03",
+        "thread: 412 zzslack speeds up search",
+        everyone.clone(),
+        "extract:chat@g1",
+        vec![("pr:acme_webapp_412", "summary", "zzslack speeds up search")],
+    )
+    .await;
+    let thread = note(
+        "2026-03-04",
+        "thread c1 100 talks about 412",
+        everyone.clone(),
+        "writer",
+        vec![
+            ("thread:c1:100", "discussed", "pr:acme_webapp_412"),
+            ("topic:billing-export", "decision", "ships weekly"),
+            ("topic:billing_export", "owner_team", "payments"),
+            ("topic:Search", "_name", "Search ranking"),
+            ("topic:search", "_name", "Search page layout"),
+        ],
+    )
+    .await;
+    note(
+        "2026-03-05",
+        "bobsecret: my review of 412",
+        bob_acl.clone(),
+        "writer",
+        vec![("pr:acme_webapp_412", "review_note", "bobsecret looks risky")],
+    )
+    .await;
+
+    let ex = memstore::extract::Extractor::dream_from_env()
+        .unwrap()
+        .unwrap();
+    let budget = memstore::dream::Budget {
+        calls: 0,
+        ..Default::default()
+    };
+    let r = memstore::dream::pass(&store, &acme, &ex, &budget, false)
+        .await
+        .unwrap();
+    assert!(asked.lock().unwrap().is_empty(), "the model was asked");
+    // The pull request, at once; the billing topic waits for a person; the two search topics are named apart.
+    assert_eq!((r.merged, r.waiting), (1, 1), "{r:?}");
+    assert_eq!(r.refused_by.get("merge.names"), Some(&1), "{r:?}");
+
+    // Each record is the org's, or waits for no reader, and names no id or word of the memory: fact ids only.
+    let records = |store: Store, acme: Scope| async move {
+        store
+            .current_episodes(&acme)
+            .await
+            .unwrap()
+            .into_values()
+            .filter(|e| {
+                e.document
+                    .as_deref()
+                    .is_some_and(|d| d.starts_with(memstore::dream::MERGES))
+            })
+            .collect::<Vec<Episode>>()
+    };
+    let merges = records(store.clone(), acme.clone()).await;
+    assert_eq!(merges.len(), 2, "{merges:?}");
+    let bodies = store
+        .episode_bodies(&acme, merges.iter().map(|e| e.episode_id.clone()).collect())
+        .await
+        .unwrap();
+    for rec in &merges {
+        assert!(
+            rec.acl == [everyone.clone()] || rec.acl == [memstore::dream::WAITING_ACL],
+            "{rec:?}"
+        );
+        let body = String::from_utf8_lossy(&bodies[&rec.episode_id]).to_string();
+        for text in [rec.document.clone().unwrap(), body] {
+            for word in ["webapp", "billing", "zzslack", "bobsecret", "search"] {
+                assert!(!text.contains(word), "{word} in {text}");
+            }
+        }
+    }
+
+    let alice = crate::isolation::id_token(&issuer, "alice@acme.com");
+    let bob = crate::isolation::id_token(&issuer, "bob@acme.com");
+    let carol = crate::isolation::id_token(&issuer, "carol@acme.com");
+    // What a member reads now, `entity|predicate|value` a line, once `done` says the server caught up.
+    let read = |bearer: String, done: fn(&str) -> bool| {
+        let s = s.clone();
+        async move {
+            let up = Instant::now();
+            loop {
+                let (status, body) = crate::isolation::post(
+                    &format!("{s}/query?org=acme"),
+                    &bearer,
+                    &json!({"calls": [[{"find": "facts", "time": "now", "limit": 500}]]}),
+                )
+                .await;
+                assert_eq!(status, 200, "{body}");
+                let v: Value = serde_json::from_str(&body).unwrap();
+                let seen: String = v["replies"][0]["results"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|f| format!("{}|{}|{}\n", f["entity"], f["predicate"], f["value"]))
+                    .collect();
+                if done(&seen) {
+                    return seen;
+                }
+                assert!(
+                    up.elapsed() < Duration::from_secs(30),
+                    "never caught up: {seen}"
+                );
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        }
+    };
+    const MERGED: &str = r#""pr:acme/webapp#412"|"summary"|"zzslack speeds up search""#;
+    const LINKED: &str = r#""thread:c1:100"|"discussed"|"pr:acme/webapp#412""#;
+    // The org reads one pull request, under the form the schema states, with the thread's link to it.
+    let seen = read(alice.clone(), |v| v.contains(MERGED)).await;
+    assert!(seen.contains(LINKED), "{seen}");
+    assert!(!seen.contains("acme_webapp_412"), "{seen}");
+    assert!(!seen.contains("bobsecret"), "{seen}");
+    // The waiting merge applies to no one yet: both spellings of the billing topic stand.
+    assert!(
+        seen.contains("\"topic:billing-export\"") && seen.contains("\"topic:billing_export\""),
+        "{seen}"
+    );
+    // Bob's private note stays on the id it was written under, his alone: the org's pass never moved it.
+    let seen = read(bob.clone(), |v| v.contains("bobsecret")).await;
+    assert!(
+        seen.contains(r#""pr:acme_webapp_412"|"review_note"|"bobsecret looks risky""#),
+        "{seen}"
+    );
+    assert!(
+        !seen.contains(r#""pr:acme/webapp#412"|"review_note""#),
+        "{seen}"
+    );
+    let seen = read(carol.clone(), |v| v.contains(MERGED)).await;
+    assert!(!seen.contains("bobsecret"), "{seen}");
+
+    // Review lists the merge in plain words, and an admin undoes it: the two ids are as they were.
+    let list = || {
+        let (s, alice) = (s.clone(), alice.clone());
+        async move {
+            let (status, body) = crate::isolation::post(
+                &format!("{s}/admin"),
+                &alice,
+                &json!({"op": "dream_decisions", "org": "acme", "kind": "merge", "view": "org"}),
+            )
+            .await;
+            assert_eq!(status, 200, "{body}");
+            serde_json::from_str::<Value>(&body).unwrap()["result"]["decisions"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+        }
+    };
+    let up = Instant::now();
+    let decisions = loop {
+        let ds = list().await;
+        if ds.len() == 2 {
+            break ds;
+        }
+        assert!(up.elapsed() < Duration::from_secs(30), "{ds:?}");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    };
+    let applied = decisions
+        .iter()
+        .find(|d| d["status"] == "applied")
+        .unwrap()
+        .clone();
+    assert!(
+        applied["summary"]
+            .as_str()
+            .unwrap()
+            .starts_with("Merged pr:acme_webapp_412 into pr:acme/webapp#412"),
+        "{applied}"
+    );
+    assert!(
+        decisions.iter().any(|d| d["status"] == "waiting"),
+        "{decisions:?}"
+    );
+    let review = |op: &'static str| {
+        let (s, alice, id) = (s.clone(), alice.clone(), applied["id"].clone());
+        async move {
+            let (status, body) = crate::isolation::post(
+                &format!("{s}/admin"),
+                &alice,
+                &json!({"op": op, "org": "acme", "id": id}),
+            )
+            .await;
+            assert_eq!(status, 200, "{body}");
+        }
+    };
+    review("undo_dream_decision").await;
+    let seen = read(alice.clone(), |v| v.contains("acme_webapp_412")).await;
+    assert!(
+        seen.contains(r#""thread:c1:100"|"discussed"|"pr:acme_webapp_412""#)
+            && !seen.contains(MERGED),
+        "{seen}"
+    );
+    // No pass merges again what a person undid (nor what waits for one).
+    note(
+        "2026-03-06",
+        "pull request acme/webapp 412 deployed",
+        everyone.clone(),
+        "writer",
+        vec![("pr:acme/webapp#412", "deployed", "yes")],
+    )
+    .await;
+    let r = memstore::dream::pass(&store, &acme, &ex, &budget, false)
+        .await
+        .unwrap();
+    assert_eq!((r.merged, r.waiting), (0, 0), "{r:?}");
+    assert_eq!(r.refused_by.get("merge.blocked"), Some(&2), "{r:?}");
+    assert_eq!(records(store.clone(), acme.clone()).await.len(), 2);
+    // Applied again by a person, it is one pull request again.
+    review("apply_dream_decision").await;
+    read(alice.clone(), |v| v.contains(MERGED) && v.contains(LINKED)).await;
+
+    // Withdrawing the extractor that read the thread takes what it wrote under either id: its copy went with it.
+    store
+        .retract_facts(&acme, "ops", None, Some("extract:chat@g1"))
+        .await
+        .unwrap();
+    let seen = read(alice.clone(), |v| !v.contains("zzslack")).await;
+    assert!(seen.contains(LINKED), "{seen}");
+    // And a forget of the thread takes its link to the pull request, under either id: no copy outlives it.
+    assert!(
+        store
+            .forget(&acme, "writer", &thread.episode_id, |_| true)
+            .await
+            .unwrap()
+    );
+    let seen = read(alice.clone(), |v| !v.contains("thread:c1:100")).await;
+    assert!(seen.contains("Rank linked things first"), "{seen}");
+}

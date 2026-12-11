@@ -3,10 +3,10 @@
 //! builder sees what it did and why, and takes back any one of them:
 //!
 //! - `dream_decisions`: the scope's decisions, newest first, in pages (`limit`, `after`), filtered by `kind` (`end`,
-//!   `link`, `name`, `share`, `prune`), `status` (`applied`, `waiting`, `undone`, `dismissed`, `released`), `entity` (those
-//!   resting on a fact about it) and `since` (decided then or later, µs): what each did in plain words, the facts it
-//!   rests on (`view` `mine`, the default: only decisions whose facts the admin reads as a member; `org`: the whole
-//!   org's, whoever's memory each rests on), the model's reason where one was kept, and who
+//!   `link`, `name`, `merge`, `share`, `prune`), `status` (`applied`, `waiting`, `undone`, `dismissed`, `released`),
+//!   `entity` (those resting on a fact about it) and `since` (decided then or later, µs): what each did in plain
+//!   words, the facts it rests on (`view` `mine`, the default: only decisions whose facts the admin reads as a member;
+//!   `org`: the whole org's, whoever's memory each rests on), the model's reason where one was kept, and who
 //!   reviewed it; `total` is how many the filters keep, `counts` the scope's in all (and those applied in the last
 //!   seven days). With it, the newest pass that decided something (`last_pass`), when a pass last ran at all
 //!   (`last_run`: its last commit in the ledger, a change or not, and the pass it was), and whether one is running.
@@ -15,8 +15,8 @@
 //!   then undone, dismissed or applied by a person, still waiting, or released, and the rate undone and dismissed,
 //!   per kind. The standing precision signal of each pass; `ampup-memory dream <scope> --report` prints the same.
 //! - `undo_dream_decision`: takes back one applied decision (any of the org's, as `view` `org` lists them): an ended
-//!   fact is current again, a link or a name is gone, a team share is the people's own again, pruned versions are
-//!   back (within [`crate::prune::undo_window`]).
+//!   fact is current again, a link or a name is gone, two merged ids are two again, a team share is the people's own
+//!   again, pruned versions are back (within [`crate::prune::undo_window`]).
 //!   `dismiss_dream_decision` does the same for one waiting.
 //!   `apply_dream_decision` applies one waiting (or one undone or dismissed before, or one the dream released once
 //!   what it rests on is readable by its audience again: no pass decides it again, its parts being weighed). A
@@ -32,7 +32,9 @@
 use std::sync::{LazyLock, Mutex};
 
 use super::*;
-use crate::dream::{self, ALIASES, ENDS, REVIEW_SOURCE, REVIEWED, WAITING_ACL, WEIGHED_ACL};
+use crate::dream::{
+    self, ALIASES, ENDS, MERGES, REVIEW_SOURCE, REVIEWED, WAITING_ACL, WEIGHED_ACL,
+};
 use crate::{AclTarget, DREAM_SAME, EPISODES, Episode, FACTS, FORGOTTEN, Fact, FactId};
 
 /// Decision records one list reads at most, the newest first.
@@ -453,12 +455,13 @@ fn is_share(source: &str) -> bool {
         || crate::facts_share::is_source(source)
 }
 
-/// Whether an episode is a dream's record of a decision: an ending, a link, a name or a prune.
+/// Whether an episode is a dream's record of a decision: an ending, a link, a name, a merge or a prune.
 fn decided(e: &Episode) -> bool {
     e.document.as_deref().is_some_and(|d| {
         d.starts_with(ENDS)
             || d.starts_with(DREAM_SAME)
             || d.starts_with(ALIASES)
+            || d.starts_with(MERGES)
             || d.starts_with(crate::prune::PRUNED)
     }) && e.source.starts_with(dream::SOURCE)
         && e.source != REVIEW_SOURCE
@@ -540,7 +543,7 @@ fn dream_episode(source: &str, document: Option<&str>) -> bool {
     let doc = document.unwrap_or_default();
     (source.starts_with(dream::SOURCE)
         && source != REVIEW_SOURCE
-        && [ENDS, DREAM_SAME, ALIASES, crate::prune::PRUNED]
+        && [ENDS, DREAM_SAME, ALIASES, MERGES, crate::prune::PRUNED]
             .iter()
             .any(|p| doc.starts_with(p)))
         || is_share(source)
@@ -601,7 +604,7 @@ async fn decisions(
     let ids: HashSet<&str> = records.iter().map(|e| e.episode_id.as_str()).collect();
     for e in &records {
         let b = json_of(&e.episode_id);
-        for k in ["old", "by", "keep", "dup"] {
+        for k in ["old", "by", "keep", "dup", "moved", "copy"] {
             if let Some(f) = b[k].as_str() {
                 wanted.insert(f.to_string());
             }
@@ -664,6 +667,8 @@ async fn decisions(
                     ("prune", key, vec![])
                 } else if key.starts_with(DREAM_SAME) {
                     ("link", key, vec![("keep", "keep"), ("dup", "dup")])
+                } else if key.starts_with(MERGES) {
+                    ("merge", key, vec![("moved", "moved"), ("copy", "copy")])
                 } else {
                     ("name", key, vec![])
                 }
@@ -694,7 +699,7 @@ async fn decisions(
             // A share is the team's (`*`): any member reads it while it stands. A prune's record holds ids and
             // sizes only, for the org's admins (who alone list decisions) to undo.
             "share" | "prune" => true,
-            "end" | "link" => fs.len() == 2 && fs.iter().all(|(_, _, r)| *r),
+            "end" | "link" | "merge" => fs.len() == 2 && fs.iter().all(|(_, _, r)| *r),
             _ => fs.len() == 1 && fs[0].2,
         };
         let review = reviews
@@ -720,6 +725,13 @@ async fn decisions(
                 "share" => Some(key.clone()),
                 // What no pass prunes again is read from the undone records themselves.
                 "prune" => None,
+                // The ids the merge's facts are about: the one merged, and the one kept.
+                "merge" => match &fs[..] {
+                    [(_, moved, _), (_, copy, _)] => {
+                        Some(dream::merge_block(&moved.entity, &copy.entity))
+                    }
+                    _ => None,
+                },
                 _ => dream::block_of(&key, alias.map(|(_, f, _)| f)),
             },
             key,
@@ -859,6 +871,17 @@ fn summary(d: &Decision) -> String {
             ),
             _ => "Gave a thing another name it goes by.".into(),
         },
+        "merge" => match (fact("moved"), fact("copy")) {
+            (Some(m), Some(c)) => format!(
+                "{} {} into {}: one thing under two spellings of its id, so what is said of either is read as said \
+                 of {}.",
+                if waiting { "Would merge" } else { "Merged" },
+                m.entity,
+                c.entity,
+                c.entity
+            ),
+            _ => "Merged one thing filed under two spellings of its id.".into(),
+        },
         "prune" if crate::search::passages::passage_class(&d.pruned) => {
             let n = d.pruned["passages"].as_u64().unwrap_or(0);
             let texts = d.pruned["texts"].as_u64().unwrap_or(0);
@@ -938,9 +961,9 @@ async fn list(store: &Store, scope: &Scope, reader: &Principal, req: &Value) -> 
     use crate::people::directory::Invalid;
     let kind = req["kind"].as_str().filter(|k| !k.is_empty());
     if let Some(k) = kind
-        && !["end", "link", "name", "share", "prune"].contains(&k)
+        && !["end", "link", "name", "merge", "share", "prune"].contains(&k)
     {
-        return Err(Invalid("kind is end, link, name, share or prune".into()).into());
+        return Err(Invalid("kind is end, link, name, merge, share or prune".into()).into());
     }
     let statuses: Vec<&str> = match &req["status"] {
         Value::Null => vec![],
@@ -1007,6 +1030,7 @@ async fn list(store: &Store, scope: &Scope, reader: &Principal, req: &Value) -> 
             "ended": n("end"),
             "linked": n("link"),
             "named": n("name"),
+            "merged": n("merge"),
             "waiting": of_last.iter().filter(|d| d.status == Status::Waiting).count(),
         })
     });
@@ -1122,7 +1146,7 @@ const MAX_PASSES: usize = 100;
 /// one reviewed isn't known to be right. Decisions recorded before passes were named go together in a last row
 /// (`pass` null). `capped`: the read left older records out ([`MAX_READ`]), so the oldest pass read may be partial.
 fn pass_outcomes(all: &[&Decision], n: usize, capped: bool) -> Value {
-    const KINDS: [&str; 3] = ["end", "link", "name"];
+    const KINDS: [&str; 4] = ["end", "link", "name", "merge"];
     let dreamt: Vec<&Decision> = all
         .iter()
         .copied()

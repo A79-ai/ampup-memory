@@ -2567,14 +2567,14 @@ async fn dream_report(store: &Store, scope: &str, passes: usize) -> Result<()> {
         if p["partial"] == true {
             label.push('*');
         }
-        for k in ["end", "link", "name"] {
+        for k in ["end", "link", "name", "merge"] {
             if n(&p["kinds"][k], "decided") > 0 {
                 line(&label, k, &p["kinds"][k]);
                 label.clear();
             }
         }
     }
-    for k in ["end", "link", "name"] {
+    for k in ["end", "link", "name", "merge"] {
         line(
             if k == "end" { "all shown" } else { "" },
             k,
@@ -2631,8 +2631,8 @@ async fn dream(store: &Store, scope: &str, dry_run: bool, calls: Option<usize>) 
     .await?;
     eprintln!(
         "{}{}: {} new facts; audiences {}; weighed {} parts of things and {} name clusters in {} calls ({} failed, {} \
-         left for the next pass); {} ended, {} linked as duplicates, {} aliases, {} refused, {} released; {} parts \
-         and names recorded as weighed, in {} batches; {}",
+         left for the next pass); {} ended, {} linked as duplicates, {} aliases, {} ids merged, {} waiting for a \
+         person, {} refused, {} released; {} parts and names recorded as weighed, in {} batches; {}",
         r.dreamer,
         if dry_run {
             " (dry run, nothing committed)"
@@ -2653,6 +2653,8 @@ async fn dream(store: &Store, scope: &str, dry_run: bool, calls: Option<usize>) 
         r.ended,
         r.linked,
         r.aliased,
+        r.merged,
+        r.waiting,
         r.refused,
         r.released,
         r.recorded,
