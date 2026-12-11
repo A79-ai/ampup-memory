@@ -26,34 +26,15 @@ use crate::{Episode, Extraction, FAILED_TRY, Fact, MAIN, Scope, Store};
 
 pub use crate::people::directory::Lens;
 
-/// The source prefixes a connector's episodes are filed under. A connector not named here selects nothing, and the
-/// dry run says so rather than guessing.
-pub fn prefixes(connector: &str) -> Option<&'static [&'static str]> {
-    Some(match connector {
-        "crm" => &[
-            "hubspot:",
-            "salesforce:",
-            "dynamicsCRM:",
-            "crm:",
-            "email:hubspot:",
-        ],
-        "ampup" => &["ampup:"],
-        "email" => &["email:", "gmail:", "outlook:"],
-        "slack" => &["slack:"],
-        "github" => &["github:", "git:"],
-        "linear" => &["linear:"],
-        "calendar" => &["calendar:"],
-        "calls" => &["gong:", "fireflies:", "fathom:", "granola:", "zoom:"],
-        "mcp" => &["mcp:"],
-        _ => return None,
-    })
-}
+pub use crate::people::directory::lens_prefixes as prefixes;
 
 /// The key a lens's reads are recorded under in the org's `extractions`: the lens and the version of the team's
 /// schema it reads with, so a new schema version is a new key (read again only through a backfill, as the schema's
-/// own versions are).
-pub fn key(lens: &Lens, schema_version: u32) -> String {
-    format!("lens:{}@v{schema_version}", lens.id)
+/// own versions are). The team is in it: two teams' lenses with one id each decide for themselves. Decisions
+/// recorded before the team was in it (`lens:<id>@v<n>`) are every team's at once, so they count for none: a lens
+/// that ran then reads its backlog once more.
+pub fn key(team: &str, lens: &Lens, schema_version: u32) -> String {
+    format!("lens:{team}/{}@v{schema_version}", lens.id)
 }
 
 /// One term of a lens's `filter`: `<what>:<pattern>`, `*` matching any run of characters.
@@ -132,9 +113,9 @@ pub struct Ready {
 }
 
 impl Ready {
-    /// `lens` with the team's schema (`schema`, the `version`-th set on the team): refused when the schema extracts
+    /// `team`'s `lens` with the team's schema (`schema`, the `version`-th set on the team): refused when the schema extracts
     /// nothing or the connector is one no source prefix is known for.
-    pub fn new(lens: Lens, schema: Schema, version: u32) -> Result<Self> {
+    pub fn new(team: &str, lens: Lens, schema: Schema, version: u32) -> Result<Self> {
         let prefixes = prefixes(&lens.connector).with_context(|| {
             format!(
                 "lens {} ({}): no source prefixes are known for connector {:?}",
@@ -173,7 +154,7 @@ impl Ready {
         };
         let (filter, unchecked) = terms(&lens.filter);
         Ok(Self {
-            key: key(&lens, version),
+            key: key(team, &lens, version),
             lens,
             prefixes,
             contract,
@@ -803,16 +784,7 @@ impl Router {
 /// Built-in schema `name` at `version`: the current one, or one shipped before (`schemas/past/`). A team's lenses
 /// stay at the version they were set at, so a newer built-in doesn't re-read their backlog on its own.
 pub fn pinned(name: &str, version: u32) -> Result<Schema> {
-    let Some(now) = schema::builtin(name) else {
-        bail!("no built-in schema {name:?}");
-    };
-    for text in std::iter::once(now).chain(schema::builtin_past(name).iter().copied()) {
-        let s = Schema::parse(text)?;
-        if s.version == version {
-            return Ok(s);
-        }
-    }
-    bail!("built-in schema {name} has no version {version}")
+    schema::builtin_at(name, version)
 }
 
 /// An episode's text as extraction reads it under `offer`, for the judge; `None` where its type can't read it (the

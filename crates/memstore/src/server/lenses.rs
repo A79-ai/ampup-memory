@@ -133,16 +133,17 @@ pub(super) async fn run_every(st: Arc<State>, ex: Extractor) {
                     let Some(_turn) = crate::extract::try_turn(&org) else {
                         continue 'orgs;
                     };
-                    let ready = match lens::Ready::new(l.clone(), schema.clone(), set.version) {
-                        Ok(r) => r,
-                        Err(e) => {
-                            eprintln!(
-                                "ERROR lens {} of team:{org_name}/{team} doesn't run: {e:#}",
-                                l.id
-                            );
-                            continue;
-                        }
-                    };
+                    let ready =
+                        match lens::Ready::new(&team, l.clone(), schema.clone(), set.version) {
+                            Ok(r) => r,
+                            Err(e) => {
+                                eprintln!(
+                                    "ERROR lens {} of team:{org_name}/{team} doesn't run: {e:#}",
+                                    l.id
+                                );
+                                continue;
+                            }
+                        };
                     let t0 = Instant::now();
                     // No relevance judge: every episode a lens selects is read (its bar wasn't met, so none is judged).
                     let run = lens::run(

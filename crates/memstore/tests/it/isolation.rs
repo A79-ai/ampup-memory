@@ -3218,15 +3218,36 @@ async fn cross_scope_reads(
         ),
         (
             ADMIN_KEY,
-            team_set(lenses("sales", 0, &["calls"])),
-            400,
-            "no version",
-        ),
-        (
-            ADMIN_KEY,
             team_set(lenses("sales v7", 7, &["calls"])),
             400,
             "a schema that is no name",
+        ),
+        // Lenses that could never run are refused when set, not left to fail each round.
+        (
+            ADMIN_KEY,
+            team_set(
+                json!({"lenses": {"schema": "sales", "version": 7, "lenses": [{"id": "calls", "name": "Calls", "connector": "gong"}]}}),
+            ),
+            400,
+            "a connector no lens reads",
+        ),
+        (
+            ADMIN_KEY,
+            team_set(lenses("sales", 99, &["calls"])),
+            400,
+            "a version its schema never had",
+        ),
+        (
+            ADMIN_KEY,
+            team_set(lenses("engineering", 1, &["calls"])),
+            400,
+            "a schema that extracts nothing",
+        ),
+        (
+            ADMIN_KEY,
+            team_set(lenses("nope", 1, &["calls"])),
+            400,
+            "a schema that is no built-in",
         ),
     ] {
         let (status, body) = post(&format!("{s}/admin"), bearer, &change).await;
@@ -3264,6 +3285,24 @@ async fn cross_scope_reads(
             json!({"reads": ["team:acme/a2"]}),
             400,
             "another scope in place of its org",
+        ),
+        (
+            "a1",
+            json!({"lenses": {"schema": "sales", "lenses": [lens("calls")]}}),
+            200,
+            "lenses with no version",
+        ),
+        (
+            "a1",
+            lenses("personal", 2, &["calls"]),
+            200,
+            "an earlier version of a schema",
+        ),
+        (
+            "a1",
+            json!({"lenses": {"schema": "personal", "lenses": [lens("calls")]}}),
+            200,
+            "saved again with no version",
         ),
         ("a1", none.clone(), 200, "its lenses emptied"),
         ("a2", json!({"reads": []}), 200, "a2's reads unset"),
@@ -3304,6 +3343,23 @@ async fn cross_scope_reads(
                 body.contains("lenses"),
                 "{what}, refused for another reason: {body}"
             );
+        }
+        // Left out, the version is the one the built-in ships at for a team's first lenses, and after that the one
+        // they hold: saving them again never moves their read key.
+        let pinned = match what {
+            "lenses with no version" => memstore::people::directory::lens_schemas()
+                .into_iter()
+                .find(|(n, _)| *n == "sales")
+                .map(|(_, v)| v),
+            "saved again with no version" => Some(2),
+            _ => None,
+        };
+        if let Some(want) = pinned {
+            let dir = memstore::people::directory::Directory::fresh(store)
+                .await
+                .unwrap();
+            let set = dir.orgs["acme"].team_settings["a1"].lenses.clone().unwrap();
+            assert_eq!(set.version, want, "{what}: a1's lenses are {set:?}");
         }
         checked += 1;
     }
