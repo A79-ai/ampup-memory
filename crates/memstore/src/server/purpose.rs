@@ -10,20 +10,16 @@ use serde_json::Value;
 
 use crate::{Scope, Store};
 
-/// Whether `scope` asks for the purpose-only wording, as the directory requests are signed in by has it
-/// ([`Store::directory_behind`]). A directory that can't be read serves the server's own.
-pub(super) async fn asks(store: &Store, scope: &Scope) -> bool {
-    match store.directory_behind().await {
-        Ok(d) => d.dir.purpose_instructions(scope),
-        Err(_) => crate::people::directory::purpose_from_env(),
-    }
-}
-
-/// Whether `app` (the request's [`super::advice_calls::app_of`]) is served the purpose-only wording: where its scope
-/// [`asks`], and always for ChatGPT (`openai-mcp`), which warns its users of a "Suspicious Instruction" before every
-/// first call to a tool whose description prescribes a procedure ("call first", "follow the advice").
+/// Whether `app` (the request's [`super::advice_calls::app_of`]) is served the purpose-only wording: as its scope's
+/// team or org set it; else always for ChatGPT (`openai-mcp`), which warns its users of a "Suspicious Instruction"
+/// before the first call to a tool whose description prescribes a procedure ("call first", "follow the advice");
+/// else as the server's `AMPUP_MEMORY_INSTRUCTIONS` says.
 pub(super) async fn serves(store: &Store, scope: &Scope, app: &str) -> bool {
-    app == "openai-mcp" || asks(store, scope).await
+    let set = match store.directory_behind().await {
+        Ok(d) => d.dir.purpose_set(scope),
+        Err(_) => None,
+    };
+    set.unwrap_or_else(|| app == "openai-mcp" || crate::people::directory::purpose_from_env())
 }
 
 /// What memory is for, where sessions are kept (the purpose-only [`super::lifecycle_instructions`]). `advised`:
