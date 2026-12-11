@@ -874,9 +874,10 @@ async fn ls(
     let who = reader.who;
     // The listings that read every fact or every episode share those reads with the others worked out beside them
     // ([`Pass`]), joined before their turn so one waiting for it keeps the reads of those before it.
+    // Not the sessions: those are the caller's own alone, read by their source ([`filed_rows`]).
     let whole = match path.first().map(String::as_str) {
         Some("entities") => path.len() < 3,
-        Some("sessions" | "sources") => true,
+        Some("sources") => true,
         _ => false,
     };
     let pass = match whole {
@@ -890,11 +891,8 @@ async fn ls(
             crate::phases::mark("ls entities");
             whole_listing_turn().await?
         }
-        Some(listing @ ("sessions" | "sources")) => {
-            crate::phases::mark(match listing {
-                "sessions" => "ls sessions",
-                _ => "ls sources",
-            });
+        Some("sources") => {
+            crate::phases::mark("ls sources");
             whole_listing_turn().await?
         }
         _ => None,
@@ -925,7 +923,8 @@ async fn ls(
         }
         Some("skills") => skills(store, session, who, path, page).await,
         Some("sessions") => {
-            let eps = pass.episodes(store, session, who).await?;
+            crate::phases::mark("ls sessions");
+            let eps = episodes_sourced(store, session, who, |s| filed_rows(s, who)).await?;
             let leaves = filed(&eps, who);
             let children = folder(path, &leaves)?;
             let listed = match children.iter().all(|c| c["kind"] == "episode") {
@@ -1664,7 +1663,7 @@ async fn root_counts(store: &Store, session: &Session, who: &Principal) -> Optio
 /// from since (its counts then answer by its removals alone).
 ///
 /// [`At::of`]: crate::kept_answers::At::of
-async fn main_at(store: &Store, session: &Session) -> Option<crate::kept_answers::At> {
+pub(crate) async fn main_at(store: &Store, session: &Session) -> Option<crate::kept_answers::At> {
     let mark = crate::kept_answers::Mark::read(store, session.scope())
         .await
         .ok()?;
@@ -1824,6 +1823,19 @@ fn advice_status(a: &Value) -> &'static str {
     } else {
         "served"
     }
+}
+
+/// Whether an episode of `source` is one [`filed`] files for `who`: their own session records and hook notes. Tested
+/// as each row lies in the table ([`episodes_sourced`]), so a listing of the sessions copies out only the caller's
+/// own, not every episode they may read (hundreds of thousands on a large memory), and waits for no whole listing's
+/// turn.
+fn filed_rows(source: &str, who: &Principal) -> bool {
+    crate::profile::author_of(source).is_some_and(|(author, rest)| {
+        author.eq_ignore_ascii_case(who.user())
+            && (crate::session_record_source(source).is_some()
+                || rest.starts_with("session:")
+                || crate::keep::hook_session_note(source))
+    })
 }
 
 /// The caller's own sessions among `eps`, each with the folders it is filed under (below `sessions/`): `ended/<day>`
