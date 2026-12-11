@@ -272,7 +272,8 @@ def kube_base(request, props, deadline):
     kube.apply(obj("v1", "Namespace", NS, namespaced=False))
     for sa in ("memstore", "memstore-agent", "memstore-enroll"):
         # EKS Pod Identity gives memstore and memstore-agent their roles (the stack's associations): no annotation.
-        kube.apply(obj("v1", "ServiceAccount", sa, automountServiceAccountToken=(sa == "memstore-enroll")))
+        # The agent and the enrollment Job call the Kubernetes API; the engine never does, so it gets no token.
+        kube.apply(obj("v1", "ServiceAccount", sa, automountServiceAccountToken=(sa != "memstore")))
 
     # Generated once, kept across updates: the operator's admin key (only its hash is in keys.json) and the key the
     # engine seals org secrets and directory snapshots with.
@@ -354,6 +355,8 @@ def enroll(kube, props):
             "serviceAccountName": "memstore-enroll",
             "restartPolicy": "Never",
             "nodeSelector": {"kubernetes.io/arch": "amd64"},
+            # The Service is named memstore: its link variables (MEMSTORE_PORT, ...) would read as old settings.
+            "enableServiceLinks": False,
             "securityContext": {"fsGroup": 65532, "seccompProfile": {"type": "RuntimeDefault"}},
             "initContainers": [{
                 "name": "enroll",
@@ -445,6 +448,8 @@ def engine_deployment(props, image):
             "serviceAccountName": "memstore",
             "terminationGracePeriodSeconds": 130,
             "nodeSelector": {"kubernetes.io/arch": "amd64"},
+            # The Service is named memstore: its link variables (MEMSTORE_PORT, ...) would read as old settings.
+            "enableServiceLinks": False,
             "securityContext": {"runAsNonRoot": True, "runAsUser": 65532, "runAsGroup": 65532, "fsGroup": 65532,
                                 "seccompProfile": {"type": "RuntimeDefault"}},
             "containers": [{
@@ -492,17 +497,17 @@ def agent_objects(props, image):
         "accessModes": ["ReadWriteOnce"], "storageClassName": "memstore-ebs",
         "resources": {"requests": {"storage": "1Gi"}}})
     env = {
-        "MEMSTORE_DEPLOYMENT_CREDENTIAL": "/etc/memstore/deployment.json",
-        "MEMSTORE_AGENT_STATE": "/var/lib/memstore-agent/agent.state.json",
-        "MEMSTORE_AGENT_IMAGE_REPOSITORY": repo,
-        "MEMSTORE_AGENT_DEPLOYMENT": "memstore",
-        "MEMSTORE_AGENT_CONTAINER": "memstore",
-        "MEMSTORE_AGENT_HEALTH_URL": f"http://memstore.{NS}.svc:8080/healthz",
-        "MEMSTORE_AGENT_ENGINE_URL": f"http://memstore.{NS}.svc:8080",
-        "MEMSTORE_AGENT_ADMIN_KEY_FILE": "/etc/memstore-admin/admin.key",
-        "MEMSTORE_AGENT_REGISTRY_AUTH": props["RegistryAuth"],
+        "AMPUP_MEMORY_DEPLOYMENT_CREDENTIAL": "/etc/memstore/deployment.json",
+        "AMPUP_MEMORY_AGENT_STATE": "/var/lib/memstore-agent/agent.state.json",
+        "AMPUP_MEMORY_AGENT_IMAGE_REPOSITORY": repo,
+        "AMPUP_MEMORY_AGENT_DEPLOYMENT": "memstore",
+        "AMPUP_MEMORY_AGENT_CONTAINER": "memstore",
+        "AMPUP_MEMORY_AGENT_HEALTH_URL": f"http://memstore.{NS}.svc:8080/healthz",
+        "AMPUP_MEMORY_AGENT_ENGINE_URL": f"http://memstore.{NS}.svc:8080",
+        "AMPUP_MEMORY_AGENT_ADMIN_KEY_FILE": "/etc/memstore-admin/admin.key",
+        "AMPUP_MEMORY_AGENT_REGISTRY_AUTH": props["RegistryAuth"],
         # No signing key for this registry yet: images are applied without a signature check (the agent warns).
-        "MEMSTORE_AGENT_ALLOW_UNSIGNED": "1",
+        "AMPUP_MEMORY_AGENT_ALLOW_UNSIGNED": "1",
         "AWS_REGION": props["Region"],
         "HOME": "/tmp",
     }
@@ -514,6 +519,8 @@ def agent_objects(props, image):
         "template": {"metadata": {"labels": {"app": "memstore-agent"}}, "spec": {
             "serviceAccountName": "memstore-agent",
             "nodeSelector": {"kubernetes.io/arch": "amd64"},
+            # The Service is named memstore: its link variables (MEMSTORE_PORT, ...) would read as old settings.
+            "enableServiceLinks": False,
             "securityContext": {"runAsNonRoot": True, "runAsUser": 65532, "runAsGroup": 65532, "fsGroup": 65532,
                                 "seccompProfile": {"type": "RuntimeDefault"}},
             "containers": [{

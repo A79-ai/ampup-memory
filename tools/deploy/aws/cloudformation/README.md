@@ -14,14 +14,14 @@ you pick, as long as the bootstrap code is published to a bucket in that region.
 
 | Resource | Why |
 |---|---|
-| A VPC, 2 public subnets, an internet gateway | The cluster's network. There's no NAT gateway, to keep the cost down: nodes reach out through their own public addresses. Only the load balancer takes inbound traffic. |
+| A VPC, 2 public and 2 private subnets, an internet gateway | The nodes run in the public subnets. There's no NAT gateway, to keep the cost down: nodes reach out through their own public addresses, and their security group admits nothing from the internet. The ALB is internal, in the private subnets, which have no route out. |
 | An EKS Auto Mode cluster, with its cluster and node roles | AWS runs the nodes, the load balancer controller and the EBS driver. Authentication is `API` (access entries only), and nobody is an admin just because they created the stack. |
 | An S3 bucket: public access blocked, TLS only, versioned, encrypted | The memory (Iceberg tables, episode bodies, the search index). **Kept when the stack is deleted.** |
 | Glue databases `memory_*` (made by the engine) | The Iceberg catalog. One install per account and region: the names have no per-stack prefix. |
 | Engine and agent roles, with EKS Pod Identity associations | The engine role can use the bucket, the `memory_*` Glue databases, and the one Bedrock inference profile. The agent role can read the engine's ECR repository. Each role's trust is pinned to this cluster, the `memstore` namespace and its own service account. |
 | A Secrets Manager secret | The engine's operator admin key (`msk_…`). |
 | A Lambda function, with an EKS access entry, and three custom resources | Applies memstore in the cluster (below), and removes it when the stack is deleted. |
-| A CloudFront distribution | HTTPS on its `*.cloudfront.net` certificate, in front of the ALB, with no caching. |
+| A CloudFront distribution with a VPC origin | HTTPS on its `*.cloudfront.net` certificate, with no caching. The VPC origin reaches the internal ALB inside the VPC, and the ALB's security group admits only CloudFront's VPC origin service group, so nothing but this CloudFront reaches it and the hop behind CloudFront never crosses the internet. |
 
 What the function applies, in the `memstore` namespace:
 
@@ -109,7 +109,7 @@ https://console.aws.amazon.com/cloudformation/home?region=us-east-1#/stacks/quic
 
 - Image signatures: the agent runs with `MEMSTORE_AGENT_ALLOW_UNSIGNED=1` until AWS images are signed. The
   admission policy still pins the repository and requires a digest.
-- The CloudFront-to-ALB hop is plain HTTP over AWS's network. The ALB is internet-facing, and its listener isn't
-  limited to CloudFront yet. A CloudFront VPC origin with an internal ALB would close both.
+- The hop from CloudFront's VPC origin to the ALB is HTTP inside the VPC. HTTPS there would need a certificate
+  for a name of the buyer's own.
 - CloudFront's origin read timeout is 60 s. An MCP response that streams silently for longer is cut off.
 - One region at a time: the function's code is read from a bucket in the stack's own region.
