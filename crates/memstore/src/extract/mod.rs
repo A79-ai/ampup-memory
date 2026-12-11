@@ -1106,10 +1106,24 @@ impl Extractor {
             Auth::Google => Some(google_token().await?),
             Auth::Aws { .. } => None,
         };
-        let (v, _) = self
+        let mut span = self.call_span();
+        span.input(&body["messages"]);
+        let sent = self
             .send(&format!("{base}/chat/completions"), &body, key.as_deref())
-            .await?;
+            .await;
+        let (v, _) = match sent {
+            Ok(r) => r,
+            Err(e) => {
+                span.fail(&e);
+                return Err(e);
+            }
+        };
         self.count(&v, false);
+        self.replied(&mut span, &v);
+        span.answer_message(
+            &v["choices"][0]["message"],
+            v["choices"][0]["finish_reason"].as_str(),
+        );
         Ok(v)
     }
 
@@ -1118,7 +1132,7 @@ impl Extractor {
     pub(crate) async fn chat_stream(
         &self,
         mut body: Value,
-        mut on_text: impl FnMut(&str) + Send,
+        on_text: impl FnMut(&str) + Send,
     ) -> Result<Value> {
         if !matches!(self.api, Api::OpenAi | Api::Ollama) || self.batch {
             return Err(Refused(format!(
@@ -1142,15 +1156,36 @@ impl Extractor {
             Auth::Aws { .. } => None,
         };
         let url = format!("{base}/chat/completions");
+        let mut span = self.call_span();
+        span.input(&body["messages"]);
+        let r = self.stream_once(&url, &body, key.as_deref(), on_text).await;
+        match &r {
+            Ok(v) => {
+                self.replied(&mut span, v);
+                span.answer_message(&v["choices"][0]["message"], None);
+            }
+            Err(e) => span.fail(e),
+        }
+        r
+    }
+
+    /// [`Extractor::chat_stream`]'s request, made and read.
+    async fn stream_once(
+        &self,
+        url: &str,
+        body: &Value,
+        key: Option<&str>,
+        mut on_text: impl FnMut(&str) + Send,
+    ) -> Result<Value> {
         let mut res = self
-            .post(&url, &body, key.as_deref())
+            .post(url, body, key)
             .send()
             .await
             .map_err(|e| anyhow::Error::new(e).context(format!("POST {url}")))?;
         let status = res.status();
         if !status.is_success() {
             let text = res.text().await.unwrap_or_default();
-            return Err(Self::failed(&url, status, &text));
+            return Err(Self::failed(url, status, &text));
         }
         // Server-sent events: `data: {chunk}` lines (and comments, which keep the connection alive), `[DONE]` last.
         let (mut buf, mut text) = (Vec::<u8>::new(), String::new());
@@ -1508,6 +1543,8 @@ impl Extractor {
         if self.batch {
             body["max_tokens"] = json!(max_tokens);
         }
+        // What the call is sent, as its span says it: the system part apart.
+        let asked_prompt = prompt;
         let whole_prompt = match system {
             Some(s) => std::borrow::Cow::Owned(format!("{s}\n\n{prompt}")),
             None => std::borrow::Cow::Borrowed(prompt),
@@ -1549,23 +1586,54 @@ impl Extractor {
             Auth::Google => Some(google_token().await?),
             Auth::Aws { .. } => None,
         };
+        let mut span = self.call_span();
+        if span.on() {
+            if let Some(s) = system {
+                span.system(s);
+            }
+            span.prompt(asked_prompt);
+        }
         let asked = std::time::Instant::now();
-        let (v, raw) = if self.batch {
-            let v = batch::ask(&self.url, key.as_deref(), &self.model, body.clone()).await?;
-            let raw = v.to_string();
-            (v, raw)
+        let sent = if self.batch {
+            span.set("memstore.batch", true);
+            batch::ask(&self.url, key.as_deref(), &self.model, body.clone())
+                .await
+                .map(|v| {
+                    let raw = v.to_string();
+                    (v, raw)
+                })
         } else if let Some(cli) = &self.cli {
-            let v = command::ask(cli, &self.model, prompt, max_tokens <= QUICK_TOKENS).await?;
-            let raw = v.to_string();
-            (v, raw)
+            command::ask(cli, &self.model, prompt, max_tokens <= QUICK_TOKENS)
+                .await
+                .map(|v| {
+                    let raw = v.to_string();
+                    (v, raw)
+                })
         } else {
-            self.send(&url, &body, key.as_deref()).await?
+            self.send(&url, &body, key.as_deref()).await
+        };
+        let (v, raw) = match sent {
+            Ok(r) => r,
+            Err(e) => {
+                span.fail(&e);
+                return Err(e);
+            }
         };
         let latency = asked.elapsed().as_millis() as u64;
         // How long the model itself took (not the model-call cache): routing's waits on it follow.
         crate::advice_route::heard(&self.model, asked.elapsed());
         self.count(&v, false);
-        let text = self.text(&url, &v)?;
+        self.replied(&mut span, &v);
+        let text = match self.text(&url, &v) {
+            Ok(t) => t,
+            Err(e) => {
+                span.fail(&e);
+                return Err(e);
+            }
+        };
+        span.answer(&text, self.stop(&v));
+        // Sent now: its time is the model's, not the cache's or the log's writes after it.
+        drop(span);
         let whole = self.finished(&v);
         let kept = whole && usable(&text);
         if let Some(k) = &cached
@@ -1693,6 +1761,39 @@ impl Extractor {
             Api::Ollama => &v["done_reason"],
         };
         matches!(stop.as_str(), Some("stop" | "end_turn" | "stop_sequence"))
+    }
+
+    /// The span of one call this extractor makes to its model ([`memstore_core::genai_trace`]).
+    fn call_span(&self) -> memstore_core::genai_trace::Call {
+        let provider = match self.api {
+            Api::Bedrock => "aws.bedrock",
+            _ => self.backend.as_str(),
+        };
+        memstore_core::genai_trace::Call::start("chat", provider, &self.model)
+    }
+
+    /// What a reply says of its call, on its span: the tokens, the cost and the model that answered. The span is
+    /// said to have succeeded; a caller that then finds the reply unusable says it failed.
+    fn replied(&self, span: &mut memstore_core::genai_trace::Call, v: &Value) {
+        if !span.on() {
+            return;
+        }
+        let (read, wrote) = self.tokens_of(v);
+        span.usage(read, wrote);
+        span.cost(self.usd_of(v, read, wrote));
+        span.response_model(v["model"].as_str().or(v["modelId"].as_str()));
+        span.ok();
+    }
+
+    /// Why a reply stopped, as its API says it.
+    fn stop<'a>(&self, v: &'a Value) -> Option<&'a str> {
+        match self.api {
+            Api::OpenAi | Api::Command => &v["choices"][0]["finish_reason"],
+            Api::Anthropic => &v["stop_reason"],
+            Api::Bedrock => &v["stopReason"],
+            Api::Ollama => &v["done_reason"],
+        }
+        .as_str()
     }
 
     /// A request to the API: `body` as JSON, with the headers this API and key take.
@@ -1909,6 +2010,16 @@ impl Extractor {
     /// of what happened go under, so a text that carries one on files under it, and the facts already recorded,
     /// so a text that says them again (instructions repeated with every task, say) adds nothing.
     pub async fn facts_known(&self, ep: &Episode, known: &Known) -> Result<Vec<Fact>> {
+        // Its calls traced as extraction's, in the episode's conversation ([`memstore_core::genai_trace`]).
+        memstore_core::genai_trace::within(
+            "extract",
+            Some(&ep.episode_id),
+            self.facts_known_traced(ep, known),
+        )
+        .await
+    }
+
+    async fn facts_known_traced(&self, ep: &Episode, known: &Known) -> Result<Vec<Fact>> {
         let body = read_text(ep);
         if body.trim().is_empty() {
             return Ok(vec![]);

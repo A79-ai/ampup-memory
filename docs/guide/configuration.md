@@ -224,6 +224,8 @@ Opting out:
 | Variable | What it does |
 |---|---|
 | `AMPUP_MEMORY_TRAIN_LOG` | Keep every model call whole, per org the operator turns on, to train smaller models (`ampup-memory train-log export`). Off unless named. |
+| `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` | Export a span for each model call the engine makes (extraction, judges, advice and learning, decisions, a CLI's runs) in OpenTelemetry's GenAI conventions, over OTLP/HTTP (JSON) to this URL as it is (`.../v1/traces`; an AmpUp Memory server's own `/v1/traces` renders them as conversations). Off unless set. `OTEL_EXPORTER_OTLP_TRACES_HEADERS` (`key=value,...`, percent-decoded) go with each export, `OTEL_SERVICE_NAME` names the service (`memstore` when unset) and `OTEL_RESOURCE_ATTRIBUTES` adds to it. A span carries the model, tokens, cost, the instructions and messages sent and answered (each text cut at 32,000 characters), `memstore.org` and `memstore.task`; a piece of work's calls share a trace and its `gen_ai.conversation.id` (the episode or session). Spans are batched on a thread of their own and dropped rather than waited for: a request is never slowed by them. Calls answered from the model-call cache make none, and embeddings make none (an indexed trace would be embedded and traced again where one server both sends and receives). |
+| `AMPUP_MEMORY_TRACE_ORGS` | With `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`: trace only the calls made for these orgs (comma-separated). What a call is sent and answers reaches whoever reads the traces, so a server serving many orgs names the ones whose calls may go there. Unset: every call. |
 | `AMPUP_MEMORY_TELEMETRY=off` | Send and write no telemetry. |
 | `SENTRY_DSN`, `SENTRY_ENVIRONMENT` | Error reports. |
 

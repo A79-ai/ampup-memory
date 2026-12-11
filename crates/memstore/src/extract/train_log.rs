@@ -254,7 +254,18 @@ impl Ctx {
 
     /// Runs `f`, its model calls logged under this context.
     pub async fn run<F: Future>(&self, f: F) -> F::Output {
-        CTX.scope(self.clone(), f).await
+        // Its calls' spans too ([`memstore_core::genai_trace`]): traced as its role's, in the conversation its refs
+        // name, where they name one.
+        let conversation = ["session_id", "episode_id", "answer_id", "job_id"]
+            .iter()
+            .find_map(|k| self.0.refs[*k].as_str())
+            .map(str::to_string);
+        memstore_core::genai_trace::within(
+            self.0.role,
+            conversation.as_deref(),
+            CTX.scope(self.clone(), f),
+        )
+        .await
     }
 
     /// How the work came out, as the caller's own checks saw it (a JSON object), attached to every call made in it.

@@ -33,6 +33,7 @@ pub mod episode_types;
 pub mod fact_id;
 pub mod fact_rows;
 pub mod freshness;
+pub mod genai_trace;
 pub mod governance;
 pub mod limits;
 pub mod loads;

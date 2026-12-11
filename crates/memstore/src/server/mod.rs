@@ -2595,6 +2595,8 @@ pub async fn serve_with(
         }
     }
     flush_buffers(&state).await;
+    // The model calls' spans not sent yet ([`memstore_core::genai_trace`]).
+    memstore_core::genai_trace::flush(Duration::from_secs(5)).await;
     Ok(())
 }
 
