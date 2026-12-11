@@ -1,3 +1,12 @@
 {
-  "signedContributors": []
+  "signedContributors": [
+    {
+      "name": "KshitizHelix",
+      "id": 127815234,
+      "comment_id": 7637553841,
+      "created_at": "2026-12-11T22:47:10Z",
+      "repoId": 1452988013,
+      "pullRequestNo": 306
+    }
+  ]
 }
