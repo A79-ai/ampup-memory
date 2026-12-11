@@ -1,0 +1,777 @@
+"""The CloudFormation custom resources of memstore.yaml: what the stack does inside its EKS cluster.
+
+One Lambda, three resource types:
+
+- Custom::ImageRef parses EngineImage (`<repository>[:<tag>]@sha256:<digest>`) into the repository the agent may run
+  from and, for an ECR image, that repository's ARN (the agent role's ECR read).
+- Custom::KubeBase applies what the engine needs before it has a URL: the storage and ingress classes, the
+  namespace, service accounts, generated secrets, the Service, the Ingress (an ALB through EKS Auto Mode) and the
+  enrollment Job. It answers with the ALB's hostname, CloudFront's origin. On delete it removes the Ingress first and
+  waits for the ALB to go, then the namespace, so the VPC deletes cleanly. The memory bucket is never touched.
+- Custom::KubeEngine applies the engine (now that its public URL is known), the deployment agent and the admission
+  policy that limits the agent, waits for the engine to be ready, then creates the org through the engine's /admin,
+  binds it to its Auth0 Organization and makes the admin its first admin.
+
+It talks to the Kubernetes API as its own role (an EKS access entry) with a presigned STS token, and to the engine
+over its public URL with the admin key it generated: the API server's service proxy would drop the Authorization
+header. Secrets are generated once and never logged or returned to CloudFormation.
+"""
+
+import base64
+import hashlib
+import json
+import re
+import secrets
+import ssl
+import time
+import traceback
+import urllib.error
+import urllib.parse
+import urllib.request
+
+import boto3
+from botocore.signers import RequestSigner
+
+NS = "memstore"
+MANAGER = "ampup-memory-cloudformation"
+LABELS = {"app.kubernetes.io/managed-by": MANAGER, "app.kubernetes.io/part-of": "ampup-memory"}
+DIGEST = re.compile(r"^(?P<repo>[^@\s]+?)(?::(?P<tag>[0-9A-Za-z_][0-9A-Za-z._-]{0,127}))?@sha256:[0-9a-f]{64}$")
+ECR = re.compile(r"^(?P<account>\d{12})\.dkr\.ecr(?:-fips)?\.(?P<region>[a-z0-9-]+)\.amazonaws\.com(?:\.cn)?/(?P<name>.+)$")
+
+
+# --- CloudFormation ------------------------------------------------------------------------------------------------
+
+
+def handler(event, context):
+    kind = event.get("ResourceType", "")
+    request = event.get("RequestType", "")
+    props = event.get("ResourceProperties", {})
+    physical = event.get("PhysicalResourceId") or f"{props.get('ClusterName', 'memstore')}/{kind.split('::')[-1]}"
+    print(json.dumps({"resource": kind, "request": request, "logical": event.get("LogicalResourceId")}))
+    if "Diagnose" in event:  # aws lambda invoke --payload '{"Diagnose": {...}}': read-only, for support
+        return diagnose(event["Diagnose"])
+    try:
+        deadline = time.time() + context.get_remaining_time_in_millis() / 1000 - 45
+        data = {}
+        if kind == "Custom::ImageRef":
+            data = image_ref(props)
+        elif kind == "Custom::KubeBase":
+            data = kube_base(request, props, deadline)
+        elif kind == "Custom::KubeEngine":
+            data = kube_engine(request, props, deadline)
+        else:
+            raise ValueError(f"unknown resource type {kind}")
+        respond(event, "SUCCESS", physical, data, "")
+    except Exception as e:  # always answer, or the stack waits out the service timeout
+        traceback.print_exc()
+        respond(event, "FAILED", physical, {}, f"{type(e).__name__}: {e}"[:900])
+
+
+def respond(event, status, physical, data, reason):
+    body = json.dumps({
+        "Status": status,
+        "Reason": reason or "see the function's CloudWatch log",
+        "PhysicalResourceId": physical,
+        "StackId": event["StackId"],
+        "RequestId": event["RequestId"],
+        "LogicalResourceId": event["LogicalResourceId"],
+        "Data": data,
+    }).encode()
+    req = urllib.request.Request(event["ResponseURL"], data=body, method="PUT",
+                                 headers={"content-type": "", "content-length": str(len(body))})
+    for attempt in range(5):
+        try:
+            urllib.request.urlopen(req, timeout=30).read()
+            return
+        except Exception:
+            traceback.print_exc()
+            time.sleep(2 * (attempt + 1))
+
+
+def image_ref(props):
+    image = props["EngineImage"].strip()
+    m = DIGEST.match(image)
+    if not m:
+        raise ValueError(f"EngineImage must be pinned by digest (<repository>[:<tag>]@sha256:<digest>), got {image!r}")
+    repo = m["repo"]
+    ecr = ECR.match(repo)
+    partition = props.get("Partition", "aws")
+    if ecr:
+        arn = f"arn:{partition}:ecr:{ecr['region']}:{ecr['account']}:repository/{ecr['name']}"
+        auth = "ecr"
+    else:
+        # Not ECR: the agent reads the registry anonymously, and its role reads no repository.
+        arn = f"arn:{partition}:ecr:{props['Region']}:{props['AccountId']}:repository/no-ecr-repository"
+        auth = "anonymous"
+    return {"Repository": repo, "RepositoryArn": arn, "RegistryAuth": auth}
+
+
+# --- Kubernetes API --------------------------------------------------------------------------------------------------
+
+KINDS = {
+    "Namespace": ("/api/v1", "namespaces", False),
+    "ServiceAccount": ("/api/v1", "serviceaccounts", True),
+    "Secret": ("/api/v1", "secrets", True),
+    "Service": ("/api/v1", "services", True),
+    "PersistentVolumeClaim": ("/api/v1", "persistentvolumeclaims", True),
+    "Deployment": ("/apis/apps/v1", "deployments", True),
+    "Job": ("/apis/batch/v1", "jobs", True),
+    "Role": ("/apis/rbac.authorization.k8s.io/v1", "roles", True),
+    "RoleBinding": ("/apis/rbac.authorization.k8s.io/v1", "rolebindings", True),
+    "Ingress": ("/apis/networking.k8s.io/v1", "ingresses", True),
+    "IngressClass": ("/apis/networking.k8s.io/v1", "ingressclasses", False),
+    "IngressClassParams": ("/apis/eks.amazonaws.com/v1", "ingressclassparams", False),
+    "StorageClass": ("/apis/storage.k8s.io/v1", "storageclasses", False),
+    "ValidatingAdmissionPolicy": ("/apis/admissionregistration.k8s.io/v1", "validatingadmissionpolicies", False),
+    "ValidatingAdmissionPolicyBinding": (
+        "/apis/admissionregistration.k8s.io/v1", "validatingadmissionpolicybindings", False),
+}
+
+
+class KubeError(Exception):
+    def __init__(self, status, body):
+        super().__init__(f"{status}: {str(body)[:400]}")
+        self.status = status
+
+
+class Kube:
+    def __init__(self, cluster, region):
+        self.cluster, self.region = cluster, region
+        info = boto3.client("eks", region_name=region).describe_cluster(name=cluster)["cluster"]
+        self.endpoint = info["endpoint"]
+        ca = base64.b64decode(info["certificateAuthority"]["data"]).decode()
+        self.tls = ssl.create_default_context(cadata=ca)
+        self.token, self.token_at = None, 0.0
+
+    def _token(self):
+        if time.time() - self.token_at > 600:
+            session = boto3.session.Session()
+            sts = session.client("sts", region_name=self.region)
+            signer = RequestSigner(sts.meta.service_model.service_id, self.region, "sts", "v4",
+                                   session.get_credentials(), session.events)
+            url = signer.generate_presigned_url({
+                "method": "GET",
+                "url": f"https://sts.{self.region}.amazonaws.com/?Action=GetCallerIdentity&Version=2011-06-15",
+                "body": {}, "headers": {"x-k8s-aws-id": self.cluster}, "context": {},
+            }, region_name=self.region, expires_in=60, operation_name="")
+            self.token = "k8s-aws-v1." + base64.urlsafe_b64encode(url.encode()).decode().rstrip("=")
+            self.token_at = time.time()
+        return self.token
+
+    def text(self, path):
+        req = urllib.request.Request(self.endpoint + path, headers={"authorization": f"Bearer {self._token()}"})
+        try:
+            with urllib.request.urlopen(req, context=self.tls, timeout=30) as r:
+                return r.read().decode(errors="replace")
+        except urllib.error.HTTPError as e:
+            return f"{e.code}: {e.read()[:300]!r}"
+
+    def call(self, method, path, body=None, ctype="application/json"):
+        data = json.dumps(body).encode() if body is not None else None
+        req = urllib.request.Request(self.endpoint + path, data=data, method=method, headers={
+            "authorization": f"Bearer {self._token()}", "content-type": ctype, "accept": "application/json"})
+        try:
+            with urllib.request.urlopen(req, context=self.tls, timeout=30) as r:
+                raw = r.read()
+                return r.status, (json.loads(raw) if raw else {})
+        except urllib.error.HTTPError as e:
+            raw = e.read()
+            try:
+                payload = json.loads(raw)
+            except ValueError:
+                payload = raw.decode(errors="replace")
+            raise KubeError(e.code, payload) from None
+
+    @staticmethod
+    def path(kind, name=None, namespace: str = NS):
+        prefix, plural, namespaced = KINDS[kind]
+        p = prefix + (f"/namespaces/{namespace}" if namespaced else "") + f"/{plural}"
+        return p + (f"/{name}" if name else "")
+
+    def get(self, kind, name, namespace: str = NS):
+        try:
+            return self.call("GET", self.path(kind, name, namespace))[1]
+        except KubeError as e:
+            if e.status == 404:
+                return None
+            raise
+
+    def apply(self, obj):
+        """Server-side apply, owned by this stack: creates the object or brings our fields back to this."""
+        meta = obj["metadata"]
+        meta.setdefault("labels", {}).update(LABELS)
+        q = urllib.parse.urlencode({"fieldManager": MANAGER, "force": "true"})
+        path = self.path(obj["kind"], meta["name"], meta.get("namespace", NS))
+        return self.call("PATCH", f"{path}?{q}", obj, "application/apply-patch+yaml")[1]
+
+    def create_if_absent(self, obj):
+        meta = obj["metadata"]
+        if self.get(obj["kind"], meta["name"], meta.get("namespace", NS)) is not None:
+            return False
+        meta.setdefault("labels", {}).update(LABELS)
+        try:
+            self.call("POST", self.path(obj["kind"], None, meta.get("namespace", NS)), obj)
+        except KubeError as e:
+            if e.status != 409:
+                raise
+        return True
+
+    def delete(self, kind, name, namespace: str = NS):
+        try:
+            self.call("DELETE", self.path(kind, name, namespace), {"propagationPolicy": "Background"})
+        except KubeError as e:
+            if e.status != 404:
+                raise
+
+    def wait_gone(self, kind, name, deadline, namespace: str = NS):
+        while self.get(kind, name, namespace) is not None:
+            if time.time() > deadline:
+                raise TimeoutError(f"{kind} {name} still there")
+            time.sleep(10)
+
+
+def obj(api, kind, name, namespaced=True, **rest):
+    o = {"apiVersion": api, "kind": kind, "metadata": {"name": name}}
+    if namespaced:
+        o["metadata"]["namespace"] = NS
+    o.update(rest)
+    return o
+
+
+def secret(name, data):
+    return obj("v1", "Secret", name, type="Opaque",
+               data={k: base64.b64encode(v.encode()).decode() for k, v in data.items()})
+
+
+def read_secret(kube, name, key):
+    s = kube.get("Secret", name)
+    if not s or key not in s.get("data", {}):
+        return None
+    return base64.b64decode(s["data"][key]).decode()
+
+
+# --- KubeBase --------------------------------------------------------------------------------------------------------
+
+
+def kube_base(request, props, deadline):
+    kube = Kube(props["ClusterName"], props["Region"])
+    if request == "Delete":
+        return delete_base(kube, deadline)
+
+    # Auto Mode creates no StorageClass or IngressClass of its own: these are the agent's volume and the ALB.
+    kube.apply(obj("storage.k8s.io/v1", "StorageClass", "memstore-ebs", namespaced=False,
+                   provisioner="ebs.csi.eks.amazonaws.com", volumeBindingMode="WaitForFirstConsumer",
+                   reclaimPolicy="Delete", parameters={"type": "gp3", "encrypted": "true"}))
+    # Internal: the ALB has no public address. CloudFront reaches it through a VPC origin, and its security group
+    # admits only CloudFront's VPC origin service (kube_engine).
+    kube.apply(obj("eks.amazonaws.com/v1", "IngressClassParams", "memstore-alb", namespaced=False,
+                   spec={"scheme": "internal"}))  # in the subnets tagged kubernetes.io/role/internal-elb
+    kube.apply(obj("networking.k8s.io/v1", "IngressClass", "memstore-alb", namespaced=False,
+                   spec={"controller": "eks.amazonaws.com/alb", "parameters": {
+                       "apiGroup": "eks.amazonaws.com", "kind": "IngressClassParams", "name": "memstore-alb"}}))
+    kube.apply(obj("v1", "Namespace", NS, namespaced=False))
+    for sa in ("memstore", "memstore-agent", "memstore-enroll"):
+        # EKS Pod Identity gives memstore and memstore-agent their roles (the stack's associations): no annotation.
+        # The agent and the enrollment Job call the Kubernetes API; the engine never does, so it gets no token.
+        kube.apply(obj("v1", "ServiceAccount", sa, automountServiceAccountToken=(sa != "memstore")))
+
+    # Generated once, kept across updates: the operator's admin key (only its hash is in keys.json) and the key the
+    # engine seals org secrets and directory snapshots with.
+    if read_secret(kube, "memstore-admin", "admin.key") is None:
+        key = admin_key(props)
+        rows = [{"id": "svc:operator", "sha256": hashlib.sha256(key.encode()).hexdigest(), "user": "svc:operator",
+                 "groups": [], "admin": True}]
+        kube.create_if_absent(secret("memstore-admin", {"admin.key": key, "keys.json": json.dumps(rows)}))
+    kube.create_if_absent(secret("memstore-secret-key", {"AMPUP_MEMORY_SECRET_KEY": secrets.token_hex(32)}))
+
+    kube.apply(obj("v1", "Service", "memstore", spec={
+        "selector": {"app": "memstore"},
+        "ports": [{"name": "http", "port": 8080, "targetPort": "http"}]}))
+    kube.apply(obj("networking.k8s.io/v1", "Ingress", "memstore", metadata={
+        "name": "memstore", "namespace": NS, "annotations": {
+            "alb.ingress.kubernetes.io/target-type": "ip",
+            "alb.ingress.kubernetes.io/healthcheck-path": "/healthz",
+            "alb.ingress.kubernetes.io/load-balancer-attributes": "idle_timeout.timeout_seconds=120",
+            "alb.ingress.kubernetes.io/security-groups": props["AlbSecurityGroup"],
+            "alb.ingress.kubernetes.io/manage-backend-security-group-rules": "true",
+        }}, spec={
+        "ingressClassName": "memstore-alb",
+        "rules": [{"http": {"paths": [{"path": "/", "pathType": "Prefix", "backend": {
+            "service": {"name": "memstore", "port": {"name": "http"}}}}]}}]}))
+
+    enroll(kube, props)
+
+    while True:
+        ing = kube.get("Ingress", "memstore") or {}
+        lbs = ing.get("status", {}).get("loadBalancer", {}).get("ingress") or []
+        if lbs and lbs[0].get("hostname"):
+            host = lbs[0]["hostname"]
+            elb = boto3.client("elbv2", region_name=props["Region"])
+            arn = next((lb["LoadBalancerArn"] for page in elb.get_paginator("describe_load_balancers").paginate()
+                        for lb in page["LoadBalancers"] if lb["DNSName"].lower() == host.lower()), None)
+            if arn:
+                return {"AlbHostname": host, "AlbArn": arn}
+        if time.time() > deadline:
+            raise TimeoutError("the Ingress has no load balancer yet (kubectl -n memstore describe ingress memstore)")
+        time.sleep(10)
+
+
+def admin_key(props):
+    """The operator's admin key, kept in the stack's Secrets Manager secret (where its admins read it)."""
+    sm = boto3.client("secretsmanager", region_name=props["Region"])
+    value = sm.get_secret_value(SecretId=props["AdminKeySecret"])["SecretString"]
+    if not value.startswith("msk_"):
+        # The secret was created with a random placeholder: the key is ours, in memstore's key format.
+        value = "msk_" + hashlib.sha256(value.encode() + secrets.token_bytes(32)).hexdigest()[:48]
+        sm.put_secret_value(SecretId=props["AdminKeySecret"], SecretString=value)
+    return value
+
+
+def enroll(kube, props):
+    """Trades the one-time enrollment token for the deployment credential (Secret memstore-deployment), once."""
+    token = props.get("EnrollmentToken", "").strip()
+    if not token or kube.get("Secret", "memstore-deployment") is not None:
+        return
+    kube.apply(obj("rbac.authorization.k8s.io/v1", "Role", "memstore-enroll",
+                   rules=[{"apiGroups": [""], "resources": ["secrets"], "verbs": ["create"]}]))
+    kube.apply(obj("rbac.authorization.k8s.io/v1", "RoleBinding", "memstore-enroll",
+                   roleRef={"apiGroup": "rbac.authorization.k8s.io", "kind": "Role", "name": "memstore-enroll"},
+                   subjects=[{"kind": "ServiceAccount", "name": "memstore-enroll", "namespace": NS}]))
+    kube.delete("Secret", "memstore-enrollment")
+    kube.create_if_absent(secret("memstore-enrollment", {"token": token}))
+    job = kube.get("Job", "memstore-enroll")
+    if job is not None:
+        if not job.get("status", {}).get("failed"):
+            return  # running, or done: its Secret appears when it is
+        kube.delete("Job", "memstore-enroll")
+        while kube.get("Job", "memstore-enroll") is not None:
+            time.sleep(3)
+    nonroot = {"runAsNonRoot": True, "runAsUser": 65532, "runAsGroup": 65532, "allowPrivilegeEscalation": False,
+               "readOnlyRootFilesystem": True, "capabilities": {"drop": ["ALL"]}}
+    kube.create_if_absent(obj("batch/v1", "Job", "memstore-enroll", spec={
+        "backoffLimit": 3,
+        "ttlSecondsAfterFinished": 7 * 86400,
+        "template": {"metadata": {"labels": {"app": "memstore-enroll"}}, "spec": {
+            "serviceAccountName": "memstore-enroll",
+            "restartPolicy": "Never",
+            "nodeSelector": {"kubernetes.io/arch": "amd64"},
+            # The Service is named memstore: its link variables (MEMSTORE_PORT, ...) would read as old settings.
+            "enableServiceLinks": False,
+            "securityContext": {"fsGroup": 65532, "seccompProfile": {"type": "RuntimeDefault"}},
+            "initContainers": [{
+                "name": "enroll",
+                "image": props["EngineImage"],
+                "command": ["/bin/sh", "-c",
+                            'exec ampup-memory deployment enroll "$CONTROL_PLANE" "$TOKEN" '
+                            "--credential /work/deployment.json"],
+                "env": [
+                    {"name": "CONTROL_PLANE", "value": props["ControlPlaneUrl"]},
+                    {"name": "TOKEN", "valueFrom": {"secretKeyRef": {"name": "memstore-enrollment", "key": "token"}}},
+                    {"name": "HOME", "value": "/tmp"},
+                ],
+                "volumeMounts": [{"name": "work", "mountPath": "/work"}, {"name": "tmp", "mountPath": "/tmp"}],
+                "securityContext": nonroot,
+            }],
+            "containers": [{
+                "name": "store",
+                "image": props["KubectlImage"],
+                "args": ["create", "secret", "generic", "memstore-deployment", "--namespace", NS,
+                         "--from-file=deployment.json=/work/deployment.json"],
+                "env": [{"name": "HOME", "value": "/tmp"}],
+                "volumeMounts": [{"name": "work", "mountPath": "/work"}, {"name": "tmp", "mountPath": "/tmp"}],
+                "securityContext": nonroot,
+            }],
+            "volumes": [{"name": "work", "emptyDir": {"medium": "Memory"}}, {"name": "tmp", "emptyDir": {}}],
+        }}}))
+
+
+def delete_base(kube, deadline):
+    try:
+        kube.get("Namespace", NS)
+    except Exception as e:  # the cluster is gone or unreachable: nothing of ours is left to remove
+        print(f"cluster unreachable, nothing to delete: {e}")
+        return {}
+    # The Ingress first: its finalizer holds it until the ALB and its security groups are gone, which the VPC's
+    # deletion needs.
+    kube.delete("Ingress", "memstore")
+    kube.wait_gone("Ingress", "memstore", deadline)
+    kube.delete("Namespace", NS)
+    kube.wait_gone("Namespace", NS, deadline)
+    for kind, name in (("IngressClass", "memstore-alb"), ("IngressClassParams", "memstore-alb"),
+                       ("StorageClass", "memstore-ebs")):
+        kube.delete(kind, name)
+    return {}
+
+
+# --- KubeEngine ------------------------------------------------------------------------------------------------------
+
+
+def engine_env(props):
+    url = props["PublicUrl"].rstrip("/")
+    env = {
+        "AMPUP_MEMORY_PLATFORM": "aws",
+        "AWS_REGION": props["Region"],
+        "S3_BUCKET": props["Bucket"],
+        "AMPUP_MEMORY_INDEX_URI": f"s3://{props['Bucket']}/_index",
+        "AMPUP_MEMORY_SERVE_BIND": "0.0.0.0",
+        "AMPUP_MEMORY_DIRECTORY": "required",
+        "AMPUP_MEMORY_CALLER_IDENTITY": "token",
+        "AMPUP_MEMORY_API_KEYS": "/secrets/keys/keys.json",
+        "AMPUP_MEMORY_PUBLIC_URL": url,
+        "AMPUP_MEMORY_EXTRACT": "bedrock",
+        "AMPUP_MEMORY_EXTRACT_MODEL": props["BedrockModel"],
+        "AMPUP_MEMORY_DEPLOYMENT_CREDENTIAL": "/etc/memstore/deployment.json",
+        "AMPUP_MEMORY_TELEMETRY_MIRROR": "/var/lib/memstore/telemetry.jsonl",
+        "HOME": "/tmp",
+    }
+    if props.get("Auth0Issuer"):
+        env["AMPUP_MEMORY_AUTH0_ISSUER"] = props["Auth0Issuer"]
+        for prop, var in (("Auth0ClientIds", "AMPUP_MEMORY_AUTH0_CLIENT_IDS"),
+                          ("Auth0CliClientId", "AMPUP_MEMORY_AUTH0_CLI_CLIENT_ID"),
+                          ("Auth0CliCallbackPort", "AMPUP_MEMORY_AUTH0_CLI_CALLBACK_PORT")):
+            if props.get(prop):
+                env[var] = props[prop]
+    rows = [{"name": k, "value": v} for k, v in env.items()]
+    rows.append({"name": "AMPUP_MEMORY_SECRET_KEY", "valueFrom": {
+        "secretKeyRef": {"name": "memstore-secret-key", "key": "AMPUP_MEMORY_SECRET_KEY"}}})
+    return rows
+
+
+def engine_deployment(props, image):
+    return obj("apps/v1", "Deployment", "memstore", spec={
+        "replicas": 1,
+        "revisionHistoryLimit": 3,
+        "strategy": {"type": "RollingUpdate", "rollingUpdate": {"maxSurge": 1, "maxUnavailable": 0}},
+        "progressDeadlineSeconds": 900,
+        "selector": {"matchLabels": {"app": "memstore"}},
+        "template": {"metadata": {"labels": {"app": "memstore"}}, "spec": {
+            "serviceAccountName": "memstore",
+            "terminationGracePeriodSeconds": 130,
+            "nodeSelector": {"kubernetes.io/arch": "amd64"},
+            # The Service is named memstore: its link variables (MEMSTORE_PORT, ...) would read as old settings.
+            "enableServiceLinks": False,
+            "securityContext": {"runAsNonRoot": True, "runAsUser": 65532, "runAsGroup": 65532, "fsGroup": 65532,
+                                "seccompProfile": {"type": "RuntimeDefault"}},
+            "containers": [{
+                "name": "memstore",
+                "image": image,
+                "args": ["serve", "org", "8080"],
+                "ports": [{"name": "http", "containerPort": 8080}],
+                "env": engine_env(props),
+                "readinessProbe": {"httpGet": {"path": "/ready", "port": "http"}, "periodSeconds": 5,
+                                   "timeoutSeconds": 5, "failureThreshold": 6},
+                "livenessProbe": {"httpGet": {"path": "/health", "port": "http"}, "initialDelaySeconds": 60,
+                                  "periodSeconds": 30, "timeoutSeconds": 5, "failureThreshold": 3},
+                "lifecycle": {"preStop": {"exec": {"command": ["/bin/sh", "-c", "sleep 5"]}}},
+                "resources": {"requests": {"cpu": "1", "memory": "2Gi"}, "limits": {"memory": "6Gi"}},
+                "volumeMounts": [
+                    {"name": "keys", "mountPath": "/secrets/keys", "readOnly": True},
+                    {"name": "deployment-credential", "mountPath": "/etc/memstore", "readOnly": True},
+                    {"name": "deployment", "mountPath": "/var/lib/memstore"},
+                    {"name": "tmp", "mountPath": "/tmp"},
+                ],
+                "securityContext": {"allowPrivilegeEscalation": False, "readOnlyRootFilesystem": True,
+                                    "capabilities": {"drop": ["ALL"]}},
+            }],
+            "volumes": [
+                {"name": "keys", "secret": {"secretName": "memstore-admin",
+                                            "items": [{"key": "keys.json", "path": "keys.json"}]}},
+                # Optional: the engine serves before enrollment finishes, and reports once the Secret appears.
+                {"name": "deployment-credential", "secret": {"secretName": "memstore-deployment",
+                                                             "defaultMode": 0o440, "optional": True}},
+                {"name": "deployment", "emptyDir": {}},
+                {"name": "tmp", "emptyDir": {}},
+            ],
+        }}})
+
+
+def agent_objects(props, image):
+    repo = props["Repository"]
+    role = obj("rbac.authorization.k8s.io/v1", "Role", "memstore-agent", rules=[{
+        "apiGroups": ["apps"], "resources": ["deployments"], "resourceNames": ["memstore"],
+        "verbs": ["get", "patch"]}])
+    binding = obj("rbac.authorization.k8s.io/v1", "RoleBinding", "memstore-agent",
+                  roleRef={"apiGroup": "rbac.authorization.k8s.io", "kind": "Role", "name": "memstore-agent"},
+                  subjects=[{"kind": "ServiceAccount", "name": "memstore-agent", "namespace": NS}])
+    pvc = obj("v1", "PersistentVolumeClaim", "memstore-agent-state", spec={
+        "accessModes": ["ReadWriteOnce"], "storageClassName": "memstore-ebs",
+        "resources": {"requests": {"storage": "1Gi"}}})
+    env = {
+        "AMPUP_MEMORY_DEPLOYMENT_CREDENTIAL": "/etc/memstore/deployment.json",
+        "AMPUP_MEMORY_AGENT_STATE": "/var/lib/memstore-agent/agent.state.json",
+        "AMPUP_MEMORY_AGENT_IMAGE_REPOSITORY": repo,
+        "AMPUP_MEMORY_AGENT_DEPLOYMENT": "memstore",
+        "AMPUP_MEMORY_AGENT_CONTAINER": "memstore",
+        "AMPUP_MEMORY_AGENT_HEALTH_URL": f"http://memstore.{NS}.svc:8080/healthz",
+        "AMPUP_MEMORY_AGENT_ENGINE_URL": f"http://memstore.{NS}.svc:8080",
+        "AMPUP_MEMORY_AGENT_ADMIN_KEY_FILE": "/etc/memstore-admin/admin.key",
+        "AMPUP_MEMORY_AGENT_REGISTRY_AUTH": props["RegistryAuth"],
+        # No signing key for this registry yet: images are applied without a signature check (the agent warns).
+        "AMPUP_MEMORY_AGENT_ALLOW_UNSIGNED": "1",
+        "AWS_REGION": props["Region"],
+        "HOME": "/tmp",
+    }
+    deployment = obj("apps/v1", "Deployment", "memstore-agent", spec={
+        "replicas": 1,
+        "revisionHistoryLimit": 2,
+        "strategy": {"type": "Recreate"},
+        "selector": {"matchLabels": {"app": "memstore-agent"}},
+        "template": {"metadata": {"labels": {"app": "memstore-agent"}}, "spec": {
+            "serviceAccountName": "memstore-agent",
+            "nodeSelector": {"kubernetes.io/arch": "amd64"},
+            # The Service is named memstore: its link variables (MEMSTORE_PORT, ...) would read as old settings.
+            "enableServiceLinks": False,
+            "securityContext": {"runAsNonRoot": True, "runAsUser": 65532, "runAsGroup": 65532, "fsGroup": 65532,
+                                "seccompProfile": {"type": "RuntimeDefault"}},
+            "containers": [{
+                "name": "agent",
+                # The same binary, pinned at install: the agent never changes its own image.
+                "image": image,
+                "args": ["agent"],
+                "env": [{"name": k, "value": v} for k, v in env.items()],
+                "volumeMounts": [
+                    {"name": "credential", "mountPath": "/etc/memstore", "readOnly": True},
+                    {"name": "admin", "mountPath": "/etc/memstore-admin", "readOnly": True},
+                    {"name": "state", "mountPath": "/var/lib/memstore-agent"},
+                    {"name": "tmp", "mountPath": "/tmp"},
+                ],
+                "securityContext": {"allowPrivilegeEscalation": False, "readOnlyRootFilesystem": True,
+                                    "capabilities": {"drop": ["ALL"]}},
+                "resources": {"requests": {"cpu": "10m", "memory": "32Mi"}, "limits": {"memory": "256Mi"}},
+            }],
+            "volumes": [
+                # Waits for enrollment: the pod starts once the credential's Secret exists.
+                {"name": "credential", "secret": {"secretName": "memstore-deployment", "defaultMode": 0o440}},
+                {"name": "admin", "secret": {"secretName": "memstore-admin", "defaultMode": 0o440,
+                                             "items": [{"key": "admin.key", "path": "admin.key"}]}},
+                {"name": "state", "persistentVolumeClaim": {"claimName": "memstore-agent-state"}},
+                {"name": "tmp", "emptyDir": {}},
+            ],
+        }}})
+    return [role, binding, pvc, deployment] + agent_policy(repo)
+
+
+def agent_policy(repo):
+    """tools/deploy/agent/k8s/agent.yaml's ValidatingAdmissionPolicy, for this namespace and repository."""
+    pattern = "^" + re.escape(repo) + "(:[0-9A-Za-z][0-9A-Za-z._-]{0,63})?@sha256:[0-9a-f]{64}$"
+    cel = pattern.replace("\\", "\\\\")
+    meta_fields = ('["annotations", "creationTimestamp", "deletionGracePeriodSeconds", "deletionTimestamp", '
+                   '"finalizers", "generateName", "labels", "name", "namespace", "ownerReferences", "selfLink", "uid"]')
+    pod_fields = [
+        "activeDeadlineSeconds", "affinity", "automountServiceAccountToken", "dnsConfig", "dnsPolicy",
+        "enableServiceLinks", "ephemeralContainers", "hostAliases", "hostIPC", "hostNetwork", "hostPID", "hostUsers",
+        "hostname", "hostnameOverride", "imagePullSecrets", "initContainers", "nodeName", "nodeSelector", "os",
+        "overhead", "preemptionPolicy", "priority", "priorityClassName", "readinessGates", "resourceClaims",
+        "resources", "restartPolicy", "runtimeClassName", "schedulerName", "schedulingGates", "securityContext",
+        "serviceAccount", "serviceAccountName", "setHostnameAsFQDN", "shareProcessNamespace", "subdomain",
+        "terminationGracePeriodSeconds", "tolerations", "topologySpreadConstraints", "volumes", "workloadRef"]
+    container_fields = [
+        "args", "command", "envFrom", "imagePullPolicy", "lifecycle", "livenessProbe", "name", "ports",
+        "readinessProbe", "resizePolicy", "resources", "restartPolicy", "restartPolicyRules", "securityContext",
+        "startupProbe", "stdin", "stdinOnce", "terminationMessagePath", "terminationMessagePolicy", "tty",
+        "volumeDevices", "volumeMounts", "workingDir"]
+    q = lambda xs: "[" + ", ".join(f'"{x}"' for x in xs) + "]"  # noqa: E731
+    same = lambda new, old: (f"(f in {new}) == (f in {old}) && (!(f in {new}) || {new}[f] == {old}[f])")  # noqa: E731
+    validations = [
+        (f'request.operation == "UPDATE" && (!has(request.subResource) || request.subResource == "") && '
+         f'object.metadata.namespace == "{NS}" && object.metadata.name == "memstore"',
+         "the agent may only update the memstore Deployment itself"),
+        (f"variables.objectMetaFields.all(f, {same('object.metadata', 'oldObject.metadata')})",
+         "the agent may not change the Deployment's metadata (labels, annotations, owners, finalizers)"),
+        (q(["minReadySeconds", "paused", "progressDeadlineSeconds", "replicas", "revisionHistoryLimit", "selector",
+            "strategy"]) + f".all(f, {same('object.spec', 'oldObject.spec')})",
+         "the agent may not change the Deployment's spec beyond its pod template"),
+        ('variables.objectMetaFields.filter(f, f != "annotations").all(f, '
+         + same("object.spec.template.metadata", "oldObject.spec.template.metadata") + ")",
+         "the agent may not change the pod template's labels or other metadata"),
+        ('variables.newAnn.all(k, k == "kubectl.kubernetes.io/restartedAt" || (k in variables.oldAnn && '
+         'variables.oldAnn[k] == variables.newAnn[k])) && variables.oldAnn.all(k, '
+         'k == "kubectl.kubernetes.io/restartedAt" || k in variables.newAnn)',
+         "of the pod template's annotations the agent may change only restartedAt"),
+        (q(pod_fields) + f".all(f, {same('variables.newPod', 'variables.oldPod')})",
+         "the agent may not change the pod's service account, volumes, init containers, security context or "
+         "placement"),
+        ('size(variables.newPod.containers) == size(variables.oldPod.containers) && '
+         'variables.newPod.containers.all(c, c.name == "memstore" || c in variables.oldPod.containers) && '
+         'size(variables.engine) == 1 && size(variables.was) == 1',
+         "the agent may change only the memstore container"),
+        (q(container_fields) + f".all(f, {same('variables.engine[0]', 'variables.was[0]')})",
+         "of the memstore container the agent may change only its image and allowed environment settings"),
+        ('variables.newEnv.filter(v, !v.name.startsWith("MEMSTORE_FLAG_") && !(v.name in variables.embedVars)) == '
+         'variables.oldEnv.filter(v, !v.name.startsWith("MEMSTORE_FLAG_") && !(v.name in variables.embedVars))',
+         "the agent may change only feature flags and explicitly allowed embedding settings"),
+        ("variables.newEmbed == variables.oldEmbed",
+         "embedding changes are not allowed on this install"),
+        ('("env" in variables.engine[0] ? variables.engine[0].env : []).all(v, !v.name.startsWith("MEMSTORE_FLAG_") '
+         '|| (v.name.matches("^MEMSTORE_FLAG_[A-Z][A-Z0-9_]{0,47}$") && "value" in v && v.value in ["0", "1"] && '
+         '!("valueFrom" in v)))',
+         "a flag variable is MEMSTORE_FLAG_<NAME> with the literal value 0 or 1"),
+        (f'variables.engine[0].image == variables.was[0].image || variables.engine[0].image.matches("{cel}")',
+         f"the engine image must come from {repo}, pinned by digest"),
+    ]
+    variables = [
+        ("embedVars", '["MEMSTORE_EMBED", "MEMSTORE_EMBED_MODEL", "MEMSTORE_EMBED_DIMS"]'),
+        ("newPod", "object.spec.template.spec"),
+        ("oldPod", "oldObject.spec.template.spec"),
+        ("engine", 'object.spec.template.spec.containers.filter(c, c.name == "memstore")'),
+        ("was", 'oldObject.spec.template.spec.containers.filter(c, c.name == "memstore")'),
+        ("newEnv", "has(variables.engine[0].env) ? variables.engine[0].env : []"),
+        ("oldEnv", "has(variables.was[0].env) ? variables.was[0].env : []"),
+        ("newEmbed", "variables.newEnv.filter(v, v.name in variables.embedVars)"),
+        ("oldEmbed", "variables.oldEnv.filter(v, v.name in variables.embedVars)"),
+        ("newAnn", "has(object.spec.template.metadata.annotations) ? object.spec.template.metadata.annotations : {}"),
+        ("oldAnn", "has(oldObject.spec.template.metadata.annotations) ? "
+                   "oldObject.spec.template.metadata.annotations : {}"),
+        ("objectMetaFields", meta_fields),
+    ]
+    policy = obj("admissionregistration.k8s.io/v1", "ValidatingAdmissionPolicy", "memstore-agent-limits",
+                 namespaced=False, spec={
+                     "failurePolicy": "Fail",
+                     "matchConstraints": {"resourceRules": [{
+                         "apiGroups": ["apps"], "apiVersions": ["v1"], "operations": ["CREATE", "UPDATE", "DELETE"],
+                         "resources": ["deployments", "deployments/scale", "deployments/status"]}]},
+                     "matchConditions": [{
+                         "name": "from-the-agent",
+                         "expression": f'request.userInfo.username == "system:serviceaccount:{NS}:memstore-agent"'}],
+                     "variables": [{"name": n, "expression": e} for n, e in variables],
+                     "validations": [{"expression": e, "message": m} for e, m in validations],
+                 })
+    binding = obj("admissionregistration.k8s.io/v1", "ValidatingAdmissionPolicyBinding", "memstore-agent-limits",
+                  namespaced=False, spec={"policyName": "memstore-agent-limits", "validationActions": ["Deny"]})
+    return [policy, binding]
+
+
+def kube_engine(request, props, deadline):
+    if request == "Delete":
+        try:
+            cloudfront_ingress(props, "revoke")
+        except Exception as e:
+            print(f"no CloudFront rule to revoke: {e}")
+        try:
+            kube = Kube(props["ClusterName"], props["Region"])
+            for kind in ("ValidatingAdmissionPolicyBinding", "ValidatingAdmissionPolicy"):
+                kube.delete(kind, "memstore-agent-limits")
+        except Exception as e:
+            print(f"nothing to delete: {e}")
+        return {}
+    kube = Kube(props["ClusterName"], props["Region"])
+    cloudfront_ingress(props, "authorize")
+    # The engine's image is the stack's only at install: after that it is the agent's (the control plane's desired
+    # state), so an update keeps whatever image runs now.
+    live = kube.get("Deployment", "memstore")
+    image = props["EngineImage"]
+    if live:
+        image = next((c["image"] for c in live["spec"]["template"]["spec"]["containers"] if c["name"] == "memstore"),
+                     image)
+    kube.apply(engine_deployment(props, image))
+    for o in agent_objects(props, props["EngineImage"]):
+        kube.apply(o)
+
+    url = props["PublicUrl"].rstrip("/")
+    admin_key = read_secret(kube, "memstore-admin", "admin.key")
+    while True:
+        d = kube.get("Deployment", "memstore") or {}
+        if d.get("status", {}).get("readyReplicas", 0) >= 1:
+            break
+        if time.time() > deadline:
+            raise TimeoutError("the engine isn't ready (kubectl -n memstore get pods; kubectl -n memstore logs "
+                               "deploy/memstore)")
+        time.sleep(10)
+
+    org, admin, auth0_org = props["Org"], props["AdminEmail"], props.get("Auth0Org", "")
+    done = []
+    status, body = admin_op(url, admin_key, {"op": "create_org", "org": org, "admin": admin}, deadline)
+    if status == 200:
+        done.append("org created")
+    elif "exist" in json.dumps(body).lower():
+        status, body = admin_op(url, admin_key, {"op": "add_member", "org": org, "user": admin, "role": "admin"},
+                                deadline)
+        if status != 200 and "already" not in json.dumps(body).lower():
+            raise RuntimeError(f"add_member {admin}: {status} {body}")
+        done.append("org existed")
+    else:
+        raise RuntimeError(f"create_org {org}: {status} {body}")
+    if auth0_org:
+        status, body = admin_op(url, admin_key, {"op": "set_auth0_org", "org": org, "auth0_org": auth0_org}, deadline)
+        if status != 200:
+            raise RuntimeError(f"set_auth0_org {org} {auth0_org}: {status} {body}")
+        done.append("bound to its Auth0 Organization")
+    print(json.dumps({"org": org, "done": done}))
+    return {"Url": url}
+
+
+def cloudfront_ingress(props, action):
+    """Lets CloudFront's VPC origin service (its security group, CloudFront-VPCOrigins-Service-SG, which it makes
+    in this VPC with the first VPC origin) reach the ALB on port 80, and nothing else."""
+    ec2 = boto3.client("ec2", region_name=props["Region"])
+    groups = ec2.describe_security_groups(Filters=[
+        {"Name": "vpc-id", "Values": [props["VpcId"]]},
+        {"Name": "group-name", "Values": ["CloudFront-VPCOrigins-Service-SG"]}])["SecurityGroups"]
+    if not groups:
+        if action == "revoke":
+            return
+        raise RuntimeError("CloudFront's VPC origin security group isn't in the VPC")
+    rule = [{"IpProtocol": "tcp", "FromPort": 80, "ToPort": 80, "UserIdGroupPairs": [
+        {"GroupId": groups[0]["GroupId"], "Description": "CloudFront VPC origin"}]}]
+    try:
+        if action == "authorize":
+            ec2.authorize_security_group_ingress(GroupId=props["AlbSecurityGroup"], IpPermissions=rule)
+        else:
+            ec2.revoke_security_group_ingress(GroupId=props["AlbSecurityGroup"], IpPermissions=rule)
+    except ec2.exceptions.ClientError as e:
+        if e.response["Error"]["Code"] not in ("InvalidPermission.Duplicate", "InvalidPermission.NotFound"):
+            raise
+
+
+def admin_op(url, key, op, deadline):
+    """POSTs one /admin op over the engine's public URL, retrying while the load balancer catches up."""
+    data = json.dumps(op).encode()
+    while True:
+        req = urllib.request.Request(f"{url}/admin", data=data, method="POST", headers={
+            "authorization": f"Bearer {key}", "content-type": "application/json"})
+        try:
+            with urllib.request.urlopen(req, timeout=60) as r:
+                return r.status, json.loads(r.read() or b"{}")
+        except urllib.error.HTTPError as e:
+            raw = e.read()
+            try:
+                body = json.loads(raw)
+            except ValueError:
+                body = raw.decode(errors="replace")[:300]
+            if e.code not in (502, 503, 504) or time.time() > deadline:
+                return e.code, body
+        except (urllib.error.URLError, TimeoutError) as e:
+            if time.time() > deadline:
+                raise RuntimeError(f"{url}/admin unreachable: {e}") from None
+        time.sleep(10)
+
+
+def diagnose(args):
+    """What runs in the namespace, its recent events and each pod's last log lines. Reads only; no secret values."""
+    kube = Kube(args["ClusterName"], args["Region"])
+    tail = int(args.get("TailLines", 60))
+    pods = kube.call("GET", f"/api/v1/namespaces/{NS}/pods")[1].get("items", [])
+    out = {"pods": [], "events": [], "nodes": []}
+    for p in pods:
+        st = p.get("status", {})
+        row = {"name": p["metadata"]["name"], "phase": st.get("phase"), "node": p["spec"].get("nodeName"),
+               "containers": [{"name": c["name"], "ready": c.get("ready"), "restarts": c.get("restartCount"),
+                               "state": c.get("state")} for c in st.get("containerStatuses", []) +
+                              st.get("initContainerStatuses", [])], "logs": {}}
+        for c in p["spec"].get("initContainers", []) + p["spec"]["containers"]:
+            row["logs"][c["name"]] = kube.text(
+                f"/api/v1/namespaces/{NS}/pods/{p['metadata']['name']}/log?container={c['name']}&tailLines={tail}")
+        out["pods"].append(row)
+    events = kube.call("GET", f"/api/v1/namespaces/{NS}/events")[1].get("items", [])
+    out["events"] = [f"{e.get('lastTimestamp')} {e['involvedObject']['kind']}/{e['involvedObject']['name']} "
+                     f"{e.get('reason')}: {e.get('message')}" for e in events[-40:]]
+    for n in kube.call("GET", "/api/v1/nodes")[1].get("items", []):
+        out["nodes"].append({"name": n["metadata"]["name"], "addresses": n["status"].get("addresses"),
+                             "labels": {k: v for k, v in n["metadata"]["labels"].items()
+                                        if k.startswith(("node.kubernetes.io/instance-type", "kubernetes.io/arch",
+                                                         "topology.kubernetes.io/zone"))}})
+    for kind, name in (("Ingress", "memstore"), ("Deployment", "memstore"), ("Deployment", "memstore-agent"),
+                       ("Job", "memstore-enroll")):
+        o = kube.get(kind, name)
+        out[f"{kind}/{name}"] = o.get("status") if o else None
+    return out
