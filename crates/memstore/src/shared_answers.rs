@@ -381,6 +381,17 @@ impl Losses {
             system: crate::losses(crate::SYSTEM_NS),
         }
     }
+
+    /// Of those, the losses told ([`crate::losses_told`]): every removal made here and every loss a build of main's
+    /// state found against the state before it, but not a first build's count (it can't tell a loss from none). What
+    /// an answer found in the store is answered against: its own evidence is the tables' ids ([`Last::holds`]), not
+    /// what this process kept. Never what a put is made against ([`put_unless_lost`]).
+    pub fn told(ns: &str) -> Losses {
+        Losses {
+            scope: crate::losses_told(ns),
+            system: crate::losses_told(crate::SYSTEM_NS),
+        }
+    }
 }
 
 /// Puts `bytes` under `key` in `store` until `until` ([`expiry_for`]), an answer of scope namespace `ns` worked out

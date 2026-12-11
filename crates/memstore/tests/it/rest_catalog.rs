@@ -1462,7 +1462,11 @@ async fn a_forgotten_or_aged_out_episode_leaves_no_shared_home_answer() {
         "user:alice@acme.com".into(),
     )
     .await;
-    let sc = serve_env(&rest, &rest.uri, dir.path(), &issuer, &sharing).await;
+    // Its every request's steps logged (`home shared refused: <why>`, `<table>`): the log printed on a failure says
+    // what refused the stored answers.
+    let mut c_env = sharing.to_vec();
+    c_env.push(("AMPUP_MEMORY_SLOW_REQUEST_MS", "0"));
+    let sc = serve_env(&rest, &rest.uri, dir.path(), &issuer, &c_env).await;
     let h = home(&sc.url, &sel, &bob).await;
     let shared = serde_json::from_str::<Value>(&h)
         .ok()
@@ -2091,10 +2095,12 @@ async fn a_home_worked_out_at_start_is_answered_only_to_its_own_reader() {
     // B worked Bob's, Alice's, Gina's, Hank's, Sam's and Sue's Home out before it was ready, and neither Dan's nor Fay's (a positive control:
     // without it, the checks below could pass with nothing worked out at start). Dan and Fay, still written down, are
     // left out and taken out of the file: by B, or first by another test's server warming every org in the catalog.
+    // The warm-up's own line (`recent readers of org:<org>, 2 at a time (...)`), not the one priming goes on in the
+    // background with (`recent readers of org:<org> in the background`).
     let log = std::fs::read_to_string(&sb.log).unwrap_or_default();
     let line = log
         .lines()
-        .find(|l| l.contains(&format!("recent readers of org:{org} ")))
+        .find(|l| l.contains(&format!("recent readers of org:{org}, ")))
         .unwrap_or_default();
     let (gone, found) = line
         .split(" written down no longer read it so")
