@@ -472,11 +472,16 @@ pub async fn clear_interrupted(store: &Store, scope: &Scope) -> Result<bool> {
 }
 
 /// Makes this server's next reads of `scope`'s runs read them as they are now, not as its cache last held them: the
-/// answer log, the traces and the ledger, which another server may have written moments ago.
-fn read_fresh(store: &Store, scope: &Scope) {
-    store.invalidate(crate::SYSTEM_NS, "ledger");
-    store.invalidate(&scope.namespace(), crate::EPISODES);
-    store.invalidate(&scope.namespace(), crate::QA_LOG);
+/// answer log, the traces and the ledger, which another server may have written moments ago. Loaded again here, not
+/// marked stale, so no other reader waits for the loads ([`Store::reload`]).
+async fn read_fresh(store: &Store, scope: &Scope) -> Result<()> {
+    let ns = scope.namespace();
+    tokio::try_join!(
+        store.reload(crate::SYSTEM_NS, "ledger"),
+        store.reload(&ns, crate::EPISODES),
+        store.reload(&ns, crate::QA_LOG)
+    )?;
+    Ok(())
 }
 
 /// An admin's learn of `scope`'s team advice (`learn_advice`, here or queued as `queued`), as `pass` asks: from every
@@ -505,7 +510,7 @@ pub async fn learn_all(
     let mut pass = Some(pass);
     let learned = async {
         loop {
-            read_fresh(store, scope);
+            read_fresh(store, scope).await?;
             let (before, _, _) = unsorted(store, scope).await?;
             seen.extend(before);
             // A later pass sorts what came in meanwhile, and updates the notes the passes before it wrote with it.
@@ -518,7 +523,7 @@ pub async fn learn_all(
                 ..Pass::default()
             });
             done.push(crate::advice::learn_with(store, scope, cx, acl, min_wrong, &p).await?);
-            read_fresh(store, scope);
+            read_fresh(store, scope).await?;
             let (after, _, _) = unsorted(store, scope).await?;
             let arrived = after.iter().filter(|id| !seen.contains(*id)).count();
             if arrived == 0 {

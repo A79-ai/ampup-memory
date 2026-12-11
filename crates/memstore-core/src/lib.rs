@@ -6889,6 +6889,28 @@ impl Store {
         }
     }
 
+    /// `ns.name` loaded again now, for a caller that must read what another server wrote a moment ago: its next read
+    /// holds every row committed before this call. Unlike [`Store::invalidate`], which marks the held rows stale so
+    /// that every reader then waits for the load (a pin's `written here since`), other readers are served the held
+    /// rows meanwhile, as behind a background refresh, within the staleness they are always read at. Reads only the
+    /// files appended since, after any load under way. Not for an own write, a
+    /// forget or a delete: [`Store::wrote`] and [`Store::invalidate`] are. A table not held here is left to its next
+    /// read, which loads it anyway (marked as [`Store::invalidate`] marks it, so a load under way isn't taken for
+    /// one made after this call: with nothing held, no reader is kept waiting by it).
+    pub async fn reload(&self, ns: &str, name: &str) -> Result<()> {
+        if !self.holds(ns, name) {
+            self.invalidate(ns, name);
+            return Ok(());
+        }
+        let key = format!("{ns}.{name}");
+        let _load = loads::turn().await;
+        let loading = self.cache.loading(&key);
+        let _turn = loading.lock().await;
+        refresh(&*self.catalog(), &self.cache, ns, name).await?;
+        self.trim(ns);
+        Ok(())
+    }
+
     /// Whether this store holds rows of `ns.name` (a read or a warm-up loaded them, and the cache budget kept them),
     /// however old: reading them then waits at most for the files appended since, never for the whole table.
     pub fn holds(&self, ns: &str, name: &str) -> bool {

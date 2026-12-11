@@ -654,10 +654,14 @@ pub(crate) fn turn(scope: &Scope, author: &str) -> std::sync::Arc<tokio::sync::M
 }
 
 /// `scope` on main as the store holds it now, not as a read up to a second old saw it (as [`Store::forget`] reads):
-/// what was folded or forgotten a moment ago is in it.
+/// what was folded or forgotten a moment ago is in it. The tables are loaded again here ([`Store::reload`]), not
+/// marked stale, which would keep every other reader of them waiting for the load too.
 pub(crate) async fn fresh(store: &Store, scope: &Scope) -> Result<Session> {
-    store.invalidate(crate::SYSTEM_NS, "ledger");
-    store.invalidate(&scope.namespace(), crate::EPISODES);
+    let ns = scope.namespace();
+    tokio::try_join!(
+        store.reload(crate::SYSTEM_NS, "ledger"),
+        store.reload(&ns, crate::EPISODES)
+    )?;
     store.pin(scope, MAIN).await
 }
 
