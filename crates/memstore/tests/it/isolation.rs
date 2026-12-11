@@ -7396,3 +7396,168 @@ async fn a_team_admin_changes_only_its_own_teams_context() {
     assert_eq!(org_history[0]["by"], "alice");
     assert_eq!(eng_history.len(), 1);
 }
+
+/// A pull request's URL finds that pull request's facts first, for a reader who may read them, and nothing of them
+/// for one who may not. Every pull request of a repo shares its URL's words, so search looks up the one a URL
+/// names by its id; that lookup goes through the reader's visibility like any search. Dave may read #275, Carol may
+/// not; both may read #196, #255 and #269, whose facts quote their URLs (#275's quote its heading). Through `/search`
+/// (Studio's) and `search_memory` (an agent's), Dave gets #275 first, and Carol gets no fact of it, and is told memory
+/// mentions it nowhere she may read.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pull_requests_url_finds_it_only_for_its_readers() {
+    let dir = tempfile::tempdir().unwrap();
+    let catalog = platform::local_dir(dir.path()).await.unwrap();
+    let store =
+        Store::new(catalog.clone()).with_index_base(dir.path().join("index").display().to_string());
+    store.ensure_scope(&Scope::Org).await.unwrap();
+    let issuer = start_idp().await;
+    let keys = json!([{"id":"platform","sha256":auth::hex(&sha2::Sha256::digest(ADMIN_KEY.as_bytes())),"user":"svc:platform","admin":true}]);
+    let tauth = TokenAuth::new(Some(&keys.to_string()), None)
+        .unwrap()
+        .allow_local_issuers()
+        .with_oidc(
+            OidcConfig::discover(&issuer, vec![CLIENT_ID.into()])
+                .await
+                .unwrap(),
+        );
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(serve_with(
+        port,
+        Scope::Org,
+        vec![],
+        Options {
+            listener: Some(listener),
+            catalog: Some(catalog),
+            index_base: Some(store.index_base().to_string()),
+            token_auth: Some(tauth),
+            ..Default::default()
+        },
+    ));
+    let url = format!("http://127.0.0.1:{port}");
+    for change in [
+        json!({"op":"create_org","org":"acme","admin":"alice@acme.com"}),
+        json!({"op":"invite","org":"acme","members":[{"user":"carol@acme.com"},{"user":"dave@acme.com"}]}),
+    ] {
+        admin(&url, change).await;
+    }
+    let acme = Scope::org("acme").unwrap();
+    let repo = "A79-ai/ampup-memory";
+    let mut episodes = vec![];
+    let mut facts = vec![];
+    for (n, acl, quotes_url) in [
+        (196, "group:acme.all", true),
+        (255, "group:acme.all", true),
+        (269, "group:acme.all", true),
+        (275, "user:dave@acme.com", false),
+    ] {
+        let heading = format!("(pr {repo}#{n}, merged 2026-12-10)");
+        let byline = format!("By rahulgoel · https://github.com/{repo}/pull/{n}");
+        let e = Episode::sourced(
+            &format!("github:{repo}#{n}"),
+            format!("# perf: change {n} {heading}\n{byline}\n\nrahulgoel merged pull request {repo}#{n}.")
+                .as_bytes(),
+            &[acl],
+        );
+        let mut f = Fact::new(
+            &format!("pr:{repo}#{n}"),
+            "update",
+            &format!("rahulgoel merged pull request {repo}#{n}."),
+        )
+        .from_episodes(&[&e]);
+        f.quote = Some(if quotes_url { byline } else { heading }.as_str().into());
+        facts.push(f);
+        episodes.push(e);
+    }
+    store
+        .commit(&acme, "extract", &episodes, &facts)
+        .await
+        .unwrap();
+    // Written beside the server, which reads each org's tables from a cache up to a second behind: wait until Dave
+    // reads #275's episode, the last written.
+    let start = Instant::now();
+    loop {
+        let (_, raw) = mcp_call(
+            &url,
+            "?org=acme",
+            &id_token(&issuer, "dave@acme.com"),
+            "get_episode",
+            json!({"episode_id": episodes[3].episode_id}),
+        )
+        .await;
+        let (text, err) = tool_text(&raw);
+        if !err && text.contains("merged pull request") {
+            break;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(30),
+            "the server never caught up: {text}"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    let asked = format!("https://github.com/{repo}/pull/275");
+    let pr275 = format!("pr:{repo}#275");
+    // The entities a reader's answer names, in order (a hit's own facts after it), from Studio's search and an
+    // agent's, and the agent's note.
+    let entities = |v: &Value| -> Vec<String> {
+        v.as_array()
+            .into_iter()
+            .flatten()
+            .flat_map(|h| std::iter::once(h).chain(h["facts"].as_array().into_iter().flatten()))
+            .filter_map(|h| h["entity"].as_str().map(String::from))
+            .collect()
+    };
+    let ask = async |user: &str| -> (Vec<String>, Vec<String>, String) {
+        let token = id_token(&issuer, user);
+        let (status, raw) = post(
+            &format!("{url}/search?org=acme"),
+            &token,
+            &json!({"data": [[0, asked, 10]]}),
+        )
+        .await;
+        assert_eq!(status, 200, "{raw}");
+        let rows: Value = serde_json::from_str(&raw).unwrap();
+        let studio = entities(&rows["data"][0][1]);
+        let (status, raw) = mcp_call(
+            &url,
+            "?org=acme",
+            &token,
+            "search_memory",
+            json!({"query": asked, "format": "json"}),
+        )
+        .await;
+        assert_eq!(status, 200, "{raw}");
+        let (text, err) = tool_text(&raw);
+        assert!(!err, "{text}");
+        let v: Value = serde_json::from_str(&text).unwrap();
+        let note = v["note"].as_str().unwrap_or_default().to_string();
+        (studio, entities(&v.get("hits").cloned().unwrap_or(v)), note)
+    };
+    let (studio, agent, note) = ask("dave@acme.com").await;
+    for (what, got) in [("/search", &studio), ("search_memory", &agent)] {
+        assert_eq!(
+            got.first(),
+            Some(&pr275),
+            "dave's {what} for {asked}: #275 first, not a pull request that shares its URL's words: {got:?}"
+        );
+    }
+    assert!(
+        !note.contains("Nothing in memory mentions"),
+        "dave may read #275: {note}"
+    );
+    let (studio, agent, note) = ask("carol@acme.com").await;
+    for (what, got) in [("/search", &studio), ("search_memory", &agent)] {
+        assert!(
+            !got.contains(&pr275),
+            "carol's {what} holds #275, which she may not read: {got:?}"
+        );
+        assert!(
+            !got.is_empty(),
+            "carol's {what} still answers what she may read"
+        );
+    }
+    assert!(
+        note.contains("Nothing in memory mentions"),
+        "carol is told memory mentions {asked} nowhere she may read: {note:?}"
+    );
+}

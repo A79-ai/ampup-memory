@@ -4927,6 +4927,41 @@ pub fn fact_terms(query: &str) -> Vec<String> {
         .collect()
 }
 
+/// The pull requests a query names by URL or `owner/repo#N`, spelled as their facts' subjects are: the GitHub
+/// ingester's `pr:A79-ai/agentapp#14348` (`sources/github_prs.rs`), and extraction's from a chat that links one,
+/// `pr:a79_ai_agentapp_14348`.
+pub fn named_entities(query: &str) -> Vec<String> {
+    let mut out = vec![];
+    for w in query.split_whitespace() {
+        let w = w.trim_matches(|c: char| "<>()[]{}\"'`,.;:!?".contains(c));
+        let w = w.split_once("://").map_or(w, |(_, rest)| rest);
+        let w = w.strip_prefix("www.").unwrap_or(w);
+        let (repo, n) = match w.split(['/', '?', '#']).collect::<Vec<_>>().as_slice() {
+            ["github.com", owner, repo, "pull", n, ..] => (format!("{owner}/{repo}"), *n),
+            _ => match w.split_once('#') {
+                // A GitHub owner has no dot, a repo may (`vercel/next.js#1`): `example.com/a#1` names no repo.
+                Some((repo, n))
+                    if repo.split('/').filter(|p| !p.is_empty()).count() == 2
+                        && !repo.split('/').next().unwrap_or_default().contains('.') =>
+                {
+                    (repo.to_string(), n)
+                }
+                _ => continue,
+            },
+        };
+        if !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) {
+            out.push(format!("pr:{repo}#{n}"));
+            out.push(format!(
+                "pr:{}_{n}",
+                repo.to_lowercase().replace(['-', '/', '.'], "_")
+            ));
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
 /// Distinct terms a fact search's keyword list searches at most (`AMPUP_MEMORY_RANK_MAX_TERMS`, default 64): of a
 /// longer query, the ones the fewest facts hold ([`fewest`]).
 fn max_terms() -> usize {
@@ -5350,7 +5385,7 @@ pub async fn search_why(
     explain: bool,
 ) -> Result<(Vec<Hit>, Vec<Miss>)> {
     let once = || {
-        search_why_once(
+        search_why_named(
             store, scope, vis, pin, who, query, k, valid_at, filter, rank, explain,
         )
     };
@@ -5359,6 +5394,70 @@ pub async fn search_why(
         Err(e) if pin.is_none() && reload_if_missing(store, scope, &e) => once().await,
         r => r,
     }
+}
+
+/// [`search_why_once`], with the facts about what the query names by identifier ([`named_entities`]) first: every
+/// pull request of a repo shares its URL's words, so the rankings alone put any of them ahead of the one asked.
+/// They are found by a search filtered to those entities, so a reader sees only those it may.
+#[allow(clippy::too_many_arguments)]
+async fn search_why_named(
+    store: &Store,
+    scope: &Scope,
+    vis: &crate::Vis,
+    pin: Option<&IndexPin>,
+    who: &Principal,
+    query: &str,
+    k: usize,
+    valid_at: Option<i64>,
+    filter: Option<&Filter>,
+    rank: Rank,
+    explain: bool,
+) -> Result<(Vec<Hit>, Vec<Miss>)> {
+    let (ranked, missed) = search_why_once(
+        store, scope, vis, pin, who, query, k, valid_at, filter, rank, explain,
+    )
+    .await?;
+    let named = named_entities(query);
+    // A classic ranking ranks as it did before, this lookup included.
+    if named.is_empty() || rank.classic {
+        return Ok((ranked, missed));
+    }
+    let by_id = Filter::and(filter.cloned().into_iter().chain([Filter::In(
+        Col::Entity,
+        named.into_iter().map(Lit::Str).collect(),
+    )]));
+    let (mut exact, _) = search_why_once(
+        store,
+        scope,
+        vis,
+        pin,
+        who,
+        query,
+        k,
+        valid_at,
+        Some(&by_id),
+        rank,
+        false,
+    )
+    .await?;
+    // Scored above every ranked hit, so a merge of scopes by score keeps them first.
+    let top = ranked.iter().map(|h| h.score).fold(0.0_f32, f32::max);
+    for h in &mut exact {
+        h.score += top + 1.0;
+    }
+    let pinned: HashSet<String> = exact.iter().map(|h| h.fact.entity.to_string()).collect();
+    exact.extend(
+        ranked
+            .into_iter()
+            .filter(|h| !pinned.contains(h.fact.entity.as_str())),
+    );
+    exact.truncate(k);
+    // What the lookup put first was found, not missed.
+    let missed = missed
+        .into_iter()
+        .filter(|m| !pinned.contains(m.hit.fact.entity.as_str()))
+        .collect();
+    Ok((exact, missed))
 }
 
 #[allow(clippy::too_many_arguments)]
