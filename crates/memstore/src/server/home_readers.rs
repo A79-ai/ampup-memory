@@ -477,7 +477,8 @@ fn typed_in(q: &Value, schema: Option<&crate::query::schema::Schema>) -> bool {
 /// by its space (the rest only filters what is kept), the advice page over some days, the lessons (their space, days,
 /// page, trail entries and how they are shown), what the sources taught (`top`, and `prefixes` only when each is a
 /// connector's kind alone, [`connector_kind`]), what reuse, memory (`savings`) and the connectors agents paid for
-/// (`connector_answers`) came to over a window, the Skills list (its origin, whether only those
+/// (`connector_answers`) came to over a window, Traces' OpenTelemetry list over its window (`otel_traces`, never one
+/// service's), the Skills list (its origin, whether only those
 /// proposed), and the org's activity as Traces and Not answered list it (`light`, its window, page size and whether
 /// only what wasn't answered: never one person's, one entry, a team's or a later page), Traces' Overview over the
 /// window it opens on (the org's `contributors` and everyone's `agent_sessions`, a person's, a program's or both:
@@ -542,6 +543,8 @@ fn replayable(req: &Value) -> Option<Value> {
         "learn_recent" => only(&["recent"], &[]) && o.get("recent").is_some_and(Value::is_u64),
         // What reuse saved, what memory saved and what agents paid connectors to read: each its window alone.
         "reuse" | "savings" | "connector_answers" => only(&["days"], &[]),
+        // Traces' OpenTelemetry list, over its window alone: never one service's.
+        "otel_traces" => only(&["days"], &[]),
         "lessons" => {
             only(
                 &[
@@ -1538,12 +1541,13 @@ async fn make_ahead(state: &Arc<State>, scope: &Scope) -> Result<(usize, usize, 
         )) {
             continue;
         }
-        // Not the reads of the whole answer log: primed once, they are worked out again as they are read.
+        // Not the reads of the whole answer log, nor Traces' OpenTelemetry list (which scans every span of its
+        // window): primed once, they are kept however old and worked out again as they are read.
         let reads: Vec<Value> = r
             .reads
             .iter()
             .filter_map(replayable)
-            .filter(|q| !whole_log(q))
+            .filter(|q| !whole_log(q) && q["op"] != "otel_traces")
             .take(crate::recent_readers::MAX_READS)
             .collect();
         readers += 1;

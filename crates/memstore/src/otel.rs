@@ -1353,15 +1353,31 @@ const MAX_TRACES: usize = 200;
 /// Most spans one trace's answer holds.
 const MAX_TRACE_SPANS: usize = 10_000;
 
-/// `/browse {op: "otel_traces", days?, service?}`: the traces `who` may read that started in the last `days` (1 to
-/// 30, 1 by default), newest first, each with its service, root span, start, duration, span count and errors. A
-/// span is read where its episode is ([`memstore_core::otel_spans`]); a trace no span of which they may read is
 /// The most characters of a root span's name a trace's listing shows.
 const MAX_ROOT_NAME: usize = 200;
 /// The most bytes of spans one `otel_trace` answers with (it says `truncated` past them).
 const MAX_TRACE_BYTES: usize = 32 * 1024 * 1024;
 
+/// Each reader's list of traces (`otel_traces` with no `service`, as Studio's Traces asks it), by memory state and
+/// window: at most [`MAX_TRACES`] small rows each.
+static TRACES: std::sync::LazyLock<crate::kept_answers::Kept<Value>> =
+    std::sync::LazyLock::new(|| {
+        crate::kept_answers::Kept::summary(100)
+            .however_old()
+            .sized("otel traces", crate::kept_answers::value_bytes)
+    });
+
+/// `/browse {op: "otel_traces", days?, service?}`: the traces `who` may read that started in the last `days` (1 to
+/// 30, 1 by default), newest first, each with its service, root span, start, duration, span count and errors. A
+/// span is read where its episode is ([`memstore_core::otel_spans`]); a trace no span of which they may read is
 /// left out as if never sent.
+///
+/// Read at main's state as it was last built ([`crate::Store::lagging_visibility`]: never holding what was taken
+/// away), and, unnarrowed by a service, kept for the reader exactly and the window at that state
+/// ([`crate::kept_answers`]): Studio's Traces asks it on every visit, and working it out scans every span of the
+/// window. A kept answer is never served past a loss (an erased episode takes its spans with it, and counts one);
+/// spans only added since (a new trace, a late span) show once the answer is worked out again, in the background
+/// after main moved on or its window grew old.
 pub async fn traces(
     store: &crate::Store,
     scope: &crate::Scope,
@@ -1381,13 +1397,41 @@ pub async fn traces(
         v => Some(
             v.as_str()
                 .filter(|s| !s.is_empty() && s.len() <= 256)
-                .ok_or_else(|| bad("service is a service's name"))?,
+                .ok_or_else(|| bad("service is a service's name"))?
+                .to_string(),
         ),
     };
+    let mark = crate::kept_answers::Mark::read(store, scope).await?;
+    let vis = store.lagging_visibility(scope, crate::MAIN).await?;
+    crate::phases::mark("otel traces state");
+    if service.is_some() {
+        return list_traces(store, scope, who, &vis, days, service.as_deref()).await;
+    }
+    let at = crate::kept_answers::At::of(mark, &vis).windowed();
+    let key = format!("{}\n{days}", crate::kept_answers::reader_key(who));
+    let (store2, scope2, who2) = (store.clone(), scope.clone(), who.clone());
+    let answer = TRACES
+        .get(&scope.namespace(), &key, at, true, || async move {
+            list_traces(&store2, &scope2, &who2, &vis, days, None).await
+        })
+        .await?;
+    Ok((*answer).clone())
+}
+
+/// [`traces`] worked out at state `vis`.
+async fn list_traces(
+    store: &crate::Store,
+    scope: &crate::Scope,
+    who: &crate::Principal,
+    vis: &crate::Vis,
+    days: u64,
+    service: Option<&str>,
+) -> Result<Value> {
     let since = crate::now_micros() - days as i64 * 86_400_000_000;
-    let vis = store.visibility(scope, crate::MAIN).await?;
+    let heads = store.otel_span_heads(scope, since).await?;
+    crate::phases::mark("otel span heads read");
     let mut by_trace: BTreeMap<String, Vec<crate::otel_spans::SpanRow>> = BTreeMap::new();
-    for s in store.otel_span_heads(scope, since).await? {
+    for s in heads {
         if service.is_none_or(|v| s.service == v) && vis.can_see_episode(&s.episode, who) {
             by_trace.entry(s.trace_id.clone()).or_default().push(s);
         }

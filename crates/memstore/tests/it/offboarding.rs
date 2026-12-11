@@ -2374,13 +2374,14 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
         assert!(!in_files(t).is_empty(), "{t} never stored");
     }
     // A span (`memstore::otel_spans`) goes with the episode it is read through, its whole body with it.
+    // Each its own trace, named by its tag, so a listing of traces shows whose it is.
     let span = |id: &str, episode: &String| {
         memstore::otel_spans::SpanRow {
-        trace_id: "ab".repeat(16),
+        trace_id: format!("{:0<32}", id.bytes().map(|b| format!("{b:02x}")).collect::<String>())[..32].to_string(),
         span_id: id.to_string(),
         episode: episode.to_string(),
         service: "shop-bot".into(),
-        name: "chat mock".into(),
+        name: format!("chat {id}"),
         kind: 3,
         started_at: memstore::now_micros(),
         duration_ns: 20_000_000,
@@ -2403,6 +2404,11 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
     for t in ["xqspancarols", "xqspanbobkeeps"] {
         assert!(!in_files(t).is_empty(), "{t} never stored");
     }
+    // Traces' list of them as alice reads it, kept for her: Carol's among them.
+    let otel = json!({"op": "otel_traces", "days": 30});
+    let (status, text) = post(&format!("{s}/browse?org=acme"), &alice, &otel).await;
+    assert_eq!(status, 200, "{text}");
+    assert!(text.contains("chat xqspancarols"), "{text}");
     // The server's pass that writes the fact of each note without one (`note_facts::backfill`, every second here)
     // has gone over acme since she forgot: the notes whose fact she forgot are among those it finds without one, and
     // their facts, what she forgot, are not written again (the facts she is forgotten with below count none).
@@ -2488,6 +2494,14 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
         !text.contains("xqcarolasked") && !text.to_lowercase().contains("carol@acme.com"),
         "her sessions on the advice page right after the forget: {text}"
     );
+    // Nor is the list of traces kept for alice: Carol's trace went with her, Bob's stays.
+    let (status, text) = post(&format!("{s}/browse?org=acme"), &alice, &otel).await;
+    assert_eq!(status, 200, "{text}");
+    assert!(
+        !text.contains("xqspancarols"),
+        "her trace listed right after the forget: {text}"
+    );
+    assert!(text.contains("chat xqspanbobkeeps"), "{text}");
     // What was kept of them for bob is never answered again: none of hers is listed now.
     let (status, text) = post(&format!("{s}/browse?org=acme"), &bob, &ls).await;
     assert!(status == 200 || status == 404, "{text}");
