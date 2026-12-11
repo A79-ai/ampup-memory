@@ -367,6 +367,10 @@ pub enum OrgCmd {
         /// false)
         #[arg(long)]
         classic_ranking: Option<bool>,
+        /// Rank fact search by the graph too, as Graphiti does: keyword, meaning and the facts one link from what the
+        /// query names, merged by rank (default: the server's AMPUP_MEMORY_RANK_GRAPH, off)
+        #[arg(long)]
+        graph_ranking: Option<bool>,
         /// Mark what the schema says has gone stale on read: values past their predicate's freshness_days, and
         /// plans whose date has passed while still pending (default: the server's AMPUP_MEMORY_FRESHNESS, off)
         #[arg(long)]
@@ -1334,6 +1338,7 @@ pub async fn run(cmd: &PeopleCmd, store: Option<&Store>) -> Result<()> {
             train_log,
             advice_traces,
             classic_ranking,
+            graph_ranking,
             freshness,
             conflicts,
             advice_curation,
@@ -1401,6 +1406,7 @@ pub async fn run(cmd: &PeopleCmd, store: Option<&Store>) -> Result<()> {
                 train_log: *train_log,
                 advice_traces: *advice_traces,
                 classic_ranking: *classic_ranking,
+                graph_ranking: *graph_ranking,
                 freshness: *freshness,
                 conflicts: *conflicts,
                 advice_curation: *advice_curation,

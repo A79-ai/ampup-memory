@@ -14,6 +14,7 @@ mod bm25f;
 mod cache;
 pub mod embed;
 pub mod embed_cache;
+pub mod graph;
 pub mod manage;
 #[cfg(feature = "ort-dynamic")]
 pub mod ort_lib;
@@ -96,6 +97,12 @@ pub struct Rank {
     /// asked for; no keyword rescoring of vector-only candidates, no time window, no near-duplicate folding and
     /// no groups. Passages ignore it.
     pub classic: bool,
+    /// Rank facts by the graph too, as Graphiti does (`Settings::graph_ranking`, see [`graph`]): the keyword and
+    /// meaning lists fused by reciprocal rank with k = `GRAPH_K` (1) instead of blended, then merged by rank with a
+    /// third list, the facts one link from the entity the query names (else from the entities behind its best
+    /// hits); when the query names one, its facts come first, then those one link from it, then the rest. `classic`
+    /// wins over it. Passages ignore it.
+    pub graph: bool,
     /// Once a fact search holds this many hits, it ranks a deeper pool for the rest of its `k` only before this
     /// instant. A judged search asks for more hits than it shows, so the recall judge can move some up, and the
     /// judge skips a search that took longer than this. None: deeper pools until `k`, however long it takes.
@@ -110,6 +117,7 @@ impl Rank {
             diverse: false,
             group: 0,
             classic: false,
+            graph: false,
             widen_until: None,
         }
     }
@@ -120,6 +128,7 @@ impl Rank {
             diverse: false,
             group: 0,
             classic: false,
+            graph: false,
             widen_until: None,
         }
     }
@@ -4797,7 +4806,8 @@ pub struct Hit {
 #[derive(Debug, Clone, Default)]
 pub struct Parts {
     /// How the two sides were fused: `blend` (`ALPHA` of min-max normalized meaning, the rest of normalized keyword)
-    /// or `rrf` (reciprocal-rank fusion, with fewer than 3 hits on a side or the classic ranking). Empty: not scored.
+    /// or `rrf` (reciprocal-rank fusion, with fewer than 3 hits on a side, the classic ranking, or the graph ranking
+    /// with its own k). Empty: not scored.
     pub fusion: &'static str,
     /// The keyword side's part of the score.
     pub keyword: f32,
@@ -4812,6 +4822,15 @@ pub struct Parts {
     pub time: f32,
     /// Ranked ahead of every fact outside the time the query names (`TIME_MODE` 1).
     pub time_first: bool,
+    /// With [`Rank::graph`], its part from the walk's list (see [`graph`]): `1 / (k + its rank there)`, scaled by
+    /// its origin; 0 when the walk didn't find it.
+    pub walk: f32,
+    /// With [`Rank::graph`] and a query that names an entity: 0 for that entity's facts, 1 for those of what is one
+    /// link from it. None for the rest, and when the query names none.
+    pub graph_distance: Option<u8>,
+    /// What the distance rerank added to its score to keep the groups apart when scopes' hits are merged by score
+    /// (see [`graph`]): `score - lift` is its merged score.
+    pub lift: f32,
 }
 
 /// A fact the search found and the caller may read that isn't among the hits, and why ([`search_why`]). A fact the
@@ -4927,7 +4946,8 @@ pub fn fact_terms(query: &str) -> Vec<String> {
         .collect()
 }
 
-/// The pull requests a query names by URL or `owner/repo#N`, spelled as their facts' subjects are: the GitHub
+/// The pull requests a query names by URL or `owner/repo#N`, and the issues it names by URL, spelled as their facts'
+/// subjects are (`issue:owner/repo#N`, and `issue:owner_repo_N` as extraction may spell one): the GitHub
 /// ingester's `pr:A79-ai/agentapp#14348` (`sources/github_prs.rs`), and extraction's from a chat that links one,
 /// `pr:a79_ai_agentapp_14348`.
 pub fn named_entities(query: &str) -> Vec<String> {
@@ -4936,23 +4956,26 @@ pub fn named_entities(query: &str) -> Vec<String> {
         let w = w.trim_matches(|c: char| "<>()[]{}\"'`,.;:!?".contains(c));
         let w = w.split_once("://").map_or(w, |(_, rest)| rest);
         let w = w.strip_prefix("www.").unwrap_or(w);
-        let (repo, n) = match w.split(['/', '?', '#']).collect::<Vec<_>>().as_slice() {
-            ["github.com", owner, repo, "pull", n, ..] => (format!("{owner}/{repo}"), *n),
+        let (kind, repo, n) = match w.split(['/', '?', '#']).collect::<Vec<_>>().as_slice() {
+            ["github.com", owner, repo, "pull", n, ..] => ("pr", format!("{owner}/{repo}"), *n),
+            ["github.com", owner, repo, "issues", n, ..] => {
+                ("issue", format!("{owner}/{repo}"), *n)
+            }
             _ => match w.split_once('#') {
                 // A GitHub owner has no dot, a repo may (`vercel/next.js#1`): `example.com/a#1` names no repo.
                 Some((repo, n))
                     if repo.split('/').filter(|p| !p.is_empty()).count() == 2
                         && !repo.split('/').next().unwrap_or_default().contains('.') =>
                 {
-                    (repo.to_string(), n)
+                    ("pr", repo.to_string(), n)
                 }
                 _ => continue,
             },
         };
         if !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) {
-            out.push(format!("pr:{repo}#{n}"));
+            out.push(format!("{kind}:{repo}#{n}"));
             out.push(format!(
-                "pr:{}_{n}",
+                "{kind}:{}_{n}",
                 repo.to_lowercase().replace(['-', '/', '.'], "_")
             ));
         }
@@ -5195,6 +5218,7 @@ pub async fn search(
         diverse: false,
         group: 0,
         classic: false,
+        graph: false,
         widen_until: None,
     };
     session.search(store, who, query, k, valid_at, rank).await
@@ -5413,6 +5437,13 @@ async fn search_why_named(
     rank: Rank,
     explain: bool,
 ) -> Result<(Vec<Hit>, Vec<Miss>)> {
+    // The graph ranking finds what the query names itself, as its center (see `graph`).
+    if rank.graph && !rank.classic {
+        return graph::search_why_graph(
+            store, scope, vis, pin, who, query, k, valid_at, filter, rank, explain,
+        )
+        .await;
+    }
     let (ranked, missed) = search_why_once(
         store, scope, vis, pin, who, query, k, valid_at, filter, rank, explain,
     )
@@ -6500,7 +6531,10 @@ async fn ranked(
     // a fact lacks counts 0); with fewer than 3 hits in a list its scores say little, and reciprocal-rank
     // fusion (k = 60) ranks instead.
     let alpha = knob("ALPHA", 0.4);
-    if n_kw >= 3 && n_sem >= 3 && !rank.classic && knob("RRF", 0.0) == 0.0 {
+    // The graph ranking fuses by reciprocal rank always, with Graphiti's k (`graph::k`), so that a third list, the
+    // walk's, can be merged the same way (see `graph`).
+    let by_graph = rank.graph && !rank.classic;
+    if n_kw >= 3 && n_sem >= 3 && !rank.classic && !by_graph && knob("RRF", 0.0) == 0.0 {
         let span = |v: &mut dyn Iterator<Item = f32>| {
             v.fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), x| {
                 (lo.min(x), hi.max(x))
@@ -6522,16 +6556,20 @@ async fn ranked(
             h.parts.meaning = alpha * s;
         }
     } else {
+        let rrf_k = match by_graph {
+            true => graph::k(),
+            false => RRF_K,
+        };
         out.sort_by(|a, b| kw(b).total_cmp(&kw(a)).then(tiebreak(a, b)));
         for (r, h) in out.iter_mut().filter(|h| h.bm25 > 0.0).enumerate() {
-            h.score += 1.0 / (RRF_K + r as f32);
-            h.parts.keyword = 1.0 / (RRF_K + r as f32);
+            h.score += 1.0 / (rrf_k + r as f32);
+            h.parts.keyword = 1.0 / (rrf_k + r as f32);
         }
         let sem = |h: &Hit| sim(h).unwrap_or(f32::NEG_INFINITY);
         out.sort_by(|a, b| sem(b).total_cmp(&sem(a)).then(tiebreak(a, b)));
         for (r, h) in out.iter_mut().filter(|h| h.distance.is_some()).enumerate() {
-            h.score += 1.0 / (RRF_K + r as f32);
-            h.parts.meaning = 1.0 / (RRF_K + r as f32);
+            h.score += 1.0 / (rrf_k + r as f32);
+            h.parts.meaning = 1.0 / (rrf_k + r as f32);
         }
         for h in out.iter_mut() {
             h.parts.fusion = "rrf";

@@ -544,6 +544,7 @@ impl Query {
             diverse: self.diverse,
             group: 0,
             classic: false,
+            graph: false,
             widen_until: None,
         }
     }

@@ -1618,6 +1618,40 @@ function useStoredTypes(sel: Selection): string[] {
   return types;
 }
 
+/** A search's hits as the page lists them: each hit, then the facts it brought (its entity's other facts from the
+ * same sources, which the memory groups under it), each fact once. */
+function flatHits(hits: Hit[], seen = new Set<string>()): Fact[] {
+  const out: Fact[] = [];
+  for (const h of hits)
+    for (const x of [h, ...(h.facts ?? [])])
+      if (!seen.has(x.fact_id)) {
+        seen.add(x.fact_id);
+        out.push(x);
+      }
+  return out;
+}
+
+/** The groups of a search the memory ranked by the graph: the facts of what it names, of what is linked to that, and
+ * the rest. None when no hit says how far it is from what the search names (that ranking is off, or the search
+ * names nothing). */
+const GRAPH_GROUPS: [number | undefined, string][] = [
+  [0, "What you named"],
+  [1, "Linked to it"],
+  [undefined, "Similar"],
+];
+function graphGroups(hits: Hit[]): [string, Fact[]][] | null {
+  if (!hits.some((h) => h.graph)) return null;
+  const seen = new Set<string>();
+  return GRAPH_GROUPS.map(([d, title]): [string, Fact[]] => [
+    title,
+    // Its score before the groups were set apart, so its bar compares it with the rest of its group.
+    flatHits(
+      hits.filter((h) => h.graph?.distance === d),
+      seen,
+    ).map((f) => (f.graph?.score != null ? { ...f, score: f.graph.score } : f)),
+  ]).filter(([, facts]) => facts.length > 0);
+}
+
 /** The query's words a fact would hold if it matched them: three letters or more, in lower case. */
 const wordsOf = (q: string) =>
   [...new Set(q.toLowerCase().match(/[\p{L}\p{N}]{3,}/gu) ?? [])];
@@ -1674,9 +1708,9 @@ function SearchPane({
         ? personSearch(query, facets, sel)
         : on
           ? facetSearch(query, facets, sel, offSchema(facets.type))
-          : search<{ facts: Fact[] }>(query, sel),
+          : search<{ facts: Hit[] }>(query, sel),
     [query, sel, JSON.stringify(facets), offSchema(facets.type)],
-    on ? undefined : () => keptSearch<{ facts: Fact[] }>(query, sel),
+    on ? undefined : () => keptSearch<{ facts: Hit[] }>(query, sel),
   );
   const set = (p: Partial<Facets>) => setFacets({ ...facets, ...p });
   return (
@@ -1791,15 +1825,25 @@ function SearchPane({
         )}
       </div>
       <Loading s={s} retry={retry}>
-        {(r) =>
-          r.facts.length ? (
-            <Facts
-              facts={r.facts}
-              onFocus={onFocus}
-              showEntity
-              entityTypes={entityTypes}
-              weak={r.facts.every((f) => f.weak)}
-            />
+        {(r) => {
+          const groups = graphGroups(r.facts);
+          return r.facts.length ? (
+            groups ? (
+              groups.map(([title, facts]) => (
+                <div key={title} className="search-group">
+                  <h2 className="eyebrow">{title}</h2>
+                  <Facts facts={facts} onFocus={onFocus} showEntity entityTypes={entityTypes} />
+                </div>
+              ))
+            ) : (
+              <Facts
+                facts={flatHits(r.facts)}
+                onFocus={onFocus}
+                showEntity
+                entityTypes={entityTypes}
+                weak={r.facts.every((f) => f.weak)}
+              />
+            )
           ) : (
             <EmptyState icon="search" title="No matching facts">
               {facets.person
@@ -1810,8 +1854,8 @@ function SearchPane({
                     on ? ", or clear the filters" : ""
                   }.`}
             </EmptyState>
-          )
-        }
+          );
+        }}
       </Loading>
     </section>
   );
