@@ -2116,6 +2116,11 @@ async fn search_once(
     };
     let mut fetch = k * search::FETCH_MULTIPLE;
     let ds = index.passages.as_ref().filter(|_| !nothing);
+    // Keys first in every round: a reader sees few of a shared memory's ranked texts (a median of 22% of a first
+    // round's 800 on a staging memory, as few as 3%), and reading every one whole took 0.6-6.5 s of a search where
+    // the texts in memory took 0.1 s. `AMPUP_MEMORY_INDEX_PASSAGE_KEYS_FIRST=0` reads a first round's texts whole
+    // again (unless the filter is applied after ranking).
+    let keys_first = after_ranking || search::index_knob("PASSAGE_KEYS_FIRST", 1) != 0;
     // The first round's lists and their rows (into the row cache, where the round takes them from), each read as
     // soon as it can be: the keyword one while the query is embedded, the vector one when the embedding is in.
     // On a production deployment the embedding took 0.3-1 s of a search.
@@ -2167,7 +2172,7 @@ async fn search_once(
         let ms = q_t.elapsed().as_millis();
         let wanted: Vec<u64> = ids.iter().map(|(id, _)| *id).collect();
         let rows_t = std::time::Instant::now();
-        let (rows, taken) = candidates(index_ref, ds, &wanted, &placed, after_ranking).await?;
+        let (rows, taken) = candidates(index_ref, ds, &wanted, &placed, keys_first).await?;
         anyhow::Ok(Some((ids, ms, rows, taken, rows_t.elapsed().as_millis())))
     };
     let embedded_at = std::sync::Mutex::new(None);
@@ -2286,7 +2291,7 @@ async fn search_once(
                 .collect();
             // Keys first where few rows are likely visible: a filter applied after ranking, or a round widened
             // because too few were.
-            let keys_first = after_ranking || !rounds.is_empty();
+            let keys_first = keys_first || !rounds.is_empty();
             let (rows, t) = candidates(&index, ds, &unread, &placed, keys_first).await?;
             known.extend(rows);
             taken.add(t);
@@ -2441,6 +2446,10 @@ struct Taken {
     keys: usize,
     texts: usize,
     occurrences: usize,
+    /// How long each read took, in ms (summed over the reads of a round: its first lists' run at once).
+    keys_ms: u128,
+    texts_ms: u128,
+    occurrences_ms: u128,
 }
 
 impl Taken {
@@ -2448,6 +2457,9 @@ impl Taken {
         self.keys += o.keys;
         self.texts += o.texts;
         self.occurrences += o.occurrences;
+        self.keys_ms += o.keys_ms;
+        self.texts_ms += o.texts_ms;
+        self.occurrences_ms += o.occurrences_ms;
     }
 }
 
@@ -2455,8 +2467,13 @@ impl std::fmt::Display for Taken {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "{} keys, {} texts, {} occurrences",
-            self.keys, self.texts, self.occurrences
+            "{} keys in {} ms, {} texts in {} ms, {} occurrences in {} ms",
+            self.keys,
+            self.keys_ms,
+            self.texts,
+            self.texts_ms,
+            self.occurrences,
+            self.occurrences_ms
         )
     }
 }
@@ -2475,13 +2492,14 @@ async fn candidates(
     keys_first: bool,
 ) -> Result<(HashMap<u64, Cand>, Taken)> {
     if !index.v2 {
+        let at = std::time::Instant::now();
         let (rows, n) = ROWS
             .get_counted(ds, ids, COLUMNS, |b| Ok(decode(b)))
             .await?;
         let taken = Taken {
-            keys: 0,
             texts: n,
-            occurrences: 0,
+            texts_ms: at.elapsed().as_millis(),
+            ..Default::default()
         };
         return Ok((
             ids.iter()
@@ -2494,8 +2512,7 @@ async fn candidates(
     // Texts in memory already are used as they are. With `keys_first`, of the rest the keys are read first, then
     // every place each occurs, and a text is read only when one of its places passes every check but the text's own
     // (`keep`): on a production deployment, a filter applied after ranking threw away 99% of the texts read for it.
-    // Without, the rest are read whole (one read fewer, and every text kept in memory for the next search): most
-    // rows of an unfiltered first round are visible.
+    // Without, the rest are read whole (one read fewer, and every text kept in memory for the next search).
     let in_memory = v2::texts_in_memory(ds, ids);
     let unread: Vec<u64> = ids
         .iter()
@@ -2516,13 +2533,17 @@ async fn candidates(
             .collect()
     };
     let (occs, taken) = if keys_first {
+        let at = std::time::Instant::now();
         let unread_keys = v2::keys_of_rows(ds, &unread).await?;
+        let keys_ms = at.elapsed().as_millis();
+        let at = std::time::Instant::now();
         let keys = by_id
             .values()
             .map(|t| t.0.clone())
             .chain(unread_keys.iter().cloned())
             .collect();
         let (occs, n_occs) = occurrences(distinct(keys)).await?;
+        let occurrences_ms = at.elapsed().as_millis();
         let passes = |key: &str| {
             occs.get(key)
                 .is_some_and(|v| v.iter().any(|o| keep(&o.file, &o.passage)))
@@ -2533,23 +2554,32 @@ async fn candidates(
             .filter(|(_, k)| passes(k))
             .map(|(id, _)| *id)
             .collect();
+        let at = std::time::Instant::now();
         let (texts, n_texts) = v2::text_rows_counted(ds, &read).await?;
         by_id.extend(read.into_iter().zip(texts));
         let taken = Taken {
             keys: unread.len(),
             texts: n_texts,
             occurrences: n_occs,
+            keys_ms,
+            texts_ms: at.elapsed().as_millis(),
+            occurrences_ms,
         };
         (occs, taken)
     } else {
+        let at = std::time::Instant::now();
         let (texts, n_texts) = v2::text_rows_counted(ds, &unread).await?;
         by_id.extend(unread.into_iter().zip(texts));
+        let texts_ms = at.elapsed().as_millis();
+        let at = std::time::Instant::now();
         let (occs, n_occs) =
             occurrences(distinct(by_id.values().map(|t| t.0.clone()).collect())).await?;
         let taken = Taken {
-            keys: 0,
             texts: n_texts,
             occurrences: n_occs,
+            texts_ms,
+            occurrences_ms: at.elapsed().as_millis(),
+            ..Default::default()
         };
         (occs, taken)
     };
