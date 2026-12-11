@@ -2167,3 +2167,187 @@ async fn a_sources_read_by_name_made_again_after_a_delete_holds_none_of_it_and_i
         "the readers' file names it: {written}"
     );
 }
+
+/// Alice (acme's admin) and Bob (a member) ask what each source taught. Alice asks first, so the sources' index of
+/// acme's facts is made while it holds a thread only she reads: Bob is answered of it what he is of a source nobody
+/// wrote, zeros, and nothing of what it says. The connector then deletes another thread both read: the delete drops
+/// the index whole, the next answers count none of the thread and name nothing it said, and once a purge erases its
+/// rows the index holds none of them.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_sources_index_answers_a_reader_nothing_of_others_and_drops_what_a_delete_took() {
+    if !crate::own_process(
+        "org_retract::the_sources_index_answers_a_reader_nothing_of_others_and_drops_what_a_delete_took",
+    ) {
+        return;
+    }
+    let issuer = start_idp().await;
+    let dir = tempfile::tempdir().unwrap();
+    let catalog = platform::local(&format!("file://{}", dir.path().display()))
+        .await
+        .unwrap();
+    let store =
+        Store::new(catalog.clone()).with_index_base(dir.path().join("index").display().to_string());
+    store.ensure_scope(&Scope::Org).await.unwrap();
+    let keys = json!([{"id": "platform", "sha256": auth::hex(&sha2::Sha256::digest(ADMIN_KEY.as_bytes())),
+                       "user": "svc:platform", "admin": true}]);
+    let auth = TokenAuth::new(Some(&keys.to_string()), None)
+        .unwrap()
+        .allow_local_issuers()
+        .with_oidc(
+            OidcConfig::discover(&issuer, vec![CLIENT_ID.into()])
+                .await
+                .unwrap(),
+        );
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(serve_with(
+        port,
+        Scope::Org,
+        vec![],
+        Options {
+            listener: Some(listener),
+            catalog: Some(catalog.clone()),
+            index_base: Some(store.index_base().to_string()),
+            token_auth: Some(auth),
+            directory_only: true,
+            ..Default::default()
+        },
+    ));
+    let s = format!("http://127.0.0.1:{port}");
+    let up = Instant::now();
+    while reqwest::get(&s).await.is_err() {
+        assert!(
+            up.elapsed() < Duration::from_secs(30),
+            "server never came up"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    for change in [
+        json!({"op": "create_org", "org": "acme", "admin": "alice@acme.com"}),
+        json!({"op": "invite", "org": "acme", "members": [{"user": "bob@acme.com"}]}),
+    ] {
+        let (status, body) = post(&format!("{s}/admin"), ADMIN_KEY, &[], &change).await;
+        assert_eq!(status, 200, "{change}: {body}");
+    }
+    let feed = format!("msk_{}feed", uuid::Uuid::new_v4().simple());
+    let change =
+        json!({"op": "create_key", "org": "acme", "name": "feed", "role": "ingest", "key": feed});
+    let (status, body) = post(&format!("{s}/admin"), ADMIN_KEY, &[], &change).await;
+    assert_eq!(status, 200, "{change}: {body}");
+    let [alice, bob] = ["alice@acme.com", "bob@acme.com"].map(|u| id_token(&issuer, u));
+    let in_acme = [("x-memstore-org", "acme")];
+    let acme = Scope::org("acme").unwrap();
+    let ns = acme.namespace();
+    // Three threads, two facts each: one everyone reads and keeps, one everyone reads and is deleted, one Alice's.
+    let (kept, gone, hers) = ("doc:xqkept/1", "email:xqgone/1", "chat:xqhers/1");
+    for (source, acl, entity) in [
+        (kept, "group:acme.all", "xqkeptabout"),
+        (gone, "group:acme.all", "xqgoneabout"),
+        (hers, "user:alice@acme.com", "xqhersabout"),
+    ] {
+        let e = Episode::new(source, format!("the {source} body").as_bytes(), &[acl]);
+        let facts: Vec<Fact> = ["said", "asked"]
+            .iter()
+            .map(|p| Fact::new(entity, p, &format!("{source} {p}")).from_episodes(&[&e]))
+            .collect();
+        store.commit(&acme, "feed", &[e], &facts).await.unwrap();
+    }
+    let ask = json!({"op": "sources", "prefixes": ["doc:", "email:xqgone", "chat:xqhers", "chat:xqnobody"], "top": 3});
+    // Each source's answer by its prefix, without the prefix and the kind it names: what it taught.
+    let of = |a: &Value, prefix: &str| -> Value {
+        let mut t = a["sources"]
+            .as_array()
+            .and_then(|all| all.iter().find(|t| t["source"] == prefix))
+            .cloned()
+            .unwrap_or_else(|| panic!("no {prefix} in {a}"));
+        let t2 = t.as_object_mut().unwrap();
+        t2.remove("source");
+        t2.remove("type");
+        t
+    };
+    let facts = |a: &Value, prefix: &str| of(a, prefix)["facts"].as_u64();
+    let t = Instant::now();
+    let answer = loop {
+        let (status, a) = post(&format!("{s}/browse"), &alice, &in_acme, &ask).await;
+        assert_eq!(status, 200, "alice's sources: {a}");
+        if ["doc:", "email:xqgone", "chat:xqhers"]
+            .iter()
+            .all(|p| facts(&a, p) == Some(2))
+        {
+            break a;
+        }
+        assert!(
+            t.elapsed() < Duration::from_secs(60),
+            "alice's sources never counted the three threads: {a}"
+        );
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    };
+    assert!(answer.to_string().contains("xqhersabout"), "{answer}");
+    let made = memstore::learned_from::index::held(&ns).expect("alice's ask made the index");
+    assert!(made.rows >= 6, "{made:?}");
+
+    // Bob, answered from the index Alice's ask made: her thread is a source nobody wrote, and nothing it said.
+    let (status, a) = post(&format!("{s}/browse"), &bob, &in_acme, &ask).await;
+    assert_eq!(status, 200, "bob's sources: {a}");
+    assert_eq!(of(&a, "chat:xqhers"), of(&a, "chat:xqnobody"), "{a}");
+    assert_eq!(of(&a, "chat:xqhers")["episodes"], 0, "{a}");
+    assert!(
+        !a.to_string().contains("xqhersabout"),
+        "bob read alice's: {a}"
+    );
+    assert_eq!(
+        (facts(&a, "doc:"), facts(&a, "email:xqgone")),
+        (Some(2), Some(2)),
+        "{a}"
+    );
+
+    // The connector deletes the thread both read: the loss drops the index, and what answers next was made after it.
+    let (status, v) = post(
+        &format!("{s}/retract"),
+        &feed,
+        &[],
+        &json!({"source": gone}),
+    )
+    .await;
+    assert_eq!((status, &v["retracted"]), (200, &json!(1)), "{v}");
+    let lost = memstore::losses(&ns);
+    assert!(
+        memstore::learned_from::index::held(&ns).is_none_or(|h| h.made_at_losses >= lost),
+        "the index outlived the delete"
+    );
+    for (who, bearer) in [("alice", &alice), ("bob", &bob)] {
+        let (status, a) = post(&format!("{s}/browse"), bearer, &in_acme, &ask).await;
+        assert_eq!(status, 200, "{who}'s sources: {a}");
+        assert_eq!(
+            of(&a, "email:xqgone"),
+            of(&a, "chat:xqnobody"),
+            "{who}: {a}"
+        );
+        assert!(
+            !a.to_string().contains("xqgoneabout"),
+            "{who} read the deleted thread: {a}"
+        );
+        assert_eq!(facts(&a, "doc:"), Some(2), "{who}: {a}");
+    }
+    let after = memstore::learned_from::index::held(&ns).expect("the asks made the index again");
+    assert!(after.made_at_losses >= lost, "{after:?}");
+    assert!(after.placed_runs < made.placed_runs, "{made:?} {after:?}");
+
+    // The purge erases the deleted thread's rows: the index made after holds none of them.
+    store.purge_retracted_in(&ns).await.unwrap();
+    let t = Instant::now();
+    loop {
+        let (status, a) = post(&format!("{s}/browse"), &alice, &in_acme, &ask).await;
+        assert_eq!(status, 200, "alice's sources: {a}");
+        assert!(!a.to_string().contains("xqgoneabout"), "{a}");
+        let now = memstore::learned_from::index::held(&ns).unwrap();
+        if now.rows + 2 <= made.rows {
+            break;
+        }
+        assert!(
+            t.elapsed() < Duration::from_secs(60),
+            "the index still holds the erased rows: {made:?} {now:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+}
