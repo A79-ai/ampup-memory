@@ -1919,6 +1919,14 @@ pub struct Added {
     rewritten: HashSet<String>,
 }
 
+/// The episodes the new commits retire as a newer version's ([`Vis::retirements`]), each with those commits, and
+/// the earlier committed retirements of each.
+#[derive(Default)]
+struct Retirements {
+    marks: HashMap<String, Vec<String>>,
+    prior: HashMap<String, Vec<String>>,
+}
+
 /// Main's state a write is checked against ([`Store::held_state`]), with what was added since it was built and the
 /// tables that holds, when it is the last state rather than one built for the tables now.
 struct HeldState {
@@ -2742,6 +2750,12 @@ impl Vis {
         self.build
     }
 
+    /// When the full build this state was made from read its tables: itself, or the one the states it was made from
+    /// ([`Vis::extended`]) go back to. Two states with the same time were made with no full build between them.
+    pub fn full_build_at(&self) -> Instant {
+        self.full_at
+    }
+
     /// When the next episode this state holds ages out under the scope's retention policy (µs since the epoch): no
     /// table is written when it does, so anything worked out from this state holds only until then. None: nothing
     /// ages out.
@@ -3184,6 +3198,11 @@ impl Vis {
     /// one, and kept otherwise. The state made here holds the closure, unlike the last state a lagging read is
     /// served: only a read that may be served past endings takes that one ([`Vis::only_added_past`]), and every
     /// other refuses it ([`Vis::only_added`]).
+    ///
+    /// Nor is a newer version retiring its older ones ([`Store::supersede`], a connector sending a thread again): the
+    /// versions retired are taken out of this state as a build takes them out ([`Vis::retired`]). Any other
+    /// retraction (a delete, a release, a fact, an extractor), and a retirement that state can't be sure a build
+    /// would hold the same way, is built for. A lagging read is never served a state from before a retirement.
     fn extended(
         &self,
         ns: &str,
@@ -3199,12 +3218,16 @@ impl Vis {
             steps.push((name, last.elapsed().as_millis()));
             last = Instant::now();
         };
-        // Everything but the closures is looked at as `only_added` looks at it: the closures' place left empty in
-        // both, so neither a closure row written since nor one written before its commit refuses.
+        // Everything but the closures and the retractions is looked at as `only_added` looks at it: their places left
+        // empty in both, so neither a closure row written since nor one written before its commit refuses. The
+        // retractions the new commits hold are looked at apart ([`Vis::retirements`]): a newer version's retirement
+        // of its older ones is taken away here, and any other retraction is built for.
         let (mut from, mut to) = (built_from.clone(), now.clone());
         let none: Arc<Vec<RecordBatch>> = Arc::default();
-        (from[CLOSED], to[CLOSED]) = (none.clone(), none);
+        (from[CLOSED], to[CLOSED]) = (none.clone(), none.clone());
+        (from[RETRACTED], to[RETRACTED]) = (none.clone(), none);
         let added = self.only_added(ns, &from, &to)?;
+        let retired = self.retirements(&built_from[RETRACTED], &now[RETRACTED], &added.commits)?;
         // The closures change when a row was written since, or a new commit holds one written before it landed.
         let closed = !Arc::ptr_eq(&built_from[CLOSED], &now[CLOSED])
             || (!added.commits.is_empty()
@@ -3532,7 +3555,289 @@ impl Vis {
         };
         next.counted();
         step("rest");
+        if !retired.marks.is_empty() {
+            next = self.retired(next, ns, now, &new_batches, &added.commits, retired)?;
+            step("retired");
+        }
         Ok((next, steps))
+    }
+
+    /// The retraction rows of the commits `new` (this scope's commits to main since this state was built from
+    /// `was`), when each only retires an episode a newer version of its source replaced ([`Store::supersede`]): the
+    /// episodes retired, each with the commits that retired it and the earlier committed retirements of it. A
+    /// retraction table rewritten, a delete, a release, a fact retracted, an extractor withdrawn, or a row added since
+    /// to a commit this state holds is built for, as before ([`SIDE_WRITTEN`], [`SIDE_COMMITTED`]). Rows of commits not
+    /// in the ledger yet take nothing away until their commit lands.
+    fn retirements(
+        &self,
+        was: &Arc<Vec<RecordBatch>>,
+        now: &Arc<Vec<RecordBatch>>,
+        new: &HashSet<String>,
+    ) -> std::result::Result<Retirements, &'static str> {
+        let (written, committed) = (SIDE_WRITTEN[RETRACTED - 2], SIDE_COMMITTED[RETRACTED - 2]);
+        let mut out = Retirements::default();
+        let grew = match Arc::ptr_eq(was, now) {
+            true => HashSet::new(),
+            false => added_batches(was, now)
+                .ok_or(written)?
+                .into_iter()
+                .map(batch_id)
+                .collect(),
+        };
+        if new.is_empty() && grew.is_empty() {
+            return Ok(out);
+        }
+        let mut prior: Vec<(String, String)> = vec![];
+        for b in now.iter() {
+            let in_new_file = grew.contains(&batch_id(b));
+            let commit = string_column(b, "commit_id");
+            let col = |c: &str| text(b, c);
+            let flag = |c: &str| b.column_by_name(c).map(|a| a.as_boolean().clone());
+            let (episode, source, fact, prefix) = (
+                col("episode_id"),
+                col("source"),
+                col("fact_id"),
+                col("actor_prefix"),
+            );
+            let (superseded, released) = (flag("superseded"), flag("released"));
+            let set = |t: &Option<Text>, i: usize| t.as_ref().is_some_and(|t| !t.is_null(i));
+            let on = |f: &Option<arrow_array::BooleanArray>, i: usize| {
+                f.as_ref().is_some_and(|f| !f.is_null(i) && f.value(i))
+            };
+            for i in 0..b.num_rows() {
+                let c = commit.value(i);
+                let is_new = new.contains(c);
+                if !is_new {
+                    if in_new_file && self.committed.contains(c) {
+                        return Err(committed);
+                    }
+                    // A retirement this state holds, of an episode one of the new commits may retire again.
+                    if self.committed.contains(c)
+                        && set(&episode, i)
+                        && !set(&source, i)
+                        && (on(&superseded, i) || on(&released, i))
+                    {
+                        let e = episode.as_ref().expect("episode_id").value(i);
+                        prior.push((e.to_string(), c.to_string()));
+                    }
+                    continue;
+                }
+                // Only a row naming one episode and nothing else, marked superseded and not released.
+                if !set(&episode, i)
+                    || set(&source, i)
+                    || set(&fact, i)
+                    || set(&prefix, i)
+                    || !on(&superseded, i)
+                    || on(&released, i)
+                {
+                    return Err(committed);
+                }
+                let e = episode.as_ref().expect("episode_id").value(i);
+                out.marks
+                    .entry(e.to_string())
+                    .or_default()
+                    .push(c.to_string());
+            }
+        }
+        for (e, c) in prior {
+            if out.marks.contains_key(&e) {
+                out.prior.entry(e).or_default().push(c);
+            }
+        }
+        Ok(out)
+    }
+
+    /// `next`, this state made up to the tables `now` with all but the retraction rows of the new commits `new`
+    /// applied ([`Vis::extended`]), with the episodes `retired` names retired as a build retires them
+    /// ([`retracted`]): out of the ACLs, the index and the kinds (so no reader sees them, nor a fact, quote, passage
+    /// or hit of theirs), in the retracted and superseded versions, each with the ACL it had and its source, and
+    /// with the ACLs of the versions of the sources that now have one replaced counted again. Only for an episode
+    /// current here whose rows are all of commits this state holds, older in the ledger than every new retirement,
+    /// and that is no record of a conflict or a restatement: anything else is built for, as is a retirement that
+    /// leaves one of its readers without a newer version (a loss, [`Vis::lost_since`]), so the state made holds
+    /// what a build holds and loses nothing a build wouldn't count.
+    fn retired(
+        &self,
+        mut next: Vis,
+        ns: &str,
+        now: &[Arc<Vec<RecordBatch>>; 8],
+        new_batches: &HashSet<usize>,
+        new: &HashSet<String>,
+        retired: Retirements,
+    ) -> std::result::Result<Vis, &'static str> {
+        let Retirements { marks, prior } = retired;
+        // Said in the build's slow-build line, as the reason it was built in full.
+        let refused = |why: &'static str| Err(why);
+        // Current here, and retired by these commits alone or, written again since an earlier retirement, current
+        // again: a build gives each its newest retirement, these.
+        for e in marks.keys() {
+            let held = self.acls.contains_key(e)
+                && !self.retracted.contains(e)
+                && !self.superseded.contains_key(e)
+                && !self.released.contains_key(e);
+            if !held || prior.contains_key(e) != self.revived.contains_key(e) {
+                return refused("a version retired that isn't current");
+            }
+        }
+        // Each retired episode's rows: none new, its source the last committed row's in table order (as a build
+        // takes it), and the commits that wrote it.
+        let mut source_of: HashMap<&str, &str> = HashMap::new();
+        let mut older: HashSet<&str> = prior.values().flatten().map(String::as_str).collect();
+        for b in now[1].iter() {
+            let in_new_file = new_batches.contains(&batch_id(b));
+            let (commit, id, source) = (
+                string_column(b, "commit_id"),
+                string_column(b, "episode_id"),
+                string_column(b, "source"),
+            );
+            for i in 0..b.num_rows() {
+                let e = id.value(i);
+                if !marks.contains_key(e) {
+                    continue;
+                }
+                let c = commit.value(i);
+                if in_new_file || new.contains(c) {
+                    return refused("a retired version written again");
+                }
+                // A row of a commit this state doesn't hold (another branch's, one not landed, one withdrawn) is
+                // one a build may read otherwise ([`retracted`] reads withdrawn commits too).
+                if !self.committed.contains(c) {
+                    return refused("a retired version with rows this state doesn't hold");
+                }
+                let s = source.value(i);
+                if s.starts_with(conflicts::SOURCE) {
+                    return refused("a record of a conflict retired");
+                }
+                source_of.insert(e, s);
+                older.insert(c);
+            }
+        }
+        if marks.keys().any(|e| !source_of.contains_key(e.as_str())) {
+            return refused("a version retired that isn't current");
+        }
+        // Every retirement later in the ledger than every commit of what it retires: so none of them is current
+        // again ([`Retracted::revived`]), and it, not an earlier release, says how each is held. Told from every
+        // ledger row of the commits, as a commit's time is its row's.
+        let retiring: HashSet<&str> = marks.values().flatten().map(String::as_str).collect();
+        let (mut latest_older, mut first_retiring) = (i64::MIN, i64::MAX);
+        let mut timed: HashSet<&str> = HashSet::new();
+        for b in now[0].iter() {
+            let (scope, commit) = (string_column(b, "scope"), string_column(b, "commit_id"));
+            let at = b
+                .column_by_name("recorded_at")
+                .expect("recorded_at")
+                .as_primitive::<TimestampMicrosecondType>();
+            for i in 0..b.num_rows() {
+                if scope.value(i) != ns {
+                    continue;
+                }
+                let c = commit.value(i);
+                let t = match at.is_null(i) {
+                    true => 0,
+                    false => at.value(i),
+                };
+                if let Some(&c) = retiring.get(c) {
+                    first_retiring = first_retiring.min(t);
+                    timed.insert(c);
+                }
+                if older.contains(c) {
+                    latest_older = latest_older.max(t);
+                }
+            }
+        }
+        if timed.len() != retiring.len() || latest_older >= first_retiring {
+            return refused("a retirement not past what it retires");
+        }
+        // The retired episodes' ordinals, before the index forgets them.
+        let ordinals: Vec<u32> = marks.keys().filter_map(|e| next.index.ordinal(e)).collect();
+        let gone: Vec<&String> = marks.keys().collect();
+        next.acls = next.acls.without(gone.iter().copied());
+        next.index = shared::shared(next.index.without(gone.iter().copied()));
+        next.kinds = next.kinds.without(gone.iter().copied());
+        next.kind_ordinals = match next.kind_ordinals.get() {
+            None => Arc::default(),
+            Some(by_kind) => {
+                let mut by_kind = by_kind.clone();
+                for b in by_kind.values_mut() {
+                    for o in &ordinals {
+                        b.remove(*o);
+                    }
+                }
+                by_kind.retain(|_, b| !b.is_empty());
+                Arc::new(std::sync::OnceLock::from(by_kind))
+            }
+        };
+        if gone.iter().any(|e| next.merges.contains(*e)) {
+            shared::edit(&mut next.merges, |m| {
+                for e in &gone {
+                    m.remove(*e);
+                }
+            });
+        }
+        if gone.iter().any(|e| next.revived.contains_key(*e)) {
+            shared::edit(&mut next.revived, |r| {
+                for e in &gone {
+                    r.remove(*e);
+                }
+            });
+        }
+        shared::edit(&mut next.retracted, |r| r.extend(marks.keys().cloned()));
+        shared::edit(&mut next.superseded, |s| {
+            for e in &gone {
+                s.insert((*e).clone(), source_of[e.as_str()].to_string());
+            }
+        });
+        shared::edit(&mut next.replaced_acls, |r| {
+            for e in &gone {
+                r.insert((*e).clone(), self.acls[e.as_str()].clone());
+            }
+        });
+        // The ACLs readers see now of each source with a replaced version, counted as a build counts them: one per
+        // current version, under the first such source a row of it names, in table order.
+        let source_acls = {
+            let replaced: HashSet<&str> = next.superseded.values().map(String::as_str).collect();
+            let mut counted: HashSet<&str> = HashSet::new();
+            let mut out: HashMap<String, Vec<Vec<String>>> = HashMap::new();
+            for b in now[1].iter() {
+                let (commit, id, source) = (
+                    string_column(b, "commit_id"),
+                    string_column(b, "episode_id"),
+                    string_column(b, "source"),
+                );
+                for i in 0..b.num_rows() {
+                    let (e, s) = (id.value(i), source.value(i));
+                    if !replaced.contains(s) || counted.contains(e) {
+                        continue;
+                    }
+                    let Some(acl) = next.acls.get(e) else {
+                        continue;
+                    };
+                    if !next.committed.contains(commit.value(i)) {
+                        continue;
+                    }
+                    counted.insert(e);
+                    out.entry(s.to_string()).or_default().push(acl.clone());
+                }
+            }
+            out
+        };
+        next.source_acls = shared::shared(source_acls);
+        // A retirement that leaves a reader of the version without a newer one is a loss, which a build counts
+        // ([`Vis::lost_since`]): built for, so the state served says so.
+        for e in &gone {
+            let old = &self.acls[e.as_str()];
+            let kept = next
+                .source_acls
+                .get(source_of[e.as_str()])
+                .is_some_and(|now| {
+                    !now.is_empty() && now.iter().all(|acl| old.iter().all(|a| acl.contains(a)))
+                });
+            if !kept {
+                return refused("a version retired from some of its readers");
+            }
+        }
+        next.counted();
+        Ok(next)
     }
 
     /// [`Vis::extended`]'s documents: this state's, with the versions `versions` added (episode → document and time),

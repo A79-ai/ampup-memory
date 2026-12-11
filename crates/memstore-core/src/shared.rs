@@ -212,13 +212,15 @@ fn merge_due(delta: usize, base: usize) -> bool {
     delta > MERGE_AT_LEAST.max(base / 8)
 }
 
-/// A map successive visibility states share: a base every state made from it holds, and the entries added since in a
-/// delta of each state's own. Only added to ([`Layered::with`]): a state made from the last one copies the delta, not
-/// the whole map, and the delta is merged into a new base once it grows past an eighth of it. Two are equal when they
-/// hold the same entries, however they are layered.
+/// A map successive visibility states share: a base every state made from it holds, the entries added since in a
+/// delta of each state's own, and the base's keys taken out since ([`Layered::without`]). A state made from the last
+/// one copies the delta and what was taken out, not the whole map, and both are merged into a new base once they grow
+/// past an eighth of it. Two are equal when they hold the same entries, however they are layered.
 pub struct Layered<K: HeapSize, V: HeapSize> {
     base: Shared<HashMap<K, V>>,
     delta: Shared<HashMap<K, V>>,
+    /// Keys of the base taken out since: none of them is in the delta, and the base's entry is passed over.
+    removed: Shared<HashSet<K>>,
     /// Whether a key of the delta is in the base too (written again): the base's entry is passed over.
     shadows: bool,
     len: usize,
@@ -229,6 +231,7 @@ impl<K: HeapSize, V: HeapSize> Clone for Layered<K, V> {
         Layered {
             base: self.base.clone(),
             delta: self.delta.clone(),
+            removed: self.removed.clone(),
             shadows: self.shadows,
             len: self.len,
         }
@@ -253,6 +256,7 @@ impl<K: HeapSize + Hash + Eq, V: HeapSize> Layered<K, V> {
             len: map.len(),
             base: shared(map),
             delta: shared(HashMap::new()),
+            removed: shared(HashSet::new()),
             shadows: false,
         }
     }
@@ -261,9 +265,15 @@ impl<K: HeapSize + Hash + Eq, V: HeapSize> Layered<K, V> {
     where
         K: Borrow<Q>,
     {
-        match self.delta.is_empty() {
+        match self.delta.is_empty() && self.removed.is_empty() {
             true => self.base.get(k),
-            false => self.delta.get(k).or_else(|| self.base.get(k)),
+            false => self
+                .delta
+                .get(k)
+                .or_else(|| match self.removed.contains(k) {
+                    true => None,
+                    false => self.base.get(k),
+                }),
         }
     }
 
@@ -283,11 +293,14 @@ impl<K: HeapSize + Hash + Eq, V: HeapSize> Layered<K, V> {
     }
 
     pub fn iter(&self) -> impl Iterator<Item = (&K, &V)> {
-        let delta = &self.delta;
+        let (delta, removed) = (&self.delta, &self.removed);
         let shadows = self.shadows;
         self.base
             .iter()
-            .filter(move |(k, _)| !shadows || !delta.contains_key(*k))
+            .filter(move |(k, _)| {
+                (!shadows || !delta.contains_key(*k))
+                    && (removed.is_empty() || !removed.contains(*k))
+            })
             .chain(self.delta.iter())
     }
 
@@ -308,19 +321,41 @@ impl<K: HeapSize + Hash + Eq + Clone, V: HeapSize + Clone> Layered<K, V> {
         if added.is_empty() {
             return self.clone();
         }
-        if merge_due(self.delta.len() + added.len(), self.base.len()) {
-            let mut all: HashMap<K, V> = HashMap::with_capacity(self.len + added.len());
-            all.extend(self.iter().map(|(k, v)| (k.clone(), v.clone())));
-            all.extend(added);
-            return Layered::new(all);
+        if merge_due(
+            self.delta.len() + self.removed.len() + added.len(),
+            self.base.len(),
+        ) {
+            return self.merged(added);
         }
         let (mut len, mut shadows) = (self.len, self.shadows);
         let mut delta: HashMap<K, V> = HashMap::with_capacity(self.delta.len() + added.len());
         delta.extend(self.delta.iter().map(|(k, v)| (k.clone(), v.clone())));
+        // A key taken out of the base and put back is the delta's: no longer taken out.
+        let mut back: Vec<&K> = vec![];
+        for (k, _) in &added {
+            if !self.removed.is_empty() && self.removed.contains(k) && !back.contains(&k) {
+                back.push(k);
+            }
+        }
+        let removed = match back.is_empty() {
+            true => self.removed.clone(),
+            false => shared(
+                self.removed
+                    .iter()
+                    .filter(|k| !back.contains(k))
+                    .cloned()
+                    .collect(),
+            ),
+        };
         for (k, v) in added {
             if !delta.contains_key(&k) {
                 match self.base.contains_key(&k) {
-                    true => shadows = true,
+                    true => {
+                        shadows = true;
+                        if self.removed.contains(&k) {
+                            len += 1;
+                        }
+                    }
                     false => len += 1,
                 }
             }
@@ -329,9 +364,58 @@ impl<K: HeapSize + Hash + Eq + Clone, V: HeapSize + Clone> Layered<K, V> {
         Layered {
             base: self.base.clone(),
             delta: shared(delta),
+            removed,
             shadows,
             len,
         }
+    }
+
+    /// This map without the keys `gone` (those it doesn't hold aside): the base shared with it, what was taken out
+    /// of it copied with these added, or all merged into a new base when they grew past it.
+    pub fn without<'a>(&self, gone: impl IntoIterator<Item = &'a K>) -> Self
+    where
+        K: 'a,
+    {
+        let gone: HashSet<&K> = gone.into_iter().filter(|k| self.contains_key(*k)).collect();
+        if gone.is_empty() {
+            return self.clone();
+        }
+        let mut delta: HashMap<K, V> = self
+            .delta
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        let mut removed: HashSet<K> = self.removed.iter().cloned().collect();
+        let mut len = self.len;
+        for k in gone {
+            // Held, so in the delta or (not taken out) in the base: once out of the delta, the base's entry under
+            // it is taken out too.
+            if delta.remove(k).is_some() || self.base.contains_key(k) {
+                if self.base.contains_key(k) {
+                    removed.insert(k.clone());
+                }
+                len -= 1;
+            }
+        }
+        let out = Layered {
+            base: self.base.clone(),
+            delta: shared(delta),
+            removed: shared(removed),
+            shadows: self.shadows,
+            len,
+        };
+        match merge_due(out.delta.len() + out.removed.len(), out.base.len()) {
+            true => out.merged(vec![]),
+            false => out,
+        }
+    }
+
+    /// Every entry of this map with `added` put in, in one new base.
+    fn merged(&self, added: Vec<(K, V)>) -> Self {
+        let mut all: HashMap<K, V> = HashMap::with_capacity(self.len + added.len());
+        all.extend(self.iter().map(|(k, v)| (k.clone(), v.clone())));
+        all.extend(added);
+        Layered::new(all)
     }
 }
 
@@ -393,6 +477,13 @@ impl<K: HeapSize + Hash + Eq + Clone> LayeredSet<K> {
     /// This set with `added` put in ([`Layered::with`]).
     pub fn with(&self, added: impl IntoIterator<Item = K>) -> Self {
         LayeredSet(self.0.with(added.into_iter().map(|k| (k, ()))))
+    }
+    /// This set without `gone` ([`Layered::without`]).
+    pub fn without<'a>(&self, gone: impl IntoIterator<Item = &'a K>) -> Self
+    where
+        K: 'a,
+    {
+        LayeredSet(self.0.without(gone))
     }
 }
 
