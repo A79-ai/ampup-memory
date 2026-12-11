@@ -183,12 +183,12 @@ class Kube:
             raise KubeError(e.code, payload) from None
 
     @staticmethod
-    def path(kind, name=None, namespace=NS):
+    def path(kind, name=None, namespace: str = NS):
         prefix, plural, namespaced = KINDS[kind]
         p = prefix + (f"/namespaces/{namespace}" if namespaced else "") + f"/{plural}"
         return p + (f"/{name}" if name else "")
 
-    def get(self, kind, name, namespace=NS):
+    def get(self, kind, name, namespace: str = NS):
         try:
             return self.call("GET", self.path(kind, name, namespace))[1]
         except KubeError as e:
@@ -216,14 +216,14 @@ class Kube:
                 raise
         return True
 
-    def delete(self, kind, name, namespace=NS):
+    def delete(self, kind, name, namespace: str = NS):
         try:
             self.call("DELETE", self.path(kind, name, namespace), {"propagationPolicy": "Background"})
         except KubeError as e:
             if e.status != 404:
                 raise
 
-    def wait_gone(self, kind, name, deadline, namespace=NS):
+    def wait_gone(self, kind, name, deadline, namespace: str = NS):
         while self.get(kind, name, namespace) is not None:
             if time.time() > deadline:
                 raise TimeoutError(f"{kind} {name} still there")
@@ -262,8 +262,10 @@ def kube_base(request, props, deadline):
     kube.apply(obj("storage.k8s.io/v1", "StorageClass", "memstore-ebs", namespaced=False,
                    provisioner="ebs.csi.eks.amazonaws.com", volumeBindingMode="WaitForFirstConsumer",
                    reclaimPolicy="Delete", parameters={"type": "gp3", "encrypted": "true"}))
+    # Internal: the ALB has no public address. CloudFront reaches it through a VPC origin, and its security group
+    # admits only CloudFront's VPC origin service (kube_engine).
     kube.apply(obj("eks.amazonaws.com/v1", "IngressClassParams", "memstore-alb", namespaced=False,
-                   spec={"scheme": "internet-facing"}))
+                   spec={"scheme": "internal", "subnets": {"ids": props["AlbSubnets"].split(",")}}))
     kube.apply(obj("networking.k8s.io/v1", "IngressClass", "memstore-alb", namespaced=False,
                    spec={"controller": "eks.amazonaws.com/alb", "parameters": {
                        "apiGroup": "eks.amazonaws.com", "kind": "IngressClassParams", "name": "memstore-alb"}}))
@@ -289,6 +291,8 @@ def kube_base(request, props, deadline):
             "alb.ingress.kubernetes.io/target-type": "ip",
             "alb.ingress.kubernetes.io/healthcheck-path": "/healthz",
             "alb.ingress.kubernetes.io/load-balancer-attributes": "idle_timeout.timeout_seconds=120",
+            "alb.ingress.kubernetes.io/security-groups": props["AlbSecurityGroup"],
+            "alb.ingress.kubernetes.io/manage-backend-security-group-rules": "true",
         }}, spec={
         "ingressClassName": "memstore-alb",
         "rules": [{"http": {"paths": [{"path": "/", "pathType": "Prefix", "backend": {
@@ -300,7 +304,12 @@ def kube_base(request, props, deadline):
         ing = kube.get("Ingress", "memstore") or {}
         lbs = ing.get("status", {}).get("loadBalancer", {}).get("ingress") or []
         if lbs and lbs[0].get("hostname"):
-            return {"AlbHostname": lbs[0]["hostname"]}
+            host = lbs[0]["hostname"]
+            elb = boto3.client("elbv2", region_name=props["Region"])
+            arn = next((lb["LoadBalancerArn"] for page in elb.get_paginator("describe_load_balancers").paginate()
+                        for lb in page["LoadBalancers"] if lb["DNSName"].lower() == host.lower()), None)
+            if arn:
+                return {"AlbHostname": host, "AlbArn": arn}
         if time.time() > deadline:
             raise TimeoutError("the Ingress has no load balancer yet (kubectl -n memstore describe ingress memstore)")
         time.sleep(10)
@@ -383,11 +392,11 @@ def delete_base(kube, deadline):
     # deletion needs.
     kube.delete("Ingress", "memstore")
     kube.wait_gone("Ingress", "memstore", deadline)
-    kube.delete("Namespace", NS, namespace=None)
-    kube.wait_gone("Namespace", NS, deadline, namespace=None)
+    kube.delete("Namespace", NS)
+    kube.wait_gone("Namespace", NS, deadline)
     for kind, name in (("IngressClass", "memstore-alb"), ("IngressClassParams", "memstore-alb"),
                        ("StorageClass", "memstore-ebs")):
-        kube.delete(kind, name, namespace=None)
+        kube.delete(kind, name)
     return {}
 
 
@@ -628,13 +637,18 @@ def agent_policy(repo):
 def kube_engine(request, props, deadline):
     if request == "Delete":
         try:
+            cloudfront_ingress(props, "revoke")
+        except Exception as e:
+            print(f"no CloudFront rule to revoke: {e}")
+        try:
             kube = Kube(props["ClusterName"], props["Region"])
             for kind in ("ValidatingAdmissionPolicyBinding", "ValidatingAdmissionPolicy"):
-                kube.delete(kind, "memstore-agent-limits", namespace=None)
+                kube.delete(kind, "memstore-agent-limits")
         except Exception as e:
             print(f"nothing to delete: {e}")
         return {}
     kube = Kube(props["ClusterName"], props["Region"])
+    cloudfront_ingress(props, "authorize")
     # The engine's image is the stack's only at install: after that it is the agent's (the control plane's desired
     # state), so an update keeps whatever image runs now.
     live = kube.get("Deployment", "memstore")
@@ -677,6 +691,29 @@ def kube_engine(request, props, deadline):
         done.append("bound to its Auth0 Organization")
     print(json.dumps({"org": org, "done": done}))
     return {"Url": url}
+
+
+def cloudfront_ingress(props, action):
+    """Lets CloudFront's VPC origin service (its security group, CloudFront-VPCOrigins-Service-SG, which it makes
+    in this VPC with the first VPC origin) reach the ALB on port 80, and nothing else."""
+    ec2 = boto3.client("ec2", region_name=props["Region"])
+    groups = ec2.describe_security_groups(Filters=[
+        {"Name": "vpc-id", "Values": [props["VpcId"]]},
+        {"Name": "group-name", "Values": ["CloudFront-VPCOrigins-Service-SG"]}])["SecurityGroups"]
+    if not groups:
+        if action == "revoke":
+            return
+        raise RuntimeError("CloudFront's VPC origin security group isn't in the VPC")
+    rule = [{"IpProtocol": "tcp", "FromPort": 80, "ToPort": 80, "UserIdGroupPairs": [
+        {"GroupId": groups[0]["GroupId"], "Description": "CloudFront VPC origin"}]}]
+    try:
+        if action == "authorize":
+            ec2.authorize_security_group_ingress(GroupId=props["AlbSecurityGroup"], IpPermissions=rule)
+        else:
+            ec2.revoke_security_group_ingress(GroupId=props["AlbSecurityGroup"], IpPermissions=rule)
+    except ec2.exceptions.ClientError as e:
+        if e.response["Error"]["Code"] not in ("InvalidPermission.Duplicate", "InvalidPermission.NotFound"):
+            raise
 
 
 def admin_op(url, key, op, deadline):

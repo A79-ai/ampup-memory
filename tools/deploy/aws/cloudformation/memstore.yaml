@@ -88,7 +88,8 @@ Conditions:
   NoEnrollment: !Equals [!Ref EnrollmentToken, ""]
 
 Resources:
-  # --- network: two public subnets, no NAT gateway (nodes reach out through their public addresses) --------------
+  # --- network: two public subnets for the nodes, no NAT gateway (they reach out through their public addresses);
+  # two private subnets, with no route out, for the internal ALB CloudFront reaches through its VPC origin ---------
 
   Vpc:
     Type: AWS::EC2::VPC
@@ -144,6 +145,49 @@ Resources:
       Tags:
         - {Key: Name, Value: !Sub "${AWS::StackName}-b"}
         - {Key: kubernetes.io/role/elb, Value: "1"}
+
+  PrivateRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref Vpc
+      Tags: [{Key: Name, Value: !Sub "${AWS::StackName}-private"}]
+
+  PrivateSubnetA:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: 10.42.128.0/20
+      AvailabilityZone: !Select [0, !GetAZs ""]
+      Tags:
+        - {Key: Name, Value: !Sub "${AWS::StackName}-private-a"}
+        - {Key: kubernetes.io/role/internal-elb, Value: "1"}
+
+  PrivateSubnetB:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: 10.42.144.0/20
+      AvailabilityZone: !Select [1, !GetAZs ""]
+      Tags:
+        - {Key: Name, Value: !Sub "${AWS::StackName}-private-b"}
+        - {Key: kubernetes.io/role/internal-elb, Value: "1"}
+
+  PrivateSubnetARoutes:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: {SubnetId: !Ref PrivateSubnetA, RouteTableId: !Ref PrivateRouteTable}
+
+  PrivateSubnetBRoutes:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: {SubnetId: !Ref PrivateSubnetB, RouteTableId: !Ref PrivateRouteTable}
+
+  # The ALB's own group: no inbound rule until the bootstrap function admits CloudFront's VPC origin service group,
+  # which CloudFront makes in this VPC with the VPC origin. Nothing else reaches the ALB.
+  AlbSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: memstore ALB - inbound from the CloudFront VPC origin only
+      VpcId: !Ref Vpc
+      Tags: [{Key: Name, Value: !Sub "${AWS::StackName}-alb"}]
 
   SubnetARoutes:
     Type: AWS::EC2::SubnetRouteTableAssociation
@@ -399,6 +443,12 @@ Resources:
               - Effect: Allow
                 Action: [secretsmanager:GetSecretValue, secretsmanager:PutSecretValue]
                 Resource: !Ref AdminKeySecret
+              - Effect: Allow
+                Action: [ec2:AuthorizeSecurityGroupIngress, ec2:RevokeSecurityGroupIngress]
+                Resource: !Sub arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:security-group/${AlbSecurityGroup.GroupId}
+              - Effect: Allow
+                Action: [ec2:DescribeSecurityGroups, elasticloadbalancing:DescribeLoadBalancers]
+                Resource: "*" # Describe calls have no resource type
 
   BootstrapFunction:
     Type: AWS::Lambda::Function
@@ -435,7 +485,8 @@ Resources:
 
   KubeBase:
     Type: Custom::KubeBase
-    DependsOn: [BootstrapAccess, EnginePodIdentity, AgentPodIdentity, SubnetARoutes, SubnetBRoutes]
+    DependsOn: [BootstrapAccess, EnginePodIdentity, AgentPodIdentity, SubnetARoutes, SubnetBRoutes,
+                PrivateSubnetARoutes, PrivateSubnetBRoutes]
     Properties:
       ServiceToken: !GetAtt BootstrapFunction.Arn
       ServiceTimeout: 1200
@@ -445,10 +496,23 @@ Resources:
       AdminKeySecret: !Ref AdminKeySecret
       EngineImage: !Ref EngineImage
       KubectlImage: !Ref KubectlImage
+      AlbSubnets: !Join [",", [!Ref PrivateSubnetA, !Ref PrivateSubnetB]]
+      AlbSecurityGroup: !GetAtt AlbSecurityGroup.GroupId
       ControlPlaneUrl: !Ref ControlPlaneUrl
       EnrollmentToken: !Ref EnrollmentToken
 
-  # HTTPS for the engine: CloudFront's own certificate in front of the ALB EKS Auto Mode made for the Ingress.
+  # HTTPS for the engine: CloudFront's own certificate, in front of the internal ALB EKS Auto Mode made for the
+  # Ingress. The VPC origin reaches the ALB inside the VPC, so the hop behind CloudFront never crosses the internet.
+  VpcOrigin:
+    Type: AWS::CloudFront::VpcOrigin
+    Properties:
+      VpcOriginEndpointConfig:
+        Name: !Sub "${AWS::StackName}-engine"
+        Arn: !GetAtt KubeBase.AlbArn
+        HTTPPort: 80
+        HTTPSPort: 443
+        OriginProtocolPolicy: http-only
+
   Distribution:
     Type: AWS::CloudFront::Distribution
     Properties:
@@ -460,9 +524,8 @@ Resources:
         Origins:
           - Id: engine
             DomainName: !GetAtt KubeBase.AlbHostname
-            CustomOriginConfig:
-              HTTPPort: 80
-              OriginProtocolPolicy: http-only
+            VpcOriginConfig:
+              VpcOriginId: !GetAtt VpcOrigin.Id
               OriginReadTimeout: 60
               OriginKeepaliveTimeout: 60
         DefaultCacheBehavior:
@@ -484,6 +547,8 @@ Resources:
       ClusterName: !Ref Cluster
       Region: !Ref AWS::Region
       PublicUrl: !Sub "https://${Distribution.DomainName}"
+      VpcId: !Ref Vpc
+      AlbSecurityGroup: !GetAtt AlbSecurityGroup.GroupId
       Bucket: !Ref Bucket
       EngineImage: !Ref EngineImage
       Repository: !GetAtt ImageRef.Repository
