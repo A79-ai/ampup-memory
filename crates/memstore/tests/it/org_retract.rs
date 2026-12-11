@@ -2350,4 +2350,70 @@ async fn the_sources_index_answers_a_reader_nothing_of_others_and_drops_what_a_d
         );
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
+
+    // A note of Alice's both read says a sentence twice, and an extractor writes one more fact of the kept thread.
+    // Alice forgets the sentence, and the extractor's commits are withdrawn: no reader counts or names either, though
+    // their rows stay in the table (the index tells them once for every reader, as each reader's read would).
+    let said = "mcp:remember_memory:alice@acme.com:xqsaid";
+    let e = Episode::new(said, b"the xqsaid body", &["group:acme.all"]);
+    let sentence = "the launch slips to the spring";
+    let [forgot, again, stays] = [
+        ("xqforgotabout", sentence.to_string()),
+        ("xqagainabout", format!("everyone heard {sentence} twice")),
+        ("xqstaysabout", "the budget holds".to_string()),
+    ]
+    .map(|(entity, value)| Fact::new(entity, "said", &value).from_episodes(&[&e]));
+    store
+        .commit(&acme, "feed", &[e], &[forgot.clone(), again, stays])
+        .await
+        .unwrap();
+    let k = Episode::new(
+        kept,
+        format!("the {kept} body").as_bytes(),
+        &["group:acme.all"],
+    );
+    let extracted = Fact::new("xqextractedabout", "said", "an extractor's").from_episodes(&[&k]);
+    store
+        .commit(&acme, "extract:xqmodel@g1", &[], &[extracted])
+        .await
+        .unwrap();
+    let ask = json!({"op": "sources", "prefixes": ["doc:", said, "chat:xqnobody"], "top": 5});
+    let t = Instant::now();
+    loop {
+        let (status, a) = post(&format!("{s}/browse"), &bob, &in_acme, &ask).await;
+        assert_eq!(status, 200, "bob's sources: {a}");
+        if (facts(&a, "doc:"), facts(&a, said)) == (Some(3), Some(3)) {
+            break;
+        }
+        assert!(t.elapsed() < Duration::from_secs(60), "never counted: {a}");
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    store
+        .forget_fact(&acme, "alice@acme.com", &forgot.fact_id, Some(sentence))
+        .await
+        .unwrap();
+    store
+        .retract_facts(&acme, "alice@acme.com", None, Some("extract:xqmodel@g1"))
+        .await
+        .unwrap();
+    // Written by this store, not the server's: the server's state takes them in on its next look.
+    for (who, bearer) in [("alice", &alice), ("bob", &bob)] {
+        let t = Instant::now();
+        let a = loop {
+            let (status, a) = post(&format!("{s}/browse"), bearer, &in_acme, &ask).await;
+            assert_eq!(status, 200, "{who}'s sources: {a}");
+            if (facts(&a, "doc:"), facts(&a, said)) == (Some(2), Some(1)) {
+                break a;
+            }
+            assert!(
+                t.elapsed() < Duration::from_secs(60),
+                "{who} still counts the forgotten or withdrawn: {a}"
+            );
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        };
+        for gone in ["xqforgotabout", "xqagainabout", "xqextractedabout"] {
+            assert!(!a.to_string().contains(gone), "{who} read {gone}: {a}");
+        }
+        assert!(a.to_string().contains("xqstaysabout"), "{who}: {a}");
+    }
 }
