@@ -1196,7 +1196,9 @@ async fn index_for(store: &Store, scope: &Scope, pin: Option<&IndexPin>) -> Resu
     Ok(o)
 }
 
-async fn load_index(base: &str, scope: &Scope) -> Result<OpenIndex> {
+/// `vectors`: also load the parts' vector partitions ([`warm_vectors`]), only in a background re-check, while
+/// reads still use the index they have; a reader waiting for the open leaves them to its own search.
+async fn load_index(base: &str, scope: &Scope, vectors: bool) -> Result<OpenIndex> {
     // Read before the parts: a record that lands after them is seen as a change at the next check.
     let manifest_version = manifest_version(&base_uri(base, scope)).await?;
     let (open, closed, files) = tokio::try_join!(
@@ -1215,15 +1217,17 @@ async fn load_index(base: &str, scope: &Scope) -> Result<OpenIndex> {
         None => (None, None),
     };
     let t0 = std::time::Instant::now();
-    futures::future::join_all(
-        open.iter()
-            .chain(&closed)
-            .map(|ds| async move { tokio::join!(warm_keywords(ds), warm_vectors(ds)) }),
-    )
+    futures::future::join_all(open.iter().chain(&closed).map(|ds| async move {
+        tokio::join!(warm_keywords(ds), async {
+            if vectors {
+                warm_vectors(ds).await
+            }
+        })
+    }))
     .await;
     if t0.elapsed() > std::time::Duration::from_secs(1) {
         eprintln!(
-            "memstore: keyword and vector indexes of {} loaded in {} ms before reads use them",
+            "memstore: indexes of {} loaded in {} ms before reads use them",
             scope.namespace(),
             t0.elapsed().as_millis()
         );
@@ -1323,7 +1327,7 @@ async fn open_cached(store: &Store, scope: &Scope) -> Result<Arc<OpenIndex>> {
         if RECHECKING.lock().unwrap().insert(uri.clone()) {
             let (base, scope, o) = (base.to_string(), scope.clone(), o.clone());
             tokio::spawn(async move {
-                if let Err(e) = recheck(&base, &scope, Some(o)).await {
+                if let Err(e) = recheck(&base, &scope, Some(o), true).await {
                     eprintln!(
                         "memstore: checking the search index of {scope} failed (searching the one open): {e:#}"
                     );
@@ -1335,7 +1339,7 @@ async fn open_cached(store: &Store, scope: &Scope) -> Result<Arc<OpenIndex>> {
             return Ok(o.clone());
         }
     }
-    recheck(base, scope, cached).await
+    recheck(base, scope, cached, false).await
 }
 
 /// Indexes whose re-check is under way (see [`open_cached`]).
@@ -1451,6 +1455,7 @@ async fn recheck(
     base: &str,
     scope: &Scope,
     cached: Option<Arc<OpenIndex>>,
+    background: bool,
 ) -> Result<Arc<OpenIndex>> {
     let uri = base_uri(base, scope);
     let asked = std::time::Instant::now();
@@ -1498,7 +1503,7 @@ async fn recheck(
             multi: o.multi.clone(),
         },
         (cached, _) => {
-            let fresh = load_index(base, scope).await?;
+            let fresh = load_index(base, scope, background).await?;
             if let Some(o) = &cached {
                 forget_rebuilt_copies(&[(&o.open, &fresh.open), (&o.closed, &fresh.closed)]);
             }

@@ -15140,6 +15140,8 @@ impl Store {
                                 ledgers.remove(ns);
                             }
                         }
+                        // Its digest from the one before's, when that one's was taken (a commit's check takes it).
+                        let print = l.print.get().map(|&p| Ledger::chained(p, &added));
                         let (mut all, graph, base) = match Arc::try_unwrap(l) {
                             Ok(l) => (l.rows, l.graph.into_inner(), l.base.into_inner().unwrap()),
                             Err(l) => {
@@ -15152,6 +15154,9 @@ impl Store {
                         let had = all.len();
                         all.extend(added);
                         let ledger = Ledger::of(all);
+                        if let Some(p) = print {
+                            let _ = ledger.print.set(p);
+                        }
                         // Its commit graph, once asked for, is the one before with the new rows: numbering every
                         // commit again each time main moves is most of a list of proposals worked out after it did.
                         *ledger.base.lock().unwrap() = match graph {
@@ -15325,12 +15330,25 @@ impl Ledger {
     /// A digest of its rows: two reads of a scope's ledger with the same digest hold the same commits, branches,
     /// parents and times, so anything worked out from one holds for the other. Taken over the rows sorted, since a
     /// read of the ledger table may list the same rows in another order (its files are held by name, unordered).
+    /// A ledger read from the one before and the rows appended since takes its digest from that one's and theirs
+    /// ([`Ledger::chained`]), not from all its rows again (0.3-1.3 s at each commit attempt on a busy memory): two
+    /// ledgers with the same digest still hold the same rows, though the same rows reached another way may have
+    /// another digest, which only checks a commit again.
     fn fingerprint(&self) -> [u8; 32] {
-        *self.print.get_or_init(|| self.digest())
+        *self.print.get_or_init(|| Self::digest(self.rows.iter()))
     }
 
-    fn digest(&self) -> [u8; 32] {
-        let mut rows: Vec<&LedgerRow> = self.rows.iter().collect();
+    /// The digest of the ledger `before` (its [`Ledger::fingerprint`]) with `added` appended.
+    fn chained(before: [u8; 32], added: &[LedgerRow]) -> [u8; 32] {
+        let mut h = Sha256::new();
+        h.update(b"ledger appended to");
+        h.update(before);
+        h.update(Self::digest(added.iter()));
+        h.finalize().into()
+    }
+
+    fn digest<'a>(rows: impl Iterator<Item = &'a LedgerRow>) -> [u8; 32] {
+        let mut rows: Vec<&LedgerRow> = rows.collect();
         rows.sort_unstable_by(|a, b| {
             (&a.commit_id, &a.branch, &a.parents, a.recorded_at).cmp(&(
                 &b.commit_id,

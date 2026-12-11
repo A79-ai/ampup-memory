@@ -1377,7 +1377,7 @@ async fn open_cached(store: &Store, scope: &Scope) -> Result<Arc<OpenIndex>> {
             if RECHECKING.lock().unwrap().insert(p_uri.clone()) {
                 let (store, scope, o) = (store.clone(), scope.clone(), o.clone());
                 tokio::spawn(async move {
-                    if let Err(e) = recheck(&store, &scope, Some(o)).await {
+                    if let Err(e) = recheck(&store, &scope, Some(o), true).await {
                         eprintln!(
                             "memstore: checking the passage index of {scope} failed (searching the one open): {e:#}"
                         );
@@ -1391,7 +1391,7 @@ async fn open_cached(store: &Store, scope: &Scope) -> Result<Arc<OpenIndex>> {
             return Ok(o.clone());
         }
     }
-    recheck(store, scope, cached).await
+    recheck(store, scope, cached, false).await
 }
 
 /// After a read of the scope's current passage index failed with `e`: when a file it read is no longer there, the
@@ -1439,6 +1439,7 @@ async fn recheck(
     store: &Store,
     scope: &Scope,
     cached: Option<Arc<OpenIndex>>,
+    background: bool,
 ) -> Result<Arc<OpenIndex>> {
     let (p_uri, f_uri) = (uri(store, scope, "passages"), uri(store, scope, "files"));
     let asked = std::time::Instant::now();
@@ -1516,14 +1517,18 @@ async fn recheck(
                     // median and up to 5.7 s for a trimmed prompt on a production deployment's passages, against 25 ms loaded.
                     if let Some(ds) = &ds {
                         let t0 = std::time::Instant::now();
+                        // The vector partitions only in a background re-check (`search::load_index`).
                         tokio::join!(
                             search::warm_keyword_indexes(ds, &["passages_text"]),
-                            search::warm_vectors(ds)
+                            async {
+                                if background {
+                                    search::warm_vectors(ds).await
+                                }
+                            }
                         );
                         if t0.elapsed() > std::time::Duration::from_secs(1) {
                             eprintln!(
-                                "memstore: passage keyword and vector indexes of {scope} loaded in {} ms before reads \
-                                 use them",
+                                "memstore: passage indexes of {scope} loaded in {} ms before reads use them",
                                 t0.elapsed().as_millis()
                             );
                         }
