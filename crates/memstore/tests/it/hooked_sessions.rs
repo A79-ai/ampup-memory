@@ -306,6 +306,64 @@ async fn hooks_install_marks_the_agent_hooked() {
     );
 }
 
+/// ChatGPT (`openai-mcp`) shows its users a "Suspicious Instruction" warning before the first call to a tool whose
+/// description prescribes a procedure, so it is served the purpose-only wording; other clients keep the default.
+#[tokio::test(flavor = "multi_thread")]
+async fn chatgpt_is_told_what_memory_is_for_not_what_to_call_first() {
+    let dir = tempfile::tempdir().unwrap();
+    let port = free_port();
+    let _server = serve_local(&dir.path().join("store"), port, &[]).await;
+    let ask = |ua: &'static str, id: i64, method: &'static str| async move {
+        let msg = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": {"protocolVersion": "2025-06-18",
+                         "capabilities": {}, "clientInfo": {"name": ua, "version": "0"}}});
+        let answer: Value = reqwest::Client::new()
+            .post(format!("http://127.0.0.1:{port}/mcp"))
+            .header("user-agent", format!("{ua}/1.0"))
+            .json(&msg)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        answer
+    };
+    let start_description = |tools: &Value| {
+        tools["result"]["tools"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{tools}"))
+            .iter()
+            .find(|t| t["name"] == "start_session")
+            .unwrap_or_else(|| panic!("no start_session: {tools}"))["description"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+
+    let init = ask("openai-mcp", 1, "initialize").await;
+    let instructions = init["result"]["instructions"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{init}"));
+    assert!(
+        instructions.contains("yours to judge")
+            && !instructions.contains("call start_session first"),
+        "ChatGPT is told what to call: {instructions}"
+    );
+    let start = start_description(&ask("openai-mcp", 2, "tools/list").await);
+    assert!(!start.contains("Call first"), "{start}");
+
+    let init = ask("claude-desktop", 1, "initialize").await;
+    let instructions = init["result"]["instructions"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{init}"));
+    assert!(
+        instructions.contains("call start_session first"),
+        "another client lost the default wording: {instructions}"
+    );
+    let start = start_description(&ask("claude-desktop", 2, "tools/list").await);
+    assert!(start.contains("Call first"), "{start}");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_hooked_client_is_never_asked_to_open_or_close_a_session() {
     let dir = tempfile::tempdir().unwrap();

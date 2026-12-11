@@ -3557,8 +3557,13 @@ impl Directory {
     /// (`Settings::instructions` `purpose`): its team's setting, else its org's (`""` is unset), else the server's
     /// `AMPUP_MEMORY_INSTRUCTIONS` ([`purpose_from_env`]), which a scope the directory doesn't hold also gets.
     pub fn purpose_instructions(&self, scope: &crate::Scope) -> bool {
+        self.purpose_set(scope).unwrap_or_else(purpose_from_env)
+    }
+
+    /// [`Self::purpose_instructions`] as `scope`'s team or org set it; none where neither did.
+    pub fn purpose_set(&self, scope: &crate::Scope) -> Option<bool> {
         self.team_or_org(scope, |s| s.instructions.clone().filter(|k| !k.is_empty()))
-            .map_or_else(purpose_from_env, |k| k == "purpose")
+            .map(|k| k == "purpose")
     }
 
     /// Whether the dream prunes what `scope` holds twice (`Settings::prune`): its team's setting, else its org's,

@@ -17122,7 +17122,7 @@ async fn mcp(
             let listed = Listed::from_env();
             let store = state.store.read().unwrap().clone();
             // What memory is for, with no call order, where the scope asks (`purpose`).
-            let purpose = purpose::asks(&store, scope).await;
+            let purpose = purpose::serves(&store, scope, app).await;
             let mut instructions = if listed == Listed::Default && purpose {
                 purpose::reading(offers_advice(&listed), sessions)
             } else if listed == Listed::Default {
@@ -17282,7 +17282,7 @@ async fn mcp(
             }
             let store = state.store.read().unwrap().clone();
             // What memory is for, with no call order, where the scope asks (`purpose`).
-            if purpose::asks(&store, scope).await {
+            if purpose::serves(&store, scope, app).await {
                 let shared_at = crate::keep::people_in(&store, scope).await;
                 purpose::describe(tools, scope, writes == Writes::Scope, shared_at);
             }
@@ -17888,7 +17888,7 @@ async fn mcp(
                                     let judge = crate::keep::judges(&store, scope).await;
                                     (crate::keep::bearing_on(c, remembered, judge).await, None)
                                 }
-                                None if agent && purpose::asks(&store, scope).await => {
+                                None if agent && purpose::serves(&store, scope, app).await => {
                                     (crate::keep::newest(remembered), None)
                                 }
                                 None => (
