@@ -104,10 +104,13 @@ https://console.aws.amazon.com/cloudformation/home?region=us-east-1#/stacks/quic
   install that has no credential yet.
 - Deleting the stack removes the Ingress first and waits for the ALB to go. Then it removes the namespace, the
   cluster and the network. The bucket and the Glue databases stay. To remove the memory too, delete them yourself.
+  Installing again in the same account and region needs the `memory_*` Glue databases removed first
+  (`aws glue delete-database --name <name>`): they still name the old bucket's tables, which the new engine can't
+  read.
 
 ## Not done yet
 
-- Image signatures: the agent runs with `MEMSTORE_AGENT_ALLOW_UNSIGNED=1` until AWS images are signed. The
+- Image signatures: the agent runs with `AMPUP_MEMORY_AGENT_ALLOW_UNSIGNED=1` until AWS images are signed. The
   admission policy still pins the repository and requires a digest.
 - The hop from CloudFront's VPC origin to the ALB is HTTP inside the VPC. HTTPS there would need a certificate
   for a name of the buyer's own.
