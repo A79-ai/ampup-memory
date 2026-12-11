@@ -2116,11 +2116,17 @@ async fn search_once(
     };
     let mut fetch = k * search::FETCH_MULTIPLE;
     let ds = index.passages.as_ref().filter(|_| !nothing);
-    // Keys first in every round: a reader sees few of a shared memory's ranked texts (a median of 22% of a first
-    // round's 800 on a staging memory, as few as 3%), and reading every one whole took 0.6-6.5 s of a search where
-    // the texts in memory took 0.1 s. `AMPUP_MEMORY_INDEX_PASSAGE_KEYS_FIRST=0` reads a first round's texts whole
-    // again (unless the filter is applied after ranking).
-    let keys_first = after_ranking || search::index_knob("PASSAGE_KEYS_FIRST", 1) != 0;
+    // How a first round's rows are read ([`Reads`]), `AMPUP_MEMORY_INDEX_PASSAGE_KEYS_FIRST`: 0 its texts whole,
+    // then their occurrences; 1 keys, occurrences, then only the texts a place of the reader's names; 2 (the default)
+    // keys, then occurrences and texts at once. On a staging memory, of a first list's row reads, the occurrences
+    // took 0.3-2 s and the texts 0.2-0.6 s even for a few dozen, one after the other in either of the first two; a
+    // reader there saw a median 9% of the ranked rows. A filter applied after ranking, and every later round, read
+    // keys first (1): few of their rows are visible.
+    let first_reads = match (after_ranking, search::index_knob("PASSAGE_KEYS_FIRST", 2)) {
+        (true, _) | (false, 1) => Reads::KeysFirst,
+        (false, 0) => Reads::Whole,
+        _ => Reads::KeysThenBoth,
+    };
     // The first round's lists and their rows (into the row cache, where the round takes them from), each read as
     // soon as it can be: the keyword one while the query is embedded, the vector one when the embedding is in.
     // On a production deployment the embedding took 0.3-1 s of a search.
@@ -2172,7 +2178,7 @@ async fn search_once(
         let ms = q_t.elapsed().as_millis();
         let wanted: Vec<u64> = ids.iter().map(|(id, _)| *id).collect();
         let rows_t = std::time::Instant::now();
-        let (rows, taken) = candidates(index_ref, ds, &wanted, &placed, keys_first).await?;
+        let (rows, taken) = candidates(index_ref, ds, &wanted, &placed, first_reads).await?;
         anyhow::Ok(Some((ids, ms, rows, taken, rows_t.elapsed().as_millis())))
     };
     let embedded_at = std::sync::Mutex::new(None);
@@ -2289,10 +2295,12 @@ async fn search_once(
                 .collect::<HashSet<_>>()
                 .into_iter()
                 .collect();
-            // Keys first where few rows are likely visible: a filter applied after ranking, or a round widened
-            // because too few were.
-            let keys_first = keys_first || !rounds.is_empty();
-            let (rows, t) = candidates(&index, ds, &unread, &placed, keys_first).await?;
+            // A later round reads keys first: it was widened because too few rows were visible.
+            let reads = match rounds.is_empty() {
+                true => first_reads,
+                false => Reads::KeysFirst,
+            };
+            let (rows, t) = candidates(&index, ds, &unread, &placed, reads).await?;
             known.extend(rows);
             taken.add(t);
             let fetched = round_t.elapsed().as_millis() - queried;
@@ -2440,6 +2448,18 @@ impl Cand {
 }
 
 /// Rows a search took from the index rather than from memory: texts (or first-layout passages) and occurrences.
+/// How [`candidates`] reads the rows it doesn't hold.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Reads {
+    /// Their texts whole, then the occurrences of their keys.
+    Whole,
+    /// Their keys, the occurrences of those, then only the texts one of whose places passes `keep`.
+    KeysFirst,
+    /// Their keys, then the occurrences and every text at once; the texts of rows none of whose places passes are
+    /// dropped as `KeysFirst` would leave them unread.
+    KeysThenBoth,
+}
+
 #[derive(Clone, Copy, Default)]
 struct Taken {
     /// Texts' keys alone (of the deduplicated layout: read before deciding which texts to read).
@@ -2481,7 +2501,7 @@ impl std::fmt::Display for Taken {
 /// What the rows `ids` of `ds` (the index's part searched by keyword and vector) stand for, and the rows taken
 /// from the index to know.
 ///
-/// Of the deduplicated layout with `keys_first`, `keep` (a place's data file and passage) is every check of a place but
+/// Of the deduplicated layout read by keys ([`Reads`]), `keep` (a place's data file and passage) is every check of a place but
 /// its text's own: a text none of whose places it keeps is [`Cand::Hidden`], its text not read. Either way only
 /// [`Cand::pick`] shows a row.
 async fn candidates(
@@ -2489,7 +2509,7 @@ async fn candidates(
     ds: &Dataset,
     ids: &[u64],
     keep: &impl Fn(&str, &Passage) -> bool,
-    keys_first: bool,
+    reads: Reads,
 ) -> Result<(HashMap<u64, Cand>, Taken)> {
     if !index.v2 {
         let at = std::time::Instant::now();
@@ -2509,10 +2529,10 @@ async fn candidates(
             taken,
         ));
     }
-    // Texts in memory already are used as they are. With `keys_first`, of the rest the keys are read first, then
-    // every place each occurs, and a text is read only when one of its places passes every check but the text's own
+    // Texts in memory already are used as they are. Read by keys, of the rest the keys are read first, then every
+    // place each occurs, and a text is used only when one of its places passes every check but the text's own
     // (`keep`): on a production deployment, a filter applied after ranking threw away 99% of the texts read for it.
-    // Without, the rest are read whole (one read fewer, and every text kept in memory for the next search).
+    // `Whole` reads the rest whole, then their places.
     let in_memory = v2::texts_in_memory(ds, ids);
     let unread: Vec<u64> = ids
         .iter()
@@ -2532,37 +2552,71 @@ async fn candidates(
             .into_iter()
             .collect()
     };
-    let (occs, taken) = if keys_first {
+    let (occs, taken) = if reads != Reads::Whole {
         let at = std::time::Instant::now();
         let unread_keys = v2::keys_of_rows(ds, &unread).await?;
         let keys_ms = at.elapsed().as_millis();
-        let at = std::time::Instant::now();
         let keys = by_id
             .values()
             .map(|t| t.0.clone())
             .chain(unread_keys.iter().cloned())
             .collect();
-        let (occs, n_occs) = occurrences(distinct(keys)).await?;
-        let occurrences_ms = at.elapsed().as_millis();
+        // Both reads at once (`KeysThenBoth`): every unread text is taken beside the occurrences, and only those of
+        // a row that passes are used, as when they are read after.
+        let found = async {
+            let at = std::time::Instant::now();
+            occurrences(distinct(keys))
+                .await
+                .map(|r| (r, at.elapsed().as_millis()))
+        };
+        let early = async {
+            let at = std::time::Instant::now();
+            match reads {
+                Reads::KeysThenBoth => v2::text_rows_counted(ds, &unread)
+                    .await
+                    .map(|r| (Some(r), at.elapsed().as_millis())),
+                _ => Ok((None, 0)),
+            }
+        };
+        let (found, early) = tokio::join!(found, early);
+        let ((occs, n_occs), occurrences_ms) = found?;
+        let (early, early_ms) = early?;
         let passes = |key: &str| {
             occs.get(key)
                 .is_some_and(|v| v.iter().any(|o| keep(&o.file, &o.passage)))
         };
-        let read: Vec<u64> = unread
-            .iter()
-            .zip(&unread_keys)
-            .filter(|(_, k)| passes(k))
-            .map(|(id, _)| *id)
-            .collect();
-        let at = std::time::Instant::now();
-        let (texts, n_texts) = v2::text_rows_counted(ds, &read).await?;
-        by_id.extend(read.into_iter().zip(texts));
+        let passing: Vec<bool> = unread_keys.iter().map(|k| passes(k)).collect();
+        let (n_texts, texts_ms) = match early {
+            Some((texts, n)) => {
+                by_id.extend(
+                    unread
+                        .iter()
+                        .zip(texts)
+                        .zip(&passing)
+                        .filter(|(_, p)| **p)
+                        .map(|((id, t), _)| (*id, t)),
+                );
+                (n, early_ms)
+            }
+            None => {
+                let read: Vec<u64> = unread
+                    .iter()
+                    .zip(&passing)
+                    .filter(|(_, p)| **p)
+                    .map(|(id, _)| *id)
+                    .collect();
+                let at = std::time::Instant::now();
+                let (texts, n) = v2::text_rows_counted(ds, &read).await?;
+                by_id.extend(read.into_iter().zip(texts));
+                (n, at.elapsed().as_millis())
+            }
+        };
         let taken = Taken {
             keys: unread.len(),
             texts: n_texts,
             occurrences: n_occs,
             keys_ms,
-            texts_ms: at.elapsed().as_millis(),
+            texts_ms,
             occurrences_ms,
         };
         (occs, taken)
@@ -2588,7 +2642,7 @@ async fn candidates(
     Ok((
         ids.iter()
             .map(|id| {
-                // Only a row keys-first left unread: none of its places passes `keep`.
+                // Only a row read by keys none of whose places passes `keep`.
                 let cand = match by_id.get(id) {
                     Some(t) => Cand::Many(t.clone(), occs.get(&t.0).cloned().unwrap_or_default()),
                     None => Cand::Hidden,
