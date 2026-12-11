@@ -1196,7 +1196,9 @@ async fn index_for(store: &Store, scope: &Scope, pin: Option<&IndexPin>) -> Resu
     Ok(o)
 }
 
-async fn load_index(base: &str, scope: &Scope) -> Result<OpenIndex> {
+/// `vectors`: also load the parts' vector partitions ([`warm_vectors`]), only in a background re-check, while
+/// reads still use the index they have; a reader waiting for the open leaves them to its own search.
+async fn load_index(base: &str, scope: &Scope, vectors: bool) -> Result<OpenIndex> {
     // Read before the parts: a record that lands after them is seen as a change at the next check.
     let manifest_version = manifest_version(&base_uri(base, scope)).await?;
     let (open, closed, files) = tokio::try_join!(
@@ -1215,10 +1217,17 @@ async fn load_index(base: &str, scope: &Scope) -> Result<OpenIndex> {
         None => (None, None),
     };
     let t0 = std::time::Instant::now();
-    futures::future::join_all(open.iter().chain(&closed).map(warm_keywords)).await;
+    futures::future::join_all(open.iter().chain(&closed).map(|ds| async move {
+        tokio::join!(warm_keywords(ds), async {
+            if vectors {
+                warm_vectors(ds).await
+            }
+        })
+    }))
+    .await;
     if t0.elapsed() > std::time::Duration::from_secs(1) {
         eprintln!(
-            "memstore: keyword index of {} loaded in {} ms before reads use it",
+            "memstore: indexes of {} loaded in {} ms before reads use them",
             scope.namespace(),
             t0.elapsed().as_millis()
         );
@@ -1244,6 +1253,32 @@ async fn load_index(base: &str, scope: &Scope) -> Result<OpenIndex> {
 async fn warm_keywords(ds: &Dataset) {
     let names: Vec<&str> = FTS_FIELDS.iter().map(|(col, _, _)| *col).collect();
     warm_keyword_indexes(ds, &names).await;
+}
+
+/// Load a part's vector index partitions into the index cache before reads use it, as [`warm_keywords`] does its
+/// postings (`AMPUP_MEMORY_INDEX_PREWARM=0` leaves them to the searches). An update or merge replaces a part's
+/// vector segments every few minutes on a busy memory, and the first searches after it read the new segment's
+/// partitions from object storage one probe at a time: a vector list took 2-7 s where the keyword list beside it took
+/// 40-90 ms (staging, Dec 2026). Here they are read in a few large reads while reads still use the index they have;
+/// partitions already held are skipped. Not when the index cache is full: what it would load would evict what
+/// searches hold. Best effort: what doesn't load is loaded by the searches that need it.
+pub(crate) async fn warm_vectors(ds: &Dataset) {
+    if index_knob("PREWARM", 1) == 0 || index_cache_full() {
+        return;
+    }
+    if !ds
+        .load_indices()
+        .await
+        .is_ok_and(|ix| ix.iter().any(|i| i.name == "vec"))
+    {
+        return;
+    }
+    if let Err(e) = ds.prewarm_index("vec").await {
+        eprintln!(
+            "memstore: vector index of {} left to load on use: {e}",
+            ds.uri()
+        );
+    }
 }
 
 /// [`warm_keywords`] for the keyword indexes `names` of `ds` (a passage index has one, `passages_text`).
@@ -1292,7 +1327,7 @@ async fn open_cached(store: &Store, scope: &Scope) -> Result<Arc<OpenIndex>> {
         if RECHECKING.lock().unwrap().insert(uri.clone()) {
             let (base, scope, o) = (base.to_string(), scope.clone(), o.clone());
             tokio::spawn(async move {
-                if let Err(e) = recheck(&base, &scope, Some(o)).await {
+                if let Err(e) = recheck(&base, &scope, Some(o), true).await {
                     eprintln!(
                         "memstore: checking the search index of {scope} failed (searching the one open): {e:#}"
                     );
@@ -1304,7 +1339,7 @@ async fn open_cached(store: &Store, scope: &Scope) -> Result<Arc<OpenIndex>> {
             return Ok(o.clone());
         }
     }
-    recheck(base, scope, cached).await
+    recheck(base, scope, cached, false).await
 }
 
 /// Indexes whose re-check is under way (see [`open_cached`]).
@@ -1420,6 +1455,7 @@ async fn recheck(
     base: &str,
     scope: &Scope,
     cached: Option<Arc<OpenIndex>>,
+    background: bool,
 ) -> Result<Arc<OpenIndex>> {
     let uri = base_uri(base, scope);
     let asked = std::time::Instant::now();
@@ -1467,7 +1503,7 @@ async fn recheck(
             multi: o.multi.clone(),
         },
         (cached, _) => {
-            let fresh = load_index(base, scope).await?;
+            let fresh = load_index(base, scope, background).await?;
             if let Some(o) = &cached {
                 forget_rebuilt_copies(&[(&o.open, &fresh.open), (&o.closed, &fresh.closed)]);
             }
