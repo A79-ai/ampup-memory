@@ -17,10 +17,13 @@ import { ago, humanize, when } from "../memory/format";
 import { useChoice, useOption } from "../memory/hashOptions";
 import type { Listing, Selection } from "../memory/types";
 import { noteName, Trace } from "./Trace";
+import { OtelTrace } from "./OtelTrace";
+import { isOtel, type OtelListed, type OtelTracesAnswer } from "./otelSteps";
 import { TeamOverview } from "./TeamOverview";
 import { asked, plainQuestion, usePages, type Entry } from "./Admin";
 import {
   Insights,
+  OtelItem,
   StatTiles,
   TraceHead,
   TraceItem,
@@ -111,6 +114,39 @@ const OUTCOMES: [string, string][] = [
   ["none", "Unclear"],
   ["running", "Still open"],
 ];
+
+// Where a trace came from: an agent's session (its hooks), or an application's spans over OpenTelemetry (`/v1/traces`).
+const SOURCES: [string, string][] = [
+  ["", "All"],
+  ["sessions", "Agent sessions"],
+  ["otel", "OpenTelemetry"],
+];
+/** The most days back `otel_traces` lists. */
+const OTEL_DAYS = 30;
+
+/** The OpenTelemetry traces the reader may read over the window (at most its last 30 days), newest first. A server
+ * that doesn't list them (from before, or one that refuses the op) leaves them out, and the Source filter with them. */
+function useOtel(sel: Selection, on: boolean, days: number) {
+  const d = Math.min(days, OTEL_DAYS);
+  const key = `${JSON.stringify([sel.org, sel.team, sel.branch])}:${d}`;
+  const [got, setGot] = useState<{ key: string; a?: OtelTracesAnswer } | null>(null);
+  useEffect(() => {
+    if (!on) return;
+    let live = true;
+    browse<OtelTracesAnswer>({ op: "otel_traces", days: d }, sel).then(
+      (a) => live && setGot({ key, a }),
+      () => live && setGot({ key }),
+    );
+    return () => {
+      live = false;
+    };
+  }, [key, on]);
+  const a = got?.key === key ? got.a : undefined;
+  return { traces: a?.traces ?? [], total: a?.total ?? 0, days: d, ok: !!a };
+}
+
+/** When an OpenTelemetry trace started (µs), as a session's `asked_at`. */
+const otelAt = (t: OtelListed) => Date.parse(t.started_at) * 1000;
 
 /** What a source hands the list: its rows, the next page, its tiles, and what it narrows by itself. */
 type Source = {
@@ -413,6 +449,10 @@ export function Traces({
     return () => clearTimeout(t);
   }, [typed]);
 
+  // Where the traces listed came from (the Filter's Source), and of OpenTelemetry's, which service.
+  const [source, setSource] = useOption("source");
+  const [service, setService] = useOption("service");
+  const otel = useOtel(sel, !overview, days);
   const own = useSessions(sel, !overview && (mine || !!onWhose), !mine, mine ? "" : user, agent, days, q, arm, outcome, kind, started);
   // The sessions a script started, left out of the list (a person's alone is the default).
   const scripted = !started ? (own.answer?.automated_sessions ?? 0) : 0;
@@ -467,6 +507,81 @@ export function Traces({
     return () => seen.disconnect();
   }, [src.more.next, src.more.busy, rows]);
 
+  // The OpenTelemetry traces listed: the service picked and the words searched for. A filter only sessions answer
+  // (their outcome, advice, topic or person) leaves them out, as Source "Agent sessions" does.
+  const via = otel.ok ? source : "";
+  const services = useMemo(() => [...new Set(otel.traces.map((t) => t.service))].sort(), [otel.traces]);
+  const otelOffered = otel.ok && (otel.traces.length > 0 || !!source);
+  const sessionOnly = !!arm || !!outcome || !!kind || !!user;
+  const otelRows = useMemo(() => {
+    if (!otel.ok || via === "sessions" || sessionOnly) return [];
+    const w = typed.trim().toLowerCase();
+    return otel.traces.filter(
+      (t) =>
+        (!service || t.service === service) &&
+        (!w || `${t.root}\n${t.service}\n${t.trace_id}`.toLowerCase().includes(w)),
+    );
+  }, [otel.ok, otel.traces, via, sessionOnly, service, typed]);
+  // The table's rows: the sessions as the server ordered them, each OpenTelemetry trace in among them by when it
+  // started. Until the last page of sessions is read, only those down to the oldest session read: an older trace
+  // would otherwise sit above sessions not read yet.
+  const items = useMemo(() => {
+    const sess = via === "otel" ? [] : (own.raw ?? []);
+    const floor =
+      via === "" && own.more.next && sess.length ? Math.min(...sess.map((r) => r.asked_at)) : -Infinity;
+    const ot = otelRows.filter((t) => otelAt(t) >= floor);
+    const out: ({ s: AgentRow } | { o: OtelListed })[] = [];
+    let j = 0;
+    for (const r of sess) {
+      while (j < ot.length && otelAt(ot[j]!) > r.asked_at) out.push({ o: ot[j++]! });
+      out.push({ s: r });
+    }
+    while (j < ot.length) out.push({ o: ot[j++]! });
+    return out;
+  }, [own.raw, own.more.next, otelRows, via]);
+  // What the list says of the OpenTelemetry traces in it: a window cut to their 30 days, the newest 200 alone.
+  const otelNote =
+    via !== "sessions" && otel.ok && otelRows.length > 0
+      ? [
+          days > OTEL_DAYS ? `OpenTelemetry traces go back ${OTEL_DAYS} days at most: those listed are from the last ${OTEL_DAYS}.` : "",
+          otel.total > otel.traces.length
+            ? `The newest ${otel.traces.length.toLocaleString()} of ${otel.total.toLocaleString()} OpenTelemetry traces are listed.`
+            : "",
+        ]
+          .filter(Boolean)
+          .join(" ")
+      : "";
+  const sourceFilter = otelOffered && (
+    <>
+      <FilterSection title="Source">
+        <Seg label="Source" items={SOURCES} on={via} set={(v) => setSource(v || null)} />
+      </FilterSection>
+      {via !== "sessions" && services.length > 1 && (
+        <FilterSection title="Service">
+          <Pick
+            label="Service"
+            items={[["", "Any"], ...services.map((x): [string, string] => [x, x])]}
+            on={service}
+            set={(v) => setService(v || null)}
+          />
+        </FilterSection>
+      )}
+    </>
+  );
+  const otelList = (who: boolean, rows: OtelListed[]) =>
+    rows.map((t) => (
+      <OtelItem
+        key={t.trace_id}
+        t={t}
+        who={who}
+        on={`otel:${t.trace_id}` === open}
+        pick={() => {
+          setListOnly(false);
+          setOpen(`otel:${t.trace_id}`);
+        }}
+      />
+    ));
+
   const split = useRef<HTMLDivElement>(null);
   useFill(split, src.ready && !src.error && !src.blocked && !overview);
   const picked = !!open && !listOnly;
@@ -489,6 +604,18 @@ export function Traces({
   };
   const detail = open ? (
     <article className="lv-detail trc-detail" aria-label="Trace">
+      {isOtel(open) ? (
+        <OtelTrace
+          key={open}
+          sel={sel}
+          id={open}
+          embedded={{
+            onBack: () => setListOnly(true),
+            onFull: () => onTrace(open),
+            onClose: () => setOpen(null),
+          }}
+        />
+      ) : (
       <Trace
         key={open}
         sel={sel}
@@ -503,6 +630,7 @@ export function Traces({
           onClose: () => setOpen(null),
         }}
       />
+      )}
     </article>
   ) : null;
 
@@ -569,13 +697,31 @@ export function Traces({
         </>
       ) : mine && names && !names.length && !named ? (
         <>
-          {/* An admin's Whose stays, so everyone's sessions are a click away when their own are none. */}
-          {onWhose && (
-            <ListBar open={false}>
-              <SortFilter narrowed onClear={() => onWhose("all")}>
-                <FilterSection title="Whose">
-                  <Seg label="Whose" items={WHOSE} on={whose} set={(w) => w !== whose && onWhose(w)} />
-                </FilterSection>
+          {/* An admin's Whose stays, so everyone's sessions are a click away when their own are none; and the
+              OpenTelemetry traces the reader may read, with their own filters. */}
+          {(onWhose || otelOffered) && (
+            <ListBar open={picked}>
+              {otelOffered && <SearchBox value={typed} onChange={setTyped} label="Search traces" />}
+              <SortFilter
+                narrowed={!!onWhose || !!via || !!service || days !== 30}
+                onClear={() => {
+                  setSource(null);
+                  setService(null);
+                  setDays(30);
+                  if (onWhose) onWhose("all");
+                }}
+              >
+                {sourceFilter}
+                {onWhose && (
+                  <FilterSection title="Whose">
+                    <Seg label="Whose" items={WHOSE} on={whose} set={(w) => w !== whose && onWhose(w)} />
+                  </FilterSection>
+                )}
+                {otelOffered && (
+                  <FilterSection title="Period">
+                    <Seg label="Period" items={PERIODS} on={String(days)} set={(v) => setDays(Number(v) as Days)} />
+                  </FilterSection>
+                )}
               </SortFilter>
             </ListBar>
           )}
@@ -590,6 +736,16 @@ export function Traces({
               </>
             )}
           </p>
+          {otelRows.length > 0 && (
+            <div ref={split} className={splitClass(!!open, picked)}>
+              <aside className="lv-list lv-cols-trace-table" aria-label="Traces" ref={column} onKeyDown={flip}>
+                {otelNote && <p className="ap-muted ap-small lv-pad trs-otel-note">{otelNote}</p>}
+                <TraceHead who={false} />
+                <ul className="lv-items">{otelList(false, otelRows)}</ul>
+              </aside>
+              {detail}
+            </div>
+          )}
         </>
       ) : src.blocked ? (
         <p className="ap-pad ap-muted">{src.blocked}</p>
@@ -617,7 +773,7 @@ export function Traces({
         <>
           {/* Its search and filter over the tiles, as every list's: the tiles count what they leave. */}
           <ListBar open={picked}>
-            <SearchBox value={typed} onChange={setTyped} label="Search sessions" />
+            <SearchBox value={typed} onChange={setTyped} label={otelOffered ? "Search traces" : "Search sessions"} />
             <SortFilter
               narrowed={
                 // The reader's own, or the team's: to an admin, a narrowing of everyone's.
@@ -628,7 +784,9 @@ export function Traces({
                 !!started ||
                 days !== 30 ||
                 !!user ||
-                (!!named && named !== names?.[0])
+                (!!named && named !== names?.[0]) ||
+                !!via ||
+                !!service
               }
               onClear={() => {
                 setArm(null);
@@ -636,12 +794,15 @@ export function Traces({
                 setKind(null);
                 setStarted(null);
                 setDays(30);
+                setSource(null);
+                setService(null);
                 // Everyone's, as the list's Clear: the person and the agent go with the view.
                 if (onWhose && whose !== "all") return onWhose("all");
                 if (user) return onUser(undefined);
                 if (mine && names?.[0] && agent !== names[0]) onAgent(names[0]);
               }}
             >
+              {sourceFilter}
               {onWhose && (
                 <FilterSection title="Whose">
                   <Seg label="Whose" items={WHOSE} on={whose} set={(w) => w !== whose && onWhose(w)} />
@@ -697,9 +858,14 @@ export function Traces({
               </FilterSection>
             </SortFilter>
           </ListBar>
-          <StatTiles totals={own.answer!.totals} days={own.answer!.days} byDay={own.answer!.by_day!} />
+          {/* The tiles and what stands out count sessions alone: OpenTelemetry's traces aren't in them. */}
+          {via !== "otel" && (
+            <StatTiles totals={own.answer!.totals} days={own.answer!.days} byDay={own.answer!.by_day!} />
+          )}
           {/* Beside an open trace, the list keeps the height they would take. */}
-          {!open && <Insights list={own.answer!.insights ?? []} onTopic={(k) => setKind(k)} everyone={!mine} />}
+          {!open && via !== "otel" && (
+            <Insights list={own.answer!.insights ?? []} onTopic={(k) => setKind(k)} everyone={!mine} />
+          )}
           <div ref={split} className={splitClass(!!open, picked)}>
             <aside
               className={`lv-list lv-cols-trace-table${who ? " lv-cols-who" : ""}`}
@@ -707,29 +873,38 @@ export function Traces({
               ref={column}
               onKeyDown={flip}
             >
-              {own.raw?.length ? (
+              {otelNote && <p className="ap-muted ap-small lv-pad trs-otel-note">{otelNote}</p>}
+              {items.length ? (
                 <>
                   <TraceHead who={who} />
                   <ul className="lv-items">
-                    {own.raw.map((r) => (
-                      <TraceItem
-                        key={r.id}
-                        r={r}
-                        who={who}
-                        on={r.id === open}
-                        pick={() => {
-                          setListOnly(false);
-                          setOpen(r.id);
-                        }}
-                      />
-                    ))}
+                    {items.map((x) =>
+                      "o" in x ? (
+                        otelList(who, [x.o])
+                      ) : (
+                        <TraceItem
+                          key={x.s.id}
+                          r={x.s}
+                          who={who}
+                          on={x.s.id === open}
+                          pick={() => {
+                            setListOnly(false);
+                            setOpen(x.s.id);
+                          }}
+                        />
+                      ),
+                    )}
                     {/* Reaching it reads the next page. */}
                     <li ref={end} aria-hidden />
                   </ul>
                 </>
               ) : (
                 <p className="ap-muted lv-pad">
-                  {typed || arm || outcome || kind || started ? "Nothing matches." : `No sessions in the last ${days} days.`}
+                  {typed || arm || outcome || kind || started || service
+                    ? "Nothing matches."
+                    : via === "otel"
+                      ? `No OpenTelemetry traces in the last ${Math.min(days, OTEL_DAYS)} days.`
+                      : `No ${otel.ok ? "traces" : "sessions"} in the last ${days} days.`}
                 </p>
               )}
               {src.more.busy && <p className="ap-muted ap-small lv-pad">Reading more…</p>}

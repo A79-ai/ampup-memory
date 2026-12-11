@@ -360,3 +360,22 @@
 .tov-sec h3.tov-gap {
   margin-top: 22px;
 }
+/* An OpenTelemetry trace in the list (traceStats.tsx's OtelItem): its root span, and under it where it came from. */
+.trs-otel .lv-item-title {
+  font-family: var(--mono);
+  font-size: 13px;
+}
+.trs-otel-tag {
+  display: block;
+  margin-top: 2px;
+  font-family: var(--sans);
+  font-size: 11px;
+  color: var(--faint);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+/* What the list says of the OpenTelemetry traces it holds: their window, and how many it leaves out. */
+.trs-otel-note {
+  margin: 0 0 8px;
+}
