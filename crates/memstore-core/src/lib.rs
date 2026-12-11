@@ -2414,6 +2414,20 @@ fn added_batches<'a>(was: &[RecordBatch], now: &'a [RecordBatch]) -> Option<Vec<
     )
 }
 
+/// Whether a table of `stamp` is read behind the state held for `key`: it holds only batches that state was built
+/// from, and fewer.
+fn behind_held(
+    vis: &Mutex<HashMap<(String, String), CachedVis>>,
+    key: &(String, String),
+    stamp: &VisStamp,
+) -> bool {
+    vis.lock().unwrap().get(key).is_some_and(|(held, _)| {
+        held.iter()
+            .zip(stamp)
+            .any(|(held, read)| held.len() > read.len() && added_batches(read, held).is_some())
+    })
+}
+
 /// The retractions table's place in a [`VisStamp`].
 const RETRACTED: usize = 5;
 
@@ -12009,6 +12023,34 @@ impl Store {
             metrics::VIS_READS.with_label_values(&["current"]).inc();
             return Ok((v, Arc::default()));
         }
+        // A table read behind the state held, holding only batches it was built from: a read whose loads
+        // overlapped a write here is handed the rows it read, while the store caches the newer ones. Built from
+        // these, the state would take every commit added since for withdrawn (a loss that never was, which drops
+        // every kept answer) and be built in full for them. The tables are read again, once: what is cached now is
+        // at least as new as the state held, which then serves the read or is extended to it. Still behind (a
+        // table that shrank since: a team's memory purged), the state is built from what was read, as before.
+        if behind_held(&self.vis, &key, &stamp) {
+            let tables;
+            (read_at, tables, _) = self.vis_tables(&ns).await?;
+            (
+                ledger,
+                episodes,
+                quotes,
+                schemas,
+                closures,
+                retractions,
+                retention,
+                decisions,
+            ) = tables;
+            stamp = stamp_of(
+                (&ledger, &episodes, &quotes),
+                [&schemas, &closures, &retractions, &retention, &decisions],
+            );
+            if let Some(v) = cached(&stamp) {
+                metrics::VIS_READS.with_label_values(&["read again"]).inc();
+                return Ok((v, Arc::default()));
+            }
+        }
         // Main's last state while the next is built in the background, when what changed since only adds memory:
         // readers never wait on a build for what a write added, and a removal is never served late.
         let last = match may_lag && pinned.is_none() && branch == MAIN {
@@ -17398,13 +17440,22 @@ async fn install(
     let decoded = resident::carried(&files, [entries.get(&key), reusable.as_ref()]);
     let snap = Snapshot { table, rows };
     // A load that began before an own write doesn't replace the fresh rows that write left (`Store::wrote`): fresh
-    // at this generation, they hold every own write so far.
+    // at this generation, they hold every own write so far. Its reader is handed those rows when they are a later
+    // snapshot of the table it read, so they hold every change it read too, a removal included: given its own older
+    // rows, a visibility state took every commit added since for withdrawn (a loss that never was, which dropped
+    // every kept answer) and was built in full for them. Its own rows otherwise (the table made again, its history
+    // expired).
     if generation != started_generation
-        && entries
+        && let Some(e) = entries
             .get(&key)
-            .is_some_and(|e| e.generation == generation && e.fetched.is_some())
+            .filter(|e| e.generation == generation && e.fetched.is_some())
     {
-        return Ok(snap);
+        return Ok(
+            match e.schema_id == schema_id && descends(&e.snap.table, &snap.table) {
+                true => e.snap.clone(),
+                false => snap,
+            },
+        );
     }
     entries.insert(
         key,
@@ -17421,6 +17472,26 @@ async fn install(
         },
     );
     Ok(snap)
+}
+
+/// Whether `later` is `earlier`'s table at `earlier`'s current snapshot or one after it: the same table, with
+/// `earlier`'s snapshot (none when it had none) among the current one's ancestors.
+fn descends(later: &Table, earlier: &Table) -> bool {
+    let (meta, was) = (later.metadata(), earlier.metadata());
+    if meta.uuid() != was.uuid() {
+        return false;
+    }
+    let Some(since) = was.current_snapshot().map(|s| s.snapshot_id()) else {
+        return true;
+    };
+    let mut at = meta.current_snapshot();
+    while let Some(s) = at {
+        if s.snapshot_id() == since {
+            return true;
+        }
+        at = s.parent_snapshot_id().and_then(|p| meta.snapshot_by_id(p));
+    }
+    false
 }
 
 /// `files`' batches in a lasting order: the files `before` (the rows cached before) holds in the order it has them,
