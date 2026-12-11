@@ -21,7 +21,7 @@
 //! not model calls and make no span. A call that makes no request (a reply the model-call cache gave) makes none
 //! either.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -33,6 +33,9 @@ use tokio::sync::mpsc;
 pub const MAX_TEXT: usize = 32_000;
 /// Spans waiting to be sent, at most: past this a finished span is dropped rather than waited for.
 const QUEUE: usize = 4096;
+/// Bytes of spans waiting to be sent, about, at most: a span carries whole prompts, and a burst of replies (a batch
+/// run's) or a receiver that hangs must not pile them up in memory. Past this a finished span is dropped.
+const QUEUE_BYTES: usize = 32 << 20;
 /// Spans in one export, at most.
 const BATCH: usize = 256;
 /// Bytes of spans in one export, about: well under what a receiver takes in one body.
@@ -103,6 +106,8 @@ struct Open {
     attrs: Map<String, Value>,
     /// None until the call is said to have answered; then whether it failed, and why.
     outcome: Option<Option<String>>,
+    /// Made inside a piece of work ([`within`]), which names its task.
+    in_work: bool,
 }
 
 impl Call {
@@ -133,7 +138,9 @@ impl Call {
         if let Some(c) = work.as_ref().and_then(|w| w.conversation.as_deref()) {
             attrs.insert("gen_ai.conversation.id".into(), json!(c));
         }
+        let in_work = work.is_some();
         Call(Some(Box::new(Open {
+            in_work,
             name: format!("{operation} {model}"),
             trace: work.map_or_else(random, |w| w.trace),
             span: random(),
@@ -142,6 +149,15 @@ impl Call {
             attrs,
             outcome: None,
         })))
+    }
+
+    /// Names the call as `task`'s (`memstore.task`) where no piece of work it is made in ([`within`]) names it.
+    pub fn default_task(&mut self, task: &'static str) {
+        if let Some(o) = &mut self.0
+            && !o.in_work
+        {
+            o.attrs.insert("memstore.task".into(), json!(task));
+        }
     }
 
     /// Whether this call is traced: what a caller checks before it builds anything only a span would read.
@@ -277,7 +293,11 @@ impl Drop for Call {
             "attributes": attributes(&o.attrs),
             "status": status,
         });
-        if e.tx.try_send(Msg::Span(span)).is_err() {
+        let size = span.to_string().len();
+        if QUEUED.fetch_add(size, Ordering::Relaxed) + size > QUEUE_BYTES
+            || e.tx.try_send(Msg::Span(span, size)).is_err()
+        {
+            QUEUED.fetch_sub(size, Ordering::Relaxed);
             DROPPED.fetch_add(1, Ordering::Relaxed);
         }
     }
@@ -285,9 +305,12 @@ impl Drop for Call {
 
 /// Spans dropped because the queue was full or the export failed, since the process started.
 static DROPPED: AtomicU64 = AtomicU64::new(0);
+/// Bytes of the spans in the queue and in the batch not sent yet.
+static QUEUED: AtomicUsize = AtomicUsize::new(0);
 
 enum Msg {
-    Span(Value),
+    /// A span, and its size in bytes.
+    Span(Value, usize),
     Flush(tokio::sync::oneshot::Sender<()>),
 }
 
@@ -384,36 +407,28 @@ async fn export(
     let (mut batch, mut bytes) = (Vec::new(), 0usize);
     let mut tick = tokio::time::interval(EVERY);
     loop {
-        tokio::select! {
+        let (full, done, last) = tokio::select! {
             m = rx.recv() => match m {
-                Some(Msg::Span(s)) => {
-                    bytes += s.to_string().len();
+                Some(Msg::Span(s, size)) => {
+                    bytes += size;
                     batch.push(s);
-                    if batch.len() >= BATCH || bytes >= BATCH_BYTES {
-                        send(std::mem::take(&mut batch)).await;
-                        bytes = 0;
-                    }
+                    (batch.len() >= BATCH || bytes >= BATCH_BYTES, None, false)
                 }
-                Some(Msg::Flush(done)) => {
-                    if !batch.is_empty() {
-                        send(std::mem::take(&mut batch)).await;
-                        bytes = 0;
-                    }
-                    let _ = done.send(());
-                }
-                None => {
-                    if !batch.is_empty() {
-                        send(batch).await;
-                    }
-                    return;
-                }
+                Some(Msg::Flush(done)) => (true, Some(done), false),
+                None => (true, None, true),
             },
-            _ = tick.tick() => {
-                if !batch.is_empty() {
-                    send(std::mem::take(&mut batch)).await;
-                    bytes = 0;
-                }
-            }
+            _ = tick.tick() => (true, None, false),
+        };
+        if full && !batch.is_empty() {
+            send(std::mem::take(&mut batch)).await;
+            QUEUED.fetch_sub(bytes, Ordering::Relaxed);
+            bytes = 0;
+        }
+        if let Some(done) = done {
+            let _ = done.send(());
+        }
+        if last {
+            return;
         }
     }
 }

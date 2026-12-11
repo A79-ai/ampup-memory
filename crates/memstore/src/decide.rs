@@ -292,6 +292,7 @@ impl Decider {
             };
             let mut span = memstore_core::genai_trace::Call::start("chat", provider, &self.model);
             span.set("memstore.decisions", true);
+            span.default_task("decide");
             if span.on() {
                 span.prompt(&serde_json::to_string_pretty(&body).unwrap_or_default());
             }

@@ -731,5 +731,7 @@ pub async fn worker(
         tokio::select! { result = work => result, result = monitor => result }
     }).await;
     turn.finish(&writing).await;
+    // The run's model calls' spans, before the pod exits ([`memstore_core::genai_trace`]).
+    memstore_core::genai_trace::flush(Duration::from_secs(5)).await;
     result
 }

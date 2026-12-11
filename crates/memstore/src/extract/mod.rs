@@ -1632,6 +1632,8 @@ impl Extractor {
             }
         };
         span.answer(&text, self.stop(&v));
+        // Sent now: its time is the model's, not the cache's or the log's writes after it.
+        drop(span);
         let whole = self.finished(&v);
         let kept = whole && usable(&text);
         if let Some(k) = &cached
