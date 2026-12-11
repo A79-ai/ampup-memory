@@ -286,7 +286,7 @@ async fn walk(seed: u64, steps: usize) {
             Step::Extract { note } => {
                 let tag = format!("xqf{:03}", facts.len());
                 let mut f = Fact::new(&format!("deal:{tag}"), "owner", &format!("{COMMON} {tag}"));
-                f.source_episodes = vec![notes[note].episode.as_str().into()];
+                f.source_episodes = vec![notes[note].episode.as_str().into()].into();
                 store
                     .commit(
                         &Scope::org(ORGS[notes[note].org]).unwrap(),
