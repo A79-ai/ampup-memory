@@ -5433,6 +5433,8 @@ const SLOW_FACT_MS: f32 = 1_000.0;
 struct SlowLog {
     scope: String,
     t0: std::time::Instant,
+    /// How busy the process was over the search ([`crate::running::Usage`]).
+    usage: crate::running::Usage,
     took: std::sync::Mutex<Vec<(&'static str, f64)>>,
     lists: std::sync::Mutex<Vec<String>>,
     /// The query's distinct keyword terms: a keyword list's time grows with them.
@@ -5467,12 +5469,13 @@ impl Drop for SlowLog {
             n => format!(", the {n} fewest facts hold searched"),
         };
         eprintln!(
-            "slow fact search in {}: {} ms (ms since start: {}; lists: {}; {} keyword terms{searched})",
+            "slow fact search in {}: {} ms (ms since start: {}; lists: {}; {} keyword terms{searched}; {})",
             self.scope,
             self.t0.elapsed().as_millis(),
             phases.join(", "),
             self.lists.lock().map(|l| l.join(", ")).unwrap_or_default(),
             self.terms.load(std::sync::atomic::Ordering::Relaxed),
+            self.usage.since(self.t0.elapsed().as_millis() as u64),
         );
     }
 }
@@ -5503,6 +5506,7 @@ async fn ranked(
     let slow = SlowLog {
         scope: scope.to_string(),
         t0: std::time::Instant::now(),
+        usage: crate::running::Usage::now(),
         took: Default::default(),
         lists: Default::default(),
         terms: Default::default(),

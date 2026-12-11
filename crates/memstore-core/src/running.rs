@@ -401,14 +401,15 @@ pub fn watch_stalls(at_least: Duration) {
     }
 }
 
-/// The process's CPU time and its cgroup's CFS throttling, read together.
-struct Usage {
+/// The process's CPU time and its cgroup's CFS throttling, read together: a slow step's line says with it whether
+/// the process was busy on every CPU it may use (starved), throttled, or mostly waiting (on storage, a lock).
+pub struct Usage {
     cpu_us: Option<u64>,
     throttled: Option<(u64, u64)>,
 }
 
 impl Usage {
-    fn now() -> Usage {
+    pub fn now() -> Usage {
         Usage {
             cpu_us: cpu_us(),
             throttled: throttled(),
@@ -416,7 +417,7 @@ impl Usage {
     }
 
     /// What happened between this reading and now, `took` ms later.
-    fn since(&self, took: u64) -> String {
+    pub fn since(&self, took: u64) -> String {
         let later = Usage::now();
         let mut out = vec![];
         if let (Some(a), Some(b)) = (self.cpu_us, later.cpu_us) {

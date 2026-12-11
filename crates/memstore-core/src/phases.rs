@@ -75,6 +75,31 @@ pub fn mark(what: &'static str) {
     });
 }
 
+/// The timed request this is called in, for marks another task makes on its behalf ([`mark_for`]): a group
+/// commit's leader marks each commit it takes on on that commit's own caller's line.
+#[derive(Clone)]
+pub struct For(Marks);
+
+impl std::fmt::Debug for For {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("phases::For")
+    }
+}
+
+/// The timed request (if any) this is called in.
+pub fn here() -> Option<For> {
+    MARKS.try_with(|(m, _)| For(m.clone())).ok()
+}
+
+/// Notes that `request` (if any) reached `what`, from whatever task does its work.
+pub fn mark_for(request: Option<&For>, what: &'static str) {
+    if let Some(For(m)) = request {
+        let mut m = m.lock().unwrap();
+        let ms = m.0.elapsed().as_millis();
+        m.1.push(("", what, ms));
+    }
+}
+
 /// How long ago the timed request (if any) began: none outside one.
 pub fn elapsed() -> Option<std::time::Duration> {
     MARKS.try_with(|(m, _)| m.lock().unwrap().0.elapsed()).ok()

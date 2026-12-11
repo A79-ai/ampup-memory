@@ -6000,6 +6000,8 @@ struct PendingCommit {
     fence: Option<Fence>,
     /// When it joined the queue: a slow batch's line says how long its commits waited for their turn.
     queued_at: Instant,
+    /// The request it is for, if any: its slow line says when the leader began its batch and appended its rows.
+    marks: Option<crate::phases::For>,
 }
 
 #[derive(Default)]
@@ -8360,6 +8362,7 @@ impl Store {
                 _workspace,
                 fence: self.fence.clone(),
                 queued_at: Instant::now(),
+                marks: crate::phases::here(),
                 caller: crate::loads::caller(),
                 request: crate::loads::is_request(),
                 leave_if_gone,
@@ -8868,6 +8871,9 @@ impl Store {
                 .map(|_| uuid::Uuid::new_v4().to_string())
                 .collect();
             running.step(format!("group commit of {}", batch.len()));
+            for p in &batch {
+                crate::phases::mark_for(p.marks.as_ref(), "commit: its batch begun");
+            }
             let waited = batch
                 .iter()
                 .map(|p| p.queued_at.elapsed())
@@ -8994,6 +9000,9 @@ impl Store {
         .await?;
         took.appends = at.elapsed();
         took.tables = *slowest.lock().unwrap();
+        for p in batch {
+            crate::phases::mark_for(p.marks.as_ref(), "commit: rows appended");
+        }
         let entries: Vec<(&str, String, &str, &str, &Scope)> = batch
             .iter()
             .zip(ids)
@@ -9107,19 +9116,23 @@ impl Store {
             // Each scope's ledger as read now, before the batch's rows go on it: the one held for this read of the
             // table ([`Store::ledger_at`]), shared with its readers, copied only to add a row a later commit of the
             // batch in the same scope is checked against.
+            let at = Instant::now();
             let mut ledgers: HashMap<&str, Arc<Ledger>> = HashMap::new();
             for (_, ns, _, _, _) in entries {
                 if !ledgers.contains_key(ns.as_str()) {
                     ledgers.insert(ns.as_str(), self.ledger_at(ns, &snap.rows).await);
                 }
             }
+            steps.ledgers += at.elapsed();
             // Each scope this batch commits to main in, its ledger's fingerprint.
+            let at = Instant::now();
             let mut prints: HashMap<&str, [u8; 32]> = HashMap::new();
             for (_, ns, branch, _, _) in entries {
                 if *branch == MAIN && !prints.contains_key(ns.as_str()) {
                     prints.insert(ns.as_str(), ledgers[ns.as_str()].fingerprint());
                 }
             }
+            steps.prints += at.elapsed();
             // The scopes whose checks passed on their ledger as it still is. Under the governance oracle they are run
             // again all the same, and one refused where it was kept is said and fails the commit.
             let kept: HashSet<&str> = prints
@@ -9177,6 +9190,7 @@ impl Store {
                 (vec![], vec![], vec![], vec![], vec![], vec![]);
             for (k, (id, ns, branch, actor, scope)) in entries.iter().enumerate() {
                 let ledger = ledgers.get_mut(ns.as_str()).expect("read above");
+                let at = Instant::now();
                 let (ps, latest) = match chains.get(&(ns.as_str(), *branch)) {
                     Some((prev, t)) => (vec![prev.clone()], Some(*t)),
                     None => {
@@ -9189,6 +9203,7 @@ impl Store {
                         (heads, latest)
                     }
                 };
+                steps.heads += at.elapsed();
                 let recorded = latest.map_or(self.now(), |t| self.now().max(t + 1));
                 if *branch == MAIN && !cleared.contains(ns.as_str()) {
                     let at = Instant::now();
@@ -9275,6 +9290,7 @@ impl Store {
                     let ms = 5
                         + (uuid::Uuid::new_v4().as_u128() % 50) as u64
                             * (attempt.min(8) as u64 + 1);
+                    steps.slept += Duration::from_millis(ms);
                     tokio::time::sleep(Duration::from_millis(ms)).await;
                 }
                 Err(e) => {
@@ -16939,13 +16955,20 @@ impl std::error::Error for Rewriting {}
 static LEDGER_WAIT_MAX_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Where one ledger append's time went ([`Store::append_ledger_rows`]): reading the ledger's snapshot, the owner
-/// checks, the compare-and-set append, over how many attempts (a lost race tries again from the snapshot). The rest
-/// is the ledger's rows read for each scope and their heads found. The slowest owner check's steps are kept too, with
+/// checks, the compare-and-set append, over how many attempts (a lost race tries again from the snapshot), and
+/// between them each scope's ledger read from the snapshot, its fingerprint and its heads. The rest is waiting for
+/// an async worker between those steps. The slowest owner check's steps are kept too, with
 /// its scope: the tables it read, main walked, the governance state folded, and the commits' impact.
 #[derive(Default)]
 struct LedgerSteps {
     attempts: u32,
     snapshot: Duration,
+    /// Each scope's ledger read from the snapshot's rows, their fingerprints, and the branches' heads found.
+    ledgers: Duration,
+    prints: Duration,
+    heads: Duration,
+    /// Waited between attempts.
+    slept: Duration,
     owners: Duration,
     append: Duration,
     /// On the attempts after the first, the scopes whose owner checks were kept (their ledger unchanged) and those
@@ -16971,7 +16994,15 @@ impl LedgerSteps {
         if took < SLOW_COMMIT {
             return;
         }
-        let rest = took.saturating_sub(self.snapshot + self.owners + self.append);
+        let rest = took.saturating_sub(
+            self.snapshot
+                + self.ledgers
+                + self.prints
+                + self.heads
+                + self.slept
+                + self.owners
+                + self.append,
+        );
         let slowest = match &self.slowest {
             Some((ns, marks, took)) if !marks.is_empty() => {
                 format!(" (slowest owner check, of {ns}, ms since it began: {marks}, done {took})")
@@ -16986,13 +17017,18 @@ impl LedgerSteps {
             false => String::new(),
         };
         eprintln!(
-            "ledger append {how} in {} ms over {} attempts: snapshot {} ms, ledger rows and heads {} ms, owner checks {} ms, append {} ms{retried}{slowest}",
+            "ledger append {how} in {} ms over {} attempts: snapshot {} ms, scopes' ledgers {} ms, fingerprints {} ms, \
+             heads {} ms, owner checks {} ms, append {} ms, slept {} ms, the rest {} ms{retried}{slowest}",
             took.as_millis(),
             self.attempts,
             self.snapshot.as_millis(),
-            rest.as_millis(),
+            self.ledgers.as_millis(),
+            self.prints.as_millis(),
+            self.heads.as_millis(),
             self.owners.as_millis(),
-            self.append.as_millis()
+            self.append.as_millis(),
+            self.slept.as_millis(),
+            rest.as_millis(),
         );
     }
 }

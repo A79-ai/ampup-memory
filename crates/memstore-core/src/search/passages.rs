@@ -1908,8 +1908,9 @@ async fn search_once(
     k: usize,
     rank: search::Rank,
 ) -> Result<Vec<PassageHit>> {
-    // Each phase's end, for the slow-search log below.
+    // Each phase's end, for the slow-search log below, and how busy the process was meanwhile.
     let t0 = std::time::Instant::now();
+    let usage = crate::running::Usage::now();
     let mut took: Vec<(&str, f64)> = vec![];
     macro_rules! mark {
         ($what:expr) => {
@@ -2156,8 +2157,9 @@ async fn search_once(
         };
         let ms = q_t.elapsed().as_millis();
         let wanted: Vec<u64> = ids.iter().map(|(id, _)| *id).collect();
+        let rows_t = std::time::Instant::now();
         let (rows, taken) = candidates(index_ref, ds, &wanted, &placed, after_ranking).await?;
-        anyhow::Ok(Some((ids, ms, rows, taken)))
+        anyhow::Ok(Some((ids, ms, rows, taken, rows_t.elapsed().as_millis())))
     };
     let embedded_at = std::sync::Mutex::new(None);
     let first_vector = async {
@@ -2179,7 +2181,7 @@ async fn search_once(
     // Rows taken from the index (not in memory) for the round under way: keys, texts and occurrences.
     let mut taken = Taken::default();
     for first in [&mut first_keyword, &mut first_vector] {
-        if let Some((_, _, rows, t)) = first.as_mut() {
+        if let Some((_, _, rows, t, _)) = first.as_mut() {
             known.extend(std::mem::take(rows));
             taken.add(*t);
         }
@@ -2223,8 +2225,9 @@ async fn search_once(
                     first_keyword.take()
                 };
                 queries.push(async move {
-                    if let Some((ids, ms, _, _)) = read {
-                        return anyhow::Ok((by_vector, ids, ms));
+                    // A first list's rows were read with it: how long that took is said beside it.
+                    if let Some((ids, ms, _, _, rows_ms)) = read {
+                        return anyhow::Ok((by_vector, ids, ms, Some(rows_ms)));
                     }
                     let q_t = std::time::Instant::now();
                     // Without a vector index, the embeddings held in memory are searched.
@@ -2243,21 +2246,24 @@ async fn search_once(
                         }
                         (None, None) => search::rows::ids(scan).await?,
                     };
-                    anyhow::Ok((by_vector, ids, q_t.elapsed().as_millis()))
+                    anyhow::Ok((by_vector, ids, q_t.elapsed().as_millis(), None))
                 });
             }
             let lists = futures::future::try_join_all(queries).await?;
             let queried = round_t.elapsed().as_millis();
             let mut round = format!("fetch {fetch}:");
-            for (by_vector, l, ms) in &lists {
+            for (by_vector, l, ms, rows_ms) in &lists {
                 let what = if *by_vector { "vector" } else { "keyword" };
                 round.push_str(&format!(" {what} {ms} ms {} rows,", l.len()));
+                if let Some(r) = rows_ms {
+                    round.push_str(&format!(" their rows read in {r} ms,"));
+                }
             }
             let r = std::mem::take(&mut *reranked.lock().unwrap());
             if r.local + r.estimated > 0 {
                 round.push_str(&format!("{r},"));
             }
-            let lists: Vec<_> = lists.into_iter().map(|(v, l, _)| (v, l)).collect();
+            let lists: Vec<_> = lists.into_iter().map(|(v, l, _, _)| (v, l)).collect();
             let ids: Vec<u64> = lists
                 .iter()
                 .flat_map(|(_, l)| l.iter().map(|(id, _)| *id))
@@ -2376,7 +2382,7 @@ async fn search_once(
         let phases: Vec<String> = took.iter().map(|(w, ms)| format!("{w} {ms:.0}")).collect();
         eprintln!(
             "slow passage search in {scope}: {} ms (ms since start: {}; {} tail passages, prefilter {:?} ids; \
-             filter {}; {searched} of {} keyword terms searched; rounds: {})",
+             filter {}; {searched} of {} keyword terms searched; rounds: {}; {})",
             t0.elapsed().as_millis(),
             phases.join(", "),
             tail_len,
@@ -2384,6 +2390,7 @@ async fn search_once(
             filter_keys.as_deref().unwrap_or("in the index"),
             q_terms.len(),
             rounds.join(" | "),
+            usage.since(t0.elapsed().as_millis() as u64),
         );
     }
     Ok(out)
