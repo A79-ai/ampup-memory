@@ -1313,10 +1313,10 @@ struct Remade {
 /// One round of [`after_loss`]: the reads of every reader `scope`'s file lists who still reads it as they did
 /// ([`reader_of`], with the directory as it is now), as the warm-up makes them: the newest visitor first, every
 /// reader's Home's week, review counts and first reads ([`beside_home`]), then the listings of a type's entities, then
-/// the reads of the whole answer log, at most [`WHOLE_LOG_PRIMES`] of them. One reader's reads at a time across the
-/// server ([`AHEAD_TURN`]), each behind the reads someone waits on, with one heavy background job at a time
-/// ([`crate::priority::heavy_turn`]), and not while memory is short ([`crate::running::shed`]): their next visits work
-/// them out. Stops once `stop` says so.
+/// the reads of the whole answer log, at most [`WHOLE_LOG_PRIMES`] of them. [`AFTER_LOSS_AT_ONCE`] readers' reads at
+/// a time across the server ([`AHEAD_TURN`]; the whole log's one reader's), each behind the reads someone waits on,
+/// with one heavy background job at a time ([`crate::priority::heavy_turn`]), and not while memory is short
+/// ([`crate::running::shed`]): their next visits work them out. Stops once `stop` says so.
 async fn remake(
     state: &Arc<State>,
     scope: &Scope,
@@ -1368,16 +1368,25 @@ async fn remake(
     };
     let mut whole_made = 0;
     for pass in 0..3 {
-        for ((who, via, first, last, whole), (id, named)) in readers.iter().zip(&held) {
-            let reads = [first, last, whole][pass];
-            // The reads held for them alone go with their type listings.
-            let named: &[Value] = match pass {
-                1 => named,
-                _ => &[],
-            };
-            if pass > 0 && reads.is_empty() && named.is_empty() {
-                continue;
-            }
+        // Each reader's reads of this pass, the reads held for them alone with their type listings.
+        let due: Vec<_> = readers
+            .iter()
+            .zip(&held)
+            .map(|((who, via, first, last, whole), (id, named))| {
+                let named: &[Value] = match pass {
+                    1 => named,
+                    _ => &[],
+                };
+                (who, via, [first, last, whole][pass], id, named)
+            })
+            .filter(|(_, _, reads, _, named)| pass == 0 || !reads.is_empty() || !named.is_empty())
+            .collect();
+        // Several readers at once but for the whole log's reads, the heaviest.
+        let at_once = match pass {
+            2 => 1,
+            _ => AFTER_LOSS_AT_ONCE,
+        };
+        for chunk in due.chunks(at_once) {
             if pass == 2 && whole_made >= WHOLE_LOG_PRIMES {
                 break;
             }
@@ -1394,37 +1403,49 @@ async fn remake(
                 return Ok(r);
             };
             crate::priority::pause_for_reads().await;
-            // No one written down reads as a superuser.
-            let every_session = every_session(&store, scope, who, via, false).await;
-            let reader = crate::browse::Reader { who, every_session };
-            r.asked += reads.len() + named.len();
-            let made = match pass {
-                0 => beside_home(state, &store, scope, reader, via, reads, true)
-                    .await
-                    .map(|(_, n)| n),
-                _ => replay_reads(state, &store, scope, reader, via, reads).await,
-            };
-            let made = match named.is_empty() {
-                true => made,
-                false => {
-                    let n = remake_named(&store, scope, who, id, named).await;
-                    made.map(|m| m + n)
-                }
-            };
-            match made {
-                Ok(n) => {
-                    r.made += n;
-                    crate::metrics::READS_MADE_AFTER_LOSS.inc_by(n as u64);
-                    if pass == 2 {
-                        whole_made += n;
+            let store = &store;
+            let made = futures::future::join_all(chunk.iter().map(
+                |&(who, via, reads, id, named)| async move {
+                    // No one written down reads as a superuser.
+                    let every_session = every_session(store, scope, who, via, false).await;
+                    let reader = crate::browse::Reader { who, every_session };
+                    let made = match pass {
+                        0 => beside_home(state, store, scope, reader, via, reads, true)
+                            .await
+                            .map(|(_, n)| n),
+                        _ => replay_reads(state, store, scope, reader, via, reads).await,
+                    };
+                    match named.is_empty() {
+                        true => made,
+                        false => {
+                            let n = remake_named(store, scope, who, id, named).await;
+                            made.map(|m| m + n)
+                        }
                     }
+                },
+            ))
+            .await;
+            for ((_, _, reads, _, named), made) in chunk.iter().zip(made) {
+                r.asked += reads.len() + named.len();
+                match made {
+                    Ok(n) => {
+                        r.made += n;
+                        crate::metrics::READS_MADE_AFTER_LOSS.inc_by(n as u64);
+                        if pass == 2 {
+                            whole_made += n;
+                        }
+                    }
+                    Err(e) => eprintln!("after a loss: a reader of {scope} not made again: {e:#}"),
                 }
-                Err(e) => eprintln!("after a loss: a reader of {scope} not made again: {e:#}"),
             }
         }
     }
     Ok(r)
 }
+
+/// How many readers' reads a round after a loss ([`remake`]) makes again at once, the newest visitors first: one at a
+/// time, a large org's readers waited ten minutes for the last of theirs.
+const AFTER_LOSS_AT_ONCE: usize = 3;
 
 /// One look of [`keep_warm`]: how many readers the file lists who still read `scope` as they did.
 async fn list_readers(state: &Arc<State>, scope: &Scope) -> Result<usize> {

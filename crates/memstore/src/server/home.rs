@@ -59,8 +59,8 @@
 //! the one kept (a change here dropped it, memory lost something, the facts or the log were rewritten) or it is
 //! [`idle_renew`] old, so a visit hours or days after the last is answered at once, at any age of the server. An ask
 //! that finds none kept says why at once ([`crate::kept_answers::Kept::may_peek`]), without reading main's state. A
-//! run works out at most [`PER_RUN`] readers' answers, those with none kept an ask could be answered from first, then
-//! those worked out longest ago, and an org has at most one run every `AMPUP_MEMORY_HOME_AHEAD_SECS` ([`run_every`],
+//! run works out at most [`PER_RUN`] readers' answers, or [`COLD_PER_RUN`] at once of those with none kept an ask could
+//! be answered from, who go first (the latest to ask first), then those worked out longest ago, and an org has at most one run every `AMPUP_MEMORY_HOME_AHEAD_SECS` ([`run_every`],
 //! 60 s by default; [`COLD_EVERY`] when a reader has none kept), with [`AT_ONCE`] memories worked out at a time across
 //! the server. Its parts are read as an ask reads them: a kept part from an earlier state memory lost nothing since
 //! may answer while that part's next answer is worked out in the background ([`crate::kept_answers`]), so an answer
@@ -195,6 +195,9 @@ const RENEW: Duration = Duration::from_secs(120);
 /// [`run_every`] and fewer than ten of them watched, each is worked out again within ten minutes, and an ask with none
 /// kept young enough works out its own parts.
 const PER_RUN: usize = 1;
+/// How many watched readers with none kept ([`cold`]) one run works out at once: after a loss every reader is, and
+/// one at a time (3-5 s each on a large org) left the last of them a minute behind. The latest to ask go first.
+const COLD_PER_RUN: usize = 3;
 /// How long an answer worked out ahead waits for its parts (the proposals main's state can't tell, for their
 /// branches' states): one not [`settled`] by then is worked out again at the next run, so a memory whose branches
 /// are still being built doesn't hold the server's turn ([`AT_ONCE`]).
@@ -1688,7 +1691,8 @@ pub(super) async fn prime(
 }
 
 /// Works out the answers of a memory's watched readers ahead, while any is watched: at most [`PER_RUN`] a run, the one
-/// worked out longest ago (or never) first, and at most one run of its org every [`run_every`].
+/// worked out longest ago (or never) first, and at most one run of its org every [`run_every`]; or, while any has none
+/// kept, [`COLD_PER_RUN`] of those at once, the latest to ask first, a run every [`COLD_EVERY`].
 async fn ahead_loop(ns: String) {
     loop {
         tokio::time::sleep(LOOK_EVERY).await;
@@ -1696,7 +1700,7 @@ async fn ahead_loop(ns: String) {
         if crate::running::shed("home_ahead") {
             continue;
         }
-        let mut readers: Vec<(String, Watched)> = {
+        let readers: Vec<(String, Watched)> = {
             let mut all = WATCHED.lock().unwrap();
             let Some(readers) = all.get_mut(&ns) else {
                 return;
@@ -1711,56 +1715,84 @@ async fn ahead_loop(ns: String) {
                 .map(|(k, w)| (k.clone(), w.clone()))
                 .collect()
         };
-        // Those with none kept an ask could be answered from first ([`cold`]), then never worked out, then the
-        // longest ago: every reader has their turn however many are watched.
-        readers.sort_by_key(|(k, w)| (!cold(&ns, k, w), w.worked.as_ref().map(|d| d.when)));
+        // Those with none kept an ask could be answered from first ([`cold`]), the latest to ask first: the pages
+        // opened next are theirs; one worked out within the last run's gap and still with none kept (its parts not
+        // settled) after those not tried since, so no three keep the turn. Then never worked out, then the longest
+        // ago: every reader has their turn however many are watched.
+        let mut readers: Vec<(bool, String, Watched)> = readers
+            .into_iter()
+            .map(|(k, w)| (cold(&ns, &k, &w), k, w))
+            .collect();
+        readers.sort_by_key(|(cold, _, w)| {
+            (
+                !cold,
+                *cold
+                    && w.worked
+                        .as_ref()
+                        .is_some_and(|d| d.when.elapsed() < run_every()),
+                cold.then(|| std::cmp::Reverse(w.asked)),
+                w.worked.as_ref().map(|d| d.when),
+            )
+        });
         let org = readers[0]
-            .1
+            .2
             .scope
             .org_name()
             .map_or_else(|| ns.clone(), String::from);
         // A reader with none kept is worked out within [`COLD_EVERY`] of the org's last run, not [`run_every`]: a
         // change here drops every reader's answer at once, and each visit until theirs is worked out again works
-        // its parts out itself.
-        let gap = match cold(&ns, &readers[0].0, &readers[0].1) {
-            true => COLD_EVERY,
-            false => run_every(),
+        // its parts out itself. Up to [`COLD_PER_RUN`] of them at once.
+        let cold_run = readers[0].0;
+        let (gap, per_run) = match cold_run {
+            true => (COLD_EVERY, COLD_PER_RUN),
+            false => (run_every(), PER_RUN),
         };
         let Some(before) = run_due(&org, gap) else {
             continue;
         };
+        let Ok(_turn) = TURNS.acquire().await else {
+            return;
+        };
+        // A run of readers with none kept takes only those.
+        let mut next = readers
+            .into_iter()
+            .filter(|(cold, _, _)| *cold || !cold_run)
+            .map(|(_, k, w)| (k, w));
         let mut ran = 0;
-        for (key, w) in readers {
-            if ran == PER_RUN {
+        while ran < per_run {
+            let batch: Vec<(String, Watched)> = next.by_ref().take(per_run - ran).collect();
+            if batch.is_empty() {
                 break;
             }
-            let Ok(_turn) = TURNS.acquire().await else {
-                return;
-            };
-            let worked = match work_ahead(&ns, &key, &w).await {
-                Ok(None) => continue,
-                Ok(Some(worked)) => worked,
-                // A failure is a run too (it is tried again at the next, not at the next look).
-                Err(e) => {
-                    eprintln!(
-                        "home: {}'s answer in {ns} not worked out ahead: {e:#}",
-                        w.who.user()
-                    );
-                    Worked {
-                        when: std::time::Instant::now(),
-                        main: None,
-                        again: false,
+            let worked =
+                futures::future::join_all(batch.iter().map(|(key, w)| work_ahead(&ns, key, w)))
+                    .await;
+            for ((key, w), worked) in batch.into_iter().zip(worked) {
+                let worked = match worked {
+                    Ok(None) => continue,
+                    Ok(Some(worked)) => worked,
+                    // A failure is a run too (it is tried again at the next, not at the next look).
+                    Err(e) => {
+                        eprintln!(
+                            "home: {}'s answer in {ns} not worked out ahead: {e:#}",
+                            w.who.user()
+                        );
+                        Worked {
+                            when: std::time::Instant::now(),
+                            main: None,
+                            again: false,
+                        }
                     }
+                };
+                ran += 1;
+                if let Some(w) = WATCHED
+                    .lock()
+                    .unwrap()
+                    .get_mut(&ns)
+                    .and_then(|r| r.get_mut(&key))
+                {
+                    w.worked = Some(worked);
                 }
-            };
-            ran += 1;
-            if let Some(w) = WATCHED
-                .lock()
-                .unwrap()
-                .get_mut(&ns)
-                .and_then(|r| r.get_mut(&key))
-            {
-                w.worked = Some(worked);
             }
         }
         if ran == 0 {
