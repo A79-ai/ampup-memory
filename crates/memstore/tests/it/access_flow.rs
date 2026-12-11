@@ -2344,6 +2344,37 @@ async fn a_dream_decision_left_waiting_applies_on_its_own() {
     use memstore::server::dream_review::{AUTO_BY, apply_waited};
     // Not yet a day old: it waits.
     assert_eq!(apply_waited(&store, &acme, 1).await.unwrap(), 0);
+
+    // Alice lists them while it applies: the first time she finds it applied, it says it was applied on its own (its
+    // ACL and its review land together, never one read without the other).
+    let alice = crate::isolation::id_token(&issuer, "alice@acme.com");
+    let first_applied = tokio::spawn({
+        let (s, alice) = (s.clone(), alice.clone());
+        async move {
+            let up = Instant::now();
+            loop {
+                let (status, body) = crate::isolation::post(
+                    &format!("{s}/admin"),
+                    &alice,
+                    &json!({"op": "dream_decisions", "org": "acme", "view": "org"}),
+                )
+                .await;
+                assert_eq!(status, 200, "{body}");
+                let l: Value = serde_json::from_str(&body).unwrap();
+                let d = l["result"]["decisions"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .find(|d| d["kind"] == "end" && d["status"] == "applied")
+                    .cloned();
+                if let Some(d) = d {
+                    break d;
+                }
+                assert!(up.elapsed() < Duration::from_secs(30), "never applied: {l}");
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
+    });
     // Waited long enough (no wait at all, here): applied, once.
     let n = apply_waited(&store, &acme, 0).await.unwrap();
     assert!(n >= 1, "nothing applied");
@@ -2353,29 +2384,7 @@ async fn a_dream_decision_left_waiting_applies_on_its_own() {
         "applied twice"
     );
 
-    let alice = crate::isolation::id_token(&issuer, "alice@acme.com");
-    let up = Instant::now();
-    let d = loop {
-        let (status, body) = crate::isolation::post(
-            &format!("{s}/admin"),
-            &alice,
-            &json!({"op": "dream_decisions", "org": "acme", "view": "org"}),
-        )
-        .await;
-        assert_eq!(status, 200, "{body}");
-        let l: Value = serde_json::from_str(&body).unwrap();
-        let d = l["result"]["decisions"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .find(|d| d["kind"] == "end" && d["status"] == "applied")
-            .cloned();
-        if let Some(d) = d {
-            break d;
-        }
-        assert!(up.elapsed() < Duration::from_secs(30), "never applied: {l}");
-        tokio::time::sleep(Duration::from_millis(200)).await;
-    };
+    let d = first_applied.await.unwrap();
     assert_eq!(d["reviewed"]["action"], "apply", "{d}");
     assert_eq!(d["reviewed"]["by"], AUTO_BY, "{d}");
     assert_eq!(d["reviewed"]["auto"], true, "{d}");

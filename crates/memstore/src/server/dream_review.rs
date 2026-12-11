@@ -1297,8 +1297,8 @@ async fn review(
 }
 
 /// Takes `action` on `d` as `by` (a person's sign-in, or [`AUTO_BY`]): the review recorded (who, what, when, and
-/// for one applied once it waited too long, `auto` and the days it waited) and the record's ACL changed, in the
-/// order that leaves the decision as it was when one of them fails.
+/// for one applied once it waited too long, `auto` and the days it waited) and the record's ACL changed: in one
+/// commit to apply it, in the order that leaves the decision as it was when one of them fails to take it back.
 async fn act(
     store: &Store,
     scope: &Scope,
@@ -1346,49 +1346,50 @@ async fn act(
         Action::Apply => vec![d.audience.clone()],
         _ => vec![FORGOTTEN.to_string()],
     };
-    // Two commits, ordered so that one failing between them leaves the decision as it was, to be retried. A record
-    // that applies to no one reads its status from its newest review (`undone`, `dismissed`, else `released`), so
-    // taking one back records the review first: until its ACL changes the record still stands (`applied` or
-    // `waiting`), and the review's block only keeps a pass from deciding again what it is taking back. Applying one
-    // changes the ACL first: it then stands under its old review (`applied`), never an `apply` review over a record
-    // that applies to no one, which reads as `released`.
-    let reviewed = async {
-        store
-            .commit_derived(scope, by, &[mark], &[], &[], &[])
-            .await
-    };
     // A record no one reads (waiting, or taken back) that its audience may read only once the owners of what it
     // rests on approve stays as it is: taking it from no one would leave it under `FORGOTTEN` alone with no review
     // to say why, which reads as `released`.
     let unread = read.eps.get(&d.id).is_some_and(|e| {
         !e.acl.is_empty() && e.acl.iter().all(|a| a == WAITING_ACL || a == FORGOTTEN)
     });
-    let changed = async {
-        let targets = [AclTarget::Episode(d.id.clone())];
-        if !unread {
-            return store
-                .change_acl_all(scope, by, &targets, &acl)
-                .await
-                .map(drop);
-        }
-        let (_, held) = store.change_acl_or_hold(scope, by, &targets, &acl).await?;
-        match held.is_empty() {
-            true => Ok(()),
-            false => Err(
-                anyhow::Error::new(crate::governance::OwnerApprovalRequired).context(format!(
-                    "the owners of what it rests on must approve its audience reading it: it is still {}",
-                    d.status
-                )),
-            ),
-        }
+    let targets = [AclTarget::Episode(d.id.clone())];
+    let waits = || {
+        anyhow::Error::new(crate::governance::OwnerApprovalRequired).context(format!(
+            "the owners of what it rests on must approve its audience reading it: it is still {}",
+            d.status
+        ))
     };
     if action == Action::Apply {
-        changed.await?;
-        reviewed
-            .await
-            .context("the decision applies, but who applied it wasn't recorded")?;
+        // The ACL and the review in one commit: a record its audience reads stands as `applied`, whatever its review.
+        // Changed first, a list read between the two (another server's, or one behind the tables) found it applied
+        // with no review, as if the pass had applied it at once; and had the review's commit failed it stayed so, no
+        // longer waiting, so never applied again and never shown as applied on its own. When the owners must approve
+        // first, neither is written: it stays as it was.
+        let (n, held) = store
+            .change_acl_or_hold_recorded(scope, by, &targets, &acl, &[mark])
+            .await?;
+        if !held.is_empty() {
+            if !unread {
+                store.revoke_held(scope, by, &held).await?;
+            }
+            return Err(waits());
+        }
+        if n == 0 {
+            return Err(Refused(format!(
+                "it is no longer {}: it was applied meanwhile",
+                d.status
+            ))
+            .into());
+        }
     } else {
-        reviewed.await?;
+        // Two commits, ordered so that one failing between them leaves the decision as it was, to be retried. A
+        // record that applies to no one reads its status from its newest review (`undone`, `dismissed`, else
+        // `released`), so taking one back records the review first: until its ACL changes the record still stands
+        // (`applied` or `waiting`), and the review's block only keeps a pass from deciding again what it is taking
+        // back.
+        store
+            .commit_derived(scope, by, &[mark], &[], &[], &[])
+            .await?;
         // A prune undone brings its versions (or its passages) back before its record says so: one failing between
         // them leaves the record standing, to be undone again (and the review keeps the next pass from pruning them
         // again).
@@ -1403,6 +1404,19 @@ async fn act(
                 .await
                 .context("what it pruned is not back: undo it again")?;
         }
+        let changed = async {
+            if !unread {
+                return store
+                    .change_acl_all(scope, by, &targets, &acl)
+                    .await
+                    .map(drop);
+            }
+            let (_, held) = store.change_acl_or_hold(scope, by, &targets, &acl).await?;
+            match held.is_empty() {
+                true => Ok(()),
+                false => Err(waits()),
+            }
+        };
         changed.await.with_context(|| {
             format!(
                 "the decision is still {}: {} it again",
