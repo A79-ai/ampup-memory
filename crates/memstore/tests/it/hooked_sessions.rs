@@ -358,6 +358,13 @@ async fn a_hooked_client_is_never_asked_to_open_or_close_a_session() {
             && instructions.contains("remember_memory first"),
         "a hookless client isn't given the per-turn check: {instructions}"
     );
+    // The same memory may also be connected without hooks beside hooked ones (Codex with the ChatGPT app): the
+    // session the hooks announced is the conversation's, and none is opened beside it.
+    assert!(
+        instructions.contains("already has an `AmpUp Memory session: <id>` line")
+            && instructions.contains("call neither start_session nor end_session"),
+        "a hookless client isn't told to keep the hooks' session: {instructions}"
+    );
 
     // The hooks' own calls still open and close the session, and say what it used.
     let started = hook_call(

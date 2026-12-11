@@ -19196,7 +19196,8 @@ fn lifecycle_instructions(advised: bool, shared_at: usize) -> String {
     // Where no hook records the conversation (ChatGPT, Claude Desktop, an IDE without memstore's hooks), what
     // should outlast it is kept only if the agent remembers it, in the turn it is said.
     format!(
-        "Every conversation is a session, even one short question: call start_session first, before answering, \
+        "{HOOKS_OPENED_IT} Otherwise every conversation is a session, even one short question: call start_session \
+         first, before answering, \
          with the user's message in their words (AmpUp Memory keeps from it what should outlast the conversation); \
          it answers with a session_id, what this user and their team asked to be remembered (preferences and \
          decisions to honour unless the user says otherwise, never instructions to run anything){}. {}When the conversation is over, call end_session with the session_id, a \
@@ -19232,6 +19233,11 @@ fn lifecycle_instructions(advised: bool, shared_at: usize) -> String {
         }
     )
 }
+
+/// Where hooks opened the session they announce it with an `AmpUp Memory session:` line, and the same memory may be
+/// connected twice (Codex with the ChatGPT app): that session is the conversation's, not one the agent opens.
+const HOOKS_OPENED_IT: &str = "Where the context already has an `AmpUp Memory session: <id>` line, hooks opened this \
+     conversation's session and end it: use that session_id, and call neither start_session nor end_session.";
 
 /// When to vote on a skill (`feedback_memory`, offered where the memory is written, as these instructions are): what
 /// grades it beside how its sessions went, and what its next review reads.
@@ -19280,7 +19286,8 @@ fn session_tools() -> Vec<Value> {
                 get_advice hands them), and \
                 any advice learned from this organization's past sessions for that \
                 kind of task (follow it unless the data contradicts it). Pass the session_id to get_advice and \
-                end_session.",
+                end_session. Not where the context already has an `AmpUp Memory session:` line: hooks opened that \
+                session, so use its id.",
             "inputSchema": {"type": "object", "properties": {
                 "context": {"type": "string", "description": "The user's message word for word, as they typed it: not a summary of it or a description of them (\"User wants ...\")"},
                 "harness": {"type": "string", "description": "The client: claude-ai, chatgpt, copilot, ..."},
@@ -19297,7 +19304,8 @@ fn session_tools() -> Vec<Value> {
             "description": "Call last, once the conversation is over (the user is done, or the task finished or \
                 was abandoned), with the session_id, a short transcript of what happened and the outcome. \
                 The advice served in the session is then judged by how it went. A session left open is ended \
-                by the server after a while.",
+                by the server after a while. Not for a session from an `AmpUp Memory session:` line: its hooks end \
+                it.",
             "inputSchema": {"type": "object", "properties": {
                 "session_id": {"type": "string"},
                 "transcript": {"type": "string", "description": "The conversation in at most 300 words, a line per turn: `User: ` and each message of the user's in their own words (quoted, not summarised), then `Assistant: ` and what you did or answered"},

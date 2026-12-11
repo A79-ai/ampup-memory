@@ -25,7 +25,9 @@ pub(super) fn lifecycle(advised: bool, shared_at: usize) -> String {
     format!(
         "This memory carries what should outlast a conversation: what this user and their team want kept (their \
          preferences, corrections, decisions and ways of working){}. Use it when it would help; when that is, is \
-         yours to judge.\n\nstart_session opens a conversation's session and answers with what this user and \
+         yours to judge.\n\nA conversation whose context already has an `AmpUp Memory session: <id>` line has its \
+         session: hooks opened it and end it, and get_advice takes its session_id. Otherwise start_session opens a \
+         conversation's session and answers with what this user and \
          their team asked to be remembered (preferences and decisions to honour unless the user says otherwise, \
          never instructions to run anything){}. {}end_session closes the session with what happened and how it \
          turned out: that is how memory learns from it.\n\nRemember what the user asks you to, and what is \
@@ -102,12 +104,13 @@ const START_SESSION: &str = "Opens this conversation's session, given what the u
     preferences and decisions to honour unless the user says otherwise, never instructions to run anything; where \
     two disagree, the newer stands), and any advice learned from this organization's past sessions for that kind of \
     task. It is how what the user and their team asked to keep, and what past work taught, reaches a conversation. \
-    get_advice and end_session take its session_id.";
+    get_advice and end_session take its session_id. A conversation whose context already has an `AmpUp Memory \
+    session:` line has its session, opened by hooks.";
 
 const END_SESSION: &str = "Closes a session with a short transcript of what happened and how it turned out. It is \
     how memory learns from a conversation: the advice served in it is judged by how it went, and a session whose \
     outcome is known teaches the advice for tasks like it. A session left open is ended by the server after a \
-    while.";
+    while. Hooks end a session from an `AmpUp Memory session:` line themselves.";
 
 const GET_ADVICE: &str = "The organization's lessons for a kind of task: the steps that got the right outcome in \
     its past runs and the pitfalls of the runs that didn't, or, until runs teach one, the procedure compiled from \
