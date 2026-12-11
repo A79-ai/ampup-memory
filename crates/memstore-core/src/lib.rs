@@ -3663,7 +3663,8 @@ impl Vis {
     /// ([`retracted`]): out of the ACLs, the index and the kinds (so no reader sees them, nor a fact, quote, passage
     /// or hit of theirs), in the retracted and superseded versions, each with the ACL it had and its source, and
     /// with the ACLs of the versions of the sources that now have one replaced counted again. Only for an episode
-    /// current here whose rows are all of commits this state holds, older in the ledger than every new retirement,
+    /// current here whose rows are all of commits this state holds (or that never landed), older in the ledger than
+    /// every new retirement,
     /// and that is no record of a conflict or a restatement: anything else is built for, as is a retirement that
     /// leaves one of its readers without a newer version (a loss, [`Vis::lost_since`]), so the state made holds
     /// what a build holds and loses nothing a build wouldn't count.
@@ -3694,6 +3695,7 @@ impl Vis {
         // takes it), and the commits that wrote it.
         let mut source_of: HashMap<&str, &str> = HashMap::new();
         let mut older: HashSet<&str> = prior.values().flatten().map(String::as_str).collect();
+        let mut unheld: HashSet<&str> = HashSet::new();
         for b in now[1].iter() {
             let in_new_file = new_batches.contains(&batch_id(b));
             let (commit, id, source) = (
@@ -3710,10 +3712,13 @@ impl Vis {
                 if in_new_file || new.contains(c) {
                     return refused("a retired version written again");
                 }
-                // A row of a commit this state doesn't hold (another branch's, one not landed, one withdrawn) is
-                // one a build may read otherwise ([`retracted`] reads withdrawn commits too).
+                // A row of a commit this state doesn't hold: one whose commit never landed (rows are written before
+                // their commit, which may fail) counts for no build, but another branch's or a withdrawn one is one
+                // a build may read otherwise ([`retracted`] reads withdrawn commits too). Told apart below, by
+                // whether the ledger names the commit.
                 if !self.committed.contains(c) {
-                    return refused("a retired version with rows this state doesn't hold");
+                    unheld.insert(c);
+                    continue;
                 }
                 let s = source.value(i);
                 if s.starts_with(conflicts::SOURCE) {
@@ -3753,6 +3758,11 @@ impl Vis {
                 }
                 if older.contains(c) {
                     latest_older = latest_older.max(t);
+                }
+                if unheld.contains(c) {
+                    return refused(
+                        "a retired version with rows of a commit this state doesn't hold",
+                    );
                 }
             }
         }
