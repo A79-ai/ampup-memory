@@ -415,45 +415,101 @@ static STORAGE_TURNS: LazyLock<usize> = LazyLock::new(|| {
         .unwrap_or(64)
 });
 
-async fn turn() -> SemaphorePermit<'static> {
+async fn turn() -> Turn {
+    let who = crate::loads::caller();
     let asked = Instant::now();
     // Never closed, so acquire can't fail.
     let permit = STORAGE_REQUESTS.acquire().await.unwrap();
-    waited_turn(asked.elapsed());
-    permit
+    *HOLDERS.lock().unwrap().entry(who).or_default() += 1;
+    waited_turn(who, asked.elapsed());
+    Turn {
+        _permit: permit,
+        who,
+    }
 }
+
+/// A storage request's turn ([`turn`]): its permit, and whose work holds it ([`crate::loads::caller`]), counted in
+/// [`HOLDERS`] until dropped.
+struct Turn {
+    _permit: SemaphorePermit<'static>,
+    who: &'static str,
+}
+
+impl Drop for Turn {
+    fn drop(&mut self) {
+        let mut held = HOLDERS.lock().unwrap();
+        if let Some(n) = held.get_mut(self.who) {
+            *n -= 1;
+            if *n == 0 {
+                held.remove(self.who);
+            }
+        }
+    }
+}
+
+/// The storage turns held now, by whose work holds them ([`crate::loads::caller`]): what a slow wait waited behind.
+static HOLDERS: LazyLock<std::sync::Mutex<HashMap<&'static str, usize>>> =
+    LazyLock::new(Default::default);
 
 /// A wait for a storage turn long enough to count ([`waited_turn`]).
 const SLOW_TURN: Duration = Duration::from_secs(1);
 
-/// When the last [`waited_turn`] line was said, and the waits of [`SLOW_TURN`] or longer since: how many, the longest.
-static SLOW_TURNS: std::sync::Mutex<(Option<Instant>, usize, Duration)> =
-    std::sync::Mutex::new((None, 0, Duration::ZERO));
+/// The waits of [`SLOW_TURN`] or longer since the last [`waited_turn`] line: when it was said, how many by whose work
+/// waited, the longest.
+#[derive(Default)]
+struct SlowTurns {
+    said: Option<Instant>,
+    by: HashMap<&'static str, usize>,
+    longest: Duration,
+}
 
-/// Counts a request's wait for its storage turn, and says at most every 10 s how many waited [`SLOW_TURN`] or longer
-/// and the longest: on a busy server a read of one small file (the team's advice map) took seconds, and no other line
-/// tells a wait for a turn from the request itself.
-fn waited_turn(waited: Duration) {
+static SLOW_TURNS: LazyLock<std::sync::Mutex<SlowTurns>> = LazyLock::new(Default::default);
+
+/// Counts a request's wait for its storage turn, and says at most every 10 s how many waited [`SLOW_TURN`] or longer,
+/// whose work they were, the longest, and whose work held the turns then: on a busy server a read of one small file
+/// (the team's advice map) took seconds, and no other line tells a wait for a turn from the request itself, nor what
+/// it waited behind (a starting server's warm-up and priming held them for minutes).
+fn waited_turn(who: &'static str, waited: Duration) {
     if waited < SLOW_TURN {
         return;
     }
     let mut slow = SLOW_TURNS.lock().unwrap();
-    slow.1 += 1;
-    slow.2 = slow.2.max(waited);
+    *slow.by.entry(who).or_default() += 1;
+    slow.longest = slow.longest.max(waited);
     let now = Instant::now();
     if slow
-        .0
+        .said
         .is_some_and(|said| now.duration_since(said) < Duration::from_secs(10))
     {
         return;
     }
+    let waited: usize = slow.by.values().sum();
+    let held = HOLDERS.lock().unwrap().clone();
     eprintln!(
-        "slow storage turn: {} requests waited 1 s or more for one of the {} storage turns since the last line, the longest {} ms",
-        slow.1,
+        "slow storage turn: {waited} requests waited 1 s or more for one of the {} storage turns since the last line, the longest {} ms (waited: {}; turns held now: {})",
         *STORAGE_TURNS,
-        slow.2.as_millis()
+        slow.longest.as_millis(),
+        by_count(&slow.by),
+        by_count(&held),
     );
-    *slow = (Some(now), 0, Duration::ZERO);
+    *slow = SlowTurns {
+        said: Some(now),
+        ..Default::default()
+    };
+}
+
+/// `counts` as a log line says them, most first: `home_prime 40, request 12`.
+fn by_count(counts: &HashMap<&'static str, usize>) -> String {
+    let mut v: Vec<(&str, usize)> = counts.iter().map(|(k, n)| (*k, *n)).collect();
+    v.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
+    match v.is_empty() {
+        true => "none".to_string(),
+        false => v
+            .iter()
+            .map(|(k, n)| format!("{k} {n}"))
+            .collect::<Vec<_>>()
+            .join(", "),
+    }
 }
 
 /// Builds the inner factory's storage behind [`BoundedStorage`].
