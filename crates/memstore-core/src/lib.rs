@@ -4462,6 +4462,18 @@ impl Vis {
                 .is_some_and(|s| self.forgotten.contains_key(&s))
     }
 
+    /// Whether the sayer of the episodes a fact cites forgot what it says ([`Store::forget_fact`]), as
+    /// [`Reading::allows_row`] asks of a row read in place: if so, no reader reads that row in this state.
+    pub fn forgets<S: AsRef<str>>(
+        &self,
+        fact_id: &FactId,
+        sources: &[S],
+        value: &str,
+        quote: Option<&str>,
+    ) -> bool {
+        self.forgotten_in(fact_id, sources, value, quote)
+    }
+
     /// The facts a committed closure ends for the readers who see its episode ([`Vis::valid_to`]).
     pub fn closed_facts(&self) -> impl Iterator<Item = &FactId> {
         self.closures.keys()

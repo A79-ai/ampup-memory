@@ -551,10 +551,10 @@ fn facts_indexed<'a>(
 ) -> usize {
     let state = &held.state;
     for (at, b) in rows.iter().enumerate() {
-        let (x, exact, again, runs) = (
+        let (x, exact, skip, runs) = (
             &held.batches[at],
             &state.exact[at],
-            &state.again[at],
+            &state.skip[at],
             &state.runs[at],
         );
         let entity = text(b, "entity");
@@ -571,7 +571,7 @@ fn facts_indexed<'a>(
                 while e < exact.len() && exact[e] < end {
                     e += 1;
                 }
-                while g < again.len() && again[g] < end {
+                while g < skip.len() && skip[g] < end {
                     g += 1;
                 }
                 continue;
@@ -584,7 +584,7 @@ fn facts_indexed<'a>(
                     e += 1;
                     continue;
                 }
-                if g < again.len() && again[g] == i {
+                if g < skip.len() && skip[g] == i {
                     g += 1;
                     continue;
                 }
@@ -617,11 +617,12 @@ fn facts_indexed<'a>(
 ///   here too, and its address is never another batch's while it is held. A new snapshot of the table indexes only
 ///   the batches it added.
 /// - **Of the state** ([`Stated`], one per visibility state, by its build): the place of each run's cited episodes
-///   in the state's index, and the rows whose count the run can't vouch for, read row by row as every read reads
-///   them ([`crate::Reading::allows_row`]): a fact id more than one row holds (a reader counts the first row they may
-///   read), one a closure ends or a retraction took (both name its id), a row read under a lens, a row of a commit
-///   not committed, and a row citing an episode whose sayer forgot something. Every other row is counted exactly when
-///   its reader may read every episode its run cites.
+///   in the state's index; the rows no reader reads in it, told once for all of them as
+///   [`crate::Reading::allows_row`] tells each (a row of a commit not committed, of a fact a retraction took, of one
+///   its sayer forgot), never counted; and the rows whose count the run can't vouch for, read row by row as every
+///   read reads them: a fact id more than one row holds unless its rows some reader reads agree (a reader counts the
+///   first row they may read), one a closure ends (each reader sees its own end), and a row read under a lens. Every
+///   other row is counted exactly when its reader may read every episode its run cites.
 /// - **Never past a loss**: every loss this process counts ([`crate::on_loss`]: a forget, a delete, a retraction, a
 ///   narrowed ACL, a retired version, a purge, an erasure, an offboarding, what a build of main's state finds) drops
 ///   the scope's index whole, and the next ask makes it again from the table as cached.
@@ -630,6 +631,7 @@ pub mod index {
     use std::collections::{HashMap, HashSet};
     use std::sync::{Arc, Mutex, Weak};
 
+    use arrow_array::cast::AsArray;
     use arrow_array::{Array, RecordBatch};
 
     use super::text;
@@ -663,10 +665,7 @@ pub mod index {
                 text(b, "predicate"),
                 text(b, "source_episodes"),
             );
-            let tags = b.column_by_name("tags").map(|a| {
-                use arrow_array::cast::AsArray;
-                a.as_string::<i32>()
-            });
+            let tags = b.column_by_name("tags").map(|a| a.as_string::<i32>());
             let n = b.num_rows();
             let (mut ids, mut kinds, mut runs) =
                 (Vec::with_capacity(n), Vec::with_capacity(n), vec![]);
@@ -768,19 +767,46 @@ pub mod index {
     pub struct Stated {
         /// Of each batch, the rows read row by row, ascending.
         pub exact: Vec<Vec<u32>>,
-        /// Of each batch, the rows never counted, ascending: a fact id's later rows, counted at its first.
-        pub again: Vec<Vec<u32>>,
+        /// Of each batch, the rows never counted, ascending: a fact id's later rows, counted at its first, and the
+        /// rows no reader reads in this state (of a commit not committed, a fact retracted, one its sayer forgot).
+        pub skip: Vec<Vec<u32>>,
         /// Of each batch, each run's cited episodes' places: where they start in `places` and how many, or
         /// [`NO_PLACE`].
         pub runs: Vec<Vec<(u32, u32)>>,
         pub places: Vec<u32>,
+        /// How many rows each reason sent row by row or left to no reader.
+        pub why: Why,
+    }
+
+    /// How many rows each reason sent row by row (a closure naming its id, a lens, an id other rows hold that don't
+    /// agree), and how many no reader reads in a state (a commit not committed, a fact retracted, one its sayer
+    /// forgot): counts only, said when the index is made.
+    #[derive(Default, Clone, Copy, Debug)]
+    pub struct Why {
+        pub ended: usize,
+        pub lensed: usize,
+        pub ids: usize,
+        pub uncommitted: usize,
+        pub retracted: usize,
+        pub forgotten: usize,
+    }
+
+    impl std::fmt::Display for Why {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(
+                f,
+                "row by row for a closure {}, a lens {}, ids that don't agree {}; read by no one for a commit not \
+                 committed {}, a retraction {}, a forget {}",
+                self.ended, self.lensed, self.ids, self.uncommitted, self.retracted, self.forgotten
+            )
+        }
     }
 
     impl Stated {
         fn bytes(&self) -> usize {
             self.exact
                 .iter()
-                .chain(&self.again)
+                .chain(&self.skip)
                 .map(|e| e.capacity() * 4 + 24)
                 .sum::<usize>()
                 + self
@@ -910,9 +936,10 @@ pub mod index {
                     let at = std::time::Instant::now();
                     let st = Arc::new(stated(rows, &batches, &s.rows_of, vis));
                     made.push(format!(
-                        "state in {} ms, {} rows row by row",
+                        "state in {} ms, {} rows row by row ({})",
                         at.elapsed().as_millis(),
-                        st.exact.iter().map(Vec::len).sum::<usize>()
+                        st.exact.iter().map(Vec::len).sum::<usize>(),
+                        st.why
                     ));
                     s.state = Some((vis.build(), st.clone()));
                     st
@@ -1007,38 +1034,52 @@ pub mod index {
     }
 
     /// What `vis` says of each batch's rows: each run's cited episodes' places, the rows read row by row, and the rows
-    /// never counted for the row before them of the same id.
+    /// never counted (for the row before them of the same id, or because no reader reads them in this state).
     fn stated(
         rows: &[RecordBatch],
         batches: &[Arc<Indexed>],
         shared: &Shared,
         vis: &crate::Vis,
     ) -> Stated {
-        // The ids a closure ends or a retraction took: their rows are read row by row.
-        let mut named = Ids::default();
-        named.extend(
+        // The ids a closure ends: their rows are read row by row, as each reader sees its own end.
+        let mut ended = Ids::default();
+        ended.extend(vis.closed_facts().map(|f| id_hash(&f.text()) as u64));
+        // The ids a retraction took (each told by the id itself, not its hash): their rows no reader reads.
+        let mut taken = Ids::default();
+        taken.extend(
             vis.retracted_facts
                 .iter()
                 .map(|f| id_hash(&f.text()) as u64),
         );
-        named.extend(vis.closed_facts().map(|f| id_hash(&f.text()) as u64));
         let mut out = Stated {
             exact: Vec::with_capacity(rows.len()),
-            again: Vec::with_capacity(rows.len()),
+            skip: Vec::with_capacity(rows.len()),
             runs: Vec::with_capacity(rows.len()),
             places: vec![],
+            why: Why::default(),
         };
-        // Of each row an id more than one row holds, its run's places and whether it can be counted as its run is;
-        // a row of a run no reader reads is never counted, so takes its id from no later row.
-        let unread = ((NO_PLACE, 0), false);
-        let mut of_shared: Vec<Vec<((u32, u32), bool)>> =
+        // Of each row an id more than one row holds, its run's places and whether it is counted as its run is, read
+        // row by row, or read by no reader in this state; a row of a run no reader reads takes its id from no later
+        // row either.
+        let unread = ((NO_PLACE, 0), Row::Refused);
+        let mut of_shared: Vec<Vec<((u32, u32), Row)>> =
             shared.rows.iter().map(|r| vec![unread; r.len()]).collect();
         let mut cited: Vec<&str> = vec![];
         for (at, (b, x)) in rows.iter().zip(batches).enumerate() {
-            let (commit, sources) = (text(b, "commit_id"), text(b, "source_episodes"));
+            let (commit, ids, sources, value) = (
+                text(b, "commit_id"),
+                text(b, "fact_id"),
+                text(b, "source_episodes"),
+                text(b, "value"),
+            );
+            // A row's quote as [`facts_in_place`] reads it, for a forget: from its decoded rows when the cache keeps
+            // the batch without its quotes.
+            let quote = b.column_by_name("quote").map(|a| a.as_string::<i32>());
+            let mut decoded: Option<Option<Arc<Vec<crate::fact_rows::DecodedFact>>>> = None;
             let mut last: Option<(&str, bool)> = None;
             let (shared_rows, mut k) = (&shared.rows[at], 0);
-            let (mut exact, mut runs) = (vec![], Vec::with_capacity(x.runs.len()));
+            let (mut exact, mut skip, mut runs) =
+                (vec![], vec![], Vec::with_capacity(x.runs.len()));
             for (r, &first) in x.runs.iter().enumerate() {
                 let end = x.runs.get(r + 1).copied().unwrap_or(x.rows());
                 cited.clear();
@@ -1066,7 +1107,7 @@ pub mod index {
                 }
                 let run = (start, out.places.len() as u32 - start);
                 runs.push(run);
-                let forgot = cited.iter().any(|e| vis.may_be_forgotten(e));
+                let forgetful = cited.iter().any(|e| vis.may_be_forgotten(e));
                 for i in first..end {
                     let at_row = i as usize;
                     let c = commit.value(at_row);
@@ -1079,64 +1120,126 @@ pub mod index {
                         }
                     };
                     let (kind, id) = (x.kinds[at_row], x.ids[at_row]);
-                    let plain =
-                        kind == PLAIN && committed && !forgot && !named.contains(&(id as u64));
+                    // What [`crate::Reading::allows_row`] refuses every reader, told here once for all of them.
+                    let refused = if !committed {
+                        out.why.uncommitted += 1;
+                        true
+                    } else if taken.contains(&(id as u64))
+                        && vis
+                            .retracted_facts
+                            .contains(&crate::FactId::from(ids.value(at_row)))
+                    {
+                        out.why.retracted += 1;
+                        true
+                    } else if forgetful && {
+                        let decoded = decoded.get_or_insert_with(|| crate::fact_rows::shed_rows(b));
+                        let quote = match decoded {
+                            Some(rows) => rows[at_row].1.quote.as_deref(),
+                            None => quote
+                                .filter(|q| !q.is_null(at_row))
+                                .map(|q| q.value(at_row)),
+                        };
+                        vis.forgets(
+                            &crate::FactId::from(ids.value(at_row)),
+                            &cited,
+                            value.value(at_row),
+                            quote,
+                        )
+                    } {
+                        out.why.forgotten += 1;
+                        true
+                    } else {
+                        false
+                    };
+                    let row = match (refused, kind) {
+                        (true, _) => Row::Refused,
+                        (false, PLAIN) if !ended.contains(&(id as u64)) => Row::Plain,
+                        _ => Row::Exact,
+                    };
                     if k < shared_rows.len() && shared_rows[k] == i {
-                        of_shared[at][k] = (run, plain);
+                        of_shared[at][k] = (run, row);
                         k += 1;
-                    } else if !plain && kind != NEVER {
-                        exact.push(i);
+                    } else if kind != NEVER {
+                        match row {
+                            Row::Plain => {}
+                            Row::Refused => skip.push(i),
+                            Row::Exact => {
+                                match kind {
+                                    LENSED => out.why.lensed += 1,
+                                    _ => out.why.ended += 1,
+                                }
+                                exact.push(i);
+                            }
+                        }
                     }
                 }
             }
             out.exact.push(exact);
-            out.again.push(vec![]);
+            out.skip.push(skip);
             out.runs.push(runs);
         }
-        // An id's rows all counted as their runs are and citing the same episodes, all of one id (not two ids that
-        // hash alike): whoever reads one reads all, and counts the first. Any other id's rows are read row by row.
+        // An id's rows some reader may read, all counted as their runs are and citing the same episodes, all of one
+        // id (not two ids that hash alike): whoever reads one reads all, and counts the first. Any other id's are read
+        // row by row. A row no reader reads in this state takes the id from none: it is left out of its id's rows.
         let places = |(start, len): (u32, u32)| &out.places[start as usize..(start + len) as usize];
         let row = |(b, k): (u32, u32)| (b, shared.rows[b as usize][k as usize]);
         let mut exact: Vec<(u32, u32)> = vec![];
-        let mut again: Vec<(u32, u32)> = vec![];
+        let mut skip: Vec<(u32, u32)> = vec![];
         for (g, &(start, one)) in shared.groups.iter().enumerate() {
             let end = shared
                 .groups
                 .get(g + 1)
                 .map_or(shared.members.len(), |n| n.0 as usize);
-            // Only the rows some reader may read.
-            let read: Vec<(u32, u32)> = shared.members[start as usize..end]
-                .iter()
-                .copied()
-                .filter(|&(b, k)| of_shared[b as usize][k as usize].0.0 != NO_PLACE)
-                .collect();
+            let mut read: Vec<(u32, u32)> = vec![];
+            for &(b, k) in &shared.members[start as usize..end] {
+                let ((run, _), status) = of_shared[b as usize][k as usize];
+                match (run, status) {
+                    (NO_PLACE, _) => {}
+                    (_, Row::Refused) => skip.push(row((b, k))),
+                    _ => read.push((b, k)),
+                }
+            }
             let Some(&first) = read.first() else {
                 continue;
             };
             let run0 = of_shared[first.0 as usize][first.1 as usize].0;
             let alike = one
                 && read.iter().all(|&(b, k)| {
-                    let (run, plain) = of_shared[b as usize][k as usize];
-                    plain && places(run) == places(run0)
+                    let (run, status) = of_shared[b as usize][k as usize];
+                    status == Row::Plain && places(run) == places(run0)
                 });
             match alike {
                 // Counted at the first, as a row of its run.
-                true => again.extend(read[1..].iter().map(|&m| row(m))),
-                false => exact.extend(read.iter().map(|&m| row(m))),
+                true => skip.extend(read[1..].iter().map(|&m| row(m))),
+                false => {
+                    out.why.ids += read.len();
+                    exact.extend(read.iter().map(|&m| row(m)));
+                }
             }
         }
         for (b, r) in exact {
             out.exact[b as usize].push(r);
         }
-        for (b, r) in again {
-            out.again[b as usize].push(r);
+        for (b, r) in skip {
+            out.skip[b as usize].push(r);
         }
-        for e in out.exact.iter_mut().chain(out.again.iter_mut()) {
+        for e in out.exact.iter_mut().chain(out.skip.iter_mut()) {
             e.sort_unstable();
             e.shrink_to_fit();
         }
         out.places.shrink_to_fit();
         out
+    }
+
+    /// How a state reads a row an id more than one row holds ([`stated`]).
+    #[derive(Clone, Copy, PartialEq)]
+    enum Row {
+        /// Counted as its run is.
+        Plain,
+        /// Read row by row.
+        Exact,
+        /// Read by no reader in this state.
+        Refused,
     }
 
     /// Past the [`budget`], drops the indexes of the scopes asked of least recently, never `ns`'s, and those of the
