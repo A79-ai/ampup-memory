@@ -462,6 +462,48 @@ fn codex_prompts_open_their_session_themselves_once() {
     );
 }
 
+/// Cursor has no hook after its start that can add to the context, so its start is the one hook that waits on the
+/// memory: within its 2.5 s it hands on the session's line itself.
+#[test]
+fn cursor_start_hands_on_its_session_itself() {
+    let home = temp_home();
+    std::fs::create_dir_all(home.path().join("tmp")).unwrap();
+    let port = fake_memory(Duration::from_millis(10));
+    let cwd = home.path().to_path_buf();
+    let (said, took) = hook_as(
+        port,
+        &cwd,
+        "cursor",
+        "session-start",
+        input("cursor-1", &cwd, json!({})),
+        None,
+    );
+    assert!(took < Duration::from_secs(3), "session-start took {took:?}");
+    assert!(said.contains("AmpUp Memory session: s-1"), "{said}");
+}
+
+/// A memory too slow for Cursor's start: the start gives up within its budget, and a copy still opens the session.
+#[test]
+fn cursor_start_waits_no_longer_than_its_budget() {
+    let home = temp_home();
+    std::fs::create_dir_all(home.path().join("tmp")).unwrap();
+    let port = fake_memory(Duration::from_secs(10));
+    let cwd = home.path().to_path_buf();
+    let (said, took) = hook_as(
+        port,
+        &cwd,
+        "cursor",
+        "session-start",
+        input("cursor-2", &cwd, json!({})),
+        None,
+    );
+    assert!(took < Duration::from_secs(4), "session-start took {took:?}");
+    assert!(!said.contains("AmpUp Memory session:"), "{said}");
+    until("the copy opening the session", || {
+        markers(home.path()).join("session-cursor-2").exists()
+    });
+}
+
 #[test]
 fn a_first_prompt_hands_on_the_open_session_and_its_advice() {
     let home = temp_home();

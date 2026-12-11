@@ -1470,6 +1470,13 @@ impl Harness {
         self == Harness::Codex
     }
 
+    /// Whether its start hook waits for the session and what the memory recalls, within the start's own 2.5 s
+    /// (Cursor): no later hook of its can add to the context (it has no prompt hook, and its stop can't), so what a
+    /// copy fetched would never reach the agent. Where the memory is slower, a copy opens the session.
+    pub(crate) fn start_waits(self) -> bool {
+        self == Harness::Cursor
+    }
+
     /// How the transcript names the agent: Claude Code's "Claude", else its label.
     pub fn speaker(self) -> &'static str {
         match self {
@@ -2161,8 +2168,10 @@ async fn run_event(event: &str, harness: Harness) -> Result<()> {
         }
         // Before a final answer (a run ends with it) the hook waits for what fires: told one hook later, the
         // agent is told nothing.
-        let waits =
-            final_answer(event, &input, harness) || first_prompt(event, &input, harness) || tries;
+        let waits = final_answer(event, &input, harness)
+            || first_prompt(event, &input, harness)
+            || tries
+            || (event == "session-start" && harness.start_waits());
         if !(has_work(event, &input) && due(event, &input))
             || (!waits && detach(&raw, event, harness).is_ok())
         {
@@ -2291,8 +2300,10 @@ async fn run_event(event: &str, harness: Harness) -> Result<()> {
             // The copy says it is still opening the session for as long as it is, so a prompt meanwhile doesn't
             // take it for one that failed and open a second.
             let opening = detached.then(|| keep_opening(&input)).flatten();
-            if detached {
+            if detached || harness.start_waits() {
                 prune_markers();
+            }
+            if detached {
                 // A server this start (or another session's) is starting: the session opens on it once ready.
                 if client.local_by_default() {
                     crate::local::wait_for_start(Duration::from_secs(60)).await;
@@ -2337,6 +2348,10 @@ async fn run_event(event: &str, harness: Harness) -> Result<()> {
             let recalled =
                 recalled.map(|r| r.map(|(now, _)| now).filter(|_| !(detached && served)));
             let opened = opened.unwrap_or_else(|e| {
+                // A start that waited ([`Harness::start_waits`]) on a memory too slow for it: a copy opens it.
+                if !detached && harness.start_waits() && detach(&raw, event, harness).is_ok() {
+                    return None;
+                }
                 warn(format!("no session: {e:#}"));
                 None
             });
