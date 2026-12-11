@@ -1237,7 +1237,10 @@ impl Last {
             }
             match *t {
                 LEDGER => ledger_moved = true,
-                DIRECTORY => return Err(Refused::at("written since", t)),
+                DIRECTORY => {
+                    directory_moved(store, scope, was, is, histories).await;
+                    return Err(Refused::at("written since", t));
+                }
                 _ => moved.push((*t, was.as_str())),
             }
         }
@@ -1547,6 +1550,68 @@ fn commits_in(rows: &[RecordBatch], ns: &str) -> HashSet<String> {
         }
     }
     out
+}
+
+/// Says once per pair of labels why the directory refused a stored answer: its snapshot as stored (`was`, as the
+/// fold of the server that put it read it) and as read now (`is`), and every snapshot of the table after the stored
+/// one as the catalog has it (when, its operation, how many rows it added and deleted, and whether it is a memstore
+/// append or rewrite). Snapshot ids and counts only, never a row. The directory moves rarely, so a refusal there is
+/// rare: this tells a change made since (and which kind) from a stored label that names no snapshot of the table.
+async fn directory_moved(store: &Store, scope: &Scope, was: &str, is: &str, histories: &Histories) {
+    static SAID: LazyLock<Mutex<HashSet<(String, String)>>> = LazyLock::new(Default::default);
+    {
+        let mut said = SAID.lock().unwrap();
+        if said.len() > 1_000 {
+            said.clear();
+        }
+        if !said.insert((was.to_string(), is.to_string())) {
+            return;
+        }
+    }
+    let since = match histories.of(store, scope, &DIRECTORY).await {
+        Err(e) => format!("its history not read: {e}"),
+        Ok(meta) => {
+            let from = was.parse::<i64>().ok();
+            let mut lines = vec![];
+            let mut at = meta.current_snapshot().cloned();
+            while let Some(s) = at {
+                if Some(s.snapshot_id()) == from {
+                    break;
+                }
+                let p = &s.summary().additional_properties;
+                let n = |k: &str| p.get(k).map_or("-", String::as_str).to_string();
+                lines.push(format!(
+                    "{} (parent {:?}, at {} ms, {:?}, added {} deleted {}, append {}, rewrite {})",
+                    s.snapshot_id(),
+                    s.parent_snapshot_id(),
+                    s.timestamp_ms(),
+                    s.summary().operation,
+                    n("added-records"),
+                    n("deleted-records"),
+                    p.contains_key(APPEND_ID_PROP),
+                    p.contains_key(REWRITE_ID_PROP),
+                ));
+                at = s
+                    .parent_snapshot_id()
+                    .and_then(|id| meta.snapshot_by_id(id).cloned());
+            }
+            let reached = from.is_some_and(|f| meta.snapshot_by_id(f).is_some());
+            format!(
+                "{} snapshot(s) after it, newest first{}: {}",
+                lines.len(),
+                if reached {
+                    ""
+                } else {
+                    " (the stored one is not in the table's history)"
+                },
+                lines.join("; ")
+            )
+        }
+    };
+    eprintln!(
+        "shared answers: {} refused a stored answer at the directory: stored at snapshot {was}, read now at {is}; {since}",
+        scope.namespace()
+    );
 }
 
 /// Tables' metadata as the catalog has them now, each loaded once (for one ask's parts): their histories, for
