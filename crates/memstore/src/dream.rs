@@ -7,14 +7,21 @@
 //!   the other kept with it and both citations kept ([`crate::DREAM_SAME`], `Vis::duplicates`);
 //! - links things that are one thing under several names: `_alias` facts on the one the model names main (and its
 //!   own name as `_name` where nothing names it yet, as in an untyped scope), which the existing name expansion
-//!   reads (`match`, and the variants a passage search adds).
+//!   reads (`match`, and the variants a passage search adds);
+//! - merges one thing filed under two ids of its type whose keys differ only in how they are spelled (case, `_`,
+//!   `-`, `/`, `#`: `pr:acme_webapp_412`, an extractor's spelling, and `pr:acme/webapp#412`, a connector's): the
+//!   open facts about the other id, and those that refer to it, are copied onto the id kept and ended where they
+//!   were, so links, search and the thing's page read one thing ([`plan_merges`]). Code alone decides it, no model;
+//! - proposes the same merge for ids of one type the model called one thing when it named them (`person:dana` and
+//!   `person:dana_reyes`), which always waits for a person: a wrong one would put one thing's facts on another
+//!   ([`plan_named_merges`]).
 //!
 //! It never rewrites evidence. Every row it writes is new and nothing is deleted or retracted. Each decision is its
 //! own record, an engine document of a `dream:` source (`dream/ends/<old>/<new>`, `dream/same/<kept>/<duplicate>`,
-//! `dream/alias/<alias fact>`) holding ids only, never text, and readable by the audience the pass ran for. A
-//! closure cites its record, so it applies only to readers who may read why; a link is its record; an alias fact
-//! cites its record and every episode its names came from, so a forget, retention or retraction of any of them
-//! hides it.
+//! `dream/alias/<alias fact>`, `dream/merge/<moved fact>/<its copy>`) holding ids only, never text, and readable by
+//! the audience the pass ran for. A closure cites its record, so it applies only to readers who may read why; a link
+//! is its record; an alias fact, and a merge's copy of a fact, cites its record and every episode its names (or its
+//! fact) came from, so a forget, retention or retraction of any of them hides it.
 //!
 //! Code has the last word over what the model says ([`Audience::end_veto`], [`link_veto`]):
 //!
@@ -43,7 +50,17 @@
 //!   that join the same things are one record written twice (`stakeholder:acme_jo_acme_com` and
 //!   `stakeholder:deal_acme_contact_jo_acme_com`), and only such are put to the model together ([`joins_same`]). And
 //!   a one-word name more names of its type hold than a cluster shows (`onboarding`) is never given to another as its
-//!   alias: it may mean any of them, and as one thing's alias it would draw every name it is near into that thing.
+//!   alias: it may mean any of them, and as one thing's alias it would draw every name it is near into that thing;
+//! - a merge joins only ids of one type whose keys are one key spelled differently ([`thing`]): never two keys that
+//!   only read alike (`pr:acme/webapp#412` and `#413` are two pull requests, however alike their titles), never a
+//!   subject with an owner (its merge needs the owners, as `Store::merge_subjects` does), and it moves no fact
+//!   recorded in conflict or approved by a person. It applies at once only where exactly one of the ids takes a form
+//!   its type's description in the schema states (`Ids are pr:<owner>/<repo>#<number>.`), which is the one kept. Else
+//!   (no form stated, or several ids take it: an id whose case may matter) it waits for a person, and none is
+//!   proposed where the two name the thing differently (a `_name`, `name` or `title` with no value in common). A
+//!   merge the model's names propose ([`same_ids`]) joins ids of the main name's type alone, never applies before a
+//!   person (or the wait) says so, and leaves out a short name that is part of two or more longer ones of its type
+//!   (`Dana` beside `Dana Reyes` and `Dana Ortiz`), and a name a person took back for the main one.
 //!
 //! References are never shown to the model (nothing of theirs can end or link), and neither is an older value of a
 //! one-valued predicate, which every read already reads as replaced.
@@ -143,6 +160,10 @@ pub const SOURCE: &str = "dream:";
 pub const ENDS: &str = "dream/ends/";
 /// Where a dream records each alias it wrote, `dream/alias/<alias fact>`.
 pub const ALIASES: &str = "dream/alias/";
+/// Where a dream records each merge of one id into another ([`plan_merges`]), `dream/merge/<moved>/<copy>`: the
+/// first fact of the id merged it moved, and that fact's copy on the id kept. Fact ids only: a hash of the two ids
+/// would let a reader confirm a guessed id (`contact:jane@acme.com`) once its facts were forgotten.
+pub const MERGES: &str = "dream/merge/";
 /// Where a pass records what it weighed for one audience, `dream/weighed/<audience>/<when>`: hashes of the parts of
 /// things and of the names it weighed, the newest commit it saw, and the pass. Not a decision: nothing rests on it.
 pub const WEIGHED: &str = "dream/weighed/";
@@ -602,7 +623,8 @@ pub struct Report {
     pub calls: usize,
     pub failed: usize,
     /// What the model proposed and the code refused, and the same by why ([`Report::refuse`]): a kind (`end`, `same`,
-    /// `alias`) and the rule, such as `end.cap` (the thing's endings this pass) or `same.restates` ([`link_veto`]).
+    /// `alias`, and `merge` for what code found and its own rules kept back) and the rule, such as `end.cap` (the
+    /// thing's endings this pass) or `same.restates` ([`link_veto`]).
     pub refused: usize,
     pub refused_by: BTreeMap<&'static str, usize>,
     /// Parts of things and clusters left for the next pass (the budget ran out, or a thing had more pages).
@@ -614,6 +636,8 @@ pub struct Report {
     pub ended: usize,
     pub linked: usize,
     pub aliased: usize,
+    /// Ids merged into another of their type, one key spelled two ways ([`plan_merges`]), applied at once.
+    pub merged: usize,
     /// Decisions the model was unsure of: recorded and waiting for a person, applied to no one yet ([`WAITING_ACL`]).
     pub waiting: usize,
     /// Endings the decisions model checked ([`GATE_ENDS`]) and those it gave no answer for (they apply as the sweep
@@ -698,7 +722,8 @@ impl Report {
             "calls": self.calls, "failed": self.failed, "left": self.left, "capped": self.capped,
             "ended": self.ended,
             "checked": self.checked, "gated": self.gated, "unchecked": self.unchecked,
-            "linked": self.linked, "aliased": self.aliased, "waiting": self.waiting, "refused": self.refused,
+            "linked": self.linked, "aliased": self.aliased, "merged": self.merged, "waiting": self.waiting,
+            "refused": self.refused,
             "refused_by": self.refused_by, "released": self.released,
             "recorded": self.recorded, "commits": self.commits, "duration_ms": self.duration_ms,
         })
@@ -821,9 +846,25 @@ fn rests_on(key: &str) -> Vec<FactId> {
         pair(rest)
     } else if let Some(id) = key.strip_prefix(ALIASES) {
         vec![FactId::from(id)]
+    } else if let Some((moved, _)) = merge_facts(key) {
+        vec![moved]
     } else {
         vec![]
     }
+}
+
+/// The two facts a merge's record names by its key ([`MERGES`]): the first fact it moved, about the id merged, and
+/// that fact's copy, about the id kept.
+fn merge_facts(key: &str) -> Option<(FactId, FactId)> {
+    let (moved, copy) = key.strip_prefix(MERGES)?.split_once('/')?;
+    Some((FactId::from(moved), FactId::from(copy)))
+}
+
+/// What keeps a pass from merging two ids again ([`blocked`]), whichever of them it would keep: a hash, as a weighed
+/// record's are, so a review names neither id.
+pub fn merge_block(a: &str, b: &str) -> String {
+    let (a, b) = if a <= b { (a, b) } else { (b, a) };
+    format!("merge:{}", hash(&format!("{a}\n{b}")))
 }
 
 /// What keeps a pass from giving `entity` the name `name` again ([`blocked`]): a hash, as a weighed record's are, so a
@@ -833,7 +874,8 @@ pub fn name_block(entity: &str, name: &str) -> String {
 }
 
 /// What keeps a pass from making a decision again, by its record's key: the key itself for an ending or a link, and
-/// for a name the [`name_block`] of the name it gave (`alias`, the `_alias` or `_name` fact citing the record).
+/// for a name the [`name_block`] of the name it gave (`alias`, the `_alias` or `_name` fact citing the record). None
+/// for a merge: its block is the [`merge_block`] of the ids its facts are about, which its key doesn't say.
 pub fn block_of(key: &str, alias: Option<&Fact>) -> Option<String> {
     if key.starts_with(ALIASES) {
         alias.map(|f| name_block(&f.entity, &f.value))
@@ -875,12 +917,31 @@ async fn blocked(
 /// What [`blocked`] reads of the view: the blocks of the decisions waiting for a person, and the reviews whose
 /// newest version says what a person did.
 fn blocking(v: &View) -> (HashSet<String>, Vec<String>) {
+    let waiting = |id: &str, source: &str| {
+        source.starts_with(SOURCE)
+            && v.vis
+                .acls
+                .get(id)
+                .is_some_and(|acl| !acl.is_empty() && acl.iter().all(|a| a == WAITING_ACL))
+    };
+    // The facts each waiting merge's key names: the ids they are about are the two it would merge.
+    let merging: HashSet<FactId> = v
+        .eps
+        .iter()
+        .filter(|(id, (source, _, _))| waiting(id, source))
+        .filter_map(|(_, (_, _, doc))| merge_facts(doc.as_deref()?))
+        .flat_map(|(moved, copy)| [moved, copy])
+        .collect();
+    let mut about: HashMap<&FactId, &str> = HashMap::new();
     let mut names: HashMap<&str, &Fact> = HashMap::new();
     for (_, f) in &v.facts {
         if f.predicate == NAME || f.predicate == ALIAS {
             for e in f.source_episodes.iter().filter(|e| v.is_record(e)) {
                 names.insert(e.as_str(), f);
             }
+        }
+        if merging.contains(&f.fact_id) {
+            about.insert(&f.fact_id, f.entity.as_str());
         }
     }
     let mut out = HashSet::new();
@@ -896,12 +957,14 @@ fn blocking(v: &View) -> (HashSet<String>, Vec<String>) {
             }
             continue;
         }
-        let waiting = source.starts_with(SOURCE)
-            && v.vis
-                .acls
-                .get(id)
-                .is_some_and(|acl| !acl.is_empty() && acl.iter().all(|a| a == WAITING_ACL));
-        if waiting && let Some(b) = block_of(key, names.get(id.as_str()).copied()) {
+        if !waiting(id, source) {
+            continue;
+        }
+        if let Some((moved, copy)) = merge_facts(key) {
+            if let (Some(from), Some(into)) = (about.get(&moved), about.get(&copy)) {
+                out.insert(merge_block(from, into));
+            }
+        } else if let Some(b) = block_of(key, names.get(id.as_str()).copied()) {
             out.insert(b);
         }
     }
@@ -1379,6 +1442,10 @@ struct Writes<'a> {
     records: Vec<Episode>,
     facts: Vec<Fact>,
     closures: Vec<Closure>,
+    /// A merge's copies, by the writer of the fact each copies ([`run_merges`]), and the closures of what it moved:
+    /// committed after the batch's records, the copies first.
+    copies: BTreeMap<String, Vec<Fact>>,
+    moved: Vec<Closure>,
     /// Hashes of the parts of things and of the names weighed since the last batch, per audience entry.
     weighed: BTreeMap<String, (BTreeSet<String>, BTreeSet<String>)>,
     /// Every part and name this pass recorded as weighed (audience entry, names or parts, hash): each once.
@@ -1491,6 +1558,10 @@ impl Writes<'_> {
             std::mem::take(&mut self.facts),
             std::mem::take(&mut self.closures),
         );
+        let (copies, moved) = (
+            std::mem::take(&mut self.copies),
+            std::mem::take(&mut self.moved),
+        );
         let decided = records.len();
         let mut weighed = 0;
         for (entry, (parts, names)) in std::mem::take(&mut self.weighed) {
@@ -1525,6 +1596,19 @@ impl Writes<'_> {
             self.store
                 .commit_derived(self.scope, self.actor, &records, &facts, &[], &closures)
                 .await?;
+            // A merge's copies, each as the writer of the fact it copies, as `Store::merge_subjects` writes them:
+            // withdrawing that writer takes the copy too. Then what they moved ends where it was, once the copies
+            // stand: a batch cut off between them leaves both ids readable, never a fact readable under neither.
+            for (writer, copies) in &copies {
+                self.store
+                    .commit_derived(self.scope, writer, &[], copies, &[], &[])
+                    .await?;
+            }
+            if !moved.is_empty() {
+                self.store
+                    .commit_derived(self.scope, self.actor, &[], &[], &[], &moved)
+                    .await?;
+            }
             eprintln!(
                 "dream {}: committed {decided} decisions and {weighed} parts and names weighed ({} ms)",
                 self.scope,
@@ -2371,7 +2455,7 @@ async fn run_inner(
         named.extend(clustered);
         new_facts.extend(own);
         report.capped += capped;
-        plans.push((cx, sweep, beyond, clusters));
+        plans.push((cx, open.as_slice(), sweep, beyond, clusters));
     }
     report.new_facts = new_facts.len();
     if !held.is_empty() {
@@ -2410,6 +2494,8 @@ async fn run_inner(
         records: vec![],
         facts: vec![],
         closures: vec![],
+        copies: BTreeMap::new(),
+        moved: vec![],
         weighed: BTreeMap::new(),
         recorded: HashSet::new(),
         marks: &marks,
@@ -2432,10 +2518,15 @@ async fn run_inner(
         (Some(d), Some(daily)) => daily.saturating_sub(d.calls + calls),
         _ => usize::MAX,
     };
-    for (cx, sweep, beyond, clusters) in plans {
+    // Who owns what, read once a merge would need it.
+    let mut owned: Option<HashSet<String>> = None;
+    for (cx, open, sweep, beyond, clusters) in plans {
         report.audiences.push(cx.entry.to_string());
         // Pages of big things past what one pass weighs of a thing: first in the next pass.
         report.left += beyond;
+        // Merges first, which ask no model: what they move, the sweep leaves alone.
+        let merges = plan_merges(&cx, open, &mut report);
+        run_merges(&cx, merges, &mut owned, &mut writes, &mut report).await?;
         // Each audience has its own calls. Names keep their share of what is left, as far as they need it; the sweep
         // takes the rest, and names what the sweep leaves.
         let start = report.calls;
@@ -2457,7 +2548,10 @@ async fn run_inner(
             .calls
             .saturating_sub(report.calls - start)
             .min(day_left(report.calls));
-        run_names(&cx, clusters, left, &mut writes, &mut report).await?;
+        let same = run_names(&cx, clusters, left, &mut writes, &mut report).await?;
+        // The ids the model called one thing: merges a person decides.
+        let merges = plan_named_merges(&cx, open, same, &mut report);
+        run_merges(&cx, merges, &mut owned, &mut writes, &mut report).await?;
     }
     // What the batches before left, then what every batch recorded as weighed, folded, with the day's record as the
     // pass ends: what it left, so the passes after it know whether to go on.
@@ -3634,14 +3728,15 @@ fn plan_names<'a>(
 
 /// Aliases over the planned calls, at most `cap` of them: the model says which names one thing, and the main one gets
 /// the others' names as `_alias` facts. Each call's aliases and the names it weighed go into the batch, committed as
-/// batches fall due.
+/// batches fall due. Returned: the ids of one type the model called one thing, each with the id it would be merged
+/// into and the model's reason ([`same_ids`]), for [`plan_named_merges`].
 async fn run_names<'a>(
     cx: &Audience<'a>,
     plan: Clusters<'a>,
     cap: usize,
     writes: &mut Writes<'_>,
     report: &mut Report,
-) -> Result<()> {
+) -> Result<Vec<Same<'a>>> {
     let Clusters {
         all,
         known,
@@ -3664,6 +3759,7 @@ async fn run_names<'a>(
     let mut named: HashSet<String> = HashSet::new();
     let shown_of =
         |n: &Named<'a>| -> Vec<&'a Fact> { n.facts.iter().take(LINES_PER_NAME).copied().collect() };
+    let mut same: Vec<Same<'a>> = vec![];
     let mut asked = vec![];
     for call in calls.into_iter().take(cap) {
         let mut data = String::new();
@@ -3817,6 +3913,15 @@ async fn run_names<'a>(
             }
             let unsure = a["unsure"] == true;
             let why = flat(a["why"].as_str().unwrap_or_default(), 200);
+            same.extend(same_ids(
+                cx,
+                &all,
+                main,
+                &members,
+                &why,
+                &writes.blocked,
+                report,
+            ));
             let weighed: Vec<&Fact> = members.iter().flat_map(|j| shown_of(&all[*j])).collect();
             for j in todo {
                 let m = &all[j];
@@ -3878,6 +3983,516 @@ async fn run_names<'a>(
             .map(|j| all[*j].hash.clone())
             .collect();
         writes.weigh(cx.entry, true, weighed);
+        writes.commit_if_due(report).await?;
+    }
+    Ok(same)
+}
+
+/// Two ids the model called one thing ([`run_names`]): `from` would be merged into `into`, for `why`.
+struct Same<'a> {
+    from: &'a str,
+    into: &'a str,
+    why: String,
+}
+
+/// The ids of a group of names the model called one thing that would be merged, and into which: those of the main
+/// one's type (its id's `type:`), into the one id of them in the form the schema states for the type where exactly
+/// one is, else into the main one. Code's rules: a short name that is part of two or more longer names of its type the
+/// audience holds (`Dana` beside `Dana Reyes` and `Dana Ortiz`, in one cluster or two) may be any of them, so it is
+/// merged into none (`merge.ambiguous`); and a name a person took back for the main one ([`name_block`]) is not merged
+/// into it either (`merge.blocked`).
+#[allow(clippy::too_many_arguments)]
+fn same_ids<'a>(
+    cx: &Audience<'a>,
+    all: &[Named<'a>],
+    main: usize,
+    members: &[usize],
+    why: &str,
+    blocked: &HashSet<String>,
+    report: &mut Report,
+) -> Vec<Same<'a>> {
+    let ty = |j: usize| all[j].id.split_once(':').map(|(t, _)| t);
+    let Some(main_ty) = ty(main).filter(|t| !t.is_empty() && !t.contains(' ')) else {
+        return vec![];
+    };
+    let group: Vec<usize> = members
+        .iter()
+        .copied()
+        .filter(|j| ty(*j) == Some(main_ty))
+        .collect();
+    if group.len() < 2 {
+        return vec![];
+    }
+    let forms = id_forms(cx.schema, main_ty);
+    let fitting: Vec<usize> = group
+        .iter()
+        .copied()
+        .filter(|j| forms.iter().any(|f| fits(all[*j].id, f)))
+        .collect();
+    let into = match fitting[..] {
+        [one] => one,
+        _ => main,
+    };
+    let mut out = vec![];
+    for j in group.into_iter().filter(|j| *j != into) {
+        let words = &all[j].words;
+        let longer = (0..all.len())
+            .filter(|k| *k != j && ty(*k) == Some(main_ty))
+            .filter(|k| all[*k].words.len() > words.len() && words.is_subset(&all[*k].words))
+            .count();
+        if longer >= 2 {
+            report.refuse("merge.ambiguous", 1);
+            continue;
+        }
+        if blocked.contains(&name_block(all[main].id, &all[j].name)) {
+            report.refuse("merge.blocked", 1);
+            continue;
+        }
+        out.push(Same {
+            from: all[j].id,
+            into: all[into].id,
+            why: why.to_string(),
+        });
+    }
+    out
+}
+
+/// The merges of ids the model called one thing ([`same_ids`]), on the facts the audience reads: each waits for a
+/// person, with the model's reason, however sure the model was. A wrong one would put one person's facts on another.
+fn plan_named_merges<'a>(
+    cx: &Audience<'a>,
+    open: &[&'a Fact],
+    same: Vec<Same<'a>>,
+    report: &mut Report,
+) -> Vec<Merge<'a>> {
+    if same.is_empty() {
+        return vec![];
+    }
+    let ids: HashSet<&str> = same.iter().map(|s| s.from).collect();
+    let (own, refs, _) = held(open, &ids);
+    let mut seen: HashSet<&str> = HashSet::new();
+    same.into_iter()
+        .filter(|s| seen.insert(s.from))
+        .filter_map(|s| merge_pair(cx, &own, &refs, s.from, s.into, false, s.why, report))
+        .collect()
+}
+
+/// The predicates that name a thing, for telling two ids that may be two things apart ([`plan_merges`]).
+const NAMING: [&str; 3] = [NAME, "name", "title"];
+
+/// What a merge says of itself, kept as its reason ([`REASON_KIND`]).
+const MERGE_SURE: &str = "One thing under two spellings of its id. The id kept is the one in the form the schema \
+                          states for its type.";
+const MERGE_UNSURE: &str = "Seems one thing under two spellings of its id, but the schema's form for its type doesn't \
+                            tell which to keep (neither id takes it, or both do: an id whose case matters may name \
+                            two things), so a person decides.";
+
+/// One id merged into another of its type in one audience ([`plan_merges`]).
+struct Merge<'a> {
+    from: &'a str,
+    into: &'a str,
+    /// Exactly one of the ids takes the form the schema states, and it is kept: applied at once. Otherwise it waits
+    /// for a person.
+    sure: bool,
+    /// The open facts the audience reads that move, by id: `from`'s own, and those that refer to it.
+    moved: Vec<&'a Fact>,
+    /// Why, kept as the record's reason: the code's rule, or the model's reason for calling the two one thing.
+    why: String,
+}
+
+/// The forms a type's ids take, as its description in the schema states them: each `<type>:` followed by a template
+/// holding a `<...>` placeholder (`Ids are pr:<owner>/<repo>#<number>.`, and both of `issue:<owner>/<repo>#<number>
+/// from a code host, issue:<workspace>/<KEY-123> from a tracker`). An example (`person:dana@example.com`) holds no
+/// placeholder and is no form.
+fn id_forms(schema: Option<&crate::query::schema::Schema>, ty: &str) -> Vec<String> {
+    let Some(d) = schema
+        .and_then(|s| s.types.get(ty))
+        .map(|t| t.description.as_str())
+    else {
+        return vec![];
+    };
+    let head = format!("{ty}:");
+    let mut out = vec![];
+    let mut at = 0;
+    while let Some(i) = d[at..].find(&head).map(|i| at + i) {
+        at = i + head.len();
+        // A whole word: `subtopic:` is no `topic:`.
+        if d[..i]
+            .chars()
+            .next_back()
+            .is_some_and(|c| c.is_alphanumeric() || c == '_')
+        {
+            continue;
+        }
+        let mut form = head.clone();
+        let mut inside = false;
+        for c in d[at..].chars() {
+            match c {
+                '<' => inside = true,
+                '>' => inside = false,
+                c if !inside && (c.is_whitespace() || ",;()\"`'".contains(c)) => break,
+                _ => {}
+            }
+            form.push(c);
+        }
+        let form = form.trim_end_matches(['.', ':']);
+        if form.contains('<') {
+            out.push(form.to_string());
+        }
+    }
+    out
+}
+
+/// Whether an id takes a form [`id_forms`] read: its text where the form has text, and for each placeholder a run of
+/// one character or more holding none of the marks the form's text puts between them (`/` and `#` in
+/// `pr:<owner>/<repo>#<number>`, so `pr:acme/webapp#412` takes it and `pr:acme_webapp_412` doesn't).
+fn fits(id: &str, form: &str) -> bool {
+    let Some((ty, shape)) = form.split_once(':') else {
+        return false;
+    };
+    let Some(key) = id.strip_prefix(ty).and_then(|r| r.strip_prefix(':')) else {
+        return false;
+    };
+    // The form's text, and None for each placeholder.
+    let mut pieces: Vec<Option<&str>> = vec![];
+    let mut rest = shape;
+    while !rest.is_empty() {
+        match rest.find('<') {
+            Some(0) => {
+                pieces.push(None);
+                rest = &rest[rest.find('>').map_or(rest.len(), |e| e + 1)..];
+            }
+            Some(i) => {
+                pieces.push(Some(&rest[..i]));
+                rest = &rest[i..];
+            }
+            None => {
+                pieces.push(Some(rest));
+                rest = "";
+            }
+        }
+    }
+    let marks: HashSet<char> = pieces
+        .iter()
+        .flatten()
+        .flat_map(|p| p.chars())
+        .filter(|c| !c.is_alphanumeric())
+        .collect();
+    let mut k = key;
+    for p in pieces {
+        match p {
+            Some(text) => match k.strip_prefix(text) {
+                Some(r) => k = r,
+                None => return false,
+            },
+            None => {
+                let n = k.find(|c: char| marks.contains(&c)).unwrap_or(k.len());
+                if n == 0 {
+                    return false;
+                }
+                k = &k[n..];
+            }
+        }
+    }
+    k.is_empty()
+}
+
+/// The merges an audience's open facts call for: the typed ids it reads facts about whose keys are one key spelled
+/// differently ([`thing`]: `pr:acme_webapp_412` and `pr:acme/webapp#412`), each but the one kept merged into it. Kept:
+/// the one id taking a form the schema states for the type ([`id_forms`], [`fits`]), which makes the merge sure;
+/// where none or several do, the one most facts are about (then the first by id), and the merge waits for a person,
+/// unless the two name the thing differently ([`NAMING`]), when there is none. What moves is what the audience may
+/// read of the id merged, open, and its own to weigh: not a note's own fact, nothing a dream wrote, nothing dated
+/// after the pass (its closure would land in the future), and for an audience narrower than everyone, nothing
+/// everyone reads (everyone's pass moves that). None moves a fact recorded in conflict or one a person approved.
+fn plan_merges<'a>(cx: &Audience<'a>, open: &[&'a Fact], report: &mut Report) -> Vec<Merge<'a>> {
+    let typed = |id: &str| {
+        id.split_once(':')
+            .is_some_and(|(t, k)| !t.is_empty() && !t.contains(' ') && !squash(k).is_empty())
+    };
+    // Each typed id the audience reads open facts about, by its key with the spellings made one, with how many.
+    let mut groups: BTreeMap<String, BTreeMap<&'a str, usize>> = BTreeMap::new();
+    for f in open.iter().filter(|f| typed(&f.entity)) {
+        *groups
+            .entry(thing(&f.entity))
+            .or_default()
+            .entry(f.entity.as_str())
+            .or_default() += 1;
+    }
+    groups.retain(|_, ids| ids.len() > 1);
+    if groups.is_empty() {
+        return vec![];
+    }
+    let ids: HashSet<&str> = groups.values().flat_map(|g| g.keys().copied()).collect();
+    let (own, refs, names) = held(open, &ids);
+    let mut out = vec![];
+    for g in groups.values() {
+        let ty = g
+            .keys()
+            .next()
+            .and_then(|id| id.split_once(':'))
+            .map_or("", |(t, _)| t);
+        let forms = id_forms(cx.schema, ty);
+        let fit = |id: &str| forms.iter().any(|f| fits(id, f));
+        let sure = g.keys().filter(|id| fit(id)).count() == 1;
+        let Some(into) = g
+            .iter()
+            .max_by(|(a, n), (b, m)| fit(a).cmp(&fit(b)).then(n.cmp(m)).then(b.cmp(a)))
+            .map(|(id, _)| *id)
+        else {
+            continue;
+        };
+        for from in g.keys().copied().filter(|id| *id != into) {
+            // Two ids alike but neither (or each) in the stated form may be two things whose ids differ in case:
+            // never merged where they are called different things.
+            let named_apart =
+                NAMING
+                    .iter()
+                    .any(|p| match (names.get(&(from, *p)), names.get(&(into, *p))) {
+                        (Some(a), Some(b)) => a.is_disjoint(b),
+                        _ => false,
+                    });
+            if !sure && named_apart {
+                report.refuse("merge.names", 1);
+                continue;
+            }
+            let why = if sure { MERGE_SURE } else { MERGE_UNSURE };
+            out.extend(merge_pair(
+                cx,
+                &own,
+                &refs,
+                from,
+                into,
+                sure,
+                why.into(),
+                report,
+            ));
+        }
+    }
+    out
+}
+
+/// Facts by the id they are about, or refer to.
+type ById<'a> = HashMap<&'a str, Vec<&'a Fact>>;
+
+/// Of `ids`, in the open facts an audience reads: each one's own facts, those referring to it (by `value_ref`, or a
+/// value that is the id), and what each naming predicate ([`NAMING`]) calls it.
+#[allow(clippy::type_complexity)]
+fn held<'a>(
+    open: &[&'a Fact],
+    ids: &HashSet<&str>,
+) -> (
+    ById<'a>,
+    ById<'a>,
+    HashMap<(&'a str, &'a str), HashSet<String>>,
+) {
+    let mut own: ById<'a> = HashMap::new();
+    let mut refs: ById<'a> = HashMap::new();
+    let mut names: HashMap<(&'a str, &'a str), HashSet<String>> = HashMap::new();
+    for f in open.iter().copied() {
+        let e = f.entity.as_str();
+        if ids.contains(e) {
+            own.entry(e).or_default().push(f);
+            if NAMING.contains(&f.predicate.as_str()) {
+                names
+                    .entry((e, f.predicate.as_str()))
+                    .or_default()
+                    .insert(squash(&f.value));
+            }
+        }
+        let to = f
+            .value_ref
+            .as_deref()
+            .filter(|r| ids.contains(r))
+            .or_else(|| Some(f.value.trim()).filter(|v| ids.contains(v)));
+        if let Some(to) = to.filter(|to| *to != e) {
+            refs.entry(to).or_default().push(f);
+        }
+    }
+    (own, refs, names)
+}
+
+/// The merge of `from` into `into` on the facts an audience reads ([`held`]): `from`'s own open facts and those that
+/// refer to it, but for facts a merge never moves (notes, the dream's own, anything resting on a dream's record, those
+/// yet to begin, and, in a narrower audience, everyone's). None where nothing of `from`'s own is left to move (another
+/// audience's, or everyone's pass's); refused where a fact it would move is disputed (`merge.disputed`) or approved
+/// (`merge.approved`).
+#[allow(clippy::too_many_arguments)]
+fn merge_pair<'a>(
+    cx: &Audience<'a>,
+    own: &ById<'a>,
+    refs: &ById<'a>,
+    from: &'a str,
+    into: &'a str,
+    sure: bool,
+    why: String,
+    report: &mut Report,
+) -> Option<Merge<'a>> {
+    let movable = |f: &Fact| {
+        !crate::is_note_fact(f)
+            && !f.tags.iter().any(|t| t == TAG)
+            && !f.source_episodes.is_empty()
+            && !f.source_episodes.iter().any(|e| cx.v.is_record(e))
+            && f.valid_from <= cx.now
+            && cx.everyone.is_none_or(|all| !all.contains(&f.fact_id))
+    };
+    let mut moved: Vec<&'a Fact> = own
+        .get(from)
+        .into_iter()
+        .chain(refs.get(from))
+        .flatten()
+        .copied()
+        .filter(|f| movable(f))
+        .collect();
+    if !moved.iter().any(|f| f.entity == from) {
+        return None;
+    }
+    if moved.iter().any(|f| cx.disputed.contains_key(&f.fact_id)) {
+        report.refuse("merge.disputed", 1);
+        return None;
+    }
+    if moved.iter().any(|f| cx.v.vis.approved_at(f, cx.now)) {
+        report.refuse("merge.approved", 1);
+        return None;
+    }
+    moved.sort_by(|a, b| a.fact_id.cmp(&b.fact_id));
+    Some(Merge {
+        from,
+        into,
+        sure,
+        moved,
+        why,
+    })
+}
+
+/// An audience's merges ([`plan_merges`]), as code decides them. Each copies the facts it moves onto the id kept (a
+/// `_name` becomes another name it goes by, `_alias`; a reference names the id kept), each copy citing the record and
+/// every episode its fact came from and committed as the writer of its fact (withdrawing that writer takes the copy
+/// too), and ends each fact moved where it was from the moment it began, the closure citing the record: whoever may
+/// read the record reads one thing under one id, and whoever may not reads it as it was. Undone, dismissed or
+/// released, the record applies to no one, and the two ids are as they were. Left alone: a pair a person undid or
+/// dismissed, or one waiting for them ([`blocked`]), an id with an owner, and one whose copies the schema refuses.
+async fn run_merges<'a>(
+    cx: &Audience<'a>,
+    merges: Vec<Merge<'a>>,
+    owned: &mut Option<HashSet<String>>,
+    writes: &mut Writes<'_>,
+    report: &mut Report,
+) -> Result<()> {
+    if merges.is_empty() {
+        return Ok(());
+    }
+    if owned.is_none() {
+        let owners = writes.store.entity_owners(writes.scope).await?;
+        *owned = Some(owners.into_iter().map(|o| o.entity).collect());
+    }
+    let owned = owned.as_ref().unwrap();
+    // Who wrote each fact a merge moves: its copy is committed as them.
+    let wanted: HashSet<FactId> = merges
+        .iter()
+        .flat_map(|m| m.moved.iter().map(|f| f.fact_id.clone()))
+        .collect();
+    let mut writer: HashMap<FactId, String> = HashMap::new();
+    for (c, f) in &cx.v.facts {
+        if wanted.contains(&f.fact_id)
+            && let Some(a) = cx.v.vis.actors.get(&**c)
+        {
+            writer.insert(f.fact_id.clone(), a.clone());
+        }
+    }
+    for mut m in merges {
+        // What this pass already moved or ended (a wider audience's merge, in this pass) isn't moved again.
+        m.moved.retain(|f| !writes.ended.contains(&f.fact_id));
+        if !m.moved.iter().any(|f| f.entity == m.from) {
+            continue;
+        }
+        let block = merge_block(m.from, m.into);
+        if writes.blocked.contains(&block) {
+            report.refuse("merge.blocked", 1);
+            continue;
+        }
+        if owned.contains(m.from) || owned.contains(m.into) {
+            report.refuse("merge.owned", 1);
+            continue;
+        }
+        let copies: Vec<Fact> = m
+            .moved
+            .iter()
+            .map(|f| {
+                let mut g = (*f).clone();
+                g.fact_id = FactId::new_random();
+                if g.entity == m.from {
+                    g.entity = m.into.into();
+                    if g.predicate == NAME {
+                        g.predicate = ALIAS.into();
+                    }
+                }
+                if g.value.trim() == m.from || g.value_ref.as_deref() == Some(m.from) {
+                    g.value = m.into.into();
+                    g.value_ref = g.value_ref.as_ref().map(|_| m.into.into());
+                }
+                if g.tags.len() < crate::MAX_TAGS {
+                    g.tags = g.tags.iter().cloned().chain([TAG.into()]).collect();
+                }
+                g
+            })
+            .collect();
+        // A copy the schema refuses would fail the whole batch.
+        if let Some(s) = cx.schema
+            && copies.iter().any(|g| s.normalize(&mut g.clone()).is_err())
+        {
+            report.refuse("merge.schema", 1);
+            continue;
+        }
+        let Some(first) = m.moved.iter().position(|f| f.entity == m.from) else {
+            continue;
+        };
+        let key = format!(
+            "{MERGES}{}/{}",
+            m.moved[first].fact_id, copies[first].fact_id
+        );
+        let at = m
+            .moved
+            .iter()
+            .map(|f| f.valid_from)
+            .max()
+            .unwrap_or_default();
+        let body = json!({"dream": cx.reader, "kind": "merge", "audience": cx.entry,
+                          "moved": m.moved[first].fact_id, "copy": copies[first].fact_id,
+                          "facts": m.moved.len(), "at": now_micros()});
+        let why = m.why.as_str();
+        let record = writes.record(cx.entry, key, body, at, !m.sure, why, &m.moved);
+        for (f, mut g) in m.moved.iter().zip(copies) {
+            g.source_episodes = f
+                .source_episodes
+                .iter()
+                .cloned()
+                .chain([SharedStr::from(record.as_str())])
+                .collect();
+            writes.moved.push(Closure {
+                fact_id: f.fact_id.clone(),
+                valid_to: f.valid_from + 1,
+                episode_id: record.clone(),
+            });
+            // Moved: no ending or link of this pass rests on it.
+            writes.ended.insert(f.fact_id.clone());
+            let by = writer
+                .get(&f.fact_id)
+                .cloned()
+                .unwrap_or_else(|| writes.actor.to_string());
+            writes.copies.entry(by).or_default().push(g);
+        }
+        if m.sure {
+            report.merged += 1;
+        } else {
+            report.waiting += 1;
+            // A narrower audience's pass leaves the pair to the person, as the next pass does.
+            writes.blocked.insert(block);
+        }
+        report.decisions.push(json!({
+            "kind": "merge", "audience": cx.entry, "from": m.from, "into": m.into,
+            "facts": m.moved.iter().map(|f| line(f)).collect::<Vec<_>>(), "why": why, "waiting": !m.sure,
+        }));
         writes.commit_if_due(report).await?;
     }
     Ok(())

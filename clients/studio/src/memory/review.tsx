@@ -541,7 +541,7 @@ const NO_ENTITY = "";
 function entityOf(x: Pending): string {
   if (x.t === "proposal") return x.p.entities[0] ?? NO_ENTITY;
   if (x.t === "conflict") return x.row.entity;
-  const lead = ["keep", "old", "name", "alias"];
+  const lead = ["keep", "old", "name", "alias", "copy"];
   const f = x.d.facts.find((f) => lead.includes(f.role)) ?? x.d.facts[0];
   return f?.entity ?? NO_ENTITY;
 }
@@ -592,6 +592,8 @@ function dreamVerb(d: DreamDecision): { icon: string; label: string } {
         : { icon: "entity", label: "Also called" };
     case "share":
       return { icon: "user", label: "Shared" };
+    case "merge":
+      return { icon: "branch", label: "Merged" };
     case "prune":
       return { icon: "close", label: "Pruned" };
   }
@@ -761,6 +763,8 @@ function DreamRow({
   const keep = fact("keep");
   const dup = fact("dup");
   const named = fact("name", "alias");
+  const moved = fact("moved");
+  const copy = fact("copy");
   const twice = d.status === "waiting" ? x.same.filter((s) => s.status === "waiting").length : 0;
   // A fact about another thing than the card's (a link across two things): named, so the row says where.
   const elsewhere = d.facts.find((f) => entity && f.entity !== entity);
@@ -784,6 +788,10 @@ function DreamRow({
         ? "its display name, and found by it"
         : "another name it goes by",
     );
+  } else if (d.kind === "merge" && moved && copy) {
+    // On the card of the id kept: the id merged into it, which `elsewhere` links to.
+    body = <div className="mono">{moved.entity}</div>;
+    meta.push(`another id for the same thing, read as ${copy.entity}`);
   } else {
     body = <div>{d.summary}</div>;
   }
@@ -1049,7 +1057,7 @@ export interface DreamState {
   applied: number;
 }
 
-const NOTHING = { ended: 0, linked: 0, named: 0, waiting: 0 };
+const NOTHING = { ended: 0, linked: 0, named: 0, merged: 0, waiting: 0 };
 
 /**
  * When the dream last ran and what it did. The last run is the newest of the dreamer's last commit (`last_run`, the
@@ -1065,6 +1073,7 @@ export function dreamState(list: DreamList): DreamState {
         ended: Number(last.counts.ended ?? 0),
         linked: Number(last.counts.linked ?? 0),
         named: Number(last.counts.aliased ?? 0),
+        merged: Number(last.counts.merged ?? 0),
         waiting: Number(last.counts.waiting ?? 0),
       }
     : null;
@@ -1085,7 +1094,7 @@ export function dreamState(list: DreamList): DreamState {
     did: did && ran !== null ? { ...did, at: ran } : null,
     // Shown only when the last run changed nothing, or what it did isn't known.
     changed:
-      deciding && (did === null || did.ended + did.linked + did.named + did.waiting === 0)
+      deciding && (did === null || changes(did) === 0)
         ? deciding
         : null,
     scope: list.scope ? list.scope.replace(":", " ") : null,
@@ -1094,15 +1103,19 @@ export function dreamState(list: DreamList): DreamState {
   };
 }
 
+/** What a pass changed, or left waiting, in all. */
+const changes = (p: DreamPass) => p.ended + p.linked + p.named + (p.merged ?? 0) + p.waiting;
+
 /** "ended 2, linked 1, named 1, 1 new waiting for you" (that pass's, not all that wait), or that nothing needed
  * changing. */
 export function dreamDid(p: DreamPass): string {
-  return p.ended + p.linked + p.named + p.waiting === 0
+  return changes(p) === 0
     ? "nothing needed changing."
     : [
         `ended ${p.ended}`,
         `linked ${p.linked}`,
         `named ${p.named}`,
+        p.merged ? `merged ${p.merged}` : null,
         p.waiting ? `${p.waiting} new waiting for you` : null,
       ]
         .filter(Boolean)
@@ -1218,6 +1231,7 @@ const KIND_FILTERS: [DreamKind | "all", string][] = [
   ["end", "Ended"],
   ["link", "Linked"],
   ["name", "Named"],
+  ["merge", "Merged"],
   ["share", "Shared with team"],
   ["prune", "Pruned"],
 ];
@@ -1312,6 +1326,7 @@ const DREAM_KIND: Record<DreamKind, { label: string; icon: string }> = {
   end: { label: "Ended", icon: "history" },
   link: { label: "Linked", icon: "copy" },
   name: { label: "Named", icon: "entity" },
+  merge: { label: "Merged", icon: "branch" },
   share: { label: "Shared with team", icon: "user" },
   prune: { label: "Pruned", icon: "close" },
 };

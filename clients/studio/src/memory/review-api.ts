@@ -194,10 +194,10 @@ export interface NewFact {
   source?: string;
 }
 
-/** What a dream decision did: ended a replaced fact, linked two that say the same, named a thing, pruned older
- * versions of session notes a newer version holds whole, or (the server's own) shared with the team what several
- * people said. */
-export type DreamKind = "end" | "link" | "name" | "share" | "prune";
+/** What a dream decision did: ended a replaced fact, linked two that say the same, named a thing, merged one thing
+ * filed under two spellings of its id into one, pruned older versions of session notes a newer version holds whole,
+ * or (the server's own) shared with the team what several people said. */
+export type DreamKind = "end" | "link" | "name" | "merge" | "share" | "prune";
 /** `applied`: in force; `waiting`: the dream was unsure and waits for a builder; `undone` / `dismissed`: a builder
  * took it back (the dream won't make it again); `released`: the dream let it go (what it rested on is gone). */
 export type DreamStatus = "applied" | "waiting" | "undone" | "dismissed" | "released";
@@ -205,9 +205,9 @@ export type DreamStatus = "applied" | "waiting" | "undone" | "dismissed" | "rele
 export type DreamView = "mine" | "org";
 
 /** A fact a decision rests on, with its part in it (`old`/`by` for an ending, `keep`/`dup` for a link,
- * `alias`/`name` for a name). */
+ * `alias`/`name` for a name, `moved`/`copy` for a merge: a fact of the id merged, and its copy on the id kept). */
 export interface DreamFact {
-  role: "old" | "by" | "keep" | "dup" | "alias" | "name";
+  role: "old" | "by" | "keep" | "dup" | "alias" | "name" | "moved" | "copy";
   id: string;
   entity: string;
   predicate: string;
@@ -254,6 +254,8 @@ export interface DreamPass {
   ended: number;
   linked: number;
   named: number;
+  /** Absent from a server from before merges. */
+  merged?: number;
   waiting: number;
 }
 
