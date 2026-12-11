@@ -8,8 +8,8 @@ Only what the checks can't tell you. CI (`.github/workflows/ci.yml`) enforces th
   Verify a change by running the flow it touches there; for a bug, reproduce it first and watch the fix clear it. Say
   in the PR what you ran and what you saw.
 - Tests are only for memory reaching someone who must not read it, and deleted memory surviving: a change to one of
-  those paths extends the `tests/it` module that covers it (`isolation`, `access_flow`, `offboarding`, `retention`,
-  `org_retract`, ...). Nothing else gets a test.
+  those paths extends the `crates/memstore/tests/it` module that covers it (`isolation`, `access_flow`,
+  `offboarding`, `retention`, `org_retract`, ...). Nothing else gets a test.
 - A change to sign-in to a self-hosted engine (the client's `join`, sign-in, credentials or MCP bridge in
   `crates/memstore-client`, or the engine's org identity providers, sign-in metadata or `users disable`): run
   `tools/dev/byoc-signin/check.sh`, and `tools/dev/byoc-signin/windows-vm.sh` too when the client changed. Say in the PR

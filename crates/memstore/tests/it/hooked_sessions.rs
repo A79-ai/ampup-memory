@@ -19,7 +19,7 @@ use crate::local_serve::{free_port, home_of, serve_local};
 /// The environment a plugin's MCP entry gives its command.
 fn plugin_env(file: &str) -> Vec<(String, String)> {
     let path = format!(
-        "{}/clients/plugins/ampup-memory/{file}",
+        "{}/../../clients/plugins/ampup-memory/{file}",
         env!("CARGO_MANIFEST_DIR")
     );
     let entry: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();

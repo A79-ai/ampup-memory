@@ -180,7 +180,7 @@ Studio. Build the Studio first, or the server serves a placeholder page instead 
 
 ```bash
 npm --prefix clients/studio ci && npm --prefix clients/studio run build
-cargo install --locked --path .                                        # ampup-memory
+cargo install --locked --path crates/memstore                          # ampup-memory
 cargo install --locked --path crates/memstore-client --root ~/.local   # ampup-memory-client
 ```
 

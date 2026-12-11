@@ -18,7 +18,7 @@ include!(concat!(env!("OUT_DIR"), "/studio.rs"));
 /// What a binary built without `clients/studio/dist` answers at `/studio/`.
 const NOT_BUILT: &[u8] = include_bytes!(concat!(
     env!("CARGO_MANIFEST_DIR"),
-    "/clients/studio/not-built.html"
+    "/../../clients/studio/not-built.html"
 ));
 
 /// The page loads only this server's own scripts, styles, fonts and images, calls only this server, and is never

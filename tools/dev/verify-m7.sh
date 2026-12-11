@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Portable-core verification: runs every portable-core check (`memstore check`, src/harness/checks.rs) on synthetic
+# Portable-core verification: runs every portable-core check (`memstore check`, crates/memstore/src/harness/checks.rs) on synthetic
 # `memstore gen` corpora against the local Docker stack (tools/dev/docker-compose.yml) and writes
 # reports/m7.json. Exit code is 0 only when every check passes. The default sizes (M7_EPISODES, a million
 # episodes) want a large Linux machine (16 vCPU); they are env-tunable for a laptop.

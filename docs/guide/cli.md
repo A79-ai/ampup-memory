@@ -2,7 +2,7 @@
 
 Two binaries build from this repository:
 
-- `ampup-memory`: the server, the store commands and the admin CLI (`cargo install --locked --path .`).
+- `ampup-memory`: the server, the store commands and the admin CLI (`cargo install --locked --path crates/memstore`).
 - `ampup-memory-client`: what runs on a person's machine (sign-in, coding-agent hooks, the stdio MCP bridge), a few MB
   (`cargo install --locked --path crates/memstore-client`).
 

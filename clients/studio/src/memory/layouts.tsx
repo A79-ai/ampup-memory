@@ -21,8 +21,8 @@ export function EntityLink({ entity, onFocus }: { entity: string; onFocus: (f: F
   );
 }
 
-/** The kinds of fact the generic extraction names (`src/extract/mod.rs` `KINDS`, and `what_happened`), as some
- * writers put them before a value. */
+/** The kinds of fact the generic extraction names (`crates/memstore/src/extract/mod.rs` `KINDS`, and
+ * `what_happened`), as some writers put them before a value. */
 const KINDS = new Set([
   "decision",
   "issue",

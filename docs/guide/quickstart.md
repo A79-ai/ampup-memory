@@ -36,7 +36,7 @@ You need:
   downloaded prebuilt during the build; there is none for Intel macOS, where .github/CONTRIBUTING.md builds it first.
 
 ```bash
-cargo install --locked --path .                                    # ampup-memory: server and CLI
+cargo install --locked --path crates/memstore                      # ampup-memory: server and CLI
 cargo install --locked --path crates/memstore-client --root ~/.local   # ampup-memory-client: hooks and MCP bridge
 ```
 

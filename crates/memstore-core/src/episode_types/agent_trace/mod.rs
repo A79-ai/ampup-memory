@@ -42,7 +42,7 @@ impl EpisodeType for AgentTrace {
         &[PREFIX]
     }
     fn catalog_json(&self) -> &'static str {
-        include_str!("../../../../../schemas/engineering.json")
+        include_str!("../../../../memstore/schemas/engineering.json")
     }
     fn uses_model(&self) -> bool {
         false
