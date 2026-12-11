@@ -191,6 +191,55 @@ impl AclIndex {
         }
     }
 
+    /// This index with the episodes `changed` (each in it) granted by their new ACLs instead: what
+    /// [`AclIndex::build`] gives for them under those, ordinal-blind, under a new [`AclIndex::id`]. Each keeps its
+    /// ordinal, taken out of every entry's bitmap that holds it and put in those of its new ACL's entries. It shares
+    /// this one's ordinals and ids, and the bitmap of every entry none of them is in or put in.
+    pub fn reacled<'a>(
+        &self,
+        changed: impl IntoIterator<Item = (&'a String, &'a Vec<String>)>,
+    ) -> Self {
+        let (mut ords, mut granted) = (
+            RoaringBitmap::new(),
+            HashMap::<String, RoaringBitmap>::new(),
+        );
+        for (episode, acl) in changed {
+            let Some(o) = self.ordinal(episode) else {
+                debug_assert!(false, "{episode} isn't in the index");
+                continue;
+            };
+            ords.insert(o);
+            for entry in acl {
+                granted.entry(norm_entry(entry)).or_default().insert(o);
+            }
+        }
+        let mut by_entry = self.by_entry.clone();
+        if !ords.is_empty() {
+            crate::shared::edit(&mut by_entry, |by| {
+                for b in by.values_mut() {
+                    if !b.is_disjoint(&ords) {
+                        crate::shared::edit(b, |b| *b -= &ords);
+                    }
+                }
+                for (entry, added) in granted {
+                    match by.get_mut(&entry) {
+                        Some(b) => crate::shared::edit(b, |b| *b |= added),
+                        None => {
+                            by.insert(entry, shared(added));
+                        }
+                    }
+                }
+            });
+        }
+        AclIndex {
+            id: NEXT_INDEX.fetch_add(1, Ordering::Relaxed),
+            ordinal: self.ordinal.clone(),
+            ids: self.ids.clone(),
+            by_entry,
+            cache: Mutex::default(),
+        }
+    }
+
     /// This index without the episodes `gone`: what [`AclIndex::build`] gives for the rest, under a new
     /// [`AclIndex::id`], so no reader's visible set memoized for this snapshot is served for the next. Each one's
     /// ordinal is taken out of every entry's bitmap that holds it, whatever ACL it was indexed under, and out of

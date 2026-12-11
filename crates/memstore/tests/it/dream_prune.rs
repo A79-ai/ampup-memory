@@ -1343,6 +1343,8 @@ mod retired_states {
     enum Expect {
         Made,
         Lost,
+        /// Made from the last state, and counting a loss.
+        MadeLost,
     }
 
     #[derive(Clone, Copy, PartialEq, Debug)]
@@ -1454,7 +1456,11 @@ mod retired_states {
         passages::update(&store, &scope).await.unwrap();
         let first = store.fresh_visibility(&scope, MAIN).await.unwrap();
         let (mut full_at, mut removals) = (first.full_build_at(), first.removals);
-        let (mut made, mut lost) = (0, 0);
+        // The losses told of the scope (by either store: they share this process), and whether the last round's
+        // op went unread: the state read next is made over it and the next op at once.
+        let mut told = memstore::losses_told(&scope.namespace());
+        let mut unread = false;
+        let (mut made, mut lost, mut reacled) = (0, 0, 0);
         for round in 0..40 {
             let k = rng.gen_range(0..3);
             let source = format!("slack:thread:xq{k}");
@@ -1462,7 +1468,7 @@ mod retired_states {
                 true => &store,
                 false => &other,
             };
-            let op = rng.gen_range(0..10);
+            let op = rng.gen_range(0..13);
             // What this round's state must be: made from the last one with no full build since (`Made`), or built
             // in full and counting a loss (`Lost`); `None`: either.
             let expect: Option<Expect>;
@@ -1596,6 +1602,64 @@ mod retired_states {
                     expect = None;
                     what = format!("{source} released");
                 }
+                // A note written again with other readers (a channel gone private, a dream's release, which grants no
+                // one): read under its new ACL in a state made from the last, which counts a loss when its readers
+                // changed. Nothing else of it changed, so nothing else is built for.
+                10 | 11 => {
+                    if notes.is_empty() {
+                        continue;
+                    }
+                    let i = rng.gen_range(0..notes.len());
+                    let acl: Vec<String> = match rng.gen_range(0..ACLS.len() + 1) {
+                        k if k == ACLS.len() => vec![memstore::FORGOTTEN.to_string()],
+                        k => ACLS[k].iter().map(|a| a.to_string()).collect(),
+                    };
+                    let changed = writer
+                        .change_acl(
+                            &scope,
+                            "connector",
+                            &AclTarget::Episode(notes[i].0.clone()),
+                            &acl,
+                        )
+                        .await
+                        .unwrap();
+                    let was: BTreeSet<&String> = notes[i].1.iter().collect();
+                    let differs = was != acl.iter().collect();
+                    assert_eq!(changed > 0, differs, "round {round}: a note's ACL changed");
+                    expect = differs.then_some(Expect::MadeLost);
+                    what = format!("{} from {:?} to {acl:?}", notes[i].0, notes[i].1);
+                    notes[i].1 = acl;
+                }
+                // A current version of a thread written again with other readers: one of a replaced source, built
+                // for as before, its facts read under the new ACL. (One retired or released is current again once
+                // written again, as above.)
+                12 => {
+                    let i = rng.gen_range(0..versions.len());
+                    if versions[i].held != Held::Current {
+                        continue;
+                    }
+                    let acl: Vec<String> = ACLS[rng.gen_range(0..ACLS.len())]
+                        .iter()
+                        .map(|a| a.to_string())
+                        .collect();
+                    let id = versions[i].episode.episode_id.clone();
+                    match writer
+                        .change_acl(&scope, "connector", &AclTarget::Episode(id), &acl)
+                        .await
+                    {
+                        Ok(_) => {
+                            versions[i].episode.acl = acl.clone();
+                            versions[i].acl = acl;
+                        }
+                        // Held for its facts' owners: nothing of it changed.
+                        Err(_) => continue,
+                    }
+                    expect = None;
+                    what = format!(
+                        "{} ({:?}) under {:?}",
+                        versions[i].tag, versions[i].held, versions[i].acl
+                    );
+                }
                 // A note of no document: only adds.
                 _ => {
                     n += 1;
@@ -1617,6 +1681,16 @@ mod retired_states {
                     what = format!("note {n}");
                 }
             }
+            // Sometimes the next op lands before this store reads: its next state is made over both at once, so
+            // what either alone would make of it isn't asked.
+            if round < 39 && rng.gen_bool(0.3) {
+                unread = true;
+                continue;
+            }
+            let expect = match std::mem::take(&mut unread) {
+                true => None,
+                false => expect,
+            };
             // The other store's facts as this store reads them now (its state's tables are read fresh below).
             store.invalidate(&scope.namespace(), memstore::FACTS);
             // The oracle fails this read when the state made differs from a build of the same tables.
@@ -1624,8 +1698,9 @@ mod retired_states {
                 .fresh_visibility(&scope, MAIN)
                 .await
                 .unwrap_or_else(|e| panic!("seed {seed} round {round} ({what}): {e:#}"));
-            let (was_full_at, was_removals) = (full_at, removals);
+            let (was_full_at, was_removals, was_told) = (full_at, removals, told);
             (full_at, removals) = (vis.full_build_at(), vis.removals);
+            told = memstore::losses_told(&scope.namespace());
             match expect {
                 Some(Expect::Made) => {
                     made += 1;
@@ -1633,6 +1708,18 @@ mod retired_states {
                         full_at == was_full_at && removals == was_removals,
                         "seed {seed} round {round} ({what}): built in full ({}) or counted a loss ({was_removals} -> {removals})",
                         full_at != was_full_at
+                    );
+                }
+                Some(Expect::MadeLost) => {
+                    reacled += 1;
+                    assert!(
+                        full_at == was_full_at && removals != was_removals,
+                        "seed {seed} round {round} ({what}): built in full ({}) or no loss counted ({was_removals} -> {removals})",
+                        full_at != was_full_at
+                    );
+                    assert!(
+                        told > was_told,
+                        "seed {seed} round {round} ({what}): the loss not told"
                     );
                 }
                 Some(Expect::Lost) => {
@@ -1719,8 +1806,8 @@ mod retired_states {
                 m
             });
         eprintln!(
-            "retired versions seed {seed}: {made} retirements made from the last state, {lost} losses built in full; \
-             versions {by_state:?}"
+            "retired versions seed {seed}: {made} retirements made from the last state, {lost} losses built in full, \
+             {reacled} ACL changes made from the last state; versions {by_state:?}"
         );
     }
 }
