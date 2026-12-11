@@ -5,6 +5,7 @@
 import "./traces.css";
 import { when } from "../memory/format";
 import { WentChip } from "./sessionTable";
+import { otelId, type OtelListed } from "./otelSteps";
 
 export type Named = { key: string; category: string; situation: string };
 export type Arm = { sessions: number; with_outcome: number; went_well: number };
@@ -93,7 +94,7 @@ export function count(n: number): string {
 }
 
 /** How long ago, as a table's narrow column says it: 12m, 18h, 3d, 5w. */
-function since(us: number): string {
+export function since(us: number): string {
   const m = Math.max(0, (Date.now() * 1000 - us) / 60e6);
   if (m < 60) return `${Math.max(1, Math.round(m))}m`;
   if (m < 48 * 60) return `${Math.round(m / 60)}h`;
@@ -342,6 +343,70 @@ export function TraceItem({
           <span className="lv-c lv-c-end">
             <AdviceCell r={r} />
           </span>
+        </span>
+      </button>
+    </li>
+  );
+}
+
+/** A length of time from milliseconds, as a table's narrow column says it: 840ms, 3.2s, 4m. */
+function ms(n: number): string {
+  if (n < 1000) return `${Math.round(n)}ms`;
+  if (n < 10_000) return `${(n / 1000).toFixed(1)}s`;
+  if (n < 60_000) return `${Math.round(n / 1000)}s`;
+  return n < 3_600_000 ? `${Math.round(n / 60_000)}m` : `${(n / 3_600_000).toFixed(1)}h`;
+}
+
+/** An OpenTelemetry trace in the list (`otel_traces`), under the same columns as a session: its root span's name and
+ * service, how long it took where a session says its turns, its spans where a session says its tools. Nothing grades
+ * it, prices it or gives it advice: those read "—", and its outcome is its failed spans, where any did. */
+export function OtelItem({ t, who, on, pick }: { t: OtelListed; who: boolean; on: boolean; pick: () => void }) {
+  const at = Date.parse(t.started_at) * 1000;
+  const dash = <span className="ap-muted">—</span>;
+  return (
+    <li>
+      <button
+        className={`lv-item trs-otel${on ? " on" : ""}`}
+        aria-current={on || undefined}
+        data-trace={otelId(t.trace_id)}
+        onClick={pick}
+      >
+        <span className="lv-item-top">
+          <span className="lv-item-title" title={t.root}>
+            {t.root || "(no root span)"}
+            <span className="trs-otel-tag">OTel · {t.service}</span>
+          </span>
+          <span className="lv-item-ago" title={when(at)}>
+            {since(at)}
+          </span>
+        </span>
+        <span className="lv-item-meta">
+          {who && (
+            <span className="lv-c ap-muted trc-who" title={`service.name: ${t.service}`}>
+              {t.service}
+            </span>
+          )}
+          <span className="lv-c lv-c-t ap-muted">—</span>
+          <span className="lv-c">
+            {t.errors > 0 ? (
+              <span className="lv-chip lv-chip-bad">
+                {t.errors === 1 ? "1 error" : `${t.errors.toLocaleString()} errors`}
+              </span>
+            ) : (
+              <span className="ap-muted lv-t">—</span>
+            )}
+          </span>
+          <span className="lv-c lv-c-t lv-c-num trs-mono" title="How long it took">
+            {ms(t.duration_ms)}
+          </span>
+          <span className="lv-c lv-c-t lv-c-num trs-mono" title="Its spans">
+            {t.spans.toLocaleString()}
+          </span>
+          <span className="lv-c lv-c-t lv-c-num trs-mono">{dash}</span>
+          <span className="lv-c lv-c-num trs-mono">
+            <span className="lv-t ap-muted">—</span>
+          </span>
+          <span className="lv-c lv-c-end">{dash}</span>
         </span>
       </button>
     </li>

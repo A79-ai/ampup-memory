@@ -32,6 +32,8 @@ import { Learned } from "../studio/Learned";
 import { AboutYouPage } from "./about";
 import { FactsPage } from "../studio/FactsPage";
 import { Trace } from "../studio/Trace";
+import { OtelTrace } from "../studio/OtelTrace";
+import { isOtel } from "../studio/otelSteps";
 import { Traces, type Whose } from "../studio/Traces";
 import {
   NAVIGATE,
@@ -1186,7 +1188,15 @@ export function MemoryStudio({
       <Frame root={root} write={can.write} label={orgLabel}>
         {nav}
         <section className="studio-goals">
-          {focus?.kind === "conversation" ? (
+          {focus?.kind === "conversation" && isOtel(focus.id) ? (
+            // An OpenTelemetry trace an application sent (`otel:<trace id>`): its spans, not a session's.
+            <OtelTrace
+              key={focus.id}
+              sel={sel}
+              id={focus.id}
+              onTraces={() => go({ kind: "folder", path: ["sessions"] })}
+            />
+          ) : focus?.kind === "conversation" ? (
             <Trace
               // Another conversation opens with its own turns shut and its details folded.
               key={focus.id}

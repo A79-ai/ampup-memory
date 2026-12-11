@@ -178,7 +178,7 @@ const viewInHash = () => {
   return decodeURIComponent(m?.[1] ?? "");
 };
 
-function StepView({
+export function StepView({
   s,
   n,
   linked,
@@ -346,7 +346,7 @@ function wentOf(c: Conversation): { label: string; tone: "ok" | "bad" | "quiet";
   return { label: "Not confirmed", tone: "quiet", by: o ? "the judge couldn't tell" : "not judged yet" };
 }
 
-const plural = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
+export const plural = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
 
 /** Whether a step is the agent asking memory for advice itself (`get_advice`). */
 const isAdviceCall = (s: Step) => !!s.tool && shortTool(s.tool) === "get_advice" && s.kind !== "error";
@@ -385,7 +385,7 @@ const MOMENT: Record<string, string> = {
 };
 
 /** A reply, cut to its first lines until opened. */
-function Reply({ text }: { text: string }) {
+export function Reply({ text }: { text: string }) {
   const long = text.length > LONG;
   const [open, setOpen] = useState(!long);
   return (
@@ -403,7 +403,7 @@ function Reply({ text }: { text: string }) {
 }
 
 /** The tool calls between two replies as one line ("Ran 7 steps: Bash, Skill"), opened to the steps themselves. */
-function Steps({
+export function Steps({
   idx,
   all,
   open,
@@ -666,7 +666,7 @@ export function modelName(id: string): string {
 }
 
 /** How long, as a clock reads it: "22 h 55 m", "2 d 3 h", "14 m". */
-function span(us: number): string {
+export function span(us: number): string {
   const m = Math.round(us / 60e6);
   if (m < 1) return "under a minute";
   const d = Math.floor(m / 1440);
@@ -677,7 +677,7 @@ function span(us: number): string {
 }
 
 /** A moment, short: "Dec 7, 1:34 PM"; the time alone for `sameDay`. */
-function stamp(us: number, sameDay = false): string {
+export function stamp(us: number, sameDay = false): string {
   const d = new Date(us / 1000);
   return sameDay
     ? d.toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" })
@@ -709,8 +709,8 @@ const headRepo = (t: string) => /^Repo: (\S+)$/m.exec(t.slice(0, t.indexOf("\nTr
 
 const squash = (t: string) => t.replace(/\s+/g, " ").trim();
 
-/** A button that copies the session's id, showing its first characters. */
-function CopyId({ id }: { id: string }) {
+/** A button that copies the session's id (or what `what` names), showing its first characters. */
+export function CopyId({ id, what = "session" }: { id: string; what?: string }) {
   const [copied, setCopied] = useState(false);
   useEffect(() => {
     if (!copied) return;
@@ -723,7 +723,7 @@ function CopyId({ id }: { id: string }) {
         type="button"
         className="tr-id mono"
         title={`${id}: copy`}
-        aria-label={`Copy the session id, ${id}`}
+        aria-label={`Copy the ${what} id, ${id}`}
         onClick={() => {
           void navigator.clipboard?.writeText(id).then(() => setCopied(true));
         }}
@@ -735,14 +735,14 @@ function CopyId({ id }: { id: string }) {
         </svg>
       </button>
       <span className="st-sr" role="status">
-        {copied ? "Session id copied" : ""}
+        {copied ? `${what[0]!.toUpperCase()}${what.slice(1)} id copied` : ""}
       </span>
     </>
   );
 }
 
 /** A link that a click follows in the page (`go`) and a middle click opens apart. */
-function PageLink({ href, go, children }: { href: string; go?: () => void; children: React.ReactNode }) {
+export function PageLink({ href, go, children }: { href: string; go?: () => void; children: React.ReactNode }) {
   return (
     <a
       href={href}
@@ -1009,7 +1009,7 @@ export type Embedded = {
 };
 
 /** A trace's bar beside the list: back to it (narrow), open as a page, close. */
-function PanelBar({ onBack, onFull, onClose }: Embedded) {
+export function PanelBar({ onBack, onFull, onClose }: Embedded) {
   return (
     <div className="tr-panel-bar">
       <button type="button" className="ap-link lv-back" onClick={onBack}>
