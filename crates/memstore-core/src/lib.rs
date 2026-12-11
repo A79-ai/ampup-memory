@@ -4487,6 +4487,13 @@ impl Vis {
         self.index.ordinal(episode)
     }
 
+    /// Every ACL entry granting an episode of this state, with the places ([`Vis::episode_place`]) of the episodes it
+    /// grants. A reader's [`Reading::sees_place`] is the places their entries grant, so places granted by the same
+    /// entries are read by the same readers.
+    pub fn entry_places(&self) -> impl Iterator<Item = (&str, &roaring::RoaringBitmap)> {
+        self.index.entries()
+    }
+
     /// [`Vis::quotes_forgotten`] of a fact's fields.
     fn forgotten_in<S: AsRef<str>>(
         &self,
@@ -4852,6 +4859,17 @@ impl Reading<'_> {
     /// Whether the reader may read the episode at `place` in the state's index ([`Vis::episode_place`]).
     pub fn sees_place(&self, place: u32) -> bool {
         self.seen.contains(place)
+    }
+
+    /// Whether the reader reads a fact tagged `tags` (as the `tags` column holds them) for its lenses, as
+    /// [`Reading::allows_row`] tells: every lens tag among them is one of the reader's lenses.
+    pub fn reads_tags(&self, tags: Option<&str>) -> bool {
+        lens_reads(
+            &tags
+                .map(|t| t.split(',').filter(|t| !t.is_empty()).collect::<Vec<_>>())
+                .unwrap_or_default(),
+            self.lenses,
+        )
     }
 
     /// Whether `commit` is committed in the state.

@@ -244,6 +244,12 @@ impl AclIndex {
         self.ordinal.get(episode).copied()
     }
 
+    /// Every ACL entry granting an episode here, with the ordinals of the episodes it grants: what
+    /// [`AclIndex::visible`] ORs together, so two episodes granted by the same entries are read by the same closures.
+    pub fn entries(&self) -> impl Iterator<Item = (&str, &RoaringBitmap)> {
+        self.by_entry.iter().map(|(e, b)| (e.as_str(), &***b))
+    }
+
     /// The episodes a closure may read, given as its sorted [`tokens_of`].
     pub fn visible(&self, tokens: &[String]) -> Arc<RoaringBitmap> {
         if let Some(b) = self.cache.lock().unwrap().get(tokens) {

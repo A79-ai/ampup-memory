@@ -2171,8 +2171,9 @@ async fn a_sources_read_by_name_made_again_after_a_delete_holds_none_of_it_and_i
 /// Alice (acme's admin) and Bob (a member) ask what each source taught. Alice asks first, so the sources' index of
 /// acme's facts is made while it holds a thread only she reads: Bob is answered of it what he is of a source nobody
 /// wrote, zeros, and nothing of what it says. The connector then deletes another thread both read: the delete drops
-/// the index whole, the next answers count none of the thread and name nothing it said, and once a purge erases its
-/// rows the index holds none of them.
+/// the index whole, the next answers count none of the thread and name nothing it said, the counts kept for every
+/// reader made again hold neither its source nor what it was about, and once a purge erases its rows the index holds
+/// none of them. A forgotten sentence and withdrawn commits go the same way, from the answers and the counts.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_sources_index_answers_a_reader_nothing_of_others_and_drops_what_a_delete_took() {
     if !crate::own_process(
@@ -2285,6 +2286,12 @@ async fn the_sources_index_answers_a_reader_nothing_of_others_and_drops_what_a_d
     assert!(answer.to_string().contains("xqhersabout"), "{answer}");
     let made = memstore::learned_from::index::held(&ns).expect("alice's ask made the index");
     assert!(made.rows >= 6, "{made:?}");
+    // The counts kept for every reader hold each thread (its group of sources) and what it is about, by a hash of
+    // each name.
+    let counts = |name: &str| memstore::learned_from::index::counts_name(&ns, name);
+    for name in [gone, "xqgoneabout", hers, "xqhersabout"] {
+        assert_eq!(counts(name), Some(true), "the counts don't hold {name}");
+    }
 
     // Bob, answered from the index Alice's ask made: her thread is a source nobody wrote, and nothing it said.
     let (status, a) = post(&format!("{s}/browse"), &bob, &in_acme, &ask).await;
@@ -2332,6 +2339,15 @@ async fn the_sources_index_answers_a_reader_nothing_of_others_and_drops_what_a_d
     let after = memstore::learned_from::index::held(&ns).expect("the asks made the index again");
     assert!(after.made_at_losses >= lost, "{after:?}");
     assert!(after.placed_runs < made.placed_runs, "{made:?} {after:?}");
+    // The counts made again hold neither the deleted thread's source nor what it was about.
+    for name in [gone, "xqgoneabout"] {
+        assert_eq!(
+            counts(name),
+            Some(false),
+            "the counts outlived the delete of {name}"
+        );
+    }
+    assert_eq!(counts("xqkeptabout"), Some(true));
 
     // The purge erases the deleted thread's rows: the index made after holds none of them.
     store.purge_retracted_in(&ns).await.unwrap();
@@ -2416,4 +2432,9 @@ async fn the_sources_index_answers_a_reader_nothing_of_others_and_drops_what_a_d
         }
         assert!(a.to_string().contains("xqstaysabout"), "{who}: {a}");
     }
+    // Nor do the counts kept for every reader.
+    for gone in ["xqforgotabout", "xqagainabout", "xqextractedabout"] {
+        assert_eq!(counts(gone), Some(false), "the counts outlived {gone}");
+    }
+    assert_eq!(counts("xqstaysabout"), Some(true));
 }
