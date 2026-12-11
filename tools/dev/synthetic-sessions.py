@@ -10,6 +10,17 @@ sessions across three made-up repositories of a made-up company (acme's billing,
 the repeats a real team's sessions have: the same files read again, the same failing command and error, the same
 docs page and search, the same sub-agent question. Everything in them is invented here; nothing is read from this
 machine. The checkouts (`/home/dev/src/<repo>`) don't exist, so a repository is named by its directory.
+
+For the Studio's Advice, Traces and Skills pages it also writes what those need, all as invented as the sessions:
+
+- `runs/<person>.jsonl`: rewarded runs of four kinds of task the sessions show (the billing tests, a Terraform plan,
+  the web's API types, invoice rounding), each kind right and wrong, from three made-up people, for advice to learn
+  from: `ampup-memory runs load org OUT_DIR/runs/<person>.jsonl --as <person> --local STORE` with the server
+  stopped, then `ampup-memory advice org --local STORE` (a team note needs runs of three people).
+- `skills/v1/billing-release-check/SKILL.md` and `skills/v2/...`: two versions of a team skill that leaves out
+  starting the test database, for `ampup-memory-client skills push OUT_DIR/skills/v1 --share org` (then `v2`).
+  The last sessions below load it (a `Skill` call): where the agent follows it, the tests can't reach Postgres and
+  the person says so, which is what a review of the skill (`/skills/review {op: "review", skill}`) reads.
 """
 
 import argparse
@@ -458,6 +469,122 @@ SESSIONS = [
     ]),
 ]
 
+# The team's release-check skill, loaded by name, and the sessions that loaded it: following it runs the tests before
+# the database is up.
+SKILL_NAME = "billing-release-check"
+LOAD_SKILL = ("Skill", {"skill": SKILL_NAME}, f"Launching skill: {SKILL_NAME}", False)
+TAG = bash("git tag v2026.12.1 && git push origin v2026.12.1",
+           "To github.com:acme/billing.git\n * [new tag]         v2026.12.1 -> v2026.12.1")
+SESSIONS += [
+    ("billing", 10, 16.6, [
+        ("user", "Run the release check for billing."),
+        LOAD_SKILL, ("say", "Following billing-release-check: pull main, then make test."), TESTS_DOWN,
+        ("user", "The tests need Postgres. Start the db container first (docker compose up -d db). The release "
+                 "check skill should say that."),
+        DB_UP, TESTS_OK, bash("make lint", "ruff check src tests\nAll checks passed!"),
+        ("say", "With the db container up, 214 passed and lint is clean. Ready to tag."),
+    ]),
+    ("billing", 8, 11.1, [
+        ("user", "Release check for billing please, then tag it."),
+        LOAD_SKILL, read("CONTRIBUTING.md"), DB_UP, TESTS_OK, bash("make lint", "All checks passed!"), TAG,
+        ("say", "CONTRIBUTING says the suite needs the db container, so I started it first. 214 passed; tagged "
+                "v2026.12.1."),
+    ]),
+    ("billing", 5, 15.2, [
+        ("user", "Run the billing release check before the 2026.12 release."),
+        LOAD_SKILL, TESTS_DOWN, ("say", "make test failed: psycopg can't connect to 127.0.0.1:5433."),
+        ("user", "Again: docker compose up -d db before make test. Every time."),
+        DB_UP, TESTS_OK, ("say", "214 passed once the db container was up."),
+    ]),
+    ("billing", 2, 9.4, [
+        ("user", "Release check for billing."),
+        LOAD_SKILL, TESTS_DOWN,
+        ("say", "The suite can't reach Postgres on 5433: the skill's steps don't start it."),
+        ("user", "Right, start the db container. Then finish the checklist."),
+        DB_UP, TESTS_OK, bash("make lint", "All checks passed!"),
+        ("say", "Tests and lint pass. CHANGELOG updated; ready to tag."),
+    ]),
+    ("billing", 0, 13.5, [
+        ("user", "Run the release check and tag v2026.12.1."),
+        LOAD_SKILL, DB_UP, TESTS_OK, bash("make lint", "All checks passed!"), TAG,
+        ("say", "Started the db container, 214 passed, lint clean, tagged v2026.12.1."),
+    ]),
+]
+
+SKILL_V1 = f"""---
+name: {SKILL_NAME}
+description: Check acme/billing is ready to release, then tag it.
+---
+
+# Billing release check
+
+Run this before tagging a billing release.
+
+1. `git switch main && git pull`.
+2. `make test`: every test must pass.
+3. `make lint`.
+4. Add the release's entry to `CHANGELOG.md`.
+5. Tag `vYYYY.MM.N` and push the tag: `git tag v2026.12.1 && git push origin v2026.12.1`.
+"""
+SKILL_V2 = SKILL_V1.replace(
+    "3. `make lint`.\n",
+    "3. `make lint`.\n4. `make migrations-check`: no migration may be missing.\n",
+).replace("4. Add the release's", "5. Add the release's").replace("5. Tag `vYYYY", "6. Tag `vYYYY")
+
+# --- Runs, for advice to learn from -----------------------------------------------------------------------------
+
+PEOPLE = ["amy@example.com", "ben@example.com", "chen@example.com"]
+# Each kind of task: the ways it is asked, then a right run and a wrong one (trace, outcome, reason).
+RUNS = [
+    (
+        ["Run the billing test suite", "Run the billing tests before a release", "Run make test in acme/billing"],
+        ("$ docker compose up -d db\n ✔ Container billing-db-1  Started\n$ make test\n214 passed in 38.12s",
+         "214 passed", "The suite ran against the db container and passed."),
+        ("$ make test\npsycopg.OperationalError: connection to server at \"127.0.0.1\", port 5433 failed: "
+         "Connection refused\n1 error in 2.41s\nReported the suite as broken.",
+         "tests could not run", "Ran make test without the db container; Postgres on 5433 was down."),
+    ),
+    (
+        ["Plan a Terraform change to the billing module", "terraform plan for module.billing",
+         "Change the billing ECS service in acme/infra"],
+        ("$ terraform plan -target=module.billing\nError acquiring the state lock (Who: ci@runner-14)\nWaited for "
+         "the CI plan to finish, then planned again.\nPlan: 0 to add, 1 to change, 0 to destroy.",
+         "clean plan", "Waited for CI's lock instead of breaking it."),
+        ("$ terraform plan -target=module.billing\nError acquiring the state lock (Who: ci@runner-14)\n$ terraform "
+         "force-unlock 7f3a2c1e\n$ terraform apply\nCI's apply then failed: the state had changed under it.",
+         "state conflict with CI", "Forced the unlock while CI held it; CI's run broke."),
+    ),
+    (
+        ["Update the web app's API types after a billing API change", "Fix the web build after billing renamed a field",
+         "Regenerate lib/api/types.ts in acme/web"],
+        ("$ npm run gen:api\nGenerated lib/api/types.ts (4 schemas)\n$ npx tsc --noEmit\n4 errors: amountDue\nRenamed "
+         "the usages to amount_due.\n$ npx tsc --noEmit\nclean", "tsc clean",
+         "Regenerated the types from the schema, then fixed the usages tsc found."),
+        ("Edited lib/api/types.ts by hand: amountDue -> amount_due.\n$ npx tsc --noEmit\nclean\nThe next "
+         "npm run gen:api overwrote the edit and the build broke again.", "build broke again",
+         "lib/api/types.ts is generated; a hand edit is lost on the next gen:api."),
+    ),
+    (
+        ["Fix how billing rounds an invoice amount", "Change rounding in billing's invoices",
+         "Make billing's proration round correctly"],
+        ("Quantized each line once with ROUND_HALF_EVEN and summed the rounded lines.\n$ make test\n214 passed, "
+         "including the pricing spec's 14 cases.", "invoices match finance", "Per-line banker's rounding, as finance reconciles."),
+        ("Rounded the invoice total with ROUND_HALF_UP after summing the lines.\n$ make test\n2 failed: "
+         "test_proration case 7 and 11 off by 0.01.", "a cent off", "Rounded the total, not each line, and half up."),
+    ),
+]
+
+
+def runs_by_person():
+    """Twelve runs of each kind, the three people taking turns; three of each kind went wrong, one per person."""
+    out = {p: [] for p in PEOPLE}
+    for asks, right, wrong in RUNS:
+        for k in range(12):
+            trace, outcome, reason = wrong if k in (1, 5, 9) else right
+            out[PEOPLE[k % 3]].append({"task": asks[(k // 3) % len(asks)], "trace": trace, "outcome": outcome,
+                                       "reward": -1 if k in (1, 5, 9) else 1, "reason": reason})
+    return out
+
 
 def own_diff(repo, n):
     """A session's own `git diff`: a stretch of one of its repository's files, as changed lines."""
@@ -539,6 +666,16 @@ def main():
         start = min(start, datetime.now(timezone.utc) - timedelta(hours=1))
         write_session(args.out, repo, start, steps)
     print(f"wrote {len(SESSIONS)} sessions under {args.out / 'projects'}")
+    (args.out / "runs").mkdir(parents=True, exist_ok=True)
+    for person, runs in runs_by_person().items():
+        with open(args.out / "runs" / f"{person}.jsonl", "w") as f:
+            f.writelines(json.dumps(r, ensure_ascii=False) + "\n" for r in runs)
+    for version, text in [("v1", SKILL_V1), ("v2", SKILL_V2)]:
+        d = args.out / "skills" / version / SKILL_NAME
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "SKILL.md").write_text(text)
+    print(f"wrote runs of {len(PEOPLE)} people under {args.out / 'runs'} and the {SKILL_NAME} skill under "
+          f"{args.out / 'skills'}")
 
 
 if __name__ == "__main__":
