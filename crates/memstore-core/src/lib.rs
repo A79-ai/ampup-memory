@@ -6931,18 +6931,39 @@ impl Store {
             // table here, in the writer's turn. The next read loads it, as before.
             let prev = self.cache.entries.lock().unwrap().get(&key).cloned();
             // Nor a table a rewrite has marked (`refresh_once` refuses the ledger's then): the next read waits it out.
-            if prev
-                .as_ref()
-                .is_none_or(|p| p.schema_id != after.metadata().current_schema_id())
-                || after
+            let skipped = match &prev {
+                None => Some("not cached"),
+                Some(p) if p.schema_id != after.metadata().current_schema_id() => {
+                    Some("its schema changed")
+                }
+                _ if after
                     .metadata()
                     .properties()
-                    .contains_key(offboard::REWRITE_PROP)
-            {
+                    .contains_key(offboard::REWRITE_PROP) =>
+                {
+                    Some("a rewrite marked it")
+                }
+                _ => None,
+            };
+            if let Some(why) = skipped {
+                left_stale(&key, why);
                 return;
             }
-            if let Err(e) = install(&self.cache, key, prev, after.clone(), before + 1).await {
+            if let Err(e) = install(&self.cache, key.clone(), prev, after.clone(), before + 1).await
+            {
                 eprintln!("memstore: caching the rows written to {ns}.{name} failed: {e:#}");
+            }
+            // Fresh unless another own write was noted since this one began: the next read of the table then waits
+            // for its load (a pin's `written here since`).
+            let stale = self
+                .cache
+                .entries
+                .lock()
+                .unwrap()
+                .get(&key)
+                .is_none_or(|e| e.fetched.is_none());
+            if stale {
+                left_stale(&key, "another own write noted since it began");
             }
         };
         tokio::join!(rows, plan);
@@ -17105,6 +17126,20 @@ async fn refresh_once(
         return Err(Rewriting.into());
     }
     install(cache, key, prev, table, started_generation).await
+}
+
+/// Says, at most every 10 s, that an own write to `key` left its cached rows stale (`why`), so the next read of it
+/// waits for a load: the cause of a pin's `written here since` table read.
+fn left_stale(key: &str, why: &str) {
+    static SAID: std::sync::LazyLock<Mutex<Option<Instant>>> =
+        std::sync::LazyLock::new(|| Mutex::new(None));
+    let mut said = SAID.lock().unwrap();
+    if said.is_none_or(|t| t.elapsed() >= Duration::from_secs(10)) {
+        *said = Some(Instant::now());
+        eprintln!(
+            "own write to {key} left its cached rows stale ({why}): its next read loads them"
+        );
+    }
 }
 
 /// Caches `table`'s rows under `key`: from `prev`'s files, reading only the files appended since, as fresh when the
