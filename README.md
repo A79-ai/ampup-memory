@@ -53,6 +53,25 @@ flowchart LR
 - **Storage you own.** Everything is kept as Apache Iceberg tables, in a catalog and bucket you run, or on your
   laptop with `serve --local`.
 
+## See it
+
+The Studio, AmpUp Memory's web UI, on sample data. It runs at <http://127.0.0.1:8080/studio/> with any local server.
+
+**Advice learned from successful runs.** A team note learned from 16 runs by 4 people: when to use it, the steps,
+the pitfall to avoid, and how often it was served and helped.
+
+<p align="center"><img src="docs/assets/readme/advice.png" alt="The Studio's Advice page: a team note, Fix rounding in invoice or proration amounts, learned from 4 people and 16 runs, with when to use it, two steps, a pitfall, and its activity" width="820"></p>
+
+**Every session as a trace.** Each session with how it went, the advice it was handed and whether that helped, and
+every tool call it made.
+
+<p align="center"><img src="docs/assets/readme/traces.png" alt="The Studio's Traces page: the session Run the billing test suite opened, rated went well, handed the note Run a service's test suite which helped, with its two tool calls" width="820"></p>
+
+**Skills that improve from how they're used.** A skill's versions, how the sessions that loaded it went, and the
+revision the memory proposes from the ones that failed.
+
+<p align="center"><img src="docs/assets/readme/skill-evolution.png" alt="The Studio's Skills page: the skill billing-release-check with 2 versions, 5 sessions of which 2 succeeded and 3 failed, and a proposed revision that starts the database before the tests" width="820"></p>
+
 ## Why AmpUp Memory
 
 |  | `CLAUDE.md` and rules files | RAG over your docs | Fact memory (Mem0, Zep) | AmpUp Memory |
