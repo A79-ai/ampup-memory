@@ -3109,10 +3109,11 @@ pub(crate) async fn landed<T: Send + 'static>(
     commit: impl std::future::Future<Output = Result<T>> + Send + 'static,
 ) -> Result<T> {
     crate::request_wrote_to(scope);
-    let (out, limit) = crate::log_org::spawn(async move {
+    // Its steps (the commit's queue, its landing) mark the request's slow line, as a commit made in place does.
+    let (out, limit) = crate::log_org::spawn(crate::phases::carry("", async move {
         let _turn = turn;
         crate::limits::watching(commit).await
-    })
+    }))
     .await?;
     crate::request_wrote_to(scope);
     // A limit the commit ran into (an org's episode cap) answers the request as its refusal, not a failure.

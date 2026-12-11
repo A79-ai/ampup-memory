@@ -16700,6 +16700,7 @@ async fn facts(
         })
         .collect();
     let tallies = reads.tallies(store, who, &ids).await?;
+    crate::phases::mark("tallies");
     // What has gone stale or overdue, where the scope asks (`crate::freshness`): said beside the fact.
     let shown: Vec<&crate::Fact> = found
         .iter()
@@ -16708,6 +16709,7 @@ async fn facts(
     let marks = reads.marks(store, who, &shown, valid_at, false).await?;
     // And what another fact says against one, where the scope keeps conflicts (`crate::conflicts`).
     let conflicts = reads.conflicts(store, who, &shown, valid_at).await?;
+    crate::phases::mark("conflicts");
     // A claim of absence what arrived since contradicts is left out of a read as of now (`crate::absence`): its id
     // and episodes are returned, so its episodes' text is left out with it.
     let (found, gone): (Vec<_>, Vec<_>) = found.into_iter().partition(|h| {
@@ -22698,6 +22700,7 @@ async fn commit_note(
 ) -> Result<(String, String)> {
     let (source, body) = remember_args_as(args, learned)?;
     let (body, _) = redacted_for(store, scope, body).await?;
+    crate::phases::mark("note: redacted");
     let body = body.as_str();
     // What the share pass writes is filed under its own author: no caller writes as it.
     if who.user() == crate::keep::SHARER {
@@ -22779,6 +22782,7 @@ async fn commit_note(
                 return Ok((id, readers));
             }
             ep.document = Some(d.clone());
+            crate::phases::mark("note: document read");
         }
         _ => return Err(ToolError("document is a key of at most 512 bytes".into()).into()),
     }
@@ -22789,7 +22793,11 @@ async fn commit_note(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        Some(sid) => crate::sessions::branch_of(store, scope, who, sid, true).await?,
+        Some(sid) => {
+            let b = crate::sessions::branch_of(store, scope, who, sid, true).await?;
+            crate::phases::mark("note: branch");
+            b
+        }
         None => None,
     };
     // What its writer's reads served them just before, recorded with it so reconcile can tell an echo of it
@@ -22810,7 +22818,9 @@ async fn commit_note(
         false => None,
     };
     if turn.is_some() {
+        crate::phases::mark("note: its turn");
         let held = store.held_but_time(scope, &eps).await?;
+        crate::phases::mark("note: held checked");
         if held.contains(&id) {
             eprintln!("remember into {scope}: {id} held on main already, not written again");
             return Ok((id, readers));
@@ -22826,6 +22836,7 @@ async fn commit_note(
     // A note is a fact too, on each thing it names, citing it alone: read by who reads the note
     // (`crate::note_facts`).
     let facts = crate::note_facts::facts_for(store, scope, &eps[..1]).await;
+    crate::phases::mark("note: its facts");
     let readers = match (&branch, turn.take()) {
         (Some(b), _) => {
             store.commit_on(scope, b, who.user(), &eps, &facts).await?;

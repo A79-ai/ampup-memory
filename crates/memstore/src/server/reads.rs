@@ -883,6 +883,7 @@ impl Reads {
         let mut marks = self.fresh(store, who, facts, valid_at, whole).await?;
         crate::phases::mark("freshness done");
         marks.extend(self.absence(store, who, facts, valid_at).await);
+        crate::phases::mark("absence done");
         Ok(marks)
     }
 
@@ -939,6 +940,7 @@ impl Reads {
                     search::Filter::In(search::Col::Predicate, lits(preds)),
                 ]);
                 beside = self.read_where(store, who, &only, valid_at).await?;
+                crate::phases::mark("freshness: statuses read");
             }
         }
         let have: HashSet<&FactId> = facts.iter().map(|f| &f.fact_id).collect();
