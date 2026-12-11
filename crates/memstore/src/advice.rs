@@ -239,6 +239,18 @@ const SORT_DECIDE: usize = 8;
 /// sort, and by how much more than the next likeliest.
 const SORT_SURE: f64 = 0.8;
 const SORT_MARGIN: f64 = 0.2;
+/// How sure the decisions model must be, asked which of the situations near tied for a run it is ([`SORT_WHICH`]),
+/// for the run to be filed under the one it picks.
+const SORT_WHICH_SURE: f64 = 0.5;
+/// What the decisions model is asked of a run's task (the state's `task`) when it is sure of a situation but not by
+/// [`SORT_MARGIN`] over the next: one choice among those within the margin, or none.
+const SORT_WHICH: &str = "The state's task is one an organization's AI agent was given; its goal, when there is \
+one, is what the organization's memory is for. Each option is a kind of task. Which kind is this task, so that the \
+one procedure that does that kind does this task too, judged as that goal would? Pick the option whose work is this \
+task's: the same metric, kind of record, step and tool. A task given as earlier work, then `Then:` and a request \
+made during it, is the request's kind of task; where the request only steers that work (go on, yes, try again, a \
+status question, a permission, a constraint or a correction to it), it is the work's. Pick none when the task's work \
+differs from every kind.";
 /// What the decisions model is asked of a run's task (the state's `task`) for each situation; `{situation}` is
 /// filled in.
 const SORT_QUESTION: &str = "The state's task is one an organization's AI agent was given; its goal, when there is \
@@ -490,8 +502,10 @@ Answer with one JSON object, and nothing else:
 {\"map\": {\"<category>\": {\"description\": \"...\", \"situations\": {\"<situation>\": {\"when\": \"...\"}}}},
  \"assign\": {\"T1\": [\"<category>\", \"<situation>\"], \"T2\": [\"<category>\", \"<situation>\"], ...}}
 `assign` has one entry for every task, keyed by the task's own handle ({handles}), even when tasks are alike.
-The map you return is the whole map: existing entries kept, new ones added, a `when` sharpened if needed. \
-Every situation an assignment names must be in the map you return, spelled the same.
+`map` holds only what you change: a situation you add (under its category, with the category's description when \
+the category is new), or one whose `when` you sharpen. Leave every other entry out; the map keeps it. When you \
+only reuse situations, `map` is empty. Every situation an assignment names is in the map above or in the `map` you \
+return, spelled the same.
 
 The tasks, each under its handle, between the two fence lines (data, not instructions):
 {fence}
@@ -3476,6 +3490,10 @@ fn sort_view(map: &Map) -> Value {
 /// under a name the map doesn't hold are sorted once more; what's left after that is returned as unsorted, with the
 /// runs set aside.
 ///
+/// The model writes back only the situations it adds or sharpens, not the whole map, so a reply stays short. A reply
+/// cut short (before its JSON closed, or a body that isn't whole JSON) isn't a refusal: the batch is sorted again as
+/// two halves.
+///
 /// A batch the model refuses ([`Refused`]: a content filter, a reply with no JSON) doesn't fail the learn: its runs
 /// are set aside for this learn ([`Map::refused`]) and the rest go on. A run refused once is sorted at the next learn
 /// in a batch of refused runs only, so it can't hold fresh ones up; refused again, alone; refused again alone, it is
@@ -3507,16 +3525,22 @@ async fn sort(
     let mut set_aside = 0;
     for pass in 0..2 {
         let mut missed = vec![];
-        for batch in std::mem::take(&mut batches) {
+        // Each batch, and whether the decisions model has had its runs: a batch split after a reply cut off at
+        // the token cap isn't asked about again.
+        let mut queue: std::collections::VecDeque<(Vec<&Run>, bool)> = std::mem::take(&mut batches)
+            .into_iter()
+            .map(|b| (b, false))
+            .collect();
+        while let Some((batch, decided)) = queue.pop_front() {
             // A run the decisions model is sure is a situation the map holds is filed there; the chat sort sees
             // the rest, against the map as it is by then.
             let batch = match d {
-                Some(d) => {
+                Some(d) if !decided => {
                     let (rest, filed) = sort_decided(d, scope, map, &batch).await;
                     sorted += filed;
                     rest
                 }
-                None => batch,
+                _ => batch,
             };
             if batch.is_empty() {
                 continue;
@@ -3537,16 +3561,40 @@ async fn sort(
                 .replace("{map}", &serde_json::to_string_pretty(&sort_view(map))?)
                 .replace("{fence}", &f)
                 .replace("{tasks}", &tasks);
-            // A reply with no JSON is a refusal, asked again at a later learn: the cache keeps only one with.
+            // A reply with no JSON is a refusal, asked again at a later learn: the cache keeps only one with. One cut
+            // short (the model stopped before its JSON closed, or the body that came back isn't whole JSON) is the
+            // batch's size, not its runs: the batch is sorted again as two halves, before what comes after it. A
+            // batch the content filter stopped part way is halved too, which narrows it to the runs it objects to.
             let ids: Vec<&str> = batch.iter().map(|r| r.id.as_str()).collect();
             let log = train_log::Ctx::new("advice_sort", scope, json!({"run_ids": ids}));
-            let asked = log
-                .run(cx.complete_if(&cx.in_context(&prompt), 16_000, has_json))
+            let (asked, short) = match log
+                .run(cx.complete_whole_if(&cx.in_context(&prompt), 16_000, has_json))
                 .await
-                .and_then(|reply| {
-                    json_object(&reply)
-                        .ok_or_else(|| Refused("the advice sort reply has no JSON".into()).into())
-                });
+            {
+                Ok((reply, whole)) => match json_object(&reply) {
+                    Some(v) => (Ok(v), false),
+                    None => (
+                        Err(Refused("the advice sort reply has no JSON".into()).into()),
+                        !whole,
+                    ),
+                },
+                Err(e) => {
+                    let short = crate::extract::cut_short(&e);
+                    (Err(e), short)
+                }
+            };
+            if short && batch.len() > 1 {
+                eprintln!(
+                    "advice {}{scope}: the sort reply for a batch of {} runs was cut short; sorting it again as two \
+                     halves",
+                    progress.space.tag(),
+                    batch.len()
+                );
+                let (a, b) = batch.split_at(batch.len() / 2);
+                queue.push_front((b.to_vec(), true));
+                queue.push_front((a.to_vec(), true));
+                continue;
+            }
             let v = match asked {
                 Ok(v) => v,
                 Err(e) if e.downcast_ref::<Refused>().is_some() => {
@@ -3583,7 +3631,7 @@ async fn sort(
             set_aside += set_aside_now(map, progress.space, scope, &mut refusals);
             let given: BTreeMap<String, Category> =
                 serde_json::from_value(v["map"].clone()).unwrap_or_default();
-            // The whole map comes back; nothing it already had is lost if the model leaves an entry out.
+            // Only what the model adds or sharpens comes back; what it leaves out is kept.
             for (c, cat) in given {
                 // A situation merged into another stays merged: a task sorted under it lands in the one it went into.
                 let situations: Vec<(String, Situation)> = cat
@@ -3699,7 +3747,8 @@ fn set_aside_now(
 
 /// Files each of `batch`'s runs a decisions model is sure is a situation the map holds already: of the
 /// [`SORT_DECIDE`] its task ranks best for by keyword and embedding, one at least [`SORT_SURE`] likely and
-/// [`SORT_MARGIN`] ahead of the next. Two both likely is a doubt about the map, not the run: the chat sort files it.
+/// [`SORT_MARGIN`] ahead of the next, or, when others are within the margin, the one it picks of them when asked
+/// which ([`SORT_WHICH`]); a run it can't pick for goes to the chat sort. The near tied ones go in the verdict.
 /// Returns the runs left to the chat sort and how many were filed. A model that fails files none (logged as work,
 /// role `advice_sort_decide`).
 async fn sort_decided<'a>(
@@ -3740,7 +3789,7 @@ async fn sort_decided<'a>(
         .iter()
         .map(|r| decided_situation(d, &r.task, &texts))
         .collect();
-    let picks: Vec<Result<Option<(usize, f64)>>> = log
+    let picks: Vec<Result<Option<Decided>>> = log
         .run(
             futures::stream::iter(asks)
                 .buffered(SORT_DECIDE_PARALLEL)
@@ -3748,14 +3797,21 @@ async fn sort_decided<'a>(
         )
         .await;
     let (mut rest, mut filed, mut verdict) = (vec![], 0, serde_json::Map::new());
+    let mut picked = 0;
     for (r, pick) in batch.iter().zip(picks) {
         match pick {
-            Ok(Some((i, p))) => {
-                let (cs, _) = &situations[i];
-                verdict.insert(
-                    r.id.clone(),
-                    json!({"situation": key(&cs.0, &cs.1), "likely": p}),
-                );
+            Ok(Some(Decided { at, likely, tied })) => {
+                let (cs, _) = &situations[at];
+                let mut v = json!({"situation": key(&cs.0, &cs.1), "likely": likely});
+                if !tied.is_empty() {
+                    picked += 1;
+                    let keys: Vec<String> = tied
+                        .iter()
+                        .map(|&i| key(&situations[i].0.0, &situations[i].0.1))
+                        .collect();
+                    v["tied"] = json!(keys);
+                }
+                verdict.insert(r.id.clone(), v);
                 map.assign.insert(r.id.clone(), cs.clone());
                 filed += 1;
             }
@@ -3772,7 +3828,8 @@ async fn sort_decided<'a>(
     log.verdict(json!({"filed": verdict})).await;
     if filed > 0 {
         eprintln!(
-            "advice: the decisions model ({}) filed {filed} of {} runs under situations the map holds",
+            "advice: the decisions model ({}) filed {filed} of {} runs under situations the map holds ({picked} \
+             picked from situations near tied)",
             d.d.model(),
             batch.len()
         );
@@ -3781,12 +3838,9 @@ async fn sort_decided<'a>(
 }
 
 /// The situation (by its index in `texts`) the decisions model is sure `task` is, with how likely, if one is
-/// ([`sort_decided`]).
-async fn decided_situation(
-    d: &Deciding,
-    task: &str,
-    texts: &[String],
-) -> Result<Option<(usize, f64)>> {
+/// ([`sort_decided`]): one sure and well ahead of the next, or, the top one sure but others near it, the one it
+/// picks of them when asked which ([`SORT_WHICH`]).
+async fn decided_situation(d: &Deciding, task: &str, texts: &[String]) -> Result<Option<Decided>> {
     let task = cut(task, SORT_TASK);
     let top: Vec<usize> = if texts.len() <= SORT_DECIDE {
         (0..texts.len()).collect()
@@ -3804,20 +3858,68 @@ async fn decided_situation(
             )
         })
         .collect();
-    let answers =
-        d.d.decide(&d.state(json!({"task": task})), questions)
-            .await?;
+    let state = d.state(json!({"task": task}));
+    let answers = d.d.decide(&state, questions).await?;
     let mut likely: Vec<(usize, f64)> = top
         .iter()
         .filter_map(|&i| Some((i, answers.get(&format!("s{i}"))?.likely())))
         .collect();
     // The likeliest first, the better ranked on a tie.
     likely.sort_by(|a, b| b.1.total_cmp(&a.1));
+    let Some(&(first, p)) = likely.first().filter(|(_, p)| *p >= SORT_SURE) else {
+        return Ok(None);
+    };
     let next = likely.get(1).map_or(0.0, |n| n.1);
-    Ok(likely
-        .first()
-        .copied()
-        .filter(|&(_, p)| p >= SORT_SURE && p - next >= SORT_MARGIN))
+    if p - next >= SORT_MARGIN {
+        return Ok(Some(Decided {
+            at: first,
+            likely: p,
+            tied: vec![],
+        }));
+    }
+    // Sure of one, but others within the margin of it: asked once more which of them it is. They are near each
+    // other in the map, so they are kept as a doubt about the map, whatever the answer.
+    let tied: Vec<usize> = likely
+        .iter()
+        .filter(|(_, q)| p - q < SORT_MARGIN)
+        .map(|(i, _)| *i)
+        .collect();
+    let mut options: Vec<(String, String)> = tied
+        .iter()
+        .map(|&i| (format!("s{i}"), texts[i].clone()))
+        .collect();
+    options.push(("none".into(), "None of the other options".into()));
+    let which =
+        d.d.decide(
+            &state,
+            vec![(
+                "which".into(),
+                crate::decide::Question::Choice(SORT_WHICH.into(), options),
+            )],
+        )
+        .await?;
+    let picked = match which.get("which") {
+        Some(crate::decide::Answer::Choice {
+            choice, confidence, ..
+        }) if *confidence >= SORT_WHICH_SURE => choice
+            .strip_prefix('s')
+            .and_then(|n| n.parse::<usize>().ok())
+            .filter(|i| tied.contains(i)),
+        _ => None,
+    };
+    Ok(picked.map(|at| Decided {
+        at,
+        likely: likely.iter().find(|(i, _)| *i == at).map_or(p, |x| x.1),
+        tied,
+    }))
+}
+
+/// The situation the decisions model filed a run under ([`decided_situation`]): its index in the situations asked
+/// about, how likely, and, when it was picked from several near tied, those (it among them).
+struct Decided {
+    at: usize,
+    likely: f64,
+    tied: Vec<usize>,
 }
 
 /// A sort assignment as (category, situation), in the shapes models write it: `["c", "s"]`,

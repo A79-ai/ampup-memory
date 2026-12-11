@@ -1300,7 +1300,8 @@ impl Extractor {
             .0)
     }
 
-    async fn complete_whole_if(
+    /// [`Extractor::complete_if`], and whether the reply is whole ([`Extractor::complete_whole`]).
+    pub(crate) async fn complete_whole_if(
         &self,
         prompt: &str,
         max_tokens: u32,
@@ -1889,8 +1890,7 @@ impl Extractor {
             // the episodes, every episode would be given up on within a few rounds.
             return Err(Self::failed(url, status, &text));
         }
-        let v = serde_json::from_str(&text)
-            .map_err(|_| Refused(format!("{url}: the reply is not JSON")))?;
+        let v = serde_json::from_str(&text).map_err(|_| Refused(format!("{url}: {NOT_JSON}")))?;
         Ok((v, text))
     }
 
@@ -1991,9 +1991,9 @@ impl Extractor {
                 "{url}: no text in {}'s reply (stopped: {stop}){}",
                 self.model,
                 if at_cap {
-                    ": it reached the token cap before it answered"
+                    format!(": {AT_CAP}")
                 } else {
-                    ""
+                    String::new()
                 }
             ))
             .into());
@@ -4110,6 +4110,18 @@ fn claude_without_sampling(model: &str) -> bool {
         Some((family, (major, _))) if family == "sonnet" || family == "haiku" => major >= 5,
         _ => false,
     }
+}
+
+/// What a refusal says when the body the API sent back isn't JSON ([`cut_short`]).
+const NOT_JSON: &str = "the reply is not JSON";
+/// What a refusal says when the model reached the token cap before it wrote a word ([`cut_short`]).
+const AT_CAP: &str = "it reached the token cap before it answered";
+
+/// A refusal of a reply cut short, not one that says no: the body that came back isn't whole JSON, or the model
+/// reached the token cap before it answered. A smaller request may well be answered.
+pub(crate) fn cut_short(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<Refused>()
+        .is_some_and(|r| r.0.ends_with(NOT_JSON) || r.0.ends_with(AT_CAP))
 }
 
 /// A 400 that names the temperature.
