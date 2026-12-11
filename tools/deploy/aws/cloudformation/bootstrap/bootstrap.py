@@ -265,7 +265,7 @@ def kube_base(request, props, deadline):
     # Internal: the ALB has no public address. CloudFront reaches it through a VPC origin, and its security group
     # admits only CloudFront's VPC origin service (kube_engine).
     kube.apply(obj("eks.amazonaws.com/v1", "IngressClassParams", "memstore-alb", namespaced=False,
-                   spec={"scheme": "internal", "subnets": {"ids": props["AlbSubnets"].split(",")}}))
+                   spec={"scheme": "internal"}))  # in the subnets tagged kubernetes.io/role/internal-elb
     kube.apply(obj("networking.k8s.io/v1", "IngressClass", "memstore-alb", namespaced=False,
                    spec={"controller": "eks.amazonaws.com/alb", "parameters": {
                        "apiGroup": "eks.amazonaws.com", "kind": "IngressClassParams", "name": "memstore-alb"}}))

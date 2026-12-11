@@ -496,7 +496,6 @@ Resources:
       AdminKeySecret: !Ref AdminKeySecret
       EngineImage: !Ref EngineImage
       KubectlImage: !Ref KubectlImage
-      AlbSubnets: !Join [",", [!Ref PrivateSubnetA, !Ref PrivateSubnetB]]
       AlbSecurityGroup: !GetAtt AlbSecurityGroup.GroupId
       ControlPlaneUrl: !Ref ControlPlaneUrl
       EnrollmentToken: !Ref EnrollmentToken
