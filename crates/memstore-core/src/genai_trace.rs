@@ -13,16 +13,24 @@
 //! `gen_ai.response.model`, the tokens and cost its reply reported, the system instructions and messages it was sent
 //! and the messages it answered (`gen_ai.system_instructions`, `gen_ai.input.messages`, `gen_ai.output.messages`,
 //! texts cut at [`MAX_TEXT`]), an error status where it failed, and which org (`memstore.org`) and which of
-//! memstore's work (`memstore.task`) it was for. The calls of one piece of work ([`within`]) share a trace, and its
-//! `gen_ai.conversation.id` where the work names one (an episode, a session).
+//! memstore's work (`memstore.task`) it was for.
+//!
+//! Traces are shaped as tracing platforms (Langfuse, LangSmith) shape an agent's run: one trace for each unit of
+//! work, whose root span (INTERNAL, named for the task: `extract`, `request`, `decide`...) holds its calls (CLIENT,
+//! `chat <model>`) as children, and a unit named inside another as a child span of it. A unit is a piece of work
+//! the code names ([`within`]: an episode's extraction, a request), else a round of a background loop ([`rounds`]):
+//! its calls for one scope, until it turns to another or goes quiet. Where the work is part of a conversation (an
+//! episode, a session), every span of it carries the id under the names platforms group sessions by:
+//! `gen_ai.conversation.id`, `session.id` and `langsmith.metadata.session_id`.
 //!
 //! Never in a request's way: a finished span is handed to a bounded queue without waiting (dropped, and counted,
 //! when the queue is full), and a thread of its own batches the queue and posts it. The export's own HTTP calls are
 //! not model calls and make no span. A call that makes no request (a reply the model-call cache gave) makes none
 //! either.
 
+use std::cell::RefCell;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rand::RngCore;
@@ -45,21 +53,122 @@ const EVERY: Duration = Duration::from_secs(5);
 /// How long one export may take.
 const TIMEOUT: Duration = Duration::from_secs(10);
 
-/// The piece of work model calls are made for: what it is, the conversation it is part of, and the trace its calls
-/// share.
-#[derive(Clone)]
-struct Work {
+/// A round of background work goes on being one trace until its loop turns to another scope or org, or until it
+/// has been quiet this long.
+const ROUND_QUIET: Duration = Duration::from_secs(60);
+/// The longest a round of background work goes on being one trace.
+const ROUND_LONGEST: Duration = Duration::from_secs(600);
+
+/// A unit of work model calls are made for: one trace, whose root span is the unit (named for its task) and whose
+/// children are its calls, as tracing platforms (Langfuse, LangSmith) model an agent's run. A unit made inside
+/// another named one ([`within`]) is a child span of it, in its trace.
+struct Unit {
     task: &'static str,
     conversation: Option<String>,
+    /// The org its first call was made for (a request knows its org only once it has read who asks).
+    org: Mutex<Option<String>>,
     trace: [u8; 16],
+    span: [u8; 8],
+    parent: Option<Arc<Unit>>,
+    start: u64,
+    /// When a call in it last started or ended.
+    touched: AtomicU64,
+    /// Calls made in it and in the units inside it, and how many of them failed.
+    calls: AtomicU64,
+    failed: AtomicU64,
+    /// Named by the code that runs it ([`within`]), not a round of a background loop ([`rounds`]).
+    named: bool,
+    closed: std::sync::atomic::AtomicBool,
+}
+
+impl Unit {
+    fn new(
+        task: &'static str,
+        conversation: Option<String>,
+        parent: Option<Arc<Unit>>,
+        named: bool,
+    ) -> Arc<Unit> {
+        let now = now_nanos();
+        Arc::new(Unit {
+            task,
+            conversation: conversation.or_else(|| parent.as_ref()?.conversation.clone()),
+            org: Mutex::new(crate::log_org::current()),
+            trace: parent.as_ref().map_or_else(random, |p| p.trace),
+            span: random(),
+            parent,
+            start: now,
+            touched: AtomicU64::new(now),
+            calls: AtomicU64::new(0),
+            failed: AtomicU64::new(0),
+            named,
+            closed: Default::default(),
+        })
+    }
+
+    /// Sends its span, once, where a call was made in it: from its start to `end` (else its last call's end).
+    fn close(&self, end: Option<u64>) {
+        if self.closed.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        let calls = self.calls.load(Ordering::Relaxed);
+        let failed = self.failed.load(Ordering::Relaxed);
+        let Some(e) = EXPORT.as_ref().filter(|_| calls > 0) else {
+            return;
+        };
+        let end = end.unwrap_or_else(|| self.touched.load(Ordering::Relaxed));
+        if let Some(p) = &self.parent {
+            p.calls.fetch_add(calls, Ordering::Relaxed);
+            p.failed.fetch_add(failed, Ordering::Relaxed);
+            p.touched.fetch_max(end, Ordering::Relaxed);
+        }
+        let mut attrs = Map::new();
+        attrs.insert("memstore.task".into(), json!(self.task));
+        if let Some(o) = self.org.lock().unwrap().as_ref() {
+            attrs.insert("memstore.org".into(), json!(o));
+        }
+        attrs.insert("memstore.calls".into(), json!(calls));
+        attrs.insert("memstore.failed_calls".into(), json!(failed));
+        // LangSmith's run kind for a step that is no model call itself.
+        attrs.insert("langsmith.span.kind".into(), json!("chain"));
+        conversation_attrs(&mut attrs, self.conversation.as_deref());
+        let mut span = json!({
+            "traceId": hex(&self.trace),
+            "spanId": hex(&self.span),
+            "name": self.task,
+            // INTERNAL: a step of memstore's own work.
+            "kind": 1,
+            "startTimeUnixNano": self.start.to_string(),
+            "endTimeUnixNano": end.max(self.start).to_string(),
+            "attributes": attributes(&attrs),
+            "status": {"code": 0},
+        });
+        if let Some(p) = &self.parent {
+            span["parentSpanId"] = json!(hex(&p.span));
+        }
+        queue(e, span);
+    }
+}
+
+/// The conversation a span belongs to, under every name a tracing platform groups by: OpenTelemetry's
+/// `gen_ai.conversation.id`, `session.id` (Langfuse's sessions read either) and LangSmith's thread metadata.
+fn conversation_attrs(attrs: &mut Map<String, Value>, conversation: Option<&str>) {
+    if let Some(c) = conversation {
+        attrs.insert("gen_ai.conversation.id".into(), json!(c));
+        attrs.insert("session.id".into(), json!(c));
+        attrs.insert("langsmith.metadata.session_id".into(), json!(c));
+    }
 }
 
 tokio::task_local! {
-    static WORK: Work;
+    /// The unit a named piece of work ([`within`]) is, or the one a spawned task carries ([`carry`]).
+    static WORK: Arc<Unit>;
+    /// The round a background loop is in ([`rounds`]): opened by its first call, ended by [`next_round`].
+    static ROUND: RefCell<Option<Arc<Unit>>>;
 }
 
-/// Runs `fut`, its model calls traced as `task`'s (`memstore.task`), in one trace, and in `conversation` where it is
-/// part of one (`gen_ai.conversation.id`). Inside another piece of work, the innermost names the calls.
+/// Runs `fut` as a unit of work for `task` (`memstore.task`): its model calls are one trace, under a span named
+/// `task`, and in `conversation` where it is part of one (`gen_ai.conversation.id`, `session.id`). Inside another
+/// such unit it is a child span of it, in its trace; the conversation is the innermost one named.
 pub async fn within<F: std::future::Future>(
     task: &'static str,
     conversation: Option<&str>,
@@ -68,12 +177,89 @@ pub async fn within<F: std::future::Future>(
     if !enabled() {
         return fut.await;
     }
-    let work = Work {
-        task,
-        conversation: conversation.filter(|c| !c.is_empty()).map(str::to_string),
-        trace: random(),
+    let parent = WORK
+        .try_with(Arc::clone)
+        .ok()
+        .filter(|p| p.named && !p.closed.load(Ordering::Relaxed));
+    let conversation = conversation.filter(|c| !c.is_empty());
+    // The same work named again inside itself (a step that names its task as its caller did) is that work.
+    if parent.as_ref().is_some_and(|p| {
+        p.task == task && conversation.is_none_or(|c| p.conversation.as_deref() == Some(c))
+    }) {
+        return fut.await;
+    }
+    let unit = Unit::new(task, conversation.map(str::to_string), parent, true);
+    let out = WORK.scope(unit.clone(), fut).await;
+    unit.close(Some(now_nanos()));
+    out
+}
+
+/// Runs `fut`, a background loop or task, its model calls outside any named unit ([`within`]) grouped in rounds:
+/// a round is one trace, named for the loop ([`crate::loads::caller`]), from its first call until the loop turns to
+/// another scope or org ([`next_round`]), goes quiet for [`ROUND_QUIET`], or has run [`ROUND_LONGEST`].
+pub async fn rounds<F: std::future::Future>(fut: F) -> F::Output {
+    if !enabled() {
+        return fut.await;
+    }
+    ROUND
+        .scope(RefCell::new(None), async {
+            let out = fut.await;
+            next_round();
+            out
+        })
+        .await
+}
+
+/// Ends this task's round, if one is open: the next call opens another. Called where a loop turns to another scope
+/// or org ([`crate::log_org::set`]).
+pub fn next_round() {
+    if let Ok(Some(u)) = ROUND.try_with(|r| r.borrow_mut().take()) {
+        u.close(None);
+    }
+}
+
+/// `fut`, run in the unit this task's calls go to now: what a task spawned for this one's work carries along.
+pub fn carry<F: std::future::Future>(fut: F) -> impl std::future::Future<Output = F::Output> {
+    let unit = if enabled() {
+        WORK.try_with(Arc::clone)
+            .ok()
+            .or_else(|| ROUND.try_with(|r| r.borrow().clone()).ok().flatten())
+    } else {
+        None
     };
-    WORK.scope(work, fut).await
+    async move {
+        match unit {
+            Some(u) => WORK.scope(u, fut).await,
+            None => fut.await,
+        }
+    }
+}
+
+/// The unit a call made now belongs to: the named one it is in, else this loop's round (opened, or opened again
+/// when the last one went quiet or ran too long), else none.
+fn current_unit() -> Option<Arc<Unit>> {
+    // A unit already ended (a request a spawned task outlived) takes no more calls: they go to the task's rounds.
+    if let Ok(u) = WORK.try_with(Arc::clone)
+        && !u.closed.load(Ordering::Relaxed)
+    {
+        return Some(u);
+    }
+    ROUND
+        .try_with(|r| {
+            let mut r = r.borrow_mut();
+            let now = now_nanos();
+            if let Some(u) = r.as_ref()
+                && (now.saturating_sub(u.touched.load(Ordering::Relaxed))
+                    > ROUND_QUIET.as_nanos() as u64
+                    || now.saturating_sub(u.start) > ROUND_LONGEST.as_nanos() as u64
+                    || *u.org.lock().unwrap() != crate::log_org::current())
+            {
+                r.take().unwrap().close(None);
+            }
+            r.get_or_insert_with(|| Unit::new(crate::loads::caller(), None, None, false))
+                .clone()
+        })
+        .ok()
 }
 
 /// Whether model calls are traced here: the environment names where to send them.
@@ -106,8 +292,8 @@ struct Open {
     attrs: Map<String, Value>,
     /// None until the call is said to have answered; then whether it failed, and why.
     outcome: Option<Option<String>>,
-    /// Made inside a piece of work ([`within`]), which names its task.
-    in_work: bool,
+    /// The unit it was made in: its trace, and its parent span.
+    unit: Option<Arc<Unit>>,
 }
 
 impl Call {
@@ -123,7 +309,7 @@ impl Call {
         {
             return Call(None);
         }
-        let work = WORK.try_with(Work::clone).ok();
+        let unit = current_unit();
         let mut attrs = Map::new();
         attrs.insert("gen_ai.operation.name".into(), json!(operation));
         attrs.insert("gen_ai.provider.name".into(), json!(provider));
@@ -132,19 +318,29 @@ impl Call {
             attrs.insert("memstore.org".into(), json!(o));
         }
         let caller = crate::loads::caller();
-        let task = work.as_ref().map_or(caller, |w| w.task);
+        let task = unit.as_ref().map_or(caller, |u| u.task);
         attrs.insert("memstore.task".into(), json!(task));
         attrs.insert("memstore.caller".into(), json!(caller));
-        if let Some(c) = work.as_ref().and_then(|w| w.conversation.as_deref()) {
-            attrs.insert("gen_ai.conversation.id".into(), json!(c));
+        conversation_attrs(
+            &mut attrs,
+            unit.as_ref().and_then(|u| u.conversation.as_deref()),
+        );
+        let start = now_nanos();
+        if let Some(u) = &unit {
+            let mut unit_org = u.org.lock().unwrap();
+            if unit_org.is_none() {
+                unit_org.clone_from(&org);
+            }
+            drop(unit_org);
+            u.calls.fetch_add(1, Ordering::Relaxed);
+            u.touched.fetch_max(start, Ordering::Relaxed);
         }
-        let in_work = work.is_some();
         Call(Some(Box::new(Open {
-            in_work,
             name: format!("{operation} {model}"),
-            trace: work.map_or_else(random, |w| w.trace),
+            trace: unit.as_ref().map_or_else(random, |u| u.trace),
+            unit,
             span: random(),
-            start: now_nanos(),
+            start,
             began: Instant::now(),
             attrs,
             outcome: None,
@@ -154,7 +350,7 @@ impl Call {
     /// Names the call as `task`'s (`memstore.task`) where no piece of work it is made in ([`within`]) names it.
     pub fn default_task(&mut self, task: &'static str) {
         if let Some(o) = &mut self.0
-            && !o.in_work
+            && !o.unit.as_ref().is_some_and(|u| u.named)
         {
             o.attrs.insert("memstore.task".into(), json!(task));
         }
@@ -282,7 +478,7 @@ impl Drop for Call {
             Some(Some(why)) => json!({"code": 2, "message": why}),
             None => json!({"code": 2, "message": "given up on before it answered"}),
         };
-        let span = json!({
+        let mut span = json!({
             "traceId": hex(&o.trace),
             "spanId": hex(&o.span),
             "name": o.name,
@@ -293,13 +489,25 @@ impl Drop for Call {
             "attributes": attributes(&o.attrs),
             "status": status,
         });
-        let size = span.to_string().len();
-        if QUEUED.fetch_add(size, Ordering::Relaxed) + size > QUEUE_BYTES
-            || e.tx.try_send(Msg::Span(span, size)).is_err()
-        {
-            QUEUED.fetch_sub(size, Ordering::Relaxed);
-            DROPPED.fetch_add(1, Ordering::Relaxed);
+        if let Some(u) = &o.unit {
+            span["parentSpanId"] = json!(hex(&u.span));
+            u.touched.fetch_max(end, Ordering::Relaxed);
+            if !matches!(o.outcome, Some(None)) {
+                u.failed.fetch_add(1, Ordering::Relaxed);
+            }
         }
+        queue(e, span);
+    }
+}
+
+/// Hands a finished span to the exporter, or drops it (counted) where the queue is full.
+fn queue(e: &Export, span: Value) {
+    let size = span.to_string().len();
+    if QUEUED.fetch_add(size, Ordering::Relaxed) + size > QUEUE_BYTES
+        || e.tx.try_send(Msg::Span(span, size)).is_err()
+    {
+        QUEUED.fetch_sub(size, Ordering::Relaxed);
+        DROPPED.fetch_add(1, Ordering::Relaxed);
     }
 }
 

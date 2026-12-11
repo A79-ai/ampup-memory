@@ -33,7 +33,8 @@ tokio::task_local! {
 
 /// `fut`, its catalog loads counted as `caller`'s.
 pub async fn by<F: Future>(caller: &'static str, fut: F) -> F::Output {
-    CALLER.scope(caller, fut).await
+    // Its model calls outside a named unit of work are traced in rounds ([`crate::genai_trace::rounds`]).
+    CALLER.scope(caller, crate::genai_trace::rounds(fut)).await
 }
 
 /// `fut`, its catalog loads counted as [`caller`]'s (read now, before it is spawned) but made in the background:
