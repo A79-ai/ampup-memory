@@ -191,6 +191,36 @@ impl AclIndex {
         }
     }
 
+    /// This index without the episodes `gone`: what [`AclIndex::build`] gives for the rest, under a new
+    /// [`AclIndex::id`], so no reader's visible set memoized for this snapshot is served for the next. Each one's
+    /// ordinal is taken out of every entry's bitmap that holds it, whatever ACL it was indexed under, and out of
+    /// the ordinals; the rest keep theirs. It shares this one's ids, and the bitmap of every entry that granted
+    /// none of them.
+    pub fn without<'a>(&self, gone: impl IntoIterator<Item = &'a String>) -> Self {
+        let gone: Vec<&String> = gone
+            .into_iter()
+            .filter(|e| self.ordinal.contains_key(*e))
+            .collect();
+        let ords: RoaringBitmap = gone.iter().filter_map(|e| self.ordinal(e)).collect();
+        let mut by_entry = self.by_entry.clone();
+        if !ords.is_empty() {
+            crate::shared::edit(&mut by_entry, |by| {
+                for b in by.values_mut() {
+                    if !b.is_disjoint(&ords) {
+                        crate::shared::edit(b, |b| *b -= &ords);
+                    }
+                }
+            });
+        }
+        AclIndex {
+            id: NEXT_INDEX.fetch_add(1, Ordering::Relaxed),
+            ordinal: self.ordinal.without(gone),
+            ids: self.ids.clone(),
+            by_entry,
+            cache: Mutex::default(),
+        }
+    }
+
     /// Each entry's episodes by id, ordinal-blind: two indexes granting the same are equal here.
     pub fn grants(&self) -> HashMap<&str, std::collections::BTreeSet<&str>> {
         self.by_entry
