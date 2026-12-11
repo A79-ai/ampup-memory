@@ -4927,50 +4927,36 @@ pub fn fact_terms(query: &str) -> Vec<String> {
         .collect()
 }
 
-/// The entities a query names by identifier, as the ingesters write their ids: a GitHub pull request or issue by
-/// its URL or `owner/repo#N` (`pr:A79-ai/agentapp#14366`, `sources/github_prs.rs`; also lower case, and as older
-/// writers spelled it, `pr:a79_ai_agentapp_14366`), and a Linear issue by its URL (`issue:a79/PDE-6200`).
+/// The pull requests a query names by URL or `owner/repo#N`, spelled as their facts' subjects are: the GitHub
+/// ingester's `pr:A79-ai/agentapp#14348` (`sources/github_prs.rs`), and extraction's from a chat that links one,
+/// `pr:a79_ai_agentapp_14348`.
 pub fn named_entities(query: &str) -> Vec<String> {
-    let number = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
     let mut out = vec![];
-    let mut github = |kind: &str, repo: &str, n: &str| {
-        out.push(format!("{kind}:{repo}#{n}"));
-        out.push(format!("{kind}:{}#{n}", repo.to_lowercase()));
-        out.push(format!(
-            "{kind}:{}_{n}",
-            repo.to_lowercase().replace(['-', '/', '.'], "_")
-        ));
-    };
-    let mut linear = vec![];
     for w in query.split_whitespace() {
         let w = w.trim_matches(|c: char| "<>()[]{}\"'`,.;:!?".contains(c));
         let w = w.split_once("://").map_or(w, |(_, rest)| rest);
         let w = w.strip_prefix("www.").unwrap_or(w);
-        let path: Vec<&str> = w.split(['/', '?', '#']).collect();
-        match path.as_slice() {
-            ["github.com", owner, repo, "pull", n, ..] if number(n) => {
-                github("pr", &format!("{owner}/{repo}"), n)
-            }
-            ["github.com", owner, repo, "issues", n, ..] if number(n) => {
-                github("issue", &format!("{owner}/{repo}"), n)
-            }
-            ["linear.app", ws, "issue", key, ..] if key.contains('-') => {
-                linear.push(format!("issue:{ws}/{}", key.to_uppercase()))
-            }
-            _ => {
-                // `owner/repo#N`: a pull request or an issue, which the bare form doesn't say.
-                if let Some((repo, n)) = w.split_once('#')
-                    && number(n)
-                    && repo.split('/').filter(|p| !p.is_empty()).count() == 2
-                    && !repo.contains('.')
+        let (repo, n) = match w.split(['/', '?', '#']).collect::<Vec<_>>().as_slice() {
+            ["github.com", owner, repo, "pull", n, ..] => (format!("{owner}/{repo}"), *n),
+            _ => match w.split_once('#') {
+                // A GitHub owner has no dot, a repo may (`vercel/next.js#1`): `example.com/a#1` names no repo.
+                Some((repo, n))
+                    if repo.split('/').filter(|p| !p.is_empty()).count() == 2
+                        && !repo.split('/').next().unwrap_or_default().contains('.') =>
                 {
-                    github("pr", repo, n);
-                    github("issue", repo, n);
+                    (repo.to_string(), n)
                 }
-            }
+                _ => continue,
+            },
+        };
+        if !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) {
+            out.push(format!("pr:{repo}#{n}"));
+            out.push(format!(
+                "pr:{}_{n}",
+                repo.to_lowercase().replace(['-', '/', '.'], "_")
+            ));
         }
     }
-    out.extend(linear);
     out.sort();
     out.dedup();
     out
@@ -5432,7 +5418,8 @@ async fn search_why_named(
     )
     .await?;
     let named = named_entities(query);
-    if named.is_empty() {
+    // A classic ranking ranks as it did before, this lookup included.
+    if named.is_empty() || rank.classic {
         return Ok((ranked, missed));
     }
     let by_id = Filter::and(filter.cloned().into_iter().chain([Filter::In(
@@ -5465,6 +5452,11 @@ async fn search_why_named(
             .filter(|h| !pinned.contains(h.fact.entity.as_str())),
     );
     exact.truncate(k);
+    // What the lookup put first was found, not missed.
+    let missed = missed
+        .into_iter()
+        .filter(|m| !pinned.contains(m.hit.fact.entity.as_str()))
+        .collect();
     Ok((exact, missed))
 }
 
