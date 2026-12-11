@@ -873,14 +873,13 @@ fn summary(d: &Decision) -> String {
         },
         "merge" => match (fact("moved"), fact("copy")) {
             (Some(m), Some(c)) => format!(
-                "{} {} into {}: one thing under two spellings of its id, so what is said of either is read as said \
-                 of {}.",
+                "{} {} into {}: one thing under two ids, so what is said of either is read as said of {}.",
                 if waiting { "Would merge" } else { "Merged" },
                 m.entity,
                 c.entity,
                 c.entity
             ),
-            _ => "Merged one thing filed under two spellings of its id.".into(),
+            _ => "Merged one thing filed under two ids.".into(),
         },
         "prune" if crate::search::passages::passage_class(&d.pruned) => {
             let n = d.pruned["passages"].as_u64().unwrap_or(0);

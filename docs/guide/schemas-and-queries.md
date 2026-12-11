@@ -248,7 +248,7 @@ flagged.
 
 A dream pass catches what write-time reconcile misses: an older value backfilled after a newer one, the same
 attribute under two predicate names, two facts saying the same thing, one thing under several names, one thing
-filed under two spellings of its id.
+filed under two ids.
 
 - It writes only new rows: closures, links between duplicate facts, `_alias` facts. Nothing is deleted.
 - Two ids of one type whose keys differ only in spelling (case, `_`, `-`, `/`, `#`: `pr:acme_webapp_412` from a
@@ -257,7 +257,11 @@ filed under two spellings of its id.
   read one thing. The id kept is the one in the form the type's description states (`Ids are
   pr:<owner>/<repo>#<number>.`); where exactly one id takes that form the merge applies at once, otherwise it waits
   for review, and two ids that name the thing differently (`_name`, `name`, `title`) are left apart. Ids whose keys
-  differ (`#412`, `#413`) are never merged, however alike their names.
+  differ (`#412`, `#413`) are never merged on spelling alone, however alike their names.
+- Two ids whose keys differ but whose names the model calls one thing (`person:dana`, named "dana", and
+  `person:dana_reyes`, named "Dana Reyes") get an `_alias` as above, and a merge of the same kind proposed for
+  review: it never applies before a person approves it (or the review wait passes). A short name that is part of two
+  or more longer names beside it (`Dana` beside `Dana Reyes` and `Dana Ortiz`) is merged into none of them.
 - It runs per audience: everyone (`*`) first, then each group and role, then each person's own memory (`user:`),
   so the model never sees another audience's facts. A narrower audience weighs only the parts that hold a fact of
   its own: what everyone may read is weighed once, in everyone's pass, and its decisions hold for everyone.

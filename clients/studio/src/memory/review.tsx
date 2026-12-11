@@ -791,7 +791,7 @@ function DreamRow({
   } else if (d.kind === "merge" && moved && copy) {
     // On the card of the id kept: the id merged into it, which `elsewhere` links to.
     body = <div className="mono">{moved.entity}</div>;
-    meta.push(`the same id spelled another way, read as ${copy.entity}`);
+    meta.push(`another id for the same thing, read as ${copy.entity}`);
   } else {
     body = <div>{d.summary}</div>;
   }

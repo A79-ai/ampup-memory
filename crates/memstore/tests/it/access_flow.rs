@@ -1685,6 +1685,131 @@ async fn a_dream_gives_a_name_two_records_share_once() {
     assert_eq!(given.len(), n, "a name given twice: {:?}", r.decisions);
 }
 
+/// Two ids whose keys differ but whose names the model calls one person (`person:dana`, "dana", and
+/// `person:dana_reyes`, "Dana Reyes") get a merge proposed for review, never applied by the pass: members read
+/// the short id's facts where they were until a person approves it. A short name two longer ones hold ("lee" in
+/// "Lee Park" and "Lee Chen") may be either, so it is merged into neither, whatever the model says.
+#[tokio::test]
+async fn a_dream_proposes_merging_ids_the_model_calls_one_person() {
+    if !crate::own_process("access_flow::a_dream_proposes_merging_ids_the_model_calls_one_person") {
+        return;
+    }
+    // Asked about names, it makes one thing of each cluster's longest name and every name whose words it holds.
+    let (url, _) = stand_in_model(|prompt| {
+        if !prompt.contains("clusters of similar names") {
+            return json!({"ends": [], "same": []}).to_string();
+        }
+        let mut clusters: Vec<Vec<(String, std::collections::BTreeSet<String>)>> = vec![];
+        for l in prompt.lines() {
+            if handle(l, 'C').is_some() {
+                clusters.push(vec![]);
+            } else if let (Some(h), Some(c)) = (handle(l, 'N'), clusters.last_mut()) {
+                let name = l[h.len()..].split(" | ").next().unwrap_or_default();
+                let words = name.split_whitespace().map(str::to_lowercase).collect();
+                c.push((h, words));
+            }
+        }
+        let aliases: Vec<Value> = clusters
+            .iter()
+            .filter_map(|c| {
+                let main = c
+                    .iter()
+                    .max_by(|a, b| a.1.len().cmp(&b.1.len()).then(b.0.cmp(&a.0)))?;
+                let names: Vec<&String> = c
+                    .iter()
+                    .filter(|(_, w)| w.is_subset(&main.1))
+                    .map(|(h, _)| h)
+                    .collect();
+                (names.len() > 1)
+                    .then(|| json!({"names": names, "main": main.0, "why": "same person"}))
+            })
+            .collect();
+        json!({ "aliases": aliases }).to_string()
+    })
+    .await;
+    unsafe {
+        std::env::set_var("AMPUP_MEMORY_MODEL_CACHE", "off");
+        std::env::set_var("AMPUP_MEMORY_DREAM", "openai");
+        std::env::set_var("AMPUP_MEMORY_DREAM_URL", &url);
+        std::env::set_var("AMPUP_MEMORY_DREAM_KEY", "stand-in");
+        std::env::set_var("AMPUP_MEMORY_DREAM_MODEL", "stand-in");
+    }
+    let env = start().await;
+    let eng = "group:o1.eng";
+    env.note(
+        "2026-11-01",
+        "dana is on payments",
+        eng,
+        &[("person:dana", "team", "payments")],
+    )
+    .await;
+    env.note(
+        "2026-11-02",
+        "dana reyes owns the export",
+        eng,
+        &[
+            ("person:dana_reyes", "_name", "Dana Reyes"),
+            ("person:dana_reyes", "owns", "billing export"),
+        ],
+    )
+    .await;
+    env.note(
+        "2026-11-03",
+        "lee is on search; lee park and lee chen joined",
+        eng,
+        &[
+            ("person:lee", "team", "search"),
+            ("person:lee_park", "_name", "Lee Park"),
+            ("person:lee_park", "owns", "ranking"),
+            ("person:lee_chen", "_name", "Lee Chen"),
+            ("person:lee_chen", "owns", "indexing"),
+        ],
+    )
+    .await;
+
+    let ex = memstore::extract::Extractor::dream_from_env()
+        .unwrap()
+        .unwrap();
+    let budget = memstore::dream::Budget::default();
+    let r = memstore::dream::pass(&env.store, &Scope::Org, &ex, &budget, false)
+        .await
+        .unwrap();
+
+    // One merge proposed, waiting for a person: dana into Dana Reyes, with the model's reason.
+    let merges: Vec<&Value> = r
+        .decisions
+        .iter()
+        .filter(|d| d["kind"] == "merge")
+        .collect();
+    assert_eq!(merges.len(), 1, "{:?}", r.decisions);
+    let m = merges[0];
+    assert_eq!(
+        (m["from"].as_str(), m["into"].as_str()),
+        (Some("person:dana"), Some("person:dana_reyes")),
+        "{m}"
+    );
+    assert_eq!(
+        (m["waiting"].as_bool(), m["why"].as_str()),
+        (Some(true), Some("same person")),
+        "{m}"
+    );
+    assert_eq!(r.merged, 0, "{r:?}");
+    // "lee" may be Lee Park or Lee Chen: merged into neither.
+    assert_eq!(r.refused_by.get("merge.ambiguous"), Some(&1), "{r:?}");
+
+    // Until a person approves it, members read dana's facts where they were.
+    let alice = jwt("alice@x.com", &[ORG, "o1.eng"], ORG, 3600);
+    let seen = env
+        .values_once(&alice, |v| v.contains("payments") && v.contains("search"))
+        .await;
+    assert!(
+        seen.contains(r#""person:dana"|"team"|"payments""#),
+        "{seen}"
+    );
+    assert!(seen.contains(r#""person:lee"|"team"|"search""#), "{seen}");
+    assert!(!seen.contains(r#""person:dana_reyes"|"team""#), "{seen}");
+}
+
 /// A dream (`memstore::dream`) reads and changes only what one audience may read, whatever its model says. Two
 /// teams' memories and one person's two private notes all hold values for the same thing; a model that wants to end
 /// and merge everything is asked about them. The model is never shown the private notes with a team's facts, and
