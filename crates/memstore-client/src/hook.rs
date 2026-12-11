@@ -1986,6 +1986,12 @@ fn record(event: &str, harness: Harness, r: &Result<()>) {
                    "error": r.as_ref().err().map(|e| format!("{e:#}")), "warnings": warnings});
     let _ = std::fs::create_dir_all(path.parent().unwrap());
     let _ = std::fs::write(&path, v.to_string());
+    let _ = std::fs::write(ran_marker(harness), "");
+}
+
+/// Touched each time one of `harness`'s hooks runs: `doctor` tells hooks an agent never ran from ones it did.
+pub(crate) fn ran_marker(harness: Harness) -> std::path::PathBuf {
+    crate::client::config_dir().join(format!("hooks/ran-{}", harness.name()))
 }
 
 /// Run one hook for `harness`.
@@ -2853,6 +2859,9 @@ pub async fn doctor() -> Result<()> {
             }
         }
         None => println!("last hook: none has run here yet"),
+    }
+    if let Some(fix) = crate::hook_install::codex_hooks_waiting() {
+        println!("codex: no AmpUp Memory hook has run since they were installed. {fix}");
     }
     r
 }
