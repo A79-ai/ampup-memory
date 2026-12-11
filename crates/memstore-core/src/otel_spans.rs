@@ -151,13 +151,16 @@ fn rows_of(batches: &[RecordBatch], bodies: bool) -> Vec<SpanRow> {
 }
 
 impl Store {
+    /// The table, loaded in one round trip to the catalog: whether it exists is asked (two more) only when the load
+    /// fails.
     async fn otel_spans_table(&self, scope: &Scope) -> Result<Option<iceberg::table::Table>> {
         let ns = scope.namespace();
         let ident =
             iceberg::TableIdent::new(iceberg::NamespaceIdent::new(ns.clone()), OTEL_SPANS.into());
-        match self.has_table(&ident).await? {
-            true => Ok(Some(self.table(&ns, OTEL_SPANS).await?)),
-            false => Ok(None),
+        match self.table(&ns, OTEL_SPANS).await {
+            Ok(t) => Ok(Some(t)),
+            Err(_) if !self.has_table(&ident).await? => Ok(None),
+            Err(e) => Err(e),
         }
     }
 
