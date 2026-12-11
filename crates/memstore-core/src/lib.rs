@@ -919,7 +919,7 @@ pub fn lens_tag(team: &str) -> Option<String> {
     valid_tag(&t).then_some(t)
 }
 
-/// The actor of a team lens's writes (`lens:<id>@v<n>`, [`Store::commit_lens`]).
+/// The actor of a team lens's writes (`lens:<team>/<id>@v<n>`, [`Store::commit_lens`]).
 pub const LENS_ACTOR: &str = "lens:";
 
 /// Refuses facts carrying a [`LENS_TAG`] written by anything but a lens's own write ([`Store::commit_lens`], whatever
@@ -7484,7 +7484,7 @@ impl Store {
         self.commit_on(scope, MAIN, actor, episodes, facts).await
     }
 
-    /// [`Store::commit`] of team lens `lens`'s facts (`<id>@v<n>`) into an org's scope, as actor `lens:<lens>`: the
+    /// [`Store::commit`] of team lens `lens`'s facts (`<team>/<id>@v<n>`) into an org's scope, as actor `lens:<lens>`: the
     /// only write whose facts may carry a [`LENS_TAG`]. No caller's write reaches it.
     pub async fn commit_lens(
         &self,
@@ -7499,7 +7499,7 @@ impl Store {
             .await
     }
 
-    /// What team lens `lens` read of an org's episodes (`<id>@v<n>`), as actor `lens:<lens>/<extractor>`: its tagged
+    /// What team lens `lens` read of an org's episodes (`<team>/<id>@v<n>`), as actor `lens:<lens>/<extractor>`: its tagged
     /// facts with its reads (recorded under the lens's own key, so the org's own extraction never takes them for
     /// its own), checked against `adds` laid over the scope's schema. No closures: a lens never ends a fact. On
     /// main only, and never staged for owners: a commit an owner's approval would be needed for is refused whole

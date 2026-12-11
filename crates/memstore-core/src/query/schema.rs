@@ -535,6 +535,21 @@ pub fn builtin_past(name: &str) -> &'static [&'static str] {
     }
 }
 
+/// Built-in schema `name` as it was at `version`: the one shipped now or an earlier one (`schemas/past/`). A team's
+/// lenses read with it, pinned ([`crate::people::directory::TeamLenses`]).
+pub fn builtin_at(name: &str, version: u32) -> Result<Schema> {
+    let Some(now) = builtin(name) else {
+        bail!("no built-in schema {name:?}");
+    };
+    for text in std::iter::once(now).chain(builtin_past(name).iter().copied()) {
+        let s = Schema::parse(text)?;
+        if s.version == version {
+            return Ok(s);
+        }
+    }
+    bail!("built-in schema {name} has no version {version}")
+}
+
 pub const BUILTIN: &[&str] = &[
     "sales",
     "engineering",

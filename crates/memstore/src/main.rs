@@ -4160,7 +4160,7 @@ async fn lens_run(
     let mut runs = vec![];
     for l in all {
         let judged = judge.as_ref().filter(|_| judge_lens.contains(&l.id));
-        let ready = lens::Ready::new(l, schema.clone(), version)?;
+        let ready = lens::Ready::new(team, l, schema.clone(), version)?;
         let r = lens::run(
             store,
             &org,
@@ -4248,7 +4248,7 @@ async fn lens_dry_run(
     let mut runs = vec![];
     for l in all {
         let judged = judge.as_ref().filter(|_| judge_lens.contains(&l.id));
-        let ready = lens::Ready::new(l, schema.clone(), version)?;
+        let ready = lens::Ready::new(team, l, schema.clone(), version)?;
         let r = lens::dry_run(
             store,
             &org,

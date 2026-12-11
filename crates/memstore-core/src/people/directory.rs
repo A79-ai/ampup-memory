@@ -1595,8 +1595,10 @@ pub struct Settings {
 pub struct TeamLenses {
     /// The builtin schema they read with (`sales`, `software_team`), laid over the org's.
     pub schema: String,
-    /// The schema version they read at, pinned: each lens decides an episode once under `lens:<id>@v<version>`, so
-    /// a newer builtin is read only once this is raised, which reads the lenses' whole backlog again.
+    /// The schema version they read at, pinned: each lens decides an episode once under `lens:<team>/<id>@v<version>`, so
+    /// a newer builtin is read only once this is raised, which reads the lenses' whole backlog again. Left out (0)
+    /// in `set_settings`, it is set to the version the builtin ships at then.
+    #[serde(default)]
     pub version: u32,
     /// In order: an episode an earlier lens read isn't read again by a later one.
     #[serde(default)]
@@ -1618,6 +1620,68 @@ pub struct Lens {
     pub fact_types: Vec<String>,
     #[serde(default)]
     pub filter: String,
+}
+
+/// The connectors a lens may name ([`lens_prefixes`]).
+pub const LENS_CONNECTORS: &[&str] = &[
+    "crm", "ampup", "email", "slack", "github", "linear", "calendar", "calls", "mcp",
+];
+
+/// The source prefixes a connector's episodes are filed under; `None` for a connector no lens can read.
+pub fn lens_prefixes(connector: &str) -> Option<&'static [&'static str]> {
+    Some(match connector {
+        "crm" => &[
+            "hubspot:",
+            "salesforce:",
+            "dynamicsCRM:",
+            "crm:",
+            "email:hubspot:",
+        ],
+        "ampup" => &["ampup:"],
+        "email" => &["email:", "gmail:", "outlook:"],
+        "slack" => &["slack:"],
+        "github" => &["github:", "git:"],
+        "linear" => &["linear:"],
+        "calendar" => &["calendar:"],
+        "calls" => &["gong:", "fireflies:", "fathom:", "granola:", "zoom:"],
+        "mcp" => &["mcp:"],
+        _ => return None,
+    })
+}
+
+/// The built-in schemas a team's lenses can read with (those that extract), each with the version shipped now.
+pub fn lens_schemas() -> Vec<(&'static str, u32)> {
+    crate::query::schema::BUILTIN
+        .iter()
+        .filter_map(|n| {
+            let s = crate::query::schema::Schema::parse(crate::query::schema::builtin(n)?).ok()?;
+            s.extract.is_some().then_some((*n, s.version))
+        })
+        .collect()
+}
+
+impl TeamLenses {
+    /// These with a version where none was given (0): `held`'s, the team's lenses now, where they read with the
+    /// same schema, else the one the built-in ships at now. `None` where a version was given, or the schema is
+    /// no built-in a lens reads with (refused later).
+    fn pinned(&self, held: Option<&Self>) -> Option<Self> {
+        if self.version != 0 {
+            return None;
+        }
+        let version = match held.filter(|h| h.schema == self.schema && h.version != 0) {
+            Some(h) => h.version,
+            None => {
+                lens_schemas()
+                    .into_iter()
+                    .find(|(n, _)| *n == self.schema)?
+                    .1
+            }
+        };
+        Some(Self {
+            version,
+            ..self.clone()
+        })
+    }
 }
 
 impl Settings {
@@ -4297,10 +4361,35 @@ pub(crate) fn check_values(settings: &Settings) -> Result<()> {
                 && s.chars()
                     .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
         };
-        if !name_ok(&l.schema) || l.version == 0 {
+        // An empty list runs none, so it is taken whatever version it names: that is how a team's lenses are cleared.
+        if !name_ok(&l.schema) || (l.version == 0 && !l.lenses.is_empty()) {
             invalid!(
                 "lenses read with a builtin schema at a version: {{\"schema\": \"sales\", \"version\": 7, \"lenses\": [...]}}"
             );
+        }
+        // Lenses that could never run are refused here, not left to fail in the server's log each round. An empty
+        // list runs none, so it is taken whatever it names: that is how a team's lenses are cleared.
+        if !l.lenses.is_empty() {
+            match crate::query::schema::builtin_at(&l.schema, l.version) {
+                Ok(s) if s.extract.is_some() => {}
+                Ok(_) => invalid!(
+                    "built-in schema {} extracts nothing, so lenses can't read with it: use one of {}",
+                    l.schema,
+                    lens_schemas()
+                        .iter()
+                        .map(|(n, v)| format!("{n} (version {v})"))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
+                Err(e) => invalid!(
+                    "{e:#}: lenses read with one of {}",
+                    lens_schemas()
+                        .iter()
+                        .map(|(n, v)| format!("{n} (version {v})"))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
+            }
         }
         if l.lenses.len() > 20 {
             invalid!("a team has at most 20 lenses");
@@ -4320,6 +4409,14 @@ pub(crate) fn check_values(settings: &Settings) -> Result<()> {
                 || lens.fact_types.len() > 50
             {
                 invalid!("lens {}: too long, or no connector", lens.id);
+            }
+            if lens_prefixes(&lens.connector).is_none() {
+                invalid!(
+                    "lens {}: no connector {:?}: a lens reads one of {}",
+                    lens.id,
+                    lens.connector,
+                    LENS_CONNECTORS.join(", ")
+                );
             }
         }
     }
@@ -5234,6 +5331,21 @@ fn plan_change(dir: &Directory, actor: &Actor, change: &Change) -> Result<Vec<Ev
             from_proposal,
             ..
         } => {
+            // Lenses given no version keep the one the team's lenses are pinned to (the same schema's), so saving
+            // them again never moves their read key; a team's first are pinned to their schema's version now.
+            let held = team
+                .as_deref()
+                .and_then(|t| org.team_settings.get(t))
+                .and_then(|s| s.lenses.as_ref());
+            let pinned = settings
+                .lenses
+                .as_ref()
+                .and_then(|l| l.pinned(held))
+                .map(|l| Settings {
+                    lenses: Some(l),
+                    ..settings.clone()
+                });
+            let settings = pinned.as_ref().unwrap_or(settings);
             if team.is_some() && settings.activity.is_some() {
                 invalid!("activity is the org's setting, not a team's: set it without a team");
             }
