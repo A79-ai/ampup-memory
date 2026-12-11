@@ -368,7 +368,7 @@ pub enum OrgCmd {
         #[arg(long)]
         classic_ranking: Option<bool>,
         /// Rank fact search by the graph too, as Graphiti does: keyword, meaning and the facts one link from what the
-        /// query names, merged by rank (default: the server's AMPUP_MEMORY_RANK_GRAPH, off)
+        /// query names, merged by rank (default: the server's AMPUP_MEMORY_RANK_GRAPH, on)
         #[arg(long)]
         graph_ranking: Option<bool>,
         /// Mark what the schema says has gone stale on read: values past their predicate's freshness_days, and

@@ -14,12 +14,12 @@
 //! `graph_ranking`, the same way: teams `graph` and `plain` hold one pull request, what links to it, other pull
 //! requests of its repository, and a topic whose only link to it comes from a note the reader may not read.
 //!
-//! - Unset, no hit carries a distance from what a search names: searching the pull request's link finds it first,
-//!   as it always has.
-//! - Set on `graph`, the same search finds the pull request's facts first (distance 0), then the facts of what links
-//!   to it or from it (distance 1: the topic that discusses it, its author), then the rest, other pull requests
-//!   among them. A link the reader may not read brings nothing in. `plain` ranks as it did.
-//! - Set off again, `graph` ranks as `plain` does.
+//! - Unset (on by default), searching the pull request's link finds its facts first (distance 0), then the facts of
+//!   what links to it or from it (distance 1: the topic that discusses it, its author), then the rest, other pull
+//!   requests among them. A link the reader may not read brings nothing in. Both teams rank the same way.
+//! - Set off on `plain`, no hit there carries a distance, and the pull request still comes first, as without the
+//!   graph. `graph` ranks as it did.
+//! - Set on again, `plain` ranks as `graph` does.
 
 use std::time::{Duration, Instant};
 
@@ -429,7 +429,7 @@ async fn until_graph(
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_team_that_asks_for_graph_ranking_finds_what_links_to_what_it_names_next() {
+async fn search_finds_what_links_to_what_it_names_next_unless_a_team_turns_the_graph_off() {
     let dir = tempfile::tempdir().unwrap();
     let catalog = platform::local(&format!("file://{}", dir.path().display()))
         .await
@@ -486,28 +486,10 @@ async fn a_team_that_asks_for_graph_ranking_finds_what_links_to_what_it_names_ne
         seed_graph(&store, &Scope::team("acme", team).unwrap()).await;
     }
 
-    // Unset: the pull request first, as before, and no hit says how far it is from it.
-    let unset = |r: &[(String, Option<u64>)]| {
-        r.first().map(|(e, _)| e.as_str()) == Some(PR) && r.iter().all(|(_, d)| d.is_none())
-    };
-    let before = until_graph(s, &graph, "graph, unset", unset).await;
-    let plain_before = until_graph(s, &plain, "plain", unset).await;
-    assert_eq!(
-        before, plain_before,
-        "two teams, the same facts, one ranking"
-    );
-
-    admin(
-        s,
-        json!({"op": "set_settings", "org": "acme", "team": "graph",
-               "settings": {"graph_ranking": true}}),
-    )
-    .await;
-    let got = until_graph(s, &graph, "graph, set", |r| {
-        r.iter().any(|(_, d)| d.is_some())
-    })
-    .await;
-    // The pull request's facts, then what links to it or from it, then the rest: distances never go back down.
+    // Unset, by the graph: the pull request's facts, then what links to it or from it, then the rest.
+    let by_the_graph = |r: &[(String, Option<u64>)]| r.iter().any(|(_, d)| d.is_some());
+    let got = until_graph(s, &graph, "graph, unset", by_the_graph).await;
+    // Distances never go back down.
     let distance = |d: &Option<u64>| d.unwrap_or(2);
     assert_eq!(got.first(), Some(&(PR.to_string(), Some(0))), "{got:?}");
     assert!(
@@ -533,19 +515,33 @@ async fn a_team_that_asks_for_graph_ranking_finds_what_links_to_what_it_names_ne
         got.iter().all(|(e, d)| e != HIDDEN || d.is_none()),
         "{got:?}"
     );
-    // The other team in the org ranks as it did.
-    assert_eq!(
-        by_graph(s, &plain).await,
-        plain_before,
-        "plain moved when graph was set"
-    );
+    let plain_before = until_graph(s, &plain, "plain, unset", by_the_graph).await;
+    assert_eq!(got, plain_before, "two teams, the same facts, one ranking");
 
-    // Set off, graph ranks as it did before it was set.
+    // Set off on `plain`: the pull request first, as without the graph, and no hit says how far it is from it.
     admin(
         s,
-        json!({"op": "set_settings", "org": "acme", "team": "graph",
+        json!({"op": "set_settings", "org": "acme", "team": "plain",
                "settings": {"graph_ranking": false}}),
     )
     .await;
-    until_graph(s, &graph, "graph, set off", |r| r == before.as_slice()).await;
+    until_graph(s, &plain, "plain, set off", |r| {
+        r.first().map(|(e, _)| e.as_str()) == Some(PR) && r.iter().all(|(_, d)| d.is_none())
+    })
+    .await;
+    // The other team in the org ranks as it did.
+    assert_eq!(
+        by_graph(s, &graph).await,
+        got,
+        "graph moved when plain was set off"
+    );
+
+    // Set on again, `plain` ranks as `graph` does.
+    admin(
+        s,
+        json!({"op": "set_settings", "org": "acme", "team": "plain",
+               "settings": {"graph_ranking": true}}),
+    )
+    .await;
+    until_graph(s, &plain, "plain, set on", |r| r == got.as_slice()).await;
 }
