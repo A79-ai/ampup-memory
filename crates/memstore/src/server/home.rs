@@ -91,9 +91,11 @@
 //! ([`crate::kept_answers::sharable`]) or failed, the tables' ids the same after it as before, and main's state the
 //! one built from them ([`crate::Store::pin_if_built`]); only when its answer changed, or to move its state on
 //! ([`crate::shared_answers::put_due`]). A part found is used only while the scope lost nothing here and its reviewed
-//! memory didn't change here since the ids were read (the loss count and the review changes, as a kept answer is
-//! checked). The background work of a reader's answer looks there only for its first answer on this server, and
-//! takes only a part stored at the state it reads: after that it works each part out and puts it again.
+//! memory didn't change here since the ids were read (the losses told here and the review changes: not a first
+//! build's count, which a part found, answered from the tables' ids, doesn't rest on, [`found_guard_of`]); a part is
+//! put only while the loss count itself didn't move. The background work of a reader's answer looks there only for
+//! its first answer on this server, and takes only a part stored at the state it reads: after that it works each part
+//! out and puts it again.
 
 use std::future::Future;
 
@@ -1092,9 +1094,11 @@ struct Shared {
     who: Principal,
     standing: String,
     /// The scope's and the system's loss counts and the changes made here to the scope's reviewed memory
-    /// ([`crate::kept_answers::generation`]), read before the ids: a part found is answered, and one worked out put,
-    /// only while none moved.
+    /// ([`crate::kept_answers::generation`]), read before the ids: a part worked out is put only while none moved.
     guard: (crate::shared_answers::Losses, u64),
+    /// The same, of the losses told ([`found_guard_of`]), read with it: a part found is answered only while none
+    /// moved.
+    found: (crate::shared_answers::Losses, u64),
     /// When the ids were about to be read: a part is put only within [`crate::shared_answers::PUT_WITHIN`] of it.
     read_at: std::time::Instant,
     /// Which answers found in the store are taken before a part is worked out ([`Read`]).
@@ -1140,6 +1144,20 @@ fn guard_of(scope: &Scope) -> (crate::shared_answers::Losses, u64) {
     )
 }
 
+/// [`guard_of`], of the losses told ([`crate::shared_answers::Losses::told`]): what a part found in the shared store
+/// is answered against ([`Shared::found_holds`]). A first build of main's state here counts a loss it can't tell from
+/// none, so that nothing this process kept is answered past it; a part found answers from the tables' own ids
+/// ([`crate::shared_answers::Last::holds`]), whatever this process kept, so such a count is no evidence against it.
+/// A new server's warm-up builds each scope's main for the first time, and on a server's first Home that build may
+/// land between this guard's read and the part's: counted, it refused every part found.
+fn found_guard_of(scope: &Scope) -> (crate::shared_answers::Losses, u64) {
+    let ns = scope.namespace();
+    (
+        crate::shared_answers::Losses::told(&ns),
+        crate::kept_answers::generation_leaving_out(&ns),
+    )
+}
+
 impl Shared {
     /// The shared store's view of `scope`'s main as it is now, for `who` with `standing`: read before the state the
     /// answer is worked out from is pinned. None when the server shares no answers, or the ids can't be read (the
@@ -1153,10 +1171,12 @@ impl Shared {
     ) -> Option<Shared> {
         let answers = crate::shared_answers::handle()?;
         // The classes first: working one out may build main's state here, and a first build counts a loss (nothing
-        // this process kept is answered past it). Read after it, the guard holds; read before, every part found would
-        // be refused on a server's first Home.
+        // this process kept is answered past it), so a part worked out at that state is put against the count after
+        // it. A first build after the guards' read (a new server's warm-up, or the asker's answer worked out ahead,
+        // building main for the first time while this ask reads the store) moves `guard`, not `found`.
         let classes = classes_of(store, scope, who, standing).await;
         let guard = guard_of(scope);
+        let found = found_guard_of(scope);
         let read_at = std::time::Instant::now();
         let hour = crate::shared_answers::hour_of(crate::now_micros());
         let ids = crate::shared_answers::Snapshots::read(store, scope, &every_table())
@@ -1172,6 +1192,7 @@ impl Shared {
             who: who.clone(),
             standing: standing.to_string(),
             guard,
+            found,
             read_at,
             read,
             since: Default::default(),
@@ -1193,9 +1214,17 @@ impl Shared {
             .ok()
     }
 
-    /// Whether the scope lost nothing here, and its reviewed memory didn't change here, since the ids were read.
+    /// Whether the scope lost nothing here, and its reviewed memory didn't change here, since the ids were read: what
+    /// a part worked out is put against.
     fn holds(&self) -> bool {
         guard_of(&self.scope) == self.guard
+    }
+
+    /// Whether no loss was told here (a removal made here, or one a build of main found against the state before it:
+    /// [`found_guard_of`]), and the scope's reviewed memory didn't change here, since the ids were read: what a part
+    /// found is answered against.
+    fn found_holds(&self) -> bool {
+        found_guard_of(&self.scope) == self.found
     }
 
     /// Part `part`'s answer from the store (null: the reader may not read it), when the one it holds may answer at
@@ -1267,7 +1296,7 @@ impl Shared {
         if part == "dream" {
             super::dream_review::as_here(&self.scope, &mut v);
         }
-        if !self.holds() {
+        if !self.found_holds() {
             crate::phases::mark("home shared refused: lost since");
             return None;
         }

@@ -27,8 +27,9 @@
 //!   - Every table the part reads, [`VIS`]'s too, may have moved only by snapshots so marked, from the stored one
 //!     ([`added_only_since`]): a snapshot without the mark (a removal, a rewrite, a write of an older binary)
 //!     refuses, as does a stored snapshot no longer in the table's history (`AMPUP_MEMORY_MAINTAIN_KEEP` keeps the
-//!     newest 10 to 20). The directory (one table for every org) must be as stored: a member removed, an admin
-//!     demoted or a setting turned off is a row written there, and it moves rarely.
+//!     newest 10 to 20). The directory must be as stored, as an org's scope reads it ([`directory_label`]: its own
+//!     entry and every person's state, not other orgs' entries): a member removed, an admin demoted or a setting
+//!     turned off is a row written there.
 //!   - The scope's rows in the ledger may have gained only the commits the marks name, each placed where it was
 //!     checked ([`Last::holds`]): a merge, a forget or any commit no mark names leaves them unlike the stored rows.
 //!   - What is marked: a commit on main of new episodes only (no row of the episodes table has the id; not a
@@ -379,6 +380,17 @@ impl Losses {
         Losses {
             scope: crate::losses(ns),
             system: crate::losses(crate::SYSTEM_NS),
+        }
+    }
+
+    /// Of those, the losses told ([`crate::losses_told`]): every removal made here and every loss a build of main's
+    /// state found against the state before it, but not a first build's count (it can't tell a loss from none). What
+    /// an answer found in the store is answered against: its own evidence is the tables' ids ([`Last::holds`]), not
+    /// what this process kept. Never what a put is made against ([`put_unless_lost`]).
+    pub fn told(ns: &str) -> Losses {
+        Losses {
+            scope: crate::losses_told(ns),
+            system: crate::losses_told(crate::SYSTEM_NS),
         }
     }
 }
@@ -769,9 +781,10 @@ const AGGREGATES: Table = Table(In::Scope, crate::AGGREGATES);
 const EXTRACTIONS: Table = Table(In::Scope, crate::EXTRACTIONS);
 const QA_LOG: Table = Table(In::Scope, crate::QA_LOG);
 const LEDGER: Table = Table(In::System, crate::LEDGER);
-/// One table for every org, labelled by its snapshot id as this server's fold read it: it moves with any org's
-/// membership or settings change, which is rare beside commits, and which org's rows a part's answer turns on (its
-/// admins, who shares, a superuser's standing) isn't settled per part, so it isn't narrowed to the scope's org.
+/// One table for every org. For an org's scope, labelled by what of this server's fold that org's answers read
+/// ([`directory_label`]): its own entry and every person's state, not other orgs' entries, so a change to another
+/// org (one made, someone invited there) doesn't refuse this org's answers. For a person's own memory, by its
+/// snapshot id as this server's fold read it: any change refuses.
 const DIRECTORY: Table = Table(In::System, crate::DIRECTORY);
 
 /// [`VIS`] and every other table a part that reads facts may reach: the facts, the summaries (`aggregates`), the
@@ -898,6 +911,9 @@ impl Snapshots {
                         scope.namespace(),
                         ledger_label(rows, &scope.namespace()).await?
                     ),
+                    (DIRECTORY, _) if let Some(org) = scope.org_name() => {
+                        directory_label(store, org).await?
+                    }
                     _ => store
                         .snapshot_id(&ns, t.1)
                         .await?
@@ -993,6 +1009,73 @@ async fn ledger_label(rows: Arc<Vec<RecordBatch>>, ns: &str) -> Result<String> {
     let mut labels = LABELS.lock().unwrap();
     labels.retain(|_, (of, _)| of.strong_count() > 0);
     labels.insert(ns.to_string(), (Arc::downgrade(&rows), label.clone()));
+    Ok(label)
+}
+
+/// The directory's label for a scope of org `org`, as this server's fold of it holds it (the one its requests are
+/// signed in and given their scope by, [`Store::directory_held`]; folded now where it holds none): `org <sha256>`
+/// over everything the fold holds but the other orgs' own entries. That is `org`'s entry (its members and roles, its
+/// teams and their admins, its groups, keys, providers, settings and limits, whom it forgot), whether `org` is being
+/// purged or was purged, the platform tenants that are `org`, and every state of a person or a platform whatever org
+/// they are in (who is disabled, each person's closure edit, the pilot team csv, the platform templates), and
+/// whether the fold stopped before a change it can't read.
+///
+/// The directory is one table for every org: its snapshot id moves with any org's change (an org made, someone
+/// invited elsewhere), and a stored answer labelled by it was refused at every such change on any org. An answer
+/// of `org`'s memory reads of the directory only what this label holds: who its reader is and may read is decided
+/// by `org`'s entry and by the person's own state (both here), and every part counts what `org`'s memory holds and
+/// `org`'s members and settings, never another org's. Another org's entry changes nothing an answer here shows.
+/// A person's state stays whole, members of `org` or not: a part may read a disabled person's sessions or notes
+/// still in `org`'s memory after they left it.
+///
+/// The destructuring names every field of the directory: a field added to it fails to build here until it is put
+/// in the label or argued out of it.
+async fn directory_label(store: &Store, org: &str) -> Result<String> {
+    type Labels = HashMap<String, (std::sync::Weak<crate::people::directory::Folded>, String)>;
+    static LABELS: LazyLock<Mutex<Labels>> = LazyLock::new(Default::default);
+    let fold = match store.directory_held().await {
+        Some(f) => f,
+        None => store.directory_behind().await?,
+    };
+    if let Some((of, label)) = LABELS.lock().unwrap().get(org)
+        && of.upgrade().is_some_and(|of| Arc::ptr_eq(&of, &fold))
+    {
+        return Ok(label.clone());
+    }
+    let label = {
+        let crate::people::directory::Directory {
+            orgs,
+            purging,
+            purged,
+            disabled,
+            closure_edits,
+            team_csv,
+            templates,
+            tenants,
+        } = &fold.dir;
+        let own_tenants: Vec<_> = tenants.iter().filter(|(_, o)| *o == org).collect();
+        let parts = [
+            format!("{org:?}"),
+            format!("{:?}", orgs.get(org)),
+            format!("{:?}", purging.contains(org)),
+            format!("{:?}", purged.contains(org)),
+            format!("{own_tenants:?}"),
+            format!("{disabled:?}"),
+            format!("{closure_edits:?}"),
+            format!("{team_csv:?}"),
+            format!("{templates:?}"),
+            format!("{:?}", fold.blocked),
+        ];
+        let mut h = Sha256::new();
+        for p in parts {
+            h.update((p.len() as u64).to_le_bytes());
+            h.update(p.as_bytes());
+        }
+        format!("org {}", crate::deployment::hex(&h.finalize()))
+    };
+    let mut labels = LABELS.lock().unwrap();
+    labels.retain(|_, (of, _)| of.strong_count() > 0);
+    labels.insert(org.to_string(), (Arc::downgrade(&fold), label.clone()));
     Ok(label)
 }
 
@@ -1170,8 +1253,8 @@ impl Last {
     /// anything the reader is answered from is pinned): how, or why not. Fail-closed: a table not stored, not read or
     /// whose history can't be read refuses.
     ///
-    /// - The directory must be as stored: a member removed, an admin demoted or a setting turned off is a row written
-    ///   there.
+    /// - The directory must be as stored ([`directory_label`]): a member removed, an admin demoted or a setting turned
+    ///   off is a row written there.
     /// - Each other table the part reads may have moved only by snapshots that say they only add
     ///   ([`crate::ADDS_ONLY_PROP`], [`added_only_since`]), from the stored one, in `histories` as the catalog has them
     ///   now. That holds of [`VIS`]'s tables too: a removal there is mostly an append (a retraction, an episode
@@ -1226,7 +1309,10 @@ impl Last {
             }
             match *t {
                 LEDGER => ledger_moved = true,
-                DIRECTORY => return Err(Refused::at("written since", t)),
+                DIRECTORY => {
+                    directory_moved(store, scope, was, is, histories).await;
+                    return Err(Refused::at("written since", t));
+                }
                 _ => moved.push((*t, was.as_str())),
             }
         }
@@ -1536,6 +1622,81 @@ fn commits_in(rows: &[RecordBatch], ns: &str) -> HashSet<String> {
         }
     }
     out
+}
+
+/// Says once per pair of labels why the directory refused a stored answer. For an org's scope ([`directory_label`]):
+/// that what its answers read of the directory changed, with the start of each digest. For a person's own memory:
+/// its snapshot as stored (`was`, as the fold of the server that put it read it) and as read now (`is`), and every
+/// snapshot of the table after the stored one as the catalog has it (when, its operation, how many rows it added
+/// and deleted, and whether it is a memstore append or rewrite). Digests, snapshot ids and counts only, never a
+/// row.
+async fn directory_moved(store: &Store, scope: &Scope, was: &str, is: &str, histories: &Histories) {
+    static SAID: LazyLock<Mutex<HashSet<(String, String)>>> = LazyLock::new(Default::default);
+    {
+        let mut said = SAID.lock().unwrap();
+        if said.len() > 1_000 {
+            said.clear();
+        }
+        if !said.insert((was.to_string(), is.to_string())) {
+            return;
+        }
+    }
+    // Labelled by what the org's answers read ([`directory_label`]): that changed, whichever snapshot holds it.
+    if was.starts_with("org ") || is.starts_with("org ") {
+        let short = |l: &str| l.chars().take(16).collect::<String>();
+        eprintln!(
+            "shared answers: {} refused a stored answer at the directory: its org's entry or a person's state changed \
+             (stored {}, now {})",
+            scope.namespace(),
+            short(was),
+            short(is)
+        );
+        return;
+    }
+    let since = match histories.of(store, scope, &DIRECTORY).await {
+        Err(e) => format!("its history not read: {e}"),
+        Ok(meta) => {
+            let from = was.parse::<i64>().ok();
+            let mut lines = vec![];
+            let mut at = meta.current_snapshot().cloned();
+            while let Some(s) = at {
+                if Some(s.snapshot_id()) == from {
+                    break;
+                }
+                let p = &s.summary().additional_properties;
+                let n = |k: &str| p.get(k).map_or("-", String::as_str).to_string();
+                lines.push(format!(
+                    "{} (parent {:?}, at {} ms, {:?}, added {} deleted {}, append {}, rewrite {})",
+                    s.snapshot_id(),
+                    s.parent_snapshot_id(),
+                    s.timestamp_ms(),
+                    s.summary().operation,
+                    n("added-records"),
+                    n("deleted-records"),
+                    p.contains_key(APPEND_ID_PROP),
+                    p.contains_key(REWRITE_ID_PROP),
+                ));
+                at = s
+                    .parent_snapshot_id()
+                    .and_then(|id| meta.snapshot_by_id(id).cloned());
+            }
+            let reached = from.is_some_and(|f| meta.snapshot_by_id(f).is_some());
+            format!(
+                "{} snapshot(s) after it, newest first{}: {}",
+                lines.len(),
+                if reached {
+                    ""
+                } else {
+                    " (the stored one is not in the table's history)"
+                },
+                lines.join("; ")
+            )
+        }
+    };
+    eprintln!(
+        "shared answers: {} refused a stored answer at the directory: stored at snapshot {was}, read now at {is}; {since}",
+        scope.namespace()
+    );
 }
 
 /// Tables' metadata as the catalog has them now, each loaded once (for one ask's parts): their histories, for

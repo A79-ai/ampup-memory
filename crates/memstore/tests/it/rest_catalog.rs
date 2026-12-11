@@ -24,11 +24,13 @@
 //! ```text
 //! docker compose -f tests/fixtures/rest-catalog/docker-compose.yml up -d --wait
 //! source tests/fixtures/rest-catalog/env.sh
-//! cargo test --test it rest_catalog::
+//! cargo test --test it rest_catalog:: -- --test-threads=1
 //! ```
 //!
 //! Without `AMPUP_MEMORY_TEST_REST_URI` each test prints that it was skipped and passes without running. Every
-//! test makes orgs and tags of its own, so tests (and runs) share one fixture.
+//! test makes orgs and tags of its own, so tests (and runs) share one fixture, one test at a time: they share the
+//! catalog's system tables, and one's directory changes (a person disabled, a closure pushed) and erasures (every
+//! shared answer purged) land in another's checks of what changed since.
 //!
 //! With `AMPUP_MEMORY_TEST_CATALOG=glue` the same flows run on the AWS catalog instead (`AMPUP_MEMORY_PLATFORM=aws`:
 //! Glue over S3), against a stand-in for AWS that answers both at `AMPUP_MEMORY_TEST_REST_URI`, such as moto
@@ -1462,16 +1464,59 @@ async fn a_forgotten_or_aged_out_episode_leaves_no_shared_home_answer() {
         "user:alice@acme.com".into(),
     )
     .await;
-    let sc = serve_env(&rest, &rest.uri, dir.path(), &issuer, &sharing).await;
+    // And another org changed since: made, and someone invited there. The directory is one table for every org, so
+    // its snapshot moved; nothing this org's answers read of it did.
+    let elsewhere = fresh("elsewhere");
+    admin(
+        a,
+        json!({"op": "create_org", "org": elsewhere, "admin": "alice@acme.com"}),
+    )
+    .await;
+    admin(
+        a,
+        json!({"op": "invite", "org": elsewhere, "members": [{"user": "zed@acme.com"}]}),
+    )
+    .await;
+    // Its every request's steps logged (`home shared refused: <why>`, `<table>`): the log printed on a failure says
+    // what refused the stored answers.
+    let mut c_env = sharing.to_vec();
+    c_env.push(("AMPUP_MEMORY_SLOW_REQUEST_MS", "0"));
+    let sc = serve_env(&rest, &rest.uri, dir.path(), &issuer, &c_env).await;
     let h = home(&sc.url, &sel, &bob).await;
     let shared = serde_json::from_str::<Value>(&h)
         .ok()
         .map(|v| v["shared"] == true);
     assert!(
         shared == Some(true) && h.contains(&tag),
-        "a new server's first Home wasn't the stored answers, with only an answer logged and an episode ingested since: {h}"
+        "a new server's first Home wasn't the stored answers, with only an answer logged, an episode ingested and \
+         another org changed since: {h}"
     );
     drop(sc);
+    // A change to this org's directory (someone invited here) refuses them. The answers as stored before it, put back
+    // after it (as a put that raced it would leave them): a new server's first Home isn't them, and says the directory
+    // refused them.
+    let op = rest.s3();
+    let mut held = vec![];
+    for key in rest.objects_with(&answers, &scope.namespace()).await {
+        held.push((key.clone(), op.read(&key).await.unwrap().to_vec()));
+    }
+    assert!(!held.is_empty(), "no shared answer of this org's stored");
+    reader("controlinvited").await;
+    for (key, bytes) in &held {
+        op.write(key, bytes.clone()).await.unwrap();
+    }
+    let sd = serve_env(&rest, &rest.uri, dir.path(), &issuer, &c_env).await;
+    let h = home(&sd.url, &sel, &bob).await;
+    let log = std::fs::read_to_string(&sd.log).unwrap_or_default();
+    assert!(
+        serde_json::from_str::<Value>(&h)
+            .ok()
+            .map(|v| v["shared"] == true)
+            != Some(true)
+            && log.contains("refused a stored answer at the directory"),
+        "a new server's first Home was the answers stored before this org's directory changed: {h}"
+    );
+    drop(sd);
     // Gone before the cases below, each of whose readers must read its own episode alone.
     let (status, body) = post(
         &format!("{a}/retract{sel}"),
@@ -2091,10 +2136,12 @@ async fn a_home_worked_out_at_start_is_answered_only_to_its_own_reader() {
     // B worked Bob's, Alice's, Gina's, Hank's, Sam's and Sue's Home out before it was ready, and neither Dan's nor Fay's (a positive control:
     // without it, the checks below could pass with nothing worked out at start). Dan and Fay, still written down, are
     // left out and taken out of the file: by B, or first by another test's server warming every org in the catalog.
+    // The warm-up's own line (`recent readers of org:<org>, 2 at a time (...)`), not the one priming goes on in the
+    // background with (`recent readers of org:<org> in the background`).
     let log = std::fs::read_to_string(&sb.log).unwrap_or_default();
     let line = log
         .lines()
-        .find(|l| l.contains(&format!("recent readers of org:{org} ")))
+        .find(|l| l.contains(&format!("recent readers of org:{org}, ")))
         .unwrap_or_default();
     let (gone, found) = line
         .split(" written down no longer read it so")
