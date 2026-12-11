@@ -16399,10 +16399,13 @@ async fn unmentioned(
         .take(MAX_NAMES)
         .collect();
     let says = |text: &str, name: &str| text.to_lowercase().contains(&name.to_lowercase());
+    // A fact about what the name identifies (`…/pull/275` is `pr:A79-ai/ampup-memory#275`) mentions it too.
+    let about = |entity: &str, name: &str| search::named_entities(name).iter().any(|e| e == entity);
     let in_hit = |h: &Value, name: &str| {
-        ["entity", "value", "quote"]
-            .iter()
-            .any(|k| h[*k].as_str().is_some_and(|t| says(t, name)))
+        h["entity"].as_str().is_some_and(|e| about(e, name))
+            || ["entity", "value", "quote"]
+                .iter()
+                .any(|k| h[*k].as_str().is_some_and(|t| says(t, name)))
     };
     let rank = search::Rank {
         as_of: None,
@@ -16425,10 +16428,11 @@ async fn unmentioned(
                     reads.passages(store, who, Some(&name), &any, 5, rank,)
                 );
                 let in_facts = facts?.items.iter().any(|h| {
-                    [h.fact.entity.as_str(), h.fact.value.as_str()]
-                        .into_iter()
-                        .chain(h.fact.quote.as_deref())
-                        .any(|t| says(t, &name))
+                    about(h.fact.entity.as_str(), &name)
+                        || [h.fact.entity.as_str(), h.fact.value.as_str()]
+                            .into_iter()
+                            .chain(h.fact.quote.as_deref())
+                            .any(|t| says(t, &name))
                 });
                 let in_text = passages?.items.iter().any(|p| says(&p.passage.text, &name));
                 anyhow::Ok((!in_facts && !in_text).then_some(name))

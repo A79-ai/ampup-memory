@@ -4927,6 +4927,55 @@ pub fn fact_terms(query: &str) -> Vec<String> {
         .collect()
 }
 
+/// The entities a query names by identifier, as the ingesters write their ids: a GitHub pull request or issue by
+/// its URL or `owner/repo#N` (`pr:A79-ai/agentapp#14366`, `sources/github_prs.rs`; also lower case, and as older
+/// writers spelled it, `pr:a79_ai_agentapp_14366`), and a Linear issue by its URL (`issue:a79/PDE-6200`).
+pub fn named_entities(query: &str) -> Vec<String> {
+    let number = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let mut out = vec![];
+    let mut github = |kind: &str, repo: &str, n: &str| {
+        out.push(format!("{kind}:{repo}#{n}"));
+        out.push(format!("{kind}:{}#{n}", repo.to_lowercase()));
+        out.push(format!(
+            "{kind}:{}_{n}",
+            repo.to_lowercase().replace(['-', '/', '.'], "_")
+        ));
+    };
+    let mut linear = vec![];
+    for w in query.split_whitespace() {
+        let w = w.trim_matches(|c: char| "<>()[]{}\"'`,.;:!?".contains(c));
+        let w = w.split_once("://").map_or(w, |(_, rest)| rest);
+        let w = w.strip_prefix("www.").unwrap_or(w);
+        let path: Vec<&str> = w.split(['/', '?', '#']).collect();
+        match path.as_slice() {
+            ["github.com", owner, repo, "pull", n, ..] if number(n) => {
+                github("pr", &format!("{owner}/{repo}"), n)
+            }
+            ["github.com", owner, repo, "issues", n, ..] if number(n) => {
+                github("issue", &format!("{owner}/{repo}"), n)
+            }
+            ["linear.app", ws, "issue", key, ..] if key.contains('-') => {
+                linear.push(format!("issue:{ws}/{}", key.to_uppercase()))
+            }
+            _ => {
+                // `owner/repo#N`: a pull request or an issue, which the bare form doesn't say.
+                if let Some((repo, n)) = w.split_once('#')
+                    && number(n)
+                    && repo.split('/').filter(|p| !p.is_empty()).count() == 2
+                    && !repo.contains('.')
+                {
+                    github("pr", repo, n);
+                    github("issue", repo, n);
+                }
+            }
+        }
+    }
+    out.extend(linear);
+    out.sort();
+    out.dedup();
+    out
+}
+
 /// Distinct terms a fact search's keyword list searches at most (`AMPUP_MEMORY_RANK_MAX_TERMS`, default 64): of a
 /// longer query, the ones the fewest facts hold ([`fewest`]).
 fn max_terms() -> usize {
@@ -5350,7 +5399,7 @@ pub async fn search_why(
     explain: bool,
 ) -> Result<(Vec<Hit>, Vec<Miss>)> {
     let once = || {
-        search_why_once(
+        search_why_named(
             store, scope, vis, pin, who, query, k, valid_at, filter, rank, explain,
         )
     };
@@ -5359,6 +5408,64 @@ pub async fn search_why(
         Err(e) if pin.is_none() && reload_if_missing(store, scope, &e) => once().await,
         r => r,
     }
+}
+
+/// [`search_why_once`], with the facts about what the query names by identifier ([`named_entities`]) first: every
+/// pull request of a repo shares its URL's words, so the rankings alone put any of them ahead of the one asked.
+/// They are found by a search filtered to those entities, so a reader sees only those it may.
+#[allow(clippy::too_many_arguments)]
+async fn search_why_named(
+    store: &Store,
+    scope: &Scope,
+    vis: &crate::Vis,
+    pin: Option<&IndexPin>,
+    who: &Principal,
+    query: &str,
+    k: usize,
+    valid_at: Option<i64>,
+    filter: Option<&Filter>,
+    rank: Rank,
+    explain: bool,
+) -> Result<(Vec<Hit>, Vec<Miss>)> {
+    let (ranked, missed) = search_why_once(
+        store, scope, vis, pin, who, query, k, valid_at, filter, rank, explain,
+    )
+    .await?;
+    let named = named_entities(query);
+    if named.is_empty() {
+        return Ok((ranked, missed));
+    }
+    let by_id = Filter::and(filter.cloned().into_iter().chain([Filter::In(
+        Col::Entity,
+        named.into_iter().map(Lit::Str).collect(),
+    )]));
+    let (mut exact, _) = search_why_once(
+        store,
+        scope,
+        vis,
+        pin,
+        who,
+        query,
+        k,
+        valid_at,
+        Some(&by_id),
+        rank,
+        false,
+    )
+    .await?;
+    // Scored above every ranked hit, so a merge of scopes by score keeps them first.
+    let top = ranked.iter().map(|h| h.score).fold(0.0_f32, f32::max);
+    for h in &mut exact {
+        h.score += top + 1.0;
+    }
+    let pinned: HashSet<String> = exact.iter().map(|h| h.fact.entity.to_string()).collect();
+    exact.extend(
+        ranked
+            .into_iter()
+            .filter(|h| !pinned.contains(h.fact.entity.as_str())),
+    );
+    exact.truncate(k);
+    Ok((exact, missed))
 }
 
 #[allow(clippy::too_many_arguments)]
