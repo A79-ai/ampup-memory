@@ -74,6 +74,9 @@ pub(super) struct Ask<'a> {
     /// Whether the search names dates (`start_date` or `end_date`): its first page then says what arrived from
     /// `since` to `until` ([`crate::arrivals`]).
     pub dated: bool,
+    /// The first page's results judged ([`crate::recall_judge`], `search_memory`'s `judge`): a result holding a fact
+    /// the answer needs, though it shares no words with the query, moves up after search's best.
+    pub judge: bool,
 }
 
 /// The query's words as results are judged by them: the entity types it names (`meetings`: results of that type
@@ -287,6 +290,7 @@ pub(super) async fn search(
     who: &Principal,
     ask: &Ask<'_>,
 ) -> Result<String> {
+    let started = std::time::Instant::now();
     let fingerprint = {
         use sha2::Digest;
         let mut asked = json!([
@@ -393,6 +397,8 @@ pub(super) async fn search(
     };
     let (pool, found, arrived) = tokio::join!(facts, source_text, arrived);
     crate::phases::mark("facts and passages");
+    // How long the search took, as the judge weighs it: past its limit the results are search's own.
+    let searched = started.elapsed();
     // Not counted, the search still answers.
     let arrived = arrived.and_then(|a| {
         a.map_err(|e| eprintln!("search_memory: arrivals: {}", super::writer::redacted(&e)))
@@ -418,6 +424,30 @@ pub(super) async fn search(
         }
     };
 
+    // Judged, the first page only (`judge`): the pool in the judge's order, a fact the answer needs though it shares
+    // no words with the query moved up after search's best, and kept below where facts that share none are not.
+    let moved: std::sync::Mutex<HashSet<FactId>> = Default::default();
+    let pool = match ask.judge && offset == 0 {
+        true => {
+            let all = pool.len();
+            let lines = |h: &search::Hit| vec![crate::recall_judge::line(&h.fact)];
+            let judged = crate::recall_judge::judged(
+                ask.query,
+                pool,
+                all,
+                searched,
+                lines,
+                |h: &mut search::Hit, _: &[bool]| {
+                    moved.lock().unwrap().insert(h.fact.fact_id.clone());
+                },
+            )
+            .await;
+            crate::phases::mark("recall judge");
+            judged
+        }
+        false => pool,
+    };
+    let moved = moved.into_inner().unwrap();
     // Facts that share a content word with the query, when any does; else what is nearest in meaning.
     let words = Words::of(ask.query, &pool);
     let total = pool.len();
@@ -425,7 +455,7 @@ pub(super) async fn search(
     let pool: Vec<search::Hit> = match shared {
         true => pool
             .into_iter()
-            .filter(|h| words.in_fact(&h.fact))
+            .filter(|h| words.in_fact(&h.fact) || moved.contains(&h.fact.fact_id))
             .collect(),
         false => pool,
     };
