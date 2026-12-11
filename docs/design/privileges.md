@@ -432,7 +432,8 @@ can't assume it even if an association names it.
 | `s3:AbortMultipartUpload`, `DeleteObject`, `GetObject`, `PutObject` | the memory bucket's objects | none | Iceberg data and metadata, episode bodies, the Lance index | Same |
 | `glue:CreateDatabase`, `DeleteDatabase`, `GetDatabase`, `GetDatabases`, `UpdateDatabase`, `CreateTable`, `DeleteTable`, `GetTable`, `GetTables`, `UpdateTable` | the account's catalog, `database/<glue_database_prefix>*`, `table/<glue_database_prefix>*/*` | none | The Iceberg catalog on Glue (`AMPUP_MEMORY_PLATFORM=aws`); `UpdateTable` is the commit | No commits |
 | `secretsmanager:DescribeSecret`, `GetSecretValue` | `secret:<secret_prefix>*` | none | The deployment credential and model API keys | Engine can't start with them |
-| `bedrock:InvokeModel`, `InvokeModelWithResponseStream` | `bedrock_model_arns` (none by default) | none | Extraction and answers on Bedrock with the role's own credentials (`AMPUP_MEMORY_EXTRACT=bedrock`) | No Bedrock calls |
+| `bedrock:InvokeModel`, `InvokeModelWithResponseStream` | the inference profiles in `bedrock_models` (this account and region), its plain model ids (this region) and `bedrock_model_arns`; none by default | none | Extraction and answers on Bedrock with the role's own credentials (`AMPUP_MEMORY_EXTRACT=bedrock`) | No Bedrock calls |
+| `bedrock:InvokeModel`, `InvokeModelWithResponseStream` | each profile's foundation model, in any region (none named for a `global.` profile) | `bedrock:InferenceProfileArn` is one of those profiles | A cross-region profile invokes its model in the region it routes to | Calls through a profile are refused |
 | `kms:Decrypt`, `GenerateDataKey` (only with `kms_key_arn`) | that key | `kms:ViaService = s3.<region>.amazonaws.com` | SSE-KMS on the bucket | The engine can't read or write memory |
 
 The bucket's policy also denies every S3 action over plain HTTP (`Deny`, `s3:*`, `aws:SecureTransport = false`).
@@ -491,11 +492,13 @@ account, driven by the vendor role, is what will show any permission that is mis
 - **Disabling a GCP service account** to cut off access tokens already minted: expected, not confirmed or timed here.
 - **AWS Pod Identity trust** with session-tag conditions on `sts:TagSession`; **EKS tag-on-create** for node
   groups and add-ons may also want `eks:TagResource` on those resources.
-- **The AWS engine adapter (`AMPUP_MEMORY_PLATFORM=aws`) has run only against a stand-in for AWS (moto).** Its
-  Glue databases are `memory_<scope>`, which the default `glue_database_prefix` (`memory_`) covers; whether
-  `GetDatabases` lists them under a prefix-scoped grant is unconfirmed. Bedrock is signed with the role's credentials (SigV4)
-  when `AWS_BEARER_TOKEN_BEDROCK` is unset; checked against a stand-in, not Bedrock itself. The agent's `ecr` registry auth (an
-  `ecr:GetAuthorizationToken` token taken with its pod's role) has run against stand-ins for ECR, not ECR itself.
+- **The AWS engine adapter (`AMPUP_MEMORY_PLATFORM=aws`) has run on real S3, Glue, Bedrock and ECR, under roles
+  holding only the grants above, but not on EKS:** a local stand-in served the role's session as the Pod Identity agent
+  would. `GetDatabases` under the prefix-scoped grant lists only `memory_*` databases, and others are refused. Concurrent
+  writers to one scope lost no commits (Glue refused the conflicting ones, and the engine retried them). Extraction ran through the
+  `us.` Haiku inference profile, signed with the role's credentials, while direct foundation-model calls stayed refused.
+  The agent's `ecr` registry auth verified a signed image and refused unsigned, wrong-key and unauthorised pulls. EKS Pod
+  Identity itself is unconfirmed.
 - **Not covered:** a load balancer in front of the engine (GCP Ingress, an AWS ALB) and ECS
   instead of EKS.
 - **`tools/deploy/gcp/terraform` as the vendor role** ([above](#installing-as-the-vendor-role-alone))

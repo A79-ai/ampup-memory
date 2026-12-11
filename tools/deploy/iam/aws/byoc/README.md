@@ -28,9 +28,16 @@ resources that do. The cluster is named `<name>` (default `memstore`); only that
 | `vendor_access_enabled` | `true` | `false` revokes the vendor's access |
 | `allow_public_cluster_endpoint` | `true` | `false`: the vendor can only run the cluster with a private API endpoint |
 | `kms_key_arn`, `cluster_kms_key_arn` | none | Your KMS keys for the bucket and for EKS Secrets |
-| `bedrock_model_arns` | none | Models the engine may invoke |
+| `bedrock_models` | none | Bedrock model ids the engine may invoke. For `AMPUP_MEMORY_EXTRACT=bedrock` that is its default, the cross-region inference profile `us.anthropic.claude-haiku-4-5-20251001-v1:0`: a profile is granted in this account with its foundation model in the regions it routes to, only through the profile |
+| `bedrock_model_arns` | none | Further Bedrock ARNs granted as they are (an application inference profile, a provisioned model) |
 | `image_repository_arns` | none | The vendor's ECR repositories the agent reads signatures from |
 | `secret_prefix`, `glue_database_prefix` | `memstore-`, `memory_` | Secrets and Glue databases the engine may use (its databases are `memory_<scope>`, one install per account's Glue catalog) |
+
+Before the engine first calls an Anthropic model on Bedrock, an account admin does two one-time steps. First, submit
+Anthropic's use-case form in the Bedrock console's model catalog. Second, invoke the model once, which subscribes the
+account to its AWS Marketplace offer and needs `aws-marketplace:ViewSubscriptions` and `aws-marketplace:Subscribe`. The
+engine's role gets neither: until those steps are done, extraction fails with a 404 (no use-case form) or a 403 naming
+those Marketplace actions, and it retries on the next run.
 
 **Revoke:**
 

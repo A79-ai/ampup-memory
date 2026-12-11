@@ -67,8 +67,13 @@ variable "glue_database_prefix" {
   type        = string
   default     = "memory_"
 }
+variable "bedrock_models" {
+  description = "Bedrock model ids the engine may invoke: a cross-region inference profile (us.anthropic.claude-haiku-4-5-20251001-v1:0, the engine's default for AMPUP_MEMORY_EXTRACT=bedrock) or a foundation model in this region. A profile is granted with the foundation model it routes to, only through that profile. Empty for none."
+  type        = list(string)
+  default     = []
+}
 variable "bedrock_model_arns" {
-  description = "Bedrock foundation-model and inference-profile ARNs the engine may invoke; empty for none."
+  description = "Further Bedrock ARNs the engine may invoke as they are (an application inference profile, a provisioned model); empty for none."
   type        = list(string)
   default     = []
 }

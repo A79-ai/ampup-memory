@@ -44,7 +44,7 @@ variables {
   bucket               = "example-memstore-data"
   vendor_principal_arn = "arn:aws:iam::222222222222:role/memstore-deployer"
   external_id          = "offline-test-external-id-0000"
-  bedrock_model_arns   = ["arn:aws:bedrock:us-east-1::foundation-model/anthropic.claude-haiku-4-5-20251001-v1:0"]
+  bedrock_models       = ["us.anthropic.claude-haiku-4-5-20251001-v1:0", "global.anthropic.claude-haiku-5-5", "amazon.titan-embed-text-v2:0"]
 }
 
 run "vendor_role_is_least_privilege" {
@@ -132,5 +132,34 @@ run "engine_role_is_scoped" {
   assert {
     condition     = length(jsondecode(module.runtime.trust_policies.engine).Statement) == 2
     error_message = "the engine role trusts only EKS Pod Identity, with its session tags checked"
+  }
+}
+
+# The engine's default Bedrock model is a cross-region inference profile: the grant must name the profile in this
+# account, and its foundation model in any region only through that profile, or every call is refused.
+run "bedrock_profiles_grant_their_models" {
+  command = plan
+
+  assert {
+    condition = toset(one([for s in jsondecode(module.runtime.engine_policy).Statement : flatten([s.Resource]) if s.Sid == "Bedrock"])) == toset([
+      "arn:aws:bedrock:us-east-1:111111111111:inference-profile/us.anthropic.claude-haiku-4-5-20251001-v1:0",
+      "arn:aws:bedrock:us-east-1:111111111111:inference-profile/global.anthropic.claude-haiku-5-5",
+      "arn:aws:bedrock:us-east-1::foundation-model/amazon.titan-embed-text-v2:0",
+    ])
+    error_message = "the engine may invoke each profile in this account and a plain model id in this region"
+  }
+  assert {
+    condition = toset(one([for s in jsondecode(module.runtime.engine_policy).Statement : flatten([s.Resource]) if s.Sid == "BedrockThroughProfile"])) == toset([
+      "arn:aws:bedrock:*::foundation-model/anthropic.claude-haiku-4-5-20251001-v1:0",
+      "arn:aws:bedrock:*::foundation-model/anthropic.claude-haiku-5-5",
+      "arn:aws:bedrock:::foundation-model/anthropic.claude-haiku-5-5",
+    ])
+    error_message = "a profile's foundation model is granted in the regions it routes to"
+  }
+  assert {
+    condition = alltrue([for s in jsondecode(module.runtime.engine_policy).Statement :
+      s.Condition.StringEquals["bedrock:InferenceProfileArn"] != null if s.Sid == "BedrockThroughProfile"
+    ])
+    error_message = "a routed foundation model may be invoked only through its profile"
   }
 }
