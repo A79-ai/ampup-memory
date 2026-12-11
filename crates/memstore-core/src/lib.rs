@@ -2570,15 +2570,21 @@ pub fn losses_told(ns: &str) -> u64 {
     TOLD.lock().unwrap().get(ns).copied().unwrap_or(0)
 }
 
-/// What else is told of each loss ([`on_loss`]): once set, called with every loss counted, after it is counted.
-static ON_LOSS: std::sync::OnceLock<fn(&str, bool)> = std::sync::OnceLock::new();
+/// A function told of each loss ([`on_loss`]): the namespace, and whether every namespace under it lost too.
+type OnLoss = fn(&str, bool);
+
+/// What else is told of each loss ([`on_loss`]): each called with every loss counted, after it is counted.
+static ON_LOSS: Mutex<Vec<OnLoss>> = Mutex::new(Vec::new());
 
 /// Have `f` told of every loss this process counts from now on ([`LOSSES`]): the namespace, and whether every
 /// namespace under it (`<ns>__…`) lost too. What keeps copies of memory outside this crate (the answers shared
-/// between servers) purges them there, so every path that counts a loss also purges. Set once: a second call is
-/// ignored.
-pub fn on_loss(f: fn(&str, bool)) {
-    let _ = ON_LOSS.set(f);
+/// between servers, what the sources' index holds of the facts table) purges them there, so every path that counts
+/// a loss also purges. Each `f` once: a second call with the same one is ignored.
+pub fn on_loss(f: OnLoss) {
+    let mut told = ON_LOSS.lock().unwrap();
+    if !told.iter().any(|g| std::ptr::fn_addr_eq(*g, f)) {
+        told.push(f);
+    }
 }
 
 /// `ns` lost something: and so did every namespace under it (`<ns>__…`, an org's teams), when `under`.
@@ -2612,8 +2618,11 @@ fn count_loss(ns: &str, under: bool, tell: bool) {
     }
     // Told after the count moved: a copy put once its writer read the count unmoved is purged here (see
     // `on_loss`'s caller).
-    if tell && let Some(f) = ON_LOSS.get() {
-        f(ns, under);
+    if tell {
+        let told = ON_LOSS.lock().unwrap().clone();
+        for f in told {
+            f(ns, under);
+        }
     }
 }
 
@@ -4434,6 +4443,25 @@ impl Vis {
         self.forgotten_in(&f.fact_id, &f.source_episodes, &f.value, f.quote.as_deref())
     }
 
+    /// Whether a fact citing `episode` may quote a sentence its sayer forgot ([`Vis::quotes_forgotten`]): its sayer
+    /// forgot something. A fact citing none such quotes nothing forgotten, whatever it says.
+    pub fn may_be_forgotten(&self, episode: &str) -> bool {
+        !self.forgotten.is_empty()
+            && self
+                .episode_sayer(episode)
+                .is_some_and(|s| self.forgotten.contains_key(&s))
+    }
+
+    /// The facts a committed closure ends for the readers who see its episode ([`Vis::valid_to`]).
+    pub fn closed_facts(&self) -> impl Iterator<Item = &FactId> {
+        self.closures.keys()
+    }
+
+    /// The episode's place in the state's index, whoever reads ([`Reading::sees`] is a reader's).
+    pub fn episode_place(&self, episode: &str) -> Option<u32> {
+        self.index.ordinal(episode)
+    }
+
     /// [`Vis::quotes_forgotten`] of a fact's fields.
     fn forgotten_in<S: AsRef<str>>(
         &self,
@@ -4794,6 +4822,11 @@ impl Reading<'_> {
             .index
             .ordinal(episode)
             .filter(|o| self.seen.contains(*o))
+    }
+
+    /// Whether the reader may read the episode at `place` in the state's index ([`Vis::episode_place`]).
+    pub fn sees_place(&self, place: u32) -> bool {
+        self.seen.contains(place)
     }
 
     /// Whether `commit` is committed in the state.
