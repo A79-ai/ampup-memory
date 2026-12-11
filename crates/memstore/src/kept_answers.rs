@@ -218,6 +218,13 @@ impl Mark {
             facts: store.facts_mark(scope).await?,
         })
     }
+
+    /// The sequence number of the facts table's snapshot it names: an answer worked out from the table's cached
+    /// rows ([`crate::Store::rows`], refreshed apart from the snapshot named here) holds what it names only when
+    /// those rows are of this snapshot or a later one.
+    pub fn facts_sequence(&self) -> i64 {
+        self.facts.0
+    }
 }
 
 /// The memory state an answer was worked out at.
@@ -536,6 +543,11 @@ impl<T: Send + Sync + 'static> Kept<T> {
             leaves_out: false,
             stop_unwatched: false,
         }
+    }
+
+    /// These answers, keeping only those `keepable` passes, as [`Kept::new_if`].
+    pub fn keeping_only(self, keepable: fn(&T) -> bool) -> Self {
+        Kept { keepable, ..self }
     }
 
     /// These answers leave out the sessions that don't count ([`crate::sessions::discarded`]: the activity, and Home
