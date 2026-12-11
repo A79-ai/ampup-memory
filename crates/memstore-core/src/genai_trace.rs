@@ -105,6 +105,15 @@ impl Unit {
         })
     }
 
+    /// Runs `f` on this unit and each it is inside: a call made in it is theirs too.
+    fn up(&self, mut f: impl FnMut(&Unit)) {
+        let mut u = Some(self);
+        while let Some(x) = u {
+            f(x);
+            u = x.parent.as_deref();
+        }
+    }
+
     /// Sends its span, once, where a call was made in it: from its start to `end` (else its last call's end).
     fn close(&self, end: Option<u64>) {
         if self.closed.swap(true, Ordering::Relaxed) {
@@ -116,11 +125,6 @@ impl Unit {
             return;
         };
         let end = end.unwrap_or_else(|| self.touched.load(Ordering::Relaxed));
-        if let Some(p) = &self.parent {
-            p.calls.fetch_add(calls, Ordering::Relaxed);
-            p.failed.fetch_add(failed, Ordering::Relaxed);
-            p.touched.fetch_max(end, Ordering::Relaxed);
-        }
         let mut attrs = Map::new();
         attrs.insert("memstore.task".into(), json!(self.task));
         if let Some(o) = self.org.lock().unwrap().as_ref() {
@@ -182,6 +186,11 @@ pub async fn within<F: std::future::Future>(
         .ok()
         .filter(|p| p.named && !p.closed.load(Ordering::Relaxed));
     let conversation = conversation.filter(|c| !c.is_empty());
+    // A step of a background loop that names no conversation is part of the loop's round, a child of it.
+    let parent = match parent {
+        None if conversation.is_none() => round(),
+        p => p,
+    };
     // The same work named again inside itself (a step that names its task as its caller did) is that work.
     if parent.as_ref().is_some_and(|p| {
         p.task == task && conversation.is_none_or(|c| p.conversation.as_deref() == Some(c))
@@ -244,22 +253,65 @@ fn current_unit() -> Option<Arc<Unit>> {
     {
         return Some(u);
     }
+    round()
+}
+
+/// This background loop's round, opened (or opened again) where none is open: none outside a loop ([`rounds`]).
+fn round() -> Option<Arc<Unit>> {
     ROUND
         .try_with(|r| {
             let mut r = r.borrow_mut();
             let now = now_nanos();
             if let Some(u) = r.as_ref()
-                && (now.saturating_sub(u.touched.load(Ordering::Relaxed))
-                    > ROUND_QUIET.as_nanos() as u64
+                && (u.closed.load(Ordering::Relaxed)
+                    || now.saturating_sub(u.touched.load(Ordering::Relaxed))
+                        > ROUND_QUIET.as_nanos() as u64
                     || now.saturating_sub(u.start) > ROUND_LONGEST.as_nanos() as u64
                     || *u.org.lock().unwrap() != crate::log_org::current())
             {
                 r.take().unwrap().close(None);
             }
-            r.get_or_insert_with(|| Unit::new(crate::loads::caller(), None, None, false))
-                .clone()
+            r.get_or_insert_with(|| {
+                let u = Unit::new(crate::loads::caller(), None, None, false);
+                let mut open = OPEN_ROUNDS.lock().unwrap();
+                open.retain(|w| w.strong_count() > 0);
+                open.push(Arc::downgrade(&u));
+                u
+            })
+            .clone()
         })
         .ok()
+}
+
+/// The rounds open in any task, so a quiet one is ended (its span sent) without waiting for its loop's next call.
+static OPEN_ROUNDS: Mutex<Vec<std::sync::Weak<Unit>>> = Mutex::new(Vec::new());
+
+/// Ends the rounds quiet for [`ROUND_QUIET`], or every open one with `all` (before the process exits).
+fn end_quiet_rounds(all: bool) {
+    let now = now_nanos();
+    let ending: Vec<Arc<Unit>> = {
+        let mut open = OPEN_ROUNDS.lock().unwrap();
+        let mut ending = Vec::new();
+        open.retain(|w| {
+            let Some(u) = w.upgrade() else {
+                return false;
+            };
+            if u.closed.load(Ordering::Relaxed) {
+                return false;
+            }
+            let quiet = now.saturating_sub(u.touched.load(Ordering::Relaxed))
+                > ROUND_QUIET.as_nanos() as u64;
+            if all || quiet {
+                ending.push(u);
+                return false;
+            }
+            true
+        });
+        ending
+    };
+    for u in ending {
+        u.close(None);
+    }
 }
 
 /// Whether model calls are traced here: the environment names where to send them.
@@ -272,6 +324,7 @@ pub async fn flush(wait: Duration) {
     let Some(e) = EXPORT.as_ref() else {
         return;
     };
+    end_quiet_rounds(true);
     let (tx, rx) = tokio::sync::oneshot::channel();
     if e.tx.try_send(Msg::Flush(tx)).is_ok() {
         let _ = tokio::time::timeout(wait, rx).await;
@@ -332,8 +385,10 @@ impl Call {
                 unit_org.clone_from(&org);
             }
             drop(unit_org);
-            u.calls.fetch_add(1, Ordering::Relaxed);
-            u.touched.fetch_max(start, Ordering::Relaxed);
+            u.up(|a| {
+                a.calls.fetch_add(1, Ordering::Relaxed);
+                a.touched.fetch_max(start, Ordering::Relaxed);
+            });
         }
         Call(Some(Box::new(Open {
             name: format!("{operation} {model}"),
@@ -491,10 +546,13 @@ impl Drop for Call {
         });
         if let Some(u) = &o.unit {
             span["parentSpanId"] = json!(hex(&u.span));
-            u.touched.fetch_max(end, Ordering::Relaxed);
-            if !matches!(o.outcome, Some(None)) {
-                u.failed.fetch_add(1, Ordering::Relaxed);
-            }
+            let failed = !matches!(o.outcome, Some(None));
+            u.up(|a| {
+                a.touched.fetch_max(end, Ordering::Relaxed);
+                if failed {
+                    a.failed.fetch_add(1, Ordering::Relaxed);
+                }
+            });
         }
         queue(e, span);
     }
@@ -625,7 +683,11 @@ async fn export(
                 Some(Msg::Flush(done)) => (true, Some(done), false),
                 None => (true, None, true),
             },
-            _ = tick.tick() => (true, None, false),
+            _ = tick.tick() => {
+                // Their spans reach the queue, and go out with the next batch.
+                end_quiet_rounds(false);
+                (true, None, false)
+            }
         };
         if full && !batch.is_empty() {
             send(std::mem::take(&mut batch)).await;
