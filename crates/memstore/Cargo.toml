@@ -30,7 +30,7 @@ test = false
 default = ["personal", "cloud", "ort-static"]
 slim = ["personal", "ort-dynamic"]
 # Catalogs and indexes in cloud storage (memstore-core's `cloud`).
-cloud = ["memstore-core/cloud", "dep:aws-config", "dep:aws-credential-types", "dep:aws-sigv4"]
+cloud = ["memstore-core/cloud", "dep:aws-sigv4"]
 # ONNX Runtime linked in, or loaded at run time (memstore-core's features of those names): exactly one.
 ort-static = ["memstore-core/ort-static"]
 ort-dynamic = ["memstore-core/ort-dynamic"]
@@ -63,8 +63,6 @@ csv.workspace = true
 futures.workspace = true
 iceberg.workspace = true
 iceberg-catalog-rest.workspace = true
-aws-config = { workspace = true, optional = true }
-aws-credential-types = { workspace = true, optional = true }
 aws-sigv4 = { workspace = true, optional = true }
 iceberg-storage-opendal.workspace = true
 opendal.workspace = true

@@ -374,9 +374,14 @@ pub async fn aws() -> Result<Arc<dyn Catalog>> {
             props.insert(GLUE_CATALOG_PROP_URI.into(), url);
             props.insert(iceberg::io::S3_PATH_STYLE_ACCESS.into(), "true".into());
         }
+        // Every S3 operator signs with the process's one held copy of the credentials (crate::aws_credentials):
+        // the default builds an operator, and so a fresh credential fetch, per file IO.
+        let s3_credentials = iceberg_storage_opendal::CustomAwsCredentialLoader::new(
+            crate::aws_credentials::S3Credentials,
+        );
         let catalog = GlueCatalogBuilder::default()
             .with_storage_factory(Arc::new(BoundedStorageFactory(
-                OpenDalResolvingStorageFactory::new(),
+                OpenDalResolvingStorageFactory::new().with_s3_credential_loader(s3_credentials),
             )))
             .load("aws", props)
             .await?;
