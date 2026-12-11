@@ -1054,6 +1054,9 @@ pub struct Ledger {
     /// What main sees in it ([`Ledger::main_visible`]), worked out on first use: a commit's owner check asks for it
     /// several times (each governance fold, then the check itself), each a walk of every row.
     main: std::sync::OnceLock<Arc<HashSet<String>>>,
+    /// Its rows' digest ([`Ledger::fingerprint`]), worked out on first use: a sort and hash of every row, asked at
+    /// each attempt of a commit's compare-and-set, where the ledger held is the same one until the scope's moves.
+    print: std::sync::OnceLock<[u8; 32]>,
 }
 
 /// A ledger's commit graph with each commit numbered ([`Ledger::graph`]): a walk of a branch's history over it copies
@@ -9257,6 +9260,7 @@ impl Store {
                     ledger.graph.take();
                     ledger.base.get_mut().unwrap().take();
                     ledger.main.take();
+                    ledger.print.take();
                     ledger.rows.push(LedgerRow {
                         commit_id: id.to_string(),
                         branch: branch.to_string(),
@@ -15084,11 +15088,12 @@ impl Store {
                 .get(ns)
                 .is_some_and(|h| is_current(&h.rows) && !is_current(rows));
             let before = match keep {
+                // What main sees in it: the fold's, else a commit's owner check's walk of it ([`Ledger::main_visible`]).
                 true => ledgers.get_mut(ns).filter(|h| h.since == since).map(|h| {
                     (
                         h.rows.clone(),
                         h.ledger.clone(),
-                        h.visible.take(),
+                        h.visible.take().or_else(|| h.ledger.main.get().cloned()),
                         h.governed.clone(),
                         h.governed_here,
                     )
@@ -15157,6 +15162,12 @@ impl Store {
                             true => Arc::new(checked_main_visible(&ledger, ns, seen)),
                             false => Arc::new(seen),
                         });
+                        // And it is the ledger's own: a commit's owner check asks the ledger ([`Ledger::main_visible`]),
+                        // which walked main's whole graph again at every commit (2-5 s on a busy memory), at every
+                        // attempt of its compare-and-set.
+                        if let Some(v) = &visible {
+                            let _ = ledger.main.set(v.clone());
+                        }
                         (Arc::new(ledger), visible, governed, false)
                     }
                 }
@@ -15315,6 +15326,10 @@ impl Ledger {
     /// parents and times, so anything worked out from one holds for the other. Taken over the rows sorted, since a
     /// read of the ledger table may list the same rows in another order (its files are held by name, unordered).
     fn fingerprint(&self) -> [u8; 32] {
+        *self.print.get_or_init(|| self.digest())
+    }
+
+    fn digest(&self) -> [u8; 32] {
         let mut rows: Vec<&LedgerRow> = self.rows.iter().collect();
         rows.sort_unstable_by(|a, b| {
             (&a.commit_id, &a.branch, &a.parents, a.recorded_at).cmp(&(
@@ -15347,6 +15362,7 @@ impl Ledger {
             graph: Default::default(),
             base: Default::default(),
             main: Default::default(),
+            print: Default::default(),
         }
     }
 }
