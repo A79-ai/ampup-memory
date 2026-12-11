@@ -377,7 +377,7 @@ async fn list(
     let (session, facts) = conflicted(store, who, scope).await?;
     let vis = session.vis();
     crate::phases::mark("conflicts read");
-    let open: HashMap<&FactId, &Fact> = facts.iter().map(|f| (&f.fact_id, &**f)).collect();
+    let open: HashMap<&FactId, &Fact> = facts.facts.iter().map(|f| (&f.fact_id, &**f)).collect();
     let entity = req["entity"].as_str().filter(|e| !e.is_empty());
     let predicate = req["predicate"].as_str().filter(|p| !p.is_empty());
     let mut pairs: Vec<(String, &Fact, &Fact)> = vec![];
@@ -510,16 +510,38 @@ async fn list(
 /// Each fact is the store's decoded row where this server holds the facts table's rows decoded ([`from_rows`]),
 /// shared with them and with every other reader's list, unless this reader's view of it differs
 /// ([`crate::Vis::annotate_shared`]): every reader kept a copy of each fact of their own, about 2 MB a reader.
-static CONFLICTED: std::sync::LazyLock<crate::kept_answers::Kept<Vec<Arc<Fact>>>> =
+/// Worked out from the facts table's rows of the snapshot its state names or a later one, and kept only then
+/// ([`Conflicted::caught_up`]).
+static CONFLICTED: std::sync::LazyLock<crate::kept_answers::Kept<Conflicted>> =
     std::sync::LazyLock::new(|| {
-        crate::kept_answers::Kept::summary(500).sized("conflicts", |l| {
-            // Each fact's pointer, and its share of the fact among those holding it.
-            l.capacity() * std::mem::size_of::<Arc<Fact>>()
-                + l.iter()
-                    .map(|f| crate::fact_rows::fact_heap_bytes(f).div_ceil(Arc::strong_count(f)))
-                    .sum::<usize>()
-        })
+        crate::kept_answers::Kept::summary(500)
+            .keeping_only(|c: &Conflicted| c.caught_up)
+            .sized("conflicts", |c| {
+                // Each fact's pointer, and its share of the fact among those holding it.
+                c.facts.capacity() * std::mem::size_of::<Arc<Fact>>()
+                    + c.facts
+                        .iter()
+                        .map(|f| {
+                            crate::fact_rows::fact_heap_bytes(f).div_ceil(Arc::strong_count(f))
+                        })
+                        .sum::<usize>()
+            })
     });
+
+/// An answer worked out for [`CONFLICTED`].
+struct Conflicted {
+    /// The caller's open facts in conflict.
+    facts: Vec<Arc<Fact>>,
+    /// Whether the facts table's rows it read are of the snapshot the state it was asked at names
+    /// ([`crate::kept_answers::Mark`]) or a later one; true when it read no rows (none in conflict, or through the
+    /// index). The state names the snapshot of the table's plan, and the rows held are refreshed apart from it, only
+    /// by the reads that read them: rows that lag it hold none of the facts written since, though the state may hold
+    /// the record of their conflict. Kept as the state's, such an answer would leave the conflict out until main moved
+    /// on again (the next write, however long after). So the list waits for rows of that snapshot
+    /// ([`crate::Store::rows_at_least`]), and an answer that still read earlier ones is answered to the asks that
+    /// waited for it, never kept.
+    caught_up: bool,
+}
 
 /// Main's last visibility state while the next is built (a list never waits for a build of what another
 /// conversation just wrote, and never holds what was taken away, a resolution's ending of a fact included), and the
@@ -528,8 +550,9 @@ async fn conflicted(
     store: &Store,
     who: &Principal,
     scope: &Scope,
-) -> Result<(Session, Arc<Vec<Arc<Fact>>>)> {
+) -> Result<(Session, Arc<Conflicted>)> {
     let mark = crate::kept_answers::Mark::read(store, scope).await?;
+    let named = mark.facts_sequence();
     let session = store.pin_lagging(scope, MAIN).await?;
     crate::phases::mark("conflicts pinned");
     let facts = CONFLICTED
@@ -540,7 +563,7 @@ async fn conflicted(
             true,
             || {
                 let (store, session, who) = (store.clone(), session.clone(), who.clone());
-                async move { open_conflicted(&store, &session, &who).await }
+                async move { open_conflicted(&store, &session, &who, named).await }
             },
         )
         .await?;
@@ -555,16 +578,18 @@ const CHUNK: usize = 500;
 /// From the facts table's rows where this server holds them (Home's warm-up loads them and keeps them fresh): only
 /// the rows of the facts recorded in conflict are decoded, each read as [`Session::read`] reads it. Otherwise from
 /// the search index, a chunk of ids a lookup, which on object storage loads the index's id lookup first (seconds on
-/// a server that just started), and never the whole table here.
+/// a server that just started), and never the whole table here. The rows of the facts table's snapshot `named` or a
+/// later one ([`from_rows`]).
 async fn open_conflicted(
     store: &Store,
     session: &Session,
     who: &Principal,
-) -> Result<Vec<Arc<Fact>>> {
+    named: i64,
+) -> Result<Conflicted> {
     let ns = session.scope().namespace();
-    let mut facts = match store.holds(&ns, crate::FACTS) {
-        true => from_rows(store, session, who).await?,
-        false => from_index(store, session, who).await?,
+    let (mut facts, caught_up) = match store.holds(&ns, crate::FACTS) {
+        true => from_rows(store, session, who, named).await?,
+        false => (from_index(store, session, who).await?, true),
     };
     if conflicts_oracle() {
         let from_index = from_index(store, session, who).await?;
@@ -586,7 +611,7 @@ async fn open_conflicted(
     }
     let schema = session.schema();
     facts.retain(|f| f.valid_to.is_none() && conflicts::one_value(schema.as_deref(), f));
-    Ok(facts)
+    Ok(Conflicted { facts, caught_up })
 }
 
 /// Whether [`open_conflicted`] checks what it read from the facts table's rows against the search index, and serves
@@ -618,18 +643,25 @@ async fn from_index(store: &Store, session: &Session, who: &Principal) -> Result
 
 /// The facts recorded in conflict, open now, that `who` may read, from the facts table's rows this server holds: each
 /// the rows' decoded fact where it holds them ([`crate::fact_rows::shed_rows`]), as [`Session::read_decoded`] reads
-/// them.
-async fn from_rows(store: &Store, session: &Session, who: &Principal) -> Result<Vec<Arc<Fact>>> {
+/// them. The rows of the table's snapshot `at_least` or a later one ([`crate::Store::rows_at_least`]); also whether
+/// those it read are (true when none in conflict, and none read).
+async fn from_rows(
+    store: &Store,
+    session: &Session,
+    who: &Principal,
+    at_least: i64,
+) -> Result<(Vec<Arc<Fact>>, bool)> {
     use arrow_array::{Array, cast::AsArray};
     // As text: matched against each row's stored id where it is read in place, below.
     let ids: HashSet<String> = session.vis().conflicted().map(String::from).collect();
     if ids.is_empty() {
-        return Ok(vec![]);
+        return Ok((vec![], true));
     }
-    let rows = store
-        .rows(&session.scope().namespace(), crate::FACTS)
-        .await?
-        .rows;
+    let snap = store
+        .rows_at_least(&session.scope().namespace(), crate::FACTS, at_least)
+        .await?;
+    let caught_up = snap.sequence_number() >= at_least;
+    let rows = snap.rows;
     // Every row's id is looked at, off the request threads: a large org holds hundreds of thousands.
     let found: Vec<(Arc<str>, Arc<Fact>)> = tokio::task::spawn_blocking(move || -> Result<_> {
         let mut out = vec![];
@@ -674,11 +706,12 @@ async fn from_rows(store: &Store, session: &Session, who: &Principal) -> Result<
     })
     .await??;
     let vis = session.vis();
-    Ok(found
+    let facts = found
         .into_iter()
         .filter(|(commit, f)| f.valid_to.is_none() && vis.allows(commit, f, who, Some(i64::MAX)))
         .map(|(_, f)| vis.annotate_shared(&f, who))
-        .collect())
+        .collect();
+    Ok((facts, caught_up))
 }
 
 /// How `list_conflicts` answers: each conflict in full (its sides with their sources and quotes, the pairs, the owner

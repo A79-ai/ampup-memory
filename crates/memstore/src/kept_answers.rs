@@ -332,6 +332,11 @@ impl At {
         }
     }
 
+    /// The sequence number of the facts table's snapshot its mark names ([`Mark::facts_sequence`]).
+    pub fn facts_sequence(&self) -> i64 {
+        self.mark.facts_sequence()
+    }
+
     /// For an answer over a window that ends when it is worked out (the last 30 days): at the same state it is
     /// answered as it is for [`WINDOW_FRESH`], then while the next is worked out, up to its kind's [`STALE`].
     pub fn windowed(self) -> At {

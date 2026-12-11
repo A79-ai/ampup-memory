@@ -251,14 +251,25 @@ struct Listed {
     reasons: HashMap<String, String>,
     /// Whether older records were left out ([`MAX_READ`]).
     capped: bool,
+    /// Whether the facts table's rows it read are of the snapshot the state it was asked at names
+    /// ([`crate::kept_answers::Mark`]) or a later one. The state names the snapshot of the table's plan, and the rows
+    /// held are refreshed apart from it, only by the reads that read them: rows that lag it hold none of the facts
+    /// written since, though the state may hold the records of the decisions that wrote them. A name's record without
+    /// its fact is no decision the reader may read, and is left out; kept as the state's, such a list would leave it
+    /// out until main moved on again (the next write, however long after). So the list waits for rows of that
+    /// snapshot ([`crate::Store::rows_at_least`]), and one that still read earlier ones is answered to the asks that
+    /// waited for it, never kept.
+    caught_up: bool,
 }
 
 /// Each reader's decisions, by memory state ([`crate::kept_answers`]): reading them reads every episode and fact
 /// of the scope. Only what the memory holds: whether a pass runs here now, and the counts that depend on the time,
-/// are worked out on each list.
+/// are worked out on each list. Worked out from the facts table's rows of the snapshot its state names or a later
+/// one, and kept only then ([`Listed::caught_up`]).
 static LISTED: LazyLock<crate::kept_answers::Kept<Listed>> = LazyLock::new(|| {
     crate::kept_answers::Kept::new(200)
         .however_old()
+        .keeping_only(|l: &Listed| l.caught_up)
         .sized("dream decisions", |l| {
             let opt = |o: &Option<String>| o.as_ref().map_or(0, String::capacity);
             let decision = |d: &Decision| {
@@ -304,24 +315,21 @@ pub(super) async fn prime(
     let reader = reader_of(who, org, View::Org);
     let mark = crate::kept_answers::Mark::read(store, scope).await?;
     let vis = store.lagging_visibility(scope, MAIN).await?;
-    LISTED
-        .get(
-            &scope.namespace(),
-            &crate::kept_answers::reader_key(&reader),
-            crate::kept_answers::At::of(mark, &vis),
-            true,
-            || {
-                let (store, scope, reader) = (store.clone(), scope.clone(), reader.clone());
-                async move { listed(&store, &scope, &reader).await }
-            },
-        )
-        .await?;
+    kept_list(
+        store,
+        scope,
+        &reader,
+        crate::kept_answers::At::of(mark, &vis),
+    )
+    .await?;
     Ok(true)
 }
 
-async fn listed(store: &Store, scope: &Scope, reader: &Principal) -> Result<Listed> {
+/// `reader`'s list as [`LISTED`] keeps it: the facts table's rows of snapshot `named` (the state's) or a later one.
+async fn listed(store: &Store, scope: &Scope, reader: &Principal, named: i64) -> Result<Listed> {
     let started = std::time::Instant::now();
-    let read = decisions(store, scope, reader, false, MAX_READ).await?;
+    let read = decisions(store, scope, reader, false, MAX_READ, Some(named)).await?;
+    let caught_up = read.facts_read >= named;
     let decided = started.elapsed();
     let last_run = dream::last_run(store, scope, &read.vis, &read.eps).await?;
     let ran = started.elapsed();
@@ -360,6 +368,7 @@ async fn listed(store: &Store, scope: &Scope, reader: &Principal) -> Result<List
         last_run,
         reasons,
         capped,
+        caught_up,
     })
 }
 
@@ -520,6 +529,8 @@ struct Read {
     eps: HashMap<String, Episode>,
     /// Whether older records were left out ([`MAX_READ`]).
     capped: bool,
+    /// The sequence number of the facts table's snapshot whose rows were read: 0 for none.
+    facts_read: i64,
     took: [std::time::Duration; 3],
 }
 
@@ -543,13 +554,16 @@ fn dream_episode(source: &str, document: Option<&str>) -> bool {
 /// page's list, main's last visibility state while the next is built ([`Store::lagging_visibility`]: never one
 /// holding what was taken away since) and the tables as this server holds them: the list never waits for another
 /// server's write, nor makes every reader here read the tables again. A share's words aren't read here
-/// ([`share_texts`]). At most the newest `cap` records ([`MAX_READ`] for the page and its reviews).
+/// ([`share_texts`]). At most the newest `cap` records ([`MAX_READ`] for the page and its reviews). The facts table's
+/// rows of snapshot `facts_at_least` or a later one when given ([`crate::Store::rows_at_least`]: a list kept as of a
+/// state, [`Listed::caught_up`]).
 async fn decisions(
     store: &Store,
     scope: &Scope,
     reader: &Principal,
     fresh: bool,
     cap: usize,
+    facts_at_least: Option<i64>,
 ) -> Result<Read> {
     let ns = scope.namespace();
     let started = std::time::Instant::now();
@@ -595,7 +609,12 @@ async fn decisions(
     }
     let mut facts: HashMap<FactId, (String, Fact)> = HashMap::new();
     let mut named: HashMap<String, (String, Fact)> = HashMap::new();
-    for b in store.rows(&ns, FACTS).await?.rows.iter() {
+    let fact_rows = match facts_at_least {
+        Some(seq) => store.rows_at_least(&ns, FACTS, seq).await?,
+        None => store.rows(&ns, FACTS).await?,
+    };
+    let facts_read = fact_rows.sequence_number();
+    for b in fact_rows.rows.iter() {
         let Some(mask) = rows_wanted(b, &wanted, &ids) else {
             continue;
         };
@@ -746,6 +765,7 @@ async fn decisions(
         vis,
         eps,
         capped,
+        facts_read,
         took: [episodes_took, bodies_took, facts_took],
     })
 }
@@ -1077,6 +1097,7 @@ async fn kept_list(
     reader: &Principal,
     at: crate::kept_answers::At,
 ) -> Result<Arc<Listed>> {
+    let named = at.facts_sequence();
     LISTED
         .get(
             &scope.namespace(),
@@ -1085,7 +1106,7 @@ async fn kept_list(
             true,
             || {
                 let (store, scope, reader) = (store.clone(), scope.clone(), reader.clone());
-                async move { listed(&store, &scope, &reader).await }
+                async move { listed(&store, &scope, &reader, named).await }
             },
         )
         .await
@@ -1199,7 +1220,7 @@ fn outcome(ds: &[&Decision]) -> Value {
 /// [`MAX_READ`] (to [`MAX_REPORT_READ`]): a large pass fills the page's read alone, leaving out the passes before it.
 pub async fn pass_report(store: &Store, scope: &Scope, passes: usize) -> Result<Value> {
     let reader = Principal::new("operator", &["*"]).reading_all();
-    let read = decisions(store, scope, &reader, false, MAX_REPORT_READ).await?;
+    let read = decisions(store, scope, &reader, false, MAX_REPORT_READ, None).await?;
     let all: Vec<&Decision> = read.decisions.iter().filter(|d| d.readable).collect();
     Ok(pass_outcomes(
         &all,
@@ -1254,7 +1275,7 @@ async fn review(
     if id.is_empty() {
         return Err(Invalid("id names the decision".into()).into());
     }
-    let read = decisions(store, scope, reader, true, MAX_READ).await?;
+    let read = decisions(store, scope, reader, true, MAX_READ, None).await?;
     let Some(d) = read.decisions.iter().find(|d| d.id == id && d.readable) else {
         return Err(Refused(format!(
             "no decision {id:?} in {scope} whose facts you may read"
@@ -1274,7 +1295,7 @@ async fn review(
         .into());
     }
     act(store, scope, who.user(), &read, d, action, None).await?;
-    let after = decisions(store, scope, reader, true, MAX_READ)
+    let after = decisions(store, scope, reader, true, MAX_READ, None)
         .await?
         .decisions;
     let reasons: HashMap<String, String> = crate::qa_log::list_where(store, scope, None, |l| {
@@ -1467,7 +1488,7 @@ pub fn waited_days() -> Option<u64> {
 /// were applied.
 pub async fn apply_waited(store: &Store, scope: &Scope, days: u64) -> Result<usize> {
     let reader = Principal::new(AUTO_BY, &[]).reading_all();
-    let read = decisions(store, scope, &reader, true, MAX_READ).await?;
+    let read = decisions(store, scope, &reader, true, MAX_READ, None).await?;
     let cutoff = crate::now_micros() - days as i64 * 86_400_000_000;
     let mut applied = 0;
     for d in read

@@ -621,20 +621,24 @@ async fn usage_kept(
 }
 
 /// Each reader's listing of the entity types, of one type's entities, of their sessions, of the sources, of the notes
-/// or of the skills, by memory state (none: no such type or folder), kept as its JSON text ([`Listing`]).
-static ENTITIES: std::sync::LazyLock<crate::kept_answers::Kept<Option<Listing>>> =
+/// or of the skills, by memory state (none: no such type or folder), kept as its JSON text ([`Listing`]). One that
+/// reads the facts is worked out from the facts table's rows of the snapshot its state names or a later one, and kept
+/// only then ([`Listed::caught_up`]).
+static ENTITIES: std::sync::LazyLock<crate::kept_answers::Kept<Listed>> =
     std::sync::LazyLock::new(|| {
         crate::kept_answers::Kept::new(500)
             .however_old()
+            .keeping_only(|l: &Listed| l.caught_up)
             .sized("listings", listing_bytes)
     });
 
 /// [`ENTITIES`] for the skills (`ls skills`): the Skills page's list, a page's summary answered at once on a return visit
 /// however long after while the next is worked out ([`crate::kept_answers::Kept::however_old`]).
-static SKILLS: std::sync::LazyLock<crate::kept_answers::Kept<Option<Listing>>> =
+static SKILLS: std::sync::LazyLock<crate::kept_answers::Kept<Listed>> =
     std::sync::LazyLock::new(|| {
         crate::kept_answers::Kept::summary(500)
             .however_old()
+            .keeping_only(|l: &Listed| l.caught_up)
             .sized("skills listings", listing_bytes)
     });
 
@@ -643,9 +647,41 @@ static SKILLS: std::sync::LazyLock<crate::kept_answers::Kept<Option<Listing>>> =
 /// text, and every reader keeps their own pages. A read parses it again: the same value, as a kept one was cloned.
 type Listing = Box<str>;
 
+/// A listing worked out for [`ENTITIES`] or [`SKILLS`].
+struct Listed {
+    /// The listing (none: no such type or folder).
+    listing: Option<Listing>,
+    /// Whether the facts table's rows it read, if any, are of the snapshot the state it was asked at names
+    /// ([`crate::kept_answers::Mark`]) or a later one. The state names the snapshot of the table's plan, and the rows
+    /// held are refreshed apart from it, only by the reads that read them: rows that lag it hold none of the facts
+    /// written since. Kept as the state's, such a listing would leave out a new thing (or a new type) until main moved
+    /// on again (the next write, however long after). So it reads rows of that snapshot ([`FACTS_READ`]), and one
+    /// that still read earlier ones (another listing's, read beside it: [`Pass`]) is answered to the asks that waited
+    /// for it, never kept.
+    caught_up: bool,
+}
+
 /// The bytes a kept listing holds ([`Listing`]).
-fn listing_bytes(l: &Option<Listing>) -> usize {
-    l.as_ref().map_or(0, |t| t.len())
+fn listing_bytes(l: &Listed) -> usize {
+    l.listing.as_ref().map_or(0, |t| t.len())
+}
+
+tokio::task_local! {
+    /// Set while a kept listing is worked out ([`entities_kept`]): the sequence number of the facts table's snapshot
+    /// its state names, which [`facts`] reads the rows of (or of a later one), and the earliest snapshot whose rows it
+    /// read (`i64::MAX` while none).
+    static FACTS_READ: (i64, std::cell::Cell<i64>);
+}
+
+/// The facts table's snapshot the kept listing being worked out names ([`FACTS_READ`]); none outside one.
+fn facts_named() -> Option<i64> {
+    FACTS_READ.try_with(|(named, _)| *named).ok()
+}
+
+/// The listing being worked out read the facts table's rows of snapshot `seq` ([`FACTS_READ`]); nothing outside a
+/// kept one.
+fn facts_were_read(seq: i64) {
+    let _ = FACTS_READ.try_with(|(_, read)| read.set(read.get().min(seq)));
 }
 
 /// `ls` of `entities` or `entities/<type>`, of `sessions` or `sources` (and their folders), of `notes` or of `skills`,
@@ -700,25 +736,21 @@ async fn entities_kept(
         reader.who.clone(),
         reader.every_session,
     );
-    let kept: &'static crate::kept_answers::Kept<Option<Listing>> =
-        match path.first().map(String::as_str) {
-            Some("skills") => &SKILLS,
-            _ => &ENTITIES,
-        };
+    let kept: &'static crate::kept_answers::Kept<Listed> = match path.first().map(String::as_str) {
+        Some("skills") => &SKILLS,
+        _ => &ENTITIES,
+    };
     let (path, after) = (path.to_vec(), after.map(String::from));
+    let named = at.facts_sequence();
     let listed = kept
-        .get(
-            &session.scope().namespace(),
-            &key,
-            at,
-            true,
-            || async move {
+        .get(&session.scope().namespace(), &key, at, true, || {
+            let work = async move {
                 let reader = Reader {
                     who: &who,
                     every_session: every,
                 };
                 let narrow = Narrow::default();
-                match ls(
+                let listing = match ls(
                     &store2,
                     &session2,
                     reader,
@@ -730,13 +762,16 @@ async fn entities_kept(
                 )
                 .await
                 {
-                    Err(e) if e.is::<NotFound>() => Ok(None),
-                    got => Ok(Some(serde_json::to_string(&got?)?.into_boxed_str())),
-                }
-            },
-        )
+                    Err(e) if e.is::<NotFound>() => None,
+                    got => Some(serde_json::to_string(&got?)?.into_boxed_str()),
+                };
+                let caught_up = FACTS_READ.with(|(named, read)| read.get() >= *named);
+                Ok(Listed { listing, caught_up })
+            };
+            FACTS_READ.scope((named, std::cell::Cell::new(i64::MAX)), work)
+        })
         .await?;
-    match &*listed {
+    match &listed.listing {
         Some(text) => Ok(serde_json::from_str(text)?),
         None => Err(NotFound.into()),
     }
@@ -763,7 +798,8 @@ static WHOLE_LISTINGS: std::sync::LazyLock<Option<tokio::sync::Semaphore>> =
 /// Kept only while a listing that joined it is worked out: none of it outlives them.
 #[derive(Default)]
 struct Pass {
-    facts: tokio::sync::OnceCell<Arc<Vec<Arc<Fact>>>>,
+    /// The facts, and the sequence number of the facts table's snapshot whose rows they were read from.
+    facts: tokio::sync::OnceCell<(Arc<Vec<Arc<Fact>>>, i64)>,
     episodes: tokio::sync::OnceCell<Arc<Vec<Ep>>>,
 }
 
@@ -797,7 +833,8 @@ impl Pass {
         pass
     }
 
-    /// [`facts`], read once for the pass.
+    /// [`facts`], read once for the pass: as the listing that read them read them, the rows of the snapshot its
+    /// state names when it was a kept one, else those held ([`FACTS_READ`]).
     async fn facts(
         &self,
         store: &Store,
@@ -805,15 +842,19 @@ impl Pass {
         who: &Principal,
     ) -> Result<Arc<Vec<Arc<Fact>>>> {
         let mut read = false;
-        let got = self
+        let (got, of) = self
             .facts
             .get_or_try_init(|| {
                 read = true;
-                async { facts(store, session, who).await.map(Arc::new) }
+                async {
+                    let (facts, of) = facts(store, session, who).await?;
+                    anyhow::Ok((Arc::new(facts), of))
+                }
             })
             .await?;
         if !read {
             crate::phases::mark("facts from the pass");
+            facts_were_read(*of);
         }
         Ok(got.clone())
     }
@@ -1081,7 +1122,7 @@ async fn ls(
                     (facts, shown)
                 }
                 false => {
-                    let facts = facts(store, session, who).await?;
+                    let (facts, _) = facts(store, session, who).await?;
                     let shown = names(&facts);
                     (
                         Arc::new(narrow.keep(store, session, who, facts).await?),
@@ -1506,10 +1547,14 @@ pub(crate) async fn facts(
     store: &Store,
     session: &Session,
     who: &Principal,
-) -> Result<Vec<Arc<Fact>>> {
+) -> Result<(Vec<Arc<Fact>>, i64)> {
     // As [`Session::read_shared`]: the table's rows decoded once for every reader (kept by the store), then those
-    // this reader may read, each shared rather than copied.
-    let rows = store.fact_rows(&session.scope().namespace()).await?;
+    // this reader may read, each shared rather than copied. For a kept listing, the rows of the snapshot its state
+    // names or a later one ([`FACTS_READ`]).
+    let (rows, of) = store
+        .fact_rows_at_least(&session.scope().namespace(), facts_named())
+        .await?;
+    facts_were_read(of);
     // Seconds of CPU on a large org: off the async workers ([`crate::running::cpu`]).
     let many = rows.len() >= crate::running::CPU_ROWS;
     let facts = crate::running::cpu(many, || {
@@ -1518,7 +1563,7 @@ pub(crate) async fn facts(
         once_each(read)
     });
     crate::phases::mark("facts once each");
-    Ok(facts)
+    Ok((facts, of))
 }
 
 /// Each fact once, by id: the first of each.

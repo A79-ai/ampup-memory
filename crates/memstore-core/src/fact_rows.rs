@@ -518,6 +518,21 @@ impl Store {
         Ok(self.fact_rows_of(ns, &rows).await)
     }
 
+    /// [`Store::fact_rows`], of the table's snapshot `at_least` or a later one when given ([`Store::rows_at_least`]),
+    /// with the sequence number of the snapshot they are of ([`crate::Snapshot::sequence_number`]).
+    pub async fn fact_rows_at_least(
+        &self,
+        ns: &str,
+        at_least: Option<i64>,
+    ) -> anyhow::Result<(Arc<FactRows>, i64)> {
+        let snap = match at_least {
+            Some(seq) => self.rows_at_least(ns, crate::FACTS, seq).await?,
+            None => self.rows(ns, crate::FACTS).await?,
+        };
+        let seq = snap.sequence_number();
+        Ok((self.fact_rows_of(ns, &snap.rows).await, seq))
+    }
+
     /// `rows`, a snapshot of `ns`'s facts table, decoded: the batches decoded before (by this store, for any reader)
     /// are shared, only those not seen yet are decoded, and those `rows` no longer has are dropped. One decode at a
     /// time per namespace: the readers that ask meanwhile wait for it and share it.

@@ -274,6 +274,9 @@ pub struct Graph {
     /// How many entities there are in all: `nodes` holds at most the `max` asked for.
     #[serde(default)]
     pub total: usize,
+    /// The sequence number of the facts table's snapshot whose rows it was drawn from (0 for none): not sent.
+    #[serde(skip)]
+    pub facts_read: i64,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -2805,20 +2808,29 @@ impl Store {
     /// the owners and the open proposals drawn over them.
     /// The entities `who` may read and the links between them, cut to at most `max` entities: every owned one,
     /// every one a change waits on, and `keep`, then those with the most facts; only the links between the ones
-    /// kept. A page lays out a few hundred at most, so it is never sent thousands.
+    /// kept. A page lays out a few hundred at most, so it is never sent thousands. Drawn from the facts table's rows of
+    /// snapshot `facts_at_least` or a later one when given ([`Store::rows_at_least`]: a graph kept as of a state that
+    /// names the snapshot), as [`Graph::facts_read`] says.
     pub async fn entity_graph(
         &self,
         scope: &Scope,
         who: &Principal,
         max: usize,
         keep: Option<&str>,
+        facts_at_least: Option<i64>,
     ) -> Result<Graph> {
         let ns = scope.namespace();
         let ledger = self.governance_ledger(scope).await?;
         let state = self.governance_state(scope, &ledger).await?;
         // Shown only: main's last state while the next is built, never one holding what was taken away since.
-        let (vis, rows) =
-            tokio::try_join!(self.lagging_visibility(scope, MAIN), self.rows(&ns, FACTS))?;
+        let rows = async {
+            match facts_at_least {
+                Some(seq) => self.rows_at_least(&ns, FACTS, seq).await,
+                None => self.rows(&ns, FACTS).await,
+            }
+        };
+        let (vis, rows) = tokio::try_join!(self.lagging_visibility(scope, MAIN), rows)?;
+        let facts_read = rows.sequence_number();
         // Every fact the reader may read, once each, as they see it.
         let mut seen = HashSet::new();
         let mut facts: Vec<Fact> = Vec::new();
@@ -2942,6 +2954,7 @@ impl Store {
             nodes,
             edges,
             total,
+            facts_read,
         })
     }
 
