@@ -14126,7 +14126,25 @@ impl Store {
         acl: &[String],
     ) -> Result<(usize, Vec<Episode>)> {
         let _losing = Losing::of(scope.namespace());
-        self.change_acl_where(scope, actor, targets, acl, &|_| true)
+        self.change_acl_where(scope, actor, targets, acl, &|_| true, &[])
+            .await
+    }
+
+    /// [`Store::change_acl_or_hold`] with `records` (new episodes that say who made the change: a review of it) in
+    /// the same commit, so that no reader ever finds the change without its record, nor the record without the
+    /// change. Both land or neither does: nothing is written when no episode the targets name needs the new ACL,
+    /// nor when the change waits for owners (every episode is then held as it was, none changed). At most a commit's
+    /// worth of episodes (500).
+    pub async fn change_acl_or_hold_recorded(
+        &self,
+        scope: &Scope,
+        actor: &str,
+        targets: &[AclTarget],
+        acl: &[String],
+        records: &[Episode],
+    ) -> Result<(usize, Vec<Episode>)> {
+        let _losing = Losing::of(scope.namespace());
+        self.change_acl_where(scope, actor, targets, acl, &|_| true, records)
             .await
     }
 
@@ -14144,7 +14162,14 @@ impl Store {
     ) -> Result<usize> {
         let queued = |e: &Episode| queued_record(e.document.as_deref(), &e.acl);
         let (changed, held) = self
-            .change_acl_where(scope, actor, targets, &[FORGOTTEN.to_string()], &queued)
+            .change_acl_where(
+                scope,
+                actor,
+                targets,
+                &[FORGOTTEN.to_string()],
+                &queued,
+                &[],
+            )
             .await?;
         // Given to no one, nothing waits for an owner's approval: one that did is no queued record.
         anyhow::ensure!(
@@ -14157,7 +14182,8 @@ impl Store {
 
     /// [`Store::change_acl_or_hold`] of the episodes `targets` name that `keep` passes (as they are now), counting
     /// no loss: the caller counts the loss of what it takes away ([`Losing`]), or takes away nothing a reader
-    /// reads ([`Store::settle_queued`]).
+    /// reads ([`Store::settle_queued`]). `records`: committed with the change, in its one commit
+    /// ([`Store::change_acl_or_hold_recorded`]).
     async fn change_acl_where(
         &self,
         scope: &Scope,
@@ -14165,6 +14191,7 @@ impl Store {
         targets: &[AclTarget],
         acl: &[String],
         keep: &(dyn Fn(&Episode) -> bool + Sync),
+        records: &[Episode],
     ) -> Result<(usize, Vec<Episode>)> {
         // What this store wrote lately and this change may take away is no longer held as written here
         // ([`SentHere`]): the episodes it names, or, naming a source, all of the scope's.
@@ -14219,6 +14246,12 @@ impl Store {
             })
             .collect();
         todo.sort_by(|a, b| a.episode_id.cmp(&b.episode_id));
+        // The records go in the change's one commit: never with a part of it.
+        anyhow::ensure!(
+            records.is_empty() || todo.len() <= 500,
+            "{} episodes change: more than one commit holds, with what records them",
+            todo.len()
+        );
         let table = self.rows(&ns, EPISODES).await?.table;
         let mut changed = 0;
         let mut held: Vec<Episode> = Vec::new();
@@ -14240,13 +14273,20 @@ impl Store {
                     ..e.clone()
                 });
             }
+            let n = eps.len();
+            eps.extend(records.iter().cloned());
             // Not `commit_on`: these are stored episodes under a new ACL, typed or not (one written before
             // every write was typed must still be re-ACL'd).
             match self
                 .commit_full(scope, MAIN, actor, &eps, &[], &[], &[], None)
                 .await
             {
-                Ok(_) => changed += eps.len(),
+                Ok(_) => changed += n,
+                // With records, all of it waits: a part changed would go without them, or they without the rest.
+                Err(e) if governance::OwnerApprovalRequired::refused(&e) && !records.is_empty() => {
+                    eps.truncate(n);
+                    held.extend(eps);
+                }
                 // Some of them would let others read what an entity's owners must first approve
                 // (`governance::private_episodes`): those wait, and the rest (a revocation among them) can't.
                 Err(e) if governance::OwnerApprovalRequired::refused(&e) => {
