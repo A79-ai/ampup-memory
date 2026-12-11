@@ -1,0 +1,520 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  AmpUp Memory (memstore) in your AWS account: an EKS Auto Mode cluster in its own VPC, the memory in an S3 bucket
+  and Glue databases you own, extraction on Amazon Bedrock, an HTTPS URL through CloudFront, enrolled with the
+  control plane that keeps it updated through the in-cluster deployment agent. See README.md beside this file.
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label: {default: Your org}
+        Parameters: [Org, AdminEmail, Auth0Org]
+      - Label: {default: Control plane}
+        Parameters: [ControlPlaneUrl, EnrollmentToken]
+      - Label: {default: Sign-in}
+        Parameters: [Auth0Issuer, Auth0ClientIds, Auth0CliClientId, Auth0CliCallbackPort]
+      - Label: {default: Software}
+        Parameters: [EngineImage, KubectlImage, BedrockModel, BootstrapCodeBucket, BootstrapCodeKey]
+
+Parameters:
+  EnrollmentToken:
+    Type: String
+    NoEcho: true
+    Default: ""
+    Description: >-
+      The one-time enrollment token the control plane gave for this install. Empty: the install isn't enrolled (no
+      updates, no telemetry) until one is given in a stack update.
+  ControlPlaneUrl:
+    Type: String
+    AllowedPattern: "^https://[^\\s/]+(/[^\\s]*)?$"
+    Description: The control plane the install enrolls with and takes its updates from (https).
+  Org:
+    Type: String
+    AllowedPattern: "^[a-z0-9]+(_[a-z0-9]+)*$"
+    MaxLength: 63
+    Description: The memstore org this install serves (lower-case letters, digits and single underscores).
+  Auth0Org:
+    Type: String
+    Default: ""
+    AllowedPattern: "^(org_[A-Za-z0-9]+)?$"
+    Description: The org's Auth0 Organization id (org_...). Sign-ins count in the org bound to it.
+  AdminEmail:
+    Type: String
+    AllowedPattern: "^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$"
+    Description: The org's first admin, who signs in with this email.
+  Auth0Issuer:
+    Type: String
+    Default: ""
+    AllowedPattern: "^(https://[^\\s]+)?$"
+    Description: The Auth0 tenant people sign in through (https://<tenant>/). Empty - no sign-in, admin key only.
+  Auth0ClientIds:
+    Type: String
+    Default: ""
+    Description: Comma-separated Auth0 application ids whose ID tokens the engine accepts (the CLI's among them).
+  Auth0CliClientId:
+    Type: String
+    Default: ""
+    Description: The Auth0 application the CLI and the Claude Code plugin sign in with (native, PKCE).
+  Auth0CliCallbackPort:
+    Type: String
+    Default: ""
+    AllowedPattern: "^([0-9]{2,5})?$"
+    Description: The loopback port the CLI application's callback URL names (http://127.0.0.1:<port>/callback).
+  EngineImage:
+    Type: String
+    AllowedPattern: "^[^\\s@]+@sha256:[0-9a-f]{64}$"
+    Description: >-
+      The engine image, pinned by digest (<repository>[:<tag>]@sha256:<digest>). Later versions come from the control
+      plane through the deployment agent, from this repository only.
+  KubectlImage:
+    Type: String
+    Default: registry.k8s.io/kubectl:v1.33.4
+    Description: The kubectl image the enrollment Job stores the credential with.
+  BedrockModel:
+    Type: String
+    Default: us.anthropic.claude-haiku-4-5-20251001-v1:0
+    AllowedPattern: "^(us|us-gov|eu|apac|ca|jp|au|global)\\.[a-z0-9-]+\\.[A-Za-z0-9.:-]+$"
+    Description: >-
+      The Bedrock cross-region inference profile extraction and every other model role use. The engine's role may
+      invoke this profile and, through it alone, its model.
+  BootstrapCodeBucket:
+    Type: String
+    Description: The S3 bucket (in this region) holding the bootstrap function's code.
+  BootstrapCodeKey:
+    Type: String
+    Description: The key of the bootstrap function's zip in BootstrapCodeBucket.
+
+Conditions:
+  NoEnrollment: !Equals [!Ref EnrollmentToken, ""]
+
+Resources:
+  # --- network: two public subnets, no NAT gateway (nodes reach out through their public addresses) --------------
+
+  Vpc:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: 10.42.0.0/16
+      EnableDnsHostnames: true
+      EnableDnsSupport: true
+      Tags: [{Key: Name, Value: !Sub "${AWS::StackName}"}]
+
+  InternetGateway:
+    Type: AWS::EC2::InternetGateway
+    Properties:
+      Tags: [{Key: Name, Value: !Sub "${AWS::StackName}"}]
+
+  GatewayAttachment:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties:
+      VpcId: !Ref Vpc
+      InternetGatewayId: !Ref InternetGateway
+
+  RouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref Vpc
+      Tags: [{Key: Name, Value: !Sub "${AWS::StackName}"}]
+
+  DefaultRoute:
+    Type: AWS::EC2::Route
+    DependsOn: GatewayAttachment
+    Properties:
+      RouteTableId: !Ref RouteTable
+      DestinationCidrBlock: 0.0.0.0/0
+      GatewayId: !Ref InternetGateway
+
+  SubnetA:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: 10.42.0.0/18
+      AvailabilityZone: !Select [0, !GetAZs ""]
+      MapPublicIpOnLaunch: true
+      Tags:
+        - {Key: Name, Value: !Sub "${AWS::StackName}-a"}
+        - {Key: kubernetes.io/role/elb, Value: "1"}
+
+  SubnetB:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: 10.42.64.0/18
+      AvailabilityZone: !Select [1, !GetAZs ""]
+      MapPublicIpOnLaunch: true
+      Tags:
+        - {Key: Name, Value: !Sub "${AWS::StackName}-b"}
+        - {Key: kubernetes.io/role/elb, Value: "1"}
+
+  SubnetARoutes:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: {SubnetId: !Ref SubnetA, RouteTableId: !Ref RouteTable}
+
+  SubnetBRoutes:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: {SubnetId: !Ref SubnetB, RouteTableId: !Ref RouteTable}
+
+  # --- the cluster: EKS Auto Mode (AWS runs the nodes, load balancers and volumes) --------------------------------
+
+  ClusterRole:
+    Type: AWS::IAM::Role
+    Properties:
+      Description: The EKS Auto Mode control plane of memstore's cluster.
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: {Service: eks.amazonaws.com}
+            Action: [sts:AssumeRole, sts:TagSession]
+      ManagedPolicyArns:
+        - !Sub arn:${AWS::Partition}:iam::aws:policy/AmazonEKSClusterPolicy
+        - !Sub arn:${AWS::Partition}:iam::aws:policy/AmazonEKSComputePolicy
+        - !Sub arn:${AWS::Partition}:iam::aws:policy/AmazonEKSBlockStoragePolicy
+        - !Sub arn:${AWS::Partition}:iam::aws:policy/AmazonEKSLoadBalancingPolicy
+        - !Sub arn:${AWS::Partition}:iam::aws:policy/AmazonEKSNetworkingPolicy
+
+  NodeRole:
+    Type: AWS::IAM::Role
+    Properties:
+      Description: The EC2 nodes EKS Auto Mode runs memstore on.
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: {Service: ec2.amazonaws.com}
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub arn:${AWS::Partition}:iam::aws:policy/AmazonEKSWorkerNodeMinimalPolicy
+        - !Sub arn:${AWS::Partition}:iam::aws:policy/AmazonEC2ContainerRegistryPullOnly
+
+  Cluster:
+    Type: AWS::EKS::Cluster
+    DependsOn: DefaultRoute
+    Properties:
+      Name: !Ref AWS::StackName
+      RoleArn: !GetAtt ClusterRole.Arn
+      AccessConfig:
+        AuthenticationMode: API
+        # Nobody is an admin by creating the stack: the bootstrap function is (its access entry below). Give your
+        # own role an access entry to use kubectl (README).
+        BootstrapClusterCreatorAdminPermissions: false
+      BootstrapSelfManagedAddons: false
+      ComputeConfig:
+        Enabled: true
+        NodePools: [general-purpose, system]
+        NodeRoleArn: !GetAtt NodeRole.Arn
+      KubernetesNetworkConfig:
+        ElasticLoadBalancing: {Enabled: true}
+      StorageConfig:
+        BlockStorage: {Enabled: true}
+      ResourcesVpcConfig:
+        SubnetIds: [!Ref SubnetA, !Ref SubnetB]
+        EndpointPublicAccess: true
+        EndpointPrivateAccess: true
+
+  # --- the memory: a bucket you own, kept when the stack is deleted ------------------------------------------------
+
+  Bucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      OwnershipControls:
+        Rules: [{ObjectOwnership: BucketOwnerEnforced}]
+      VersioningConfiguration: {Status: Enabled}
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault: {SSEAlgorithm: AES256}
+      Tags: [{Key: ampup-memory, Value: !Ref AWS::StackName}]
+
+  BucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      Bucket: !Ref Bucket
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: TLSOnly
+            Effect: Deny
+            Principal: "*"
+            Action: s3:*
+            Resource: [!GetAtt Bucket.Arn, !Sub "${Bucket.Arn}/*"]
+            Condition: {Bool: {aws:SecureTransport: "false"}}
+
+  # --- what memstore runs as: EKS Pod Identity, one role per service account (docs/design/privileges.md) ----------
+
+  EngineRole:
+    Type: AWS::IAM::Role
+    Properties:
+      Description: memstore engine - the memory bucket, its Glue databases (memory_*), one Bedrock inference profile.
+      MaxSessionDuration: 3600
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: PodIdentity
+            Effect: Allow
+            Principal: {Service: pods.eks.amazonaws.com}
+            Action: sts:AssumeRole
+            Condition: {StringEquals: {aws:SourceAccount: !Ref AWS::AccountId}}
+          - Sid: PodIdentityTags
+            Effect: Allow
+            Principal: {Service: pods.eks.amazonaws.com}
+            Action: sts:TagSession
+            Condition:
+              StringEquals:
+                aws:RequestTag/eks-cluster-arn: !GetAtt Cluster.Arn
+                aws:RequestTag/kubernetes-namespace: memstore
+                aws:RequestTag/kubernetes-service-account: memstore
+      Policies:
+        - PolicyName: memstore-engine
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: ListBucket
+                Effect: Allow
+                Action: s3:ListBucket
+                Resource: !GetAtt Bucket.Arn
+              - Sid: Objects
+                Effect: Allow
+                Action: [s3:AbortMultipartUpload, s3:DeleteObject, s3:GetObject, s3:PutObject]
+                Resource: !Sub "${Bucket.Arn}/*"
+              - Sid: IcebergCatalog
+                Effect: Allow
+                Action:
+                  - glue:CreateDatabase
+                  - glue:DeleteDatabase
+                  - glue:GetDatabase
+                  - glue:GetDatabases
+                  - glue:UpdateDatabase
+                  - glue:CreateTable
+                  - glue:DeleteTable
+                  - glue:GetTable
+                  - glue:GetTables
+                  - glue:UpdateTable
+                Resource:
+                  - !Sub arn:${AWS::Partition}:glue:${AWS::Region}:${AWS::AccountId}:catalog
+                  - !Sub arn:${AWS::Partition}:glue:${AWS::Region}:${AWS::AccountId}:database/memory_*
+                  - !Sub arn:${AWS::Partition}:glue:${AWS::Region}:${AWS::AccountId}:table/memory_*/*
+              - Sid: Bedrock
+                Effect: Allow
+                Action: [bedrock:InvokeModel, bedrock:InvokeModelWithResponseStream]
+                Resource: !Sub arn:${AWS::Partition}:bedrock:${AWS::Region}:${AWS::AccountId}:inference-profile/${BedrockModel}
+              # The profile routes to its foundation model in any of its regions: granted only through the profile.
+              - Sid: BedrockThroughProfile
+                Effect: Allow
+                Action: [bedrock:InvokeModel, bedrock:InvokeModelWithResponseStream]
+                Resource: !Sub arn:${AWS::Partition}:bedrock:*::foundation-model/*
+                Condition:
+                  StringEquals:
+                    bedrock:InferenceProfileArn: !Sub arn:${AWS::Partition}:bedrock:${AWS::Region}:${AWS::AccountId}:inference-profile/${BedrockModel}
+
+  AgentRole:
+    Type: AWS::IAM::Role
+    Properties:
+      Description: memstore deployment agent - reads the engine's image repository (manifests and signatures).
+      MaxSessionDuration: 3600
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: PodIdentity
+            Effect: Allow
+            Principal: {Service: pods.eks.amazonaws.com}
+            Action: sts:AssumeRole
+            Condition: {StringEquals: {aws:SourceAccount: !Ref AWS::AccountId}}
+          - Sid: PodIdentityTags
+            Effect: Allow
+            Principal: {Service: pods.eks.amazonaws.com}
+            Action: sts:TagSession
+            Condition:
+              StringEquals:
+                aws:RequestTag/eks-cluster-arn: !GetAtt Cluster.Arn
+                aws:RequestTag/kubernetes-namespace: memstore
+                aws:RequestTag/kubernetes-service-account: memstore-agent
+      Policies:
+        - PolicyName: memstore-agent
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: EcrToken
+                Effect: Allow
+                Action: ecr:GetAuthorizationToken
+                Resource: "*" # ecr:GetAuthorizationToken has no resource type
+              - Sid: ReadImages
+                Effect: Allow
+                Action: [ecr:BatchCheckLayerAvailability, ecr:BatchGetImage, ecr:GetDownloadUrlForLayer]
+                Resource: !GetAtt ImageRef.RepositoryArn
+
+  EnginePodIdentity:
+    Type: AWS::EKS::PodIdentityAssociation
+    Properties:
+      ClusterName: !Ref Cluster
+      Namespace: memstore
+      ServiceAccount: memstore
+      RoleArn: !GetAtt EngineRole.Arn
+
+  AgentPodIdentity:
+    Type: AWS::EKS::PodIdentityAssociation
+    Properties:
+      ClusterName: !Ref Cluster
+      Namespace: memstore
+      ServiceAccount: memstore-agent
+      RoleArn: !GetAtt AgentRole.Arn
+
+  # The operator's admin key (msk_...): the bootstrap function writes it here at install. Read it to administer the
+  # engine (create teams, keys, members) with `ampup-memory auth login --server <Url> --api-key ...`.
+  AdminKeySecret:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Description: !Sub "AmpUp Memory (${AWS::StackName}) - the engine's operator admin key"
+      GenerateSecretString: {PasswordLength: 48, ExcludePunctuation: true}
+
+  # --- the bootstrap function: applies memstore inside the cluster, and removes it on delete ----------------------
+
+  BootstrapRole:
+    Type: AWS::IAM::Role
+    Properties:
+      Description: The stack's bootstrap function - an EKS access entry for its cluster, the admin key's secret.
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: {Service: lambda.amazonaws.com}
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub arn:${AWS::Partition}:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: bootstrap
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: eks:DescribeCluster
+                Resource: !Sub arn:${AWS::Partition}:eks:${AWS::Region}:${AWS::AccountId}:cluster/${AWS::StackName}
+              - Effect: Allow
+                Action: [secretsmanager:GetSecretValue, secretsmanager:PutSecretValue]
+                Resource: !Ref AdminKeySecret
+
+  BootstrapFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      Description: AmpUp Memory - applies memstore to the stack's EKS cluster.
+      Runtime: python3.12
+      Handler: bootstrap.handler
+      Timeout: 900
+      MemorySize: 256
+      Role: !GetAtt BootstrapRole.Arn
+      Code:
+        S3Bucket: !Ref BootstrapCodeBucket
+        S3Key: !Ref BootstrapCodeKey
+
+  BootstrapAccess:
+    Type: AWS::EKS::AccessEntry
+    Properties:
+      ClusterName: !Ref Cluster
+      PrincipalArn: !GetAtt BootstrapRole.Arn
+      Type: STANDARD
+      AccessPolicies:
+        - PolicyArn: !Sub arn:${AWS::Partition}:eks::aws:cluster-access-policy/AmazonEKSClusterAdminPolicy
+          AccessScope: {Type: cluster}
+
+  ImageRef:
+    Type: Custom::ImageRef
+    Properties:
+      ServiceToken: !GetAtt BootstrapFunction.Arn
+      ServiceTimeout: 120
+      EngineImage: !Ref EngineImage
+      Region: !Ref AWS::Region
+      AccountId: !Ref AWS::AccountId
+      Partition: !Ref AWS::Partition
+
+  KubeBase:
+    Type: Custom::KubeBase
+    DependsOn: [BootstrapAccess, EnginePodIdentity, AgentPodIdentity, SubnetARoutes, SubnetBRoutes]
+    Properties:
+      ServiceToken: !GetAtt BootstrapFunction.Arn
+      ServiceTimeout: 1200
+      CodeKey: !Ref BootstrapCodeKey
+      ClusterName: !Ref Cluster
+      Region: !Ref AWS::Region
+      AdminKeySecret: !Ref AdminKeySecret
+      EngineImage: !Ref EngineImage
+      KubectlImage: !Ref KubectlImage
+      ControlPlaneUrl: !Ref ControlPlaneUrl
+      EnrollmentToken: !Ref EnrollmentToken
+
+  # HTTPS for the engine: CloudFront's own certificate in front of the ALB EKS Auto Mode made for the Ingress.
+  Distribution:
+    Type: AWS::CloudFront::Distribution
+    Properties:
+      DistributionConfig:
+        Enabled: true
+        Comment: !Sub "AmpUp Memory (${AWS::StackName})"
+        HttpVersion: http2
+        PriceClass: PriceClass_100
+        Origins:
+          - Id: engine
+            DomainName: !GetAtt KubeBase.AlbHostname
+            CustomOriginConfig:
+              HTTPPort: 80
+              OriginProtocolPolicy: http-only
+              OriginReadTimeout: 60
+              OriginKeepaliveTimeout: 60
+        DefaultCacheBehavior:
+          TargetOriginId: engine
+          ViewerProtocolPolicy: redirect-to-https
+          AllowedMethods: [GET, HEAD, OPTIONS, PUT, PATCH, POST, DELETE]
+          CachedMethods: [GET, HEAD]
+          Compress: false
+          CachePolicyId: 4135ea2d-6df8-44a3-9df3-4b5a84be39ad # Managed-CachingDisabled
+          OriginRequestPolicyId: 216adef6-5c7f-47e4-b989-5492eafa07d3 # Managed-AllViewer
+
+  KubeEngine:
+    Type: Custom::KubeEngine
+    Properties:
+      ServiceToken: !GetAtt BootstrapFunction.Arn
+      ServiceTimeout: 1200
+      CodeKey: !Ref BootstrapCodeKey
+      Base: !Ref KubeBase
+      ClusterName: !Ref Cluster
+      Region: !Ref AWS::Region
+      PublicUrl: !Sub "https://${Distribution.DomainName}"
+      Bucket: !Ref Bucket
+      EngineImage: !Ref EngineImage
+      Repository: !GetAtt ImageRef.Repository
+      RegistryAuth: !GetAtt ImageRef.RegistryAuth
+      BedrockModel: !Ref BedrockModel
+      Org: !Ref Org
+      Auth0Org: !Ref Auth0Org
+      AdminEmail: !Ref AdminEmail
+      Auth0Issuer: !Ref Auth0Issuer
+      Auth0ClientIds: !Ref Auth0ClientIds
+      Auth0CliClientId: !Ref Auth0CliClientId
+      Auth0CliCallbackPort: !Ref Auth0CliCallbackPort
+      AgentRole: !Ref AgentRole
+
+Outputs:
+  Url:
+    Description: The engine's address.
+    Value: !GetAtt KubeEngine.Url
+  LoginCommand:
+    Description: Sign Claude Code in to this install (in Claude Code, with the AmpUp Memory plugin).
+    Value: !Sub "/ampup-memory:login ${KubeEngine.Url}"
+  Org:
+    Value: !Ref Org
+  Bucket:
+    Description: Where the memory is (kept if the stack is deleted).
+    Value: !Ref Bucket
+  ClusterName:
+    Value: !Ref Cluster
+  AdminKeySecret:
+    Description: The engine's operator admin key (Secrets Manager).
+    Value: !Ref AdminKeySecret
+  Enrolled:
+    Description: Whether the install was given an enrollment token.
+    Value: !If [NoEnrollment, "no - updates and telemetry are off until a stack update gives a token", "yes"]

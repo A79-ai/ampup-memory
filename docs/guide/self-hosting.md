@@ -226,7 +226,9 @@ Point the catalog's warehouse at a bucket (`gs://…`, `s3://…`, `abfss://<fil
 and `AMPUP_MEMORY_INDEX_URI` at a durable location. GCS is reached with `GCP_ACCESS_TOKEN` when set, else application
 default credentials; S3 with the standard `AWS_*` credentials and `AWS_ENDPOINT`, `AWS_REGION`.
 
-Setup steps for a specific cloud (Terraform, Cloud Run, Kubernetes manifests) are not part of this guide yet.
+On AWS, one CloudFormation stack installs everything (an EKS Auto Mode cluster, the bucket, an HTTPS URL, the org
+and its first admin): [tools/deploy/aws/cloudformation](../../tools/deploy/aws/cloudformation/README.md). Setup steps
+for other clouds (Terraform, Cloud Run, Kubernetes manifests) are not part of this guide yet.
 
 ## People and sign-in
 
