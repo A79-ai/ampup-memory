@@ -2312,22 +2312,33 @@ async fn run_event(event: &str, harness: Harness) -> Result<()> {
             // What the memory holds about the repo; outside one, a directory's name finds nothing it's about.
             let repo = git_repo(&input);
             let about = format!("about {}", repo.as_deref().unwrap_or_default());
+            // A start that waits ([`Harness::start_waits`]) hands on what came back by [`START_WAIT`]; past it, a copy
+            // does the rest (the server answers its opening with the session already open for this conversation).
+            let waits = !detached && harness.start_waits();
+            let deadline = tokio::time::Instant::now() + START_WAIT;
             let (opened, recalled, imported) = tokio::join!(
-                async {
+                by(waits, deadline, async {
                     let opened = continue_or_open(&client, &input, harness).await;
                     if let Some(o) = &opening {
                         o.abort();
                     }
                     opened
-                },
-                async {
+                }),
+                by(waits, deadline, async {
                     match &repo {
                         Some(r) => recall(&client, r, &about, START_FACTS, false).await,
                         None => Ok(None),
                     }
-                },
-                import_starter(&client, &input)
+                }),
+                by(waits, deadline, import_starter(&client, &input))
             );
+            let handed = waits && (opened.is_none() || recalled.is_none() || imported.is_none());
+            if handed {
+                let _ = detach(&raw, event, harness);
+            }
+            let opened = opened.unwrap_or_else(|| Err(anyhow::anyhow!("not in time")));
+            let recalled = recalled.unwrap_or_else(|| Err(anyhow::anyhow!("not in time")));
+            let imported = imported.unwrap_or(Ok(()));
             if let Err(e) = imported {
                 warn(format!("starter memory wasn't imported: {e:#}"));
             }
@@ -2348,8 +2359,8 @@ async fn run_event(event: &str, harness: Harness) -> Result<()> {
             let recalled =
                 recalled.map(|r| r.map(|(now, _)| now).filter(|_| !(detached && served)));
             let opened = opened.unwrap_or_else(|e| {
-                // A start that waited ([`Harness::start_waits`]) on a memory too slow for it: a copy opens it.
-                if !detached && harness.start_waits() && detach(&raw, event, harness).is_ok() {
+                // A start that waited ([`Harness::start_waits`]): a copy opens it.
+                if waits && (handed || detach(&raw, event, harness).is_ok()) {
                     return None;
                 }
                 warn(format!("no session: {e:#}"));
@@ -4381,6 +4392,10 @@ fn was_advised(input: &Value) -> bool {
 /// How long a session's `opening` marker stands for an opening under way: past it unchanged, the opening failed
 /// (or its copy was killed) and the next prompt opens the session.
 const OPENING_STALE: Duration = Duration::from_secs(60);
+
+/// How long in all a start that waits ([`Harness::start_waits`]) waits on the memory: inside the 2.5 s agreed for it,
+/// with the hook's own start and its markers around it.
+const START_WAIT: Duration = Duration::from_millis(2_400);
 
 /// How often an opening under way says so ([`keep_opening`]), well inside [`OPENING_STALE`].
 const OPENING_BEAT: Duration = Duration::from_secs(10);

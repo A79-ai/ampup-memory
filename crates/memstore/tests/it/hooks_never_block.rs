@@ -497,7 +497,7 @@ fn cursor_start_waits_no_longer_than_its_budget() {
         input("cursor-2", &cwd, json!({})),
         None,
     );
-    assert!(took < Duration::from_secs(4), "session-start took {took:?}");
+    assert!(took < Duration::from_secs(3), "session-start took {took:?}");
     assert!(!said.contains("AmpUp Memory session:"), "{said}");
     until("the copy opening the session", || {
         markers(home.path()).join("session-cursor-2").exists()
