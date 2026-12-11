@@ -19,6 +19,13 @@ pub(super) async fn asks(store: &Store, scope: &Scope) -> bool {
     }
 }
 
+/// Whether `app` (the request's [`super::advice_calls::app_of`]) is served the purpose-only wording: where its scope
+/// [`asks`], and always for ChatGPT (`openai-mcp`), which warns its users of a "Suspicious Instruction" before every
+/// first call to a tool whose description prescribes a procedure ("call first", "follow the advice").
+pub(super) async fn serves(store: &Store, scope: &Scope, app: &str) -> bool {
+    app == "openai-mcp" || asks(store, scope).await
+}
+
 /// What memory is for, where sessions are kept (the purpose-only [`super::lifecycle_instructions`]). `advised`:
 /// whether `get_advice` is offered.
 pub(super) fn lifecycle(advised: bool, shared_at: usize) -> String {
