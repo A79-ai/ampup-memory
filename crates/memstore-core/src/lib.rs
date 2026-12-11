@@ -1933,6 +1933,10 @@ pub struct Added {
     fresh_until: Option<i64>,
     /// Episodes the state holds that were written again exactly as it holds them: nothing of them changed.
     rewritten: HashSet<String>,
+    /// Episodes the state holds that were written again as it holds them but for their readers, by a row recorded
+    /// after every row of them it holds ([`Vis::extended`] alone lets these through): each is read under its new
+    /// ACL, as a build reads it. A narrower one takes memory away, so the state made counts a loss.
+    reacled: HashSet<String>,
 }
 
 /// The episodes the new commits retire as a newer version's ([`Vis::retirements`]), each with those commits, and
@@ -2828,6 +2832,20 @@ impl Vis {
         now: &[Arc<Vec<RecordBatch>>; 8],
         endings: bool,
     ) -> std::result::Result<Added, &'static str> {
+        self.added_since(ns, built_from, now, endings, false)
+    }
+
+    /// [`Vis::only_added_past`]; with `reacl`, an episode written again with other readers, and nothing else of it
+    /// changed, is let through as well ([`Added::reacled`]): for [`Vis::extended`], which reads it under its new
+    /// ACL. Never for a state served as it is (its readers are the old ones).
+    fn added_since(
+        &self,
+        ns: &str,
+        built_from: &[Arc<Vec<RecordBatch>>; 8],
+        now: &[Arc<Vec<RecordBatch>>; 8],
+        endings: bool,
+        reacl: bool,
+    ) -> std::result::Result<Added, &'static str> {
         let counted = |i: &usize| !(endings && ENDINGS.contains(i));
         // Retraction rows written ahead of their commit take nothing away yet: the commit, when it lands, does.
         if let Some(i) = (2..8).filter(counted).find(|&i| {
@@ -2954,6 +2972,7 @@ impl Vis {
             }
         }
         let mut rewritten: HashSet<String> = HashSet::new();
+        let mut reacled: HashSet<String> = HashSet::new();
         if !again.is_empty() {
             let id_of = |b: &RecordBatch, i: usize| {
                 b.column_by_name("episode_id")
@@ -2967,10 +2986,14 @@ impl Vis {
                 return Err(WRITTEN_AGAIN);
             }
             let wanted: HashSet<&str> = ids.iter().map(String::as_str).collect();
-            let held = newest_rows(&built_from[1], &self.committed, &wanted);
+            let held = newest_rows_at(&built_from[1], &self.committed, &wanted);
+            // The sources of versions a newer one replaced: what their readers lose is told apart from the rest
+            // ([`Vis::source_acls`]), so a version's readers changed is built for.
+            let replaced: HashSet<&String> = self.superseded.values().collect();
             for ((b, i), e) in again.iter().zip(&ids) {
                 let says = RowSays::at(b, *i);
-                match held.get(e).and_then(Option::as_ref) {
+                let held_at = held.get(e).map(|(at, _)| *at);
+                match held.get(e).and_then(|(_, h)| h.as_ref()) {
                     Some(h) if *h == says => {}
                     // The same record sent again with the time of this send (a hook's note after a retry, the
                     // record of what its writer was served, a connector's record read again): a build holds it
@@ -2983,10 +3006,30 @@ impl Vis {
                         if h.but_time() == says.but_time()
                             && !says.source.starts_with(conflicts::SOURCE)
                             && !self.revived.contains_key(e) => {}
+                    // The same record sent with other readers, after every row of it this state holds: a build
+                    // reads it under the new ACL, and nothing else of it. Only a current episode of no document,
+                    // merge, record of a conflict or replaced source: what each of those holds of its readers
+                    // apart from its ACL is built for.
+                    Some(h)
+                        if reacl
+                            && h.but_acl() == says.but_acl()
+                            && held_at.is_some_and(|at| recorded_at(b, *i) > at)
+                            && says.document.is_none()
+                            && !says.source.starts_with(conflicts::SOURCE)
+                            && !says.source.starts_with(MERGE_SOURCE)
+                            && !replaced.contains(&says.source)
+                            && !self.documents.of.contains_key(e)
+                            && !self.revived.contains_key(e)
+                            && !self.superseded.contains_key(e)
+                            && !self.released.contains_key(e)
+                            && !self.retracted.contains(e) =>
+                    {
+                        reacled.insert(e.clone());
+                    }
                     _ => return Err(WRITTEN_AGAIN),
                 }
             }
-            rewritten.extend(ids);
+            rewritten.extend(ids.into_iter().filter(|e| !reacled.contains(e)));
         }
         let now_us = now_micros();
         // A record sent again ages from every row of it, as a build ages it: one dated past its retention is hidden
@@ -2999,6 +3042,7 @@ impl Vis {
             .collect();
         let mut added = Added {
             rewritten,
+            reacled,
             fresh_until: retimed,
             ..Added::default()
         };
@@ -3242,6 +3286,10 @@ impl Vis {
     /// versions retired are taken out of this state as a build takes them out ([`Vis::retired`]). Any other
     /// retraction (a delete, a release, a fact, an extractor), and a retirement that state can't be sure a build
     /// would hold the same way, is built for. A lagging read is never served a state from before a retirement.
+    ///
+    /// With `reacl`, an episode written again with other readers is read under its new ACL ([`Added::reacled`]),
+    /// a loss counted when they changed. Not for a full build made up to the state held
+    /// ([`Store::full_landed`]): that state counted the loss already, and the build would count it again.
     fn extended(
         &self,
         ns: &str,
@@ -3249,6 +3297,7 @@ impl Vis {
         now: &[Arc<Vec<RecordBatch>>; 8],
         print: LedgerPrint,
         read_at: Instant,
+        reacl: bool,
     ) -> std::result::Result<(Vis, BuildSteps), &'static str> {
         // How long each step took, for the slow-build line.
         let mut steps: Vec<(&'static str, u128)> = Vec::new();
@@ -3265,7 +3314,7 @@ impl Vis {
         let none: Arc<Vec<RecordBatch>> = Arc::default();
         (from[CLOSED], to[CLOSED]) = (none.clone(), none.clone());
         (from[RETRACTED], to[RETRACTED]) = (none.clone(), none);
-        let added = self.only_added(ns, &from, &to)?;
+        let added = self.added_since(ns, &from, &to, false, reacl)?;
         let retired = self.retirements(&built_from[RETRACTED], &now[RETRACTED], &added.commits)?;
         // The closures change when a row was written since, or a new commit holds one written before it landed.
         let closed = !Arc::ptr_eq(&built_from[CLOSED], &now[CLOSED])
@@ -3524,10 +3573,19 @@ impl Vis {
             }
         };
         step("conflicts");
-        // The ACLs and their index, shared with this state unless an episode was added.
+        // The ACLs and their index, shared with this state unless an episode was added or read under a new ACL
+        // ([`Added::reacled`]): one read under a new ACL keeps its ordinal, granted by the new ACL's entries.
         let index = match new_acls.is_empty() {
             true => self.index.clone(),
-            false => shared::shared(self.index.extended(new_acls.iter())),
+            false => {
+                let (changed, fresh): (Vec<_>, Vec<_>) = new_acls
+                    .iter()
+                    .partition(|(e, _)| self.index.ordinal(e).is_some());
+                match changed.is_empty() {
+                    true => shared::shared(self.index.extended(fresh)),
+                    false => shared::shared(self.index.reacled(changed).extended(fresh)),
+                }
+            }
         };
         step("index");
         // Shared with this state unless an episode was added; else this state's (where they were made) with the
@@ -3593,6 +3651,14 @@ impl Vis {
             own: Default::default(),
         };
         next.counted();
+        // An episode read under a new ACL: a reader it no longer grants loses it, a loss a build counts
+        // ([`Vis::lost_since`]), which drops every answer kept as of this state.
+        if !added.reacled.is_empty()
+            && let Some(why) = next.lost_since(self)
+        {
+            eprintln!("memstore: {ns} lost something ({why}): its kept metric answers go");
+            next.removals = fresh_removals();
+        }
         step("rest");
         if !retired.marks.is_empty() {
             next = self.retired(next, ns, now, &new_batches, &added.commits, retired)?;
@@ -3998,6 +4064,13 @@ impl Vis {
     /// The first way this state differs from `full`, a build of the same tables: what [`Vis::extended`] promises
     /// is that there is none. Orders a build doesn't fix (episode ordinals, a list's order) don't count.
     fn same_as(&self, full: &Vis) -> Option<String> {
+        self.same_as_after(full, None)
+    }
+
+    /// [`Vis::same_as`], for two states that follow the state whose removals are `prev`: each loss either counts is
+    /// a number of its own ([`fresh_removals`]), so what must agree is whether one was counted.
+    fn same_as_after(&self, full: &Vis, prev: Option<u64>) -> Option<String> {
+        let both_lost = prev.is_some_and(|p| self.removals != p && full.removals != p);
         fn sets<V: Ord + Clone>(m: &HashMap<FactId, Vec<V>>) -> BTreeMap<&FactId, BTreeSet<V>> {
             m.iter()
                 .map(|(k, v)| (k, v.iter().cloned().collect()))
@@ -4076,7 +4149,7 @@ impl Vis {
             (self.fresh_until != full.fresh_until, "fresh until"),
             (heads(self) != heads(full), "heads"),
             (self.actors != full.actors, "actors"),
-            (self.removals != full.removals, "removals"),
+            (self.removals != full.removals && !both_lost, "removals"),
             (
                 sorted(&self.source_acls) != sorted(&full.source_acls),
                 "source acls",
@@ -5006,6 +5079,17 @@ impl RowSays {
         )
     }
 
+    /// What it says but who may read it.
+    fn but_acl(&self) -> (&str, &Option<i64>, &Option<String>, &[String], bool) {
+        (
+            &self.source,
+            &self.occurred_at,
+            &self.document,
+            &self.about,
+            self.index_text,
+        )
+    }
+
     /// Row `i` of an episodes batch (columns older files lack read as a new row of them would).
     fn at(b: &RecordBatch, i: usize) -> Self {
         let text = |c: &str| {
@@ -5130,6 +5214,30 @@ fn newest_rows(
     committed: &impl shared::Holds,
     ids: &HashSet<&str>,
 ) -> HashMap<String, Option<RowSays>> {
+    newest_rows_at(episodes, committed, ids)
+        .into_iter()
+        .map(|(id, (_, r))| (id, r))
+        .collect()
+}
+
+/// When row `i` of an episodes batch was recorded (µs; the earliest time for none).
+fn recorded_at(b: &RecordBatch, i: usize) -> i64 {
+    let recorded = b
+        .column_by_name("recorded_at")
+        .expect("recorded_at")
+        .as_primitive::<TimestampMicrosecondType>();
+    match recorded.is_null(i) {
+        true => i64::MIN,
+        false => recorded.value(i),
+    }
+}
+
+/// [`newest_rows`], each with when it was recorded.
+fn newest_rows_at(
+    episodes: &[RecordBatch],
+    committed: &impl shared::Holds,
+    ids: &HashSet<&str>,
+) -> HashMap<String, (i64, Option<RowSays>)> {
     let mut newest: HashMap<String, (i64, Option<RowSays>)> = HashMap::new();
     for b in episodes {
         let text = |c: &str| crate::text(b, c).expect(c);
@@ -5167,7 +5275,7 @@ fn newest_rows(
             }
         }
     }
-    newest.into_iter().map(|(id, (_, r))| (id, r)).collect()
+    newest
 }
 
 /// A scope's facts plan: the table it is of, the scan tasks of its data files, and what the next plan needs to read
@@ -12423,8 +12531,10 @@ impl Store {
                     held.ledger_print,
                     held.built_at,
                 );
-                match tokio::task::spawn_blocking(move || f.extended(&ns, &from, &to, print, at))
-                    .await
+                match tokio::task::spawn_blocking(move || {
+                    f.extended(&ns, &from, &to, print, at, false)
+                })
+                .await
                 {
                     Ok(Ok((next, _))) => Arc::new(next),
                     Ok(Err(why)) => {
@@ -12601,7 +12711,7 @@ impl Store {
                 let (ns, stamp, on) = (ns.clone(), stamp.clone(), branch.clone());
                 tokio::task::spawn_blocking(move || match on == MAIN {
                     true => p
-                        .extended(&ns, &built_from, &stamp, print, read_at)
+                        .extended(&ns, &built_from, &stamp, print, read_at, true)
                         .map(|(next, steps)| (Arc::new(next), "incremental", steps)),
                     false => p
                         .branch_unchanged(&ns, &on, &built_from, &stamp)
@@ -12908,7 +13018,7 @@ impl Store {
                     let print_differs =
                         made == "incremental" && next.ledger_print != fresh.ledger_print;
                     if let Some(what) = next
-                        .same_as(&fresh)
+                        .same_as_after(&fresh, prev_removals)
                         .or_else(|| print_differs.then(|| "ledger print".to_string()))
                     {
                         metrics::VIS_ORACLE_DIVERGENCE.inc();
