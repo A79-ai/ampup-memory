@@ -45,7 +45,7 @@
 //! `otel:<service>:<conversation>` (`otel:<service>:spans` for a listing). A model doesn't read traces (`agent_trace`
 //! uses none).
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Read as _;
 
 use anyhow::{Context, Result, bail};
@@ -1401,7 +1401,8 @@ static TRACES: std::sync::LazyLock<crate::kept_answers::Kept<Value>> =
     });
 
 /// `/browse {op: "otel_traces", days?, service?}`: the traces `who` may read that started in the last `days` (1 to
-/// 30, 1 by default), newest first, each with its service, root span, start, duration, span count and errors. A
+/// 30, 1 by default), newest first, each with its service, root span, start, duration, span count, errors and its
+/// model calls' tokens and reported cost. A
 /// span is read where its episode is ([`memstore_core::otel_spans`]); a trace no span of which they may read is
 /// left out as if never sent.
 ///
@@ -1476,6 +1477,17 @@ async fn list_traces(
     let since = crate::now_micros() - days as i64 * 86_400_000_000;
     let heads = store.otel_span_heads(scope, since).await?;
     crate::phases::mark("otel span heads read");
+    // Each model call's tokens and reported cost, as stored for it at ingest ([`Span::call`], counted as the trace's
+    // page counts them), by `trace:span`: the heads carry no attributes.
+    let usage: HashMap<String, (i64, i64, f64)> = store
+        .otel_calls(scope)
+        .await?
+        .into_iter()
+        .filter(|c| {
+            c.kind == "model" && c.started_at >= since && vis.can_see_episode(&c.episode, who)
+        })
+        .map(|c| (c.call_id, (c.input_tokens, c.output_tokens, c.cost)))
+        .collect();
     let mut by_trace: BTreeMap<String, Vec<crate::otel_spans::SpanRow>> = BTreeMap::new();
     for s in heads {
         if service.is_none_or(|v| s.service == v) && vis.can_see_episode(&s.episode, who) {
@@ -1501,7 +1513,11 @@ async fn list_traces(
                 spans.iter().filter(|s| is(&s.name)).map(|s| s.span_id.as_str()).collect::<HashSet<_>>().len()
             };
             let (calls, tools) = (named(is_call_name), named(|n| n.starts_with("execute_tool")));
-            // Counted by the names OpenTelemetry's GenAI conventions give the spans (the list reads no attributes).
+            let (mut input, mut output, mut cost) = (0, 0, 0.0);
+            for (i, o, c) in unique.iter().filter_map(|id| usage.get(&format!("{trace}:{id}"))) {
+                (input, output, cost) = (input + i, output + o, cost + c);
+            }
+            // Counted by the names OpenTelemetry's GenAI conventions give the spans (the heads carry no attributes).
             // A trace none of whose spans is named so (an OpenInference agent's) says no count rather than a wrong
             // 0: its calls are known only from attributes, which the trace's own page reads.
             let known = calls + tools > 0;
@@ -1515,6 +1531,10 @@ async fn list_traces(
                 "errors": spans.iter().filter(|s| s.status_code == 2).map(|s| s.span_id.as_str()).collect::<HashSet<_>>().len(),
                 "calls": known.then_some(calls),
                 "tools": known.then_some(tools),
+                // None where no call said its usage (a trace with no words to keep has no call rows).
+                "input_tokens": (input + output > 0).then_some(input),
+                "output_tokens": (input + output > 0).then_some(output),
+                "cost": (cost > 0.0).then(|| (cost * 1e6).round() / 1e6),
             })
         })
         .collect();

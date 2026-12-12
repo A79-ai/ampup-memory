@@ -421,9 +421,9 @@ function ms(n: number): string {
 }
 
 /** An OpenTelemetry trace in the list (`otel_traces`), under the same columns as a session: its root span's name,
- * its service and how long it took under it, its model calls as its turns and its tool runs as its tools. Tokens,
- * cost and advice the list doesn't read: those read "—" (the trace's page has them), and its outcome is its failed
- * spans, where any did. */
+ * its service and how long it took under it, its model calls as its turns and its tool runs as its tools, and what
+ * its calls used and cost. Advice the list doesn't read: it reads "—", and its outcome is its failed spans, where any
+ * did. */
 export function OtelItem({
   t,
   who,
@@ -486,9 +486,16 @@ export function OtelItem({
           <span className="lv-c lv-c-t lv-c-num trs-mono" title="Its tool runs">
             {t.tools == null ? dash : t.tools.toLocaleString()}
           </span>
-          <span className="lv-c lv-c-t lv-c-num trs-mono">{dash}</span>
-          <span className="lv-c lv-c-num trs-mono">
-            <span className="lv-t ap-muted">—</span>
+          <span className="lv-c lv-c-t lv-c-num trs-mono">
+            {t.input_tokens == null
+              ? dash
+              : count(t.input_tokens + (t.output_tokens ?? 0))}
+          </span>
+          <span
+            className="lv-c lv-c-num trs-mono"
+            title="As the spans reported it"
+          >
+            {t.cost ? money(t.cost) : <span className="lv-t ap-muted">—</span>}
           </span>
           <span className="lv-c lv-c-end">{dash}</span>
         </span>
