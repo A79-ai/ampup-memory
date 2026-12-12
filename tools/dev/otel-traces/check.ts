@@ -5,6 +5,7 @@
 // assertions reads a local receiver and a deployment alike.
 import {
   isCall,
+  isTool,
   otelSteps,
   spansOf,
   summary,
@@ -80,6 +81,12 @@ export async function check(
     const s = summary(t.trace_id, spans, steps);
     if (!/[\p{L}\p{N}]/u.test(s.title) || /^["{[]/.test(s.title))
       fail(t, `its title reads ${JSON.stringify(s.title)}`);
+    // Where the tools ran in spans of their own, those spans say each call: no reply says one again (a reply's
+    // "text + tool call", re-sent in the next call's input, once read as a second reply).
+    if (spans.some(isTool))
+      for (const x of steps.filter((x) => x.kind === "assistant"))
+        if (x.text.split("\n").some((l) => l.startsWith("calls ")))
+          fail(t, `a reply of span ${x.span} repeats a tool call`);
     // Each call that answered shows its reply, right after what it was sent.
     for (const c of calls.filter((c) => c.status !== 2)) {
       const mine = steps.filter((x) => x.span === c.id).map((x) => x.kind);
