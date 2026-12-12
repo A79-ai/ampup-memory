@@ -1451,6 +1451,13 @@ pub async fn traces(
     Ok((*answer).clone())
 }
 
+/// Whether a span's name is a model call's, as OpenTelemetry's GenAI conventions name one (`{operation} {model}`).
+fn is_call_name(name: &str) -> bool {
+    ["chat ", "text_completion ", "generate_content "]
+        .iter()
+        .any(|p| name.starts_with(p))
+}
+
 /// [`traces`] worked out at state `vis`.
 async fn list_traces(
     store: &crate::Store,
@@ -1484,6 +1491,14 @@ async fn list_traces(
                 .max()
                 .unwrap_or_default();
             let unique: HashSet<&str> = spans.iter().map(|s| s.span_id.as_str()).collect();
+            let named = |is: fn(&str) -> bool| {
+                spans.iter().filter(|s| is(&s.name)).map(|s| s.span_id.as_str()).collect::<HashSet<_>>().len()
+            };
+            let (calls, tools) = (named(is_call_name), named(|n| n.starts_with("execute_tool")));
+            // Counted by the names OpenTelemetry's GenAI conventions give the spans (the list reads no attributes).
+            // A trace none of whose spans is named so (an OpenInference agent's) says no count rather than a wrong
+            // 0: its calls are known only from attributes, which the trace's own page reads.
+            let known = calls + tools > 0;
             json!({
                 "trace_id": trace,
                 "service": root.service,
@@ -1492,6 +1507,8 @@ async fn list_traces(
                 "duration_ms": end.saturating_sub(start.saturating_mul(1000)).max(0) as f64 / 1e6,
                 "spans": unique.len(),
                 "errors": spans.iter().filter(|s| s.status_code == 2).map(|s| s.span_id.as_str()).collect::<HashSet<_>>().len(),
+                "calls": known.then_some(calls),
+                "tools": known.then_some(tools),
             })
         })
         .collect();

@@ -1,0 +1,120 @@
+#!/usr/bin/env bash
+# Checks memstore's model-call traces end to end, the way a reader sees them, before a change to them merges:
+#
+#   tools/dev/otel-traces/check.sh
+#
+# Starts a receiver (`serve --local`, no model), a stub model (stub.py) and a traced server whose model calls go to
+# the stub and whose spans go to the receiver. Drives what makes model calls (a note's extraction, a session's end,
+# its judges and decisions, background loops sped up), waits for the rounds to go quiet and the exporter to flush,
+# then reads every trace back through `/browse` and lays it out with Studio's own code (check.ts):
+#   - each trace has exactly one root span, and no span names a parent that never came;
+#   - no model call is a root (one made in no unit of work);
+#   - every call carries what it was sent and, when it answered, what it answered;
+#   - its title (Studio's) reads as words, not a JSON body's `{`;
+#   - each call's reply sits next to its prompt;
+#   - the list's model-call count matches the trace's.
+#
+# Against a deployment's receiver: tools/dev/otel-traces/check.sh --read <receiver URL> [service], with the
+# reader's headers in MEMSTORE_HEADERS (`authorization=Bearer …,x-memstore-readers=…`).
+#
+# With real models and a real receiver: tools/dev/otel-traces/check.sh --real. No stub and no receiver of its own:
+# the model keys (OPENROUTER_API_KEY, ...) and the exporter (OTEL_EXPORTER_OTLP_TRACES_ENDPOINT, _HEADERS,
+# OTEL_SERVICE_NAME) come from the environment. It drives the same calls, stops the server once its calls are over
+# (stopping sends every open round's span), and leaves the checking to --read, or to the Traces page, for that
+# service.
+set -euo pipefail
+here="$(cd "$(dirname "$0")" && pwd)"
+root="$(cd "$here/../../.." && pwd)"
+work="$(mktemp -d)"
+mode="${1:-}"
+if [ "$mode" != "--real" ]; then
+  esbuild="$root/clients/studio/node_modules/.bin/esbuild"
+  [ -x "$esbuild" ] || (cd "$root/clients/studio" && npm ci --silent)
+  "$esbuild" "$here/cli.ts" --bundle --platform=node --format=esm --target=node20 --log-level=error \
+    --outfile="$work/cli.mjs"
+fi
+
+if [ "$mode" = "--read" ]; then
+  exec node "$work/cli.mjs" "$2" "${3:-}"
+fi
+
+pids=()
+cleanup() { for p in "${pids[@]}"; do kill "$p" 2>/dev/null || true; done; }
+trap cleanup EXIT
+up() {
+  for _ in $(seq 1 90); do curl -sf "http://127.0.0.1:$1/health" >/dev/null && return 0; sleep 2; done
+  echo "port $1 never came up; the end of its log:"; tail -30 "$2"; exit 1
+}
+
+(cd "$root" && cargo build -q --features dylib)
+bin="${CARGO_TARGET_DIR:-$root/target}/debug/ampup-memory"
+# A dylib build's binary loads the dependencies' library and Rust's std at run time: cargo finds them for `cargo run`,
+# but run directly on Linux it can't, and exits before it serves.
+export LD_LIBRARY_PATH="$(dirname "$bin")/deps:$(rustc --print sysroot)/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+P=${OTEL_CHECK_PORT:-18610}; R=$P S=$((P + 10)) T=$((P + 20))
+for p in $R $S $T; do
+  ! curl -s -m2 -o /dev/null "http://127.0.0.1:$p/" || { echo "port $p is taken; set OTEL_CHECK_PORT to another base"; exit 1; }
+done
+
+fast=(AMPUP_MEMORY_ADVICE_SECS=20 AMPUP_MEMORY_CONTEXT_REVIEW_SECS=20 AMPUP_MEMORY_AUTO_REVIEW_EVERY=20
+  AMPUP_MEMORY_COMPILE_SECS=20 AMPUP_MEMORY_AGGREGATE_SECS=20)
+if [ "$mode" = "--real" ]; then
+  : "${OTEL_EXPORTER_OTLP_TRACES_ENDPOINT:?--real exports where the environment says}"
+  env "${fast[@]}" "$bin" serve --local "$work/traced" $T >"$work/traced.log" 2>&1 &
+  pids+=($!)
+  up $T "$work/traced.log"
+else
+env -u OTEL_EXPORTER_OTLP_TRACES_ENDPOINT AMPUP_MEMORY_LLM=off "$bin" serve --local "$work/receiver" $R \
+  >"$work/receiver.log" 2>&1 &
+pids+=($!)
+python3 -I "$here/stub.py" $S >"$work/stub.log" 2>&1 &
+pids+=($!)
+env -u OPENROUTER_API_KEY -u OPENAI_API_KEY -u AMPUP_MEMORY_LLM \
+  AMPUP_MEMORY_LLM_URL=http://127.0.0.1:$S/v1 AMPUP_MEMORY_LLM_MODEL=stub-model AMPUP_MEMORY_LLM_KEY=stub \
+  AMPUP_MEMORY_EXTRACT=openai AMPUP_MEMORY_EXTRACT_URL=http://127.0.0.1:$S/v1 AMPUP_MEMORY_EXTRACT_MODEL=stub-model \
+  AMPUP_MEMORY_EXTRACT_KEY=stub AMPUP_MEMORY_DECIDE=openai AMPUP_MEMORY_DECIDE_URL=http://127.0.0.1:$S/decisions AMPUP_MEMORY_DECIDE_KEY=stub \
+  "${fast[@]}" \
+  OTEL_EXPORTER_OTLP_TRACES_ENDPOINT=http://127.0.0.1:$R/v1/traces \
+  OTEL_EXPORTER_OTLP_TRACES_HEADERS="x-memstore-readers=group%3Alocal" OTEL_SERVICE_NAME=memstore-check \
+  "$bin" serve --local "$work/traced" $T >"$work/traced.log" 2>&1 &
+pids+=($!)
+up $R "$work/receiver.log"; up $T "$work/traced.log"
+fi
+
+B=http://127.0.0.1:$T
+run=$RANDOM$RANDOM # Text new to this run: extraction answers text it has read before from its cache, calling nothing.
+for i in 1 2 3; do
+  curl -sf "$B/remember" -o /dev/null -d "{\"source\":\"note:check-$run-$i\",\"body\":\"Note $i of run $run: Sam is on call for the payments API this week; Kim backs up and owns release $i. Rollbacks go through the on-call channel.\"}"
+  sid=$(curl -sf "$B/sessions" -d "{\"context\":\"deploy payments $i ($run)\",\"harness\":\"check\"}" | python3 -c 'import sys,json;print(json.load(sys.stdin)["session_id"])')
+  echo "advice: $(curl -s -w ' %{http_code}' "$B/advice" -d "{\"question\":\"how do I deploy the payments API? ($run)\",\"session_id\":\"$sid\"}" | tail -c 200)"
+  curl -sf "$B/sessions/end" -o /dev/null -d "{\"session_id\":\"$sid\",\"transcript\":\"User: deploy payments $i (run $run)\\nAssistant: deployed from CI; it went fine. User: always deploy from CI, never a laptop.\",\"outcome\":\"deployed\",\"reward\":1}"
+done
+
+if [ "$mode" = "--real" ]; then
+  # Until the server has logged nothing for 90 s (its calls and their rounds are over), at most 10 min; then stop
+  # it, which sends every open round's span before it exits.
+  size=-1 still=0
+  for _ in $(seq 1 60); do
+    n=$(wc -c <"$work/traced.log"); if [ "$n" = "$size" ]; then still=$((still + 10)); else still=0; size=$n; fi
+    [ "$still" -ge 90 ] && break
+    sleep 10
+  done
+  grep -E "^traces:|extracted|model call" "$work/traced.log" | grep -v "exporting a span" | tail -20 || true
+  kill -TERM "${pids[0]}"; wait "${pids[0]}" || true
+  pids=()
+  echo "done: check service ${OTEL_SERVICE_NAME:-memstore} with --read, or on the Traces page"
+  exit 0
+fi
+
+# Until the stub has answered both kinds of call and no span has come for 90 s (a round ends 60 s after its last
+# call; the exporter sends every 5 s): at most 10 min.
+count() { curl -s "http://127.0.0.1:$R/browse" -d '{"op":"otel_traces","days":1}' | python3 -c 'import sys,json;v=json.load(sys.stdin);print(sum(t["spans"] for t in v.get("traces",[])))'; }
+last=-1 still=0
+for _ in $(seq 1 60); do
+  n=$(count); if [ "$n" = "$last" ]; then still=$((still + 10)); else still=0; last=$n; fi
+  if [ "$still" -ge 90 ] && grep -q /chat/ "$work/stub.log" && grep -q /decisions "$work/stub.log"; then break; fi
+  sleep 10
+done
+grep "traces:" "$work/traced.log" | grep -v "exporting a span" || true
+echo "model calls the stub answered: $(grep -c /chat/ "$work/stub.log") chat, $(grep -c /decisions "$work/stub.log") decisions; spans received: $last"
+OTEL_CHECK_NEED=1 MEMSTORE_HEADERS="" node "$work/cli.mjs" "http://127.0.0.1:$R" memstore-check
