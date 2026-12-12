@@ -168,7 +168,7 @@ pub(super) async fn run_every(st: Arc<State>, ex: Extractor) {
                                 || r.stopped.is_some()
                             {
                                 eprintln!(
-                                    "lens {} of team:{org_name}/{team}: {} read, {} facts, {} failed, {} read by an earlier lens, notes {} routed here, {} away, {} unanswered{}, in {:.1} s",
+                                    "lens {} of team:{org_name}/{team}: {} read, {} facts, {} failed, {} read by an earlier lens, notes {} routed here, {} away, {} unanswered{}, context: {}, in {:.1} s",
                                     ready.key,
                                     r.read,
                                     r.facts,
@@ -181,6 +181,7 @@ pub(super) async fn run_every(st: Arc<State>, ex: Extractor) {
                                         .as_deref()
                                         .map(|s| format!(", stopped: {s}"))
                                         .unwrap_or_default(),
+                                    r.context,
                                     t0.elapsed().as_secs_f64()
                                 );
                             }

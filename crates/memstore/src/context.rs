@@ -33,24 +33,40 @@ pub fn render(org: Option<&str>, team: Option<&str>) -> String {
     out
 }
 
-/// The preamble for `scope` as the directory holds it now: empty in a person's own scope, one the directory
-/// doesn't hold, or where it can't be read (context helps a model read, it never stops the work).
-pub async fn of(store: &Store, scope: &Scope) -> String {
+/// Which parts a preamble [`render`] holds and their sizes, for a run's log line (`org 1491 B + team 2058 B`, or
+/// `none`): never their text.
+pub fn describe(org: Option<&str>, team: Option<&str>) -> String {
+    let parts: Vec<String> = [("org", org), ("team", team)]
+        .into_iter()
+        .filter_map(|(label, text)| text.map(|t| format!("{label} {} B", t.trim().len())))
+        .collect();
+    if parts.is_empty() {
+        "none".into()
+    } else {
+        parts.join(" + ")
+    }
+}
+
+/// The preamble for `scope` as the directory holds it now, and what it holds ([`describe`]): empty in a person's own
+/// scope, one the directory doesn't hold, or where it can't be read (context helps a model read, it never stops the
+/// work).
+pub async fn of(store: &Store, scope: &Scope) -> (String, String) {
     match store.directory().await {
         Ok(d) => {
             let (org, team) = d.dir.context(scope);
-            render(org, team)
+            (render(org, team), describe(org, team))
         }
         Err(e) => {
             eprintln!("context {scope}: directory unread, distilling without it: {e:#}");
-            String::new()
+            (String::new(), describe(None, None))
         }
     }
 }
 
 /// `ex`, carrying `scope`'s context for the prompts that distill its memory.
 pub async fn onto(store: &Store, scope: &Scope, ex: &Extractor) -> Extractor {
-    ex.with_context(of(store, scope).await)
+    let (text, said) = of(store, scope).await;
+    ex.with_context(text, said)
 }
 
 /// The most changes of one context [`history`] lists, newest first.
