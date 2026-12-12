@@ -2055,7 +2055,10 @@ pub(super) async fn run(
 ) -> Result<Run> {
     let ex = &crate::context::onto(store, scope, ex).await;
     let base = store.schema(scope, branch).await?;
-    let mut done = Run::default();
+    let mut done = Run {
+        context: ex.context_said().to_string(),
+        ..Run::default()
+    };
     let (mut engine, none): (Option<HashSet<FactId>>, HashSet<FactId>) = (None, HashSet::new());
     for g in contracts {
         // The contract reads its episodes a batch at a time until the run's limit, or until none is left that this run

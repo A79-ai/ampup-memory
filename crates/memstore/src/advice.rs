@@ -1496,6 +1496,9 @@ pub struct Learned {
     pub unbacked: usize,
     /// Situations whose runs, from enough people, may hold a note, whatever rewarded them.
     pub eligible: usize,
+    /// The org and team context its prompts carried ([`Extractor::context_said`]): which parts and their sizes.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub context: String,
     /// Team notes that outcomes or people don't back yet, so they aren't ratified ([`Map::needs_backing`]); served
     /// all the same.
     pub needs_backing: usize,
@@ -6289,6 +6292,21 @@ async fn learn_space(
 ) -> Result<Learned> {
     // The scope's org and team context, first in each prompt that learns its advice ([`crate::context`]).
     let cx = &crate::context::onto(store, scope, cx).await;
+    let mut learned = learn_space_with(store, scope, cx, acl, min_wrong, space, pass).await?;
+    learned.context = cx.context_said().to_string();
+    Ok(learned)
+}
+
+/// [`learn_space`] with `cx` carrying the scope's context.
+async fn learn_space_with(
+    store: &Store,
+    scope: &Scope,
+    cx: &Extractor,
+    acl: &[String],
+    min_wrong: usize,
+    space: &Space,
+    pass: &Pass,
+) -> Result<Learned> {
     if owner_gone(store, scope, space).await? {
         return Ok(Learned::default());
     }
@@ -6932,7 +6950,7 @@ async fn learn_space(
     let reflector = reflects()
         .then(|| Extractor::route_from_env().ok().flatten())
         .flatten()
-        .map(|r| r.with_context(cx.context().to_string()));
+        .map(|r| r.with_context(cx.context().to_string(), cx.context_said().to_string()));
     let reflector = reflector.as_ref();
     let mut calls = vec![];
     let judged = &tally;

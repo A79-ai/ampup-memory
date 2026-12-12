@@ -495,6 +495,8 @@ pub struct LensRun {
     pub engine_read: usize,
     pub read_by_earlier_lens: usize,
     pub failed: usize,
+    /// The org and team context its prompts carried ([`Extractor::context_said`]), for its log line.
+    pub context: String,
     /// The relevance judgement ([`Judge`]): its version, episodes it found relevant (read) and those it skipped
     /// (recorded under [`Judge::skip_key`]), those it gave no answer for (left undecided), and what it cost.
     pub judge: Option<String>,
@@ -892,6 +894,7 @@ async fn read_batches(
         tag: tag.clone(),
         judge: judge.map(|j| j.version().to_string()),
         router: router.map(|r| r.version().to_string()),
+        context: ex.context_said().to_string(),
         ..Default::default()
     };
     let mut decided: HashSet<String> = store.extracted(org, &ready.key).await?;

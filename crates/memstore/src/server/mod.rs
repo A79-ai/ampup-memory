@@ -1634,9 +1634,9 @@ pub async fn serve_with(
                                     quiet = false;
                                     // Facts found and every one refused: an error, not a quiet round.
                                     eprintln!(
-                                        "{}extracted {scope}: {} episodes, {} facts ({}), {} ended, {} in conflict, {} failed ({} with the API down)",
+                                        "{}extracted {scope}: {} episodes, {} facts ({}), {} ended, {} in conflict, {} failed ({} with the API down), context: {}",
                                         if r.facts == 0 && r.refused > 0 { "ERROR " } else { "" },
-                                        r.episodes, r.facts, r.dropped(), r.closed, r.conflicts, r.failed, r.unavailable
+                                        r.episodes, r.facts, r.dropped(), r.closed, r.conflicts, r.failed, r.unavailable, r.context
                                     );
                                 }
                                 // Labelled by an org the directory holds, else `-`, and refusals by why (a drop's

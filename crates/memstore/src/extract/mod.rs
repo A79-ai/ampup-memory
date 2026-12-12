@@ -483,6 +483,8 @@ pub struct Extractor {
     /// The scope's org and team context ([`crate::context`]), rendered: what each distilling prompt puts first
     /// ([`Extractor::in_context`]). Empty where none is set, and not part of [`Extractor::id`].
     context: Arc<str>,
+    /// Which parts that context holds and their sizes ([`crate::context::describe`]), for run log lines.
+    context_said: Arc<str>,
 }
 
 tokio::task_local! {
@@ -983,6 +985,7 @@ impl Extractor {
             batch,
             aip_model: None,
             context: Arc::from(""),
+            context_said: Arc::from("none"),
             backend,
             usage: Arc::default(),
             cli: cli_for,
@@ -1001,9 +1004,11 @@ impl Extractor {
 
     /// The same, carrying `context` (a rendered [`crate::context`] preamble) for the prompts that distill memory.
     /// Usage is shared with this one's, as a clone's is.
-    pub fn with_context(&self, context: String) -> Self {
+    /// `said` is what it holds ([`crate::context::describe`]).
+    pub fn with_context(&self, context: String, said: String) -> Self {
         Extractor {
             context: Arc::from(context),
+            context_said: Arc::from(said),
             ..self.clone()
         }
     }
@@ -1011,6 +1016,12 @@ impl Extractor {
     /// The rendered context it carries ([`Extractor::with_context`]), empty where none.
     pub fn context(&self) -> &str {
         &self.context
+    }
+
+    /// Which parts the context it carries holds and their sizes (`org 1491 B + team 2058 B`, or `none`), never
+    /// their text: what a run's log line says it read with.
+    pub fn context_said(&self) -> &str {
+        &self.context_said
     }
 
     /// `prompt` with the scope's context first, where it carries one ([`Extractor::with_context`]). Only for
@@ -3056,6 +3067,8 @@ pub struct Run {
     /// What the schema had no type or predicate for, among the facts dropped: names only, never a value
     /// ([`crate::schema_growth`]). Only a run that commits records them.
     pub misses: Vec<crate::schema_growth::Miss>,
+    /// The org and team context its prompts carried ([`Extractor::context_said`]), for its log line.
+    pub context: String,
 }
 
 impl Run {
@@ -3073,6 +3086,9 @@ impl Run {
         self.closed += o.closed;
         self.conflicts += o.conflicts;
         self.misses.extend(o.misses.iter().cloned());
+        if self.context.is_empty() {
+            self.context.clone_from(&o.context);
+        }
     }
 
     /// The facts dropped, for a log line: how many and why (`20 dropped: 18 over_budget, 2 no_quote`).
@@ -3733,7 +3749,10 @@ async fn run_with(
     // whether reconcile may record facts that disagree as in conflict ([`crate::conflicts`]): read once there is
     // something to read, so a scope with nothing waiting costs a scan, not the whole ledger, every pass.
     let mut reconciling: Option<(std::collections::HashSet<FactId>, bool)> = None;
-    let mut done = Run::default();
+    let mut done = Run {
+        context: ex.context_said().to_string(),
+        ..Run::default()
+    };
     let mut tried = std::collections::HashSet::new();
     // A run starts with a batch of 4 (fewer where fewer are read at once) and doubles it up to 50: a batch commits only
     // when the last of it is read and judged, so what lands at once (a first index's sessions) shows as read a few at a
