@@ -21,7 +21,7 @@ you pick, as long as the bootstrap code is published to a bucket in that region.
 | Engine and agent roles, with EKS Pod Identity associations | The engine role can use the bucket, the install's `ms<id>_memory_*` Glue databases (and unprefixed `memory_*`, an older install's), and the one Bedrock inference profile. The agent role can read the engine's ECR repository. Each role's trust is pinned to this cluster, the `memstore` namespace and its own service account. |
 | A Secrets Manager secret | The engine's operator admin key (`msk_…`). |
 | A Lambda function, with an EKS access entry, and three custom resources | Applies memstore in the cluster (below), and removes it when the stack is deleted. |
-| A CloudFront distribution with a VPC origin | HTTPS on its `*.cloudfront.net` certificate, with no caching. The VPC origin reaches the internal ALB inside the VPC, and the ALB's security group admits only CloudFront's VPC origin service group, so nothing but this CloudFront reaches it and the hop behind CloudFront never crosses the internet. |
+| A CloudFront distribution with a VPC origin | HTTPS on its `*.cloudfront.net` certificate, with no caching. The VPC origin reaches the internal ALB inside the VPC, and the ALB's security group admits only CloudFront's VPC origin service group, so nothing but this CloudFront reaches it and the hop behind CloudFront never crosses the internet. The VPC origin is named `ampup-memory-<id>-engine` (the stack id's first 8 hex digits): CloudFront names are one per account, so an org's stack in a second region would clash on its stack name. |
 
 What the function applies, in the `memstore` namespace:
 
