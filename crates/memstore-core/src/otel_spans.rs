@@ -289,6 +289,18 @@ impl Store {
         .with_context(|| format!("record the spans of {scope}"))?;
         self.forget_missing(&ns, OTEL_SPANS);
         self.invalidate(&ns, OTEL_SPANS);
+        *WRITES.lock().unwrap().entry(ns).or_default() += 1;
         Ok(())
     }
+}
+
+/// How many times this server wrote spans into each scope namespace ([`writes`]).
+static WRITES: std::sync::LazyLock<std::sync::Mutex<HashMap<String, u64>>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// How many times this server wrote spans into scope namespace `ns`: a list of traces kept from before the last
+/// write is not answered again, so a trace shows in the list as soon as it is stored.
+// ponytail: counted per server; with several serving replicas, a write on another one shows once its window ages.
+pub fn writes(ns: &str) -> u64 {
+    WRITES.lock().unwrap().get(ns).copied().unwrap_or(0)
 }

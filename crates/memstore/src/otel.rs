@@ -1434,7 +1434,13 @@ pub async fn traces(
     if service.is_some() {
         return list_traces(store, scope, who, &vis, days, service.as_deref()).await;
     }
-    let at = crate::kept_answers::At::of(mark, &vis).windowed();
+    let mut at = crate::kept_answers::At::of(mark, &vis).windowed();
+    // Pinned to this server's writes of spans: a list kept from before a trace was stored is worked out again at
+    // once, not answered for the window's freshness while the new trace is missing from it.
+    at.pinned = vec![format!(
+        "otel spans written {}",
+        memstore_core::otel_spans::writes(&scope.namespace())
+    )];
     let key = format!("{}\n{days}", crate::kept_answers::reader_key(who));
     let (store2, scope2, who2) = (store.clone(), scope.clone(), who.clone());
     let answer = TRACES

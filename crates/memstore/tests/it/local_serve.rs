@@ -780,3 +780,62 @@ async fn a_held_keys_writes_reach_no_one_before_the_person_approves_them() {
     let said = remember(held.clone(), "The kestrel retro is monthly.").await;
     assert!(said.contains("held for the person's approval"), "{said}");
 }
+
+/// One trace of one model call, its own trace id, from `service`.
+fn one_trace(trace_id: &str, service: &str) -> Value {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos() as u64;
+    let s = |k: &str, v: &str| json!({"key": k, "value": {"stringValue": v}});
+    json!({"resourceSpans": [{
+        "resource": {"attributes": [s("service.name", service)]},
+        "scopeSpans": [{"spans": [{
+            "traceId": trace_id, "spanId": "eee19b7ec3c1b174", "name": "chat mock",
+            "startTimeUnixNano": now.to_string(), "endTimeUnixNano": (now + 1_000_000).to_string(),
+            "attributes": [s("gen_ai.operation.name", "chat"), s("gen_ai.request.model", "mock"),
+                           s("gen_ai.conversation.id", trace_id)],
+        }]}],
+    }]})
+}
+
+#[tokio::test]
+async fn a_trace_shows_in_the_list_of_traces_as_soon_as_it_is_stored() {
+    let dir = tempfile::tempdir().unwrap();
+    let port = free_port();
+    let _server = serve_local(dir.path(), port, &[]).await;
+    let http = reqwest::Client::new();
+    let send = |trace: &str| {
+        http.post(format!("http://127.0.0.1:{port}/v1/traces"))
+            .header("x-memstore-readers", "group:local")
+            .json(&one_trace(trace, "list-check"))
+            .send()
+    };
+    let listed = || async {
+        let v: Value = http
+            .post(format!("http://127.0.0.1:{port}/browse"))
+            .json(&json!({"op": "otel_traces"}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        v["traces"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{v}"))
+            .iter()
+            .map(|t| t["trace_id"].as_str().unwrap().to_string())
+            .collect::<Vec<_>>()
+    };
+    let (first, second) = (
+        "aa000000000000000000000000000001",
+        "aa000000000000000000000000000002",
+    );
+    assert_eq!(send(first).await.unwrap().status().as_u16(), 200);
+    assert_eq!(listed().await, [first]);
+    // The list was kept for the reader: a trace stored after it shows on the very next read.
+    assert_eq!(send(second).await.unwrap().status().as_u16(), 200);
+    let now = listed().await;
+    assert!(now.contains(&second.to_string()), "{now:?}");
+}
