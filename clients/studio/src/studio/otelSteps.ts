@@ -76,6 +76,11 @@ export interface OtelListed {
    * so (an OpenInference agent's trace, counted on its own page), absent from older servers. */
   calls?: number | null;
   tools?: number | null;
+  /** What its model calls used and reported costing, as its page sums them; null where none said, absent from older
+   * servers. */
+  input_tokens?: number | null;
+  output_tokens?: number | null;
+  cost?: number | null;
 }
 
 /** `/browse {op: "otel_traces", days, service?}`: newest first, at most 200 of `total`. */

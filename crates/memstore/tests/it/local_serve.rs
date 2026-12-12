@@ -781,7 +781,7 @@ async fn a_held_keys_writes_reach_no_one_before_the_person_approves_them() {
     assert!(said.contains("held for the person's approval"), "{said}");
 }
 
-/// One trace of one model call, its own trace id, from `service`.
+/// One trace of one model call, its own trace id, from `service`, with its words and what it used.
 fn one_trace(trace_id: &str, service: &str) -> Value {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -794,7 +794,11 @@ fn one_trace(trace_id: &str, service: &str) -> Value {
             "traceId": trace_id, "spanId": "eee19b7ec3c1b174", "name": "chat mock",
             "startTimeUnixNano": now.to_string(), "endTimeUnixNano": (now + 1_000_000).to_string(),
             "attributes": [s("gen_ai.operation.name", "chat"), s("gen_ai.request.model", "mock"),
-                           s("gen_ai.conversation.id", trace_id)],
+                           s("gen_ai.conversation.id", trace_id),
+                           s("gen_ai.prompt", "Which runway is open?"), s("gen_ai.completion", "Runway two."),
+                           json!({"key": "gen_ai.usage.input_tokens", "value": {"intValue": "1200"}}),
+                           json!({"key": "gen_ai.usage.output_tokens", "value": {"intValue": "300"}}),
+                           json!({"key": "gen_ai.usage.cost", "value": {"doubleValue": 0.0125}})],
         }]}],
     }]})
 }
@@ -821,9 +825,16 @@ async fn a_trace_shows_in_the_list_of_traces_as_soon_as_it_is_stored() {
             .json()
             .await
             .unwrap();
-        v["traces"]
-            .as_array()
-            .unwrap_or_else(|| panic!("{v}"))
+        let traces = v["traces"].as_array().unwrap_or_else(|| panic!("{v}"));
+        // Each row says what its model calls used and cost, as the trace's own page does.
+        for t in traces {
+            assert_eq!(
+                (&t["input_tokens"], &t["output_tokens"], &t["cost"]),
+                (&json!(1200), &json!(300), &json!(0.0125)),
+                "{v}"
+            );
+        }
+        traces
             .iter()
             .map(|t| t["trace_id"].as_str().unwrap().to_string())
             .collect::<Vec<_>>()
