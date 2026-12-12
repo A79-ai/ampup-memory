@@ -41,10 +41,16 @@ fi
 pids=()
 cleanup() { for p in "${pids[@]}"; do kill "$p" 2>/dev/null || true; done; }
 trap cleanup EXIT
-up() { for _ in $(seq 1 90); do curl -sf "http://127.0.0.1:$1/health" >/dev/null && return 0; sleep 2; done; echo "port $1 never came up"; exit 1; }
+up() {
+  for _ in $(seq 1 90); do curl -sf "http://127.0.0.1:$1/health" >/dev/null && return 0; sleep 2; done
+  echo "port $1 never came up; the end of its log:"; tail -30 "$2"; exit 1
+}
 
 (cd "$root" && cargo build -q --features dylib)
 bin="${CARGO_TARGET_DIR:-$root/target}/debug/ampup-memory"
+# A dylib build's binary loads the dependencies' library and Rust's std at run time: cargo finds them for `cargo run`,
+# but run directly on Linux it can't, and exits before it serves.
+export LD_LIBRARY_PATH="$(dirname "$bin")/deps:$(rustc --print sysroot)/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 P=${OTEL_CHECK_PORT:-18610}; R=$P S=$((P + 10)) T=$((P + 20))
 for p in $R $S $T; do
   ! curl -s -m2 -o /dev/null "http://127.0.0.1:$p/" || { echo "port $p is taken; set OTEL_CHECK_PORT to another base"; exit 1; }
@@ -56,7 +62,7 @@ if [ "$mode" = "--real" ]; then
   : "${OTEL_EXPORTER_OTLP_TRACES_ENDPOINT:?--real exports where the environment says}"
   env "${fast[@]}" "$bin" serve --local "$work/traced" $T >"$work/traced.log" 2>&1 &
   pids+=($!)
-  up $T
+  up $T "$work/traced.log"
 else
 env -u OTEL_EXPORTER_OTLP_TRACES_ENDPOINT AMPUP_MEMORY_LLM=off "$bin" serve --local "$work/receiver" $R \
   >"$work/receiver.log" 2>&1 &
@@ -72,7 +78,7 @@ env -u OPENROUTER_API_KEY -u OPENAI_API_KEY -u AMPUP_MEMORY_LLM \
   OTEL_EXPORTER_OTLP_TRACES_HEADERS="x-memstore-readers=group%3Alocal" OTEL_SERVICE_NAME=memstore-check \
   "$bin" serve --local "$work/traced" $T >"$work/traced.log" 2>&1 &
 pids+=($!)
-up $R; up $T
+up $R "$work/receiver.log"; up $T "$work/traced.log"
 fi
 
 B=http://127.0.0.1:$T
