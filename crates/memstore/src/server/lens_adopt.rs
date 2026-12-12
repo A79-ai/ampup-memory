@@ -12,6 +12,11 @@
 //! new key's, failed tries with their count, by actor `lens:<team>/<id>@v<n>/adopted`. An episode with any row
 //! under the new key's already is left as it is. Run again, it copies nothing. No fact is copied: the facts the
 //! old key's reads wrote stay as they are, tagged for the team.
+//!
+//! Any of the org's servers answers it, as `purge_team` is answered: where a cell's writer lease is a worker's, the
+//! request reaches a server that serves and commits there. The lens loop runs only on the lease's holder, so a real
+//! run elsewhere is taken only while the team's lenses are paused (an empty lens list): no round of the loop can
+//! then read an episode whose decision is being copied. On the holder, the org's turn keeps the loop out instead.
 
 use super::*;
 use crate::Extraction;
@@ -67,9 +72,6 @@ pub(super) async fn handle(
     if !cell::mine(&scope) {
         return Err(Refused(format!("org {org} is another cell's")).into());
     }
-    if !dry_run && !state.writer.holds() {
-        return Err(Refused("this server doesn't hold the writer lease: ask again".into()).into());
-    }
     // The org's extraction and its lenses take this turn: no lens round reads the lens while its reads are copied.
     let Some(_turn) = crate::extract::try_turn(&scope) else {
         return Err(Refused(format!(
@@ -77,7 +79,14 @@ pub(super) async fn handle(
         ))
         .into());
     };
-    let store = state.writing_store();
+    // The holder's commits go through its fence, as its background writing does; any other server's through its
+    // store, as a request's writes do.
+    let writer = state.writer.holds();
+    let store = if writer {
+        state.writing_store()
+    } else {
+        state.store.read().unwrap().clone()
+    };
     let dir = Directory::fresh(&store).await?;
     let o = dir
         .orgs
@@ -99,6 +108,13 @@ pub(super) async fn handle(
         .into());
     }
     let paused = set.lenses.is_empty();
+    if !dry_run && !writer && !paused {
+        return Err(Refused(format!(
+            "team {org}/{team}'s lenses are running, and they run on the server holding the writer lease, not this \
+             one: pause them (an empty lens list), adopt, then set them back"
+        ))
+        .into());
+    }
     let Some(lens) = set.lenses.iter().find(|l| l.id == id).cloned().or_else(|| {
         paused.then(|| crate::people::directory::Lens {
             id: id.to_string(),
@@ -131,11 +147,12 @@ pub(super) async fn handle(
     let old = format!("{}{id}@v{version}", crate::LENS_ACTOR);
     let new = crate::extract::goals::lens::key(team, &lens, version);
 
-    // Every row under both keys, read as `Store::extracted` reads them: on main, committed.
-    let vis = store.visibility(&scope, crate::MAIN).await?;
-    let rows = store
-        .side_rows(&scope.namespace(), crate::EXTRACTIONS)
-        .await?;
+    // Every row under both keys, read as `Store::extracted` reads them: on main, committed. Read as the tables are
+    // now, not as this server last held them: the lens loop's decisions are the lease holder's, written elsewhere.
+    let ns = scope.namespace();
+    store.reload(&ns, crate::EXTRACTIONS).await?;
+    let vis = store.fresh_visibility(&scope, crate::MAIN).await?;
+    let rows = store.side_rows(&ns, crate::EXTRACTIONS).await?;
     let mut have: HashSet<String> = HashSet::new();
     let mut from: Vec<(String, String, i64)> = vec![];
     for b in rows.iter() {
