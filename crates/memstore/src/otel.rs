@@ -347,7 +347,11 @@ pub fn build(
         let part = &digest(&ids.join(","))[..16];
         placed.insert((service.clone(), conv.clone()), episodes.len());
         let (service, conv) = (name(&service), name(&conv));
-        for s in spans.iter().filter(|s| s.is_call() || s.is_tool()) {
+        let has_calls = spans.iter().any(Span::is_call);
+        for s in spans
+            .iter()
+            .filter(|s| s.is_counted(has_calls) || s.is_tool())
+        {
             built.calls.push((episodes.len(), s.call(&service, &conv)));
         }
         let start = spans.iter().map(|s| s.start).filter(|t| *t > 0).min();
@@ -654,6 +658,11 @@ impl Span {
             error: self.error.is_some(),
         }
     }
+    /// Counted as a model call among spans that have `has_calls`: a call, or, where no call is a span of its own, an
+    /// agent span that says its run's tokens (the Claude Agent SDK's, whose model calls happen inside it).
+    fn is_counted(&self, has_calls: bool) -> bool {
+        self.is_call() || (!has_calls && self.kind() == "AGENT" && self.tokens() > 0.0)
+    }
     fn is_tool(&self) -> bool {
         self.op() == "execute_tool" || self.name == "ai.toolCall" || self.kind() == "TOOL"
     }
@@ -708,7 +717,7 @@ fn render(service: &str, spans: &[Span]) -> Option<String> {
     let mut models: Vec<String> = Vec::new();
     let mut errors: Vec<String> = Vec::new();
     for s in spans {
-        if s.is_call() {
+        if s.is_counted(has_calls) {
             calls += 1;
             tokens += s.tokens();
             cost += s.number(&COST);
@@ -862,7 +871,7 @@ fn inputs(s: &Span) -> Vec<(String, String)> {
         "User",
     ));
     if out.is_empty()
-        && s.kind() == "LLM"
+        && matches!(s.kind().as_str(), "LLM" | "AGENT")
         && let Some(v) = s.attrs.get("input.value")
     {
         let p = parsed(v);
@@ -910,8 +919,13 @@ fn outputs(s: &Span) -> Vec<(String, String)> {
             out.push(("Assistant".into(), format!("calls {name} with {args}")));
         }
     }
+    // `output.value` repeats the messages said above; it is read only where they aren't (a tool call alone isn't).
     if out.is_empty()
-        && s.kind() == "LLM"
+        && matches!(s.kind().as_str(), "LLM" | "AGENT")
+        && !s
+            .attrs
+            .keys()
+            .any(|k| k.starts_with("llm.output_messages."))
         && let Some(t) = s.attr("output.value")
     {
         out.push(("Assistant".into(), t));
@@ -1004,8 +1018,21 @@ fn indexed(
         let e = by.entry(i).or_default();
         if field == role_k {
             e.0 = text(Some(v));
-        } else if field == content_k {
-            e.1 = text(Some(v));
+        } else if (field == content_k
+            // A content said as a list, one attribute an item (`….message.content.0`).
+            || field
+                .strip_prefix(content_k)
+                .and_then(|n| n.strip_prefix('.'))
+                .is_some_and(|n| n.parse::<usize>().is_ok()))
+            && let Some(t) = text(Some(v))
+        {
+            match &mut e.1 {
+                Some(c) => {
+                    c.push('\n');
+                    c.push_str(&t);
+                }
+                None => e.1 = Some(t),
+            }
         }
     }
     by.into_values()

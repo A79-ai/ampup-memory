@@ -416,6 +416,36 @@ holds many at once by a key, for a host that serves many conversations from one 
 `open(context)` starts the session before the first message (a call connecting), so the first turn waits only for
 its advice.
 
+## Tracing an agent
+
+One line traces every run of an agent built on the Claude Agent SDK or Agno, with no other change to it:
+
+```sh
+pip install "ampup-memory[tracing]"
+```
+
+```python
+import ampup_memory.tracing; ampup_memory.tracing.instrument(readers="group:eng")
+```
+
+Each run goes out over OTLP/HTTP as [OpenInference](https://github.com/Arize-ai/openinference) spans: the agent's run
+with its `session.id`, each model call (Agno) and each tool call, with their messages, arguments, results and tokens
+(the Claude Agent SDK's spans carry its run's model, tokens and cost, and its tool calls). Any OTLP backend takes
+them. An AmpUp Memory server takes them at `<server>/v1/traces` with an ingest key, and groups each session's traces
+into one conversation its readers can search; `readers` names them (a server refuses a batch that names none, unless
+its ingest key does).
+
+Where the spans go is the standard environment, or `endpoint` and `token`:
+
+```sh
+export OTEL_EXPORTER_OTLP_TRACES_ENDPOINT=https://memory.example.com/v1/traces
+export OTEL_EXPORTER_OTLP_TRACES_HEADERS="Authorization=Bearer msk_..."
+export OTEL_SERVICE_NAME=support-agent
+```
+
+Spans join the app's own tracer provider when it has set one up (or the `tracer_provider` you pass). Set
+`OPENINFERENCE_HIDE_INPUTS=true` and `OPENINFERENCE_HIDE_OUTPUTS=true` to keep message text out of them.
+
 ## Voice agents
 
 The same, for an agent people talk to: each call is a memory session. The user's turn, as transcribed, is what
