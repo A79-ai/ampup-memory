@@ -2861,14 +2861,19 @@ async fn listen(
                                         // (`one_state_per_request`).
                                         let (r, limit) = crate::limits::watching(crate::loads::by(
                                             "request",
-                                            crate::one_state_per_request(
-                                                crate::lagging_past_endings(
-                                                    false,
-                                                    Box::pin(ratelimit::holding(handle(
-                                                        state.clone(),
-                                                        req,
-                                                        internal,
-                                                    ))),
+                                            // Its model calls one trace ([`crate::genai_trace`]).
+                                            crate::genai_trace::within(
+                                                "request",
+                                                None,
+                                                crate::one_state_per_request(
+                                                    crate::lagging_past_endings(
+                                                        false,
+                                                        Box::pin(ratelimit::holding(handle(
+                                                            state.clone(),
+                                                            req,
+                                                            internal,
+                                                        ))),
+                                                    ),
                                                 ),
                                             ),
                                         ))

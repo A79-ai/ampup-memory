@@ -19,6 +19,8 @@ pub fn with<F: Future>(org: Option<&str>, fut: F) -> TaskLocalFuture<RefCell<Opt
 /// From here on in this task (one run by [`with`]), lines name `org`: a request's, once its scope is known.
 pub fn set(org: Option<&str>) {
     let _ = ORG.try_with(|o| *o.borrow_mut() = valid(org));
+    // A loop turning to another scope's work: its model calls' round ends ([`crate::genai_trace::next_round`]).
+    crate::genai_trace::next_round();
 }
 
 /// `tokio::spawn`, the new task working for the org this one works for: its model calls count against that org and
@@ -28,7 +30,10 @@ where
     F: Future + Send + 'static,
     F::Output: Send + 'static,
 {
-    tokio::spawn(with(current().as_deref(), crate::running::carry(fut)))
+    tokio::spawn(with(
+        current().as_deref(),
+        crate::running::carry(crate::genai_trace::carry(fut)),
+    ))
 }
 
 /// The org this task's lines name now.
