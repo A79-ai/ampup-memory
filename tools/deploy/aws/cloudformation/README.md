@@ -15,10 +15,10 @@ you pick, as long as the bootstrap code is published to a bucket in that region.
 | Resource | Why |
 |---|---|
 | A VPC, 2 public and 2 private subnets, an internet gateway | The nodes run in the public subnets. There's no NAT gateway, to keep the cost down: nodes reach out through their own public addresses, and their security group admits nothing from the internet. The ALB is internal, in the private subnets, which have no route out. |
-| An EKS Auto Mode cluster, with its cluster and node roles | AWS runs the nodes, the load balancer controller and the EBS driver. Authentication is `API` (access entries only), and nobody is an admin just because they created the stack. |
+| An EKS Auto Mode cluster, with its cluster and node roles | AWS runs the nodes, the load balancer controller and the EBS driver. Authentication is `API` (access entries only), and nobody is an admin just because they created the stack. Whoever launched it can read the `memstore` namespace (below). |
 | An S3 bucket: public access blocked, TLS only, versioned, encrypted | The memory (Iceberg tables, episode bodies, the search index). **Kept when the stack is deleted.** |
-| Glue databases `memory_*` (made by the engine) | The Iceberg catalog. One install per account and region: the names have no per-stack prefix. |
-| Engine and agent roles, with EKS Pod Identity associations | The engine role can use the bucket, the `memory_*` Glue databases, and the one Bedrock inference profile. The agent role can read the engine's ECR repository. Each role's trust is pinned to this cluster, the `memstore` namespace and its own service account. |
+| Glue databases `ms<id>_memory_*` (made by the engine) | The Iceberg catalog. `<id>` is the first 8 hex digits of the stack's id, so installs in one account and region (one per org, or a reinstall after a delete) each keep their own. Installs made before the prefix keep their unprefixed `memory_*` databases through updates. |
+| Engine and agent roles, with EKS Pod Identity associations | The engine role can use the bucket, the install's `ms<id>_memory_*` Glue databases (and unprefixed `memory_*`, an older install's), and the one Bedrock inference profile. The agent role can read the engine's ECR repository. Each role's trust is pinned to this cluster, the `memstore` namespace and its own service account. |
 | A Secrets Manager secret | The engine's operator admin key (`msk_…`). |
 | A Lambda function, with an EKS access entry, and three custom resources | Applies memstore in the cluster (below), and removes it when the stack is deleted. |
 | A CloudFront distribution with a VPC origin | HTTPS on its `*.cloudfront.net` certificate, with no caching. The VPC origin reaches the internal ALB inside the VPC, and the ALB's security group admits only CloudFront's VPC origin service group, so nothing but this CloudFront reaches it and the hop behind CloudFront never crosses the internet. |
@@ -89,9 +89,14 @@ https://console.aws.amazon.com/cloudformation/home?region=us-east-1#/stacks/quic
 - To administer the engine, read the admin key and sign in with it:
   `aws secretsmanager get-secret-value --secret-id <AdminKeySecret output>`, then
   `ampup-memory auth login --server <Url> --api-key …`.
-- kubectl: give your own role an access entry
-  (`aws eks create-access-entry` and `associate-access-policy` with `AmazonEKSClusterAdminPolicy`), then
-  `aws eks update-kubeconfig --name <stack name>`.
+- kubectl: whoever launched the stack can read the `memstore` namespace (`AmazonEKSViewPolicy`): the function
+  finds them in CloudTrail's CreateStack event and gives their role or user an access entry. The `KubectlAccess`
+  output says who, or why not. Then `aws eks update-kubeconfig --name <stack
+  name>` and `kubectl -n memstore get pods`, `kubectl -n memstore logs deploy/memstore`. To change things, give a
+  role `AmazonEKSClusterAdminPolicy` (`aws eks create-access-entry` and `associate-access-policy`).
+- If the engine doesn't come up, `KubeEngine`'s failure reason says why: the pod's state, the engine's last error
+  and the namespace's warnings. It fails as soon as the engine has crashed 3 times, instead of waiting out 15
+  minutes. The function's log has the whole picture.
 - Without kubectl, the function reports what runs. It only reads, and returns no secret:
   `aws lambda invoke --function-name <function> --payload '{"Diagnose":{"ClusterName":"<stack>","Region":"<region>"}}' out.json`.
   It returns the pods, their last log lines, the namespace's events, the nodes, and the Ingress, engine, agent and
@@ -104,9 +109,11 @@ https://console.aws.amazon.com/cloudformation/home?region=us-east-1#/stacks/quic
   install that has no credential yet.
 - Deleting the stack removes the Ingress first and waits for the ALB to go. Then it removes the namespace, the
   cluster and the network. The bucket and the Glue databases stay. To remove the memory too, delete them yourself.
-  Installing again in the same account and region needs the `memory_*` Glue databases removed first
-  (`aws glue delete-database --name <name>`): they still name the old bucket's tables, which the new engine can't
-  read.
+  Installing again in the same account and region makes new Glue databases under the new stack's id, so the old
+  ones don't get in its way. They still name the old bucket's tables: delete them with the bucket
+  (`aws glue delete-database --name <name>`).
+- A CLI or tool that reads the store directly (`AMPUP_MEMORY_PLATFORM=aws`) needs the engine's
+  `AMPUP_MEMORY_GLUE_DATABASE_PREFIX` too: `ms<id>_`, as the Glue database names show.
 
 ## Not done yet
 

@@ -10,7 +10,10 @@ One Lambda, three resource types:
   waits for the ALB to go, then the namespace, so the VPC deletes cleanly. The memory bucket is never touched.
 - Custom::KubeEngine applies the engine (now that its public URL is known), the deployment agent and the admission
   policy that limits the agent, waits for the engine to be ready, then creates the org through the engine's /admin,
-  binds it to its Auth0 Organization and makes the admin its first admin.
+  binds it to its Auth0 Organization and makes the admin its first admin. It also gives whoever launched the stack
+  (CloudTrail's CreateStack event says who) read access to the cluster, so `kubectl -n memstore get pods` and
+  `logs` work for them. If the engine doesn't come up, the failure reason says why: its pod's state, its last error
+  line and the namespace's warnings (the whole picture goes to the log).
 
 It talks to the Kubernetes API as its own role (an EKS access entry) with a presigned STS token, and to the engine
 over its public URL with the admin key it generated: the API server's service proxy would drop the Authorization
@@ -158,10 +161,10 @@ class Kube:
             self.token_at = time.time()
         return self.token
 
-    def text(self, path):
+    def text(self, path, timeout=30):
         req = urllib.request.Request(self.endpoint + path, headers={"authorization": f"Bearer {self._token()}"})
         try:
-            with urllib.request.urlopen(req, context=self.tls, timeout=30) as r:
+            with urllib.request.urlopen(req, context=self.tls, timeout=timeout) as r:
                 return r.read().decode(errors="replace")
         except urllib.error.HTTPError as e:
             return f"{e.code}: {e.read()[:300]!r}"
@@ -406,7 +409,7 @@ def delete_base(kube, deadline):
 # --- KubeEngine ------------------------------------------------------------------------------------------------------
 
 
-def engine_env(props):
+def engine_env(props, glue_prefix):
     url = props["PublicUrl"].rstrip("/")
     env = {
         "AMPUP_MEMORY_PLATFORM": "aws",
@@ -424,6 +427,10 @@ def engine_env(props):
         "AMPUP_MEMORY_TELEMETRY_MIRROR": "/var/lib/memstore/telemetry.jsonl",
         "HOME": "/tmp",
     }
+    if glue_prefix:
+        # Glue's databases are the account's and region's: this install's own names, so it never reads a catalog an
+        # earlier install left (which names that install's bucket, and the engine can't read it).
+        env["AMPUP_MEMORY_GLUE_DATABASE_PREFIX"] = glue_prefix
     if props.get("Auth0Issuer"):
         env["AMPUP_MEMORY_AUTH0_ISSUER"] = props["Auth0Issuer"]
         for prop, var in (("Auth0ClientIds", "AMPUP_MEMORY_AUTH0_CLIENT_IDS"),
@@ -437,7 +444,7 @@ def engine_env(props):
     return rows
 
 
-def engine_deployment(props, image):
+def engine_deployment(props, image, glue_prefix):
     return obj("apps/v1", "Deployment", "memstore", spec={
         "replicas": 1,
         "revisionHistoryLimit": 3,
@@ -457,7 +464,7 @@ def engine_deployment(props, image):
                 "image": image,
                 "args": ["serve", "org", "8080"],
                 "ports": [{"name": "http", "containerPort": 8080}],
-                "env": engine_env(props),
+                "env": engine_env(props, glue_prefix),
                 "readinessProbe": {"httpGet": {"path": "/ready", "port": "http"}, "periodSeconds": 5,
                                    "timeoutSeconds": 5, "failureThreshold": 6},
                 "livenessProbe": {"httpGet": {"path": "/health", "port": "http"}, "initialDelaySeconds": 60,
@@ -659,24 +666,21 @@ def kube_engine(request, props, deadline):
     # The engine's image is the stack's only at install: after that it is the agent's (the control plane's desired
     # state), so an update keeps whatever image runs now.
     live = kube.get("Deployment", "memstore")
-    image = props["EngineImage"]
+    image, glue_prefix = props["EngineImage"], props.get("GlueDatabasePrefix", "")
     if live:
-        image = next((c["image"] for c in live["spec"]["template"]["spec"]["containers"] if c["name"] == "memstore"),
-                     image)
-    kube.apply(engine_deployment(props, image))
+        engine = next((c for c in live["spec"]["template"]["spec"]["containers"] if c["name"] == "memstore"), {})
+        image = engine.get("image", image)
+        # The catalog's names are fixed at install: an install made before prefixes keeps its unprefixed databases.
+        glue_prefix = next((v.get("value", "") for v in engine.get("env", [])
+                            if v["name"] == "AMPUP_MEMORY_GLUE_DATABASE_PREFIX"), "")
+    kube.apply(engine_deployment(props, image, glue_prefix))
     for o in agent_objects(props, props["EngineImage"]):
         kube.apply(o)
+    access = launcher_access(props)
 
     url = props["PublicUrl"].rstrip("/")
     admin_key = read_secret(kube, "memstore-admin", "admin.key")
-    while True:
-        d = kube.get("Deployment", "memstore") or {}
-        if d.get("status", {}).get("readyReplicas", 0) >= 1:
-            break
-        if time.time() > deadline:
-            raise TimeoutError("the engine isn't ready (kubectl -n memstore get pods; kubectl -n memstore logs "
-                               "deploy/memstore)")
-        time.sleep(10)
+    wait_ready(kube, deadline, access)
 
     org, admin, auth0_org = props["Org"], props["AdminEmail"], props.get("Auth0Org", "")
     done = []
@@ -697,7 +701,155 @@ def kube_engine(request, props, deadline):
             raise RuntimeError(f"set_auth0_org {org} {auth0_org}: {status} {body}")
         done.append("bound to its Auth0 Organization")
     print(json.dumps({"org": org, "done": done}))
-    return {"Url": url}
+    return {"Url": url, "KubectlAccess": access}
+
+
+# The engine's container has crashed this many times: it won't come up by waiting (each restart waits longer).
+CRASHES = 3
+
+
+def wait_ready(kube, deadline, access):
+    """Until the engine's Deployment has a ready replica. Fails at the deadline, or sooner once the engine keeps
+    crashing, with why in the reason."""
+    while True:
+        d = kube.get("Deployment", "memstore") or {}
+        if d.get("status", {}).get("readyReplicas", 0) >= 1:
+            return
+        crashing = False
+        try:
+            pods = kube.call("GET", f"/api/v1/namespaces/{NS}/pods?labelSelector=app%3Dmemstore")[1].get("items", [])
+            crashing = any(c.get("name") == "memstore" and c.get("restartCount", 0) >= CRASHES
+                           and (c.get("lastState", {}).get("terminated") or {}).get("exitCode", 0) != 0
+                           for p in pods for c in p.get("status", {}).get("containerStatuses", []))
+        except Exception as e:
+            print(f"pods unreadable: {e}")
+        if crashing or time.time() > deadline - 30:  # room for the diagnosis below
+            what = "keeps crashing" if crashing else "isn't ready"
+            raise TimeoutError(f"the engine {what}: {why_not_ready(kube)} [{access}]")
+        time.sleep(10)
+
+
+def why_not_ready(kube, tail=40):
+    """The engine's pod state, its last error line and the namespace's warnings, short enough for CloudFormation's
+    failure reason. The whole picture (each line of the engine's log) is printed to the function's log. Never
+    raises: a diagnosis that fails says so instead."""
+    try:
+        pods = kube.call("GET", f"/api/v1/namespaces/{NS}/pods?labelSelector=app%3Dmemstore")[1].get("items", [])
+        logs = {}
+        for p in pods[:1]:
+            name = p["metadata"]["name"]
+            logs[name] = kube.text(f"/api/v1/namespaces/{NS}/pods/{name}/log?container=memstore&tailLines={tail}",
+                                   timeout=10)
+            if "Error:" not in logs[name]:  # restarted and starting again: the crashed run's log says why
+                logs[name] = kube.text(f"/api/v1/namespaces/{NS}/pods/{name}/log?container=memstore&previous=true"
+                                       f"&tailLines={tail}", timeout=10)
+        events = kube.call("GET", f"/api/v1/namespaces/{NS}/events")[1].get("items", [])
+        print(json.dumps({"engine_pods": [p.get("status") for p in pods], "engine_logs": logs,
+                          "events": [f"{e.get('type')} {e['involvedObject']['kind']}/{e['involvedObject']['name']} "
+                                     f"{e.get('reason')}: {e.get('message')}" for e in events[-40:]]}, default=str))
+        return summarize(pods, logs, events)
+    except Exception as e:
+        traceback.print_exc()
+        return f"the pods couldn't be read ({type(e).__name__}: {str(e)[:150]})"
+
+
+def summarize(pods, logs, events):
+    """`why_not_ready`'s reason from what the Kubernetes API returned (pods, {pod: log text}, events)."""
+    if not pods:
+        parts = ["no engine pod"]
+    else:
+        p = pods[0]
+        st = p.get("status", {})
+        c = next((c for c in st.get("containerStatuses", []) if c.get("name") == "memstore"), {})
+        state = c.get("state", {})
+        if "waiting" in state:
+            now = state["waiting"].get("reason", "waiting")
+        elif "terminated" in state:
+            now = f"terminated ({state['terminated'].get('reason')})"
+        elif "running" in state:
+            now = "running, not ready"
+        else:
+            now = st.get("phase", "?")
+        last = (c.get("lastState", {}).get("terminated") or {})
+        parts = [f"pod {st.get('phase', '?')}, container {now}, {c.get('restartCount', 0)} restarts"
+                 + (f", last exit {last.get('exitCode')}" if last else "")]
+        line = error_line(logs.get(p["metadata"]["name"], ""))
+        if line:
+            parts.append(f"log: {line}")
+    warnings, seen = [], set()
+    for e in reversed(events):
+        key = (e.get("reason"), e.get("involvedObject", {}).get("name"))
+        if e.get("type") == "Warning" and key not in seen and e.get("reason") != "BackOff":
+            seen.add(key)
+            warnings.append(f"{e.get('reason')}: {str(e.get('message'))[:120]}")
+    if warnings:
+        parts.append("events: " + "; ".join(warnings[:2]))
+    return ". ".join(parts)[:700]
+
+
+def error_line(log, room=420):
+    """The engine log's error, shortened: its `Error:` line (or its last line), with an AWS error's code and message
+    put first, since the request context before them runs to a kilobyte."""
+    lines = [ln.strip() for ln in log.splitlines() if ln.strip()]
+    if not lines:
+        return ""
+    line = next((ln for ln in lines if ln.startswith("Error:")), lines[-1])
+    m = re.search(r'code: "([^"]+)", message: "((?:[^"\\]|\\.)*)"', line)
+    if m:
+        msg = m[2].replace('\\"', '"')
+        return f"{m[1]}: {msg}"[:room]
+    return line[:room]
+
+
+def launcher_access(props):
+    """Read access to the cluster (EKS's view policy) for whoever launched the stack, so the commands a failure
+    names work for them: CloudTrail's CreateStack event for this stack says who. Best effort: the install never
+    fails on it, and the answer says what was done."""
+    stack_id, region = props.get("StackId", ""), props["Region"]
+    if not stack_id:
+        return "kubectl access: not attempted (no stack id)"
+    try:
+        trail = boto3.client("cloudtrail", region_name=region)
+        principal = None
+        for _ in range(3):  # CloudTrail's history lags a few minutes behind
+            events = [e for page in trail.get_paginator("lookup_events").paginate(
+                LookupAttributes=[{"AttributeKey": "EventName", "AttributeValue": "CreateStack"}],
+                StartTime=time.time() - 3 * 3600) for e in page["Events"]]
+            for e in events:
+                detail = json.loads(e.get("CloudTrailEvent", "{}"))
+                if detail.get("eventName") == "CreateStack" and \
+                        (detail.get("responseElements") or {}).get("stackId") == stack_id:
+                    principal = principal_arn(detail.get("userIdentity", {}))
+                    break
+            if principal:
+                break
+            time.sleep(20)
+        if not principal:
+            return "kubectl access: not given (the stack's CreateStack event isn't in CloudTrail yet)"
+        eks = boto3.client("eks", region_name=region)
+        cluster = props["ClusterName"]
+        try:
+            eks.create_access_entry(clusterName=cluster, principalArn=principal, type="STANDARD")
+        except eks.exceptions.ResourceInUseException:
+            pass  # it has one already
+        eks.associate_access_policy(
+            clusterName=cluster, principalArn=principal, accessScope={"type": "namespace", "namespaces": [NS]},
+            policyArn=f"arn:{props.get('Partition', 'aws')}:eks::aws:cluster-access-policy/AmazonEKSViewPolicy")
+        return f"kubectl access: {principal} may read namespace {NS} (aws eks update-kubeconfig --name {cluster})"
+    except Exception as e:
+        print(f"no kubectl access for the launcher: {e}")
+        return f"kubectl access: not given ({type(e).__name__}: {str(e)[:160]})"
+
+
+def principal_arn(identity):
+    """The IAM principal an access entry can name for a CloudTrail userIdentity: the role behind an assumed-role
+    session (with its path, as IAM has it), an IAM user, or the account root."""
+    kind = identity.get("type")
+    if kind == "AssumedRole":
+        return (identity.get("sessionContext", {}).get("sessionIssuer") or {}).get("arn")
+    if kind in ("IAMUser", "Root"):
+        return identity.get("arn")
+    return None
 
 
 def cloudfront_ingress(props, action):

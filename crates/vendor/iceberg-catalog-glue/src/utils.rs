@@ -90,12 +90,11 @@ pub(crate) async fn create_sdk_config(
     config.load().await
 }
 
-/// Create `DatabaseInput` from `NamespaceIdent` and properties
+/// Create `DatabaseInput` for Glue database `db_name` (the namespace's, prefixed) and properties
 pub(crate) fn convert_to_database(
-    namespace: &NamespaceIdent,
+    db_name: &str,
     properties: &HashMap<String, String>,
 ) -> Result<DatabaseInput> {
-    let db_name = validate_namespace(namespace)?;
     let mut builder = DatabaseInput::builder().name(db_name);
 
     for (k, v) in properties.iter() {
@@ -450,10 +449,9 @@ mod tests {
 
     #[test]
     fn test_convert_to_database() -> Result<()> {
-        let namespace = NamespaceIdent::new("my_database".to_string());
         let properties = HashMap::from([(LOCATION.to_string(), "my_location".to_string())]);
 
-        let result = convert_to_database(&namespace, &properties)?;
+        let result = convert_to_database("my_database", &properties)?;
 
         assert_eq!("my_database", result.name());
         assert_eq!(Some("my_location".to_string()), result.location_uri);

@@ -238,8 +238,9 @@ Resources:
       RoleArn: !GetAtt ClusterRole.Arn
       AccessConfig:
         AuthenticationMode: API
-        # Nobody is an admin by creating the stack: the bootstrap function is (its access entry below). Give your
-        # own role an access entry to use kubectl (README).
+        # Nobody is an admin by creating the stack: the bootstrap function is (its access entry below). Whoever
+        # launched the stack gets read access to the memstore namespace from the function (KubeEngine), to see why
+        # an install fails; give your own role more to change things with kubectl (README).
         BootstrapClusterCreatorAdminPermissions: false
       BootstrapSelfManagedAddons: false
       ComputeConfig:
@@ -341,10 +342,18 @@ Resources:
                   - glue:GetTable
                   - glue:GetTables
                   - glue:UpdateTable
+                # The install's own databases, ms<stack id>_memory_* (GlueDatabasePrefix); memory_* are an install's
+                # from before the prefix, which keeps its names.
                 Resource:
                   - !Sub arn:${AWS::Partition}:glue:${AWS::Region}:${AWS::AccountId}:catalog
                   - !Sub arn:${AWS::Partition}:glue:${AWS::Region}:${AWS::AccountId}:database/memory_*
                   - !Sub arn:${AWS::Partition}:glue:${AWS::Region}:${AWS::AccountId}:table/memory_*/*
+                  - !Sub
+                    - arn:${AWS::Partition}:glue:${AWS::Region}:${AWS::AccountId}:database/ms${Tag}_memory_*
+                    - Tag: !Select [0, !Split ["-", !Select [2, !Split ["/", !Ref AWS::StackId]]]]
+                  - !Sub
+                    - arn:${AWS::Partition}:glue:${AWS::Region}:${AWS::AccountId}:table/ms${Tag}_memory_*/*
+                    - Tag: !Select [0, !Split ["-", !Select [2, !Split ["/", !Ref AWS::StackId]]]]
               - Sid: Bedrock
                 Effect: Allow
                 Action: [bedrock:InvokeModel, bedrock:InvokeModelWithResponseStream]
@@ -447,8 +456,21 @@ Resources:
                 Action: [ec2:AuthorizeSecurityGroupIngress, ec2:RevokeSecurityGroupIngress]
                 Resource: !Sub arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:security-group/${AlbSecurityGroup.GroupId}
               - Effect: Allow
-                Action: [ec2:DescribeSecurityGroups, elasticloadbalancing:DescribeLoadBalancers]
-                Resource: "*" # Describe calls have no resource type
+                Action: [ec2:DescribeSecurityGroups, elasticloadbalancing:DescribeLoadBalancers,
+                         cloudtrail:LookupEvents]
+                Resource: "*" # Describe and lookup calls have no resource type
+              # Read access to the memstore namespace for whoever launched the stack (CloudTrail says who): an
+              # access entry, and EKS's view policy alone.
+              - Effect: Allow
+                Action: eks:CreateAccessEntry
+                Resource: !Sub arn:${AWS::Partition}:eks:${AWS::Region}:${AWS::AccountId}:cluster/${AWS::StackName}
+                Condition: {StringEquals: {eks:accessEntryType: STANDARD}}
+              - Effect: Allow
+                Action: eks:AssociateAccessPolicy
+                Resource: !Sub arn:${AWS::Partition}:eks:${AWS::Region}:${AWS::AccountId}:access-entry/${AWS::StackName}/*
+                Condition:
+                  StringEquals:
+                    eks:policyArn: !Sub arn:${AWS::Partition}:eks::aws:cluster-access-policy/AmazonEKSViewPolicy
 
   BootstrapFunction:
     Type: AWS::Lambda::Function
@@ -561,6 +583,14 @@ Resources:
       Auth0CliClientId: !Ref Auth0CliClientId
       Auth0CliCallbackPort: !Ref Auth0CliCallbackPort
       AgentRole: !Ref AgentRole
+      StackId: !Ref AWS::StackId
+      Partition: !Ref AWS::Partition
+      # This install's Glue database names (ms<first 8 hex of the stack id>_memory_*): Glue's are the account's and
+      # region's, and an earlier install's would name its own bucket. Used at install only; an update keeps the
+      # running engine's.
+      GlueDatabasePrefix: !Sub
+        - ms${Tag}_
+        - Tag: !Select [0, !Split ["-", !Select [2, !Split ["/", !Ref AWS::StackId]]]]
 
 Outputs:
   Url:
@@ -576,6 +606,9 @@ Outputs:
     Value: !Ref Bucket
   ClusterName:
     Value: !Ref Cluster
+  KubectlAccess:
+    Description: Who launched the stack, and the cluster access they were given to read the memstore namespace.
+    Value: !GetAtt KubeEngine.KubectlAccess
   AdminKeySecret:
     Description: The engine's operator admin key (Secrets Manager).
     Value: !Ref AdminKeySecret

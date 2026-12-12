@@ -52,6 +52,9 @@ pub const GLUE_CATALOG_PROP_URI: &str = "uri";
 pub const GLUE_CATALOG_PROP_CATALOG_ID: &str = "catalog_id";
 /// Glue catalog warehouse location
 pub const GLUE_CATALOG_PROP_WAREHOUSE: &str = "warehouse";
+/// A prefix on every Glue database name of this catalog (AmpUp Memory): namespace `ns` is database
+/// `<prefix>ns`, and only databases with the prefix are listed. Lets installs share an account and region.
+pub const GLUE_CATALOG_PROP_DATABASE_PREFIX: &str = "database_prefix";
 
 /// Builder for [`GlueCatalog`].
 #[derive(Debug)]
@@ -69,6 +72,7 @@ impl Default for GlueCatalogBuilder {
                 uri: None,
                 catalog_id: None,
                 warehouse: "".to_string(),
+                database_prefix: String::new(),
                 props: HashMap::new(),
             },
             storage_factory: None,
@@ -112,6 +116,10 @@ impl CatalogBuilder for GlueCatalogBuilder {
                 .unwrap_or_default();
         }
 
+        if let Some(prefix) = props.get(GLUE_CATALOG_PROP_DATABASE_PREFIX) {
+            self.config.database_prefix = prefix.clone();
+        }
+
         // Collect other remaining properties
         self.config.props = props
             .into_iter()
@@ -119,6 +127,7 @@ impl CatalogBuilder for GlueCatalogBuilder {
                 k != GLUE_CATALOG_PROP_URI
                     && k != GLUE_CATALOG_PROP_CATALOG_ID
                     && k != GLUE_CATALOG_PROP_WAREHOUSE
+                    && k != GLUE_CATALOG_PROP_DATABASE_PREFIX
             })
             .collect();
 
@@ -152,6 +161,7 @@ pub(crate) struct GlueCatalogConfig {
     uri: Option<String>,
     catalog_id: Option<String>,
     warehouse: String,
+    database_prefix: String,
     props: HashMap<String, String>,
 }
 
@@ -230,6 +240,15 @@ impl GlueCatalog {
             runtime,
         })
     }
+    /// The Glue database `namespace` is: its one level, after the database prefix.
+    fn database(&self, namespace: &NamespaceIdent) -> Result<String> {
+        Ok(format!(
+            "{}{}",
+            self.config.database_prefix,
+            validate_namespace(namespace)?
+        ))
+    }
+
     /// Get the catalogs `FileIO`
     pub fn file_io(&self) -> FileIO {
         self.file_io.clone()
@@ -251,7 +270,7 @@ impl GlueCatalog {
         &self,
         table: &TableIdent,
     ) -> Result<(Table, Option<String>)> {
-        let db_name = validate_namespace(table.namespace())?;
+        let db_name = self.database(table.namespace())?;
         let table_name = table.name();
 
         let builder = self
@@ -283,7 +302,7 @@ impl GlueCatalog {
             .metadata_location(metadata_location)
             .metadata(metadata)
             .identifier(TableIdent::new(
-                NamespaceIdent::new(db_name),
+                table.namespace().clone(),
                 table_name.to_owned(),
             ))
             .runtime(self.runtime.clone())
@@ -321,7 +340,8 @@ impl Catalog for GlueCatalog {
             let dbs: Vec<NamespaceIdent> = resp
                 .database_list()
                 .iter()
-                .map(|db| NamespaceIdent::new(db.name().to_string()))
+                .filter_map(|db| db.name().strip_prefix(&self.config.database_prefix))
+                .map(|name| NamespaceIdent::new(name.to_string()))
                 .collect();
 
             database_list.extend(dbs);
@@ -360,7 +380,7 @@ impl Catalog for GlueCatalog {
             ));
         }
 
-        let db_input = convert_to_database(namespace, &properties)?;
+        let db_input = convert_to_database(&self.database(namespace)?, &properties)?;
 
         let builder = self.client.0.create_database().database_input(db_input);
         let builder = with_catalog_id!(builder, self.config);
@@ -381,7 +401,7 @@ impl Catalog for GlueCatalog {
     /// - If there is an error querying the database, returned by
     /// `from_sdk_error`.
     async fn get_namespace(&self, namespace: &NamespaceIdent) -> Result<Namespace> {
-        let db_name = validate_namespace(namespace)?;
+        let db_name = self.database(namespace)?;
 
         let builder = self.client.0.get_database().name(&db_name);
         let builder = with_catalog_id!(builder, self.config);
@@ -401,10 +421,10 @@ impl Catalog for GlueCatalog {
         })?;
 
         match resp.database() {
-            Some(db) => {
-                let namespace = convert_to_namespace(db);
-                Ok(namespace)
-            }
+            Some(db) => Ok(Namespace::with_properties(
+                namespace.clone(),
+                convert_to_namespace(db).properties().clone(),
+            )),
             None => Err(Error::new(
                 ErrorKind::NamespaceNotFound,
                 format!("Database with name: {db_name} does not exist"),
@@ -425,7 +445,7 @@ impl Catalog for GlueCatalog {
     /// - `Err(...)` if an error occurs during validation or the Glue Catalog
     /// query, with the error encapsulating the issue.
     async fn namespace_exists(&self, namespace: &NamespaceIdent) -> Result<bool> {
-        let db_name = validate_namespace(namespace)?;
+        let db_name = self.database(namespace)?;
 
         let builder = self.client.0.get_database().name(&db_name);
         let builder = with_catalog_id!(builder, self.config);
@@ -469,8 +489,8 @@ impl Catalog for GlueCatalog {
             ));
         }
 
-        let db_name = validate_namespace(namespace)?;
-        let db_input = convert_to_database(namespace, &properties)?;
+        let db_name = self.database(namespace)?;
+        let db_input = convert_to_database(&db_name, &properties)?;
 
         let builder = self
             .client
@@ -503,7 +523,7 @@ impl Catalog for GlueCatalog {
             ));
         }
 
-        let db_name = validate_namespace(namespace)?;
+        let db_name = self.database(namespace)?;
 
         // Check for ANY Glue table in the database, not just Iceberg tables.
         // Glue's `delete_database` will fail if any table (Iceberg or not) is
@@ -546,7 +566,7 @@ impl Catalog for GlueCatalog {
     /// - `Err(...)` if an error occurs during namespace validation or while
     /// querying the database.
     async fn list_tables(&self, namespace: &NamespaceIdent) -> Result<Vec<TableIdent>> {
-        let db_name = validate_namespace(namespace)?;
+        let db_name = self.database(namespace)?;
 
         let mut table_list: Vec<TableIdent> = Vec::new();
         let mut next_token: Option<String> = None;
@@ -599,7 +619,7 @@ impl Catalog for GlueCatalog {
         namespace: &NamespaceIdent,
         mut creation: TableCreation,
     ) -> Result<Table> {
-        let db_name = validate_namespace(namespace)?;
+        let db_name = self.database(namespace)?;
         let table_name = creation.name.clone();
 
         let location = match &creation.location {
@@ -642,7 +662,7 @@ impl Catalog for GlueCatalog {
             .file_io(self.file_io())
             .metadata_location(metadata_location_str)
             .metadata(metadata)
-            .identifier(TableIdent::new(NamespaceIdent::new(db_name), table_name))
+            .identifier(TableIdent::new(namespace.clone(), table_name))
             .runtime(self.runtime.clone())
             .build()
     }
@@ -675,7 +695,7 @@ impl Catalog for GlueCatalog {
     /// the table does not exist.
     /// - Any network or communication error occurs with the database backend.
     async fn drop_table(&self, table: &TableIdent) -> Result<()> {
-        let db_name = validate_namespace(table.namespace())?;
+        let db_name = self.database(table.namespace())?;
         let table_name = table.name();
 
         let builder = self
@@ -705,7 +725,7 @@ impl Catalog for GlueCatalog {
     /// - `Ok(false)` if the table does not exist in the database.
     /// - `Err(...)` if an error occurs during the process
     async fn table_exists(&self, table: &TableIdent) -> Result<bool> {
-        let db_name = validate_namespace(table.namespace())?;
+        let db_name = self.database(table.namespace())?;
         let table_name = table.name();
 
         let builder = self
@@ -740,8 +760,8 @@ impl Catalog for GlueCatalog {
     /// - `Ok(())` on successful rename or move of the table.
     /// - `Err(...)` if an error occurs during the process.
     async fn rename_table(&self, src: &TableIdent, dest: &TableIdent) -> Result<()> {
-        let src_db_name = validate_namespace(src.namespace())?;
-        let dest_db_name = validate_namespace(dest.namespace())?;
+        let src_db_name = self.database(src.namespace())?;
+        let dest_db_name = self.database(dest.namespace())?;
 
         let src_table_name = src.name();
         let dest_table_name = dest.name();
@@ -829,7 +849,7 @@ impl Catalog for GlueCatalog {
         table_ident: &TableIdent,
         metadata_location: String,
     ) -> Result<Table> {
-        let db_name = validate_namespace(table_ident.namespace())?;
+        let db_name = self.database(table_ident.namespace())?;
         let table_name = table_ident.name();
         let metadata = TableMetadata::read_from(&self.file_io, &metadata_location).await?;
 
@@ -879,7 +899,7 @@ impl Catalog for GlueCatalog {
 
     async fn update_table(&self, commit: TableCommit) -> Result<Table> {
         let table_ident = commit.identifier().clone();
-        let table_namespace = validate_namespace(table_ident.namespace())?;
+        let table_namespace = self.database(table_ident.namespace())?;
 
         let (current_table, current_version_id) =
             self.load_table_with_version_id(&table_ident).await?;
