@@ -72,9 +72,10 @@ export interface OtelListed {
   duration_ms: number;
   spans: number;
   errors: number;
-  /** Its model calls and tool runs, by their spans' names (`chat …`, `execute_tool …`); absent from older servers. */
-  calls?: number;
-  tools?: number;
+  /** Its model calls and tool runs, by their spans' names (`chat …`, `execute_tool …`); null where no span is named
+   * so (an OpenInference agent's trace, counted on its own page), absent from older servers. */
+  calls?: number | null;
+  tools?: number | null;
 }
 
 /** `/browse {op: "otel_traces", days, service?}`: newest first, at most 200 of `total`. */
@@ -251,6 +252,11 @@ export function isCall(s: Span): boolean {
   );
 }
 
+/** A span counted as a model call: a call, or, in a trace of none, an agent's run that says its tokens (an
+ * OpenInference Agent SDK run, one AGENT span per run), as memstore counts it (otel.rs's `is_counted`). */
+const isCounted = (s: Span, hasCalls: boolean) =>
+  isCall(s) || (!hasCalls && oiKind(s) === "AGENT" && tokensOf(s).some((n) => n > 0));
+
 export const modelOf = (s: Span) => MODEL.map((k) => attr(s, k)).find(Boolean);
 
 function number(s: Span, keys: string[]): number {
@@ -379,7 +385,11 @@ function indexed(
     const field = rest.slice(dot);
     const e = by.get(i) ?? {};
     if (field === roleK) e.r = text(v);
-    else if (field === contentK) e.c = text(v);
+    // A content said as a list, one attribute an item (`….message.content.0`), joined by lines.
+    else if (field === contentK || (field.startsWith(contentK) && /^\.\d+$/.test(field.slice(contentK.length)))) {
+      const t = text(v);
+      if (t != null) e.c = e.c == null ? t : `${e.c}\n${t}`;
+    }
     by.set(i, e);
   }
   return [...by.entries()]
@@ -411,16 +421,8 @@ export function inputs(s: Span): Said[] {
   for (const k of ["gen_ai.prompt", "span.input"])
     if (has(s, k)) out.push(...messages(s.attrs[k], "User"));
   out.push(...indexed(s, "gen_ai.prompt.", ".role", ".content", "User"));
-  out.push(
-    ...indexed(
-      s,
-      "llm.input_messages.",
-      ".message.role",
-      ".message.content",
-      "User",
-    ),
-  );
-  if (!out.length && oiKind(s) === "LLM" && has(s, "input.value")) {
+  out.push(...indexed(s, "llm.input_messages.", ".message.role", ".message.content", "User"));
+  if (!out.length && ["LLM", "AGENT"].includes(oiKind(s)) && has(s, "input.value")) {
     const v = s.attrs["input.value"];
     const p = parsed(v);
     out.push(
@@ -465,7 +467,10 @@ export function outputs(s: Span): Said[] {
         `calls ${text(c.toolName) ?? ""} with ${args === undefined ? "" : compact(args)}`,
       ]);
     }
-  if (!out.length && oiKind(s) === "LLM") {
+  // Not where the output messages are said: a reply that only calls tools has no content there, and its
+  // `output.value` is that message as JSON.
+  const said = Object.keys(s.attrs).some((k) => k.startsWith("llm.output_messages."));
+  if (!out.length && !said && ["LLM", "AGENT"].includes(oiKind(s))) {
     const o = attr(s, "output.value");
     if (o != null) out.push(["Assistant", o]);
   }
@@ -618,8 +623,9 @@ export function summary(
     inputTokens = 0,
     outputTokens = 0,
     cost = 0;
+  const hasCalls = spans.some(isCall);
   for (const s of spans) {
-    if (isCall(s)) {
+    if (isCounted(s, hasCalls)) {
       calls++;
       const [i, o] = tokensOf(s);
       inputTokens += i;

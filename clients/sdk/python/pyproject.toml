@@ -33,6 +33,12 @@ haystack = ["haystack-ai>=3.5"]
 bedrock-agentcore = ["bedrock-agentcore>=1.29"]
 pipecat = ["pipecat-ai>=1.17"]
 livekit = ["livekit-agents>=1.9"]
+tracing = [
+  "opentelemetry-sdk>=1.46",
+  "opentelemetry-exporter-otlp-proto-http>=1.46",
+  "openinference-instrumentation-claude-agent-sdk>=0.1.35",
+  "openinference-instrumentation-agno>=1.2.8",
+]
 
 [project.urls]
 Homepage = "https://github.com/A79-ai/ampup-memory"

@@ -347,7 +347,11 @@ pub fn build(
         let part = &digest(&ids.join(","))[..16];
         placed.insert((service.clone(), conv.clone()), episodes.len());
         let (service, conv) = (name(&service), name(&conv));
-        for s in spans.iter().filter(|s| s.is_call() || s.is_tool()) {
+        let has_calls = spans.iter().any(Span::is_call);
+        for s in spans
+            .iter()
+            .filter(|s| s.is_counted(has_calls) || s.is_tool())
+        {
             built.calls.push((episodes.len(), s.call(&service, &conv)));
         }
         let start = spans.iter().map(|s| s.start).filter(|t| *t > 0).min();
@@ -654,6 +658,11 @@ impl Span {
             error: self.error.is_some(),
         }
     }
+    /// Counted as a model call among spans that have `has_calls`: a call, or, where no call is a span of its own, an
+    /// agent span that says its run's tokens (the Claude Agent SDK's, whose model calls happen inside it).
+    fn is_counted(&self, has_calls: bool) -> bool {
+        self.is_call() || (!has_calls && self.kind() == "AGENT" && self.tokens() > 0.0)
+    }
     fn is_tool(&self) -> bool {
         self.op() == "execute_tool" || self.name == "ai.toolCall" || self.kind() == "TOOL"
     }
@@ -708,7 +717,7 @@ fn render(service: &str, spans: &[Span]) -> Option<String> {
     let mut models: Vec<String> = Vec::new();
     let mut errors: Vec<String> = Vec::new();
     for s in spans {
-        if s.is_call() {
+        if s.is_counted(has_calls) {
             calls += 1;
             tokens += s.tokens();
             cost += s.number(&COST);
@@ -862,7 +871,7 @@ fn inputs(s: &Span) -> Vec<(String, String)> {
         "User",
     ));
     if out.is_empty()
-        && s.kind() == "LLM"
+        && matches!(s.kind().as_str(), "LLM" | "AGENT")
         && let Some(v) = s.attrs.get("input.value")
     {
         let p = parsed(v);
@@ -910,8 +919,13 @@ fn outputs(s: &Span) -> Vec<(String, String)> {
             out.push(("Assistant".into(), format!("calls {name} with {args}")));
         }
     }
+    // `output.value` repeats the messages said above; it is read only where they aren't (a tool call alone isn't).
     if out.is_empty()
-        && s.kind() == "LLM"
+        && matches!(s.kind().as_str(), "LLM" | "AGENT")
+        && !s
+            .attrs
+            .keys()
+            .any(|k| k.starts_with("llm.output_messages."))
         && let Some(t) = s.attr("output.value")
     {
         out.push(("Assistant".into(), t));
@@ -1004,8 +1018,21 @@ fn indexed(
         let e = by.entry(i).or_default();
         if field == role_k {
             e.0 = text(Some(v));
-        } else if field == content_k {
-            e.1 = text(Some(v));
+        } else if (field == content_k
+            // A content said as a list, one attribute an item (`….message.content.0`).
+            || field
+                .strip_prefix(content_k)
+                .and_then(|n| n.strip_prefix('.'))
+                .is_some_and(|n| n.parse::<usize>().is_ok()))
+            && let Some(t) = text(Some(v))
+        {
+            match &mut e.1 {
+                Some(c) => {
+                    c.push('\n');
+                    c.push_str(&t);
+                }
+                None => e.1 = Some(t),
+            }
         }
     }
     by.into_values()
@@ -1407,7 +1434,13 @@ pub async fn traces(
     if service.is_some() {
         return list_traces(store, scope, who, &vis, days, service.as_deref()).await;
     }
-    let at = crate::kept_answers::At::of(mark, &vis).windowed();
+    let mut at = crate::kept_answers::At::of(mark, &vis).windowed();
+    // Pinned to this server's writes of spans: a list kept from before a trace was stored is worked out again at
+    // once, not answered for the window's freshness while the new trace is missing from it.
+    at.pinned = vec![format!(
+        "otel spans written {}",
+        memstore_core::otel_spans::writes(&scope.namespace())
+    )];
     let key = format!("{}\n{days}", crate::kept_answers::reader_key(who));
     let (store2, scope2, who2) = (store.clone(), scope.clone(), who.clone());
     let answer = TRACES
@@ -1458,6 +1491,14 @@ async fn list_traces(
                 .max()
                 .unwrap_or_default();
             let unique: HashSet<&str> = spans.iter().map(|s| s.span_id.as_str()).collect();
+            let named = |is: fn(&str) -> bool| {
+                spans.iter().filter(|s| is(&s.name)).map(|s| s.span_id.as_str()).collect::<HashSet<_>>().len()
+            };
+            let (calls, tools) = (named(is_call_name), named(|n| n.starts_with("execute_tool")));
+            // Counted by the names OpenTelemetry's GenAI conventions give the spans (the list reads no attributes).
+            // A trace none of whose spans is named so (an OpenInference agent's) says no count rather than a wrong
+            // 0: its calls are known only from attributes, which the trace's own page reads.
+            let known = calls + tools > 0;
             json!({
                 "trace_id": trace,
                 "service": root.service,
@@ -1466,9 +1507,8 @@ async fn list_traces(
                 "duration_ms": end.saturating_sub(start.saturating_mul(1000)).max(0) as f64 / 1e6,
                 "spans": unique.len(),
                 "errors": spans.iter().filter(|s| s.status_code == 2).map(|s| s.span_id.as_str()).collect::<HashSet<_>>().len(),
-                // By the names OpenTelemetry's GenAI conventions give the spans (the list reads no attributes).
-                "calls": spans.iter().filter(|s| is_call_name(&s.name)).map(|s| s.span_id.as_str()).collect::<HashSet<_>>().len(),
-                "tools": spans.iter().filter(|s| s.name.starts_with("execute_tool")).map(|s| s.span_id.as_str()).collect::<HashSet<_>>().len(),
+                "calls": known.then_some(calls),
+                "tools": known.then_some(tools),
             })
         })
         .collect();

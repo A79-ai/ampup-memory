@@ -66,7 +66,7 @@ export async function check(
         fail(t, `a model call is the root: it was made in no unit of work`);
     }
     const calls = spans.filter(isCall);
-    if (t.calls !== undefined && t.calls !== calls.length)
+    if (t.calls != null && t.calls !== calls.length)
       fail(t, `the list says ${t.calls} calls, the trace has ${calls.length}`);
     for (const c of calls) {
       const a2 = c.attrs;

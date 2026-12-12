@@ -337,7 +337,11 @@ pub async fn rest(name: &str, props: HashMap<String, String>) -> Result<Arc<dyn 
 /// `GLUE_CATALOG_ID` when the catalog is another account's. `AWS_ENDPOINT_URL` points both at a stand-in (moto,
 /// LocalStack) for local runs.
 ///
-/// Each namespace is a Glue database (`memory_org`, `memory_user_<id>`, ...). The ledger's commits are
+/// Each namespace is a Glue database (`memory_org`, `memory_user_<id>`, ...), named with
+/// `AMPUP_MEMORY_GLUE_DATABASE_PREFIX` in front when it is set (`ms1a2b3c4d_memory_org`, ...). Glue's databases are
+/// the account's and region's, one set for all: without a prefix of its own an install reads whatever catalog an
+/// earlier install there left, which names that install's bucket. Every reader of one store (the engine, a CLI
+/// pointed at it) must be given the same prefix. The ledger's commits are
 /// compare-and-sets: Glue's `UpdateTable` is sent with the `VersionId` of the table the commit was checked against,
 /// and Glue refuses it when the table has changed since (iceberg-catalog-glue's `update_table`).
 pub async fn aws() -> Result<Arc<dyn Catalog>> {
@@ -346,8 +350,8 @@ pub async fn aws() -> Result<Arc<dyn Catalog>> {
     #[cfg(feature = "cloud")]
     {
         use iceberg_catalog_glue::{
-            AWS_REGION_NAME, GLUE_CATALOG_PROP_CATALOG_ID, GLUE_CATALOG_PROP_URI,
-            GLUE_CATALOG_PROP_WAREHOUSE, GlueCatalogBuilder,
+            AWS_REGION_NAME, GLUE_CATALOG_PROP_CATALOG_ID, GLUE_CATALOG_PROP_DATABASE_PREFIX,
+            GLUE_CATALOG_PROP_URI, GLUE_CATALOG_PROP_WAREHOUSE, GlueCatalogBuilder,
         };
         let warehouse = match std::env::var("AMPUP_MEMORY_WAREHOUSE") {
             Ok(w) if !w.is_empty() => w,
@@ -368,6 +372,16 @@ pub async fn aws() -> Result<Arc<dyn Catalog>> {
         ]);
         if let Some(id) = secret("GLUE_CATALOG_ID") {
             props.insert(GLUE_CATALOG_PROP_CATALOG_ID.into(), id);
+        }
+        if let Some(prefix) = secret("AMPUP_MEMORY_GLUE_DATABASE_PREFIX") {
+            anyhow::ensure!(
+                prefix.len() <= 64
+                    && prefix
+                        .bytes()
+                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_'),
+                "AMPUP_MEMORY_GLUE_DATABASE_PREFIX {prefix:?}: lower-case letters, digits and underscores, at most 64"
+            );
+            props.insert(GLUE_CATALOG_PROP_DATABASE_PREFIX.into(), prefix);
         }
         // A stand-in for AWS: Glue's endpoint, which the catalog also takes as S3's, addressed by path.
         if let Some(url) = secret("AWS_ENDPOINT_URL") {
