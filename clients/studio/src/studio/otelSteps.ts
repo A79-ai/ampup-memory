@@ -502,13 +502,20 @@ export function otelSteps(spans: Span[]): OtelStep[] {
   const said = new Set<string>();
   const hasCalls = spans.some(isCall);
   const hasTools = spans.some(isTool);
-  const toolPart = (who: string, t: string) =>
-    hasTools &&
-    (who === "Tool" ||
-      (who === "Assistant" &&
-        t
-          .split("\n")
-          .every((l) => l.startsWith("calls ") || l.startsWith("returned "))));
+  // Where the tools ran in spans of their own, a message's tool calls and results are said by those spans: a tool's
+  // message is left out, and an assistant's keeps only its text (the next call re-sends "text + tool call", which
+  // would otherwise read as a second, different reply).
+  const bare = (who: string, t: string) =>
+    !hasTools
+      ? t
+      : who === "Tool"
+        ? ""
+        : who === "Assistant"
+          ? t
+              .split("\n")
+              .filter((l) => !l.startsWith("calls ") && !l.startsWith("returned "))
+              .join("\n")
+          : t;
   // `own`: a model call's own answer, said whatever came before. It is no re-sent history, and two calls may well
   // answer alike; it still counts as said, so the history a later call re-sends doesn't say it again.
   const say = (s: Span, at: bigint, who: string, raw: string, own = false) => {
@@ -557,10 +564,9 @@ export function otelSteps(spans: Span[]): OtelStep[] {
       continue;
     }
     if (!hasCalls || isCall(s)) {
-      for (const [who, t] of inputs(s))
-        if (!toolPart(who, t)) say(s, s.start, who, t);
+      for (const [who, t] of inputs(s)) say(s, s.start, who, bare(who, t));
       for (const [who, t] of outputs(s))
-        if (!toolPart(who, t)) say(s, s.end, who, t, isCall(s));
+        say(s, s.end, who, bare(who, t), isCall(s));
     }
     if (s.error != null)
       out.push({

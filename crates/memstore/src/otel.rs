@@ -705,13 +705,21 @@ fn render(service: &str, spans: &[Span]) -> Option<String> {
     // (an assistant's tool call, the tool's message in the next call's input) are left out.
     let has_calls = spans.iter().any(Span::is_call);
     let has_tools = spans.iter().any(Span::is_tool);
-    let tool_part = |who: &str, text: &str| {
-        has_tools
-            && (who == "Tool"
-                || (who == "Assistant"
-                    && text
-                        .lines()
-                        .all(|l| l.starts_with("calls ") || l.starts_with("returned "))))
+    // An assistant's message keeps only its text: the next call re-sends "text + tool call", which would otherwise
+    // read as a second, different reply.
+    let bare = |who: &str, text: String| -> String {
+        if !has_tools {
+            return text;
+        }
+        match who {
+            "Tool" => String::new(),
+            "Assistant" => text
+                .lines()
+                .filter(|l| !l.starts_with("calls ") && !l.starts_with("returned "))
+                .collect::<Vec<_>>()
+                .join("\n"),
+            _ => text,
+        }
     };
     let (mut calls, mut tools, mut tokens, mut cost) = (0usize, 0usize, 0f64, 0f64);
     let mut models: Vec<String> = Vec::new();
@@ -772,14 +780,12 @@ fn render(service: &str, spans: &[Span]) -> Option<String> {
             continue;
         }
         for (who, text) in inputs(s) {
-            if !tool_part(&who, &text) {
-                say(s.start, who, text, &mut turns);
-            }
+            let text = bare(&who, text);
+            say(s.start, who, text, &mut turns);
         }
         for (who, text) in outputs(s) {
-            if !tool_part(&who, &text) {
-                say(s.end, who, text, &mut turns);
-            }
+            let text = bare(&who, text);
+            say(s.end, who, text, &mut turns);
         }
     }
     if turns.is_empty() {
