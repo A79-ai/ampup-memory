@@ -14,18 +14,27 @@
 #   - each call's reply sits next to its prompt;
 #   - the list's model-call count matches the trace's.
 #
-# Against a deployment instead: tools/dev/otel-traces/check.sh --read <receiver URL> [service], with the reader's
-# headers in MEMSTORE_HEADERS (`authorization=Bearer …,x-memstore-readers=…`).
+# Against a deployment's receiver: tools/dev/otel-traces/check.sh --read <receiver URL> [service], with the
+# reader's headers in MEMSTORE_HEADERS (`authorization=Bearer …,x-memstore-readers=…`).
+#
+# With real models and a real receiver: tools/dev/otel-traces/check.sh --real. No stub and no receiver of its own:
+# the model keys (OPENROUTER_API_KEY, ...) and the exporter (OTEL_EXPORTER_OTLP_TRACES_ENDPOINT, _HEADERS,
+# OTEL_SERVICE_NAME) come from the environment. It drives the same calls, stops the server once its calls are over
+# (stopping sends every open round's span), and leaves the checking to --read, or to the Traces page, for that
+# service.
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 root="$(cd "$here/../../.." && pwd)"
 work="$(mktemp -d)"
-esbuild="$root/clients/studio/node_modules/.bin/esbuild"
-[ -x "$esbuild" ] || (cd "$root/clients/studio" && npm ci --silent)
-"$esbuild" "$here/cli.ts" --bundle --platform=node --format=esm --target=node20 --log-level=error \
-  --outfile="$work/cli.mjs"
+mode="${1:-}"
+if [ "$mode" != "--real" ]; then
+  esbuild="$root/clients/studio/node_modules/.bin/esbuild"
+  [ -x "$esbuild" ] || (cd "$root/clients/studio" && npm ci --silent)
+  "$esbuild" "$here/cli.ts" --bundle --platform=node --format=esm --target=node20 --log-level=error \
+    --outfile="$work/cli.mjs"
+fi
 
-if [ "${1:-}" = "--read" ]; then
+if [ "$mode" = "--read" ]; then
   exec node "$work/cli.mjs" "$2" "${3:-}"
 fi
 
@@ -41,6 +50,14 @@ for p in $R $S $T; do
   ! curl -s -m2 -o /dev/null "http://127.0.0.1:$p/" || { echo "port $p is taken; set OTEL_CHECK_PORT to another base"; exit 1; }
 done
 
+fast=(AMPUP_MEMORY_ADVICE_SECS=20 AMPUP_MEMORY_CONTEXT_REVIEW_SECS=20 AMPUP_MEMORY_AUTO_REVIEW_EVERY=20
+  AMPUP_MEMORY_COMPILE_SECS=20 AMPUP_MEMORY_AGGREGATE_SECS=20)
+if [ "$mode" = "--real" ]; then
+  : "${OTEL_EXPORTER_OTLP_TRACES_ENDPOINT:?--real exports where the environment says}"
+  env "${fast[@]}" "$bin" serve --local "$work/traced" $T >"$work/traced.log" 2>&1 &
+  pids+=($!)
+  up $T
+else
 env -u OTEL_EXPORTER_OTLP_TRACES_ENDPOINT AMPUP_MEMORY_LLM=off "$bin" serve --local "$work/receiver" $R \
   >"$work/receiver.log" 2>&1 &
 pids+=($!)
@@ -50,13 +67,13 @@ env -u OPENROUTER_API_KEY -u OPENAI_API_KEY -u AMPUP_MEMORY_LLM \
   AMPUP_MEMORY_LLM_URL=http://127.0.0.1:$S/v1 AMPUP_MEMORY_LLM_MODEL=stub-model AMPUP_MEMORY_LLM_KEY=stub \
   AMPUP_MEMORY_EXTRACT=openai AMPUP_MEMORY_EXTRACT_URL=http://127.0.0.1:$S/v1 AMPUP_MEMORY_EXTRACT_MODEL=stub-model \
   AMPUP_MEMORY_EXTRACT_KEY=stub AMPUP_MEMORY_DECIDE=openai AMPUP_MEMORY_DECIDE_URL=http://127.0.0.1:$S/decisions AMPUP_MEMORY_DECIDE_KEY=stub \
-  AMPUP_MEMORY_ADVICE_SECS=20 AMPUP_MEMORY_CONTEXT_REVIEW_SECS=20 AMPUP_MEMORY_AUTO_REVIEW_EVERY=20 \
-  AMPUP_MEMORY_COMPILE_SECS=20 AMPUP_MEMORY_AGGREGATE_SECS=20 \
+  "${fast[@]}" \
   OTEL_EXPORTER_OTLP_TRACES_ENDPOINT=http://127.0.0.1:$R/v1/traces \
   OTEL_EXPORTER_OTLP_TRACES_HEADERS="x-memstore-readers=group%3Alocal" OTEL_SERVICE_NAME=memstore-check \
   "$bin" serve --local "$work/traced" $T >"$work/traced.log" 2>&1 &
 pids+=($!)
 up $R; up $T
+fi
 
 B=http://127.0.0.1:$T
 run=$RANDOM$RANDOM # Text new to this run: extraction answers text it has read before from its cache, calling nothing.
@@ -66,6 +83,22 @@ for i in 1 2 3; do
   echo "advice: $(curl -s -w ' %{http_code}' "$B/advice" -d "{\"question\":\"how do I deploy the payments API? ($run)\",\"session_id\":\"$sid\"}" | tail -c 200)"
   curl -sf "$B/sessions/end" -o /dev/null -d "{\"session_id\":\"$sid\",\"transcript\":\"User: deploy payments $i (run $run)\\nAssistant: deployed from CI; it went fine. User: always deploy from CI, never a laptop.\",\"outcome\":\"deployed\",\"reward\":1}"
 done
+
+if [ "$mode" = "--real" ]; then
+  # Until the server has logged nothing for 90 s (its calls and their rounds are over), at most 10 min; then stop
+  # it, which sends every open round's span before it exits.
+  size=-1 still=0
+  for _ in $(seq 1 60); do
+    n=$(wc -c <"$work/traced.log"); if [ "$n" = "$size" ]; then still=$((still + 10)); else still=0; size=$n; fi
+    [ "$still" -ge 90 ] && break
+    sleep 10
+  done
+  grep -E "^traces:|extracted|model call" "$work/traced.log" | grep -v "exporting a span" | tail -20 || true
+  kill -TERM "${pids[0]}"; wait "${pids[0]}" || true
+  pids=()
+  echo "done: check service ${OTEL_SERVICE_NAME:-memstore} with --read, or on the Traces page"
+  exit 0
+fi
 
 # Until the stub has answered both kinds of call and no span has come for 90 s (a round ends 60 s after its last
 # call; the exporter sends every 5 s): at most 10 min.
