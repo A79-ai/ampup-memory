@@ -46,6 +46,7 @@ mod home_readers;
 mod index_notes;
 mod join;
 mod learn;
+mod lens_adopt;
 mod lenses;
 mod lobby;
 pub mod maintenance;
@@ -13523,6 +13524,9 @@ async fn directory_change(
         warnings.extend(more);
         let events: Vec<Value> = events.iter().map(|e| e.to_json()).collect();
         return Ok(json!({"org": org, "events": events, "warnings": warnings}));
+    }
+    if req["op"] == "adopt_lens_reads" {
+        return lens_adopt::handle(state, who, superuser, &req).await;
     }
     if req["op"] == "renote" {
         // Notes again from what people said (`crate::note_facts::renote`): keeps a scope's people's notes again
