@@ -680,15 +680,19 @@ doesn't ask)."
     /// Take back facts, for every reader: one by id, or every commit an extractor made so far (an actor prefix
     /// from the ledger, such as extract:<model>@g1/schema:<name>@v2, or a dreamer's, dream:<model>@s2). A withdrawn
     /// extractor's episodes are read again by the next extraction, summaries citing its facts are redone by the next
-    /// aggregation, and a withdrawn dreamer's endings, links and aliases are gone
+    /// aggregation, and a withdrawn dreamer's endings, links and aliases are gone. Many facts by id: --facts-file,
+    /// one id a line
     RetractFacts {
         scope: String,
         #[arg(
             long,
-            conflicts_with = "extractor",
-            required_unless_present = "extractor"
+            conflicts_with_all = ["extractor", "facts_file"],
+            required_unless_present_any = ["extractor", "facts_file"]
         )]
         fact: Option<String>,
+        /// A file of fact ids, one a line: each is retracted, and only it, a thousand to a commit
+        #[arg(long, value_name = "FILE", conflicts_with = "extractor")]
+        facts_file: Option<PathBuf>,
         #[arg(long)]
         extractor: Option<String>,
         /// A `serve --local` directory, retracted with its server stopped (an extractor's commits need that)
@@ -2360,6 +2364,36 @@ async fn retract_facts(
     Ok(())
 }
 
+/// `memstore retract-facts --facts-file`: as the catalog's owner, each id in `file` (one a line), and only it, a
+/// thousand to a commit. An id already retracted or not on main is counted and writes nothing.
+async fn retract_fact_file(store: &Store, scope: &str, file: &std::path::Path) -> Result<()> {
+    let actor = memstore::people::cli::owner().user;
+    let scope = Scope::parse(scope)?;
+    let ids: Vec<memstore::FactId> = std::fs::read_to_string(file)
+        .map_err(|e| anyhow::anyhow!("--facts-file {}: {e}", file.display()))?
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(memstore::FactId::from)
+        .collect();
+    anyhow::ensure!(!ids.is_empty(), "{}: no fact ids", file.display());
+    let (mut retracted, mut gone, mut unknown) = (0, 0, 0);
+    for chunk in ids.chunks(1000) {
+        let done = store.retract_fact_ids(&scope, &actor, chunk).await?;
+        retracted += done.retracted.len();
+        gone += done.already_gone.len();
+        unknown += done.unknown.len();
+        eprintln!(
+            "{scope}: {retracted} retracted, {gone} already gone, {unknown} unknown of {}",
+            ids.len()
+        );
+    }
+    println!(
+        "{scope}: {retracted} facts no reader sees any more ({gone} already gone, {unknown} unknown)"
+    );
+    Ok(())
+}
+
 /// `memstore merge-subjects`: as the catalog's owner, one pair or a plan file's pairs in order.
 async fn merge_subjects(
     store: &Store,
@@ -3474,9 +3508,14 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
             scope,
             fact,
             extractor,
+            facts_file,
             local: None,
             local_server,
         } if local_server.is_some() || std::env::var_os("AMPUP_MEMORY_PLATFORM").is_none() => {
+            anyhow::ensure!(
+                facts_file.is_none(),
+                "--facts-file retracts as the catalog's owner: with --local <DIR> (the server stopped) or a hosted catalog"
+            );
             return memstore::retract_cli::run(
                 local_server.as_deref(),
                 scope,
@@ -3489,11 +3528,15 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
             scope,
             fact,
             extractor,
+            facts_file,
             local: Some(dir),
             ..
         } => {
             let store = local_store(dir).await?;
             memstore::shared_answers::install_object_for(&store);
+            if let Some(file) = facts_file {
+                return retract_fact_file(&store, scope, file).await;
+            }
             return retract_facts(&store, scope, fact.as_deref(), extractor.as_deref()).await;
         }
         Cmd::CompactLedger {
@@ -3765,6 +3808,11 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
             min_wrong,
             ..
         } => advice(&store, &scope, &acl, min_wrong).await?,
+        Cmd::RetractFacts {
+            scope,
+            facts_file: Some(file),
+            ..
+        } => retract_fact_file(&store, &scope, &file).await?,
         Cmd::RetractFacts {
             scope,
             fact,
