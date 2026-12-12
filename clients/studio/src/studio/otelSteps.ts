@@ -485,7 +485,8 @@ const KIND_OF: Record<string, Step["kind"]> = {
 /**
  * The trace's conversation as steps, in time order: the system's instructions, what the user said, what the model
  * answered, each tool's run with its arguments and result, and each span that failed. As memstore renders it, a
- * message is said once however many model calls sent it again (each chat call re-sends the history); where the model
+ * message is said once however many model calls sent it again (each chat call re-sends the history), but each call's
+ * own answer is said, however alike two calls answered; where the model
  * calls are spans of their own, an agent's outer span (which repeats them) says nothing; and where the tools ran in
  * spans of their own, the messages that carry them again (an assistant's tool call, a tool's message in the next
  * call's input) are left out. Unlike memstore's episode, each tool's run is a step however alike two are, and no
@@ -503,9 +504,11 @@ export function otelSteps(spans: Span[]): OtelStep[] {
         t
           .split("\n")
           .every((l) => l.startsWith("calls ") || l.startsWith("returned "))));
-  const say = (s: Span, at: bigint, who: string, raw: string) => {
+  // `own`: a model call's own answer, said whatever came before. It is no re-sent history, and two calls may well
+  // answer alike; it still counts as said, so the history a later call re-sends doesn't say it again.
+  const say = (s: Span, at: bigint, who: string, raw: string, own = false) => {
     const t = raw.trim();
-    if (!t || said.has(`${who}\u0000${t}`)) return;
+    if (!t || (!own && said.has(`${who}\u0000${t}`))) return;
     said.add(`${who}\u0000${t}`);
     const kind = KIND_OF[who] ?? "text";
     out.push({
@@ -552,7 +555,7 @@ export function otelSteps(spans: Span[]): OtelStep[] {
       for (const [who, t] of inputs(s))
         if (!toolPart(who, t)) say(s, s.start, who, t);
       for (const [who, t] of outputs(s))
-        if (!toolPart(who, t)) say(s, s.end, who, t);
+        if (!toolPart(who, t)) say(s, s.end, who, t, isCall(s));
     }
     if (s.error != null)
       out.push({

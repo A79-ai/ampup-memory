@@ -25,12 +25,11 @@ class H(http.server.BaseHTTPRequestHandler):
         print(self.path, flush=True)
         if self.path.endswith("/decisions"):
             seen["decisions"] += 1
-            n = seen["decisions"]
-            # Each call answers a little differently, as a model does: replies that repeat are not told apart.
+            # Every call answers alike, as a model often does: a reader must still see each call's reply.
             ans = [
-                {"name": q["name"], "type": "predicate", "probability": round(0.5 + (n % 40) / 100, 2)}
+                {"name": q["name"], "type": "predicate", "probability": 0.8}
                 if q["type"] == "predicate"
-                else {"name": q["name"], "type": "choice", "choice": q["choices"][0]["value"], "confidence": round(0.5 + (n % 40) / 100, 2)}
+                else {"name": q["name"], "type": "choice", "choice": q["choices"][0]["value"], "confidence": 0.7}
                 for q in body.get("questions", [])
             ]
             return self.reply(200, {"model": "stub-decider-1", "answers": ans,
@@ -39,7 +38,7 @@ class H(http.server.BaseHTTPRequestHandler):
         if seen["chat"] == 1:
             return self.reply(400, {"error": {"message": "stub: the first chat call is refused"}})
         content = json.dumps({"rows": [{"kind": "owner", "feature": "payments on-call",
-                                        "value": f"Sam is on call for the payments API this week (answer {seen['chat']})",
+                                        "value": "Sam is on call for the payments API this week",
                                         "quote": "Sam is on call for the payments API this week"}]})
         return self.reply(200, {"id": "stub", "model": "stub-chat-1",
                                 "choices": [{"index": 0, "finish_reason": "stop",
