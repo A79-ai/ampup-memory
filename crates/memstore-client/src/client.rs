@@ -647,10 +647,10 @@ pub async fn login(server: Option<&str>, opts: &LoginOptions) -> Result<Credenti
                 .append_pair("access_type", "offline")
                 .append_pair("prompt", "consent");
         } else {
+            // No `resource`: servers verify the ID token (`Credentials::current`), which no resource changes,
+            // and a provider that has no API for the server refuses the sign-in outright (Auth0: "Service not
+            // found"), as it does for a customer's own engine at an address of theirs.
             q.append_pair("scope", "openid email offline_access");
-            if let Some(s) = server {
-                q.append_pair("resource", &format!("{s}/mcp"));
-            }
         }
     }
     eprintln!("Sign in at:\n{url}\n");
