@@ -14,6 +14,9 @@ Only what the checks can't tell you. CI (`.github/workflows/ci.yml`) enforces th
   `crates/memstore-client`, or the engine's org identity providers, sign-in metadata or `users disable`): run
   `tools/dev/byoc-signin/check.sh`, and `tools/dev/byoc-signin/windows-vm.sh` too when the client changed. Say in the PR
   what passed.
+- A change to model-call traces (`genai_trace`, a model call's span, the OTLP receiver, Studio's Traces): run
+  `tools/dev/otel-traces/check.sh`, which drives real calls to a stub model and checks every trace as Studio shows it.
+  Against a deployment, run it with `--read` and `OTEL_CHECK_SETTLED_MS=900000`. Say in the PR what it reported.
 - Before changing the directory, authentication or a read path, read `docs/design/directory.md` and answer its §5 questions
   in the PR, and show that the caller who must be refused is refused.
 - Before you push: `cargo fmt --all --check`, `cargo clippy --all-targets --locked -- -D warnings`,

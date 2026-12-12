@@ -31,7 +31,11 @@ export interface OtlpSpan {
   endTimeUnixNano?: string | number;
   attributes?: KeyValue[];
   droppedAttributesCount?: number;
-  events?: { timeUnixNano?: string | number; name?: string; attributes?: KeyValue[] }[];
+  events?: {
+    timeUnixNano?: string | number;
+    name?: string;
+    attributes?: KeyValue[];
+  }[];
   links?: { traceId?: string; spanId?: string; attributes?: KeyValue[] }[];
   status?: { code?: number; message?: string };
 }
@@ -40,8 +44,14 @@ export interface OtlpSpan {
 export interface OtelRow {
   episode: string;
   span: OtlpSpan;
-  resource: { resource?: { attributes?: KeyValue[]; droppedAttributesCount?: number }; schemaUrl?: string } | null;
-  scope: { scope?: { name?: string; version?: string; attributes?: KeyValue[] }; schemaUrl?: string } | null;
+  resource: {
+    resource?: { attributes?: KeyValue[]; droppedAttributesCount?: number };
+    schemaUrl?: string;
+  } | null;
+  scope: {
+    scope?: { name?: string; version?: string; attributes?: KeyValue[] };
+    schemaUrl?: string;
+  } | null;
 }
 
 /** `/browse {op: "otel_trace", trace_id}`. */
@@ -62,6 +72,9 @@ export interface OtelListed {
   duration_ms: number;
   spans: number;
   errors: number;
+  /** Its model calls and tool runs, by their spans' names (`chat …`, `execute_tool …`); absent from older servers. */
+  calls?: number;
+  tools?: number;
 }
 
 /** `/browse {op: "otel_traces", days, service?}`: newest first, at most 200 of `total`. */
@@ -73,7 +86,8 @@ export interface OtelTracesAnswer {
 
 /** What the page's links and the list call an OpenTelemetry trace: `otel:<trace id>`, apart from a session's id. */
 export const OTEL = "otel:";
-export const isOtel = (id: string | null | undefined): id is string => !!id && id.startsWith(OTEL);
+export const isOtel = (id: string | null | undefined): id is string =>
+  !!id && id.startsWith(OTEL);
 export const otelId = (traceId: string) => `${OTEL}${traceId}`;
 
 /** A value as memstore reads an attribute (`pb_any`): a string, number, boolean, list or object. */
@@ -82,12 +96,15 @@ export function anyValue(v: AnyValue | undefined): unknown {
   if (v.stringValue !== undefined) return v.stringValue;
   if (v.boolValue !== undefined) return v.boolValue;
   if (v.intValue !== undefined) return Number(v.intValue);
-  if (v.doubleValue !== undefined) return typeof v.doubleValue === "number" ? v.doubleValue : null;
+  if (v.doubleValue !== undefined)
+    return typeof v.doubleValue === "number" ? v.doubleValue : null;
   if (v.arrayValue) return (v.arrayValue.values ?? []).map(anyValue);
   if (v.kvlistValue) return attrsOf(v.kvlistValue.values);
   if (v.bytesValue !== undefined) {
     try {
-      return [...atob(v.bytesValue)].map((c) => c.charCodeAt(0).toString(16).padStart(2, "0")).join("");
+      return [...atob(v.bytesValue)]
+        .map((c) => c.charCodeAt(0).toString(16).padStart(2, "0"))
+        .join("");
     } catch {
       return v.bytesValue;
     }
@@ -152,7 +169,9 @@ export function spansOf(rows: OtelRow[]): Span[] {
       row,
     });
   }
-  return out.sort((a, b) => (a.start < b.start ? -1 : a.start > b.start ? 1 : 0));
+  return out.sort((a, b) =>
+    a.start < b.start ? -1 : a.start > b.start ? 1 : 0,
+  );
 }
 
 // Where each dialect says a call's tokens and cost (otel.rs's INPUT_TOKENS, OUTPUT_TOKENS, TOTAL_TOKENS, COST).
@@ -170,9 +189,19 @@ const OUTPUT_TOKENS = [
   "ai.usage.outputTokens",
   "llm.token_count.completion",
 ];
-const TOTAL_TOKENS = ["gen_ai.usage.total_tokens", "ai.usage.totalTokens", "llm.token_count.total"];
+const TOTAL_TOKENS = [
+  "gen_ai.usage.total_tokens",
+  "ai.usage.totalTokens",
+  "llm.token_count.total",
+];
 const COST = ["gen_ai.usage.total_cost", "gen_ai.usage.cost", "llm.cost.total"];
-const MODEL = ["gen_ai.response.model", "gen_ai.request.model", "ai.response.model", "ai.model.id", "llm.model_name"];
+const MODEL = [
+  "gen_ai.response.model",
+  "gen_ai.request.model",
+  "ai.response.model",
+  "ai.model.id",
+  "llm.model_name",
+];
 
 /** A scalar as text; none for an empty one, an object or a list. */
 function text(v: unknown): string | undefined {
@@ -196,11 +225,14 @@ function parsed(v: unknown): unknown {
 const compact = (v: unknown) => (typeof v === "string" ? v : JSON.stringify(v));
 const attr = (s: Span, k: string) => text(s.attrs[k]);
 const op = (s: Span) => attr(s, "gen_ai.operation.name") ?? "";
-const oiKind = (s: Span) => (attr(s, "openinference.span.kind") ?? "").toUpperCase();
-const has = (s: Span, k: string) => Object.prototype.hasOwnProperty.call(s.attrs, k);
+const oiKind = (s: Span) =>
+  (attr(s, "openinference.span.kind") ?? "").toUpperCase();
+const has = (s: Span, k: string) =>
+  Object.prototype.hasOwnProperty.call(s.attrs, k);
 
 /** A tool's run. */
-export const isTool = (s: Span) => op(s) === "execute_tool" || s.name === "ai.toolCall" || oiKind(s) === "TOOL";
+export const isTool = (s: Span) =>
+  op(s) === "execute_tool" || s.name === "ai.toolCall" || oiKind(s) === "TOOL";
 
 /** A call to a model: what tokens and cost are counted on (an AI SDK's outer span, which repeats its calls' usage,
  * is not one). */
@@ -213,7 +245,9 @@ export function isCall(s: Span): boolean {
     s.name.endsWith(".doStream") ||
     (!o &&
       !s.name.startsWith("ai.") &&
-      (has(s, "gen_ai.prompt") || has(s, "gen_ai.completion") || has(s, "gen_ai.usage.input_tokens")))
+      (has(s, "gen_ai.prompt") ||
+        has(s, "gen_ai.completion") ||
+        has(s, "gen_ai.usage.input_tokens")))
   );
 }
 
@@ -223,7 +257,8 @@ function number(s: Span, keys: string[]): number {
   for (const k of keys) {
     const v = s.attrs[k];
     if (typeof v === "number") return v;
-    if (typeof v === "string" && v.trim() && !Number.isNaN(Number(v))) return Number(v);
+    if (typeof v === "string" && v.trim() && !Number.isNaN(Number(v)))
+      return Number(v);
   }
   return 0;
 }
@@ -237,8 +272,9 @@ export function tokensOf(s: Span): [number, number] {
 export const costOf = (s: Span) => number(s, COST);
 
 export const toolOf = (s: Span) =>
-  ["gen_ai.tool.name", "ai.toolCall.name", "tool.name"].map((k) => attr(s, k)).find(Boolean) ??
-  s.name.replace(/^(execute_tool )+/, "");
+  ["gen_ai.tool.name", "ai.toolCall.name", "tool.name"]
+    .map((k) => attr(s, k))
+    .find(Boolean) ?? s.name.replace(/^(execute_tool )+/, "");
 
 function role(r: string): string {
   switch (r.toLowerCase()) {
@@ -260,19 +296,19 @@ function role(r: string): string {
   }
 }
 
-/** A text's first line that says something, cut to `n` characters. */
+/** A text's first line that says something (a letter or a digit: not a JSON body's lone `{`), cut to `n`
+ * characters. */
 export function first(s: string, n: number): string {
+  const lines = s.split("\n").map((l) => l.trim());
   const line =
-    s
-      .split("\n")
-      .map((l) => l.trim())
-      .find(Boolean) ?? "";
+    lines.find((l) => /[\p{L}\p{N}]/u.test(l)) ?? lines.find(Boolean) ?? "";
   return [...line].length > n ? `${[...line].slice(0, n).join("")}…` : line;
 }
 
 type Said = [who: string, text: string];
 type Obj = Record<string, unknown>;
-const isObj = (v: unknown): v is Obj => !!v && typeof v === "object" && !Array.isArray(v);
+const isObj = (v: unknown): v is Obj =>
+  !!v && typeof v === "object" && !Array.isArray(v);
 
 /** The text of a message's content: a string, or its parts (text, a tool call, a tool's response). */
 function parts(v: unknown): string[] {
@@ -285,7 +321,9 @@ function parts(v: unknown): string[] {
       const kind = typeof x.type === "string" ? x.type : "text";
       if (kind === "tool_call" || kind === "tool-call") {
         const args = x.arguments ?? x.args ?? x.input;
-        out.push(`calls ${text(x.name ?? x.toolName) ?? ""} with ${args === undefined ? "" : compact(args)}`);
+        out.push(
+          `calls ${text(x.name ?? x.toolName) ?? ""} with ${args === undefined ? "" : compact(args)}`,
+        );
       } else if (kind === "tool_call_response" || kind === "tool-result") {
         const r = x.response ?? x.result ?? x.output;
         if (r !== undefined) out.push(`returned ${compact(r)}`);
@@ -304,7 +342,8 @@ function messages(v: unknown, who: string): Said[] {
   let list: unknown[];
   if (Array.isArray(p)) list = p;
   else if (isObj(p) && "role" in p) list = [p];
-  else if (isObj(p) && "messages" in p) list = Array.isArray(p.messages) ? p.messages : [];
+  else if (isObj(p) && "messages" in p)
+    list = Array.isArray(p.messages) ? p.messages : [];
   else {
     const t = text(p);
     return t != null ? [[who, t]] : [];
@@ -321,7 +360,13 @@ function messages(v: unknown, who: string): Said[] {
 }
 
 /** Messages under flattened attributes (`gen_ai.prompt.0.role`, `gen_ai.prompt.0.content`, …). */
-function indexed(s: Span, prefix: string, roleK: string, contentK: string, who: string): Said[] {
+function indexed(
+  s: Span,
+  prefix: string,
+  roleK: string,
+  contentK: string,
+  who: string,
+): Said[] {
   const by = new Map<number, { r?: string; c?: string }>();
   for (const [k, v] of Object.entries(s.attrs)) {
     if (!k.startsWith(prefix)) continue;
@@ -329,7 +374,8 @@ function indexed(s: Span, prefix: string, roleK: string, contentK: string, who: 
     const dot = rest.indexOf(".");
     if (dot < 0) continue;
     const i = Number(rest.slice(0, dot));
-    if (!Number.isInteger(i) || i < 0 || !/^\d+$/.test(rest.slice(0, dot))) continue;
+    if (!Number.isInteger(i) || i < 0 || !/^\d+$/.test(rest.slice(0, dot)))
+      continue;
     const field = rest.slice(dot);
     const e = by.get(i) ?? {};
     if (field === roleK) e.r = text(v);
@@ -345,7 +391,11 @@ function indexed(s: Span, prefix: string, roleK: string, contentK: string, who: 
 export function inputs(s: Span): Said[] {
   const out: Said[] = [];
   if (has(s, "gen_ai.system_instructions"))
-    out.push(...parts(s.attrs["gen_ai.system_instructions"]).map((t): Said => ["System", t]));
+    out.push(
+      ...parts(s.attrs["gen_ai.system_instructions"]).map(
+        (t): Said => ["System", t],
+      ),
+    );
   for (const k of ["gen_ai.input.messages", "ai.prompt.messages"])
     if (has(s, k)) out.push(...messages(s.attrs[k], "User"));
   if (has(s, "ai.prompt")) {
@@ -358,13 +408,26 @@ export function inputs(s: Span): Said[] {
       if (p != null) out.push(["User", p]);
     }
   }
-  for (const k of ["gen_ai.prompt", "span.input"]) if (has(s, k)) out.push(...messages(s.attrs[k], "User"));
+  for (const k of ["gen_ai.prompt", "span.input"])
+    if (has(s, k)) out.push(...messages(s.attrs[k], "User"));
   out.push(...indexed(s, "gen_ai.prompt.", ".role", ".content", "User"));
-  out.push(...indexed(s, "llm.input_messages.", ".message.role", ".message.content", "User"));
+  out.push(
+    ...indexed(
+      s,
+      "llm.input_messages.",
+      ".message.role",
+      ".message.content",
+      "User",
+    ),
+  );
   if (!out.length && oiKind(s) === "LLM" && has(s, "input.value")) {
     const v = s.attrs["input.value"];
     const p = parsed(v);
-    out.push(...(isObj(p) && p.messages !== undefined ? messages(p.messages, "User") : messages(v, "User")));
+    out.push(
+      ...(isObj(p) && p.messages !== undefined
+        ? messages(p.messages, "User")
+        : messages(v, "User")),
+    );
   }
   return out;
 }
@@ -372,10 +435,24 @@ export function inputs(s: Span): Said[] {
 /** What a model call answered, in each dialect. */
 export function outputs(s: Span): Said[] {
   const out: Said[] = [];
-  for (const k of ["gen_ai.output.messages", "gen_ai.completion", "span.output"])
+  for (const k of [
+    "gen_ai.output.messages",
+    "gen_ai.completion",
+    "span.output",
+  ])
     if (has(s, k)) out.push(...messages(s.attrs[k], "Assistant"));
-  out.push(...indexed(s, "gen_ai.completion.", ".role", ".content", "Assistant"));
-  out.push(...indexed(s, "llm.output_messages.", ".message.role", ".message.content", "Assistant"));
+  out.push(
+    ...indexed(s, "gen_ai.completion.", ".role", ".content", "Assistant"),
+  );
+  out.push(
+    ...indexed(
+      s,
+      "llm.output_messages.",
+      ".message.role",
+      ".message.content",
+      "Assistant",
+    ),
+  );
   const t = attr(s, "ai.response.text");
   if (t != null) out.push(["Assistant", t]);
   const calls = parsed(s.attrs["ai.response.toolCalls"]);
@@ -383,7 +460,10 @@ export function outputs(s: Span): Said[] {
     for (const c of calls) {
       if (!isObj(c)) continue;
       const args = c.args ?? c.input;
-      out.push(["Assistant", `calls ${text(c.toolName) ?? ""} with ${args === undefined ? "" : compact(args)}`]);
+      out.push([
+        "Assistant",
+        `calls ${text(c.toolName) ?? ""} with ${args === undefined ? "" : compact(args)}`,
+      ]);
     }
   if (!out.length && oiKind(s) === "LLM") {
     const o = attr(s, "output.value");
@@ -419,7 +499,10 @@ export function otelSteps(spans: Span[]): OtelStep[] {
   const toolPart = (who: string, t: string) =>
     hasTools &&
     (who === "Tool" ||
-      (who === "Assistant" && t.split("\n").every((l) => l.startsWith("calls ") || l.startsWith("returned "))));
+      (who === "Assistant" &&
+        t
+          .split("\n")
+          .every((l) => l.startsWith("calls ") || l.startsWith("returned "))));
   const say = (s: Span, at: bigint, who: string, raw: string) => {
     const t = raw.trim();
     if (!t || said.has(`${who}\u0000${t}`)) return;
@@ -436,13 +519,24 @@ export function otelSteps(spans: Span[]): OtelStep[] {
   for (const s of spans) {
     if (isTool(s)) {
       const tool = toolOf(s);
-      const args = ["gen_ai.tool.call.arguments", "ai.toolCall.args", "input.value"]
+      const args = [
+        "gen_ai.tool.call.arguments",
+        "ai.toolCall.args",
+        "input.value",
+      ]
         .map((k) => s.attrs[k])
         .find((v) => text(v) != null);
-      const result = ["gen_ai.tool.call.result", "ai.toolCall.result", "output.value"]
+      const result = [
+        "gen_ai.tool.call.result",
+        "ai.toolCall.result",
+        "output.value",
+      ]
         .map((k) => s.attrs[k])
         .find((v) => text(v) != null);
-      const r = s.error != null ? `error: ${s.error}${result != null ? `\n${String(result)}` : ""}` : result;
+      const r =
+        s.error != null
+          ? `error: ${s.error}${result != null ? `\n${String(result)}` : ""}`
+          : result;
       out.push({
         kind: s.error != null ? "error" : "tool",
         label: tool,
@@ -455,16 +549,27 @@ export function otelSteps(spans: Span[]): OtelStep[] {
       continue;
     }
     if (!hasCalls || isCall(s)) {
-      for (const [who, t] of inputs(s)) if (!toolPart(who, t)) say(s, s.start, who, t);
-      for (const [who, t] of outputs(s)) if (!toolPart(who, t)) say(s, s.end, who, t);
+      for (const [who, t] of inputs(s))
+        if (!toolPart(who, t)) say(s, s.start, who, t);
+      for (const [who, t] of outputs(s))
+        if (!toolPart(who, t)) say(s, s.end, who, t);
     }
     if (s.error != null)
-      out.push({ kind: "error", label: s.name || "span", text: s.error, at: s.end, span: s.id });
+      out.push({
+        kind: "error",
+        label: s.name || "span",
+        text: s.error,
+        at: s.end,
+        span: s.id,
+      });
   }
-  // In time order, the order said kept where two share a moment (a call's messages, all at its start).
+  // In the order the calls started, each call's reply right after what it was sent (calls that ran side by side
+  // would otherwise list every prompt before any reply), the order said kept within a call.
+  const began = new Map(spans.map((s) => [s.id, s.start]));
+  const key = (s: OtelStep) => began.get(s.span) ?? s.at;
   return out
-    .map((s, i) => ({ s, i }))
-    .sort((a, b) => (a.s.at < b.s.at ? -1 : a.s.at > b.s.at ? 1 : a.i - b.i))
+    .map((s, i) => ({ s, i, k: key(s) }))
+    .sort((a, b) => (a.k < b.k ? -1 : a.k > b.k ? 1 : a.i - b.i))
     .map((x) => x.s);
 }
 
@@ -495,10 +600,15 @@ export function roots(spans: Span[]): Span[] {
   return spans.filter((s) => !s.parent || !ids.has(s.parent));
 }
 
-export function summary(traceId: string, spans: Span[], steps: OtelStep[]): OtelSummary {
+export function summary(
+  traceId: string,
+  spans: Span[],
+  steps: OtelStep[],
+): OtelSummary {
   const root = roots(spans)[0] ?? spans[0] ?? null;
   const services: string[] = [];
-  for (const s of root ? [root, ...spans] : spans) if (!services.includes(s.service)) services.push(s.service);
+  for (const s of root ? [root, ...spans] : spans)
+    if (!services.includes(s.service)) services.push(s.service);
   const models: string[] = [];
   let calls = 0,
     tools = 0,
@@ -532,7 +642,9 @@ export function summary(traceId: string, spans: Span[], steps: OtelStep[]): Otel
     outputTokens,
     cost,
     errors: spans.filter((s) => s.status === 2),
-    title: user ? first(user.text, 90) : first(root?.name ?? "", 90) || "OpenTelemetry trace",
+    title: user
+      ? first(user.text, 90)
+      : first(root?.name ?? "", 90) || "OpenTelemetry trace",
     root,
   };
 }
@@ -562,7 +674,13 @@ export function tree(spans: Span[]): { s: Span; depth: number }[] {
 /** The trace as an OTLP JSON export (`ExportTraceServiceRequest`), as its spans were received: grouped by their
  * resource, then their scope, every span as it was kept, each copy once. */
 export function otlpExport(rows: OtelRow[]): { resourceSpans: unknown[] } {
-  const byRes = new Map<string, { res: OtelRow["resource"]; scopes: Map<string, { scope: OtelRow["scope"]; spans: OtlpSpan[] }> }>();
+  const byRes = new Map<
+    string,
+    {
+      res: OtelRow["resource"];
+      scopes: Map<string, { scope: OtelRow["scope"]; spans: OtlpSpan[] }>;
+    }
+  >();
   for (const r of rows) {
     const rk = JSON.stringify(r.resource ?? {});
     const g = byRes.get(rk) ?? { res: r.resource, scopes: new Map() };
@@ -575,10 +693,20 @@ export function otlpExport(rows: OtelRow[]): { resourceSpans: unknown[] } {
   return {
     resourceSpans: [...byRes.values()].map((g) => ({
       ...(g.res ?? {}),
-      scopeSpans: [...g.scopes.values()].map((s) => ({ ...(s.scope ?? {}), spans: s.spans })),
+      scopeSpans: [...g.scopes.values()].map((s) => ({
+        ...(s.scope ?? {}),
+        spans: s.spans,
+      })),
     })),
   };
 }
 
 /** OTLP's span kinds, by their number. */
-export const SPAN_KIND = ["unspecified", "internal", "server", "client", "producer", "consumer"];
+export const SPAN_KIND = [
+  "unspecified",
+  "internal",
+  "server",
+  "client",
+  "producer",
+  "consumer",
+];

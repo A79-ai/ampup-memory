@@ -281,6 +281,8 @@ impl Decider {
         while questions.peek().is_some() {
             let batch: Vec<(String, Question)> =
                 questions.by_ref().take(QUESTIONS_PER_REQUEST).collect();
+            // What a span shows of it, read before the request takes the questions: what is asked, as a person reads it.
+            let asked = memstore_core::genai_trace::enabled().then(|| asked(&batch));
             let body = self.request(state, batch);
             // Not for an org past its model allowance or its expiry (`crate::limits`): the question waits.
             crate::extract::model_gate()?;
@@ -290,11 +292,14 @@ impl Decider {
                 Api::OpenRouter => "openrouter",
                 Api::OpenAi => "openai",
             };
-            let mut span = memstore_core::genai_trace::Call::start("chat", provider, &self.model);
+            let mut span =
+                memstore_core::genai_trace::Call::start_as("decide", "chat", provider, &self.model);
             span.set("memstore.decisions", true);
             span.default_task("decide");
             if span.on() {
-                span.prompt(&serde_json::to_string_pretty(&body).unwrap_or_default());
+                // The questions as its instructions, the text they are asked about as what it was sent.
+                span.system(asked.as_deref().unwrap_or_default());
+                span.prompt(&readable(state));
             }
             let v = match self.send(&body).await {
                 Ok(v) => v,
@@ -311,10 +316,7 @@ impl Decider {
                 span.usage(read, wrote);
                 span.cost(v["usage"]["cost"].as_f64());
                 span.response_model(v["model"].as_str());
-                span.answer(
-                    &serde_json::to_string_pretty(&v["answers"]).unwrap_or_default(),
-                    Some("stop"),
-                );
+                span.answer(&answered(&v["answers"]), Some("stop"));
                 span.ok();
             }
             drop(span);
@@ -469,5 +471,106 @@ impl Decider {
                 text.chars().take(300).collect::<String>()
             );
         }
+    }
+}
+
+/// The text a decision is asked about, as a person reads it: a string as it is, an object as one `key: value` line
+/// per field it fills (a list one item a line), so a trace's title is the first thing said, never a JSON brace.
+fn readable(state: &Value) -> String {
+    fn put(out: &mut String, key: Option<&str>, v: &Value, depth: usize) {
+        let pad = "  ".repeat(depth);
+        let empty = match v {
+            Value::Null => true,
+            Value::String(t) => t.trim().is_empty(),
+            Value::Array(a) => a.is_empty(),
+            Value::Object(o) => o.is_empty(),
+            _ => false,
+        };
+        if empty {
+            return;
+        }
+        let label = key
+            .map(|k| format!("{}: ", k.replace('_', " ")))
+            .unwrap_or_default();
+        match v {
+            Value::String(t) => out.push_str(&format!("{pad}{label}{t}\n")),
+            Value::Array(a) => {
+                if key.is_some() {
+                    out.push_str(&format!("{pad}{}\n", label.trim_end()));
+                }
+                for x in a {
+                    match x {
+                        Value::String(t) => out.push_str(&format!("{pad}- {t}\n")),
+                        x => put(out, None, x, depth + 1),
+                    }
+                }
+            }
+            Value::Object(o) => {
+                if key.is_some() {
+                    out.push_str(&format!("{pad}{}\n", label.trim_end()));
+                }
+                for (k, x) in o {
+                    put(out, Some(k), x, depth + usize::from(key.is_some()));
+                }
+            }
+            v => out.push_str(&format!("{pad}{label}{v}\n")),
+        }
+    }
+    match state {
+        Value::String(t) => t.clone(),
+        v => {
+            let mut out = String::new();
+            put(&mut out, None, v, 0);
+            out.trim_end().to_string()
+        }
+    }
+}
+
+/// The questions of one request as a person reads them, for its span: each by its name, what it asks and, for a
+/// choice, its options and when each applies.
+fn asked(questions: &[(String, Question)]) -> String {
+    let mut out = String::from("Answer each question about the text.\n");
+    for (name, q) in questions {
+        match q {
+            Question::Likely(i) => out.push_str(&format!("\n{name} (how likely, 0 to 1): {i}\n")),
+            Question::Choice(i, options) => {
+                out.push_str(&format!("\n{name} (one of {}): {i}\n", options.len()));
+                for (o, when) in options {
+                    out.push_str(&format!("  - {o}: {when}\n"));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// A request's answers as a person reads them, for its span: each question's name and its answer (a choice with
+/// its confidence, or a likelihood), in either API's shape.
+fn answered(answers: &Value) -> String {
+    let line = |name: &str, a: &Value| -> String {
+        let num = |k: &str| a[k].as_f64().map(|x| format!("{x:.2}"));
+        if let Some(c) = a["choice"].as_str() {
+            match num("confidence") {
+                Some(conf) => format!("{name}: {c} (confidence {conf})"),
+                None => format!("{name}: {c}"),
+            }
+        } else if let Some(p) = num("noul").or_else(|| num("probability")) {
+            format!("{name}: {p} likely")
+        } else {
+            format!("{name}: {a}")
+        }
+    };
+    match answers {
+        Value::Object(m) => m
+            .iter()
+            .map(|(n, a)| line(n, a))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        Value::Array(l) => l
+            .iter()
+            .map(|a| line(a["name"].as_str().unwrap_or("?"), a))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        v => v.to_string(),
     }
 }

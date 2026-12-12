@@ -82,7 +82,9 @@ const pct = (a: number, b: number) => `${Math.round((100 * a) / b)}%`;
 /** Dollars as a person reads them: cents under $10, whole dollars past it. */
 export function money(usd: number): string {
   if (usd > 0 && usd < 0.01) return "<$0.01";
-  return usd < 10 ? `$${usd.toFixed(2)}` : `$${Math.round(usd).toLocaleString()}`;
+  return usd < 10
+    ? `$${usd.toFixed(2)}`
+    : `$${Math.round(usd).toLocaleString()}`;
 }
 
 /** A count as a person reads it: 2.1M, 870k, 940. */
@@ -115,9 +117,18 @@ function Bars({ values, label }: { values: (number | null)[]; label: string }) {
       {values.map((v, i) => (
         <span
           key={i}
-          className={v === null ? "trs-bar trs-bar-none" : i === values.length - 1 ? "trs-bar trs-bar-last" : "trs-bar"}
+          className={
+            v === null
+              ? "trs-bar trs-bar-none"
+              : i === values.length - 1
+                ? "trs-bar trs-bar-last"
+                : "trs-bar"
+          }
           style={{
-            height: v === null || max === 0 ? undefined : `${Math.max(6, (100 * v) / max)}%`,
+            height:
+              v === null || max === 0
+                ? undefined
+                : `${Math.max(6, (100 * v) / max)}%`,
           }}
         />
       ))}
@@ -137,7 +148,15 @@ type Tile = {
 
 /** The tiles over the window: sessions a day, how many went well, spend a session, tool calls a session, and sessions
  * given advice against those held out (once there are enough of each). */
-export function StatTiles({ totals: t, days, byDay }: { totals: Totals; days: number; byDay: Day[] }) {
+export function StatTiles({
+  totals: t,
+  days,
+  byDay,
+}: {
+  totals: Totals;
+  days: number;
+  byDay: Day[];
+}) {
   const withOutcome = t.with_outcome ?? 0;
   const withUsage = t.with_usage ?? 0;
   const priced = t.priced ?? 0;
@@ -148,7 +167,9 @@ export function StatTiles({ totals: t, days, byDay }: { totals: Totals; days: nu
       label: "Sessions / day",
       value: perDay(t.sessions, days),
       small: `${t.sessions.toLocaleString()} in ${days} days`,
-      bars: <Bars values={shown.map((d) => d.sessions)} label="Sessions each day" />,
+      bars: (
+        <Bars values={shown.map((d) => d.sessions)} label="Sessions each day" />
+      ),
     },
     withOutcome
       ? {
@@ -157,11 +178,14 @@ export function StatTiles({ totals: t, days, byDay }: { totals: Totals; days: nu
           small: `of ${withOutcome.toLocaleString()} with an outcome`,
           bars: (
             <Bars
-              values={shown.map((d) => (d.with_outcome ? d.went_well / d.with_outcome : null))}
+              values={shown.map((d) =>
+                d.with_outcome ? d.went_well / d.with_outcome : null,
+              )}
               label="Share that went well each day"
             />
           ),
-          title: "Settled by what became of its pull requests, the person's rating, or how they answered its requests.",
+          title:
+            "Settled by what became of its pull requests, the person's rating, or how they answered its requests.",
         }
       : { label: "Went well", value: "—", small: "no outcome settled yet" },
     // A session's spend, over the sessions priced: a day's average would spread a few priced sessions over the whole
@@ -173,7 +197,9 @@ export function StatTiles({ totals: t, days, byDay }: { totals: Totals; days: nu
           small: `${money(t.cost_usd)} over ${priced.toLocaleString()} priced ${priced === 1 ? "session" : "sessions"}`,
           bars: (
             <Bars
-              values={shown.map((d) => (d.priced && d.cost_usd != null ? d.cost_usd / d.priced : null))}
+              values={shown.map((d) =>
+                d.priced && d.cost_usd != null ? d.cost_usd / d.priced : null,
+              )}
               label="Spend a session each day"
             />
           ),
@@ -191,7 +217,11 @@ export function StatTiles({ totals: t, days, byDay }: { totals: Totals; days: nu
           small: `${(t.tool_errors ?? 0).toLocaleString()} of ${t.tool_calls_checked.toLocaleString()} calls`,
           bars: (
             <Bars
-              values={shown.map((d) => (d.tool_calls_checked ? (d.tool_errors ?? 0) / d.tool_calls_checked : null))}
+              values={shown.map((d) =>
+                d.tool_calls_checked
+                  ? (d.tool_errors ?? 0) / d.tool_calls_checked
+                  : null,
+              )}
               label="Share of tool calls that failed each day"
             />
           ),
@@ -204,7 +234,9 @@ export function StatTiles({ totals: t, days, byDay }: { totals: Totals; days: nu
             small: `${count(Math.round((t.tokens ?? 0) / withUsage))} tokens a session`,
             bars: (
               <Bars
-                values={shown.map((d) => (d.with_usage ? d.tool_calls / d.with_usage : null))}
+                values={shown.map((d) =>
+                  d.with_usage ? d.tool_calls / d.with_usage : null,
+                )}
                 label="Tool calls a session each day"
               />
             ),
@@ -218,18 +250,22 @@ export function StatTiles({ totals: t, days, byDay }: { totals: Totals; days: nu
   ];
   return (
     <dl className="trs-tiles">
-      {tiles.flatMap((x) => (x ? [x] : [])).map((x) => (
-        <div key={x.label} title={x.title}>
-          <dt>{x.label}</dt>
-          <dd>
-            <span className="trs-fig">
-              <span className="trs-value">{x.value}</span>
-              <small className={x.tone ? `trs-${x.tone}` : undefined}>{x.small}</small>
-            </span>
-            {x.bars}
-          </dd>
-        </div>
-      ))}
+      {tiles
+        .flatMap((x) => (x ? [x] : []))
+        .map((x) => (
+          <div key={x.label} title={x.title}>
+            <dt>{x.label}</dt>
+            <dd>
+              <span className="trs-fig">
+                <span className="trs-value">{x.value}</span>
+                <small className={x.tone ? `trs-${x.tone}` : undefined}>
+                  {x.small}
+                </small>
+              </span>
+              {x.bars}
+            </dd>
+          </div>
+        ))}
     </dl>
   );
 }
@@ -263,17 +299,23 @@ function AdviceCell({ r }: { r: AgentRow }) {
   if (r.arm === "holdout") return <span className="lv-tag">Held out</span>;
   if (!r.notes.length) return <span className="ap-muted">No advice</span>;
   return (
-    <span className="lv-tag lv-tag-team" title={r.notes.map(topicName).join("\n")}>
+    <span
+      className="lv-tag lv-tag-team"
+      title={r.notes.map(topicName).join("\n")}
+    >
       {r.notes.length === 1 ? "1 note" : `${r.notes.length} notes`}
     </span>
   );
 }
 
-const num = (n: number | null | undefined, f: (n: number) => string = (n) => n.toLocaleString()) =>
-  n == null ? <span className="ap-muted">—</span> : f(n);
+const num = (
+  n: number | null | undefined,
+  f: (n: number) => string = (n) => n.toLocaleString(),
+) => (n == null ? <span className="ap-muted">—</span> : f(n));
 
 /** A tool as a person reads it: an MCP tool by its own name (`mcp__plugin_x_y__search_memory`: search_memory). */
-const toolName = (t: string) => (t.startsWith("mcp__") ? t.split("__").slice(-1)[0] || t : t);
+const toolName = (t: string) =>
+  t.startsWith("mcp__") ? t.split("__").slice(-1)[0] || t : t;
 
 /** The list's header, as wide as the list lays its rows out in columns (`lv-cols-trace-table`). */
 export function TraceHead({ who }: { who: boolean }) {
@@ -310,12 +352,20 @@ export function TraceItem({
 }) {
   return (
     <li>
-      <button className={`lv-item${on ? " on" : ""}`} aria-current={on || undefined} data-trace={r.id} onClick={pick}>
+      <button
+        className={`lv-item${on ? " on" : ""}`}
+        aria-current={on || undefined}
+        data-trace={r.id}
+        onClick={pick}
+      >
         <span className="lv-item-top">
           <span className="lv-item-title" title={r.title}>
             {r.title || "(no request)"}
             {(r.automated || r.backfilled) && (
-              <span className="ap-muted ap-small"> · {r.automated ? "a script's" : "backfilled"}</span>
+              <span className="ap-muted ap-small">
+                {" "}
+                · {r.automated ? "a script's" : "backfilled"}
+              </span>
             )}
           </span>
           <span className="lv-item-ago" title={when(r.asked_at)}>
@@ -328,17 +378,28 @@ export function TraceItem({
               {r.user ?? ""}
             </span>
           )}
-          <span className="lv-c lv-c-t ap-muted" title={r.kind ? topicName(r.kind) : undefined}>
+          <span
+            className="lv-c lv-c-t ap-muted"
+            title={r.kind ? topicName(r.kind) : undefined}
+          >
             {r.kind ? topicName(r.kind) : "—"}
           </span>
           <span className="lv-c">
             <Outcome r={r} />
           </span>
           <span className="lv-c lv-c-t lv-c-num trs-mono">{num(r.turns)}</span>
-          <span className="lv-c lv-c-t lv-c-num trs-mono">{num(r.tool_calls)}</span>
-          <span className="lv-c lv-c-t lv-c-num trs-mono">{num(r.tokens, count)}</span>
+          <span className="lv-c lv-c-t lv-c-num trs-mono">
+            {num(r.tool_calls)}
+          </span>
+          <span className="lv-c lv-c-t lv-c-num trs-mono">
+            {num(r.tokens, count)}
+          </span>
           <span className="lv-c lv-c-num trs-mono">
-            {r.cost_usd == null ? <span className="lv-t ap-muted">—</span> : money(r.cost_usd)}
+            {r.cost_usd == null ? (
+              <span className="lv-t ap-muted">—</span>
+            ) : (
+              money(r.cost_usd)
+            )}
           </span>
           <span className="lv-c lv-c-end">
             <AdviceCell r={r} />
@@ -354,13 +415,26 @@ function ms(n: number): string {
   if (n < 1000) return `${Math.round(n)}ms`;
   if (n < 10_000) return `${(n / 1000).toFixed(1)}s`;
   if (n < 60_000) return `${Math.round(n / 1000)}s`;
-  return n < 3_600_000 ? `${Math.round(n / 60_000)}m` : `${(n / 3_600_000).toFixed(1)}h`;
+  return n < 3_600_000
+    ? `${Math.round(n / 60_000)}m`
+    : `${(n / 3_600_000).toFixed(1)}h`;
 }
 
-/** An OpenTelemetry trace in the list (`otel_traces`), under the same columns as a session: its root span's name and
- * service, how long it took where a session says its turns, its spans where a session says its tools. Nothing grades
- * it, prices it or gives it advice: those read "—", and its outcome is its failed spans, where any did. */
-export function OtelItem({ t, who, on, pick }: { t: OtelListed; who: boolean; on: boolean; pick: () => void }) {
+/** An OpenTelemetry trace in the list (`otel_traces`), under the same columns as a session: its root span's name,
+ * its service and how long it took under it, its model calls as its turns and its tool runs as its tools. Tokens,
+ * cost and advice the list doesn't read: those read "—" (the trace's page has them), and its outcome is its failed
+ * spans, where any did. */
+export function OtelItem({
+  t,
+  who,
+  on,
+  pick,
+}: {
+  t: OtelListed;
+  who: boolean;
+  on: boolean;
+  pick: () => void;
+}) {
   const at = Date.parse(t.started_at) * 1000;
   const dash = <span className="ap-muted">—</span>;
   return (
@@ -374,7 +448,9 @@ export function OtelItem({ t, who, on, pick }: { t: OtelListed; who: boolean; on
         <span className="lv-item-top">
           <span className="lv-item-title" title={t.root}>
             {t.root || "(no root span)"}
-            <span className="trs-otel-tag">OTel · {t.service}</span>
+            <span className="trs-otel-tag">
+              OTel · {t.service} · {ms(t.duration_ms)}
+            </span>
           </span>
           <span className="lv-item-ago" title={when(at)}>
             {since(at)}
@@ -382,7 +458,10 @@ export function OtelItem({ t, who, on, pick }: { t: OtelListed; who: boolean; on
         </span>
         <span className="lv-item-meta">
           {who && (
-            <span className="lv-c ap-muted trc-who" title={`service.name: ${t.service}`}>
+            <span
+              className="lv-c ap-muted trc-who"
+              title={`service.name: ${t.service}`}
+            >
               {t.service}
             </span>
           )}
@@ -390,17 +469,22 @@ export function OtelItem({ t, who, on, pick }: { t: OtelListed; who: boolean; on
           <span className="lv-c">
             {t.errors > 0 ? (
               <span className="lv-chip lv-chip-bad">
-                {t.errors === 1 ? "1 error" : `${t.errors.toLocaleString()} errors`}
+                {t.errors === 1
+                  ? "1 error"
+                  : `${t.errors.toLocaleString()} errors`}
               </span>
             ) : (
               <span className="ap-muted lv-t">—</span>
             )}
           </span>
-          <span className="lv-c lv-c-t lv-c-num trs-mono" title="How long it took">
-            {ms(t.duration_ms)}
+          <span
+            className="lv-c lv-c-t lv-c-num trs-mono"
+            title="Its model calls"
+          >
+            {t.calls == null ? dash : t.calls.toLocaleString()}
           </span>
-          <span className="lv-c lv-c-t lv-c-num trs-mono" title="Its spans">
-            {t.spans.toLocaleString()}
+          <span className="lv-c lv-c-t lv-c-num trs-mono" title="Its tool runs">
+            {t.tools == null ? dash : t.tools.toLocaleString()}
           </span>
           <span className="lv-c lv-c-t lv-c-num trs-mono">{dash}</span>
           <span className="lv-c lv-c-num trs-mono">
@@ -415,7 +499,13 @@ export function OtelItem({ t, who, on, pick }: { t: OtelListed; who: boolean; on
 
 /** A kind of task the server found standing out in the window (`agent_sessions`' `insights`). */
 export type Insight =
-  | { type: "cost"; kind: Named; priced: number; median_usd: number; overall_median_usd: number }
+  | {
+      type: "cost";
+      kind: Named;
+      priced: number;
+      median_usd: number;
+      overall_median_usd: number;
+    }
   | {
       type: "went_wrong";
       kind: Named;
@@ -424,9 +514,18 @@ export type Insight =
       overall: { with_outcome: number; went_well: number };
     }
   | { type: "no_advice"; kind: Named; sessions: number }
-  | { type: "tool"; tool: string; calls: number; errors: number; overall: { calls: number; errors: number } };
+  | {
+      type: "tool";
+      tool: string;
+      calls: number;
+      errors: number;
+      overall: { calls: number; errors: number };
+    };
 
-function said(i: Insight, everyone = false): { tag: string; tone: string; title: string; line: string } {
+function said(
+  i: Insight,
+  everyone = false,
+): { tag: string; tone: string; title: string; line: string } {
   const topic = "kind" in i ? topicName(i.kind) : "";
   switch (i.type) {
     case "cost": {
@@ -493,7 +592,11 @@ export function Insights({
               {body}
             </div>
           ) : (
-            <button key={i.type} className="trs-ins-card" onClick={() => onTopic(i.kind.key)}>
+            <button
+              key={i.type}
+              className="trs-ins-card"
+              onClick={() => onTopic(i.kind.key)}
+            >
               {body}
               <span className="trs-ins-go">Show its sessions</span>
             </button>

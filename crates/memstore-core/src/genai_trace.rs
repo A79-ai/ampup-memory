@@ -153,6 +153,14 @@ impl Unit {
     }
 }
 
+impl Drop for Unit {
+    /// A unit no one holds any more is over: one whose work was cancelled (a timeout dropped [`within`]'s future) or
+    /// whose loop ended mid-round still sends its span, or its calls would name a parent that never comes.
+    fn drop(&mut self) {
+        self.close(None);
+    }
+}
+
 /// The conversation a span belongs to, under every name a tracing platform groups by: OpenTelemetry's
 /// `gen_ai.conversation.id`, `session.id` (Langfuse's sessions read either) and LangSmith's thread metadata.
 fn conversation_attrs(attrs: &mut Map<String, Value>, conversation: Option<&str>) {
@@ -283,6 +291,39 @@ fn round() -> Option<Arc<Unit>> {
         .ok()
 }
 
+/// Rounds of the calls made outside any unit of work or loop's round, one open for each org and task at a time:
+/// what work spawned with no context (a batch's sender, a writer's checks) still groups by.
+/// An org (none for a server's own work) and a task.
+type AmbientKey = (Option<String>, &'static str);
+static AMBIENT: LazyLock<Mutex<std::collections::HashMap<AmbientKey, Arc<Unit>>>> =
+    LazyLock::new(Default::default);
+
+/// The open round for `task`'s calls made now, for this org, outside any unit or loop ([`AMBIENT`]): opened again
+/// once the last one ended, went quiet or ran too long.
+fn ambient(task: &'static str) -> Arc<Unit> {
+    let key = (crate::log_org::current(), task);
+    let now = now_nanos();
+    let mut open = AMBIENT.lock().unwrap();
+    if let Some(u) = open.get(&key)
+        && (u.closed.load(Ordering::Relaxed)
+            || now.saturating_sub(u.touched.load(Ordering::Relaxed))
+                > ROUND_QUIET.as_nanos() as u64
+            || now.saturating_sub(u.start) > ROUND_LONGEST.as_nanos() as u64)
+    {
+        open.remove(&key).unwrap().close(None);
+    }
+    open.retain(|_, u| !u.closed.load(Ordering::Relaxed));
+    open.entry(key)
+        .or_insert_with(|| {
+            let u = Unit::new(task, None, None, false);
+            let mut rounds = OPEN_ROUNDS.lock().unwrap();
+            rounds.retain(|w| w.strong_count() > 0);
+            rounds.push(Arc::downgrade(&u));
+            u
+        })
+        .clone()
+}
+
 /// The rounds open in any task, so a quiet one is ended (its span sent) without waiting for its loop's next call.
 static OPEN_ROUNDS: Mutex<Vec<std::sync::Weak<Unit>>> = Mutex::new(Vec::new());
 
@@ -353,6 +394,12 @@ impl Call {
     /// A call of `operation` (`chat`, `text_completion`, ...) to `model` through `provider` (`openrouter`,
     /// `anthropic`, `aws.bedrock`, `ollama`, a CLI's name...).
     pub fn start(operation: &str, provider: &str, model: &str) -> Call {
+        Call::start_as(crate::loads::caller(), operation, provider, model)
+    }
+
+    /// [`Call::start`], for `task`'s work where nothing it runs in names one: a call made outside any unit of work
+    /// or loop's round goes to `task`'s round for its org ([`ambient`]), not to a trace of its own.
+    pub fn start_as(task: &'static str, operation: &str, provider: &str, model: &str) -> Call {
         let Some(e) = EXPORT.as_ref() else {
             return Call(None);
         };
@@ -362,7 +409,7 @@ impl Call {
         {
             return Call(None);
         }
-        let unit = current_unit();
+        let unit = current_unit().or_else(|| Some(ambient(task)));
         let mut attrs = Map::new();
         attrs.insert("gen_ai.operation.name".into(), json!(operation));
         attrs.insert("gen_ai.provider.name".into(), json!(provider));

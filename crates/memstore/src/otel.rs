@@ -1418,6 +1418,13 @@ pub async fn traces(
     Ok((*answer).clone())
 }
 
+/// Whether a span's name is a model call's, as OpenTelemetry's GenAI conventions name one (`{operation} {model}`).
+fn is_call_name(name: &str) -> bool {
+    ["chat ", "text_completion ", "generate_content "]
+        .iter()
+        .any(|p| name.starts_with(p))
+}
+
 /// [`traces`] worked out at state `vis`.
 async fn list_traces(
     store: &crate::Store,
@@ -1459,6 +1466,9 @@ async fn list_traces(
                 "duration_ms": end.saturating_sub(start.saturating_mul(1000)).max(0) as f64 / 1e6,
                 "spans": unique.len(),
                 "errors": spans.iter().filter(|s| s.status_code == 2).map(|s| s.span_id.as_str()).collect::<HashSet<_>>().len(),
+                // By the names OpenTelemetry's GenAI conventions give the spans (the list reads no attributes).
+                "calls": spans.iter().filter(|s| is_call_name(&s.name)).map(|s| s.span_id.as_str()).collect::<HashSet<_>>().len(),
+                "tools": spans.iter().filter(|s| s.name.starts_with("execute_tool")).map(|s| s.span_id.as_str()).collect::<HashSet<_>>().len(),
             })
         })
         .collect();
