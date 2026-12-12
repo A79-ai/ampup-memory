@@ -246,8 +246,9 @@ pub fn metric_families(text: &str) -> BTreeMap<String, f64> {
 }
 
 /// Variables whose values are shown: closed sets, numbers and model names, never a secret.
-const SHOWN: [&str; 19] = [
+const SHOWN: [&str; 20] = [
     "AMPUP_MEMORY_PLATFORM",
+    "AMPUP_MEMORY_GLUE_DATABASE_PREFIX",
     "AMPUP_MEMORY_CALLER_IDENTITY",
     "AMPUP_MEMORY_EMBED",
     "AMPUP_MEMORY_EMBED_MODEL",
