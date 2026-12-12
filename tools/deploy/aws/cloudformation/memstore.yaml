@@ -524,11 +524,16 @@ Resources:
 
   # HTTPS for the engine: CloudFront's own certificate, in front of the internal ALB EKS Auto Mode made for the
   # Ingress. The VPC origin reaches the ALB inside the VPC, so the hop behind CloudFront never crosses the internet.
+  # CloudFront is global: a VPC origin's name is one per account, not per region, so it carries the stack's id (an
+  # org's stack in a second region has the same stack name) and its tags name the stack.
   VpcOrigin:
     Type: AWS::CloudFront::VpcOrigin
     Properties:
+      Tags: [{Key: ampup-memory, Value: !Sub "${AWS::StackName}/${AWS::Region}"}]
       VpcOriginEndpointConfig:
-        Name: !Sub "${AWS::StackName}-engine"
+        Name: !Sub
+          - ampup-memory-${Tag}-engine
+          - Tag: !Select [0, !Split ["-", !Select [2, !Split ["/", !Ref AWS::StackId]]]]
         Arn: !GetAtt KubeBase.AlbArn
         HTTPPort: 80
         HTTPSPort: 443
