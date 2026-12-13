@@ -443,7 +443,7 @@ button.tv-c {
 .tv-crumb {
   display: flex;
   gap: 8px;
-  align-items: flex-start;
+  align-items: center;
   font-size: 11px;
   color: var(--faint);
 }
@@ -1267,10 +1267,6 @@ button.tv-c {
     grid-template-columns: 170px minmax(0, 1fr) 92px 52px;
   }
 }
-.tv-dr-acts {
-  gap: 12px;
-  font-size: 12px;
-}
 .tv-row[data-sub] .tv-pick {
   font-weight: 600;
 }
@@ -1555,4 +1551,185 @@ button.tv-c {
   .tc-row > .tc-num {
     display: none;
   }
+}
+
+/* A span drawer's header: its facts as one quiet line, its actions as small icons at the top right. */
+.tv-crumb > .tv-tools {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  margin: -4px -6px -4px 0;
+}
+.tf-thumbs {
+  display: inline-flex;
+  gap: 2px;
+}
+.tv-ib {
+  position: relative;
+  display: inline-grid;
+  place-items: center;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: none;
+  color: var(--ink-2);
+  font: inherit;
+  font-size: 15px;
+  line-height: 1;
+  cursor: pointer;
+}
+.tv-ib:hover,
+.tv-ib.on {
+  background: color-mix(in srgb, var(--ink) 9%, transparent);
+  color: var(--ink);
+}
+.tv-ib:focus-visible {
+  outline: 2px solid var(--ink);
+  outline-offset: 1px;
+}
+.tv-ib:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+.tf-t-good.on {
+  color: var(--tv-ok);
+  background: none;
+}
+.tf-t-bad.on {
+  color: var(--tv-err);
+  background: none;
+}
+.tv-ib[data-tip]:hover::after {
+  content: attr(data-tip);
+  position: absolute;
+  top: calc(100% + 6px);
+  right: 0;
+  z-index: 20;
+  white-space: nowrap;
+  padding: 3px 8px;
+  border: 1px solid var(--rule);
+  border-radius: 6px;
+  background: var(--sheet);
+  color: var(--ink);
+  font-size: 11px;
+  font-weight: 400;
+  pointer-events: none;
+}
+.tv-menu-at {
+  position: relative;
+  display: inline-flex;
+}
+.tv-menu {
+  position: absolute;
+  top: calc(100% + 6px);
+  right: 0;
+  z-index: 30;
+  display: flex;
+  flex-direction: column;
+  min-width: 200px;
+  padding: 5px;
+  border: 1px solid var(--rule);
+  border-radius: 9px;
+  background: var(--sheet);
+  box-shadow: 0 10px 28px rgb(0 0 0 / 0.28);
+}
+.tv-menu button {
+  padding: 6px 9px;
+  border: 0;
+  border-radius: 6px;
+  background: none;
+  color: var(--ink);
+  font: inherit;
+  font-size: 12.5px;
+  text-align: left;
+  cursor: pointer;
+}
+.tv-menu button:hover,
+.tv-menu button:focus-visible {
+  background: color-mix(in srgb, var(--ink) 9%, transparent);
+  outline: none;
+}
+.tv-menu hr {
+  margin: 4px 2px;
+  border: 0;
+  border-top: 1px solid var(--rule-soft);
+}
+.tv-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px 6px;
+  font-size: 12px;
+  color: var(--ink-2);
+}
+.tv-dot {
+  color: var(--faint);
+}
+.tv-m-bad {
+  color: var(--tv-err);
+}
+.tv-m-ok {
+  color: var(--tv-ok);
+}
+.tv-crit {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: #c9a03f;
+  cursor: help;
+}
+.tv-crit::before {
+  content: "";
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+}
+.tv-crit-tip {
+  position: absolute;
+  top: calc(100% + 6px);
+  left: -8px;
+  z-index: 20;
+  display: none;
+  width: 280px;
+  padding: 8px 10px;
+  border: 1px solid var(--rule);
+  border-radius: 8px;
+  background: var(--sheet);
+  color: var(--ink);
+  font-size: 12px;
+  line-height: 1.45;
+  box-shadow: 0 10px 28px rgb(0 0 0 / 0.24);
+}
+.tv-crit:hover .tv-crit-tip,
+.tv-crit:focus-visible .tv-crit-tip {
+  display: block;
+}
+.tv-dr-said {
+  margin: 0;
+}
+.tv-drawer:focus {
+  outline: none;
+}
+.tf-note-box {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 4px;
+  padding: 8px;
+  border: 1px solid var(--rule-soft);
+  border-radius: 8px;
+}
+.tf-note-box .tf-input {
+  resize: vertical;
+}
+.tf-note-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
 }

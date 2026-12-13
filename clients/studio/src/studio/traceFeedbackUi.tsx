@@ -237,6 +237,88 @@ export function FeedbackBar({ fb, target, what }: { fb: Feedback; target: Feedba
   );
 }
 
+const THUMB = "M7 10v11H3V10h4Zm2 11h8.3a2 2 0 0 0 2-1.6l1.2-6.4A2 2 0 0 0 18.5 10.6H14l.8-4.2A2 2 0 0 0 12.9 4L9 10v11Z";
+
+/** Good and Bad as two thumbs, for a span drawer's header. The reader's own say shows filled; pressing it again
+ * takes it back. `onBad`: told once a Bad is saved, to offer a note. */
+export function FeedbackThumbs({ fb, target, what, onBad }: { fb: Feedback; target: FeedbackTarget; what: string; onBad?: () => void }) {
+  const mine = mineOf(recordsOn(fb.records, target));
+  const [busy, setBusy] = useState(false);
+  if (!fb.canGive) return null;
+  const press = (v: "good" | "bad") => {
+    setBusy(true);
+    fb.give(target, mine?.value === v ? "withdraw" : { value: v, note: mine?.note }).then(
+      () => {
+        setBusy(false);
+        if (v === "bad" && mine?.value !== v) onBad?.();
+      },
+      () => setBusy(false),
+    );
+  };
+  const thumb = (v: "good" | "bad") => {
+    const on = mine?.value === v;
+    return (
+      <button
+        type="button"
+        className={`tv-ib tf-t tf-t-${v}${on ? " on" : ""}`}
+        aria-pressed={on}
+        aria-label={v === "good" ? "Good" : "Bad"}
+        data-tip={on ? `You marked this ${what} ${v} · press to take it back` : `Mark this ${what} ${v}`}
+        disabled={busy}
+        onClick={() => press(v)}
+      >
+        <svg viewBox="0 0 24 24" width="15" height="15" aria-hidden style={v === "bad" ? { transform: "rotate(180deg)" } : undefined}>
+          <path d={THUMB} fill={on ? "currentColor" : "none"} stroke="currentColor" strokeWidth="1.6" strokeLinejoin="round" />
+        </svg>
+      </button>
+    );
+  };
+  return (
+    <span className="tf-thumbs" role="group" aria-label={`Feedback on this ${what}`} data-feedback-on="span">
+      {thumb("good")}
+      {thumb("bad")}
+    </span>
+  );
+}
+
+/** A note on a span, for now only written to the console: what was wrong, in the reader's words. */
+export function FeedbackNote({ target, bad, onClose }: { target: FeedbackTarget; bad: boolean; onClose: () => void }) {
+  const [note, setNote] = useState("");
+  return (
+    <form
+      className="tf-note-box"
+      onSubmit={(e) => {
+        e.preventDefault();
+        if (note.trim()) console.info("[studio] feedback note", { ...target, note: note.trim() });
+        onClose();
+      }}
+    >
+      <textarea
+        className="tf-input"
+        rows={2}
+        maxLength={2000}
+        value={note}
+        autoFocus
+        placeholder={bad ? "What went wrong? (optional)" : "A note on this span"}
+        aria-label="Note"
+        onChange={(e) => setNote(e.target.value)}
+        onKeyDown={(e) => e.key === "Escape" && (e.stopPropagation(), onClose())}
+      />
+      <div className="tf-note-row">
+        <span className="tr-muted tr-small">{bad ? "Marked bad" : ""}</span>
+        <span className="tf-choices">
+          <button type="button" className="tv-f" onClick={onClose}>
+            {bad ? "Skip" : "Cancel"}
+          </button>
+          <button type="submit" className="tv-f on" disabled={!note.trim()}>
+            Save note
+          </button>
+        </span>
+      </div>
+    </form>
+  );
+}
+
 /** Right / Wrong on a fact check's row: Right says `good`; Wrong opens the choice of the verdict it should have
  * been (`onWrong`), drawn under the row by `VerdictForm`. The reader's own say shows pressed. */
 export function VerdictButtons({
