@@ -13,6 +13,11 @@
 //! episode lists spans of no conversation (`listed`): a span of a trace arriving after the trace's conversation is
 //! read through that conversation's episode where the same sender sent it to the same readers. An exporter's retry writes its rows again; reads
 //! keep one per span (trace and span id), episode and writer, the newest.
+//!
+//! Beside them too, what a list of traces says of a trace without reading its spans' bodies (`listed_attrs`, JSON,
+//! empty for most spans): the kind of trace its root names and the figures it says of itself (`ampup.*`
+//! attributes), and whether it is an agent's run. A column added after the first spans were stored: a row from
+//! before has none, and a table no span was written to since is read without it.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -27,7 +32,7 @@ use crate::{Scope, Store, longs, now_micros, strings, timestamps};
 pub const OTEL_SPANS: &str = "otel_spans";
 
 /// The columns read to list spans without their bodies.
-const HEADS: [&str; 13] = [
+const HEADS: [&str; 14] = [
     "trace_id",
     "span_id",
     "parent_span_id",
@@ -41,7 +46,11 @@ const HEADS: [&str; 13] = [
     "started_at",
     "duration_ns",
     "recorded_at",
+    LISTED_ATTRS,
 ];
+
+/// The column of what a list of traces says of a span's trace ([`SpanRow::listed_attrs`]).
+const LISTED_ATTRS: &str = "listed_attrs";
 
 pub(crate) fn otel_spans_schema() -> Result<iceberg::spec::Schema> {
     crate::schema(&[
@@ -67,6 +76,8 @@ pub(crate) fn otel_spans_schema() -> Result<iceberg::spec::Schema> {
         ("resource", true, PrimitiveType::String),
         ("scope", true, PrimitiveType::String),
         ("recorded_at", true, PrimitiveType::Timestamptz),
+        // What a list of traces says of the span's trace, as JSON; empty where it says nothing.
+        (LISTED_ATTRS, false, PrimitiveType::String),
     ])
 }
 
@@ -90,6 +101,9 @@ pub struct SpanRow {
     pub span: String,
     pub resource: String,
     pub scope: String,
+    /// What a list of traces says of its trace, as a JSON object (the span's `ampup.*` attributes, and `agent` where
+    /// it is an agent's run); empty where it says nothing, and for a row stored before the column was.
+    pub listed_attrs: String,
 }
 
 fn rows_of(batches: &[RecordBatch], bodies: bool) -> Vec<SpanRow> {
@@ -110,6 +124,8 @@ fn rows_of(batches: &[RecordBatch], bodies: bool) -> Vec<SpanRow> {
             longs(b, "duration_ns"),
         );
         let (started, recorded) = (timestamps(b, "started_at"), timestamps(b, "recorded_at"));
+        // Missing from a table no span was written to since the column came, null in a row from before.
+        let listed_attrs = crate::optional_strings(b, LISTED_ATTRS);
         let body = |c: &str| bodies.then(|| strings(b, c));
         let (json, resource, scope) = (body("span"), body("resource"), body("scope"));
         for i in 0..b.num_rows() {
@@ -141,6 +157,7 @@ fn rows_of(batches: &[RecordBatch], bodies: bool) -> Vec<SpanRow> {
                 span: pick(&json),
                 resource: pick(&resource),
                 scope: pick(&scope),
+                listed_attrs: listed_attrs[i].clone().unwrap_or_default(),
             };
             newest.insert(key, (at, row));
         }
@@ -172,7 +189,13 @@ impl Store {
         };
         let after = iceberg::expr::Reference::new("started_at")
             .greater_than_or_equal_to(iceberg::spec::Datum::timestamptz_micros(since));
-        let batches = crate::scan_rows(&table, Some(&HEADS), Some(after)).await?;
+        // A table from before `listed_attrs` has no such column to select until a span is written to it.
+        let schema = table.metadata().current_schema();
+        let heads: Vec<&str> = HEADS
+            .into_iter()
+            .filter(|c| schema.field_by_name(c).is_some())
+            .collect();
+        let batches = crate::scan_rows(&table, Some(&heads), Some(after)).await?;
         Ok(rows_of(&batches, false))
             .map(|r| r.into_iter().filter(|s| s.started_at >= since).collect())
     }
@@ -282,6 +305,7 @@ impl Store {
                 ("resource", text(&|r| &r.resource)),
                 ("scope", text(&|r| &r.scope)),
                 ("recorded_at", crate::ts(rows.iter().map(|_| Some(now)))),
+                (LISTED_ATTRS, text(&|r| &r.listed_attrs)),
             ],
             crate::OnConflict::Recommit,
         )

@@ -2858,24 +2858,35 @@ async fn listen(
                                         Ok(studio::route(req.method(), req.uri().path()))
                                     }
                                     Err(req) => {
+                                        let route =
+                                            format!("{} {}", req.method(), req.uri().path());
                                         // Its reads of a scope wait for one state of it at most
                                         // (`one_state_per_request`).
                                         let (r, limit) = crate::limits::watching(crate::loads::by(
                                             "request",
-                                            // Its model calls one trace ([`crate::genai_trace`]).
-                                            crate::genai_trace::within(
+                                            // Its model calls one trace ([`crate::genai_trace`]), of a request:
+                                            // its root says which route was asked.
+                                            crate::genai_trace::within_kind(
                                                 "request",
+                                                crate::genai_trace::KIND_REQUEST,
                                                 None,
-                                                crate::one_state_per_request(
-                                                    crate::lagging_past_endings(
-                                                        false,
-                                                        Box::pin(ratelimit::holding(handle(
-                                                            state.clone(),
-                                                            req,
-                                                            internal,
-                                                        ))),
-                                                    ),
-                                                ),
+                                                async {
+                                                    crate::genai_trace::note(
+                                                        "ampup.trace.route",
+                                                        route,
+                                                    );
+                                                    crate::one_state_per_request(
+                                                        crate::lagging_past_endings(
+                                                            false,
+                                                            Box::pin(ratelimit::holding(handle(
+                                                                state.clone(),
+                                                                req,
+                                                                internal,
+                                                            ))),
+                                                        ),
+                                                    )
+                                                    .await
+                                                },
                                             ),
                                         ))
                                         .await;

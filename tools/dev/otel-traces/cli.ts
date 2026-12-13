@@ -1,6 +1,8 @@
 // tools/dev/otel-traces/check.sh's reader: node cli.mjs <receiver base URL> [service], with the reader's headers in
 // MEMSTORE_HEADERS (`key=value,key2=value2`).
 import { check } from "./check";
+import { fixtures, type Fixture } from "./fixtures";
+import { checkKinds } from "./kinds";
 
 const [base, service] = process.argv.slice(2);
 const headers: Record<string, string> = { "content-type": "application/json" };
@@ -10,26 +12,50 @@ for (const kv of (process.env.MEMSTORE_HEADERS ?? "")
   const i = kv.indexOf("=");
   headers[kv.slice(0, i)] = kv.slice(i + 1);
 }
-const ok = await check(
-  async (body) => {
-    const r = await fetch(`${base}/browse`, {
+const browse = async <T>(body: object): Promise<T> => {
+  const r = await fetch(`${base}/browse`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify(body),
+  });
+  if (!r.ok)
+    throw new Error(
+      `/browse ${JSON.stringify(body)}: ${r.status} ${await r.text()}`,
+    );
+  return r.json() as Promise<T>;
+};
+
+// check.sh's own receiver is sent a trace of every kind (fixtures.ts), readable by the local reader: an outside
+// agent's among them, which memstore's own work never makes. `send` alone sends them and checks nothing.
+let sent: Fixture[] | undefined;
+if (process.env.OTEL_CHECK_FIXTURES === "1" || process.argv[4] === "send") {
+  // Started a few minutes ago, so no span ends after now.
+  sent = fixtures(BigInt(Date.now() - 180_000) * 1_000_000n);
+  for (const f of sent) {
+    const r = await fetch(`${base}/v1/traces`, {
       method: "POST",
-      headers,
-      body: JSON.stringify(body),
+      headers: { ...headers, "x-memstore-readers": "group:local" },
+      body: JSON.stringify(f.body),
     });
-    if (!r.ok)
-      throw new Error(
-        `/browse ${JSON.stringify(body)}: ${r.status} ${await r.text()}`,
-      );
-    return r.json();
-  },
+    if (!r.ok) throw new Error(`/v1/traces refused the fixture of ${f.name}: ${r.status} ${await r.text()}`);
+  }
+  if (process.argv[4] === "send") process.exit(0);
+}
+
+const need = process.env.OTEL_CHECK_NEED === "1";
+// A deployment's: traces whose last span is newer than this are still under way.
+const settledMs = Number(process.env.OTEL_CHECK_SETTLED_MS ?? 0) || undefined;
+// The fixtures are other services' traces: where they were sent, every service's are read.
+const opts = { need, fixtures: sent, service: sent?.length ? undefined : service || undefined, settledMs };
+const kindsOk = await checkKinds(browse, console.log, opts);
+const ok = await check(
+  browse,
   service || undefined,
   console.log,
   {
     // check.sh's own run: it was made to cover every kind of call (a decision, an extraction).
-    need: process.env.OTEL_CHECK_NEED === "1",
-    // A deployment's: traces whose last span is newer than this are still under way.
-    settledMs: Number(process.env.OTEL_CHECK_SETTLED_MS ?? 0) || undefined,
+    need,
+    settledMs,
   },
 );
-process.exit(ok ? 0 : 1);
+process.exit(ok && kindsOk ? 0 : 1);

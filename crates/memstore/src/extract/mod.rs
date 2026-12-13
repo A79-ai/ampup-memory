@@ -3858,7 +3858,24 @@ async fn run_with(
                     }
                     _ => Known::default(),
                 };
-                let r = log.run(ex.found(schema, offer, listing, &ep, &known)).await;
+                // Its trace is one record read into what is written down from it: the kind its root says, with
+                // what a list of traces says of it ([`memstore_core::genai_trace`]).
+                let r = log
+                    .run(async {
+                        use memstore_core::genai_trace as trace;
+                        // A record read for a kind of thing it was offered (`extract_goal`) answers in that
+                        // offer's own shape, which no view reads: its trace stays generic.
+                        if offer.is_none() {
+                            trace::kind(trace::KIND_EXTRACTION);
+                        }
+                        trace::note("ampup.trace.source", ep.source.as_str());
+                        let r = ex.found(schema, offer, listing, &ep, &known).await;
+                        if let Ok(found) = &r {
+                            trace::note("ampup.trace.facts", found.0.len());
+                        }
+                        r
+                    })
+                    .await;
                 (ep, r, log)
             })
             .buffer_unordered(ex.parallel(*PARALLEL))

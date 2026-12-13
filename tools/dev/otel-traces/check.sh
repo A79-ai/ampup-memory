@@ -12,7 +12,13 @@
 #   - every call carries what it was sent and, when it answered, what it answered;
 #   - its title (Studio's) reads as words, not a JSON body's `{`;
 #   - each call's reply sits next to its prompt;
-#   - the list's model-call count matches the trace's.
+#   - the list's model-call count matches the trace's;
+#   - each trace's kind (kinds.ts): a trace of every kind is sent to the receiver too (fixtures.ts: an outside
+#     agent's turn, a fact check, an extraction, a request, a job of no kind), and each is listed as its kind, as
+#     memstore's own extraction, fact check and requests are.
+#
+# To look at the traces it checked in Studio, keep the receiver's store: OTEL_CHECK_KEEP=<dir> tools/dev/otel-traces/check.sh,
+# then `ampup-memory serve --local <dir>` and open Traces.
 #
 # Against a deployment's receiver: tools/dev/otel-traces/check.sh --read <receiver URL> [service], with the
 # reader's headers in MEMSTORE_HEADERS (`authorization=Bearer …,x-memstore-readers=…`).
@@ -89,6 +95,9 @@ for i in 1 2 3; do
   echo "advice: $(curl -s -w ' %{http_code}' "$B/advice" -d "{\"question\":\"how do I deploy the payments API? ($run)\",\"session_id\":\"$sid\"}" | tail -c 200)"
   curl -sf "$B/sessions/end" -o /dev/null -d "{\"session_id\":\"$sid\",\"transcript\":\"User: deploy payments $i (run $run)\\nAssistant: deployed from CI; it went fine. User: always deploy from CI, never a laptop.\",\"outcome\":\"deployed\",\"reward\":1}"
 done
+# A pull request's text: what is written down from one is judged statement by statement (the fact check), a trace
+# of its own.
+curl -sf "$B/ingest" -o /dev/null -d "{\"episodes\":[{\"source\":\"github:acme/widgets#$run\",\"occurred_at\":$(date +%s)000000,\"acl\":[\"group:local\"],\"body\":\"Pull request $run. The deploy job retries a failed step three times. The gateway times a request out after 30 seconds. CI ran green on the branch.\"}]}"
 
 if [ "$mode" = "--real" ]; then
   # Until the server has logged nothing for 90 s (its calls and their rounds are over), at most 10 min; then stop
@@ -117,4 +126,12 @@ for _ in $(seq 1 60); do
 done
 grep "traces:" "$work/traced.log" | grep -v "exporting a span" || true
 echo "model calls the stub answered: $(grep -c /chat/ "$work/stub.log") chat, $(grep -c /decisions "$work/stub.log") decisions; spans received: $last"
-OTEL_CHECK_NEED=1 MEMSTORE_HEADERS="" node "$work/cli.mjs" "http://127.0.0.1:$R" memstore-check
+status=0
+OTEL_CHECK_NEED=1 OTEL_CHECK_FIXTURES=1 MEMSTORE_HEADERS="" node "$work/cli.mjs" "http://127.0.0.1:$R" memstore-check || status=$?
+if [ -n "${OTEL_CHECK_KEEP:-}" ]; then
+  # The receiver's store, kept to look at in Studio: `ampup-memory serve --local "$OTEL_CHECK_KEEP"`, then Traces.
+  kill -TERM "${pids[0]}"; wait "${pids[0]}" 2>/dev/null || true
+  rm -rf "$OTEL_CHECK_KEEP"; cp -R "$work/receiver" "$OTEL_CHECK_KEEP"
+  echo "kept the checked traces in $OTEL_CHECK_KEEP"
+fi
+exit $status

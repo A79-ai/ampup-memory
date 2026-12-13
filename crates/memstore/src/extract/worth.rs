@@ -274,17 +274,32 @@ async fn decided_one(d: &Decider, kind: Kind, said: String) -> anyhow::Result<Wh
             Question::Likely(format!("{PRIVATE} The statement: {said}")),
         ),
     ];
+    // Its span says what became of the statement, so a reader of the trace sees the verdict this code reached.
     let a = d
-        .decide(&json!(format!("Statement: {said}")), questions)
+        .decide_noting(&json!(format!("Statement: {said}")), questions, &|a| {
+            use memstore_core::genai_trace::{JUDGE_OUTCOME, JUDGE_REASON};
+            match verdict(a) {
+                None => vec![(JUDGE_OUTCOME, json!("kept"))],
+                Some(why) => vec![
+                    (JUDGE_OUTCOME, json!("dropped")),
+                    (JUDGE_REASON, json!(why)),
+                ],
+            }
+        })
         .await?;
+    Ok(verdict(&a))
+}
+
+/// What the decisions model's answers say of a statement: why it is dropped, or nothing against it.
+fn verdict(a: &std::collections::HashMap<String, Answer>) -> Why {
     // A question it didn't answer says nothing against the fact.
     if a.get("p").is_some_and(|p| p.likely() >= PRIVATE_AT) {
-        return Ok(Some("private".into()));
+        return Some("private".into());
     }
-    Ok(match a.get("v") {
+    match a.get("v") {
         Some(Answer::Choice { choice, .. }) if choice != "fact" => Some(choice.clone()),
         _ => None,
-    })
+    }
 }
 
 /// Facts a chat model judges in one call: a line each, so a round's records fit one short prompt.
@@ -404,9 +419,14 @@ pub async fn keeping_round(
         return read.into_iter().map(|(_, _, f)| f).collect();
     };
     let verdicts: Vec<Vec<Why>> = match &judge {
-        Judge::Decisions(d) => {
+        // A trace of its own, of independent judge calls: a statement each ([`memstore_core::genai_trace`]).
+        Judge::Decisions(d) => memstore_core::genai_trace::within_kind(
+            "fact_check",
+            memstore_core::genai_trace::KIND_JUDGE,
+            None,
+            async {
             use futures::StreamExt;
-            let mut out = vec![];
+            let mut out: Vec<Vec<Why>> = vec![];
             for (episode, kind, facts) in &read {
                 // Owned, so the futures borrow nothing (a server's background future must be Send for every
                 // lifetime).
@@ -430,8 +450,16 @@ pub async fn keeping_round(
                 }
                 out.push(asked.into_iter().map(|a| a.unwrap_or(None)).collect());
             }
+            // What a list of traces says of it: the records judged, and how many statements were kept and dropped.
+            let dropped = out.iter().flatten().filter(|w| w.is_some()).count();
+            let judged = out.iter().map(Vec::len).sum::<usize>();
+            memstore_core::genai_trace::note("ampup.trace.records", out.iter().filter(|o| !o.is_empty()).count());
+            memstore_core::genai_trace::note("ampup.trace.kept", judged - dropped);
+            memstore_core::genai_trace::note("ampup.trace.dropped", dropped);
             out
-        }
+            },
+        )
+        .await,
         Judge::Chat(ex) => {
             let all: Vec<(Kind, String)> = read
                 .iter()
