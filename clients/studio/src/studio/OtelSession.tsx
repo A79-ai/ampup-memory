@@ -20,8 +20,9 @@ import {
   type OtelTraceAnswer,
 } from "./otelSteps";
 import { CopyId, PageLink, PanelBar, stamp, type Embedded } from "./Trace";
-import { badgeOf, feedbackIndex } from "./traceFeedback";
-import { FeedbackBar, useFeedback, useFeedbackTraces } from "./traceFeedbackUi";
+import { badgeOf, feedbackIndex, recordsOn } from "./traceFeedback";
+import { FeedbackList, FeedbackNote, FeedbackThumbs, useFeedback, useFeedbackTraces } from "./traceFeedbackUi";
+import { ActionMenu } from "./traceSpans";
 import { factsOfListed, specOf } from "./traceKinds";
 import { LinkedTrace, shortSession, type OpenEntry } from "./traceLinks";
 import { failuresSaid, took, traceModel } from "./traceModel";
@@ -101,6 +102,7 @@ export function OtelSession({
   const fb = useFeedback(sel, a ? target : null);
   const listed = useFeedbackTraces(sel, true, DAYS);
   const given = useMemo(() => feedbackIndex(listed), [listed]);
+  const [noting, setNoting] = useState<"note" | "bad" | null>(null);
 
   const said = (text: React.ReactNode, alert = false) => (
     <div className="studio tr">
@@ -144,10 +146,14 @@ export function OtelSession({
           </h1>
           <div className="tr-head-pills">
             <CopyId id={session} what="session" />
+            <span className="tv-tools">
+              <FeedbackThumbs fb={fb} target={target} what="session" onBad={() => setNoting("bad")} />
+              {fb.canGive && <ActionMenu items={[["Add a note…", () => setNoting("note")]]} />}
+            </span>
           </div>
         </div>
         <p className="tv-lede">Every trace of one conversation, in the order they ran.</p>
-        <div className="tv-chips">
+        <div className="tv-chips tv-flat">
           <span className="tv-c" data-session-turns={m.turns.length}>
             {plural(m.turns.length, "turn")}
           </span>
@@ -165,7 +171,8 @@ export function OtelSession({
           {m.t0 > 0 && <span className="tv-c">{stamp(m.t0 * 1000)}</span>}
           <span className={`tv-c${errors ? " tv-c-bad" : ""}`}>{errors || "no errors"}</span>
         </div>
-        <FeedbackBar fb={fb} target={target} what="session" />
+        {noting && <FeedbackNote target={target} bad={noting === "bad"} what="session" onClose={() => setNoting(null)} />}
+        <FeedbackList fb={fb} target={target} records={recordsOn(fb.records, target).filter((r) => !r.mine)} />
         {a.total > a.traces.length && (
           <p className="tr-muted tr-small">
             The first {a.traces.length.toLocaleString()} of its {a.total.toLocaleString()} traces are shown.
