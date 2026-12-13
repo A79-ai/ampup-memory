@@ -35,6 +35,7 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::{LazyLock, Mutex};
 
 use anyhow::Result;
+use memstore_core::genai_trace::{Prompt, with_prompt};
 use serde_json::{Value, json};
 
 use crate::feedback::StoreFeedback;
@@ -243,12 +244,15 @@ pub async fn judge(
             )
         })
         .collect();
-    let answers = d
-        .decide(
+    // Each question is QUESTION numbered for its fact: its fixed text is QUESTION.
+    let answers = with_prompt(
+        Prompt::of("decide.served_checks", &[QUESTION]),
+        d.decide(
             &json!({"facts": shown, "conversation": conversation}),
             questions,
-        )
-        .await?;
+        ),
+    )
+    .await?;
     Ok((1..=facts.len())
         .map(|n| answers.get(&format!("f{n}")).map_or(0.0, |a| a.likely()))
         .collect())

@@ -140,6 +140,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use futures::StreamExt;
+use memstore_core::genai_trace::{Prompt, with_prompt};
 use serde::Serialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -2837,10 +2838,15 @@ impl Audience<'_> {
             self.scope,
             json!({"audience": self.entry, "dreamer": self.reader}),
         );
+        let name = match role {
+            "dream_names" => "dream.names",
+            _ => "dream.sweep",
+        };
         let reply = log
             .run(async {
                 train_log::also_read(shown);
-                self.ex.complete_with(&p, MAX_REPLY_TOKENS).await
+                let made = self.ex.complete_with(&p, MAX_REPLY_TOKENS);
+                with_prompt(Prompt::of(name, &[prompt]), made).await
             })
             .await;
         Some(reply.and_then(|r| {
@@ -3336,12 +3342,15 @@ async fn run_sweep<'a>(
                 })
                 .collect();
             let answers = futures::future::join_all(asks.iter().map(|(_, state)| {
-                decider.decide(
-                    state,
-                    vec![(
-                        "q".into(),
-                        crate::decide::Question::Likely(GATE_ENDS.into()),
-                    )],
+                with_prompt(
+                    Prompt::of("decide.dream_ends", &[]),
+                    decider.decide(
+                        state,
+                        vec![(
+                            "q".into(),
+                            crate::decide::Question::Likely(GATE_ENDS.into()),
+                        )],
+                    ),
                 )
             }))
             .await;

@@ -21,6 +21,7 @@
 use std::collections::BTreeSet;
 
 use anyhow::Result;
+use memstore_core::genai_trace::{Prompt, with_prompt};
 use serde_json::{Value, json};
 
 use crate::decide::{Answer, Decider, Question};
@@ -507,7 +508,10 @@ pub async fn decide(decider: Option<&Decider>, asked: &Asked, notes: &[String], 
             Question::Likely(format!("{SETTLES}\n\n{n}")),
         )
     }));
-    let answers = match d.decide(&state(asked, &notes), qs).await {
+    // An ask's questions quote the agent's question and options, and a note's is SETTLES and the note: their fixed
+    // text is SETTLES and SETTLED.
+    let template = Prompt::of("decide.answer", &[SETTLES, SETTLED]);
+    let answers = match with_prompt(template, d.decide(&state(asked, &notes), qs)).await {
         Ok(a) => a,
         Err(e) => {
             eprintln!("answer: the decisions model failed: {e:#}");

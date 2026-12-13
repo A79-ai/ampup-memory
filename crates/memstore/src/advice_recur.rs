@@ -21,6 +21,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use anyhow::Result;
+use memstore_core::genai_trace::{Prompt, with_prompt};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -289,7 +290,10 @@ async fn check_in(store: &Store, scope: &Scope) -> Result<Checked> {
                 if qs.is_empty() {
                     continue;
                 }
-                let a = d.decide(&json!({"later_messages": said}), qs).await?;
+                // Each question is RECUR_ASK and a lesson: its fixed text is RECUR_ASK.
+                let template = Prompt::of("decide.advice_recur", &[RECUR_ASK]);
+                let a =
+                    with_prompt(template, d.decide(&json!({"later_messages": said}), qs)).await?;
                 for (name, ans) in a {
                     if ans.likely() < recur_min() {
                         continue;

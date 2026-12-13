@@ -40,6 +40,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{LazyLock, Mutex};
 
 use anyhow::Result;
+use memstore_core::genai_trace::with_prompt;
 
 use crate::extract::Extractor;
 use crate::origin::Origin;
@@ -624,7 +625,9 @@ pub async fn share(store: &Store, scope: &Scope, model: &Extractor) -> Result<us
             true => "(nothing)".to_string(),
             false => known.join("\n"),
         };
-        let prompt = format!(
+        let (template, prompt) = memstore_core::prompt!(
+            "facts_share.shared",
+            [],
             "Below are facts about the organization's own things (its repositories and how it works), each from one \
              person's own memory (numbered by person). Find the values at least {n} different people hold the same of: \
              the same thing and attribute (the same entity and predicate), and the same value (a command quoted the \
@@ -642,7 +645,7 @@ pub async fn share(store: &Store, scope: &Scope, model: &Extractor) -> Result<us
              Facts:\n{fence}\n{joined}\n{fence}",
             words.join("\n")
         );
-        let reply = model.complete_with(&prompt, 800).await?;
+        let reply = with_prompt(template, model.complete_with(&prompt, 800)).await?;
         let found = crate::keep::groups(&reply);
         groups_n += found.len();
         // What passed, by subject, before anything is written: a one-valued predicate shares only a lone value.
@@ -691,7 +694,9 @@ pub async fn share(store: &Store, scope: &Scope, model: &Extractor) -> Result<us
                         .collect();
                     missing.sort();
                     missing.dedup();
-                    let again = format!(
+                    let (template, again) = memstore_core::prompt!(
+                        "facts_share.rewrite",
+                        [],
                         "Rewrite this as one plain, natural sentence for a whole team, saying only what it says that \
                          these words can say. Besides short words (of three letters or fewer), use only these words, \
                          each written as it is here (its plural is fine): {}. Leave out these words of it, which too \
@@ -700,7 +705,7 @@ pub async fn share(store: &Store, scope: &Scope, model: &Extractor) -> Result<us
                         words.join(", "),
                         missing.join(", ")
                     );
-                    let t = model.complete_with(&again, 160).await?;
+                    let t = with_prompt(template, model.complete_with(&again, 160)).await?;
                     // A model may think aloud before its answer: its last line that passes the check, if any.
                     let passing = t
                         .lines()

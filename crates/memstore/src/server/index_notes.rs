@@ -368,14 +368,19 @@ pub(super) fn take(who: &Principal, n: usize) -> Result<(), String> {
 
 /// `prompt` answered by the model as a JSON object holding the list `key`: the reply and that object. A reply that
 /// holds none (cut off, or prose around broken JSON) is asked once more before giving up; its length and why it ended
-/// are logged, so a failure says why.
+/// are logged, so a failure says why. Its calls are made from the prompt `name`, whose template is `blank`: the
+/// prompt asked of no items (its instructions alone), with the schema.
 async fn answer(
     cx: &Extractor,
+    (name, blank): (&'static str, String),
     prompt: String,
     schema: Value,
     key: &str,
 ) -> Result<(Value, Value)> {
-    let prompt = format!(
+    let schema = schema.to_string();
+    let (template, prompt) = memstore_core::prompt!(
+        name,
+        [&blank, &schema],
         "{prompt}\n\nAnswer with one JSON object and nothing else, of this JSON schema: {schema}"
     );
     let body = json!({"messages": [{"role": "user", "content": prompt}], "max_tokens": 8000,
@@ -383,7 +388,8 @@ async fn answer(
     let mut tries = 0;
     loop {
         tries += 1;
-        let v = cx.chat(body.clone()).await?;
+        let v = memstore_core::genai_trace::with_prompt(template.clone(), cx.chat(body.clone()))
+            .await?;
         let reply = v["choices"][0]["message"]["content"]
             .as_str()
             .unwrap_or_default();
@@ -461,6 +467,10 @@ pub(super) async fn run(ask: Ask) -> Result<Value> {
         Task::Feedback => {
             let (v, o) = answer(
                 &cx,
+                (
+                    "index_notes.feedback",
+                    crate::hook::index::feedback_prompt(&[])?,
+                ),
                 crate::hook::index::feedback_prompt(&ask.items)?,
                 crate::hook::index::feedback_schema(),
                 "advice",
@@ -497,6 +507,10 @@ pub(super) async fn run(ask: Ask) -> Result<Value> {
         Task::Questions => {
             let (v, o) = answer(
                 &cx,
+                (
+                    "index_notes.questions",
+                    crate::hook::index::questions_prompt(&[])?,
+                ),
                 crate::hook::index::questions_prompt(&ask.items)?,
                 crate::hook::index::questions_schema(),
                 "labels",
@@ -519,6 +533,10 @@ pub(super) async fn run(ask: Ask) -> Result<Value> {
         Task::Schema => {
             let (v, o) = answer(
                 &cx,
+                (
+                    "index_notes.schema",
+                    crate::hook::index::schema_prompt(&[])?,
+                ),
                 crate::hook::index::schema_prompt(&ask.items)?,
                 crate::hook::index::schema_schema(),
                 "connectors",
@@ -535,6 +553,7 @@ pub(super) async fn run(ask: Ask) -> Result<Value> {
     }
     let (v, o) = answer(
         &cx,
+        ("index_notes.notes", crate::hook::index::notes_prompt(&[])?),
         crate::hook::index::notes_prompt(&ask.items)?,
         crate::hook::index::notes_schema(),
         "notes",

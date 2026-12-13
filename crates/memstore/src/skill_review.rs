@@ -1615,16 +1615,26 @@ pub async fn review(
         .as_ref()
         .and_then(|b| b["rejected"].as_array().cloned())
         .unwrap_or_default();
-    let rejected_text = match rejected.is_empty() {
-        true => String::new(),
-        false => format!(
-            "\n\nRevisions proposed before that the skill's owners rejected (closed without merging), with why when \
+    // The rejected part is a template of its own: its version joins the review's where it is used.
+    let (rejected_template, rejected_text) = match rejected.is_empty() {
+        true => (String::new(), String::new()),
+        false => {
+            let (p, s) = memstore_core::prompt!(
+                "skill_review.rejected",
+                [],
+                "\n\nRevisions proposed before that the skill's owners rejected (closed without merging), with why when \
              they said: don't propose these again unless the evidence above shows something new.\n{}",
-            serde_json::to_string_pretty(&rejected)?
-        ),
+                serde_json::to_string_pretty(&rejected)?
+            );
+            (p.version, s)
+        }
     };
     let f = crate::extract::fence(&[&skill.body, &evidence_text, &rejected_text]);
-    let prompt = format!(
+    let excerpt = if excerpts { "where kept, " } else { "" };
+    let (described, body) = (skill.described(), &skill.body);
+    let (template, prompt) = memstore_core::prompt!(
+        "skill_review.review",
+        [excerpt, &rejected_template],
         "You maintain a team's agent skills: instructions agents follow for a kind of task. Below is one skill, then \
          what came of the agent sessions that used it: each session's task, its outcome (from what became of its \
          pull requests or what the person did next), the judge's reading, and {excerpt}what happened after the \
@@ -1643,14 +1653,13 @@ pub async fn review(
          {{\"verdict\": \"revise\" | \"keep\", \"summary\": \"one or two sentences for the skill's owners\", \
          \"changes\": [{{\"what\": \"the change\", \"why\": \"the evidence for it\"}}], \"skill_md\": \"the whole \
          revised skill (only when revising)\"}}\n\n\
-         The skill ({described}):\n{f}\n{body}\n{f}\n\nThe evidence:\n{f}\n{evidence_text}{rejected_text}\n{f}\n",
-        excerpt = if excerpts { "where kept, " } else { "" },
-        described = skill.described(),
-        body = skill.body,
+         The skill ({described}):\n{f}\n{body}\n{f}\n\nThe evidence:\n{f}\n{evidence_text}{rejected_text}\n{f}\n"
     );
-    let reply = cx
-        .complete_if(&prompt, 16000, |r| json_object(r).is_some())
-        .await?;
+    let reply = memstore_core::genai_trace::with_prompt(
+        template,
+        cx.complete_if(&prompt, 16000, |r| json_object(r).is_some()),
+    )
+    .await?;
     let Some(v) = json_object(&reply) else {
         bail!("the model's review of {} wasn't JSON", skill.name);
     };

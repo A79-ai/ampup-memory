@@ -211,6 +211,16 @@ as if it didn't exist.
   `"linked_from": true` also `links.from`, the traces that link to it, and with `"spans": false` no span. A session
   lists, and a trace is linked with, only traces the caller may read: a link to any other is left out, of the
   linking span as it is read back too.
+- Prompt versions: a model call's span says the prompt it was made from as `gen_ai.prompt.name` and
+  `gen_ai.prompt.version` (Langfuse's `langfuse.observation.prompt.name` / `.version` and `langfuse.prompt.*` are
+  read too). memstore's own calls say them: the name is the call site's (`extract.facts`, `decide.worth_fact`...)
+  and the version is a short hash of the prompt's template, the fixed text it is made from, so it changes only when
+  that text does. `otel_traces` rows and the `otel_trace` answer carry `prompts`, the versions their model calls
+  say. `{"op": "otel_prompts", "days": 7, "service"?: ..., "name"?: ...}` lists each version seen in the window
+  (1 to 30 days) with its `calls`, `errors`, `error_rate`, `mean_ms`, tokens, `cost`, `first_at`, `last_at`, and the
+  feedback that stands on its calls (`good`, `bad`, `relabelled`, `bad_rate`): feedback on a call's span counts for
+  that call's version, feedback on a whole trace once for each version called in it. Versions of one prompt are
+  listed newest first. Every figure is of the calls the caller may read.
 - `/retract` hides an episode, and every fact citing it, for every reader on every branch at every time. The bytes
   stay until a purge (`ampup-memory org purge`). A retracted record written again stays retracted. An ingest key
   retracts one source, one episode, or a prefix that names a source family and something in it

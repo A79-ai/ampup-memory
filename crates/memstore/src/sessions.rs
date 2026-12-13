@@ -33,6 +33,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use anyhow::Result;
+use memstore_core::genai_trace::{Prompt, with_prompt};
 use serde::Serialize;
 use serde_json::{Value, json};
 
@@ -4037,7 +4038,11 @@ pub async fn useful(
         }
     }
     state["advice"] = json!(head(advice, 3_000));
-    let answers = d.decide(&state, questions).await?;
+    let answers = with_prompt(
+        Prompt::of("decide.sessions_useful", &[]),
+        d.decide(&state, questions),
+    )
+    .await?;
     let likely = |k: &str| answers.get(k).map_or(0.0, |a| a.likely());
     let p = likely("useful");
     crate::advice_lookups::fitted(p);
@@ -4287,7 +4292,10 @@ async fn read_against_run(
     let task = crate::hook::redact(&head(task, 1_500));
     let run = crate::hook::redact(&both_ends_of(run, MOMENT_RUN));
     let f = fence(&[&task, &run, sections]);
-    let prompt = format!(
+    // Its template: the instructions, with the moment's own fixed words.
+    let (template, prompt) = memstore_core::prompt!(
+        "sessions.moment",
+        [at, ask],
         "An AI agent asked for its team's advice at a moment of its work: {at}. Below are the items of the team's note \
          for this kind of task that matter at this moment, then the task and the run so far (its start and its end).\n\n\
          {ask}\n\n\
@@ -4301,7 +4309,8 @@ async fn read_against_run(
         scope,
         json!({"moment": format!("{moment:?}")}),
     );
-    match tokio::time::timeout(MOMENT_WAIT, log.run(cx.complete_with(&prompt, 600))).await {
+    let asking = log.run(with_prompt(template, cx.complete_with(&prompt, 600)));
+    match tokio::time::timeout(MOMENT_WAIT, asking).await {
         Ok(Ok(reply)) => {
             let reply = reply.trim();
             (!reply.is_empty())
@@ -4530,7 +4539,9 @@ async fn fire_now(
         .unwrap_or_default();
     let f = fence(&[&triggers_text, &pitfalls, &body, &tool_line]);
     // Built in one go: a `{slot}` in a note or an event is never expanded.
-    let prompt = format!(
+    let (template, prompt) = memstore_core::prompt!(
+        "sessions.trigger",
+        [OP_PROMPT],
         "{OP_PROMPT}\n{f}\nTriggers:\n{triggers_text}\n\nPitfalls:\n{pitfalls}\n\nMatched trigger: {matched:?}\n\n\
          Event: {}{tool_line}\n{body}\n{f}",
         event.kind
@@ -4550,6 +4561,7 @@ async fn fire_now(
         cx: cx.clone(),
         id: id.clone(),
         situation: k,
+        template,
         prompt,
         then: matched.then().to_string(),
         sources: [triggers_text, pitfalls],
@@ -4638,6 +4650,8 @@ struct Routing {
     cx: Extractor,
     id: String,
     situation: String,
+    /// What `prompt` is made from.
+    template: Prompt,
     prompt: String,
     /// The matched trigger's own text: what replaces router text that isn't the note's.
     then: String,
@@ -4659,6 +4673,7 @@ impl Routing {
             cx,
             id,
             situation: k,
+            template,
             prompt,
             then,
             sources: [triggers_text, pitfalls],
@@ -4668,7 +4683,7 @@ impl Routing {
         } = self;
         let (store, scope, who) = (&store, &scope, &who);
         let tool = tool.as_deref();
-        let reply = cx.complete_with(&prompt, 600).await?;
+        let reply = with_prompt(template, cx.complete_with(&prompt, 600)).await?;
         let v = json_object(&reply).unwrap_or_default();
         let mut text = v["text"]
             .as_str()
@@ -5712,7 +5727,11 @@ pub async fn judge(
             );
             // The scope's org and team context first ([`crate::context`]).
             let cx = crate::context::onto(store, scope, cx).await;
-            match log.run(cx.complete(&cx.in_context(&prompt))).await {
+            let template = Prompt::of("sessions.judge", &[JUDGE_PROMPT, JUDGE_RULES]);
+            match log
+                .run(with_prompt(template, cx.complete(&cx.in_context(&prompt))))
+                .await
+            {
                 Ok(reply) => match json_object(&reply) {
                     Some(v) => verdicts(&v, &s.served, &shown, outcome),
                     None => judge_failed(s, "the judge's reply has no JSON".into()),
@@ -6527,16 +6546,20 @@ async fn grades_chat(
     requests: &[Value],
 ) -> Result<Vec<(&'static str, Option<String>)>> {
     let mut out = Vec::with_capacity(requests.len());
+    let asked = grade_prompt();
     for part in requests.chunks(GRADED_PER_CALL) {
         let body = serde_json::to_string_pretty(&json!({ "requests": part }))?;
         let f = fence(&[&body]);
-        let prompt = format!("{}\n{f}\n{body}\n{f}", grade_prompt());
+        let prompt = format!("{asked}\n{f}\n{body}\n{f}");
         let log = crate::extract::train_log::Ctx::new(
             "request_grader",
             scope,
             json!({"answer_id": l.answer_id}),
         );
-        let reply = log.run(cx.complete(&cx.in_context(&prompt))).await?;
+        let template = Prompt::of("sessions.grade", &[&asked]);
+        let reply = log
+            .run(with_prompt(template, cx.complete(&cx.in_context(&prompt))))
+            .await?;
         let v = json_object(&reply).unwrap_or_default();
         for r in part {
             let n = r["n"].as_u64().unwrap_or_default().to_string();
@@ -6581,9 +6604,12 @@ async fn grades_decided(
             )
         })
         .collect();
-    let answers = d
-        .decide(&json!({ "requests": requests }), questions)
-        .await?;
+    // Each question is NEXT_MOVE numbered for its request: its fixed text is NEXT_MOVE.
+    let answers = with_prompt(
+        Prompt::of("decide.sessions_grade", &[NEXT_MOVE]),
+        d.decide(&json!({ "requests": requests }), questions),
+    )
+    .await?;
     Ok((1..=requests.len())
         .map(|n| {
             let grade = match answers.get(&format!("r{n}")) {

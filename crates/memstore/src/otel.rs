@@ -589,6 +589,19 @@ const COST: [&str; 3] = [
     "llm.cost.total",
 ];
 
+/// Where a model call says the prompt it was made from, and that prompt's version: OpenTelemetry's GenAI names
+/// (as [`memstore_core::genai_trace`] sends them) and Langfuse's.
+const PROMPT_NAME: [&str; 3] = [
+    "gen_ai.prompt.name",
+    "langfuse.observation.prompt.name",
+    "langfuse.prompt.name",
+];
+const PROMPT_VERSION: [&str; 3] = [
+    "gen_ai.prompt.version",
+    "langfuse.observation.prompt.version",
+    "langfuse.prompt.version",
+];
+
 /// The most `ampup.*` attributes of a span a list of traces keeps, and the longest text of one, in characters.
 const MAX_LISTED_ATTRS: usize = 24;
 const MAX_LISTED_TEXT: usize = 200;
@@ -906,7 +919,13 @@ impl Span {
             started_at: (self.start / 1000) as i64,
             duration_ms: (self.end.saturating_sub(self.start) / 1_000_000) as i64,
             error: self.error.is_some(),
+            prompt_name: first(&self.attr_of(&PROMPT_NAME).unwrap_or_default(), MAX_NAME),
+            prompt_version: first(&self.attr_of(&PROMPT_VERSION).unwrap_or_default(), MAX_NAME),
         }
+    }
+    /// The first of `keys` it says, as text (a number as its digits: Langfuse's prompt versions are numbers).
+    fn attr_of(&self, keys: &[&str]) -> Option<String> {
+        keys.iter().find_map(|k| self.attr(k))
     }
     /// Counted as a model call among spans that have `has_calls`: a call, or, where no call is a span of its own, an
     /// agent span that says its run's tokens (the Claude Agent SDK's, whose model calls happen inside it).

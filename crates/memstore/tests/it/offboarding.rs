@@ -2359,6 +2359,7 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
         started_at: memstore::now_micros(),
         duration_ms: 20,
         error: false,
+        ..Default::default()
     };
     store
         .write_otel_calls(

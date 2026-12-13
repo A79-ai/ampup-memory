@@ -10,6 +10,7 @@
 //! and isn't asked about again.
 
 use crate::decide::{Answer, Decider, Question};
+use memstore_core::genai_trace::{Prompt, with_prompt};
 use memstore_core::governance::AutoCase;
 use memstore_core::{Scope, Store};
 use serde_json::{Value, json};
@@ -80,7 +81,11 @@ pub async fn round(
                 ("reject", "keep main as it is"),
             ]),
         );
-        let answers = d.decide(&state, vec![(c.id.clone(), question)]).await?;
+        let answers = with_prompt(
+            Prompt::of("decide.auto_review", &[]),
+            d.decide(&state, vec![(c.id.clone(), question)]),
+        )
+        .await?;
         // Only a well-formed answer decides: one of the two options, with a confidence in [0, 1]. An approval
         // also needs to be sure enough. Anything else leaves it for its owners.
         let decision = match answers.get(&c.id) {

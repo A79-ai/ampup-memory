@@ -290,6 +290,11 @@ pub(super) async fn run(
                 None => cx.chat(body).await,
             }
         };
+        // Its template: the system message (the rest of the messages are the conversation).
+        let asked = memstore_core::genai_trace::with_prompt(
+            memstore_core::genai_trace::Prompt::of("agent.turn", &[SYSTEM]),
+            asked,
+        );
         let v = match tokio::time::timeout(left, asked).await {
             Ok(Ok(v)) => v,
             Ok(Err(e)) => {

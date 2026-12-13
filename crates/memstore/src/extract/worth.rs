@@ -28,6 +28,7 @@
 //! its reply is cut off, everything is kept as before: a fact is never lost to a judge that couldn't be asked.
 //! `AMPUP_MEMORY_EXTRACT_JUDGE=off` turns it off.
 
+use memstore_core::genai_trace::{Prompt, with_prompt};
 use serde_json::json;
 
 use crate::decide::{Answer, Decider, Question};
@@ -274,19 +275,31 @@ async fn decided_one(d: &Decider, kind: Kind, said: String) -> anyhow::Result<Wh
             Question::Likely(format!("{PRIVATE} The statement: {said}")),
         ),
     ];
-    // Its span says what became of the statement, so a reader of the trace sees the verdict this code reached.
-    let a = d
-        .decide_noting(&json!(format!("Statement: {said}")), questions, &|a| {
-            use memstore_core::genai_trace::{JUDGE_OUTCOME, JUDGE_REASON};
-            match verdict(a) {
+    // Its span says what became of the statement, so a reader of the trace sees the verdict this code reached. The
+    // privacy question is PRIVATE and the statement: its fixed text is PRIVATE.
+    let template = Prompt::of("decide.worth_fact", &[&question(kind), PRIVATE]);
+    let a = with_prompt(
+        template,
+        d.decide_noting(&json!(format!("Statement: {said}")), questions, &|a| {
+            use memstore_core::genai_trace::{JUDGE_CONFIDENCE, JUDGE_OUTCOME, JUDGE_REASON};
+            let mut said = match verdict(a) {
                 None => vec![(JUDGE_OUTCOME, json!("kept"))],
                 Some(why) => vec![
                     (JUDGE_OUTCOME, json!("dropped")),
                     (JUDGE_REASON, json!(why)),
                 ],
+            };
+            // How sure it was of the verdict's choice (a review queue's and a scoring rule's `confidence_under`).
+            if let Some(Answer::Choice { confidence, .. }) = a.get("v") {
+                said.push((
+                    JUDGE_CONFIDENCE,
+                    json!((confidence * 1000.0).round() / 1000.0),
+                ));
             }
-        })
-        .await?;
+            said
+        }),
+    )
+    .await?;
     Ok(verdict(&a))
 }
 
@@ -367,15 +380,17 @@ async fn chatted(ex: &Extractor, facts: &[(Kind, String)]) -> Vec<Why> {
                 format!("{}. ({}) {said}\n", i + 1, kind_label(*kind))
             })
             .collect();
-        let prompt = format!(
+        let ask = chat_ask();
+        let (template, prompt) = memstore_core::prompt!(
+            "worth.facts",
+            [&ask],
             "Statements written down for a team's long-term memory, each marked with where it came from: (session) \
              an AI coding agent's work session, (code) a pull request, issue or commit of the team's repositories.\n\n\
-             {}\n\n{listed}",
-            chat_ask()
+             {ask}\n\n{listed}"
         );
         // A line a statement is a few tokens; the rest is room for a model that thinks before it answers.
         let max_tokens = 2_000 + 10 * part.len() as u32;
-        match ex.complete_whole(&prompt, max_tokens).await {
+        match with_prompt(template, ex.complete_whole(&prompt, max_tokens)).await {
             Ok((reply, true)) => out.extend(letters(&reply, part.len())),
             Ok((_, false)) => {
                 eprintln!(
@@ -565,7 +580,9 @@ pub async fn notes_worth(notes: &[(String, String)]) -> Vec<bool> {
             )
         })
         .collect();
-    match d.decide(&json!(STATE), questions).await {
+    // Each question is SPARES and a note: its fixed text is SPARES.
+    let template = Prompt::of("decide.worth_notes", &[SPARES]);
+    match with_prompt(template, d.decide(&json!(STATE), questions)).await {
         Ok(a) => (0..notes.len())
             .map(|i| {
                 a.get(&format!("n{i}"))
@@ -611,7 +628,9 @@ pub async fn advice_general(lessons: &[(String, String)]) -> Vec<bool> {
             )
         })
         .collect();
-    match d.decide(&json!(LESSONS), questions).await {
+    // Each question is GENERAL and a lesson: its fixed text is GENERAL.
+    let template = Prompt::of("decide.worth_general", &[GENERAL]);
+    match with_prompt(template, d.decide(&json!(LESSONS), questions)).await {
         Ok(a) => (0..lessons.len())
             .map(|i| {
                 a.get(&format!("l{i}"))

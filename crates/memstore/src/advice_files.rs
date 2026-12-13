@@ -533,7 +533,9 @@ async fn condensed(
         Some(n) => format!("PR #{n}: {}", asked.title),
         None => format!("PR: {}", asked.title),
     };
-    let prompt = format!(
+    let (template, prompt) = memstore_core::prompt!(
+        "advice_files.checks",
+        [],
         "You are preparing review checks for a pull request, from the team's memory of earlier pull requests that \
          changed the same files.\n\n{change}\nChanged files: {}\n\nBelow are up to {} skills compiled from earlier \
          merged PRs that changed some of these files. Each was written as a procedure for doing a task. Pull out \
@@ -549,7 +551,7 @@ async fn condensed(
         found.len(),
         blocks.join("\n\n")
     );
-    let reply = condense(cx, &prompt).await?;
+    let reply = memstore_core::genai_trace::with_prompt(template, condense(cx, &prompt)).await?;
     Ok((
         bullets(&reply),
         found

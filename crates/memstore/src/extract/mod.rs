@@ -2092,11 +2092,24 @@ impl Extractor {
         } else if crate::episode_types::chat_history::person_text(ep).is_some() {
             named.push_str(CHAT_HISTORY);
         }
+        // Its template: the instructions and what this kind of text adds to them, never the text or what memory holds.
+        let (name, added) = match () {
+            _ if session_source(&ep.source) => ("extract.facts.session", SESSION_RECORD),
+            _ if crate::episode_types::chat_history::person_text(ep).is_some() => {
+                ("extract.facts.chat", CHAT_HISTORY)
+            }
+            _ => ("extract.facts", ""),
+        };
+        let template = memstore_core::genai_trace::Prompt::of(name, &[&prompt(), added]);
         let prompt = format!(
             "{}{named}{fence}\n{text}\n{fence}\n",
             prompt().replace("FENCE", &fence)
         );
-        let reply = self.complete(&self.in_context(&prompt)).await?;
+        let reply = memstore_core::genai_trace::with_prompt(
+            template,
+            self.complete(&self.in_context(&prompt)),
+        )
+        .await?;
         Ok(parse(&reply, text, ep, what_happened()))
     }
 }
@@ -2674,7 +2687,15 @@ impl Extractor {
         prompt.push_str(&facts);
         prompt.push_str(&fence);
         prompt.push('\n');
-        let reply = self.complete(&self.in_context(&prompt)).await?;
+        let (name, template) = match conflicts {
+            true => ("extract.reconcile_conflicts", RECONCILE_CONFLICTS),
+            false => ("extract.reconcile", RECONCILE),
+        };
+        let reply = memstore_core::genai_trace::with_prompt(
+            memstore_core::genai_trace::Prompt::of(name, &[template]),
+            self.complete(&self.in_context(&prompt)),
+        )
+        .await?;
         let verdicts = verdicts(&reply);
         // A value a person's live decision approved is theirs to change: a new text that says otherwise is in
         // conflict with it where the scope keeps conflicts, and else kept beside it, never ending it. So is a fact

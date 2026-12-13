@@ -133,6 +133,7 @@ use std::sync::Arc;
 
 use anyhow::Result;
 use futures::StreamExt;
+use memstore_core::genai_trace::{Prompt, with_prompt};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -362,7 +363,10 @@ async fn converse(cx: &Extractor, d: Option<&Deciding>, scope: &Scope, map: &mut
                 .collect();
             let state = d
                 .state(json!({"about": "the kinds of task an organization's AI agents are given"}));
-            log.run(d.d.decide(&state, questions)).await.map(|a| {
+            // Each question is CONVERSE_QUESTION filled with a situation: its fixed text is CONVERSE_QUESTION.
+            let deciding = d.d.decide(&state, questions);
+            let template = Prompt::of("decide.advice_converse", &[CONVERSE_QUESTION]);
+            log.run(with_prompt(template, deciding)).await.map(|a| {
                 (0..todo.len())
                     .map(|i| a.get(&format!("s{i}")).map(|a| a.likely() >= CONVERSE_SURE))
                     .collect()
@@ -378,23 +382,27 @@ async fn converse(cx: &Extractor, d: Option<&Deciding>, scope: &Scope, map: &mut
             let prompt = CONVERSE_PROMPT
                 .replace("{fence}", &f)
                 .replace("{situations}", &situations);
-            log.run(cx.complete_if(&cx.in_context(&prompt), 4_000, has_json))
-                .await
-                .and_then(|reply| {
-                    let v = json_object(&reply)
-                        .ok_or_else(|| anyhow::anyhow!("the reply has no JSON"))?;
-                    let named: BTreeSet<String> = v["conversation"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .filter_map(Value::as_str)
-                        .map(|k| k.trim().trim_matches('`').to_string())
-                        .collect();
-                    Ok(todo
-                        .iter()
-                        .map(|(c, s, _)| Some(named.contains(&key(c, s))))
-                        .collect())
-                })
+            let template = Prompt::of("advice.converse", &[CONVERSE_PROMPT]);
+            log.run(with_prompt(
+                template,
+                cx.complete_if(&cx.in_context(&prompt), 4_000, has_json),
+            ))
+            .await
+            .and_then(|reply| {
+                let v =
+                    json_object(&reply).ok_or_else(|| anyhow::anyhow!("the reply has no JSON"))?;
+                let named: BTreeSet<String> = v["conversation"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .map(|k| k.trim().trim_matches('`').to_string())
+                    .collect();
+                Ok(todo
+                    .iter()
+                    .map(|(c, s, _)| Some(named.contains(&key(c, s))))
+                    .collect())
+            })
         }
     };
     let answers = match answers {
@@ -3640,7 +3648,10 @@ async fn sort(
             let ids: Vec<&str> = batch.iter().map(|r| r.id.as_str()).collect();
             let log = train_log::Ctx::new("advice_sort", scope, json!({"run_ids": ids}));
             let (asked, short) = match log
-                .run(cx.complete_whole_if(&cx.in_context(&prompt), 16_000, has_json))
+                .run(with_prompt(
+                    Prompt::of("advice.sort", &[SORT_PROMPT]),
+                    cx.complete_whole_if(&cx.in_context(&prompt), 16_000, has_json),
+                ))
                 .await
             {
                 Ok((reply, whole)) => match json_object(&reply) {
@@ -3931,7 +3942,12 @@ async fn decided_situation(d: &Deciding, task: &str, texts: &[String]) -> Result
         })
         .collect();
     let state = d.state(json!({"task": task}));
-    let answers = d.d.decide(&state, questions).await?;
+    // Each question is SORT_QUESTION filled with a situation: its fixed text is SORT_QUESTION.
+    let answers = with_prompt(
+        Prompt::of("decide.advice_sort", &[SORT_QUESTION]),
+        d.d.decide(&state, questions),
+    )
+    .await?;
     let mut likely: Vec<(usize, f64)> = top
         .iter()
         .filter_map(|&i| Some((i, answers.get(&format!("s{i}"))?.likely())))
@@ -3961,15 +3977,18 @@ async fn decided_situation(d: &Deciding, task: &str, texts: &[String]) -> Result
         .map(|&i| (format!("s{i}"), texts[i].clone()))
         .collect();
     options.push(("none".into(), "None of the other options".into()));
-    let which =
+    // The options are situations: the fixed text is SORT_WHICH.
+    let which = with_prompt(
+        Prompt::of("decide.advice_sort_which", &[SORT_WHICH]),
         d.d.decide(
             &state,
             vec![(
                 "which".into(),
                 crate::decide::Question::Choice(SORT_WHICH.into(), options),
             )],
-        )
-        .await?;
+        ),
+    )
+    .await?;
     let picked = match which.get("which") {
         Some(crate::decide::Answer::Choice {
             choice, confidence, ..
@@ -4045,7 +4064,12 @@ async fn link(cx: &Extractor, scope: &Scope, map: &mut Map, catalog: &[SkillRef]
             .replace("{situations}", &situations)
             .replace("{procedures}", &procedures);
         let log = train_log::Ctx::new("advice_link", scope, json!({}));
-        let reply = log.run(cx.complete_if(&prompt, 16_000, has_json)).await?;
+        let reply = log
+            .run(with_prompt(
+                Prompt::of("advice.link", &[LINK_PROMPT]),
+                cx.complete_if(&prompt, 16_000, has_json),
+            ))
+            .await?;
         let Some(v) = json_object(&reply) else {
             return Err(Refused("the advice link reply has no JSON".into()).into());
         };
@@ -4349,7 +4373,10 @@ async fn reflect(
         let log =
             train_log::Ctx::new("advice_reflect", scope, json!({"run_ids": [answer]})).replays();
         let what = match log
-            .run(rx.complete_if(&rx.in_context(&prompt), 1_500, |r| !r.trim().is_empty()))
+            .run(with_prompt(
+                Prompt::of("advice.reflect", &[REFLECT_PROMPT]),
+                rx.complete_if(&rx.in_context(&prompt), 1_500, |r| !r.trim().is_empty()),
+            ))
             .await
         {
             Ok(w) => cut(w.trim(), REFLECT_MAX).to_string(),
@@ -4655,8 +4682,20 @@ async fn promote(
         json!({"situation": this, "people": shown.len(),
                "run_ids": shown.iter().map(|r| r.id.as_str()).collect::<Vec<_>>()}),
     );
+    let template = Prompt::of(
+        "advice.promote",
+        &[
+            PROMOTE_PROMPT,
+            &kinds_for(min_people),
+            BUDGET_RULE,
+            note_format(),
+        ],
+    );
     let reply = log
-        .run(cx.complete_if(&prompt, 16_000, |r| as_note(r).is_some()))
+        .run(with_prompt(
+            template,
+            cx.complete_if(&prompt, 16_000, |r| as_note(r).is_some()),
+        ))
         .await?;
     let backed = as_note(&reply).map(|n| gated(n, &shown, min_people, false));
     let backed_step = backed.as_ref().is_some_and(|(_, _, b)| *b > 0);
@@ -4738,8 +4777,22 @@ async fn note(
                "runs_right": shown.iter().filter(|r| r.right).count(),
                "runs_wrong": shown.iter().filter(|r| !r.right).count()}),
     );
+    // Its template: the instructions and the parts of them this note's asking used.
+    let template = Prompt::of(
+        "advice.note",
+        &[
+            NOTE_PROMPT,
+            if had_procedures { NOTE_PROCEDURES } else { "" },
+            if avoid.is_empty() { "" } else { NOTE_REDUNDANT },
+            &kinds_for(min_people),
+            BUDGET_RULE,
+        ],
+    );
     let reply = log
-        .run(cx.complete_if(&cx.in_context(&prompt), 16_000, |r| as_note(r).is_some()))
+        .run(with_prompt(
+            template,
+            cx.complete_if(&cx.in_context(&prompt), 16_000, |r| as_note(r).is_some()),
+        ))
         .await?;
     let today = chrono::Utc::now().date_naive();
     let backed = as_note(&reply).map(|n| gated(n, &shown, min_people, had_procedures));
@@ -5156,10 +5209,28 @@ async fn edit(
         scope,
         json!({"situation": this, "run_ids": shown.iter().map(|r| r.id.as_str()).collect::<Vec<_>>()}),
     );
+    // Its template: the instructions and the parts of them this edit's asking used.
+    let template = Prompt::of(
+        "advice.edit",
+        &[
+            curate::EDIT_PROMPT,
+            if had_procedures { NOTE_PROCEDURES } else { "" },
+            if judged.is_empty() {
+                ""
+            } else {
+                curate::EDIT_JUDGED
+            },
+            &kinds_for(min_people),
+            BUDGET_RULE,
+        ],
+    );
     let reply = log
-        .run(cx.complete_if(&cx.in_context(&prompt), 8_000, |r| {
-            curate::edits(r).is_some()
-        }))
+        .run(with_prompt(
+            template,
+            cx.complete_if(&cx.in_context(&prompt), 8_000, |r| {
+                curate::edits(r).is_some()
+            }),
+        ))
         .await?;
     let Some(edits) = curate::edits(&reply) else {
         log.verdict(json!({"well_formed": false})).await;
@@ -7633,9 +7704,12 @@ async fn dedupe(
         .replace("{situations}", &situations);
     let log = train_log::Ctx::new("advice_merge", scope, json!({"situations": n}));
     let proposed = match log
-        .run(cx.complete_if(&cx.in_context(&prompt), 4_000, |r| {
-            curate::same_groups(r).is_some()
-        }))
+        .run(with_prompt(
+            Prompt::of("advice.merge", &[curate::MERGE_PROMPT]),
+            cx.complete_if(&cx.in_context(&prompt), 4_000, |r| {
+                curate::same_groups(r).is_some()
+            }),
+        ))
         .await
     {
         Ok(r) => curate::same_groups(&r),
@@ -7889,9 +7963,12 @@ async fn same_task(
             )
         })
         .collect();
-    let answers =
-        d.d.decide(&d.state(json!({"situation": texts[a]})), questions)
-            .await?;
+    // Each question is MERGE_QUESTION filled with a situation: its fixed text is MERGE_QUESTION.
+    let answers = with_prompt(
+        Prompt::of("decide.advice_same_task", &[curate::MERGE_QUESTION]),
+        d.d.decide(&d.state(json!({"situation": texts[a]})), questions),
+    )
+    .await?;
     Ok(bs
         .into_iter()
         .filter_map(|b| Some((a, b, answers.get(&format!("s{b}"))?.likely())))
@@ -9177,7 +9254,9 @@ async fn chat_pick(
     // shortlist's size), go ahead of the question as the request's system part, which the provider's
     // prompt cache can keep; the question, in its fence, is the rest. Read together they are the prompt the
     // router always read.
-    let system = format!(
+    let (template, system) = memstore_core::prompt!(
+        "advice.route",
+        [],
         "Each line below is one kind of task an organization's agents are advised on, by its key (in \
      backticks).\n\n{index}\n\nWhich one line is the kind of task the question below is? Pick the closest one \
      whose work the question needs, even when the question is vaguer than the line; answer `none` only when no \
@@ -9200,7 +9279,11 @@ async fn chat_pick(
     let reply = log
         .run(async {
             routing_trace(shown.len());
-            let reply = router.complete_cached_with(&system, &prompt, 1500).await;
+            let reply = with_prompt(
+                template,
+                router.complete_cached_with(&system, &prompt, 1500),
+            )
+            .await;
             if let Ok(reply) = &reply {
                 routed_trace(
                     crate::advice_route::named_line(&named, reply)

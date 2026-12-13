@@ -14,6 +14,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use futures::StreamExt;
+use memstore_core::genai_trace::{Prompt, with_prompt};
 
 use super::{
     Contract, Listing, Offer, PARALLEL, REPLY_TOKENS_GUESS, Refused, prepare, schema_contract,
@@ -607,7 +608,10 @@ impl Judge {
                         "relevant".to_string(),
                         crate::decide::Question::Likely(question),
                     )];
-                    let p = match self.decider.decide(&serde_json::json!(t), asked).await {
+                    // The question is RELEVANT and the team's lens: its fixed text is RELEVANT.
+                    let template = Prompt::of("decide.lens_relevant", &[RELEVANT]);
+                    let t = serde_json::json!(t);
+                    let p = match with_prompt(template, self.decider.decide(&t, asked)).await {
                         Ok(a) => a.get("relevant").map(|a| a.likely()),
                         Err(e) => {
                             eprintln!("lens {}: the judge failed: {e:#}", ready.lens.id);
@@ -762,7 +766,12 @@ impl Router {
                         "team".to_string(),
                         crate::decide::Question::Choice(question, options),
                     )];
-                    let a = match self.decider.decide(&serde_json::json!(t), asked).await {
+                    // The question is ROUTE and the teams, its options the teams: its fixed text is ROUTE and the
+                    // fixed options.
+                    let template =
+                        Prompt::of("decide.lens_route", &[ROUTE, SEVERAL_WHEN, NONE_WHEN]);
+                    let t = serde_json::json!(t);
+                    let a = match with_prompt(template, self.decider.decide(&t, asked)).await {
                         Ok(mut a) => a.remove("team"),
                         Err(e) => {
                             eprintln!("lens {lens}: the note router failed: {e:#}");

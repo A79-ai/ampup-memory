@@ -43,6 +43,10 @@ pub(crate) fn otel_calls_schema() -> Result<iceberg::spec::Schema> {
         ("duration_ms", true, PrimitiveType::Long),
         ("error", true, PrimitiveType::Boolean),
         ("recorded_at", true, PrimitiveType::Timestamptz),
+        // The prompt a model call says it was made from (`gen_ai.prompt.name`, `.version`, or Langfuse's), empty
+        // where it says none. Columns added after the first calls were stored: a row from before has neither.
+        ("prompt_name", false, PrimitiveType::String),
+        ("prompt_version", false, PrimitiveType::String),
     ])
 }
 
@@ -63,6 +67,9 @@ pub struct CallRow {
     pub started_at: i64,
     pub duration_ms: i64,
     pub error: bool,
+    /// The prompt it was made from, and that prompt's version: empty where it says none.
+    pub prompt_name: String,
+    pub prompt_version: String,
 }
 
 fn doubles(b: &RecordBatch, col: &str) -> Vec<f64> {
@@ -103,6 +110,10 @@ impl Store {
             );
             let (cost, error) = (doubles(b, "cost"), bools(b, "error"));
             let (started, recorded) = (timestamps(b, "started_at"), timestamps(b, "recorded_at"));
+            let (prompt, version) = (
+                crate::optional_strings(b, "prompt_name"),
+                crate::optional_strings(b, "prompt_version"),
+            );
             for i in 0..b.num_rows() {
                 let at = recorded[i].unwrap_or_default();
                 let key = (id[i].clone(), eps[i].clone());
@@ -122,6 +133,8 @@ impl Store {
                     started_at: started[i].unwrap_or_default(),
                     duration_ms: duration[i].unwrap_or_default(),
                     error: error[i],
+                    prompt_name: prompt[i].clone().unwrap_or_default(),
+                    prompt_version: version[i].clone().unwrap_or_default(),
                 };
                 newest.insert(key, (at, row));
             }
@@ -177,6 +190,8 @@ impl Store {
                     )),
                 ),
                 ("recorded_at", crate::ts(rows.iter().map(|_| Some(now)))),
+                ("prompt_name", text(&|r| &r.prompt_name)),
+                ("prompt_version", text(&|r| &r.prompt_version)),
             ],
             crate::OnConflict::Recommit,
         )
