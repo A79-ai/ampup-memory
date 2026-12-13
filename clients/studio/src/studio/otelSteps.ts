@@ -282,6 +282,10 @@ const has = (s: Span, k: string) =>
 export const isTool = (s: Span) =>
   op(s) === "execute_tool" || s.name === "ai.toolCall" || oiKind(s) === "TOOL";
 
+/** An agent's turn: the span its model calls and tool runs are under. */
+export const isTurn = (s: Span) =>
+  ["invoke_agent", "agent"].includes(op(s)) || oiKind(s) === "AGENT";
+
 /** A call to a model: what tokens and cost are counted on (an AI SDK's outer span, which repeats its calls' usage,
  * is not one). */
 export function isCall(s: Span): boolean {
@@ -549,6 +553,10 @@ export function otelSteps(spans: Span[]): OtelStep[] {
   const said = new Set<string>();
   const hasCalls = spans.some(isCall);
   const hasTools = spans.some(isTool);
+  const turns: Span[] = [];
+  // Where the model calls carry their messages the turn's span only repeats them (an outer span's output is all
+  // its calls' at once), so it is read only where they carry none.
+  const callsSay = spans.some((s) => isCall(s) && inputs(s).length + outputs(s).length > 0);
   // Where the tools ran in spans of their own, a message's tool calls and results are said by those spans: a tool's
   // message is left out, and an assistant's keeps only its text (the next call re-sends "text + tool call", which
   // would otherwise read as a second, different reply).
@@ -614,7 +622,7 @@ export function otelSteps(spans: Span[]): OtelStep[] {
       for (const [who, t] of inputs(s)) say(s, s.start, who, bare(who, t));
       for (const [who, t] of outputs(s))
         say(s, s.end, who, bare(who, t), isCall(s));
-    }
+    } else if (isTurn(s) && !callsSay) turns.push(s);
     if (s.error != null)
       out.push({
         kind: "error",
@@ -624,10 +632,20 @@ export function otelSteps(spans: Span[]): OtelStep[] {
         span: s.id,
       });
   }
+  // An agent's turn that says what it was asked and answered itself (an agent SDK whose model calls carry usage
+  // and no text): asked as the turn starts and answered as it ends, after its steps. Said last, so what a call
+  // of its own already said isn't said twice.
+  const late = new Set<OtelStep>();
+  for (const s of turns) {
+    for (const [who, t] of inputs(s)) say(s, s.start, who, bare(who, t));
+    const from = out.length;
+    for (const [who, t] of outputs(s)) say(s, s.end, who, bare(who, t));
+    for (const step of out.slice(from)) late.add(step);
+  }
   // In the order the calls started, each call's reply right after what it was sent (calls that ran side by side
   // would otherwise list every prompt before any reply), the order said kept within a call.
   const began = new Map(spans.map((s) => [s.id, s.start]));
-  const key = (s: OtelStep) => began.get(s.span) ?? s.at;
+  const key = (s: OtelStep) => (late.has(s) ? s.at : (began.get(s.span) ?? s.at));
   return out
     .map((s, i) => ({ s, i, k: key(s) }))
     .sort((a, b) => (a.k < b.k ? -1 : a.k > b.k ? 1 : a.i - b.i))
