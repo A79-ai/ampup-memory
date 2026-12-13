@@ -14,6 +14,7 @@ import { OTEL, spansOf, type OtelTraceAnswer } from "./otelSteps";
 import type { OpenEntry } from "./traceLinks";
 import { PanelBar, type Embedded } from "./Trace";
 import { useFeedback } from "./traceFeedbackUi";
+import { isRunning, LIVE_EVERY_MS } from "./traceLive";
 import { traceModel } from "./traceModel";
 import { VIEWS, viewOf } from "./traceViews";
 
@@ -36,17 +37,20 @@ export function OtelTrace({
   embedded?: Embedded;
 }) {
   const traceId = id.slice(OTEL.length);
-  const [got, setGot] = useState<{ id: string; a?: OtelTraceAnswer; error?: unknown } | null>(null);
+  const [got, setGot] = useState<{ id: string; at: number; a?: OtelTraceAnswer; error?: unknown } | null>(null);
+  // Read again while it is running (`beat`), what was read staying on the page meanwhile.
+  const [beat, setBeat] = useState(0);
   useEffect(() => {
     let live = true;
     browse<OtelTraceAnswer>({ op: "otel_trace", trace_id: traceId }, sel).then(
-      (a) => live && setGot({ id, a }),
-      (error: unknown) => live && setGot({ id, error }),
+      (a) => live && setGot({ id, at: Date.now(), a }),
+      // A reading that fails while it runs leaves what was read; the next one may go through.
+      (error: unknown) => live && setGot((old) => (old?.id === id && old.a ? { ...old, at: Date.now() } : { id, at: Date.now(), error })),
     );
     return () => {
       live = false;
     };
-  }, [sel.org, sel.team, id]);
+  }, [sel.org, sel.team, id, beat]);
   const a = got?.id === id ? got.a : undefined;
   // Its links both ways, read apart from its spans: finding what links to it reads more than the trace itself.
   const [linked, setLinked] = useState<{ id: string; links?: OtelTraceAnswer["links"] } | null>(null);
@@ -62,8 +66,20 @@ export function OtelTrace({
   }, [sel.org, sel.team, id]);
   const links = (linked?.id === id ? linked.links : undefined) ?? a?.links;
   // The kind the server says, else (a server from before kinds) the one its spans say.
-  const m = useMemo(() => traceModel(traceId, spansOf(a?.spans ?? []), a?.kind), [traceId, a]);
+  const spans = useMemo(() => spansOf(a?.spans ?? []), [a]);
+  // Still under way as of the last reading: read again shortly, until its top span ends or nothing of it is recent
+  // (traceLive.ts's cap), so a trace that never says it ended isn't read forever.
+  const running = !!a && isRunning(spans, got!.at);
+  const m = useMemo(
+    () => traceModel(traceId, spans, a?.kind, running ? BigInt(got!.at) * 1_000_000n : undefined),
+    [traceId, spans, a?.kind, running, running ? got?.at : 0],
+  );
   const [asGeneric, setGeneric] = useState(false);
+  useEffect(() => {
+    if (!running) return;
+    const t = setTimeout(() => setBeat((n) => n + 1), LIVE_EVERY_MS);
+    return () => clearTimeout(t);
+  }, [running, got?.at]);
   // What was said of the trace and of its spans, and how to say more: read once for the page, shown by every part.
   const fb = useFeedback(sel, useMemo(() => ({ trace_id: traceId }), [traceId]));
 
@@ -82,7 +98,7 @@ export function OtelTrace({
   const { View } = asGeneric ? VIEWS.generic : viewOf(m.kind);
   return (
     <article className="studio tr tv" data-trace-kind={m.kind} data-trace-view={asGeneric ? "generic" : viewOf(m.kind).kind}>
-      <View sel={sel} id={id} m={m} a={a} fb={fb} links={links} onOpen={onOpen} asGeneric={asGeneric} setGeneric={setGeneric} onTraces={onTraces} embedded={embedded} />
+      <View sel={sel} id={id} m={m} a={a} fb={fb} links={links} onOpen={onOpen} asGeneric={asGeneric} setGeneric={setGeneric} onTraces={onTraces} embedded={embedded} running={running} />
     </article>
   );
 }

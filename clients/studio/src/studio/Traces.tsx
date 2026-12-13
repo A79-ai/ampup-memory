@@ -20,6 +20,9 @@ import { noteName, Trace } from "./Trace";
 import { OtelTrace } from "./OtelTrace";
 import { isOtel, isOtelSession, otelSessionId, type OtelListed, type OtelTracesAnswer } from "./otelSteps";
 import { OtelSession } from "./OtelSession";
+import { OtelCompare } from "./OtelCompare";
+import { isOtelCompare, otelCompareId } from "./traceCompare";
+import { isListedRunning, LIST_EVERY_MS } from "./traceLive";
 import { feedbackIndex, wrongOf, type FeedbackCounts } from "./traceFeedback";
 import { useFeedbackTraces } from "./traceFeedbackUi";
 import { groupBySession, type Grouped } from "./traceSession";
@@ -135,20 +138,29 @@ const OTEL_DAYS = 30;
 function useOtel(sel: Selection, on: boolean, days: number) {
   const d = Math.min(days, OTEL_DAYS);
   const key = `${JSON.stringify([sel.org, sel.team, sel.branch])}:${d}`;
-  const [got, setGot] = useState<{ key: string; a?: OtelTracesAnswer } | null>(null);
+  const [got, setGot] = useState<{ key: string; at: number; a?: OtelTracesAnswer } | null>(null);
+  // Read again while a trace of it is running (`beat`), the rows read staying meanwhile.
+  const [beat, setBeat] = useState(0);
   useEffect(() => {
     if (!on) return;
     let live = true;
     browse<OtelTracesAnswer>({ op: "otel_traces", days: d }, sel).then(
-      (a) => live && setGot({ key, a }),
-      () => live && setGot({ key }),
+      (a) => live && setGot({ key, at: Date.now(), a }),
+      () => live && setGot((old) => (old?.key === key && old.a ? { ...old, at: Date.now() } : { key, at: Date.now() })),
     );
     return () => {
       live = false;
     };
-  }, [key, on]);
+  }, [key, on, beat]);
   const a = got?.key === key ? got.a : undefined;
-  return { traces: a?.traces ?? [], total: a?.total ?? 0, days: d, ok: !!a };
+  const at = got?.at ?? 0;
+  const running = useMemo(() => new Set((a?.traces ?? []).filter((t) => isListedRunning(t, at)).map((t) => t.trace_id)), [a, at]);
+  useEffect(() => {
+    if (!on || !running.size) return;
+    const t = setTimeout(() => setBeat((n) => n + 1), LIST_EVERY_MS);
+    return () => clearTimeout(t);
+  }, [on, running, at]);
+  return { traces: a?.traces ?? [], total: a?.total ?? 0, days: d, ok: !!a, running };
 }
 
 /** The traces a search finds beyond those loaded: where the window holds more than the list was sent, the server
@@ -677,6 +689,22 @@ export function Traces({
     const sum = (of: (c: FeedbackCounts) => number) => all.reduce((a, c) => a + of(c), 0);
     return { feedback: sum((c) => c.feedback), good: sum((c) => c.good), bad: sum((c) => c.bad), relabelled: sum((c) => c.relabelled) };
   };
+  // Two traces ticked in the list open side by side; a third ticked takes the first's place.
+  const [ticked, setTicked] = useState<string[]>([]);
+  const tick = (id: string) => setTicked((old) => (old.includes(id) ? old.filter((x) => x !== id) : [...old, id].slice(-2)));
+  const compareBar = ticked.length > 0 && (
+    <p className="ap-small lv-pad trs-compare" data-ticked={ticked.length}>
+      {ticked.length === 2 ? "2 traces ticked." : "1 trace ticked: tick another to compare the two."}
+      {ticked.length === 2 && (
+        <button type="button" className="ap-link" onClick={() => onTrace(otelCompareId(ticked[0]!, ticked[1]!))}>
+          Compare them
+        </button>
+      )}
+      <button type="button" className="ap-link" onClick={() => setTicked([])}>
+        Clear
+      </button>
+    </p>
+  );
   const otelList = (who: boolean, rows: Grouped[]) =>
     rows.map((x) =>
       "g" in x ? (
@@ -699,6 +727,8 @@ export function Traces({
           fb={given.traces.get(x.o.trace_id)}
           who={who}
           on={`otel:${x.o.trace_id}` === open}
+          running={otel.running.has(x.o.trace_id)}
+          tick={{ on: ticked.includes(x.o.trace_id), flip: () => tick(x.o.trace_id) }}
           pick={() => {
             setListOnly(false);
             setOpen(`otel:${x.o.trace_id}`);
@@ -729,7 +759,19 @@ export function Traces({
   };
   const detail = open ? (
     <article className="lv-detail trc-detail" aria-label="Trace">
-      {isOtelSession(open) ? (
+      {isOtelCompare(open) ? (
+        <OtelCompare
+          key={open}
+          sel={sel}
+          id={open}
+          onOpen={setOpen}
+          embedded={{
+            onBack: () => setListOnly(true),
+            onFull: () => onTrace(open),
+            onClose: () => setOpen(null),
+          }}
+        />
+      ) : isOtelSession(open) ? (
         <OtelSession
           key={open}
           sel={sel}
@@ -878,6 +920,7 @@ export function Traces({
             <div ref={split} className={splitClass(!!open, picked)}>
               <aside className="lv-list lv-cols-trace-table" aria-label="Traces" ref={column} onKeyDown={flip}>
                 {otelNote && <p className="ap-muted ap-small lv-pad trs-otel-note">{otelNote}</p>}
+              {compareBar}
                 <TraceHead who={false} />
                 <ul className="lv-items">
                   {otelList(false, group === "session" ? groupBySession(otelRows) : otelRows.map((o) => ({ o })))}
@@ -1014,6 +1057,7 @@ export function Traces({
               onKeyDown={flip}
             >
               {otelNote && <p className="ap-muted ap-small lv-pad trs-otel-note">{otelNote}</p>}
+              {compareBar}
               {items.length ? (
                 <>
                   <TraceHead who={who} />

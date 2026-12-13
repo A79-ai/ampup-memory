@@ -3,14 +3,19 @@
 // was written for opens in the generic one, and so can any trace when asked to. Every view is the same header over
 // the shared waterfall and drawer (traceSpans.tsx), with what is the kind's own.
 import "./trace-views.css";
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
+import { browse } from "../memory/api";
+import { useChoice } from "../memory/hashOptions";
 import type { Selection } from "../memory/types";
-import { entryHref, first, otelId, otlpExport, type OtelListed, type OtelTraceAnswer } from "./otelSteps";
+import { entryHref, first, otelId, otlpExport, type OtelListed, type OtelTraceAnswer, type OtelTracesAnswer } from "./otelSteps";
 import { OtelConversation } from "./OtelConversation";
 import { CopyId, PageLink, PanelBar, stamp, type Embedded } from "./Trace";
+import { otelCompareId } from "./traceCompare";
 import { bySpan, recordsOn } from "./traceFeedback";
 import { FeedbackBar, SaidPill, VerdictButtons, VerdictForm, type Feedback } from "./traceFeedbackUi";
-import { KIND_ORDER, SPECS, factsOf, specOf, type KindSpec } from "./traceKinds";
+import { TraceGraph } from "./AgentGraph";
+import { graphOf } from "./traceGraph";
+import { KIND_ORDER, SPECS, factsOf, factsOfListed, specOf, type KindSpec } from "./traceKinds";
 import { LinkedTraces, SessionChip, causal, type OpenEntry } from "./traceLinks";
 import {
   CLOSE_CALL,
@@ -48,6 +53,8 @@ export interface ViewProps {
   setGeneric: (on: boolean) => void;
   onTraces?: () => void;
   embedded?: Embedded;
+  /** The trace is still under way (traceLive.ts): its page reads it again until it ends. */
+  running: boolean;
 }
 
 /** A kind of trace: what it says of itself, and the view that draws it. */
@@ -144,6 +151,11 @@ function Header({
             </span>
           )}
           {sum.start != null && <span className="tv-c">{stamp(us(sum.start))}</span>}
+          {p.running && (
+            <span className="tv-c tv-c-live" data-running title="Its top span has not ended: the page reads it again every few seconds until it does">
+              running
+            </span>
+          )}
           {errors ? (
             <button type="button" className="tv-c tv-c-bad" title="Show only the failures" onClick={() => st.setShown("errors")}>
               {errors}
@@ -175,6 +187,7 @@ function Header({
           <button type="button" className="tv-lk" onClick={() => download(a, m.traceId)}>
             Download OTLP JSON
           </button>
+          <CompareWith p={p} />
         </div>
         <FeedbackBar fb={p.fb} target={{ trace_id: m.traceId }} what="trace" />
         {a.truncated && (
@@ -185,6 +198,72 @@ function Header({
       </header>
       <LinkedTraces links={p.links} onOpen={p.onOpen} />
     </>
+  );
+}
+
+/** "Compare with…": picks the trace to set beside this one, among the recent ones of its kind or by its id, and
+ * opens the two side by side. */
+function CompareWith({ p }: { p: ViewProps }) {
+  const { m } = p;
+  const [open, setOpen] = useState(false);
+  const [recent, setRecent] = useState<OtelListed[] | null>(null);
+  const [typed, setTyped] = useState("");
+  useEffect(() => {
+    if (!open || recent) return;
+    let live = true;
+    browse<OtelTracesAnswer>({ op: "otel_traces", days: 7 }, p.sel).then(
+      (a) => live && setRecent(a.traces),
+      () => live && setRecent([]),
+    );
+    return () => {
+      live = false;
+    };
+  }, [open]);
+  const go = (other: string) => {
+    const entry = otelCompareId(m.traceId, other);
+    if (p.onOpen) p.onOpen(entry);
+    else location.hash = entryHref(entry);
+  };
+  if (!open)
+    return (
+      <button type="button" className="tv-lk" data-compare-with onClick={() => setOpen(true)}>
+        Compare with…
+      </button>
+    );
+  const kind = specOf(m.kind).kind;
+  const offered = (recent ?? []).filter((t) => t.trace_id !== m.traceId && specOf(t.kind).kind === kind).slice(0, 50);
+  const id = typed.trim().toLowerCase();
+  return (
+    <span className="tv-compare">
+      <select
+        aria-label={`A recent ${specOf(m.kind).label.toLowerCase()} trace to compare with`}
+        value=""
+        onChange={(e) => e.target.value && go(e.target.value)}
+        disabled={!recent}
+      >
+        <option value="">{!recent ? "Reading the recent traces…" : offered.length ? `Compare with a recent ${specOf(m.kind).label.toLowerCase()} trace…` : "No other recent trace of this kind"}</option>
+        {offered.map((t) => (
+          <option key={t.trace_id} value={t.trace_id}>
+            {first(specOf(t.kind).title(factsOfListed(t)) || t.root, 60)} · {stamp(Date.parse(t.started_at) * 1000)} · {t.trace_id.slice(0, 8)}
+          </option>
+        ))}
+      </select>
+      <input
+        type="text"
+        className="tv-find-box"
+        placeholder="or a trace id"
+        aria-label="The id of the trace to compare with"
+        value={typed}
+        onChange={(e) => setTyped(e.target.value)}
+        onKeyDown={(e) => e.key === "Enter" && /^[0-9a-f]{32}$/.test(id) && go(id)}
+      />
+      <button type="button" className="tv-f" disabled={!/^[0-9a-f]{32}$/.test(id) || id === m.traceId} onClick={() => go(id)}>
+        Compare
+      </button>
+      <button type="button" className="tv-lk" onClick={() => setOpen(false)}>
+        Cancel
+      </button>
+    </span>
   );
 }
 
@@ -216,7 +295,7 @@ function Conversation({ p }: { p: ViewProps }) {
 /** Its spans as they arrived: the waterfall, with each span's attributes leading its drawer. What a trace with no
  * view of its own opens in, and any trace when asked. */
 function GenericView(p: ViewProps) {
-  const st = useSpanState();
+  const st = useSpanState(p.running);
   const { m } = p;
   const lede = p.asGeneric ? `Its spans as they arrived, in place of its ${specOf(m.kind).label.toLowerCase()} view.` : m.kind !== "generic" ? "No view for this kind yet, so its spans are shown as they arrived." : undefined;
   return (
@@ -230,10 +309,34 @@ function GenericView(p: ViewProps) {
 
 /** An agent's turn: what it did, in order, on one time axis, with what it was asked and what it said a row away. */
 function AgentView(p: ViewProps) {
-  const st = useSpanState();
+  const st = useSpanState(p.running);
+  // Its steps as a graph, over the waterfall a node of it narrows.
+  const [tab, setTab] = useChoice("view", ["", "graph"] as const, "");
+  const graph = useMemo(() => graphOf(p.m), [p.m]);
+  const pick = (t: "" | "graph") => {
+    setTab(t);
+    if (!t) st.setFocus(null);
+  };
   return (
     <>
       <Header p={p} spec={SPECS.agent} st={st} />
+      <div className="tv-tabs" role="tablist" aria-label="How its steps are shown">
+        <button type="button" role="tab" aria-selected={tab === ""} className={`tv-tab${tab === "" ? " on" : ""}`} onClick={() => pick("")}>
+          Timeline
+        </button>
+        <button type="button" role="tab" aria-selected={tab === "graph"} className={`tv-tab${tab === "graph" ? " on" : ""}`} onClick={() => pick("graph")}>
+          Graph
+        </button>
+      </div>
+      {tab === "graph" && (
+        <div className="tr-card tg-card">
+          <TraceGraph g={graph} picked={st.focus} onPick={st.setFocus} />
+          <p className="tr-muted tr-small tg-note">
+            An arrow goes from each step to the one that started next, counted where it did so more than once. Pick a model or a tool to
+            see only its runs below.
+          </p>
+        </div>
+      )}
       <Spans m={p.m} st={st} fb={p.fb} />
       <Conversation p={p} />
     </>
@@ -245,7 +348,7 @@ const pct = (v: number | undefined) => (v == null ? "—" : v.toFixed(2));
 /** A batch judgement: many items, each judged by a call of its own. What became of them, the instructions they
  * shared said once, then the items as a table, each opening its call. */
 function JudgeView(p: ViewProps) {
-  const st = useSpanState();
+  const st = useSpanState(p.running);
   const { m } = p;
   const j = useMemo(() => judgement(m), [m]);
   const [only, setOnly] = useState<"" | "kept" | "dropped">("");
@@ -417,7 +520,7 @@ function RowFields({ i }: { i: Extracted }) {
 /** An extraction: one record read into what is written down from it. The record beside what was written, each
  * thing written marked where it came from. */
 function ExtractionView(p: ViewProps) {
-  const st = useSpanState();
+  const st = useSpanState(p.running);
   const { m } = p;
   const x = useMemo(() => extraction(m), [m]);
   // What the root says was kept of the reply's rows, where it says.
@@ -507,7 +610,7 @@ function ExtractionView(p: ViewProps) {
 /** A request served: its calls on one time axis, in milliseconds, then what its judge calls were asked and how
  * likely the model said each. */
 function RequestView(p: ViewProps) {
-  const st = useSpanState();
+  const st = useSpanState(p.running);
   const { m } = p;
   const cs = useMemo(() => candidates(m), [m]);
   const likely = cs.filter((c) => (c.likely ?? 0) >= 0.5 || c.outcome === "kept");
@@ -551,7 +654,7 @@ function RequestView(p: ViewProps) {
 /** A question routed to a line of advice, where the routing is a trace of its own: what was asked, then each line
  * it was judged against with how likely the model found it, the one picked marked. */
 function AdviceView(p: ViewProps) {
-  const st = useSpanState();
+  const st = useSpanState(p.running);
   const { m } = p;
   const a = useMemo(() => advice(m), [m]);
   const said = rootAttrs(m.spans);

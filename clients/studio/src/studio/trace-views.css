@@ -1274,3 +1274,285 @@ button.tv-c {
 .tv-row[data-sub] .tv-pick {
   font-weight: 600;
 }
+
+/* An agent's steps as a graph, and the tabs that pick it. */
+.tv-tabs {
+  display: flex;
+  gap: 4px;
+  border-bottom: 1px solid var(--rule-soft);
+}
+.tv-tab {
+  font: inherit;
+  font-size: 13px;
+  padding: 6px 12px;
+  border: 0;
+  border-bottom: 2px solid transparent;
+  background: none;
+  color: var(--ink-2);
+  cursor: pointer;
+}
+.tv-tab.on {
+  color: var(--ink);
+  border-bottom-color: var(--ink);
+  font-weight: 600;
+}
+.tv-tab:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+.tg-card {
+  padding: 12px;
+}
+.tg-svg {
+  display: block;
+  width: 100%;
+  max-width: 760px;
+  height: auto;
+  margin: 0 auto;
+}
+.tg-note {
+  margin: 8px 0 0;
+}
+.tg-node {
+  cursor: pointer;
+}
+.tg-node rect {
+  fill: var(--sheet);
+  stroke: var(--rule);
+  stroke-width: 1;
+}
+.tg-node.tg-model rect {
+  stroke: var(--tv-model);
+}
+.tg-node.tg-tool rect {
+  stroke: var(--tv-tool);
+}
+.tg-node.tg-agent rect {
+  fill: var(--band);
+}
+.tg-node.tg-failed rect {
+  stroke: var(--tv-err);
+}
+.tg-node.on rect {
+  stroke-width: 2.5;
+  fill: var(--tv-on);
+}
+.tg-node:focus-visible rect {
+  stroke: var(--accent);
+  stroke-width: 2.5;
+}
+.tg-node:focus {
+  outline: none;
+}
+.tg-name {
+  font-size: 12px;
+  font-weight: 600;
+  fill: var(--ink);
+}
+.tg-meta {
+  font-size: 10.5px;
+  fill: var(--ink-2);
+}
+.tg-edge path {
+  fill: none;
+  stroke: var(--ink-2);
+  opacity: 0.7;
+}
+.tg-edge.on path {
+  stroke: var(--ink);
+  opacity: 1;
+}
+.tg-edge.off {
+  opacity: 0.25;
+}
+.tg-head {
+  fill: var(--ink-2);
+}
+.tg-count {
+  font-size: 10.5px;
+  font-weight: 600;
+  fill: var(--ink);
+  paint-order: stroke;
+  stroke: var(--sheet);
+  stroke-width: 3px;
+}
+.tv-focus {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 8px;
+  font-size: 12px;
+}
+
+/* A trace still under way. */
+.tv-c-live {
+  color: var(--watch);
+  border-color: var(--watch);
+}
+.tv-c-live::before {
+  content: "";
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  margin-right: 6px;
+  border-radius: 50%;
+  background: var(--watch);
+  animation: tv-live 1.4s ease-in-out infinite;
+}
+@keyframes tv-live {
+  50% {
+    opacity: 0.25;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .tv-c-live::before {
+    animation: none;
+  }
+}
+
+/* "Compare with…" in a trace's header. */
+.tv-compare {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.tv-compare select {
+  font: inherit;
+  font-size: 12px;
+  max-width: 340px;
+  padding: 4px 6px;
+  border: 1px solid var(--rule);
+  border-radius: 6px;
+  background: var(--sheet);
+  color: var(--ink);
+}
+.tv-compare .tv-find-box {
+  flex: none;
+  width: 250px;
+}
+
+/* Two traces side by side. */
+.tc {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+.tc-heads {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px;
+}
+.tc-side {
+  padding: 12px 14px;
+  border: 1px solid var(--rule);
+  border-radius: 10px;
+  background: var(--sheet);
+  min-width: 0;
+}
+.tc-which {
+  font-size: 11px;
+  color: var(--ink-2);
+}
+.tc-title {
+  margin: 4px 0 2px;
+  font-size: 15px;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+.tc-figures tbody tr,
+.tc-verdicts tbody tr {
+  cursor: default;
+}
+.tc-num {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.tc-figures th:not(:first-child) {
+  text-align: right;
+}
+.tc-more,
+.tc-less {
+  font-weight: 600;
+}
+.tc-same {
+  color: var(--faint);
+}
+.tc-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.tc-h {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 600;
+}
+.tc-steps-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+.tc-steps {
+  border: 1px solid var(--rule);
+  border-radius: 10px;
+  overflow: hidden;
+}
+.tc-row {
+  display: grid;
+  grid-template-columns: 200px minmax(0, 1fr) minmax(0, 1fr) 60px 60px 170px;
+  gap: 10px;
+  align-items: center;
+  min-height: 28px;
+  padding: 0 10px;
+  font-size: 12px;
+  border-bottom: 1px solid var(--rule-soft);
+}
+.tc-row:last-child {
+  border-bottom: 0;
+}
+.tc-axis {
+  background: var(--band);
+  color: var(--ink-2);
+  font-size: 11px;
+}
+.tc-differs {
+  box-shadow: inset 3px 0 0 var(--watch);
+}
+.tc-changed td:first-child {
+  box-shadow: inset 3px 0 0 var(--watch);
+}
+.tc-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.tc-track {
+  position: relative;
+  height: 28px;
+  border-left: 1px solid var(--rule-soft);
+  border-right: 1px solid var(--rule-soft);
+}
+.tc-none {
+  background: repeating-linear-gradient(135deg, transparent 0 6px, var(--rule-soft) 6px 7px);
+}
+.tc-mark {
+  color: var(--watch);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.tc-empty {
+  margin: 0;
+  padding: 10px;
+}
+@container (max-width: 760px) {
+  .tc-row {
+    grid-template-columns: 130px minmax(0, 1fr) minmax(0, 1fr) 110px;
+  }
+  .tc-row > .tc-num {
+    display: none;
+  }
+}

@@ -35,6 +35,8 @@ import { Trace } from "../studio/Trace";
 import { OtelTrace } from "../studio/OtelTrace";
 import { isOtel, isOtelSession } from "../studio/otelSteps";
 import { OtelSession } from "../studio/OtelSession";
+import { OtelCompare } from "../studio/OtelCompare";
+import { isOtelCompare } from "../studio/traceCompare";
 import { Traces, type Whose } from "../studio/Traces";
 import {
   NAVIGATE,
@@ -1189,7 +1191,16 @@ export function MemoryStudio({
       <Frame root={root} write={can.write} label={orgLabel}>
         {nav}
         <section className="studio-goals">
-          {focus?.kind === "conversation" && isOtelSession(focus.id) ? (
+          {focus?.kind === "conversation" && isOtelCompare(focus.id) ? (
+            // Two OpenTelemetry traces side by side (`otel-compare:<trace id>,<trace id>`).
+            <OtelCompare
+              key={focus.id}
+              sel={sel}
+              id={focus.id}
+              onOpen={(id) => go({ kind: "conversation", id })}
+              onTraces={() => go({ kind: "folder", path: ["sessions"] })}
+            />
+          ) : focus?.kind === "conversation" && isOtelSession(focus.id) ? (
             // A session of OpenTelemetry traces (`otel-session:<id>`): every trace that names it, in order.
             <OtelSession
               key={focus.id}
