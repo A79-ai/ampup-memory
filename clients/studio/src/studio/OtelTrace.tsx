@@ -13,7 +13,9 @@ import type { Selection } from "../memory/types";
 import { OTEL, spansOf, type OtelTraceAnswer } from "./otelSteps";
 import type { OpenEntry } from "./traceLinks";
 import { PanelBar, type Embedded } from "./Trace";
+import type { FeedbackTarget } from "./traceFeedback";
 import { useFeedback } from "./traceFeedbackUi";
+import { ListsSel } from "./traceListsUi";
 import { isRunning, LIVE_EVERY_MS } from "./traceLive";
 import { traceModel } from "./traceModel";
 import { VIEWS, viewOf } from "./traceViews";
@@ -26,6 +28,7 @@ export function OtelTrace({
   onTraces,
   onOpen,
   embedded,
+  onFeedback,
 }: {
   sel: Selection;
   /** `otel:<trace id>`. */
@@ -35,6 +38,8 @@ export function OtelTrace({
   /** Opens its session's page or a trace linked to it, by its entry; a link to its page without it. */
   onOpen?: OpenEntry;
   embedded?: Embedded;
+  /** Told once feedback was given or taken back here (a review queue reads its item's state again). */
+  onFeedback?: (target: FeedbackTarget, say: { value: string; note?: string } | "withdraw") => void;
 }) {
   const traceId = id.slice(OTEL.length);
   const [got, setGot] = useState<{ id: string; at: number; a?: OtelTraceAnswer; error?: unknown } | null>(null);
@@ -81,7 +86,7 @@ export function OtelTrace({
     return () => clearTimeout(t);
   }, [running, got?.at]);
   // What was said of the trace and of its spans, and how to say more: read once for the page, shown by every part.
-  const fb = useFeedback(sel, useMemo(() => ({ trace_id: traceId }), [traceId]));
+  const fb = useFeedback(sel, useMemo(() => ({ trace_id: traceId }), [traceId]), onFeedback);
 
   const said = (text: React.ReactNode, alert = false) => (
     <div className="studio tr">
@@ -98,7 +103,9 @@ export function OtelTrace({
   const { View } = asGeneric ? VIEWS.generic : viewOf(m.kind);
   return (
     <article className="studio tr tv" data-trace-kind={m.kind} data-trace-view={asGeneric ? "generic" : viewOf(m.kind).kind}>
-      <View sel={sel} id={id} m={m} a={a} fb={fb} links={links} onOpen={onOpen} asGeneric={asGeneric} setGeneric={setGeneric} onTraces={onTraces} embedded={embedded} running={running} />
+      <ListsSel.Provider value={sel}>
+        <View sel={sel} id={id} m={m} a={a} fb={fb} links={links} onOpen={onOpen} asGeneric={asGeneric} setGeneric={setGeneric} onTraces={onTraces} embedded={embedded} running={running} />
+      </ListsSel.Provider>
     </article>
   );
 }

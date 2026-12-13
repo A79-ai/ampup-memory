@@ -399,7 +399,7 @@ function parts(v: unknown): string[] {
 }
 
 /** Messages a value holds: a list (or the JSON of one) of `{role, content | parts}`, else plain text said by `who`. */
-function messages(v: unknown, who: string): Said[] {
+export function messages(v: unknown, who: string): Said[] {
   const p = parsed(v);
   let list: unknown[];
   if (Array.isArray(p)) list = p;

@@ -41,6 +41,10 @@
 #     (fixtures3.ts): two agent turns line up step by step with what changed marked and two fact checks by
 #     statement; a graph's edges count what followed what; a trace whose top span has not come is listed as
 #     unfinished and read as running, and no more once that span comes or nothing of it is recent.
+#   - test sets and review queues (lists.ts), on its own receiver alone: a set of a judged span and a trace reads
+#     back each item's input, output and expected reply or label, exports as JSON Lines and loses a removed item;
+#     queues by a rule (failed traces, a judge's outcome) and by hand hold what they should, and Next, Skip, Done
+#     and feedback move an item from waiting to taken to done as the Review tab shows it.
 #
 # To look at the traces it checked in Studio, keep the receiver's store: OTEL_CHECK_KEEP=<dir> tools/dev/otel-traces/check.sh,
 # then `ampup-memory serve --local <dir>` and open Traces.

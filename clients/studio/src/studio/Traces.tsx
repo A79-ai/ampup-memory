@@ -14,7 +14,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { ApiError, errorText } from "../transport";
 import { browse } from "../memory/api";
 import { ago, humanize, when } from "../memory/format";
-import { useChoice, useOption } from "../memory/hashOptions";
+import { setOptions, useChoice, useOption } from "../memory/hashOptions";
 import type { Listing, Selection } from "../memory/types";
 import { noteName, Trace } from "./Trace";
 import { OtelTrace } from "./OtelTrace";
@@ -25,6 +25,9 @@ import { isOtelCompare, otelCompareId } from "./traceCompare";
 import { isListedRunning, LIST_EVERY_MS } from "./traceLive";
 import { feedbackIndex, wrongOf, type FeedbackCounts } from "./traceFeedback";
 import { useFeedbackTraces } from "./traceFeedbackUi";
+import { useListsOffered } from "./traceListsUi";
+import { TraceReview } from "./TraceReview";
+import { TestSets } from "./TestSets";
 import { groupBySession, type Grouped } from "./traceSession";
 import { KIND_ORDER, SPECS, factsOfListed, specOf } from "./traceKinds";
 import { TeamOverview } from "./TeamOverview";
@@ -414,7 +417,57 @@ function AdviceOf({ r }: { r: Row }) {
   );
 }
 
-export function Traces({
+/** Which tab of Traces is open: the sessions (or an admin's Overview), the review queues, or the test sets. */
+type Tab = "" | "review" | "sets";
+const TABS = ["", "review", "sets"] as const;
+
+/** Traces' tabs: Sessions, an admin's Overview, and Review and Test sets where the server keeps queues and sets. */
+function TracesTabs({ tab, overview, onWhose, lists }: { tab: Tab; overview: boolean; onWhose?: (whose: Whose) => void; lists: boolean }) {
+  if (!onWhose && !lists) return null;
+  const to = (t: Tab) => setOptions({ tab: t || null, show: null, open: null, span: null, item: null, queue: null, set: null });
+  const one = (label: string, on: boolean, go: () => void, id: string) => (
+    <button role="tab" aria-selected={on} className={`lv-tab${on ? " on" : ""}`} data-tab={id} onClick={() => !on && go()}>
+      {label}
+    </button>
+  );
+  return (
+    <div className="trc-views" role="tablist" aria-label="Traces">
+      {one("Sessions", !tab && !overview, () => (overview && onWhose ? onWhose("all") : to("")), "sessions")}
+      {onWhose && one("Overview", !tab && overview, () => onWhose("overview"), "overview")}
+      {lists && one("Review", tab === "review", () => to("review"), "review")}
+      {lists && one("Test sets", tab === "sets", () => to("sets"), "sets")}
+    </div>
+  );
+}
+
+type TracesProps = Parameters<typeof TraceSessions>[0];
+
+export function Traces(p: Omit<TracesProps, "tabs">) {
+  const [tab] = useChoice("tab", TABS, "");
+  const lists = useListsOffered(p.sel) === true;
+  const tabs = <TracesTabs tab={lists ? tab : ""} overview={p.whose === "overview"} onWhose={p.onWhose} lists={lists} />;
+  if (!lists || !tab) return <TraceSessions {...p} tabs={tabs} />;
+  return (
+    <div className="studio ap lr ad trc" data-traces-tab={tab}>
+      <header className="lv-top">
+        <div>
+          <h1>Traces</h1>
+          <p className="ap-muted">
+            {tab === "review"
+              ? "Review queues: the spans and traces waiting for a person's feedback, by a rule or added by hand."
+              : "Test sets made from traces: each item's input and output, with the reply it should have given."}
+          </p>
+        </div>
+      </header>
+      {tabs}
+      <div className="tv tl-tab">
+        {tab === "review" ? <TraceReview sel={p.sel} onTrace={(id) => p.onTrace(id)} /> : <TestSets sel={p.sel} onTrace={(id) => p.onTrace(id)} />}
+      </div>
+    </div>
+  );
+}
+
+function TraceSessions({
   sel,
   whose,
   agent: named,
@@ -425,6 +478,7 @@ export function Traces({
   onAgent,
   onWhose,
   onAdvice,
+  tabs,
 }: {
   sel: Selection;
   whose: Whose;
@@ -446,6 +500,8 @@ export function Traces({
   onWhose?: (whose: Whose) => void;
   /** Opens a note on the Advice page, from the trace open beside the list. */
   onAdvice?: (note: string) => void;
+  /** The page's tabs, drawn under its title. */
+  tabs?: React.ReactNode;
 }) {
   const mine = whose === "mine";
   const overview = whose === "overview";
@@ -834,26 +890,7 @@ export function Traces({
           <p className="ap-muted">{lede}</p>
         </div>
       </header>
-      {onWhose && (
-        <div className="trc-views" role="tablist" aria-label="Traces">
-          <button
-            role="tab"
-            aria-selected={!overview}
-            className={`lv-tab${overview ? "" : " on"}`}
-            onClick={() => overview && onWhose("all")}
-          >
-            Sessions
-          </button>
-          <button
-            role="tab"
-            aria-selected={overview}
-            className={`lv-tab${overview ? " on" : ""}`}
-            onClick={() => !overview && onWhose("overview")}
-          >
-            Overview
-          </button>
-        </div>
-      )}
+      {tabs}
       {overview ? (
         <>
           <ListBar open={false}>

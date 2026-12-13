@@ -1,0 +1,186 @@
+/* Traces' Review and Test sets tabs (TraceReview.tsx, TestSets.tsx), and the Add to test set / review queue forms on
+   a trace (traceListsUi.tsx). On `.studio`'s tokens and trace-views.css's `.tv` ones. */
+.tl-tab {
+  display: block;
+}
+.tl-pad {
+  padding: 12px 16px;
+}
+.tl-tools {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+.tl-head {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  border-bottom: 1px solid var(--rule-soft);
+}
+.tl-headline {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 12px;
+}
+.tl-title {
+  margin: 0;
+  font-size: 17px;
+  font-weight: 600;
+}
+.tl-back {
+  align-self: flex-start;
+}
+.tl-counts {
+  margin: 0;
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+}
+.tl-row .lv-item-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+}
+.tl-mono {
+  font-family: var(--mono, ui-monospace, monospace);
+  font-size: 12px;
+}
+.tl-note {
+  display: block;
+  margin: 4px 0 0;
+  color: var(--ink-2);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.tl-state {
+  display: inline-block;
+  font-size: 11px;
+  padding: 1px 8px;
+  border-radius: 999px;
+  background: var(--band);
+  color: var(--ink-2);
+  white-space: nowrap;
+}
+.tl-state-taken {
+  background: color-mix(in srgb, #5b7bd0 16%, var(--sheet));
+  color: color-mix(in srgb, #5b7bd0 70%, var(--ink));
+}
+.tl-state-done {
+  background: color-mix(in srgb, var(--within) 16%, var(--sheet));
+  color: color-mix(in srgb, var(--within) 72%, var(--ink));
+}
+.lv-split > .lv-list.tl-list {
+  display: flex;
+  flex-direction: column;
+}
+.lv-split > .lv-list.tl-list > * {
+  flex: none;
+}
+.tl-bar {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 14px;
+  padding: 10px 20px;
+  background: var(--band);
+  border-bottom: 1px solid var(--rule);
+}
+.tl-acts {
+  margin-left: auto;
+}
+.tl-work > .tl-note {
+  padding: 8px 20px 0;
+}
+.tl-form {
+  margin-top: 4px;
+}
+.tl-new {
+  margin: 0 16px 12px;
+}
+.tl-h {
+  color: var(--ink-2);
+}
+.tl-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
+  gap: 8px 12px;
+}
+.tl-check {
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 6px;
+  font-size: 13px;
+}
+.tl-check > input {
+  width: auto;
+  margin: 0;
+  flex: none;
+}
+.tl-add {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 8px;
+}
+.tl-page {
+  padding: 4px 24px 32px;
+}
+.tl-page > .tl-head {
+  padding: 12px 0;
+}
+.tl-table {
+  max-width: 900px;
+}
+.tl-num {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+.tl-items {
+  list-style: none;
+  margin: 12px 0 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.tl-item {
+  border: 1px solid var(--rule);
+  border-radius: 10px;
+  padding: 12px 14px;
+  background: var(--sheet);
+}
+.tl-item-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 6px 12px;
+  margin-bottom: 10px;
+}
+.tl-grow {
+  flex: 1;
+}
+.tl-io-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+}
+@media (max-width: 900px) {
+  .tl-io-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+.tl-io {
+  margin-top: 4px;
+  font-size: 13px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 220px;
+  overflow: auto;
+  padding: 8px 10px;
+  border-radius: 6px;
+  background: var(--band);
+}

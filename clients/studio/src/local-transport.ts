@@ -35,6 +35,7 @@ export class LocalTransport implements Transport {
     // A fact taken back by id: the server answers its own caller on its local port only.
     removeFacts: true,
     traceFeedback: true,
+    traceLists: true,
   };
 
   /** `base`: where the server answers, when not the pages' own origin (a dev server proxies it instead). */
@@ -86,6 +87,10 @@ export class LocalTransport implements Transport {
         return this.send<T>("POST", "/about", sel, body);
       case "trace_feedback":
         return this.send<T>("POST", "/traces/feedback", sel, body);
+      case "trace_sets":
+        return this.send<T>("POST", "/traces/sets", sel, body);
+      case "trace_queues":
+        return this.send<T>("POST", "/traces/queues", sel, body);
     }
   }
 

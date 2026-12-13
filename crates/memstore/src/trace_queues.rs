@@ -14,8 +14,9 @@
 //! for its users), or when someone said so (`done`).
 //!
 //! - **Write**: `POST /traces/queues {op: "create", name, rule?}`, `{op: "add", queue, trace_id, span_id?, note?}`,
-//!   `{op: "next", queue, days?}` (takes the item waiting longest that nobody else took in the last
-//!   [`HOLD_MINUTES`] minutes, with its span's input and output) and `{op: "done", queue, trace_id, span_id?}`,
+//!   `{op: "next", queue, days?, skip?}` (takes the item waiting longest that nobody else took in the last
+//!   [`HOLD_MINUTES`] minutes, with its span's input and output; `skip`, `[{trace_id, span_id?}]`, passes over
+//!   the items a reviewer put aside, theirs held or not) and `{op: "done", queue, trace_id, span_id?}`,
 //!   by a person who reads and writes this memory.
 //! - **Read**: `/browse {op: "otel_queues", days?}` (the queues, each with how many items wait and how many are
 //!   done) and `{op: "otel_queue", queue, days?, state?}` (one queue's items).
@@ -415,6 +416,27 @@ impl Read {
     }
 }
 
+/// `next`'s `skip`: the items, `[{trace_id, span_id?}]`, it passes over.
+fn skipped(req: &Value) -> Result<HashSet<(&str, &str)>> {
+    let Some(list) = req.get("skip").filter(|v| !v.is_null()) else {
+        return Ok(HashSet::new());
+    };
+    let list = list
+        .as_array()
+        .filter(|l| l.len() <= MAX_SKIPPED)
+        .ok_or_else(|| bad(format!("skip is a list of at most {MAX_SKIPPED} items")))?;
+    list.iter()
+        .map(|i| match (i["trace_id"].as_str(), &i["span_id"]) {
+            (Some(t), Value::Null) => Ok((t, "")),
+            (Some(t), Value::String(s)) => Ok((t, s.as_str())),
+            _ => Err(bad("each item skipped is {trace_id, span_id?}")),
+        })
+        .collect()
+}
+
+/// The most items one `next` passes over.
+const MAX_SKIPPED: usize = 1000;
+
 fn days(req: &Value, default: u64) -> Result<u64> {
     match &req["days"] {
         Value::Null => Ok(default),
@@ -531,11 +553,18 @@ async fn next(store: &Store, scope: &Scope, who: &Principal, req: &Value) -> Res
     };
     let open: Vec<&Item> = items.iter().filter(|i| i.done.is_none()).collect();
     let waiting = open.len();
+    // What the reviewer put aside this time round (Skip): passed over, whoever holds it.
+    let skipped = skipped(req)?;
+    let left: Vec<&Item> = open
+        .iter()
+        .copied()
+        .filter(|i| !skipped.contains(&(i.trace_id.as_str(), i.span_id.as_str())))
+        .collect();
     // The one this reviewer holds already, else the one waiting longest that nobody holds.
-    let pick = open
+    let pick = left
         .iter()
         .find(|i| mine(i))
-        .or_else(|| open.iter().find(|i| i.taken.is_none()));
+        .or_else(|| left.iter().find(|i| i.taken.is_none()));
     let Some(item) = pick else {
         return Ok(json!({"queue": queue.id, "days": days, "item": null, "waiting": waiting}));
     };
