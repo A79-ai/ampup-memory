@@ -78,9 +78,13 @@ export async function checkKinds(
     if (t.root === "fact_check") {
       const said = one.spans.map((r) => attrsOf(r.span.attributes)["ampup.judge.outcome"]);
       const n = (o: string) => said.filter((x) => x === o).length;
-      if (a.kept !== n("kept") || a.dropped !== n("dropped"))
-        fail(`its root says ${String(a.kept)} kept and ${String(a.dropped)} dropped; its calls say ${n("kept")} and ${n("dropped")}`);
-      if (n("kept") + n("dropped") === 0) fail("no judge call says what became of its statement");
+      // A call that failed judged nothing, and its statement was kept.
+      const unjudged = one.spans.filter(
+        (r) => r.span.status?.code === 2 && attrsOf(r.span.attributes)["ampup.judge.outcome"] == null && r !== root,
+      ).length;
+      if (a.kept !== n("kept") + unjudged || a.dropped !== n("dropped"))
+        fail(`its root says ${String(a.kept)} kept and ${String(a.dropped)} dropped; its calls say ${n("kept") + unjudged} and ${n("dropped")}`);
+      if (n("kept") + n("dropped") + unjudged === 0) fail("no judge call says what became of its statement");
     }
   }
   for (const f of opts.fixtures ?? [])

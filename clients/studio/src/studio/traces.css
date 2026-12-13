@@ -379,3 +379,26 @@
 .trs-otel-note {
   margin: 0 0 8px;
 }
+
+/* An OpenTelemetry trace's type and its one-line summary, where a session says its topic and how it went. */
+.lv-item-meta .lv-chip.trs-type {
+  margin-left: 0;
+  color: var(--ink-2);
+}
+.trs-summary {
+  font-size: 12px;
+  line-height: 1.35;
+  color: var(--ink-2);
+}
+/* In the table it reads in two lines at most, where a part beside it reads in one. */
+@container lv-list (min-width: 820px) {
+  .lv-list .lv-item-meta > .lv-c.trs-summary {
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    -webkit-box-orient: vertical;
+    white-space: normal;
+  }
+}
+.trs-failed {
+  color: color-mix(in srgb, var(--out) 80%, var(--ink));
+}

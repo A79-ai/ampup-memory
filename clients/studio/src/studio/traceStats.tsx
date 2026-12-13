@@ -6,6 +6,8 @@ import "./traces.css";
 import { when } from "../memory/format";
 import { WentChip } from "./sessionTable";
 import { otelId, type OtelListed } from "./otelSteps";
+import { factsOfListed, specOf } from "./traceKinds";
+import { failuresSaid } from "./traceModel";
 
 export type Named = { key: string; category: string; situation: string };
 export type Arm = { sessions: number; with_outcome: number; went_well: number };
@@ -323,8 +325,8 @@ export function TraceHead({ who }: { who: boolean }) {
     <div className="lv-thead" aria-hidden>
       <span>Request</span>
       {who && <span>Person</span>}
-      <span>Topic</span>
-      <span>Outcome</span>
+      <span title="A session's topic; an OpenTelemetry trace's type">Topic / Type</span>
+      <span title="How a session went; an OpenTelemetry trace's summary, as its type writes it">Outcome / Summary</span>
       <span className="lv-c-num" title="Model replies">
         Turns
       </span>
@@ -420,10 +422,10 @@ function ms(n: number): string {
     : `${(n / 3_600_000).toFixed(1)}h`;
 }
 
-/** An OpenTelemetry trace in the list (`otel_traces`), under the same columns as a session: its root span's name,
- * its service and how long it took under it, its model calls as its turns and its tool runs as its tools, and what
- * its calls used and cost. Advice the list doesn't read: it reads "—", and its outcome is its failed spans, where any
- * did. */
+/** An OpenTelemetry trace in the list (`otel_traces`), under the same columns as a session: its title as its kind
+ * writes it (traceKinds.ts), its service, root span and how long it took under it, its kind where a session says its
+ * topic, and its kind's one-line summary where a session says how it went (its failures in red), then its model
+ * calls as its turns, its tool runs as its tools, and what its calls used and cost. Advice the list doesn't read. */
 export function OtelItem({
   t,
   who,
@@ -437,19 +439,28 @@ export function OtelItem({
 }) {
   const at = Date.parse(t.started_at) * 1000;
   const dash = <span className="ap-muted">—</span>;
+  const spec = specOf(t.kind);
+  const facts = factsOfListed(t);
+  const title = spec.title(facts);
+  // The summary's last part says its failures, where any: drawn apart, in red.
+  const failed = failuresSaid(t.errors, !!t.failed);
+  const summary = spec.summary(facts);
+  const plain = failed && summary.endsWith(failed) ? summary.slice(0, -failed.length).replace(/ · $/, "") : summary;
   return (
     <li>
       <button
         className={`lv-item trs-otel${on ? " on" : ""}`}
         aria-current={on || undefined}
         data-trace={otelId(t.trace_id)}
+        data-trace-kind={spec.kind}
         onClick={pick}
       >
         <span className="lv-item-top">
-          <span className="lv-item-title" title={t.root}>
-            {t.root || "(no root span)"}
+          <span className="lv-item-title" title={title}>
+            {title || "(no root span)"}
             <span className="trs-otel-tag">
-              OTel · {t.service} · {ms(t.duration_ms)}
+              OTel · {t.service}
+              {t.root && t.root !== title ? ` · ${t.root}` : ""} · {ms(t.duration_ms)}
             </span>
           </span>
           <span className="lv-item-ago" title={when(at)}>
@@ -465,16 +476,18 @@ export function OtelItem({
               {t.service}
             </span>
           )}
-          <span className="lv-c lv-c-t ap-muted">—</span>
-          <span className="lv-c">
-            {t.errors > 0 ? (
-              <span className="lv-chip lv-chip-bad">
-                {t.errors === 1
-                  ? "1 error"
-                  : `${t.errors.toLocaleString()} errors`}
+          <span className="lv-c lv-c-t">
+            <span className="lv-chip trs-type" title="Its type: the view it opens in">
+              {spec.label}
+            </span>
+          </span>
+          <span className="lv-c trs-summary" title={summary}>
+            {plain}
+            {failed && (
+              <span className="trs-failed">
+                {plain ? " · " : ""}
+                {failed}
               </span>
-            ) : (
-              <span className="ap-muted lv-t">—</span>
             )}
           </span>
           <span
@@ -504,7 +517,6 @@ export function OtelItem({
   );
 }
 
-/** A kind of task the server found standing out in the window (`agent_sessions`' `insights`). */
 export type Insight =
   | {
       type: "cost";

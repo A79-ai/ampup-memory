@@ -1,0 +1,479 @@
+// The views a trace's page picks among by the trace's kind, one registry: each kind's entry is what it says of
+// itself (traceKinds.ts: its name, title and its one line in the list) with the view that draws it. A kind no view
+// was written for opens in the generic one, and so can any trace when asked to. Every view is the same header over
+// the shared waterfall and drawer (traceSpans.tsx), with what is the kind's own.
+import "./trace-views.css";
+import { useMemo, useState } from "react";
+import type { Selection } from "../memory/types";
+import { first, otlpExport, type OtelTraceAnswer } from "./otelSteps";
+import { OtelConversation } from "./OtelConversation";
+import { CopyId, PageLink, PanelBar, stamp, type Embedded } from "./Trace";
+import { KIND_ORDER, SPECS, factsOf, specOf, type KindSpec } from "./traceKinds";
+import {
+  CLOSE_CALL,
+  brief,
+  candidates,
+  rootAttrs,
+  extraction,
+  failuresSaid,
+  judgement,
+  took,
+  type Judged,
+  type TraceKind,
+  type TraceModel,
+} from "./traceModel";
+import { Spans, useSpanState, type SpanState } from "./traceSpans";
+import { count, money } from "./traceStats";
+import { cutAt } from "./urls";
+
+export interface ViewProps {
+  sel: Selection;
+  /** `otel:<trace id>`. */
+  id: string;
+  m: TraceModel;
+  a: OtelTraceAnswer;
+  /** The kind's own view was set aside for the generic one. */
+  asGeneric: boolean;
+  setGeneric: (on: boolean) => void;
+  onTraces?: () => void;
+  embedded?: Embedded;
+}
+
+/** A kind of trace: what it says of itself, and the view that draws it. */
+export interface TraceView extends KindSpec {
+  View: (p: ViewProps) => React.ReactNode;
+}
+
+const plural = (n: number, one: string, many = `${one}s`) => `${n.toLocaleString()} ${n === 1 ? one : many}`;
+
+function download(a: OtelTraceAnswer, traceId: string) {
+  const url = URL.createObjectURL(new Blob([JSON.stringify(otlpExport(a.spans), null, 2)], { type: "application/json" }));
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = `trace-${traceId}.otlp.json`;
+  document.body.append(link);
+  link.click();
+  link.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+/** The header every view opens with: where it is, its title and the line under it, what it used as chips, and the
+ * trace's own controls. The error chip narrows the waterfall to the failures. */
+function Header({
+  p,
+  spec,
+  st,
+  title,
+  lede,
+  chips = [],
+}: {
+  p: ViewProps;
+  spec: KindSpec;
+  st: SpanState;
+  title?: string;
+  lede?: string;
+  chips?: string[];
+}) {
+  const { m, a } = p;
+  const sum = m.sum;
+  const us = (ns: bigint) => Number(ns / 1000n);
+  const heading = title ?? spec.title(factsOf(m), m);
+  const tokens = sum.inputTokens + sum.outputTokens;
+  const errors = failuresSaid(m.failed.length, m.rootFailed);
+  return (
+    <>
+      {p.embedded ? (
+        <PanelBar {...p.embedded} />
+      ) : (
+        <nav aria-label="Breadcrumb" className="tr-crumbs">
+          <PageLink href="#/sessions" go={p.onTraces}>
+            Traces
+          </PageLink>
+          <span aria-hidden="true">/</span>
+          <span>{sum.services[0] ?? "app"}</span>
+          <span aria-hidden="true">/</span>
+          <span aria-current="page">{spec.label}</span>
+        </nav>
+      )}
+      <header className="tr-head">
+        <div className="tr-head-top">
+          <h1 className="tr-title">{cutAt(heading, 160)}</h1>
+          <div className="tr-head-pills">
+            <CopyId id={m.traceId} what="trace" />
+          </div>
+        </div>
+        <p className="tv-lede">{lede ?? spec.lede(m)}</p>
+        <div className="tv-chips">
+          {chips.map((c) => (
+            <span key={c} className="tv-c">
+              {c}
+            </span>
+          ))}
+          {sum.models.length > 0 && (
+            <span className="tv-c" title={sum.models.join(", ")}>
+              {sum.models[0]}
+              {sum.models.length > 1 ? ` + ${sum.models.length - 1}` : ""}
+            </span>
+          )}
+          <span className="tv-c">{took(m.t1 - m.t0)}</span>
+          {sum.calls > 0 && <span className="tv-c">{plural(sum.calls, "model call")}</span>}
+          {sum.tools > 0 && <span className="tv-c">{plural(sum.tools, "tool call")}</span>}
+          {tokens > 0 && (
+            <span className="tv-c" title={`${sum.inputTokens.toLocaleString()} in, ${sum.outputTokens.toLocaleString()} out`}>
+              {count(tokens)} tokens
+            </span>
+          )}
+          {sum.cost > 0 && (
+            <span className="tv-c" title="As the spans reported it">
+              {money(sum.cost)}
+            </span>
+          )}
+          {sum.start != null && <span className="tv-c">{stamp(us(sum.start))}</span>}
+          {errors ? (
+            <button type="button" className="tv-c tv-c-bad" title="Show only the failures" onClick={() => st.setShown("errors")}>
+              {errors}
+              {m.failed.length === 1 && m.failed[0]!.label ? ` · ${first(m.failed[0]!.label, 24)}` : ""}
+            </button>
+          ) : (
+            <span className="tv-c">no errors</span>
+          )}
+        </div>
+        <div className="tv-acts">
+          {p.asGeneric ? (
+            <button type="button" className="tv-lk" onClick={() => p.setGeneric(false)}>
+              Open in the {specOf(m.kind).label.toLowerCase()} view
+            </button>
+          ) : (
+            spec.kind !== "generic" && (
+              <button type="button" className="tv-lk" onClick={() => p.setGeneric(true)}>
+                Open in generic view
+              </button>
+            )
+          )}
+          <button type="button" className="tv-lk" onClick={() => download(a, m.traceId)}>
+            Download OTLP JSON
+          </button>
+        </div>
+        {a.truncated && (
+          <p className="tr-muted tr-small">
+            This trace is longer than one answer holds: its later spans are left out here and in the download.
+          </p>
+        )}
+      </header>
+    </>
+  );
+}
+
+/** A part of the page shut until asked for: the timeline under a view that leads with something else. */
+function Folded({ title, open = false, children }: { title: string; open?: boolean; children: React.ReactNode }) {
+  return (
+    <details className="tr-card tv-details" open={open || undefined}>
+      <summary>{title}</summary>
+      {children}
+    </details>
+  );
+}
+
+const stepLinked = () => /step(=|%3D)/.test(location.hash);
+
+function Conversation({ p }: { p: ViewProps }) {
+  if (!p.m.steps.length) return null;
+  return (
+    <Folded title={`Conversation · ${plural(p.m.steps.length, "step")}`} open={stepLinked()}>
+      <OtelConversation sel={p.sel} id={p.id} all={p.m.steps} />
+    </Folded>
+  );
+}
+
+/** Its spans as they arrived: the waterfall, with each span's attributes leading its drawer. What a trace with no
+ * view of its own opens in, and any trace when asked. */
+function GenericView(p: ViewProps) {
+  const st = useSpanState();
+  const { m } = p;
+  const lede = p.asGeneric ? `Its spans as they arrived, in place of its ${specOf(m.kind).label.toLowerCase()} view.` : m.kind !== "generic" ? "No view for this kind yet, so its spans are shown as they arrived." : undefined;
+  return (
+    <>
+      <Header p={p} spec={SPECS.generic} st={st} lede={lede} chips={[plural(m.spans.length, "span")]} />
+      <Spans m={m} st={st} />
+      <Conversation p={p} />
+    </>
+  );
+}
+
+/** An agent's turn: what it did, in order, on one time axis, with what it was asked and what it said a row away. */
+function AgentView(p: ViewProps) {
+  const st = useSpanState();
+  return (
+    <>
+      <Header p={p} spec={SPECS.agent} st={st} />
+      <Spans m={p.m} st={st} />
+      <Conversation p={p} />
+    </>
+  );
+}
+
+const pct = (v: number | undefined) => (v == null ? "—" : v.toFixed(2));
+
+/** A batch judgement: many items, each judged by a call of its own. What became of them, the instructions they
+ * shared said once, then the items as a table, each opening its call. */
+function JudgeView(p: ViewProps) {
+  const st = useSpanState();
+  const { m } = p;
+  const j = useMemo(() => judgement(m), [m]);
+  const [only, setOnly] = useState<"" | "kept" | "dropped">("");
+  const [shown, setShown] = useState(false);
+  const picked = j.items.find((i) => i.node.id === st.id) ?? null;
+  const rows = j.items.filter((i) => !only || i.outcome === only);
+  // The chance asked of every item, where each call asks the same one (`p`: how likely it is private).
+  const asks = [...new Set(j.items.flatMap((i) => i.likely.map((a) => a.name)))];
+  const chance = asks.length === 1 ? asks[0]! : null;
+  const said = j.kept + j.dropped > 0;
+  const row = (i: Judged) => (
+    <tr key={i.node.id} className={picked === i ? "on" : ""} onClick={() => st.pick(picked === i ? null : i.node.id)}>
+      <td className="tr-muted">{i.n}</td>
+      <td>
+        <div className="tv-stmt" title={i.statement}>
+          {i.tag && <span className="tv-tag">{i.tag}</span>}
+          {i.about && <span className="tr-muted">{i.about} · </span>}
+          {i.statement || <span className="tr-muted">(nothing sent)</span>}
+        </div>
+      </td>
+      <td>{i.failed ? <span className="tv-bad">failed</span> : (i.verdict?.choice ?? "—")}</td>
+      <td className={i.verdict?.confidence != null && i.verdict.confidence < CLOSE_CALL ? "tv-close" : ""}>{pct(i.verdict?.confidence)}</td>
+      {chance && <td className="tr-muted">{pct(i.likely[0]?.likely)}</td>}
+      <td>{i.outcome ? <span className={`tv-pill${i.outcome === "kept" ? " tv-pill-kept" : ""}`}>{i.outcome}{i.reason === "not judged" ? " · not judged" : ""}</span> : <span className="tr-muted">—</span>}</td>
+    </tr>
+  );
+  return (
+    <>
+      <Header p={p} spec={SPECS.judge} st={st} />
+      <div className="tv-cards">
+        <div className="tv-card">
+          <div className="tr-muted tr-small">Kept</div>
+          <div className="tv-card-n tv-ok">{said ? j.kept : "—"}</div>
+          <div className="tr-muted tr-small">{said ? `of ${plural(j.items.length, "item")}` : "its calls don't say what became of each"}</div>
+        </div>
+        <div className="tv-card">
+          <div className="tr-muted tr-small">Dropped</div>
+          <div className="tv-card-n">{said ? j.dropped : "—"}</div>
+          <div className="tr-muted tr-small">{j.reasons.map(([why, n]) => `${n} ${why}`).join(" · ") || " "}</div>
+        </div>
+        <div className="tv-card">
+          <div className="tr-muted tr-small">Close calls</div>
+          <div className={`tv-card-n${j.close ? " tv-warn" : ""}`}>{j.close}</div>
+          <div className="tr-muted tr-small">confidence under {CLOSE_CALL}</div>
+        </div>
+      </div>
+      {j.instructions && (
+        <div className="tr-card">
+          <div className="tv-bar-line">
+            <b>Instructions</b>
+            <span>
+              The same for all {plural(j.items.length, "call")} · {j.instructions.length.toLocaleString()} characters
+            </span>
+            <button type="button" className="tv-lk" aria-expanded={shown} onClick={() => setShown(!shown)}>
+              {shown ? "Hide" : "Show"}
+            </button>
+          </div>
+          {shown && <div className="tv-text tr-small">{j.instructions}</div>}
+        </div>
+      )}
+      <div className="tv-filters" role="toolbar" aria-label="Which items">
+        {(
+          [
+            ["", "All", j.items.length],
+            ["kept", "Kept", j.kept],
+            ["dropped", "Dropped", j.dropped],
+          ] as const
+        ).map(([id, label, n]) => (
+          <button key={id} type="button" className={`tv-f${only === id ? " on" : ""}`} aria-pressed={only === id} onClick={() => setOnly(id)}>
+            {label} {n}
+          </button>
+        ))}
+        <span className="tr-muted tr-small" style={{ marginLeft: "auto" }}>
+          Select a row to see its prompt and reply
+        </span>
+      </div>
+      <div className="tv-table-wrap">
+        <table className="tv-table">
+          <thead>
+            <tr>
+              <th scope="col">#</th>
+              <th scope="col">Item</th>
+              <th scope="col">Verdict</th>
+              <th scope="col">Confidence</th>
+              {chance && <th scope="col">{chance === "p" ? "Private" : chance}</th>}
+              <th scope="col">Outcome</th>
+            </tr>
+          </thead>
+          <tbody>{rows.map(row)}</tbody>
+        </table>
+      </div>
+      {picked && (
+        <div className="tr-card">
+          <div className="tv-bar-line">
+            <b>Call {picked.n} · selected</b>
+            <span />
+            {picked.reason && <span className="tr-muted tr-small">{picked.reason}</span>}
+          </div>
+          <div className="tv-two">
+            <div>
+              <div className="tv-lb">Item sent</div>
+              <div className="tv-text">
+                {picked.about && <span className="tr-muted">{picked.about} · </span>}
+                {picked.statement}
+              </div>
+            </div>
+            <div>
+              <div className="tv-lb">Reply</div>
+              <div className="tv-text mono">{picked.reply || "—"}</div>
+            </div>
+          </div>
+        </div>
+      )}
+      <Folded title={`Timeline · ${plural(m.spans.length, "span")}`} open={!!picked}>
+        <Spans m={m} st={st} />
+      </Folded>
+    </>
+  );
+}
+
+/** An extraction: one record read into what is written down from it. The record beside what was written, each
+ * thing written marked where it came from. */
+function ExtractionView(p: ViewProps) {
+  const st = useSpanState();
+  const { m } = p;
+  const x = useMemo(() => extraction(m), [m]);
+  // What the root says was kept of the reply's rows, where it says.
+  const facts = rootAttrs(m.spans).facts;
+  const kept = typeof facts === "number" ? facts : null;
+  const [on, setOn] = useState<number | null>(null);
+  // The record cut at each thing's quote, in the order they come in it.
+  const marks = x.items.filter((i) => i.at != null && i.quote).sort((a, b) => a.at! - b.at!);
+  const parts: React.ReactNode[] = [];
+  let upTo = 0;
+  for (const i of marks) {
+    if (i.at! < upTo) continue;
+    parts.push(x.source.slice(upTo, i.at));
+    parts.push(
+      <mark key={i.n} id={`tv-src-${i.n}`} className={`tv-hl${on === i.n ? " on" : ""}`}>
+        <span className="tv-n">{i.n}</span>
+        {i.quote}
+      </mark>,
+    );
+    upTo = i.at! + i.quote!.length;
+  }
+  parts.push(x.source.slice(upTo));
+  const pick = (n: number) => {
+    setOn(n);
+    document.getElementById(`tv-src-${n}`)?.scrollIntoView({ block: "nearest" });
+  };
+  return (
+    <>
+      <Header p={p} spec={SPECS.extraction} st={st} />
+      <div className="tv-two">
+        <div className="tv-pane">
+          <div className="tv-pane-head">
+            <span>Source</span>
+            <span className="tr-muted tr-small">{x.source.length.toLocaleString()} characters</span>
+          </div>
+          {x.source ? <div className="tv-source">{parts}</div> : <p className="tr-muted tr-small">Its call carries no record.</p>}
+          {marks.length > 0 && <div className="tr-muted tr-small">Highlights show where each came from. Select one to go to its line.</div>}
+        </div>
+        <div className="tv-pane">
+          <div className="tv-pane-head">
+            <span>{kept != null && kept < x.items.length ? "Read out" : "Written down"}</span>
+            <span className="tr-muted tr-small">
+              {kept != null && kept < x.items.length
+                ? `${plural(x.items.length, "row")} in the reply · ${kept} kept`
+                : plural(x.items.length, "item")}
+            </span>
+          </div>
+          {x.call?.failed && <p className="tv-bad tr-small">The call failed: nothing was written down.</p>}
+          {!x.items.length && !x.call?.failed && <p className="tr-muted tr-small">Its reply holds no rows.</p>}
+          <ul className="tv-items">
+            {x.items.map((i) => (
+              <li key={i.n}>
+                <button type="button" className={`tv-item${on === i.n ? " on" : ""}`} onClick={() => pick(i.n)}>
+                  <span className="tv-n">{i.n}</span>
+                  <span>{i.text}</span>
+                  {i.kind && <span className="tv-pill">{i.kind}</span>}
+                </button>
+              </li>
+            ))}
+          </ul>
+          <details className="tv-details">
+            <summary>Prompt and raw reply</summary>
+            <div className="tv-lb">Instructions</div>
+            <div className="tv-text tr-small">{x.system || "—"}</div>
+            <div className="tv-lb" style={{ marginTop: 10 }}>
+              Reply
+            </div>
+            <pre className="tv-pre mono">{x.reply || "—"}</pre>
+          </details>
+        </div>
+      </div>
+      <Folded title={`Timeline · ${plural(m.spans.length, "span")}`}>
+        <Spans m={m} st={st} />
+      </Folded>
+    </>
+  );
+}
+
+/** A request served: its calls on one time axis, in milliseconds, then what its judge calls were asked and how
+ * likely the model said each. */
+function RequestView(p: ViewProps) {
+  const st = useSpanState();
+  const { m } = p;
+  const cs = useMemo(() => candidates(m), [m]);
+  const likely = cs.filter((c) => (c.likely ?? 0) >= 0.5 || c.outcome === "kept");
+  const rest = cs.filter((c) => !likely.includes(c));
+  const list = (title: string, of: typeof cs) => (
+    <div className="tv-pane">
+      <div className="tv-pane-head">
+        <span>
+          {title} · {of.length}
+        </span>
+      </div>
+      <div className="tv-tips">
+        {of.map((c, i) => (
+          <div key={i}>
+            <span>
+              <button type="button" className="tv-lk" onClick={() => st.pick(c.node.id)}>
+                {brief(c.text, 220)}
+              </button>
+            </span>
+            <span className={`tv-pill${likely.includes(c) ? " tv-pill-kept" : ""}`}>{c.likely != null ? c.likely.toFixed(2) : (c.choice ?? "—")}</span>
+          </div>
+        ))}
+        {!of.length && <p className="tr-muted tr-small">None.</p>}
+      </div>
+    </div>
+  );
+  return (
+    <>
+      <Header p={p} spec={SPECS.request} st={st} />
+      <Spans m={m} st={st} />
+      {cs.length > 0 && (
+        <div className="tv-two">
+          {list("Judged likely", likely)}
+          {list("Judged unlikely", rest)}
+        </div>
+      )}
+    </>
+  );
+}
+
+/** Every kind with its view. A kind added to traceKinds.ts must be given one here. */
+export const VIEWS: Record<TraceKind, TraceView> = {
+  agent: { ...SPECS.agent, View: AgentView },
+  judge: { ...SPECS.judge, View: JudgeView },
+  extraction: { ...SPECS.extraction, View: ExtractionView },
+  request: { ...SPECS.request, View: RequestView },
+  generic: { ...SPECS.generic, View: GenericView },
+};
+
+/** The view a trace of `kind` opens in: generic's for a kind none was written for. */
+export const viewOf = (kind: string | null | undefined): TraceView => VIEWS[specOf(kind).kind as TraceKind];
+
+export { KIND_ORDER };

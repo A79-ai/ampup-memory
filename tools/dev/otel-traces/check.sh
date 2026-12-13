@@ -16,6 +16,9 @@
 #   - each trace's kind (kinds.ts): a trace of every kind is sent to the receiver too (fixtures.ts: an outside
 #     agent's turn, a fact check, an extraction, a request, a job of no kind), and each is listed as its kind, as
 #     memstore's own extraction, fact check and requests are.
+#   - the view each opens in on Studio's Traces (views.ts): its kind's own, or the generic one for a kind no view was
+#     written for (a sixth fixture), with a one-line summary in the list that its own spans give too, and each
+#     view's reading of its trace (a judge's table, an extraction's rows, an agent's folded and failed rows).
 #
 # To look at the traces it checked in Studio, keep the receiver's store: OTEL_CHECK_KEEP=<dir> tools/dev/otel-traces/check.sh,
 # then `ampup-memory serve --local <dir>` and open Traces.
