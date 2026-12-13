@@ -1144,6 +1144,26 @@ pub async fn serve_with(
             });
         }
     }
+    // Alerts on applications' traces (`crate::trace_alerts`): every scope's rules, checked every
+    // `AMPUP_MEMORY_TRACE_ALERTS_SECS` (300; 0 for never) by the writer lease's holder alone.
+    if let Some(every) = crate::trace_alerts::every() {
+        let st = state.clone();
+        state.background("trace_alerts", async move {
+            loop {
+                tokio::time::sleep(every).await;
+                if !st.writer.holds() {
+                    continue;
+                }
+                let _round = crate::running::running("trace alerts round");
+                let store = st.writing_store();
+                for scope in trace_alert_scopes(&st, &store).await {
+                    if let Err(e) = trace_alerts_in(&st, &store, &scope).await {
+                        eprintln!("trace alerts in {scope}: {e:#}");
+                    }
+                }
+            }
+        });
+    }
     let bg = state.clone();
     // Index updates run in the background, the first one right away: after an index layout
     // change that is a full rebuild (minutes at 100k facts), and until it lands search reads
@@ -6972,10 +6992,14 @@ async fn ingest_traces(
             .await?
     };
     let mut built = crate::otel::build(decoded, meta, namespace, &writer, &known).map_err(bad)?;
+    // What was stored, each citing its episode: what the scope's scoring rules are checked on.
+    let (mut stored_spans, mut stored_calls) = (vec![], vec![]);
     if !built.cited.is_empty() {
         let store = state.store.read().unwrap().clone();
         store.write_otel_spans(scope, &built.cited).await?;
         store.write_otel_calls(scope, &built.cited_calls).await?;
+        stored_spans.extend(built.cited.iter().cloned());
+        stored_calls.extend(built.cited_calls.iter().cloned());
     }
     if let Some(body) = &built.ingest {
         let done = ingest_episodes(state, scope, actor, body, key, platform, local).await?;
@@ -7021,6 +7045,17 @@ async fn ingest_traces(
         let store = state.store.read().unwrap().clone();
         store.write_otel_calls(scope, &calls).await?;
         store.write_otel_spans(scope, &spans).await?;
+        stored_spans.extend(spans);
+        stored_calls.extend(calls);
+    }
+    // The scope's scoring rules on what was stored (`crate::trace_scores`): never the export's failure.
+    if !stored_spans.is_empty() {
+        let store = state.store.read().unwrap().clone();
+        if let Err(e) =
+            crate::trace_scores::on_stored(&store, scope, &stored_spans, &stored_calls).await
+        {
+            eprintln!("scoring the traces stored in {scope} failed: {e:#}");
+        }
     }
     eprintln!(
         "traces by {actor} into {scope}: {} spans, {} stored, {} in {} conversations",
@@ -7030,6 +7065,47 @@ async fn ingest_traces(
         built.conversations
     );
     Ok(built)
+}
+
+/// The scopes whose trace alerts a round checks: the served one on a server that identifies no one, else every
+/// org's and team's the directory holds.
+async fn trace_alert_scopes(state: &Arc<State>, store: &Store) -> Vec<Scope> {
+    if state.fixed() {
+        return vec![state.scope.clone()];
+    }
+    let Ok(dir) = crate::people::directory::Directory::load(store).await else {
+        return vec![];
+    };
+    let mut out = vec![];
+    for (name, org) in &dir.orgs {
+        out.extend(Scope::org(name).ok());
+        out.extend(org.teams.keys().filter_map(|t| Scope::team(name, t).ok()));
+    }
+    out
+}
+
+/// Checks `scope`'s trace alert rules now ([`crate::trace_alerts::evaluate`]): each counts what its author reads,
+/// while they are one of the org's admins the directory holds (on a server that identifies no one, its one caller,
+/// reading as it does).
+async fn trace_alerts_in(state: &Arc<State>, store: &Store, scope: &Scope) -> Result<Value> {
+    let fixed = state.fixed();
+    let dir = match fixed {
+        true => None,
+        false => Some(crate::people::directory::Directory::load(store).await?),
+    };
+    let org = scope.org_name().map(str::to_string);
+    let groups = state.groups.clone();
+    let reader = move |author: &str| -> Option<Principal> {
+        let Some(dir) = &dir else {
+            return Some(Principal::from_parts(author.to_string(), groups.clone()));
+        };
+        let org = org.as_deref()?;
+        let o = dir.orgs.get(org)?;
+        let user = auth::norm_id(author);
+        (o.members.get(&user) == Some(&crate::people::directory::Role::Admin) && !o.removed(&user))
+            .then(|| crate::digest::directory_reader(dir, org, &user))
+    };
+    crate::trace_alerts::evaluate(store, scope, &reader, &state.public_url, fixed).await
 }
 
 /// OTLP's answer to an export: [`crate::otel::Built::reply`], or `/ingest`'s refusal.
@@ -7865,6 +7941,14 @@ async fn handle(
             json!({"error": "POST {op: create|add|remove, ...} to /traces/sets, {op: create|add|next|done, ...} to /traces/queues"}),
         ));
     }
+    // A scope's trace monitoring (`crate::trace_monitors`): its admins' scoring and alert rules and webhook.
+    let trace_monitors_route = !internal && path == "/traces/monitors";
+    if trace_monitors_route && req.method() != hyper::Method::POST {
+        return Ok(reply(
+            StatusCode::METHOD_NOT_ALLOWED,
+            json!({"error": "POST {op: list|set_score_rule|set_alert_rule|delete_rule|set_webhook|delete_webhook|firings|evaluate, ...} to /traces/monitors"}),
+        ));
+    }
     let log_route = !internal && path == "/log_answer";
     if log_route && req.method() != hyper::Method::POST {
         return Ok(reply(
@@ -7936,6 +8020,7 @@ async fn handle(
         && !feedback_route
         && !trace_feedback_route
         && !trace_lists_route
+        && !trace_monitors_route
         && !runs_route
         && !traces_route
         && !transcripts_route
@@ -9373,6 +9458,80 @@ async fn handle(
                     reply(
                         StatusCode::INTERNAL_SERVER_ERROR,
                         json!({"error": "feedback failed"}),
+                    )
+                }
+            },
+        });
+    }
+    // `/traces/monitors`: a scope's trace monitoring (`crate::trace_monitors`), its org's admins' alone (an operator
+    // signed in as themselves too), never a key's; on a server that identifies no one, its one caller. Nobody else
+    // reads a rule, the webhook or a firing.
+    if trace_monitors_route {
+        let Some(who) = who.clone() else {
+            return Ok(reply(StatusCode::NOT_FOUND, json!({"error": "not here"})));
+        };
+        let store = state.store.read().unwrap().clone();
+        let admin = state.fixed()
+            || (via.key.is_none()
+                && via.person
+                && !via.read_only
+                && match scope.org_name() {
+                    Some(org) => {
+                        superuser
+                            || crate::people::directory::Directory::behind(&store)
+                                .await
+                                .is_ok_and(|d| d.is_admin(who.user(), &via, org))
+                    }
+                    None => false,
+                });
+        if !admin {
+            let why = format!(
+                "{scope}'s trace monitoring is its admins' to read and change, not {}'s",
+                who.user()
+            );
+            eprintln!("refused {path} for {}: {why} (app {app})", who.user());
+            let mine = member_org(&state, None, &via, scope.org_name()).await;
+            refused(mine, who.user(), 403, audit::Reason::AdminDenied);
+            return Ok(reply(StatusCode::FORBIDDEN, json!({"error": why})));
+        }
+        if !view.is_main() {
+            return Ok(reply(
+                StatusCode::BAD_REQUEST,
+                json!({"error": "trace monitoring is on main as it is now: drop the branch and snapshot (at)"}),
+            ));
+        }
+        record_use(&state, Some(&who), &via, &scope, audit::route(&path), true).await;
+        let args: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+        let (st, sc) = (state.clone(), scope.clone());
+        let done = crate::trace_monitors::handle(
+            &store,
+            &scope,
+            who.user(),
+            state.fixed(),
+            &args,
+            || async move {
+                let store = st.store.read().unwrap().clone();
+                trace_alerts_in(&st, &store, &sc).await
+            },
+        )
+        .await;
+        return Ok(match done {
+            Ok(v) => reply(StatusCode::OK, v),
+            Err(e) => match e.downcast_ref::<crate::trace_feedback::Refused>() {
+                Some(r) => {
+                    let status = match r {
+                        crate::trace_feedback::Refused::Bad(_) => StatusCode::BAD_REQUEST,
+                        crate::trace_feedback::Refused::NotFound(_) => StatusCode::NOT_FOUND,
+                        crate::trace_feedback::Refused::Forbidden(_) => StatusCode::FORBIDDEN,
+                    };
+                    reply(status, json!({"error": r.to_string()}))
+                }
+                None => {
+                    eprintln!("trace monitoring failed: {e:#}");
+                    crate::report::failure("trace monitors", &e);
+                    reply(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        json!({"error": "trace monitoring failed"}),
                     )
                 }
             },

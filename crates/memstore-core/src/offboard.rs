@@ -74,7 +74,7 @@ pub const MAINTAINED_AT_PROP: &str = "memstore.maintained-at";
 /// Every table of a scope, in the order `serve`'s nightly window rewrites them: what cites an episode (facts and
 /// what hangs off them, summaries, logged answers, feedback) before the episodes themselves, so a pass that stops
 /// halfway finds the same episodes again the next night, as an erasure does ([`Store::erase_in`]).
-pub const SCOPE_TABLES: [&str; 20] = [
+pub const SCOPE_TABLES: [&str; 22] = [
     FACTS,
     QUOTES,
     CLOSURES,
@@ -87,6 +87,8 @@ pub const SCOPE_TABLES: [&str; 20] = [
     crate::otel_spans::OTEL_SPANS,
     crate::otel_feedback::OTEL_FEEDBACK,
     crate::otel_lists::OTEL_LISTS,
+    crate::otel_scores::OTEL_SCORES,
+    crate::otel_scores::OTEL_MONITORS,
     EXTRACTIONS,
     SCHEMAS,
     RETENTION,
@@ -2304,6 +2306,15 @@ impl Store {
                 .collect())
         })
         .await?;
+        // And the trace monitoring they set up as an admin (`crate::otel_scores`): their scoring and alert rules, the
+        // webhook they named, and what their rules fired (counted as they read).
+        self.rewrite_table(ns, crate::otel_scores::OTEL_MONITORS, &mut |b| {
+            Ok(strings(b, "author")
+                .iter()
+                .map(|a| Some(!crate::people::directory::forgets(a, user)))
+                .collect())
+        })
+        .await?;
         // And the scripts of their own advice space: drawn from their transcripts alone.
         self.rewrite_table(ns, crate::scripts::SCRIPTS, &mut |b| {
             Ok(strings(b, "owner")
@@ -2952,7 +2963,8 @@ impl Store {
                 || name == crate::otel_calls::OTEL_CALLS
                 || name == crate::otel_spans::OTEL_SPANS
                 || name == crate::otel_feedback::OTEL_FEEDBACK
-                || name == crate::otel_lists::OTEL_LISTS)
+                || name == crate::otel_lists::OTEL_LISTS
+                || name == crate::otel_scores::OTEL_SCORES)
             && let Some(e) = erasure.as_mut()
             && e.stored.is_none()
         {
@@ -3098,7 +3110,7 @@ impl Store {
 type RowsGone<'a> = dyn Fn(&str, &str) -> bool + Send + Sync + 'a;
 
 /// The tables an erasure rewrites, in its order: what cites an episode first, the episodes last.
-pub const ERASED_TABLES: [&str; 14] = [
+pub const ERASED_TABLES: [&str; 15] = [
     FACTS,
     QUOTES,
     CLOSURES,
@@ -3110,6 +3122,7 @@ pub const ERASED_TABLES: [&str; 14] = [
     crate::otel_spans::OTEL_SPANS,
     crate::otel_feedback::OTEL_FEEDBACK,
     crate::otel_lists::OTEL_LISTS,
+    crate::otel_scores::OTEL_SCORES,
     EXTRACTIONS,
     crate::governance::TABLE,
     EPISODES,
@@ -3264,7 +3277,8 @@ impl<'a> Erasure<'a> {
             | crate::otel_calls::OTEL_CALLS
             | crate::otel_spans::OTEL_SPANS
             | crate::otel_feedback::OTEL_FEEDBACK
-            | crate::otel_lists::OTEL_LISTS => {
+            | crate::otel_lists::OTEL_LISTS
+            | crate::otel_scores::OTEL_SCORES => {
                 let stored = self.stored.as_ref();
                 Some(Box::new(move |b| {
                     Ok(strings(b, "episodes")

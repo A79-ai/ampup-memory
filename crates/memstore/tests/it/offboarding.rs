@@ -2505,6 +2505,53 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
     for t in list_tags {
         assert!(!in_files(t).is_empty(), "{t} never stored");
     }
+    // A score a rule gave a trace (`memstore::otel_scores`) goes with the episode the trace is read through; the
+    // trace monitoring an admin set up (`otel_monitors`: rules, a webhook, what fired) goes with the admin who set
+    // it, and Bob's stays.
+    let scored = |rule: &str, episode: &String| memstore::otel_scores::ScoreRow {
+        kind: "trace".into(),
+        trace_id: "cd".repeat(16),
+        episodes: vec![episode.to_string()],
+        rule: rule.to_string(),
+        source: "auto".into(),
+        value: 1.0,
+        ..Default::default()
+    };
+    store
+        .write_otel_scores(
+            &acme,
+            &[
+                scored("xqscorecarols", &carol_org),
+                scored("xqscorebobkeeps", &bob_org),
+            ],
+        )
+        .await
+        .unwrap();
+    let monitor = |name: &str, author: &str| memstore::otel_scores::MonitorRow {
+        kind: "alert_rule".into(),
+        name: name.to_string(),
+        body: format!(r#"{{"name":"{name}","metric":"errors","over":0}}"#),
+        author: author.to_string(),
+        ..Default::default()
+    };
+    store
+        .write_otel_monitors(
+            &acme,
+            &[
+                monitor("xqmoncarols", "Carol@acme.com"),
+                monitor("xqmonbobkeeps", "bob@acme.com"),
+            ],
+        )
+        .await
+        .unwrap();
+    for t in [
+        "xqscorecarols",
+        "xqscorebobkeeps",
+        "xqmoncarols",
+        "xqmonbobkeeps",
+    ] {
+        assert!(!in_files(t).is_empty(), "{t} never stored");
+    }
     // Traces' list of them as alice reads it, kept for her: Carol's among them.
     let otel = json!({"op": "otel_traces", "days": 30});
     let (status, text) = post(&format!("{s}/browse?org=acme"), &alice, &otel).await;
@@ -2781,6 +2828,8 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
         "xqlistcarolstrace",
         "xqlistcaroladded",
         "xqlistincarols",
+        "xqscorecarols",
+        "xqmoncarols",
     ]) {
         assert!(
             in_files(t).is_empty(),
@@ -2809,6 +2858,8 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
         "xqfbbobkeeps",
         "xqlistbobsset",
         "xqlistbobkeeps",
+        "xqscorebobkeeps",
+        "xqmonbobkeeps",
     ]) {
         assert!(!in_files(t).is_empty(), "{t} lost by forgetting carol");
     }

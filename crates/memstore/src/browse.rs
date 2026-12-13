@@ -108,7 +108,7 @@ pub struct Reader<'a> {
 /// The `/browse` ops, as the Studio's read latency names them (`memstore_studio_read_seconds`): one of these, else
 /// `other`, never the caller's own text. `home`, `scopes`, `context` and `context_history` the server answers itself; the
 /// rest [`run`] does.
-const OPS: [&str; 30] = [
+const OPS: [&str; 32] = [
     "home",
     "context",
     "context_history",
@@ -139,6 +139,8 @@ const OPS: [&str; 30] = [
     "otel_queues",
     "otel_queue",
     "otel_prompts",
+    "otel_scores",
+    "otel_metrics",
 ];
 
 /// A `/browse` request's op as a metric's label ([`OPS`]); a request naming none is an `ls`, as [`run`] takes it.
@@ -276,8 +278,14 @@ pub async fn run(
         }
         "otel_trace" => {
             let read = crate::otel::trace(store, session.scope(), reader.who, req).await?;
-            crate::trace_prompts::on_trace(store, session.scope(), reader.who, read).await
+            let read =
+                crate::trace_prompts::on_trace(store, session.scope(), reader.who, read).await?;
+            crate::trace_scores::on_trace_answer(store, session.scope(), reader.who, read).await
         }
+        // The scores the scope's rules gave traces as they were stored (`crate::trace_scores`), of traces the
+        // reader reads; and their figures over time (`crate::trace_metrics`), counting only those.
+        "otel_scores" => crate::trace_scores::read(store, session.scope(), reader.who, req).await,
+        "otel_metrics" => crate::trace_metrics::read(store, session.scope(), reader.who, req).await,
         // The prompt versions seen in a window, each with its calls' numbers and feedback (`crate::trace_prompts`).
         "otel_prompts" => crate::trace_prompts::list(store, session.scope(), reader.who, req).await,
         // The feedback on a trace (its spans' too) or a session, and the traces and sessions that have any
