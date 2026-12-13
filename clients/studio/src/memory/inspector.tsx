@@ -1901,7 +1901,9 @@ function SearchSummary({
   const words = wordsOf(query);
   const holds = (f: Fact) => {
     const text = `${f.entity} ${f.predicate} ${f.value} ${f.quote ?? ""}`.toLowerCase();
-    return words.some((w) => text.includes(w));
+    const parts = new Set(text.match(/[\p{L}\p{N}]+/gu) ?? []);
+    // A number only as a whole word: “933” isn't held by a meeting id that has 7933 in it.
+    return words.some((w) => (/^\p{N}+$/u.test(w) ? parts.has(w) : text.includes(w)));
   };
   const n = facts.length.toLocaleString();
   const what = `${facts.length === 1 ? "fact" : "facts"}, current and past${narrowed ? ", narrowed" : ""}`;

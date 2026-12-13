@@ -5684,6 +5684,43 @@ pub fn bounded(mut misses: Vec<Miss>) -> Vec<Miss> {
 }
 
 /// How many of a query's words (`q_stems`, as the full-text index holds them) a fact's text holds.
+/// A hit a person stated or a system observed, as an agent's restatement of it is matched against ([`covered_by`]).
+struct Firm {
+    id: FactId,
+    /// Its predicate's and value's stemmed words.
+    words: HashSet<String>,
+    /// How many of the query's words it holds ([`stems_matched`]).
+    terms_matched: usize,
+}
+
+/// The firm hit that says what an agent's hit says, which is then shown in its place: one holding nearly all
+/// (`cover`) of the agent's value's stemmed words. Never for a value of few words (a bare "2" or "yes" isn't cut by
+/// any fact that happens to hold it); never for a value that names another thing (`is_ref`: `repo:acme/webapp` is
+/// an id, not words, and two ids sharing most of their parts name two things); and never by a hit holding fewer of
+/// the query's words (`terms_matched`), so what the query asked for isn't hidden behind what it didn't.
+fn covered_by<'a>(
+    value: &str,
+    is_ref: bool,
+    terms_matched: usize,
+    firm: &'a [Firm],
+    cover: f32,
+) -> Option<&'a FactId> {
+    if is_ref {
+        return None;
+    }
+    let mine = stems(value);
+    if mine.len() < 4 {
+        return None;
+    }
+    firm.iter()
+        .find(|f| {
+            f.terms_matched >= terms_matched
+                && mine.iter().filter(|w| f.words.contains(*w)).count() as f32
+                    >= cover * mine.len() as f32
+        })
+        .map(|f| &f.id)
+}
+
 fn stems_matched(fact: &Fact, q_stems: &HashSet<String>) -> usize {
     stems(&format!(
         "{} {}",
@@ -6777,26 +6814,29 @@ async fn ranked(
     if !rank.classic && cover > 0.0 {
         use crate::origin::Origin;
         let words = |f: &Fact| stems(&format!("{} {}", f.predicate, f.value));
-        let firm: Vec<(FactId, HashSet<String>)> = out
+        let firm: Vec<Firm> = out
             .iter()
             .filter(|h| h.origin.is_some_and(|o| o > Origin::Agent))
-            .map(|h| (h.fact.fact_id.clone(), words(&h.fact)))
+            .map(|h| Firm {
+                id: h.fact.fact_id.clone(),
+                words: words(&h.fact),
+                terms_matched: h.terms_matched,
+            })
             .collect();
         if !firm.is_empty() {
             out.retain(|h| {
                 if h.origin != Some(Origin::Agent) {
                     return true;
                 }
-                let mine = stems(&h.fact.value);
-                if mine.len() < 4 {
-                    return true;
-                }
-                let by = firm.iter().find(|(_, theirs)| {
-                    mine.iter().filter(|w| theirs.contains(*w)).count() as f32
-                        >= cover * mine.len() as f32
-                });
+                let by = covered_by(
+                    &h.fact.value,
+                    h.fact.value_ref.is_some(),
+                    h.terms_matched,
+                    &firm,
+                    cover,
+                );
                 match by {
-                    Some((id, _)) => {
+                    Some(id) => {
                         if explain {
                             cut.insert(h.fact.fact_id.clone(), Cut::Duplicate(id.clone()));
                         }

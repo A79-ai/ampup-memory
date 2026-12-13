@@ -111,9 +111,10 @@ impl Words {
             type_stems.extend(s);
         }
         let content: HashSet<String> = asked.difference(&type_stems).cloned().collect();
+        // A number is a word here: when a fact holds none of `933`, the answer says so.
         let mut shown: Vec<String> = search::terms(query)
             .into_iter()
-            .filter(|t| search::informative(t))
+            .filter(|t| search::informative(t) || t.bytes().all(|b| b.is_ascii_digit()))
             .filter(|t| !search::stems(t).is_disjoint(&content))
             .collect();
         shown.sort();
