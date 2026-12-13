@@ -318,12 +318,18 @@ pub fn render(leads: &[Lead]) -> String {
 // --- Reading the episodes ----------------------------------------------------------------------------------------
 
 /// Whether a `github:` source is a merged PR's own episode: `github:https://github.com/<repo>/pull/<n>` (the eng
-/// corpus) or `github:<repo>#<n>` (the PR ingest), not a review thread's or a review's.
+/// corpus) or `github:<repo>#<n>` (the PR ingest), or a GitLab merge request's, `gitlab:<group/…/project>#!<n>`;
+/// not a review thread's or a review's, nor a GitLab issue's (`#<n>`).
 pub(crate) fn pr_source(source: &str) -> bool {
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    if let Some(rest) = source.strip_prefix("gitlab:") {
+        return rest.split_once("#!").is_some_and(|(project, n)| {
+            project.contains('/') && !project.contains(':') && digits(n)
+        });
+    }
     let Some(rest) = source.strip_prefix("github:") else {
         return false;
     };
-    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
     if let Some(url) = rest.strip_prefix("https://github.com/") {
         let parts: Vec<&str> = url.trim_end_matches('/').split('/').collect();
         return parts.len() == 4 && parts[2] == "pull" && digits(parts[3]);
@@ -340,7 +346,7 @@ async fn read_scope(
     who: &Principal,
 ) -> anyhow::Result<Vec<Arc<Parsed>>> {
     let ids: Vec<(String, String, i64)> = session
-        .sourced(store, who, &["sentry:", "github:"])
+        .sourced(store, who, &["sentry:", "github:", "gitlab:"])
         .await?
         .into_iter()
         .filter(|(_, source, _)| source.starts_with("sentry:") || pr_source(source))
@@ -620,6 +626,21 @@ fn fix_heading(h: &str) -> Option<Fix> {
     })
 }
 
+/// The first line of a merged PR's episode as the connectors write it: GitHub's `# <title> (pr <repo>#<n>, merged
+/// <day>)`, or a GitLab merge request's `# <title> (mr <group/…/project>!<n>, merged <day>)`; as (title, repository,
+/// n, the rest after `, merged `).
+pub(crate) fn ingest_head(first: &str) -> Option<(&str, &str, &str, &str)> {
+    let head = first.strip_prefix("# ")?;
+    let (i, mark, sep) = match head.rfind(" (pr ") {
+        Some(i) => (i, " (pr ", '#'),
+        None => (head.rfind(" (mr ")?, " (mr ", '!'),
+    };
+    let (title, tail) = (&head[..i], &head[i + mark.len()..]);
+    let (pr, merged) = tail.split_once(", merged ")?;
+    let (repo, n) = pr.rsplit_once(sep)?;
+    Some((title, repo, n, merged))
+}
+
 /// A PR episode: the eng corpus's (`PR #<n>: <title>`, the title again, the description, `Files changed:` and a
 /// path a line), or the PR ingest's (`# <title> (pr <repo>#<n>, merged <day>)`, `By … · <url>`, the description,
 /// `## Files changed` with `- <path> (+a −d)` lines). Only one whose title or description names something
@@ -661,11 +682,7 @@ fn parse_pr(source: &str, text: &str, occurred_at: i64) -> Option<Fix> {
             ..Default::default()
         }
     } else {
-        let head = first.strip_prefix("# ")?;
-        let i = head.rfind(" (pr ")?;
-        let (title, tail) = (&head[..i], &head[i + " (pr ".len()..]);
-        let (pr, merged) = tail.split_once(", merged ")?;
-        let (repo, n) = pr.rsplit_once('#')?;
+        let (title, repo, n, merged) = ingest_head(first)?;
         let merged = merged.trim_end_matches(')').trim().to_string();
         let mut about: Vec<&str> = vec![];
         let mut paths: Vec<String> = vec![];

@@ -18,7 +18,8 @@ impl EpisodeType for Doc {
         Format::Text
     }
     /// Running text, by where it comes from: an agent's note (`/remember`, MCP `remember_memory` and
-    /// `close_memory`, all signed `mcp:remember_memory:<who>:…`), a GitHub issue or pull request, a local git
+    /// `close_memory`, all signed `mcp:remember_memory:<who>:…`), a GitHub issue or pull request, a GitLab issue or
+    /// merge request (`gitlab:<group/…/project>#<iid>`, `…#!<iid>`), a local git
     /// commit (`git:<repo>@<sha>`: message, author and the files it touched), a Linear
     /// issue (`linear:<workspace>/<KEY-123>`: title, metadata, description, comments and linked pull requests
     /// as markdown), a document, a note, a file from a folder of them (`file:<folder>/<path>`: a notes vault, a
@@ -27,6 +28,7 @@ impl EpisodeType for Doc {
         &[
             "mcp:remember_memory:",
             "github:",
+            "gitlab:",
             "git:",
             "linear:",
             "doc:",

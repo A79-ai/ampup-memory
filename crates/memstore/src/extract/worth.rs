@@ -149,7 +149,7 @@ impl Kind {
         }
         // By the source's own prefix, as its episode type claims it: a note someone remembered starts with
         // `mcp:remember_memory:`, whatever it quotes, and is never judged.
-        ["github:", "git:", "linear:"]
+        ["github:", "gitlab:", "git:", "linear:"]
             .iter()
             .any(|p| source.starts_with(p))
             .then_some(Kind::Code)

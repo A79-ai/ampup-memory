@@ -5029,6 +5029,10 @@ pub fn named_entities(query: &str) -> Vec<String> {
         let w = w.trim_matches(|c: char| "<>()[]{}\"'`,.;:!?".contains(c));
         let w = w.split_once("://").map_or(w, |(_, rest)| rest);
         let w = w.strip_prefix("www.").unwrap_or(w);
+        if let Some(gl) = gitlab_named(w) {
+            out.extend(gl);
+            continue;
+        }
         let (kind, repo, n) = match w.split(['/', '?', '#']).collect::<Vec<_>>().as_slice() {
             ["github.com", owner, repo, "pull", n, ..] => ("pr", format!("{owner}/{repo}"), *n),
             ["github.com", owner, repo, "issues", n, ..] => {
@@ -5056,6 +5060,32 @@ pub fn named_entities(query: &str) -> Vec<String> {
     out.sort();
     out.dedup();
     out
+}
+
+/// A GitLab merge request or issue a word names, spelled as the GitLab connector's subjects are
+/// (`pr:<group/…/project>!<iid>`, `issue:<group/…/project>#<iid>`): its URL on any instance
+/// (`<host>/<group/…/project>/-/merge_requests/<iid>`, `…/-/issues/<iid>`), or `<group/…/project>!<iid>`.
+fn gitlab_named(w: &str) -> Option<Vec<String>> {
+    let digits = |n: &str| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit());
+    let path = w.split(['?', '#']).next().unwrap_or_default();
+    if let Some((before, after)) = path.split_once("/-/") {
+        let (_host, project) = before.split_once('/')?;
+        let mut parts = after.split('/');
+        let (kind, n) = (parts.next()?, parts.next()?);
+        if !project.contains('/') || !digits(n) {
+            return None;
+        }
+        return match kind {
+            "merge_requests" => Some(vec![format!("pr:{project}!{n}")]),
+            "issues" => Some(vec![format!("issue:{project}#{n}")]),
+            _ => None,
+        };
+    }
+    let (project, n) = w.rsplit_once('!')?;
+    (project.split('/').filter(|p| !p.is_empty()).count() >= 2
+        && !project.split('/').next().unwrap_or_default().contains('.')
+        && digits(n))
+    .then(|| vec![format!("pr:{project}!{n}")])
 }
 
 /// Distinct terms a fact search's keyword list searches at most (`AMPUP_MEMORY_RANK_MAX_TERMS`, default 64): of a

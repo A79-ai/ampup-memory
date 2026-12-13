@@ -32,8 +32,12 @@ const MAX_EVENTS: usize = 20;
 /// A PR a session opened or pushed to.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Pr {
-    /// `owner/repo`.
+    /// `owner/repo`; a GitLab merge request's project, `group/…/project`, its number the merge request's `!iid`.
     pub repo: String,
+    /// The GitLab instance a merge request is on (`gitlab.com`, a self-managed one's host), for a link to it; none for
+    /// a GitHub PR.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
     /// Its number, once known: from its URL, or from an event matched by its branch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub number: Option<u64>,
@@ -99,19 +103,28 @@ pub fn links_in(t: &str) -> Vec<Pr> {
             .and_then(|l| l.trim_start().strip_prefix("-> "))
             .unwrap_or_default();
         let creates = call.contains("gh pr create") || call.contains("create_pull_request");
+        // GitLab's: `glab mr create`, or a GitLab MCP server's `create_merge_request`.
+        let creates_mr = call.contains("glab mr create") || call.contains("create_merge_request");
         if creates {
             // The branch it opened the PR from, when the call names it, so a push to that branch is the same PR.
             let head = created_branch(call);
             for (repo, n) in pr_urls(result) {
-                add(&mut out, repo, Some(n), head.clone(), "created");
+                add(&mut out, repo, None, Some(n), head.clone(), "created");
+            }
+        } else if creates_mr {
+            let head = created_mr_branch(call);
+            for (host, repo, n) in mr_urls(result) {
+                add(&mut out, repo, Some(host), Some(n), head.clone(), "created");
             }
         } else if call.contains("git push")
-            && let Some(repo) = pushed_repo(result)
+            && let Some((repo, host)) = pushed_repo(result)
+                .map(|r| (r, None))
+                .or_else(|| pushed_project(result).map(|(h, r)| (r, Some(h))))
             && let Some(branch) = pushed_branch(call, result)
             // A push to the default branch is no PR's: nothing that becomes of a PR would ever reach it.
             && !DEFAULT_BRANCHES.contains(&branch.as_str())
         {
-            add(&mut out, repo, None, Some(branch), "pushed");
+            add(&mut out, repo, host, None, Some(branch), "pushed");
         }
     }
     // A transcript with no tool calls (another harness's): the PRs the agent said it opened.
@@ -123,7 +136,10 @@ pub fn links_in(t: &str) -> Vec<Pr> {
                 .any(|w| l.contains(w));
             if said && !l.trim_start().starts_with("user:") {
                 for (repo, n) in pr_urls(line) {
-                    add(&mut out, repo, Some(n), None, "said");
+                    add(&mut out, repo, None, Some(n), None, "said");
+                }
+                for (host, repo, n) in mr_urls(line) {
+                    add(&mut out, repo, Some(host), Some(n), None, "said");
                 }
             }
         }
@@ -590,7 +606,14 @@ fn said_repo(result: &str) -> Option<String> {
     (word.split('/').count() == 2 && word.split('/').all(name_ok)).then(|| word.to_string())
 }
 
-fn add(out: &mut Vec<Pr>, repo: String, number: Option<u64>, branch: Option<String>, how: &str) {
+fn add(
+    out: &mut Vec<Pr>,
+    repo: String,
+    host: Option<String>,
+    number: Option<u64>,
+    branch: Option<String>,
+    how: &str,
+) {
     // The same PR seen again: a push to its branch, or its opening after a push to its branch (which takes its number).
     if let Some(p) = out
         .iter_mut()
@@ -602,6 +625,9 @@ fn add(out: &mut Vec<Pr>, repo: String, number: Option<u64>, branch: Option<Stri
         if p.branch.is_none() {
             p.branch = branch;
         }
+        if p.host.is_none() {
+            p.host = host;
+        }
         if how == "created" {
             p.how = how.into();
         }
@@ -612,6 +638,7 @@ fn add(out: &mut Vec<Pr>, repo: String, number: Option<u64>, branch: Option<Stri
     }
     out.push(Pr {
         repo,
+        host,
         number,
         branch,
         how: how.into(),
@@ -647,6 +674,113 @@ fn pr_urls(text: &str) -> Vec<(String, u64)> {
         }
     }
     out
+}
+
+/// Each GitLab merge request's URL in `text`, `https://<host>/<group/…/project>/-/merge_requests/<iid>`, on any
+/// instance (the `/-/merge_requests/` is GitLab's own), as (host, project, iid). Not `…/merge_requests/new`, the
+/// link a push prints to open one.
+fn mr_urls(text: &str) -> Vec<(String, String, u64)> {
+    const MARK: &str = "/-/merge_requests/";
+    let mut out = vec![];
+    let mut from = 0;
+    while let Some(at) = text[from..].find(MARK).map(|i| i + from) {
+        from = at + MARK.len();
+        let digits: String = text[from..]
+            .chars()
+            .take_while(char::is_ascii_digit)
+            .collect();
+        let Ok(n) = digits.parse::<u64>() else {
+            continue;
+        };
+        let Some(start) = text[..at].rfind("://").map(|i| i + 3) else {
+            continue;
+        };
+        let Some((host, project)) = text[start..at].split_once('/') else {
+            continue;
+        };
+        if host_ok(host) && project_ok(project) {
+            out.push((host.to_ascii_lowercase(), project.to_string(), n));
+        }
+    }
+    out
+}
+
+/// The GitLab project a push's result names, as (host, `group/…/project`): `To gitlab.com:<project>.git`, its https
+/// form, or the link GitLab prints to open a merge request. Only a host whose name says GitLab (`gitlab.com`,
+/// `gitlab.example.com`), unless its merge request link is printed.
+fn pushed_project(result: &str) -> Option<(String, String)> {
+    let mut rest = result;
+    while let Some(at) = rest.find("To ") {
+        rest = &rest[at + 3..];
+        let url = rest.split_whitespace().next().unwrap_or_default();
+        let url = url.split_once("://").map_or(url, |(_, u)| u);
+        let url = url.rsplit_once('@').map_or(url, |(_, u)| u);
+        let Some((host, path)) = url.split_once([':', '/']) else {
+            continue;
+        };
+        // `host:22/…`: a port, not a path.
+        let path = path
+            .strip_prefix(|c: char| c.is_ascii_digit())
+            .map_or(path, |p| {
+                p.trim_start_matches(|c: char| c.is_ascii_digit())
+                    .trim_start_matches('/')
+            });
+        let project = path.trim_end_matches('/').trim_end_matches(".git");
+        if host.to_ascii_lowercase().contains("gitlab") && host_ok(host) && project_ok(project) {
+            return Some((host.to_ascii_lowercase(), project.to_string()));
+        }
+    }
+    let at = result.find("/-/merge_requests/new")?;
+    let start = result[..at].rfind("://")? + 3;
+    let (host, project) = result[start..at].split_once('/')?;
+    (host_ok(host) && project_ok(project)).then(|| (host.to_ascii_lowercase(), project.to_string()))
+}
+
+fn host_ok(h: &str) -> bool {
+    h.contains('.')
+        && h.len() <= 253
+        && h.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | ':'))
+}
+
+/// A GitLab project's path: a group, any subgroups and the project, each a name.
+fn project_ok(p: &str) -> bool {
+    let parts: Vec<&str> = p.split('/').collect();
+    (2..=20).contains(&parts.len()) && parts.iter().all(|s| name_ok(s))
+}
+
+/// The branch a `glab mr create` opened its merge request from: its `--source-branch` (`-s`), or the branch a
+/// `git push` before it in the same call pushed. Never a default branch.
+fn created_mr_branch(call: &str) -> Option<String> {
+    let cmd = command_of(call);
+    let create = cmd.split("glab mr create").nth(1).unwrap_or_default();
+    let args: Vec<&str> = create
+        .split(['&', ';', '|', '"', '\\'])
+        .next()
+        .unwrap_or_default()
+        .split_whitespace()
+        .collect();
+    let head = args
+        .iter()
+        .position(|a| *a == "--source-branch" || *a == "-s")
+        .and_then(|p| args.get(p + 1))
+        .map(|b| b.trim_matches('\'').to_string())
+        .or_else(|| {
+            args.iter()
+                .find_map(|a| a.strip_prefix("--source-branch="))
+                .map(|b| b.trim_matches('\'').to_string())
+        })
+        .or_else(|| {
+            let push = cmd.find("git push")?;
+            (push < cmd.find("glab mr create")?)
+                .then(|| pushed_branch(&cmd[push..], ""))
+                .flatten()
+        })?;
+    (!head.is_empty()
+        && head != "HEAD"
+        && !DEFAULT_BRANCHES.contains(&head.as_str())
+        && head.chars().all(branch_char))
+    .then_some(head)
 }
 
 /// The repository a push's result names: `To github.com:<owner>/<repo>.git`, or its https form.
@@ -735,6 +869,9 @@ pub fn merge(into: &mut Vec<Pr>, links: Vec<Pr>) {
             if have.branch.is_none() {
                 have.branch = l.branch;
             }
+            if have.host.is_none() {
+                have.host = l.host;
+            }
             if have.how != "created" && l.how == "created" {
                 have.how = l.how;
             }
@@ -761,6 +898,9 @@ pub fn dedupe(prs: &mut Vec<Pr>) {
             Some(o) => {
                 if o.branch.is_none() {
                     o.branch = p.branch;
+                }
+                if o.host.is_none() {
+                    o.host = p.host;
                 }
                 if p.how == "created" {
                     o.how = p.how;

@@ -2051,6 +2051,7 @@ fn label(kind: &str) -> String {
         "copilot" => "Copilot",
         "slack" => "Slack",
         "github" => "GitHub",
+        "gitlab" => "GitLab",
         "git" => "git history",
         "linear" => "Linear",
         "sentry" => "Sentry",

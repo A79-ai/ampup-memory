@@ -348,6 +348,8 @@ fn pr_state(p: &crate::session_prs::Pr) -> (&'static str, Option<i64>, Option<u6
 #[derive(Default)]
 struct PrSeen {
     repo: String,
+    /// A GitLab merge request's instance ([`crate::session_prs::Pr::host`]).
+    host: Option<String>,
     number: Option<u64>,
     branch: Option<String>,
     first_session: i64,
@@ -370,6 +372,7 @@ impl PrTally {
         for p in prs {
             let e = self.0.entry(pr_id(p)).or_insert_with(|| PrSeen {
                 repo: p.repo.clone(),
+                host: p.host.clone(),
                 first_session: at,
                 session: id.to_string(),
                 user: user.to_string(),
@@ -439,8 +442,8 @@ impl PrTally {
             .take(REVERTS_SHOWN)
             .map(|p| {
                 let (kind, at, by) = p.undone.expect("undone");
-                json!({"repo": p.repo, "number": p.number, "branch": p.branch, "kind": kind, "at": at,
-                       "by": by, "user": p.user, "session": p.session})
+                json!({"repo": p.repo, "host": p.host, "number": p.number, "branch": p.branch, "kind": kind,
+                       "at": at, "by": by, "user": p.user, "session": p.session})
             })
             .collect()
     }
@@ -1179,8 +1182,8 @@ async fn whole(
                 "prs": prs.len(),
                 "pull_requests": prs.iter().map(|p| {
                     let (state, at, by) = pr_state(p);
-                    json!({"repo": p.repo, "number": p.number, "branch": p.branch, "how": p.how,
-                           "state": state, "at": at, "by": by})
+                    json!({"repo": p.repo, "host": p.host, "number": p.number, "branch": p.branch,
+                           "how": p.how, "state": state, "at": at, "by": by})
                 }).collect::<Vec<_>>(),
             });
             if everyone {

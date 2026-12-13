@@ -1200,7 +1200,7 @@ fn lesson(
             .prs
             .iter()
             .map(|p| {
-                json!({"repo": p.repo, "number": p.number,
+                json!({"repo": p.repo, "host": p.host, "number": p.number,
                        "state": p.events.last().map(|e| e.kind.as_str()).unwrap_or("open")})
             })
             .collect();

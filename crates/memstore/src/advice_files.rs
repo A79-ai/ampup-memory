@@ -166,9 +166,16 @@ pub(crate) async fn condense(cx: &Extractor, prompt: &str) -> Result<String> {
     Ok(reply)
 }
 
-/// `github:<owner>/<repo>#<n>[/thread/…]` as (`owner/repo`, n, whether a review thread); none for another source.
+/// `github:<owner>/<repo>#<n>[/thread/…]`, or a GitLab merge request's `gitlab:<group/…/project>#!<n>[/thread/…]`,
+/// as (the repository, n, whether a review thread); none for another source (a GitLab issue's `#<n>` included).
 fn pr_of(name: &str) -> Option<(&str, u64, bool)> {
-    let (repo, rest) = name.strip_prefix("github:")?.split_once('#')?;
+    let (repo, rest) = match name.strip_prefix("gitlab:") {
+        Some(gl) => {
+            let (repo, rest) = gl.split_once('#')?;
+            (repo, rest.strip_prefix('!')?)
+        }
+        None => name.strip_prefix("github:")?.split_once('#')?,
+    };
     let digits = rest
         .find(|c: char| !c.is_ascii_digit())
         .unwrap_or(rest.len());
@@ -187,6 +194,7 @@ fn parse_pr(body: &str) -> Pr {
     let first = first.strip_prefix("# ").unwrap_or(first);
     let title = first
         .rsplit_once(" (pr ")
+        .or_else(|| first.rsplit_once(" (mr "))
         .map_or(first, |(t, _)| t)
         .to_string();
     let mut files = vec![];

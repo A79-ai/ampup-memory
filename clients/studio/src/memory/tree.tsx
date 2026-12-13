@@ -3,6 +3,7 @@ import { ApiError, browse, call, keptBrowse } from "./api";
 import { displayName } from "./format";
 import type { Child, Focus, Listing, Selection } from "./types";
 import { groupOf, groupOrder } from "./repoSkills";
+import { repoOfKey } from "../studio/forge";
 import { Icon } from "./ui";
 
 /** `kept`: what the folder's first page last listed on this page, shown until it is read again. */
@@ -66,7 +67,7 @@ async function skillFolders(sel: Selection): Promise<Record<string, Loaded>> {
     const out: Record<string, Loaded> = {
       [SKILLS]: {
         children: names.map((g) => ({
-          name: g,
+          name: repoOfKey(g).name,
           kind: "folder",
           path: ["skills", g],
           count: groups.get(g)!.length,

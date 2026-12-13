@@ -1,4 +1,5 @@
 import { when } from "../memory/format";
+import { GITLAB_MARK, prHref, prNumber, repoHref } from "./forge";
 
 // The pull requests a session opened or pushed to (memstore's `crate::session_prs`), read from its transcript and
 // kept on its row, each with what later came of it. What came of them is the session's outcome advice learns from
@@ -16,8 +17,10 @@ export interface PrEvent {
 
 /** A PR a session opened or pushed to. */
 export interface SessionPr {
-  /** `owner/repo`. */
+  /** `owner/repo`; a GitLab merge request's project, `group/…/project`. */
   repo: string;
+  /** A GitLab merge request's instance (`gitlab.com`); none for a GitHub PR. */
+  host?: string | null;
   number?: number;
   /** The branch pushed to, for a push that named no PR. */
   branch?: string;
@@ -107,9 +110,9 @@ export function distinctPrs(links: SessionPr[]): SessionPr[] {
   return out;
 }
 
-/** A repository's page, for a name that is one (`owner/repo`; a bare name names none). */
-export const repoUrl = (repo: string) =>
-  /^[\w.-]+\/[\w.-]+$/.test(repo) ? `https://github.com/${repo}` : undefined;
+/** A repository's page, for a name that is one (`owner/repo`, or a GitLab project on `host`; a bare name names
+ * none). */
+export const repoUrl = (repo: string, host?: string | null) => repoHref(repo, host);
 
 /** GitHub's mark, beside a repository's name. */
 export function GitHubMark() {
@@ -123,17 +126,27 @@ export function GitHubMark() {
   );
 }
 
-/** A repository as a chip: linked to its page where its name is whole. */
-export function RepoChip({ repo }: { repo: string }) {
-  const url = repoUrl(repo);
+/** GitLab's mark, beside a project's name. */
+export function GitLabMark() {
+  return (
+    <svg className="tr-gh" width="14" height="14" viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+      <path fill="currentColor" d={GITLAB_MARK} />
+    </svg>
+  );
+}
+
+/** A repository as a chip: linked to its page where its name is whole. `host` names a GitLab project's instance. */
+export function RepoChip({ repo, host }: { repo: string; host?: string | null }) {
+  const url = repoUrl(repo, host);
+  const mark = host ? <GitLabMark /> : <GitHubMark />;
   return url ? (
     <a className="tr-repo" href={url} target="_blank" rel="noreferrer">
-      <GitHubMark />
+      {mark}
       {repo}
     </a>
   ) : (
     <span className="tr-repo" title="Only the repository's name was kept, not its owner">
-      <GitHubMark />
+      {mark}
       {repo}
     </span>
   );
@@ -148,8 +161,8 @@ export function PrRows({ prs, withRepo }: { prs: SessionPr[]; withRepo: boolean 
         const s = prState(p);
         const events = p.events ?? [];
         const said = [HOW[p.how] ?? p.how, ...events.map(eventText)].join(" · ");
-        const url = repoUrl(p.repo) && `https://github.com/${p.repo}/pull/${p.number}`;
-        const name = `${withRepo ? p.repo : ""}#${p.number}`;
+        const url = p.number != null ? prHref(p.repo, p.number, p.host) : undefined;
+        const name = `${withRepo ? p.repo : ""}${p.number != null ? prNumber(p.number, p.host) : ""}`;
         return (
           <li key={`${p.repo}#${p.number}`} className="tr-pr">
             {url ? (
