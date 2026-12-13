@@ -20,6 +20,8 @@ import { noteName, Trace } from "./Trace";
 import { OtelTrace } from "./OtelTrace";
 import { isOtel, isOtelSession, otelSessionId, type OtelListed, type OtelTracesAnswer } from "./otelSteps";
 import { OtelSession } from "./OtelSession";
+import { feedbackIndex, wrongOf, type FeedbackCounts } from "./traceFeedback";
+import { useFeedbackTraces } from "./traceFeedbackUi";
 import { groupBySession, type Grouped } from "./traceSession";
 import { KIND_ORDER, SPECS, factsOfListed, specOf } from "./traceKinds";
 import { TeamOverview } from "./TeamOverview";
@@ -462,6 +464,11 @@ export function Traces({
   // session's page.
   const [group, setGroup] = useOption("group");
   const otel = useOtel(sel, !overview, days);
+  // Which of them were given feedback (the Filter's Feedback, and each row's "1 marked wrong"): any, or only those
+  // something was marked wrong in.
+  const [fed, setFed] = useChoice("feedback", ["", "any", "wrong"] as const, "");
+  const feedback = useFeedbackTraces(sel, !overview && otel.ok && otel.traces.length > 0, days);
+  const given = useMemo(() => feedbackIndex(feedback), [feedback]);
   const own = useSessions(sel, !overview && (mine || !!onWhose), !mine, mine ? "" : user, agent, days, q, arm, outcome, kind, started);
   // The sessions a script started, left out of the list (a person's alone is the default).
   const scripted = !started ? (own.answer?.automated_sessions ?? 0) : 0;
@@ -534,7 +541,15 @@ export function Traces({
       return `${t.root}\n${t.service}\n${t.trace_id}\n${spec.label}\n${spec.title(f)}\n${spec.summary(f)}`.toLowerCase().includes(w);
     });
   }, [otel.ok, otel.traces, via, sessionOnly, service, typed]);
-  const otelRows = useMemo(() => otelFound.filter((t) => !type || specOf(t.kind).kind === type), [otelFound, type]);
+  const otelRows = useMemo(() => {
+    const said = (c: FeedbackCounts | undefined) => !!c && (fed === "wrong" ? wrongOf(c) > 0 : c.feedback > 0);
+    return otelFound.filter(
+      (t) =>
+        (!type || specOf(t.kind).kind === type) &&
+        // Grouped by session, a session someone gave feedback on keeps its traces: its row says so.
+        (!fed || said(given.traces.get(t.trace_id)) || (group === "session" && !!t.session && said(given.sessions.get(t.session)))),
+    );
+  }, [otelFound, type, fed, given, group]);
   const types = useMemo(
     () =>
       KIND_ORDER.map((k): [string, string] => [
@@ -548,7 +563,7 @@ export function Traces({
   // would otherwise sit above sessions not read yet.
   const items = useMemo(() => {
     // A type is an OpenTelemetry trace's: picking one leaves the sessions out, as Source does.
-    const sess = via === "otel" || type ? [] : (own.raw ?? []);
+    const sess = via === "otel" || type || fed ? [] : (own.raw ?? []);
     const floor =
       via === "" && own.more.next && sess.length ? Math.min(...sess.map((r) => r.asked_at)) : -Infinity;
     const listed = otelRows.filter((t) => otelAt(t) >= floor);
@@ -563,7 +578,7 @@ export function Traces({
     }
     while (j < ot.length) out.push(ot[j++]!);
     return out;
-  }, [own.raw, own.more.next, otelRows, via, type, group]);
+  }, [own.raw, own.more.next, otelRows, via, type, fed, group]);
   // What the list says of the OpenTelemetry traces in it: a window cut to their 30 days, the newest 200 alone.
   const otelNote =
     via !== "sessions" && otel.ok && otelRows.length > 0
@@ -596,6 +611,20 @@ export function Traces({
           <Pick label="Type" items={[["", "Any"], ...types]} on={type} set={(v) => setType(v || null)} />
         </FilterSection>
       )}
+      {via !== "sessions" && feedback && (feedback.total > 0 || feedback.total_sessions > 0 || !!fed) && (
+        <FilterSection title="Feedback">
+          <Seg
+            label="Feedback"
+            items={[
+              ["", "Any"],
+              ["any", "Has feedback"],
+              ["wrong", "Marked wrong"],
+            ]}
+            on={fed}
+            set={(v) => setFed((v || "") as typeof fed)}
+          />
+        </FilterSection>
+      )}
       {via !== "sessions" && otel.traces.some((t) => t.session) && (
         <FilterSection title="Group OpenTelemetry traces">
           <Seg
@@ -611,6 +640,13 @@ export function Traces({
       )}
     </>
   );
+  // A session's feedback as its grouped row counts it: what was said of the session, and of each of its traces.
+  const sessionFeedback = (session: string, traces: OtelListed[]): FeedbackCounts | undefined => {
+    const all = [given.sessions.get(session), ...traces.map((t) => given.traces.get(t.trace_id))].filter((c): c is FeedbackCounts => !!c);
+    if (!all.length) return undefined;
+    const sum = (of: (c: FeedbackCounts) => number) => all.reduce((a, c) => a + of(c), 0);
+    return { feedback: sum((c) => c.feedback), good: sum((c) => c.good), bad: sum((c) => c.bad), relabelled: sum((c) => c.relabelled) };
+  };
   const otelList = (who: boolean, rows: Grouped[]) =>
     rows.map((x) =>
       "g" in x ? (
@@ -618,6 +654,7 @@ export function Traces({
           key={`session:${x.g.session}`}
           session={x.g.session}
           traces={x.g.traces}
+          fb={sessionFeedback(x.g.session, x.g.traces)}
           who={who}
           on={otelSessionId(x.g.session) === open}
           pick={() => {
@@ -629,6 +666,7 @@ export function Traces({
         <OtelItem
           key={x.o.trace_id}
           t={x.o}
+          fb={given.traces.get(x.o.trace_id)}
           who={who}
           on={`otel:${x.o.trace_id}` === open}
           pick={() => {
@@ -972,7 +1010,7 @@ export function Traces({
                 </>
               ) : (
                 <p className="ap-muted lv-pad">
-                  {typed || arm || outcome || kind || started || service
+                  {typed || arm || outcome || kind || started || service || fed || type
                     ? "Nothing matches."
                     : via === "otel"
                       ? `No OpenTelemetry traces in the last ${Math.min(days, OTEL_DAYS)} days.`

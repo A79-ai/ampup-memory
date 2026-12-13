@@ -8,6 +8,8 @@ import type { Selection } from "../memory/types";
 import { entryHref, first, otelId, otlpExport, type OtelListed, type OtelTraceAnswer } from "./otelSteps";
 import { OtelConversation } from "./OtelConversation";
 import { CopyId, PageLink, PanelBar, stamp, type Embedded } from "./Trace";
+import { bySpan, recordsOn } from "./traceFeedback";
+import { FeedbackBar, SaidPill, VerdictButtons, VerdictForm, type Feedback } from "./traceFeedbackUi";
 import { KIND_ORDER, SPECS, factsOf, specOf, type KindSpec } from "./traceKinds";
 import { LinkedTraces, SessionChip, causal, type OpenEntry } from "./traceLinks";
 import {
@@ -35,6 +37,8 @@ export interface ViewProps {
   id: string;
   m: TraceModel;
   a: OtelTraceAnswer;
+  /** The feedback on the trace and its spans, and how to give some. */
+  fb: Feedback;
   /** The traces it links to and those that link to it, once read (`otel_trace` with `linked_from`). */
   links?: OtelTraceAnswer["links"];
   /** Opens its session's page or a linked trace, by its entry. */
@@ -172,6 +176,7 @@ function Header({
             Download OTLP JSON
           </button>
         </div>
+        <FeedbackBar fb={p.fb} target={{ trace_id: m.traceId }} what="trace" />
         {a.truncated && (
           <p className="tr-muted tr-small">
             This trace is longer than one answer holds: its later spans are left out here and in the download.
@@ -217,7 +222,7 @@ function GenericView(p: ViewProps) {
   return (
     <>
       <Header p={p} spec={SPECS.generic} st={st} lede={lede} chips={[plural(m.spans.length, "span")]} />
-      <Spans m={m} st={st} />
+      <Spans m={m} st={st} fb={p.fb} />
       <Conversation p={p} />
     </>
   );
@@ -229,7 +234,7 @@ function AgentView(p: ViewProps) {
   return (
     <>
       <Header p={p} spec={SPECS.agent} st={st} />
-      <Spans m={p.m} st={st} />
+      <Spans m={p.m} st={st} fb={p.fb} />
       <Conversation p={p} />
     </>
   );
@@ -245,14 +250,19 @@ function JudgeView(p: ViewProps) {
   const j = useMemo(() => judgement(m), [m]);
   const [only, setOnly] = useState<"" | "kept" | "dropped">("");
   const [shown, setShown] = useState(false);
+  // The row whose verdict is being corrected: "What should it have been?" opens under it.
+  const [wrong, setWrong] = useState<string | null>(null);
+  const given = useMemo(() => bySpan(p.fb.records), [p.fb.records]);
+  const fed = p.fb.canGive || given.size > 0;
   const picked = j.items.find((i) => i.node.id === st.id) ?? null;
   const rows = j.items.filter((i) => !only || i.outcome === only);
   // The chance asked of every item, where each call asks the same one (`p`: how likely it is private).
   const asks = [...new Set(j.items.flatMap((i) => i.likely.map((a) => a.name)))];
   const chance = asks.length === 1 ? asks[0]! : null;
   const said = j.kept + j.dropped > 0;
-  const row = (i: Judged) => (
-    <tr key={i.node.id} className={picked === i ? "on" : ""} onClick={() => st.pick(picked === i ? null : i.node.id)}>
+  const on = (i: Judged) => ({ trace_id: m.traceId, span_id: i.node.id });
+  const row = (i: Judged) => [
+    <tr key={i.node.id} className={picked === i ? "on" : ""} data-judged={i.node.id} onClick={() => st.pick(picked === i ? null : i.node.id)}>
       <td className="tr-muted">{i.n}</td>
       <td>
         <div className="tv-stmt" title={i.statement}>
@@ -265,8 +275,27 @@ function JudgeView(p: ViewProps) {
       <td className={i.verdict?.confidence != null && i.verdict.confidence < CLOSE_CALL ? "tv-close" : ""}>{pct(i.verdict?.confidence)}</td>
       {chance && <td className="tr-muted">{pct(i.likely[0]?.likely)}</td>}
       <td>{i.outcome ? <span className={`tv-pill${i.outcome === "kept" ? " tv-pill-kept" : ""}`}>{i.outcome}{i.reason === "not judged" ? " · not judged" : ""}</span> : <span className="tr-muted">—</span>}</td>
-    </tr>
-  );
+      {fed && (
+        <td className="tf-cell">
+          {/* The reader's own say is the pressed button; everyone else's, or all where there is nothing to press, a pill. */}
+          {recordsOn(p.fb.records, on(i)).filter((r) => !(r.mine && p.fb.canGive)).map((r, k) => (
+            <span key={k} title={[r.mine ? "you" : r.author, r.note].filter(Boolean).join(": ")}>
+              <SaidPill r={r} />
+            </span>
+          ))}
+          <VerdictButtons fb={p.fb} target={on(i)} asking={wrong === i.node.id} onWrong={() => setWrong(wrong === i.node.id ? null : i.node.id)} />
+        </td>
+      )}
+    </tr>,
+    wrong === i.node.id && (
+      <tr key={`${i.node.id}:wrong`} className="tf-row">
+        <td />
+        <td colSpan={(chance ? 5 : 4) + 1}>
+          <VerdictForm fb={p.fb} target={on(i)} given={i.verdict?.choice} onDone={() => setWrong(null)} />
+        </td>
+      </tr>
+    ),
+  ];
   return (
     <>
       <Header
@@ -332,6 +361,7 @@ function JudgeView(p: ViewProps) {
               <th scope="col">Confidence</th>
               {chance && <th scope="col">{chance === "p" ? "Private" : chance}</th>}
               <th scope="col">Outcome</th>
+              {fed && <th scope="col">Feedback</th>}
             </tr>
           </thead>
           <tbody>{rows.map(row)}</tbody>
@@ -360,7 +390,7 @@ function JudgeView(p: ViewProps) {
         </div>
       )}
       <Folded title={`Timeline · ${plural(m.spans.length, "span")}`} open={!!picked}>
-        <Spans m={m} st={st} />
+        <Spans m={m} st={st} fb={p.fb} />
       </Folded>
     </>
   );
@@ -468,7 +498,7 @@ function ExtractionView(p: ViewProps) {
         </div>
       </div>
       <Folded title={`Timeline · ${plural(m.spans.length, "span")}`}>
-        <Spans m={m} st={st} />
+        <Spans m={m} st={st} fb={p.fb} />
       </Folded>
     </>
   );
@@ -507,7 +537,7 @@ function RequestView(p: ViewProps) {
   return (
     <>
       <Header p={p} spec={SPECS.request} st={st} />
-      <Spans m={m} st={st} />
+      <Spans m={m} st={st} fb={p.fb} />
       {cs.length > 0 && (
         <div className="tv-two">
           {list("Judged likely", likely)}
@@ -568,7 +598,7 @@ function AdviceView(p: ViewProps) {
         </div>
       </div>
       <Folded title={`Timeline · ${plural(m.spans.length, "span")}`}>
-        <Spans m={m} st={st} />
+        <Spans m={m} st={st} fb={p.fb} />
       </Folded>
     </>
   );

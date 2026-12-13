@@ -2,6 +2,7 @@
 // MEMSTORE_HEADERS (`key=value,key2=value2`).
 import { check } from "./check";
 import { fixtures, type Fixture } from "./fixtures";
+import { checkFeedback, type Post } from "./feedback";
 import { checkKinds } from "./kinds";
 import { checkSessions } from "./sessions";
 import { checkViews } from "./views";
@@ -25,6 +26,10 @@ const browse = async <T>(body: object): Promise<T> => {
       `/browse ${JSON.stringify(body)}: ${r.status} ${await r.text()}`,
     );
   return r.json() as Promise<T>;
+};
+const post: Post = async (path, body) => {
+  const r = await fetch(`${base}${path}`, { method: "POST", headers, body: JSON.stringify(body) });
+  return { status: r.status, body: await r.json().catch(() => null) };
 };
 
 // check.sh's own receiver is sent a trace of every kind (fixtures.ts), readable by the local reader: an outside
@@ -52,6 +57,7 @@ const opts = { need, fixtures: sent, service: sent?.length ? undefined : service
 const kindsOk = await checkKinds(browse, console.log, opts);
 const viewsOk = await checkViews(browse, console.log, opts);
 const sessionsOk = await checkSessions(browse, console.log, opts);
+const feedbackOk = await checkFeedback(browse, post, console.log, opts);
 const ok = await check(
   browse,
   service || undefined,
@@ -62,4 +68,4 @@ const ok = await check(
     settledMs,
   },
 );
-process.exit(ok && kindsOk && viewsOk && sessionsOk ? 0 : 1);
+process.exit(ok && kindsOk && viewsOk && sessionsOk && feedbackOk ? 0 : 1);

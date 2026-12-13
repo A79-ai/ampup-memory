@@ -1066,3 +1066,129 @@ button.tv-c {
 .tv-k {
   color: var(--faint);
 }
+
+/* Feedback on a span, a trace or a session: Good / Bad / a note, and what was said shown back. */
+.tf {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 10px;
+}
+.tf-bar,
+.tf-choices,
+.tf-rw {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.tf-lb {
+  margin: 0 4px 0 0;
+}
+.tf-b-good.on {
+  background: color-mix(in srgb, var(--within) 16%, var(--sheet));
+  border-color: color-mix(in srgb, var(--within) 45%, var(--rule));
+  color: var(--tv-ok);
+}
+.tf-b-bad.on {
+  background: var(--tv-err-bg);
+  border-color: color-mix(in srgb, var(--out) 45%, var(--rule));
+  color: var(--tv-err);
+}
+.tf-form {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px 14px;
+  border-radius: 8px;
+  background: var(--band);
+  font-size: 13px;
+  cursor: default;
+}
+.tf-label {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 12px;
+  color: var(--ink-2);
+}
+.tf-input {
+  font: inherit;
+  font-size: 13px;
+  color: var(--ink);
+  background: var(--sheet);
+  border: 1px solid var(--rule);
+  border-radius: 6px;
+  padding: 7px 10px;
+  resize: vertical;
+}
+.tf-input:focus-visible {
+  outline: 2px solid var(--ink);
+  outline-offset: 1px;
+}
+.tf-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.tf-rec {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  font-size: 13px;
+  padding: 6px 10px;
+  border-radius: 8px;
+  background: var(--band);
+}
+.tf-note {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+.tf-by {
+  color: var(--ink-2);
+  font-size: 12px;
+  white-space: nowrap;
+}
+.tf-said {
+  display: inline-block;
+  font-size: 12px;
+  padding: 1px 8px;
+  border-radius: 999px;
+  white-space: nowrap;
+  background: var(--band);
+  color: var(--ink-2);
+}
+.tf-said-good {
+  background: color-mix(in srgb, var(--within) 16%, var(--sheet));
+  color: var(--tv-ok);
+}
+.tf-said-bad {
+  background: var(--tv-err-bg);
+  color: var(--tv-err);
+}
+.tf-cell {
+  white-space: nowrap;
+}
+.tf-cell > * {
+  margin-right: 6px;
+  vertical-align: middle;
+}
+.tf-cell .tf-rw {
+  display: inline-flex;
+}
+.tv-table tbody tr.tf-row,
+.tv-table tbody tr.tf-row:hover {
+  cursor: default;
+  background: transparent;
+}
+.tf-mark {
+  color: var(--ink-2);
+}
+.tf-mark-bad {
+  color: var(--tv-err);
+}
