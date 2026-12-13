@@ -30,9 +30,13 @@ where
     F: Future + Send + 'static,
     F::Output: Send + 'static,
 {
+    // Boxed once, before it is wrapped: each wrapper here keeps what it wraps and also moves it into a task-local
+    // scope, so unboxed, each doubles the task, and its first poll lays copies of every layer on a worker's stack. A
+    // server's background work (`loads::by` inside these) needed 16 times its own size in stack, and a large one
+    // overflowed a worker's 8 MiB: the process aborts. Boxed, every layer holds a pointer.
     tokio::spawn(with(
         current().as_deref(),
-        crate::running::carry(crate::genai_trace::carry(fut)),
+        crate::running::carry(crate::genai_trace::carry(Box::pin(fut))),
     ))
 }
 
