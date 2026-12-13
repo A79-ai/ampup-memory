@@ -288,7 +288,7 @@ const NEVER: &[(&str, &[&str])] = &[
 
 /// A word of [`NEVER`] and its inflections: "send" is "sends", "sent" aside, "sending"; "release" "released" and
 /// "releasing"; "drop" "dropped". Matched whole, so "prod" isn't "product" and "post" isn't "postgres".
-fn forms(m: &str) -> Vec<String> {
+pub(crate) fn forms(m: &str) -> Vec<String> {
     let mut f = vec![
         m.to_string(),
         format!("{m}s"),

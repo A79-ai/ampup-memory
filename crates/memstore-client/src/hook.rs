@@ -5815,7 +5815,8 @@ fn segment(entries: &[Value], harness: Harness) -> Segment {
                             }) {
                                 continue;
                             }
-                            let mut line = format!("{name} {}", compact(&b["input"]));
+                            let mut line =
+                                format!("{name} {}", compact(&asked_view(name, &b["input"])));
                             // A long command's PR steps (`cd … && git commit -m "…" && gh pr create …`, `git merge
                             // <branch> && git push origin HEAD:main; gh pr view 12 --json state`) past where its
                             // arguments were cut, each added after them.
@@ -5911,7 +5912,10 @@ fn segment(entries: &[Value], harness: Harness) -> Segment {
                     Some(r) => format!("  tool {line}\n    -> {r}"),
                     None => format!("  tool {line}"),
                 };
-                let keep = pr_call(&line) || skill_call(&line) || state_view(&text);
+                let keep = pr_call(&line)
+                    || skill_call(&line)
+                    || state_view(&text)
+                    || question_call(&line);
                 lines.push((text, keep));
             }
         }
@@ -6001,7 +6005,41 @@ fn state_view(text: &str) -> bool {
 
 /// Whether a trace line is kept whole through a cut ([`fit`]).
 fn whole(l: &str) -> bool {
-    pr_call(l) || skill_call(l) || state_view(l)
+    pr_call(l) || skill_call(l) || state_view(l) || question_call(l)
+}
+
+/// Whether a call asks the person a question: a turn's closing question with its answers (a `wrap_up` call with an
+/// `ask`), or a multiple-choice one (`AskUserQuestion`). The server reads what the person's next message answered
+/// from it, and whether that was only a yes to a step the agent offered: kept through a cut, and whole.
+fn question_call(call: &str) -> bool {
+    let call = call.trim_start().trim_start_matches("tool ");
+    call.starts_with("AskUserQuestion ")
+        || call
+            .split_once(' ')
+            .is_some_and(|(name, args)| name.ends_with("wrap_up") && args.contains("\"ask\":"))
+}
+
+/// A call's arguments as its trace line shows them: a multiple-choice question (`AskUserQuestion`) as its questions
+/// and their answers' labels alone, so its question fits in the line ([`compact`]) past long descriptions.
+fn asked_view(name: &str, input: &Value) -> Value {
+    if name != "AskUserQuestion" {
+        return input.clone();
+    }
+    let questions: Vec<Value> = input["questions"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|q| {
+            let labels: Vec<Value> = q["options"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|o| json!({"label": o["label"]}))
+                .collect();
+            json!({"question": q["question"], "options": labels})
+        })
+        .collect();
+    json!({ "questions": questions })
 }
 
 /// The command a person's turn is the echo of (`<command-name>/name</command-name>`, as Claude Code writes a typed
