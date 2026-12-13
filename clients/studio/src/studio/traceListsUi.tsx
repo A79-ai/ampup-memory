@@ -101,6 +101,34 @@ export function AddToLists({ target, what }: { target: ItemTarget; what: "trace"
   );
 }
 
+/** Whether a span's drawer can add to sets and queues: on a trace's page, where the host changes them. */
+export function useCanAddToLists(): boolean {
+  return !!useContext(ListsSel) && canChangeLists();
+}
+
+/** One of the Add forms, opened from elsewhere (a span drawer's menu): the set's or the queue's, told when done. */
+export function AddToListForm({
+  target,
+  what,
+  which,
+  onDone,
+  onCancel,
+}: {
+  target: ItemTarget;
+  what: "trace" | "span";
+  which: "set" | "queue";
+  onDone: (said: string) => void;
+  onCancel: () => void;
+}) {
+  const sel = useContext(ListsSel);
+  if (!sel || !canChangeLists()) return null;
+  return which === "set" ? (
+    <AddToSet sel={sel} target={target} what={what} onDone={onDone} onCancel={onCancel} />
+  ) : (
+    <AddToQueue sel={sel} target={target} what={what} onDone={onDone} onCancel={onCancel} />
+  );
+}
+
 const NEW = "\u0000new";
 
 /** The list to add to, or a new one by name: a menu of the lists, and "New …" with a name box. */

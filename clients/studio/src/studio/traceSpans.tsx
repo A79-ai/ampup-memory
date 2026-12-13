@@ -3,7 +3,7 @@
 // header, failures marked beside the scrollbar) and the drawer a span opens in, with a body for each kind of span.
 // Each kind's view (traceViews.tsx) lays these out with what is its own.
 import "./trace-views.css";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { Fragment, useEffect, useMemo, useRef, useState } from "react";
 import { useOption } from "../memory/hashOptions";
 import { SPAN_KIND, attrsOf, costOf, first, modelOf, tokensOf, type KeyValue, type Span } from "./otelSteps";
 import {
@@ -19,9 +19,9 @@ import {
   type Shown,
   type TraceModel,
 } from "./traceModel";
-import { bySpan } from "./traceFeedback";
-import { FeedbackBar, type Feedback } from "./traceFeedbackUi";
-import { AddToLists } from "./traceListsUi";
+import { bySpan, recordsOn } from "./traceFeedback";
+import { FeedbackList, FeedbackNote, FeedbackThumbs, type Feedback } from "./traceFeedbackUi";
+import { AddToListForm, useCanAddToLists } from "./traceListsUi";
 import { ScorePills, useScores } from "./traceMonitorsUi";
 import { ReplayBody } from "./traceReplayUi";
 import { scoresBySpan } from "./traceMonitors";
@@ -1038,14 +1038,86 @@ function PersonBody({ m, st }: { m: TraceModel; st: SpanState }) {
 
 const ICON: Record<string, string> = { model: "M", tool: "T", agent: "A", person: "P", other: "S" };
 
+/** A span's less used actions behind ⋯: a small menu that closes on a pick, a click outside or Esc. `null` draws a
+ * rule between items. */
+function SpanMenu({ items }: { items: ([string, () => void] | null)[] }) {
+  const [open, setOpen] = useState(false);
+  const box = useRef<HTMLSpanElement>(null);
+  const shut = () => {
+    setOpen(false);
+    // The keys (j, k, Esc) stay with the drawer: focus goes back to ⋯, not to the page.
+    box.current?.querySelector("button")?.focus();
+  };
+  useEffect(() => {
+    if (!open) return;
+    const away = (e: MouseEvent) => !box.current?.contains(e.target as globalThis.Node) && setOpen(false);
+    document.addEventListener("mousedown", away);
+    return () => document.removeEventListener("mousedown", away);
+  }, [open]);
+  return (
+    <span
+      className="tv-menu-at"
+      ref={box}
+      onKeyDown={(e) => {
+        if (e.key === "Escape" && open) {
+          e.stopPropagation();
+          shut();
+        }
+      }}
+    >
+      <button type="button" className={`tv-ib${open ? " on" : ""}`} aria-label="More" aria-haspopup="menu" aria-expanded={open} data-tip={open ? undefined : "More"} onClick={() => setOpen(!open)}>
+        ⋯
+      </button>
+      {open && (
+        <span className="tv-menu" role="menu">
+          {items.map((it, i) =>
+            it ? (
+              <button
+                key={it[0]}
+                type="button"
+                role="menuitem"
+                autoFocus={i === 0}
+                onClick={() => {
+                  shut();
+                  it[1]();
+                }}
+              >
+                {it[0]}
+              </button>
+            ) : (
+              <hr key={`r${i}`} />
+            ),
+          )}
+        </span>
+      )}
+    </span>
+  );
+}
+
 export function SpanDrawer({ m, n, st, order, fb }: { m: TraceModel; n: Node; st: SpanState; order: Node[]; fb?: Feedback }) {
   const s = n.span;
   const work = !!s && n.role !== "model" && n.role !== "tool" && n.children.length > 0 && (m.calls.length > 0 || m.tools.length > 0);
-  const [copied, setCopied] = useState("");
+  // What opens under the header: a note, or one of the Add forms; and a line said after an action.
+  const [panel, setPanel] = useState<"note" | "bad" | "set" | "queue" | null>(null);
+  const [said, setSaid] = useState("");
+  useEffect(() => {
+    setPanel(null);
+    setSaid("");
+  }, [n.id]);
+  useEffect(() => {
+    if (!said) return;
+    const t = setTimeout(() => setSaid(""), 2400);
+    return () => clearTimeout(t);
+  }, [said]);
+  const lists = useCanAddToLists();
+  const aside = useRef<HTMLElement>(null);
+  const shut = () => {
+    setPanel(null);
+    aside.current?.focus({ preventScroll: true });
+  };
   const copy = (what: string, text: string) => {
     void navigator.clipboard?.writeText(text);
-    setCopied(what);
-    setTimeout(() => setCopied(""), 1200);
+    setSaid(`${what} copied.`);
   };
   const tabs: [string, string][] =
     n.role === "person"
@@ -1102,17 +1174,41 @@ export function SpanDrawer({ m, n, st, order, fb }: { m: TraceModel; n: Node; st
     if (n.failed) chips.push([n.errorType || "failed", "bad"]);
     if (n.recovered) chips.push(["recovered", "ok"]);
     if (n.retryOf) chips.push(["retry", ""]);
-    if (n.critical && n.parent) chips.push(["on the critical path", ""]);
   } else chips.push([`at ${took(0n)}`, ""]);
   const { name, more } = nameOf(n);
+  const target = s ? { trace_id: m.traceId, span_id: s.id } : null;
   return (
-    <aside className="tv-drawer" aria-label="Span">
+    <aside className="tv-drawer" aria-label="Span" ref={aside} tabIndex={-1}>
       <div className="tv-dr-head">
         <div className="tv-crumb">
           <span>{[...crumb, name].join(" › ")}</span>
-          <button type="button" className="tv-x" aria-label="Close" title="Close (Esc)" onClick={() => st.pick(null)}>
-            ×
-          </button>
+          <span className="tv-tools">
+            {fb && s && <FeedbackThumbs key={n.id} fb={fb} target={target!} what="span" onBad={() => setPanel("bad")} />}
+            {s && n.role === "model" && (
+              <button type="button" className="tv-ib" aria-label="Replay" data-tip="Replay: edit this call and ask it again" onClick={() => st.pick(n.id, "replay")} data-replay-open>
+                ↻
+              </button>
+            )}
+            {s && (
+              <SpanMenu
+                items={[
+                  ["Copy link to span", () => copy("Link", location.href)],
+                  ["Copy span as JSON", () => copy("JSON", JSON.stringify(s.row.span, null, 2))],
+                  null,
+                  ["Add a note…", () => setPanel("note")],
+                  ...(lists
+                    ? ([
+                        ["Add to test set…", () => setPanel("set")],
+                        ["Add to review queue…", () => setPanel("queue")],
+                      ] as [string, () => void][])
+                    : []),
+                ]}
+              />
+            )}
+            <button type="button" className="tv-ib" aria-label="Close" data-tip="Close (Esc)" onClick={() => st.pick(null)}>
+              ×
+            </button>
+          </span>
         </div>
         <div className={`tv-dr-title${n.failed ? " tv-bad" : ""}`}>
           <span className={`tv-ic tv-ic-${n.role}${n.failed ? " tv-ic-bad" : ""}`}>{ICON[n.role]}</span>
@@ -1122,31 +1218,49 @@ export function SpanDrawer({ m, n, st, order, fb }: { m: TraceModel; n: Node; st
             {n.failed && " · failed"}
           </span>
         </div>
-        <div className="tv-chips">
-          {chips.map(([c, k]) => (
-            <span key={c} className={`tv-c${k ? ` tv-c-${k}` : ""}`}>
-              {c}
-            </span>
+        <div className="tv-meta">
+          {chips.map(([c, k], i) => (
+            <Fragment key={c}>
+              {i > 0 && <span className="tv-dot">·</span>}
+              <span className={k ? `tv-m-${k}` : undefined}>{c}</span>
+            </Fragment>
           ))}
+          {s && n.critical && n.parent && (
+            <>
+              <span className="tv-dot">·</span>
+              <span className="tv-crit" tabIndex={0} aria-describedby="tv-crit-tip">
+                sets the total time
+                <span className="tv-crit-tip" id="tv-crit-tip" role="tooltip">
+                  <b>On the critical path.</b> The trace waited on this span: it is on the chain of steps that ran end to
+                  end. Making it faster makes the whole trace faster; spans off this chain ran alongside others and added
+                  no time.
+                </span>
+              </span>
+            </>
+          )}
         </div>
-        {s && (
-          <div className="tv-acts tv-dr-acts">
-            <button type="button" className="tv-lk" title="A link that opens this trace with this span's drawer open" onClick={() => copy("link", location.href)}>
-              {copied === "link" ? "Copied" : "Copy link to span"}
-            </button>
-            <button type="button" className="tv-lk" title="The span as it was stored: OTLP JSON" onClick={() => copy("json", JSON.stringify(s.row.span, null, 2))}>
-              {copied === "json" ? "Copied" : "Copy as JSON"}
-            </button>
-            {n.role === "model" && (
-              <button type="button" className="tv-lk" title="Edit this call's messages, model and parameters, and ask it again" onClick={() => st.pick(n.id, "replay")} data-replay-open>
-                Replay
-              </button>
-            )}
-          </div>
+        {said && (
+          <p className="tr-small tv-ok tv-dr-said" role="status">
+            {said}
+          </p>
         )}
-        {fb && s && <FeedbackBar key={n.id} fb={fb} target={{ trace_id: m.traceId, span_id: s.id }} what="span" />}
+        {target && (panel === "note" || panel === "bad") && <FeedbackNote target={target} bad={panel === "bad"} onClose={shut} />}
+        {target && (panel === "set" || panel === "queue") && (
+          <AddToListForm
+            target={target}
+            what="span"
+            which={panel}
+            onDone={(t) => {
+              shut();
+              setSaid(t);
+            }}
+            onCancel={shut}
+          />
+        )}
+        {fb && target && (
+          <FeedbackList fb={fb} target={target} records={recordsOn(fb.records, target).filter((r) => !r.mine)} />
+        )}
         {s && <SpanScores id={s.id} />}
-        {s && <AddToLists key={`l:${n.id}`} target={{ trace_id: m.traceId, span_id: s.id }} what="span" />}
       </div>
       <div className="tv-tabs" role="tablist">
         {tabs.map(([id, label]) => (
