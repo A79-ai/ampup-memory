@@ -11,7 +11,11 @@
   --tv-err-bg: color-mix(in srgb, var(--out) 10%, var(--sheet));
   --tv-ok: color-mix(in srgb, var(--within) 72%, var(--ink));
   --tv-on: color-mix(in srgb, var(--tv-model) 14%, var(--sheet));
-  max-width: 1180px;
+}
+/* A trace's page takes the whole width it is given, with a little room at its edges. */
+.tr.tv {
+  max-width: none;
+  padding: 16px 20px 32px;
 }
 .tv-bad {
   color: var(--tv-err);

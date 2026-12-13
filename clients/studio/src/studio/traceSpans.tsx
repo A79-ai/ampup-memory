@@ -24,6 +24,20 @@ import { count, money } from "./traceStats";
 /** A row's height, and how many show before the rows scroll under the pinned header. */
 const ROW = 28;
 const ROWS = 16;
+/** The waterfall's toolbar, overview strip and axis, and a little room below it: what the rows share the window with. */
+const CHROME = 190;
+
+/** Rows the window has room for below the waterfall's own header: never fewer than [`ROWS`]. */
+function useFit(): number {
+  const fit = () => Math.max(ROWS, Math.floor((window.innerHeight - CHROME) / ROW));
+  const [n, setN] = useState(fit);
+  useEffect(() => {
+    const on = () => setN(fit());
+    window.addEventListener("resize", on);
+    return () => window.removeEventListener("resize", on);
+  }, []);
+  return n;
+}
 /** Spans drawn in the overview: past these it is as full as it reads. */
 const OVERVIEW = 400;
 /** Lines of a tool's output shown before the rest is left to download. */
@@ -145,10 +159,12 @@ export function Waterfall({
     else if (y + ROW > el.scrollTop + el.clientHeight) el.scrollTop = y + ROW - el.clientHeight;
   }, [openAt, st.id]);
 
-  const tall = Math.min(rows.length, ROWS) * ROW;
+  // As many rows as the window holds: the waterfall fills it once scrolled to, its header pinned above them.
+  const fits = useFit();
+  const tall = Math.min(rows.length, fits) * ROW;
   const from = Math.max(0, Math.floor(top / ROW) - 4);
   const to = Math.min(rows.length, Math.ceil((top + tall) / ROW) + 4);
-  const scrolls = rows.length > ROWS;
+  const scrolls = rows.length > fits;
 
   const fed = useMemo(() => bySpan(fb?.records ?? []), [fb?.records]);
   const errors = useMemo(() => [...m.failed].sort((a, b) => (a.start < b.start ? -1 : 1)), [m]);
@@ -373,7 +389,7 @@ export function Waterfall({
       {scrolls && (
         <div className="tv-foot">
           Showing rows {(Math.floor(top / ROW) + 1).toLocaleString()}–
-          {Math.min(rows.length, Math.floor(top / ROW) + ROWS).toLocaleString()} of {rows.length.toLocaleString()}
+          {Math.min(rows.length, Math.floor(top / ROW) + fits).toLocaleString()} of {rows.length.toLocaleString()}
         </div>
       )}
     </div>
