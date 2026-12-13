@@ -274,15 +274,15 @@ export function FeedbackThumbs({ fb, target, what, onBad }: { fb: Feedback; targ
     );
   };
   return (
-    <span className="tf-thumbs" role="group" aria-label={`Feedback on this ${what}`} data-feedback-on="span">
+    <span className="tf-thumbs" role="group" aria-label={`Feedback on this ${what}`} data-feedback-on={what}>
       {thumb("good")}
       {thumb("bad")}
     </span>
   );
 }
 
-/** A note on a span, for now only written to the console: what was wrong, in the reader's words. */
-export function FeedbackNote({ target, bad, onClose }: { target: FeedbackTarget; bad: boolean; onClose: () => void }) {
+/** A note on a span or a trace, for now only written to the console: what was wrong, in the reader's words. */
+export function FeedbackNote({ target, bad, what = "span", onClose }: { target: FeedbackTarget; bad: boolean; what?: string; onClose: () => void }) {
   const [note, setNote] = useState("");
   return (
     <form
@@ -299,7 +299,7 @@ export function FeedbackNote({ target, bad, onClose }: { target: FeedbackTarget;
         maxLength={2000}
         value={note}
         autoFocus
-        placeholder={bad ? "What went wrong? (optional)" : "A note on this span"}
+        placeholder={bad ? "What went wrong? (optional)" : `A note on this ${what}`}
         aria-label="Note"
         onChange={(e) => setNote(e.target.value)}
         onKeyDown={(e) => e.key === "Escape" && (e.stopPropagation(), onClose())}

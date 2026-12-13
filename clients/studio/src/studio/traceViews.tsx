@@ -12,8 +12,8 @@ import { OtelConversation } from "./OtelConversation";
 import { CopyId, PageLink, PanelBar, stamp, type Embedded } from "./Trace";
 import { otelCompareId } from "./traceCompare";
 import { bySpan, recordsOn } from "./traceFeedback";
-import { FeedbackBar, SaidPill, VerdictButtons, VerdictForm, type Feedback } from "./traceFeedbackUi";
-import { AddToLists } from "./traceListsUi";
+import { FeedbackList, FeedbackNote, FeedbackThumbs, SaidPill, VerdictButtons, VerdictForm, type Feedback } from "./traceFeedbackUi";
+import { AddToListForm, useCanAddToLists } from "./traceListsUi";
 import { ScorePills, useScores } from "./traceMonitorsUi";
 import { TraceGraph } from "./AgentGraph";
 import { graphOf } from "./traceGraph";
@@ -34,7 +34,7 @@ import {
   type Extracted,
   type TraceModel,
 } from "./traceModel";
-import { Spans, useSpanState, type SpanState } from "./traceSpans";
+import { ActionMenu, Spans, useSpanState, type SpanState } from "./traceSpans";
 import { count, money } from "./traceStats";
 import { cutAt } from "./urls";
 
@@ -103,6 +103,16 @@ function Header({
   const heading = title ?? spec.title(factsOf(m), m);
   const tokens = sum.inputTokens + sum.outputTokens;
   const errors = failuresSaid(m.failed.length, m.rootFailed);
+  const target = { trace_id: m.traceId };
+  // What opens under the header from its menu or a Bad: a note, Compare with…, or an Add form; and a line said after.
+  const [panel, setPanel] = useState<"note" | "bad" | "compare" | "set" | "queue" | null>(null);
+  const [said, setSaid] = useState("");
+  useEffect(() => {
+    if (!said) return;
+    const t = setTimeout(() => setSaid(""), 2400);
+    return () => clearTimeout(t);
+  }, [said]);
+  const lists = useCanAddToLists();
   return (
     <>
       {p.embedded ? (
@@ -123,6 +133,28 @@ function Header({
           <h1 className="tr-title">{cutAt(heading, 160)}</h1>
           <div className="tr-head-pills">
             <CopyId id={m.traceId} what="trace" />
+            <span className="tv-tools">
+              {p.fb && <FeedbackThumbs fb={p.fb} target={target} what="trace" onBad={() => setPanel("bad")} />}
+              <ActionMenu
+                items={[
+                  ["Compare with…", () => setPanel("compare")],
+                  ...(p.asGeneric
+                    ? ([[`Open in the ${specOf(m.kind).label.toLowerCase()} view`, () => p.setGeneric(false)]] as [string, () => void][])
+                    : spec.kind !== "generic"
+                      ? ([["Open in generic view", () => p.setGeneric(true)]] as [string, () => void][])
+                      : []),
+                  ["Download OTLP JSON", () => download(a, m.traceId)],
+                  null,
+                  ["Add a note…", () => setPanel("note")],
+                  ...(lists
+                    ? ([
+                        ["Add to test set…", () => setPanel("set")],
+                        ["Add to review queue…", () => setPanel("queue")],
+                      ] as [string, () => void][])
+                    : []),
+                ]}
+              />
+            </span>
           </div>
         </div>
         <p className="tv-lede">{lede ?? spec.lede(m)}</p>
@@ -167,33 +199,38 @@ function Header({
             <span className="tv-c">no errors</span>
           )}
         </div>
-        <div className="tv-acts">
-          {jumps.map(({ label, t }) => (
-            <span key={t.trace_id} className="tv-lk tv-jump" data-jump={t.trace_id}>
-              <PageLink href={entryHref(otelId(t.trace_id))} go={p.onOpen && (() => p.onOpen!(otelId(t.trace_id)))}>
-                {label} →
-              </PageLink>
-            </span>
-          ))}
-          {p.asGeneric ? (
-            <button type="button" className="tv-lk" onClick={() => p.setGeneric(false)}>
-              Open in the {specOf(m.kind).label.toLowerCase()} view
-            </button>
-          ) : (
-            spec.kind !== "generic" && (
-              <button type="button" className="tv-lk" onClick={() => p.setGeneric(true)}>
-                Open in generic view
-              </button>
-            )
-          )}
-          <button type="button" className="tv-lk" onClick={() => download(a, m.traceId)}>
-            Download OTLP JSON
-          </button>
-          <CompareWith p={p} />
-        </div>
-        <FeedbackBar fb={p.fb} target={{ trace_id: m.traceId }} what="trace" />
+        {jumps.length > 0 && (
+          <div className="tv-acts">
+            {jumps.map(({ label, t }) => (
+              <span key={t.trace_id} className="tv-lk tv-jump" data-jump={t.trace_id}>
+                <PageLink href={entryHref(otelId(t.trace_id))} go={p.onOpen && (() => p.onOpen!(otelId(t.trace_id)))}>
+                  {label} →
+                </PageLink>
+              </span>
+            ))}
+          </div>
+        )}
+        {said && (
+          <p className="tr-small tv-ok tv-dr-said" role="status">
+            {said}
+          </p>
+        )}
+        {panel === "compare" && <CompareWith p={p} onClose={() => setPanel(null)} />}
+        {(panel === "note" || panel === "bad") && <FeedbackNote target={target} bad={panel === "bad"} what="trace" onClose={() => setPanel(null)} />}
+        {(panel === "set" || panel === "queue") && (
+          <AddToListForm
+            target={target}
+            what="trace"
+            which={panel}
+            onDone={(t) => {
+              setPanel(null);
+              setSaid(t);
+            }}
+            onCancel={() => setPanel(null)}
+          />
+        )}
+        {p.fb && <FeedbackList fb={p.fb} target={target} records={recordsOn(p.fb.records, target).filter((r) => !r.mine)} />}
         <TraceScores />
-        <AddToLists target={{ trace_id: m.traceId }} what="trace" />
         {a.truncated && (
           <p className="tr-muted tr-small">
             This trace is longer than one answer holds: its later spans are left out here and in the download.
@@ -225,9 +262,9 @@ function TraceScores() {
 
 /** "Compare with…": picks the trace to set beside this one, among the recent ones of its kind or by its id, and
  * opens the two side by side. */
-function CompareWith({ p }: { p: ViewProps }) {
+function CompareWith({ p, onClose }: { p: ViewProps; onClose: () => void }) {
   const { m } = p;
-  const [open, setOpen] = useState(false);
+  const open = true;
   const [recent, setRecent] = useState<OtelListed[] | null>(null);
   const [typed, setTyped] = useState("");
   useEffect(() => {
@@ -246,17 +283,11 @@ function CompareWith({ p }: { p: ViewProps }) {
     if (p.onOpen) p.onOpen(entry);
     else location.hash = entryHref(entry);
   };
-  if (!open)
-    return (
-      <button type="button" className="tv-lk" data-compare-with onClick={() => setOpen(true)}>
-        Compare with…
-      </button>
-    );
   const kind = specOf(m.kind).kind;
   const offered = (recent ?? []).filter((t) => t.trace_id !== m.traceId && specOf(t.kind).kind === kind).slice(0, 50);
   const id = typed.trim().toLowerCase();
   return (
-    <span className="tv-compare">
+    <span className="tv-compare" data-compare-with>
       <select
         aria-label={`A recent ${specOf(m.kind).label.toLowerCase()} trace to compare with`}
         value=""
@@ -282,7 +313,7 @@ function CompareWith({ p }: { p: ViewProps }) {
       <button type="button" className="tv-f" disabled={!/^[0-9a-f]{32}$/.test(id) || id === m.traceId} onClick={() => go(id)}>
         Compare
       </button>
-      <button type="button" className="tv-lk" onClick={() => setOpen(false)}>
+      <button type="button" className="tv-lk" onClick={onClose}>
         Cancel
       </button>
     </span>
