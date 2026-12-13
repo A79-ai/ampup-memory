@@ -297,6 +297,7 @@ impl Decider {
                 questions.by_ref().take(QUESTIONS_PER_REQUEST).collect();
             // What a span shows of it, read before the request takes the questions: what is asked, as a person reads it.
             let asked = memstore_core::genai_trace::enabled().then(|| asked(&batch));
+            let prompt = memstore_core::genai_trace::enabled().then(|| template(&batch));
             let body = self.request(state, batch);
             // Not for an org past its model allowance or its expiry (`crate::limits`): the question waits.
             crate::extract::model_gate()?;
@@ -310,6 +311,9 @@ impl Decider {
                 memstore_core::genai_trace::Call::start_as("decide", "chat", provider, &self.model);
             span.set("memstore.decisions", true);
             span.default_task("decide");
+            if let Some(p) = &prompt {
+                span.made_from(p);
+            }
             if span.on() {
                 // The questions as its instructions, the text they are asked about as what it was sent.
                 span.system(asked.as_deref().unwrap_or_default());
@@ -542,6 +546,38 @@ fn readable(state: &Value) -> String {
             put(&mut out, None, v, 0);
             out.trim_end().to_string()
         }
+    }
+}
+
+/// The prompt a request of `questions` is made from: the decision named where it is asked
+/// ([`memstore_core::genai_trace::with_prompt`]; `decide` where none is). Its version is the one the caller gave,
+/// from the fixed text its questions are made from, where its questions carry data (a statement, a situation);
+/// else, where the caller named only the decision, the hash of its questions (what each asks and its options, once
+/// each, in order; never their names, which may name the items asked about, nor the text asked about).
+fn template(questions: &[(String, Question)]) -> memstore_core::genai_trace::Prompt {
+    use memstore_core::genai_trace::{Prompt, current_prompt, version};
+    let named = current_prompt();
+    if let Some(p) = &named
+        && p.version != version(&[])
+    {
+        return p.clone();
+    }
+    let mut parts: Vec<&str> = vec![];
+    for (_, q) in questions {
+        let (i, options) = match q {
+            Question::Likely(i) => (i, &[][..]),
+            Question::Choice(i, o) => (i, &o[..]),
+        };
+        parts.push(i);
+        for (o, when) in options {
+            parts.extend([o.as_str(), when.as_str()]);
+        }
+    }
+    let mut seen = std::collections::HashSet::new();
+    parts.retain(|p| seen.insert(*p));
+    Prompt {
+        name: named.as_ref().map_or("decide", |p| p.name),
+        version: version(&parts),
     }
 }
 

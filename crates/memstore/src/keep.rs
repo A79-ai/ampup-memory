@@ -19,6 +19,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::{LazyLock, Mutex};
 
 use anyhow::Result;
+use memstore_core::genai_trace::{Prompt, with_prompt};
 use serde_json::Value;
 
 use crate::extract::Extractor;
@@ -442,7 +443,9 @@ pub async fn find(
     let already = list(already.iter().map(|a| format!("- {a}")).collect());
     let map = list(map.iter().map(|(c, t)| format!("- {c} / {t}")).collect());
     let fence = crate::extract::fence(&[&said, &already, &map]);
-    let prompt = format!(
+    let (template, prompt) = memstore_core::prompt!(
+        "keep.preferences",
+        [PROMPT_START],
         "{PROMPT_START} with how the assistant's reply before each ended (`assistant_before`). List only the \
          user's PREFERENCES that they want honoured in every future session, as the user said them in `user_said`: \
          how they want things done or answered from now on (\"always use pnpm here\", \"keep answers short\", \
@@ -460,7 +463,7 @@ pub async fn find(
          about, in the user's words where possible\", \"category\": \"...\", \"topic\": \"...\"}}]}}\n\n\
          What the user said:\n{fence}\n{said}\n{fence}"
     );
-    let reply = model.complete_with(&prompt, 800).await?;
+    let reply = with_prompt(template, model.complete_with(&prompt, 800)).await?;
     Ok(parse(&reply))
 }
 
@@ -896,7 +899,9 @@ pub async fn share(store: &crate::Store, scope: &crate::Scope, model: &Extractor
             .collect::<Vec<_>>()
             .join("\n"),
     };
-    let prompt = format!(
+    let (template, prompt) = memstore_core::prompt!(
+        "keep.share",
+        [],
         "Below are notes people asked an AI assistant to remember, each from one person (numbered by person). \
          Find what at least {n} different people said the same of: the same preference, correction, \
          decision or procedure, about the same thing. For each, write one sentence for the whole team that \
@@ -908,7 +913,7 @@ pub async fn share(store: &crate::Store, scope: &crate::Scope, model: &Extractor
          Return JSON only: {{\"shared\": [{{\"text\": \"one sentence\", \"notes\": [note numbers]}}]}}\n\n\
          Notes:\n{fence}\n{joined}\n{fence}"
     );
-    let reply = model.complete_with(&prompt, 800).await?;
+    let reply = with_prompt(template, model.complete_with(&prompt, 800)).await?;
     let mut wrote = 0;
     let found = groups(&reply);
     let groups_n = found.len();
@@ -946,13 +951,15 @@ pub async fn share(store: &crate::Store, scope: &crate::Scope, model: &Extractor
             false => {
                 let mut listed: Vec<&str> = words.iter().map(String::as_str).collect();
                 listed.sort();
-                let again = format!(
+                let (template, again) = memstore_core::prompt!(
+                    "keep.rewrite",
+                    [],
                     "Rewrite this as one sentence for a whole team, saying only what it says that these words can \
                      say. Besides short words (of three letters or fewer), use only these words: {}.\n\nSentence: \
                      {text}\n\nReturn the sentence alone, or nothing if these words can't say it.",
                     listed.join(", ")
                 );
-                let t = model.complete_with(&again, 120).await?;
+                let t = with_prompt(template, model.complete_with(&again, 120)).await?;
                 let t = t.trim().trim_matches('"').trim().to_string();
                 if !backed(&t) || t.len() > 1000 {
                     // Not its text: it holds words fewer than n people used.
@@ -1696,7 +1703,12 @@ async fn judged(task: &str, notes: &[&String]) -> Option<Vec<bool>> {
         })
         .collect();
     let state = serde_json::json!(task.chars().take(3_000).collect::<String>());
-    match tokio::time::timeout(JUDGE_WAIT, d.decide(&state, questions)).await {
+    // Each question is BEARS_ON and a note: its fixed text is BEARS_ON.
+    let asked = with_prompt(
+        Prompt::of("decide.keep_bears_on", &[BEARS_ON]),
+        d.decide(&state, questions),
+    );
+    match tokio::time::timeout(JUDGE_WAIT, asked).await {
         Ok(Ok(a)) => Some(
             (0..notes.len())
                 .map(|i| {

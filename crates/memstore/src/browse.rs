@@ -108,7 +108,7 @@ pub struct Reader<'a> {
 /// The `/browse` ops, as the Studio's read latency names them (`memstore_studio_read_seconds`): one of these, else
 /// `other`, never the caller's own text. `home`, `scopes`, `context` and `context_history` the server answers itself; the
 /// rest [`run`] does.
-const OPS: [&str; 29] = [
+const OPS: [&str; 30] = [
     "home",
     "context",
     "context_history",
@@ -138,6 +138,7 @@ const OPS: [&str; 29] = [
     "otel_set_export",
     "otel_queues",
     "otel_queue",
+    "otel_prompts",
 ];
 
 /// A `/browse` request's op as a metric's label ([`OPS`]); a request naming none is an `ls`, as [`run`] takes it.
@@ -268,8 +269,17 @@ pub async fn run(
         // What an application's agents cost and how they behaved, from the traces it sent over OTLP
         // (`crate::otel::insights`): only the calls of traces the reader may read.
         "otel_calls" => crate::otel::insights(store, session.scope(), reader.who, req).await,
-        "otel_traces" => crate::otel::traces(store, session.scope(), reader.who, req).await,
-        "otel_trace" => crate::otel::trace(store, session.scope(), reader.who, req).await,
+        // Each with the prompt versions its model calls say (`crate::trace_prompts`), of the calls the reader reads.
+        "otel_traces" => {
+            let listed = crate::otel::traces(store, session.scope(), reader.who, req).await?;
+            crate::trace_prompts::on_traces(store, session.scope(), reader.who, listed).await
+        }
+        "otel_trace" => {
+            let read = crate::otel::trace(store, session.scope(), reader.who, req).await?;
+            crate::trace_prompts::on_trace(store, session.scope(), reader.who, read).await
+        }
+        // The prompt versions seen in a window, each with its calls' numbers and feedback (`crate::trace_prompts`).
+        "otel_prompts" => crate::trace_prompts::list(store, session.scope(), reader.who, req).await,
         // The feedback on a trace (its spans' too) or a session, and the traces and sessions that have any
         // (`crate::trace_feedback`): only what is on a trace the reader may read.
         "otel_feedback" => {

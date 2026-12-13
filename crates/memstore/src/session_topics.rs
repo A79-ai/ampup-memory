@@ -20,6 +20,7 @@ use std::sync::Arc;
 
 use anyhow::Result;
 use futures::StreamExt as _;
+use memstore_core::genai_trace::{Prompt, with_prompt};
 use serde_json::json;
 
 use crate::advice::KindOfTask;
@@ -154,7 +155,10 @@ async fn pick(
             Question::Choice(WHICH_SITUATION.replace("{kind}", &k.name), options),
         ));
     }
-    let answers = d.decide(&state, questions).await?;
+    // The options are the kinds of task and their situations, and each situation question names its kind: the fixed
+    // text is WHICH_KIND and WHICH_SITUATION.
+    let template = Prompt::of("decide.session_topics", &[WHICH_KIND, WHICH_SITUATION]);
+    let answers = with_prompt(template, d.decide(&state, questions)).await?;
     let Some(Answer::Choice {
         choice, confidence, ..
     }) = answers.get("kind")

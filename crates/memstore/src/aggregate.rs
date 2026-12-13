@@ -792,8 +792,18 @@ async fn summarise(
         .map(|f| f.entity.to_string())
         .collect();
     let scale = a.scale();
-    let prompt = format!(
-        "You derive the state of {subject} from facts extracted from many episodes (calls, threads, emails) about \
+    let (template, prompt) = {
+        let (statement, today, facts) = (&g.statement, day(now), lines.join("\n"));
+        let (items, scale) = (serde_json::to_string(&a.items)?, scale.join(" | "));
+        let elements = serde_json::to_string(&a.elements)?;
+        let rules = match a.rules.is_empty() {
+            true => "none".to_string(),
+            false => a.rules.join(" "),
+        };
+        memstore_core::prompt!(
+            "aggregate.state",
+            [],
+            "You derive the state of {subject} from facts extracted from many episodes (calls, threads, emails) about \
          it. Goal: {statement} Today is {today}.\n\
          Facts (id [date, where] subject predicate = value (flag) — quote), oldest first:\n{facts}\n\n\
          A. Items. Group the items that are the same thing across episodes (one restated or continued later). Give \
@@ -804,29 +814,21 @@ async fn summarise(
          Rules: {rules}\n\
          Cite only fact ids from the list. Reply with JSON only: {{\"items\": [{{\"items\": [\"<item id>\"], \
          \"status\": \"...\", \"note\": \"...\", \"cites\": []}}], \"elements\": [{{\"element\": \"...\", \"status\": \
-         \"...\", \"note\": \"...\", \"cites\": []}}]}}",
-        statement = g.statement,
-        today = day(now),
-        facts = lines.join("\n"),
-        items = serde_json::to_string(&a.items)?,
-        scale = scale.join(" | "),
-        elements = serde_json::to_string(&a.elements)?,
-        rules = if a.rules.is_empty() {
-            "none".to_string()
-        } else {
-            a.rules.join(" ")
-        },
-    );
+         \"...\", \"note\": \"...\", \"cites\": []}}]}}"
+        )
+    };
     // What this run costs, counted apart from any other running beside it.
     let (reply, (tin, tout)) = crate::extract::CALL_TOKENS
         .scope(std::cell::Cell::new((0, 0)), async {
             // A reply with no JSON fails the run, which asks again: the cache keeps only one that parses.
-            let r = ex
-                .complete_if(&prompt, MAX_REPLY_TOKENS, |r| {
+            let r = memstore_core::genai_trace::with_prompt(
+                template,
+                ex.complete_if(&prompt, MAX_REPLY_TOKENS, |r| {
                     matches!((r.find('{'), r.rfind('}')), (Some(a), Some(b))
                         if a <= b && serde_json::from_str::<Value>(&r[a..=b]).is_ok())
-                })
-                .await;
+                }),
+            )
+            .await;
             (r, crate::extract::CALL_TOKENS.with(|t| t.get()))
         })
         .await;

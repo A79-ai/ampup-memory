@@ -29,6 +29,12 @@
 //! loop's). A root no code named a kind for says `generic`. The work adds what a list of traces says of it in one
 //! line ([`note`]: `ampup.trace.*`, such as how many facts a fact check kept).
 //!
+//! Each call says which prompt produced it: `gen_ai.prompt.name` names the call site (a decision's kind, the
+//! extraction, a fact check...) and `gen_ai.prompt.version` is a short hash of its template, the fixed text the
+//! prompt is made from and never what fills it, so the version changes only when the template does
+//! ([`Prompt`], [`with_prompt`], [`prompt!`](crate::prompt)). A call made under no named prompt names its task
+//! alone, with no version.
+//!
 //! A background job's trace names the trace that caused it, with a span link on its root span whose
 //! [`LINK_KIND`] attribute (`ampup.link.kind`) says what the link is ([`LINK_CAUSED_BY`]): the work that made
 //! something says so ([`makes`]: a request the record it wrote, an extraction the record it read), and the job
@@ -97,8 +103,80 @@ const MAX_MADE: usize = 64;
 /// The most things made whose traces are remembered, for the jobs they cause to link to.
 const MAX_REMEMBERED: usize = 20_000;
 
+/// On a model call's span: the prompt it was made from (its call site's name), and that prompt's version.
+pub const PROMPT_NAME: &str = "gen_ai.prompt.name";
+pub const PROMPT_VERSION: &str = "gen_ai.prompt.version";
+
+/// The prompt a model call is made from: the call site's name, and the version of its template.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Prompt {
+    pub name: &'static str,
+    /// The first 12 hex digits of the SHA-256 of the template's parts; empty where tracing is off (nothing reads it).
+    pub version: String,
+}
+
+impl Prompt {
+    /// `name`'s prompt, at the version its template's `parts` hash to: the fixed text it is made from (its format
+    /// string, its instructions and examples), in the order given, never the values that fill it.
+    pub fn of(name: &'static str, parts: &[&str]) -> Prompt {
+        Prompt {
+            name,
+            version: if enabled() {
+                version(parts)
+            } else {
+                String::new()
+            },
+        }
+    }
+}
+
+/// The version of a template made of `parts`: the first 12 hex digits of the SHA-256 of the parts, each ended by a
+/// zero byte (so two parts never read as one).
+pub fn version(parts: &[&str]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    for p in parts {
+        h.update(p.as_bytes());
+        h.update([0u8]);
+    }
+    h.finalize()
+        .iter()
+        .take(6)
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// `format!`, and the [`Prompt`] it makes: `prompt!(name, [parts...], "format {x}", args...)` is the text and the
+/// prompt `name` at the version of its format string and the other fixed `parts` (instructions it adds, read from
+/// a constant), never of what fills them.
+#[macro_export]
+macro_rules! prompt {
+    ($name:expr, [$($part:expr),* $(,)?], $fmt:literal $(, $arg:expr)* $(,)?) => {
+        (
+            $crate::genai_trace::Prompt::of($name, &[$fmt $(, $part)*]),
+            format!($fmt $(, $arg)*),
+        )
+    };
+}
+
+/// Runs `fut` with its model calls made from `prompt`: each call's span says its name and version
+/// ([`PROMPT_NAME`], [`PROMPT_VERSION`]). The innermost prompt named is the one a call says.
+pub async fn with_prompt<F: std::future::Future>(prompt: Prompt, fut: F) -> F::Output {
+    if !enabled() {
+        return fut.await;
+    }
+    PROMPT.scope(prompt, fut).await
+}
+
+/// The prompt this runs under ([`with_prompt`]), if it runs under one and tracing is on.
+pub fn current_prompt() -> Option<Prompt> {
+    PROMPT.try_with(Clone::clone).ok()
+}
+
 /// On a judge call's span: what became of the item it judged, `kept` or `dropped`.
 pub const JUDGE_OUTCOME: &str = "ampup.judge.outcome";
+/// On a judge call's span: how sure the judge was of its verdict, from 0 to 1.
+pub const JUDGE_CONFIDENCE: &str = "ampup.judge.confidence";
 /// On a judge call's span whose item was dropped: why, in a word (`transient`, `private`...).
 pub const JUDGE_REASON: &str = "ampup.judge.reason";
 
@@ -376,6 +454,8 @@ tokio::task_local! {
     static WORK: Arc<Unit>;
     /// The round a background loop is in ([`rounds`]): opened by its first call, ended by [`next_round`].
     static ROUND: RefCell<Option<Arc<Unit>>>;
+    /// The prompt the model calls made in it are made from ([`with_prompt`]).
+    static PROMPT: Prompt;
 }
 
 /// Runs `fut` as a unit of work for `task` (`memstore.task`): its model calls are one trace, under a span named
@@ -678,6 +758,16 @@ impl Call {
         let task = unit.as_ref().map_or(caller, |u| u.task);
         attrs.insert("memstore.task".into(), json!(task));
         attrs.insert("memstore.caller".into(), json!(caller));
+        // The prompt it is made from; a call under none names its task as its prompt, with no version.
+        match PROMPT.try_with(Clone::clone) {
+            Ok(p) => {
+                attrs.insert(PROMPT_NAME.into(), json!(p.name));
+                attrs.insert(PROMPT_VERSION.into(), json!(p.version));
+            }
+            Err(_) => {
+                attrs.insert(PROMPT_NAME.into(), json!(task));
+            }
+        }
         conversation_attrs(
             &mut attrs,
             unit.as_ref().and_then(|u| u.conversation()).as_deref(),
@@ -712,6 +802,17 @@ impl Call {
             && !o.unit.as_ref().is_some_and(|u| u.named)
         {
             o.attrs.insert("memstore.task".into(), json!(task));
+            if !o.attrs.contains_key(PROMPT_VERSION) {
+                o.attrs.insert(PROMPT_NAME.into(), json!(task));
+            }
+        }
+    }
+
+    /// Says the call is made from `prompt` ([`PROMPT_NAME`], [`PROMPT_VERSION`]), whatever prompt it runs under.
+    pub fn made_from(&mut self, prompt: &Prompt) {
+        if let Some(o) = &mut self.0 {
+            o.attrs.insert(PROMPT_NAME.into(), json!(prompt.name));
+            o.attrs.insert(PROMPT_VERSION.into(), json!(prompt.version));
         }
     }
 

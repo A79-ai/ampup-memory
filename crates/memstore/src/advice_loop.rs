@@ -1276,7 +1276,10 @@ pub async fn judge(
         );
         calls.push(async move {
             let r = log
-                .run(cx.complete_with(&cx.in_context(&prompt), 1_000))
+                .run(memstore_core::genai_trace::with_prompt(
+                    memstore_core::genai_trace::Prompt::of("advice_loop.judge", &[JUDGE_PROMPT]),
+                    cx.complete_with(&cx.in_context(&prompt), 1_000),
+                ))
                 .await;
             (l.answer_id.clone(), r)
         });

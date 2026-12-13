@@ -132,6 +132,7 @@ pub mod support_bundle;
 pub mod task_turns;
 pub mod telemetry;
 pub mod trace_feedback;
+pub mod trace_prompts;
 pub mod trace_queues;
 pub mod trace_sets;
 pub mod train_data;

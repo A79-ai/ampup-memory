@@ -25,6 +25,7 @@
 use std::time::Duration;
 
 use anyhow::{Result, bail};
+use memstore_core::genai_trace::{Prompt, with_prompt};
 use serde_json::{Value, json};
 
 use crate::extract::Extractor;
@@ -243,11 +244,17 @@ pub async fn review(
         Some(t) => format!("team {t}'s"),
         None => "organization's".to_string(),
     };
-    let team_part = match team {
-        Some(t) => format!(
-            "Team {t}'s context now (the one that may change):\n{fence}\n{team_text}\n{fence}\n\n"
-        ),
-        None => String::new(),
+    // The team's part is a template of its own: its version joins the prompt's where it is used.
+    let (team_template, team_part) = match team {
+        Some(t) => {
+            let (p, s) = memstore_core::prompt!(
+                "context_review.team",
+                [],
+                "Team {t}'s context now (the one that may change):\n{fence}\n{team_text}\n{fence}\n\n"
+            );
+            (p.version, s)
+        }
+        None => (String::new(), String::new()),
     };
     let prompt = PROMPT
         .replace("{team_part}", &team_part)
@@ -261,8 +268,12 @@ pub async fn review(
         scope,
         json!({"run_ids": found.iter().map(|c| c.id.as_str()).collect::<Vec<_>>()}),
     );
+    let template = Prompt::of("context_review.propose", &[PROMPT, &team_template]);
     let reply = log
-        .run(cx.complete_if(&prompt, 8_000, |r| answer(r).is_some()))
+        .run(with_prompt(
+            template,
+            cx.complete_if(&prompt, 8_000, |r| answer(r).is_some()),
+        ))
         .await?;
     let Some(a) = answer(&reply) else {
         bail!("the learning model's reply holds no verdict");

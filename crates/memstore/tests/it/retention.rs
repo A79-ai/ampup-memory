@@ -834,6 +834,7 @@ async fn old_messages_age_out_for_everyone_and_a_purge_removes_them() {
         started_at: memstore::now_micros(),
         duration_ms: 20,
         error: false,
+        ..Default::default()
     };
     store
         .write_otel_calls(

@@ -892,7 +892,9 @@ async fn condensed(
         .take(CHANGE_FILES)
         .map(String::as_str)
         .collect();
-    let prompt = format!(
+    let (template, prompt) = memstore_core::prompt!(
+        "advice_regressions.checks",
+        [],
         "You are preparing review checks for a pull request from the regressions this repository fixed before.\n\n\
          The change under review:\n{change}\nDescription (start): {}\nChanged files: {}\n\n\
          Below are up to {} earlier fixes, each numbered, with the change it says broke things when it names one. \
@@ -910,7 +912,11 @@ async fn condensed(
         asked.top,
         blocks.join("\n\n")
     );
-    let reply = crate::advice_files::condense(cx, &prompt).await?;
+    let reply = memstore_core::genai_trace::with_prompt(
+        template,
+        crate::advice_files::condense(cx, &prompt),
+    )
+    .await?;
 
     // Each line naming a candidate, once, in the ranking's order, with its sources.
     let mut written: Vec<(usize, String)> = vec![];

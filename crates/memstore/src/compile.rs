@@ -997,9 +997,12 @@ impl Extractor {
         }
         prompt += &format!("{f}\n");
         // A reply with no JSON costs the batch a try, and the next run asks again: the cache keeps only one with.
-        let reply = self
-            .complete_if(&prompt, max_tokens(), |r| json_object(r).is_some())
-            .await?;
+        // `template` is the C2S prompt for the compile's kind: fixed text.
+        let reply = memstore_core::genai_trace::with_prompt(
+            memstore_core::genai_trace::Prompt::of("compile.skills", &[template]),
+            self.complete_if(&prompt, max_tokens(), |r| json_object(r).is_some()),
+        )
+        .await?;
         let v =
             json_object(&reply).ok_or_else(|| Refused("the compile reply has no JSON".into()))?;
         Ok(serde_json::from_value::<Vec<Skill>>(v["skills"].clone()).unwrap_or_default())
@@ -1010,7 +1013,11 @@ impl Extractor {
         let prompt = AIP_PROMPT
             .replace("FENCE", &f)
             .replace("{skill}", skill_text);
-        let reply = self.complete(&prompt).await?;
+        let reply = memstore_core::genai_trace::with_prompt(
+            memstore_core::genai_trace::Prompt::of("compile.aip", &[AIP_PROMPT]),
+            self.complete(&prompt),
+        )
+        .await?;
         let Some(v) = json_object(&reply) else {
             return Ok(None);
         };

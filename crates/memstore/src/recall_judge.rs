@@ -13,6 +13,7 @@
 
 use std::time::{Duration, Instant};
 
+use memstore_core::genai_trace::{Prompt, with_prompt};
 use serde_json::json;
 
 use crate::decide::{Decider, Question};
@@ -140,7 +141,11 @@ pub async fn judged<T>(
                 ]
             })
             .collect();
-        d.decide(&state, questions)
+        // Each question is NEEDED or CHANGES and a fact: their fixed text is NEEDED and CHANGES.
+        with_prompt(
+            Prompt::of("decide.recall_judge", &[NEEDED, CHANGES]),
+            d.decide(&state, questions),
+        )
     });
     let answers = match tokio::time::timeout(WAIT, futures::future::join_all(asks)).await {
         Ok(a) => a,

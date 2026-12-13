@@ -541,7 +541,12 @@ pub async fn fold(
                 break;
             }
             let shown: Vec<String> = next.lines.iter().map(|l| l.id.clone()).collect();
-            let reply = model.complete_with(&prompt(&next, &ask), 4000).await?;
+            let (template, asked) = prompt(&next, &ask);
+            let reply = memstore_core::genai_trace::with_prompt(
+                template,
+                model.complete_with(&asked, 4000),
+            )
+            .await?;
             done.calls += 1;
             apply(&mut next, &ask, &shown, &ops(&reply));
         }
@@ -949,7 +954,7 @@ fn cite(l: &mut Line, n: &Note) {
 }
 
 /// The model's prompt: the profile's lines (`I1`, ...) and the notes to fold (`N1`, ..., oldest first).
-fn prompt(p: &Profile, notes: &[&Note]) -> String {
+fn prompt(p: &Profile, notes: &[&Note]) -> (memstore_core::genai_trace::Prompt, String) {
     let lines = match p.lines.is_empty() {
         true => "(none yet)".to_string(),
         false => p
@@ -967,7 +972,9 @@ fn prompt(p: &Profile, notes: &[&Note]) -> String {
         .collect::<Vec<_>>()
         .join("\n");
     let fence = crate::extract::fence(&[&lines, &listed]);
-    format!(
+    memstore_core::prompt!(
+        "profile.fold",
+        [],
         "You keep one person's profile: what they asked an AI assistant to remember about how they want things \
          done (preferences, corrections, decisions, procedures), one line each. Below are the profile's lines \
          (I1, I2, ...) and the person's newer notes (N1, N2, ..., oldest first), each with the day it was said. For \

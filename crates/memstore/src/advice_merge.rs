@@ -43,6 +43,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use anyhow::Result;
+use memstore_core::genai_trace::{Prompt, with_prompt};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -448,7 +449,11 @@ pub async fn confirm(
             if let Some(g) = goal {
                 state["goal"] = json!(g);
             }
-            let answers = log.run(d.decide(&state, questions)).await?;
+            // Each question is QUESTION filled with a situation: its fixed text is QUESTION.
+            let template = Prompt::of("decide.advice_merge", &[QUESTION]);
+            let answers = log
+                .run(with_prompt(template, d.decide(&state, questions)))
+                .await?;
             out.extend(
                 bs.into_iter()
                     .filter_map(|b| Some((a, b, answers.get(&format!("s{b}"))?.likely()))),
@@ -479,7 +484,10 @@ pub async fn confirm(
         json!({"pairs": pairs.len()}),
     );
     let reply = log
-        .run(cx.complete_if(&prompt, 4_000, |r| likely_list(r).is_some()))
+        .run(with_prompt(
+            Prompt::of("advice_merge.confirm", &[CONFIRM_PROMPT]),
+            cx.complete_if(&prompt, 4_000, |r| likely_list(r).is_some()),
+        ))
         .await?;
     Ok(likely_list(&reply)
         .unwrap_or_default()

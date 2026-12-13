@@ -161,12 +161,15 @@ pub async fn starts_new_task(
         "last_answer": crate::hook::redact(&head(last_answer, ANSWER_CHARS)),
         "message": crate::hook::redact(&head(message, MESSAGE_CHARS)),
     });
-    let asked = d.decide(
-        &state,
-        vec![(
-            "new_task".into(),
-            crate::decide::Question::Likely(ASK.into()),
-        )],
+    let asked = memstore_core::genai_trace::with_prompt(
+        memstore_core::genai_trace::Prompt::of("decide.task_turns", &[]),
+        d.decide(
+            &state,
+            vec![(
+                "new_task".into(),
+                crate::decide::Question::Likely(ASK.into()),
+            )],
+        ),
     );
     let answers = tokio::time::timeout(CHECK_WAIT, asked)
         .await

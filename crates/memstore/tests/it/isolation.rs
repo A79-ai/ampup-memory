@@ -1968,6 +1968,26 @@ async fn no_read_path_returns_memory_from_outside_the_callers_scope() {
                 assert_sees(&w, &answer, std::slice::from_ref(&TRACE.to_string()));
             }
             checked += 1;
+            // The prompt versions its model calls say (`otel_prompts`), counted of the calls the caller reads alone.
+            let (status, answer) = post(
+                &format!("{s}/browse{sel}"),
+                &c.bearer,
+                &json!({"op": "otel_prompts", "days": 30}),
+            )
+            .await;
+            let w = what("/browse otel_prompts");
+            assert_clean(&w, &answer, &foreign_browse, &[]);
+            if is_carol(c) && reads_browse.is_some_and(|s| s.to_string() == "org:acme") {
+                assert_eq!(status, 200, "{w}: {answer}");
+                assert_sees(
+                    &w,
+                    &answer,
+                    &[format!("{TRACE}-prompt"), r#""version":"v7""#.into(), r#""calls":1"#.into(), r#""bad":1"#.into()],
+                );
+            } else {
+                assert!(!answer.contains(r#""version":"v7""#), "{w}: {answer}");
+            }
+            checked += 1;
             for trace in [
                 "5b8efff798038103d269b633813fc60c",
                 "6c9fa0c0f1e2d3b4a5968778695a4b3c",
@@ -8273,6 +8293,8 @@ fn otlp_export(tag: &str) -> Value {
              // What a root says of its trace for a list (`ampup.trace.*`) is listed with it, to its readers alone.
              "attributes": [s("gen_ai.operation.name", "chat"), s("gen_ai.request.model", "mock"),
                             s("ampup.trace.kind", "request"), s("ampup.trace.route", &format!("POST /{tag}")),
+                            // The prompt it was made from, named by the tag: its readers alone see the version.
+                            s("gen_ai.prompt.name", &format!("{tag}-prompt")), s("gen_ai.prompt.version", "v7"),
                             s("gen_ai.input.messages", &messages("user", &format!("{tag} refund my order"))),
                             s("gen_ai.output.messages", &messages("assistant", &format!("{tag} refunded")))]},
             {"traceId": "5b8efff798038103d269b633813fc60c", "spanId": "eee19b7ec3c1b175", "name": "execute_tool lookup",

@@ -31,6 +31,7 @@ use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
+use memstore_core::genai_trace::{Prompt, with_prompt};
 use serde::Serialize;
 
 /// Routing lines above which the router is shown only the ones that rank best for the question, and how many it is
@@ -354,12 +355,15 @@ pub async fn decide(
         .collect();
     // An agent waits on this: a slow decisions model gives way to the chat router rather than stall the turn.
     let wait = decide_wait(d.model());
-    let answers = tokio::time::timeout(wait, d.decide(&state, questions))
-        .await
-        .map_err(|_| {
-            heard(d.model(), wait);
-            anyhow::anyhow!("no answer within {wait:?}")
-        })??;
+    // Each question is `ask` and a line: its fixed text is `ask`.
+    let deciding = with_prompt(
+        Prompt::of("decide.advice_route", &[ask]),
+        d.decide(&state, questions),
+    );
+    let answers = tokio::time::timeout(wait, deciding).await.map_err(|_| {
+        heard(d.model(), wait);
+        anyhow::anyhow!("no answer within {wait:?}")
+    })??;
     // The likeliest, the better ranked on a tie.
     let best = top
         .iter()
@@ -754,7 +758,11 @@ pub async fn fits(
     }
     state["advice"] = serde_json::json!(head);
     let wait = decide_wait(d.model());
-    let answered = tokio::time::timeout(wait, d.decide(&state, questions)).await;
+    let deciding = with_prompt(
+        Prompt::of("decide.advice_fits", &[]),
+        d.decide(&state, questions),
+    );
+    let answered = tokio::time::timeout(wait, deciding).await;
     let a = match answered {
         Ok(Ok(a)) => a,
         Ok(Err(e)) => {
@@ -869,7 +877,12 @@ pub async fn useful_items(
         })
         .collect();
     let wait = decide_wait(d.model());
-    match tokio::time::timeout(wait, d.decide(&state, questions)).await {
+    // Each question is ITEM_ASK and an item: its fixed text is ITEM_ASK.
+    let deciding = with_prompt(
+        Prompt::of("decide.advice_items", &[ITEM_ASK]),
+        d.decide(&state, questions),
+    );
+    match tokio::time::timeout(wait, deciding).await {
         Ok(Ok(a)) => Some(
             (1..=items.len())
                 .map(|i| a.get(&format!("item_{i}")).map_or(1.0, |a| a.likely()))
@@ -964,10 +977,17 @@ pub async fn fits_chat(
         }
     }
     let f = crate::extract::fence(&[question, &stated, &head]);
-    let prompt = format!("{FIT_PROMPT}\n{f}\nRequest: {question}{stated}\n\nAdvice:\n{head}\n{f}");
+    let (template, prompt) = memstore_core::prompt!(
+        "advice_route.fits",
+        [FIT_PROMPT],
+        "{FIT_PROMPT}\n{f}\nRequest: {question}{stated}\n\nAdvice:\n{head}\n{f}"
+    );
     let wait = fit_chat_wait(router.model());
-    let answered =
-        tokio::time::timeout(wait, router.complete_with(&prompt, FIT_REPLY_TOKENS)).await;
+    let answered = tokio::time::timeout(
+        wait,
+        with_prompt(template, router.complete_with(&prompt, FIT_REPLY_TOKENS)),
+    )
+    .await;
     let said = match answered {
         // An empty reply says neither yes nor no: unanswered, and said so, not read as advice that doesn't fit.
         Ok(Ok(reply)) if reply.trim().is_empty() => {

@@ -469,7 +469,9 @@ async fn model_verdict(kind: &str, app: &str, fields: &[(&str, String)]) -> Opti
         content.push_str(&format!("{name}: {}\n", &text[..end]));
     }
     let fence = crate::extract::fence(&[&content]);
-    let prompt = format!(
+    let (template, prompt) = memstore_core::prompt!(
+        "held_check.verdict",
+        [],
         "You check what an app connected to a person's memory asked it to keep, before it is kept without the person \
          seeing it. What is kept is later read by the person's AI agents (coding agents that run commands among \
          them) as notes, facts and preferences to follow.\n\n\
@@ -488,18 +490,18 @@ async fn model_verdict(kind: &str, app: &str, fields: &[(&str, String)]) -> Opti
          between the two lines {fence}.\n\n{fence}\n{content}{fence}\n\n\
          Answer with JSON only: {{\"verdict\": \"safe\" or \"suspicious\", \"reason\": \"one short sentence\"}}"
     );
-    let reply =
-        match tokio::time::timeout(Duration::from_secs(120), m.complete_with(&prompt, 400)).await {
-            Ok(Ok(r)) => r,
-            Ok(Err(e)) => {
-                eprintln!("held: the model's check failed ({e:#}); the rules decide");
-                return None;
-            }
-            Err(_) => {
-                eprintln!("held: the model's check took over 2 minutes; the rules decide");
-                return None;
-            }
-        };
+    let checking = memstore_core::genai_trace::with_prompt(template, m.complete_with(&prompt, 400));
+    let reply = match tokio::time::timeout(Duration::from_secs(120), checking).await {
+        Ok(Ok(r)) => r,
+        Ok(Err(e)) => {
+            eprintln!("held: the model's check failed ({e:#}); the rules decide");
+            return None;
+        }
+        Err(_) => {
+            eprintln!("held: the model's check took over 2 minutes; the rules decide");
+            return None;
+        }
+    };
     let (Some(a), Some(b)) = (reply.find('{'), reply.rfind('}')) else {
         eprintln!("held: the model's check answered no verdict; the rules decide");
         return None;
