@@ -2129,7 +2129,25 @@ pub(crate) async fn build_index(
             "memstore: rebuilding index {name} of {uri} as {}",
             vec_kind()
         );
-    } else if !mine.is_empty() {
+    }
+    // Many rows to a scalar index at once (an update that wrote a part's every row again, a new part of a big
+    // scope) is indexed in steps. Lance sorts the rows an update indexes in one pass whose merge can't spill:
+    // a deployment's passage occurrences, all 1.66M written again, needed more than its 450 MB pool, and failing
+    // every round, the update never finished.
+    let uncovered: Vec<(u32, usize)> = ds
+        .fragments()
+        .iter()
+        .filter(|f| !covered(f.id))
+        .map(|f| (f.id as u32, f.num_rows().unwrap_or(0)))
+        .collect();
+    let step = index_knob("STEP_ROWS", 250_000);
+    if !stale
+        && !matches!(index_type, IndexType::Vector | IndexType::Inverted)
+        && uncovered.iter().map(|f| f.1).sum::<usize>() > step
+    {
+        return build_in_steps(ds, cols, index_type, name, params, &uncovered, step).await;
+    }
+    if !stale && !mine.is_empty() {
         // Index only the new rows, into a delta beside the existing index. A rebuild trains on every row:
         // for a production deployment's passages (1.2 GiB of vectors) that OOM-killed the 8 GiB server each update.
         // Deltas accumulate, one per update, until `tidy` merges them.
@@ -2159,6 +2177,61 @@ pub(crate) async fn build_index(
     })
     .await
     .map(|d| *ds = d)
+}
+
+/// Index `uncovered` (fragment, rows) in segments of about `step` rows each, one commit a segment, so no sort
+/// takes more than `step` rows and a failure keeps the segments before it. A segment of the index that covers no
+/// fragment left (its rows all written again) goes with the first commit; [`tidy`] merges the segments later.
+async fn build_in_steps(
+    ds: &mut Dataset,
+    cols: &[&str],
+    index_type: IndexType,
+    name: &str,
+    params: &dyn lance_index::IndexParams,
+    uncovered: &[(u32, usize)],
+    step: usize,
+) -> Result<()> {
+    let mut groups: Vec<Vec<u32>> = vec![];
+    let mut rows = 0;
+    for &(id, n) in uncovered {
+        if groups.is_empty() || (rows + n > step && rows > 0) {
+            groups.push(vec![]);
+            rows = 0;
+        }
+        groups.last_mut().unwrap().push(id);
+        rows += n;
+    }
+    let uri = ds.uri().to_string();
+    let total: usize = uncovered.iter().map(|f| f.1).sum();
+    let t0 = std::time::Instant::now();
+    for (i, group) in groups.iter().enumerate() {
+        let what = format!("index {name} of {uri} (step {} of {})", i + 1, groups.len());
+        let d = retrying(&what, || {
+            let (ds, group) = (ds.clone(), group.clone());
+            async move {
+                let mut ds = at_newest(ds).await?;
+                let segment = ds
+                    .create_index_builder(cols, index_type, params)
+                    .name(name.into())
+                    // Beside the index's segments, not in their place: which go is the commit's to say.
+                    .replace(true)
+                    .fragments(group)
+                    .execute_uncommitted()
+                    .await?;
+                ds.commit_existing_index_segments(name, cols[0], vec![segment])
+                    .await?;
+                Ok(ds)
+            }
+        })
+        .await?;
+        *ds = d;
+    }
+    eprintln!(
+        "memstore: index {name} of {uri}: {total} rows indexed in {} steps of at most {step} rows, in {} ms",
+        groups.len(),
+        t0.elapsed().as_millis()
+    );
+    Ok(())
 }
 
 /// How much [`tidy`] may rewrite: an update's, only what the updates since the last night added; the nightly
