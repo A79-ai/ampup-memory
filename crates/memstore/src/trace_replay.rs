@@ -516,14 +516,22 @@ fn default_model<'a>(offered: &'a [Offered], call: &Call) -> Option<&'a Offered>
         .or(offered.first())
 }
 
-/// An error from the model's API as a caller may read it: the API's status and its short message where it answered
-/// with an error ([`ApiFailed`](crate::extract::ApiFailed)), else a fixed line. Never the error's chain, which may
-/// name the provider's URL, host or path; the server's log has that.
+/// An error from the model's API as a caller may read it: a fixed line, with the API's status where it answered with
+/// an error ([`ApiFailed`](crate::extract::ApiFailed)). Never a word of the error's chain or the API's answer, which
+/// may name the provider's URL, host, address or a key; the server's log has those.
 fn said(e: &anyhow::Error) -> String {
-    match e.downcast_ref::<crate::extract::ApiFailed>() {
-        Some(a) => a.to_string(),
-        None => "the model's API couldn't be reached or gave no reply it could read".into(),
+    if let Some(a) = e.downcast_ref::<crate::extract::ApiFailed>() {
+        return a.to_string();
     }
+    if e.downcast_ref::<reqwest::Error>()
+        .is_some_and(reqwest::Error::is_timeout)
+    {
+        return "the model didn't answer in time".into();
+    }
+    if e.downcast_ref::<crate::extract::Refused>().is_some() {
+        return "the model gave no reply the engine could read".into();
+    }
+    "couldn't reach the model".into()
 }
 
 /// An error as the server's log says it: the API's own record of it without its URL's query, else the whole chain.
