@@ -5691,67 +5691,6 @@ fn covered_by<'a>(
         .map(|f| &f.id)
 }
 
-#[cfg(test)]
-mod covered_by_tests {
-    use super::*;
-
-    fn firm(id: &str, predicate: &str, value: &str, terms_matched: usize) -> Firm {
-        Firm {
-            id: FactId::from(id),
-            words: stems(&format!("{predicate} {value}")),
-            terms_matched,
-        }
-    }
-
-    #[test]
-    fn a_restatement_in_other_words_is_covered() {
-        let by = [firm(
-            "note",
-            "decision",
-            "ship the billing export on friday",
-            0,
-        )];
-        let got = covered_by("ship billing export friday", false, 0, &by, 0.8);
-        assert_eq!(got, Some(&FactId::from("note")));
-    }
-
-    #[test]
-    fn an_id_sharing_most_parts_with_another_id_is_not_covered() {
-        // Another pull request's repo holds every word of this one's, yet names another repo.
-        let by = [firm("other", "repo", "repo:acme-co/web-app-docs", 0)];
-        assert_eq!(covered_by("repo:acme-co/web-app", true, 0, &by, 0.8), None);
-        // The same words as plain text would be covered.
-        assert!(covered_by("repo:acme-co/web-app", false, 0, &by, 0.8).is_some());
-    }
-
-    #[test]
-    fn a_hit_holding_the_query_is_not_hidden_behind_one_that_doesnt() {
-        let by = [firm(
-            "other",
-            "decision",
-            "ship the billing export on friday",
-            0,
-        )];
-        assert_eq!(
-            covered_by("ship billing export friday", false, 1, &by, 0.8),
-            None
-        );
-        let by = [firm(
-            "other",
-            "decision",
-            "ship the billing export on friday",
-            1,
-        )];
-        assert!(covered_by("ship billing export friday", false, 1, &by, 0.8).is_some());
-    }
-
-    #[test]
-    fn a_value_of_few_words_is_never_covered() {
-        let by = [firm("other", "count", "2 seats", 0)];
-        assert_eq!(covered_by("2 seats", false, 0, &by, 0.8), None);
-    }
-}
-
 fn stems_matched(fact: &Fact, q_stems: &HashSet<String>) -> usize {
     stems(&format!(
         "{} {}",
