@@ -32,8 +32,13 @@ export interface Feedback {
 const NONE: FeedbackRecord[] = [];
 
 /** The feedback on one trace and its spans (`{trace_id}`) or on one session (`{conversation_id, service?}`). A
- * server from before feedback answers nothing: no records, and nothing to give them by. */
-export function useFeedback(sel: Selection, scope: FeedbackTarget | null): Feedback {
+ * server from before feedback answers nothing: no records, and nothing to give them by. `onGiven`: told after each
+ * say given or taken back, with what was said. */
+export function useFeedback(
+  sel: Selection,
+  scope: FeedbackTarget | null,
+  onGiven?: (target: FeedbackTarget, say: { value: string; note?: string } | "withdraw") => void,
+): Feedback {
   const key = JSON.stringify([sel.org, sel.team, sel.branch, scope]);
   const [got, setGot] = useState<{ key: string; a?: FeedbackAnswer; ok: boolean } | null>(null);
   const read = useCallback(() => {
@@ -53,6 +58,7 @@ export function useFeedback(sel: Selection, scope: FeedbackTarget | null): Feedb
     give: async (target, say) => {
       await call(sel, "trace_feedback", feedbackBody(target, say));
       await read();
+      onGiven?.(target, say);
     },
   };
 }

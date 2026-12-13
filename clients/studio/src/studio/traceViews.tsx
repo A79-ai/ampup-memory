@@ -13,6 +13,7 @@ import { CopyId, PageLink, PanelBar, stamp, type Embedded } from "./Trace";
 import { otelCompareId } from "./traceCompare";
 import { bySpan, recordsOn } from "./traceFeedback";
 import { FeedbackBar, SaidPill, VerdictButtons, VerdictForm, type Feedback } from "./traceFeedbackUi";
+import { AddToLists } from "./traceListsUi";
 import { TraceGraph } from "./AgentGraph";
 import { graphOf } from "./traceGraph";
 import { KIND_ORDER, SPECS, factsOf, factsOfListed, specOf, type KindSpec } from "./traceKinds";
@@ -190,6 +191,7 @@ function Header({
           <CompareWith p={p} />
         </div>
         <FeedbackBar fb={p.fb} target={{ trace_id: m.traceId }} what="trace" />
+        <AddToLists target={{ trace_id: m.traceId }} what="trace" />
         {a.truncated && (
           <p className="tr-muted tr-small">
             This trace is longer than one answer holds: its later spans are left out here and in the download.

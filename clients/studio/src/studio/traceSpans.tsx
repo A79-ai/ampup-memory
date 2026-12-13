@@ -21,6 +21,7 @@ import {
 } from "./traceModel";
 import { bySpan } from "./traceFeedback";
 import { FeedbackBar, type Feedback } from "./traceFeedbackUi";
+import { AddToLists } from "./traceListsUi";
 import { count, money } from "./traceStats";
 import { inNode } from "./traceGraph";
 import { searchTrace, shareOf, subAgent, useOf, type Use } from "./traceTools";
@@ -1111,6 +1112,7 @@ export function SpanDrawer({ m, n, st, order, fb }: { m: TraceModel; n: Node; st
           </div>
         )}
         {fb && s && <FeedbackBar key={n.id} fb={fb} target={{ trace_id: m.traceId, span_id: s.id }} what="span" />}
+        {s && <AddToLists key={`l:${n.id}`} target={{ trace_id: m.traceId, span_id: s.id }} what="span" />}
       </div>
       <div className="tv-tabs" role="tablist">
         {tabs.map(([id, label]) => (

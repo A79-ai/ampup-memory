@@ -62,6 +62,12 @@ export function retryable(e: unknown): boolean {
  * - `trace_feedback`  `{trace_id, span_id?, value, note?}`, `{conversation_id, service?, value, note?}`, or either
  *             with `withdraw: true` in place of a value: the reader's feedback on a span, a trace or a session of
  *             OpenTelemetry traces (memstore's `/traces/feedback`). What was given is read through `browse`.
+ * - `trace_sets`  `{op: "create", name}`, `{op: "add", set, trace_id, span_id?, expected? | expected_label?, note?}`,
+ *             `{op: "remove", set, trace_id, span_id?}`: test sets made from traces (memstore's `/traces/sets`).
+ *             Read through `browse` (`otel_sets`, `otel_set`, `otel_set_export`).
+ * - `trace_queues`  `{op: "create", name, rule?}`, `{op: "add", queue, trace_id, span_id?, note?}`, `{op: "next",
+ *             queue, days?, skip?}`, `{op: "done", queue, trace_id, span_id?}`: review queues over traces
+ *             (memstore's `/traces/queues`). Read through `browse` (`otel_queues`, `otel_queue`).
  *
  * The selection's team and branch go along (`?team=`, `?branch=`); its org is the transport's to place (a
  * console names it in its own path; the local server serves one memory and names none).
@@ -78,7 +84,9 @@ export type Area =
   | "learn"
   | "skills"
   | "about"
-  | "trace_feedback";
+  | "trace_feedback"
+  | "trace_sets"
+  | "trace_queues";
 
 /**
  * Whether a transport reaches what a group of sections needs: `true`, `false` (the sections are hidden), or
@@ -138,6 +146,12 @@ export interface Capabilities {
    * `browse`), with nothing to give it by.
    */
   traceFeedback?: boolean;
+  /**
+   * Making test sets and review queues from traces, and working a queue (`trace_sets`, `trace_queues`): Traces'
+   * Review and Test sets tabs, and "Add to test set" / "Add to review queue" on a trace. Without it, the sets and
+   * queues already made are still shown (read through `browse`), with nothing to change them by.
+   */
+  traceLists?: boolean;
   /**
    * Changing the memory: adding to it, deciding a review, resolving a conflict, handing an entity on, running a tool
    * that writes. Left out, it is probed: `/me` says whether the org holds the caller as a viewer, who only reads.
