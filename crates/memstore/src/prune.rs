@@ -337,6 +337,7 @@ pub async fn cited(
         (FEEDBACK, "episodes"),
         (crate::scripts::SCRIPTS, "episodes"),
         (crate::otel_calls::OTEL_CALLS, "episodes"),
+        (crate::otel_feedback::OTEL_FEEDBACK, "episodes"),
     ] {
         for b in store.side_rows(&ns, table).await?.iter() {
             if b.column_by_name(col).is_none() {
@@ -934,6 +935,7 @@ async fn apply_held(store: &Store, scope: &Scope, plan: &Plan) -> Result<Applied
         crate::scripts::SCRIPTS,
         crate::otel_calls::OTEL_CALLS,
         crate::otel_spans::OTEL_SPANS,
+        crate::otel_feedback::OTEL_FEEDBACK,
     ] {
         store.invalidate(&ns, t);
     }

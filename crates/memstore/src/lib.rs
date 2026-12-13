@@ -131,6 +131,7 @@ pub mod sources;
 pub mod support_bundle;
 pub mod task_turns;
 pub mod telemetry;
+pub mod trace_feedback;
 pub mod train_data;
 pub mod transcribe;
 pub mod transcripts;

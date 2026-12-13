@@ -868,6 +868,22 @@ async fn old_messages_age_out_for_everyone_and_a_purge_removes_them() {
         .await
         .unwrap();
     assert!(!in_files("xqspanold").is_empty() && !in_files("xqspanyoung").is_empty());
+    // Feedback on a trace (`memstore::otel_feedback`) goes with the episode its trace is read through.
+    let said = |note: &str, episode: &String| memstore::otel_feedback::FeedbackRow {
+        feedback_id: note.to_string(),
+        kind: "trace".into(),
+        trace_id: "ab".repeat(16),
+        episode: episode.to_string(),
+        author: "bob@acme.com".into(),
+        value: "bad".into(),
+        note: Some(format!("{note} was wrong")),
+        ..Default::default()
+    };
+    store
+        .write_otel_feedback(&acme, &[said("xqfbold", &old), said("xqfbyoung", &young)])
+        .await
+        .unwrap();
+    assert!(!in_files("xqfbold").is_empty() && !in_files("xqfbyoung").is_empty());
     // Until a purge the aged-out messages are still stored; the purge removes them from every file, the record of
     // the conflict the old one's fact was in with them, and nothing else.
     assert!(!in_files("xqoldslack").is_empty() && !in_files("xqlensold").is_empty());
@@ -892,6 +908,7 @@ async fn old_messages_age_out_for_everyone_and_a_purge_removes_them() {
         "xqscriptold",
         "xqcallold",
         "xqspanold",
+        "xqfbold",
         &old_fact,
     ] {
         assert_eq!(in_files(t), Vec::<PathBuf>::new(), "{t}");
@@ -920,6 +937,7 @@ async fn old_messages_age_out_for_everyone_and_a_purge_removes_them() {
         "xqscriptyoung",
         "xqcallyoung",
         "xqspanyoung",
+        "xqfbyoung",
     ] {
         assert!(!in_files(t).is_empty(), "{t} went with the purge");
     }

@@ -2404,6 +2404,32 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
     for t in ["xqspancarols", "xqspanbobkeeps"] {
         assert!(!in_files(t).is_empty(), "{t} never stored");
     }
+    // Feedback on a trace (`memstore::otel_feedback`) goes with the episode its trace is read through, whoever
+    // gave it, and with the person who gave it, whatever it is on: Bob's on Carol's trace, and Carol's on Bob's.
+    let said = |note: &str, author: &str, episode: &String| memstore::otel_feedback::FeedbackRow {
+        feedback_id: note.to_string(),
+        kind: "trace".into(),
+        trace_id: "cd".repeat(16),
+        episode: episode.to_string(),
+        author: author.to_string(),
+        value: "bad".into(),
+        note: Some(format!("{note} was wrong")),
+        ..Default::default()
+    };
+    store
+        .write_otel_feedback(
+            &acme,
+            &[
+                said("xqfbcarolstrace", "bob@acme.com", &carol_org),
+                said("xqfbcarolgave", "Carol@acme.com", &bob_org),
+                said("xqfbbobkeeps", "bob@acme.com", &bob_org),
+            ],
+        )
+        .await
+        .unwrap();
+    for t in ["xqfbcarolstrace", "xqfbcarolgave", "xqfbbobkeeps"] {
+        assert!(!in_files(t).is_empty(), "{t} never stored");
+    }
     // Traces' list of them as alice reads it, kept for her: Carol's among them.
     let otel = json!({"op": "otel_traces", "days": 30});
     let (status, text) = post(&format!("{s}/browse?org=acme"), &alice, &otel).await;
@@ -2674,6 +2700,8 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
         "xqscriptcarols",
         "xqcallcarols",
         "xqspancarols",
+        "xqfbcarolstrace",
+        "xqfbcarolgave",
     ]) {
         assert!(
             in_files(t).is_empty(),
@@ -2699,6 +2727,7 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
         "xqscriptbobkeeps",
         "xqcallbobkeeps",
         "xqspanbobkeeps",
+        "xqfbbobkeeps",
     ]) {
         assert!(!in_files(t).is_empty(), "{t} lost by forgetting carol");
     }
