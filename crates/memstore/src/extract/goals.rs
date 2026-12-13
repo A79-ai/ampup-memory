@@ -2160,7 +2160,13 @@ pub(super) async fn run(
                         (results[i].0.episode_id.clone(), kind, facts)
                     })
                     .collect();
-                let kept = super::worth::keeping_round(ex, scope, read).await;
+                let of = judged
+                    .iter()
+                    .map(|&(i, _)| {
+                        train_log::conversation(&results[i].0.source, &results[i].0.episode_id)
+                    })
+                    .collect();
+                let kept = super::worth::keeping_round(ex, scope, read, of).await;
                 for ((i, _), facts) in judged.into_iter().zip(kept) {
                     if let Ok(found) = &mut results[i].2 {
                         found.facts = facts;

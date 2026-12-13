@@ -11,6 +11,7 @@ import { browse } from "../memory/api";
 import { errorText } from "../transport";
 import type { Selection } from "../memory/types";
 import { OTEL, spansOf, type OtelTraceAnswer } from "./otelSteps";
+import type { OpenEntry } from "./traceLinks";
 import { PanelBar, type Embedded } from "./Trace";
 import { traceModel } from "./traceModel";
 import { VIEWS, viewOf } from "./traceViews";
@@ -21,6 +22,7 @@ export function OtelTrace({
   sel,
   id,
   onTraces,
+  onOpen,
   embedded,
 }: {
   sel: Selection;
@@ -28,6 +30,8 @@ export function OtelTrace({
   id: string;
   /** Opens the list of traces (the breadcrumb's first link; `#/sessions` without it). */
   onTraces?: () => void;
+  /** Opens its session's page or a trace linked to it, by its entry; a link to its page without it. */
+  onOpen?: OpenEntry;
   embedded?: Embedded;
 }) {
   const traceId = id.slice(OTEL.length);
@@ -43,6 +47,19 @@ export function OtelTrace({
     };
   }, [sel.org, sel.team, id]);
   const a = got?.id === id ? got.a : undefined;
+  // Its links both ways, read apart from its spans: finding what links to it reads more than the trace itself.
+  const [linked, setLinked] = useState<{ id: string; links?: OtelTraceAnswer["links"] } | null>(null);
+  useEffect(() => {
+    let live = true;
+    browse<OtelTraceAnswer>({ op: "otel_trace", trace_id: traceId, linked_from: true, spans: false }, sel).then(
+      (l) => live && setLinked({ id, links: l.links }),
+      () => {},
+    );
+    return () => {
+      live = false;
+    };
+  }, [sel.org, sel.team, id]);
+  const links = (linked?.id === id ? linked.links : undefined) ?? a?.links;
   // The kind the server says, else (a server from before kinds) the one its spans say.
   const m = useMemo(() => traceModel(traceId, spansOf(a?.spans ?? []), a?.kind), [traceId, a]);
   const [asGeneric, setGeneric] = useState(false);
@@ -62,7 +79,7 @@ export function OtelTrace({
   const { View } = asGeneric ? VIEWS.generic : viewOf(m.kind);
   return (
     <article className="studio tr tv" data-trace-kind={m.kind} data-trace-view={asGeneric ? "generic" : viewOf(m.kind).kind}>
-      <View sel={sel} id={id} m={m} a={a} asGeneric={asGeneric} setGeneric={setGeneric} onTraces={onTraces} embedded={embedded} />
+      <View sel={sel} id={id} m={m} a={a} links={links} onOpen={onOpen} asGeneric={asGeneric} setGeneric={setGeneric} onTraces={onTraces} embedded={embedded} />
     </article>
   );
 }

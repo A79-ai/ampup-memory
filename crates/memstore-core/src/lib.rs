@@ -8523,6 +8523,13 @@ impl Store {
         leave_if_gone: bool,
     ) -> Result<String> {
         let episodes: &[Episode] = &shared;
+        // The work that wrote a record made it: a job later run for the record (its extraction) links its trace
+        // to this work's ([`genai_trace::makes`]). A handful at most: a load's thousands are no one unit's.
+        if genai_trace::enabled() {
+            for e in episodes.iter().take(8) {
+                genai_trace::makes(&format!("episode:{}", e.episode_id));
+            }
+        }
         let _writes = RequestWrites::to(scope);
         self.check_fence()?;
         validate_write(episodes, facts)?;

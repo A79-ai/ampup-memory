@@ -178,6 +178,15 @@ as if it didn't exist.
   `bad` or another label (`relabelled`). Feedback is read by whoever reads every part of the trace (or session)
   its author read when giving it, and is erased when any of those parts is erased or expires. `conversation_id` is
   the session's id as the trace reads show it.
+- `/browse {"op": "otel_traces", "days": 7}` lists the traces the caller may read, each with its `session` (the id
+  a span of it names as `gen_ai.conversation.id` or `session.id`; null where none does) and the traces it `links`
+  to. With `"session": "<id>"` it lists that session's traces alone, oldest first, and `linked`: the traces outside
+  the session that link to one of them or that one of them links to, and on from those. `{"op": "otel_trace",
+  "trace_id": ...}` reads one trace's spans, its `session`, and `links.to`, the traces its spans link to (OTLP span
+  links; a link's `ampup.link.kind` attribute says what it is, `caused_by` on a background job's root span); with
+  `"linked_from": true` also `links.from`, the traces that link to it, and with `"spans": false` no span. A session
+  lists, and a trace is linked with, only traces the caller may read: a link to any other is left out, of the
+  linking span as it is read back too.
 - `/retract` hides an episode, and every fact citing it, for every reader on every branch at every time. The bytes
   stay until a purge (`ampup-memory org purge`). A retracted record written again stays retracted. An ingest key
   retracts one source, one episode, or a prefix that names a source family and something in it

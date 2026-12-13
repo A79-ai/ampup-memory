@@ -256,10 +256,16 @@ impl Ctx {
     pub async fn run<F: Future>(&self, f: F) -> F::Output {
         // Its calls' spans too ([`memstore_core::genai_trace`]): traced as its role's, in the conversation its refs
         // name, where they name one.
-        let conversation = ["session_id", "episode_id", "answer_id", "job_id"]
-            .iter()
-            .find_map(|k| self.0.refs[*k].as_str())
-            .map(str::to_string);
+        // Work on an episode is in the conversation of the session the episode records, else the episode's own.
+        let episode = self.0.refs["episode_id"]
+            .as_str()
+            .map(|id| conversation(self.0.refs["source"].as_str().unwrap_or_default(), id));
+        let conversation = episode.or_else(|| {
+            ["session_id", "answer_id", "job_id"]
+                .iter()
+                .find_map(|k| self.0.refs[*k].as_str())
+                .map(str::to_string)
+        });
         memstore_core::genai_trace::within(
             self.0.role,
             conversation.as_deref(),
@@ -286,6 +292,18 @@ impl Ctx {
 
 /// Says the work in progress also reads these episodes (a prompt that shows facts other episodes gave): they are
 /// marked like the one it was made for, so forgetting any of them takes the call. A call outside any [`Ctx`] ignores it.
+/// The conversation work on an episode is traced in ([`memstore_core::genai_trace`]): the session's id where the
+/// episode is a session's record or its conversation so far (`<signed>memstore:session:<id>`), else the episode's
+/// own id, the record read.
+pub fn conversation(source: &str, episode_id: &str) -> String {
+    crate::session_record_source(source)
+        .and_then(|(_, own)| own.strip_prefix(crate::SESSION_SOURCE))
+        .map(|id| id.strip_suffix(":conversation").unwrap_or(id))
+        .filter(|id| !id.is_empty())
+        .unwrap_or(episode_id)
+        .to_string()
+}
+
 pub fn also_read(episodes: impl IntoIterator<Item = String>) {
     let _ = CTX.try_with(|c| c.0.also.lock().unwrap().extend(episodes));
 }

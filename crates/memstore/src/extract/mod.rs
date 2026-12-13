@@ -2021,10 +2021,10 @@ impl Extractor {
     /// of what happened go under, so a text that carries one on files under it, and the facts already recorded,
     /// so a text that says them again (instructions repeated with every task, say) adds nothing.
     pub async fn facts_known(&self, ep: &Episode, known: &Known) -> Result<Vec<Fact>> {
-        // Its calls traced as extraction's, in the episode's conversation ([`memstore_core::genai_trace`]).
+        // Its calls traced as extraction's, in the episode's conversation ([`train_log::conversation`]).
         memstore_core::genai_trace::within(
             "extract",
-            Some(&ep.episode_id),
+            Some(&train_log::conversation(&ep.source, &ep.episode_id)),
             self.facts_known_traced(ep, known),
         )
         .await
@@ -3869,6 +3869,10 @@ async fn run_with(
                             trace::kind(trace::KIND_EXTRACTION);
                         }
                         trace::note("ampup.trace.source", ep.source.as_str());
+                        // Caused by the work that wrote the record, where that left a trace; and what a fact
+                        // check of what it found is caused by.
+                        trace::caused_by(&format!("episode:{}", ep.episode_id));
+                        trace::makes(&format!("extract:{}", ep.episode_id));
                         let r = ex.found(schema, offer, listing, &ep, &known).await;
                         if let Ok(found) = &r {
                             trace::note("ampup.trace.facts", found.0.len());
@@ -3903,7 +3907,11 @@ async fn run_with(
                     (found[i].0.episode_id.clone(), kind, facts)
                 })
                 .collect();
-            let kept = worth::keeping_round(ex, scope, read).await;
+            let of = records
+                .iter()
+                .map(|&(i, _)| train_log::conversation(&found[i].0.source, &found[i].0.episode_id))
+                .collect();
+            let kept = worth::keeping_round(ex, scope, read, of).await;
             for ((i, _), facts) in records.into_iter().zip(kept) {
                 if let Ok(r) = &mut found[i].1 {
                     if facts.is_empty() {

@@ -398,6 +398,18 @@ async fn chatted(ex: &Extractor, facts: &[(Kind, String)]) -> Vec<Why> {
     out
 }
 
+/// The conversation every episode of `read` that gave a fact was read in (`of`, one each), where it is the same
+/// for all of them.
+fn one_conversation(read: &[(String, Kind, Vec<Fact>)], of: &[String]) -> Option<String> {
+    let mut said = read
+        .iter()
+        .zip(of)
+        .filter(|((_, _, facts), _)| !facts.is_empty())
+        .map(|(_, c)| c);
+    let first = said.next()?;
+    said.all(|c| c == first).then(|| first.clone())
+}
+
 fn kind_label(kind: Kind) -> &'static str {
     match kind {
         Kind::Session => "session",
@@ -407,10 +419,12 @@ fn kind_label(kind: Kind) -> &'static str {
 
 /// Of each episode's facts (`read`: its episode id, its kind and the facts it gave, read by `ex` in one round of
 /// extraction in `scope`), those worth keeping. All of them where nothing judges, or the judge couldn't be asked.
+/// `of` is the conversation each episode's extraction was traced in ([`super::train_log::conversation`]).
 pub async fn keeping_round(
     ex: &Extractor,
     scope: &Scope,
     read: Vec<(String, Kind, Vec<Fact>)>,
+    of: Vec<String>,
 ) -> Vec<Vec<Fact>> {
     if read.iter().all(|(_, _, f)| f.is_empty()) {
         return read.into_iter().map(|(_, _, f)| f).collect();
@@ -419,13 +433,21 @@ pub async fn keeping_round(
         return read.into_iter().map(|(_, _, f)| f).collect();
     };
     let verdicts: Vec<Vec<Why>> = match &judge {
-        // A trace of its own, of independent judge calls: a statement each ([`memstore_core::genai_trace`]).
+        // A trace of its own, of independent judge calls: a statement each ([`memstore_core::genai_trace`]). In
+        // the conversation of the records it judges, where they are all of one (a session's record, or one
+        // record alone); a round over several names none.
         Judge::Decisions(d) => memstore_core::genai_trace::within_kind(
             "fact_check",
             memstore_core::genai_trace::KIND_JUDGE,
-            None,
+            one_conversation(&read, &of).as_deref(),
             async {
             use futures::StreamExt;
+            // Caused by each extraction whose statements it judges: its root links to their traces.
+            for (episode, _, facts) in &read {
+                if !facts.is_empty() {
+                    memstore_core::genai_trace::caused_by(&format!("extract:{episode}"));
+                }
+            }
             let mut out: Vec<Vec<Why>> = vec![];
             for (episode, kind, facts) in &read {
                 // Owned, so the futures borrow nothing (a server's background future must be Send for every

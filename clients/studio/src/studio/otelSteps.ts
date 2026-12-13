@@ -54,11 +54,23 @@ export interface OtelRow {
   } | null;
 }
 
-/** `/browse {op: "otel_trace", trace_id}`. */
+/** A trace linked to another, as `otel_trace` says it: what the link is (`caused_by` on a background job's root;
+ * empty where the link says none) and the linked trace as a list says it. Only a trace the reader may read. */
+export interface OtelLinked {
+  kind: string;
+  span_id: string;
+  trace: OtelListed;
+}
+
+/** `/browse {op: "otel_trace", trace_id, linked_from?}`. */
 export interface OtelTraceAnswer {
   trace_id: string;
   /** The trace's kind, as its list says it; null where no span is the reader's, absent from older servers. */
   kind?: string | null;
+  /** The session it is of, where a span of it names one; absent from older servers. */
+  session?: string | null;
+  /** The traces it links to, and (asked for with `linked_from`) those that link to it; absent from older servers. */
+  links?: { to: OtelLinked[]; from?: OtelLinked[] | null };
   spans: OtelRow[];
   /** Past the most spans or bytes one answer holds: the rest were left out. */
   truncated: boolean;
@@ -77,6 +89,11 @@ export interface OtelListed {
   attrs?: Record<string, unknown>;
   /** Whether its root failed: one with errors whose root ended well recovered. */
   failed?: boolean;
+  /** The session it is of, where a span of it names one (`gen_ai.conversation.id`, `session.id`); null for a trace
+   * that names none, absent from older servers. */
+  session?: string | null;
+  /** The traces it links to, among those listed for this reader; absent from older servers. */
+  links?: { trace_id: string; span_id: string; kind: string }[];
   started_at: string;
   duration_ms: number;
   spans: number;
@@ -99,11 +116,27 @@ export interface OtelTracesAnswer {
   total: number;
 }
 
+/** `/browse {op: "otel_traces", days, session}`: one session's traces, oldest first, and the traces outside it
+ * linked to them either way, and on from those (the background work the session caused). */
+export interface OtelSessionAnswer extends OtelTracesAnswer {
+  session: string;
+  linked: OtelListed[];
+}
+
 /** What the page's links and the list call an OpenTelemetry trace: `otel:<trace id>`, apart from a session's id. */
 export const OTEL = "otel:";
 export const isOtel = (id: string | null | undefined): id is string =>
   !!id && id.startsWith(OTEL);
 export const otelId = (traceId: string) => `${OTEL}${traceId}`;
+
+/** What the page's links call the session an OpenTelemetry trace is of: `otel-session:<its id>`, as its sender
+ * named it. */
+export const OTEL_SESSION = "otel-session:";
+export const isOtelSession = (id: string | null | undefined): id is string =>
+  !!id && id.startsWith(OTEL_SESSION);
+export const otelSessionId = (session: string) => `${OTEL_SESSION}${session}`;
+/** Where a trace's or a session's page is (`#/conversation/<entry>`). */
+export const entryHref = (entry: string) => `#/conversation/${encodeURIComponent(entry)}`;
 
 /** A value as memstore reads an attribute (`pb_any`): a string, number, boolean, list or object. */
 export function anyValue(v: AnyValue | undefined): unknown {

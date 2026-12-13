@@ -5,7 +5,7 @@
 import "./traces.css";
 import { when } from "../memory/format";
 import { WentChip } from "./sessionTable";
-import { otelId, type OtelListed } from "./otelSteps";
+import { otelId, otelSessionId, type OtelListed } from "./otelSteps";
 import { factsOfListed, specOf } from "./traceKinds";
 import { failuresSaid } from "./traceModel";
 
@@ -510,6 +510,82 @@ export function OtelItem({
           >
             {t.cost ? money(t.cost) : <span className="lv-t ap-muted">—</span>}
           </span>
+          <span className="lv-c lv-c-end">{dash}</span>
+        </span>
+      </button>
+    </li>
+  );
+}
+
+/** A session of OpenTelemetry traces as one row of the list grouped by session: its id, how many traces and of
+ * which kinds, and what they add up to. It opens the session's page. */
+export function OtelSessionItem({
+  session,
+  traces,
+  who,
+  on,
+  pick,
+}: {
+  session: string;
+  /** Its traces among those listed, newest first. */
+  traces: OtelListed[];
+  who: boolean;
+  on: boolean;
+  pick: () => void;
+}) {
+  const at = Date.parse(traces[0]!.started_at) * 1000;
+  const dash = <span className="ap-muted">—</span>;
+  const services = [...new Set(traces.map((t) => t.service))];
+  const sum = (of: (t: OtelListed) => number | null | undefined) => {
+    const said = traces.map(of).filter((x): x is number => x != null);
+    return said.length ? said.reduce((a, b) => a + b, 0) : null;
+  };
+  const kinds = new Map<string, number>();
+  for (const t of traces) kinds.set(specOf(t.kind).label, (kinds.get(specOf(t.kind).label) ?? 0) + 1);
+  const summary = [...kinds].map(([label, n]) => `${n} ${label.toLowerCase()}`).join(" · ");
+  const errors = traces.reduce((a, t) => a + t.errors, 0);
+  const failed = failuresSaid(errors, traces.some((t) => t.failed));
+  const [calls, tools, tokens, cost] = [
+    sum((t) => t.calls),
+    sum((t) => t.tools),
+    sum((t) => (t.input_tokens == null ? null : t.input_tokens + (t.output_tokens ?? 0))),
+    sum((t) => t.cost),
+  ];
+  return (
+    <li>
+      <button
+        className={`lv-item trs-otel trs-session${on ? " on" : ""}`}
+        aria-current={on || undefined}
+        data-trace={otelSessionId(session)}
+        data-session-traces={traces.length}
+        onClick={pick}
+      >
+        <span className="lv-item-top">
+          <span className="lv-item-title" title={session}>
+            Session {session}
+            <span className="trs-otel-tag">
+              OTel · {services.join(", ")} · {traces.length.toLocaleString()} trace{traces.length === 1 ? "" : "s"}
+            </span>
+          </span>
+          <span className="lv-item-ago" title={when(at)}>
+            {since(at)}
+          </span>
+        </span>
+        <span className="lv-item-meta">
+          {who && <span className="lv-c ap-muted trc-who">{services[0]}</span>}
+          <span className="lv-c lv-c-t">
+            <span className="lv-chip trs-type" title="Every trace of one session">
+              Session
+            </span>
+          </span>
+          <span className="lv-c trs-summary" title={summary}>
+            {summary}
+            {failed && <span className="trs-failed"> · {failed}</span>}
+          </span>
+          <span className="lv-c lv-c-t lv-c-num trs-mono">{calls == null ? dash : calls.toLocaleString()}</span>
+          <span className="lv-c lv-c-t lv-c-num trs-mono">{tools == null ? dash : tools.toLocaleString()}</span>
+          <span className="lv-c lv-c-t lv-c-num trs-mono">{tokens == null ? dash : count(tokens)}</span>
+          <span className="lv-c lv-c-num trs-mono">{cost ? money(cost) : <span className="lv-t ap-muted">—</span>}</span>
           <span className="lv-c lv-c-end">{dash}</span>
         </span>
       </button>

@@ -40,6 +40,15 @@
 //!   span of it is an OpenInference agent's run, else `generic`. Never from a span's name: two kinds of work may
 //!   share one. Kept beside each span with the root's other `ampup.trace.*` attributes ([`Span::listed_attrs`]),
 //!   so a list of traces says the kind, and what the trace says of itself in a line, without reading span bodies.
+//! - **Each trace's session and links.** Where a span names its conversation (the attributes above), its trace is
+//!   of that session: a list of traces says it, and lists one session's traces in the order they ran
+//!   (`otel_traces` with `session`). Where a span links to another trace (OTLP's span links; a link's
+//!   `ampup.link.kind` says what it is, as `caused_by` on a background job's root:
+//!   [`memstore_core::genai_trace`]), the trace is listed with what it links to, and read (`otel_trace`) with the
+//!   traces it links to and those that link to it. Both are kept beside each span ([`Span::listed_attrs`]), and
+//!   both are held to what the reader may read: a session lists only the traces a span of which is theirs, and a
+//!   link to or from a trace none of whose spans is theirs is left out, of the span as it is read back too, as if
+//!   it had never been sent.
 //! - **Spans of no conversation** (an application's HTTP handlers and database calls, a gateway's spans with no
 //!   words) are listed, by service, in one more `agent_trace` episode per export: each trace a tree of its spans'
 //!   names, kinds, times and errors, so a reader finds a trace by what ran in it. They are read through it.
@@ -583,6 +592,79 @@ const COST: [&str; 3] = [
 /// The most `ampup.*` attributes of a span a list of traces keeps, and the longest text of one, in characters.
 const MAX_LISTED_ATTRS: usize = 24;
 const MAX_LISTED_TEXT: usize = 200;
+/// The most links of a span a list of traces keeps, and the most traces one trace is read with links to.
+const MAX_LISTED_LINKS: usize = 16;
+/// The longest a link's kind is kept, in characters.
+const MAX_LINK_KIND: usize = 40;
+/// What a span's row keeps its session and its links under ([`Span::listed_attrs`]): no `ampup.*` attribute's name.
+const SESSION: &str = "session";
+const LINKS: &str = "links";
+
+/// A link a trace names: the trace and span it links to, and what the link is (its `ampup.link.kind`; empty
+/// where it says none).
+#[derive(Clone, Debug, PartialEq)]
+struct Link {
+    trace: String,
+    span: String,
+    kind: String,
+}
+
+/// What a span's row says for a list ([`Span::listed_attrs`]); nothing for a row that says none.
+fn listed(s: &crate::otel_spans::SpanRow) -> Map<String, Value> {
+    match s.listed_attrs.is_empty() {
+        true => Map::new(),
+        false => serde_json::from_str(&s.listed_attrs).unwrap_or_default(),
+    }
+}
+
+/// The session the trace of `spans` (a reader's) is of, where one says: its root's, else its earliest span's
+/// that names one.
+fn session_of(
+    root: &crate::otel_spans::SpanRow,
+    spans: &[crate::otel_spans::SpanRow],
+) -> Option<String> {
+    let said = |s: &crate::otel_spans::SpanRow| -> Option<String> {
+        if !s.listed_attrs.contains("\"session\"") {
+            return None;
+        }
+        listed(s).get(SESSION)?.as_str().map(str::to_string)
+    };
+    said(root).or_else(|| {
+        spans
+            .iter()
+            .filter_map(|s| said(s).map(|id| (s.started_at, id)))
+            .min_by_key(|(at, _)| *at)
+            .map(|(_, id)| id)
+    })
+}
+
+/// The links the spans of trace `trace` (a reader's) name to other traces, each once.
+fn links_of(trace: &str, spans: &[crate::otel_spans::SpanRow]) -> Vec<Link> {
+    let mut out: Vec<Link> = Vec::new();
+    for s in spans
+        .iter()
+        .filter(|s| s.listed_attrs.contains("\"links\""))
+    {
+        let said = listed(s);
+        for l in said
+            .get(LINKS)
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            let text = |k: &str| l[k].as_str().unwrap_or_default().to_string();
+            let link = Link {
+                trace: text("trace"),
+                span: text("span"),
+                kind: text("kind"),
+            };
+            if link.trace != trace && !out.contains(&link) && out.len() < MAX_LISTED_LINKS {
+                out.push(link);
+            }
+        }
+    }
+    out
+}
 
 /// The kind of the trace whose spans a reader may read are `spans` and whose root among them is `root`
 /// ([`memstore_core::genai_trace::TRACE_KIND`]): the one its root names, else an agent's where a span is an agent's
@@ -593,12 +675,7 @@ fn trace_kind(
     spans: &[crate::otel_spans::SpanRow],
 ) -> (String, Map<String, Value>) {
     use memstore_core::genai_trace::{KIND_AGENT, KIND_GENERIC, TRACE_ATTR, TRACE_KIND};
-    let read = |s: &crate::otel_spans::SpanRow| -> Map<String, Value> {
-        match s.listed_attrs.is_empty() {
-            true => Map::new(),
-            false => serde_json::from_str(&s.listed_attrs).unwrap_or_default(),
-        }
-    };
+    let read = listed;
     let mut said = read(root);
     // A kind is a short lowercase word: anything else is not one.
     let named = said
@@ -636,6 +713,8 @@ struct Span {
     attrs: Map<String, Value>,
     error: Option<String>,
     service: String,
+    /// The spans it links to.
+    links: Vec<Link>,
     whole: Whole,
 }
 
@@ -675,7 +754,9 @@ impl Span {
 
     /// What a list of traces says of this span's trace without reading its body, as a JSON object; empty for a
     /// span that says nothing: its `ampup.*` attributes that are scalars (the kind its trace is, the figures a
-    /// root says of its trace, a judge call's outcome), and `agent` where it is an OpenInference agent's run.
+    /// root says of its trace, a judge call's outcome), `agent` where it is an OpenInference agent's run, the
+    /// session it names ([`CONVERSATION`]; a longer id than a list keeps is left out, never cut) and the spans of
+    /// other traces it links to.
     fn listed_attrs(&self) -> String {
         let mut out = Map::new();
         for (k, v) in &self.attrs {
@@ -690,6 +771,23 @@ impl Span {
         }
         if self.kind() == "AGENT" {
             out.insert("agent".into(), json!(true));
+        }
+        if let Some(id) = CONVERSATION
+            .iter()
+            .find_map(|k| self.attr(k))
+            .filter(|id| id.chars().count() <= MAX_LISTED_TEXT)
+        {
+            out.insert(SESSION.into(), json!(id));
+        }
+        let links: Vec<Value> = self
+            .links
+            .iter()
+            .filter(|l| l.trace != self.trace)
+            .take(MAX_LISTED_LINKS)
+            .map(|l| json!({"trace": l.trace, "span": l.span, "kind": l.kind}))
+            .collect();
+        if !links.is_empty() {
+            out.insert(LINKS.into(), json!(links));
         }
         match out.is_empty() {
             true => String::new(),
@@ -1282,6 +1380,21 @@ fn spans_of(req: &pb::ExportTraceServiceRequest) -> Vec<Span> {
                     attrs: pb_attrs(&s.attributes),
                     error,
                     service: service.clone(),
+                    links: s
+                        .links
+                        .iter()
+                        .map(|l| Link {
+                            trace: crate::otlp::hex(&l.trace_id),
+                            span: crate::otlp::hex(&l.span_id),
+                            kind: text(
+                                pb_attrs(&l.attributes).get(memstore_core::genai_trace::LINK_KIND),
+                            )
+                            .map(|k| k.chars().take(MAX_LINK_KIND).collect())
+                            .unwrap_or_default(),
+                        })
+                        // A trace's id is 16 bytes, a span's 8: anything else links to nothing.
+                        .filter(|l| l.trace.len() == 32 && l.span.len() == 16)
+                        .collect(),
                     whole: Whole {
                         parent: crate::otlp::hex(&s.parent_span_id),
                         kind: s.kind as i64,
@@ -1518,14 +1631,19 @@ static TRACES: std::sync::LazyLock<crate::kept_answers::Kept<Value>> =
             .sized("otel traces", crate::kept_answers::value_bytes)
     });
 
-/// `/browse {op: "otel_traces", days?, service?}`: the traces `who` may read that started in the last `days` (1 to
-/// 30, 1 by default), newest first, each with its service, root span, kind ([`trace_kind`]) and what its root says
-/// of it (`attrs`), start, duration, span count, errors and its model calls' tokens and reported cost. A
-/// span is read where its episode is ([`memstore_core::otel_spans`]); a trace no span of which they may read is
-/// left out as if never sent.
+/// `/browse {op: "otel_traces", days?, service?, session?}`: the traces `who` may read that started in the last
+/// `days` (1 to 30, 1 by default), newest first, each with its service, root span, kind ([`trace_kind`]) and what
+/// its root says of it (`attrs`), the session it is of where it names one ([`session_of`]), the traces it links to
+/// (`links`: only those listed for this reader in the window), start, duration, span count, errors and its model
+/// calls' tokens and reported cost. A span is read where its episode is ([`memstore_core::otel_spans`]); a trace no
+/// span of which they may read is left out as if never sent.
+///
+/// With `session`, only that session's traces, in the order they ran (oldest first), and `linked`: the traces
+/// outside it that link to one of them or that one of them links to, and on from those (the background work a
+/// session caused), likewise only what this reader may read.
 ///
 /// Read at main's state as it was last built ([`crate::Store::lagging_visibility`]: never holding what was taken
-/// away), and, unnarrowed by a service, kept for the reader exactly and the window at that state
+/// away), and, unnarrowed by a service or a session, kept for the reader exactly and the window at that state
 /// ([`crate::kept_answers`]): Studio's Traces asks it on every visit, and working it out scans every span of the
 /// window. A kept answer is never served past a loss (an erased episode takes its spans with it, and counts one);
 /// spans only added since (a new trace, a late span) show once the answer is worked out again, in the background
@@ -1553,11 +1671,24 @@ pub async fn traces(
                 .to_string(),
         ),
     };
+    let session = match &req["session"] {
+        Value::Null => None,
+        v => Some(
+            v.as_str()
+                .filter(|s| !s.is_empty() && s.chars().count() <= MAX_LISTED_TEXT)
+                .ok_or_else(|| bad("session is a session's id"))?
+                .to_string(),
+        ),
+    };
     let mark = crate::kept_answers::Mark::read(store, scope).await?;
     let vis = store.lagging_visibility(scope, crate::MAIN).await?;
     crate::phases::mark("otel traces state");
-    if service.is_some() {
-        return list_traces(store, scope, who, &vis, days, service.as_deref()).await;
+    if service.is_some() || session.is_some() {
+        let narrow = Narrow {
+            service: service.as_deref(),
+            session: session.as_deref(),
+        };
+        return list_traces(store, scope, who, &vis, days, narrow).await;
     }
     let mut at = crate::kept_answers::At::of(mark, &vis).windowed();
     // Pinned to this server's writes of spans: a list kept from before a trace was stored is worked out again at
@@ -1570,7 +1701,7 @@ pub async fn traces(
     let (store2, scope2, who2) = (store.clone(), scope.clone(), who.clone());
     let answer = TRACES
         .get(&scope.namespace(), &key, at, true, || async move {
-            list_traces(&store2, &scope2, &who2, &vis, days, None).await
+            list_traces(&store2, &scope2, &who2, &vis, days, Narrow::default()).await
         })
         .await?;
     Ok((*answer).clone())
@@ -1583,6 +1714,110 @@ fn is_call_name(name: &str) -> bool {
         .any(|p| name.starts_with(p))
 }
 
+/// What a list of traces is narrowed to: one service's spans, one session's traces.
+#[derive(Clone, Copy, Default)]
+struct Narrow<'a> {
+    service: Option<&'a str>,
+    session: Option<&'a str>,
+}
+
+/// Each model call's tokens and reported cost by `trace:span`, as stored for it at ingest ([`Span::call`]); a tool
+/// run's row says only that it is one (`None`).
+type Usage = HashMap<String, Option<(i64, i64, f64)>>;
+
+/// One trace as a list says it, from the `spans` of it a reader may read (at least one), their heads alone.
+fn listed_row(trace: &str, spans: &[crate::otel_spans::SpanRow], usage: &Usage) -> Value {
+    let unique: HashSet<&str> = spans.iter().map(|s| s.span_id.as_str()).collect();
+    let root = spans
+        .iter()
+        .find(|s| !unique.contains(s.parent_span_id.as_str()))
+        .unwrap_or(&spans[0]);
+    let start = spans.iter().map(|s| s.started_at).min().unwrap_or_default();
+    let end = spans
+        .iter()
+        .map(|s| {
+            s.started_at
+                .saturating_mul(1000)
+                .saturating_add(s.duration_ns)
+        })
+        .max()
+        .unwrap_or_default();
+    let named = |is: fn(&str) -> bool| {
+        spans
+            .iter()
+            .filter(|s| is(&s.name))
+            .map(|s| s.span_id.as_str())
+            .collect::<HashSet<_>>()
+            .len()
+    };
+    let (mut calls, mut tools) = (
+        named(is_call_name),
+        named(|n| n.starts_with("execute_tool")),
+    );
+    let (mut input, mut output, mut cost) = (0, 0, 0.0);
+    let (mut call_rows, mut tool_rows) = (0, 0);
+    for row in unique
+        .iter()
+        .filter_map(|id| usage.get(&format!("{trace}:{id}")))
+    {
+        match row {
+            Some((i, o, c)) => {
+                (input, output, cost) = (input + i, output + o, cost + c);
+                call_rows += 1;
+            }
+            None => tool_rows += 1,
+        }
+    }
+    // Counted by the names OpenTelemetry's GenAI conventions give the spans (the heads carry no attributes).
+    // A trace none of whose spans is named so (an OpenInference agent's) is counted by the rows kept of its
+    // model calls and tool runs at ingest, read from their attributes as the trace's own page reads them;
+    // one with neither says no count rather than a wrong 0.
+    if calls + tools == 0 {
+        (calls, tools) = (call_rows, tool_rows);
+    }
+    let known = calls + tools > 0;
+    // From the spans this reader may read alone, as everything here is.
+    let (kind, attrs) = trace_kind(root, spans);
+    let errors = spans
+        .iter()
+        .filter(|s| s.status_code == 2)
+        .map(|s| s.span_id.as_str())
+        .collect::<HashSet<_>>()
+        .len();
+    json!({
+        "trace_id": trace,
+        "service": root.service,
+        "root": root.name.chars().take(MAX_ROOT_NAME).collect::<String>(),
+        "kind": kind,
+        // What its root says of it (`ampup.trace.*`, by the rest of the name): none for most traces.
+        "attrs": attrs,
+        // The session it is of, where a span of it names one.
+        "session": session_of(root, spans),
+        "started_at": when(start.max(0) as u64 * 1000, "%Y-%m-%dT%H:%M:%S%.3fZ"),
+        "duration_ms": end.saturating_sub(start.saturating_mul(1000)).max(0) as f64 / 1e6,
+        "spans": unique.len(),
+        "errors": errors,
+        // Whether the trace itself failed (its root did): one whose root ended well recovered from its errors.
+        "failed": root.status_code == 2,
+        "calls": known.then_some(calls),
+        "tools": known.then_some(tools),
+        // None where no call said its usage (a trace with no words to keep has no call rows).
+        "input_tokens": (input + output > 0).then_some(input),
+        "output_tokens": (input + output > 0).then_some(output),
+        "cost": (cost > 0.0).then(|| (cost * 1e6).round() / 1e6),
+    })
+}
+
+/// A trace's links as a list says them, those to a trace `readable` alone: a link to a trace none of whose spans
+/// is the reader's is left out as if it had never been made.
+fn links_json(links: &[Link], readable: impl Fn(&str) -> bool) -> Vec<Value> {
+    links
+        .iter()
+        .filter(|l| readable(&l.trace))
+        .map(|l| json!({"trace_id": l.trace, "span_id": l.span, "kind": l.kind}))
+        .collect()
+}
+
 /// [`traces`] worked out at state `vis`.
 async fn list_traces(
     store: &crate::Store,
@@ -1590,15 +1825,13 @@ async fn list_traces(
     who: &crate::Principal,
     vis: &crate::Vis,
     days: u64,
-    service: Option<&str>,
+    narrow: Narrow<'_>,
 ) -> Result<Value> {
     let since = crate::now_micros() - days as i64 * 86_400_000_000;
     let heads = store.otel_span_heads(scope, since).await?;
     crate::phases::mark("otel span heads read");
-    // Each model call's tokens and reported cost, as stored for it at ingest ([`Span::call`], counted as the trace's
-    // page counts them), by `trace:span`: the heads carry no attributes.
-    // A tool run's row says only that it is one (`None`).
-    let usage: HashMap<String, Option<(i64, i64, f64)>> = store
+    // The heads carry no attributes: usage is read from the rows kept of each call.
+    let usage: Usage = store
         .otel_calls(scope)
         .await?
         .into_iter()
@@ -1608,84 +1841,100 @@ async fn list_traces(
             (c.call_id, model)
         })
         .collect();
+    // Every span the reader may read, by trace: all that is listed, linked to or counted comes from these.
     let mut by_trace: BTreeMap<String, Vec<crate::otel_spans::SpanRow>> = BTreeMap::new();
     for s in heads {
-        if service.is_none_or(|v| s.service == v) && vis.can_see_episode(&s.episode, who) {
+        if vis.can_see_episode(&s.episode, who) {
             by_trace.entry(s.trace_id.clone()).or_default().push(s);
         }
     }
-    let mut list: Vec<Value> = by_trace
-        .into_iter()
-        .map(|(trace, spans)| {
-            let ids: HashSet<&str> = spans.iter().map(|s| s.span_id.as_str()).collect();
-            let root = spans
-                .iter()
-                .find(|s| !ids.contains(s.parent_span_id.as_str()))
-                .unwrap_or(&spans[0]);
-            let start = spans.iter().map(|s| s.started_at).min().unwrap_or_default();
-            let end = spans
-                .iter()
-                .map(|s| s.started_at.saturating_mul(1000).saturating_add(s.duration_ns))
-                .max()
-                .unwrap_or_default();
-            let unique: HashSet<&str> = spans.iter().map(|s| s.span_id.as_str()).collect();
-            let named = |is: fn(&str) -> bool| {
-                spans.iter().filter(|s| is(&s.name)).map(|s| s.span_id.as_str()).collect::<HashSet<_>>().len()
-            };
-            let (mut calls, mut tools) = (named(is_call_name), named(|n| n.starts_with("execute_tool")));
-            let (mut input, mut output, mut cost) = (0, 0, 0.0);
-            let (mut call_rows, mut tool_rows) = (0, 0);
-            for row in unique.iter().filter_map(|id| usage.get(&format!("{trace}:{id}"))) {
-                match row {
-                    Some((i, o, c)) => {
-                        (input, output, cost) = (input + i, output + o, cost + c);
-                        call_rows += 1;
-                    }
-                    None => tool_rows += 1,
-                }
-            }
-            // Counted by the names OpenTelemetry's GenAI conventions give the spans (the heads carry no attributes).
-            // A trace none of whose spans is named so (an OpenInference agent's) is counted by the rows kept of its
-            // model calls and tool runs at ingest, read from their attributes as the trace's own page reads them;
-            // one with neither says no count rather than a wrong 0.
-            if calls + tools == 0 {
-                (calls, tools) = (call_rows, tool_rows);
-            }
-            let known = calls + tools > 0;
-            // From the spans this reader may read alone, as everything here is.
-            let (kind, attrs) = trace_kind(root, &spans);
-            json!({
-                "trace_id": trace,
-                "service": root.service,
-                "root": root.name.chars().take(MAX_ROOT_NAME).collect::<String>(),
-                "kind": kind,
-                // What its root says of it (`ampup.trace.*`, by the rest of the name): none for most traces.
-                "attrs": attrs,
-                "started_at": when(start.max(0) as u64 * 1000, "%Y-%m-%dT%H:%M:%S%.3fZ"),
-                "duration_ms": end.saturating_sub(start.saturating_mul(1000)).max(0) as f64 / 1e6,
-                "spans": unique.len(),
-                "errors": spans.iter().filter(|s| s.status_code == 2).map(|s| s.span_id.as_str()).collect::<HashSet<_>>().len(),
-                // Whether the trace itself failed (its root did): one whose root ended well recovered from its errors.
-                "failed": root.status_code == 2,
-                "calls": known.then_some(calls),
-                "tools": known.then_some(tools),
-                // None where no call said its usage (a trace with no words to keep has no call rows).
-                "input_tokens": (input + output > 0).then_some(input),
-                "output_tokens": (input + output > 0).then_some(output),
-                "cost": (cost > 0.0).then(|| (cost * 1e6).round() / 1e6),
-            })
-        })
+    let links: HashMap<&str, Vec<Link>> = by_trace
+        .iter()
+        .map(|(trace, spans)| (trace.as_str(), links_of(trace, spans)))
+        .filter(|(_, links)| !links.is_empty())
         .collect();
-    list.sort_by(|a, b| b["started_at"].as_str().cmp(&a["started_at"].as_str()));
+    let row = |trace: &str, spans: &[crate::otel_spans::SpanRow]| -> Value {
+        let mut row = listed_row(trace, spans, &usage);
+        let named = links.get(trace).map(Vec::as_slice).unwrap_or_default();
+        row["links"] = json!(links_json(named, |t| by_trace.contains_key(t)));
+        row
+    };
+    let mut list: Vec<Value> = Vec::new();
+    for (trace, spans) in &by_trace {
+        // Of one service: its spans alone, as the trace is listed for it.
+        let of_service: Vec<crate::otel_spans::SpanRow>;
+        let spans = match narrow.service {
+            Some(v) => {
+                of_service = spans.iter().filter(|s| s.service == v).cloned().collect();
+                &of_service
+            }
+            None => spans,
+        };
+        if spans.is_empty() {
+            continue;
+        }
+        let row = row(trace, spans);
+        if narrow
+            .session
+            .is_none_or(|id| row["session"].as_str() == Some(id))
+        {
+            list.push(row);
+        }
+    }
+    let started = |v: &Value| v["started_at"].as_str().unwrap_or_default().to_string();
+    let Some(session) = narrow.session else {
+        list.sort_by_key(|v| std::cmp::Reverse(started(v)));
+        let total = list.len();
+        list.truncate(MAX_TRACES);
+        return Ok(json!({"days": days, "traces": list, "total": total}));
+    };
+    // One session's, in the order they ran, with the traces linked to them either way, and on from those.
+    list.sort_by_key(started);
     let total = list.len();
     list.truncate(MAX_TRACES);
-    Ok(json!({"days": days, "traces": list, "total": total}))
+    let of_session: HashSet<&str> = list.iter().filter_map(|v| v["trace_id"].as_str()).collect();
+    let mut reached: HashSet<&str> = HashSet::new();
+    let mut frontier: Vec<&str> = of_session.iter().copied().collect();
+    while let Some(at) = frontier.pop() {
+        let to = links
+            .get(at)
+            .into_iter()
+            .flatten()
+            .map(|l| l.trace.as_str());
+        let from = links
+            .iter()
+            .filter(|(_, named)| named.iter().any(|l| l.trace == at))
+            .map(|(t, _)| *t);
+        for next in to.chain(from) {
+            if reached.len() < MAX_TRACES
+                && !of_session.contains(next)
+                && let Some((known, _)) = by_trace.get_key_value(next)
+                && reached.insert(known.as_str())
+            {
+                frontier.push(known.as_str());
+            }
+        }
+    }
+    let mut linked: Vec<Value> = reached.iter().map(|t| row(t, &by_trace[*t])).collect();
+    linked.sort_by_key(started);
+    Ok(json!({"days": days, "session": session, "traces": list, "total": total, "linked": linked}))
 }
 
-/// `/browse {op: "otel_trace", trace_id}`: every span of one trace that `who` may read, whole, as it was sent (OTLP
-/// JSON: `span`, with its `resource` and `scope`), in start order, each with the episode it is read through, and
-/// the trace's kind as its list says it ([`trace_kind`]; none where no span is theirs to read). A span
-/// two senders sent (the same ids under other readers) is listed once per copy the reader may read.
+/// The most days back the traces that link to a trace are looked for: as far as a list of traces goes.
+const LINKED_DAYS: i64 = 30;
+
+/// `/browse {op: "otel_trace", trace_id, linked_from?, spans?}`: every span of one trace that `who` may read, whole, as it
+/// was sent (OTLP JSON: `span`, with its `resource` and `scope`), in start order, each with the episode it is read
+/// through; the trace's kind as its list says it ([`trace_kind`]; none where no span is theirs to read) and its
+/// session ([`session_of`]). A span two senders sent (the same ids under other readers) is listed once per copy
+/// the reader may read.
+///
+/// Its links both ways, each with the linked trace as a list says it and what the link is (`kind`): `links.to`,
+/// the traces its spans link to, and, asked for with `linked_from: true` (it reads the heads of the last
+/// [`LINKED_DAYS`] days' spans), `links.from`, the traces that link to it. Only a trace a span of which the
+/// reader may read is among them, read where its episode is as every span is; a link to any other is left out of
+/// the span's own `links` too, as if it had never been made. With `spans: false` the answer holds no span: what
+/// a page that has the trace asks for its links with.
 pub async fn trace(
     store: &crate::Store,
     scope: &crate::Scope,
@@ -1697,6 +1946,18 @@ pub async fn trace(
         .map(|t| t.trim().to_ascii_lowercase())
         .filter(|t| t.len() == 32 && t.bytes().all(|c| c.is_ascii_hexdigit()))
         .ok_or_else(|| crate::browse::bad("trace_id is a trace's id: 32 hex digits"))?;
+    let linked_from = match &req["linked_from"] {
+        Value::Null => false,
+        v => v
+            .as_bool()
+            .ok_or_else(|| crate::browse::bad("linked_from is true or false"))?,
+    };
+    let with_spans = match &req["spans"] {
+        Value::Null => true,
+        v => v
+            .as_bool()
+            .ok_or_else(|| crate::browse::bad("spans is true or false"))?,
+    };
     let vis = store.visibility(scope, crate::MAIN).await?;
     let mut spans: Vec<Value> = Vec::new();
     let (mut truncated, mut bytes) = (false, 0usize);
@@ -1708,11 +1969,12 @@ pub async fn trace(
         .filter(|s| vis.can_see_episode(&s.episode, who))
         .collect();
     let ids: HashSet<&str> = mine.iter().map(|s| s.span_id.as_str()).collect();
-    let kind = mine
+    let root = mine
         .iter()
         .find(|s| !ids.contains(s.parent_span_id.as_str()))
-        .or(mine.first())
-        .map(|root| trace_kind(root, &mine).0);
+        .or(mine.first());
+    let kind = root.map(|root| trace_kind(root, &mine).0);
+    let session = root.and_then(|root| session_of(root, &mine));
     for s in &mine {
         bytes += s.span.len() + s.resource.len() + s.scope.len();
         if spans.len() == MAX_TRACE_SPANS || bytes > MAX_TRACE_BYTES {
@@ -1727,5 +1989,104 @@ pub async fn trace(
             "scope": parse(&s.scope),
         }));
     }
-    Ok(json!({"trace_id": id, "kind": kind, "spans": spans, "truncated": truncated}))
+    // The traces its spans link to, as the spans themselves say (so a span stored before links were kept beside
+    // it says its links too): each read as any trace is, and one no span of which is the reader's dropped from
+    // the span that names it.
+    let lower = |v: &Value| v.as_str().unwrap_or_default().to_ascii_lowercase();
+    let mut named: Vec<Link> = Vec::new();
+    for s in &spans {
+        for l in s["span"]["links"].as_array().into_iter().flatten() {
+            let kind = l["attributes"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|a| a["key"] == memstore_core::genai_trace::LINK_KIND)
+                .and_then(|a| a["value"]["stringValue"].as_str())
+                .unwrap_or_default();
+            let link = Link {
+                trace: lower(&l["traceId"]),
+                span: lower(&l["spanId"]),
+                kind: kind.chars().take(MAX_LINK_KIND).collect(),
+            };
+            if link.trace != id && !named.iter().any(|n| n.trace == link.trace) {
+                named.push(link);
+            }
+        }
+    }
+    let none = Usage::new();
+    let mut to: Vec<Value> = Vec::new();
+    let mut readable: HashSet<String> = HashSet::from([id.clone()]);
+    // Past the most links a trace is read with, the rest are left out, as one not theirs to read is.
+    for l in named.iter().take(MAX_LISTED_LINKS) {
+        let theirs: Vec<crate::otel_spans::SpanRow> = store
+            .otel_trace_spans(scope, &l.trace)
+            .await?
+            .into_iter()
+            .filter(|s| vis.can_see_episode(&s.episode, who))
+            .collect();
+        if theirs.is_empty() {
+            continue;
+        }
+        readable.insert(l.trace.clone());
+        to.push(json!({
+            "kind": l.kind,
+            "span_id": l.span,
+            "trace": listed_row(&l.trace, &theirs, &none),
+        }));
+    }
+    for s in &mut spans {
+        if let Some(links) = s["span"]["links"].as_array_mut() {
+            links.retain(|l| readable.contains(&lower(&l["traceId"])));
+            if links.is_empty()
+                && let Some(span) = s["span"].as_object_mut()
+            {
+                span.remove("links");
+            }
+        }
+    }
+    // The traces that link to it: found among the heads of the spans the reader may read.
+    let from = match linked_from && !mine.is_empty() {
+        false => None,
+        true => {
+            let since = crate::now_micros() - LINKED_DAYS * 86_400_000_000;
+            let mut by_trace: BTreeMap<String, Vec<crate::otel_spans::SpanRow>> = BTreeMap::new();
+            for s in store.otel_span_heads(scope, since).await? {
+                if s.trace_id != id && vis.can_see_episode(&s.episode, who) {
+                    by_trace.entry(s.trace_id.clone()).or_default().push(s);
+                }
+            }
+            let mut from: Vec<Value> = by_trace
+                .iter()
+                .filter_map(|(trace, theirs)| {
+                    let link = links_of(trace, theirs)
+                        .into_iter()
+                        .find(|l| l.trace == id)?;
+                    Some(json!({
+                        "kind": link.kind,
+                        "span_id": link.span,
+                        "trace": listed_row(trace, theirs, &none),
+                    }))
+                })
+                .collect();
+            from.sort_by_key(|v| {
+                v["trace"]["started_at"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string()
+            });
+            from.truncate(MAX_TRACES);
+            Some(from)
+        }
+    };
+    if !with_spans {
+        spans.clear();
+    }
+    Ok(json!({
+        "trace_id": id,
+        "kind": kind,
+        "session": session,
+        "links": {"to": to, "from": from},
+        "spans": spans,
+        "truncated": truncated,
+    }))
 }
