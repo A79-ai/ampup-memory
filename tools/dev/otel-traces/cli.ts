@@ -2,9 +2,11 @@
 // MEMSTORE_HEADERS (`key=value,key2=value2`).
 import { check } from "./check";
 import { fixtures, type Fixture } from "./fixtures";
+import { fixtures2 } from "./fixtures2";
 import { checkFeedback, type Post } from "./feedback";
 import { checkKinds } from "./kinds";
 import { checkSessions } from "./sessions";
+import { checkTools } from "./tools";
 import { checkViews } from "./views";
 
 const [base, service] = process.argv.slice(2);
@@ -37,7 +39,8 @@ const post: Post = async (path, body) => {
 let sent: Fixture[] | undefined;
 if (process.env.OTEL_CHECK_FIXTURES === "1" || process.argv[4] === "send") {
   // Started a few minutes ago, so no span ends after now.
-  sent = fixtures(BigInt(Date.now() - 180_000) * 1_000_000n);
+  const t0 = BigInt(Date.now() - 180_000) * 1_000_000n;
+  sent = [...fixtures(t0), ...fixtures2(t0 - 120_000_000_000n)];
   for (const f of sent) {
     const r = await fetch(`${base}/v1/traces`, {
       method: "POST",
@@ -58,6 +61,7 @@ const kindsOk = await checkKinds(browse, console.log, opts);
 const viewsOk = await checkViews(browse, console.log, opts);
 const sessionsOk = await checkSessions(browse, console.log, opts);
 const feedbackOk = await checkFeedback(browse, post, console.log, opts);
+const toolsOk = await checkTools(browse, console.log, opts);
 const ok = await check(
   browse,
   service || undefined,
@@ -68,4 +72,4 @@ const ok = await check(
     settledMs,
   },
 );
-process.exit(ok && kindsOk && viewsOk && sessionsOk && feedbackOk ? 0 : 1);
+process.exit(ok && kindsOk && viewsOk && sessionsOk && feedbackOk && toolsOk ? 0 : 1);

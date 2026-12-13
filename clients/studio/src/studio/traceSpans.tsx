@@ -4,10 +4,12 @@
 // Each kind's view (traceViews.tsx) lays these out with what is its own.
 import "./trace-views.css";
 import { useEffect, useMemo, useRef, useState } from "react";
+import { useOption } from "../memory/hashOptions";
 import { SPAN_KIND, attrsOf, costOf, first, modelOf, tokensOf, type KeyValue, type Span } from "./otelSteps";
 import {
   brief,
   callMessages,
+  peers,
   rowsOf,
   spent,
   took,
@@ -20,6 +22,7 @@ import {
 import { bySpan } from "./traceFeedback";
 import { FeedbackBar, type Feedback } from "./traceFeedbackUi";
 import { count, money } from "./traceStats";
+import { searchTrace, shareOf, subAgent, useOf, type Use } from "./traceTools";
 
 /** A row's height, and how many show before the rows scroll under the pinned header. */
 const ROW = 28;
@@ -35,19 +38,30 @@ const plural = (n: number, one: string, many = `${one}s`) => `${n.toLocaleString
  * table, an error count in the header) can open a span or narrow the rows. */
 export interface SpanState {
   id: string | null;
+  /** The page was opened by a link to a span: the waterfall shows wherever it sits. */
+  linked: boolean;
   tab: string | null;
   shown: Shown;
   pick: (id: string | null, tab?: string | null) => void;
   setShown: (s: Shown) => void;
 }
 
+/** The open span is in the page's link (`?span=<span id>`), so the link to a trace with a span open is a link to
+ * that span: opened, the page shows the trace with that span's drawer open and its row in view. */
 export function useSpanState(): SpanState {
-  const [open, setOpen] = useState<{ id: string | null; tab: string | null }>({ id: null, tab: null });
+  const [span, setSpan] = useOption("span");
+  const [tab, setTab] = useState<string | null>(null);
   const [shown, setShown] = useState<Shown>("all");
+  const [linked] = useState(!!span);
   return {
-    ...open,
+    id: span || null,
+    linked,
+    tab,
     shown,
-    pick: (id, tab = null) => setOpen({ id, tab }),
+    pick: (id, t = null) => {
+      setSpan(id);
+      setTab(t);
+    },
     setShown,
   };
 }
@@ -60,6 +74,7 @@ export function nameOf(n: Node): { name: string; more?: string } {
     return { name: n.label, more: n.role === "tool" ? `${k} runs` : `${k} spans` };
   }
   if (n.role === "person") return { name: "Person", more: "question" };
+  if (n.sub) return { name: n.label, more: "sub-agent" };
   if (n.role === "model") return { name: `Model call ${n.callNo ?? ""}`.trim(), more: n.label };
   return { name: n.label };
 }
@@ -151,6 +166,38 @@ export function Waterfall({
   const scrolls = rows.length > ROWS;
 
   const fed = useMemo(() => bySpan(fb?.records ?? []), [fb?.records]);
+  // What each row used and cost: columns of their own, where the trace says any.
+  const use = useMemo(() => useOf(m), [m]);
+  const spends = use.total.input + use.total.output > 0 || use.total.cost > 0;
+  const caches = use.total.cacheRead + use.total.cacheWrite > 0;
+  // The search inside the trace: the spans it matches, marked on their rows, stepped through in reading order.
+  const [query, setQuery] = useState("");
+  const hits = useMemo(() => searchTrace(m, query), [m, query]);
+  const hit = useMemo(() => new Map(hits.map((h) => [h.id, h.where])), [hits]);
+  const hitAt = hits.findIndex((h) => h.id === st.id);
+  const step = (by: 1 | -1) => {
+    if (!hits.length) return;
+    const to = hits[hitAt < 0 ? (by > 0 ? 0 : hits.length - 1) : (hitAt + by + hits.length) % hits.length]!;
+    st.pick(to.id);
+  };
+  const tokensSaid = (u: Use | undefined) => (u && u.input + u.output > 0 ? `${count(u.input)} / ${count(u.output)}` : "");
+  const cachedSaid = (u: Use | undefined) => (u && u.cacheRead + u.cacheWrite > 0 ? count(u.cacheRead) : "");
+  const costSaid = (u: Use | undefined) => {
+    const share = shareOf(u, use.total);
+    return u && u.cost > 0 ? `${money(u.cost)}${share != null ? ` · ${Math.round(share * 100)}%` : ""}` : "";
+  };
+  const useTitle = (n: Node, u: Use | undefined) =>
+    !u || !u.calls
+      ? undefined
+      : [
+          n.children.length ? `Its ${plural(u.calls, "model call")} added up` : "",
+          `${u.input.toLocaleString()} tokens in, ${u.output.toLocaleString()} out`,
+          u.cacheRead ? `${u.cacheRead.toLocaleString()} of its input read from a cache` : "",
+          u.cacheWrite ? `${u.cacheWrite.toLocaleString()} written to a cache` : "",
+          u.cost > 0 ? `${money(u.cost)} as its spans reported` : "",
+        ]
+          .filter(Boolean)
+          .join(" · ");
   const errors = useMemo(() => [...m.failed].sort((a, b) => (a.start < b.start ? -1 : 1)), [m]);
   const errorAt = errors.findIndex((n) => n.id === st.id);
   const nextError = () => {
@@ -210,8 +257,40 @@ export function Waterfall({
   };
 
   return (
-    <div className="tv-wf">
+    <div className={`tv-wf${spends ? " tv-wf-use" : ""}${spends && caches ? " tv-wf-cached" : ""}`}>
       <div className="tv-wf-head">
+        <div className="tv-find" role="search">
+          <input
+            type="search"
+            className="tv-find-box"
+            placeholder="Search this trace: names, attributes, input and output"
+            aria-label="Search this trace"
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter") {
+                e.preventDefault();
+                step(e.shiftKey ? -1 : 1);
+              } else if (e.key === "Escape" && query) {
+                e.stopPropagation();
+                setQuery("");
+              }
+            }}
+          />
+          {query.trim() && (
+            <>
+              <span className="tv-find-n" aria-live="polite" data-hits={hits.length}>
+                {!hits.length ? "No match" : hitAt >= 0 ? `${hitAt + 1} of ${hits.length.toLocaleString()}` : plural(hits.length, "match", "matches")}
+              </span>
+              <button type="button" className="tv-f" disabled={!hits.length} onClick={() => step(-1)} title="Previous match (Shift+Enter)" aria-label="Previous match">
+                ↑
+              </button>
+              <button type="button" className="tv-f" disabled={!hits.length} onClick={() => step(1)} title="Next match (Enter)" aria-label="Next match">
+                ↓
+              </button>
+            </>
+          )}
+        </div>
         <div className="tv-filters" role="toolbar" aria-label="Which spans">
           {filters
             .filter(([id, , n]) => id === "all" || id === "errors" || n > 0)
@@ -294,6 +373,21 @@ export function Waterfall({
               <span key={i}>{t}</span>
             ))}
           </span>
+          {spends && (
+            <span className="tv-use tv-use-tok" title="Tokens in and out: a model call's own, or a row's calls added up">
+              Tokens in / out
+            </span>
+          )}
+          {spends && caches && (
+            <span className="tv-use tv-use-cache" title="Input tokens read from a cache, as the span reports them: a figure of its own beside the input tokens">
+              Cached
+            </span>
+          )}
+          {spends && (
+            <span className="tv-use tv-use-cost" title="Reported cost, and its share of the trace's">
+              Cost · share
+            </span>
+          )}
           <span className="tv-time">{selfTime ? "Self" : "Time"}</span>
         </div>
       </div>
@@ -303,7 +397,9 @@ export function Waterfall({
             {rows.slice(from, to).map((n, k) => {
               const i = from + k;
               const kids = n.children.length > 0;
-              const isOpen = n.group ? opened.has(n.id) : !shut.has(n.id);
+              const isOpen = n.group || n.sub ? opened.has(n.id) : !shut.has(n.id);
+              const u = use.by.get(n.id);
+              const found = hit.get(n.id);
               const fate = fateOf(n);
               const bad = n.failed || (n.noEnd && n.role !== "person");
               const { name, more } = nameOf(n);
@@ -312,7 +408,9 @@ export function Waterfall({
               return (
                 <div
                   key={n.id}
-                  className={`tv-row${st.id === n.id ? " on" : ""}${n.failed ? " tv-row-err" : ""}`}
+                  className={`tv-row${st.id === n.id ? " on" : ""}${n.failed ? " tv-row-err" : ""}${found ? " tv-row-hit" : ""}`}
+                  data-hit={found?.join(" ")}
+                  data-sub={n.sub || undefined}
                   style={{ top: i * ROW }}
                   id={`tv-row-${n.id}`}
                 >
@@ -351,6 +449,21 @@ export function Waterfall({
                     <i className="tv-tick" style={{ left: "75%" }} />
                     {bar(n)}
                   </span>
+                  {spends && (
+                    <span className="tv-use tv-use-tok" title={useTitle(n, u)}>
+                      {tokensSaid(u)}
+                    </span>
+                  )}
+                  {spends && caches && (
+                    <span className="tv-use tv-use-cache" title={useTitle(n, u)}>
+                      {cachedSaid(u)}
+                    </span>
+                  )}
+                  {spends && (
+                    <span className="tv-use tv-use-cost" title={useTitle(n, u)}>
+                      {costSaid(u)}
+                    </span>
+                  )}
                   <span className={`tv-time${n.noEnd ? " tv-bad" : ""}`}>
                     {n.role === "person" ? "" : n.noEnd ? "no end" : took(selfTime ? n.self : n.end - n.start)}
                   </span>
@@ -362,8 +475,8 @@ export function Waterfall({
         {scrolls && (
           <div className="tv-gutter" aria-hidden="true">
             {rows.map((n, i) =>
-              n.failed || n.id === st.id ? (
-                <i key={n.id} className={n.id === st.id ? "tv-g-on" : "tv-g-err"} style={{ top: `${((i + 0.5) / rows.length) * 100}%` }} />
+              n.failed || n.id === st.id || hit.has(n.id) ? (
+                <i key={n.id} className={n.id === st.id ? "tv-g-on" : n.failed ? "tv-g-err" : "tv-g-hit"} style={{ top: `${((i + 0.5) / rows.length) * 100}%` }} />
               ) : null,
             )}
           </div>
@@ -625,8 +738,9 @@ function ModelBody({ m, n, st, tab }: { m: TraceModel; n: Node; st: SpanState; t
   );
   if (tab === "timing") return timing;
   // The tool runs this call asked for: those that started after it ended and before the next call did.
-  const next = m.calls.find((c) => c.start >= n.end && c !== n);
-  const asked = n.noEnd ? [] : m.tools.filter((t) => t.start >= n.end && (!next || t.start < next.start));
+  const own = peers(m, n);
+  const next = own.calls.find((c) => c.start >= n.end && c !== n);
+  const asked = n.noEnd ? [] : own.tools.filter((t) => t.start >= n.end && (!next || t.start < next.start));
   const since =
     msg.systemSince < (n.callNo ?? 1) ? `unchanged since call ${msg.systemSince}` : m.calls.length > 1 ? "first sent in this call" : "";
   return (
@@ -792,6 +906,59 @@ function WorkBody({ m, n, st, tab }: { m: TraceModel; n: Node; st: SpanState; ta
   );
 }
 
+/** A sub-agent's run: what it was asked and what it answered, then what its own spans add up to. */
+function SubBody({ m, n, st, tab }: { m: TraceModel; n: Node; st: SpanState; tab: string }) {
+  const sub = useMemo(() => subAgent(m, n), [m, n]);
+  if (tab === "answer") return sub.answer ? <div className="tv-text">{sub.answer}</div> : <p className="tr-muted tr-small">No answer in its spans.</p>;
+  const u = sub.use;
+  return (
+    <>
+      <div>
+        <div className="tv-lb">Asked</div>
+        {sub.question ? <div className="tv-text">{brief(sub.question, 600)}</div> : <p className="tv-unsent">not sent</p>}
+      </div>
+      <div>
+        <div className="tv-lb">Answered</div>
+        {sub.answer ? (
+          <div className="tv-answer">
+            {brief(sub.answer, 320)}{" "}
+            {brief(sub.answer, 320) !== sub.answer && (
+              <button type="button" className="tv-lk" onClick={() => st.pick(n.id, "answer")}>
+                Read all →
+              </button>
+            )}
+          </div>
+        ) : (
+          <p className="tv-unsent">{n.noEnd ? "It never ended." : "not sent"}</p>
+        )}
+      </div>
+      <div>
+        <div className="tv-lb">Its own totals</div>
+        <div data-sub-totals>
+          {plural(sub.calls.length, "model call")} · {plural(sub.tools.length, "tool call")}
+          {u.input + u.output > 0 && ` · ${count(u.input)} in, ${count(u.output)} out`}
+          {u.cacheRead > 0 && ` · ${count(u.cacheRead)} cached`}
+          {u.cost > 0 && ` · ${money(u.cost)}`}
+          {sub.failed.length > 0 && ` · ${plural(sub.failed.length, "error")}`}
+        </div>
+      </div>
+      {sub.calls.length > 0 && (
+        <div>
+          <div className="tv-lb">Its calls</div>
+          <div className="tv-chain">
+            {sub.calls.slice(0, 6).map((c) => (
+              <span key={c.id}>
+                <Go n={c} st={st} />
+              </span>
+            ))}
+            {sub.calls.length > 6 && <span className="tr-muted">{plural(sub.calls.length - 6, "more call")}</span>}
+          </div>
+        </div>
+      )}
+    </>
+  );
+}
+
 function PersonBody({ m, st }: { m: TraceModel; st: SpanState }) {
   const last = [...m.calls].reverse().find((c) => !c.noEnd);
   return (
@@ -812,10 +979,23 @@ const ICON: Record<string, string> = { model: "M", tool: "T", agent: "A", person
 export function SpanDrawer({ m, n, st, order, fb }: { m: TraceModel; n: Node; st: SpanState; order: Node[]; fb?: Feedback }) {
   const s = n.span;
   const work = !!s && n.role !== "model" && n.role !== "tool" && n.children.length > 0 && (m.calls.length > 0 || m.tools.length > 0);
+  const [copied, setCopied] = useState("");
+  const copy = (what: string, text: string) => {
+    void navigator.clipboard?.writeText(text);
+    setCopied(what);
+    setTimeout(() => setCopied(""), 1200);
+  };
   const tabs: [string, string][] =
     n.role === "person"
       ? [["message", "Message"]]
-      : n.role === "model"
+      : n.sub
+        ? [
+            ["summary", "Summary"],
+            ["answer", "Answer"],
+            ...(n.role === "tool" ? ([["input", "Input"]] as [string, string][]) : []),
+            ["attributes", "Attributes"],
+          ]
+        : n.role === "model"
         ? ([
             ["messages", "Messages"],
             toolsOffered(s!).length > 0 && ["tools", `Tools offered ${toolsOffered(s!).length}`],
@@ -844,6 +1024,7 @@ export function SpanDrawer({ m, n, st, order, fb }: { m: TraceModel; n: Node; st
   for (let p = n.parent; p; p = p.parent) crumb.unshift(nameOf(p).name);
   const [tin, tout] = s ? tokensOf(s) : [0, 0];
   const cost = s ? costOf(s) : 0;
+  const cached = s && n.role === "model" ? useOf(m).by.get(n.id) : undefined;
   const chips: [string, string][] = [];
   if (s) {
     if (n.role === "model" && modelOf(s)) chips.push([modelOf(s)!, ""]);
@@ -851,6 +1032,8 @@ export function SpanDrawer({ m, n, st, order, fb }: { m: TraceModel; n: Node; st
     chips.push([n.noEnd ? "no end" : took(n.end - n.start), n.noEnd ? "bad" : ""]);
     if (n.wait) chips.push([`first token ${took(n.wait)}`, ""]);
     if (tin + tout > 0) chips.push([`${count(tin)} in · ${count(tout)} out`, ""]);
+    if (cached && cached.cacheRead > 0) chips.push([`${count(cached.cacheRead)} cached`, ""]);
+    if (cached && cached.cacheWrite > 0) chips.push([`${count(cached.cacheWrite)} written to cache`, ""]);
     if (cost > 0) chips.push([money(cost), ""]);
     if (n.role === "model" && stopOf(s)) chips.push([`stop: ${stopOf(s)}`, ""]);
     if (n.failed) chips.push([n.errorType || "failed", "bad"]);
@@ -883,6 +1066,16 @@ export function SpanDrawer({ m, n, st, order, fb }: { m: TraceModel; n: Node; st
             </span>
           ))}
         </div>
+        {s && (
+          <div className="tv-acts tv-dr-acts">
+            <button type="button" className="tv-lk" title="A link that opens this trace with this span's drawer open" onClick={() => copy("link", location.href)}>
+              {copied === "link" ? "Copied" : "Copy link to span"}
+            </button>
+            <button type="button" className="tv-lk" title="The span as it was stored: OTLP JSON" onClick={() => copy("json", JSON.stringify(s.row.span, null, 2))}>
+              {copied === "json" ? "Copied" : "Copy as JSON"}
+            </button>
+          </div>
+        )}
         {fb && s && <FeedbackBar key={n.id} fb={fb} target={{ trace_id: m.traceId, span_id: s.id }} what="span" />}
       </div>
       <div className="tv-tabs" role="tablist">
@@ -897,6 +1090,8 @@ export function SpanDrawer({ m, n, st, order, fb }: { m: TraceModel; n: Node; st
           <SpanAttributes s={s} t0={m.t0} />
         ) : n.role === "person" ? (
           <PersonBody m={m} st={st} />
+        ) : n.sub && tab !== "input" ? (
+          <SubBody m={m} n={n} st={st} tab={tab} />
         ) : n.role === "model" ? (
           <ModelBody m={m} n={n} st={st} tab={tab} />
         ) : n.role === "tool" ? (
@@ -929,18 +1124,31 @@ export function Spans({ m, st, other, note, fb }: { m: TraceModel; st: SpanState
     else n.add(id);
     return n;
   };
-  const toggle = (n: Node) => (n.group ? setOpened((o) => flip(o, n.id)) : setShut((o) => flip(o, n.id)));
+  const toggle = (n: Node) => (n.group || n.sub ? setOpened((o) => flip(o, n.id)) : setShut((o) => flip(o, n.id)));
   // The picked span's row is there to see: the groups it is folded in open, and nothing above it stays shut.
   const picked = st.id ? m.byId.get(st.id) : undefined;
   useEffect(() => {
     if (!picked) return;
     const groups: string[] = [];
     const folded: string[] = [];
-    for (let p = picked.parent; p; p = p.parent) (p.group ? groups : folded).push(p.id);
+    for (let p = picked.parent; p; p = p.parent) (p.group || p.sub ? groups : folded).push(p.id);
     if (groups.some((g) => !opened.has(g))) setOpened((o) => new Set([...o, ...groups]));
     if (folded.some((f) => shut.has(f))) setShut((o) => new Set([...o].filter((x) => !folded.includes(x))));
   }, [picked]);
   const rows = useMemo(() => rowsOf(m, st.shown, opened, shut), [m, st.shown, opened, shut]);
+  // A span the link names that isn't this trace's (the link was another trace's) is taken out of it.
+  useEffect(() => {
+    if (st.id && !m.byId.has(st.id)) st.pick(null);
+  }, [m, st.id]);
+  // A link to a span opens with its row in view, wherever on the page the waterfall sits.
+  const linked = useRef(st.id);
+  useEffect(() => {
+    const id = linked.current;
+    linked.current = null;
+    if (!id || !m.byId.has(id)) return;
+    const t = setTimeout(() => document.getElementById(`tv-row-${id}`)?.scrollIntoView({ block: "center" }), 150);
+    return () => clearTimeout(t);
+  }, [m]);
   const order = useMemo(() => rows.filter((n) => !n.group), [rows]);
   const keys = (e: React.KeyboardEvent) => {
     const t = e.target as HTMLElement;

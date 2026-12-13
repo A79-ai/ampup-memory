@@ -1192,3 +1192,81 @@ button.tv-c {
 .tf-mark-bad {
   color: var(--tv-err);
 }
+
+/* Finding a problem in a trace: the search box over the waterfall, a match's row, and what each row used and cost. */
+.tv-find {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 8px;
+}
+.tv-find-box {
+  flex: 1;
+  min-width: 0;
+  font: inherit;
+  font-size: 12px;
+  padding: 5px 8px;
+  border: 1px solid var(--rule);
+  border-radius: 6px;
+  background: var(--sheet);
+  color: var(--ink);
+}
+.tv-find-n {
+  font-size: 11px;
+  color: var(--ink-2);
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+.tv-rows .tv-row.tv-row-hit {
+  box-shadow: inset 3px 0 0 var(--watch);
+}
+.tv-rows .tv-row.tv-row-hit .tv-pick {
+  background: color-mix(in srgb, var(--watch) 28%, transparent);
+  border-radius: 3px;
+}
+.tv-g-hit {
+  background: var(--watch);
+}
+.tv-use {
+  text-align: right;
+  color: var(--ink-2);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+.tv-axis .tv-use {
+  color: var(--faint);
+}
+.tv-wf-use .tv-row {
+  grid-template-columns: 250px minmax(0, 1fr) 92px 96px 60px;
+}
+.tv-wf-use.tv-wf-cached .tv-row {
+  grid-template-columns: 250px minmax(0, 1fr) 92px 52px 96px 60px;
+}
+@container tv-spans (min-width: 900px) {
+  .tv-spans-open .tv-wf-use .tv-row {
+    grid-template-columns: 200px minmax(0, 1fr) 86px 92px 52px;
+  }
+  .tv-spans-open .tv-wf-use.tv-wf-cached .tv-row {
+    grid-template-columns: 200px minmax(0, 1fr) 86px 48px 92px 52px;
+  }
+}
+@container tv-spans (max-width: 700px) {
+  .tv-wf-use .tv-use-tok,
+  .tv-wf-use .tv-use-cache {
+    display: none;
+  }
+  .tv-wf-use .tv-row,
+  .tv-wf-use.tv-wf-cached .tv-row {
+    grid-template-columns: 170px minmax(0, 1fr) 92px 52px;
+  }
+}
+.tv-dr-acts {
+  gap: 12px;
+  font-size: 12px;
+}
+.tv-row[data-sub] .tv-pick {
+  font-weight: 600;
+}

@@ -44,15 +44,18 @@ export function OtelConversation({ sel, id, all }: { sel: Selection; id: string;
 
   const ts = useMemo(() => turns(all), [all]);
   const firstOf = (t: Turn) => t.ask ?? t.steps[0]!;
-  type Piece = { reply: number } | { run: number[] };
+  // A Task's sub-agent is one piece: the Task, the sub-agent's steps under it, and the Task's result as its answer.
+  type Piece = { reply: number } | { run: number[] } | { task: number; run: number[] };
   const pieces = (t: Turn): Piece[] => {
     const out: Piece[] = [];
     for (const i of t.steps) {
       const s = all[i]!;
-      if (s.kind === "assistant" && !s.tool) out.push({ reply: i });
+      const last = out[out.length - 1];
+      if (s.task) out.push({ task: i, run: [] });
+      else if (s.under && last && "task" in last && all[last.task]!.span === s.under) last.run.push(i);
+      else if (s.kind === "assistant" && !s.tool) out.push({ reply: i });
       else {
-        const last = out[out.length - 1];
-        if (last && "run" in last) last.run.push(i);
+        if (last && "run" in last && !("task" in last)) last.run.push(i);
         else out.push({ run: [i] });
       }
     }
@@ -69,7 +72,7 @@ export function OtelConversation({ sel, id, all }: { sel: Selection; id: string;
       const lo = firstOf(t);
       if (i < lo || i > (t.steps[t.steps.length - 1] ?? lo)) continue;
       setTurnOpen((m) => new Map(m).set(lo, true));
-      for (const p of pieces(t)) if ("run" in p && p.run.includes(i)) setOpened((o) => new Set(o).add(p.run[0]!));
+      for (const p of pieces(t)) if ("run" in p && p.run.includes(i)) setOpened((o) => new Set(o).add("task" in p ? p.task : p.run[0]!));
     }
     linkStep(i + 1);
     setJump(`st-step-${i + 1}`);
@@ -169,6 +172,33 @@ export function OtelConversation({ sel, id, all }: { sel: Selection; id: string;
                             <div key={p.reply} id={`st-step-${p.reply + 1}`}>
                               <div className="tr-who tr-who-claude">{all[p.reply]!.label || "Assistant"}</div>
                               <Reply text={all[p.reply]!.text} />
+                            </div>
+                          ) : "task" in p ? (
+                            <div key={p.task} className="tr-sub" id={`st-step-${p.task + 1}`} data-task>
+                              <div className="tr-who">
+                                Task · {all[p.task]!.task!.description ?? all[p.task]!.task!.type}
+                                {all[p.task]!.task!.description && all[p.task]!.task!.type && (
+                                  <span className="tr-muted"> · {all[p.task]!.task!.type}</span>
+                                )}
+                              </div>
+                              {all[p.task]!.task!.prompt && (
+                                <div className="tr-ask">
+                                  <UrlText text={all[p.task]!.task!.prompt!} />
+                                </div>
+                              )}
+                              {p.run.length > 0 && (
+                                <Steps
+                                  idx={p.run}
+                                  all={all}
+                                  open={opened.has(p.task)}
+                                  onToggle={() => toggle(p.task)}
+                                  render={(i) => (
+                                    <StepView key={i} s={all[i]!} n={i + 1} linked={linked === i + 1} onLink={linkStep} sel={sel} at={us(all[i]!.at)} />
+                                  )}
+                                />
+                              )}
+                              <div className="tr-who tr-who-claude">{all[p.task]!.kind === "error" ? "The sub-agent failed" : "The sub-agent's answer"}</div>
+                              {all[p.task]!.result ? <Reply text={all[p.task]!.result!} /> : <p className="tr-muted tr-small">Its Task returned nothing.</p>}
                             </div>
                           ) : (
                             <Steps

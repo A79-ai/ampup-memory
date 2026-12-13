@@ -181,7 +181,10 @@ as if it didn't exist.
 - `/browse {"op": "otel_traces", "days": 7}` lists the traces the caller may read, each with its `session` (the id
   a span of it names as `gen_ai.conversation.id` or `session.id`; null where none does) and the traces it `links`
   to. With `"session": "<id>"` it lists that session's traces alone, oldest first, and `linked`: the traces outside
-  the session that link to one of them or that one of them links to, and on from those. `{"op": "otel_trace",
+  the session that link to one of them or that one of them links to, and on from those. With `"q": "<words>"` it
+  lists the traces whose row says them (in its trace id, service, root span's name, kind, session, or what its
+  root says of it), of the whole window, where the list alone holds its newest 200. A row's `unfinished` says its
+  trace may still be under way: its top span names a parent that has not come, or has no end. `{"op": "otel_trace",
   "trace_id": ...}` reads one trace's spans, its `session`, and `links.to`, the traces its spans link to (OTLP span
   links; a link's `ampup.link.kind` attribute says what it is, `caused_by` on a background job's root span); with
   `"linked_from": true` also `links.from`, the traces that link to it, and with `"spans": false` no span. A session

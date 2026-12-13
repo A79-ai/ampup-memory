@@ -2882,7 +2882,8 @@ async fn trace_feedback_reaches_only_readers(
 /// only who reads each trace. One session's traces were sent to different readers: two to Carol, one to Dan, each
 /// linking to another (`ampup.link.kind` = `caused_by`). Carol is listed her two, Dan his one, and everyone else
 /// none; a link to or from a trace that isn't the reader's is in no answer, not in the linking span as it is read
-/// back either, so nothing tells such a link from one never made.
+/// back either, so nothing tells such a link from one never made. A search of the list (`q`) finds only among the
+/// rows its asker is listed: words only another reader's trace says find nothing, answered as words no trace says.
 async fn trace_sessions_and_links_reach_only_readers(
     s: &str,
     carol: &str,
@@ -3057,6 +3058,61 @@ async fn trace_sessions_and_links_reach_only_readers(
         assert_eq!(v["total"], 0, "{who}: {raw}");
         assert_eq!(ids(&v["linked"]), none, "{who}: {raw}");
         checked += 1;
+    }
+    // A search of the list (`q`) finds only among the rows its asker is listed: by words of her own traces Carol
+    // finds her two; by words only Dan's say (his service, his trace's id) she finds nothing, as by words no trace
+    // says, and Dan likewise by hers; no one else finds any by a word all three share.
+    let search = |q: &str| json!({"op": "otel_traces", "q": q, "days": 1});
+    let unsaid = search("xotelnobody");
+    for (who, bearer, hers, others) in [
+        (
+            "carol",
+            carol,
+            ("xotelcarol", vec![second, first]),
+            ["XOTELDAN", &dans[..12]],
+        ),
+        (
+            "dan",
+            &dan[..],
+            ("xoteldan", vec![dans]),
+            ["XOTELCAROL", &first[..12]],
+        ),
+    ] {
+        let (status, raw, v) = read(org, bearer, search(hers.0)).await;
+        assert_eq!(status, 200, "{who}: {raw}");
+        assert_eq!(ids(&v["traces"]), hers.1, "{who}: {raw}");
+        assert_eq!(v["total"], hers.1.len(), "{who}: {raw}");
+        let (_, nothing, _) = read(org, bearer, unsaid.clone()).await;
+        for q in others {
+            let (status, raw, v) = read(org, bearer, search(q)).await;
+            assert_eq!(status, 200, "{who} {q}: {raw}");
+            assert_eq!(ids(&v["traces"]), none, "{who} {q}: {raw}");
+            assert_eq!(v["total"], 0, "{who} {q}: {raw}");
+            assert_eq!(
+                raw, nothing,
+                "{who} {q}: answered other than for words no trace says"
+            );
+            checked += 1;
+        }
+        checked += 1;
+    }
+    for (who, bearer, sel) in [
+        ("bob", &bob, org),
+        ("alice", &alice, org),
+        ("erin", &erin, globex),
+    ] {
+        for q in ["xotel", "chat mock", SESSION, &first[..12]] {
+            let (status, raw, v) = read(sel, bearer, search(q)).await;
+            assert_eq!(status, 200, "{who} {q}: {raw}");
+            let got = ids(&v["traces"]);
+            assert!(
+                !got.iter()
+                    .any(|t| [first, dans, second].contains(&t.as_str()))
+                    && !raw.contains("xotel"),
+                "{who} {q}: {raw}"
+            );
+            checked += 1;
+        }
     }
     // A trace asked for by its id by someone who reads none of it answers as one never sent: no span, no session,
     // no link, and nothing of the traces that link to it, which the asker may well read (Dan reads the trace that
