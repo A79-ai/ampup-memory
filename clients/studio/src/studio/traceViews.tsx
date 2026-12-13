@@ -497,7 +497,7 @@ function ExtractionView(p: ViewProps) {
           </details>
         </div>
       </div>
-      <Folded title={`Timeline · ${plural(m.spans.length, "span")}`}>
+      <Folded title={`Timeline · ${plural(m.spans.length, "span")}`} open={st.linked}>
         <Spans m={m} st={st} fb={p.fb} />
       </Folded>
     </>
@@ -597,7 +597,7 @@ function AdviceView(p: ViewProps) {
           )}
         </div>
       </div>
-      <Folded title={`Timeline · ${plural(m.spans.length, "span")}`}>
+      <Folded title={`Timeline · ${plural(m.spans.length, "span")}`} open={st.linked}>
         <Spans m={m} st={st} fb={p.fb} />
       </Folded>
     </>

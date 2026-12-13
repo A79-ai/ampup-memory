@@ -94,6 +94,9 @@ export interface OtelListed {
   session?: string | null;
   /** The traces it links to, among those listed for this reader; absent from older servers. */
   links?: { trace_id: string; span_id: string; kind: string }[];
+  /** It may still be under way: the span at its top names a parent that has not come, or says no end. Absent from
+   * older servers. */
+  unfinished?: boolean;
   started_at: string;
   duration_ms: number;
   spans: number;
@@ -109,7 +112,9 @@ export interface OtelListed {
   cost?: number | null;
 }
 
-/** `/browse {op: "otel_traces", days, service?}`: newest first, at most 200 of `total`. */
+/** `/browse {op: "otel_traces", days, service?, q?}`: newest first, at most 200 of `total`; with `q`, those whose
+ * row says it (its trace id, service, root span's name, kind, session or what its root says of it), of the whole
+ * window. */
 export interface OtelTracesAnswer {
   days: number;
   traces: OtelListed[];
@@ -528,8 +533,30 @@ export function outputs(s: Span): Said[] {
   return out;
 }
 
-/** A step of an OpenTelemetry trace: when it happened (ns), and the span it was read from. */
-export type OtelStep = Step & { at: bigint; span: string };
+/** A step of an OpenTelemetry trace: when it happened (ns), and the span it was read from. `task`: it is a tool
+ * run named `Task` that started a sub-agent, whose steps follow it, each naming it as `under` (the Task's span);
+ * its `result` is that sub-agent's answer. */
+export type OtelStep = Step & { at: bigint; span: string; under?: string; task?: Task };
+
+/** What a `Task` tool run's arguments say of the sub-agent it starts. */
+export interface Task {
+  description?: string;
+  type?: string;
+  prompt?: string;
+}
+
+const TOOL_ARGS = ["gen_ai.tool.call.arguments", "ai.toolCall.args", "input.value"];
+
+/** What a tool run named `Task` says it starts: a sub-agent, by its arguments' `description`, `subagent_type` and
+ * `prompt` (as coding agents' Task tool sends them). None for any other span. */
+export function taskOf(s: Span): Task | null {
+  if (!isTool(s) || toolOf(s) !== "Task") return null;
+  const a = parsed(TOOL_ARGS.map((k) => s.attrs[k]).find((v) => text(v) != null));
+  if (!isObj(a)) return null;
+  const word = (v: unknown) => text(v)?.trim() || undefined;
+  const out = { description: word(a.description), type: word(a.subagent_type), prompt: word(a.prompt) };
+  return out.description || out.type ? out : null;
+}
 
 const KIND_OF: Record<string, Step["kind"]> = {
   User: "user",
@@ -554,6 +581,18 @@ export function otelSteps(spans: Span[]): OtelStep[] {
   const hasCalls = spans.some(isCall);
   const hasTools = spans.some(isTool);
   const turns: Span[] = [];
+  // A sub-agent's spans: those under a tool run named Task (the outermost, where one's sub-agent starts another).
+  const byId = new Map(spans.map((s) => [s.id, s]));
+  const tasks = new Set(spans.filter((s) => taskOf(s)).map((s) => s.id));
+  const under = new Map<string, Span>();
+  if (tasks.size)
+    for (const s of spans) {
+      const seen = new Set<string>();
+      for (let p = byId.get(s.parent); p && !seen.has(p.id); p = byId.get(p.parent)) {
+        seen.add(p.id);
+        if (tasks.has(p.id)) under.set(s.id, p);
+      }
+    }
   // Where the model calls carry their messages the turn's span only repeats them (an outer span's output is all
   // its calls' at once), so it is read only where they carry none.
   const callsSay = spans.some((s) => isCall(s) && inputs(s).length + outputs(s).length > 0);
@@ -577,10 +616,14 @@ export function otelSteps(spans: Span[]): OtelStep[] {
     const t = raw.trim();
     if (!t || (!own && said.has(`${who}\u0000${t}`))) return;
     said.add(`${who}\u0000${t}`);
-    const kind = KIND_OF[who] ?? "text";
+    // What a sub-agent was sent is no message of the person's, and starts no turn; its Task's prompt, which the
+    // Task's own step says, isn't said again.
+    const task = who === "User" ? under.get(s.id) : undefined;
+    if (task && taskOf(task)?.prompt === t) return;
+    const kind = task ? "text" : (KIND_OF[who] ?? "text");
     out.push({
       kind,
-      label: kind === "tool" ? "Tool result" : who,
+      label: kind === "tool" ? "Tool result" : task ? "Sent to the sub-agent" : who,
       text: t,
       at,
       span: s.id,
@@ -615,6 +658,7 @@ export function otelSteps(spans: Span[]): OtelStep[] {
         ...(r != null ? { result: String(r) } : {}),
         at: s.start,
         span: s.id,
+        ...(tasks.has(s.id) && !under.has(s.id) ? { task: taskOf(s)! } : {}),
       });
       continue;
     }
@@ -646,9 +690,16 @@ export function otelSteps(spans: Span[]): OtelStep[] {
   // would otherwise list every prompt before any reply), the order said kept within a call.
   const began = new Map(spans.map((s) => [s.id, s.start]));
   const key = (s: OtelStep) => (late.has(s) ? s.at : (began.get(s.span) ?? s.at));
+  // A sub-agent's steps follow its Task's, in their own order, whatever else ran beside them.
+  for (const s of out) {
+    const t = under.get(s.span);
+    if (t) s.under = t.id;
+  }
+  const group = (s: OtelStep) => (s.under ? began.get(s.under)! : key(s));
+  const cmp = (a: bigint | number, b: bigint | number) => (a < b ? -1 : a > b ? 1 : 0);
   return out
-    .map((s, i) => ({ s, i, k: key(s) }))
-    .sort((a, b) => (a.k < b.k ? -1 : a.k > b.k ? 1 : a.i - b.i))
+    .map((s, i) => ({ s, i, g: group(s), w: s.under ? 1 : 0, k: key(s) }))
+    .sort((a, b) => cmp(a.g, b.g) || a.w - b.w || cmp(a.k, b.k) || a.i - b.i)
     .map((x) => x.s);
 }
 

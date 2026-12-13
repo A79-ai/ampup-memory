@@ -151,6 +151,27 @@ function useOtel(sel: Selection, on: boolean, days: number) {
   return { traces: a?.traces ?? [], total: a?.total ?? 0, days: d, ok: !!a };
 }
 
+/** The traces a search finds beyond those loaded: where the window holds more than the list was sent, the server
+ * is asked for the rows that say the words (`q`), of the whole window. A server that knows no `q` answers the list
+ * again, which adds nothing. */
+function useOtelSearch(sel: Selection, on: boolean, days: number, q: string) {
+  const key = `${JSON.stringify([sel.org, sel.team, sel.branch])}:${days}:${q}`;
+  const [got, setGot] = useState<{ key: string; traces: OtelListed[] } | null>(null);
+  useEffect(() => {
+    if (!on || !q) return;
+    let live = true;
+    browse<OtelTracesAnswer>({ op: "otel_traces", days, q }, sel).then(
+      (a) => live && setGot({ key, traces: a.traces }),
+      () => live && setGot({ key, traces: [] }),
+    );
+    return () => {
+      live = false;
+    };
+  }, [key, on]);
+  return on && q && got?.key === key ? got.traces : NONE;
+}
+const NONE: OtelListed[] = [];
+
 /** When an OpenTelemetry trace started (µs), as a session's `asked_at`. */
 const otelAt = (t: OtelListed) => Date.parse(t.started_at) * 1000;
 
@@ -464,6 +485,8 @@ export function Traces({
   // session's page.
   const [group, setGroup] = useOption("group");
   const otel = useOtel(sel, !overview, days);
+  // A search reaches the traces of the window that the list wasn't sent.
+  const otelMore = useOtelSearch(sel, !overview && otel.ok && otel.total > otel.traces.length, otel.days, q);
   // Which of them were given feedback (the Filter's Feedback, and each row's "1 marked wrong"): any, or only those
   // something was marked wrong in.
   const [fed, setFed] = useChoice("feedback", ["", "any", "wrong"] as const, "");
@@ -533,14 +556,21 @@ export function Traces({
   const otelFound = useMemo(() => {
     if (!otel.ok || via === "sessions" || sessionOnly) return [];
     const w = typed.trim().toLowerCase();
-    return otel.traces.filter((t) => {
+    const found = otel.traces.filter((t) => {
       if (service && t.service !== service) return false;
       if (!w) return true;
       const spec = specOf(t.kind);
       const f = factsOfListed(t);
-      return `${t.root}\n${t.service}\n${t.trace_id}\n${spec.label}\n${spec.title(f)}\n${spec.summary(f)}`.toLowerCase().includes(w);
+      return `${t.root}\n${t.service}\n${t.trace_id}\n${t.session ?? ""}\n${t.kind ?? ""}\n${spec.label}\n${spec.title(f)}\n${spec.summary(f)}`
+        .toLowerCase()
+        .includes(w);
     });
-  }, [otel.ok, otel.traces, via, sessionOnly, service, typed]);
+    if (!w || w !== q.toLowerCase() || !otelMore.length) return found;
+    // With those the server found in the rest of the window, newest first.
+    const have = new Set(otel.traces.map((t) => t.trace_id));
+    const rest = otelMore.filter((t) => !have.has(t.trace_id) && (!service || t.service === service));
+    return rest.length ? [...found, ...rest].sort((a, b) => otelAt(b) - otelAt(a)) : found;
+  }, [otel.ok, otel.traces, otelMore, q, via, sessionOnly, service, typed]);
   const otelRows = useMemo(() => {
     const said = (c: FeedbackCounts | undefined) => !!c && (fed === "wrong" ? wrongOf(c) > 0 : c.feedback > 0);
     return otelFound.filter(

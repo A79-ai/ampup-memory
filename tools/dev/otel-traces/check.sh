@@ -32,6 +32,11 @@
 #   - feedback (feedback.ts), on its own receiver alone: a reader's say on two judged items and on the fact-check
 #     fixture itself reads back as Studio shows it, the list's row says "2 marked wrong", and a changed or withdrawn
 #     say is gone from both.
+#   - the tools a trace's page finds a problem with (tools.ts), on its own receiver's fixtures (fixtures2.ts): an
+#     agent that calls agents folds each sub-agent into one row with its own question, answer and totals, and a
+#     Task's sub-agent's steps sit under it in the conversation; every row's tokens and cost add up to the header's,
+#     cached input tokens apart; a search inside a trace finds a span by name, attribute, input or output; and
+#     the list's search (`q`) finds a trace by its id, service or root's name.
 #
 # To look at the traces it checked in Studio, keep the receiver's store: OTEL_CHECK_KEEP=<dir> tools/dev/otel-traces/check.sh,
 # then `ampup-memory serve --local <dir>` and open Traces.

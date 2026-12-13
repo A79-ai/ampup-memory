@@ -15,6 +15,7 @@ import {
   roots,
   summary,
   tokensOf,
+  taskOf,
   toolOf,
   type OtelStep,
   type OtelSummary,
@@ -108,6 +109,9 @@ export interface Node {
   wait?: bigint;
   /** For a model call: which of the trace's calls it is, from 1. */
   callNo?: number;
+  /** A sub-agent's run: an agent's span under another agent's, or a `Task` tool run with spans under it. Its rows
+   * fold into this one until it is opened, and its drawer says its own question, answer and totals. */
+  sub?: boolean;
 }
 
 export interface TraceModel {
@@ -167,13 +171,21 @@ function errorTypeOf(s: Span): string | undefined {
   return undefined;
 }
 
-export const roleOf = (s: Span): Role =>
-  isTool(s) ? "tool" : isCall(s) ? "model" : oiKind(s) === "AGENT" ? "agent" : "other";
+/** An agent's run: OpenInference's `AGENT`, or the GenAI conventions' `invoke_agent`. */
+export const isAgentSpan = (s: Span): boolean => oiKind(s) === "AGENT" || str(s.attrs["gen_ai.operation.name"]) === "invoke_agent";
 
-/** A span's name as its row says it: a tool by its name, a model call by its model, anything else as it is named. */
+export const roleOf = (s: Span): Role => (isTool(s) ? "tool" : isCall(s) ? "model" : isAgentSpan(s) ? "agent" : "other");
+
+/** A span's name as its row says it: a tool by its name (a `Task` with what it starts), a model call by its model,
+ * an agent's run by the agent's name, anything else as it is named. */
 function labelOf(s: Span, role: Role): string {
-  if (role === "tool") return toolOf(s) || s.name || "tool";
+  if (role === "tool") {
+    const task = taskOf(s);
+    if (task) return `Task · ${brief(task.description ?? task.type!, 60)}`;
+    return toolOf(s) || s.name || "tool";
+  }
   if (role === "model") return modelOf(s) ?? (s.name || "model call");
+  if (role === "agent") return str(s.attrs["gen_ai.agent.name"]) ?? (s.name || "agent");
   return s.name || "(no name)";
 }
 
@@ -235,6 +247,14 @@ export function traceModel(traceId: string, spans: Span[], kind?: string | null)
       top.push(n);
       reach(n);
     }
+
+  // A sub-agent: an agent's run under another agent's, or a Task tool run that carries its sub-agent's spans.
+  for (const n of nodes) {
+    if (!n.children.length || !n.parent) continue;
+    let under = false;
+    for (let p: Node | null = n.parent; p && !under; p = p.parent) under = !!p.span && isAgentSpan(p.span);
+    n.sub = (isAgentSpan(n.span!) && under) || (n.role === "tool" && !!taskOf(n.span!));
+  }
 
   const calls = nodes.filter((n) => n.role === "model");
   calls.forEach((n, i) => (n.callNo = i + 1));
@@ -386,7 +406,7 @@ export type Shown = "all" | "model" | "tool" | "other" | "errors";
 
 /**
  * The rows in the order they read, given which are opened: a span's children show unless it is folded shut
- * (`shut`), a group's only once it is opened (`opened`). A filter by role lists the matching spans flat, in start
+ * (`shut`), a group's and a sub-agent's only once it is opened (`opened`). A filter by role lists the matching spans flat, in start
  * order; the failures come with their ancestors, so each is seen where it happened.
  */
 export function rowsOf(m: TraceModel, shown: Shown, opened: Set<string>, shut: Set<string>): Node[] {
@@ -394,7 +414,7 @@ export function rowsOf(m: TraceModel, shown: Shown, opened: Set<string>, shut: S
   if (shown === "all") {
     const walk = (n: Node) => {
       out.push(n);
-      if (n.group ? opened.has(n.id) : !shut.has(n.id)) n.children.forEach(walk);
+      if (n.group || n.sub ? opened.has(n.id) : !shut.has(n.id)) n.children.forEach(walk);
     };
     m.top.forEach(walk);
     return out;
@@ -738,11 +758,24 @@ export interface CallMessages {
   reply: [string, string][];
 }
 
+/** The sub-agent a row runs in: its nearest row above that is one; none for the trace's own agent's. */
+export function scopeOf(n: Node): Node | null {
+  for (let p = n.parent; p; p = p.parent) if (p.sub) return p;
+  return null;
+}
+
+/** The trace's model calls and tool runs made by the same agent as `n`: a sub-agent's are its own, apart from
+ * the agent's that started it and from any other sub-agent's. */
+export function peers(m: TraceModel, n: Node): { calls: Node[]; tools: Node[] } {
+  const scope = scopeOf(n);
+  return { calls: m.calls.filter((c) => scopeOf(c) === scope), tools: m.tools.filter((t) => scopeOf(t) === scope) };
+}
+
 export function callMessages(m: TraceModel, node: Node): CallMessages {
   const s = node.span!;
   const sent = inputs(s);
   const system = saidBy(sent, "System").join("\n");
-  const before = m.calls.filter((c) => c !== node && c.start <= node.start && (c.callNo ?? 0) < (node.callNo ?? 0));
+  const before = peers(m, node).calls.filter((c) => c !== node && c.start <= node.start && (c.callNo ?? 0) < (node.callNo ?? 0));
   const seen = new Set<string>();
   let systemSince = node.callNo ?? 1;
   for (const c of before) {
@@ -769,8 +802,10 @@ export function toolIO(s: Span): { input?: string; output?: string } {
 /** The model call that asked for a tool run (the last to end before it started) and the one that read its result
  * (the first to start after it ended). */
 export function toolChain(m: TraceModel, node: Node): { asked?: Node; read?: Node } {
-  const asked = [...m.calls].reverse().find((c) => !c.noEnd && c.end <= node.start);
-  const read = node.noEnd ? undefined : m.calls.find((c) => c.start >= node.end);
+  // Among its own agent's calls: a sub-agent's tool was asked for by that sub-agent's call, not the last to end.
+  const calls = peers(m, node).calls;
+  const asked = [...calls].reverse().find((c) => !c.noEnd && c.end <= node.start);
+  const read = node.noEnd ? undefined : calls.find((c) => c.start >= node.end);
   return { asked, read };
 }
 

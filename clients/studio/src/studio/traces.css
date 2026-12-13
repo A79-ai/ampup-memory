@@ -418,3 +418,13 @@
   background: color-mix(in srgb, var(--out) 10%, var(--sheet));
   color: color-mix(in srgb, var(--out) 80%, var(--ink));
 }
+
+/* A sub-agent in the conversation: its Task, its own steps and its answer, set apart from the agent that started it. */
+.tr-sub {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 6px 0;
+  padding: 8px 0 8px 12px;
+  border-left: 2px solid var(--rule);
+}

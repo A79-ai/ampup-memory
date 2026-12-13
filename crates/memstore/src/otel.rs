@@ -1665,7 +1665,7 @@ static TRACES: std::sync::LazyLock<crate::kept_answers::Kept<Value>> =
             .sized("otel traces", crate::kept_answers::value_bytes)
     });
 
-/// `/browse {op: "otel_traces", days?, service?, session?}`: the traces `who` may read that started in the last
+/// `/browse {op: "otel_traces", days?, service?, session?, q?}`: the traces `who` may read that started in the last
 /// `days` (1 to 30, 1 by default), newest first, each with its service, root span, kind ([`trace_kind`]) and what
 /// its root says of it (`attrs`), the session it is of where it names one ([`session_of`]), the traces it links to
 /// (`links`: only those listed for this reader in the window), start, duration, span count, errors and its model
@@ -1675,6 +1675,13 @@ static TRACES: std::sync::LazyLock<crate::kept_answers::Kept<Value>> =
 /// With `session`, only that session's traces, in the order they ran (oldest first), and `linked`: the traces
 /// outside it that link to one of them or that one of them links to, and on from those (the background work a
 /// session caused), likewise only what this reader may read.
+///
+/// With `q`, only the traces whose row says it ([`row_says`]): a search of the whole window, where a list holds
+/// its newest [`MAX_TRACES`] alone. It narrows the rows this reader is listed, each made of the spans they may
+/// read and nothing else, so it finds no trace, and matches no word, that the list without it would not show them.
+///
+/// Each row says `unfinished` where its trace may still be under way: the span at its top names a parent that has
+/// not come (a unit of work sends its own span when it ends, after its calls'), or says no end.
 ///
 /// Read at main's state as it was last built ([`crate::Store::lagging_visibility`]: never holding what was taken
 /// away), and, unnarrowed by a service or a session, kept for the reader exactly and the window at that state
@@ -1714,13 +1721,23 @@ pub async fn traces(
                 .to_string(),
         ),
     };
+    let q = match &req["q"] {
+        Value::Null => None,
+        v => Some(
+            v.as_str()
+                .map(|s| s.trim().to_lowercase())
+                .filter(|s| !s.is_empty() && s.chars().count() <= MAX_LISTED_TEXT)
+                .ok_or_else(|| bad("q is the words to find"))?,
+        ),
+    };
     let mark = crate::kept_answers::Mark::read(store, scope).await?;
     let vis = store.lagging_visibility(scope, crate::MAIN).await?;
     crate::phases::mark("otel traces state");
-    if service.is_some() || session.is_some() {
+    if service.is_some() || session.is_some() || q.is_some() {
         let narrow = Narrow {
             service: service.as_deref(),
             session: session.as_deref(),
+            q: q.as_deref(),
         };
         return list_traces(store, scope, who, &vis, days, narrow).await;
     }
@@ -1748,11 +1765,31 @@ fn is_call_name(name: &str) -> bool {
         .any(|p| name.starts_with(p))
 }
 
-/// What a list of traces is narrowed to: one service's spans, one session's traces.
+/// What a list of traces is narrowed to: one service's spans, one session's traces, the rows that say some words
+/// (lowercase).
 #[derive(Clone, Copy, Default)]
 struct Narrow<'a> {
     service: Option<&'a str>,
     session: Option<&'a str>,
+    q: Option<&'a str>,
+}
+
+/// Whether a trace's row, as a reader is listed it ([`listed_row`]), says `q` (lowercase), whatever the row's own
+/// case: in its trace id, its service, its root span's name, its kind, its session, or what its root says of it
+/// (`attrs`: a request's route, the record an extraction read). Only the row is read: it holds nothing of a span
+/// the reader may not read.
+fn row_says(row: &Value, q: &str) -> bool {
+    let said = |v: &Value| match v {
+        Value::String(s) => s.to_lowercase().contains(q),
+        Value::Number(n) => n.to_string().contains(q),
+        _ => false,
+    };
+    ["trace_id", "service", "root", "kind", "session"]
+        .iter()
+        .any(|k| said(&row[*k]))
+        || row["attrs"]
+            .as_object()
+            .is_some_and(|a| a.values().any(said))
 }
 
 /// Each model call's tokens and reported cost by `trace:span`, as stored for it at ingest ([`Span::call`]); a tool
@@ -1829,6 +1866,8 @@ fn listed_row(trace: &str, spans: &[crate::otel_spans::SpanRow], usage: &Usage) 
         "attrs": attrs,
         // The session it is of, where a span of it names one.
         "session": session_of(root, spans),
+        // It may still be under way: its top span names a parent that has not come, or says no end.
+        "unfinished": !root.parent_span_id.is_empty() || root.duration_ns <= 0,
         "started_at": when(start.max(0) as u64 * 1000, "%Y-%m-%dT%H:%M:%S%.3fZ"),
         "duration_ms": end.saturating_sub(start.saturating_mul(1000)).max(0) as f64 / 1e6,
         "spans": unique.len(),
@@ -1913,6 +1952,7 @@ async fn list_traces(
         if narrow
             .session
             .is_none_or(|id| row["session"].as_str() == Some(id))
+            && narrow.q.is_none_or(|q| row_says(&row, q))
         {
             list.push(row);
         }
