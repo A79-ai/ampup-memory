@@ -6,6 +6,8 @@
 #
 #   run.sh preflight <org>                       templates published and current in every region; stack name free
 #   run.sh offer [--price 0.00] [--buyer <acct>] a private offer to the test buyer, released; prints its id
+#     [--name <name>] [--expires <YYYY-MM-DD>]   for a customer: the offer's name as they see it, and the last day it
+#     [--dry-run]                                can be accepted (default 14 days); --dry-run prints the change set only
 #   run.sh agreement <offer-id>                  the buyer's agreement is ACTIVE, and still is 30 s later
 #   run.sh stack <org> <region>                  waits for ampup-memory-<org>; prints why it failed, or its outputs
 #   run.sh engine <url> <org>                    the engine serves <org>, and the identity provider will sign in to it
@@ -49,15 +51,26 @@ preflight() {
 }
 
 offer() {
-  local price=0.00 buyer=$BUYER name cs st id
-  while [ $# -gt 0 ]; do case $1 in --price) price=$2; shift ;; --buyer) buyer=$2; shift ;; *) fail "unknown $1" ;; esac; shift; done
-  [ "$price" = 0.00 ] || echo "note: paid offers to $SELLER are terminated by AWS for 'invalid payment instrument' (2026-12-12)" >&2
-  name="AmpUp Memory e2e $(date -u +%Y-%m-%dT%H%M) (\$$price)"
+  local price=0.00 buyer=$BUYER name='' expires='' dry=0 desc cs st id
+  while [ $# -gt 0 ]; do case $1 in
+    --price) price=$2; shift ;; --buyer) buyer=$2; shift ;; --name) name=$2; shift ;; --expires) expires=$2; shift ;;
+    --dry-run) dry=1 ;; *) fail "unknown $1" ;; esac; shift; done
+  [[ $buyer =~ ^[0-9]{12}$ ]] || fail "--buyer must be a 12-digit AWS account id, not '$buyer'"
+  [ -z "$expires" ] || [[ $expires =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] || fail "--expires must be YYYY-MM-DD, not '$expires'"
+  [ -z "$expires" ] || [[ $expires > $(date -u +%Y-%m-%d) ]] || fail "--expires $expires is not after today"
+  aws marketplace-catalog describe-entity --region us-east-1 --catalog AWSMarketplace --entity-id "$PRODUCT" \
+    --query 'DetailsDocument.Targeting.PositiveTargeting.BuyerAccounts' --output text | tr '\t' '\n' | grep -qx "$buyer" ||
+    echo "note: $buyer is not on the listing's allowlist: they can't open it until it is (Management Portal, Update visibility)" >&2
+  [ "$price" = 0.00 ] || [ "$buyer" != "$SELLER" ] ||
+    echo "note: paid offers to $SELLER are terminated by AWS for 'invalid payment instrument' (2026-12-12)" >&2
+  if [ -n "$name" ]; then desc="AmpUp Memory, deployed into your own AWS account."
+  else name="AmpUp Memory e2e $(date -u +%Y-%m-%dT%H%M) (\$$price)"; desc="End-to-end AWS Marketplace install test."; fi
   local e='{"Type":"Offer@1.0","Identifier":"$CreateOffer.Entity.Identifier"}'
   local changes
-  changes=$(jq -nc --arg p "$PRODUCT" --arg n "$name" --arg b "$buyer" --arg price "$price" --argjson e "$e" '[
+  changes=$(jq -nc --arg p "$PRODUCT" --arg n "$name" --arg b "$buyer" --arg price "$price" --arg d "$desc" \
+    --arg x "$expires" --argjson e "$e" '[
     {ChangeType:"CreateOffer",ChangeName:"CreateOffer",Entity:{Type:"Offer@1.0"},Details:({ProductId:$p}|tojson)},
-    {ChangeType:"UpdateInformation",Entity:$e,Details:({Name:$n,Description:"End-to-end AWS Marketplace install test."}|tojson)},
+    {ChangeType:"UpdateInformation",Entity:$e,Details:({Name:$n,Description:$d}|tojson)},
     {ChangeType:"UpdateTargeting",Entity:$e,Details:({PositiveTargeting:{BuyerAccounts:[$b]}}|tojson)},
     {ChangeType:"UpdatePricingTerms",Entity:$e,Details:({PricingModel:"Contract",Terms:[
       {Type:"UsageBasedPricingTerm",CurrencyCode:"USD",RateCards:[{RateCard:[{DimensionKey:"credits_overage",Price:$price}]}]},
@@ -65,8 +78,9 @@ offer() {
         Constraints:{MultipleDimensionSelection:"Allowed",QuantityConfiguration:"Allowed"},
         RateCard:[{DimensionKey:"credits_commit",Price:$price}]}]}]}|tojson)},
     {ChangeType:"UpdateLegalTerms",Entity:$e,Details:({Terms:[{Type:"LegalTerm",Documents:[{Type:"StandardEula",Version:"2022-07-14"}]}]}|tojson)},
-    {ChangeType:"UpdateAvailability",Entity:$e,Details:({AvailabilityEndDate:(now+14*86400|strftime("%Y-%m-%d"))}|tojson)},
+    {ChangeType:"UpdateAvailability",Entity:$e,Details:({AvailabilityEndDate:(if $x=="" then now+14*86400|strftime("%Y-%m-%d") else $x end)}|tojson)},
     {ChangeType:"ReleaseOffer",Entity:$e,Details:"{}"}]')
+  [ $dry = 0 ] || { jq . <<<"$changes"; return 0; }
   cs=$(aws marketplace-catalog start-change-set --region us-east-1 --catalog AWSMarketplace \
     --change-set-name "e2e-$(date -u +%Y%m%d%H%M%S)" --change-set "$changes" --query ChangeSetId --output text) || fail "start-change-set"
   for _ in $(seq 60); do
@@ -76,7 +90,7 @@ offer() {
   [ "$(jq -r .Status <<<"$st")" = SUCCEEDED ] || fail "change set $cs: $(jq -c '[.FailureDescription, [.ChangeSet[].ErrorDetailList[]?]]' <<<"$st")"
   id=$(jq -r '.ChangeSet[0].Entity.Identifier|sub("@.*";"")' <<<"$st")
   pass "offer $id (\$$price, 1M credits, 1 month) released to $buyer"
-  echo "buyer: https://us-east-1.console.aws.amazon.com/marketplace/search/listing/$LISTING -> View purchase options -> $id"
+  echo "buyer: https://aws.amazon.com/marketplace/pp/$LISTING -> View purchase options -> $id"
 }
 
 agreement() {
