@@ -1776,3 +1776,117 @@ button.tv-c {
 .tr-head-pills > .tv-tools {
   margin: 0;
 }
+
+/* A message drawn as Markdown, with Raw to see it as sent. */
+.tv-mdbox {
+  position: relative;
+  min-width: 0;
+}
+.tv-md-raw {
+  position: absolute;
+  top: 0;
+  right: 0;
+  z-index: 1;
+  padding: 1px 7px;
+  border: 1px solid var(--rule);
+  border-radius: 5px;
+  background: var(--sheet);
+  color: var(--faint);
+  font: inherit;
+  font-size: 11px;
+  cursor: pointer;
+  opacity: 0;
+}
+.tv-mdbox:hover > .tv-md-raw,
+.tv-md-raw:focus-visible,
+.tv-md-raw[aria-pressed="true"] {
+  opacity: 1;
+}
+.tv-md {
+  overflow-wrap: anywhere;
+  line-height: 1.5;
+}
+.tv-md > :first-child,
+.tv-md > :first-child > :first-child {
+  margin-top: 0;
+}
+.tv-md > :last-child {
+  margin-bottom: 0;
+}
+.tv-md p {
+  margin: 0 0 6px;
+  white-space: pre-wrap;
+}
+.tv-md h1,
+.tv-md h2,
+.tv-md h3,
+.tv-md h4,
+.tv-md h5,
+.tv-md h6 {
+  margin: 12px 0 6px;
+  font-size: 14px;
+  font-weight: 600;
+  line-height: 1.3;
+}
+.tv-md h1 {
+  font-size: 16px;
+}
+.tv-md h2 {
+  font-size: 15px;
+}
+.tv-md ul,
+.tv-md ol {
+  margin: 0 0 6px;
+  padding-left: 20px;
+}
+.tv-md li {
+  margin: 2px 0;
+}
+.tv-md code {
+  padding: 1px 4px;
+  border-radius: 4px;
+  background: var(--band);
+  font-family: var(--mono, ui-monospace, monospace);
+  font-size: 0.92em;
+}
+.tv-md pre.code {
+  margin: 0 0 8px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--band);
+  font-family: var(--mono, ui-monospace, monospace);
+  font-size: 12px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.tv-md pre.code code {
+  padding: 0;
+  background: none;
+}
+.tv-md a {
+  color: inherit;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+.tv-md .md-table {
+  border-collapse: collapse;
+  margin: 0 0 8px;
+  font-size: 12px;
+}
+.tv-md .md-table th,
+.tv-md .md-table td {
+  padding: 4px 8px;
+  border: 1px solid var(--rule);
+  text-align: left;
+}
+.tv-md-block {
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--band);
+  max-height: 420px;
+  overflow: auto;
+}
+.tv-md-block .tv-md code,
+.tv-md-block .tv-md pre.code {
+  background: color-mix(in srgb, var(--ink) 7%, transparent);
+}

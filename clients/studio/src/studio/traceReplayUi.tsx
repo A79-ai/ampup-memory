@@ -7,6 +7,7 @@ import { useContext, useEffect, useState } from "react";
 import { call } from "../memory/api";
 import { errorText, transport } from "../transport";
 import { ListsSel } from "./traceListsUi";
+import { MdText } from "./traceSpans";
 import {
   compared,
   draftOf,
@@ -248,7 +249,7 @@ function Side({ label, f, note, replay = false }: { label: string; f: ReplayFigu
         ))}
       </div>
       {note && <div className="tr-small tr-muted">{note}</div>}
-      {f.reply ? <div className="tv-text trp-reply">{f.reply}</div> : <p className="tv-unsent">no reply</p>}
+      {f.reply ? <MdText text={f.reply} className="trp-reply" /> : <p className="tv-unsent">no reply</p>}
     </div>
   );
 }
