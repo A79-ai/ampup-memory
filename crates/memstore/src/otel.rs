@@ -115,6 +115,8 @@ pub struct Built {
     pub span_rows: Vec<(usize, crate::otel_spans::SpanRow)>,
     /// Spans of a trace whose conversation's episode came before, citing it.
     pub cited: Vec<crate::otel_spans::SpanRow>,
+    /// The model and tool calls among `cited`, citing the same episode.
+    pub cited_calls: Vec<crate::otel_calls::CallRow>,
     /// Spans not stored, and why: the commit's to say (an episode waiting for its owners' approval).
     pub rejected: usize,
     pub why: String,
@@ -321,10 +323,7 @@ pub fn build(
     let mut convs: BTreeMap<(String, String), Vec<Span>> = BTreeMap::new();
     let mut conv_of: BTreeMap<String, (String, String)> = BTreeMap::new();
     for (trace, spans) in &by_trace {
-        let conv = spans
-            .iter()
-            .find_map(|s| CONVERSATION.iter().find_map(|k| text(s.attrs.get(*k))))
-            .unwrap_or_else(|| trace.clone());
+        let conv = conversation(trace, spans);
         let ai: Vec<Span> = spans.iter().filter(|s| s.is_ai()).cloned().collect();
         if let Some(first) = ai.first() {
             let key = (first.service.clone(), conv);
@@ -347,13 +346,10 @@ pub fn build(
         let part = &digest(&ids.join(","))[..16];
         placed.insert((service.clone(), conv.clone()), episodes.len());
         let (service, conv) = (name(&service), name(&conv));
-        let has_calls = spans.iter().any(Span::is_call);
-        for s in spans
-            .iter()
-            .filter(|s| s.is_counted(has_calls) || s.is_tool())
-        {
-            built.calls.push((episodes.len(), s.call(&service, &conv)));
-        }
+        let i = episodes.len();
+        built
+            .calls
+            .extend(calls(&spans, &service, &conv).map(|c| (i, c)));
         let start = spans.iter().map(|s| s.start).filter(|t| *t > 0).min();
         episodes.push(json!({
             "source": format!("otel:{service}:{conv}"),
@@ -372,12 +368,24 @@ pub fn build(
                 .span_rows
                 .extend(spans.iter().map(|s| (i, s.row(writer, false)))),
             None if known.contains_key(&trace) => {
+                let episode = &known[&trace];
                 built
                     .cited
                     .extend(spans.iter().map(|s| crate::otel_spans::SpanRow {
-                        episode: known[&trace].clone(),
+                        episode: episode.clone(),
                         ..s.row(writer, false)
-                    }))
+                    }));
+                let ai: Vec<Span> = spans.iter().filter(|s| s.is_ai()).cloned().collect();
+                let (service, conv) =
+                    (name(&spans[0].service), name(&conversation(&trace, &spans)));
+                built
+                    .cited_calls
+                    .extend(
+                        calls(&ai, &service, &conv).map(|c| crate::otel_calls::CallRow {
+                            episode: episode.clone(),
+                            ..c
+                        }),
+                    );
             }
             None => {
                 for s in spans {
@@ -398,6 +406,19 @@ pub fn build(
         built
             .span_rows
             .extend(spans.iter().map(|s| (episodes.len(), s.row(writer, true))));
+        // Their calls' numbers too, by trace, read through this listing: a trace with no words to keep (an agent
+        // sending no content) still says what its calls cost.
+        let mut traces: BTreeMap<&str, Vec<Span>> = BTreeMap::new();
+        for s in spans.iter().filter(|s| s.is_ai()) {
+            traces.entry(s.trace.as_str()).or_default().push(s.clone());
+        }
+        for (trace, ai) in &traces {
+            let conv = name(&conversation(trace, ai));
+            let i = episodes.len();
+            built
+                .calls
+                .extend(calls(ai, &name(&service), &conv).map(|c| (i, c)));
+        }
         let service_name = name(&service);
         episodes.push(json!({
             "source": format!("otel:{service_name}:spans"),
@@ -412,6 +433,27 @@ pub fn build(
         built.ingest = Some(json!({"episodes": episodes}).to_string().into_bytes());
     }
     Ok(built)
+}
+
+/// The conversation a trace's spans say they are in, or the trace itself.
+fn conversation(trace: &str, spans: &[Span]) -> String {
+    spans
+        .iter()
+        .find_map(|s| CONVERSATION.iter().find_map(|k| text(s.attrs.get(*k))))
+        .unwrap_or_else(|| trace.to_string())
+}
+
+/// The rows of numbers of the model and tool calls among a conversation's AI `spans` (names as stored).
+fn calls<'a>(
+    spans: &'a [Span],
+    service: &'a str,
+    conv: &'a str,
+) -> impl Iterator<Item = crate::otel_calls::CallRow> + 'a {
+    let has_calls = spans.iter().any(Span::is_call);
+    spans
+        .iter()
+        .filter(move |s| s.is_counted(has_calls) || s.is_tool())
+        .map(move |s| s.call(service, conv))
 }
 
 /// Spans of no conversation as the body of an `agent_trace` episode: by trace, each a tree of its spans with

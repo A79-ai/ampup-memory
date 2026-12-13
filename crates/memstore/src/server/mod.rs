@@ -6847,6 +6847,7 @@ async fn ingest_traces(
     if !built.cited.is_empty() {
         let store = state.store.read().unwrap().clone();
         store.write_otel_spans(scope, &built.cited).await?;
+        store.write_otel_calls(scope, &built.cited_calls).await?;
     }
     if let Some(body) = &built.ingest {
         let done = ingest_episodes(state, scope, actor, body, key, platform, local).await?;

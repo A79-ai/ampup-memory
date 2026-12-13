@@ -781,24 +781,31 @@ async fn a_held_keys_writes_reach_no_one_before_the_person_approves_them() {
     assert!(said.contains("held for the person's approval"), "{said}");
 }
 
-/// One trace of one model call, its own trace id, from `service`, with its words and what it used.
-fn one_trace(trace_id: &str, service: &str) -> Value {
+/// One trace of one model call, its own trace id, from `service`, with what it used and, if `words`, its words.
+fn one_trace(trace_id: &str, service: &str, words: bool) -> Value {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_nanos() as u64;
     let s = |k: &str, v: &str| json!({"key": k, "value": {"stringValue": v}});
+    let mut attributes = vec![
+        s("gen_ai.operation.name", "chat"),
+        s("gen_ai.request.model", "mock"),
+        s("gen_ai.conversation.id", trace_id),
+        json!({"key": "gen_ai.usage.input_tokens", "value": {"intValue": "1200"}}),
+        json!({"key": "gen_ai.usage.output_tokens", "value": {"intValue": "300"}}),
+        json!({"key": "gen_ai.usage.cost", "value": {"doubleValue": 0.0125}}),
+    ];
+    if words {
+        attributes.push(s("gen_ai.prompt", "Which runway is open?"));
+        attributes.push(s("gen_ai.completion", "Runway two."));
+    }
     json!({"resourceSpans": [{
         "resource": {"attributes": [s("service.name", service)]},
         "scopeSpans": [{"spans": [{
             "traceId": trace_id, "spanId": "eee19b7ec3c1b174", "name": "chat mock",
             "startTimeUnixNano": now.to_string(), "endTimeUnixNano": (now + 1_000_000).to_string(),
-            "attributes": [s("gen_ai.operation.name", "chat"), s("gen_ai.request.model", "mock"),
-                           s("gen_ai.conversation.id", trace_id),
-                           s("gen_ai.prompt", "Which runway is open?"), s("gen_ai.completion", "Runway two."),
-                           json!({"key": "gen_ai.usage.input_tokens", "value": {"intValue": "1200"}}),
-                           json!({"key": "gen_ai.usage.output_tokens", "value": {"intValue": "300"}}),
-                           json!({"key": "gen_ai.usage.cost", "value": {"doubleValue": 0.0125}})],
+            "attributes": attributes,
         }]}],
     }]})
 }
@@ -809,10 +816,10 @@ async fn a_trace_shows_in_the_list_of_traces_as_soon_as_it_is_stored() {
     let port = free_port();
     let _server = serve_local(dir.path(), port, &[]).await;
     let http = reqwest::Client::new();
-    let send = |trace: &str| {
+    let send = |trace: &str, words: bool| {
         http.post(format!("http://127.0.0.1:{port}/v1/traces"))
             .header("x-memstore-readers", "group:local")
-            .json(&one_trace(trace, "list-check"))
+            .json(&one_trace(trace, "list-check", words))
             .send()
     };
     let listed = || async {
@@ -843,10 +850,11 @@ async fn a_trace_shows_in_the_list_of_traces_as_soon_as_it_is_stored() {
         "aa000000000000000000000000000001",
         "aa000000000000000000000000000002",
     );
-    assert_eq!(send(first).await.unwrap().status().as_u16(), 200);
+    assert_eq!(send(first, true).await.unwrap().status().as_u16(), 200);
     assert_eq!(listed().await, [first]);
-    // The list was kept for the reader: a trace stored after it shows on the very next read.
-    assert_eq!(send(second).await.unwrap().status().as_u16(), 200);
+    // The list was kept for the reader: a trace stored after it shows on the very next read, with what it used
+    // though it sent no words to keep (an agent sending no content).
+    assert_eq!(send(second, false).await.unwrap().status().as_u16(), 200);
     let now = listed().await;
     assert!(now.contains(&second.to_string()), "{now:?}");
 }
