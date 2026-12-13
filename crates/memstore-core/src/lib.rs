@@ -52,6 +52,7 @@ pub mod resident;
 pub mod shared_str;
 pub use coded::{Text, text, text_of};
 pub mod otel_calls;
+pub mod otel_feedback;
 pub mod otel_spans;
 pub mod retention;
 pub mod retry;
@@ -10382,6 +10383,7 @@ impl Store {
             scripts::SCRIPTS,
             otel_calls::OTEL_CALLS,
             otel_spans::OTEL_SPANS,
+            otel_feedback::OTEL_FEEDBACK,
             governance::TABLE,
         ]
         .map(|name| (ns.as_str(), name));

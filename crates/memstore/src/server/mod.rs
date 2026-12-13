@@ -7732,6 +7732,14 @@ async fn handle(
             json!({"error": "POST {fact_id, signal: positive|negative|very_negative, reason?} to /feedback"}),
         ));
     }
+    // Feedback on applications' traces (`crate::trace_feedback`): a reader's, or an application's own ingest key's.
+    let trace_feedback_route = !internal && path == "/traces/feedback";
+    if trace_feedback_route && req.method() != hyper::Method::POST {
+        return Ok(reply(
+            StatusCode::METHOD_NOT_ALLOWED,
+            json!({"error": "POST {trace_id, span_id?, value: good|bad|<label>, note?} (or {conversation_id, service?, ...}; withdraw: true in place of a value) to /traces/feedback"}),
+        ));
+    }
     let log_route = !internal && path == "/log_answer";
     if log_route && req.method() != hyper::Method::POST {
         return Ok(reply(
@@ -7801,6 +7809,7 @@ async fn handle(
         && !advice_route
         && !log_route
         && !feedback_route
+        && !trace_feedback_route
         && !runs_route
         && !traces_route
         && !transcripts_route
@@ -9134,6 +9143,96 @@ async fn handle(
             .await,
         );
         return Ok(reply(status, v));
+    }
+    // `/traces/feedback`: feedback on a span, a trace or a session of an application's traces
+    // (`crate::trace_feedback`). A person gives it where `/feedback` takes theirs (this memory read and written, on
+    // main, never by a viewer), on what they may read; the org's (or team's) own ingest key in its own memory, as
+    // `/acl` and `/retract` take it, on the spans it sent, for one of its application's users. Nobody else: a
+    // reader or writer service key, another org's key.
+    if trace_feedback_route {
+        use crate::people::directory::KeyRole;
+        let Some(who) = who.clone() else {
+            return Ok(reply(StatusCode::NOT_FOUND, json!({"error": "not here"})));
+        };
+        let own = via.key.as_ref().map(|k| match &k.team {
+            Some(t) => Scope::team(&k.org, t),
+            None => Scope::org(&k.org),
+        });
+        let ingest_key = matches!((&via.key, own), (Some(k), Some(Ok(own)))
+            if k.role == KeyRole::Ingest
+                && own == scope
+                && named_scope(&req_query).is_none()
+                && !matches!(scope, Scope::Org | Scope::User(_)));
+        let person = !ingest_key
+            && !via.read_only
+            && via.may_read()
+            && (via.is_person() || state.fixed())
+            && writes_for(
+                &state,
+                &via,
+                &scope,
+                sel_org.as_deref(),
+                sel_team.as_deref(),
+            ) == Writes::Scope;
+        if !ingest_key && !person {
+            let why = match (&via.key, via.read_only) {
+                (Some(k), _) if k.role == KeyRole::Ingest => {
+                    format!("{} gives feedback on its own org's traces only", who.user())
+                }
+                (_, true) => reads_only_why(&who, &via, None),
+                _ => format!(
+                    "feedback on {scope}'s traces isn't taken from {} here: a person who reads and writes this memory gives it, or the ingest key that sent the trace",
+                    who.user()
+                ),
+            };
+            eprintln!("refused {path} for {}: {why} (app {app})", who.user());
+            let mine = member_org(&state, None, &via, scope.org_name()).await;
+            refused(mine, who.user(), 403, audit::Reason::NotMember);
+            return Ok(reply(StatusCode::FORBIDDEN, json!({"error": why})));
+        }
+        if !view.is_main() {
+            return Ok(reply(
+                StatusCode::BAD_REQUEST,
+                json!({"error": "feedback is on main as it is now: drop the branch and snapshot (at)"}),
+            ));
+        }
+        record_use(&state, Some(&who), &via, &scope, audit::route(&path), true).await;
+        // Feedback is kept memory too: an expired org takes none until it is renewed.
+        if let Some(l) = crate::limits::write_gate(scope.org_name()) {
+            return Ok(reply(limit_status(&l), l.body()));
+        }
+        let store = state.store.read().unwrap().clone();
+        let args: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+        let key = via.key.as_ref().filter(|_| ingest_key).map(|k| k.user());
+        let giver = match &key {
+            Some(k) => crate::trace_feedback::Giver::Key(k.as_str()),
+            None => crate::trace_feedback::Giver::Reader(&who),
+        };
+        let done = async {
+            let pii = store.directory().await?.dir.redacts_pii(&scope);
+            crate::trace_feedback::give(&store, &scope, giver, pii, &args).await
+        };
+        return Ok(match done.await {
+            Ok(v) => reply(StatusCode::OK, v),
+            Err(e) => match e.downcast_ref::<crate::trace_feedback::Refused>() {
+                Some(r) => {
+                    let status = match r {
+                        crate::trace_feedback::Refused::Bad(_) => StatusCode::BAD_REQUEST,
+                        crate::trace_feedback::Refused::NotFound(_) => StatusCode::NOT_FOUND,
+                        crate::trace_feedback::Refused::Forbidden(_) => StatusCode::FORBIDDEN,
+                    };
+                    reply(status, json!({"error": r.to_string()}))
+                }
+                None => {
+                    eprintln!("feedback on a trace failed: {e:#}");
+                    crate::report::failure("trace feedback", &e);
+                    reply(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        json!({"error": "feedback failed"}),
+                    )
+                }
+            },
+        });
     }
     if about_route {
         let Some(who) = who else {
@@ -11523,6 +11622,7 @@ const PERSONAL_KEY_ROUTES: &[&str] = &[
     "/runs",
     "/runs/reward",
     "/feedback",
+    "/traces/feedback",
     "/pin",
     "/mcp",
 ];

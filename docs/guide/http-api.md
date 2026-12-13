@@ -158,6 +158,7 @@ as if it didn't exist.
 | `POST /retract` | the operator, an org admin, or an ingest key for its own records | `{source_prefix \| source \| episode_id, except?, hold?}` |
 | `POST /acl` | admin key | `{source_prefix \| source \| episode_id, acl}` |
 | `POST /feedback` | a person who may read the fact | `{fact_id, signal: positive \| negative \| very_negative, reason?}` |
+| `POST /traces/feedback` | a person who may read the trace, or the ingest key that sent it | `{trace_id, span_id?, value, note?}` on a trace or one of its spans, `{conversation_id, service?, value, note?}` on a session; `withdraw: true` in place of `value` |
 
 - `/ingest`: an ACL must name its readers (empty or `*` is a 400). A record for a whole org names
   `group:<org>.all`. On `serve --local`, its one caller ingests into the memory it serves (a person bringing in
@@ -167,6 +168,16 @@ as if it didn't exist.
 - `/facts`: each fact's quote (at least 12 characters) must occur in a cited episode, and every word of its entity
   and value (common words aside) must occur in the cited text.
 - `/forget` re-ACLs the episode to an entry nobody holds; the ledger keeps the change.
+- `/traces/feedback` is feedback on an application's traces (`/v1/traces`): `value` is `good`, `bad`, or a short
+  label (the verdict a judge should have given, say), and `note` is masked as a span's text is. Each author has one
+  say per span, trace or session: a later one replaces it, and `withdraw: true` takes it back. A trace the caller
+  can't read answers as one never sent (404). An ingest key gives it on the spans it sent itself, for one of its
+  application's users (`user`, an opaque id), and reads nothing back. `/browse {"op": "otel_feedback", "trace_id":
+  ...}` (or `"conversation_id"`) reads what stands on a trace and its spans (or a session), and `{"op":
+  "otel_feedback_traces", "days": 7}` lists the traces and sessions with feedback, each with how many say `good`,
+  `bad` or another label (`relabelled`). Feedback is read by whoever reads every part of the trace (or session)
+  its author read when giving it, and is erased when any of those parts is erased or expires. `conversation_id` is
+  the session's id as the trace reads show it.
 - `/retract` hides an episode, and every fact citing it, for every reader on every branch at every time. The bytes
   stay until a purge (`ampup-memory org purge`). A retracted record written again stays retracted. An ingest key
   retracts one source, one episode, or a prefix that names a source family and something in it

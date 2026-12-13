@@ -43,6 +43,10 @@ const PRIVATE: &str = "xmineprivate";
 /// The tag of a session's transcript (`start_session` … `end_session`): its owner's alone.
 const SESSION: &str = "xsessionprivate";
 
+/// The id of that trace's conversation trace ([`otlp_export`]), and of its model call's span.
+const OTEL_TRACE: &str = "5b8efff798038103d269b633813fc60c";
+const OTEL_SPAN: &str = "eee19b7ec3c1b174";
+
 /// The tag of an application's agent trace an ingest key sent over OTLP (`/v1/traces`), naming carol alone as its
 /// reader: hers alone.
 const TRACE: &str = "xoteltrace";
@@ -748,6 +752,15 @@ async fn no_read_path_returns_memory_from_outside_the_callers_scope() {
         );
         tokio::time::sleep(Duration::from_millis(250)).await;
     };
+    // Carol says the trace's verdict was wrong (`/traces/feedback`): her note names the trace's tag, so it reaching
+    // anyone who can't read the trace, on any read below, is a leak.
+    let (status, raw) = post(
+        &format!("{s}/traces/feedback?org=acme"),
+        &carol,
+        &json!({"trace_id": OTEL_TRACE, "value": "bad", "note": format!("{TRACE} the verdict was wrong")}),
+    )
+    .await;
+    assert_eq!(status, 200, "carol's feedback on her trace: {raw}");
     let person = |email: &str| id_token(&issuer, email);
     // Aliases take names from everyone's: an org's own admin can't give it one, or point one at it.
     for (who, org) in [("alice@acme.com", "acme"), ("gary@globex.com", "globex")] {
@@ -1613,7 +1626,7 @@ async fn no_read_path_returns_memory_from_outside_the_callers_scope() {
         },
         Caller {
             name: "acme reader key",
-            bearer: a_reader,
+            bearer: a_reader.clone(),
             kind: Kind::Key {
                 org: "acme",
                 team: None,
@@ -1973,6 +1986,30 @@ async fn no_read_path_returns_memory_from_outside_the_callers_scope() {
                 }
                 checked += 1;
             }
+            // The feedback on them (`otel_feedback`, `otel_feedback_traces`): only where the caller reads the trace
+            // it is on. Carol's note carries the trace's tag.
+            for req in [
+                json!({"op": "otel_feedback", "trace_id": OTEL_TRACE}),
+                json!({"op": "otel_feedback", "conversation_id": OTEL_TRACE}),
+                json!({"op": "otel_feedback_traces", "days": 30}),
+            ] {
+                let (status, answer) = post(&format!("{s}/browse{sel}"), &c.bearer, &req).await;
+                let w = what("/browse otel_feedback");
+                assert_clean(&w, &answer, &foreign_browse, &[]);
+                if is_carol(c)
+                    && reads_browse.is_some_and(|s| s.to_string() == "org:acme")
+                    && req["conversation_id"].is_null()
+                {
+                    assert_eq!(status, 200, "{w}: {answer}");
+                    let note = req["days"].is_null().then(|| TRACE.to_string());
+                    let want: Vec<String> =
+                        note.into_iter().chain([r#""bad":1"#.to_string()]).collect();
+                    assert_sees(&w, &answer, &want);
+                } else if status == 200 {
+                    assert!(!answer.contains(r#""bad":1"#), "{w}: {answer}");
+                }
+                checked += 1;
+            }
             for (id, home, tag) in &tags.episodes {
                 let (reads, foreign) = (reads_browse, &foreign_browse);
                 let own = reads.is_some_and(|s| &s.to_string() == home);
@@ -2245,6 +2282,8 @@ async fn no_read_path_returns_memory_from_outside_the_callers_scope() {
     checked += pinned_reads(s, &callers, &selections, tags).await;
     checked += cross_scope_reads(s, &store, &callers, &selections, tags, &person).await;
     checked += feedback_reaches_only_readers(s, &carol, &person).await;
+    let keys = [a_ingest.as_str(), a_reader.as_str(), b_writer.as_str()];
+    checked += trace_feedback_reaches_only_readers(s, &carol, &person, keys).await;
 
     // Taken out of the org, carol's personal key goes with her: refused on every read, at once.
     admin(
@@ -2430,6 +2469,412 @@ async fn feedback_reaches_only_readers(
         checked += 1;
     }
     checked
+}
+
+/// Feedback on a trace (`POST /traces/feedback`; `/browse` `otel_feedback` and `otel_feedback_traces`) is written and
+/// read only where the trace is read. Carol alone reads the trace ([`TRACE`]), and has said its verdict was wrong.
+/// Everyone else who asks to write on it, on one of its spans or on its session is answered as for a trace never
+/// sent, and nothing of theirs counts; outside the scope, or as a key that isn't the one that sent it, they are
+/// refused as on any write there. An ingest key writes on the spans it sent, for a user of its own, and reads
+/// nothing. A trace's id is its sender's to choose: another key sending the same id to another reader gives that
+/// reader none of the feedback on Carol's trace, and Carol none of theirs.
+async fn trace_feedback_reaches_only_readers(
+    s: &str,
+    carol: &str,
+    person: &impl Fn(&str) -> String,
+    [a_ingest, a_reader, b_writer]: [&str; 3],
+) -> usize {
+    let mut checked = 0;
+    let (bob, alice, dan, erin) = (
+        person("bob@acme.com"),
+        person("alice@acme.com"),
+        person("dan@acme.com"),
+        person("erin@globex.com"),
+    );
+    let (team, org, globex) = ("?org=acme&team=a1", "?org=acme", "?org=globex");
+    let give = |sel: &str, bearer: &str, body: Value| {
+        let (url, bearer) = (format!("{s}/traces/feedback{sel}"), bearer.to_string());
+        async move { post(&url, &bearer, &body).await }
+    };
+    let read = |sel: &str, bearer: &str, req: Value| {
+        let (url, bearer) = (format!("{s}/browse{sel}"), bearer.to_string());
+        async move {
+            let (status, raw) = post(&url, &bearer, &req).await;
+            let v: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
+            (status, raw, v)
+        }
+    };
+    let on_trace = json!({"op": "otel_feedback", "trace_id": OTEL_TRACE});
+    let on_session = json!({"op": "otel_feedback", "conversation_id": OTEL_TRACE});
+    let listed = json!({"op": "otel_feedback_traces", "days": 1});
+    // The three things feedback goes on, as the trace's and as ones never sent (a trace with no conversation named
+    // is a session of its own, by its id).
+    let (no_trace, no_span, no_session) = ("0".repeat(32), "0".repeat(16), "f".repeat(32));
+    let targets = [
+        (
+            json!({"trace_id": OTEL_TRACE}),
+            json!({"trace_id": no_trace}),
+        ),
+        (
+            json!({"trace_id": OTEL_TRACE, "span_id": OTEL_SPAN}),
+            json!({"trace_id": no_trace, "span_id": no_span}),
+        ),
+        (
+            json!({"conversation_id": OTEL_TRACE}),
+            json!({"conversation_id": no_session}),
+        ),
+    ];
+    let with = |target: &Value, more: Value| {
+        let mut v = target.clone();
+        for (k, x) in more.as_object().unwrap() {
+            v[k] = x.clone();
+        }
+        v
+    };
+    let blank = |raw: &str| {
+        raw.replace(OTEL_TRACE, "<id>")
+            .replace(&no_trace, "<id>")
+            .replace(&no_session, "<id>")
+            .replace(OTEL_SPAN, "<span>")
+            .replace(&no_span, "<span>")
+    };
+    // Carol, who reads the trace, says of its model call's span what the verdict should have been, and of its
+    // session that it went well. Only an application's key writes for a user of its own.
+    for (target, value) in [(&targets[1].0, "fact"), (&targets[2].0, "good")] {
+        let (status, raw) = give(org, carol, with(target, json!({"value": value}))).await;
+        assert_eq!(status, 200, "carol on {target}: {raw}");
+    }
+    let (status, raw) = give(
+        org,
+        carol,
+        json!({"trace_id": OTEL_TRACE, "value": "good", "user": "u-17"}),
+    )
+    .await;
+    assert_eq!(status, 403, "carol wrote as an application's user: {raw}");
+    // Refused, as a trace never sent is: what the refusal says, with the trace's ids in place of made-up ones.
+    // The org's admin reads no more of a trace than its readers name.
+    for (who, bearer, sel) in [
+        ("bob", &bob, org),
+        ("alice", &alice, org),
+        ("dan", &dan, org),
+        ("erin", &erin, globex),
+    ] {
+        for (real, missing) in &targets {
+            let note = json!({"value": "bad", "note": "xotelintruder"});
+            let (status, raw) = give(sel, bearer, with(real, note.clone())).await;
+            let (s2, raw2) = give(sel, bearer, with(missing, note)).await;
+            assert_eq!(status, 404, "{who} gave feedback on {real} in {sel}: {raw}");
+            assert_eq!(
+                (status, blank(&raw)),
+                (s2, blank(&raw2)),
+                "{who} on {real} in {sel} is told apart from a trace never sent"
+            );
+            // Nor is there anything of theirs, or of hers, to take back.
+            let (status, raw) = give(sel, bearer, with(real, json!({"withdraw": true}))).await;
+            assert_eq!(
+                status, 404,
+                "{who} withdrew feedback on {real} in {sel}: {raw}"
+            );
+            checked += 3;
+        }
+    }
+    // Selecting a scope they aren't in, people are refused before any trace is looked at; so is every key but the
+    // one that sent the trace, in its own memory, and the operator's.
+    let other = format!("msk_{}other", uuid::Uuid::new_v4().simple());
+    admin(
+        s,
+        json!({"op": "create_key", "org": "acme", "name": "other_app", "role": "ingest", "key": other}),
+    )
+    .await;
+    for (who, bearer, sel) in [
+        ("bob", bob.as_str(), team),
+        ("erin", erin.as_str(), org),
+        ("acme's reader key", a_reader, ""),
+        ("acme's reader key", a_reader, org),
+        ("globex's writer key", b_writer, ""),
+        ("globex's writer key", b_writer, org),
+        ("acme's ingest key", a_ingest, globex),
+        ("the operator's key", ADMIN_KEY, org),
+    ] {
+        for (real, _) in &targets {
+            let body = with(real, json!({"value": "bad", "note": "xotelintruder"}));
+            let (status, raw) = give(sel, bearer, body).await;
+            assert!(
+                status == 401 || status == 403,
+                "{who} gave feedback on {real} in {sel:?}: {status} {raw}"
+            );
+            checked += 1;
+        }
+    }
+    // An ingest key gives feedback only on what it sent: another key of the same org is answered as for a trace
+    // never sent. The key that sent the trace writes its application's user's thumbs up, and reads nothing back.
+    for (real, missing) in &targets {
+        let thumb = json!({"value": "bad", "user": "u-99", "note": "xotelintruder"});
+        let (status, raw) = give("", &other, with(real, thumb.clone())).await;
+        let (s2, raw2) = give("", &other, with(missing, thumb)).await;
+        assert_eq!(status, 404, "another key gave feedback on {real}: {raw}");
+        assert_eq!(
+            (status, blank(&raw)),
+            (s2, blank(&raw2)),
+            "another key on {real}"
+        );
+        checked += 2;
+    }
+    let thumb = json!({"trace_id": OTEL_TRACE, "value": "good", "user": "u-17"});
+    let (status, raw) = give("", a_ingest, thumb).await;
+    assert_eq!(status, 200, "the key that sent the trace: {raw}");
+    for req in [&on_trace, &on_session, &listed] {
+        let (status, raw, _) = read("", a_ingest, req.clone()).await;
+        assert_eq!(status, 403, "an ingest key read feedback: {raw}");
+        assert!(!raw.contains(TRACE) && !raw.contains("u-17"), "{raw}");
+        checked += 1;
+    }
+    // What stands, as Carol reads it: her say on the trace, on its span and on its session, and the application's
+    // user's. Nothing of anyone refused above.
+    let hers = async || {
+        let (status, raw, on) = read(org, carol, on_trace.clone()).await;
+        assert_eq!(status, 200, "{raw}");
+        let (_, raw2, session) = read(org, carol, on_session.clone()).await;
+        let (_, raw3, list) = read(org, carol, listed.clone()).await;
+        for r in [&raw, &raw2, &raw3] {
+            assert!(
+                !r.contains("xotelintruder") && !r.contains("xotelforged") && !r.contains("u-99"),
+                "carol reads feedback that was refused, or another reader's: {r}"
+            );
+        }
+        (on, session, list)
+    };
+    let (on, session, list) = hers().await;
+    let counts = |v: &Value| {
+        ["feedback", "good", "bad", "relabelled"].map(|k| v[k].as_u64().unwrap_or(u64::MAX))
+    };
+    assert_eq!(counts(&on), [3, 1, 1, 1], "{on}");
+    let records = on["records"].as_array().unwrap();
+    let said = |kind: &str, value: &str, author: &str| {
+        records.iter().any(|r| {
+            r["kind"] == kind
+                && r["value"] == value
+                && r["author"] == author
+                && r["trace_id"] == OTEL_TRACE
+        })
+    };
+    assert!(
+        said("trace", "bad", "carol@acme.com")
+            && said("span", "fact", "carol@acme.com")
+            && said("trace", "good", "key:acme/feed"),
+        "{on}"
+    );
+    assert!(
+        records
+            .iter()
+            .any(|r| r["user"] == "u-17" && r["mine"] == false)
+            && records
+                .iter()
+                .any(|r| r["span_id"] == OTEL_SPAN && r["mine"] == true),
+        "{on}"
+    );
+    assert_eq!(counts(&session), [1, 1, 0, 0], "{session}");
+    let row = &list["traces"][0];
+    assert_eq!(
+        (
+            list["total"].as_u64(),
+            row["trace_id"].as_str(),
+            counts(row),
+            row["spans"].as_u64()
+        ),
+        (Some(1), Some(OTEL_TRACE), [3, 1, 1, 1], Some(1)),
+        "{list}"
+    );
+    assert_eq!(list["total_sessions"], 1, "{list}");
+    // No one who can't read the trace reads any of it: the same answer as for a trace with no feedback.
+    for (who, bearer, sel) in [
+        ("bob", bob.as_str(), org),
+        ("alice", alice.as_str(), org),
+        ("dan", dan.as_str(), org),
+        ("erin", erin.as_str(), globex),
+        ("acme's reader key", a_reader, ""),
+    ] {
+        for (req, missing) in [
+            (
+                &on_trace,
+                json!({"op": "otel_feedback", "trace_id": no_trace}),
+            ),
+            (
+                &on_session,
+                json!({"op": "otel_feedback", "conversation_id": no_session}),
+            ),
+            (&listed, listed.clone()),
+        ] {
+            let (status, raw, v) = read(sel, bearer, req.clone()).await;
+            let (s2, raw2, _) = read(sel, bearer, missing).await;
+            assert_eq!(status, 200, "{who} {sel} {req}: {raw}");
+            assert!(
+                !raw.contains(TRACE) && !raw.contains("carol") && !raw.contains("u-17"),
+                "{who} reads feedback on a trace they can't read in {sel:?}: {raw}"
+            );
+            assert_eq!(
+                (status, blank(&raw)),
+                (s2, blank(&raw2)),
+                "{who} {sel} {req} is told apart from a trace with no feedback"
+            );
+            assert!(
+                v["feedback"].as_u64().unwrap_or(0) == 0
+                    && v["total"].as_u64().unwrap_or(0) == 0
+                    && v["total_sessions"].as_u64().unwrap_or(0) == 0,
+                "{who} counts feedback on a trace they can't read in {sel:?}: {raw}"
+            );
+            checked += 1;
+        }
+    }
+    // Another key sends a trace of the same id, to Dan alone. Dan now reads a trace by that id, and none of the
+    // feedback on Carol's; what he and that key then say of theirs never reaches Carol.
+    let r = CLIENT
+        .post(format!("{s}/v1/traces"))
+        .bearer_auth(&other)
+        .header("content-type", "application/json")
+        .header("x-memstore-readers", "user:dan@acme.com")
+        .body(otlp_export("xotelforged").to_string())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status().as_u16(), 200, "{}", r.text().await.unwrap());
+    let t = Instant::now();
+    loop {
+        let trace = json!({"op": "otel_trace", "trace_id": OTEL_TRACE});
+        let (_, raw, v) = read(org, &dan, trace).await;
+        assert!(!raw.contains(TRACE), "dan reads carol's trace: {raw}");
+        if v["spans"].as_array().is_some_and(|a| !a.is_empty()) {
+            break;
+        }
+        assert!(
+            t.elapsed() < Duration::from_secs(30),
+            "dan never read the trace sent to him: {raw}"
+        );
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    for req in [&on_trace, &on_session, &listed] {
+        let (status, raw, v) = read(org, &dan, req.clone()).await;
+        assert_eq!(status, 200, "{raw}");
+        assert!(
+            !raw.contains(TRACE) && !raw.contains("carol") && !raw.contains("u-17"),
+            "dan reads the feedback on carol's trace through a trace of the same id: {raw}"
+        );
+        assert!(
+            v["feedback"].as_u64().unwrap_or(0) == 0 && v["total"].as_u64().unwrap_or(0) == 0,
+            "{raw}"
+        );
+        checked += 1;
+    }
+    for (target, _) in &targets {
+        let note = json!({"value": "bad", "note": "xotelforged dan's own"});
+        let (status, raw) = give(org, &dan, with(target, note)).await;
+        assert_eq!(status, 200, "dan on his own trace's {target}: {raw}");
+        let thumb = json!({"value": "bad", "user": "u-99"});
+        let (status, raw) = give("", &other, with(target, thumb)).await;
+        assert_eq!(
+            status, 200,
+            "the other key on its own trace's {target}: {raw}"
+        );
+    }
+    let (_, raw, v) = read(org, &dan, on_trace.clone()).await;
+    assert_eq!(counts(&v), [4, 0, 4, 0], "dan's own: {raw}");
+    assert!(!raw.contains(TRACE) && !raw.contains("carol"), "{raw}");
+    let (on2, session2, list2) = hers().await;
+    assert_eq!(
+        (counts(&on2), counts(&session2), counts(&list2["traces"][0])),
+        (counts(&on), counts(&session), counts(row)),
+        "carol's feedback after dan's: {on2}"
+    );
+    checked += 4;
+    // Her say is hers to change and to take back: the newest stands, and a withdrawal leaves none.
+    let (status, raw) = give(org, carol, json!({"trace_id": OTEL_TRACE, "value": "good"})).await;
+    assert_eq!(status, 200, "{raw}");
+    let (on, ..) = hers().await;
+    assert_eq!(counts(&on), [3, 2, 0, 1], "{on}");
+    let (status, raw) = give(
+        org,
+        carol,
+        json!({"trace_id": OTEL_TRACE, "withdraw": true}),
+    )
+    .await;
+    assert_eq!(status, 200, "{raw}");
+    let (on, ..) = hers().await;
+    assert_eq!(counts(&on), [2, 1, 0, 1], "{on}");
+    let (status, raw) = give(
+        org,
+        carol,
+        json!({"trace_id": OTEL_TRACE, "withdraw": true}),
+    )
+    .await;
+    assert_eq!(status, 404, "{raw}");
+    // A third key sends a trace of the same id to Carol and Dan both. What Carol then says of the trace is said of
+    // all she reads of it, her own trace among it: Dan, who reads only the copy they share, reads none of it, on
+    // the trace, its span or its session.
+    let shared = format!("msk_{}shared", uuid::Uuid::new_v4().simple());
+    admin(
+        s,
+        json!({"op": "create_key", "org": "acme", "name": "shared_app", "role": "ingest", "key": shared}),
+    )
+    .await;
+    let r = CLIENT
+        .post(format!("{s}/v1/traces"))
+        .bearer_auth(&shared)
+        .header("content-type", "application/json")
+        .header(
+            "x-memstore-readers",
+            "user:carol@acme.com,user:dan@acme.com",
+        )
+        .body(otlp_export("xotelshared").to_string())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status().as_u16(), 200, "{}", r.text().await.unwrap());
+    let t = Instant::now();
+    loop {
+        let trace = json!({"op": "otel_trace", "trace_id": OTEL_TRACE});
+        let (_, hers, _) = read(org, carol, trace.clone()).await;
+        let (_, his, _) = read(org, &dan, trace).await;
+        assert!(!his.contains(TRACE), "dan reads carol's trace: {his}");
+        if hers.contains("xotelshared") && his.contains("xotelshared") {
+            break;
+        }
+        assert!(
+            t.elapsed() < Duration::from_secs(30),
+            "carol and dan never read the trace sent to both: {hers} {his}"
+        );
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    for (target, _) in &targets {
+        let note = json!({"value": "bad", "note": "xotelsecret of carol's own trace"});
+        let (status, raw) = give(org, carol, with(target, note)).await;
+        // Her session is now in two services by one id: she names the one she means.
+        let (status, raw) = match status {
+            400 if raw.contains("name its service") => {
+                let named = json!({"value": "bad", "note": "xotelsecret of carol's own trace",
+                                   "service": format!("{TRACE}-bot")});
+                give(org, carol, with(target, named)).await
+            }
+            _ => (status, raw),
+        };
+        assert_eq!(status, 200, "carol on {target}: {raw}");
+    }
+    let (_, raw, v) = read(org, carol, on_trace.clone()).await;
+    assert!(raw.contains("xotelsecret"), "carol's own: {raw}");
+    assert_eq!(counts(&v), [3, 1, 2, 0], "carol's own: {raw}");
+    for (who, bearer) in [("dan", &dan), ("bob", &bob), ("alice", &alice)] {
+        for req in [&on_trace, &on_session, &listed] {
+            let (status, raw, _) = read(org, bearer, req.clone()).await;
+            assert_eq!(status, 200, "{raw}");
+            assert!(
+                !raw.contains("xotelsecret") && !raw.contains("carol"),
+                "{who} reads what carol said of a trace they read only a copy of: {raw}"
+            );
+            checked += 1;
+        }
+    }
+    let (_, raw, v) = read(org, &dan, on_trace.clone()).await;
+    assert_eq!(counts(&v), [4, 0, 4, 0], "dan's own: {raw}");
+    checked + 3
 }
 
 /// Pinned reads (`memstore::pins`): a long-running reader pins the memory it reads (`POST /pin`) and reads it
