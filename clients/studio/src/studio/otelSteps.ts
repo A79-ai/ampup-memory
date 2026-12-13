@@ -82,7 +82,7 @@ export interface OtelListed {
   service: string;
   /** Its root span's name. */
   root: string;
-  /** What kind of work it is (`agent`, `judge`, `extraction`, `request`, `generic`, or one its sender named): which
+  /** What kind of work it is (`agent`, `judge`, `extraction`, `request`, `advice`, `generic`, or one its sender named): which
    * view opens it. Absent from older servers. */
   kind?: string;
   /** What its root says of it (`ampup.trace.*`, by the rest of the name): a judge's `kept`, a request's `route`. */

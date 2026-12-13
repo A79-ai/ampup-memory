@@ -1053,3 +1053,16 @@ button.tv-c {
 .ts-arrow {
   color: var(--faint);
 }
+
+/* What a row of an extraction's reply says beyond its text: a key and its value each. */
+.tv-kv {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px 12px;
+  margin-top: 3px;
+  font-size: 12px;
+  color: var(--ink-2);
+}
+.tv-k {
+  color: var(--faint);
+}

@@ -12,6 +12,7 @@ import { KIND_ORDER, SPECS, factsOf, specOf, type KindSpec } from "./traceKinds"
 import { LinkedTraces, SessionChip, causal, type OpenEntry } from "./traceLinks";
 import {
   CLOSE_CALL,
+  advice,
   brief,
   candidates,
   rootAttrs,
@@ -21,6 +22,7 @@ import {
   took,
   type Judged,
   type TraceKind,
+  type Extracted,
   type TraceModel,
 } from "./traceModel";
 import { Spans, useSpanState, type SpanState } from "./traceSpans";
@@ -364,6 +366,24 @@ function JudgeView(p: ViewProps) {
   );
 }
 
+/** What a row of an extraction's reply says beyond its text, its kind and its quote, a key and its value each:
+ * whatever shape the reply's rows are (a fact's subject, its dates, the line it came from). */
+function RowFields({ i }: { i: Extracted }) {
+  const fields = Object.entries(i.row).filter(
+    ([, v]) => (typeof v === "string" || typeof v === "number" || typeof v === "boolean") && v !== "" && v !== i.text && v !== i.kind && v !== i.quote,
+  );
+  if (!fields.length) return null;
+  return (
+    <span className="tv-kv" data-fields={fields.length}>
+      {fields.map(([k, v]) => (
+        <span key={k}>
+          <span className="tv-k">{k}</span> {String(v)}
+        </span>
+      ))}
+    </span>
+  );
+}
+
 /** An extraction: one record read into what is written down from it. The record beside what was written, each
  * thing written marked where it came from. */
 function ExtractionView(p: ViewProps) {
@@ -427,7 +447,10 @@ function ExtractionView(p: ViewProps) {
               <li key={i.n}>
                 <button type="button" className={`tv-item${on === i.n ? " on" : ""}`} onClick={() => pick(i.n)}>
                   <span className="tv-n">{i.n}</span>
-                  <span>{i.text}</span>
+                  <span>
+                    {i.text}
+                    <RowFields i={i} />
+                  </span>
                   {i.kind && <span className="tv-pill">{i.kind}</span>}
                 </button>
               </li>
@@ -495,12 +518,69 @@ function RequestView(p: ViewProps) {
   );
 }
 
+/** A question routed to a line of advice, where the routing is a trace of its own: what was asked, then each line
+ * it was judged against with how likely the model found it, the one picked marked. */
+function AdviceView(p: ViewProps) {
+  const st = useSpanState();
+  const { m } = p;
+  const a = useMemo(() => advice(m), [m]);
+  const said = rootAttrs(m.spans);
+  const picked = typeof said.picked === "string" ? said.picked : null;
+  return (
+    <>
+      <Header p={p} spec={SPECS.advice} st={st} chips={picked ? [`picked ${picked}`] : said.routed === false ? ["none fits"] : []} />
+      <div className="tv-two">
+        <div className="tv-pane">
+          <div className="tv-pane-head">
+            <span>Asked</span>
+          </div>
+          {a.asked ? <div className="tv-source">{a.asked}</div> : <p className="tr-muted tr-small">Its call carries no question.</p>}
+        </div>
+        <div className="tv-pane">
+          <div className="tv-pane-head">
+            <span>Lines judged · {a.lines.length}</span>
+            <span className="tr-muted tr-small">most likely first</span>
+          </div>
+          {a.frame && <p className="tr-muted tr-small">Each was asked: {a.frame} …</p>}
+          <div className="tv-tips">
+            {a.lines.map((c, i) => (
+              <div key={i} data-advice-line={c.question}>
+                <span>
+                  <button type="button" className="tv-lk" onClick={() => st.pick(c.node.id)}>
+                    {brief(c.text, 220)}
+                  </button>
+                </span>
+                {/* The likeliest is the one picked, where one was. */}
+                {i === 0 && picked && <span className="tv-pill tv-pill-kept">picked</span>}
+                <span className={`tv-pill${(c.likely ?? 0) >= 0.5 ? " tv-pill-kept" : ""}`}>
+                  {c.likely != null ? c.likely.toFixed(2) : (c.choice ?? "—")}
+                </span>
+              </div>
+            ))}
+            {!a.lines.length && !a.said && <p className="tr-muted tr-small">No line was judged.</p>}
+          </div>
+          {a.said && (
+            <>
+              <div className="tv-lb">The router answered</div>
+              <div className="tv-text tr-small">{a.said}</div>
+            </>
+          )}
+        </div>
+      </div>
+      <Folded title={`Timeline · ${plural(m.spans.length, "span")}`}>
+        <Spans m={m} st={st} />
+      </Folded>
+    </>
+  );
+}
+
 /** Every kind with its view. A kind added to traceKinds.ts must be given one here. */
 export const VIEWS: Record<TraceKind, TraceView> = {
   agent: { ...SPECS.agent, View: AgentView },
   judge: { ...SPECS.judge, View: JudgeView },
   extraction: { ...SPECS.extraction, View: ExtractionView },
   request: { ...SPECS.request, View: RequestView },
+  advice: { ...SPECS.advice, View: AdviceView },
   generic: { ...SPECS.generic, View: GenericView },
 };
 

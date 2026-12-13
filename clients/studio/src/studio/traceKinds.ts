@@ -95,6 +95,22 @@ export const SPECS: Record<TraceKind, KindSpec> = {
     lede: () => "One request served: its model calls, in the order they ran.",
     summary: (t) => line(text(t.attrs.route), n(t.calls, "call"), failures(t)),
   },
+  advice: {
+    kind: "advice",
+    label: "Advice",
+    title: (t, m) => {
+      const asked = m?.steps.find((s) => s.kind === "user");
+      return line("Advice routed", asked && `“${first(asked.text, 60)}”`);
+    },
+    lede: () => "A question routed to one line of advice: the lines it was judged against, and the one picked.",
+    summary: (t) =>
+      line(
+        num(t.attrs.lines) != null && n(num(t.attrs.lines)!, "line"),
+        text(t.attrs.picked) ? `picked ${text(t.attrs.picked)}` : t.attrs.routed === false && "none fits",
+        n(t.calls, "call"),
+        failures(t),
+      ),
+  },
   generic: {
     kind: "generic",
     label: "Generic",
@@ -105,7 +121,7 @@ export const SPECS: Record<TraceKind, KindSpec> = {
 };
 
 /** The kinds in the order the Type filter lists them. */
-export const KIND_ORDER: TraceKind[] = ["agent", "judge", "extraction", "request", "generic"];
+export const KIND_ORDER: TraceKind[] = ["agent", "judge", "extraction", "request", "advice", "generic"];
 
 /** The spec a kind is listed and titled by: generic's for a kind none was written for. */
 export const specOf = (kind: string | null | undefined): KindSpec =>

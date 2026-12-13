@@ -35,7 +35,7 @@
 //!   result), each said once however many model calls repeated it, with a line on the models, calls, tokens, cost,
 //!   time and errors. Every span of its traces, AI or not, is read through it.
 //! - **Each trace's kind.** A trace is of a kind, which says which view a reader's page opens it in: its root span's
-//!   `ampup.trace.kind` where the sender says one (`agent`, `judge`, `extraction`, `request`, `generic`, or a kind
+//!   `ampup.trace.kind` where the sender says one (`agent`, `judge`, `extraction`, `request`, `advice`, `generic`, or a kind
 //!   of the sender's own: [`memstore_core::genai_trace`] says them for memstore's own work), else `agent` where a
 //!   span of it is an OpenInference agent's run, else `generic`. Never from a span's name: two kinds of work may
 //!   share one. Kept beside each span with the root's other `ampup.trace.*` attributes ([`Span::listed_attrs`]),
@@ -598,6 +598,9 @@ const MAX_LISTED_LINKS: usize = 16;
 const MAX_LINK_KIND: usize = 40;
 /// What a span's row keeps its session and its links under ([`Span::listed_attrs`]): no `ampup.*` attribute's name.
 const SESSION: &str = "session";
+/// Beside a span, as [`SESSION`] is: it is a model call, or a tool's run (an agent's handed to another counts).
+const CALL: &str = "call";
+const TOOL: &str = "tool";
 const LINKS: &str = "links";
 
 /// A link a trace names: the trace and span it links to, and what the link is (its `ampup.link.kind`; empty
@@ -666,13 +669,36 @@ fn links_of(trace: &str, spans: &[crate::otel_spans::SpanRow]) -> Vec<Link> {
     out
 }
 
+/// A stored span's name and attributes again, as it arrived: enough for it to say what it is
+/// ([`Span::is_call`], [`Span::is_tool`]).
+fn stored(row: &crate::otel_spans::SpanRow) -> Option<Span> {
+    let span: Value = serde_json::from_str(&row.span).ok()?;
+    let attrs = span["attributes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|a| {
+            let value = a["value"].as_object()?.values().next()?.clone();
+            Some((a["key"].as_str()?.to_string(), value))
+        })
+        .collect();
+    Some(Span {
+        name: row.name.clone(),
+        attrs,
+        ..Default::default()
+    })
+}
+
 /// The kind of the trace whose spans a reader may read are `spans` and whose root among them is `root`
 /// ([`memstore_core::genai_trace::TRACE_KIND`]): the one its root names, else an agent's where a span is an agent's
-/// run, else generic. With it, the root's other `ampup.trace.*` attributes, by the rest of their names: what the
-/// trace says of itself. A row stored before spans kept these says nothing, and its trace reads as generic.
+/// run (OpenInference's `AGENT`) or where model calls come with tool runs (`acts`, or as its spans' rows say: a
+/// span of `execute_tool` or `invoke_agent`, or OpenInference's `TOOL`), else generic. With it, the root's other
+/// `ampup.trace.*` attributes, by the rest of their names: what the trace says of itself. A row stored before
+/// spans kept these says nothing, and its trace reads by `acts` alone.
 fn trace_kind(
     root: &crate::otel_spans::SpanRow,
     spans: &[crate::otel_spans::SpanRow],
+    acts: bool,
 ) -> (String, Map<String, Value>) {
     use memstore_core::genai_trace::{KIND_AGENT, KIND_GENERIC, TRACE_ATTR, TRACE_KIND};
     let read = listed;
@@ -688,10 +714,12 @@ fn trace_kind(
         })
         .map(str::to_string);
     let kind = named.unwrap_or_else(|| {
-        let agent = said.contains_key("agent")
-            || spans
-                .iter()
-                .any(|s| s.listed_attrs.contains("\"agent\"") && read(s).contains_key("agent"));
+        let any = |what: &str| {
+            spans.iter().any(|s| {
+                s.listed_attrs.contains(&format!("\"{what}\"")) && read(s).contains_key(what)
+            })
+        };
+        let agent = any("agent") || acts || (any(CALL) && any(TOOL));
         if agent { KIND_AGENT } else { KIND_GENERIC }.to_string()
     });
     said.retain(|k, _| k.starts_with(TRACE_ATTR) && k != TRACE_KIND);
@@ -771,6 +799,12 @@ impl Span {
         }
         if self.kind() == "AGENT" {
             out.insert("agent".into(), json!(true));
+        }
+        // What an agent's turn is told by where its sender names no kind ([`trace_kind`]).
+        if self.is_call() {
+            out.insert(CALL.into(), json!(true));
+        } else if self.is_tool() || self.op() == "invoke_agent" {
+            out.insert(TOOL.into(), json!(true));
         }
         if let Some(id) = CONVERSATION
             .iter()
@@ -1772,12 +1806,14 @@ fn listed_row(trace: &str, spans: &[crate::otel_spans::SpanRow], usage: &Usage) 
     // A trace none of whose spans is named so (an OpenInference agent's) is counted by the rows kept of its
     // model calls and tool runs at ingest, read from their attributes as the trace's own page reads them;
     // one with neither says no count rather than a wrong 0.
-    if calls + tools == 0 {
-        (calls, tools) = (call_rows, tool_rows);
-    }
+    // And a span the conventions' names don't tell (a tool's run named for its tool alone, `Read`) is counted
+    // by its row too.
+    (calls, tools) = (calls.max(call_rows), tools.max(tool_rows));
     let known = calls + tools > 0;
-    // From the spans this reader may read alone, as everything here is.
-    let (kind, attrs) = trace_kind(root, spans);
+    // From the spans this reader may read alone, as everything here is. A trace stored before its spans said
+    // which are calls and which tool runs is told an agent's by the rows kept of them.
+    let acts = call_rows > 0 && tool_rows > 0;
+    let (kind, attrs) = trace_kind(root, spans, acts);
     let errors = spans
         .iter()
         .filter(|s| s.status_code == 2)
@@ -1973,7 +2009,15 @@ pub async fn trace(
         .iter()
         .find(|s| !ids.contains(s.parent_span_id.as_str()))
         .or(mine.first());
-    let kind = root.map(|root| trace_kind(root, &mine).0);
+    // Read whole, each span says itself whether it is a model call or a tool run, however long ago it was stored.
+    let acts = {
+        let whole: Vec<Span> = mine.iter().filter_map(stored).collect();
+        whole.iter().any(Span::is_call)
+            && whole
+                .iter()
+                .any(|s| !s.is_call() && (s.is_tool() || s.op() == "invoke_agent"))
+    };
+    let kind = root.map(|root| trace_kind(root, &mine, acts).0);
     let session = root.and_then(|root| session_of(root, &mine));
     for s in &mine {
         bytes += s.span.len() + s.resource.len() + s.scope.len();

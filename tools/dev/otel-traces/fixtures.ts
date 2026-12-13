@@ -4,6 +4,11 @@
 // siblings enough to fold, a judge call a statement, an extraction's rows with their quotes). Every word in them is
 // made up. Each says the kind it must be listed as and, of its spans, what its one-line summary must count.
 //
+// Three more, for what a deployment's traces showed no view read: an agent's turn whose sender names no kind and
+// speaks OpenTelemetry's GenAI dialect (told an agent's by its model calls coming with a tool's run), a record read
+// for a kind of thing it was offered (`extract_goal`, whose reply's rows are the offer's own shape), and a question
+// routed to a line of advice as a trace of its own (`advice_decide`).
+//
 // And a session ([`SESSION`]): three turns of one conversation, which name its id, then what memory did with it: an
 // extraction whose root links to the turn that caused it, and a fact check whose root links to that extraction and
 // names no session (a round's fact check judges several records), so it is reached by its link alone.
@@ -538,6 +543,197 @@ function long(t0: bigint) {
   };
 }
 
+/** An agent's turn that names no kind, in OpenTelemetry's GenAI dialect: model calls, and a tool's run named for
+ * the tool alone. */
+function unnamedAgent(t0: bigint) {
+  const ask = "Which file sets the retry limit of the deploy job?";
+  const call = (id: number, at: number, said: string, tokens: [number, number]): SpanIn => ({
+    id,
+    parent: 1,
+    name: "chat writer-1",
+    at,
+    took: 1.6,
+    kind: 3,
+    attrs: {
+      "gen_ai.operation.name": "chat",
+      "gen_ai.provider.name": "sample",
+      "gen_ai.request.model": "writer-1",
+      "gen_ai.usage.input_tokens": tokens[0],
+      "gen_ai.usage.output_tokens": tokens[1],
+      "gen_ai.input.messages": JSON.stringify([{ role: "user", parts: [{ type: "text", content: ask }] }]),
+      "gen_ai.output.messages": JSON.stringify([
+        { role: "assistant", finish_reason: "stop", parts: [{ type: "text", content: said }] },
+      ]),
+    },
+  });
+  const spans: SpanIn[] = [
+    { id: 1, name: "helper: agent.turn", at: 0, took: 5.2, attrs: { "gen_ai.agent.name": "helper" } },
+    call(2, 0.1, "I'll read the job's settings.", [900, 30]),
+    {
+      id: 3,
+      parent: 1,
+      name: "Read",
+      at: 1.8,
+      took: 0.4,
+      attrs: {
+        "gen_ai.operation.name": "execute_tool",
+        "gen_ai.tool.name": "Read",
+        "gen_ai.tool.call.arguments": '{"path": "deploy/job.toml"}',
+        "gen_ai.tool.call.result": "retries = 3",
+      },
+    },
+    call(4, 2.4, "deploy/job.toml sets it: retries = 3.", [1100, 40]),
+  ];
+  return {
+    ...trace(21, "fixture-helper", "sample.genai", t0, spans),
+    name: "an agent's turn that names no kind (GenAI dialect, a tool span named for its tool)",
+    kind: "agent",
+    view: "agent",
+    summary: "2 calls · 1 tool",
+  };
+}
+
+/** A record read for a kind of thing it was offered: the prompt fences the record, each line numbered, and the
+ * reply's rows are facts in the offer's shape. */
+function goalExtraction(t0: bigint) {
+  const record = [
+    "1: Renewal call with the Larch account, 4 March.",
+    "2: They renew for two years if the export supports Parquet by June.",
+    "3: Their finance lead signs contracts over 50,000.",
+    "4: Next call is set for 18 March.",
+  ].join("\n");
+  const facts = [
+    { subject: "account:larch", predicate: "renewal_condition", value: "The export supports Parquet by June", quote: "They renew for two years if the export supports Parquet by June", at: 2 },
+    { subject: "account:larch", predicate: "signer", value: "Their finance lead signs contracts over 50,000", quote: "Their finance lead signs contracts over 50,000", at: 3 },
+    { subject: "account:larch", predicate: "next_call", value: "2026-03-18", valid_from: "2026-03-04", time_basis: "stated", quote: "Next call is set for 18 March", at: 4 },
+  ];
+  const fence = "----- 5f1c0a9e77b24d10a3c2e8f6b1d4907c -----";
+  const spans: SpanIn[] = [
+    {
+      id: 1,
+      name: "extract_goal",
+      at: 0,
+      took: 3.4,
+      attrs: {
+        "memstore.task": "extract_goal",
+        "ampup.trace.kind": "extraction",
+        "ampup.trace.source": "crm:call:larch-0304",
+        "ampup.trace.facts": facts.length,
+        "gen_ai.conversation.id": "fixture-episode-2",
+      },
+    },
+    {
+      id: 2,
+      parent: 1,
+      name: "chat reader-1",
+      at: 0.05,
+      took: 3.3,
+      kind: 3,
+      attrs: {
+        "gen_ai.operation.name": "chat",
+        "gen_ai.provider.name": "sample",
+        "gen_ai.request.model": "reader-1",
+        "gen_ai.usage.input_tokens": 2100,
+        "gen_ai.usage.output_tokens": 180,
+        "gen_ai.usage.cost": 0.0021,
+        "memstore.task": "extract_goal",
+        "gen_ai.input.messages": JSON.stringify([
+          {
+            role: "user",
+            parts: [
+              {
+                type: "text",
+                content: `Write down what this call record says about the account. Write each fact as {"subject", "predicate", "value", "valid_from"?, "time_basis"?, "quote", "at"}.\nReply with JSON only: {"facts": [...]}.\n\nThe text is between the two lines that read ${fence}; each line starts with its number.\n${fence}\n${record}\n${fence}\n`,
+              },
+            ],
+          },
+        ]),
+        "gen_ai.output.messages": JSON.stringify([
+          { role: "assistant", finish_reason: "stop", parts: [{ type: "text", content: JSON.stringify({ facts }) }] },
+        ]),
+      },
+    },
+  ];
+  return {
+    ...trace(22, "fixture-memory", "memstore", t0, spans),
+    name: "a record read for a kind of thing it was offered (extract_goal)",
+    kind: "extraction",
+    view: "extraction",
+    summary: `${facts.length} facts from 1 record`,
+  };
+}
+
+/** The lines of advice the advice fixture is routed over, each with how likely the model found it. */
+export const ADVICE = {
+  frame: "The work asked for next is this kind of task:",
+  lines: [
+    ["Rotating a signing key without downtime", 0.91],
+    ["Restoring a database from a snapshot", 0.07],
+    ["Cutting a release from the main branch", 0.12],
+    ["Adding a region to the deploy job", 0.04],
+  ] as [string, number][],
+  picked: "rotate-signing-key",
+};
+
+/** A question routed to a line of advice, as a trace of its own: one decisions call asked how likely each line is. */
+function adviceRouted(t0: bigint) {
+  const asked = "How do I rotate the signing key?\n\nAsked: at the start of a session";
+  const spans: SpanIn[] = [
+    {
+      id: 1,
+      name: "advice_decide",
+      at: 0,
+      took: 0.42,
+      attrs: {
+        "memstore.task": "advice_decide",
+        "ampup.trace.kind": "advice",
+        "ampup.trace.lines": ADVICE.lines.length,
+        "ampup.trace.routed": true,
+        "ampup.trace.picked": ADVICE.picked,
+      },
+    },
+    {
+      id: 2,
+      parent: 1,
+      name: "chat judge-small-1",
+      at: 0.01,
+      took: 0.4,
+      kind: 3,
+      attrs: {
+        "gen_ai.operation.name": "chat",
+        "gen_ai.provider.name": "sample",
+        "gen_ai.request.model": "judge-small-1",
+        "gen_ai.usage.input_tokens": 520,
+        "gen_ai.usage.output_tokens": 24,
+        "gen_ai.usage.cost": 0.00003,
+        "memstore.decisions": true,
+        "memstore.task": "advice_decide",
+        "gen_ai.system_instructions": JSON.stringify([
+          {
+            type: "text",
+            content: `Answer each question about the text.\n\n${ADVICE.lines.map(([l], i) => `line${i} (how likely, 0 to 1): ${ADVICE.frame} ${l}`).join("\n\n")}\n`,
+          },
+        ]),
+        "gen_ai.input.messages": JSON.stringify([{ role: "user", parts: [{ type: "text", content: asked }] }]),
+        "gen_ai.output.messages": JSON.stringify([
+          {
+            role: "assistant",
+            finish_reason: "stop",
+            parts: [{ type: "text", content: ADVICE.lines.map(([, p], i) => `line${i}: ${p.toFixed(2)} likely`).join("\n") }],
+          },
+        ]),
+      },
+    },
+  ];
+  return {
+    ...trace(23, "fixture-memory", "memstore", t0, spans),
+    name: "a question routed to a line of advice (advice_decide)",
+    kind: "advice",
+    view: "advice",
+    summary: `${ADVICE.lines.length} lines · picked ${ADVICE.picked} · 1 call`,
+  };
+}
+
 /** One turn of the session: an agent's, in OpenTelemetry's GenAI dialect, its root naming the session. */
 function turn(
   t0: bigint,
@@ -639,5 +835,6 @@ export function fixtures(t0: bigint): Fixture[] {
   return [
     ...[agent, judge, extraction, request, generic, unknown, long].map((f, i) => f(t0 + BigInt(i) * gap)),
     ...session(t0),
+    ...[unnamedAgent, goalExtraction, adviceRouted].map((f, i) => f(t0 + BigInt(120 + i * 10) * 1_000_000_000n)),
   ];
 }

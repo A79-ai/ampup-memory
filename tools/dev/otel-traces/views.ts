@@ -8,7 +8,8 @@
 //   - a fixture (fixtures.ts) opens in the view it was made for, with the summary it was made to have;
 //   - each view reads its trace: a judge's table has an item a call and counts what its root says was kept and
 //     dropped; an extraction's rows are its root's count, each with where it came from; an agent's waterfall folds
-//     same-name siblings, marks a failure recovered and a span that never ended.
+//     same-name siblings, marks a failure recovered and a span that never ended; a routed question's lines are
+//     each by its own words with its score, most likely first.
 import {
   spansOf,
   type OtelRow,
@@ -17,6 +18,7 @@ import {
 import { factsOf, factsOfListed, specOf } from "../../../clients/studio/src/studio/traceKinds";
 import {
   KINDS,
+  advice,
   extraction,
   judgement,
   kindOfSpans,
@@ -24,7 +26,7 @@ import {
   traceModel,
 } from "../../../clients/studio/src/studio/traceModel";
 import type { Browse } from "./check";
-import type { Fixture } from "./fixtures";
+import { ADVICE, type Fixture } from "./fixtures";
 import { young } from "./kinds";
 
 export async function checkViews(
@@ -81,6 +83,20 @@ export async function checkViews(
       // The root counts what was kept of the reply's rows: never more than the reply holds.
       if ((fixture || opts.need) && typeof facts === "number" && x.items.length < facts) fail(`its view lists ${x.items.length} rows; its root says ${facts} facts`);
       if (fixture && x.items.some((i) => i.at == null)) fail("a row of the fixture isn't found in its record");
+    }
+    if (spec.kind === "advice") {
+      const a = advice(m);
+      const said = factsOf(m).attrs;
+      if (!a.asked.trim()) fail("its view has no question to show");
+      if (!a.lines.length && !a.said) fail("its view shows neither a line judged nor a router's answer");
+      if (typeof said.lines === "number" && a.lines.length > said.lines) fail(`its view lists ${a.lines.length} lines; its root says ${said.lines}`);
+      if (a.lines.some((l) => l.likely == null)) fail("a line of its view has no score");
+      if (fixture) {
+        const want = [...ADVICE.lines].sort((x, y) => y[1] - x[1]);
+        if (a.frame !== ADVICE.frame) fail(`what every line was asked reads "${a.frame}"`);
+        if (a.lines.map((l) => `${l.text} ${l.likely}`).join("|") !== want.map(([l, p]) => `${l} ${p}`).join("|"))
+          fail(`its lines read ${a.lines.map((l) => `${l.text} ${l.likely}`).join(" | ")}`);
+      }
     }
     if (fixture?.shapes) {
       const rows = rowsOf(m, "all", new Set(), new Set());

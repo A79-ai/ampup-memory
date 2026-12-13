@@ -19,6 +19,10 @@
 #   - the view each opens in on Studio's Traces (views.ts): its kind's own, or the generic one for a kind no view was
 #     written for (a sixth fixture), with a one-line summary in the list that its own spans give too, and each
 #     view's reading of its trace (a judge's table, an extraction's rows, an agent's folded and failed rows).
+#     Three more fixtures hold what a deployment's traces showed: an agent's turn that names no kind (GenAI
+#     dialect, a tool span named for its tool) is listed and read as an agent's; a record read for a kind of thing
+#     it was offered (`extract_goal`) opens as an extraction, its rows found in its record; a question routed to a
+#     line of advice opens in the advice view.
 #   - sessions and linked traces (sessions.ts): a session of three turns is sent too, with the extraction its last
 #     turn caused and that extraction's fact check; the session lists its turns in order with the right totals,
 #     every link resolves both ways, and memstore's own fact check links to its extraction, its extractions name
