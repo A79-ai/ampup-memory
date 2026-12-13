@@ -917,3 +917,139 @@ button.tv-c {
 .tv-spans:focus {
   outline: none;
 }
+
+/* What ties a trace to others (traceLinks.tsx): its session's chip, and the traces linked to it both ways. */
+.tv-c-session a,
+.tv-jump a {
+  color: inherit;
+  text-decoration: underline;
+  text-decoration-color: var(--rule);
+  text-underline-offset: 2px;
+}
+.tv-c-session a:hover,
+.tv-jump a:hover {
+  text-decoration-color: var(--ink);
+}
+.tl {
+  display: grid;
+  gap: 10px;
+}
+.tl-group {
+  display: grid;
+  grid-template-columns: 96px minmax(0, 1fr);
+  gap: 4px 12px;
+  align-items: baseline;
+}
+.tl-name {
+  margin: 0;
+}
+.tl-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 6px;
+}
+.tl-trace {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 10px;
+  align-items: baseline;
+  font-size: 13px;
+  min-width: 0;
+}
+.tl-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 46ch;
+}
+.tl-trace a {
+  color: var(--ink);
+  white-space: nowrap;
+}
+
+/* A session's page (OtelSession.tsx): its turns on the session's clock, then what memory did with it. */
+.ts-turns td {
+  vertical-align: top;
+  cursor: default;
+}
+.ts-title {
+  font-size: 13.5px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+}
+.ts-sub {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+  align-items: baseline;
+  margin-top: 4px;
+}
+.ts-clock {
+  width: 34%;
+  min-width: 140px;
+}
+.ts-track {
+  position: relative;
+  height: 10px;
+  margin: 4px 0;
+  border-radius: 5px;
+  background: var(--band);
+}
+.ts-bar {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  border-radius: 5px;
+  background: var(--tv-model);
+}
+.ts-bar-bad {
+  background: var(--tv-err);
+}
+.ts-num {
+  text-align: right;
+  white-space: nowrap;
+}
+.ts-open {
+  white-space: nowrap;
+  text-align: right;
+}
+.ts-open a {
+  color: var(--ink);
+}
+.ts-memory {
+  display: grid;
+  gap: 10px;
+}
+.ts-chain {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 6px;
+  align-items: stretch;
+}
+.ts-step {
+  display: flex;
+  gap: 8px;
+  align-items: baseline;
+  min-width: 0;
+}
+.ts-step > .tv-pill:first-child,
+.ts-step > .tl-trace {
+  border: 1px solid var(--rule);
+  border-radius: 8px;
+  padding: 6px 10px;
+  background: var(--sheet);
+}
+.ts-step > .tv-pill:first-child {
+  display: inline-block;
+}
+.ts-arrow {
+  color: var(--faint);
+}

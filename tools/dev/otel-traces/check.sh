@@ -19,6 +19,10 @@
 #   - the view each opens in on Studio's Traces (views.ts): its kind's own, or the generic one for a kind no view was
 #     written for (a sixth fixture), with a one-line summary in the list that its own spans give too, and each
 #     view's reading of its trace (a judge's table, an extraction's rows, an agent's folded and failed rows).
+#   - sessions and linked traces (sessions.ts): a session of three turns is sent too, with the extraction its last
+#     turn caused and that extraction's fact check; the session lists its turns in order with the right totals,
+#     every link resolves both ways, and memstore's own fact check links to its extraction, its extractions name
+#     the record they read and a request made in a session names it.
 #
 # To look at the traces it checked in Studio, keep the receiver's store: OTEL_CHECK_KEEP=<dir> tools/dev/otel-traces/check.sh,
 # then `ampup-memory serve --local <dir>` and open Traces.

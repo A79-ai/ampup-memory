@@ -18,13 +18,16 @@ import { useChoice, useOption } from "../memory/hashOptions";
 import type { Listing, Selection } from "../memory/types";
 import { noteName, Trace } from "./Trace";
 import { OtelTrace } from "./OtelTrace";
-import { isOtel, type OtelListed, type OtelTracesAnswer } from "./otelSteps";
+import { isOtel, isOtelSession, otelSessionId, type OtelListed, type OtelTracesAnswer } from "./otelSteps";
+import { OtelSession } from "./OtelSession";
+import { groupBySession, type Grouped } from "./traceSession";
 import { KIND_ORDER, SPECS, factsOfListed, specOf } from "./traceKinds";
 import { TeamOverview } from "./TeamOverview";
 import { asked, plainQuestion, usePages, type Entry } from "./Admin";
 import {
   Insights,
   OtelItem,
+  OtelSessionItem,
   StatTiles,
   TraceHead,
   TraceItem,
@@ -455,6 +458,9 @@ export function Traces({
   const [service, setService] = useOption("service");
   // The kind of OpenTelemetry trace listed (the Filter's Type): each kind opens in a view of its own.
   const [type, setType] = useOption("type");
+  // Whether the OpenTelemetry traces of one session are listed as one row (the Filter's Group), which opens the
+  // session's page.
+  const [group, setGroup] = useOption("group");
   const otel = useOtel(sel, !overview, days);
   const own = useSessions(sel, !overview && (mine || !!onWhose), !mine, mine ? "" : user, agent, days, q, arm, outcome, kind, started);
   // The sessions a script started, left out of the list (a person's alone is the default).
@@ -545,16 +551,19 @@ export function Traces({
     const sess = via === "otel" || type ? [] : (own.raw ?? []);
     const floor =
       via === "" && own.more.next && sess.length ? Math.min(...sess.map((r) => r.asked_at)) : -Infinity;
-    const ot = otelRows.filter((t) => otelAt(t) >= floor);
-    const out: ({ s: AgentRow } | { o: OtelListed })[] = [];
+    const listed = otelRows.filter((t) => otelAt(t) >= floor);
+    // Grouped by session, a session's traces are one row, where its newest sits; a trace of no session is its own.
+    const ot: Grouped[] = group === "session" ? groupBySession(listed) : listed.map((o) => ({ o }));
+    const at = (x: Grouped) => otelAt("g" in x ? x.g.traces[0]! : x.o);
+    const out: ({ s: AgentRow } | Grouped)[] = [];
     let j = 0;
     for (const r of sess) {
-      while (j < ot.length && otelAt(ot[j]!) > r.asked_at) out.push({ o: ot[j++]! });
+      while (j < ot.length && at(ot[j]!) > r.asked_at) out.push(ot[j++]!);
       out.push({ s: r });
     }
-    while (j < ot.length) out.push({ o: ot[j++]! });
+    while (j < ot.length) out.push(ot[j++]!);
     return out;
-  }, [own.raw, own.more.next, otelRows, via, type]);
+  }, [own.raw, own.more.next, otelRows, via, type, group]);
   // What the list says of the OpenTelemetry traces in it: a window cut to their 30 days, the newest 200 alone.
   const otelNote =
     via !== "sessions" && otel.ok && otelRows.length > 0
@@ -587,21 +596,48 @@ export function Traces({
           <Pick label="Type" items={[["", "Any"], ...types]} on={type} set={(v) => setType(v || null)} />
         </FilterSection>
       )}
+      {via !== "sessions" && otel.traces.some((t) => t.session) && (
+        <FilterSection title="Group OpenTelemetry traces">
+          <Seg
+            label="Group OpenTelemetry traces"
+            items={[
+              ["", "Each trace"],
+              ["session", "By session"],
+            ]}
+            on={group === "session" ? "session" : ""}
+            set={(v) => setGroup(v || null)}
+          />
+        </FilterSection>
+      )}
     </>
   );
-  const otelList = (who: boolean, rows: OtelListed[]) =>
-    rows.map((t) => (
-      <OtelItem
-        key={t.trace_id}
-        t={t}
-        who={who}
-        on={`otel:${t.trace_id}` === open}
-        pick={() => {
-          setListOnly(false);
-          setOpen(`otel:${t.trace_id}`);
-        }}
-      />
-    ));
+  const otelList = (who: boolean, rows: Grouped[]) =>
+    rows.map((x) =>
+      "g" in x ? (
+        <OtelSessionItem
+          key={`session:${x.g.session}`}
+          session={x.g.session}
+          traces={x.g.traces}
+          who={who}
+          on={otelSessionId(x.g.session) === open}
+          pick={() => {
+            setListOnly(false);
+            setOpen(otelSessionId(x.g.session));
+          }}
+        />
+      ) : (
+        <OtelItem
+          key={x.o.trace_id}
+          t={x.o}
+          who={who}
+          on={`otel:${x.o.trace_id}` === open}
+          pick={() => {
+            setListOnly(false);
+            setOpen(`otel:${x.o.trace_id}`);
+          }}
+        />
+      ),
+    );
 
   const split = useRef<HTMLDivElement>(null);
   useFill(split, src.ready && !src.error && !src.blocked && !overview);
@@ -625,11 +661,24 @@ export function Traces({
   };
   const detail = open ? (
     <article className="lv-detail trc-detail" aria-label="Trace">
-      {isOtel(open) ? (
+      {isOtelSession(open) ? (
+        <OtelSession
+          key={open}
+          sel={sel}
+          id={open}
+          onOpen={setOpen}
+          embedded={{
+            onBack: () => setListOnly(true),
+            onFull: () => onTrace(open),
+            onClose: () => setOpen(null),
+          }}
+        />
+      ) : isOtel(open) ? (
         <OtelTrace
           key={open}
           sel={sel}
           id={open}
+          onOpen={setOpen}
           embedded={{
             onBack: () => setListOnly(true),
             onFull: () => onTrace(open),
@@ -762,7 +811,9 @@ export function Traces({
               <aside className="lv-list lv-cols-trace-table" aria-label="Traces" ref={column} onKeyDown={flip}>
                 {otelNote && <p className="ap-muted ap-small lv-pad trs-otel-note">{otelNote}</p>}
                 <TraceHead who={false} />
-                <ul className="lv-items">{otelList(false, otelRows)}</ul>
+                <ul className="lv-items">
+                  {otelList(false, group === "session" ? groupBySession(otelRows) : otelRows.map((o) => ({ o })))}
+                </ul>
               </aside>
               {detail}
             </div>
@@ -900,8 +951,8 @@ export function Traces({
                   <TraceHead who={who} />
                   <ul className="lv-items">
                     {items.map((x) =>
-                      "o" in x ? (
-                        otelList(who, [x.o])
+                      !("s" in x) ? (
+                        otelList(who, [x])
                       ) : (
                         <TraceItem
                           key={x.s.id}

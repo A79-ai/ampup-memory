@@ -2272,14 +2272,18 @@ pub async fn find_in(
 ) -> Result<Logged> {
     let mine =
         |l: &Logged| l.answer_id == id && l.asker == who.user() && l.kind.as_deref() == Some(KIND);
-    match read {
+    let found = match read {
         Some(r) => again_where(store, scope, r, &[id], mine).await?,
         None => list_ids_where(store, scope, &[id], mine).await?,
     }
     .into_iter()
     .find(|l| mine(l))
     .map(Arc::unwrap_or_clone)
-    .ok_or_else(|| refuse(format!("no session {id} that you started")))
+    .ok_or_else(|| refuse(format!("no session {id} that you started")))?;
+    // The request this runs in is made in the session, now that it is known to be the caller's own: its trace
+    // says so ([`memstore_core::genai_trace::session`]).
+    memstore_core::genai_trace::session(&found.answer_id);
+    Ok(found)
 }
 
 /// A valid call from a session's owner is activity, even when it keeps no conversation or serves no new

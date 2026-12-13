@@ -2284,6 +2284,7 @@ async fn no_read_path_returns_memory_from_outside_the_callers_scope() {
     checked += feedback_reaches_only_readers(s, &carol, &person).await;
     let keys = [a_ingest.as_str(), a_reader.as_str(), b_writer.as_str()];
     checked += trace_feedback_reaches_only_readers(s, &carol, &person, keys).await;
+    checked += trace_sessions_and_links_reach_only_readers(s, &carol, &person, &a_ingest).await;
 
     // Taken out of the org, carol's personal key goes with her: refused on every read, at once.
     admin(
@@ -2875,6 +2876,224 @@ async fn trace_feedback_reaches_only_readers(
     let (_, raw, v) = read(org, &dan, on_trace.clone()).await;
     assert_eq!(counts(&v), [4, 0, 4, 0], "dan's own: {raw}");
     checked + 3
+}
+
+/// A session's traces and a trace's links (`/browse` `otel_traces` with `session`, `otel_trace`'s `links`) reach
+/// only who reads each trace. One session's traces were sent to different readers: two to Carol, one to Dan, each
+/// linking to another (`ampup.link.kind` = `caused_by`). Carol is listed her two, Dan his one, and everyone else
+/// none; a link to or from a trace that isn't the reader's is in no answer, not in the linking span as it is read
+/// back either, so nothing tells such a link from one never made.
+async fn trace_sessions_and_links_reach_only_readers(
+    s: &str,
+    carol: &str,
+    person: &impl Fn(&str) -> String,
+    a_ingest: &str,
+) -> usize {
+    let mut checked = 0;
+    const SESSION: &str = "xotelsession";
+    // Carol's first, Dan's, Carol's second: Carol's first links to Dan's, Dan's to Carol's first, and Carol's
+    // second to both.
+    let (first, dans, second) = (
+        "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+        "d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2",
+        "a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3",
+    );
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos() as u64;
+    let export = |trace: &str, n: u64, tag: &str, links: &[&str]| {
+        let a = |k: &str, v: &str| json!({"key": k, "value": {"stringValue": v}});
+        let said = |role: &str, text: &str| {
+            json!([{"role": role, "parts": [{"type": "text", "content": text}]}]).to_string()
+        };
+        let links: Vec<Value> = links
+            .iter()
+            .map(|t| {
+                json!({"traceId": t, "spanId": "c0c0c0c0c0c0c0c0",
+                       "attributes": [a("ampup.link.kind", "caused_by")]})
+            })
+            .collect();
+        let start = now - 60_000_000_000 + n * 1_000_000_000;
+        json!({"resourceSpans": [{
+            "resource": {"attributes": [a("service.name", &format!("{tag}-bot"))]},
+            "scopeSpans": [{"spans": [{
+                "traceId": trace, "spanId": "c0c0c0c0c0c0c0c0", "name": "chat mock",
+                "startTimeUnixNano": start.to_string(), "endTimeUnixNano": (start + 1_000_000).to_string(),
+                "links": links,
+                "attributes": [a("gen_ai.operation.name", "chat"), a("gen_ai.request.model", "mock"),
+                               a("session.id", SESSION),
+                               a("gen_ai.input.messages", &said("user", &format!("{tag} turn {n}"))),
+                               a("gen_ai.output.messages", &said("assistant", &format!("{tag} done {n}")))],
+            }]}]
+        }]})
+    };
+    for (body, readers) in [
+        (
+            export(first, 1, "xotelcarol", &[dans]),
+            "user:carol@acme.com",
+        ),
+        (export(dans, 2, "xoteldan", &[first]), "user:dan@acme.com"),
+        (
+            export(second, 3, "xotelcarol", &[first, dans]),
+            "user:carol@acme.com",
+        ),
+    ] {
+        let r = CLIENT
+            .post(format!("{s}/v1/traces"))
+            .bearer_auth(a_ingest)
+            .header("content-type", "application/json")
+            .header("x-memstore-readers", readers)
+            .body(body.to_string())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status().as_u16(), 200, "{}", r.text().await.unwrap());
+    }
+    let read = |sel: &str, bearer: &str, req: Value| {
+        let (url, bearer) = (format!("{s}/browse{sel}"), bearer.to_string());
+        async move {
+            let (status, raw) = post(&url, &bearer, &req).await;
+            let v: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
+            (status, raw, v)
+        }
+    };
+    // The traces a list names: rows of traces, or links each with its trace.
+    let ids = |v: &Value| -> Vec<String> {
+        v.as_array()
+            .into_iter()
+            .flatten()
+            .map(|t| {
+                let t = if t["trace"].is_object() {
+                    &t["trace"]
+                } else {
+                    t
+                };
+                t["trace_id"].as_str().unwrap_or_default().to_string()
+            })
+            .collect()
+    };
+    let none: Vec<String> = vec![];
+    let session = json!({"op": "otel_traces", "session": SESSION, "days": 1});
+    let whole = |trace: &str| json!({"op": "otel_trace", "trace_id": trace, "linked_from": true});
+    let (org, globex) = ("?org=acme", "?org=globex");
+    let (bob, alice, dan, erin) = (
+        person("bob@acme.com"),
+        person("alice@acme.com"),
+        person("dan@acme.com"),
+        person("erin@globex.com"),
+    );
+    // Carol's two, in the order they ran, once the list is worked out with them; Dan's is not among them, nor
+    // linked to them.
+    let start = Instant::now();
+    let (raw, v) = loop {
+        let (status, raw, v) = read(org, carol, session.clone()).await;
+        assert_eq!(status, 200, "{raw}");
+        if ids(&v["traces"]).len() == 2 {
+            break (raw, v);
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(30),
+            "carol's session never listed her two traces: {raw}"
+        );
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    };
+    assert_eq!(ids(&v["traces"]), [first, second], "{raw}");
+    assert_eq!(v["total"], 2, "{raw}");
+    assert_eq!(ids(&v["linked"]), none, "{raw}");
+    assert_eq!(ids(&v["traces"][0]["links"]), none, "{raw}");
+    assert_eq!(ids(&v["traces"][1]["links"]), [first], "{raw}");
+    assert!(!raw.contains(dans) && !raw.contains("xoteldan"), "{raw}");
+    checked += 1;
+    // Her traces read whole: the link to Dan's is in neither's links, nor in the span that named it.
+    let (_, raw, v) = read(org, carol, whole(first)).await;
+    assert_eq!(v["session"], SESSION, "{raw}");
+    assert_eq!(ids(&v["links"]["to"]), none, "{raw}");
+    assert_eq!(ids(&v["links"]["from"]), [second], "{raw}");
+    assert!(v["spans"][0]["span"]["links"].is_null(), "{raw}");
+    assert!(!raw.contains(dans) && !raw.contains("xoteldan"), "{raw}");
+    let (_, raw, v) = read(org, carol, whole(second)).await;
+    assert_eq!(ids(&v["links"]["to"]), [first], "{raw}");
+    let kept = &v["spans"][0]["span"]["links"];
+    assert_eq!(kept.as_array().map(Vec::len), Some(1), "{raw}");
+    assert_eq!(kept[0]["traceId"], first, "{raw}");
+    assert!(!raw.contains(dans) && !raw.contains("xoteldan"), "{raw}");
+    checked += 2;
+    // Dan is listed his one; Carol's are no part of his session, and his trace links to nothing he can name.
+    let start = Instant::now();
+    let (raw, v) = loop {
+        let (status, raw, v) = read(org, &dan, session.clone()).await;
+        assert_eq!(status, 200, "{raw}");
+        if ids(&v["traces"]).len() == 1 {
+            break (raw, v);
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(30),
+            "dan's session never listed his trace: {raw}"
+        );
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    };
+    assert_eq!(ids(&v["traces"]), [dans], "{raw}");
+    assert_eq!(ids(&v["linked"]), none, "{raw}");
+    let (_, raw2, v) = read(org, &dan, whole(dans)).await;
+    assert_eq!(ids(&v["links"]["to"]), none, "{raw2}");
+    assert_eq!(ids(&v["links"]["from"]), none, "{raw2}");
+    for raw in [&raw, &raw2] {
+        assert!(
+            !raw.contains(first) && !raw.contains(second) && !raw.contains("xotelcarol"),
+            "{raw}"
+        );
+    }
+    checked += 2;
+    // No one else is listed any of the session, the org's admin included.
+    for (who, bearer, sel) in [
+        ("bob", &bob, org),
+        ("alice", &alice, org),
+        ("erin", &erin, globex),
+    ] {
+        let (status, raw, v) = read(sel, bearer, session.clone()).await;
+        assert_eq!(status, 200, "{who}: {raw}");
+        assert_eq!(ids(&v["traces"]), none, "{who}: {raw}");
+        assert_eq!(v["total"], 0, "{who}: {raw}");
+        assert_eq!(ids(&v["linked"]), none, "{who}: {raw}");
+        checked += 1;
+    }
+    // A trace asked for by its id by someone who reads none of it answers as one never sent: no span, no session,
+    // no link, and nothing of the traces that link to it, which the asker may well read (Dan reads the trace that
+    // links to Carol's first, and is not told of it there). Asked with its spans or without, as a page asks.
+    let never = "0".repeat(32);
+    let all = [first, dans, second];
+    let carol = carol.to_string();
+    for (who, bearer, sel, refused) in [
+        ("carol", &carol, org, &[dans][..]),
+        ("dan", &dan, org, &[first, second][..]),
+        ("bob", &bob, org, &all[..]),
+        ("alice", &alice, org, &all[..]),
+        ("erin", &erin, globex, &all[..]),
+    ] {
+        for spans in [true, false] {
+            let ask = |trace: &str| {
+                let mut req = whole(trace);
+                req["spans"] = json!(spans);
+                req
+            };
+            let (_, unsent, _) = read(sel, bearer, ask(&never)).await;
+            for &trace in refused {
+                let (_, raw, v) = read(sel, bearer, ask(trace)).await;
+                assert_eq!(
+                    raw.replace(trace, "<id>"),
+                    unsent.replace(&never, "<id>"),
+                    "{who} is told {trace} apart from a trace never sent"
+                );
+                assert!(
+                    v["session"].is_null() && v["spans"] == json!([]),
+                    "{who}: {raw}"
+                );
+                checked += 1;
+            }
+        }
+    }
+    checked
 }
 
 /// Pinned reads (`memstore::pins`): a long-running reader pins the memory it reads (`POST /pin`) and reads it

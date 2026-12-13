@@ -33,7 +33,8 @@ import { AboutYouPage } from "./about";
 import { FactsPage } from "../studio/FactsPage";
 import { Trace } from "../studio/Trace";
 import { OtelTrace } from "../studio/OtelTrace";
-import { isOtel } from "../studio/otelSteps";
+import { isOtel, isOtelSession } from "../studio/otelSteps";
+import { OtelSession } from "../studio/OtelSession";
 import { Traces, type Whose } from "../studio/Traces";
 import {
   NAVIGATE,
@@ -1188,12 +1189,22 @@ export function MemoryStudio({
       <Frame root={root} write={can.write} label={orgLabel}>
         {nav}
         <section className="studio-goals">
-          {focus?.kind === "conversation" && isOtel(focus.id) ? (
+          {focus?.kind === "conversation" && isOtelSession(focus.id) ? (
+            // A session of OpenTelemetry traces (`otel-session:<id>`): every trace that names it, in order.
+            <OtelSession
+              key={focus.id}
+              sel={sel}
+              id={focus.id}
+              onOpen={(id) => go({ kind: "conversation", id })}
+              onTraces={() => go({ kind: "folder", path: ["sessions"] })}
+            />
+          ) : focus?.kind === "conversation" && isOtel(focus.id) ? (
             // An OpenTelemetry trace an application sent (`otel:<trace id>`): its spans, not a session's.
             <OtelTrace
               key={focus.id}
               sel={sel}
               id={focus.id}
+              onOpen={(id) => go({ kind: "conversation", id })}
               onTraces={() => go({ kind: "folder", path: ["sessions"] })}
             />
           ) : focus?.kind === "conversation" ? (

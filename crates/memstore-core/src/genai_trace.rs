@@ -29,6 +29,12 @@
 //! loop's). A root no code named a kind for says `generic`. The work adds what a list of traces says of it in one
 //! line ([`note`]: `ampup.trace.*`, such as how many facts a fact check kept).
 //!
+//! A background job's trace names the trace that caused it, with a span link on its root span whose
+//! [`LINK_KIND`] attribute (`ampup.link.kind`) says what the link is ([`LINK_CAUSED_BY`]): the work that made
+//! something says so ([`makes`]: a request the record it wrote, an extraction the record it read), and the job
+//! later run for that thing names it ([`caused_by`]: an extraction its record, a fact check each extraction it
+//! judges). Only a trace that was sent is linked to, and only while this process remembers it ([`MADE`]).
+//!
 //! Never in a request's way: a finished span is handed to a bounded queue without waiting (dropped, and counted,
 //! when the queue is full), and a thread of its own batches the queue and posts it. The export's own HTTP calls are
 //! not model calls and make no span. A call that makes no request (a reply the model-call cache gave) makes none
@@ -80,6 +86,15 @@ pub const KIND_EXTRACTION: &str = "extraction";
 pub const KIND_REQUEST: &str = "request";
 /// The kind of a trace no view was made for: its spans as they came.
 pub const KIND_GENERIC: &str = "generic";
+/// On a span link: what the link is ([`LINK_CAUSED_BY`]).
+pub const LINK_KIND: &str = "ampup.link.kind";
+/// The kind of a link from a job's trace to the trace of the work that caused it.
+pub const LINK_CAUSED_BY: &str = "caused_by";
+/// The most things one unit of work is remembered to have made, and the most links one span names.
+const MAX_MADE: usize = 64;
+/// The most things made whose traces are remembered, for the jobs they cause to link to.
+const MAX_REMEMBERED: usize = 20_000;
+
 /// On a judge call's span: what became of the item it judged, `kept` or `dropped`.
 pub const JUDGE_OUTCOME: &str = "ampup.judge.outcome";
 /// On a judge call's span whose item was dropped: why, in a word (`transient`, `private`...).
@@ -94,7 +109,12 @@ struct Unit {
     kind: Mutex<Option<&'static str>>,
     /// What the work says of itself for its span ([`note`]).
     notes: Mutex<Map<String, Value>>,
-    conversation: Option<String>,
+    /// The conversation it says it is part of: named with it, or learned as it ran ([`session`]).
+    conversation: Mutex<Option<String>>,
+    /// The spans of the traces that caused it ([`caused_by`]): its span's links.
+    links: Mutex<Vec<Made>>,
+    /// What it made ([`makes`]), remembered as its trace's once its span is sent.
+    made: Mutex<Vec<String>>,
     /// The org its first call was made for (a request knows its org only once it has read who asks).
     org: Mutex<Option<String>>,
     trace: [u8; 16],
@@ -123,7 +143,9 @@ impl Unit {
             task,
             kind: Mutex::new(None),
             notes: Mutex::new(Map::new()),
-            conversation: conversation.or_else(|| parent.as_ref()?.conversation.clone()),
+            conversation: Mutex::new(conversation.or_else(|| parent.as_ref()?.conversation())),
+            links: Mutex::new(Vec::new()),
+            made: Mutex::new(Vec::new()),
             org: Mutex::new(crate::log_org::current()),
             trace: parent.as_ref().map_or_else(random, |p| p.trace),
             span: random(),
@@ -135,6 +157,11 @@ impl Unit {
             named,
             closed: Default::default(),
         })
+    }
+
+    /// The conversation it is part of.
+    fn conversation(&self) -> Option<String> {
+        self.conversation.lock().unwrap().clone()
     }
 
     /// Runs `f` on this unit and each it is inside: a call made in it is theirs too.
@@ -174,7 +201,7 @@ impl Unit {
             let kind = self.kind.lock().unwrap().unwrap_or(KIND_GENERIC);
             attrs.insert(TRACE_KIND.into(), json!(kind));
         }
-        conversation_attrs(&mut attrs, self.conversation.as_deref());
+        conversation_attrs(&mut attrs, self.conversation().as_deref());
         let mut span = json!({
             "traceId": hex(&self.trace),
             "spanId": hex(&self.span),
@@ -189,7 +216,138 @@ impl Unit {
         if let Some(p) = &self.parent {
             span["parentSpanId"] = json!(hex(&p.span));
         }
+        let links = self.links.lock().unwrap();
+        if !links.is_empty() {
+            let mut what = Map::new();
+            what.insert(LINK_KIND.into(), json!(LINK_CAUSED_BY));
+            let links: Vec<Value> = links
+                .iter()
+                .map(|(trace, span)| {
+                    json!({"traceId": hex(trace), "spanId": hex(span), "attributes": attributes(&what)})
+                })
+                .collect();
+            span["links"] = json!(links);
+        }
+        drop(links);
         queue(e, span);
+        // Its span is on its way: what it made is its trace's, for the jobs those cause.
+        let made = std::mem::take(&mut *self.made.lock().unwrap());
+        if !made.is_empty() {
+            let mut known = MADE.lock().unwrap();
+            for key in made {
+                known.put(key, (self.trace, self.span));
+            }
+        }
+    }
+}
+
+/// A span, by its trace's id and its own.
+type Made = ([u8; 16], [u8; 8]);
+
+/// What units of work made ([`makes`]), each with the span of the unit that made it: the newest
+/// [`MAX_REMEMBERED`], in this process alone. A job run after a restart, or long after, names no cause.
+#[derive(Default)]
+struct Remembered {
+    by: std::collections::HashMap<String, Made>,
+    order: std::collections::VecDeque<String>,
+}
+
+impl Remembered {
+    fn put(&mut self, key: String, span: Made) {
+        if self.by.insert(key.clone(), span).is_none() {
+            self.order.push_back(key);
+        }
+        while self.order.len() > MAX_REMEMBERED {
+            if let Some(old) = self.order.pop_front() {
+                self.by.remove(&old);
+            }
+        }
+    }
+}
+
+static MADE: LazyLock<Mutex<Remembered>> = LazyLock::new(Default::default);
+
+/// `what`, as one org's: two orgs' records never name each other's traces.
+fn made_key(what: &str) -> String {
+    format!("{}\n{what}", crate::log_org::current().unwrap_or_default())
+}
+
+/// Says the unit of work this runs in ([`within`]) made `what` (`episode:<id>` for a record it wrote,
+/// `extract:<id>` for a record it read into facts): a job later run for `what` links its trace to this one
+/// ([`caused_by`]). Remembered once the unit's span is sent, so never for a unit that made no model call (it has
+/// no trace to link to). Nothing outside a named unit, or where tracing is off.
+pub fn makes(what: &str) {
+    if !enabled() {
+        return;
+    }
+    let Ok(u) = WORK.try_with(Arc::clone) else {
+        return;
+    };
+    if !u.named {
+        return;
+    }
+    let key = made_key(what);
+    if u.closed.load(Ordering::Relaxed) {
+        // Its span was sent already where it made a call: work it left running (a write after its answer).
+        if u.calls.load(Ordering::Relaxed) > 0 {
+            MADE.lock().unwrap().put(key, (u.trace, u.span));
+        }
+        return;
+    }
+    let mut made = u.made.lock().unwrap();
+    if made.len() < MAX_MADE {
+        made.push(key);
+    }
+}
+
+/// Says the work this runs in was caused by the work that made `what` ([`makes`]): its trace's root span, where
+/// the code named it ([`within`]), links to that work's span ([`LINK_KIND`] = [`LINK_CAUSED_BY`]). Nothing where
+/// no trace is remembered to have made `what`, where that trace is this one, or outside a named unit.
+pub fn caused_by(what: &str) {
+    if !enabled() {
+        return;
+    }
+    let Ok(u) = WORK.try_with(Arc::clone) else {
+        return;
+    };
+    if !u.named || u.closed.load(Ordering::Relaxed) {
+        return;
+    }
+    let Some(cause) = MADE.lock().unwrap().by.get(&made_key(what)).copied() else {
+        return;
+    };
+    let mut top = &*u;
+    while let Some(p) = top.parent.as_deref().filter(|p| p.named) {
+        top = p;
+    }
+    if top.trace == cause.0 {
+        return;
+    }
+    let mut links = top.links.lock().unwrap();
+    if links.len() < MAX_MADE && !links.contains(&cause) {
+        links.push(cause);
+    }
+}
+
+/// Says the unit of work this runs in ([`within`]), and each it is inside, is part of session `id`, where it
+/// names no conversation yet: what a request does once it has read which session it was made in (its unit opened
+/// before it knew). The unit's span and the calls made in it from then on carry the id
+/// (`gen_ai.conversation.id`, `session.id`). Nothing outside a named unit.
+pub fn session(id: &str) {
+    if id.is_empty() || !enabled() {
+        return;
+    }
+    let Ok(u) = WORK.try_with(Arc::clone) else {
+        return;
+    };
+    let mut at = Some(&*u);
+    while let Some(a) = at.filter(|a| a.named) {
+        let mut c = a.conversation.lock().unwrap();
+        if c.is_none() {
+            *c = Some(id.to_string());
+        }
+        drop(c);
+        at = a.parent.as_deref();
     }
 }
 
@@ -289,7 +447,7 @@ async fn unit<F: std::future::Future>(
     };
     // The same work named again inside itself (a step that names its task as its caller did) is that work.
     if parent.as_ref().is_some_and(|p| {
-        p.task == task && conversation.is_none_or(|c| p.conversation.as_deref() == Some(c))
+        p.task == task && conversation.is_none_or(|c| p.conversation().as_deref() == Some(c))
     }) {
         return fut.await;
     }
@@ -512,7 +670,7 @@ impl Call {
         attrs.insert("memstore.caller".into(), json!(caller));
         conversation_attrs(
             &mut attrs,
-            unit.as_ref().and_then(|u| u.conversation.as_deref()),
+            unit.as_ref().and_then(|u| u.conversation()).as_deref(),
         );
         let start = now_nanos();
         if let Some(u) = &unit {

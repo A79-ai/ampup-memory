@@ -5,10 +5,11 @@
 import "./trace-views.css";
 import { useMemo, useState } from "react";
 import type { Selection } from "../memory/types";
-import { first, otlpExport, type OtelTraceAnswer } from "./otelSteps";
+import { entryHref, first, otelId, otlpExport, type OtelListed, type OtelTraceAnswer } from "./otelSteps";
 import { OtelConversation } from "./OtelConversation";
 import { CopyId, PageLink, PanelBar, stamp, type Embedded } from "./Trace";
 import { KIND_ORDER, SPECS, factsOf, specOf, type KindSpec } from "./traceKinds";
+import { LinkedTraces, SessionChip, causal, type OpenEntry } from "./traceLinks";
 import {
   CLOSE_CALL,
   brief,
@@ -32,6 +33,10 @@ export interface ViewProps {
   id: string;
   m: TraceModel;
   a: OtelTraceAnswer;
+  /** The traces it links to and those that link to it, once read (`otel_trace` with `linked_from`). */
+  links?: OtelTraceAnswer["links"];
+  /** Opens its session's page or a linked trace, by its entry. */
+  onOpen?: OpenEntry;
   /** The kind's own view was set aside for the generic one. */
   asGeneric: boolean;
   setGeneric: (on: boolean) => void;
@@ -66,6 +71,7 @@ function Header({
   title,
   lede,
   chips = [],
+  jumps = [],
 }: {
   p: ViewProps;
   spec: KindSpec;
@@ -73,6 +79,8 @@ function Header({
   title?: string;
   lede?: string;
   chips?: string[];
+  /** Links of the kind's own to the traces it is tied to ("Open its fact check"). */
+  jumps?: { label: string; t: OtelListed }[];
 }) {
   const { m, a } = p;
   const sum = m.sum;
@@ -104,6 +112,7 @@ function Header({
         </div>
         <p className="tv-lede">{lede ?? spec.lede(m)}</p>
         <div className="tv-chips">
+          <SessionChip session={a.session} onOpen={p.onOpen} />
           {chips.map((c) => (
             <span key={c} className="tv-c">
               {c}
@@ -139,6 +148,13 @@ function Header({
           )}
         </div>
         <div className="tv-acts">
+          {jumps.map(({ label, t }) => (
+            <span key={t.trace_id} className="tv-lk tv-jump" data-jump={t.trace_id}>
+              <PageLink href={entryHref(otelId(t.trace_id))} go={p.onOpen && (() => p.onOpen!(otelId(t.trace_id)))}>
+                {label} →
+              </PageLink>
+            </span>
+          ))}
           {p.asGeneric ? (
             <button type="button" className="tv-lk" onClick={() => p.setGeneric(false)}>
               Open in the {specOf(m.kind).label.toLowerCase()} view
@@ -160,9 +176,14 @@ function Header({
           </p>
         )}
       </header>
+      <LinkedTraces links={p.links} onOpen={p.onOpen} />
     </>
   );
 }
+
+/** One link for a trace tied to one other, numbered ones for several ("Open the extraction", "Open extraction 2"). */
+const jumpsTo = (of: OtelListed[], one: string, many: string) =>
+  of.map((t, i) => ({ label: of.length === 1 ? one : `${many} ${i + 1}`, t }));
 
 /** A part of the page shut until asked for: the timeline under a view that leads with something else. */
 function Folded({ title, open = false, children }: { title: string; open?: boolean; children: React.ReactNode }) {
@@ -246,7 +267,12 @@ function JudgeView(p: ViewProps) {
   );
   return (
     <>
-      <Header p={p} spec={SPECS.judge} st={st} />
+      <Header
+        p={p}
+        spec={SPECS.judge}
+        st={st}
+        jumps={jumpsTo(causal(p.links, "to", "extraction"), "Open the extraction", "Open extraction")}
+      />
       <div className="tv-cards">
         <div className="tv-card">
           <div className="tr-muted tr-small">Kept</div>
@@ -370,7 +396,12 @@ function ExtractionView(p: ViewProps) {
   };
   return (
     <>
-      <Header p={p} spec={SPECS.extraction} st={st} />
+      <Header
+        p={p}
+        spec={SPECS.extraction}
+        st={st}
+        jumps={jumpsTo(causal(p.links, "from", "judge"), "Open its fact check", "Open fact check")}
+      />
       <div className="tv-two">
         <div className="tv-pane">
           <div className="tv-pane-head">

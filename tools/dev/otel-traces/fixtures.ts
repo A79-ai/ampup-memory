@@ -3,6 +3,10 @@
 // trace's page must draw whatever sent them (a failed tool run and its retry, a span that never ended, same-name
 // siblings enough to fold, a judge call a statement, an extraction's rows with their quotes). Every word in them is
 // made up. Each says the kind it must be listed as and, of its spans, what its one-line summary must count.
+//
+// And a session ([`SESSION`]): three turns of one conversation, which name its id, then what memory did with it: an
+// extraction whose root links to the turn that caused it, and a fact check whose root links to that extraction and
+// names no session (a round's fact check judges several records), so it is reached by its link alone.
 
 type Attr = string | number | boolean;
 type SpanIn = {
@@ -17,6 +21,8 @@ type SpanIn = {
   attrs?: Record<string, Attr>;
   error?: string;
   events?: { name: string; attrs: Record<string, Attr> }[];
+  /** The spans of other traces it links to (`ampup.link.kind` = `caused_by`): a fixture's number and a span's. */
+  causedBy?: [n: number, id: number][];
 };
 
 export interface Fixture {
@@ -30,6 +36,8 @@ export interface Fixture {
   summary: string;
   /** The OTLP/HTTP JSON export. */
   body: unknown;
+  /** It holds the shapes an agent's waterfall must draw (a fold, a recovered failure, a span that never ended). */
+  shapes?: boolean;
 }
 
 const any = (v: Attr) =>
@@ -43,6 +51,9 @@ const any = (v: Attr) =>
 const kvs = (a: Record<string, Attr>) =>
   Object.entries(a).map(([key, v]) => ({ key, value: any(v) }));
 const hex = (n: number, len: number) => n.toString(16).padStart(len, "0");
+/** Fixture `n`'s trace id, and the id of its span `id`. */
+const traceIdOf = (n: number) => `f1c7${hex(n, 4)}${"0".repeat(24)}`;
+const spanIdOf = (n: number, id: number) => `${hex(n, 4)}${hex(id, 12)}`;
 
 /** One trace's export: `spans` of `service`, sent by instrumentation `scope`, starting at `t0` (ns). */
 function trace(
@@ -52,7 +63,7 @@ function trace(
   t0: bigint,
   spans: SpanIn[],
 ): { traceId: string; body: unknown } {
-  const traceId = `f1c7${hex(n, 4)}${"0".repeat(24)}`;
+  const traceId = traceIdOf(n);
   const ns = (s: number) => (t0 + BigInt(Math.round(s * 1e9))).toString();
   return {
     traceId,
@@ -74,6 +85,15 @@ function trace(
                 startTimeUnixNano: ns(s.at),
                 endTimeUnixNano: s.took == null ? "0" : ns(s.at + s.took),
                 attributes: kvs(s.attrs ?? {}),
+                ...(s.causedBy
+                  ? {
+                      links: s.causedBy.map(([of, id]) => ({
+                        traceId: traceIdOf(of),
+                        spanId: spanIdOf(of, id),
+                        attributes: kvs({ "ampup.link.kind": "caused_by" }),
+                      })),
+                    }
+                  : {}),
                 ...(s.events
                   ? {
                       events: s.events.map((e) => ({
@@ -205,13 +225,14 @@ function agent(t0: bigint) {
     kind: "agent",
     view: "agent",
     summary: "4 calls · 11 tools · 1 error, recovered",
+    shapes: true,
   };
 }
 
 const RUBRIC =
   "Answer each question about the text.\n\nv (one of 4): What kind of statement is it?\n  - fact: true until someone changes it\n  - transient: true for an hour or a day\n  - action: something done or to do\n  - low_value: too vague to help anyone\n\np (how likely, 0 to 1): This statement reveals private money or health matters of a named person.\n";
 
-function judge(t0: bigint) {
+function judge(t0: bigint, n = 2, root: Partial<SpanIn> = {}) {
   // [statement, verdict, confidence, private]
   const items: [string, string, number, number][] = [
     ["widgets (changed in): pull request 12 of the widgets repository", "transient", 0.83, 0.05],
@@ -242,6 +263,7 @@ function judge(t0: bigint) {
         "ampup.trace.kept": kept,
         "ampup.trace.dropped": items.length - kept,
       },
+      ...root,
     },
     ...items.map(([said, v, conf, p], i): SpanIn => {
       const why = dropped(v, p);
@@ -279,7 +301,7 @@ function judge(t0: bigint) {
     }),
   ];
   return {
-    ...trace(2, "fixture-memory", "memstore", t0, spans),
+    ...trace(n, "fixture-memory", "memstore", t0, spans),
     name: "a fact check: a judge call a statement",
     kind: "judge",
     view: "judge",
@@ -287,7 +309,7 @@ function judge(t0: bigint) {
   };
 }
 
-function extraction(t0: bigint) {
+function extraction(t0: bigint, n = 3, conversation = "fixture-episode-1", root: Partial<SpanIn> = {}) {
   const record = [
     "User: the stock page shows 3 derailleurs but the warehouse says 5",
     "Agent: The stock page reads the warehouse feed every ten minutes, so it can lag a delivery. The feed's last run was 14:10.",
@@ -311,8 +333,9 @@ function extraction(t0: bigint) {
         "ampup.trace.kind": "extraction",
         "ampup.trace.source": "session:fixture-4417",
         "ampup.trace.facts": rows.length,
-        "gen_ai.conversation.id": "fixture-episode-1",
+        "gen_ai.conversation.id": conversation,
       },
+      ...root,
     },
     {
       id: 2,
@@ -329,7 +352,7 @@ function extraction(t0: bigint) {
         "gen_ai.usage.output_tokens": 310,
         "gen_ai.usage.cost": 0.0102,
         "memstore.task": "extract",
-        "gen_ai.conversation.id": "fixture-episode-1",
+        "gen_ai.conversation.id": conversation,
         "gen_ai.system_instructions": JSON.stringify([
           { type: "text", content: "Write down what this record says that a team would want to remember. Answer as JSON: {\"rows\": [{kind, feature, value, quote}]}. Each quote is copied from the record." },
         ]),
@@ -341,7 +364,7 @@ function extraction(t0: bigint) {
     },
   ];
   return {
-    ...trace(3, "fixture-memory", "memstore", t0, spans),
+    ...trace(n, "fixture-memory", "memstore", t0, spans),
     name: "an extraction: one record read into rows",
     kind: "extraction",
     view: "extraction",
@@ -515,8 +538,106 @@ function long(t0: bigint) {
   };
 }
 
-/** A trace of each kind, the first starting at `t0` (ns since the epoch; in the last day, none ending after now). */
+/** One turn of the session: an agent's, in OpenTelemetry's GenAI dialect, its root naming the session. */
+function turn(
+  t0: bigint,
+  n: number,
+  took: number,
+  ask: string,
+  calls: [tokensIn: number, tokensOut: number, cost: number][],
+  tool?: { name: string; error?: string },
+) {
+  const each = (took - 0.4) / (calls.length + (tool ? 1 : 0));
+  const said = `Done: ${ask.toLowerCase()}`;
+  const spans: SpanIn[] = [
+    { id: 1, name: "assistant.turn", at: 0, took, attrs: { "ampup.trace.kind": "agent", "session.id": SESSION.id } },
+    ...calls.map(([input, output, cost], i): SpanIn => ({
+      id: 2 + i,
+      parent: 1,
+      name: "chat writer-1",
+      at: 0.1 + i * each,
+      took: each - 0.1,
+      kind: 3,
+      attrs: {
+        "gen_ai.operation.name": "chat",
+        "gen_ai.provider.name": "sample",
+        "gen_ai.request.model": "writer-1",
+        "gen_ai.usage.input_tokens": input,
+        "gen_ai.usage.output_tokens": output,
+        "gen_ai.usage.cost": cost,
+        "session.id": SESSION.id,
+        "gen_ai.input.messages": JSON.stringify([{ role: "user", parts: [{ type: "text", content: ask }] }]),
+        "gen_ai.output.messages": JSON.stringify([
+          { role: "assistant", finish_reason: "stop", parts: [{ type: "text", content: i + 1 < calls.length ? `Step ${i + 1} of it.` : said }] },
+        ]),
+      },
+    })),
+  ];
+  if (tool)
+    spans.push({
+      id: 20,
+      parent: 1,
+      name: `execute_tool ${tool.name}`,
+      at: 0.1 + calls.length * each,
+      took: each - 0.1,
+      attrs: {
+        "gen_ai.operation.name": "execute_tool",
+        "gen_ai.tool.name": tool.name,
+        "gen_ai.tool.call.arguments": '{"doc": "brief"}',
+        ...(tool.error ? {} : { "gen_ai.tool.call.result": "ok" }),
+        "session.id": SESSION.id,
+      },
+      error: tool.error,
+    });
+  const errors = tool?.error ? " · 1 error, recovered" : "";
+  return {
+    ...trace(n, "fixture-assistant", "sample.genai", t0, spans),
+    name: `the session's turn ${n - 10}`,
+    kind: "agent",
+    view: "agent",
+    summary: `${calls.length} call${calls.length === 1 ? "" : "s"} · ${tool ? 1 : 0} tool${tool ? "" : "s"}${errors}`,
+  };
+}
+
+/** The session the fixtures hold, and what its page must say of it: its turns in order with what they add up to,
+ * then what memory did with it. Times are seconds from the fixtures' start. */
+export const SESSION = {
+  id: "fixture-session-brief",
+  turns: [traceIdOf(11), traceIdOf(12), traceIdOf(13)],
+  extraction: traceIdOf(14),
+  factCheck: traceIdOf(15),
+  /** Its turns took 8, 5 and 6 seconds, the first starting 41 seconds before the last ended. */
+  workingMs: 19_000,
+  clockMs: 41_000,
+  tokens: 1200 + 80 + 1500 + 60 + 900 + 50 + 700 + 40,
+  cost: 0.012 + 0.015 + 0.009 + 0.007,
+  errors: 1,
+  failedTurns: 0,
+};
+
+function session(t0: bigint): Fixture[] {
+  const at = (s: number) => t0 + BigInt(s) * 1_000_000_000n;
+  return [
+    turn(at(40), 11, 8, "Prepare a brief for the meeting with the platform team", [[1200, 80, 0.012], [1500, 60, 0.015]], { name: "read_doc" }),
+    turn(at(60), 12, 5, "Add the memory figures from last week", [[900, 50, 0.009]], { name: "run_query", error: "exit 1: no such table" }),
+    turn(at(75), 13, 6, "Shorten it to half a page", [[700, 40, 0.007]]),
+    {
+      ...extraction(at(90), 14, SESSION.id, { causedBy: [[13, 1]] }),
+      name: "the session's extraction, caused by its last turn",
+    },
+    {
+      ...judge(at(100), 15, { causedBy: [[14, 1]] }),
+      name: "the fact check of the session's extraction",
+    },
+  ];
+}
+
+/** A trace of each kind, the first starting at `t0` (ns since the epoch; in the last day, none ending after now),
+ * then the session's ([`SESSION`]). */
 export function fixtures(t0: bigint): Fixture[] {
   const gap = 5_000_000_000n;
-  return [agent, judge, extraction, request, generic, unknown, long].map((f, i) => f(t0 + BigInt(i) * gap));
+  return [
+    ...[agent, judge, extraction, request, generic, unknown, long].map((f, i) => f(t0 + BigInt(i) * gap)),
+    ...session(t0),
+  ];
 }

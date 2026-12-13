@@ -82,7 +82,7 @@ export async function checkViews(
       if ((fixture || opts.need) && typeof facts === "number" && x.items.length < facts) fail(`its view lists ${x.items.length} rows; its root says ${facts} facts`);
       if (fixture && x.items.some((i) => i.at == null)) fail("a row of the fixture isn't found in its record");
     }
-    if (fixture?.view === "agent") {
+    if (fixture?.shapes) {
       const rows = rowsOf(m, "all", new Set(), new Set());
       if (!rows.some((n) => n.group)) fail("its same-name siblings aren't folded into a group");
       if (rows.length >= m.spans.length) fail("its folded rows are as many as its spans");
