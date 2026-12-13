@@ -381,25 +381,26 @@ tokio::task_local! {
 /// Runs `fut` as a unit of work for `task` (`memstore.task`): its model calls are one trace, under a span named
 /// `task`, and in `conversation` where it is part of one (`gen_ai.conversation.id`, `session.id`). Inside another
 /// such unit it is a child span of it, in its trace; the conversation is the innermost one named.
-pub async fn within<F: std::future::Future>(
+pub fn within<F: std::future::Future>(
     task: &'static str,
     conversation: Option<&str>,
     fut: F,
-) -> F::Output {
-    unit(task, None, conversation, fut).await
+) -> impl std::future::Future<Output = F::Output> {
+    // Boxed now, not on a first poll's stack ([`crate::loads::by`] says why).
+    unit(task, None, conversation, Box::pin(fut))
 }
 
 /// [`within`], for work that is a trace of `kind` ([`TRACE_KIND`]: [`KIND_JUDGE`], [`KIND_REQUEST`]...) when it is
 /// one: outside any other named unit it is a trace of its own, never a step of a background loop's round, so its
 /// root is this unit and says the kind. Inside another named unit it is a child span of it, as [`within`]'s is, and
 /// that unit's trace keeps its own kind.
-pub async fn within_kind<F: std::future::Future>(
+pub fn within_kind<F: std::future::Future>(
     task: &'static str,
     kind: &'static str,
     conversation: Option<&str>,
     fut: F,
-) -> F::Output {
-    unit(task, Some(kind), conversation, fut).await
+) -> impl std::future::Future<Output = F::Output> {
+    unit(task, Some(kind), conversation, Box::pin(fut))
 }
 
 /// Says the unit of work this runs in ([`within`]) is a trace of `kind`, where the code that names the unit can't
@@ -427,6 +428,7 @@ pub fn note(key: &str, value: impl Into<Value>) {
     }
 }
 
+/// Its callers box `fut`: this keeps it and also moves it into its unit's scope ([`rounds`] says what that costs).
 async fn unit<F: std::future::Future>(
     task: &'static str,
     kind: Option<&'static str>,
@@ -463,17 +465,23 @@ async fn unit<F: std::future::Future>(
 /// Runs `fut`, a background loop or task, its model calls outside any named unit ([`within`]) grouped in rounds:
 /// a round is one trace, named for the loop ([`crate::loads::caller`]), from its first call until the loop turns to
 /// another scope or org ([`next_round`]), goes quiet for [`ROUND_QUIET`], or has run [`ROUND_LONGEST`].
-pub async fn rounds<F: std::future::Future>(fut: F) -> F::Output {
-    if !enabled() {
-        return fut.await;
+///
+/// `fut` is boxed: unboxed, this keeps it and also moves it into the round's scope, several times its size on top of
+/// what wraps this ([`crate::log_org::spawn`] says what that did to a worker's stack).
+pub fn rounds<F: std::future::Future>(fut: F) -> impl std::future::Future<Output = F::Output> {
+    let fut = Box::pin(fut);
+    async move {
+        if !enabled() {
+            return fut.await;
+        }
+        ROUND
+            .scope(RefCell::new(None), async move {
+                let out = fut.await;
+                next_round();
+                out
+            })
+            .await
     }
-    ROUND
-        .scope(RefCell::new(None), async {
-            let out = fut.await;
-            next_round();
-            out
-        })
-        .await
 }
 
 /// Ends this task's round, if one is open: the next call opens another. Called where a loop turns to another scope

@@ -32,9 +32,11 @@ tokio::task_local! {
 }
 
 /// `fut`, its catalog loads counted as `caller`'s.
-pub async fn by<F: Future>(caller: &'static str, fut: F) -> F::Output {
-    // Its model calls outside a named unit of work are traced in rounds ([`crate::genai_trace::rounds`]).
-    CALLER.scope(caller, crate::genai_trace::rounds(fut)).await
+pub fn by<F: Future>(caller: &'static str, fut: F) -> impl Future<Output = F::Output> {
+    // Its model calls outside a named unit of work are traced in rounds ([`crate::genai_trace::rounds`]), which boxes
+    // `fut` now. Not an `async fn`: that would carry `fut` unboxed until its first poll and box it on that poll's
+    // stack, copies of it and all.
+    CALLER.scope(caller, crate::genai_trace::rounds(fut))
 }
 
 /// `fut`, its catalog loads counted as [`caller`]'s (read now, before it is spawned) but made in the background:
