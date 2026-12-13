@@ -17,6 +17,8 @@ import {
   type Shown,
   type TraceModel,
 } from "./traceModel";
+import { bySpan } from "./traceFeedback";
+import { FeedbackBar, type Feedback } from "./traceFeedbackUi";
 import { count, money } from "./traceStats";
 
 /** A row's height, and how many show before the rows scroll under the pinned header. */
@@ -98,9 +100,12 @@ export function Waterfall({
   toggle,
   other = "Other",
   note,
+  fb,
 }: {
   m: TraceModel;
   st: SpanState;
+  /** The trace's feedback: a span with some is marked on its row. */
+  fb?: Feedback;
   rows: Node[];
   opened: Set<string>;
   shut: Set<string>;
@@ -145,6 +150,7 @@ export function Waterfall({
   const to = Math.min(rows.length, Math.ceil((top + tall) / ROW) + 4);
   const scrolls = rows.length > ROWS;
 
+  const fed = useMemo(() => bySpan(fb?.records ?? []), [fb?.records]);
   const errors = useMemo(() => [...m.failed].sort((a, b) => (a.start < b.start ? -1 : 1)), [m]);
   const errorAt = errors.findIndex((n) => n.id === st.id);
   const nextError = () => {
@@ -326,6 +332,14 @@ export function Waterfall({
                       onClick={choose}
                     >
                       {n.failed ? "✕ " : n.failedBelow > 0 ? "● " : ""}
+                      {fed.has(n.id) && (
+                        <span
+                          className={`tf-mark${fed.get(n.id)!.wrong ? " tf-mark-bad" : ""}`}
+                          title={fed.get(n.id)!.wrong ? "Marked wrong: open it to read the feedback" : "Has feedback: open it to read it"}
+                        >
+                          ⚑{" "}
+                        </span>
+                      )}
                       {name}
                       {more && <span className="tv-more"> · {more}</span>}
                       {fate && <span className={n.retryOf && !n.failed ? "tv-ok" : "tv-fate"}> · {fate}</span>}
@@ -795,7 +809,7 @@ function PersonBody({ m, st }: { m: TraceModel; st: SpanState }) {
 
 const ICON: Record<string, string> = { model: "M", tool: "T", agent: "A", person: "P", other: "S" };
 
-export function SpanDrawer({ m, n, st, order }: { m: TraceModel; n: Node; st: SpanState; order: Node[] }) {
+export function SpanDrawer({ m, n, st, order, fb }: { m: TraceModel; n: Node; st: SpanState; order: Node[]; fb?: Feedback }) {
   const s = n.span;
   const work = !!s && n.role !== "model" && n.role !== "tool" && n.children.length > 0 && (m.calls.length > 0 || m.tools.length > 0);
   const tabs: [string, string][] =
@@ -869,6 +883,7 @@ export function SpanDrawer({ m, n, st, order }: { m: TraceModel; n: Node; st: Sp
             </span>
           ))}
         </div>
+        {fb && s && <FeedbackBar key={n.id} fb={fb} target={{ trace_id: m.traceId, span_id: s.id }} what="span" />}
       </div>
       <div className="tv-tabs" role="tablist">
         {tabs.map(([id, label]) => (
@@ -904,7 +919,7 @@ export function SpanDrawer({ m, n, st, order }: { m: TraceModel; n: Node; st: Sp
 
 /** The waterfall with the drawer the picked span opens in: beside it where there is room, below it where there is
  * not. j and k step to the next and the previous span, Esc closes the drawer. */
-export function Spans({ m, st, other, note }: { m: TraceModel; st: SpanState; other?: string; note?: string }) {
+export function Spans({ m, st, other, note, fb }: { m: TraceModel; st: SpanState; other?: string; note?: string; fb?: Feedback }) {
   // Groups open only once asked; a span's children show until it is folded shut.
   const [opened, setOpened] = useState<Set<string>>(new Set());
   const [shut, setShut] = useState<Set<string>>(new Set());
@@ -948,8 +963,8 @@ export function Spans({ m, st, other, note }: { m: TraceModel; st: SpanState; ot
   };
   return (
     <div className={`tv-spans${picked ? " tv-spans-open" : ""}`} tabIndex={-1} onKeyDown={keys}>
-      <Waterfall m={m} st={st} rows={rows} opened={opened} shut={shut} toggle={toggle} other={other} note={note} />
-      {picked && <SpanDrawer m={m} n={picked} st={st} order={order} />}
+      <Waterfall m={m} st={st} rows={rows} opened={opened} shut={shut} toggle={toggle} other={other} note={note} fb={fb} />
+      {picked && <SpanDrawer m={m} n={picked} st={st} order={order} fb={fb} />}
     </div>
   );
 }

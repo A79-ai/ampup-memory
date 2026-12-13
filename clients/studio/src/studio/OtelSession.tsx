@@ -20,6 +20,8 @@ import {
   type OtelTraceAnswer,
 } from "./otelSteps";
 import { CopyId, PageLink, PanelBar, stamp, type Embedded } from "./Trace";
+import { badgeOf, feedbackIndex } from "./traceFeedback";
+import { FeedbackBar, useFeedback, useFeedbackTraces } from "./traceFeedbackUi";
 import { factsOfListed, specOf } from "./traceKinds";
 import { LinkedTrace, shortSession, type OpenEntry } from "./traceLinks";
 import { failuresSaid, took, traceModel } from "./traceModel";
@@ -92,6 +94,13 @@ export function OtelSession({
     sel,
     useMemo(() => m.turns.map((x) => x.t), [m]),
   );
+  // What was said of the session, and of each of its traces (as the list of traces counts it).
+  // The session is its turns' service's: memory's own work on it (another service's traces) names the same id.
+  const service = useMemo(() => (m.turns[0] ?? { t: a?.traces[0] }).t?.service, [m, a]);
+  const target = useMemo(() => ({ conversation_id: session, ...(service ? { service } : {}) }), [session, service]);
+  const fb = useFeedback(sel, a ? target : null);
+  const listed = useFeedbackTraces(sel, true, DAYS);
+  const given = useMemo(() => feedbackIndex(listed), [listed]);
 
   const said = (text: React.ReactNode, alert = false) => (
     <div className="studio tr">
@@ -156,6 +165,7 @@ export function OtelSession({
           {m.t0 > 0 && <span className="tv-c">{stamp(m.t0 * 1000)}</span>}
           <span className={`tv-c${errors ? " tv-c-bad" : ""}`}>{errors || "no errors"}</span>
         </div>
+        <FeedbackBar fb={fb} target={target} what="session" />
         {a.total > a.traces.length && (
           <p className="tr-muted tr-small">
             The first {a.traces.length.toLocaleString()} of its {a.total.toLocaleString()} traces are shown.
@@ -182,6 +192,7 @@ export function OtelSession({
                 const spec = specOf(t.kind);
                 const facts = factsOfListed(t);
                 const title = titles[t.trace_id] ?? spec.title(facts);
+                const badge = badgeOf(given.traces.get(t.trace_id));
                 return (
                   <tr key={t.trace_id} data-turn={n} data-trace={t.trace_id}>
                     <td className="tr-muted">{n}</td>
@@ -192,6 +203,7 @@ export function OtelSession({
                       <div className="ts-sub">
                         <span className="tv-pill">{spec.label}</span>
                         <span className={`tr-small ${t.failed ? "tv-bad" : "tr-muted"}`}>{spec.summary(facts)}</span>
+                        {badge && <span className={`tf-said ${badge.wrong ? "tf-said-bad" : "tf-said-some"}`}>{badge.text}</span>}
                       </div>
                     </td>
                     <td className="ts-clock">

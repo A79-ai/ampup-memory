@@ -59,6 +59,9 @@ export function retryable(e: unknown): boolean {
  *             `{op: "status", episode_ids}`: what it learned from them so far (memstore's `/learn/status`).
  * - `skills`  `{op: "list" | "get" | "review", skill?, origin?}`: the skills (a repository's and the compiled ones), how the sessions that
  *             loaded them went, and the revisions proposed from that (memstore's `/skills/review`).
+ * - `trace_feedback`  `{trace_id, span_id?, value, note?}`, `{conversation_id, service?, value, note?}`, or either
+ *             with `withdraw: true` in place of a value: the reader's feedback on a span, a trace or a session of
+ *             OpenTelemetry traces (memstore's `/traces/feedback`). What was given is read through `browse`.
  *
  * The selection's team and branch go along (`?team=`, `?branch=`); its org is the transport's to place (a
  * console names it in its own path; the local server serves one memory and names none).
@@ -74,7 +77,8 @@ export type Area =
   | "review"
   | "learn"
   | "skills"
-  | "about";
+  | "about"
+  | "trace_feedback";
 
 /**
  * Whether a transport reaches what a group of sections needs: `true`, `false` (the sections are hidden), or
@@ -128,6 +132,12 @@ export interface Capabilities {
    * `approve`): a console with a GitHub connector. Without it, a proposal is copied by hand.
    */
   skillPrs?: boolean;
+  /**
+   * Giving feedback on a span, a trace or a session of OpenTelemetry traces (`trace_feedback`): the Right / Wrong
+   * and Good / Bad controls on Traces. Without it, feedback already given is still shown (it is read through
+   * `browse`), with nothing to give it by.
+   */
+  traceFeedback?: boolean;
   /**
    * Changing the memory: adding to it, deciding a review, resolving a conflict, handing an entity on, running a tool
    * that writes. Left out, it is probed: `/me` says whether the org holds the caller as a viewer, who only reads.

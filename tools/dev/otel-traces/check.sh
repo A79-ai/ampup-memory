@@ -29,6 +29,9 @@
 #     turn caused and that extraction's fact check; the session lists its turns in order with the right totals,
 #     every link resolves both ways, and memstore's own fact check links to its extraction, its extractions name
 #     the record they read and a request made in a session names it.
+#   - feedback (feedback.ts), on its own receiver alone: a reader's say on two judged items and on the fact-check
+#     fixture itself reads back as Studio shows it, the list's row says "2 marked wrong", and a changed or withdrawn
+#     say is gone from both.
 #
 # To look at the traces it checked in Studio, keep the receiver's store: OTEL_CHECK_KEEP=<dir> tools/dev/otel-traces/check.sh,
 # then `ampup-memory serve --local <dir>` and open Traces.

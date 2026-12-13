@@ -402,3 +402,19 @@
 .trs-failed {
   color: color-mix(in srgb, var(--out) 80%, var(--ink));
 }
+
+/* What a row says of the feedback on its trace: "1 marked wrong", else "has feedback". */
+.trs-fb {
+  display: inline-block;
+  margin-left: 6px;
+  padding: 0 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  background: var(--band);
+  color: var(--ink-2);
+  white-space: nowrap;
+}
+.trs-fb-wrong {
+  background: color-mix(in srgb, var(--out) 10%, var(--sheet));
+  color: color-mix(in srgb, var(--out) 80%, var(--ink));
+}

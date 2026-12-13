@@ -13,6 +13,7 @@ import type { Selection } from "../memory/types";
 import { OTEL, spansOf, type OtelTraceAnswer } from "./otelSteps";
 import type { OpenEntry } from "./traceLinks";
 import { PanelBar, type Embedded } from "./Trace";
+import { useFeedback } from "./traceFeedbackUi";
 import { traceModel } from "./traceModel";
 import { VIEWS, viewOf } from "./traceViews";
 
@@ -63,6 +64,8 @@ export function OtelTrace({
   // The kind the server says, else (a server from before kinds) the one its spans say.
   const m = useMemo(() => traceModel(traceId, spansOf(a?.spans ?? []), a?.kind), [traceId, a]);
   const [asGeneric, setGeneric] = useState(false);
+  // What was said of the trace and of its spans, and how to say more: read once for the page, shown by every part.
+  const fb = useFeedback(sel, useMemo(() => ({ trace_id: traceId }), [traceId]));
 
   const said = (text: React.ReactNode, alert = false) => (
     <div className="studio tr">
@@ -79,7 +82,7 @@ export function OtelTrace({
   const { View } = asGeneric ? VIEWS.generic : viewOf(m.kind);
   return (
     <article className="studio tr tv" data-trace-kind={m.kind} data-trace-view={asGeneric ? "generic" : viewOf(m.kind).kind}>
-      <View sel={sel} id={id} m={m} a={a} links={links} onOpen={onOpen} asGeneric={asGeneric} setGeneric={setGeneric} onTraces={onTraces} embedded={embedded} />
+      <View sel={sel} id={id} m={m} a={a} fb={fb} links={links} onOpen={onOpen} asGeneric={asGeneric} setGeneric={setGeneric} onTraces={onTraces} embedded={embedded} />
     </article>
   );
 }

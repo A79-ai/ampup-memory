@@ -6,6 +6,7 @@ import "./traces.css";
 import { when } from "../memory/format";
 import { WentChip } from "./sessionTable";
 import { otelId, otelSessionId, type OtelListed } from "./otelSteps";
+import { badgeOf, type FeedbackCounts } from "./traceFeedback";
 import { factsOfListed, specOf } from "./traceKinds";
 import { failuresSaid } from "./traceModel";
 
@@ -422,17 +423,31 @@ function ms(n: number): string {
     : `${(n / 3_600_000).toFixed(1)}h`;
 }
 
+/** What a row says of the feedback on its trace or session: "2 marked wrong" in red, else "has feedback". */
+function FeedbackBadge({ fb }: { fb?: FeedbackCounts }) {
+  const badge = badgeOf(fb);
+  if (!badge) return null;
+  return (
+    <span className={`trs-fb${badge.wrong ? " trs-fb-wrong" : ""}`} data-feedback={badge.wrong ? "wrong" : "any"}>
+      {badge.text}
+    </span>
+  );
+}
+
 /** An OpenTelemetry trace in the list (`otel_traces`), under the same columns as a session: its title as its kind
  * writes it (traceKinds.ts), its service, root span and how long it took under it, its kind where a session says its
  * topic, and its kind's one-line summary where a session says how it went (its failures in red), then its model
  * calls as its turns, its tool runs as its tools, and what its calls used and cost. Advice the list doesn't read. */
 export function OtelItem({
   t,
+  fb,
   who,
   on,
   pick,
 }: {
   t: OtelListed;
+  /** The feedback given on it and its spans, where any was: its row says "1 marked wrong", or "has feedback". */
+  fb?: FeedbackCounts;
   who: boolean;
   on: boolean;
   pick: () => void;
@@ -489,6 +504,7 @@ export function OtelItem({
                 {failed}
               </span>
             )}
+            <FeedbackBadge fb={fb} />
           </span>
           <span
             className="lv-c lv-c-t lv-c-num trs-mono"
@@ -522,11 +538,14 @@ export function OtelItem({
 export function OtelSessionItem({
   session,
   traces,
+  fb,
   who,
   on,
   pick,
 }: {
   session: string;
+  /** The feedback on the session and on its traces, added up. */
+  fb?: FeedbackCounts;
   /** Its traces among those listed, newest first. */
   traces: OtelListed[];
   who: boolean;
@@ -581,6 +600,7 @@ export function OtelSessionItem({
           <span className="lv-c trs-summary" title={summary}>
             {summary}
             {failed && <span className="trs-failed"> · {failed}</span>}
+            <FeedbackBadge fb={fb} />
           </span>
           <span className="lv-c lv-c-t lv-c-num trs-mono">{calls == null ? dash : calls.toLocaleString()}</span>
           <span className="lv-c lv-c-t lv-c-num trs-mono">{tools == null ? dash : tools.toLocaleString()}</span>
