@@ -920,6 +920,26 @@ async fn old_messages_age_out_for_everyone_and_a_purge_removes_them() {
     for t in ["xqlistkept", "xqlistold", "xqlistyoung"] {
         assert!(!in_files(t).is_empty(), "{t} never stored");
     }
+    // A score a rule gave a trace as it was stored (`memstore::otel_scores`) goes with the episode the trace is read
+    // through, as the trace does.
+    let scored = |rule: &str, episode: &String| memstore::otel_scores::ScoreRow {
+        kind: "span".into(),
+        trace_id: "ab".repeat(16),
+        span_id: "cd".repeat(8),
+        episodes: vec![episode.to_string()],
+        rule: rule.to_string(),
+        source: "auto".into(),
+        value: 1.0,
+        ..Default::default()
+    };
+    store
+        .write_otel_scores(
+            &acme,
+            &[scored("xqscoreold", &old), scored("xqscoreyoung", &young)],
+        )
+        .await
+        .unwrap();
+    assert!(!in_files("xqscoreold").is_empty() && !in_files("xqscoreyoung").is_empty());
     // Until a purge the aged-out messages are still stored; the purge removes them from every file, the record of
     // the conflict the old one's fact was in with them, and nothing else.
     assert!(!in_files("xqoldslack").is_empty() && !in_files("xqlensold").is_empty());
@@ -946,6 +966,7 @@ async fn old_messages_age_out_for_everyone_and_a_purge_removes_them() {
         "xqspanold",
         "xqfbold",
         "xqlistold",
+        "xqscoreold",
         &old_fact,
     ] {
         assert_eq!(in_files(t), Vec::<PathBuf>::new(), "{t}");
@@ -976,6 +997,7 @@ async fn old_messages_age_out_for_everyone_and_a_purge_removes_them() {
         "xqspanyoung",
         "xqfbyoung",
         "xqlistyoung",
+        "xqscoreyoung",
         "xqlistkept",
     ] {
         assert!(!in_files(t).is_empty(), "{t} went with the purge");

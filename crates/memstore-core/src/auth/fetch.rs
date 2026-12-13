@@ -407,6 +407,40 @@ pub async fn fetch_public(
     }
 }
 
+/// Posts `body` (JSON) to `url`, an address an org's admin named (a webhook): vetted and pinned as an org's
+/// provider is ([`vet`]: https, every address its host resolves to a public one; with `allow_loopback`, this
+/// machine too, over http), no redirect followed, no proxy. Answers the status; what went wrong is logged (the host
+/// alone, never the URL: it may hold a token), and the caller learns only that it failed.
+pub async fn post_vetted(url: &str, body: &str, allow_loopback: bool) -> Result<u16> {
+    let parsed = Url::parse(url).context("not a URL")?;
+    let host = parsed.host_str().unwrap_or_default().to_string();
+    let sent = async {
+        let addr = vet(&parsed, allow_loopback, false).await?;
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(TIMEOUT)
+            .tls_built_in_native_certs(false)
+            .no_proxy()
+            .dns_resolver(Arc::new(Pinned(addr)))
+            .build()?;
+        let r = client
+            .post(parsed.clone())
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(body.to_string())
+            .send()
+            .await
+            .map_err(reqwest::Error::without_url)?;
+        anyhow::Ok(r.status().as_u16())
+    };
+    match sent.await {
+        Ok(s) => Ok(s),
+        Err(e) => {
+            eprintln!("webhook to {host}: {e:#}");
+            Err(anyhow::anyhow!("the webhook couldn't be reached"))
+        }
+    }
+}
+
 /// The one address `url` may be fetched from, or why it may not be fetched at all. `listed`: the operator
 /// listed its host ([`PrivateIssuers`]), so it may also be on the private network ([`private_network`]).
 async fn vet(url: &Url, allow_loopback: bool, listed: bool) -> Result<SocketAddr> {

@@ -2505,6 +2505,80 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
     for t in list_tags {
         assert!(!in_files(t).is_empty(), "{t} never stored");
     }
+    // A score a rule gave a trace (`memstore::otel_scores`) goes with the episode the trace is read through; the
+    // trace monitoring an admin set up (`otel_monitors`: rules, a webhook, what fired) goes with the admin who set
+    // it, and Bob's stays.
+    let scored = |rule: &str, episode: &String| memstore::otel_scores::ScoreRow {
+        kind: "trace".into(),
+        trace_id: "cd".repeat(16),
+        episodes: vec![episode.to_string()],
+        rule: rule.to_string(),
+        source: "auto".into(),
+        value: 1.0,
+        ..Default::default()
+    };
+    store
+        .write_otel_scores(
+            &acme,
+            &[
+                scored("xqscorecarols", &carol_org),
+                scored("xqscorebobkeeps", &bob_org),
+            ],
+        )
+        .await
+        .unwrap();
+    let monitor = |name: &str, author: &str| memstore::otel_scores::MonitorRow {
+        kind: "alert_rule".into(),
+        name: name.to_string(),
+        body: format!(r#"{{"name":"{name}","metric":"errors","over":0}}"#),
+        author: author.to_string(),
+        ..Default::default()
+    };
+    store
+        .write_otel_monitors(
+            &acme,
+            &[
+                monitor("xqmoncarols", "Carol@acme.com"),
+                monitor("xqmonbobkeeps", "bob@acme.com"),
+            ],
+        )
+        .await
+        .unwrap();
+    // A rule Bob set and Carol deleted, and one Bob set and Carol replaced: a rule is its newest row, so forgetting
+    // her must not bring Bob's back.
+    let ruled =
+        |name: &str, tag: &str, author: &str, deleted: bool| memstore::otel_scores::MonitorRow {
+            kind: "alert_rule".into(),
+            name: name.to_string(),
+            body: format!(r#"{{"name":"{name}","metric":"errors","over":0,"note":"{tag}"}}"#),
+            author: author.to_string(),
+            deleted,
+            ..Default::default()
+        };
+    for row in [
+        ruled("xqmondeleted", "xqrulebobsdel", "bob@acme.com", false),
+        ruled("xqmonreplaced", "xqrulebobsrep", "bob@acme.com", false),
+        ruled("xqmondeleted", "xqrulecarolsdel", "Carol@acme.com", true),
+        ruled("xqmonreplaced", "xqrulecarolsrep", "Carol@acme.com", false),
+    ] {
+        store.write_otel_monitors(&acme, &[row]).await.unwrap();
+    }
+    let before = rules_now(&store, &acme).await;
+    assert!(
+        !before.contains(&"xqmondeleted".to_string())
+            && before.contains(&"xqmonreplaced".to_string()),
+        "{before:?}"
+    );
+    for t in [
+        "xqscorecarols",
+        "xqscorebobkeeps",
+        "xqmoncarols",
+        "xqmonbobkeeps",
+        "xqrulebobsdel",
+        "xqrulecarolsrep",
+    ] {
+        assert!(!in_files(t).is_empty(), "{t} never stored");
+    }
     // Traces' list of them as alice reads it, kept for her: Carol's among them.
     let otel = json!({"op": "otel_traces", "days": 30});
     let (status, text) = post(&format!("{s}/browse?org=acme"), &alice, &otel).await;
@@ -2781,6 +2855,12 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
         "xqlistcarolstrace",
         "xqlistcaroladded",
         "xqlistincarols",
+        "xqscorecarols",
+        "xqmoncarols",
+        "xqrulecarolsdel",
+        "xqrulecarolsrep",
+        "xqrulebobsdel",
+        "xqrulebobsrep",
     ]) {
         assert!(
             in_files(t).is_empty(),
@@ -2788,6 +2868,15 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
             in_files(t)
         );
     }
+    // The rule she deleted stays deleted, and the one she replaced isn't Bob's again: neither stands (read afresh,
+    // past this store's cache of the table).
+    let after = rules_now(&Store::new(catalog.clone()), &acme).await;
+    assert!(
+        after.contains(&"xqmonbobkeeps".to_string())
+            && !after.contains(&"xqmondeleted".to_string())
+            && !after.contains(&"xqmonreplaced".to_string()),
+        "{after:?}"
+    );
     // Nor does any index file hold her facts' vectors or their texts' hashes: not the vectors kept of acme's and
     // a1's facts for their indexes' next build either.
     for (tag, hash, vector) in &carol_vectors {
@@ -2809,6 +2898,8 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
         "xqfbbobkeeps",
         "xqlistbobsset",
         "xqlistbobkeeps",
+        "xqscorebobkeeps",
+        "xqmonbobkeeps",
     ]) {
         assert!(!in_files(t).is_empty(), "{t} lost by forgetting carol");
     }
@@ -4833,4 +4924,14 @@ async fn about_you_is_its_owners_alone_and_goes_with_them() {
     for t in ["xaboutname"].iter().chain(&tags) {
         assert_eq!(in_files(t), Vec::<PathBuf>::new(), "{t} still stored");
     }
+}
+
+/// The alert rules standing in `scope` now, by name (`memstore::trace_monitors::standing`).
+async fn rules_now(store: &Store, scope: &Scope) -> Vec<String> {
+    memstore::trace_monitors::standing(store, scope, "alert_rule")
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|r| r.name)
+        .collect()
 }

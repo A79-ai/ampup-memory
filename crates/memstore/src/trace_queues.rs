@@ -196,7 +196,7 @@ fn listed(s: &SpanRow) -> Value {
 /// `trace_kind`, which this follows): the one its root names, else an agent's where a span is an agent's run or
 /// where model calls come with tool runs (as its spans' rows say, or `acts`: as the rows kept of its calls do),
 /// else generic.
-fn kind_of(spans: &[&SpanRow], acts: bool) -> String {
+pub(crate) fn kind_of(spans: &[&SpanRow], acts: bool) -> String {
     let ids: HashSet<&str> = spans.iter().map(|s| s.span_id.as_str()).collect();
     let root = spans
         .iter()

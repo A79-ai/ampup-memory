@@ -161,6 +161,7 @@ as if it didn't exist.
 | `POST /traces/feedback` | a person who may read the trace, or the ingest key that sent it | `{trace_id, span_id?, value, note?}` on a trace or one of its spans, `{conversation_id, service?, value, note?}` on a session; `withdraw: true` in place of `value` |
 | `POST /traces/sets` | a person who reads and writes this memory | `{op: "create", name}`, `{op: "add", set, trace_id, span_id?, expected? \| expected_label?, note?}`, `{op: "remove", set, trace_id, span_id?}` |
 | `POST /traces/queues` | a person who reads and writes this memory | `{op: "create", name, rule?}`, `{op: "add", queue, trace_id, span_id?, note?}`, `{op: "next", queue, days?}`, `{op: "done", queue, trace_id, span_id?}` |
+| `POST /traces/monitors` | the org's admins, signed in as themselves (no key) | `{op: "list"}`, `{op: "set_score_rule", name, check, value?, service?}`, `{op: "set_alert_rule", name, metric, over, window_hours?, service?, kind?, model?, prompt?}`, `{op: "delete_rule", kind: "score" \| "alert", name}`, `{op: "set_webhook", url}`, `{op: "delete_webhook"}`, `{op: "firings", days?}`, `{op: "evaluate"}` |
 
 - `/ingest`: an ACL must name its readers (empty or `*` is a 400). A record for a whole org names
   `group:<org>.all`. On `serve --local`, its one caller ingests into the memory it serves (a person bringing in
@@ -221,6 +222,28 @@ as if it didn't exist.
   feedback that stands on its calls (`good`, `bad`, `relabelled`, `bad_rate`): feedback on a call's span counts for
   that call's version, feedback on a whole trace once for each version called in it. Versions of one prompt are
   listed newest first. Every figure is of the calls the caller may read.
+- `/traces/monitors` is an org's (or team's) trace monitoring, read and changed by its admins alone. A scoring rule
+  is checked on each span as it is stored and each hit is a score (`source: "auto"`, the rule's name), on the span
+  or its trace: `check` is `judge_confidence_under` (`value`, 0 to 1, against `ampup.judge.confidence`),
+  `tool_failed`, `empty_reply` (a model call that answered nothing), `call_cost_over` (dollars), `cost_over` (a
+  trace's model calls, in dollars) or `latency_over` (a trace's top span, in ms); `service` narrows it to one.
+  Nothing is scored by a model, and a rule scores what arrives after it is set. `/browse {"op": "otel_scores",
+  "trace_id": ...}` reads the scores on a trace and its spans, `{"op": "otel_scores", "days": 1}` lists the
+  traces scored, and `otel_trace`'s answer carries `scores`: a score is read where its trace is, and goes when the
+  trace is erased or expires. An alert rule fires when `metric` over the last `window_hours` (1 by default) is
+  above `over`: `traces`, `errors`, `error_rate`, `calls`, `call_errors`, `p50_ms`, `p95_ms`, `tokens`, `cost`,
+  `auto_scores`, `bad_feedback`, or `prompt_bad_rate` with `prompt` (how far the newest version's share of bad
+  feedback stands above the previous version's). It counts what the admin who set it reads, while they are an
+  admin, is checked every `AMPUP_MEMORY_TRACE_ALERTS_SECS` (300 by default; 0 turns the schedule off) by the
+  server holding the writer lease and on `evaluate` (the caller's own rules), and fires at most once a window. Each
+  admin names their own webhook, and a rule is its author's alone to replace or delete (403 to any other admin). A firing is recorded, read by its rule's author alone (`firings`), and POSTed as
+  JSON to the webhook that author set, if any: the rule, the figure, the threshold, when, and links, never a word
+  of a trace. A webhook is https to a public address (on `serve --local`, http to this
+  machine too), resolved and checked on each send, with no redirect followed; the URL is never logged.
+- `/browse {"op": "otel_metrics", "days": 7, "by"?: "service" | "kind" | "model", "service"?, "kind"?, "model"?}`:
+  series over the window (1 to 30 days), a point per day, or per hour for 2 days or less, each with `traces`,
+  `errors`, `calls`, `call_errors`, `p50_ms`, `p95_ms`, `input_tokens`, `output_tokens`, `cost`, `auto_scores` and
+  `bad_feedback`, and their `total`. Every figure is of what the caller may read.
 - `/retract` hides an episode, and every fact citing it, for every reader on every branch at every time. The bytes
   stay until a purge (`ampup-memory org purge`). A retracted record written again stays retracted. An ingest key
   retracts one source, one episode, or a prefix that names a source family and something in it

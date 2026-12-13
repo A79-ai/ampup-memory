@@ -2306,6 +2306,7 @@ async fn no_read_path_returns_memory_from_outside_the_callers_scope() {
     checked += trace_feedback_reaches_only_readers(s, &carol, &person, keys).await;
     checked += trace_lists_reach_only_readers(s, &carol, &person, keys).await;
     checked += trace_sessions_and_links_reach_only_readers(s, &carol, &person, &a_ingest).await;
+    checked += trace_monitors_reach_only_admins(s, &carol, &person, keys).await;
 
     // Taken out of the org, carol's personal key goes with her: refused on every read, at once.
     admin(
@@ -2336,6 +2337,289 @@ async fn no_read_path_returns_memory_from_outside_the_callers_scope() {
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
     eprintln!("checked {checked} responses");
+}
+
+/// Trace monitoring (`POST /traces/monitors`: scoring rules, alert rules, the webhook, firings) is the org's
+/// admins' alone: every other person, in the org or not, and every key, the operator's included, is refused every
+/// op, and reads none of it. What a rule scores is read where the trace is: a score on Carol's trace (`otel_scores`,
+/// `otel_metrics`'s `auto_scores`) reaches Carol alone, not the admin who set the rule. An alert counts what its
+/// author reads: the admin's alert on scores counts none of Carol's.
+async fn trace_monitors_reach_only_admins(
+    s: &str,
+    carol: &str,
+    person: &impl Fn(&str) -> String,
+    [a_ingest, a_reader, b_writer]: [&str; 3],
+) -> usize {
+    let mut checked = 0;
+    let (alice, bob, dan, erin) = (
+        person("alice@acme.com"),
+        person("bob@acme.com"),
+        person("dan@acme.com"),
+        person("erin@globex.com"),
+    );
+    let monitors = |sel: &str, bearer: &str, body: Value| {
+        let (url, bearer) = (format!("{s}/traces/monitors{sel}"), bearer.to_string());
+        async move { post(&url, &bearer, &body).await }
+    };
+    let read = |sel: &str, bearer: &str, req: Value| {
+        let (url, bearer) = (format!("{s}/browse{sel}"), bearer.to_string());
+        async move { post(&url, &bearer, &req).await }
+    };
+    let org = "?org=acme";
+    // The org's admin sets a rule that scores a failed tool's run, an alert on such scores, and a webhook.
+    for body in [
+        json!({"op": "set_score_rule", "name": "xmonrule", "check": "tool_failed"}),
+        json!({"op": "set_alert_rule", "name": "xmonalert", "metric": "auto_scores", "over": 0}),
+        json!({"op": "set_webhook", "url": "https://hooks.example.com/xmonsecret"}),
+    ] {
+        let (status, raw) = monitors(org, &alice, body.clone()).await;
+        assert_eq!(status, 200, "alice: {body}: {raw}");
+    }
+    let (status, raw) = monitors(org, &alice, json!({"op": "list"})).await;
+    assert_eq!(status, 200, "{raw}");
+    assert!(
+        raw.contains("xmonrule") && raw.contains("xmonalert") && raw.contains("xmonsecret"),
+        "{raw}"
+    );
+    // A webhook is https to a public address, never to the server's own network.
+    for url in [
+        "http://hooks.example.com/x",
+        "https://user:pw@hooks.example.com/x",
+        "file:///etc/passwd",
+    ] {
+        let (status, raw) = monitors(org, &alice, json!({"op": "set_webhook", "url": url})).await;
+        assert_eq!(status, 400, "{url}: {raw}");
+    }
+    // Everyone else is refused every op, and reads nothing of the rules, the webhook or the firings.
+    let ops = [
+        json!({"op": "list"}),
+        json!({"op": "firings"}),
+        json!({"op": "evaluate"}),
+        json!({"op": "set_score_rule", "name": "xmonintruder", "check": "empty_reply"}),
+        json!({"op": "set_alert_rule", "name": "xmonintruder", "metric": "errors", "over": 0}),
+        json!({"op": "delete_rule", "kind": "score", "name": "xmonrule"}),
+        json!({"op": "set_webhook", "url": "https://attacker.example.com/xmonintruder"}),
+        json!({"op": "delete_webhook"}),
+    ];
+    for (who, bearer, sel) in [
+        ("carol", carol, org),
+        ("bob", bob.as_str(), org),
+        ("dan", dan.as_str(), org),
+        ("dan", dan.as_str(), "?org=acme&team=a2"),
+        ("erin", erin.as_str(), org),
+        ("erin", erin.as_str(), "?org=globex"),
+        ("acme's ingest key", a_ingest, ""),
+        ("acme's reader key", a_reader, ""),
+        ("globex's writer key", b_writer, ""),
+        ("the operator's key", ADMIN_KEY, org),
+    ] {
+        for body in &ops {
+            let (status, raw) = monitors(sel, bearer, body.clone()).await;
+            assert!(
+                status == 401 || status == 403,
+                "{who} in {sel:?}: {body}: {status} {raw}"
+            );
+            assert!(
+                !raw.contains("xmonrule") && !raw.contains("xmonsecret"),
+                "{who}: {raw}"
+            );
+            checked += 1;
+        }
+    }
+    let (_, raw) = monitors(org, &alice, json!({"op": "list"})).await;
+    assert!(
+        !raw.contains("xmonintruder") && raw.contains("xmonrule") && raw.contains("xmonsecret"),
+        "a refused caller changed the monitors: {raw}"
+    );
+    // Gone, so the check below sends nothing out.
+    let (status, raw) = monitors(org, &alice, json!({"op": "delete_webhook"})).await;
+    assert_eq!(status, 200, "{raw}");
+    // A trace for Carol alone with a tool's run that failed: the rule scores it as it is stored.
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos() as u64;
+    let trace = "7d1e5c0a9b8f7e6d5c4b3a2918070605";
+    let at = |k: &str, v: &str| json!({"key": k, "value": {"stringValue": v}});
+    let export = json!({"resourceSpans": [{
+        "resource": {"attributes": [at("service.name", "xmonbot")]},
+        "scopeSpans": [{"spans": [
+            {"traceId": trace, "spanId": "aa11bb22cc33dd44", "name": "chat mock",
+             "startTimeUnixNano": now.to_string(), "endTimeUnixNano": (now + 1_000_000).to_string(),
+             "attributes": [at("gen_ai.operation.name", "chat"), at("gen_ai.request.model", "mock"),
+                            at("gen_ai.input.messages", r#"[{"role":"user","parts":[{"type":"text","content":"xmontrace look it up"}]}]"#)]},
+            {"traceId": trace, "spanId": "aa11bb22cc33dd45", "name": "execute_tool lookup",
+             "startTimeUnixNano": now.to_string(), "endTimeUnixNano": now.to_string(),
+             "status": {"code": 2, "message": "xmontrace lookup failed"},
+             "attributes": [at("gen_ai.operation.name", "execute_tool"), at("gen_ai.tool.name", "lookup")]}
+        ]}]
+    }]});
+    let r = CLIENT
+        .post(format!("{s}/v1/traces"))
+        .bearer_auth(a_ingest)
+        .header("content-type", "application/json")
+        .header("x-memstore-readers", "user:carol@acme.com")
+        .body(export.to_string())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status().as_u16(), 200, "{}", r.text().await.unwrap());
+    let on_trace = json!({"op": "otel_scores", "trace_id": trace});
+    let start = Instant::now();
+    loop {
+        let (status, raw) = read(org, carol, on_trace.clone()).await;
+        if status == 200 && raw.contains("xmonrule") {
+            assert!(raw.contains(r#""source":"auto""#), "{raw}");
+            break;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(30),
+            "carol never read the score on her trace: {raw}"
+        );
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    let (_, raw) = read(org, carol, json!({"op": "otel_metrics", "days": 1})).await;
+    let v: Value = serde_json::from_str(&raw).unwrap();
+    assert!(v["total"]["auto_scores"].as_u64() >= Some(1), "{raw}");
+    // No one else reads it, on any of the reads: not the admin whose rule found it.
+    for (who, bearer, sel) in [
+        ("alice", alice.as_str(), org),
+        ("bob", bob.as_str(), org),
+        ("dan", dan.as_str(), org),
+        ("erin", erin.as_str(), "?org=globex"),
+        ("acme's reader key", a_reader, ""),
+    ] {
+        for req in [
+            on_trace.clone(),
+            json!({"op": "otel_scores", "days": 30}),
+            json!({"op": "otel_trace", "trace_id": trace}),
+            json!({"op": "otel_metrics", "days": 1, "by": "service"}),
+        ] {
+            let (status, raw) = read(sel, bearer, req.clone()).await;
+            assert!(
+                !raw.contains("xmonrule") && !raw.contains("xmonbot") && !raw.contains("xmontrace"),
+                "LEAK {who} {req}: {raw}"
+            );
+            if status == 200 && req["op"] == "otel_metrics" {
+                let v: Value = serde_json::from_str(&raw).unwrap();
+                assert!(
+                    v["series"].as_array().unwrap().iter().all(|s| s["points"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .all(|p| p["auto_scores"] == 0)),
+                    "{who} counts carol's score: {raw}"
+                );
+            }
+            checked += 1;
+        }
+    }
+    // The admin's alert counts what she reads: none of Carol's scores, so it does not fire.
+    let (status, raw) = monitors(org, &alice, json!({"op": "evaluate"})).await;
+    assert_eq!(status, 200, "{raw}");
+    let v: Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(v["alerts"][0]["alert"], "xmonalert", "{raw}");
+    assert_eq!(v["alerts"][0]["state"], "ok", "{raw}");
+    assert_eq!(v["alerts"][0]["value"], 0.0, "{raw}");
+    let (_, raw) = monitors(org, &alice, json!({"op": "firings"})).await;
+    assert!(!raw.contains("xmonalert"), "{raw}");
+    // Made an admin too, Carol sets her own webhook and an alert on scores: it counts her trace's and fires. The
+    // firing's figures are what she reads, so they are hers alone: Alice, an admin who can't read the trace, learns
+    // nothing of it from the firing, nor from Carol's webhook, which her own rules would never be sent to.
+    let promote = |role: &str| json!({"op": "add_member", "org": "acme", "user": "carol@acme.com", "role": role});
+    let (status, raw) = post(&format!("{s}/admin"), ADMIN_KEY, &promote("admin")).await;
+    assert_eq!(status, 200, "{raw}");
+    let start = Instant::now();
+    while monitors(org, carol, json!({"op": "list"})).await.0 != 200 {
+        assert!(
+            start.elapsed() < Duration::from_secs(15),
+            "carol never became acme's admin"
+        );
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    for body in [
+        json!({"op": "set_webhook", "url": "https://hooks.example.com/xmoncarolhook"}),
+        json!({"op": "set_alert_rule", "name": "xmoncarolalert", "metric": "auto_scores", "over": 0}),
+    ] {
+        let (status, raw) = monitors(org, carol, body.clone()).await;
+        assert_eq!(status, 200, "carol: {body}: {raw}");
+    }
+    let (status, raw) = monitors(org, carol, json!({"op": "evaluate"})).await;
+    assert_eq!(status, 200, "{raw}");
+    let v: Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(
+        v["alerts"].as_array().unwrap().len(),
+        1,
+        "carol's own rule alone: {raw}"
+    );
+    assert_eq!(v["alerts"][0]["state"], "fired", "{raw}");
+    let (_, raw) = monitors(org, carol, json!({"op": "firings"})).await;
+    assert!(raw.contains("xmoncarolalert"), "{raw}");
+    for body in [
+        json!({"op": "firings", "days": 30}),
+        json!({"op": "evaluate"}),
+        json!({"op": "list"}),
+    ] {
+        let (status, raw) = monitors(org, &alice, body.clone()).await;
+        assert_eq!(status, 200, "{raw}");
+        let v: Value = serde_json::from_str(&raw).unwrap();
+        assert!(
+            !raw.contains("xmoncarolhook")
+                && v["firings"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .all(|f| f["alert"] != "xmoncarolalert")
+                && v["alerts"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .all(|a| a["alert"] != "xmoncarolalert"),
+            "alice learns of carol's trace from her firing: {body}: {raw}"
+        );
+        checked += 1;
+    }
+    // Nor can she take Carol's rule's name to learn whether it fired: a rule is its author's to replace or delete,
+    // and once Carol deletes hers, Alice's rule of that name is held by none of Carol's firings.
+    for body in [
+        json!({"op": "set_alert_rule", "name": "xmoncarolalert", "metric": "errors", "over": 1000}),
+        json!({"op": "delete_rule", "kind": "alert", "name": "xmoncarolalert"}),
+    ] {
+        let (status, raw) = monitors(org, &alice, body.clone()).await;
+        assert_eq!(status, 403, "alice: {body}: {raw}");
+        checked += 1;
+    }
+    let (status, raw) = monitors(
+        org,
+        carol,
+        json!({"op": "delete_rule", "kind": "alert", "name": "xmoncarolalert"}),
+    )
+    .await;
+    assert_eq!(status, 200, "{raw}");
+    let (status, raw) = monitors(
+        org,
+        &alice,
+        json!({"op": "set_alert_rule", "name": "xmoncarolalert", "metric": "errors", "over": 1000}),
+    )
+    .await;
+    assert_eq!(status, 200, "{raw}");
+    let (status, raw) = monitors(org, &alice, json!({"op": "evaluate"})).await;
+    assert_eq!(status, 200, "{raw}");
+    let v: Value = serde_json::from_str(&raw).unwrap();
+    let mine = v["alerts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["alert"] == "xmoncarolalert")
+        .unwrap_or_else(|| panic!("{raw}"));
+    assert_eq!(
+        mine["state"], "ok",
+        "carol's firing held alice's rule: {raw}"
+    );
+    checked += 1;
+    let (status, raw) = post(&format!("{s}/admin"), ADMIN_KEY, &promote("member")).await;
+    assert_eq!(status, 200, "{raw}");
+    checked
 }
 
 /// Feedback (`POST /feedback`, `feedback_memory`) goes only on a fact its giver may read. Everyone else is refused:
