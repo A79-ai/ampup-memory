@@ -4112,8 +4112,19 @@ pub async fn purge_team_memory(store: &Store, org: &str, team: &str) -> Result<u
     // What its lenses wrote lives in the org's scope, tagged for the team: retracted there, so no reader sees it
     // from now on, a team made again under the name (whose tag is the same) included. The org's next purge takes
     // it out of storage ([`Store::purgeable_lens_facts`]).
+    let org_scope = Scope::org(org)?;
+    store.retract_lens(&org_scope, team, "purge_team").await?;
+    // And the record of which episodes they read (`lens:<team>/<lens>@v<n>` in the org's `extractions`): a team
+    // made again under the name reads the org's backlog afresh, rather than skipping what the old team read. A
+    // team name holds no `/`, so the prefix is this team's alone.
+    let prefix = format!("{}{team}/", crate::LENS_ACTOR);
     store
-        .retract_lens(&Scope::org(org)?, team, "purge_team")
+        .rewrite_table(&org_scope.namespace(), EXTRACTIONS, &mut |b| {
+            Ok(strings(b, "extractor")
+                .iter()
+                .map(|by| Some(!by.starts_with(&prefix)))
+                .collect())
+        })
         .await?;
     store
         .purge_namespace(&Scope::team(org, team)?.namespace())
