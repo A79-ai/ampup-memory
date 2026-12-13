@@ -653,17 +653,31 @@ function Fold({ line, children, open = false }: { line: string; children: React.
 export const looksMarkdown = (t: string) =>
   /^(#{1,6} |\s*[-*+] |\s*\d+[.)] |```|\|.*\|\s*$|>\s)/m.test(t) || /\*\*[^*\n]+\*\*|\[[^\]\n]+\]\(https?:\/\//.test(t);
 
+/** The Markdown in a text as a reader would write it: a file read with its lines numbered (`12\t…` or `12→…`, as
+ * coding agents' Read tools return it) loses the numbers, and a front matter block (`---` … `---`) reads as YAML. */
+export function markdownOf(text: string): string {
+  const lines = text.split("\n");
+  const filled = lines.filter((l) => l.trim());
+  let out = lines;
+  if (filled.length >= 2 && filled.filter((l) => /^\s*\d+(\t|→)/.test(l)).length >= filled.length * 0.8)
+    out = lines.map((l) => l.replace(/^\s*\d+(\t|→)/, ""));
+  const body = out.join("\n");
+  const front = /^---\n([\s\S]*?)\n---(\n|$)/.exec(body);
+  return front ? "```yaml\n" + front[1] + "\n```\n" + body.slice(front[0].length) : body;
+}
+
 /** A message's or a model's text: drawn as Markdown where it reads as Markdown (the text is data: elements, never
  * HTML), with Raw to see it as it was sent; as written otherwise. */
 export function MdText({ text, className = "" }: { text: string; className?: string }) {
   const [raw, setRaw] = useState(false);
-  if (!looksMarkdown(text)) return <div className={`tv-text ${className}`}>{text}</div>;
+  const md = markdownOf(text);
+  if (!looksMarkdown(md)) return <div className={`tv-text ${className}`}>{text}</div>;
   return (
     <div className={`tv-mdbox ${className}`}>
       <button type="button" className="tv-md-raw" aria-pressed={raw} onClick={() => setRaw(!raw)} title={raw ? "Show it as Markdown" : "Show the text as it was sent"}>
         {raw ? "Markdown" : "Raw"}
       </button>
-      {raw ? <div className="tv-text">{text}</div> : <div className="tv-md"><Markdown text={text} /></div>}
+      {raw ? <div className="tv-text">{text}</div> : <div className="tv-md"><Markdown text={md} /></div>}
     </div>
   );
 }
@@ -698,7 +712,7 @@ function Block({ text, name, bad = false }: { text: string; name: string; bad?: 
     // Not JSON: as it was sent.
   }
   const shown = cut ? lines.slice(0, OUTPUT_LINES).join("\n") : pretty;
-  const md = !bad && pretty === text && looksMarkdown(text);
+  const md = !bad && pretty === text && looksMarkdown(markdownOf(text));
   return (
     <div>
       {md ? <MdText text={shown} className="tv-md-block" /> : <pre className={`tv-pre mono${bad ? " tv-bad" : ""}`}>{shown}</pre>}
