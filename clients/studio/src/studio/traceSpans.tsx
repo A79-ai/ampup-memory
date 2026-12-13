@@ -5,6 +5,7 @@
 import "./trace-views.css";
 import { Fragment, useEffect, useMemo, useRef, useState } from "react";
 import { useOption } from "../memory/hashOptions";
+import { Markdown } from "../memory/markdown";
 import { SPAN_KIND, attrsOf, costOf, first, modelOf, tokensOf, type KeyValue, type Span } from "./otelSteps";
 import {
   brief,
@@ -648,11 +649,30 @@ function Fold({ line, children, open = false }: { line: string; children: React.
   );
 }
 
+/** Whether a text reads as Markdown: a heading, a list, a fence, a table row, bold or a link. */
+export const looksMarkdown = (t: string) =>
+  /^(#{1,6} |\s*[-*+] |\s*\d+[.)] |```|\|.*\|\s*$|>\s)/m.test(t) || /\*\*[^*\n]+\*\*|\[[^\]\n]+\]\(https?:\/\//.test(t);
+
+/** A message's or a model's text: drawn as Markdown where it reads as Markdown (the text is data: elements, never
+ * HTML), with Raw to see it as it was sent; as written otherwise. */
+export function MdText({ text, className = "" }: { text: string; className?: string }) {
+  const [raw, setRaw] = useState(false);
+  if (!looksMarkdown(text)) return <div className={`tv-text ${className}`}>{text}</div>;
+  return (
+    <div className={`tv-mdbox ${className}`}>
+      <button type="button" className="tv-md-raw" aria-pressed={raw} onClick={() => setRaw(!raw)} title={raw ? "Show it as Markdown" : "Show the text as it was sent"}>
+        {raw ? "Markdown" : "Raw"}
+      </button>
+      {raw ? <div className="tv-text">{text}</div> : <div className="tv-md"><Markdown text={text} /></div>}
+    </div>
+  );
+}
+
 function Said({ who, text, kind = "" }: { who: string; text: string; kind?: string }) {
   return (
     <div className={`tv-said ${kind}`}>
       <div className="tv-lb">{who}</div>
-      <div className="tv-text">{text}</div>
+      <MdText text={text} />
     </div>
   );
 }
@@ -678,9 +698,10 @@ function Block({ text, name, bad = false }: { text: string; name: string; bad?: 
     // Not JSON: as it was sent.
   }
   const shown = cut ? lines.slice(0, OUTPUT_LINES).join("\n") : pretty;
+  const md = !bad && pretty === text && looksMarkdown(text);
   return (
     <div>
-      <pre className={`tv-pre mono${bad ? " tv-bad" : ""}`}>{shown}</pre>
+      {md ? <MdText text={shown} className="tv-md-block" /> : <pre className={`tv-pre mono${bad ? " tv-bad" : ""}`}>{shown}</pre>}
       <div className="tv-acts">
         <button
           type="button"
@@ -815,7 +836,7 @@ function ModelBody({ m, n, st, tab }: { m: TraceModel; n: Node; st: SpanState; t
       )}
       {msg.system && (
         <Fold line={[`System prompt · ${msg.system.length.toLocaleString()} characters`, since].filter(Boolean).join(" · ")}>
-          <div className="tv-text">{msg.system}</div>
+          <MdText text={msg.system} />
         </Fold>
       )}
       {msg.earlier.length > 0 && (
@@ -902,7 +923,7 @@ function ToolBody({ m, n, st, tab }: { m: TraceModel; n: Node; st: SpanState; ta
  * money went, before any detail. */
 function WorkBody({ m, n, st, tab }: { m: TraceModel; n: Node; st: SpanState; tab: string }) {
   const answer = [...m.steps].reverse().find((x) => x.kind === "assistant" && !x.tool)?.text ?? "";
-  if (tab === "answer") return answer ? <div className="tv-text">{answer}</div> : <p className="tr-muted tr-small">No reply in its spans.</p>;
+  if (tab === "answer") return answer ? <MdText text={answer} /> : <p className="tr-muted tr-small">No reply in its spans.</p>;
   const sp = spent(m);
   const total = sp.model + sp.tool;
   const errors = m.failed.length;
@@ -911,7 +932,7 @@ function WorkBody({ m, n, st, tab }: { m: TraceModel; n: Node; st: SpanState; ta
       {m.asked && (
         <div>
           <div className="tv-lb">Asked</div>
-          <div className="tv-text">{brief(m.asked, 400)}</div>
+          <MdText text={brief(m.asked, 400)} />
         </div>
       )}
       {answer && (
@@ -971,13 +992,13 @@ function WorkBody({ m, n, st, tab }: { m: TraceModel; n: Node; st: SpanState; ta
 /** A sub-agent's run: what it was asked and what it answered, then what its own spans add up to. */
 function SubBody({ m, n, st, tab }: { m: TraceModel; n: Node; st: SpanState; tab: string }) {
   const sub = useMemo(() => subAgent(m, n), [m, n]);
-  if (tab === "answer") return sub.answer ? <div className="tv-text">{sub.answer}</div> : <p className="tr-muted tr-small">No answer in its spans.</p>;
+  if (tab === "answer") return sub.answer ? <MdText text={sub.answer} /> : <p className="tr-muted tr-small">No answer in its spans.</p>;
   const u = sub.use;
   return (
     <>
       <div>
         <div className="tv-lb">Asked</div>
-        {sub.question ? <div className="tv-text">{brief(sub.question, 600)}</div> : <p className="tv-unsent">not sent</p>}
+        {sub.question ? <MdText text={brief(sub.question, 600)} /> : <p className="tv-unsent">not sent</p>}
       </div>
       <div>
         <div className="tv-lb">Answered</div>

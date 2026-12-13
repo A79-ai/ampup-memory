@@ -34,7 +34,7 @@ import {
   type Extracted,
   type TraceModel,
 } from "./traceModel";
-import { ActionMenu, Spans, useSpanState, type SpanState } from "./traceSpans";
+import { ActionMenu, MdText, Spans, useSpanState, type SpanState } from "./traceSpans";
 import { count, money } from "./traceStats";
 import { cutAt } from "./urls";
 
@@ -490,7 +490,7 @@ function JudgeView(p: ViewProps) {
               {shown ? "Hide" : "Show"}
             </button>
           </div>
-          {shown && <div className="tv-text tr-small">{j.instructions}</div>}
+          {shown && <MdText text={j.instructions} className="tr-small" />}
         </div>
       )}
       <div className="tv-filters" role="toolbar" aria-label="Which items">
@@ -647,7 +647,7 @@ function ExtractionView(p: ViewProps) {
           <details className="tv-details">
             <summary>Prompt and raw reply</summary>
             <div className="tv-lb">Instructions</div>
-            <div className="tv-text tr-small">{x.system || "—"}</div>
+            <MdText text={x.system || "—"} className="tr-small" />
             <div className="tv-lb" style={{ marginTop: 10 }}>
               Reply
             </div>
@@ -750,7 +750,7 @@ function AdviceView(p: ViewProps) {
           {a.said && (
             <>
               <div className="tv-lb">The router answered</div>
-              <div className="tv-text tr-small">{a.said}</div>
+              <MdText text={a.said} className="tr-small" />
             </>
           )}
         </div>
