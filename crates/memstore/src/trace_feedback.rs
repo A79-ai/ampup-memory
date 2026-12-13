@@ -17,9 +17,10 @@
 //! Each author has one say per target: their newest stands, and a withdrawal leaves none. A note is masked as a
 //! span's text is ([`crate::pii::span_text`]): credentials always, personal identifiers where the org asks.
 //!
-//! A record is stored as one row per episode its target is read through, so it is read exactly where the trace is
-//! and goes with each episode as that one's spans do: erased or expired with it, and with its author when they are
-//! forgotten.
+//! A record cites every episode its target was read through when it was given, as a vote on a fact cites the fact's
+//! ([`crate::feedback`]): it is read only by someone who reads them all, so never beside a copy of the trace its
+//! author couldn't have meant, and it goes when any of them is erased or expires, as that episode's spans do, and
+//! with its author when they are forgotten.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
@@ -252,20 +253,18 @@ async fn episodes(
     Ok(mine.into_iter().collect())
 }
 
-/// Whether row `a` was written after `b`; of one write's rows, the one that says something over the one that takes
+/// Whether row `a` was written after `b`; of one write's rows, the one that says something over those that take
 /// an earlier say back.
 fn newer(a: &FeedbackRow, b: &FeedbackRow) -> bool {
     (a.recorded_at, !a.value.is_empty()) > (b.recorded_at, !b.value.is_empty())
 }
 
-/// What stands of `rows` for a reader who reads the episodes `reads` says: of the rows they may read, each author's
-/// newest per target, none where that one is a withdrawal. Newest first.
+/// What stands of `rows` for a reader who reads the episodes `reads` says: each author's newest per target, where
+/// it says something (not a withdrawal) and they read every episode it cites. An author's newest that they may not
+/// read hides what that author said before it too. Newest first.
 fn standing(rows: Vec<FeedbackRow>, reads: impl Fn(&str) -> bool) -> Vec<FeedbackRow> {
     let mut newest: HashMap<(Target, String, String), FeedbackRow> = HashMap::new();
     for r in rows {
-        if !reads(&r.episode) {
-            continue;
-        }
         let key = (Target::of(&r), r.author.clone(), r.end_user.clone());
         if newest.get(&key).is_none_or(|n| newer(&r, n)) {
             newest.insert(key, r);
@@ -274,6 +273,7 @@ fn standing(rows: Vec<FeedbackRow>, reads: impl Fn(&str) -> bool) -> Vec<Feedbac
     let mut out: Vec<FeedbackRow> = newest
         .into_values()
         .filter(|r| !r.value.is_empty())
+        .filter(|r| !r.episodes.is_empty() && r.episodes.iter().all(|e| reads(e)))
         .collect();
     out.sort_by(|a, b| {
         (b.recorded_at, &a.feedback_id, &a.author).cmp(&(a.recorded_at, &b.feedback_id, &b.author))
@@ -452,18 +452,24 @@ pub async fn give(
             )));
         }
     }
-    // Their earlier say on this target, per episode: one read through an episode they no longer read is taken back
-    // with this write, so what they said before never stands beside what they say now.
-    let mut before: HashMap<String, FeedbackRow> = HashMap::new();
-    for r in all {
+    // Their earlier say on this target, the newest per set of episodes cited. One that cites other episodes than
+    // this write does (the trace has more parts now, or they read fewer) is taken back with it: were this write's row
+    // erased with an episode only it cites, what they said before would otherwise stand again.
+    let reads: Vec<String> = reads.into_iter().collect();
+    let mut before: HashMap<Vec<String>, FeedbackRow> = HashMap::new();
+    for mut r in all {
         if Target::of(&r) != target || r.author != author || r.end_user != end_user {
             continue;
         }
-        if before.get(&r.episode).is_none_or(|n| newer(&r, n)) {
-            before.insert(r.episode.clone(), r);
+        r.episodes.sort();
+        if before.get(&r.episodes).is_none_or(|n| newer(&r, n)) {
+            before.insert(r.episodes.clone(), r);
         }
     }
-    if withdraw && before.values().all(|r| r.value.is_empty()) {
+    let last = before
+        .values()
+        .reduce(|a, b| if newer(b, a) { b } else { a });
+    if withdraw && last.is_none_or(|r| r.value.is_empty()) {
         return Err(Refused::NotFound(format!(
             "no feedback of yours on {} to withdraw",
             target.named()
@@ -471,27 +477,26 @@ pub async fn give(
         .into());
     }
     let id = uuid::Uuid::new_v4().to_string();
-    let row = |episode: &str, value: &str, note: Option<String>| FeedbackRow {
+    let row = |episodes: &[String], value: &str, note: Option<String>| FeedbackRow {
         feedback_id: id.clone(),
         kind: target.kind.to_string(),
         trace_id: target.trace_id.clone(),
         span_id: target.span_id.clone(),
         service: target.service.clone(),
         conversation: target.conversation.clone(),
-        episode: episode.to_string(),
+        episodes: episodes.to_vec(),
         author: author.clone(),
         end_user: end_user.clone(),
         value: value.to_string(),
         note,
         recorded_at: 0,
     };
-    // ponytail: a row per episode, so a session of thousands of parts writes thousands of small rows per say.
-    let mut rows: Vec<FeedbackRow> = reads.iter().map(|e| row(e, &value, note.clone())).collect();
+    let mut rows = vec![row(&reads, &value, note)];
     rows.extend(
         before
             .values()
-            .filter(|r| !r.value.is_empty() && !reads.contains(&r.episode))
-            .map(|r| row(&r.episode, "", None)),
+            .filter(|r| !r.value.is_empty() && r.episodes != reads)
+            .map(|r| row(&r.episodes, "", None)),
     );
     let at = store.write_otel_feedback(scope, &rows).await?;
     let mut written = rows.swap_remove(0);

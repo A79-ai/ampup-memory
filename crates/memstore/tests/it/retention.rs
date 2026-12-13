@@ -873,7 +873,7 @@ async fn old_messages_age_out_for_everyone_and_a_purge_removes_them() {
         feedback_id: note.to_string(),
         kind: "trace".into(),
         trace_id: "ab".repeat(16),
-        episode: episode.to_string(),
+        episodes: vec![episode.to_string()],
         author: "bob@acme.com".into(),
         value: "bad".into(),
         note: Some(format!("{note} was wrong")),

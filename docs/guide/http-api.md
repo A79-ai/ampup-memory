@@ -175,7 +175,9 @@ as if it didn't exist.
   application's users (`user`, an opaque id), and reads nothing back. `/browse {"op": "otel_feedback", "trace_id":
   ...}` (or `"conversation_id"`) reads what stands on a trace and its spans (or a session), and `{"op":
   "otel_feedback_traces", "days": 7}` lists the traces and sessions with feedback, each with how many say `good`,
-  `bad` or another label (`relabelled`). Feedback is read where the trace is, and is erased with it.
+  `bad` or another label (`relabelled`). Feedback is read by whoever reads every part of the trace (or session)
+  its author read when giving it, and is erased when any of those parts is erased or expires. `conversation_id` is
+  the session's id as the trace reads show it.
 - `/retract` hides an episode, and every fact citing it, for every reader on every branch at every time. The bytes
   stay until a purge (`ampup-memory org purge`). A retracted record written again stays retracted. An ingest key
   retracts one source, one episode, or a prefix that names a source family and something in it

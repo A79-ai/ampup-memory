@@ -2410,7 +2410,7 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
         feedback_id: note.to_string(),
         kind: "trace".into(),
         trace_id: "cd".repeat(16),
-        episode: episode.to_string(),
+        episodes: vec![episode.to_string()],
         author: author.to_string(),
         value: "bad".into(),
         note: Some(format!("{note} was wrong")),

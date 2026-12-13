@@ -2807,6 +2807,73 @@ async fn trace_feedback_reaches_only_readers(
     )
     .await;
     assert_eq!(status, 404, "{raw}");
+    // A third key sends a trace of the same id to Carol and Dan both. What Carol then says of the trace is said of
+    // all she reads of it, her own trace among it: Dan, who reads only the copy they share, reads none of it, on
+    // the trace, its span or its session.
+    let shared = format!("msk_{}shared", uuid::Uuid::new_v4().simple());
+    admin(
+        s,
+        json!({"op": "create_key", "org": "acme", "name": "shared_app", "role": "ingest", "key": shared}),
+    )
+    .await;
+    let r = CLIENT
+        .post(format!("{s}/v1/traces"))
+        .bearer_auth(&shared)
+        .header("content-type", "application/json")
+        .header(
+            "x-memstore-readers",
+            "user:carol@acme.com,user:dan@acme.com",
+        )
+        .body(otlp_export("xotelshared").to_string())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status().as_u16(), 200, "{}", r.text().await.unwrap());
+    let t = Instant::now();
+    loop {
+        let trace = json!({"op": "otel_trace", "trace_id": OTEL_TRACE});
+        let (_, hers, _) = read(org, carol, trace.clone()).await;
+        let (_, his, _) = read(org, &dan, trace).await;
+        assert!(!his.contains(TRACE), "dan reads carol's trace: {his}");
+        if hers.contains("xotelshared") && his.contains("xotelshared") {
+            break;
+        }
+        assert!(
+            t.elapsed() < Duration::from_secs(30),
+            "carol and dan never read the trace sent to both: {hers} {his}"
+        );
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    for (target, _) in &targets {
+        let note = json!({"value": "bad", "note": "xotelsecret of carol's own trace"});
+        let (status, raw) = give(org, carol, with(target, note)).await;
+        // Her session is now in two services by one id: she names the one she means.
+        let (status, raw) = match status {
+            400 if raw.contains("name its service") => {
+                let named = json!({"value": "bad", "note": "xotelsecret of carol's own trace",
+                                   "service": format!("{TRACE}-bot")});
+                give(org, carol, with(target, named)).await
+            }
+            _ => (status, raw),
+        };
+        assert_eq!(status, 200, "carol on {target}: {raw}");
+    }
+    let (_, raw, v) = read(org, carol, on_trace.clone()).await;
+    assert!(raw.contains("xotelsecret"), "carol's own: {raw}");
+    assert_eq!(counts(&v), [3, 1, 2, 0], "carol's own: {raw}");
+    for (who, bearer) in [("dan", &dan), ("bob", &bob), ("alice", &alice)] {
+        for req in [&on_trace, &on_session, &listed] {
+            let (status, raw, _) = read(org, bearer, req.clone()).await;
+            assert_eq!(status, 200, "{raw}");
+            assert!(
+                !raw.contains("xotelsecret") && !raw.contains("carol"),
+                "{who} reads what carol said of a trace they read only a copy of: {raw}"
+            );
+            checked += 1;
+        }
+    }
+    let (_, raw, v) = read(org, &dan, on_trace.clone()).await;
+    assert_eq!(counts(&v), [4, 0, 4, 0], "dan's own: {raw}");
     checked + 3
 }
 

@@ -6,14 +6,15 @@
 //! label such as the verdict a judge should have given), an optional `note`, who wrote it (`author`, and for an
 //! application's key the user of its own it wrote for, `end_user`) and when.
 //!
-//! A row cites one episode its target is read through (`episodes`), as a span's row does ([`crate::otel_spans`]):
-//! feedback on a target read through several episodes (a trace sent in several exports, a span two senders sent) is
-//! one row per episode, all of one write (`feedback_id`). A reader reads a row only where they read that episode,
-//! and an erasure of the episode, or of an episode no longer stored at all, deletes the row
-//! ([`crate::offboard::ERASED_TABLES`]). Forgetting a person deletes the rows they wrote, as it does their feedback on memory.
+//! A row cites every episode its target was read through when it was written (`episodes`, comma-joined), as a
+//! vote on a fact cites the fact's (`feedback`): the one a span's row cites ([`crate::otel_spans`]), or several
+//! for a trace sent in several exports, a span two senders sent, a session of several parts. A reader reads a row
+//! only where they read every one of them, and an erasure of any of them, or one of them no longer stored at all,
+//! deletes the row ([`crate::offboard::ERASED_TABLES`]). Forgetting a person deletes the rows they wrote, as it
+//! does their feedback on memory.
 //!
-//! Rows are only added: a change is a newer row, and a withdrawal a newer row with no value. Per target, author and
-//! episode the newest stands.
+//! Rows are only added: a change is a newer row, and a withdrawal a newer row with no value. Per target and author
+//! the newest stands.
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -30,7 +31,7 @@ pub const OTEL_FEEDBACK: &str = "otel_feedback";
 
 pub(crate) fn otel_feedback_schema() -> Result<iceberg::spec::Schema> {
     crate::schema(&[
-        // One write: its rows, one per episode, share it.
+        // One write.
         ("feedback_id", true, PrimitiveType::String),
         // "span", "trace" or "session".
         ("kind", true, PrimitiveType::String),
@@ -40,7 +41,7 @@ pub(crate) fn otel_feedback_schema() -> Result<iceberg::spec::Schema> {
         // A session's service and conversation, as the traced calls name them; empty for a span or a trace.
         ("service", true, PrimitiveType::String),
         ("conversation", true, PrimitiveType::String),
-        // The episode its target is read through: erasing it erases the row.
+        // The episodes its target is read through, comma-joined: erasing one erases the row.
         ("episodes", true, PrimitiveType::String),
         // Who wrote it: a person's id, or an application's key (`key:<org>/<name>`) with the user it wrote for.
         ("author", true, PrimitiveType::String),
@@ -52,7 +53,7 @@ pub(crate) fn otel_feedback_schema() -> Result<iceberg::spec::Schema> {
     ])
 }
 
-/// One row of feedback: what one write says of its target, as read through one episode.
+/// One row of feedback: what one write says of its target.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct FeedbackRow {
     pub feedback_id: String,
@@ -62,7 +63,8 @@ pub struct FeedbackRow {
     pub span_id: String,
     pub service: String,
     pub conversation: String,
-    pub episode: String,
+    /// The episodes its target is read through.
+    pub episodes: Vec<String>,
     pub author: String,
     pub end_user: String,
     /// Empty for a withdrawal.
@@ -110,7 +112,7 @@ impl Store {
                     span_id: span[i].clone(),
                     service: service[i].clone(),
                     conversation: conv[i].clone(),
-                    episode: eps[i].clone(),
+                    episodes: crate::split_list(&eps[i]),
                     author: author[i].clone(),
                     end_user: end_user[i].clone(),
                     value: value[i].clone(),
@@ -122,7 +124,7 @@ impl Store {
         Ok(all)
     }
 
-    /// Record `rows` in `scope`, all as of now: each on a target read through an episode written before it.
+    /// Record `rows` in `scope`, all as of now (answered): each on a target read through episodes written before it.
     pub async fn write_otel_feedback(&self, scope: &Scope, rows: &[FeedbackRow]) -> Result<i64> {
         let now = now_micros();
         if rows.is_empty() {
@@ -135,6 +137,7 @@ impl Store {
         let text = |f: &dyn Fn(&FeedbackRow) -> &str| -> ArrayRef {
             Arc::new(StringArray::from(rows.iter().map(f).collect::<Vec<_>>()))
         };
+        let episodes: Vec<String> = rows.iter().map(|r| r.episodes.join(",")).collect();
         crate::append(
             &*self.catalog(),
             &table,
@@ -145,7 +148,7 @@ impl Store {
                 ("span_id", text(&|r| &r.span_id)),
                 ("service", text(&|r| &r.service)),
                 ("conversation", text(&|r| &r.conversation)),
-                ("episodes", text(&|r| &r.episode)),
+                ("episodes", Arc::new(StringArray::from(episodes))),
                 ("author", text(&|r| &r.author)),
                 ("end_user", text(&|r| &r.end_user)),
                 ("value", text(&|r| &r.value)),

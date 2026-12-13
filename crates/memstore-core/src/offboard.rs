@@ -2265,7 +2265,7 @@ impl Store {
                     .collect())
             })
             .await?;
-        // And the feedback they gave on traces (`crate::otel_feedback`: a row per episode read through, so not
+        // And the feedback they gave on traces (`crate::otel_feedback`: a say on a trace and no vote on memory, so not
         // counted with their votes).
         self.rewrite_table(ns, crate::otel_feedback::OTEL_FEEDBACK, &mut |b| {
             Ok(strings(b, "author")
