@@ -53,8 +53,8 @@
 #   - replaying a model call (replay.ts), on its own receiver alone, whose replay model is the stub and whose own calls
 #     are traced back to itself: a fixture's call opens with its messages, model, parameters and original figures,
 #     runs as edited on the stub with the stub's reply, tokens and cost beside the original's ("replay ok"), a span
-#     never sent, a tool's span and a model not offered are refused, the API's refusal reaches the caller as its
-#     status and words with no link, host, address or key of it, and the replay's own trace (generic) links to the
+#     never sent, a tool's span and a model not offered are refused, the API's refusal reaches the caller as a
+#     fixed line and its status, with nothing of what it said, and the replay's own trace (generic) links to the
 #     call it replayed.
 #
 # To look at the traces it checked in Studio, keep the receiver's store: OTEL_CHECK_KEEP=<dir> tools/dev/otel-traces/check.sh,

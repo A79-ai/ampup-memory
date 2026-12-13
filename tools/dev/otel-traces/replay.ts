@@ -6,8 +6,8 @@
 //   - run as edited (a message changed, another model's temperature and cap), the stub answers: the reply, its
 //     tokens and cost as the stub reported them, a latency, beside the original's;
 //   - a span never sent answers 404, a span that is no model call 400, a model the engine doesn't offer 400;
-//   - the API refusing it (the stub, asked to) is a 502 that says the API's status and its words, with no link, host,
-//     address or key the API's answer named, and nothing of the provider's URL;
+//   - the API refusing it (the stub, asked to, with a URL, a host, an address and a key in its answer) is a 502 whose
+//     error is a fixed line and the API's status, and nothing else;
 //   - the replay's own call is a trace of its own (`generic`), which links to the call it replayed (`replay_of`),
 //     and that call's trace reads the link back.
 import {
@@ -117,16 +117,15 @@ export async function checkReplay(
     if (got.status !== want) failed.push(`${what} was answered ${got.status}, not ${want}: ${JSON.stringify(got.body)}`);
   }
 
-  // A provider's refusal reaches the caller as its status and its words alone: no link, host or address of it.
+  // A provider's refusal reaches the caller as its status and a fixed line alone: nothing of what the API said.
   const refused = await post("/traces/replay", {
     ...runBody(traceId, callId, draft),
     messages: [{ role: "user", content: "Please refuse this replay." }],
   });
-  const said = JSON.stringify(refused.body);
-  if (refused.status !== 502) failed.push(`a refused replay was answered ${refused.status}, not 502: ${said}`);
-  if (!said.includes("400")) failed.push(`a refused replay doesn't say the API's status: ${said}`);
-  for (const leak of ["://", "internal.example", "10.1.2.3", "sk-stub-secret", "127.0.0.1", "/v1"])
-    if (said.includes(leak)) failed.push(`a refused replay's error names ${leak}: ${said}`);
+  const said = (refused.body as { error?: unknown } | null)?.error;
+  const fixed = "stub-model didn't answer: the model refused the request (400)";
+  if (refused.status !== 502 || said !== fixed)
+    failed.push(`a refused replay was answered ${refused.status} ${JSON.stringify(refused.body)}, not 502 "${fixed}"`);
 
   // The replay's own trace: generic, linking to the call it replayed, and read back from that call's trace.
   let link: { kind: string; trace: { trace_id: string; kind?: string | null } } | undefined;
