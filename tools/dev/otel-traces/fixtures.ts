@@ -828,12 +828,75 @@ function session(t0: bigint): Fixture[] {
   ];
 }
 
+/** An agent SDK's turn: the turn's span says what was asked and answered; its model calls carry usage and no text. */
+function sdkTurn(t0: bigint) {
+  const call = (id: number, at: number, took: number): SpanIn => ({
+    id,
+    parent: 1,
+    name: "sample.message",
+    at,
+    took,
+    kind: 3,
+    attrs: {
+      "gen_ai.operation.name": "chat",
+      "gen_ai.request.model": "sample-large-1",
+      "gen_ai.usage.input_tokens": 900,
+      "gen_ai.usage.output_tokens": 40,
+      "gen_ai.usage.cost": 0.004,
+    },
+  });
+  const read = (id: number, at: number, path: string, got: string): SpanIn => ({
+    id,
+    parent: 1,
+    name: "tool.Read",
+    at,
+    took: 0.2,
+    attrs: {
+      "gen_ai.operation.name": "execute_tool",
+      "gen_ai.tool.name": "Read",
+      "gen_ai.tool.call.arguments": JSON.stringify({ path }),
+      "gen_ai.tool.call.result": got,
+    },
+  });
+  const spans: SpanIn[] = [
+    {
+      id: 1,
+      name: "sdk_agent.turn",
+      at: 0,
+      took: 6,
+      attrs: {
+        "gen_ai.operation.name": "agent",
+        "gen_ai.input.messages": JSON.stringify([
+          { role: "user", parts: [{ type: "text", content: TURN_ASKED }] },
+        ]),
+        "gen_ai.output.messages": JSON.stringify([
+          { role: "assistant", finish_reason: "stop", parts: [{ type: "text", content: TURN_ANSWERED }] },
+        ]),
+      },
+    },
+    call(2, 0.1, 1.2),
+    read(3, 1.4, "accounts/widgets.md", "Renewal: March. Owner: Kim."),
+    call(4, 1.7, 1.1),
+    read(5, 2.9, "accounts/widgets-notes.md", "Asked for a quote on 40 more seats."),
+    call(6, 3.2, 2.7),
+  ];
+  return {
+    ...trace(8, "fixture-sdk-agent", "sample-tracer", t0, spans),
+    name: "an agent SDK's turn, whose model calls carry no text",
+    kind: "agent",
+    view: "agent",
+    summary: "3 calls · 2 tools",
+  };
+}
+export const TURN_ASKED = "When is the widgets account's renewal due?";
+export const TURN_ANSWERED = "The widgets account's renewal is due in March.";
+
 /** A trace of each kind, the first starting at `t0` (ns since the epoch; in the last day, none ending after now),
  * then the session's ([`SESSION`]). */
 export function fixtures(t0: bigint): Fixture[] {
   const gap = 5_000_000_000n;
   return [
-    ...[agent, judge, extraction, request, generic, unknown, long].map((f, i) => f(t0 + BigInt(i) * gap)),
+    ...[agent, judge, extraction, request, generic, unknown, long, sdkTurn].map((f, i) => f(t0 + BigInt(i) * gap)),
     ...session(t0),
     ...[unnamedAgent, goalExtraction, adviceRouted].map((f, i) => f(t0 + BigInt(120 + i * 10) * 1_000_000_000n)),
   ];

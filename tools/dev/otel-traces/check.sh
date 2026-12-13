@@ -23,6 +23,8 @@
 #     dialect, a tool span named for its tool) is listed and read as an agent's; a record read for a kind of thing
 #     it was offered (`extract_goal`) opens as an extraction, its rows found in its record; a question routed to a
 #     line of advice opens in the advice view.
+#     And a turn whose model calls carry no text (an agent SDK's) reads its question and reply from the turn's
+#     own span.
 #   - sessions and linked traces (sessions.ts): a session of three turns is sent too, with the extraction its last
 #     turn caused and that extraction's fact check; the session lists its turns in order with the right totals,
 #     every link resolves both ways, and memstore's own fact check links to its extraction, its extractions name

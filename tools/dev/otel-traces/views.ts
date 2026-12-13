@@ -26,7 +26,7 @@ import {
   traceModel,
 } from "../../../clients/studio/src/studio/traceModel";
 import type { Browse } from "./check";
-import { ADVICE, type Fixture } from "./fixtures";
+import { ADVICE, TURN_ANSWERED, TURN_ASKED, type Fixture } from "./fixtures";
 import { young } from "./kinds";
 
 export async function checkViews(
@@ -97,6 +97,14 @@ export async function checkViews(
         if (a.lines.map((l) => `${l.text} ${l.likely}`).join("|") !== want.map(([l, p]) => `${l} ${p}`).join("|"))
           fail(`its lines read ${a.lines.map((l) => `${l.text} ${l.likely}`).join(" | ")}`);
       }
+    }
+    if (fixture?.traceId.startsWith("f1c70008")) {
+      // A turn whose calls carry no text: the turn's own question first, its own reply after its steps.
+      const said = m.steps.map((x) => `${x.kind}: ${x.text}`);
+      if (said[0] !== `user: ${TURN_ASKED}`) fail(`its conversation starts "${String(said[0])}", not with what the turn was asked`);
+      if (said[said.length - 1] !== `assistant: ${TURN_ANSWERED}`)
+        fail(`its conversation ends "${String(said[said.length - 1])}", not with the turn's reply`);
+      if (m.steps.filter((x) => x.tool).length !== 2) fail("its two tool runs aren't steps between them");
     }
     if (fixture?.shapes) {
       const rows = rowsOf(m, "all", new Set(), new Set());
