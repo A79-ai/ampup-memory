@@ -199,8 +199,6 @@ pub async fn evaluate(
     if rules.is_empty() {
         return Ok(json!({"alerts": []}));
     }
-    let fired =
-        crate::trace_monitors::firings(store, scope, now - 720 * 3_600_000_000, None).await?;
     let mut out = Vec::new();
     for row in rules {
         let Ok(rule) = Rule::of(&serde_json::from_str(&row.body).unwrap_or(Value::Null)) else {
@@ -210,7 +208,10 @@ pub async fn evaluate(
             out.push(json!({"alert": rule.name, "state": "not checked: its author is no admin here now"}));
             continue;
         };
-        // Once a window: a rule that fired within its window is held until it has passed.
+        // Once a window: a rule that fired within its window is held until it has passed. Only its own author's
+        // firings count: another admin's rule of the same name, now or before, holds nothing here.
+        let since = now - 720 * 3_600_000_000;
+        let fired = crate::trace_monitors::firings(store, scope, since, Some(&row.author)).await?;
         let last = fired
             .iter()
             .filter(|f| f["alert"] == rule.name.as_str())

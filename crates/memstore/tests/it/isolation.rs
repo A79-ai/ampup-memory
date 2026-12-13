@@ -2579,6 +2579,44 @@ async fn trace_monitors_reach_only_admins(
         );
         checked += 1;
     }
+    // Nor can she take Carol's rule's name to learn whether it fired: a rule is its author's to replace or delete,
+    // and once Carol deletes hers, Alice's rule of that name is held by none of Carol's firings.
+    for body in [
+        json!({"op": "set_alert_rule", "name": "xmoncarolalert", "metric": "errors", "over": 1000}),
+        json!({"op": "delete_rule", "kind": "alert", "name": "xmoncarolalert"}),
+    ] {
+        let (status, raw) = monitors(org, &alice, body.clone()).await;
+        assert_eq!(status, 403, "alice: {body}: {raw}");
+        checked += 1;
+    }
+    let (status, raw) = monitors(
+        org,
+        carol,
+        json!({"op": "delete_rule", "kind": "alert", "name": "xmoncarolalert"}),
+    )
+    .await;
+    assert_eq!(status, 200, "{raw}");
+    let (status, raw) = monitors(
+        org,
+        &alice,
+        json!({"op": "set_alert_rule", "name": "xmoncarolalert", "metric": "errors", "over": 1000}),
+    )
+    .await;
+    assert_eq!(status, 200, "{raw}");
+    let (status, raw) = monitors(org, &alice, json!({"op": "evaluate"})).await;
+    assert_eq!(status, 200, "{raw}");
+    let v: Value = serde_json::from_str(&raw).unwrap();
+    let mine = v["alerts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["alert"] == "xmoncarolalert")
+        .unwrap_or_else(|| panic!("{raw}"));
+    assert_eq!(
+        mine["state"], "ok",
+        "carol's firing held alice's rule: {raw}"
+    );
+    checked += 1;
     let (status, raw) = post(&format!("{s}/admin"), ADMIN_KEY, &promote("member")).await;
     assert_eq!(status, 200, "{raw}");
     checked

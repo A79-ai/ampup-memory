@@ -117,6 +117,18 @@ pub async fn firings(
     Ok(out.into_iter().map(|(_, v)| v).collect())
 }
 
+/// Refuses `author` a change to rule `name` while another admin's rule of that name stands: a rule is its author's
+/// to replace or delete, so no admin can take over, or learn from, another's.
+fn own(now: &[MonitorRow], name: &str, author: &str) -> Result<()> {
+    if now.iter().any(|r| r.name == name && r.author != author) {
+        return Err(Refused::Forbidden(format!(
+            "{name} is another admin's rule: only they change or delete it; name yours otherwise"
+        ))
+        .into());
+    }
+    Ok(())
+}
+
 /// Answers one `POST /traces/monitors` request by `author`, an admin of `scope` (the server checked). `local`: a
 /// server on this machine, whose webhook may be on it. `evaluate`: what `{op: "evaluate"}` runs (the caller's own
 /// rules alone).
@@ -167,6 +179,7 @@ where
         Some("set_score_rule") => {
             let rule = crate::trace_scores::Rule::of(req).map_err(bad)?;
             let now = standing(store, scope, "score_rule").await?;
+            own(&now, &rule.name, author)?;
             if count(&now, &rule.name) >= MAX_RULES {
                 return Err(bad(format!(
                     "{scope} has {MAX_RULES} scoring rules, the most"
@@ -183,6 +196,7 @@ where
         Some("set_alert_rule") => {
             let rule = crate::trace_alerts::Rule::of(req).map_err(bad)?;
             let now = standing(store, scope, "alert_rule").await?;
+            own(&now, &rule.name, author)?;
             if count(&now, &rule.name) >= MAX_RULES {
                 return Err(bad(format!(
                     "{scope} has {MAX_RULES} alert rules, the most"
@@ -203,11 +217,9 @@ where
                 _ => return Err(bad("kind is score or alert")),
             };
             let name = name()?;
-            if !standing(store, scope, kind)
-                .await?
-                .iter()
-                .any(|r| r.name == name)
-            {
+            let now = standing(store, scope, kind).await?;
+            own(&now, &name, author)?;
+            if !now.iter().any(|r| r.name == name) {
                 return Err(Refused::NotFound(format!("no {kind} {name} in {scope}")).into());
             }
             store
