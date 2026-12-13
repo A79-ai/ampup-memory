@@ -162,6 +162,7 @@ as if it didn't exist.
 | `POST /traces/sets` | a person who reads and writes this memory | `{op: "create", name}`, `{op: "add", set, trace_id, span_id?, expected? \| expected_label?, note?}`, `{op: "remove", set, trace_id, span_id?}` |
 | `POST /traces/queues` | a person who reads and writes this memory | `{op: "create", name, rule?}`, `{op: "add", queue, trace_id, span_id?, note?}`, `{op: "next", queue, days?}`, `{op: "done", queue, trace_id, span_id?}` |
 | `POST /traces/monitors` | the org's admins, signed in as themselves (no key) | `{op: "list"}`, `{op: "set_score_rule", name, check, value?, service?}`, `{op: "set_alert_rule", name, metric, over, window_hours?, service?, kind?, model?, prompt?}`, `{op: "delete_rule", kind: "score" \| "alert", name}`, `{op: "set_webhook", url}`, `{op: "delete_webhook"}`, `{op: "firings", days?}`, `{op: "evaluate"}` |
+| `POST /traces/replay` | a person who reads the trace and writes this memory, signed in as themselves (no key, no viewer) | `{op: "open", trace_id, span_id}`, `{op: "run", trace_id, span_id, messages?, model?, params?: {temperature?, max_tokens?}}` |
 
 - `/ingest`: an ACL must name its readers (empty or `*` is a 400). A record for a whole org names
   `group:<org>.all`. On `serve --local`, its one caller ingests into the memory it serves (a person bringing in
@@ -240,6 +241,20 @@ as if it didn't exist.
   JSON to the webhook that author set, if any: the rule, the figure, the threshold, when, and links, never a word
   of a trace. A webhook is https to a public address (on `serve --local`, http to this
   machine too), resolved and checked on each send, with no redirect followed; the URL is never logged.
+- `/traces/replay` asks a model call from a trace again, as Studio's Replay does. `open` answers the call as its span
+  carries it (`messages`: its system, user and assistant turns; `model`; `params`), what it answered then
+  (`original`: reply, tokens, cost, latency), the models it may be asked on (`models`, `default_model`) and the caps.
+  `run` asks it again, as the span carries it or with `messages` (`[{role: system|user|assistant, content}]`),
+  `model` and `params` edited, and answers the new `reply`, `finish`, `tokens`, `cost`, `latency_ms` and the `model`
+  that answered beside `original`. The model is the engine's own, on its configured provider (replay's
+  `AMPUP_MEMORY_REPLAY`, the other roles' models, the org's or team's model settings, and on OpenRouter the models an
+  agent run may ask for): a model not offered is a 400, and no key is taken from the caller. A run counts against the
+  org's model allowance and stops with it (402) as the engine's own calls do, and is traced as a model call whose
+  trace (`generic`) links to the replayed span (`replay_of`). Caps: 100 messages, 100,000 characters, 4,096 tokens of
+  reply (the span's own cap, else 1,024, by default), a temperature from 0 to 2 (`null` for the model's own), and 10
+  replays a minute for each person, one at a time (429). Tool calls in the messages are sent as their text, and no
+  tools are offered. A span the caller can't read answers as one never sent (404); a span that is no model call is
+  a 400. Nothing is stored.
 - `/browse {"op": "otel_metrics", "days": 7, "by"?: "service" | "kind" | "model", "service"?, "kind"?, "model"?}`:
   series over the window (1 to 30 days), a point per day, or per hour for 2 days or less, each with `traces`,
   `errors`, `calls`, `call_errors`, `p50_ms`, `p95_ms`, `input_tokens`, `output_tokens`, `cost`, `auto_scores` and

@@ -137,6 +137,7 @@ pub mod trace_metrics;
 pub mod trace_monitors;
 pub mod trace_prompts;
 pub mod trace_queues;
+pub mod trace_replay;
 pub mod trace_scores;
 pub mod trace_sets;
 pub mod train_data;

@@ -47,7 +47,7 @@ const READS: [&str; 6] = [
 ];
 
 /// The models a run may ask for, by name, and the OpenRouter model each is.
-const MODELS: [(&str, &str); 8] = [
+pub(super) const MODELS: [(&str, &str); 8] = [
     ("haiku", "anthropic/claude-haiku-5.5"),
     ("sonnet", "anthropic/claude-sonnet-5.5"),
     ("opus", "anthropic/claude-opus-5.5"),

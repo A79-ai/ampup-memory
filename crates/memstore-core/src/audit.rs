@@ -345,7 +345,7 @@ pub const MCP_WRITES: [&str; 9] = [
 /// `memstore_http_requests_total` and the slow-request line), so a latency dashboard tells the console's pages and
 /// the hooks apart. Not in [`ROUTES`]: the audit log's routes are what analytics reads (the control plane's
 /// funnel counts `other` as a hook's call and `/document` as an upload), so they stay as they are.
-const METRIC_ROUTES: [&str; 26] = [
+const METRIC_ROUTES: [&str; 27] = [
     "/mcp/hook",
     "/lessons",
     "/facts",
@@ -366,6 +366,7 @@ const METRIC_ROUTES: [&str; 26] = [
     "/traces/sets",
     "/traces/queues",
     "/traces/monitors",
+    "/traces/replay",
     "/pin",
     "/close",
     "/doctor",

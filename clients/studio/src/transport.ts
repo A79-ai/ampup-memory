@@ -74,6 +74,9 @@ export function retryable(e: unknown): boolean {
  *             `{op: "firings", days?}`, `{op: "evaluate"}`: an org admin's scoring rules, alert rules, own webhook and
  *             own alerts that fired (memstore's `/traces/monitors`, refused to anyone else). The scores and figures
  *             they watch are read through `browse` (`otel_scores`, `otel_metrics`, `otel_prompts`).
+ * - `trace_replay`  `{op: "open", trace_id, span_id}`, `{op: "run", trace_id, span_id, messages?, model?, params?:
+ *             {temperature?, max_tokens?}}`: a model call from a trace the caller reads, opened as its span carries it
+ *             and asked again on a model the engine offers (memstore's `/traces/replay`). Nothing is kept.
  *
  * The selection's team and branch go along (`?team=`, `?branch=`); its org is the transport's to place (a
  * console names it in its own path; the local server serves one memory and names none).
@@ -93,7 +96,8 @@ export type Area =
   | "trace_feedback"
   | "trace_sets"
   | "trace_queues"
-  | "trace_monitors";
+  | "trace_monitors"
+  | "trace_replay";
 
 /**
  * Whether a transport reaches what a group of sections needs: `true`, `false` (the sections are hidden), or
@@ -166,6 +170,12 @@ export interface Capabilities {
    * are still shown, read through `browse`).
    */
   traceMonitors?: boolean;
+  /**
+   * Replaying a model call (`trace_replay`): "Replay" on a model call's span, in its drawer and on its row, opens its
+   * messages, model and parameters to edit and asks it again beside the original. Without it, the Replay tab says
+   * replay is not available here.
+   */
+  traceReplay?: boolean;
   /**
    * Changing the memory: adding to it, deciding a review, resolving a conflict, handing an entity on, running a tool
    * that writes. Left out, it is probed: `/me` says whether the org holds the caller as a viewer, who only reads.

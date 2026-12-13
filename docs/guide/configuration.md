@@ -58,6 +58,7 @@ over the server's variables where both exist; a team's setting wins over its org
 | `AMPUP_MEMORY_JUDGE`, `AMPUP_MEMORY_JUDGE_MODEL` | Judging sessions and runs. `AMPUP_MEMORY_JUDGE=off` judges nothing. |
 | `AMPUP_MEMORY_GRADE`, `AMPUP_MEMORY_GRADE_MODEL` | Grading each request of a session by the person's next message (falls back to the judge's backend). `AMPUP_MEMORY_GRADE=off` grades with the decisions model instead. |
 | `AMPUP_MEMORY_DREAM`, `AMPUP_MEMORY_AGGREGATE_MODEL`, `AMPUP_MEMORY_PROFILE_MODEL` | Dreaming, summaries, profiles. |
+| `AMPUP_MEMORY_REPLAY`, `AMPUP_MEMORY_REPLAY_MODEL` | The model a replayed model call (`POST /traces/replay`, Studio's Replay) is asked on by default (falls back to extraction's backend). The other roles' models, and the org's own model settings, are offered beside it. `AMPUP_MEMORY_REPLAY=off` offers none of its own. |
 | `AMPUP_MEMORY_DECIDE` | A decisions model (used for step advice relevance, whether a message starts a new task, and public-capability suggestions). |
 | `AMPUP_MEMORY_TASK_CUT_MIN` (0.7) | How likely a new task a later message must be for the hooks to cut its conversation's session there. |
 | `AMPUP_MEMORY_DREAM_CHECK` | How likely the decisions model (on the extraction's route) must find an ending the dream proposed for it to apply; below it, the ending waits for a person. Default `0.6`; `off` applies what the dream decides unchecked. |

@@ -50,6 +50,11 @@
 #     rate marked worse; a service's figures over a day read 24 hourly buckets, its four traces, the empty hours as
 #     empty and grouped by model its one model; an alert rule on them fires once to a webhook on this machine (204,
 #     no word of a trace in it), is read back among the firings, and is held when evaluated again.
+#   - replaying a model call (replay.ts), on its own receiver alone, whose replay model is the stub and whose own calls
+#     are traced back to itself: a fixture's call opens with its messages, model, parameters and original figures,
+#     runs as edited on the stub with the stub's reply, tokens and cost beside the original's ("replay ok"), a span
+#     never sent, a tool's span and a model not offered are refused, and the replay's own trace (generic) links to
+#     the call it replayed.
 #
 # To look at the traces it checked in Studio, keep the receiver's store: OTEL_CHECK_KEEP=<dir> tools/dev/otel-traces/check.sh,
 # then `ampup-memory serve --local <dir>` and open Traces.
@@ -105,10 +110,15 @@ if [ "$mode" = "--real" ]; then
   up $T "$work/traced.log"
 else
 # Its alerts checked only when monitors.ts asks (`evaluate`), never on a schedule that could fire one first.
-env -u OTEL_EXPORTER_OTLP_TRACES_ENDPOINT AMPUP_MEMORY_LLM=off AMPUP_MEMORY_TRACE_ALERTS_SECS=0 "$bin" serve --local "$work/receiver" $R \
-  >"$work/receiver.log" 2>&1 &
-pids+=($!)
+# Its one model is replay's, the stub (replay.ts asks it), and its own calls are traced to itself, as a service of
+# their own: no other work of its asks a model.
 python3 -I "$here/stub.py" $S >"$work/stub.log" 2>&1 &
+pids+=($!)
+env -u OPENROUTER_API_KEY -u OPENAI_API_KEY AMPUP_MEMORY_LLM=off AMPUP_MEMORY_TRACE_ALERTS_SECS=0 \
+  AMPUP_MEMORY_REPLAY=openai AMPUP_MEMORY_REPLAY_URL=http://127.0.0.1:$S/v1 AMPUP_MEMORY_REPLAY_MODEL=stub-model \
+  AMPUP_MEMORY_REPLAY_KEY=stub OTEL_EXPORTER_OTLP_TRACES_ENDPOINT=http://127.0.0.1:$R/v1/traces \
+  OTEL_EXPORTER_OTLP_TRACES_HEADERS="x-memstore-readers=group%3Alocal" OTEL_SERVICE_NAME=memstore-replay-check \
+  "$bin" serve --local "$work/receiver" $R >"$work/receiver.log" 2>&1 &
 pids+=($!)
 env -u OPENROUTER_API_KEY -u OPENAI_API_KEY -u AMPUP_MEMORY_LLM \
   AMPUP_MEMORY_LLM_URL=http://127.0.0.1:$S/v1 AMPUP_MEMORY_LLM_MODEL=stub-model AMPUP_MEMORY_LLM_KEY=stub \

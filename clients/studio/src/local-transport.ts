@@ -37,6 +37,7 @@ export class LocalTransport implements Transport {
     traceFeedback: true,
     traceLists: true,
     traceMonitors: true,
+    traceReplay: true,
   };
 
   /** `base`: where the server answers, when not the pages' own origin (a dev server proxies it instead). */
@@ -94,6 +95,8 @@ export class LocalTransport implements Transport {
         return this.send<T>("POST", "/traces/queues", sel, body);
       case "trace_monitors":
         return this.send<T>("POST", "/traces/monitors", sel, body);
+      case "trace_replay":
+        return this.send<T>("POST", "/traces/replay", sel, body);
     }
   }
 

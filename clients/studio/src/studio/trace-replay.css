@@ -1,0 +1,118 @@
+/* The Replay tab of a model call's drawer, and the ↻ on its row (traceReplayUi.tsx, traceSpans.tsx). On `.studio`'s
+   tokens and trace-views.css's `.tv` ones. */
+.trp {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.trp-settings {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  align-items: flex-end;
+}
+.trp-settings .tf-label:first-child {
+  flex: 1 1 200px;
+  min-width: 0;
+}
+.trp-num {
+  width: 120px;
+}
+.trp-msgs {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.trp-msg {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--band);
+  border-left: 3px solid var(--rule);
+}
+.trp-system {
+  border-left-color: var(--ink-2);
+}
+.trp-assistant {
+  border-left-color: color-mix(in srgb, var(--within) 60%, var(--rule));
+}
+.trp-msg-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.trp-role {
+  padding: 3px 8px;
+  font-size: 12px;
+}
+.trp-text {
+  width: 100%;
+  box-sizing: border-box;
+  font-family: var(--mono, ui-monospace, monospace);
+  font-size: 12px;
+  line-height: 1.45;
+}
+.trp-grow {
+  flex: 1;
+}
+.trp-run {
+  min-width: 96px;
+}
+.trp-cols {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 10px;
+}
+.trp-side {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--rule-soft, var(--rule));
+  min-width: 0;
+}
+.trp-new {
+  border-color: color-mix(in srgb, var(--within) 45%, var(--rule));
+}
+.trp-reply {
+  font-size: 13px;
+  max-height: 360px;
+  overflow: auto;
+}
+.trp-none {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+/* A model call's row: ↻ opens its Replay tab, shown on the row under the pointer or open. */
+.tv-rp {
+  flex: none;
+  margin-left: 4px;
+  padding: 0 4px;
+  font: inherit;
+  font-size: 12px;
+  line-height: 18px;
+  color: var(--ink-2);
+  background: none;
+  border: 1px solid transparent;
+  border-radius: 4px;
+  cursor: pointer;
+  opacity: 0;
+}
+.tv-row:hover .tv-rp,
+.tv-row.on .tv-rp,
+.tv-rp:focus-visible {
+  opacity: 1;
+}
+.tv-rp:hover {
+  color: var(--ink);
+  border-color: var(--rule);
+  background: var(--sheet);
+}

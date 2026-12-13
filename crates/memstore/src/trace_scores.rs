@@ -140,7 +140,7 @@ fn text<'a>(a: &'a Map<String, Value>, k: &str) -> &'a str {
     a.get(k).and_then(Value::as_str).unwrap_or_default()
 }
 
-fn is_call(row: &SpanRow, a: &Map<String, Value>) -> bool {
+pub(crate) fn is_call(row: &SpanRow, a: &Map<String, Value>) -> bool {
     matches!(
         text(a, "gen_ai.operation.name"),
         "chat" | "text_completion" | "generate_content" | "completion"
@@ -149,7 +149,7 @@ fn is_call(row: &SpanRow, a: &Map<String, Value>) -> bool {
         || row.name.ends_with(".doStream")
 }
 
-fn is_tool(row: &SpanRow, a: &Map<String, Value>) -> bool {
+pub(crate) fn is_tool(row: &SpanRow, a: &Map<String, Value>) -> bool {
     text(a, "gen_ai.operation.name") == "execute_tool"
         || row.name == "ai.toolCall"
         || text(a, "openinference.span.kind").eq_ignore_ascii_case("TOOL")

@@ -497,6 +497,21 @@ tokio::task_local! {
     pub(crate) static CALL_USD: std::cell::Cell<(f64, bool)>;
 }
 
+/// A conversation's reply ([`Extractor::converse`]): its text, why it stopped, the tokens and cost its API reported,
+/// the model that answered and how long the call took.
+#[derive(Clone, Debug)]
+pub(crate) struct Conversed {
+    pub(crate) text: String,
+    pub(crate) finish: Option<String>,
+    pub(crate) input: u64,
+    pub(crate) output: u64,
+    pub(crate) usd: Option<f64>,
+    pub(crate) model: String,
+    pub(crate) latency_ms: u64,
+    /// The model refused the temperature asked, and was asked again without one.
+    pub(crate) temperature_dropped: bool,
+}
+
 /// Tokens a model's replies reported, as its API counts them: those paid for, and those of the replies the
 /// model-call cache answered ([`cache`]), which cost nothing this time.
 #[derive(Debug, Default)]
@@ -685,6 +700,36 @@ impl Extractor {
             },
             Tier::Small,
         )
+    }
+
+    /// The model a model call from an application's trace is asked again on by default ([`crate::trace_replay`]):
+    /// `AMPUP_MEMORY_REPLAY` and its `_MODEL`, `_URL`, `_REGION`, `_KEY` and `_KEY_FILE`, each falling back to the
+    /// extractor's (`AMPUP_MEMORY_EXTRACT…`), then to the backend's small default. A reader waits on it: never
+    /// through the Batch API. `AMPUP_MEMORY_REPLAY=off` offers no replay on it (the other roles' models still are).
+    pub fn replay_from_env() -> Result<Option<Self>> {
+        let var = |k: &str| std::env::var(k).ok().filter(|v| !v.trim().is_empty());
+        Self::from_vars(
+            "AMPUP_MEMORY_REPLAY",
+            |k| {
+                let v = var(k)
+                    .or_else(|| var(&k.replacen("AMPUP_MEMORY_REPLAY", "AMPUP_MEMORY_EXTRACT", 1)));
+                match v {
+                    Some(c)
+                        if k == "AMPUP_MEMORY_REPLAY"
+                            && c.eq_ignore_ascii_case("openrouter-batch") =>
+                    {
+                        Some("openrouter".into())
+                    }
+                    v => v,
+                }
+            },
+            Tier::Small,
+        )
+    }
+
+    /// Whether it runs a CLI (`claude -p`, `codex exec`): one prompt a call, no conversation.
+    pub(crate) fn is_cli(&self) -> bool {
+        self.cli.is_some() || self.api == Api::Command
     }
 
     /// The model that judges how runs and sessions went (`crate::sessions::judge`, `crate::advice_loop::judge`):
@@ -1278,6 +1323,177 @@ impl Extractor {
         let v = json!({"choices": [{"message": message}], "usage": usage});
         self.count(&v, false);
         Ok(v)
+    }
+
+    /// A conversation asked again as it is given ([`crate::trace_replay`]): `messages` (`system`, `user` and
+    /// `assistant` turns, `(role, text)`), at most `max_tokens` in reply, at `temperature` where one is given, on any
+    /// API but a CLI's. Never from the model-call cache and never into the training log: it is asked of the model
+    /// each time, and keeps nothing. Counted and gated as every call this extractor makes is ([`Extractor::count`],
+    /// [`model_gate`]), and traced as one ([`memstore_core::genai_trace`]). A model that refuses a temperature is
+    /// asked again without one, and the reply says so (`temperature_dropped`).
+    pub(crate) async fn converse(
+        &self,
+        messages: &[(String, String)],
+        max_tokens: u32,
+        temperature: Option<f64>,
+    ) -> Result<Conversed> {
+        if self.cli.is_some() || self.api == Api::Command {
+            return Err(Refused(format!(
+                "{} runs a CLI, which takes one prompt: a conversation isn't asked again on it",
+                self.backend
+            ))
+            .into());
+        }
+        let mut temperature = temperature;
+        let mut dropped = false;
+        loop {
+            match self.converse_once(messages, max_tokens, temperature).await {
+                Err(e) if temperature.is_some() && refuses_temperature(&e) => {
+                    temperature = None;
+                    dropped = true;
+                }
+                Ok(mut c) => {
+                    c.temperature_dropped = dropped;
+                    return Ok(c);
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    async fn converse_once(
+        &self,
+        messages: &[(String, String)],
+        max_tokens: u32,
+        temperature: Option<f64>,
+    ) -> Result<Conversed> {
+        let system: Vec<&str> = messages
+            .iter()
+            .filter(|(r, _)| r == "system")
+            .map(|(_, t)| t.as_str())
+            .collect();
+        let turns: Vec<&(String, String)> =
+            messages.iter().filter(|(r, _)| r != "system").collect();
+        // As OpenAI's chat API takes it, the system turns in place: what the span says it was sent, too.
+        let chat: Vec<Value> = messages
+            .iter()
+            .map(|(r, t)| json!({"role": r, "content": t}))
+            .collect();
+        let (url, body) = match self.api {
+            Api::OpenAi => {
+                let mut body = json!({"model": self.model, "messages": chat});
+                // OpenAI's own API caps a reply with `max_completion_tokens` (its reasoning models refuse
+                // `max_tokens`); OpenRouter and other OpenAI-compatible servers take `max_tokens`.
+                let cap = match self.url.starts_with("https://api.openai.com/") {
+                    true => "max_completion_tokens",
+                    false => "max_tokens",
+                };
+                body[cap] = json!(max_tokens);
+                if let Some(t) = temperature {
+                    body["temperature"] = json!(t);
+                }
+                if self.backend == "openrouter" {
+                    // What the call cost, as OpenRouter billed it.
+                    body["usage"] = json!({"include": true});
+                }
+                (format!("{}/chat/completions", self.url), body)
+            }
+            Api::Anthropic => {
+                let msgs: Vec<Value> = turns
+                    .iter()
+                    .map(|(r, t)| json!({"role": r, "content": t}))
+                    .collect();
+                let mut body =
+                    json!({"model": self.model, "max_tokens": max_tokens, "messages": msgs});
+                if !system.is_empty() {
+                    body["system"] = json!(system.join("\n\n"));
+                }
+                if let Some(t) = temperature {
+                    body["temperature"] = json!(t);
+                }
+                (format!("{}/messages", self.url), body)
+            }
+            Api::Bedrock => {
+                let msgs: Vec<Value> = turns
+                    .iter()
+                    .map(|(r, t)| json!({"role": r, "content": [{"text": t}]}))
+                    .collect();
+                let mut body =
+                    json!({"messages": msgs, "inferenceConfig": {"maxTokens": max_tokens}});
+                if !system.is_empty() {
+                    body["system"] = json!([{"text": system.join("\n\n")}]);
+                }
+                if let Some(t) = temperature {
+                    body["inferenceConfig"]["temperature"] = json!(t);
+                }
+                let model = match self.auth {
+                    Auth::Aws { .. } => self.model.replace(':', "%3A"),
+                    _ => self.model.clone(),
+                };
+                (format!("{}/model/{model}/converse", self.url), body)
+            }
+            Api::Ollama => {
+                let mut options =
+                    json!({"num_ctx": llm::ollama_context(), "num_predict": max_tokens});
+                if let Some(t) = temperature {
+                    options["temperature"] = json!(t);
+                }
+                let body = json!({"model": self.model, "messages": chat, "stream": false,
+                                  "options": options});
+                (format!("{}/api/chat", self.url), body)
+            }
+            Api::Command => unreachable!("refused by converse"),
+        };
+        model_gate()?;
+        let key = match &self.auth {
+            Auth::Key(k) => k.clone(),
+            Auth::Google => Some(google_token().await?),
+            Auth::Aws { .. } => None,
+        };
+        let mut span = self.call_span();
+        if span.on() {
+            span.input(&json!(chat));
+            span.set("gen_ai.request.max_tokens", max_tokens as u64);
+            if let Some(t) = temperature {
+                span.set("gen_ai.request.temperature", t);
+            }
+        }
+        let asked = std::time::Instant::now();
+        let (v, _) = match self.send(&url, &body, key.as_deref()).await {
+            Ok(r) => r,
+            Err(e) => {
+                span.fail(&e);
+                return Err(e);
+            }
+        };
+        let latency_ms = asked.elapsed().as_millis() as u64;
+        self.count(&v, false);
+        self.replied(&mut span, &v);
+        let text = match self.text(&url, &v) {
+            Ok(t) => t,
+            Err(e) => {
+                span.fail(&e);
+                return Err(e);
+            }
+        };
+        let finish = self.stop(&v).map(str::to_string);
+        span.answer(&text, finish.as_deref());
+        let (input, output) = self.tokens_of(&v);
+        Ok(Conversed {
+            usd: self.usd_of(&v, input, output),
+            model: v["model"]
+                .as_str()
+                .or(v["modelId"].as_str())
+                .filter(|m| !m.is_empty())
+                .unwrap_or(&self.model)
+                .to_string(),
+            text,
+            finish,
+            input,
+            output,
+            latency_ms,
+            temperature_dropped: false,
+        })
     }
 
     /// The model's reply to one prompt.
