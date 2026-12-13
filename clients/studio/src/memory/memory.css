@@ -2322,6 +2322,9 @@
   }
 
   /* A search's facets (Retrieval › Facts): when the facts were stated, what they cite, their entity's type. */
+  .search-summary {
+    margin: 0 0 var(--s4);
+  }
   .facets {
     display: flex;
     flex-wrap: wrap;

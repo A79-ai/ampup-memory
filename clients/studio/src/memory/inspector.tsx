@@ -1729,21 +1729,12 @@ function SearchPane({
   const set = (p: Partial<Facets>) => setFacets({ ...facets, ...p });
   return (
     <section>
-      <div className="head">
-        <span className="kind k-entity">
-          <Icon name="search" size={20} />
-        </span>
-        <div className="head-text">
-          <div className="eyebrow">Search</div>
-          <h1 className="title">“{query}”</h1>
-          <div className="subtitle">
-            {s.status === "ok" ? (
-              <SearchSummary query={query} facts={s.data.facts} narrowed={on} />
-            ) : (
-              "Searching facts…"
-            )}
-          </div>
-        </div>
+      <div className="subtitle search-summary">
+        {s.status === "ok" ? (
+          <SearchSummary query={query} facts={s.data.facts} narrowed={on} />
+        ) : (
+          "Searching facts…"
+        )}
       </div>
       <div className="facets" role="group" aria-label="Narrow the search">
         <label className="facet">
