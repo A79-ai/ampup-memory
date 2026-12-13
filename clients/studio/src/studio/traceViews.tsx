@@ -158,7 +158,7 @@ function Header({
           </div>
         </div>
         <p className="tv-lede">{lede ?? spec.lede(m)}</p>
-        <div className="tv-chips">
+        <div className="tv-chips tv-flat">
           <SessionChip session={a.session} onOpen={p.onOpen} />
           {chips.map((c) => (
             <span key={c} className="tv-c">
@@ -336,8 +336,10 @@ function Folded({ title, open = false, children }: { title: string; open?: boole
 
 const stepLinked = () => /step(=|%3D)/.test(location.hash);
 
+/** The trace retold as a chat, only for a link to one of its steps (`step=<n>`, as the lists link them): otherwise
+ * the waterfall and its drawer tell the same, more plainly. */
 function Conversation({ p }: { p: ViewProps }) {
-  if (!p.m.steps.length) return null;
+  if (!p.m.steps.length || !stepLinked()) return null;
   return (
     <Folded title={`Conversation · ${plural(p.m.steps.length, "step")}`} open={stepLinked()}>
       <OtelConversation sel={p.sel} id={p.id} all={p.m.steps} />

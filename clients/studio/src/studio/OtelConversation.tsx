@@ -131,7 +131,7 @@ export function OtelConversation({ sel, id, all }: { sel: Selection; id: string;
                       <span className="tr-row-n mono">{k + 1}</span>
                       <span className="tr-row-main">
                         <span className={`tr-row-name ${ask ? "" : "tr-muted"}`}>
-                          {ask ? headline(ask.text, 72) : "Before the first message"}
+                          {ask ? headline(ask.text, 72) : "No question recorded"}
                         </span>
                       </span>
                       <span className="tr-row-meta">

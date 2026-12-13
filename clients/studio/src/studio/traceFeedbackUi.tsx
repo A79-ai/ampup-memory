@@ -244,15 +244,20 @@ const THUMB = "M7 10v11H3V10h4Zm2 11h8.3a2 2 0 0 0 2-1.6l1.2-6.4A2 2 0 0 0 18.5 
 export function FeedbackThumbs({ fb, target, what, onBad }: { fb: Feedback; target: FeedbackTarget; what: string; onBad?: () => void }) {
   const mine = mineOf(recordsOn(fb.records, target));
   const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
   if (!fb.canGive) return null;
   const press = (v: "good" | "bad") => {
     setBusy(true);
+    setError("");
     fb.give(target, mine?.value === v ? "withdraw" : { value: v, note: mine?.note }).then(
       () => {
         setBusy(false);
         if (v === "bad" && mine?.value !== v) onBad?.();
       },
-      () => setBusy(false),
+      (e: unknown) => {
+        setBusy(false);
+        setError(errorText(e));
+      },
     );
   };
   const thumb = (v: "good" | "bad") => {
@@ -277,6 +282,11 @@ export function FeedbackThumbs({ fb, target, what, onBad }: { fb: Feedback; targ
     <span className="tf-thumbs" role="group" aria-label={`Feedback on this ${what}`} data-feedback-on={what}>
       {thumb("good")}
       {thumb("bad")}
+      {error && (
+        <span className="tf-thumbs-err" role="alert">
+          {error}
+        </span>
+      )}
     </span>
   );
 }

@@ -1563,8 +1563,23 @@ button.tv-c {
   margin: -4px -6px -4px 0;
 }
 .tf-thumbs {
+  position: relative;
   display: inline-flex;
   gap: 2px;
+}
+.tf-thumbs-err {
+  position: absolute;
+  top: calc(100% + 6px);
+  right: 0;
+  z-index: 20;
+  width: max-content;
+  max-width: 320px;
+  padding: 4px 8px;
+  border: 1px solid color-mix(in srgb, var(--out) 45%, var(--rule));
+  border-radius: 6px;
+  background: var(--sheet);
+  color: var(--tv-err);
+  font-size: 12px;
 }
 .tv-ib {
   position: relative;
@@ -1733,4 +1748,31 @@ button.tv-c {
   justify-content: space-between;
   align-items: center;
   gap: 8px;
+}
+
+/* A trace's or a session's facts under its title: one quiet line of text, not boxes. */
+.tv-chips.tv-flat {
+  gap: 2px 0;
+}
+.tv-flat .tv-c {
+  background: none;
+  border: 0;
+  border-radius: 0;
+  padding: 0;
+  color: var(--ink-2);
+}
+.tv-flat .tv-c + .tv-c:not(.tv-c-live)::before {
+  content: "·";
+  margin: 0 7px;
+  color: var(--faint);
+}
+.tv-flat .tv-c-bad {
+  color: var(--tv-err);
+}
+.tv-flat button.tv-c:hover {
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+.tr-head-pills > .tv-tools {
+  margin: 0;
 }
