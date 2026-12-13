@@ -8,7 +8,7 @@
 #   run.sh offer [--price 0.00] [--buyer <acct>] a private offer to the test buyer, released; prints its id
 #   run.sh agreement <offer-id>                  the buyer's agreement is ACTIVE, and still is 30 s later
 #   run.sh stack <org> <region>                  waits for ampup-memory-<org>; prints why it failed, or its outputs
-#   run.sh engine <url>                          the engine names its org, and the identity provider will sign in to it
+#   run.sh engine <url> <org>                    the engine serves <org>, and the identity provider will sign in to it
 #
 # Defaults: seller and test buyer 529589819751 (the seller account is on the listing's allowlist), regions
 # us-east-1,us-east-2 (AWS_BYOC_REGIONS on the control plane), buckets ampup-memstore-cloudformation-<acct>[-<region>].
@@ -117,27 +117,27 @@ stack() {
 }
 
 engine() {
-  local url=${1:?usage: run.sh engine <url>} m iss client port org resource loc
+  local url=${1:?usage: run.sh engine <url> <org>} want=${2:?usage: run.sh engine <url> <org>} m iss client port org loc
   url=${url%/}
-  m=$(curl -fsS -m 15 "$url/.well-known/oauth-protected-resource") || fail "$url answers no sign-in metadata"
+  # The org's sign-in, as the client asks for it when the org is named (`/ampup-memory:login <url> --org <org>`).
+  m=$(curl -fsS -m 15 "$url/.well-known/oauth-protected-resource?org=$want") || fail "$url answers no sign-in metadata for $want"
   org=$(jq -r '.memstore_org // empty' <<<"$m")
-  [ -n "$org" ] || echo "  memstore_org is empty: the engine doesn't say which org it serves" >&2
+  [ "$org" = "$want" ] || fail "$url doesn't serve org $want (it names '${org}')"
   [ -n "$(jq -r '.memstore_auth0_organization // empty' <<<"$m")" ] ||
-    echo "  memstore_auth0_organization is empty: sign-in isn't bound to the org's Auth0 Organization" >&2
+    echo "  memstore_auth0_organization is empty: $want isn't bound to an Auth0 Organization" >&2
   iss=$(jq -r '.authorization_servers[0]' <<<"$m"); client=$(jq -r .memstore_cli_client_id <<<"$m")
-  port=$(jq -r .memstore_cli_callback_port <<<"$m"); resource=$(jq -r .resource <<<"$m")
-  # What the client's /ampup-memory:login asks for. An identity provider that doesn't know the resource refuses it
-  # at once, before any login page, by redirecting to the callback with an error.
+  port=$(jq -r .memstore_cli_callback_port <<<"$m")
+  # What the client's /ampup-memory:login asks for (no `resource`: it signs in with the ID token). A provider that
+  # refuses it does so at once, before any login page, by redirecting to the callback with an error.
   loc=$(curl -sS -m 15 -o /dev/null -w '%{redirect_url}' -G "$iss/authorize" --data-urlencode response_type=code \
     --data-urlencode "client_id=$client" --data-urlencode "redirect_uri=http://127.0.0.1:$port/callback" \
     --data-urlencode code_challenge=e2echeckxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx --data-urlencode code_challenge_method=S256 \
-    --data-urlencode state=e2e --data-urlencode 'scope=openid email offline_access' --data-urlencode "resource=$resource")
+    --data-urlencode state=e2e --data-urlencode 'scope=openid email offline_access')
   case $loc in
   *127.0.0.1*error=*)
-    fail "the identity provider refuses to sign in to $resource: $(python3 -c 'import sys,urllib.parse as u
+    fail "the identity provider refuses the sign-in to $url: $(python3 -c 'import sys,urllib.parse as u
 q=u.parse_qs(u.urlsplit(sys.argv[1]).query); print(q.get("error",[""])[0], "-", q.get("error_description",[""])[0])' "$loc")" ;;
   esac
-  [ -n "$org" ] || fail "engine metadata incomplete"
   pass "$url serves org $org, and its identity provider offers sign-in"
 }
 
