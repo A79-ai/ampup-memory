@@ -5,6 +5,7 @@
 // OpenInference), so a trace's page says what its episode says. Kept apart from the page, as traceSteps.ts is.
 
 import type { Step } from "./traceSteps";
+import type { Score } from "./traceMonitors";
 
 /** An OTLP JSON value (`AnyValue`): one of its fields is set. 64-bit integers arrive as strings. */
 export type AnyValue = {
@@ -74,6 +75,10 @@ export interface OtelTraceAnswer {
   spans: OtelRow[];
   /** Past the most spans or bytes one answer holds: the rest were left out. */
   truncated: boolean;
+  /** The auto-scores the scope's rules found on it and its spans as they were stored; absent from older servers. */
+  scores?: Score[];
+  /** The prompt version each of its model calls says it was made from; absent from older servers. */
+  prompts?: { span_id: string; name: string; version: string }[];
 }
 
 /** A trace as `/browse {op: "otel_traces"}` lists it. */
@@ -110,6 +115,8 @@ export interface OtelListed {
   input_tokens?: number | null;
   output_tokens?: number | null;
   cost?: number | null;
+  /** The prompt versions its model calls say they were made from (`gen_ai.prompt.*`); absent from older servers. */
+  prompts?: { name: string; version: string; calls: number }[];
 }
 
 /** `/browse {op: "otel_traces", days, service?, q?}`: newest first, at most 200 of `total`; with `q`, those whose

@@ -68,6 +68,12 @@ export function retryable(e: unknown): boolean {
  * - `trace_queues`  `{op: "create", name, rule?}`, `{op: "add", queue, trace_id, span_id?, note?}`, `{op: "next",
  *             queue, days?, skip?}`, `{op: "done", queue, trace_id, span_id?}`: review queues over traces
  *             (memstore's `/traces/queues`). Read through `browse` (`otel_queues`, `otel_queue`).
+ * - `trace_monitors`  `{op: "list"}`, `{op: "set_score_rule", name, check, value?, service?}`, `{op:
+ *             "set_alert_rule", name, metric, over, window_hours?, service?, kind?, model?, prompt?}`, `{op:
+ *             "delete_rule", kind: "score" | "alert", name}`, `{op: "set_webhook", url}`, `{op: "delete_webhook"}`,
+ *             `{op: "firings", days?}`, `{op: "evaluate"}`: an org admin's scoring rules, alert rules, own webhook and
+ *             own alerts that fired (memstore's `/traces/monitors`, refused to anyone else). The scores and figures
+ *             they watch are read through `browse` (`otel_scores`, `otel_metrics`, `otel_prompts`).
  *
  * The selection's team and branch go along (`?team=`, `?branch=`); its org is the transport's to place (a
  * console names it in its own path; the local server serves one memory and names none).
@@ -86,7 +92,8 @@ export type Area =
   | "about"
   | "trace_feedback"
   | "trace_sets"
-  | "trace_queues";
+  | "trace_queues"
+  | "trace_monitors";
 
 /**
  * Whether a transport reaches what a group of sections needs: `true`, `false` (the sections are hidden), or
@@ -152,6 +159,13 @@ export interface Capabilities {
    * queues already made are still shown (read through `browse`), with nothing to change them by.
    */
   traceLists?: boolean;
+  /**
+   * An org admin's trace monitoring (`trace_monitors`): Traces' Alerts tab, its scoring and alert rules, the admin's
+   * own webhook and the alerts that fired. The tab shows only where the server answers the caller's `list`: it
+   * refuses anyone who isn't an admin, so others never see it. Without it, the tab is hidden (scores already found
+   * are still shown, read through `browse`).
+   */
+  traceMonitors?: boolean;
   /**
    * Changing the memory: adding to it, deciding a review, resolving a conflict, handing an entity on, running a tool
    * that writes. Left out, it is probed: `/me` says whether the org holds the caller as a viewer, who only reads.

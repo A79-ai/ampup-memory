@@ -446,6 +446,7 @@ export function OtelItem({
   pick,
   running,
   tick,
+  auto,
 }: {
   t: OtelListed;
   /** The feedback given on it and its spans, where any was: its row says "1 marked wrong", or "has feedback". */
@@ -455,6 +456,8 @@ export function OtelItem({
   pick: () => void;
   /** It is still under way (traceLive.ts): its row says so in place of how long it took. */
   running?: boolean;
+  /** What the scope's scoring rules found in it, where anything: its row says so, apart from people's feedback. */
+  auto?: { hits: number; rules: Record<string, number> };
   /** Its tick box, where two traces can be ticked to compare. */
   tick?: { on: boolean; flip: () => void };
 }) {
@@ -523,6 +526,11 @@ export function OtelItem({
               </span>
             )}
             <FeedbackBadge fb={fb} />
+            {auto && (
+              <span className="trs-auto" data-auto={auto.hits} title={`Found by the scoring rules as it was stored: ${Object.entries(auto.rules).map(([r, n]) => `${r} ×${n}`).join(", ")}`}>
+                auto · {Object.keys(auto.rules).join(", ")}
+              </span>
+            )}
           </span>
           <span
             className="lv-c lv-c-t lv-c-num trs-mono"

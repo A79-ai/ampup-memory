@@ -14,6 +14,7 @@ import { otelCompareId } from "./traceCompare";
 import { bySpan, recordsOn } from "./traceFeedback";
 import { FeedbackBar, SaidPill, VerdictButtons, VerdictForm, type Feedback } from "./traceFeedbackUi";
 import { AddToLists } from "./traceListsUi";
+import { ScorePills, useScores } from "./traceMonitorsUi";
 import { TraceGraph } from "./AgentGraph";
 import { graphOf } from "./traceGraph";
 import { KIND_ORDER, SPECS, factsOf, factsOfListed, specOf, type KindSpec } from "./traceKinds";
@@ -191,6 +192,7 @@ function Header({
           <CompareWith p={p} />
         </div>
         <FeedbackBar fb={p.fb} target={{ trace_id: m.traceId }} what="trace" />
+        <TraceScores />
         <AddToLists target={{ trace_id: m.traceId }} what="trace" />
         {a.truncated && (
           <p className="tr-muted tr-small">
@@ -199,6 +201,24 @@ function Header({
         )}
       </header>
       <LinkedTraces links={p.links} onOpen={p.onOpen} />
+    </>
+  );
+}
+
+/** The auto-scores on the trace: those on the whole trace, and how many of its spans one marks (on their rows). */
+function TraceScores() {
+  const scores = useScores() ?? [];
+  if (!scores.length) return null;
+  const onSpans = new Set(scores.filter((s) => s.kind === "span").map((s) => s.span_id)).size;
+  return (
+    <>
+      <ScorePills scores={scores.filter((s) => s.kind === "trace")} what="trace" />
+      {onSpans > 0 && (
+        <p className="ap-small tm-scores" data-scored-spans={onSpans}>
+          <span className="tm-mark">◆</span> Auto-scored {onSpans === 1 ? "span" : "spans"}: {onSpans}, marked on {onSpans === 1 ? "its row" : "their rows"} below (
+          {[...new Set(scores.filter((s) => s.kind === "span").map((s) => s.rule))].join(", ")}).
+        </p>
+      )}
     </>
   );
 }

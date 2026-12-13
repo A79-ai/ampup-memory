@@ -45,6 +45,11 @@
 #     back each item's input, output and expected reply or label, exports as JSON Lines and loses a removed item;
 #     queues by a rule (failed traces, a judge's outcome) and by hand hold what they should, and Next, Skip, Done
 #     and feedback move an item from waiting to taken to done as the Review tab shows it.
+#   - trace monitoring (monitors.ts), on its own receiver alone: a scoring rule scores a failed tool run's span sent
+#     after it (source "auto") and not one sent before; two versions of a prompt list newest first, the newer's bad
+#     rate marked worse; a service's figures over a day read 24 hourly buckets, its four traces, the empty hours as
+#     empty and grouped by model its one model; an alert rule on them fires once to a webhook on this machine (204,
+#     no word of a trace in it), is read back among the firings, and is held when evaluated again.
 #
 # To look at the traces it checked in Studio, keep the receiver's store: OTEL_CHECK_KEEP=<dir> tools/dev/otel-traces/check.sh,
 # then `ampup-memory serve --local <dir>` and open Traces.
@@ -99,7 +104,8 @@ if [ "$mode" = "--real" ]; then
   pids+=($!)
   up $T "$work/traced.log"
 else
-env -u OTEL_EXPORTER_OTLP_TRACES_ENDPOINT AMPUP_MEMORY_LLM=off "$bin" serve --local "$work/receiver" $R \
+# Its alerts checked only when monitors.ts asks (`evaluate`), never on a schedule that could fire one first.
+env -u OTEL_EXPORTER_OTLP_TRACES_ENDPOINT AMPUP_MEMORY_LLM=off AMPUP_MEMORY_TRACE_ALERTS_SECS=0 "$bin" serve --local "$work/receiver" $R \
   >"$work/receiver.log" 2>&1 &
 pids+=($!)
 python3 -I "$here/stub.py" $S >"$work/stub.log" 2>&1 &

@@ -28,6 +28,11 @@ import { useFeedbackTraces } from "./traceFeedbackUi";
 import { useListsOffered } from "./traceListsUi";
 import { TraceReview } from "./TraceReview";
 import { TestSets } from "./TestSets";
+import { TraceMetrics } from "./TraceMetrics";
+import { TracePrompts } from "./TracePrompts";
+import { TraceAlerts } from "./TraceAlerts";
+import { useMetricsOffered, useMonitorsOffered, usePromptsOffered, useRead } from "./traceMonitorsUi";
+import type { ScoredTraces } from "./traceMonitors";
 import { groupBySession, type Grouped } from "./traceSession";
 import { KIND_ORDER, SPECS, factsOfListed, specOf } from "./traceKinds";
 import { TeamOverview } from "./TeamOverview";
@@ -417,14 +422,20 @@ function AdviceOf({ r }: { r: Row }) {
   );
 }
 
-/** Which tab of Traces is open: the sessions (or an admin's Overview), the review queues, or the test sets. */
-type Tab = "" | "review" | "sets";
-const TABS = ["", "review", "sets"] as const;
+/** Which tab of Traces is open: the sessions (or an admin's Overview), a reader's Overview, the prompt versions, the
+ * review queues, the test sets, or an admin's alerts. */
+type Tab = "" | "overview" | "prompts" | "review" | "sets" | "alerts";
+const TABS = ["", "overview", "prompts", "review", "sets", "alerts"] as const;
 
-/** Traces' tabs: Sessions, an admin's Overview, and Review and Test sets where the server keeps queues and sets. */
-function TracesTabs({ tab, overview, onWhose, lists }: { tab: Tab; overview: boolean; onWhose?: (whose: Whose) => void; lists: boolean }) {
-  if (!onWhose && !lists) return null;
-  const to = (t: Tab) => setOptions({ tab: t || null, show: null, open: null, span: null, item: null, queue: null, set: null });
+/** Which of Traces' tabs the server (and host) offer this reader: each is hidden where its read isn't answered. */
+type Offered = { metrics: boolean; prompts: boolean; lists: boolean; alerts: boolean };
+
+/** Traces' tabs: Sessions, Overview (an admin's whole team; else the reader's own figures over time), Prompts,
+ * Review and Test sets where the server keeps queues and sets, and Alerts for an org admin. */
+function TracesTabs({ tab, overview, onWhose, offered }: { tab: Tab; overview: boolean; onWhose?: (whose: Whose) => void; offered: Offered }) {
+  if (!onWhose && !offered.metrics && !offered.prompts && !offered.lists && !offered.alerts) return null;
+  const to = (t: Tab) =>
+    setOptions({ tab: t || null, show: null, open: null, span: null, item: null, queue: null, set: null, pver: null, mgroup: null });
   const one = (label: string, on: boolean, go: () => void, id: string) => (
     <button role="tab" aria-selected={on} className={`lv-tab${on ? " on" : ""}`} data-tab={id} onClick={() => !on && go()}>
       {label}
@@ -433,35 +444,76 @@ function TracesTabs({ tab, overview, onWhose, lists }: { tab: Tab; overview: boo
   return (
     <div className="trc-views" role="tablist" aria-label="Traces">
       {one("Sessions", !tab && !overview, () => (overview && onWhose ? onWhose("all") : to("")), "sessions")}
-      {onWhose && one("Overview", !tab && overview, () => onWhose("overview"), "overview")}
-      {lists && one("Review", tab === "review", () => to("review"), "review")}
-      {lists && one("Test sets", tab === "sets", () => to("sets"), "sets")}
+      {onWhose
+        ? one("Overview", !tab && overview, () => onWhose("overview"), "overview")
+        : offered.metrics && one("Overview", tab === "overview", () => to("overview"), "overview")}
+      {offered.prompts && one("Prompts", tab === "prompts", () => to("prompts"), "prompts")}
+      {offered.lists && one("Review", tab === "review", () => to("review"), "review")}
+      {offered.lists && one("Test sets", tab === "sets", () => to("sets"), "sets")}
+      {offered.alerts && one("Alerts", tab === "alerts", () => to("alerts"), "alerts")}
     </div>
   );
 }
 
 type TracesProps = Parameters<typeof TraceSessions>[0];
 
-export function Traces(p: Omit<TracesProps, "tabs">) {
-  const [tab] = useChoice("tab", TABS, "");
-  const lists = useListsOffered(p.sel) === true;
-  const tabs = <TracesTabs tab={lists ? tab : ""} overview={p.whose === "overview"} onWhose={p.onWhose} lists={lists} />;
-  if (!lists || !tab) return <TraceSessions {...p} tabs={tabs} />;
+const LEDES: Record<Exclude<Tab, "">, string> = {
+  overview: "Your OpenTelemetry traces over time: how many, how they failed, how long they took, what they cost, and what was scored or said of them.",
+  prompts: "Each prompt your model calls named, its versions side by side: how each did, and what changed from one to the next.",
+  review: "Review queues: the spans and traces waiting for a person's feedback, by a rule or added by hand.",
+  sets: "Test sets made from traces: each item's input and output, with the reply it should have given.",
+  alerts: "Scoring rules, alert rules and your webhook: what marks a trace as it is stored, and what tells you when a figure goes wrong.",
+};
+
+export function Traces(p: Omit<TracesProps, "tabs" | "metrics">) {
+  const [asked] = useChoice("tab", TABS, "");
+  const offered: Offered = {
+    metrics: useMetricsOffered(p.sel) === true,
+    prompts: usePromptsOffered(p.sel) === true,
+    lists: useListsOffered(p.sel) === true,
+    alerts: useMonitorsOffered(p.sel) === true,
+  };
+  // A tab the server doesn't offer (or an admin's Overview, which is theirs by `show`) opens as Sessions.
+  const tab: Tab =
+    asked === "overview"
+      ? offered.metrics && !p.onWhose
+        ? asked
+        : ""
+      : asked === "prompts"
+        ? offered.prompts
+          ? asked
+          : ""
+        : asked === "review" || asked === "sets"
+          ? offered.lists
+            ? asked
+            : ""
+          : asked === "alerts" && offered.alerts
+            ? asked
+            : "";
+  const tabs = <TracesTabs tab={tab} overview={p.whose === "overview"} onWhose={p.onWhose} offered={offered} />;
+  if (!tab) return <TraceSessions {...p} tabs={tabs} metrics={offered.metrics} />;
+  const onTrace = (id: string) => p.onTrace(id);
   return (
     <div className="studio ap lr ad trc" data-traces-tab={tab}>
       <header className="lv-top">
         <div>
           <h1>Traces</h1>
-          <p className="ap-muted">
-            {tab === "review"
-              ? "Review queues: the spans and traces waiting for a person's feedback, by a rule or added by hand."
-              : "Test sets made from traces: each item's input and output, with the reply it should have given."}
-          </p>
+          <p className="ap-muted">{LEDES[tab]}</p>
         </div>
       </header>
       {tabs}
       <div className="tv tl-tab">
-        {tab === "review" ? <TraceReview sel={p.sel} onTrace={(id) => p.onTrace(id)} /> : <TestSets sel={p.sel} onTrace={(id) => p.onTrace(id)} />}
+        {tab === "overview" ? (
+          <TraceMetrics sel={p.sel} />
+        ) : tab === "prompts" ? (
+          <TracePrompts sel={p.sel} onTrace={onTrace} />
+        ) : tab === "alerts" ? (
+          <TraceAlerts sel={p.sel} />
+        ) : tab === "review" ? (
+          <TraceReview sel={p.sel} onTrace={onTrace} />
+        ) : (
+          <TestSets sel={p.sel} onTrace={onTrace} />
+        )}
       </div>
     </div>
   );
@@ -479,6 +531,7 @@ function TraceSessions({
   onWhose,
   onAdvice,
   tabs,
+  metrics,
 }: {
   sel: Selection;
   whose: Whose;
@@ -502,6 +555,8 @@ function TraceSessions({
   onAdvice?: (note: string) => void;
   /** The page's tabs, drawn under its title. */
   tabs?: React.ReactNode;
+  /** The server keeps figures over time (`otel_metrics`): an admin's Overview charts them above the team's. */
+  metrics?: boolean;
 }) {
   const mine = whose === "mine";
   const overview = whose === "overview";
@@ -560,6 +615,13 @@ function TraceSessions({
   const [fed, setFed] = useChoice("feedback", ["", "any", "wrong"] as const, "");
   const feedback = useFeedbackTraces(sel, !overview && otel.ok && otel.traces.length > 0, days);
   const given = useMemo(() => feedbackIndex(feedback), [feedback]);
+  // The traces the scope's scoring rules found something in (the Filter's Auto-score, and each row's mark).
+  const [scored, setScored] = useChoice("scored", ["", "auto"] as const, "");
+  const autoRead = useRead<ScoredTraces>(
+    sel,
+    useMemo(() => (!overview && otel.ok && otel.traces.length > 0 ? { op: "otel_scores", days: Math.min(days, OTEL_DAYS) } : null), [overview, otel.ok, otel.traces.length > 0, days]),
+  );
+  const auto = useMemo(() => new Map((autoRead.a?.traces ?? []).map((t) => [t.trace_id, t])), [autoRead.a]);
   const own = useSessions(sel, !overview && (mine || !!onWhose), !mine, mine ? "" : user, agent, days, q, arm, outcome, kind, started);
   // The sessions a script started, left out of the list (a person's alone is the default).
   const scripted = !started ? (own.answer?.automated_sessions ?? 0) : 0;
@@ -644,10 +706,11 @@ function TraceSessions({
     return otelFound.filter(
       (t) =>
         (!type || specOf(t.kind).kind === type) &&
+        (!scored || auto.has(t.trace_id)) &&
         // Grouped by session, a session someone gave feedback on keeps its traces: its row says so.
         (!fed || said(given.traces.get(t.trace_id)) || (group === "session" && !!t.session && said(given.sessions.get(t.session)))),
     );
-  }, [otelFound, type, fed, given, group]);
+  }, [otelFound, type, fed, given, group, scored, auto]);
   const types = useMemo(
     () =>
       KIND_ORDER.map((k): [string, string] => [
@@ -661,7 +724,7 @@ function TraceSessions({
   // would otherwise sit above sessions not read yet.
   const items = useMemo(() => {
     // A type is an OpenTelemetry trace's: picking one leaves the sessions out, as Source does.
-    const sess = via === "otel" || type || fed ? [] : (own.raw ?? []);
+    const sess = via === "otel" || type || fed || scored ? [] : (own.raw ?? []);
     const floor =
       via === "" && own.more.next && sess.length ? Math.min(...sess.map((r) => r.asked_at)) : -Infinity;
     const listed = otelRows.filter((t) => otelAt(t) >= floor);
@@ -676,7 +739,7 @@ function TraceSessions({
     }
     while (j < ot.length) out.push(ot[j++]!);
     return out;
-  }, [own.raw, own.more.next, otelRows, via, type, fed, group]);
+  }, [own.raw, own.more.next, otelRows, via, type, fed, scored, group]);
   // What the list says of the OpenTelemetry traces in it: a window cut to their 30 days, the newest 200 alone.
   const otelNote =
     via !== "sessions" && otel.ok && otelRows.length > 0
@@ -720,6 +783,19 @@ function TraceSessions({
             ]}
             on={fed}
             set={(v) => setFed((v || "") as typeof fed)}
+          />
+        </FilterSection>
+      )}
+      {via !== "sessions" && (auto.size > 0 || !!scored) && (
+        <FilterSection title="Auto-score">
+          <Seg
+            label="Auto-score"
+            items={[
+              ["", "Any"],
+              ["auto", "Has auto-score"],
+            ]}
+            on={scored}
+            set={(v) => setScored((v || "") as typeof scored)}
           />
         </FilterSection>
       )}
@@ -781,6 +857,7 @@ function TraceSessions({
           key={x.o.trace_id}
           t={x.o}
           fb={given.traces.get(x.o.trace_id)}
+          auto={auto.get(x.o.trace_id)}
           who={who}
           on={`otel:${x.o.trace_id}` === open}
           running={otel.running.has(x.o.trace_id)}
@@ -910,6 +987,7 @@ function TraceSessions({
               </FilterSection>
             </SortFilter>
           </ListBar>
+          {metrics && <TraceMetrics sel={sel} />}
           <TeamOverview sel={sel} days={days} started={started} q={typed} onUser={onUser} onTrace={onTrace} />
         </>
       ) : mine && names && !names.length && !named ? (
@@ -1006,9 +1084,11 @@ function TraceSessions({
                 !!user ||
                 (!!named && named !== names?.[0]) ||
                 !!via ||
-                !!service
+                !!service ||
+                !!scored
               }
               onClear={() => {
+                setScored("");
                 setArm(null);
                 setOutcome(null);
                 setKind(null);

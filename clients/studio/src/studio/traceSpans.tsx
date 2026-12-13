@@ -22,6 +22,8 @@ import {
 import { bySpan } from "./traceFeedback";
 import { FeedbackBar, type Feedback } from "./traceFeedbackUi";
 import { AddToLists } from "./traceListsUi";
+import { ScorePills, useScores } from "./traceMonitorsUi";
+import { scoresBySpan } from "./traceMonitors";
 import { count, money } from "./traceStats";
 import { inNode } from "./traceGraph";
 import { searchTrace, shareOf, subAgent, useOf, type Use } from "./traceTools";
@@ -193,6 +195,9 @@ export function Waterfall({
   const scrolls = rows.length > fits;
 
   const fed = useMemo(() => bySpan(fb?.records ?? []), [fb?.records]);
+  // What the scoring rules found on each span as it was stored: marked apart from people's feedback.
+  const allScores = useScores();
+  const scored = useMemo(() => scoresBySpan(allScores), [allScores]);
   // What each row used and cost: columns of their own, where the trace says any.
   const use = useMemo(() => useOf(m), [m]);
   const spends = use.total.input + use.total.output > 0 || use.total.cost > 0;
@@ -471,6 +476,15 @@ export function Waterfall({
                           title={fed.get(n.id)!.wrong ? "Marked wrong: open it to read the feedback" : "Has feedback: open it to read it"}
                         >
                           ⚑{" "}
+                        </span>
+                      )}
+                      {scored.has(n.id) && (
+                        <span
+                          className="tm-mark"
+                          data-auto-score={scored.get(n.id)!.map((x) => x.rule).join(",")}
+                          title={`Auto-score: ${scored.get(n.id)!.map((x) => x.rule).join(", ")} (source auto, found by a rule as the span was stored)`}
+                        >
+                          ◆{" "}
                         </span>
                       )}
                       {name}
@@ -1112,6 +1126,7 @@ export function SpanDrawer({ m, n, st, order, fb }: { m: TraceModel; n: Node; st
           </div>
         )}
         {fb && s && <FeedbackBar key={n.id} fb={fb} target={{ trace_id: m.traceId, span_id: s.id }} what="span" />}
+        {s && <SpanScores id={s.id} />}
         {s && <AddToLists key={`l:${n.id}`} target={{ trace_id: m.traceId, span_id: s.id }} what="span" />}
       </div>
       <div className="tv-tabs" role="tablist">
@@ -1218,4 +1233,11 @@ export function Spans({ m, st, other, note, fb }: { m: TraceModel; st: SpanState
       {picked && <SpanDrawer m={m} n={picked} st={st} order={order} fb={fb} />}
     </div>
   );
+}
+
+/** A span's auto-scores in its drawer: the rules that found it, as pills apart from people's feedback. */
+function SpanScores({ id }: { id: string }) {
+  const scores = useScores();
+  const on = useMemo(() => scoresBySpan(scores).get(id) ?? [], [scores, id]);
+  return <ScorePills scores={on} what="span" />;
 }
