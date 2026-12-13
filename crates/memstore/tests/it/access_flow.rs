@@ -3012,3 +3012,178 @@ async fn a_dream_merges_an_id_spelled_two_ways_for_its_audience_alone() {
     let seen = read(alice.clone(), |v| !v.contains("thread:c1:100")).await;
     assert!(seen.contains("Rank linked things first"), "{seen}");
 }
+
+/// A meeting's notes are read once where one covers its readers: Granola sends every attendee's own note of a
+/// meeting. A note whose every reader may read a note already read of the same meeting (its time and title) is left
+/// unread, and its readers read that note's facts; a note one of whose readers may not read it is read, and only its
+/// readers read what it says. A note left unread stays so while any note read of the meeting covers its readers; once
+/// none does (deleted at its source), it is read, and the deleted notes' other readers have none of the meeting.
+#[tokio::test]
+async fn a_meetings_notes_are_read_once_where_one_covers_their_readers() {
+    if !crate::own_process(
+        "access_flow::a_meetings_notes_are_read_once_where_one_covers_their_readers",
+    ) {
+        return;
+    }
+    // The server extracts nothing itself: the test runs extraction, against the stand-in.
+    unsafe {
+        std::env::set_var("AMPUP_MEMORY_EXTRACT", "off");
+    }
+    let env = start().await;
+    let (url, asked) = stand_in_model(|prompt| {
+        if prompt.contains("Known facts:") {
+            return json!({"verdicts": []}).to_string();
+        }
+        // An extraction: the note's one fact, its marker (`zznote…`) with the words it is in.
+        let Some(marker) = prompt
+            .split(|c: char| !c.is_alphanumeric())
+            .rfind(|w| w.starts_with("zznote"))
+        else {
+            return json!({"rows": []}).to_string();
+        };
+        let quote = format!("the renewal budget is {marker}");
+        json!({"rows": [{"kind": "issue", "feature": format!("acme renewal {marker}"), "value": marker, "quote": quote}]})
+            .to_string()
+    })
+    .await;
+    unsafe {
+        std::env::set_var("AMPUP_MEMORY_MODEL_CACHE", "off");
+        std::env::set_var("AMPUP_MEMORY_EXTRACT", "openai");
+        std::env::set_var("AMPUP_MEMORY_EXTRACT_URL", &url);
+        std::env::set_var("AMPUP_MEMORY_EXTRACT_KEY", "stand-in");
+        std::env::set_var("AMPUP_MEMORY_EXTRACT_MODEL", "stand-in");
+        std::env::set_var("AMPUP_MEMORY_EXTRACT_GOAL_BLIND", "1");
+    }
+    let (alice, bob, carol) = ("user:alice@x.com", "user:bob@x.com", "user:carol@x.com");
+    let starts = 1_780_000_000_000_000;
+    // One attendee's note of the meeting, as Granola sends it.
+    let note = |id: &str, marker: &str, acl: &[&str]| {
+        let body = json!({
+            "meeting": format!("meeting:granola:{id}"),
+            "title": "Acme renewal",
+            "participants": [{"id": "alice@x.com", "name": "Alice"}, {"id": "dana@acme.com", "name": "Dana"}],
+            "summary": "Renewal call.",
+            "turns": [
+                {"speaker": "Dana", "start_ms": 0, "text": "mm-hmm"},
+                {"speaker": "Dana", "start_ms": 1000, "text": format!("the renewal budget is {marker}")},
+            ],
+        });
+        let mut ep = Episode::new(&format!("granola:{id}"), body.to_string().as_bytes(), acl);
+        ep.occurred_at = starts;
+        ep
+    };
+    let ex = memstore::extract::Extractor::from_env().unwrap().unwrap();
+    let extract = || memstore::extract::run(&env.store, &Scope::Org, &ex, 100);
+    let commit = async |eps: &[Episode]| {
+        env.store
+            .commit(&Scope::Org, "writer", eps, &[])
+            .await
+            .unwrap();
+    };
+    let asked_since = |from: usize| asked.lock().unwrap()[from..].join("\n");
+    let values = async |who: &str| {
+        let mut v: Vec<String> = env
+            .store
+            .read(
+                &Scope::Org,
+                &Principal::new(who.trim_start_matches("user:"), &[ORG]),
+                None,
+            )
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|f| f.value)
+            .filter(|v| v.starts_with("zznote"))
+            .collect();
+        v.sort();
+        v
+    };
+
+    // Alice's and Bob's note is read.
+    let shared = note("n-ab", "zznoteab", &[alice, bob]);
+    commit(std::slice::from_ref(&shared)).await;
+    let r = extract().await.unwrap();
+    assert_eq!(r.episodes, 1, "{r:?}");
+
+    // Alice's own note is left unread (Alice reads the shared one); Alice's and Carol's is read (Carol doesn't).
+    let mark = asked.lock().unwrap().len();
+    let own = note("n-a", "zznotea", &[alice]);
+    let with_carol = note("n-ac", "zznoteac", &[alice, carol]);
+    commit(&[own.clone(), with_carol.clone()]).await;
+    let r = extract().await.unwrap();
+    assert_eq!(r.episodes, 1, "{r:?}");
+    let shown = asked_since(mark);
+    assert!(shown.contains("zznoteac"), "{shown}");
+    assert!(
+        !shown.contains("zznotea\""),
+        "a covered note was read: {shown}"
+    );
+    // Its filler turn isn't shown to the model.
+    assert!(!shown.contains("mm-hmm"), "{shown}");
+    // And stays unread.
+    let r = extract().await.unwrap();
+    assert_eq!(r.episodes, 0, "{r:?}");
+
+    // Each reads what their notes say, and no one what they may not read.
+    assert_eq!(values(alice).await, ["zznoteab", "zznoteac"]);
+    assert_eq!(values(bob).await, ["zznoteab"]);
+    assert_eq!(values(carol).await, ["zznoteac"]);
+
+    // The shared note deleted at its source: Bob has nothing of the meeting, and Alice's own note is still left
+    // unread, as she reads the note she shares with Carol.
+    let delete = async |ep: &Episode| {
+        env.store
+            .retract_episodes(
+                &Scope::Org,
+                "admin",
+                &memstore::AclTarget::Episode(ep.episode_id.clone()),
+            )
+            .await
+            .unwrap();
+    };
+    // What `who` reads, once the store's view has caught up with a delete (its snapshot cache is ~1 s stale).
+    let reads = async |who: &str, want: &[&str]| {
+        let t = Instant::now();
+        loop {
+            let got = values(who).await;
+            if got == want {
+                return;
+            }
+            assert!(t.elapsed() < Duration::from_secs(15), "{who}: {got:?}");
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    };
+    delete(&shared).await;
+    reads(bob, &[]).await;
+    reads(alice, &["zznoteac"]).await;
+    reads(carol, &["zznoteac"]).await;
+    let mark = asked.lock().unwrap().len();
+    let r = extract().await.unwrap();
+    assert_eq!(r.episodes, 0, "{r:?}");
+    assert!(
+        !asked_since(mark).contains("zznotea\""),
+        "{}",
+        asked_since(mark)
+    );
+
+    // That note deleted too: Alice's own is read, and only she reads what it says.
+    delete(&with_carol).await;
+    reads(carol, &[]).await;
+    let t = Instant::now();
+    let r = loop {
+        let r = extract().await.unwrap();
+        if r.episodes > 0 || t.elapsed() > Duration::from_secs(15) {
+            break r;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    };
+    assert_eq!(r.episodes, 1, "{r:?}");
+    assert!(
+        asked_since(mark).contains("zznotea\""),
+        "{}",
+        asked_since(mark)
+    );
+    reads(alice, &["zznotea"]).await;
+    reads(bob, &[]).await;
+    reads(carol, &[]).await;
+}

@@ -85,6 +85,7 @@ use sha2::{Digest, Sha256};
 pub mod answers;
 mod batch;
 pub mod cache;
+pub mod calls;
 pub mod command;
 pub mod goals;
 pub mod llm;
@@ -1053,6 +1054,26 @@ impl Extractor {
         self.batch
     }
 
+    /// The extractor a round of recorded calls reads with ([`calls::Part::Calls`]): this model through its API's
+    /// batches, at half the price, where it is Anthropic's or OpenRouter's own API (a proxy's or another server's
+    /// URL may have none). None where it isn't, where every request is batched already, or with
+    /// `AMPUP_MEMORY_CALL_BATCH=off`: the calls are then read with the rest.
+    pub fn for_calls(&self) -> Option<Self> {
+        let on = std::env::var("AMPUP_MEMORY_CALL_BATCH").map_or(true, |v| v != "off");
+        let takes = match self.api {
+            Api::Anthropic => self.url.trim_end_matches('/') == "https://api.anthropic.com/v1",
+            Api::OpenAi => {
+                self.backend == "openrouter"
+                    && self.url.trim_end_matches('/') == "https://openrouter.ai/api/v1"
+            }
+            _ => false,
+        };
+        (on && takes && !self.batch && self.cli.is_none()).then(|| Self {
+            batch: true,
+            ..self.clone()
+        })
+    }
+
     /// This model through its synchronous API, for work that waits on its answers: the Batch API's take minutes to
     /// hours.
     pub fn unbatched(&self) -> Self {
@@ -1387,7 +1408,8 @@ impl Extractor {
     /// model that thinks unless told not to (Claude 5 and later): the older ones there think only when asked, so
     /// they are already off and sent nothing they might not know.
     fn thinking_off(&self) -> Option<ThinkingOff> {
-        if thinks() {
+        // A recorded call is read without thinking whatever the setting ([`calls::reading`]).
+        if thinks() && !calls::reading() {
             return None;
         }
         let sends = match self.api {
@@ -1608,7 +1630,11 @@ impl Extractor {
         let asked = std::time::Instant::now();
         let sent = if self.batch {
             span.set("memstore.batch", true);
-            batch::ask(&self.url, key.as_deref(), &self.model, body.clone())
+            let kind = match self.api {
+                Api::Anthropic => batch::Kind::Anthropic,
+                _ => batch::Kind::OpenRouter,
+            };
+            batch::ask(kind, &self.url, key.as_deref(), &self.model, body.clone())
                 .await
                 .map(|v| {
                     let raw = v.to_string();
@@ -1949,11 +1975,13 @@ impl Extractor {
         if billed > 0.0 {
             return Some(billed);
         }
+        // What wasn't billed is priced from the list: a batch's tokens at half of it.
+        let share = if self.batch { 0.5 } else { 1.0 };
         if let Some(c) = u["list_cost"].as_f64() {
-            return Some(c);
+            return Some(c * share);
         }
         let p = crate::pricing::price(&self.model)?;
-        Some((read as f64 * p.input + wrote as f64 * p.output) / 1e6)
+        Some((read as f64 * p.input + wrote as f64 * p.output) / 1e6 * share)
     }
 
     /// The text of a reply.
@@ -2155,6 +2183,12 @@ fn read_text(ep: &Episode) -> std::borrow::Cow<'_, str> {
         return said.into();
     }
     let body = String::from_utf8_lossy(&ep.body);
+    // A recorded call without its filler turns ([`calls::without_filler`]).
+    if calls::recorded(ep)
+        && let Some(said) = calls::body_without_filler(&body)
+    {
+        return said.into();
+    }
     if !session_source(&ep.source) {
         return body;
     }
@@ -2329,8 +2363,7 @@ impl Extractor {
             return Ok((found.facts, codes, why, misses));
         }
         let (mut refused, mut why) = (vec![], None);
-        let facts = self
-            .facts_known(ep, known)
+        let facts = calls::read_of(ep, self.facts_known(ep, known))
             .await?
             .into_iter()
             .filter(|f| {
@@ -3069,6 +3102,11 @@ pub struct Run {
     pub misses: Vec<crate::schema_growth::Miss>,
     /// The org and team context its prompts carried ([`Extractor::context_said`]), for its log line.
     pub context: String,
+    /// When the first recorded call left to settle may be read (microseconds since the epoch, [`calls::Waiting`]):
+    /// when a round should come back to the scope for it.
+    pub due: Option<i64>,
+    /// Settled recorded calls left to the calls' own round ([`calls::Part::Rest`]).
+    pub theirs: usize,
 }
 
 impl Run {
@@ -3086,6 +3124,11 @@ impl Run {
         self.closed += o.closed;
         self.conflicts += o.conflicts;
         self.misses.extend(o.misses.iter().cloned());
+        self.due = match (self.due, o.due) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        self.theirs += o.theirs;
         if self.context.is_empty() {
             self.context.clone_from(&o.context);
         }
@@ -3399,21 +3442,29 @@ pub const ADDED_WAKE: &str = "learn:added:";
 /// This server's turn at extracting `scope`, one at a time: a round ([`run`]) and a read of what was just added
 /// ([`run_added`]) would otherwise read the same episode twice. Waits for it.
 pub async fn turn(scope: &Scope) -> tokio::sync::OwnedMutexGuard<()> {
-    turn_of(scope).lock_owned().await
+    turn_of(&scope.namespace()).lock_owned().await
 }
 
 /// [`turn`], if no one has it now.
 pub fn try_turn(scope: &Scope) -> Option<tokio::sync::OwnedMutexGuard<()>> {
-    turn_of(scope).try_lock_owned().ok()
+    turn_of(&scope.namespace()).try_lock_owned().ok()
 }
 
-fn turn_of(scope: &Scope) -> Arc<tokio::sync::Mutex<()>> {
+/// The turn to read `scope`'s recorded calls in a round of their own ([`calls::Part::Calls`]), if no one has it
+/// now: apart from [`turn`], as no other round reads them then.
+pub fn try_calls_turn(scope: &Scope) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+    turn_of(&format!("{}\ncalls", scope.namespace()))
+        .try_lock_owned()
+        .ok()
+}
+
+fn turn_of(name: &str) -> Arc<tokio::sync::Mutex<()>> {
     static TURNS: LazyLock<Mutex<std::collections::HashMap<String, Arc<tokio::sync::Mutex<()>>>>> =
         LazyLock::new(Default::default);
     TURNS
         .lock()
         .unwrap()
-        .entry(scope.namespace())
+        .entry(name.to_string())
         .or_default()
         .clone()
 }
@@ -3738,12 +3789,20 @@ async fn run_with(
         .map(|x| x.others.clone())
         .unwrap_or_default();
     let others = &others;
+    // Recorded calls: read once settled, by their own round where they have one, once per meeting ([`calls`]).
+    let waiting = calls::Waiting::new();
+    let waiting = &waiting;
+    let once = crate::Once {
+        key: &calls::meeting_key,
+        same: &calls::same_meeting,
+    };
     let keep: &(dyn Fn(&Episode) -> bool + Send + Sync) = &|e| {
         !goals::claimed(active.first(), e)
             && !others.skips(&e.source)
             && !e.source.starts_with("goal:")
             && (only.is_none_or(|ids| starter(e, ids)) && typed(scope, e)
                 || records && ended_record(e, arrived))
+            && waiting.lets(e)
     };
     // The facts the engine extracted (any model), for reconcile's repeat check, grown as this run commits, and
     // whether reconcile may record facts that disagree as in conflict ([`crate::conflicts`]): read once there is
@@ -3763,7 +3822,7 @@ async fn run_with(
         let want = (limit - done.episodes - done.failed).min(ex.chunk(batch));
         batch = (batch * 2).min(50);
         let (todo, unreadable) = store
-            .to_extract_where(scope, &id, want + tried.len(), keep)
+            .to_extract_once_on(scope, MAIN, &id, want + tried.len(), keep, &once)
             .await?;
         let todo: Vec<Episode> = todo
             .into_iter()
@@ -4121,6 +4180,8 @@ async fn run_with(
             }
         }
     }
+    done.due = waiting.due();
+    done.theirs = waiting.theirs();
     Ok(done)
 }
 

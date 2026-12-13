@@ -1187,6 +1187,16 @@ pub async fn serve_with(
                 }
             }
         );
+        let call_settle = crate::extract::calls::settle().as_secs() / 60;
+        eprintln!(
+            "recorded calls: read once settled {call_settle} min (AMPUP_MEMORY_CALL_SETTLE_MINUTES), once per meeting, \
+             without thinking{}",
+            if ex.for_calls().is_some() {
+                ", in a round of their own through the API's batches (AMPUP_MEMORY_CALL_BATCH=off: with the rest)"
+            } else {
+                ""
+            }
+        );
         let agg = summariser(&ex);
         let pass = aggregate_every()?;
         let parallel = background_parallel()?;
@@ -1580,6 +1590,8 @@ pub async fn serve_with(
         // Team lenses, on the same model: a loop of their own, so a lens's backlog never holds up the org's extraction.
         let lens_state = state.clone();
         lens_state.background("lenses", lenses::run_every(state.clone(), ex.clone()));
+        // The calls' own round's ("extract calls"), below.
+        let calls_ex = ex.clone();
         let ext = state.clone();
         ext.background("extract", async move {
             // While the API is down (every call this round failed for want of it), wait twice as long
@@ -1599,21 +1611,23 @@ pub async fn serve_with(
                 // A few scopes at a time, each with its own budget of episodes per round: an org with a
                 // backlog holds one slot while the others go on in the rest.
                 use futures::StreamExt;
-                // Each scope's round, and whether it found nothing left to read there.
-                let done: Vec<(usize, usize, usize, Option<Scope>)> = futures::stream::iter(scopes)
+                // Each scope's round, whether it found nothing left to read there, and when a recorded call there
+                // settles ([`crate::extract::calls`]).
+                type Done = (usize, usize, usize, Option<Scope>, Option<i64>);
+                let done: Vec<Done> = futures::stream::iter(scopes)
                     .map(|scope| async move {
-                        let (mut read, mut down, mut waiting) = (0, 0, 0);
+                        let (mut read, mut down, mut waiting, mut due) = (0, 0, 0, None);
                         if !lease.holds() {
-                            return (read, down, waiting, None);
+                            return (read, down, waiting, None, due);
                         }
                         // Its org past its model allowance or its expiry (`crate::limits`): its episodes wait,
                         // unread and not given up, for the month to turn or the allowance to be raised.
                         if crate::limits::paused(scope.org_name()) {
-                            return (read, down, waiting, None);
+                            return (read, down, waiting, None, due);
                         }
                         // What was just added there is being read: this round comes back to it next time.
                         let Some(_turn) = crate::extract::try_turn(&scope) else {
-                            return (read, down, waiting, None);
+                            return (read, down, waiting, None, due);
                         };
                         let _running = crate::running::running(format!("extract {scope}"));
                         let mut quiet = true;
@@ -1623,7 +1637,13 @@ pub async fn serve_with(
                             None => ex.clone(),
                         };
                         settled.lock().unwrap().remove(&scope);
-                        let round = crate::extract::run(store, &scope, ex, 200);
+                        // Recorded calls are read once settled, in a round of their own where the model's API
+                        // takes batches (the "extract calls" loop).
+                        let part = match ex.for_calls() {
+                            Some(_) => crate::extract::calls::Part::Rest,
+                            None => crate::extract::calls::Part::All,
+                        };
+                        let round = crate::extract::calls::in_part(part, crate::extract::run(store, &scope, ex, 200));
                         let round = crate::log_org::with(scope.org_name(), round).await;
                         if !round.as_ref().is_ok_and(|r| r.episodes > 0) {
                             settled.lock().unwrap().insert(scope.clone());
@@ -1659,6 +1679,7 @@ pub async fn serve_with(
                                 read += r.episodes;
                                 down += r.unavailable;
                                 waiting += r.episodes + r.failed;
+                                due = r.due;
                             }
                             Err(e) => {
                                 quiet = false;
@@ -1687,18 +1708,18 @@ pub async fn serve_with(
                                 }
                             }
                         }
-                        (read, down, waiting, quiet.then_some(scope))
+                        (read, down, waiting, quiet.then_some(scope), due)
                     })
                     .buffer_unordered(parallel)
                     .collect()
                     .await;
-                for (_, _, _, s) in &done {
+                for (_, _, _, s, due) in &done {
                     if let Some(s) = s {
-                        walk.settled(s);
+                        walk.settled_until(s, *due);
                     }
                 }
                 let (read, down, waiting) =
-                    done.iter().fold((0, 0, 0), |(r, d, w), (r2, d2, w2, _)| {
+                    done.iter().fold((0, 0, 0), |(r, d, w), (r2, d2, w2, _, _)| {
                         (r + r2, d + d2, w + w2)
                     });
                 crate::metrics::EXTRACTION_BACKLOG.set(waiting as i64);
@@ -1709,6 +1730,87 @@ pub async fn serve_with(
                 };
             }
         });
+        // Recorded calls, once settled, through the model's API's batches at half the price
+        // ([`crate::extract::calls`]): a round of their own, with a turn of their own, so a batch's minutes never hold
+        // up the rest of a scope's extraction. Only where the API takes batches
+        // ([`crate::extract::Extractor::for_calls`]).
+        if calls_ex.for_calls().is_some() {
+            let (cst, ex) = (state.clone(), calls_ex);
+            state.background("extract calls", async move {
+                let mut walk = ScopeWalk::default().young();
+                loop {
+                    tokio::time::sleep(every.max(Duration::from_secs(30))).await;
+                    if !cst.writer.holds() {
+                        continue;
+                    }
+                    let _round = crate::running::running("extract calls round");
+                    let store = cst.writing_store();
+                    let scopes = walk.next(&cst, &store).await;
+                    let dir = crate::people::directory::Directory::load(&store).await.ok();
+                    let (ex, store, dir, lease) = (&ex, &store, &dir, &cst.writer);
+                    use futures::StreamExt;
+                    // Each scope's round: whether it found nothing to read, and when a call there settles.
+                    let done: Vec<(Option<Scope>, Option<i64>)> = futures::stream::iter(scopes)
+                        .map(|scope| async move {
+                            if !lease.holds() || crate::limits::paused(scope.org_name()) {
+                                return (None, None);
+                            }
+                            let Some(_turn) = crate::extract::try_calls_turn(&scope) else {
+                                return (None, None);
+                            };
+                            let _running = crate::running::running(format!("extract calls {scope}"));
+                            let ex = match dir.as_ref().and_then(|d| d.model(&scope, |s| s.extract_model.as_ref())) {
+                                Some(m) => ex.with_model(&m),
+                                None => ex.clone(),
+                            };
+                            let Some(cx) = ex.for_calls() else {
+                                return (Some(scope), None);
+                            };
+                            let round = crate::extract::calls::in_part(
+                                crate::extract::calls::Part::Calls,
+                                crate::extract::run(store, &scope, &cx, 500),
+                            );
+                            match crate::log_org::with(scope.org_name(), round).await {
+                                Ok(r) => {
+                                    if r.episodes + r.failed > 0 {
+                                        eprintln!(
+                                            "extracted calls of {scope} in a batch: {} episodes, {} facts ({}), {} ended, {} failed ({} with the API down)",
+                                            r.episodes, r.facts, r.dropped(), r.closed, r.failed, r.unavailable
+                                        );
+                                    }
+                                    let org = scope
+                                        .org_name()
+                                        .filter(|o| dir.as_ref().is_some_and(|d| d.orgs.contains_key(*o)));
+                                    if r.facts > 0 {
+                                        crate::extract::EXTRACTED_FACTS
+                                            .with_label_values(&[org.unwrap_or("-")])
+                                            .inc_by(r.facts as u64);
+                                    }
+                                    for (reason, n) in &r.refused_by {
+                                        crate::extract::REFUSED_FACTS
+                                            .with_label_values(&[org.unwrap_or("-"), reason])
+                                            .inc_by(*n as u64);
+                                    }
+                                    let quiet = r.episodes + r.failed == 0;
+                                    (quiet.then_some(scope), r.due)
+                                }
+                                Err(e) => {
+                                    eprintln!("extraction of {scope}'s calls failed: {e:#}");
+                                    (None, None)
+                                }
+                            }
+                        })
+                        .buffer_unordered(parallel)
+                        .collect()
+                        .await;
+                    for (s, due) in &done {
+                        if let Some(s) = s {
+                            walk.settled_until(s, *due);
+                        }
+                    }
+                }
+            });
+        }
     }
     // AIP (`crate::compile`), which subsumes corpus-to-skill: a scope's skills and their AIP graphs follow its
     // compile sources as they come in, compiled once per episode. Only where a scope has compile sources (its
@@ -6311,6 +6413,21 @@ impl ScopeWalk {
             scope.clone(),
             (*version, Instant::now() + self.recheck + spread),
         );
+    }
+
+    /// [`ScopeWalk::settled`], gone over again by `due` (µs since the epoch) at the latest: something there falls
+    /// due then (a recorded call settles, [`crate::extract::calls`]).
+    fn settled_until(&mut self, scope: &Scope, due: Option<i64>) {
+        self.settled(scope);
+        let Some(due) = due else {
+            return;
+        };
+        let wait = Duration::from_micros((due - crate::now_micros()).max(0) as u64);
+        let back = Instant::now() + wait + Duration::from_secs(1);
+        // Only a scope left alone is brought back sooner: one handed out every round needs nothing.
+        if let Some((_, until)) = self.quiet.get_mut(scope) {
+            *until = (*until).min(back);
+        }
     }
 
     async fn next(&mut self, state: &State, store: &Store) -> Vec<Scope> {
