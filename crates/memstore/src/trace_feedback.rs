@@ -65,7 +65,7 @@ impl std::fmt::Display for Refused {
 
 impl std::error::Error for Refused {}
 
-fn bad(m: impl Into<String>) -> anyhow::Error {
+pub(crate) fn bad(m: impl Into<String>) -> anyhow::Error {
     Refused::Bad(m.into()).into()
 }
 
@@ -80,12 +80,12 @@ pub enum Giver<'a> {
 
 /// What a record is on.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-struct Target {
-    kind: &'static str,
-    trace_id: String,
-    span_id: String,
-    service: String,
-    conversation: String,
+pub(crate) struct Target {
+    pub(crate) kind: &'static str,
+    pub(crate) trace_id: String,
+    pub(crate) span_id: String,
+    pub(crate) service: String,
+    pub(crate) conversation: String,
 }
 
 impl Target {
@@ -104,7 +104,7 @@ impl Target {
     }
 
     /// As a refusal names it.
-    fn named(&self) -> String {
+    pub(crate) fn named(&self) -> String {
         match self.kind {
             "span" => format!("span {} of trace {}", self.span_id, self.trace_id),
             "session" => format!("session {}", self.conversation),
@@ -138,7 +138,7 @@ fn name(v: &Value, what: &str) -> Result<Option<String>> {
 
 /// The target a request names: a span (`trace_id` and `span_id`), a trace (`trace_id`) or a session
 /// (`conversation_id`, with its `service` where two services share the id). `kind`, when given, must say the same.
-fn target(req: &Value) -> Result<Target> {
+pub(crate) fn target(req: &Value) -> Result<Target> {
     let trace = hex_id(&req["trace_id"], 32, "trace_id is a trace's id")?;
     let span = hex_id(&req["span_id"], 16, "span_id is a span's id")?;
     let conversation = name(&req["conversation_id"], "conversation_id is a session's id")?;
@@ -182,7 +182,7 @@ fn sent_by(writer: &str, key: &str) -> bool {
 /// The episodes `target` is read through that `giver` may give feedback on: those a person reads, or those an
 /// application's key sent the spans of. A session with no `service` named takes the one service that has it (Err
 /// where two do).
-async fn episodes(
+pub(crate) async fn episodes(
     store: &Store,
     scope: &Scope,
     vis: &crate::Vis,
@@ -262,7 +262,7 @@ fn newer(a: &FeedbackRow, b: &FeedbackRow) -> bool {
 /// What stands of `rows` for a reader who reads the episodes `reads` says: each author's newest per target, where
 /// it says something (not a withdrawal) and they read every episode it cites. An author's newest that they may not
 /// read hides what that author said before it too. Newest first.
-fn standing(rows: Vec<FeedbackRow>, reads: impl Fn(&str) -> bool) -> Vec<FeedbackRow> {
+pub(crate) fn standing(rows: Vec<FeedbackRow>, reads: impl Fn(&str) -> bool) -> Vec<FeedbackRow> {
     let mut newest: HashMap<(Target, String, String), FeedbackRow> = HashMap::new();
     for r in rows {
         let key = (Target::of(&r), r.author.clone(), r.end_user.clone());
@@ -281,7 +281,7 @@ fn standing(rows: Vec<FeedbackRow>, reads: impl Fn(&str) -> bool) -> Vec<Feedbac
     out
 }
 
-fn when(micros: i64) -> String {
+pub(crate) fn when(micros: i64) -> String {
     chrono::DateTime::from_timestamp_micros(micros)
         .unwrap_or_default()
         .format("%Y-%m-%dT%H:%M:%S%.3fZ")

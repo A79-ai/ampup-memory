@@ -134,7 +134,8 @@ ampup-memory apikey revoke laptop
 - It never administers: an admin's personal key reads as a member, and `/admin` refuses it.
 - It reaches the member's memory routes only: `/me`, `/doctor`, `/search`, `/query`, `/episode`, `/document`,
   `/browse`, `/facts/list`, `/advice/list`, `/brief`, `/remember`, `/forget`, `/sessions`, `/sessions/end`,
-  `/advice`, `/runs`, `/runs/reward`, `/feedback`, `/traces/feedback`, `/pin` and `/mcp`. Anything else is 403
+  `/advice`, `/runs`, `/runs/reward`, `/feedback`, `/traces/feedback`, `/traces/sets`, `/traces/queues`, `/pin` and
+  `/mcp`. Anything else is 403
   (`personal_key_route` in the audit). `x-memstore-as` is refused as for every key but a recorder's.
 - Removing the member from the org revokes it; disabling them refuses it.
 

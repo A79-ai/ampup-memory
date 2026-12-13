@@ -2284,6 +2284,7 @@ async fn no_read_path_returns_memory_from_outside_the_callers_scope() {
     checked += feedback_reaches_only_readers(s, &carol, &person).await;
     let keys = [a_ingest.as_str(), a_reader.as_str(), b_writer.as_str()];
     checked += trace_feedback_reaches_only_readers(s, &carol, &person, keys).await;
+    checked += trace_lists_reach_only_readers(s, &carol, &person, keys).await;
     checked += trace_sessions_and_links_reach_only_readers(s, &carol, &person, &a_ingest).await;
 
     // Taken out of the org, carol's personal key goes with her: refused on every read, at once.
@@ -3150,6 +3151,412 @@ async fn trace_sessions_and_links_reach_only_readers(
         }
     }
     checked
+}
+
+/// Test sets and review queues over traces (`POST /traces/sets`, `/traces/queues`; `/browse` `otel_sets`, `otel_set`,
+/// `otel_set_export`, `otel_queues`, `otel_queue`) show a reader only the items on a trace they read. Run after
+/// [`trace_feedback_reaches_only_readers`]: Carol reads her trace ([`TRACE`]) and the copy of the same ids a key
+/// sent to her and Dan; Dan reads that copy and one sent to him alone; Bob, the org's admin and another org's
+/// member read none. An item Carol adds cites all she reads of it, so nobody else reads it, counts it, takes it or
+/// takes it out, and asking to add, finish or remove one on her trace is answered as for a trace never sent. No key
+/// writes a set or a queue. What a rule lets in is worked out from the reader's own spans.
+async fn trace_lists_reach_only_readers(
+    s: &str,
+    carol: &str,
+    person: &impl Fn(&str) -> String,
+    [a_ingest, a_reader, b_writer]: [&str; 3],
+) -> usize {
+    let mut checked = 0;
+    let (bob, alice, dan, erin) = (
+        person("bob@acme.com"),
+        person("alice@acme.com"),
+        person("dan@acme.com"),
+        person("erin@globex.com"),
+    );
+    let (team, org, globex) = ("?org=acme&team=a1", "?org=acme", "?org=globex");
+    // The trace of no conversation each export carries beside the conversation's.
+    let other_trace = "6c9fa0c0f1e2d3b4a5968778695a4b3c";
+    let write = |route: &str, sel: &str, bearer: &str, body: Value| {
+        let (url, bearer) = (format!("{s}/traces/{route}{sel}"), bearer.to_string());
+        async move {
+            let (status, raw) = post(&url, &bearer, &body).await;
+            let v: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
+            (status, raw, v)
+        }
+    };
+    let read = |sel: &str, bearer: &str, req: Value| {
+        let (url, bearer) = (format!("{s}/browse{sel}"), bearer.to_string());
+        async move {
+            let (status, raw) = post(&url, &bearer, &req).await;
+            let v: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
+            (status, raw, v)
+        }
+    };
+    let (no_trace, no_span) = ("0".repeat(32), "0".repeat(16));
+    let blank = |raw: &str| {
+        raw.replace(OTEL_TRACE, "<id>")
+            .replace(other_trace, "<id>")
+            .replace(&no_trace, "<id>")
+            .replace(OTEL_SPAN, "<span>")
+            .replace(&no_span, "<span>")
+    };
+    let with = |target: &Value, more: Value| {
+        let mut v = target.clone();
+        for (k, x) in more.as_object().unwrap() {
+            v[k] = x.clone();
+        }
+        v
+    };
+    // Carol makes a set and two queues: one of her application's traces, one of every request's.
+    let (status, raw, _) = write(
+        "sets",
+        org,
+        carol,
+        json!({"op": "create", "name": "xlistset"}),
+    )
+    .await;
+    assert_eq!(status, 200, "carol's set: {raw}");
+    for (name, rule) in [
+        ("xlistqueue", json!({"service": format!("{TRACE}-bot")})),
+        ("xlistkind", json!({"kind": "request"})),
+    ] {
+        let made = json!({"op": "create", "name": name, "rule": rule});
+        let (status, raw, _) = write("queues", org, carol, made).await;
+        assert_eq!(status, 200, "carol's queue {name}: {raw}");
+    }
+    // Into the set: the model call with the reply it should have given, and the trace whole. Into the queues, by
+    // hand: the model call, and the trace.
+    let span = json!({"trace_id": OTEL_TRACE, "span_id": OTEL_SPAN});
+    let trace = json!({"trace_id": OTEL_TRACE});
+    let add = with(
+        &span,
+        json!({"op": "add", "set": "xlistset", "expected": "xlistexpected the refund", "note": "xlistnote"}),
+    );
+    let (status, raw, v) = write("sets", org, carol, add).await;
+    assert_eq!(status, 200, "carol's item: {raw}");
+    assert!(
+        v["item"]["input"].to_string().contains(TRACE)
+            && v["item"]["output"].to_string().contains(TRACE),
+        "carol's item is read through its span: {raw}"
+    );
+    let add = with(&trace, json!({"op": "add", "set": "xlistset"}));
+    let (status, raw, _) = write("sets", org, carol, add).await;
+    assert_eq!(status, 200, "carol's item: {raw}");
+    for (queue, target) in [("xlistqueue", &span), ("xlistkind", &trace)] {
+        let add = with(
+            target,
+            json!({"op": "add", "queue": queue, "note": "xlistqnote"}),
+        );
+        let (status, raw, _) = write("queues", org, carol, add).await;
+        assert_eq!(status, 200, "carol's item in {queue}: {raw}");
+    }
+    // Refused, as a trace never sent is: adding to the set or a queue, taking out of the set, finishing in a queue.
+    for (who, bearer, sel) in [
+        ("bob", &bob, org),
+        ("alice", &alice, org),
+        ("erin", &erin, globex),
+    ] {
+        for (route, more) in [
+            (
+                "sets",
+                json!({"op": "add", "set": "xlistset", "expected": "xlistintruder"}),
+            ),
+            ("sets", json!({"op": "remove", "set": "xlistset"})),
+            (
+                "queues",
+                json!({"op": "add", "queue": "xlistqueue", "note": "xlistintruder"}),
+            ),
+            ("queues", json!({"op": "done", "queue": "xlistqueue"})),
+            ("queues", json!({"op": "done", "queue": "xlistkind"})),
+        ] {
+            for (real, missing) in [
+                (&trace, json!({"trace_id": no_trace})),
+                (&span, json!({"trace_id": no_trace, "span_id": no_span})),
+            ] {
+                let (status, raw, _) = write(route, sel, bearer, with(real, more.clone())).await;
+                let (s2, raw2, _) = write(route, sel, bearer, with(&missing, more.clone())).await;
+                assert_eq!(
+                    status, 404,
+                    "{who} {route} {more} on {real} in {sel}: {raw}"
+                );
+                assert_eq!(
+                    (status, blank(&raw)),
+                    (s2, blank(&raw2)),
+                    "{who} {route} {more} on {real} in {sel} is told apart from a trace never sent"
+                );
+                checked += 1;
+            }
+        }
+        // Nor is there anything for them to take.
+        let (status, raw, v) = write(
+            "queues",
+            sel,
+            bearer,
+            json!({"op": "next", "queue": "xlistqueue", "days": 30}),
+        )
+        .await;
+        assert!(
+            (status == 200 && v["item"].is_null() && v["waiting"] == 0) || status == 404,
+            "{who} took an item of carol's queue in {sel}: {status} {raw}"
+        );
+        assert!(!raw.contains(TRACE) && !raw.contains(OTEL_TRACE), "{raw}");
+        checked += 1;
+    }
+    // Selecting a scope they aren't in, people are refused before any trace is looked at; so is every key, the one
+    // that sent the trace among them: a set or a queue is read, and an ingest key reads nothing.
+    for (who, bearer, sel) in [
+        ("bob", bob.as_str(), team),
+        ("erin", erin.as_str(), org),
+        ("acme's reader key", a_reader, ""),
+        ("acme's reader key", a_reader, org),
+        ("globex's writer key", b_writer, ""),
+        ("globex's writer key", b_writer, org),
+        ("acme's ingest key", a_ingest, ""),
+        ("acme's ingest key", a_ingest, globex),
+        ("the operator's key", ADMIN_KEY, org),
+    ] {
+        for (route, body) in [
+            ("sets", json!({"op": "create", "name": "xlistintruder"})),
+            (
+                "sets",
+                with(&trace, json!({"op": "add", "set": "xlistset"})),
+            ),
+            ("queues", json!({"op": "create", "name": "xlistintruder"})),
+            (
+                "queues",
+                with(&trace, json!({"op": "add", "queue": "xlistqueue"})),
+            ),
+            ("queues", json!({"op": "next", "queue": "xlistqueue"})),
+        ] {
+            let (status, raw, _) = write(route, sel, bearer, body.clone()).await;
+            assert!(
+                status == 401 || status == 403,
+                "{who} wrote {route} {body} in {sel:?}: {status} {raw}"
+            );
+            checked += 1;
+        }
+    }
+    // As Carol reads them: her two items, each with its span's input and output, and the export's two lines.
+    let hers = async || {
+        let (status, raw, set) =
+            read(org, carol, json!({"op": "otel_set", "set": "xlistset"})).await;
+        assert_eq!(status, 200, "{raw}");
+        let (_, raw2, sets) = read(org, carol, json!({"op": "otel_sets"})).await;
+        let (_, raw3, export) = read(
+            org,
+            carol,
+            json!({"op": "otel_set_export", "set": "xlistset"}),
+        )
+        .await;
+        for r in [&raw, &raw2, &raw3] {
+            assert!(
+                !r.contains("xlistintruder") && !r.contains("xlistdans"),
+                "carol reads an item that was refused, or another reader's: {r}"
+            );
+        }
+        (set, sets, export)
+    };
+    let (set, sets, export) = hers().await;
+    assert_eq!(set["total"], 2, "{set}");
+    let first = &set["items"][0];
+    assert!(
+        first["span_id"] == OTEL_SPAN
+            && first["expected"] == "xlistexpected the refund"
+            && first["input"].to_string().contains("refund my order")
+            && first["output"].to_string().contains("refunded")
+            && set["items"][1]["kind"] == "trace",
+        "{set}"
+    );
+    assert_eq!(sets["sets"][0]["items"], 2, "{sets}");
+    let lines: Vec<Value> = export["jsonl"]
+        .as_str()
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert!(
+        export["lines"] == 2
+            && lines.len() == 2
+            && lines[0]["expected"] == "xlistexpected the refund"
+            && lines[0]["input"].to_string().contains(TRACE)
+            && lines[0]["trace_id"] == OTEL_TRACE,
+        "{export}"
+    );
+    // Her queue of her application's traces: the trace she gave feedback on is done, the other one and the model
+    // call she added by hand since wait.
+    let counts =
+        |v: &Value| ["waiting", "taken", "done"].map(|k| v[k].as_u64().unwrap_or(u64::MAX));
+    let queue = async |bearer: &str, name: &str| {
+        let req = json!({"op": "otel_queue", "queue": name, "days": 1});
+        let (status, raw, v) = read(org, bearer, req).await;
+        assert_eq!(status, 200, "{raw}");
+        (raw, v)
+    };
+    let (raw, q) = queue(carol, "xlistqueue").await;
+    assert_eq!(counts(&q), [2, 0, 1], "{raw}");
+    assert!(raw.contains("xlistqnote"), "{raw}");
+    // No one who can't read the trace reads an item of hers, or counts one: not in the sets, the set, its export,
+    // the queues or the queue.
+    for (who, bearer, sel) in [
+        ("bob", bob.as_str(), org),
+        ("alice", alice.as_str(), org),
+        ("dan", dan.as_str(), org),
+        ("erin", erin.as_str(), globex),
+        ("acme's reader key", a_reader, ""),
+    ] {
+        for req in [
+            json!({"op": "otel_sets"}),
+            json!({"op": "otel_set", "set": "xlistset"}),
+            json!({"op": "otel_set_export", "set": "xlistset"}),
+            json!({"op": "otel_queues", "days": 30}),
+            json!({"op": "otel_queue", "queue": "xlistqueue", "days": 30}),
+        ] {
+            let (status, raw, v) = read(sel, bearer, req.clone()).await;
+            assert!(
+                status == 200 || (sel == globex && status == 400),
+                "{who} {sel} {req}: {status} {raw}"
+            );
+            // A queue's rule is the queue's, read with it: Carol's names her application.
+            let raw = raw.replace(&format!("{TRACE}-bot"), "<service>");
+            assert!(
+                !raw.contains(TRACE)
+                    && !raw.contains("xlistexpected")
+                    && !raw.contains("xlistnote")
+                    && !raw.contains("xlistqnote")
+                    && !raw.contains(OTEL_SPAN),
+                "{who} reads an item on a trace they can't read in {sel:?}: {raw}"
+            );
+            let none = |v: &Value| {
+                ["items", "total", "lines", "waiting", "done"]
+                    .iter()
+                    .all(|k| match &v[k] {
+                        Value::Array(a) => a.is_empty(),
+                        n => n.as_u64().unwrap_or(0) == 0,
+                    })
+            };
+            let each = ["sets", "queues"]
+                .iter()
+                .flat_map(|k| v[k].as_array().into_iter().flatten())
+                // The queue of every request's traces is Dan's to read too, where he reads a request's trace.
+                .filter(|l| !(who == "dan" && l["name"] == "xlistkind"));
+            let mut each = each.peekable();
+            assert!(
+                (each.peek().is_some() || none(&v)) && each.all(none),
+                "{who} counts an item on a trace they can't read in {sel:?}: {raw}"
+            );
+            checked += 1;
+        }
+    }
+    for req in [json!({"op": "otel_sets"}), json!({"op": "otel_queues"})] {
+        let (status, raw, _) = read("", a_ingest, req).await;
+        assert_eq!(status, 403, "an ingest key read the sets or queues: {raw}");
+    }
+    // A rule lets in what the reader's own spans say: Dan reads a request's trace by the same id, so the queue of
+    // requests holds it for him, by the rule, with nothing of what Carol said of hers.
+    let (raw, q) = queue(&dan, "xlistkind").await;
+    let items = q["items"].as_array().unwrap();
+    assert!(
+        items
+            .iter()
+            .any(|i| i["trace_id"] == OTEL_TRACE && i["by"] == "rule")
+            && !raw.contains("xlistqnote")
+            && !raw.contains("added_by")
+            && !raw.contains(TRACE),
+        "dan's queue of requests: {raw}"
+    );
+    // What Dan adds of his own trace of that id is his: Carol, who doesn't read it, reads none of it, and her set
+    // still holds her two.
+    let add = with(
+        &span,
+        json!({"op": "add", "set": "xlistset", "expected": "xlistdans own"}),
+    );
+    let (status, raw, _) = write("sets", org, &dan, add).await;
+    assert_eq!(status, 200, "dan's item: {raw}");
+    let (_, raw, v) = read(org, &dan, json!({"op": "otel_set", "set": "xlistset"})).await;
+    assert!(
+        v["total"] == 1
+            && raw.contains("xlistdans")
+            && !raw.contains("xlistexpected")
+            && !raw.contains(TRACE),
+        "dan's own: {raw}"
+    );
+    let (set, ..) = hers().await;
+    assert_eq!(set["total"], 2, "{set}");
+    // Nor can he take hers out: his own goes, hers stays.
+    let (status, raw, _) = write(
+        "sets",
+        org,
+        &dan,
+        with(&span, json!({"op": "remove", "set": "xlistset"})),
+    )
+    .await;
+    assert_eq!(status, 200, "{raw}");
+    let (_, raw, v) = read(org, &dan, json!({"op": "otel_set", "set": "xlistset"})).await;
+    assert_eq!(v["total"], 0, "{raw}");
+    let (set, ..) = hers().await;
+    assert_eq!(set["total"], 2, "{set}");
+    checked += 4;
+    // Carol takes the next item waiting: the trace that entered first, with its span. It is held for her; said
+    // done, it is done. Then she gives feedback on the model call, and that item is done by itself.
+    let (status, raw, v) = write(
+        "queues",
+        org,
+        carol,
+        json!({"op": "next", "queue": "xlistqueue"}),
+    )
+    .await;
+    assert_eq!(status, 200, "{raw}");
+    assert!(
+        v["item"]["trace_id"] == other_trace
+            && v["item"]["state"] == "taken"
+            && v["item"]["taken_by"] == "carol@acme.com"
+            && v["item"]["span"]["name"].to_string().contains(TRACE),
+        "{raw}"
+    );
+    let (raw, q) = queue(carol, "xlistqueue").await;
+    assert_eq!(counts(&q), [2, 1, 1], "{raw}");
+    let (status, raw, _) = write(
+        "queues",
+        org,
+        carol,
+        json!({"op": "done", "queue": "xlistqueue", "trace_id": other_trace}),
+    )
+    .await;
+    assert_eq!(status, 200, "{raw}");
+    let (raw, q) = queue(carol, "xlistqueue").await;
+    assert_eq!(counts(&q), [1, 0, 2], "{raw}");
+    let (status, raw) = post(
+        &format!("{s}/traces/feedback{org}"),
+        carol,
+        &with(&span, json!({"value": "good"})),
+    )
+    .await;
+    assert_eq!(status, 200, "{raw}");
+    let (raw, q) = queue(carol, "xlistqueue").await;
+    assert_eq!(counts(&q), [0, 0, 3], "{raw}");
+    assert!(
+        q["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|i| i["span_id"] == OTEL_SPAN && i["done_by"] == "feedback"),
+        "{raw}"
+    );
+    // None of which anyone else counts.
+    for (who, bearer) in [("bob", &bob), ("alice", &alice), ("dan", &dan)] {
+        let (raw, q) = queue(bearer, "xlistqueue").await;
+        assert_eq!(counts(&q), [0, 0, 0], "{who}: {raw}");
+        checked += 1;
+    }
+    // Her item is hers to take out: once.
+    let gone = with(&trace, json!({"op": "remove", "set": "xlistset"}));
+    let (status, raw, _) = write("sets", org, carol, gone.clone()).await;
+    assert_eq!(status, 200, "{raw}");
+    let (set, ..) = hers().await;
+    assert_eq!(set["total"], 1, "{set}");
+    let (status, raw, _) = write("sets", org, carol, gone).await;
+    assert_eq!(status, 404, "{raw}");
+    checked + 6
 }
 
 /// Pinned reads (`memstore::pins`): a long-running reader pins the memory it reads (`POST /pin`) and reads it

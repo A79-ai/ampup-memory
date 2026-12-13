@@ -74,7 +74,7 @@ pub const MAINTAINED_AT_PROP: &str = "memstore.maintained-at";
 /// Every table of a scope, in the order `serve`'s nightly window rewrites them: what cites an episode (facts and
 /// what hangs off them, summaries, logged answers, feedback) before the episodes themselves, so a pass that stops
 /// halfway finds the same episodes again the next night, as an erasure does ([`Store::erase_in`]).
-pub const SCOPE_TABLES: [&str; 19] = [
+pub const SCOPE_TABLES: [&str; 20] = [
     FACTS,
     QUOTES,
     CLOSURES,
@@ -86,6 +86,7 @@ pub const SCOPE_TABLES: [&str; 19] = [
     crate::otel_calls::OTEL_CALLS,
     crate::otel_spans::OTEL_SPANS,
     crate::otel_feedback::OTEL_FEEDBACK,
+    crate::otel_lists::OTEL_LISTS,
     EXTRACTIONS,
     SCHEMAS,
     RETENTION,
@@ -2274,6 +2275,35 @@ impl Store {
                 .collect())
         })
         .await?;
+        // And what they wrote of the test sets and review queues over traces (`crate::otel_lists`): the items they
+        // added, expected outputs and notes among them, and the lists they made, each with every row of its items
+        // (an item of no list is read by no one).
+        let their_lists: HashSet<String> = self
+            .side_rows_now(ns, crate::otel_lists::OTEL_LISTS)
+            .await?
+            .iter()
+            .flat_map(|b| {
+                let (kinds, lists) = (strings(b, "kind"), strings(b, "list_id"));
+                let authors = strings(b, "author");
+                (0..b.num_rows())
+                    .filter(|&i| {
+                        matches!(kinds[i].as_str(), "set" | "queue")
+                            && crate::people::directory::forgets(&authors[i], user)
+                    })
+                    .map(|i| lists[i].clone())
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        self.rewrite_table(ns, crate::otel_lists::OTEL_LISTS, &mut |b| {
+            Ok(strings(b, "author")
+                .iter()
+                .zip(strings(b, "list_id"))
+                .map(|(a, l)| {
+                    Some(!crate::people::directory::forgets(a, user) && !their_lists.contains(&l))
+                })
+                .collect())
+        })
+        .await?;
         // And the scripts of their own advice space: drawn from their transcripts alone.
         self.rewrite_table(ns, crate::scripts::SCRIPTS, &mut |b| {
             Ok(strings(b, "owner")
@@ -2921,7 +2951,8 @@ impl Store {
                 || name == crate::scripts::SCRIPTS
                 || name == crate::otel_calls::OTEL_CALLS
                 || name == crate::otel_spans::OTEL_SPANS
-                || name == crate::otel_feedback::OTEL_FEEDBACK)
+                || name == crate::otel_feedback::OTEL_FEEDBACK
+                || name == crate::otel_lists::OTEL_LISTS)
             && let Some(e) = erasure.as_mut()
             && e.stored.is_none()
         {
@@ -3067,7 +3098,7 @@ impl Store {
 type RowsGone<'a> = dyn Fn(&str, &str) -> bool + Send + Sync + 'a;
 
 /// The tables an erasure rewrites, in its order: what cites an episode first, the episodes last.
-pub const ERASED_TABLES: [&str; 13] = [
+pub const ERASED_TABLES: [&str; 14] = [
     FACTS,
     QUOTES,
     CLOSURES,
@@ -3078,6 +3109,7 @@ pub const ERASED_TABLES: [&str; 13] = [
     crate::otel_calls::OTEL_CALLS,
     crate::otel_spans::OTEL_SPANS,
     crate::otel_feedback::OTEL_FEEDBACK,
+    crate::otel_lists::OTEL_LISTS,
     EXTRACTIONS,
     crate::governance::TABLE,
     EPISODES,
@@ -3225,12 +3257,14 @@ impl<'a> Erasure<'a> {
                         .collect())
                 }))
             }
-            // And a traced call, a span, or feedback on either, goes with the trace it is read through.
+            // And a traced call, a span, feedback on either, or an item of a test set or a review queue, goes with the
+            // trace it is read through (a set's or a queue's own row cites none, and stays).
             FEEDBACK
             | crate::scripts::SCRIPTS
             | crate::otel_calls::OTEL_CALLS
             | crate::otel_spans::OTEL_SPANS
-            | crate::otel_feedback::OTEL_FEEDBACK => {
+            | crate::otel_feedback::OTEL_FEEDBACK
+            | crate::otel_lists::OTEL_LISTS => {
                 let stored = self.stored.as_ref();
                 Some(Box::new(move |b| {
                     Ok(strings(b, "episodes")
