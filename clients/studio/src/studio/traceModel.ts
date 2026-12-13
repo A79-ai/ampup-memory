@@ -22,7 +22,7 @@ import {
 } from "./otelSteps";
 
 /** The kinds of trace a view is made for (crates/memstore-core/src/genai_trace.rs's `KIND_*`). */
-export const KINDS = ["agent", "judge", "extraction", "request", "generic"] as const;
+export const KINDS = ["agent", "judge", "extraction", "request", "advice", "generic"] as const;
 export type TraceKind = (typeof KINDS)[number];
 
 /** The attribute a trace's root names its kind under, and the prefix of what it says of itself for a list. */
@@ -53,14 +53,17 @@ export function took(ns: bigint | number): string {
 
 /**
  * The kind of a trace from its spans, as the engine says it (otel.rs's `trace_kind`): the one its root names, else
- * an agent's where a span is an OpenInference agent's run, else generic. What a server from before kinds leaves
- * Studio to work out, and what the check holds the server's answer to.
+ * an agent's where a span is an OpenInference agent's run or where model calls come with tool runs (a span of
+ * `execute_tool` or `invoke_agent`, or OpenInference's `TOOL`), else generic. What a server from before kinds
+ * leaves Studio to work out, and what the check holds the server's answer to.
  */
 export function kindOfSpans(spans: Span[]): string {
   const root = roots(spans)[0] ?? spans[0];
   const named = root && str(root.attrs[TRACE_KIND]);
   if (named && /^[a-z0-9_-]{1,40}$/.test(named)) return named;
-  return spans.some((s) => oiKind(s) === "AGENT") ? "agent" : "generic";
+  if (spans.some((s) => oiKind(s) === "AGENT")) return "agent";
+  const acts = (s: Span) => isTool(s) || str(s.attrs["gen_ai.operation.name"]) === "invoke_agent";
+  return spans.some(isCall) && spans.some((s) => !isCall(s) && acts(s)) ? "agent" : "generic";
 }
 
 /** What a trace's root says of it for a list (`ampup.trace.*`, by the rest of the name), as the engine lists it. */
@@ -626,9 +629,59 @@ export interface Candidate {
   /** What was judged: the answer's name, or the text the call was sent where it asked one thing. */
   text: string;
   question: string;
+  /** What the question asks, as the call's instructions word it, where they say. */
+  asked?: string;
   likely?: number;
   choice?: string;
   outcome?: "kept" | "dropped";
+}
+
+/** A decisions call's questions by name, as its instructions list them (`name (how likely, 0 to 1): what it asks`). */
+function questionsOf(system: string): Map<string, string> {
+  const out = new Map<string, string>();
+  for (const part of system.split(/\n\s*\n/)) {
+    const q = /^(.+?) \((?:how likely|one of)[^)]*\):\s*([\s\S]+)$/.exec(part.trim());
+    if (q) out.set(q[1]!.trim(), q[2]!.trim());
+  }
+  return out;
+}
+
+/** A question routed to a line of advice: what was asked, each line judged with how likely the model found it, and
+ * what a router that answers in words said. */
+export interface Advice {
+  /** What was asked: what the routing's first call was sent. */
+  asked: string;
+  /** What every line was asked with, before its own words. */
+  frame: string;
+  /** The lines judged, most likely first, each by its own words. */
+  lines: Candidate[];
+  /** A chat router's reply: the line it named. */
+  said: string;
+}
+
+export function advice(m: TraceModel): Advice {
+  const lines = candidates(m).map((c) => ({ ...c, text: c.asked ?? c.text }));
+  // Every line is asked the same thing: what they share at the start is the frame, the rest is the line.
+  let frame = "";
+  if (lines.length > 1) {
+    const texts = lines.map((c) => c.text);
+    let n = 0;
+    while (n < texts[0]!.length && texts.every((t) => t[n] === texts[0]![n])) n++;
+    const cut = texts[0]!.slice(0, n).lastIndexOf(" ") + 1;
+    if (cut >= 12 && texts.every((t) => t.length > cut)) {
+      frame = texts[0]!.slice(0, cut).trim();
+      for (const c of lines) c.text = c.text.slice(cut);
+    }
+  }
+  const first = m.calls[0]?.span;
+  const users = first ? saidBy(inputs(first), "User") : [];
+  const router = m.calls.find((c) => !c.span!.attrs["memstore.decisions"])?.span;
+  return {
+    asked: (users[users.length - 1] ?? "").trim(),
+    frame,
+    lines,
+    said: router ? saidBy(outputs(router), "Assistant").join("\n").trim() : "",
+  };
 }
 
 /** What a request's decisions calls judged, most likely first. */
@@ -640,9 +693,11 @@ export function candidates(m: TraceModel): Candidate[] {
     const answers = answersOf(saidBy(outputs(s), "Assistant").join("\n")).filter((a) => a.name);
     const sent = saidBy(inputs(s), "User").join("\n").trim();
     const outcome = str(s.attrs[JUDGE_OUTCOME]);
+    const questions = questionsOf(saidBy(inputs(s), "System").join("\n\n"));
     for (const a of answers)
       out.push({
         node,
+        asked: questions.get(a.name),
         // One question about one text: the text is what was judged. Several: each answer's name says which.
         text: answers.length === 1 ? sent || a.name : a.name,
         question: a.name,

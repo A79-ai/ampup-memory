@@ -84,6 +84,8 @@ pub const KIND_JUDGE: &str = "judge";
 pub const KIND_EXTRACTION: &str = "extraction";
 /// The kind of a trace of one request served.
 pub const KIND_REQUEST: &str = "request";
+/// The kind of a trace of a question routed to a line of advice, where that is not a step of a request's trace.
+pub const KIND_ADVICE: &str = "advice";
 /// The kind of a trace no view was made for: its spans as they came.
 pub const KIND_GENERIC: &str = "generic";
 /// On a span link: what the link is ([`LINK_CAUSED_BY`]).

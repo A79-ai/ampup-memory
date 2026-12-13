@@ -9083,14 +9083,26 @@ async fn chat_pick(
         session.scope(),
         json!({"lines": among.len(), "lines_shown": shown.len()}),
     );
-    let reply = log
-        .run(router.complete_cached_with(&system, &prompt, 1500))
-        .await?;
-    crate::phases::mark("routed");
     let named: Vec<(String, Vec<String>)> = shown
         .iter()
         .map(|&i| (lines[i].0.clone(), lines[i].2.clone()))
         .collect();
+    // Its trace, where the routing is no step of a request's, is a question routed to a line of advice: its root
+    // says how many lines it was shown and which it named.
+    let reply = log
+        .run(async {
+            routing_trace(shown.len());
+            let reply = router.complete_cached_with(&system, &prompt, 1500).await;
+            if let Ok(reply) = &reply {
+                routed_trace(
+                    crate::advice_route::named_line(&named, reply)
+                        .map(|j| lines[shown[j]].0.as_str()),
+                );
+            }
+            reply
+        })
+        .await?;
+    crate::phases::mark("routed");
     let of = match &shortlist {
         Some(s) => format!("{} (shortlisted from {} by {})", s.shown, s.lines, s.by),
         None => shown.len().to_string(),
@@ -9136,11 +9148,35 @@ async fn decide_logged(
         keys.iter().map(|k| k.to_string()).collect(),
     );
     let picked = log
-        .run(crate::advice_route::decide(d, question, texts, shown))
+        .run(async {
+            routing_trace(texts.len().min(shown));
+            let picked = crate::advice_route::decide(d, question, texts, shown).await;
+            if let Ok(picked) = &picked {
+                routed_trace(picked.map(|i| keys[i]));
+            }
+            picked
+        })
         .await?;
     log.verdict(json!({"picked": picked.map(|i| keys[i])}))
         .await;
     Ok(picked)
+}
+
+/// Says the unit of work this runs in is a question routed over `lines` lines of advice: its trace's kind where it
+/// is the trace's root, and what a list of traces says of it ([`memstore_core::genai_trace`]).
+fn routing_trace(lines: usize) {
+    use memstore_core::genai_trace as trace;
+    trace::kind(trace::KIND_ADVICE);
+    trace::note("ampup.trace.lines", lines);
+}
+
+/// Says how the routing under way ([`routing_trace`]) came out: the key of the line it picked, or that none fits.
+fn routed_trace(picked: Option<&str>) {
+    use memstore_core::genai_trace as trace;
+    trace::note("ampup.trace.routed", picked.is_some());
+    if let Some(key) = picked {
+        trace::note("ampup.trace.picked", key);
+    }
 }
 
 /// Situation `key`'s note as a skill, as `who` sees it: where it came from (`map`) and its version.

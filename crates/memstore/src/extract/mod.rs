@@ -3863,11 +3863,9 @@ async fn run_with(
                 let r = log
                     .run(async {
                         use memstore_core::genai_trace as trace;
-                        // A record read for a kind of thing it was offered (`extract_goal`) answers in that
-                        // offer's own shape, which no view reads: its trace stays generic.
-                        if offer.is_none() {
-                            trace::kind(trace::KIND_EXTRACTION);
-                        }
+                        // A record read for a kind of thing it was offered (`extract_goal`) is one too: its
+                        // reply's rows are the offer's own shape, which the view lists as they are.
+                        trace::kind(trace::KIND_EXTRACTION);
                         trace::note("ampup.trace.source", ep.source.as_str());
                         // Caused by the work that wrote the record, where that left a trace; and what a fact
                         // check of what it found is caused by.

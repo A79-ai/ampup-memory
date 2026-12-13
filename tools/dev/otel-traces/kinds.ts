@@ -65,7 +65,14 @@ export async function checkKinds(
     const root = one.spans.find((r) => !r.span.parentSpanId);
     if (!root || attrsOf(root.span.attributes)["memstore.task"] == null) continue;
     const a = t.attrs ?? {};
-    const want = { extract: "extraction", fact_check: "judge", request: "request" }[t.root];
+    const want = {
+      extract: "extraction",
+      extract_goal: "extraction",
+      fact_check: "judge",
+      request: "request",
+      advice_route: "advice",
+      advice_decide: "advice",
+    }[t.root];
     // A deployment's rows from before it kept kinds are listed as generic, and say nothing more: only check.sh's
     // own run, all of it new, holds every root to its kind.
     if (t.kind === "generic" && !opts.need) continue;
@@ -90,7 +97,7 @@ export async function checkKinds(
   for (const f of opts.fixtures ?? [])
     if (!seen.has(f.traceId)) failed.push(`the fixture of ${f.name} is not listed`);
   if (opts.need)
-    for (const k of ["agent", "judge", "extraction", "request", "generic"])
+    for (const k of ["agent", "judge", "extraction", "request", "advice", "generic"])
       if (!kinds.has(k)) failed.push(`no trace of kind ${k}`);
   if (opts.need && !traces.some((t) => t.root === "fact_check" && t.service !== "fixture-memory"))
     failed.push("not covered: a fact check memstore made");
