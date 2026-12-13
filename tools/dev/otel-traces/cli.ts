@@ -3,6 +3,7 @@
 import { check } from "./check";
 import { fixtures, type Fixture } from "./fixtures";
 import { checkKinds } from "./kinds";
+import { checkViews } from "./views";
 
 const [base, service] = process.argv.slice(2);
 const headers: Record<string, string> = { "content-type": "application/json" };
@@ -48,6 +49,7 @@ const settledMs = Number(process.env.OTEL_CHECK_SETTLED_MS ?? 0) || undefined;
 // The fixtures are other services' traces: where they were sent, every service's are read.
 const opts = { need, fixtures: sent, service: sent?.length ? undefined : service || undefined, settledMs };
 const kindsOk = await checkKinds(browse, console.log, opts);
+const viewsOk = await checkViews(browse, console.log, opts);
 const ok = await check(
   browse,
   service || undefined,
@@ -58,4 +60,4 @@ const ok = await check(
     settledMs,
   },
 );
-process.exit(ok && kindsOk ? 0 : 1);
+process.exit(ok && kindsOk && viewsOk ? 0 : 1);

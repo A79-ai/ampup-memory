@@ -19,6 +19,7 @@ import type { Listing, Selection } from "../memory/types";
 import { noteName, Trace } from "./Trace";
 import { OtelTrace } from "./OtelTrace";
 import { isOtel, type OtelListed, type OtelTracesAnswer } from "./otelSteps";
+import { KIND_ORDER, SPECS, factsOfListed, specOf } from "./traceKinds";
 import { TeamOverview } from "./TeamOverview";
 import { asked, plainQuestion, usePages, type Entry } from "./Admin";
 import {
@@ -452,6 +453,8 @@ export function Traces({
   // Where the traces listed came from (the Filter's Source), and of OpenTelemetry's, which service.
   const [source, setSource] = useOption("source");
   const [service, setService] = useOption("service");
+  // The kind of OpenTelemetry trace listed (the Filter's Type): each kind opens in a view of its own.
+  const [type, setType] = useOption("type");
   const otel = useOtel(sel, !overview, days);
   const own = useSessions(sel, !overview && (mine || !!onWhose), !mine, mine ? "" : user, agent, days, q, arm, outcome, kind, started);
   // The sessions a script started, left out of the list (a person's alone is the default).
@@ -513,20 +516,33 @@ export function Traces({
   const services = useMemo(() => [...new Set(otel.traces.map((t) => t.service))].sort(), [otel.traces]);
   const otelOffered = otel.ok && (otel.traces.length > 0 || !!source);
   const sessionOnly = !!arm || !!outcome || !!kind || !!user;
-  const otelRows = useMemo(() => {
+  // Those of the service picked and the words searched for, of every type: what the Type filter counts.
+  const otelFound = useMemo(() => {
     if (!otel.ok || via === "sessions" || sessionOnly) return [];
     const w = typed.trim().toLowerCase();
-    return otel.traces.filter(
-      (t) =>
-        (!service || t.service === service) &&
-        (!w || `${t.root}\n${t.service}\n${t.trace_id}`.toLowerCase().includes(w)),
-    );
+    return otel.traces.filter((t) => {
+      if (service && t.service !== service) return false;
+      if (!w) return true;
+      const spec = specOf(t.kind);
+      const f = factsOfListed(t);
+      return `${t.root}\n${t.service}\n${t.trace_id}\n${spec.label}\n${spec.title(f)}\n${spec.summary(f)}`.toLowerCase().includes(w);
+    });
   }, [otel.ok, otel.traces, via, sessionOnly, service, typed]);
+  const otelRows = useMemo(() => otelFound.filter((t) => !type || specOf(t.kind).kind === type), [otelFound, type]);
+  const types = useMemo(
+    () =>
+      KIND_ORDER.map((k): [string, string] => [
+        k,
+        `${SPECS[k].label} ${otelFound.filter((t) => specOf(t.kind).kind === k).length.toLocaleString()}`,
+      ]),
+    [otelFound],
+  );
   // The table's rows: the sessions as the server ordered them, each OpenTelemetry trace in among them by when it
   // started. Until the last page of sessions is read, only those down to the oldest session read: an older trace
   // would otherwise sit above sessions not read yet.
   const items = useMemo(() => {
-    const sess = via === "otel" ? [] : (own.raw ?? []);
+    // A type is an OpenTelemetry trace's: picking one leaves the sessions out, as Source does.
+    const sess = via === "otel" || type ? [] : (own.raw ?? []);
     const floor =
       via === "" && own.more.next && sess.length ? Math.min(...sess.map((r) => r.asked_at)) : -Infinity;
     const ot = otelRows.filter((t) => otelAt(t) >= floor);
@@ -538,7 +554,7 @@ export function Traces({
     }
     while (j < ot.length) out.push({ o: ot[j++]! });
     return out;
-  }, [own.raw, own.more.next, otelRows, via]);
+  }, [own.raw, own.more.next, otelRows, via, type]);
   // What the list says of the OpenTelemetry traces in it: a window cut to their 30 days, the newest 200 alone.
   const otelNote =
     via !== "sessions" && otel.ok && otelRows.length > 0
@@ -564,6 +580,11 @@ export function Traces({
             on={service}
             set={(v) => setService(v || null)}
           />
+        </FilterSection>
+      )}
+      {via !== "sessions" && otel.traces.length > 0 && (
+        <FilterSection title="Type">
+          <Pick label="Type" items={[["", "Any"], ...types]} on={type} set={(v) => setType(v || null)} />
         </FilterSection>
       )}
     </>

@@ -1,0 +1,955 @@
+// The parts every kind of trace's page shares: the waterfall (one time axis, an overview that zooms it, filters, the
+// critical path, self time, same-name siblings folded into a group, rows drawn only while in view under a pinned
+// header, failures marked beside the scrollbar) and the drawer a span opens in, with a body for each kind of span.
+// Each kind's view (traceViews.tsx) lays these out with what is its own.
+import "./trace-views.css";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { SPAN_KIND, attrsOf, costOf, first, modelOf, tokensOf, type KeyValue, type Span } from "./otelSteps";
+import {
+  brief,
+  callMessages,
+  rowsOf,
+  spent,
+  took,
+  toolChain,
+  toolIO,
+  type Node,
+  type Shown,
+  type TraceModel,
+} from "./traceModel";
+import { count, money } from "./traceStats";
+
+/** A row's height, and how many show before the rows scroll under the pinned header. */
+const ROW = 28;
+const ROWS = 16;
+/** Spans drawn in the overview: past these it is as full as it reads. */
+const OVERVIEW = 400;
+/** Lines of a tool's output shown before the rest is left to download. */
+const OUTPUT_LINES = 200;
+
+const plural = (n: number, one: string, many = `${one}s`) => `${n.toLocaleString()} ${n === 1 ? one : many}`;
+
+/** Which span is open, on which tab, and which rows the waterfall lists: a view's state, so its own parts (a judge's
+ * table, an error count in the header) can open a span or narrow the rows. */
+export interface SpanState {
+  id: string | null;
+  tab: string | null;
+  shown: Shown;
+  pick: (id: string | null, tab?: string | null) => void;
+  setShown: (s: Shown) => void;
+}
+
+export function useSpanState(): SpanState {
+  const [open, setOpen] = useState<{ id: string | null; tab: string | null }>({ id: null, tab: null });
+  const [shown, setShown] = useState<Shown>("all");
+  return {
+    ...open,
+    shown,
+    pick: (id, tab = null) => setOpen({ id, tab }),
+    setShown,
+  };
+}
+
+/** A row's name: a model call by which call it is, a tool by its name, a group by what it folds. */
+export function nameOf(n: Node): { name: string; more?: string } {
+  if (n.group) {
+    const k = n.children.length.toLocaleString();
+    if (n.role === "model") return { name: "Model", more: `${k} calls` };
+    return { name: n.label, more: n.role === "tool" ? `${k} runs` : `${k} spans` };
+  }
+  if (n.role === "person") return { name: "Person", more: "question" };
+  if (n.role === "model") return { name: `Model call ${n.callNo ?? ""}`.trim(), more: n.label };
+  return { name: n.label };
+}
+
+/** What became of a span, where its row says more than its name. */
+function fateOf(n: Node): string {
+  if (n.failed) return n.noEnd ? "no end" : n.errorType || "failed";
+  if (n.noEnd) return "no end";
+  if (n.retryOf) return "recovered";
+  if (n.failedBelow > 0) return plural(n.failedBelow, "error");
+  return "";
+}
+
+const fullName = (n: Node) => {
+  const { name, more } = nameOf(n);
+  return more ? `${name} · ${more}` : name;
+};
+
+function save(name: string, text: string, type = "text/plain") {
+  const url = URL.createObjectURL(new Blob([text], { type }));
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = name;
+  document.body.append(link);
+  link.click();
+  link.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+// The waterfall.
+
+export function Waterfall({
+  m,
+  st,
+  rows,
+  opened,
+  shut,
+  toggle,
+  other = "Other",
+  note,
+}: {
+  m: TraceModel;
+  st: SpanState;
+  rows: Node[];
+  opened: Set<string>;
+  shut: Set<string>;
+  toggle: (n: Node) => void;
+  /** What the spans that are neither a model call nor a tool run are called in the filter. */
+  other?: string;
+  note?: string;
+}) {
+  const whole = Number(m.t1 - m.t0) || 1;
+  const fr = (t: bigint) => Number(t - m.t0) / whole;
+  // The window of the trace's time the axis shows: the whole, until the overview is dragged.
+  const [win, setWin] = useState<[number, number]>([0, 1]);
+  const [drag, setDrag] = useState<[number, number] | null>(null);
+  const [critical, setCritical] = useState(true);
+  const [selfTime, setSelfTime] = useState(false);
+  const [top, setTop] = useState(0);
+  const scroller = useRef<HTMLDivElement>(null);
+  const zoomed = win[0] > 0 || win[1] < 1;
+  const at = (f: number) => ((f - win[0]) / (win[1] - win[0])) * 100;
+
+  const others = m.spans.length - m.calls.length - m.tools.length - m.top.filter((n) => !n.group).length;
+  const filters: [Shown, string, number][] = [
+    ["all", "All", m.spans.length],
+    ["model", "Model", m.calls.length],
+    ["tool", "Tool", m.tools.length],
+    ["other", other, Math.max(others, 0)],
+    ["errors", "Errors", m.failed.length],
+  ];
+
+  // The open span stays in view as j, k and Next error move it.
+  const openAt = rows.findIndex((n) => n.id === st.id);
+  useEffect(() => {
+    const el = scroller.current;
+    if (!el || openAt < 0) return;
+    const y = openAt * ROW;
+    if (y < el.scrollTop) el.scrollTop = y;
+    else if (y + ROW > el.scrollTop + el.clientHeight) el.scrollTop = y + ROW - el.clientHeight;
+  }, [openAt, st.id]);
+
+  const tall = Math.min(rows.length, ROWS) * ROW;
+  const from = Math.max(0, Math.floor(top / ROW) - 4);
+  const to = Math.min(rows.length, Math.ceil((top + tall) / ROW) + 4);
+  const scrolls = rows.length > ROWS;
+
+  const errors = useMemo(() => [...m.failed].sort((a, b) => (a.start < b.start ? -1 : 1)), [m]);
+  const errorAt = errors.findIndex((n) => n.id === st.id);
+  const nextError = () => {
+    const n = errors[(errorAt + 1) % errors.length];
+    if (n) st.pick(n.id, "output");
+  };
+
+  const overview = useMemo(() => {
+    const all: Node[] = [];
+    const walk = (n: Node) => {
+      if (!n.group && n.span && n.parent) all.push(n);
+      n.children.forEach(walk);
+    };
+    m.top.forEach(walk);
+    return all.sort((a, b) => (a.start < b.start ? -1 : 1)).slice(0, OVERVIEW);
+  }, [m]);
+  const strip = useRef<HTMLDivElement>(null);
+  const where = (e: React.PointerEvent) => {
+    const r = strip.current!.getBoundingClientRect();
+    return Math.min(1, Math.max(0, (e.clientX - r.left) / (r.width || 1)));
+  };
+  const box = drag ? [Math.min(...drag), Math.max(...drag)] : zoomed ? win : null;
+  const ticks = [0, 0.25, 0.5, 0.75, 1].map((f) => took(BigInt(Math.round((win[0] + f * (win[1] - win[0])) * whole))));
+
+  const bar = (n: Node) => {
+    if (n.role === "person") return <span className="tv-mark tv-mark-person" style={{ left: `${Math.max(0, Math.min(100, at(0)))}%` }} />;
+    const a = at(fr(n.start));
+    const b = at(fr(n.end));
+    // Outside the window: a marker at the edge it lies past.
+    if (b < 0) return <span className="tv-edge tv-edge-l" aria-label="Earlier than the window" />;
+    if (a > 100) return <span className="tv-edge tv-edge-r" aria-label="Later than the window" />;
+    const left = Math.max(0, a);
+    const width = Math.max(0.35, Math.min(100, b) - left);
+    const wait = n.wait && n.end > n.start ? Math.min(100, (100 * Number(n.wait)) / Number(n.end - n.start)) : 0;
+    const cls = [
+      "tv-bar",
+      `tv-bar-${n.group ? "group" : !n.parent ? "root" : n.role}`,
+      n.failed && "tv-bar-err",
+      n.noEnd && "tv-bar-open",
+      n.retryOf && !n.failed && "tv-bar-ok",
+      critical && !n.critical && !n.failed && "tv-bar-off",
+    ]
+      .filter(Boolean)
+      .join(" ");
+    // A retry's wait since the failure it runs again: a dashed line between the two.
+    const since = n.retryOf ? at(fr(n.retryOf.end)) : null;
+    return (
+      <>
+        {since != null && left > since && (
+          <span className="tv-gap" style={{ left: `${Math.max(0, since)}%`, width: `${left - Math.max(0, since)}%` }} />
+        )}
+        <span className={cls} style={{ left: `${Math.min(left, 99.65)}%`, width: `${Math.min(width, 100 - Math.min(left, 99.65))}%` }}>
+          {wait > 0 && <span className="tv-wait" style={{ width: `${wait}%` }} />}
+        </span>
+      </>
+    );
+  };
+
+  return (
+    <div className="tv-wf">
+      <div className="tv-wf-head">
+        <div className="tv-filters" role="toolbar" aria-label="Which spans">
+          {filters
+            .filter(([id, , n]) => id === "all" || id === "errors" || n > 0)
+            .map(([id, label, n]) => (
+              <button
+                key={id}
+                type="button"
+                className={`tv-f${st.shown === id ? " on" : ""}${id === "errors" && n > 0 ? " tv-f-err" : ""}`}
+                aria-pressed={st.shown === id}
+                onClick={() => st.setShown(id)}
+              >
+                {label} {n.toLocaleString()}
+              </button>
+            ))}
+          <span className="tv-sep" aria-hidden="true" />
+          <button type="button" className={`tv-f${critical ? " tv-f-on2" : ""}`} aria-pressed={critical} onClick={() => setCritical(!critical)}>
+            Critical path {critical ? "on" : "off"}
+          </button>
+          <button type="button" className={`tv-f${selfTime ? " tv-f-on2" : ""}`} aria-pressed={selfTime} onClick={() => setSelfTime(!selfTime)}>
+            Self time
+          </button>
+          {errors.length > 0 && (
+            <button type="button" className="tv-f tv-next" onClick={nextError}>
+              Next error ↓ {errorAt >= 0 ? `${errorAt + 1} of ${errors.length}` : `· ${errors.length}`}
+            </button>
+          )}
+        </div>
+        <div className="tv-legend" aria-hidden="true">
+          {m.calls.some((n) => n.wait) && (
+            <span>
+              <i className="tv-key tv-key-wait" /> waiting for first token
+            </span>
+          )}
+          {m.calls.length > 0 && (
+            <span>
+              <i className="tv-key tv-key-model" /> model
+            </span>
+          )}
+          {m.tools.length > 0 && (
+            <span>
+              <i className="tv-key tv-key-tool" /> tool
+            </span>
+          )}
+          {note && <span>{note}</span>}
+        </div>
+        <div
+          className="tv-overview"
+          ref={strip}
+          title="Drag to zoom the waterfall to a window; click to see the whole trace again"
+          onPointerDown={(e) => {
+            (e.target as Element).setPointerCapture?.(e.pointerId);
+            const x = where(e);
+            setDrag([x, x]);
+          }}
+          onPointerMove={(e) => drag && setDrag([drag[0], where(e)])}
+          onPointerUp={() => {
+            if (!drag) return;
+            const [a, b] = [Math.min(...drag), Math.max(...drag)];
+            setWin(b - a < 0.01 ? [0, 1] : [a, b]);
+            setDrag(null);
+          }}
+        >
+          {overview.map((n, i) => (
+            <span
+              key={n.id}
+              className={`tv-mini tv-bar-${n.role}${n.failed ? " tv-bar-err" : ""}`}
+              style={{
+                top: `${3 + (i % 10) * 3}px`,
+                left: `${Math.min(99.5, fr(n.start) * 100)}%`,
+                width: `${Math.max(0.3, (fr(n.end) - fr(n.start)) * 100)}%`,
+              }}
+            />
+          ))}
+          {box && <span className="tv-window" style={{ left: `${box[0]! * 100}%`, width: `${(box[1]! - box[0]!) * 100}%` }} />}
+        </div>
+        <div className="tv-row tv-axis" aria-hidden="true">
+          <span>Span{zoomed ? " · zoomed" : ""}</span>
+          <span className="tv-ticks">
+            {ticks.map((t, i) => (
+              <span key={i}>{t}</span>
+            ))}
+          </span>
+          <span className="tv-time">{selfTime ? "Self" : "Time"}</span>
+        </div>
+      </div>
+      <div className="tv-rows-wrap">
+        <div className="tv-rows" ref={scroller} style={{ height: tall }} onScroll={(e) => setTop(e.currentTarget.scrollTop)}>
+          <div style={{ height: rows.length * ROW, position: "relative" }}>
+            {rows.slice(from, to).map((n, k) => {
+              const i = from + k;
+              const kids = n.children.length > 0;
+              const isOpen = n.group ? opened.has(n.id) : !shut.has(n.id);
+              const fate = fateOf(n);
+              const bad = n.failed || (n.noEnd && n.role !== "person");
+              const { name, more } = nameOf(n);
+              const flat = st.shown !== "all" && st.shown !== "errors";
+              const choose = () => (n.group ? toggle(n) : st.pick(st.id === n.id ? null : n.id));
+              return (
+                <div
+                  key={n.id}
+                  className={`tv-row${st.id === n.id ? " on" : ""}${n.failed ? " tv-row-err" : ""}`}
+                  style={{ top: i * ROW }}
+                  id={`tv-row-${n.id}`}
+                >
+                  <span className="tv-name" style={{ paddingLeft: flat ? 0 : n.depth * 14 }}>
+                    {kids && !flat ? (
+                      <button type="button" className="tv-tw" aria-expanded={isOpen} aria-label={isOpen ? "Fold" : "Unfold"} onClick={() => toggle(n)}>
+                        {isOpen ? "▾" : "▸"}
+                      </button>
+                    ) : (
+                      <span className="tv-tw" aria-hidden="true" />
+                    )}
+                    <button
+                      type="button"
+                      className={`tv-pick${bad ? " tv-bad" : n.failedBelow > 0 ? " tv-below" : ""}${n.group ? " tv-group" : ""}`}
+                      title={fullName(n)}
+                      aria-current={st.id === n.id || undefined}
+                      onClick={choose}
+                    >
+                      {n.failed ? "✕ " : n.failedBelow > 0 ? "● " : ""}
+                      {name}
+                      {more && <span className="tv-more"> · {more}</span>}
+                      {fate && <span className={n.retryOf && !n.failed ? "tv-ok" : "tv-fate"}> · {fate}</span>}
+                    </button>
+                  </span>
+                  <span className="tv-lane" onClick={choose}>
+                    <i className="tv-tick" style={{ left: "25%" }} />
+                    <i className="tv-tick" style={{ left: "50%" }} />
+                    <i className="tv-tick" style={{ left: "75%" }} />
+                    {bar(n)}
+                  </span>
+                  <span className={`tv-time${n.noEnd ? " tv-bad" : ""}`}>
+                    {n.role === "person" ? "" : n.noEnd ? "no end" : took(selfTime ? n.self : n.end - n.start)}
+                  </span>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+        {scrolls && (
+          <div className="tv-gutter" aria-hidden="true">
+            {rows.map((n, i) =>
+              n.failed || n.id === st.id ? (
+                <i key={n.id} className={n.id === st.id ? "tv-g-on" : "tv-g-err"} style={{ top: `${((i + 0.5) / rows.length) * 100}%` }} />
+              ) : null,
+            )}
+          </div>
+        )}
+      </div>
+      {!rows.length && <p className="tr-muted tr-small tv-none">No span of this kind.</p>}
+      {scrolls && (
+        <div className="tv-foot">
+          Showing rows {(Math.floor(top / ROW) + 1).toLocaleString()}–
+          {Math.min(rows.length, Math.floor(top / ROW) + ROWS).toLocaleString()} of {rows.length.toLocaleString()}
+        </div>
+      )}
+    </div>
+  );
+}
+
+// The drawer.
+
+const shownValue = (v: unknown) => (typeof v === "string" ? v : JSON.stringify(v));
+
+function Attrs({ kvs, none = "None." }: { kvs: KeyValue[] | undefined; none?: string }) {
+  const a = attrsOf(kvs);
+  const keys = Object.keys(a);
+  if (!keys.length) return none ? <p className="tr-muted tr-small">{none}</p> : null;
+  return (
+    <dl className="st-kv st-small ot-kv">
+      {keys.map((k) => (
+        <div key={k} className="ot-kv-row">
+          <dt className="mono">{k}</dt>
+          <dd className="mono">{shownValue(a[k])}</dd>
+        </div>
+      ))}
+    </dl>
+  );
+}
+
+/** A span as it arrived: its ids, times and status, its attributes and events, and the resource and scope it came
+ * with. Every kind of span's last tab, and the first for one no body was made for. */
+function SpanAttributes({ s, t0 }: { s: Span; t0: bigint }) {
+  const sp = s.row.span;
+  const scope = s.row.scope;
+  return (
+    <div className="ot-span-detail tv-attrs">
+      <dl className="st-kv st-small">
+        <dt>Span</dt>
+        <dd className="mono">{s.id || "—"}</dd>
+        {s.parent && (
+          <>
+            <dt>Parent</dt>
+            <dd className="mono">{s.parent}</dd>
+          </>
+        )}
+        <dt>Kind</dt>
+        <dd>{SPAN_KIND[s.kind] ?? s.kind}</dd>
+        <dt>Status</dt>
+        <dd>{s.status === 2 ? `error${s.error && s.error !== "error" ? `: ${s.error}` : ""}` : s.status === 1 ? "ok" : "unset"}</dd>
+        <dt>Starts</dt>
+        <dd>
+          +{took(s.start - t0)}
+          {s.end > s.start ? ` · ${took(s.end - s.start)}` : " · no end"}
+        </dd>
+      </dl>
+      <h3>Attributes</h3>
+      <Attrs kvs={sp.attributes} />
+      {(sp.events?.length ?? 0) > 0 && (
+        <>
+          <h3>Events</h3>
+          <ul className="ot-events">
+            {sp.events!.map((e, i) => (
+              <li key={i}>
+                <b>{e.name || "event"}</b>
+                {e.timeUnixNano != null && <span className="tr-muted tr-small"> · +{took(BigInt(e.timeUnixNano) - t0)}</span>}
+                <Attrs kvs={e.attributes} none="" />
+              </li>
+            ))}
+          </ul>
+        </>
+      )}
+      <h3>Resource</h3>
+      <Attrs kvs={s.row.resource?.resource?.attributes} />
+      <h3>
+        Scope
+        {scope?.scope?.name && (
+          <span className="mono tr-muted tr-small">
+            {" "}
+            {scope.scope.name}
+            {scope.scope.version ? ` ${scope.scope.version}` : ""}
+          </span>
+        )}
+      </h3>
+      <Attrs kvs={scope?.scope?.attributes} none={scope?.scope?.name ? "No attributes." : "None."} />
+    </div>
+  );
+}
+
+/** Text shut behind one line until asked for: a system prompt, the messages sent before. */
+function Fold({ line, children, open = false }: { line: string; children: React.ReactNode; open?: boolean }) {
+  const [on, setOn] = useState(open);
+  return (
+    <div className="tv-fold">
+      <button type="button" className="tv-fold-bar" aria-expanded={on} onClick={() => setOn(!on)}>
+        <span>{line}</span>
+        <span aria-hidden="true">{on ? "Hide ▴" : "Show ▾"}</span>
+      </button>
+      {on && <div className="tv-fold-body">{children}</div>}
+    </div>
+  );
+}
+
+function Said({ who, text, kind = "" }: { who: string; text: string; kind?: string }) {
+  return (
+    <div className={`tv-said ${kind}`}>
+      <div className="tv-lb">{who}</div>
+      <div className="tv-text">{text}</div>
+    </div>
+  );
+}
+
+function Go({ n, st, children }: { n: Node | undefined; st: SpanState; children?: React.ReactNode }) {
+  if (!n) return <span className="tr-muted">none</span>;
+  return (
+    <button type="button" className="tv-lk" onClick={() => st.pick(n.id)}>
+      {children ?? fullName(n)} →
+    </button>
+  );
+}
+
+/** A tool's or a call's text in a box, its first lines where it is long, with the rest to download. */
+function Block({ text, name, bad = false }: { text: string; name: string; bad?: boolean }) {
+  const lines = text.split("\n");
+  const cut = lines.length > OUTPUT_LINES;
+  const [copied, setCopied] = useState(false);
+  let pretty = text;
+  try {
+    if (/^\s*[[{]/.test(text)) pretty = JSON.stringify(JSON.parse(text), null, 2);
+  } catch {
+    // Not JSON: as it was sent.
+  }
+  const shown = cut ? lines.slice(0, OUTPUT_LINES).join("\n") : pretty;
+  return (
+    <div>
+      <pre className={`tv-pre mono${bad ? " tv-bad" : ""}`}>{shown}</pre>
+      <div className="tv-acts">
+        <button
+          type="button"
+          className="tv-lk"
+          onClick={() => {
+            void navigator.clipboard?.writeText(text);
+            setCopied(true);
+            setTimeout(() => setCopied(false), 1200);
+          }}
+        >
+          {copied ? "Copied" : "Copy"}
+        </button>
+        {cut && (
+          <>
+            <span className="tr-muted tr-small">
+              The first {OUTPUT_LINES} of {lines.length.toLocaleString()} lines.
+            </span>
+            <button type="button" className="tv-lk" onClick={() => save(name, text)}>
+              Download
+            </button>
+          </>
+        )}
+      </div>
+    </div>
+  );
+}
+
+const bytes = (t: string) => {
+  const n = new TextEncoder().encode(t).length;
+  return n < 1024 ? `${n} bytes` : `${count(n)}B`;
+};
+
+/** The tools a model call was offered, by name, in each dialect that says them. */
+function toolsOffered(s: Span): string[] {
+  const names: string[] = [];
+  const add = (v: unknown) => {
+    let x = v;
+    if (typeof x === "string") {
+      try {
+        x = JSON.parse(x);
+      } catch {
+        return;
+      }
+    }
+    if (Array.isArray(x)) return x.forEach(add);
+    if (!x || typeof x !== "object") return;
+    const o = x as Record<string, unknown>;
+    const f = (o.function ?? o) as Record<string, unknown>;
+    if (typeof f.name === "string") names.push(f.name);
+  };
+  for (const [k, v] of Object.entries(s.attrs))
+    if (k === "gen_ai.tool.definitions" || k === "ai.prompt.tools" || /^llm\.tools\.\d+\.tool\.json_schema$/.test(k)) add(v);
+  return names;
+}
+
+const parametersOf = (s: Span) =>
+  Object.entries(s.attrs).filter(
+    ([k]) => (k.startsWith("gen_ai.request.") && k !== "gen_ai.request.model") || k.startsWith("ai.settings.") || k === "llm.invocation_parameters",
+  );
+
+const stopOf = (s: Span): string | undefined => {
+  const v = s.attrs["gen_ai.response.finish_reasons"] ?? s.attrs["ai.response.finishReason"] ?? s.attrs["llm.finish_reason"];
+  if (Array.isArray(v)) return v.map(String).join(", ") || undefined;
+  return typeof v === "string" && v ? v : undefined;
+};
+
+function Shares({ parts }: { parts: [string, number, string][] }) {
+  const sum = parts.reduce((a, [, n]) => a + n, 0) || 1;
+  return (
+    <span className="tv-shares" aria-hidden="true">
+      {parts.map(([k, n, cls]) => (
+        <i key={k} className={cls} style={{ width: `${(100 * n) / sum}%` }} />
+      ))}
+    </span>
+  );
+}
+
+function ModelBody({ m, n, st, tab }: { m: TraceModel; n: Node; st: SpanState; tab: string }) {
+  const s = n.span!;
+  const msg = useMemo(() => callMessages(m, n), [m, n]);
+  if (tab === "tools")
+    return (
+      <ul className="tv-list mono">
+        {toolsOffered(s).map((t, i) => (
+          <li key={i}>{t}</li>
+        ))}
+      </ul>
+    );
+  if (tab === "parameters")
+    return (
+      <dl className="st-kv st-small ot-kv">
+        {parametersOf(s).map(([k, v]) => (
+          <div key={k} className="ot-kv-row">
+            <dt className="mono">{k}</dt>
+            <dd className="mono">{shownValue(v)}</dd>
+          </div>
+        ))}
+      </dl>
+    );
+  const whole = n.end - n.start;
+  const timing = (
+    <div>
+      <div className="tv-lb">Time</div>
+      {n.wait && whole > n.wait ? (
+        <>
+          <Shares parts={[["wait", Number(n.wait), "tv-key-wait"], ["write", Number(whole - n.wait), "tv-key-model"]]} />
+          <div className="tr-muted tr-small">
+            {took(n.wait)} waiting for the first token · {took(whole - n.wait)} writing
+          </div>
+        </>
+      ) : (
+        <div className="tr-muted tr-small">
+          {n.noEnd ? "It never ended." : `${took(whole)}. The span doesn't say when its first token came.`}
+        </div>
+      )}
+    </div>
+  );
+  if (tab === "timing") return timing;
+  // The tool runs this call asked for: those that started after it ended and before the next call did.
+  const next = m.calls.find((c) => c.start >= n.end && c !== n);
+  const asked = n.noEnd ? [] : m.tools.filter((t) => t.start >= n.end && (!next || t.start < next.start));
+  const since =
+    msg.systemSince < (n.callNo ?? 1) ? `unchanged since call ${msg.systemSince}` : m.calls.length > 1 ? "first sent in this call" : "";
+  return (
+    <>
+      {n.failed && (
+        <div className="tv-errbox">
+          <div className="tv-lb tv-bad">Error{n.errorType ? ` · ${n.errorType}` : ""}</div>
+          <div className="mono">{s.error && s.error !== "error" ? s.error : "The call failed."}</div>
+        </div>
+      )}
+      {msg.system && (
+        <Fold line={[`System prompt · ${msg.system.length.toLocaleString()} characters`, since].filter(Boolean).join(" · ")}>
+          <div className="tv-text">{msg.system}</div>
+        </Fold>
+      )}
+      {msg.earlier.length > 0 && (
+        <Fold line={`Earlier in the turn · ${plural(msg.earlier.length, "message")}`}>
+          {msg.earlier.map(([w, t], i) => (
+            <Said key={i} who={w} text={t} />
+          ))}
+        </Fold>
+      )}
+      {msg.fresh.length > 0 && <div className="tv-lb">New in this call</div>}
+      {msg.fresh.map(([w, t], i) => (
+        <Said key={i} who={w} text={t} kind="tv-said-new" />
+      ))}
+      {!msg.system && !msg.earlier.length && !msg.fresh.length && (
+        <p className="tr-muted tr-small">The span carries no messages sent to the model.</p>
+      )}
+      {msg.reply.map(([w, t], i) => (
+        <Said key={`r${i}`} who={w === "Assistant" ? "Reply" : w} text={t} kind="tv-said-reply" />
+      ))}
+      {asked.map((t) => (
+        <button key={t.id} type="button" className="tv-asked" onClick={() => st.pick(t.id)}>
+          <span className="tv-ic tv-ic-tool">T</span>
+          <span className="mono">{first(`${t.label}${toolIO(t.span!).input ? ` · ${toolIO(t.span!).input}` : ""}`, 80)}</span>
+          <span className="tv-lk">open →</span>
+        </button>
+      ))}
+      {timing}
+    </>
+  );
+}
+
+function ToolBody({ m, n, st, tab }: { m: TraceModel; n: Node; st: SpanState; tab: string }) {
+  const s = n.span!;
+  const io = toolIO(s);
+  const chain = toolChain(m, n);
+  const input = (
+    <div>
+      <div className="tv-lb">Input</div>
+      {io.input ? <Block text={io.input} name={`${n.label}-input.txt`} /> : <p className="tv-unsent">not sent</p>}
+    </div>
+  );
+  if (tab === "input") return input;
+  return (
+    <>
+      {n.failed && (
+        <div className="tv-errbox">
+          <div className="tv-lb tv-bad">Error{n.errorType ? ` · ${n.errorType}` : ""}</div>
+          <div className="mono">{s.error && s.error !== "error" ? s.error : "The tool failed."}</div>
+          {n.recovered && <div className="tr-small tv-ok">A later step went through: recovered.</div>}
+        </div>
+      )}
+      {n.noEnd && (
+        <div className="tv-errbox">
+          <div className="tv-lb tv-bad">No end</div>
+          <div>The span never ended: a timeout or a crash sent no end time.</div>
+        </div>
+      )}
+      {input}
+      <div>
+        <div className="tv-lb">Output{io.output ? ` · ${bytes(io.output)}${io.output.split("\n").length <= OUTPUT_LINES ? ", shown whole" : ""}` : ""}</div>
+        {io.output ? <Block text={io.output} name={`${n.label}-output.txt`} bad={n.failed} /> : <p className="tv-unsent">not sent</p>}
+      </div>
+      <div>
+        <div className="tv-lb">Chain</div>
+        <div className="tv-chain">
+          <span>
+            Asked for by <Go n={chain.asked} st={st} />
+          </span>
+          <span>
+            Result read by <Go n={chain.read} st={st} />
+          </span>
+          {n.retryOf && (
+            <span>
+              Runs again <Go n={n.retryOf} st={st} />
+            </span>
+          )}
+        </div>
+      </div>
+    </>
+  );
+}
+
+/** A span with spans under it (the root, an agent's run): what was asked and answered, and where its time and
+ * money went, before any detail. */
+function WorkBody({ m, n, st, tab }: { m: TraceModel; n: Node; st: SpanState; tab: string }) {
+  const answer = [...m.steps].reverse().find((x) => x.kind === "assistant" && !x.tool)?.text ?? "";
+  if (tab === "answer") return answer ? <div className="tv-text">{answer}</div> : <p className="tr-muted tr-small">No reply in its spans.</p>;
+  const sp = spent(m);
+  const total = sp.model + sp.tool;
+  const errors = m.failed.length;
+  return (
+    <>
+      {m.asked && (
+        <div>
+          <div className="tv-lb">Asked</div>
+          <div className="tv-text">{brief(m.asked, 400)}</div>
+        </div>
+      )}
+      {answer && (
+        <div>
+          <div className="tv-lb">Answered</div>
+          <div className="tv-answer">
+            {brief(answer, 320)}{" "}
+            {brief(answer, 320) !== answer && (
+              <button type="button" className="tv-lk" onClick={() => st.pick(n.id, "answer")}>
+                Read all →
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+      {total > 0 && (
+        <div>
+          <div className="tv-lb">Where the time went</div>
+          <Shares parts={[["model", sp.model, "tv-key-model"], ["tool", sp.tool, "tv-key-tool"]]} />
+          <div className="tr-muted tr-small">
+            Model {Math.round((100 * sp.model) / total)}% · tools {Math.round((100 * sp.tool) / total)}%
+            {sp.slowest ? ` · ${sp.slowest.label} was the slowest tool, at ${took(sp.slowest.end - sp.slowest.start)}` : ""}
+          </div>
+        </div>
+      )}
+      {sp.costly.length > 0 && (
+        <div>
+          <div className="tv-lb">Where the money went</div>
+          <div className="tv-chain">
+            {sp.costly.slice(0, 2).map((x) => (
+              <span key={x.node.id}>
+                <Go n={x.node} st={st}>
+                  {fullName(x.node)}
+                </Go>{" "}
+                · {money(x.cost)}
+              </span>
+            ))}
+            {sp.costly.length > 2 && (
+              <span className="tr-muted">
+                {plural(sp.costly.length - 2, "more call")} · {money(sp.costly.slice(2).reduce((a, x) => a + x.cost, 0))}
+              </span>
+            )}
+          </div>
+        </div>
+      )}
+      <div>
+        <div className="tv-lb">Steps</div>
+        <div>
+          {plural(m.calls.length, "model call")} · {plural(m.tools.length, "tool call")}
+          {errors > 0 && ` · ${plural(errors, "error")}${m.rootFailed ? "" : ", recovered"}`}
+        </div>
+      </div>
+    </>
+  );
+}
+
+function PersonBody({ m, st }: { m: TraceModel; st: SpanState }) {
+  const last = [...m.calls].reverse().find((c) => !c.noEnd);
+  return (
+    <>
+      <div className="tv-question">{m.asked}</div>
+      <div>
+        <div className="tv-lb">Answered</div>
+        <div>
+          In {took(m.t1 - m.t0)} by <Go n={last} st={st} />
+        </div>
+      </div>
+    </>
+  );
+}
+
+const ICON: Record<string, string> = { model: "M", tool: "T", agent: "A", person: "P", other: "S" };
+
+export function SpanDrawer({ m, n, st, order }: { m: TraceModel; n: Node; st: SpanState; order: Node[] }) {
+  const s = n.span;
+  const work = !!s && n.role !== "model" && n.role !== "tool" && n.children.length > 0 && (m.calls.length > 0 || m.tools.length > 0);
+  const tabs: [string, string][] =
+    n.role === "person"
+      ? [["message", "Message"]]
+      : n.role === "model"
+        ? ([
+            ["messages", "Messages"],
+            toolsOffered(s!).length > 0 && ["tools", `Tools offered ${toolsOffered(s!).length}`],
+            parametersOf(s!).length > 0 && ["parameters", "Parameters"],
+            ["timing", "Timing"],
+            ["attributes", "Attributes"],
+          ].filter(Boolean) as [string, string][])
+        : n.role === "tool"
+          ? [
+              ["output", "Output"],
+              ["input", "Input"],
+              ["attributes", "Attributes"],
+            ]
+          : work
+            ? [
+                ["summary", "Summary"],
+                ["answer", "Answer"],
+                ["attributes", "Attributes"],
+              ]
+            : [["attributes", "Attributes"]];
+  const tab = tabs.some(([id]) => id === st.tab) ? st.tab! : tabs[0]![0];
+  const at = order.findIndex((x) => x.id === n.id);
+  const prev = at > 0 ? order[at - 1] : undefined;
+  const next = at >= 0 ? order[at + 1] : undefined;
+  const crumb: string[] = [];
+  for (let p = n.parent; p; p = p.parent) crumb.unshift(nameOf(p).name);
+  const [tin, tout] = s ? tokensOf(s) : [0, 0];
+  const cost = s ? costOf(s) : 0;
+  const chips: [string, string][] = [];
+  if (s) {
+    if (n.role === "model" && modelOf(s)) chips.push([modelOf(s)!, ""]);
+    chips.push([`at ${took(n.start - m.t0)}`, ""]);
+    chips.push([n.noEnd ? "no end" : took(n.end - n.start), n.noEnd ? "bad" : ""]);
+    if (n.wait) chips.push([`first token ${took(n.wait)}`, ""]);
+    if (tin + tout > 0) chips.push([`${count(tin)} in · ${count(tout)} out`, ""]);
+    if (cost > 0) chips.push([money(cost), ""]);
+    if (n.role === "model" && stopOf(s)) chips.push([`stop: ${stopOf(s)}`, ""]);
+    if (n.failed) chips.push([n.errorType || "failed", "bad"]);
+    if (n.recovered) chips.push(["recovered", "ok"]);
+    if (n.retryOf) chips.push(["retry", ""]);
+    if (n.critical && n.parent) chips.push(["on the critical path", ""]);
+  } else chips.push([`at ${took(0n)}`, ""]);
+  const { name, more } = nameOf(n);
+  return (
+    <aside className="tv-drawer" aria-label="Span">
+      <div className="tv-dr-head">
+        <div className="tv-crumb">
+          <span>{[...crumb, name].join(" › ")}</span>
+          <button type="button" className="tv-x" aria-label="Close" title="Close (Esc)" onClick={() => st.pick(null)}>
+            ×
+          </button>
+        </div>
+        <div className={`tv-dr-title${n.failed ? " tv-bad" : ""}`}>
+          <span className={`tv-ic tv-ic-${n.role}${n.failed ? " tv-ic-bad" : ""}`}>{ICON[n.role]}</span>
+          <span>
+            {n.role === "other" || n.role === "agent" ? n.label : name}
+            {more && n.role !== "other" && <span className="tv-more"> · {more}</span>}
+            {n.failed && " · failed"}
+          </span>
+        </div>
+        <div className="tv-chips">
+          {chips.map(([c, k]) => (
+            <span key={c} className={`tv-c${k ? ` tv-c-${k}` : ""}`}>
+              {c}
+            </span>
+          ))}
+        </div>
+      </div>
+      <div className="tv-tabs" role="tablist">
+        {tabs.map(([id, label]) => (
+          <button key={id} type="button" role="tab" aria-selected={tab === id} className={tab === id ? "on" : ""} onClick={() => st.pick(n.id, id)}>
+            {label}
+          </button>
+        ))}
+      </div>
+      <div className="tv-dr-body" role="tabpanel">
+        {tab === "attributes" && s ? (
+          <SpanAttributes s={s} t0={m.t0} />
+        ) : n.role === "person" ? (
+          <PersonBody m={m} st={st} />
+        ) : n.role === "model" ? (
+          <ModelBody m={m} n={n} st={st} tab={tab} />
+        ) : n.role === "tool" ? (
+          <ToolBody m={m} n={n} st={st} tab={tab} />
+        ) : (
+          <WorkBody m={m} n={n} st={st} tab={tab} />
+        )}
+      </div>
+      <div className="tv-dr-foot">
+        <button type="button" disabled={!prev} onClick={() => prev && st.pick(prev.id)} title="Previous span (k)">
+          {prev ? `↑ ${first(fullName(prev), 28)}` : at === 0 ? "First span" : ""}
+        </button>
+        <button type="button" disabled={!next} onClick={() => next && st.pick(next.id)} title="Next span (j)">
+          {next ? `${first(fullName(next), 28)} ↓` : "Last span"}
+        </button>
+      </div>
+    </aside>
+  );
+}
+
+/** The waterfall with the drawer the picked span opens in: beside it where there is room, below it where there is
+ * not. j and k step to the next and the previous span, Esc closes the drawer. */
+export function Spans({ m, st, other, note }: { m: TraceModel; st: SpanState; other?: string; note?: string }) {
+  // Groups open only once asked; a span's children show until it is folded shut.
+  const [opened, setOpened] = useState<Set<string>>(new Set());
+  const [shut, setShut] = useState<Set<string>>(new Set());
+  const flip = (set: Set<string>, id: string) => {
+    const n = new Set(set);
+    if (n.has(id)) n.delete(id);
+    else n.add(id);
+    return n;
+  };
+  const toggle = (n: Node) => (n.group ? setOpened((o) => flip(o, n.id)) : setShut((o) => flip(o, n.id)));
+  // The picked span's row is there to see: the groups it is folded in open, and nothing above it stays shut.
+  const picked = st.id ? m.byId.get(st.id) : undefined;
+  useEffect(() => {
+    if (!picked) return;
+    const groups: string[] = [];
+    const folded: string[] = [];
+    for (let p = picked.parent; p; p = p.parent) (p.group ? groups : folded).push(p.id);
+    if (groups.some((g) => !opened.has(g))) setOpened((o) => new Set([...o, ...groups]));
+    if (folded.some((f) => shut.has(f))) setShut((o) => new Set([...o].filter((x) => !folded.includes(x))));
+  }, [picked]);
+  const rows = useMemo(() => rowsOf(m, st.shown, opened, shut), [m, st.shown, opened, shut]);
+  const order = useMemo(() => rows.filter((n) => !n.group), [rows]);
+  const keys = (e: React.KeyboardEvent) => {
+    const t = e.target as HTMLElement;
+    if (e.metaKey || e.ctrlKey || e.altKey || /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName)) return;
+    if (e.key === "Escape" && st.id) {
+      // The drawer's alone to close: the list beside the page closes the page on the same key.
+      e.preventDefault();
+      e.stopPropagation();
+      st.pick(null);
+      return;
+    }
+    if (e.key !== "j" && e.key !== "k") return;
+    const at = order.findIndex((n) => n.id === st.id);
+    const to = at < 0 ? order[0] : order[at + (e.key === "j" ? 1 : -1)];
+    if (!to) return;
+    e.preventDefault();
+    // The keys stay with the waterfall: the row they came from leaves the page once it scrolls out of view.
+    (e.currentTarget as HTMLElement).focus({ preventScroll: true });
+    st.pick(to.id);
+  };
+  return (
+    <div className={`tv-spans${picked ? " tv-spans-open" : ""}`} tabIndex={-1} onKeyDown={keys}>
+      <Waterfall m={m} st={st} rows={rows} opened={opened} shut={shut} toggle={toggle} other={other} note={note} />
+      {picked && <SpanDrawer m={m} n={picked} st={st} order={order} />}
+    </div>
+  );
+}
