@@ -1582,7 +1582,11 @@ export function MemoryStudio({
                           type="search"
                           placeholder="Search facts: what memory knows, with the quote and episode behind each"
                           value={query}
-                          onChange={(e) => setQuery(e.target.value)}
+                          onChange={(e) => {
+                            setQuery(e.target.value);
+                            if (!e.target.value && searched)
+                              go({ kind: "search", query: "" });
+                          }}
                           aria-label="Search facts"
                         />
                         <span className="kbd">⌘K</span>
