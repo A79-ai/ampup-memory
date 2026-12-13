@@ -1,0 +1,226 @@
+/* Traces' Overview metrics, Prompts and Alerts tabs, and a trace's auto-scores (TraceMetrics.tsx, TracePrompts.tsx,
+   TraceAlerts.tsx, traceMonitorsUi.tsx). On `.studio`'s tokens and trace-views.css's `.tv` ones. */
+.tm-metrics {
+  display: block;
+  padding: 12px 0 4px;
+  border-bottom: 1px solid var(--rule-soft);
+}
+.tm-bar-top {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+  padding: 0 24px;
+}
+.tm-prompts .tm-bar-top {
+  padding: 12px 16px;
+}
+.tm-metrics p.tm-lede {
+  margin: 6px 24px 0;
+}
+.tm-alerts p.tm-lede {
+  margin: 0;
+}
+.tm-tiles {
+  padding-top: 12px;
+}
+.tm-charts {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
+  gap: 12px;
+  padding: 4px 24px 16px;
+}
+.tm-chart {
+  margin: 0;
+  padding: 10px 12px 8px;
+  border: 1px solid var(--rule-soft);
+  border-radius: 10px;
+  background: var(--sheet);
+}
+.tm-chart figcaption {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+  margin-bottom: 6px;
+}
+.tm-chart-label {
+  font-weight: 500;
+  color: var(--ink);
+}
+.tm-chart-max {
+  color: var(--ink-2);
+  font-variant-numeric: tabular-nums;
+}
+.tm-chart svg {
+  display: block;
+  width: 100%;
+  height: 72px;
+}
+.tm-base {
+  stroke: var(--rule);
+  stroke-width: 1;
+  vector-effect: non-scaling-stroke;
+}
+.tm-bar {
+  fill: var(--tv-model, var(--ink-2));
+}
+.tm-bar-bad {
+  fill: var(--tv-err, #b42318);
+}
+.tm-bar-last {
+  opacity: 0.55;
+}
+.tm-none {
+  fill: var(--rule);
+}
+.tm-chart-axis {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 4px;
+  font-size: 11px;
+}
+.tm-groups {
+  padding: 0 24px 12px;
+}
+.tm-group-table tbody tr {
+  cursor: pointer;
+}
+.tm-group-table tr.on td,
+.tl-table tr.on td {
+  background: var(--band);
+}
+.tm-picked {
+  margin: 0 24px 4px;
+}
+
+/* Prompts. */
+.tm-prompt-list {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  padding: 0 16px 16px;
+}
+.tm-prompt-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 10px;
+  margin-bottom: 8px;
+}
+.tm-versions th[scope="row"] {
+  text-align: left;
+  font-weight: 500;
+  white-space: nowrap;
+}
+.tm-ver {
+  text-align: right;
+  vertical-align: bottom;
+}
+.tm-ver-new {
+  box-shadow: inset 0 -2px 0 var(--ink);
+}
+.tm-ver.on {
+  background: var(--band);
+}
+.tm-worse {
+  color: var(--tv-err);
+  background: var(--tv-err-bg);
+}
+.tm-better {
+  color: var(--tv-ok);
+}
+.tm-delta {
+  font-size: 10px;
+}
+.tm-change {
+  margin: 6px 0 0;
+  color: var(--ink-2);
+}
+.tm-version-traces {
+  border-top: 1px solid var(--rule-soft);
+}
+
+/* Auto-scores on a trace's header and a waterfall row: apart from people's feedback (⚑). */
+.tm-scores {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-top: 6px;
+}
+.tm-score {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  padding: 1px 8px;
+  border: 1px dashed var(--watch, var(--rule));
+  border-radius: 999px;
+  color: var(--ink);
+}
+.tm-src {
+  font-size: 10px;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--ink-2);
+}
+.tm-mark {
+  color: var(--watch, var(--ink-2));
+  font-weight: 600;
+}
+.trs-auto {
+  margin-left: 6px;
+  font-size: 11px;
+  padding: 0 6px;
+  border: 1px dashed var(--watch, var(--rule));
+  border-radius: 999px;
+  color: var(--ink-2);
+}
+
+/* Alerts. */
+.tm-section {
+  border-top: 1px solid var(--rule-soft);
+}
+.tm-section .tl-title {
+  margin-bottom: 6px;
+}
+.tm-rules td {
+  vertical-align: top;
+}
+.tm-acts {
+  white-space: nowrap;
+  text-align: right;
+}
+.tm-acts .tv-lk + .tv-lk {
+  margin-left: 10px;
+}
+.tm-new {
+  margin-top: 10px;
+}
+.tm-form {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 8px 12px;
+  margin-top: 8px;
+}
+.tm-form label {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  font-size: 12px;
+  color: var(--ink-2);
+}
+.tm-form input[readonly] {
+  background: var(--band);
+}
+.tm-url {
+  min-width: 320px;
+}
+.tm-ran {
+  margin: 8px 0;
+  padding-left: 18px;
+  font-size: 13px;
+}

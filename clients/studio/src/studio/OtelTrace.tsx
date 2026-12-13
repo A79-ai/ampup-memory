@@ -16,6 +16,7 @@ import { PanelBar, type Embedded } from "./Trace";
 import type { FeedbackTarget } from "./traceFeedback";
 import { useFeedback } from "./traceFeedbackUi";
 import { ListsSel } from "./traceListsUi";
+import { ScoresOf } from "./traceMonitorsUi";
 import { isRunning, LIVE_EVERY_MS } from "./traceLive";
 import { traceModel } from "./traceModel";
 import { VIEWS, viewOf } from "./traceViews";
@@ -104,7 +105,9 @@ export function OtelTrace({
   return (
     <article className="studio tr tv" data-trace-kind={m.kind} data-trace-view={asGeneric ? "generic" : viewOf(m.kind).kind}>
       <ListsSel.Provider value={sel}>
+        <ScoresOf.Provider value={a.scores}>
         <View sel={sel} id={id} m={m} a={a} fb={fb} links={links} onOpen={onOpen} asGeneric={asGeneric} setGeneric={setGeneric} onTraces={onTraces} embedded={embedded} running={running} />
+        </ScoresOf.Provider>
       </ListsSel.Provider>
     </article>
   );

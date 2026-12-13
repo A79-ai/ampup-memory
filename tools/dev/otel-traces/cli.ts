@@ -8,6 +8,7 @@ import { checkCompare, checkLive } from "./compare";
 import { checkFeedback, type Post } from "./feedback";
 import { checkKinds } from "./kinds";
 import { checkLists } from "./lists";
+import { checkMonitors } from "./monitors";
 import { checkSessions } from "./sessions";
 import { checkTools } from "./tools";
 import { checkViews } from "./views";
@@ -72,6 +73,7 @@ const feedbackOk = await checkFeedback(browse, post, console.log, opts);
 const toolsOk = await checkTools(browse, console.log, opts);
 const compareOk = await checkCompare(browse, console.log, opts);
 const listsOk = await checkLists(browse, post, console.log, opts);
+const monitorsOk = await checkMonitors(browse, post, console.log, opts);
 // Last of the fixtures' checks: it ends the running trace.
 const liveOk = await checkLive(browse, post, console.log, { ...opts, liveAt });
 const ok = await check(
@@ -84,4 +86,4 @@ const ok = await check(
     settledMs,
   },
 );
-process.exit(ok && kindsOk && viewsOk && sessionsOk && feedbackOk && toolsOk && compareOk && listsOk && liveOk ? 0 : 1);
+process.exit(ok && kindsOk && viewsOk && sessionsOk && feedbackOk && toolsOk && compareOk && listsOk && monitorsOk && liveOk ? 0 : 1);
