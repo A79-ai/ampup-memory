@@ -57,6 +57,8 @@ export interface OtelRow {
 /** `/browse {op: "otel_trace", trace_id}`. */
 export interface OtelTraceAnswer {
   trace_id: string;
+  /** The trace's kind, as its list says it; null where no span is the reader's, absent from older servers. */
+  kind?: string | null;
   spans: OtelRow[];
   /** Past the most spans or bytes one answer holds: the rest were left out. */
   truncated: boolean;
@@ -68,6 +70,13 @@ export interface OtelListed {
   service: string;
   /** Its root span's name. */
   root: string;
+  /** What kind of work it is (`agent`, `judge`, `extraction`, `request`, `generic`, or one its sender named): which
+   * view opens it. Absent from older servers. */
+  kind?: string;
+  /** What its root says of it (`ampup.trace.*`, by the rest of the name): a judge's `kept`, a request's `route`. */
+  attrs?: Record<string, unknown>;
+  /** Whether its root failed: one with errors whose root ended well recovered. */
+  failed?: boolean;
   started_at: string;
   duration_ms: number;
   spans: number;

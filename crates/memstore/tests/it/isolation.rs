@@ -7143,7 +7143,9 @@ fn otlp_export(tag: &str) -> Value {
         "scopeSpans": [{"spans": [
             {"traceId": "5b8efff798038103d269b633813fc60c", "spanId": "eee19b7ec3c1b174", "name": "chat mock",
              "startTimeUnixNano": now.to_string(), "endTimeUnixNano": (now + 1_000_000).to_string(),
+             // What a root says of its trace for a list (`ampup.trace.*`) is listed with it, to its readers alone.
              "attributes": [s("gen_ai.operation.name", "chat"), s("gen_ai.request.model", "mock"),
+                            s("ampup.trace.kind", "request"), s("ampup.trace.route", &format!("POST /{tag}")),
                             s("gen_ai.input.messages", &messages("user", &format!("{tag} refund my order"))),
                             s("gen_ai.output.messages", &messages("assistant", &format!("{tag} refunded")))]},
             {"traceId": "5b8efff798038103d269b633813fc60c", "spanId": "eee19b7ec3c1b175", "name": "execute_tool lookup",
@@ -7154,7 +7156,8 @@ fn otlp_export(tag: &str) -> Value {
             {"traceId": "6c9fa0c0f1e2d3b4a5968778695a4b3c", "spanId": "eee19b7ec3c1b176",
              "name": format!("{tag} GET /orders"), "kind": 2,
              "startTimeUnixNano": now.to_string(), "endTimeUnixNano": (now + 2_000_000).to_string(),
-             "attributes": [s("http.route", &format!("/orders/{tag}"))]}
+             "attributes": [s("http.route", &format!("/orders/{tag}")),
+                            s("ampup.trace.source", &format!("{tag} orders"))]}
         ]}]
     }]})
 }

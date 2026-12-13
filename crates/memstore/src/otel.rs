@@ -34,6 +34,12 @@
 //!   system's instructions, what the user said, what the model answered, each tool call with its arguments and
 //!   result), each said once however many model calls repeated it, with a line on the models, calls, tokens, cost,
 //!   time and errors. Every span of its traces, AI or not, is read through it.
+//! - **Each trace's kind.** A trace is of a kind, which says which view a reader's page opens it in: its root span's
+//!   `ampup.trace.kind` where the sender says one (`agent`, `judge`, `extraction`, `request`, `generic`, or a kind
+//!   of the sender's own: [`memstore_core::genai_trace`] says them for memstore's own work), else `agent` where a
+//!   span of it is an OpenInference agent's run, else `generic`. Never from a span's name: two kinds of work may
+//!   share one. Kept beside each span with the root's other `ampup.trace.*` attributes ([`Span::listed_attrs`]),
+//!   so a list of traces says the kind, and what the trace says of itself in a line, without reading span bodies.
 //! - **Spans of no conversation** (an application's HTTP handlers and database calls, a gateway's spans with no
 //!   words) are listed, by service, in one more `agent_trace` episode per export: each trace a tree of its spans'
 //!   names, kinds, times and errors, so a reader finds a trace by what ran in it. They are read through it.
@@ -532,6 +538,51 @@ const COST: [&str; 3] = [
     "llm.cost.total",
 ];
 
+/// The most `ampup.*` attributes of a span a list of traces keeps, and the longest text of one, in characters.
+const MAX_LISTED_ATTRS: usize = 24;
+const MAX_LISTED_TEXT: usize = 200;
+
+/// The kind of the trace whose spans a reader may read are `spans` and whose root among them is `root`
+/// ([`memstore_core::genai_trace::TRACE_KIND`]): the one its root names, else an agent's where a span is an agent's
+/// run, else generic. With it, the root's other `ampup.trace.*` attributes, by the rest of their names: what the
+/// trace says of itself. A row stored before spans kept these says nothing, and its trace reads as generic.
+fn trace_kind(
+    root: &crate::otel_spans::SpanRow,
+    spans: &[crate::otel_spans::SpanRow],
+) -> (String, Map<String, Value>) {
+    use memstore_core::genai_trace::{KIND_AGENT, KIND_GENERIC, TRACE_ATTR, TRACE_KIND};
+    let read = |s: &crate::otel_spans::SpanRow| -> Map<String, Value> {
+        match s.listed_attrs.is_empty() {
+            true => Map::new(),
+            false => serde_json::from_str(&s.listed_attrs).unwrap_or_default(),
+        }
+    };
+    let mut said = read(root);
+    // A kind is a short lowercase word: anything else is not one.
+    let named = said
+        .get(TRACE_KIND)
+        .and_then(Value::as_str)
+        .filter(|k| {
+            (1..=40).contains(&k.len())
+                && k.bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"_-".contains(&b))
+        })
+        .map(str::to_string);
+    let kind = named.unwrap_or_else(|| {
+        let agent = said.contains_key("agent")
+            || spans
+                .iter()
+                .any(|s| s.listed_attrs.contains("\"agent\"") && read(s).contains_key("agent"));
+        if agent { KIND_AGENT } else { KIND_GENERIC }.to_string()
+    });
+    said.retain(|k, _| k.starts_with(TRACE_ATTR) && k != TRACE_KIND);
+    let attrs = said
+        .into_iter()
+        .map(|(k, v)| (k[TRACE_ATTR.len()..].to_string(), v))
+        .collect();
+    (kind, attrs)
+}
+
 /// One span, in any of the wire forms.
 #[derive(Clone, Debug, Default)]
 struct Span {
@@ -576,6 +627,31 @@ impl Span {
             span: self.whole.span.clone(),
             resource: self.whole.resource.to_string(),
             scope: self.whole.scope.to_string(),
+            listed_attrs: self.listed_attrs(),
+        }
+    }
+
+    /// What a list of traces says of this span's trace without reading its body, as a JSON object; empty for a
+    /// span that says nothing: its `ampup.*` attributes that are scalars (the kind its trace is, the figures a
+    /// root says of its trace, a judge call's outcome), and `agent` where it is an OpenInference agent's run.
+    fn listed_attrs(&self) -> String {
+        let mut out = Map::new();
+        for (k, v) in &self.attrs {
+            if !k.starts_with("ampup.") || k.len() > MAX_NAME || out.len() == MAX_LISTED_ATTRS {
+                continue;
+            }
+            match v {
+                Value::String(t) => out.insert(k.clone(), json!(first(t, MAX_LISTED_TEXT))),
+                Value::Number(_) | Value::Bool(_) => out.insert(k.clone(), v.clone()),
+                _ => None,
+            };
+        }
+        if self.kind() == "AGENT" {
+            out.insert("agent".into(), json!(true));
+        }
+        match out.is_empty() {
+            true => String::new(),
+            false => Value::Object(out).to_string(),
         }
     }
 
@@ -1401,8 +1477,8 @@ static TRACES: std::sync::LazyLock<crate::kept_answers::Kept<Value>> =
     });
 
 /// `/browse {op: "otel_traces", days?, service?}`: the traces `who` may read that started in the last `days` (1 to
-/// 30, 1 by default), newest first, each with its service, root span, start, duration, span count, errors and its
-/// model calls' tokens and reported cost. A
+/// 30, 1 by default), newest first, each with its service, root span, kind ([`trace_kind`]) and what its root says
+/// of it (`attrs`), start, duration, span count, errors and its model calls' tokens and reported cost. A
 /// span is read where its episode is ([`memstore_core::otel_spans`]); a trace no span of which they may read is
 /// left out as if never sent.
 ///
@@ -1479,14 +1555,16 @@ async fn list_traces(
     crate::phases::mark("otel span heads read");
     // Each model call's tokens and reported cost, as stored for it at ingest ([`Span::call`], counted as the trace's
     // page counts them), by `trace:span`: the heads carry no attributes.
-    let usage: HashMap<String, (i64, i64, f64)> = store
+    // A tool run's row says only that it is one (`None`).
+    let usage: HashMap<String, Option<(i64, i64, f64)>> = store
         .otel_calls(scope)
         .await?
         .into_iter()
-        .filter(|c| {
-            c.kind == "model" && c.started_at >= since && vis.can_see_episode(&c.episode, who)
+        .filter(|c| c.started_at >= since && vis.can_see_episode(&c.episode, who))
+        .map(|c| {
+            let model = (c.kind == "model").then_some((c.input_tokens, c.output_tokens, c.cost));
+            (c.call_id, model)
         })
-        .map(|c| (c.call_id, (c.input_tokens, c.output_tokens, c.cost)))
         .collect();
     let mut by_trace: BTreeMap<String, Vec<crate::otel_spans::SpanRow>> = BTreeMap::new();
     for s in heads {
@@ -1512,23 +1590,41 @@ async fn list_traces(
             let named = |is: fn(&str) -> bool| {
                 spans.iter().filter(|s| is(&s.name)).map(|s| s.span_id.as_str()).collect::<HashSet<_>>().len()
             };
-            let (calls, tools) = (named(is_call_name), named(|n| n.starts_with("execute_tool")));
+            let (mut calls, mut tools) = (named(is_call_name), named(|n| n.starts_with("execute_tool")));
             let (mut input, mut output, mut cost) = (0, 0, 0.0);
-            for (i, o, c) in unique.iter().filter_map(|id| usage.get(&format!("{trace}:{id}"))) {
-                (input, output, cost) = (input + i, output + o, cost + c);
+            let (mut call_rows, mut tool_rows) = (0, 0);
+            for row in unique.iter().filter_map(|id| usage.get(&format!("{trace}:{id}"))) {
+                match row {
+                    Some((i, o, c)) => {
+                        (input, output, cost) = (input + i, output + o, cost + c);
+                        call_rows += 1;
+                    }
+                    None => tool_rows += 1,
+                }
             }
             // Counted by the names OpenTelemetry's GenAI conventions give the spans (the heads carry no attributes).
-            // A trace none of whose spans is named so (an OpenInference agent's) says no count rather than a wrong
-            // 0: its calls are known only from attributes, which the trace's own page reads.
+            // A trace none of whose spans is named so (an OpenInference agent's) is counted by the rows kept of its
+            // model calls and tool runs at ingest, read from their attributes as the trace's own page reads them;
+            // one with neither says no count rather than a wrong 0.
+            if calls + tools == 0 {
+                (calls, tools) = (call_rows, tool_rows);
+            }
             let known = calls + tools > 0;
+            // From the spans this reader may read alone, as everything here is.
+            let (kind, attrs) = trace_kind(root, &spans);
             json!({
                 "trace_id": trace,
                 "service": root.service,
                 "root": root.name.chars().take(MAX_ROOT_NAME).collect::<String>(),
+                "kind": kind,
+                // What its root says of it (`ampup.trace.*`, by the rest of the name): none for most traces.
+                "attrs": attrs,
                 "started_at": when(start.max(0) as u64 * 1000, "%Y-%m-%dT%H:%M:%S%.3fZ"),
                 "duration_ms": end.saturating_sub(start.saturating_mul(1000)).max(0) as f64 / 1e6,
                 "spans": unique.len(),
                 "errors": spans.iter().filter(|s| s.status_code == 2).map(|s| s.span_id.as_str()).collect::<HashSet<_>>().len(),
+                // Whether the trace itself failed (its root did): one whose root ended well recovered from its errors.
+                "failed": root.status_code == 2,
                 "calls": known.then_some(calls),
                 "tools": known.then_some(tools),
                 // None where no call said its usage (a trace with no words to keep has no call rows).
@@ -1545,7 +1641,8 @@ async fn list_traces(
 }
 
 /// `/browse {op: "otel_trace", trace_id}`: every span of one trace that `who` may read, whole, as it was sent (OTLP
-/// JSON: `span`, with its `resource` and `scope`), in start order, each with the episode it is read through. A span
+/// JSON: `span`, with its `resource` and `scope`), in start order, each with the episode it is read through, and
+/// the trace's kind as its list says it ([`trace_kind`]; none where no span is theirs to read). A span
 /// two senders sent (the same ids under other readers) is listed once per copy the reader may read.
 pub async fn trace(
     store: &crate::Store,
@@ -1561,10 +1658,20 @@ pub async fn trace(
     let vis = store.visibility(scope, crate::MAIN).await?;
     let mut spans: Vec<Value> = Vec::new();
     let (mut truncated, mut bytes) = (false, 0usize);
-    for s in store.otel_trace_spans(scope, &id).await? {
-        if !vis.can_see_episode(&s.episode, who) {
-            continue;
-        }
+    // The spans this reader may read: the trace's kind is theirs to say, as its list says it.
+    let mine: Vec<crate::otel_spans::SpanRow> = store
+        .otel_trace_spans(scope, &id)
+        .await?
+        .into_iter()
+        .filter(|s| vis.can_see_episode(&s.episode, who))
+        .collect();
+    let ids: HashSet<&str> = mine.iter().map(|s| s.span_id.as_str()).collect();
+    let kind = mine
+        .iter()
+        .find(|s| !ids.contains(s.parent_span_id.as_str()))
+        .or(mine.first())
+        .map(|root| trace_kind(root, &mine).0);
+    for s in &mine {
         bytes += s.span.len() + s.resource.len() + s.scope.len();
         if spans.len() == MAX_TRACE_SPANS || bytes > MAX_TRACE_BYTES {
             truncated = true;
@@ -1578,5 +1685,5 @@ pub async fn trace(
             "scope": parse(&s.scope),
         }));
     }
-    Ok(json!({"trace_id": id, "spans": spans, "truncated": truncated}))
+    Ok(json!({"trace_id": id, "kind": kind, "spans": spans, "truncated": truncated}))
 }

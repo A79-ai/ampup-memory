@@ -23,6 +23,12 @@
 //! episode, a session), every span of it carries the id under the names platforms group sessions by:
 //! `gen_ai.conversation.id`, `session.id` and `langsmith.metadata.session_id`.
 //!
+//! A trace's root span says what kind of trace it is, [`TRACE_KIND`] (`ampup.trace.kind`), so a reader's page can
+//! open it in the view made for that kind: the code that runs the work says the kind ([`within_kind`], [`kind`]),
+//! never the task's name (an episode's extraction and the fact check of a round's records are both the extraction
+//! loop's). A root no code named a kind for says `generic`. The work adds what a list of traces says of it in one
+//! line ([`note`]: `ampup.trace.*`, such as how many facts a fact check kept).
+//!
 //! Never in a request's way: a finished span is handed to a bounded queue without waiting (dropped, and counted,
 //! when the queue is full), and a thread of its own batches the queue and posts it. The export's own HTTP calls are
 //! not model calls and make no span. A call that makes no request (a reply the model-call cache gave) makes none
@@ -59,11 +65,35 @@ const ROUND_QUIET: Duration = Duration::from_secs(60);
 /// The longest a round of background work goes on being one trace.
 const ROUND_LONGEST: Duration = Duration::from_secs(600);
 
+/// The attribute a trace's root span names its kind under: which view a reader opens the trace in.
+pub const TRACE_KIND: &str = "ampup.trace.kind";
+/// A root span's attributes under this prefix are what a list of traces may say of the trace without reading its
+/// spans (`ampup.trace.kept`, `ampup.trace.facts`...): scalars, set with [`note`].
+pub const TRACE_ATTR: &str = "ampup.trace.";
+/// The kind of a trace of an agent's turn: its model calls and tool runs. An outside agent's (OpenInference).
+pub const KIND_AGENT: &str = "agent";
+/// The kind of a trace of independent judge calls, an item each (the fact check of what a round wrote down).
+pub const KIND_JUDGE: &str = "judge";
+/// The kind of a trace of one record read into what is written down from it.
+pub const KIND_EXTRACTION: &str = "extraction";
+/// The kind of a trace of one request served.
+pub const KIND_REQUEST: &str = "request";
+/// The kind of a trace no view was made for: its spans as they came.
+pub const KIND_GENERIC: &str = "generic";
+/// On a judge call's span: what became of the item it judged, `kept` or `dropped`.
+pub const JUDGE_OUTCOME: &str = "ampup.judge.outcome";
+/// On a judge call's span whose item was dropped: why, in a word (`transient`, `private`...).
+pub const JUDGE_REASON: &str = "ampup.judge.reason";
+
 /// A unit of work model calls are made for: one trace, whose root span is the unit (named for its task) and whose
 /// children are its calls, as tracing platforms (Langfuse, LangSmith) model an agent's run. A unit made inside
 /// another named one ([`within`]) is a child span of it, in its trace.
 struct Unit {
     task: &'static str,
+    /// What kind of trace it is, where the code that runs it says ([`within_kind`], [`kind`]).
+    kind: Mutex<Option<&'static str>>,
+    /// What the work says of itself for its span ([`note`]).
+    notes: Mutex<Map<String, Value>>,
     conversation: Option<String>,
     /// The org its first call was made for (a request knows its org only once it has read who asks).
     org: Mutex<Option<String>>,
@@ -91,6 +121,8 @@ impl Unit {
         let now = now_nanos();
         Arc::new(Unit {
             task,
+            kind: Mutex::new(None),
+            notes: Mutex::new(Map::new()),
             conversation: conversation.or_else(|| parent.as_ref()?.conversation.clone()),
             org: Mutex::new(crate::log_org::current()),
             trace: parent.as_ref().map_or_else(random, |p| p.trace),
@@ -134,6 +166,14 @@ impl Unit {
         attrs.insert("memstore.failed_calls".into(), json!(failed));
         // LangSmith's run kind for a step that is no model call itself.
         attrs.insert("langsmith.span.kind".into(), json!("chain"));
+        for (k, v) in self.notes.lock().unwrap().iter() {
+            attrs.insert(k.clone(), v.clone());
+        }
+        // A trace's root says its kind: `generic` where no code named one.
+        if self.parent.is_none() {
+            let kind = self.kind.lock().unwrap().unwrap_or(KIND_GENERIC);
+            attrs.insert(TRACE_KIND.into(), json!(kind));
+        }
         conversation_attrs(&mut attrs, self.conversation.as_deref());
         let mut span = json!({
             "traceId": hex(&self.trace),
@@ -186,6 +226,53 @@ pub async fn within<F: std::future::Future>(
     conversation: Option<&str>,
     fut: F,
 ) -> F::Output {
+    unit(task, None, conversation, fut).await
+}
+
+/// [`within`], for work that is a trace of `kind` ([`TRACE_KIND`]: [`KIND_JUDGE`], [`KIND_REQUEST`]...) when it is
+/// one: outside any other named unit it is a trace of its own, never a step of a background loop's round, so its
+/// root is this unit and says the kind. Inside another named unit it is a child span of it, as [`within`]'s is, and
+/// that unit's trace keeps its own kind.
+pub async fn within_kind<F: std::future::Future>(
+    task: &'static str,
+    kind: &'static str,
+    conversation: Option<&str>,
+    fut: F,
+) -> F::Output {
+    unit(task, Some(kind), conversation, fut).await
+}
+
+/// Says the unit of work this runs in ([`within`]) is a trace of `kind`, where the code that names the unit can't
+/// (a caller's unit, named for its role): what its root span says if the unit is its trace's root.
+pub fn kind(kind: &'static str) {
+    if let Ok(u) = WORK.try_with(Arc::clone)
+        && u.named
+    {
+        *u.kind.lock().unwrap() = Some(kind);
+    }
+}
+
+/// Says `key` is `value` on the span of the unit of work this runs in ([`within`]): what the work came to, for a
+/// reader of its trace (`ampup.trace.kept`, under [`TRACE_ATTR`], where a list of traces is to say it). Nothing
+/// outside a named unit, or where tracing is off.
+pub fn note(key: &str, value: impl Into<Value>) {
+    if let Ok(u) = WORK.try_with(Arc::clone)
+        && u.named
+        && !u.closed.load(Ordering::Relaxed)
+    {
+        u.notes
+            .lock()
+            .unwrap()
+            .insert(key.to_string(), value.into());
+    }
+}
+
+async fn unit<F: std::future::Future>(
+    task: &'static str,
+    kind: Option<&'static str>,
+    conversation: Option<&str>,
+    fut: F,
+) -> F::Output {
     if !enabled() {
         return fut.await;
     }
@@ -194,9 +281,10 @@ pub async fn within<F: std::future::Future>(
         .ok()
         .filter(|p| p.named && !p.closed.load(Ordering::Relaxed));
     let conversation = conversation.filter(|c| !c.is_empty());
-    // A step of a background loop that names no conversation is part of the loop's round, a child of it.
+    // A step of a background loop that names no conversation is part of the loop's round, a child of it: unless
+    // it is a trace of a kind of its own.
     let parent = match parent {
-        None if conversation.is_none() => round(),
+        None if conversation.is_none() && kind.is_none() => round(),
         p => p,
     };
     // The same work named again inside itself (a step that names its task as its caller did) is that work.
@@ -206,6 +294,7 @@ pub async fn within<F: std::future::Future>(
         return fut.await;
     }
     let unit = Unit::new(task, conversation.map(str::to_string), parent, true);
+    *unit.kind.lock().unwrap() = kind;
     let out = WORK.scope(unit.clone(), fut).await;
     unit.close(Some(now_nanos()));
     out

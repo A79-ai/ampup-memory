@@ -88,6 +88,9 @@ pub struct Decider {
     spent: Arc<Mutex<(usize, f64)>>,
 }
 
+/// What a caller makes of a request's answers, as attributes for its span ([`Decider::decide_noting`]).
+pub type Noting<'a> = dyn Fn(&HashMap<String, Answer>) -> Vec<(&'static str, Value)> + Sync + 'a;
+
 impl Decider {
     /// The decisions model the environment configures, if any.
     pub fn from_env() -> Result<Option<Self>> {
@@ -276,6 +279,17 @@ impl Decider {
         state: &Value,
         questions: Vec<(String, Question)>,
     ) -> Result<HashMap<String, Answer>> {
+        self.decide_noting(state, questions, &|_| vec![]).await
+    }
+
+    /// [`Decider::decide`], each request's span ([`memstore_core::genai_trace`]) saying also what `note` makes of
+    /// the answers so far: what the caller does with them (a judged item kept or dropped), as attributes.
+    pub async fn decide_noting(
+        &self,
+        state: &Value,
+        questions: Vec<(String, Question)>,
+        note: &Noting<'_>,
+    ) -> Result<HashMap<String, Answer>> {
         let mut out = HashMap::new();
         let mut questions = questions.into_iter().peekable();
         while questions.peek().is_some() {
@@ -319,7 +333,6 @@ impl Decider {
                 span.answer(&answered(&v["answers"]), Some("stop"));
                 span.ok();
             }
-            drop(span);
             crate::limits::count(
                 &self.model,
                 v["usage"]["prompt_tokens"].as_u64().unwrap_or_default()
@@ -389,6 +402,12 @@ impl Decider {
                     out.insert(name, answer);
                 }
             }
+            if span.on() {
+                for (k, v) in note(&out) {
+                    span.set(k, v);
+                }
+            }
+            drop(span);
             let mut spent = self.spent.lock().unwrap();
             spent.0 += 1;
             spent.1 += v["usage"]["cost"].as_f64().unwrap_or_default();
