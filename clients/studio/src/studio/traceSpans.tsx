@@ -1038,9 +1038,9 @@ function PersonBody({ m, st }: { m: TraceModel; st: SpanState }) {
 
 const ICON: Record<string, string> = { model: "M", tool: "T", agent: "A", person: "P", other: "S" };
 
-/** A span's less used actions behind ⋯: a small menu that closes on a pick, a click outside or Esc. `null` draws a
+/** Less used actions behind ⋯ (a span drawer's, a trace header's): a small menu that closes on a pick, a click outside or Esc. `null` draws a
  * rule between items. */
-function SpanMenu({ items }: { items: ([string, () => void] | null)[] }) {
+export function ActionMenu({ items }: { items: ([string, () => void] | null)[] }) {
   const [open, setOpen] = useState(false);
   const box = useRef<HTMLSpanElement>(null);
   const shut = () => {
@@ -1190,7 +1190,7 @@ export function SpanDrawer({ m, n, st, order, fb }: { m: TraceModel; n: Node; st
               </button>
             )}
             {s && (
-              <SpanMenu
+              <ActionMenu
                 items={[
                   ["Copy link to span", () => copy("Link", location.href)],
                   ["Copy span as JSON", () => copy("JSON", JSON.stringify(s.row.span, null, 2))],

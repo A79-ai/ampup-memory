@@ -1554,7 +1554,8 @@ button.tv-c {
 }
 
 /* A span drawer's header: its facts as one quiet line, its actions as small icons at the top right. */
-.tv-crumb > .tv-tools {
+.tv-crumb > .tv-tools,
+.tr-head-pills > .tv-tools {
   flex: none;
   display: inline-flex;
   align-items: center;
