@@ -90,6 +90,8 @@ Requests carry `X-Title: ampup-memory`, so their spend shows apart on a shared k
 | `AMPUP_MEMORY_EXTRACT_SCOPES` (4) | Scopes extracted at once. |
 | `AMPUP_MEMORY_EXTRACT_PARALLEL` (8) | Requests in flight. |
 | `AMPUP_MEMORY_EXTRACT_THINKING=off` | Claude models answer without thinking first, on every call through the Anthropic API, OpenRouter or Bedrock; those that always think (Opus 5.5 and later, Fable, Mythos) are asked for low effort, and Sonnet 5.5 for `between_tools` (low effort on OpenRouter). |
+| `AMPUP_MEMORY_CALL_SETTLE_MINUTES` (30) | How long a recorded call (Granola, Gong, Fireflies, Fathom, a meeting recorder's; not a calendar's event) must stand unchanged before the server reads it, so the versions its recorder sends while notes are edited replace each other unread. `0`: read at once. `memstore extract` reads every call at once. Recorded calls are also read once per meeting (an attendee's Granola note isn't read while a note of the same meeting and title, readable by everyone who may read it, has been), without thinking whatever `AMPUP_MEMORY_EXTRACT_THINKING` says, and without the turns that are only noises or audio checks. |
+| `AMPUP_MEMORY_CALL_BATCH=off` | Recorded calls are read with everything else. Otherwise, where the model is on Anthropic's or OpenRouter's own API, the server reads them in a round of their own through the API's batches, at half the price, answered within a day (usually minutes). |
 | `AMPUP_MEMORY_EXTRACT_PRICE` | `<$/M in>,<$/M out>`, for `backfill --max-usd` and estimates. |
 | `AMPUP_MEMORY_BATCH_GATHER_SECS` (5), `AMPUP_MEMORY_BATCH_MAX_REQUESTS` (5000), `AMPUP_MEMORY_BATCH_MAX_MB` (100) | Batch API gathering. |
 

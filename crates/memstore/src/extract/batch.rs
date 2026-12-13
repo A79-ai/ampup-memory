@@ -1,5 +1,7 @@
-//! OpenRouter's Batch API (`AMPUP_MEMORY_EXTRACT=openrouter-batch`, for experiments): the same requests at half the
-//! price, answered within 24 hours (usually minutes) instead of seconds.
+//! Batch APIs: the same requests at half the price, answered within 24 hours (usually minutes) instead of seconds.
+//! OpenRouter's ([`Kind::OpenRouter`]: every request with `AMPUP_MEMORY_EXTRACT=openrouter-batch`, for experiments;
+//! recorded calls' reads otherwise, [`super::Extractor::for_calls`]) and Anthropic's Message Batches
+//! ([`Kind::Anthropic`]: recorded calls' reads).
 //!
 //! A caller asks as it would synchronously ([`super::Extractor::complete_with`]) and waits for its own reply.
 //! Everything asked of one model within a short window (`AMPUP_MEMORY_BATCH_GATHER_SECS`, default 5) goes to
@@ -9,8 +11,9 @@
 //! ([`super::Extractor::parallel`]), so a run's requests share batches.
 //!
 //! The batch is polled until it ends, its results go back to their callers, and it is deleted however it ended
-//! (failed, expired, cancelled or not done within a day too), so the text doesn't stay at OpenRouter for the 30 days
-//! it otherwise keeps a batch; a delete OpenRouter refuses is said in the log. As with a synchronous call, a request
+//! (failed, expired, cancelled or not done within a day too), so the text doesn't stay at the API for the 29 or 30
+//! days it otherwise keeps a batch; a delete the API refuses is said in the log (Anthropic deletes only a batch that
+//! ended: one not done within a day is left to expire). As with a synchronous call, a request
 //! the API refuses (a 4xx, a failed batch) costs its episode a try, and one it couldn't answer (a 5xx, an
 //! expired or cancelled batch, no answer within a day) costs none.
 
@@ -26,6 +29,16 @@ use super::{HTTP, Refused};
 
 /// The longest a batch is waited on: its window is a day.
 const DEADLINE: Duration = Duration::from_secs(25 * 3600);
+
+/// The version of Anthropic's API asked for, as the synchronous calls ask for it.
+const ANTHROPIC_VERSION: &str = "2023-06-01";
+
+/// Whose batch API: OpenRouter's, of chat-completions bodies, or Anthropic's Message Batches, of Messages API bodies.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Kind {
+    OpenRouter,
+    Anthropic,
+}
 
 struct Job {
     body: Value,
@@ -60,9 +73,16 @@ fn setting(name: &str, default: u64) -> u64 {
         .unwrap_or(default)
 }
 
-/// The reply to one chat-completions `body`, through a batch at `url` (`…/api/v1`).
-pub(crate) async fn ask(url: &str, key: Option<&str>, model: &str, body: Value) -> Result<Value> {
-    let name = format!("{url}\n{model}\n{}", key.unwrap_or_default());
+/// The reply to one request `body` (as `kind`'s synchronous API takes it), through a batch at `url` (`…/api/v1`,
+/// `…/v1`).
+pub(crate) async fn ask(
+    kind: Kind,
+    url: &str,
+    key: Option<&str>,
+    model: &str,
+    body: Value,
+) -> Result<Value> {
+    let name = format!("{kind:?}\n{url}\n{model}\n{}", key.unwrap_or_default());
     let (tx, rx) = oneshot::channel();
     let mut job = Job { body, reply: tx };
     // A queue whose task has ended is replaced.
@@ -74,6 +94,7 @@ pub(crate) async fn ask(url: &str, key: Option<&str>, model: &str, body: Value) 
             .or_insert_with(|| {
                 let (qtx, qrx) = mpsc::unbounded_channel();
                 tokio::spawn(drain(
+                    kind,
                     url.to_string(),
                     key.map(String::from),
                     model.to_string(),
@@ -86,7 +107,9 @@ pub(crate) async fn ask(url: &str, key: Option<&str>, model: &str, body: Value) 
             Ok(()) => {
                 return rx
                     .await
-                    .map_err(|_| anyhow!("{url}/batches: the batch ended without an answer"))?
+                    .map_err(|_| {
+                        anyhow!("{}: the batch ended without an answer", batches(kind, url))
+                    })?
                     .map_err(Failure::into_error);
             }
             Err(mpsc::error::SendError(j)) => {
@@ -95,11 +118,20 @@ pub(crate) async fn ask(url: &str, key: Option<&str>, model: &str, body: Value) 
             }
         }
     }
-    Err(anyhow!("{url}/batches: no batch queue"))
+    Err(anyhow!("{}: no batch queue", batches(kind, url)))
+}
+
+/// Where `kind`'s batches are.
+fn batches(kind: Kind, url: &str) -> String {
+    match kind {
+        Kind::OpenRouter => format!("{url}/batches"),
+        Kind::Anthropic => format!("{url}/messages/batches"),
+    }
 }
 
 /// Gather what arrives within the window into batches, and send each.
 async fn drain(
+    kind: Kind,
     url: String,
     key: Option<String>,
     model: String,
@@ -121,6 +153,7 @@ async fn drain(
             let n = j.body.to_string().len();
             if !batch.is_empty() && (batch.len() >= max_requests || bytes + n > max_bytes) {
                 tokio::spawn(send(
+                    kind,
                     url.clone(),
                     key.clone(),
                     model.clone(),
@@ -131,18 +164,18 @@ async fn drain(
             bytes += n;
             batch.push(j);
         }
-        tokio::spawn(send(url.clone(), key.clone(), model.clone(), batch));
+        tokio::spawn(send(kind, url.clone(), key.clone(), model.clone(), batch));
     }
 }
 
 /// One batch: submit it, wait for it to end, hand each caller its reply, delete it. It is deleted however it ended
 /// (answered, failed, expired, cancelled or not done within a day), once it has an id: what it ends as decides only
 /// what its callers are told.
-async fn send(url: String, key: Option<String>, model: String, jobs: Vec<Job>) {
+async fn send(kind: Kind, url: String, key: Option<String>, model: String, jobs: Vec<Job>) {
     let (bodies, replies): (Vec<Value>, Vec<_>) =
         jobs.into_iter().map(|j| (j.body, j.reply)).unzip();
     let n = bodies.len();
-    let id = match submit(&url, key.as_deref(), &model, bodies).await {
+    let id = match submit(kind, &url, key.as_deref(), &model, bodies).await {
         Ok(id) => id,
         Err(f) => {
             eprintln!("batch of {n} requests to {model} failed: {f:?}");
@@ -152,12 +185,13 @@ async fn send(url: String, key: Option<String>, model: String, jobs: Vec<Job>) {
             return;
         }
     };
-    match wait(&url, key.as_deref(), &id).await {
+    match wait(kind, &url, key.as_deref(), &id).await {
         Ok(mut results) => {
             for (i, reply) in replies.into_iter().enumerate() {
                 let r = results.remove(&format!("r{i}")).unwrap_or_else(|| {
                     Err(Failure::Down(format!(
-                        "{url}/batches/{id}: no result for request {i}"
+                        "{}/{id}: no result for request {i}",
+                        batches(kind, &url)
                     )))
                 });
                 let _ = reply.send(r);
@@ -171,15 +205,19 @@ async fn send(url: String, key: Option<String>, model: String, jobs: Vec<Job>) {
             }
         }
     }
-    // Its callers answered, the batch's text needn't stay at OpenRouter.
-    delete(&url, key.as_deref(), &id).await;
+    // Its callers answered, the batch's text needn't stay at the API.
+    delete(kind, &url, key.as_deref(), &id).await;
 }
 
-/// Delete batch `id`, saying in the log when that didn't happen (OpenRouter then keeps it for its 30 days).
-async fn delete(url: &str, key: Option<&str>, id: &str) {
-    match authed(HTTP.delete(format!("{url}/batches/{id}")), key)
-        .send()
-        .await
+/// Delete batch `id`, saying in the log when that didn't happen (the API then keeps it for its 29 or 30 days).
+async fn delete(kind: Kind, url: &str, key: Option<&str>, id: &str) {
+    match authed(
+        kind,
+        HTTP.delete(format!("{}/{id}", batches(kind, url))),
+        key,
+    )
+    .send()
+    .await
     {
         Ok(res) if res.status().is_success() => {}
         Ok(res) => eprintln!(
@@ -196,13 +234,24 @@ async fn delete(url: &str, key: Option<&str>, id: &str) {
     }
 }
 
-fn authed(req: reqwest::RequestBuilder, key: Option<&str>) -> reqwest::RequestBuilder {
-    let req = req
-        .header("X-Title", "memstore")
-        .header("HTTP-Referer", "https://github.com/A79-ai/ampup-memory");
-    match key {
-        Some(k) => req.bearer_auth(k),
-        None => req,
+fn authed(kind: Kind, req: reqwest::RequestBuilder, key: Option<&str>) -> reqwest::RequestBuilder {
+    match kind {
+        Kind::OpenRouter => {
+            let req = req
+                .header("X-Title", "memstore")
+                .header("HTTP-Referer", "https://github.com/A79-ai/ampup-memory");
+            match key {
+                Some(k) => req.bearer_auth(k),
+                None => req,
+            }
+        }
+        Kind::Anthropic => {
+            let req = req.header("anthropic-version", ANTHROPIC_VERSION);
+            match key {
+                Some(k) => req.header("x-api-key", k),
+                None => req,
+            }
+        }
     }
 }
 
@@ -220,29 +269,44 @@ type Results = HashMap<String, Result<Value, Failure>>;
 
 /// Submit `bodies` as one batch: its id.
 async fn submit(
+    kind: Kind,
     url: &str,
     key: Option<&str>,
     model: &str,
     bodies: Vec<Value>,
 ) -> Result<String, Failure> {
-    let requests: Vec<Value> = bodies
-        .into_iter()
-        .enumerate()
-        .map(|(i, body)| json!({"custom_id": format!("r{i}"), "body": body}))
-        .collect();
-    // `endpoint` and `model` must come before `requests`, which serde_json's sorted keys give.
-    let submit = json!({"endpoint": "/v1/chat/completions", "model": model, "requests": requests});
-    let res = authed(HTTP.post(format!("{url}/batches")), key)
+    let at = batches(kind, url);
+    let submit = match kind {
+        Kind::OpenRouter => {
+            let requests: Vec<Value> = bodies
+                .into_iter()
+                .enumerate()
+                .map(|(i, body)| json!({"custom_id": format!("r{i}"), "body": body}))
+                .collect();
+            // `endpoint` and `model` must come before `requests`, which serde_json's sorted keys give.
+            json!({"endpoint": "/v1/chat/completions", "model": model, "requests": requests})
+        }
+        // Each request's body is its `params`, the model in it.
+        Kind::Anthropic => {
+            let requests: Vec<Value> = bodies
+                .into_iter()
+                .enumerate()
+                .map(|(i, body)| json!({"custom_id": format!("r{i}"), "params": body}))
+                .collect();
+            json!({"requests": requests})
+        }
+    };
+    let res = authed(kind, HTTP.post(&at), key)
         .header("content-type", "application/json")
         .body(submit.to_string())
         .send()
         .await
-        .map_err(|e| Failure::Down(format!("POST {url}/batches: {e}")))?;
+        .map_err(|e| Failure::Down(format!("POST {at}: {e}")))?;
     let status = res.status();
     let text = res.text().await.unwrap_or_default();
     if !status.is_success() {
         let msg = format!(
-            "{url}/batches: {status}: {}",
+            "{at}: {status}: {}",
             text.chars().take(300).collect::<String>()
         );
         return Err(classify(status.as_u16(), msg));
@@ -250,11 +314,12 @@ async fn submit(
     serde_json::from_str::<Value>(&text)
         .ok()
         .and_then(|v| v["id"].as_str().map(String::from))
-        .ok_or_else(|| Failure::Refused(format!("{url}/batches: no batch id in the reply")))
+        .ok_or_else(|| Failure::Refused(format!("{at}: no batch id in the reply")))
 }
 
 /// Batch `id`'s results once it ends, or why it gave none.
-async fn wait(url: &str, key: Option<&str>, id: &str) -> Result<Results, Failure> {
+async fn wait(kind: Kind, url: &str, key: Option<&str>, id: &str) -> Result<Results, Failure> {
+    let at = format!("{}/{id}", batches(kind, url));
     // Poll until it ends: every 10 s at first, then less often, at most once a minute.
     let started = tokio::time::Instant::now();
     let mut every = Duration::from_secs(10);
@@ -262,29 +327,45 @@ async fn wait(url: &str, key: Option<&str>, id: &str) -> Result<Results, Failure
         tokio::time::sleep(every).await;
         every = (every * 3 / 2).min(Duration::from_secs(60));
         if started.elapsed() > DEADLINE {
-            return Err(Failure::Down(format!(
-                "{url}/batches/{id}: not done within a day"
-            )));
+            return Err(Failure::Down(format!("{at}: not done within a day")));
         }
-        let Ok(res) = authed(HTTP.get(format!("{url}/batches/{id}")), key)
-            .send()
-            .await
-        else {
+        let Ok(res) = authed(kind, HTTP.get(&at), key).send().await else {
             continue;
         };
         let Ok(v) = res.json::<Value>().await else {
             continue;
         };
+        // Anthropic's batch is `in_progress`, `canceling` or `ended`; its results are a file of their own, one
+        // line a request.
+        if kind == Kind::Anthropic {
+            if v["processing_status"].as_str() != Some("ended") {
+                continue;
+            }
+            let res = authed(kind, HTTP.get(format!("{at}/results")), key)
+                .send()
+                .await
+                .map_err(|e| Failure::Down(format!("GET {at}/results: {e}")))?;
+            let status = res.status();
+            let text = res.text().await.unwrap_or_default();
+            if !status.is_success() {
+                let msg = format!(
+                    "{at}/results: {status}: {}",
+                    text.chars().take(300).collect::<String>()
+                );
+                return Err(classify(status.as_u16(), msg));
+            }
+            return Ok(anthropic_results(id, &text));
+        }
         match v["status"].as_str().unwrap_or_default() {
             "completed" => return Ok(results(id, &v)),
             "failed" => {
                 return Err(Failure::Refused(format!(
-                    "{url}/batches/{id} failed: {}",
+                    "{at} failed: {}",
                     v["error"].to_string().chars().take(300).collect::<String>()
                 )));
             }
             s @ ("expired" | "cancelled") => {
-                return Err(Failure::Down(format!("{url}/batches/{id}: {s}")));
+                return Err(Failure::Down(format!("{at}: {s}")));
             }
             _ => {}
         }
@@ -322,6 +403,39 @@ fn results(id: &str, v: &Value) -> Results {
                 "batch {id} {cid}: {}",
                 e.chars().take(300).collect::<String>()
             )))
+        };
+        out.insert(cid.to_string(), got);
+    }
+    out
+}
+
+/// Each request's reply message, or why it has none, by its `custom_id`, from an Anthropic batch's results (one JSON
+/// line a request). An invalid request is refused (costs a try); one that erred on Anthropic's side, was canceled or
+/// expired, wasn't answered (costs none).
+fn anthropic_results(id: &str, jsonl: &str) -> Results {
+    let mut out = HashMap::new();
+    for line in jsonl.lines().filter(|l| !l.trim().is_empty()) {
+        let Ok(r) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        let Some(cid) = r["custom_id"].as_str() else {
+            continue;
+        };
+        let res = &r["result"];
+        let got = match res["type"].as_str().unwrap_or_default() {
+            "succeeded" => Ok(res["message"].clone()),
+            "errored" => {
+                let e = &res["error"]["error"];
+                let msg = format!(
+                    "batch {id} {cid}: {}",
+                    e.to_string().chars().take(300).collect::<String>()
+                );
+                match e["type"].as_str() {
+                    Some("invalid_request_error") => Err(Failure::Refused(msg)),
+                    _ => Err(Failure::Down(msg)),
+                }
+            }
+            other => Err(Failure::Down(format!("batch {id} {cid}: {other}"))),
         };
         out.insert(cid.to_string(), got);
     }

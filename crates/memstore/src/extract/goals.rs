@@ -616,35 +616,34 @@ impl Extractor {
                 &json!({"facts": []}),
             ));
         }
-        // What this read costs, counted apart from the reads running beside it: every window's request.
-        let ((replies, (i, o)), (usd, priced)) = super::CALL_USD
-            .scope(std::cell::Cell::new((0.0, true)), async {
-                let r = super::CALL_TOKENS
-                    .scope(std::cell::Cell::new((0, 0)), async {
-                        // A reply with no facts to read costs the episode a try, and a later run asks again: the cache
-                        // keeps only one [`read_reply`] reads.
-                        // A few windows' requests at a time, in order: one episode's windows don't take every slot.
-                        // The scope's org and team context first ([`crate::context`]).
-                        let prompts: Vec<String> =
-                            p.prompts.iter().map(|q| self.in_context(q)).collect();
-                        let asks: Vec<_> = prompts
-                            .iter()
-                            .map(|prompt| {
-                                self.complete_if(prompt, MAX_REPLY_TOKENS, |r| {
-                                    read_reply(r).is_some()
-                                })
-                            })
-                            .collect();
-                        let r: Vec<Result<String>> = futures::stream::iter(asks)
-                            .buffered(super::statements::WINDOWS_IN_FLIGHT)
-                            .collect()
-                            .await;
-                        (r, super::CALL_TOKENS.with(|t| t.get()))
-                    })
-                    .await;
-                (r, super::CALL_USD.with(|t| t.get()))
-            })
-            .await;
+        // What this read costs, counted apart from the reads running beside it: every window's request. A recorded
+        // call's asks the model not to think ([`super::calls::reading`]).
+        let asked = super::CALL_USD.scope(std::cell::Cell::new((0.0, true)), async {
+            let r = super::CALL_TOKENS
+                .scope(std::cell::Cell::new((0, 0)), async {
+                    // A reply with no facts to read costs the episode a try, and a later run asks again: the cache
+                    // keeps only one [`read_reply`] reads.
+                    // A few windows' requests at a time, in order: one episode's windows don't take every slot.
+                    // The scope's org and team context first ([`crate::context`]).
+                    let prompts: Vec<String> =
+                        p.prompts.iter().map(|q| self.in_context(q)).collect();
+                    let asks: Vec<_> = prompts
+                        .iter()
+                        .map(|prompt| {
+                            self.complete_if(prompt, MAX_REPLY_TOKENS, |r| read_reply(r).is_some())
+                        })
+                        .collect();
+                    // Batched, every window at once, so a call's windows go in one batch.
+                    let r: Vec<Result<String>> = futures::stream::iter(asks)
+                        .buffered(self.parallel(super::statements::WINDOWS_IN_FLIGHT))
+                        .collect()
+                        .await;
+                    (r, super::CALL_TOKENS.with(|t| t.get()))
+                })
+                .await;
+            (r, super::CALL_USD.with(|t| t.get()))
+        });
+        let ((replies, (i, o)), (usd, priced)) = super::calls::read_of(ep, asked).await;
         let (mut read, mut unparsed) = (vec![], vec![]);
         for reply in replies {
             let reply = reply?;
@@ -816,14 +815,10 @@ and its value, a decision or convention and its reason, the cause found for a pr
 customers, partners and people (a requirement, a commitment, a role). A session with none of that gives no facts.";
 
 fn prepare(offer: &Offer, ep: &Episode, listing: Option<&Listing>) -> Result<Prepared> {
-    let units = offer
+    let all_units = offer
         .kind
         .read_units(ep)
         .map_err(|e| Refused(format!("{e:#}")))?;
-    let mut rendered = episode_types::render(&units);
-    if let Some((i, _)) = rendered.char_indices().nth(MAX_RENDER) {
-        rendered.truncate(i);
-    }
     // Ids the facts may be about: what the episode is about, its people, and items it opens.
     // What the episode is about is set by whoever wrote it (a connector), not by its body: the engine's
     // facts must be about one of those ids, and the people they name (a call's participants) widen what
@@ -831,7 +826,16 @@ fn prepare(offer: &Offer, ep: &Episode, listing: Option<&Listing>) -> Result<Pre
     // the engine's own name for such a person (`_alias`: the full name a participant listed only by their
     // address speaks under), kept for an id a kept engine fact names: a connector that puts only the meeting
     // in `about` still links its participants' names to their addresses.
-    let all = offer.kind.engine_facts(ep, &units).unwrap_or_default();
+    let all = offer.kind.engine_facts(ep, &all_units).unwrap_or_default();
+    // The engine's facts are every turn's (who spoke); the model is shown a recorded call without its filler.
+    let units = match super::calls::recorded(ep) {
+        true => super::calls::without_filler(all_units),
+        false => all_units,
+    };
+    let mut rendered = episode_types::render(&units);
+    if let Some((i, _)) = rendered.char_indices().nth(MAX_RENDER) {
+        rendered.truncate(i);
+    }
     // Only an id the engine's facts name (a participant), never a value such as a title or a time.
     let names_id = |f: &episode_types::EngineFact| {
         offer
@@ -2060,6 +2064,13 @@ pub(super) async fn run(
         ..Run::default()
     };
     let (mut engine, none): (Option<HashSet<FactId>>, HashSet<FactId>) = (None, HashSet::new());
+    // Recorded calls: read once settled, by their own round where they have one, once per meeting
+    // ([`super::calls`]).
+    let waiting = super::calls::Waiting::new();
+    let once = crate::Once {
+        key: &super::calls::meeting_key,
+        same: &super::calls::same_meeting,
+    };
     for g in contracts {
         // The contract reads its episodes a batch at a time until the run's limit, or until none is left that this run
         // hasn't tried: a dry run commits nothing, and an episode the API was down for is tried again next run.
@@ -2075,10 +2086,11 @@ pub(super) async fn run(
                 g.claims(e)
                     && super::typed(scope, e)
                     && only.is_none_or(|o| o.contains(&e.episode_id))
+                    && waiting.lets(e)
             };
             let want = (limit - done.episodes - done.failed).min(ex.chunk(50));
             let (todo, unreadable) = store
-                .to_extract_where_on(scope, branch, &k, want + tried.len(), keep)
+                .to_extract_once_on(scope, branch, &k, want + tried.len(), keep, &once)
                 .await?;
             let todo: Vec<Episode> = todo
                 .into_iter()
@@ -2352,6 +2364,8 @@ pub(super) async fn run(
             }
         }
     }
+    done.due = waiting.due();
+    done.theirs = waiting.theirs();
     Ok(done)
 }
 
@@ -2933,8 +2947,10 @@ pub async fn backfill(
             .map(|(pi, po)| (i as f64 * pi + o as f64 * po) / 1_000_000.0)
     };
     let (in0, out0) = ex.usage();
+    // A recorded call still settling waits ([`super::calls::Waiting`]).
+    let waiting = super::calls::Waiting::new();
     let keep: &(dyn Fn(&Episode) -> bool + Send + Sync) =
-        &|e| g.claims(e) && super::typed(scope, e);
+        &|e| g.claims(e) && super::typed(scope, e) && waiting.lets(e);
     let mut offers: HashMap<(u32, &'static str), Arc<Offer>> = HashMap::new();
     let mut left = opts.max_episodes;
     let mut budget = None;

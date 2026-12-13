@@ -243,6 +243,22 @@ pub const EXTRACTIONS: &str = "extractions";
 /// delete: `/ingest`'s `replaces_source` retired that version because a newer one replaced it, so it is hidden
 /// only until it is written again (see [`retracted`]).
 pub const RETRACTIONS: &str = "episode_retractions";
+
+/// What [`Store::to_extract_once_on`] leaves unread while another episode stands for it.
+pub struct Once<'a> {
+    /// What groups an episode with those that may stand for it; None: nothing does.
+    pub key: &'a (dyn Fn(&Episode) -> Option<String> + Send + Sync),
+    /// Whether two episodes of one group, their bodies read, say the same thing.
+    pub same: &'a (dyn Fn(&Episode, &Episode) -> bool + Send + Sync),
+}
+
+/// Pairs [`Once::same`] judged (`<unread id>\n<read id>`), and how: ids name bodies, so a judgement holds for good,
+/// and an episode left unread isn't read again at every selection to judge it.
+static ONCE_JUDGED: std::sync::LazyLock<Mutex<HashMap<String, bool>>> =
+    std::sync::LazyLock::new(Default::default);
+/// Most pairs [`ONCE_JUDGED`] holds before it starts again.
+const ONCE_JUDGED_MAX: usize = 100_000;
+
 /// What the summariser derived per subject (GM4, [`aggregate`]): item statuses, element scores, flags.
 /// Append-only and committed through the ledger; each run's rows replace the subject's previous run.
 pub const AGGREGATES: &str = "aggregates";
@@ -8247,7 +8263,7 @@ impl Store {
         limit: usize,
     ) -> Result<(Vec<Episode>, Vec<String>)> {
         let done = self.reads(scope, branch, extractor, true).await?;
-        self.unread(scope, branch, &done, limit, &|_| true, false)
+        self.unread(scope, branch, &done, limit, &|_| true, false, None)
             .await
     }
 
@@ -8275,7 +8291,8 @@ impl Store {
         keep: &(dyn Fn(&Episode) -> bool + Send + Sync),
     ) -> Result<(Vec<Episode>, Vec<String>)> {
         let done = self.read_by_any_model(scope, branch, extractor).await?;
-        self.unread(scope, branch, &done, limit, keep, false).await
+        self.unread(scope, branch, &done, limit, keep, false, None)
+            .await
     }
 
     /// The newest `limit` episodes on main that `keep` takes, with their bodies, whether or not anything has
@@ -8288,7 +8305,7 @@ impl Store {
     ) -> Result<Vec<Episode>> {
         // Nothing counts as read.
         Ok(self
-            .unread(scope, MAIN, &HashSet::new(), limit, keep, true)
+            .unread(scope, MAIN, &HashSet::new(), limit, keep, true, None)
             .await?
             .0)
     }
@@ -8302,9 +8319,29 @@ impl Store {
         keep: &(dyn Fn(&Episode) -> bool + Send + Sync),
     ) -> Result<(Vec<Episode>, Vec<String>)> {
         let done = self.read_by_any_model(scope, MAIN, extractor).await?;
-        self.unread(scope, MAIN, &done, limit, keep, true).await
+        self.unread(scope, MAIN, &done, limit, keep, true, None)
+            .await
     }
 
+    /// [`Store::to_extract_where_on`], leaving out an episode while one `extractor` has read stands for it: one of
+    /// its group ([`Once::key`]) that every reader of it may read (that one's ACL holds each of its entries) and
+    /// that says the same ([`Once::same`]). Worked out at each call from what is current, so once the one read is
+    /// retracted or replaced, the one left out is read.
+    pub async fn to_extract_once_on(
+        &self,
+        scope: &Scope,
+        branch: &str,
+        extractor: &str,
+        limit: usize,
+        keep: &(dyn Fn(&Episode) -> bool + Send + Sync),
+        once: &Once<'_>,
+    ) -> Result<(Vec<Episode>, Vec<String>)> {
+        let done = self.read_by_any_model(scope, branch, extractor).await?;
+        self.unread(scope, branch, &done, limit, keep, false, Some(once))
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
     async fn unread(
         &self,
         scope: &Scope,
@@ -8313,22 +8350,104 @@ impl Store {
         limit: usize,
         keep: &(dyn Fn(&Episode) -> bool + Send + Sync),
         newest_first: bool,
+        once: Option<&Once<'_>>,
     ) -> Result<(Vec<Episode>, Vec<String>)> {
         let (heads, snap) = self.episode_heads(scope, branch).await?;
         // A pass over every episode (staging ampup's took 3 s): off the async workers when there are many.
-        let todo = running::cpu(heads.len() >= running::CPU_ROWS, || {
+        let (mut todo, stand) = running::cpu(heads.len() >= running::CPU_ROWS, || {
+            // What has been read, by `once`'s group: what may stand for an unread episode of the group.
+            let mut stand: HashMap<String, Vec<Episode>> = HashMap::new();
+            if let Some(o) = once {
+                for e in heads.iter().filter(|e| done.contains(&e.episode_id)) {
+                    if let Some(k) = (o.key)(e) {
+                        stand.entry(k).or_default().push(e.clone());
+                    }
+                }
+            }
+            // `keep` may judge a head by when it arrived; what is read is written as an episode is, so the time
+            // goes no further ([`Episode::recorded_at`]: None is now).
             let mut todo: Vec<Episode> = heads
                 .into_iter()
                 .filter(|e| !done.contains(&e.episode_id) && keep(e))
+                .map(|e| Episode {
+                    recorded_at: None,
+                    ..e
+                })
                 .collect();
             todo.sort_by_key(|e| e.occurred_at);
             if newest_first {
                 todo.reverse();
             }
-            todo.truncate(limit);
-            todo
+            (todo, stand)
         });
         let table = snap.table.clone();
+        let body_of = |id: &str| {
+            let (io, path) = (table.file_io().clone(), body_path(&table, id));
+            async move {
+                with_retries(|| async { Ok(io.new_input(path.clone())?.read().await?) })
+                    .await
+                    .map(|b| b.to_vec())
+            }
+        };
+        // Left out before the limit, so what one read stands for never takes a place in it. Only an episode with a
+        // read one of its group that every reader of it may read has bodies read here; each pair is judged once.
+        if let Some(o) = once.filter(|_| !stand.is_empty()) {
+            let covers = |e: &Episode, r: &Episode| {
+                !e.acl.is_empty() && e.acl.iter().all(|a| r.acl.contains(a))
+            };
+            let mut kept = Vec::with_capacity(todo.len());
+            for e in todo {
+                let readable: Vec<&Episode> = (o.key)(&e)
+                    .and_then(|k| stand.get(&k))
+                    .map(|rs| rs.iter().filter(|r| covers(&e, r)).collect())
+                    .unwrap_or_default();
+                let mut stood_for = false;
+                let mut mine: Option<Vec<u8>> = None;
+                for r in readable {
+                    let pair = format!("{}\n{}", e.episode_id, r.episode_id);
+                    let judged = ONCE_JUDGED.lock().unwrap().get(&pair).copied();
+                    let same = match judged {
+                        Some(same) => same,
+                        None => {
+                            if mine.is_none() {
+                                mine = body_of(&e.episode_id).await.ok();
+                            }
+                            let (Some(m), Ok(theirs)) = (&mine, body_of(&r.episode_id).await)
+                            else {
+                                continue;
+                            };
+                            let same = (o.same)(
+                                &Episode {
+                                    body: m.clone(),
+                                    ..e.clone()
+                                },
+                                &Episode {
+                                    body: theirs,
+                                    ..r.clone()
+                                },
+                            );
+                            let mut judged = ONCE_JUDGED.lock().unwrap();
+                            // Ids name bodies, so a judgement holds for good; the map is only kept from growing
+                            // without end.
+                            if judged.len() >= ONCE_JUDGED_MAX {
+                                judged.clear();
+                            }
+                            judged.insert(pair, same);
+                            same
+                        }
+                    };
+                    if same {
+                        stood_for = true;
+                        break;
+                    }
+                }
+                if !stood_for {
+                    kept.push(e);
+                }
+            }
+            todo = kept;
+        }
+        todo.truncate(limit);
         let reads = todo.into_iter().map(|e| {
             let (io, path) = (table.file_io().clone(), body_path(&table, &e.episode_id));
             async move {
@@ -8384,24 +8503,36 @@ impl Store {
                     strings(b, "source"),
                 );
                 let at = timestamps(b, "occurred_at");
+                let recorded = timestamps(b, "recorded_at");
                 let about = optional_strings(b, "about");
                 let docs = optional_strings(b, "document");
                 for i in 0..b.num_rows() {
                     if !vis.committed.contains(&commit[i]) || vis.is_retracted(&id[i]) {
                         continue;
                     }
+                    // A head's `recorded_at` is when this version first arrived: its first row's time (a changed ACL
+                    // or a note kept on it writes it again, later). A row from before rows carried a time is old:
+                    // None.
+                    let first = recorded[i];
                     let acl = vis.acls.get(&id[i]).cloned().unwrap_or_default();
-                    todo.entry(id[i].clone()).or_insert_with(|| Episode {
-                        episode_id: id[i].clone(),
-                        source: source[i].clone(),
-                        occurred_at: at[i].unwrap_or_default(),
-                        acl,
-                        about: about[i].as_deref().map(split_list).unwrap_or_default(),
-                        index_text: true,
-                        body: vec![],
-                        recorded_at: None,
-                        document: docs[i].clone(),
-                    });
+                    todo.entry(id[i].clone())
+                        .and_modify(|e| {
+                            e.recorded_at = match (e.recorded_at, first) {
+                                (Some(a), Some(b)) => Some(a.min(b)),
+                                _ => None,
+                            }
+                        })
+                        .or_insert_with(|| Episode {
+                            episode_id: id[i].clone(),
+                            source: source[i].clone(),
+                            occurred_at: at[i].unwrap_or_default(),
+                            acl,
+                            about: about[i].as_deref().map(split_list).unwrap_or_default(),
+                            index_text: true,
+                            body: vec![],
+                            recorded_at: first,
+                            document: docs[i].clone(),
+                        });
                 }
             }
             todo.into_values().collect()
