@@ -254,7 +254,7 @@ as if it didn't exist.
   reply (the span's own cap, else 1,024, by default), a temperature from 0 to 2 (`null` for the model's own), and 10
   replays a minute for each person, one at a time (429). Tool calls in the messages are sent as their text, and no
   tools are offered. A span the caller can't read answers as one never sent (404); a span that is no model call is
-  a 400. Nothing is stored.
+  a 400. Nothing is stored but the call's own trace span and its count against the allowance.
 - `/browse {"op": "otel_metrics", "days": 7, "by"?: "service" | "kind" | "model", "service"?, "kind"?, "model"?}`:
   series over the window (1 to 30 days), a point per day, or per hour for 2 days or less, each with `traces`,
   `errors`, `calls`, `call_errors`, `p50_ms`, `p95_ms`, `input_tokens`, `output_tokens`, `cost`, `auto_scores` and

@@ -126,3 +126,15 @@ export function compared(o: ReplayFigures, r: ReplayFigures): string[] {
   if (o.reply.trim() === r.reply.trim()) out.push("reply: word for word the same");
   return out;
 }
+
+/** Whether an `open` answer is one: an engine without the route may answer 200 with something else (`{ok: true}`). */
+export function isOpened(o: unknown): o is ReplayOpened {
+  const v = o as Partial<ReplayOpened> | null;
+  return !!v && Array.isArray(v.messages) && Array.isArray(v.models) && !!v.original && !!v.limits && !!v.params;
+}
+
+/** Whether a `run` answer is one, as [`isOpened`] says of an `open` answer. */
+export function isRun(r: unknown): r is ReplayRun {
+  const v = r as Partial<ReplayRun> | null;
+  return !!v && typeof v.reply === "string" && !!v.tokens && !!v.original && !!v.params;
+}

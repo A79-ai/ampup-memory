@@ -1459,8 +1459,22 @@ impl Extractor {
             }
         }
         let asked = std::time::Instant::now();
-        let (v, _) = match self.send(&url, &body, key.as_deref()).await {
-            Ok(r) => r,
+        // The API's refusal is kept apart ([`ApiFailed`]): its status and what it said, never its URL.
+        let sent = match self.send_raw(&url, &body, key.as_deref()).await {
+            Ok((status, text)) if status.is_success() => serde_json::from_str::<Value>(&text)
+                .map_err(|_| Refused(format!("{url}: {NOT_JSON}")).into()),
+            Ok((status, text)) => Err(anyhow::Error::new(ApiFailed {
+                status: status.as_u16(),
+                message: ApiFailed::message_of(&text),
+                logged: format!(
+                    "{url}: {status}: {}",
+                    text.chars().take(300).collect::<String>()
+                ),
+            })),
+            Err(e) => Err(e),
+        };
+        let v = match sent {
+            Ok(v) => v,
             Err(e) => {
                 span.fail(&e);
                 return Err(e);
@@ -2108,6 +2122,24 @@ impl Extractor {
 
     /// One synchronous call: the reply's JSON, and its body as the API sent it.
     async fn send(&self, url: &str, body: &Value, key: Option<&str>) -> Result<(Value, String)> {
+        let (status, text) = self.send_raw(url, body, key).await?;
+        if !status.is_success() {
+            // Down, not the episode's fault: the API failing or busy, and also refusing our key, our account
+            // (out of credit) or the model's name. Those are fixed by whoever runs memstore; counted against
+            // the episodes, every episode would be given up on within a few rounds.
+            return Err(Self::failed(url, status, &text));
+        }
+        let v = serde_json::from_str(&text).map_err(|_| Refused(format!("{url}: {NOT_JSON}")))?;
+        Ok((v, text))
+    }
+
+    /// [`Extractor::send`]'s request and the API's answer, whatever its status: its status and its text.
+    async fn send_raw(
+        &self,
+        url: &str,
+        body: &Value,
+        key: Option<&str>,
+    ) -> Result<(reqwest::StatusCode, String)> {
         let req = self.signed(self.post(url, body, key)).await?;
         let down = |e: reqwest::Error| anyhow::Error::new(e).context(format!("POST {url}"));
         let res = match HTTP
@@ -2137,14 +2169,7 @@ impl Extractor {
         };
         let status = res.status();
         let text = res.text().await?;
-        if !status.is_success() {
-            // Down, not the episode's fault: the API failing or busy, and also refusing our key, our account
-            // (out of credit) or the model's name. Those are fixed by whoever runs memstore; counted against
-            // the episodes, every episode would be given up on within a few rounds.
-            return Err(Self::failed(url, status, &text));
-        }
-        let v = serde_json::from_str(&text).map_err(|_| Refused(format!("{url}: {NOT_JSON}")))?;
-        Ok((v, text))
+        Ok((status, text))
     }
 
     /// Counts what a reply cost, as the API counted it: what a model run costs, and later its credits. A reply
@@ -4468,7 +4493,73 @@ pub(crate) fn cut_short(e: &anyhow::Error) -> bool {
 fn refuses_temperature(e: &anyhow::Error) -> bool {
     e.downcast_ref::<Refused>()
         .is_some_and(|r| r.0.contains(": 400 ") && r.0.contains("temperature"))
+        || e.downcast_ref::<ApiFailed>()
+            .is_some_and(|a| a.status == 400 && a.logged.contains("temperature"))
 }
+
+/// A model API that answered a conversation ([`Extractor::converse`]) with an error: its HTTP status and the short
+/// message it gave, which a caller may read, apart from what only the server's log says (`logged`: the URL and the
+/// whole answer). Its `Display` is the status and the message alone.
+#[derive(Debug)]
+pub(crate) struct ApiFailed {
+    pub(crate) status: u16,
+    /// What the API said (its JSON error's `message`, else nothing), up to 200 characters, with no link in it.
+    pub(crate) message: String,
+    logged: String,
+}
+
+impl ApiFailed {
+    /// The message an API's error answer gives, in the shapes the APIs give it (`{error: {message}}`,
+    /// `{error: "…"}`, `{message}`), short and with every word that holds a link or a host's address dropped.
+    fn message_of(text: &str) -> String {
+        let v: Value = serde_json::from_str(text).unwrap_or(Value::Null);
+        let m = [&v["error"]["message"], &v["error"], &v["message"]]
+            .into_iter()
+            .find_map(Value::as_str)
+            .unwrap_or_default();
+        let kept: Vec<&str> = m
+            .split_whitespace()
+            .filter(|w| {
+                !w.contains("://") && !w.contains('/') && !w.contains('@') && !looks_like_host(w)
+            })
+            .collect();
+        kept.join(" ").chars().take(200).collect()
+    }
+
+    /// What the server's log says of it: the URL, with its query left out, the status and the answer.
+    pub(crate) fn logged(&self) -> String {
+        match self.logged.split_once('?') {
+            Some((head, _)) => format!("{head}?…"),
+            None => self.logged.clone(),
+        }
+    }
+}
+
+/// Whether a word reads as a host's address: a dotted name with a letter-only last part, or numbers and dots.
+fn looks_like_host(w: &str) -> bool {
+    let w = w.trim_matches(|c: char| !c.is_ascii_alphanumeric());
+    let parts: Vec<&str> = w.split('.').collect();
+    parts.len() >= 2
+        && parts.iter().all(|p| !p.is_empty())
+        && (parts
+            .iter()
+            .all(|p| p.chars().all(|c| c.is_ascii_digit() || c == ':'))
+            || parts
+                .last()
+                .is_some_and(|t| t.len() >= 2 && t.chars().all(|c| c.is_ascii_alphabetic())))
+}
+
+impl std::fmt::Display for ApiFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "the model's API answered {}", self.status)?;
+        if !self.message.is_empty() {
+            write!(f, ": {}", self.message)?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for ApiFailed {}
 
 /// The longest answer a call may ask for and still be a short one ([`Extractor::quick_effort`]): the router's
 /// 1,500 tokens and under.

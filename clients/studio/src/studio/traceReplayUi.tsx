@@ -12,6 +12,8 @@ import {
   draftOf,
   draftProblem,
   figuresOf,
+  isOpened,
+  isRun,
   openBody,
   runBody,
   unchanged,
@@ -45,6 +47,8 @@ const ROLES: ReplayMessage["role"][] = ["system", "user", "assistant"];
 function ReplayPanel({ sel, traceId, spanId }: { sel: NonNullable<React.ContextType<typeof ListsSel>>; traceId: string; spanId: string }) {
   const [opened, setOpened] = useState<ReplayOpened | null>(null);
   const [openError, setOpenError] = useState<string>("");
+  // The engine answered, but not as one that replays: an engine from before replay.
+  const [unanswered, setUnanswered] = useState(false);
   const [draft, setDraft] = useState<ReplayDraft | null>(null);
   const [running, setRunning] = useState(false);
   const [run, setRun] = useState<ReplayRun | null>(null);
@@ -55,6 +59,7 @@ function ReplayPanel({ sel, traceId, spanId }: { sel: NonNullable<React.ContextT
     call<ReplayOpened>(sel, "trace_replay", openBody(traceId, spanId)).then(
       (o) => {
         if (!live) return;
+        if (!isOpened(o)) return setUnanswered(true);
         setOpened(o);
         setDraft(draftOf(o));
       },
@@ -65,6 +70,13 @@ function ReplayPanel({ sel, traceId, spanId }: { sel: NonNullable<React.ContextT
     };
   }, [traceId, spanId]);
 
+  if (unanswered)
+    return (
+      <div className="trp-none" data-replay="unavailable">
+        <div className="tv-lb">Replay not available</div>
+        <p className="tr-muted tr-small">This memory's engine doesn't replay model calls yet.</p>
+      </div>
+    );
   if (openError)
     return (
       <div className="trp-none" data-replay="refused">
@@ -83,7 +95,8 @@ function ReplayPanel({ sel, traceId, spanId }: { sel: NonNullable<React.ContextT
     setRunError("");
     call<ReplayRun>(sel, "trace_replay", runBody(traceId, spanId, draft)).then(
       (r) => {
-        setRun(r);
+        if (isRun(r)) setRun(r);
+        else setRunError("The engine answered without a reply: it doesn't replay model calls yet.");
         setRunning(false);
       },
       (e: unknown) => {

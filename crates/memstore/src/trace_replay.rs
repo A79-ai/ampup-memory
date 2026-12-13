@@ -516,17 +516,22 @@ fn default_model<'a>(offered: &'a [Offered], call: &Call) -> Option<&'a Offered>
         .or(offered.first())
 }
 
-/// An error from the model's API as a caller may read it: what the API said, never the provider's URL.
+/// An error from the model's API as a caller may read it: the API's status and its short message where it answered
+/// with an error ([`ApiFailed`](crate::extract::ApiFailed)), else a fixed line. Never the error's chain, which may
+/// name the provider's URL, host or path; the server's log has that.
 fn said(e: &anyhow::Error) -> String {
-    let full = format!("{e:#}");
-    let s = match full.split_once("://") {
-        Some(_) => full
-            .split_once(": ")
-            .map(|(_, rest)| rest.to_string())
-            .unwrap_or(full.clone()),
-        None => full,
-    };
-    s.chars().take(400).collect()
+    match e.downcast_ref::<crate::extract::ApiFailed>() {
+        Some(a) => a.to_string(),
+        None => "the model's API couldn't be reached or gave no reply it could read".into(),
+    }
+}
+
+/// An error as the server's log says it: the API's own record of it without its URL's query, else the whole chain.
+fn logged(e: &anyhow::Error) -> String {
+    match e.downcast_ref::<crate::extract::ApiFailed>() {
+        Some(a) => a.logged(),
+        None => format!("{e:#}"),
+    }
 }
 
 /// Answers one `POST /traces/replay` by `who` in `scope` (the server checked who asks), the models it may be asked
@@ -633,7 +638,11 @@ pub async fn handle(
         Ok(r) => r,
         Err(e) if e.downcast_ref::<crate::limits::LimitReached>().is_some() => return Err(e),
         Err(e) => {
-            eprintln!("replay of {trace_id}/{span_id} on {}: {e:#}", model.model);
+            eprintln!(
+                "replay of {trace_id}/{span_id} on {}: {}",
+                model.model,
+                logged(&e)
+            );
             return Err(
                 Held::ModelFailed(format!("{} didn't answer: {}", model.model, said(&e))).into(),
             );
