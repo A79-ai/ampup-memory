@@ -38,6 +38,10 @@ class H(http.server.BaseHTTPRequestHandler):
             ]
             return self.reply(200, {"model": "stub-decider-1", "answers": ans,
                                     "usage": {"prompt_tokens": 120, "completion_tokens": 8, "cost": 0.0001}})
+        # A replay that asks for a refusal (replay.ts) gets one naming a link, a host and an address, as a
+        # provider's error might: none of it may reach the caller.
+        if "refuse this replay" in json.dumps(body):
+            return self.reply(400, {"error": {"message": "stub: refused, see https://models.internal.example/v1/x?key=sk-stub-secret on gw.internal.example or 10.1.2.3:8443"}})
         seen["chat"] += 1
         if seen["chat"] == 1:
             return self.reply(400, {"error": {"message": "stub: the first chat call is refused"}})

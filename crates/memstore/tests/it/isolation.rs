@@ -9000,3 +9000,306 @@ async fn a_pull_requests_url_finds_it_only_for_its_readers() {
         "carol is told memory mentions {asked} nowhere she may read: {note:?}"
     );
 }
+
+/// The reply [`replay_model`] gives every call.
+const REPLAYED: &str = "xreplayreply";
+
+/// A model API (OpenAI-compatible chat completions) standing in for the engine's own, for replays: it answers every
+/// call with [`REPLAYED`] and counts the calls it was asked, so a refused replay is seen to have reached no model.
+async fn replay_model() -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+    use std::sync::atomic::Ordering;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let asked = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let url = format!(
+        "http://127.0.0.1:{}/v1",
+        listener.local_addr().unwrap().port()
+    );
+    let counted = asked.clone();
+    tokio::spawn(async move {
+        loop {
+            let (mut conn, _) = listener.accept().await.unwrap();
+            let counted = counted.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![];
+                let mut chunk = [0u8; 8192];
+                let (start, len) = loop {
+                    let n = conn.read(&mut chunk).await.unwrap();
+                    buf.extend_from_slice(&chunk[..n]);
+                    if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let head = String::from_utf8_lossy(&buf[..i]).to_lowercase();
+                        let len = head
+                            .lines()
+                            .find_map(|l| l.strip_prefix("content-length:"))
+                            .map_or(0, |v| v.trim().parse::<usize>().unwrap());
+                        break (i + 4, len);
+                    }
+                };
+                while buf.len() < start + len {
+                    let n = conn.read(&mut chunk).await.unwrap();
+                    buf.extend_from_slice(&chunk[..n]);
+                }
+                counted.fetch_add(1, Ordering::SeqCst);
+                let body = json!({"model": "replay-stub", "choices": [{"index": 0, "finish_reason": "stop",
+                                  "message": {"role": "assistant", "content": REPLAYED}}],
+                                  "usage": {"prompt_tokens": 20, "completion_tokens": 3}})
+                .to_string();
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                    body.len()
+                );
+                conn.write_all(head.as_bytes()).await.unwrap();
+                conn.write_all(body.as_bytes()).await.unwrap();
+                conn.shutdown().await.ok();
+            });
+        }
+    });
+    (url, asked)
+}
+
+/// A model call from an application's trace is replayed (`POST /traces/replay`) only by someone who reads that trace.
+/// acme's ingest key sends an agent trace naming carol alone as its reader ([`otlp_export`]). Carol opens its model
+/// call (its messages, as the span carries them) and asks it again: the engine's own model (a stand-in that counts
+/// its calls) answers. Nobody else learns anything from it: bob and dan (acme's members), alice (acme's admin) and
+/// erin (globex's member, in her own org) are answered, on opening and on running it, edited or not, exactly as for a
+/// span never sent (404, the same words), with no word of the trace, and the model is asked nothing more. A person
+/// selecting an org they aren't in, a viewer, and every key (the ingest key that sent the trace, a reader key, another
+/// org's writer key, the operator's) are refused before any trace is looked at. Carol can't name a model the engine
+/// doesn't offer: no model the caller names, and no key the caller gives, is ever asked.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_replay_reaches_only_the_traces_readers() {
+    if !crate::own_process("isolation::a_replay_reaches_only_the_traces_readers") {
+        return;
+    }
+    use std::sync::atomic::Ordering;
+    let (url, asked) = replay_model().await;
+    // SAFETY: this test runs in a process of its own (`own_process`), before its server starts. Every other role is
+    // off: the stand-in is replay's alone, and no background work asks it.
+    unsafe {
+        std::env::set_var("AMPUP_MEMORY_LLM", "off");
+        std::env::set_var("AMPUP_MEMORY_REPLAY", "openai");
+        std::env::set_var("AMPUP_MEMORY_REPLAY_URL", &url);
+        std::env::set_var("AMPUP_MEMORY_REPLAY_MODEL", "replay-stub");
+        std::env::set_var("AMPUP_MEMORY_REPLAY_KEY", "stub");
+    }
+    let issuer = start_idp().await;
+    let dir = tempfile::tempdir().unwrap();
+    let catalog = platform::local(&format!("file://{}", dir.path().display()))
+        .await
+        .unwrap();
+    let store =
+        Store::new(catalog.clone()).with_index_base(dir.path().join("index").display().to_string());
+    store.ensure_scope(&Scope::Org).await.unwrap();
+    let keys = json!([{"id": "platform", "sha256": auth::hex(&sha2::Sha256::digest(ADMIN_KEY.as_bytes())),
+                       "user": "svc:platform", "admin": true}]);
+    let auth = TokenAuth::new(Some(&keys.to_string()), None)
+        .unwrap()
+        .allow_local_issuers()
+        .with_oidc(
+            OidcConfig::discover(&issuer, vec![CLIENT_ID.into()])
+                .await
+                .unwrap(),
+        );
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(serve_with(
+        port,
+        Scope::Org,
+        vec![],
+        Options {
+            listener: Some(listener),
+            catalog: Some(catalog),
+            index_base: Some(store.index_base().to_string()),
+            token_auth: Some(auth),
+            ..Default::default()
+        },
+    ));
+    let s = format!("http://127.0.0.1:{port}");
+    let s = s.as_str();
+    let up = Instant::now();
+    while CLIENT.get(s).send().await.is_err() {
+        assert!(
+            up.elapsed() < Duration::from_secs(30),
+            "server never came up"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let key = |name: &str| format!("msk_{}{name}", uuid::Uuid::new_v4().simple());
+    let (feed, reader, bot) = (key("feed"), key("dash"), key("bot"));
+    for change in [
+        json!({"op": "create_org", "org": "acme", "admin": "alice@acme.com"}),
+        json!({"op": "create_team", "org": "acme", "team": "a1"}),
+        json!({"op": "invite", "org": "acme", "members": [
+            {"user": "bob@acme.com"}, {"user": "carol@acme.com", "teams": ["a1"]},
+            {"user": "dan@acme.com", "teams": ["a1"]}, {"user": "vic@acme.com", "role": "viewer"}]}),
+        json!({"op": "create_org", "org": "globex", "admin": "gary@globex.com"}),
+        json!({"op": "invite", "org": "globex", "members": [{"user": "erin@globex.com"}]}),
+        json!({"op": "create_key", "org": "acme", "name": "feed", "role": "ingest", "key": feed}),
+        json!({"op": "create_key", "org": "acme", "name": "dash", "role": "reader", "key": reader}),
+        json!({"op": "create_key", "org": "globex", "name": "bot", "role": "writer", "key": bot}),
+    ] {
+        admin(s, change).await;
+    }
+    // The trace, carol's alone to read.
+    let r = CLIENT
+        .post(format!("{s}/v1/traces"))
+        .bearer_auth(&feed)
+        .header("content-type", "application/json")
+        .header("x-memstore-readers", "user:carol@acme.com")
+        .body(otlp_export(TRACE).to_string())
+        .send()
+        .await
+        .unwrap();
+    let status = r.status();
+    assert!(status.is_success(), "{status} {}", r.text().await.unwrap());
+
+    let replay = |sel: &'static str, bearer: String, body: Value| async move {
+        post(&format!("{s}/traces/replay{sel}"), &bearer, &body).await
+    };
+    let span = json!({"trace_id": OTEL_TRACE, "span_id": OTEL_SPAN});
+    let with = |more: Value| {
+        let mut v = span.clone();
+        for (k, x) in more.as_object().unwrap() {
+            v[k] = x.clone();
+        }
+        v
+    };
+    let open = with(json!({"op": "open"}));
+    let run = with(json!({"op": "run"}));
+    let edited = with(
+        json!({"op": "run", "model": "replay-stub", "params": {"temperature": 0.2, "max_tokens": 64},
+                             "messages": [{"role": "system", "content": "Be brief."},
+                                          {"role": "user", "content": "xintruder asks again"}]}),
+    );
+
+    // Carol opens the call as its span carries it (the server reads a snapshot up to ~1 s old: until it has it).
+    let carol = id_token(&issuer, "carol@acme.com");
+    let t = Instant::now();
+    let (status, raw) = loop {
+        let (status, raw) = replay("?org=acme", carol.clone(), open.clone()).await;
+        if status == 200 || t.elapsed() > Duration::from_secs(15) {
+            break (status, raw);
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    };
+    assert_eq!(status, 200, "carol opens her trace's call: {raw}");
+    let v: Value = serde_json::from_str(&raw).unwrap();
+    assert!(
+        v["messages"]
+            .to_string()
+            .contains(&format!("{TRACE} refund my order"))
+            && v["original"]["reply"].as_str().unwrap().contains(TRACE)
+            && v["models"][0]["model"] == "replay-stub"
+            && v["default_model"] == "replay-stub",
+        "{raw}"
+    );
+    assert_eq!(asked.load(Ordering::SeqCst), 0, "opening asks no model");
+
+    // Nobody who can't read the trace learns anything from replaying it: answered as for a span never sent.
+    let (no_trace, no_span) = ("0".repeat(32), "0".repeat(16));
+    let blank = |raw: &str| {
+        raw.replace(OTEL_TRACE, "<id>")
+            .replace(&no_trace, "<id>")
+            .replace(OTEL_SPAN, "<span>")
+            .replace(&no_span, "<span>")
+    };
+    let mut checked = 0;
+    for (who, user, sel) in [
+        ("bob", "bob@acme.com", "?org=acme"),
+        ("dan, in carol's team", "dan@acme.com", "?org=acme"),
+        (
+            "dan, in carol's team, there",
+            "dan@acme.com",
+            "?org=acme&team=a1",
+        ),
+        ("alice, acme's admin", "alice@acme.com", "?org=acme"),
+        ("erin, in her own org", "erin@globex.com", "?org=globex"),
+    ] {
+        let bearer = id_token(&issuer, user);
+        for body in [&open, &run, &edited] {
+            let mut missing = body.clone();
+            missing["trace_id"] = json!(no_trace);
+            missing["span_id"] = json!(no_span);
+            let (status, raw) = replay(sel, bearer.clone(), body.clone()).await;
+            let (s2, raw2) = replay(sel, bearer.clone(), missing).await;
+            assert_eq!(status, 404, "{who} replayed carol's call in {sel}: {raw}");
+            assert_eq!(
+                (status, blank(&raw)),
+                (s2, blank(&raw2)),
+                "{who}'s replay of carol's call is told apart from a span never sent"
+            );
+            assert!(
+                !raw.contains(TRACE) && !raw.contains(REPLAYED),
+                "{who}: {raw}"
+            );
+            checked += 1;
+        }
+    }
+    // Selecting an org they aren't in, reading only, or with any key: refused before any trace is looked at.
+    let refused: [(&str, String, &str); 7] = [
+        (
+            "erin, selecting acme",
+            id_token(&issuer, "erin@globex.com"),
+            "?org=acme",
+        ),
+        (
+            "vic, acme's viewer",
+            id_token(&issuer, "vic@acme.com"),
+            "?org=acme",
+        ),
+        ("the ingest key that sent the trace", feed.clone(), ""),
+        ("acme's reader key", reader.clone(), ""),
+        ("globex's writer key", bot.clone(), ""),
+        (
+            "globex's writer key, selecting acme",
+            bot.clone(),
+            "?org=acme",
+        ),
+        ("the operator's key", ADMIN_KEY.to_string(), "?org=acme"),
+    ];
+    for (who, bearer, sel) in refused {
+        for body in [&open, &run] {
+            let (status, raw) = post(&format!("{s}/traces/replay{sel}"), &bearer, body).await;
+            assert!(
+                status == 401 || status == 403,
+                "{who} replayed carol's call in {sel:?}: {status} {raw}"
+            );
+            assert!(
+                !raw.contains(TRACE) && !raw.contains(REPLAYED),
+                "{who}: {raw}"
+            );
+            checked += 1;
+        }
+    }
+    assert_eq!(
+        asked.load(Ordering::SeqCst),
+        0,
+        "a refused replay asked the model"
+    );
+
+    // Carol can't name a model the engine doesn't offer; she replays on the one it does, as sent and as edited.
+    let other = with(json!({"op": "run", "model": "openai/gpt-6.2-sol"}));
+    let (status, raw) = replay("?org=acme", carol.clone(), other).await;
+    assert_eq!(status, 400, "a model the engine doesn't offer: {raw}");
+    assert_eq!(asked.load(Ordering::SeqCst), 0, "{raw}");
+    for body in [&run, &edited] {
+        let (status, raw) = replay("?org=acme", carol.clone(), body.clone()).await;
+        assert_eq!(status, 200, "carol replays her trace's call: {raw}");
+        let v: Value = serde_json::from_str(&raw).unwrap();
+        assert!(
+            v["reply"] == REPLAYED
+                && v["asked_model"] == "replay-stub"
+                && v["tokens"]["output"] == 3
+                && v["original"]["reply"].as_str().unwrap().contains(TRACE),
+            "{raw}"
+        );
+    }
+    assert_eq!(
+        asked.load(Ordering::SeqCst),
+        2,
+        "carol's two replays, and no other call"
+    );
+    assert!(checked >= 29, "{checked}");
+}

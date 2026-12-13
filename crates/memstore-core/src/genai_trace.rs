@@ -98,6 +98,8 @@ pub const KIND_GENERIC: &str = "generic";
 pub const LINK_KIND: &str = "ampup.link.kind";
 /// The kind of a link from a job's trace to the trace of the work that caused it.
 pub const LINK_CAUSED_BY: &str = "caused_by";
+/// The kind of a link from a replay's trace to the model call it asked again ([`links_to`]).
+pub const LINK_REPLAY_OF: &str = "replay_of";
 /// The most things one unit of work is remembered to have made, and the most links one span names.
 const MAX_MADE: usize = 64;
 /// The most things made whose traces are remembered, for the jobs they cause to link to.
@@ -191,8 +193,9 @@ struct Unit {
     notes: Mutex<Map<String, Value>>,
     /// The conversation it says it is part of: named with it, or learned as it ran ([`session`]).
     conversation: Mutex<Option<String>>,
-    /// The spans of the traces that caused it ([`caused_by`]): its span's links.
-    links: Mutex<Vec<Made>>,
+    /// The spans of the traces that caused it ([`caused_by`]), or that it otherwise names ([`links_to`]), each with
+    /// what the link is ([`LINK_KIND`]): its span's links.
+    links: Mutex<Vec<(Made, &'static str)>>,
     /// What it made ([`makes`]), remembered as its trace's once its span is sent.
     made: Mutex<Vec<String>>,
     /// The org its first call was made for (a request knows its org only once it has read who asks).
@@ -298,11 +301,11 @@ impl Unit {
         }
         let links = self.links.lock().unwrap();
         if !links.is_empty() {
-            let mut what = Map::new();
-            what.insert(LINK_KIND.into(), json!(LINK_CAUSED_BY));
             let links: Vec<Value> = links
                 .iter()
-                .map(|(trace, span)| {
+                .map(|((trace, span), kind)| {
+                    let mut what = Map::new();
+                    what.insert(LINK_KIND.into(), json!(kind));
                     json!({"traceId": hex(trace), "spanId": hex(span), "attributes": attributes(&what)})
                 })
                 .collect();
@@ -404,9 +407,47 @@ pub fn caused_by(what: &str) {
         return;
     }
     let mut links = top.links.lock().unwrap();
-    if links.len() < MAX_MADE && !links.contains(&cause) {
-        links.push(cause);
+    if links.len() < MAX_MADE && !links.contains(&(cause, LINK_CAUSED_BY)) {
+        links.push((cause, LINK_CAUSED_BY));
     }
+}
+
+/// Says the trace this runs in names span `span` of trace `trace` (their hex ids, as a span carries them), as `kind`
+/// ([`LINK_REPLAY_OF`]: a replay of that model call): its root span, where the code named it ([`within`]), links to
+/// that span. Nothing for ids that aren't a trace's and a span's, outside a named unit, or where tracing is off.
+pub fn links_to(trace: &str, span: &str, kind: &'static str) {
+    if !enabled() {
+        return;
+    }
+    let (Some(t), Some(s)) = (unhex::<16>(trace), unhex::<8>(span)) else {
+        return;
+    };
+    let Ok(u) = WORK.try_with(Arc::clone) else {
+        return;
+    };
+    if !u.named || u.closed.load(Ordering::Relaxed) {
+        return;
+    }
+    let mut top = &*u;
+    while let Some(p) = top.parent.as_deref().filter(|p| p.named) {
+        top = p;
+    }
+    let mut links = top.links.lock().unwrap();
+    if links.len() < MAX_MADE && !links.contains(&((t, s), kind)) {
+        links.push(((t, s), kind));
+    }
+}
+
+/// `N` bytes from their `2 * N` hex digits.
+fn unhex<const N: usize>(h: &str) -> Option<[u8; N]> {
+    if h.len() != 2 * N {
+        return None;
+    }
+    let mut out = [0u8; N];
+    for (i, b) in out.iter_mut().enumerate() {
+        *b = u8::from_str_radix(h.get(2 * i..2 * i + 2)?, 16).ok()?;
+    }
+    Some(out)
 }
 
 /// Says the unit of work this runs in ([`within`]), and each it is inside, is part of session `id`, where it

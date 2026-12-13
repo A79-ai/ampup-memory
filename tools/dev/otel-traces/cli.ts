@@ -9,6 +9,7 @@ import { checkFeedback, type Post } from "./feedback";
 import { checkKinds } from "./kinds";
 import { checkLists } from "./lists";
 import { checkMonitors } from "./monitors";
+import { checkReplay } from "./replay";
 import { checkSessions } from "./sessions";
 import { checkTools } from "./tools";
 import { checkViews } from "./views";
@@ -76,6 +77,8 @@ const listsOk = await checkLists(browse, post, console.log, opts);
 const monitorsOk = await checkMonitors(browse, post, console.log, opts);
 // Last of the fixtures' checks: it ends the running trace.
 const liveOk = await checkLive(browse, post, console.log, { ...opts, liveAt });
+// After every check that reads every service's traces: the replay's own trace is one more.
+const replayOk = await checkReplay(browse, post, console.log, opts);
 const ok = await check(
   browse,
   service || undefined,
@@ -86,4 +89,4 @@ const ok = await check(
     settledMs,
   },
 );
-process.exit(ok && kindsOk && viewsOk && sessionsOk && feedbackOk && toolsOk && compareOk && listsOk && monitorsOk && liveOk ? 0 : 1);
+process.exit(ok && kindsOk && viewsOk && sessionsOk && feedbackOk && toolsOk && compareOk && listsOk && monitorsOk && liveOk && replayOk ? 0 : 1);

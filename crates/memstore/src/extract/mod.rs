@@ -497,6 +497,21 @@ tokio::task_local! {
     pub(crate) static CALL_USD: std::cell::Cell<(f64, bool)>;
 }
 
+/// A conversation's reply ([`Extractor::converse`]): its text, why it stopped, the tokens and cost its API reported,
+/// the model that answered and how long the call took.
+#[derive(Clone, Debug)]
+pub(crate) struct Conversed {
+    pub(crate) text: String,
+    pub(crate) finish: Option<String>,
+    pub(crate) input: u64,
+    pub(crate) output: u64,
+    pub(crate) usd: Option<f64>,
+    pub(crate) model: String,
+    pub(crate) latency_ms: u64,
+    /// The model refused the temperature asked, and was asked again without one.
+    pub(crate) temperature_dropped: bool,
+}
+
 /// Tokens a model's replies reported, as its API counts them: those paid for, and those of the replies the
 /// model-call cache answered ([`cache`]), which cost nothing this time.
 #[derive(Debug, Default)]
@@ -685,6 +700,36 @@ impl Extractor {
             },
             Tier::Small,
         )
+    }
+
+    /// The model a model call from an application's trace is asked again on by default ([`crate::trace_replay`]):
+    /// `AMPUP_MEMORY_REPLAY` and its `_MODEL`, `_URL`, `_REGION`, `_KEY` and `_KEY_FILE`, each falling back to the
+    /// extractor's (`AMPUP_MEMORY_EXTRACT…`), then to the backend's small default. A reader waits on it: never
+    /// through the Batch API. `AMPUP_MEMORY_REPLAY=off` offers no replay on it (the other roles' models still are).
+    pub fn replay_from_env() -> Result<Option<Self>> {
+        let var = |k: &str| std::env::var(k).ok().filter(|v| !v.trim().is_empty());
+        Self::from_vars(
+            "AMPUP_MEMORY_REPLAY",
+            |k| {
+                let v = var(k)
+                    .or_else(|| var(&k.replacen("AMPUP_MEMORY_REPLAY", "AMPUP_MEMORY_EXTRACT", 1)));
+                match v {
+                    Some(c)
+                        if k == "AMPUP_MEMORY_REPLAY"
+                            && c.eq_ignore_ascii_case("openrouter-batch") =>
+                    {
+                        Some("openrouter".into())
+                    }
+                    v => v,
+                }
+            },
+            Tier::Small,
+        )
+    }
+
+    /// Whether it runs a CLI (`claude -p`, `codex exec`): one prompt a call, no conversation.
+    pub(crate) fn is_cli(&self) -> bool {
+        self.cli.is_some() || self.api == Api::Command
     }
 
     /// The model that judges how runs and sessions went (`crate::sessions::judge`, `crate::advice_loop::judge`):
@@ -1278,6 +1323,191 @@ impl Extractor {
         let v = json!({"choices": [{"message": message}], "usage": usage});
         self.count(&v, false);
         Ok(v)
+    }
+
+    /// A conversation asked again as it is given ([`crate::trace_replay`]): `messages` (`system`, `user` and
+    /// `assistant` turns, `(role, text)`), at most `max_tokens` in reply, at `temperature` where one is given, on any
+    /// API but a CLI's. Never from the model-call cache and never into the training log: it is asked of the model
+    /// each time, and keeps nothing. Counted and gated as every call this extractor makes is ([`Extractor::count`],
+    /// [`model_gate`]), and traced as one ([`memstore_core::genai_trace`]). A model that refuses a temperature is
+    /// asked again without one, and the reply says so (`temperature_dropped`).
+    pub(crate) async fn converse(
+        &self,
+        messages: &[(String, String)],
+        max_tokens: u32,
+        temperature: Option<f64>,
+    ) -> Result<Conversed> {
+        if self.cli.is_some() || self.api == Api::Command {
+            return Err(Refused(format!(
+                "{} runs a CLI, which takes one prompt: a conversation isn't asked again on it",
+                self.backend
+            ))
+            .into());
+        }
+        let mut temperature = temperature;
+        let mut dropped = false;
+        loop {
+            match self.converse_once(messages, max_tokens, temperature).await {
+                Err(e) if temperature.is_some() && refuses_temperature(&e) => {
+                    temperature = None;
+                    dropped = true;
+                }
+                Ok(mut c) => {
+                    c.temperature_dropped = dropped;
+                    return Ok(c);
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    async fn converse_once(
+        &self,
+        messages: &[(String, String)],
+        max_tokens: u32,
+        temperature: Option<f64>,
+    ) -> Result<Conversed> {
+        let system: Vec<&str> = messages
+            .iter()
+            .filter(|(r, _)| r == "system")
+            .map(|(_, t)| t.as_str())
+            .collect();
+        let turns: Vec<&(String, String)> =
+            messages.iter().filter(|(r, _)| r != "system").collect();
+        // As OpenAI's chat API takes it, the system turns in place: what the span says it was sent, too.
+        let chat: Vec<Value> = messages
+            .iter()
+            .map(|(r, t)| json!({"role": r, "content": t}))
+            .collect();
+        let (url, body) = match self.api {
+            Api::OpenAi => {
+                let mut body = json!({"model": self.model, "messages": chat});
+                // OpenAI's own API caps a reply with `max_completion_tokens` (its reasoning models refuse
+                // `max_tokens`); OpenRouter and other OpenAI-compatible servers take `max_tokens`.
+                let cap = match self.url.starts_with("https://api.openai.com/") {
+                    true => "max_completion_tokens",
+                    false => "max_tokens",
+                };
+                body[cap] = json!(max_tokens);
+                if let Some(t) = temperature {
+                    body["temperature"] = json!(t);
+                }
+                if self.backend == "openrouter" {
+                    // What the call cost, as OpenRouter billed it.
+                    body["usage"] = json!({"include": true});
+                }
+                (format!("{}/chat/completions", self.url), body)
+            }
+            Api::Anthropic => {
+                let msgs: Vec<Value> = turns
+                    .iter()
+                    .map(|(r, t)| json!({"role": r, "content": t}))
+                    .collect();
+                let mut body =
+                    json!({"model": self.model, "max_tokens": max_tokens, "messages": msgs});
+                if !system.is_empty() {
+                    body["system"] = json!(system.join("\n\n"));
+                }
+                if let Some(t) = temperature {
+                    body["temperature"] = json!(t);
+                }
+                (format!("{}/messages", self.url), body)
+            }
+            Api::Bedrock => {
+                let msgs: Vec<Value> = turns
+                    .iter()
+                    .map(|(r, t)| json!({"role": r, "content": [{"text": t}]}))
+                    .collect();
+                let mut body =
+                    json!({"messages": msgs, "inferenceConfig": {"maxTokens": max_tokens}});
+                if !system.is_empty() {
+                    body["system"] = json!([{"text": system.join("\n\n")}]);
+                }
+                if let Some(t) = temperature {
+                    body["inferenceConfig"]["temperature"] = json!(t);
+                }
+                let model = match self.auth {
+                    Auth::Aws { .. } => self.model.replace(':', "%3A"),
+                    _ => self.model.clone(),
+                };
+                (format!("{}/model/{model}/converse", self.url), body)
+            }
+            Api::Ollama => {
+                let mut options =
+                    json!({"num_ctx": llm::ollama_context(), "num_predict": max_tokens});
+                if let Some(t) = temperature {
+                    options["temperature"] = json!(t);
+                }
+                let body = json!({"model": self.model, "messages": chat, "stream": false,
+                                  "options": options});
+                (format!("{}/api/chat", self.url), body)
+            }
+            Api::Command => unreachable!("refused by converse"),
+        };
+        model_gate()?;
+        let key = match &self.auth {
+            Auth::Key(k) => k.clone(),
+            Auth::Google => Some(google_token().await?),
+            Auth::Aws { .. } => None,
+        };
+        let mut span = self.call_span();
+        if span.on() {
+            span.input(&json!(chat));
+            span.set("gen_ai.request.max_tokens", max_tokens as u64);
+            if let Some(t) = temperature {
+                span.set("gen_ai.request.temperature", t);
+            }
+        }
+        let asked = std::time::Instant::now();
+        // The API's refusal is kept apart ([`ApiFailed`]): its status and what it said, never its URL.
+        let sent = match self.send_raw(&url, &body, key.as_deref()).await {
+            Ok((status, text)) if status.is_success() => serde_json::from_str::<Value>(&text)
+                .map_err(|_| Refused(format!("{url}: {NOT_JSON}")).into()),
+            Ok((status, text)) => Err(anyhow::Error::new(ApiFailed {
+                status: status.as_u16(),
+                message: ApiFailed::message_of(&text),
+                logged: format!(
+                    "{url}: {status}: {}",
+                    text.chars().take(300).collect::<String>()
+                ),
+            })),
+            Err(e) => Err(e),
+        };
+        let v = match sent {
+            Ok(v) => v,
+            Err(e) => {
+                span.fail(&e);
+                return Err(e);
+            }
+        };
+        let latency_ms = asked.elapsed().as_millis() as u64;
+        self.count(&v, false);
+        self.replied(&mut span, &v);
+        let text = match self.text(&url, &v) {
+            Ok(t) => t,
+            Err(e) => {
+                span.fail(&e);
+                return Err(e);
+            }
+        };
+        let finish = self.stop(&v).map(str::to_string);
+        span.answer(&text, finish.as_deref());
+        let (input, output) = self.tokens_of(&v);
+        Ok(Conversed {
+            usd: self.usd_of(&v, input, output),
+            model: v["model"]
+                .as_str()
+                .or(v["modelId"].as_str())
+                .filter(|m| !m.is_empty())
+                .unwrap_or(&self.model)
+                .to_string(),
+            text,
+            finish,
+            input,
+            output,
+            latency_ms,
+            temperature_dropped: false,
+        })
     }
 
     /// The model's reply to one prompt.
@@ -1892,6 +2122,24 @@ impl Extractor {
 
     /// One synchronous call: the reply's JSON, and its body as the API sent it.
     async fn send(&self, url: &str, body: &Value, key: Option<&str>) -> Result<(Value, String)> {
+        let (status, text) = self.send_raw(url, body, key).await?;
+        if !status.is_success() {
+            // Down, not the episode's fault: the API failing or busy, and also refusing our key, our account
+            // (out of credit) or the model's name. Those are fixed by whoever runs memstore; counted against
+            // the episodes, every episode would be given up on within a few rounds.
+            return Err(Self::failed(url, status, &text));
+        }
+        let v = serde_json::from_str(&text).map_err(|_| Refused(format!("{url}: {NOT_JSON}")))?;
+        Ok((v, text))
+    }
+
+    /// [`Extractor::send`]'s request and the API's answer, whatever its status: its status and its text.
+    async fn send_raw(
+        &self,
+        url: &str,
+        body: &Value,
+        key: Option<&str>,
+    ) -> Result<(reqwest::StatusCode, String)> {
         let req = self.signed(self.post(url, body, key)).await?;
         let down = |e: reqwest::Error| anyhow::Error::new(e).context(format!("POST {url}"));
         let res = match HTTP
@@ -1921,14 +2169,7 @@ impl Extractor {
         };
         let status = res.status();
         let text = res.text().await?;
-        if !status.is_success() {
-            // Down, not the episode's fault: the API failing or busy, and also refusing our key, our account
-            // (out of credit) or the model's name. Those are fixed by whoever runs memstore; counted against
-            // the episodes, every episode would be given up on within a few rounds.
-            return Err(Self::failed(url, status, &text));
-        }
-        let v = serde_json::from_str(&text).map_err(|_| Refused(format!("{url}: {NOT_JSON}")))?;
-        Ok((v, text))
+        Ok((status, text))
     }
 
     /// Counts what a reply cost, as the API counted it: what a model run costs, and later its credits. A reply
@@ -4252,7 +4493,73 @@ pub(crate) fn cut_short(e: &anyhow::Error) -> bool {
 fn refuses_temperature(e: &anyhow::Error) -> bool {
     e.downcast_ref::<Refused>()
         .is_some_and(|r| r.0.contains(": 400 ") && r.0.contains("temperature"))
+        || e.downcast_ref::<ApiFailed>()
+            .is_some_and(|a| a.status == 400 && a.logged.contains("temperature"))
 }
+
+/// A model API that answered a conversation ([`Extractor::converse`]) with an error: its HTTP status and the short
+/// message it gave, which a caller may read, apart from what only the server's log says (`logged`: the URL and the
+/// whole answer). Its `Display` is the status and the message alone.
+#[derive(Debug)]
+pub(crate) struct ApiFailed {
+    pub(crate) status: u16,
+    /// What the API said (its JSON error's `message`, else nothing), up to 200 characters, with no link in it.
+    pub(crate) message: String,
+    logged: String,
+}
+
+impl ApiFailed {
+    /// The message an API's error answer gives, in the shapes the APIs give it (`{error: {message}}`,
+    /// `{error: "…"}`, `{message}`), short and with every word that holds a link or a host's address dropped.
+    fn message_of(text: &str) -> String {
+        let v: Value = serde_json::from_str(text).unwrap_or(Value::Null);
+        let m = [&v["error"]["message"], &v["error"], &v["message"]]
+            .into_iter()
+            .find_map(Value::as_str)
+            .unwrap_or_default();
+        let kept: Vec<&str> = m
+            .split_whitespace()
+            .filter(|w| {
+                !w.contains("://") && !w.contains('/') && !w.contains('@') && !looks_like_host(w)
+            })
+            .collect();
+        kept.join(" ").chars().take(200).collect()
+    }
+
+    /// What the server's log says of it: the URL, with its query left out, the status and the answer.
+    pub(crate) fn logged(&self) -> String {
+        match self.logged.split_once('?') {
+            Some((head, _)) => format!("{head}?…"),
+            None => self.logged.clone(),
+        }
+    }
+}
+
+/// Whether a word reads as a host's address: a dotted name with a letter-only last part, or numbers and dots.
+fn looks_like_host(w: &str) -> bool {
+    let w = w.trim_matches(|c: char| !c.is_ascii_alphanumeric());
+    let parts: Vec<&str> = w.split('.').collect();
+    parts.len() >= 2
+        && parts.iter().all(|p| !p.is_empty())
+        && (parts
+            .iter()
+            .all(|p| p.chars().all(|c| c.is_ascii_digit() || c == ':'))
+            || parts
+                .last()
+                .is_some_and(|t| t.len() >= 2 && t.chars().all(|c| c.is_ascii_alphabetic())))
+}
+
+impl std::fmt::Display for ApiFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "the model's API answered {}", self.status)?;
+        if !self.message.is_empty() {
+            write!(f, ": {}", self.message)?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for ApiFailed {}
 
 /// The longest answer a call may ask for and still be a short one ([`Extractor::quick_effort`]): the router's
 /// 1,500 tokens and under.

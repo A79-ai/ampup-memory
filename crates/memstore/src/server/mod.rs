@@ -7955,6 +7955,14 @@ async fn handle(
             json!({"error": "POST {op: list|set_score_rule|set_alert_rule|delete_rule|set_webhook|delete_webhook|firings|evaluate, ...} to /traces/monitors"}),
         ));
     }
+    // A model call from an application's trace asked again (`crate::trace_replay`): its reader's, never a key's.
+    let trace_replay_route = !internal && path == "/traces/replay";
+    if trace_replay_route && req.method() != hyper::Method::POST {
+        return Ok(reply(
+            StatusCode::METHOD_NOT_ALLOWED,
+            json!({"error": "POST {op: open|run, trace_id, span_id, messages?, model?, params?} to /traces/replay"}),
+        ));
+    }
     let log_route = !internal && path == "/log_answer";
     if log_route && req.method() != hyper::Method::POST {
         return Ok(reply(
@@ -8027,6 +8035,7 @@ async fn handle(
         && !trace_feedback_route
         && !trace_lists_route
         && !trace_monitors_route
+        && !trace_replay_route
         && !runs_route
         && !traces_route
         && !transcripts_route
@@ -9544,6 +9553,91 @@ async fn handle(
                     )
                 }
             },
+        });
+    }
+    // `/traces/replay`: a model call from an application's trace, asked again (`crate::trace_replay`). A person
+    // who reads and writes this memory, signed in as themselves (on a server that identifies no one, its one caller),
+    // on a span they read: never a key, the ingest key that sent the trace and the operator's among them, and never a
+    // viewer (it spends the org's model allowance). A span the caller can't read answers as one never sent.
+    if trace_replay_route {
+        let Some(who) = who.clone() else {
+            return Ok(reply(StatusCode::NOT_FOUND, json!({"error": "not here"})));
+        };
+        let person = via.key.is_none()
+            && !via.read_only
+            && via.may_read()
+            && (via.person || state.fixed())
+            && writes_for(
+                &state,
+                &via,
+                &scope,
+                sel_org.as_deref(),
+                sel_team.as_deref(),
+            ) == Writes::Scope;
+        if !person {
+            let why = match via.read_only {
+                true => reads_only_why(&who, &via, None),
+                false => format!(
+                    "a model call of {scope}'s traces isn't replayed for {} here: a person who reads and writes this memory, signed in as themselves, replays one they read",
+                    who.user()
+                ),
+            };
+            eprintln!("refused {path} for {}: {why} (app {app})", who.user());
+            let mine = member_org(&state, None, &via, scope.org_name()).await;
+            refused(mine, who.user(), 403, audit::Reason::NotMember);
+            return Ok(reply(StatusCode::FORBIDDEN, json!({"error": why})));
+        }
+        if !view.is_main() {
+            return Ok(reply(
+                StatusCode::BAD_REQUEST,
+                json!({"error": "a replay reads the trace on main as it is now: drop the branch and snapshot (at)"}),
+            ));
+        }
+        record_use(&state, Some(&who), &via, &scope, audit::route(&path), true).await;
+        let args: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+        // A run asks a model on the server's account: stopped with asking, and past its org's month's model
+        // allowance or its expiry (`crate::limits`), as an agent run is. Opening one reads the trace alone.
+        if args["op"].as_str() != Some("open") {
+            if let Some(why) = stopped_why(&state, "ask") {
+                return Ok(reply(StatusCode::TOO_MANY_REQUESTS, json!({"error": why})));
+            }
+            if let Some(l) = crate::limits::model_gate(scope.org_name()) {
+                return Ok(reply(limit_status(&l), l.body()));
+            }
+        }
+        let store = state.store.read().unwrap().clone();
+        let dir = crate::people::directory::Directory::load(&store).await.ok();
+        let agent: Vec<&str> = agent_run::MODELS.iter().map(|(_, m)| *m).collect();
+        let offered = crate::trace_replay::offered(dir.as_ref(), &scope, &agent);
+        let done = crate::trace_replay::handle(&store, &scope, &who, &args, &offered).await;
+        return Ok(match done {
+            Ok(v) => reply(StatusCode::OK, v),
+            Err(e) => {
+                if let Some(r) = e.downcast_ref::<crate::trace_feedback::Refused>() {
+                    let status = match r {
+                        crate::trace_feedback::Refused::Bad(_) => StatusCode::BAD_REQUEST,
+                        crate::trace_feedback::Refused::NotFound(_) => StatusCode::NOT_FOUND,
+                        crate::trace_feedback::Refused::Forbidden(_) => StatusCode::FORBIDDEN,
+                    };
+                    reply(status, json!({"error": r.to_string()}))
+                } else if let Some(h) = e.downcast_ref::<crate::trace_replay::Held>() {
+                    let status = match h {
+                        crate::trace_replay::Held::TooMany(_) => StatusCode::TOO_MANY_REQUESTS,
+                        crate::trace_replay::Held::NoModel(_) => StatusCode::SERVICE_UNAVAILABLE,
+                        crate::trace_replay::Held::ModelFailed(_) => StatusCode::BAD_GATEWAY,
+                    };
+                    reply(status, json!({"error": h.to_string()}))
+                } else if let Some(l) = e.downcast_ref::<crate::limits::LimitReached>() {
+                    reply(limit_status(l), l.body())
+                } else {
+                    eprintln!("trace replay failed: {e:#}");
+                    crate::report::failure("trace replay", &e);
+                    reply(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        json!({"error": "replay failed"}),
+                    )
+                }
+            }
         });
     }
     if about_route {

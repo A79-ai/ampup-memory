@@ -23,6 +23,7 @@ import { bySpan } from "./traceFeedback";
 import { FeedbackBar, type Feedback } from "./traceFeedbackUi";
 import { AddToLists } from "./traceListsUi";
 import { ScorePills, useScores } from "./traceMonitorsUi";
+import { ReplayBody } from "./traceReplayUi";
 import { scoresBySpan } from "./traceMonitors";
 import { count, money } from "./traceStats";
 import { inNode } from "./traceGraph";
@@ -491,6 +492,18 @@ export function Waterfall({
                       {more && <span className="tv-more"> · {more}</span>}
                       {fate && <span className={n.retryOf && !n.failed ? "tv-ok" : "tv-fate"}> · {fate}</span>}
                     </button>
+                    {n.role === "model" && n.span && !n.group && (
+                      <button
+                        type="button"
+                        className="tv-rp"
+                        title="Replay this model call: edit its messages, model and parameters, and ask it again"
+                        aria-label={`Replay ${fullName(n)}`}
+                        data-replay-row={n.id}
+                        onClick={() => st.pick(n.id, "replay")}
+                      >
+                        ↻
+                      </button>
+                    )}
                   </span>
                   <span className="tv-lane" onClick={choose}>
                     <i className="tv-tick" style={{ left: "25%" }} />
@@ -1051,6 +1064,7 @@ export function SpanDrawer({ m, n, st, order, fb }: { m: TraceModel; n: Node; st
             parametersOf(s!).length > 0 && ["parameters", "Parameters"],
             ["timing", "Timing"],
             ["attributes", "Attributes"],
+            ["replay", "Replay"],
           ].filter(Boolean) as [string, string][])
         : n.role === "tool"
           ? [
@@ -1123,6 +1137,11 @@ export function SpanDrawer({ m, n, st, order, fb }: { m: TraceModel; n: Node; st
             <button type="button" className="tv-lk" title="The span as it was stored: OTLP JSON" onClick={() => copy("json", JSON.stringify(s.row.span, null, 2))}>
               {copied === "json" ? "Copied" : "Copy as JSON"}
             </button>
+            {n.role === "model" && (
+              <button type="button" className="tv-lk" title="Edit this call's messages, model and parameters, and ask it again" onClick={() => st.pick(n.id, "replay")} data-replay-open>
+                Replay
+              </button>
+            )}
           </div>
         )}
         {fb && s && <FeedbackBar key={n.id} fb={fb} target={{ trace_id: m.traceId, span_id: s.id }} what="span" />}
@@ -1139,6 +1158,8 @@ export function SpanDrawer({ m, n, st, order, fb }: { m: TraceModel; n: Node; st
       <div className="tv-dr-body" role="tabpanel">
         {tab === "attributes" && s ? (
           <SpanAttributes s={s} t0={m.t0} />
+        ) : tab === "replay" && s && n.role === "model" ? (
+          <ReplayBody traceId={m.traceId} spanId={s.id} />
         ) : n.role === "person" ? (
           <PersonBody m={m} st={st} />
         ) : n.sub && tab !== "input" ? (

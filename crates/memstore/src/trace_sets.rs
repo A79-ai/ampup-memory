@@ -296,7 +296,7 @@ fn any(v: &Value) -> Value {
     Value::Null
 }
 
-fn attributes(kvs: &[Value]) -> Map<String, Value> {
+pub(crate) fn attributes(kvs: &[Value]) -> Map<String, Value> {
     kvs.iter()
         .filter_map(|a| Some((a["key"].as_str()?.to_string(), any(&a["value"]))))
         .collect()
@@ -339,7 +339,7 @@ fn indexed(attrs: &Map<String, Value>, prefix: &str) -> Option<Value> {
 
 /// What a stored span (OTLP JSON) says it was given and answered, and its system instructions: each as the span
 /// says it, None where it says none.
-fn io(span: &str) -> [Option<Value>; 3] {
+pub(crate) fn io(span: &str) -> [Option<Value>; 3] {
     let v: Value = serde_json::from_str(span).unwrap_or(Value::Null);
     let attrs = attributes(v["attributes"].as_array().map_or(&[][..], Vec::as_slice));
     let first = |keys: &[&str], flat: [&str; 2]| {
