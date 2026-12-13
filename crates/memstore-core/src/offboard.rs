@@ -2307,11 +2307,31 @@ impl Store {
         })
         .await?;
         // And the trace monitoring they set up as an admin (`crate::otel_scores`): their scoring and alert rules, the
-        // webhook they named, and what their rules fired (counted as they read).
+        // webhook they named, and what their rules fired (counted as they read). A rule or webhook is its newest row
+        // by name, so every row of a name they wrote goes: what they replaced or deleted doesn't stand again.
+        let their_names: HashSet<(String, String)> = self
+            .side_rows_now(ns, crate::otel_scores::OTEL_MONITORS)
+            .await?
+            .iter()
+            .flat_map(|b| {
+                let (kinds, names, authors) =
+                    (strings(b, "kind"), strings(b, "name"), strings(b, "author"));
+                (0..b.num_rows())
+                    .filter(|&i| crate::people::directory::forgets(&authors[i], user))
+                    .map(|i| (kinds[i].clone(), names[i].clone()))
+                    .collect::<Vec<_>>()
+            })
+            .collect();
         self.rewrite_table(ns, crate::otel_scores::OTEL_MONITORS, &mut |b| {
-            Ok(strings(b, "author")
-                .iter()
-                .map(|a| Some(!crate::people::directory::forgets(a, user)))
+            let (kinds, names, authors) =
+                (strings(b, "kind"), strings(b, "name"), strings(b, "author"));
+            Ok((0..b.num_rows())
+                .map(|i| {
+                    Some(
+                        !crate::people::directory::forgets(&authors[i], user)
+                            && !their_names.contains(&(kinds[i].clone(), names[i].clone())),
+                    )
+                })
                 .collect())
         })
         .await?;

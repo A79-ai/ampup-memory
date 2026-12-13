@@ -3,14 +3,17 @@
 //! ([`crate::trace_scores`]), the alert rules checked on a schedule ([`crate::trace_alerts`]), the webhook alerts
 //! are sent to, and the alerts that fired.
 //!
-//! - `{op: "list"}`: the rules, the webhook and the alerts fired in the last 7 days.
+//! - `{op: "list"}`: the rules, the caller's webhook and the alerts their rules fired in the last 7 days.
 //! - `{op: "set_score_rule", name, check, value?, service?}`, `{op: "set_alert_rule", name, metric, over,
 //!   window_hours?, service?, kind?, model?, prompt?}`: a rule, made or replaced by name.
 //! - `{op: "delete_rule", kind: "score" | "alert", name}`.
-//! - `{op: "set_webhook", url}`, `{op: "delete_webhook"}`: where firing alerts are sent (https, to a public
-//!   address; on a server on this machine alone, http to this machine too).
-//! - `{op: "firings", days?}`: the alerts fired in the last `days` (1 to 30, 7 by default).
-//! - `{op: "evaluate"}`: checks the alert rules now, as the schedule does.
+//! - `{op: "set_webhook", url}`, `{op: "delete_webhook"}`: where the caller's rules' firings are sent (https, to a
+//!   public address; on a server on this machine alone, http to this machine too). Each admin names their own.
+//! - `{op: "firings", days?}`: the alerts the caller's rules fired in the last `days` (1 to 30, 7 by default).
+//! - `{op: "evaluate"}`: checks the caller's alert rules now, as the schedule does.
+//!
+//! A firing's figures count what its rule's author reads, so only that author reads them, and they go only to the
+//! webhook that author set.
 //!
 //! Who: the org's admins (an operator too), signed in as themselves, never a key; on a server on this machine, its
 //! one caller. Nobody else reads a rule or the webhook: both are refused as any admin route is.
@@ -50,12 +53,13 @@ fn row(kind: &str, name: &str, body: Value, author: &str, deleted: bool) -> Moni
     }
 }
 
-/// The webhook a scope's alerts go to, if one is set.
-pub async fn webhook(store: &Store, scope: &Scope) -> Result<Option<String>> {
+/// The webhook `author`'s alerts in a scope go to, if they set one: each admin names their own, and a rule's firings
+/// go only to its author's, so no admin's figures reach a URL another admin chose.
+pub async fn webhook(store: &Store, scope: &Scope, author: &str) -> Result<Option<String>> {
     Ok(standing(store, scope, "webhook")
         .await?
         .into_iter()
-        .next()
+        .find(|r| r.name == author)
         .and_then(|r| {
             serde_json::from_str::<Value>(&r.body).ok()?["url"]
                 .as_str()
@@ -89,13 +93,20 @@ fn webhook_url(v: &Value, local: bool) -> Result<String> {
     Ok(url.to_string())
 }
 
-/// The alerts fired in `scope` since `since` (µs), newest first.
-pub async fn firings(store: &Store, scope: &Scope, since: i64) -> Result<Vec<Value>> {
+/// The alerts fired in `scope` since `since` (µs), newest first: of the rules `author` set alone, where given. A
+/// firing's figures are what its rule's author reads, so they are shown to that author alone.
+pub async fn firings(
+    store: &Store,
+    scope: &Scope,
+    since: i64,
+    author: Option<&str>,
+) -> Result<Vec<Value>> {
     let mut out: Vec<(i64, Value)> = store
         .otel_monitors(scope)
         .await?
         .into_iter()
         .filter(|r| r.kind == "firing" && r.recorded_at >= since)
+        .filter(|r| author.is_none_or(|a| r.author == a))
         .map(|r| {
             let mut v: Value = serde_json::from_str(&r.body).unwrap_or(Value::Null);
             v["recorded_at"] = json!(crate::trace_feedback::when(r.recorded_at));
@@ -107,7 +118,8 @@ pub async fn firings(store: &Store, scope: &Scope, since: i64) -> Result<Vec<Val
 }
 
 /// Answers one `POST /traces/monitors` request by `author`, an admin of `scope` (the server checked). `local`: a
-/// server on this machine, whose webhook may be on it. `evaluate`: what `{op: "evaluate"}` runs.
+/// server on this machine, whose webhook may be on it. `evaluate`: what `{op: "evaluate"}` runs (the caller's own
+/// rules alone).
 pub async fn handle<F, Fut>(
     store: &Store,
     scope: &Scope,
@@ -148,8 +160,8 @@ where
             Ok(json!({
                 "score_rules": shown(standing(store, scope, "score_rule").await?),
                 "alert_rules": shown(standing(store, scope, "alert_rule").await?),
-                "webhook": webhook(store, scope).await?,
-                "firings": firings(store, scope, since).await?,
+                "webhook": webhook(store, scope, author).await?,
+                "firings": firings(store, scope, since, Some(author)).await?,
             }))
         }
         Some("set_score_rule") => {
@@ -211,20 +223,14 @@ where
             store
                 .write_otel_monitors(
                     scope,
-                    &[row(
-                        "webhook",
-                        "webhook",
-                        json!({"url": url}),
-                        author,
-                        false,
-                    )],
+                    &[row("webhook", author, json!({"url": url}), author, false)],
                 )
                 .await?;
             Ok(json!({"webhook": url}))
         }
         Some("delete_webhook") => {
             store
-                .write_otel_monitors(scope, &[row("webhook", "webhook", json!({}), author, true)])
+                .write_otel_monitors(scope, &[row("webhook", author, json!({}), author, true)])
                 .await?;
             Ok(json!({"webhook": null}))
         }
@@ -237,7 +243,7 @@ where
                     .ok_or_else(|| bad("days is a whole number of days, 1 to 30"))?,
             };
             let since = crate::now_micros() - days as i64 * 86_400_000_000;
-            Ok(json!({"days": days, "firings": firings(store, scope, since).await?}))
+            Ok(json!({"days": days, "firings": firings(store, scope, since, Some(author)).await?}))
         }
         Some("evaluate") => evaluate().await,
         _ => Err(bad(

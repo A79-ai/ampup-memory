@@ -235,9 +235,10 @@ as if it didn't exist.
   `auto_scores`, `bad_feedback`, or `prompt_bad_rate` with `prompt` (how far the newest version's share of bad
   feedback stands above the previous version's). It counts what the admin who set it reads, while they are an
   admin, is checked every `AMPUP_MEMORY_TRACE_ALERTS_SECS` (300 by default; 0 turns the schedule off) by the
-  server holding the writer lease and on `evaluate`, and fires at most once a window. A firing is recorded
-  (`firings`) and POSTed as JSON to the webhook, if one is set: the rule, the figure, the threshold, when, and
-  links, never a word of a trace. A webhook is https to a public address (on `serve --local`, http to this
+  server holding the writer lease and on `evaluate` (the caller's own rules), and fires at most once a window. Each
+  admin names their own webhook. A firing is recorded, read by its rule's author alone (`firings`), and POSTed as
+  JSON to the webhook that author set, if any: the rule, the figure, the threshold, when, and links, never a word
+  of a trace. A webhook is https to a public address (on `serve --local`, http to this
   machine too), resolved and checked on each send, with no redirect followed; the URL is never logged.
 - `/browse {"op": "otel_metrics", "days": 7, "by"?: "service" | "kind" | "model", "service"?, "kind"?, "model"?}`:
   series over the window (1 to 30 days), a point per day, or per hour for 2 days or less, each with `traces`,

@@ -1157,7 +1157,7 @@ pub async fn serve_with(
                 let _round = crate::running::running("trace alerts round");
                 let store = st.writing_store();
                 for scope in trace_alert_scopes(&st, &store).await {
-                    if let Err(e) = trace_alerts_in(&st, &store, &scope).await {
+                    if let Err(e) = trace_alerts_in(&st, &store, &scope, None).await {
                         eprintln!("trace alerts in {scope}: {e:#}");
                     }
                 }
@@ -7087,7 +7087,12 @@ async fn trace_alert_scopes(state: &Arc<State>, store: &Store) -> Vec<Scope> {
 /// Checks `scope`'s trace alert rules now ([`crate::trace_alerts::evaluate`]): each counts what its author reads,
 /// while they are one of the org's admins the directory holds (on a server that identifies no one, its one caller,
 /// reading as it does).
-async fn trace_alerts_in(state: &Arc<State>, store: &Store, scope: &Scope) -> Result<Value> {
+async fn trace_alerts_in(
+    state: &Arc<State>,
+    store: &Store,
+    scope: &Scope,
+    only: Option<&str>,
+) -> Result<Value> {
     let fixed = state.fixed();
     let dir = match fixed {
         true => None,
@@ -7105,7 +7110,8 @@ async fn trace_alerts_in(state: &Arc<State>, store: &Store, scope: &Scope) -> Re
         (o.members.get(&user) == Some(&crate::people::directory::Role::Admin) && !o.removed(&user))
             .then(|| crate::digest::directory_reader(dir, org, &user))
     };
-    crate::trace_alerts::evaluate(store, scope, &reader, &state.public_url, fixed).await
+    let local = fixed && state.loopback_only;
+    crate::trace_alerts::evaluate(store, scope, &reader, &state.public_url, local, only).await
 }
 
 /// OTLP's answer to an export: [`crate::otel::Built::reply`], or `/ingest`'s refusal.
@@ -9471,14 +9477,17 @@ async fn handle(
             return Ok(reply(StatusCode::NOT_FOUND, json!({"error": "not here"})));
         };
         let store = state.store.read().unwrap().clone();
-        let admin = state.fixed()
+        // A server on this machine, on its own port (not its keyed port): its one caller, whose webhook may be on it.
+        let local = state.fixed() && state.loopback_only && keyed.is_none();
+        let admin = local
             || (via.key.is_none()
                 && via.person
                 && !via.read_only
                 && match scope.org_name() {
                     Some(org) => {
+                        // The directory at most the max staleness old, as an admin's changes are decided.
                         superuser
-                            || crate::people::directory::Directory::behind(&store)
+                            || crate::people::directory::Directory::load(&store)
                                 .await
                                 .is_ok_and(|d| d.is_admin(who.user(), &via, org))
                     }
@@ -9502,16 +9511,16 @@ async fn handle(
         }
         record_use(&state, Some(&who), &via, &scope, audit::route(&path), true).await;
         let args: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
-        let (st, sc) = (state.clone(), scope.clone());
+        let (st, sc, me) = (state.clone(), scope.clone(), who.user().to_string());
         let done = crate::trace_monitors::handle(
             &store,
             &scope,
             who.user(),
-            state.fixed(),
+            local,
             &args,
             || async move {
                 let store = st.store.read().unwrap().clone();
-                trace_alerts_in(&st, &store, &sc).await
+                trace_alerts_in(&st, &store, &sc, Some(&me)).await
             },
         )
         .await;

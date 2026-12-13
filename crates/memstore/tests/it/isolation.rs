@@ -2523,6 +2523,64 @@ async fn trace_monitors_reach_only_admins(
     assert_eq!(v["alerts"][0]["value"], 0.0, "{raw}");
     let (_, raw) = monitors(org, &alice, json!({"op": "firings"})).await;
     assert!(!raw.contains("xmonalert"), "{raw}");
+    // Made an admin too, Carol sets her own webhook and an alert on scores: it counts her trace's and fires. The
+    // firing's figures are what she reads, so they are hers alone: Alice, an admin who can't read the trace, learns
+    // nothing of it from the firing, nor from Carol's webhook, which her own rules would never be sent to.
+    let promote = |role: &str| json!({"op": "add_member", "org": "acme", "user": "carol@acme.com", "role": role});
+    let (status, raw) = post(&format!("{s}/admin"), ADMIN_KEY, &promote("admin")).await;
+    assert_eq!(status, 200, "{raw}");
+    let start = Instant::now();
+    while monitors(org, carol, json!({"op": "list"})).await.0 != 200 {
+        assert!(
+            start.elapsed() < Duration::from_secs(15),
+            "carol never became acme's admin"
+        );
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    for body in [
+        json!({"op": "set_webhook", "url": "https://hooks.example.com/xmoncarolhook"}),
+        json!({"op": "set_alert_rule", "name": "xmoncarolalert", "metric": "auto_scores", "over": 0}),
+    ] {
+        let (status, raw) = monitors(org, carol, body.clone()).await;
+        assert_eq!(status, 200, "carol: {body}: {raw}");
+    }
+    let (status, raw) = monitors(org, carol, json!({"op": "evaluate"})).await;
+    assert_eq!(status, 200, "{raw}");
+    let v: Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(
+        v["alerts"].as_array().unwrap().len(),
+        1,
+        "carol's own rule alone: {raw}"
+    );
+    assert_eq!(v["alerts"][0]["state"], "fired", "{raw}");
+    let (_, raw) = monitors(org, carol, json!({"op": "firings"})).await;
+    assert!(raw.contains("xmoncarolalert"), "{raw}");
+    for body in [
+        json!({"op": "firings", "days": 30}),
+        json!({"op": "evaluate"}),
+        json!({"op": "list"}),
+    ] {
+        let (status, raw) = monitors(org, &alice, body.clone()).await;
+        assert_eq!(status, 200, "{raw}");
+        let v: Value = serde_json::from_str(&raw).unwrap();
+        assert!(
+            !raw.contains("xmoncarolhook")
+                && v["firings"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .all(|f| f["alert"] != "xmoncarolalert")
+                && v["alerts"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .all(|a| a["alert"] != "xmoncarolalert"),
+            "alice learns of carol's trace from her firing: {body}: {raw}"
+        );
+        checked += 1;
+    }
+    let (status, raw) = post(&format!("{s}/admin"), ADMIN_KEY, &promote("member")).await;
+    assert_eq!(status, 200, "{raw}");
     checked
 }
 

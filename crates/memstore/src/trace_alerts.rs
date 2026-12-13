@@ -12,8 +12,8 @@
 //! A rule counts what its author reads, as they would read it now: the admin who set it last, while they are still
 //! one of the org's admins (on a server on this machine, its one caller). A rule whose author is no longer an admin
 //! is not checked. A rule fires at most once a window: once fired, it is not checked again until its window has
-//! passed since. A firing is recorded (`otel_monitors`, read by the admins: `{op: "firings"}`) and sent to the
-//! scope's webhook, if one is set, as JSON: the rule, the figure, the threshold, when, and links. It carries no
+//! passed since. A firing is recorded (`otel_monitors`, read by its rule's author alone: `{op: "firings"}`) and
+//! sent to the webhook that author set, if they set one, as JSON: the rule, the figure, the threshold, when, and links. It carries no
 //! words of any trace: counts, figures, names of services, kinds, models and prompts, and links.
 
 use anyhow::Result;
@@ -178,8 +178,9 @@ async fn figure(
     ))
 }
 
-/// Checks `scope`'s alert rules now: each as its author reads (`reader`: None for an author no longer allowed to set
-/// it), recording and sending each that fires. `base`: this server's public URL, for a firing's links. `local`: a
+/// Checks `scope`'s alert rules now (`only`: those one admin set): each as its author reads (`reader`: None for an
+/// author no longer an admin, checked again on every round), recording each that fires for its author alone and
+/// sending it to the webhook its author set. `base`: this server's public URL, for a firing's links. `local`: a
 /// server on this machine, whose webhook may be on it. Answers what each rule came to.
 pub async fn evaluate(
     store: &Store,
@@ -187,14 +188,19 @@ pub async fn evaluate(
     reader: &(dyn Fn(&str) -> Option<Principal> + Sync),
     base: &str,
     local: bool,
+    only: Option<&str>,
 ) -> Result<Value> {
     let now = crate::now_micros();
-    let rules = crate::trace_monitors::standing(store, scope, "alert_rule").await?;
+    let rules: Vec<_> = crate::trace_monitors::standing(store, scope, "alert_rule")
+        .await?
+        .into_iter()
+        .filter(|r| only.is_none_or(|a| r.author == a))
+        .collect();
     if rules.is_empty() {
         return Ok(json!({"alerts": []}));
     }
-    let fired = crate::trace_monitors::firings(store, scope, now - 720 * 3_600_000_000).await?;
-    let hook = crate::trace_monitors::webhook(store, scope).await?;
+    let fired =
+        crate::trace_monitors::firings(store, scope, now - 720 * 3_600_000_000, None).await?;
     let mut out = Vec::new();
     for row in rules {
         let Ok(rule) = Rule::of(&serde_json::from_str(&row.body).unwrap_or(Value::Null)) else {
@@ -246,6 +252,8 @@ pub async fn evaluate(
             "fired_at_us": now,
             "links": {"studio": format!("{base}/studio/"), "browse": format!("{base}/browse"), "query": query},
         });
+        // Its author's own webhook, read now: never one another admin set.
+        let hook = crate::trace_monitors::webhook(store, scope, &row.author).await?;
         let sent = match &hook {
             None => "no webhook".to_string(),
             Some(url) => {
