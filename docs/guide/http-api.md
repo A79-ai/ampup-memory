@@ -159,6 +159,8 @@ as if it didn't exist.
 | `POST /acl` | admin key | `{source_prefix \| source \| episode_id, acl}` |
 | `POST /feedback` | a person who may read the fact | `{fact_id, signal: positive \| negative \| very_negative, reason?}` |
 | `POST /traces/feedback` | a person who may read the trace, or the ingest key that sent it | `{trace_id, span_id?, value, note?}` on a trace or one of its spans, `{conversation_id, service?, value, note?}` on a session; `withdraw: true` in place of `value` |
+| `POST /traces/sets` | a person who reads and writes this memory | `{op: "create", name}`, `{op: "add", set, trace_id, span_id?, expected? \| expected_label?, note?}`, `{op: "remove", set, trace_id, span_id?}` |
+| `POST /traces/queues` | a person who reads and writes this memory | `{op: "create", name, rule?}`, `{op: "add", queue, trace_id, span_id?, note?}`, `{op: "next", queue, days?}`, `{op: "done", queue, trace_id, span_id?}` |
 
 - `/ingest`: an ACL must name its readers (empty or `*` is a 400). A record for a whole org names
   `group:<org>.all`. On `serve --local`, its one caller ingests into the memory it serves (a person bringing in
@@ -178,6 +180,25 @@ as if it didn't exist.
   `bad` or another label (`relabelled`). Feedback is read by whoever reads every part of the trace (or session)
   its author read when giving it, and is erased when any of those parts is erased or expires. `conversation_id` is
   the session's id as the trace reads show it.
+- `/traces/sets` keeps test sets made from traces. A set belongs to the org (or team) asked, and is named by its
+  id or its name. An item is a reference to a trace or one of its spans the caller may read (one they can't read
+  answers as one never sent, 404), with the output it should have given (`expected`, text, or `expected_label`, a
+  short label) and a `note`; it holds no copy of the span. `/browse {"op": "otel_sets"}` lists the sets, `{"op":
+  "otel_set", "set": ..., "limit": 100, "offset": 0}` reads one with each item's `input` and `output` as its span
+  is stored now, and `{"op": "otel_set_export", "set": ...}` answers the same as JSON Lines (`jsonl`: a line an
+  item, with `input`, `output`, `expected`, `trace_id` and `span_id`) for an evaluation tool. A reader gets, and
+  is counted, only the items on traces they may read; an item goes when its trace is erased or expires.
+- `/traces/queues` keeps queues of traces waiting for a person's feedback. A queue's `rule` says which traces
+  enter: `{"kind": "judge"}` (the trace's kind, `ampup.trace.kind`), `{"service": ...}`, `{"error": true}` (a span
+  failed), `{"judge": {"outcome": "dropped", "confidence_under": 0.7}}` (a judge call's span that says that
+  `ampup.judge.outcome`, or an `ampup.judge.confidence` under that number: the item is that span), or several,
+  which must all hold; with no rule it holds what `add` puts in by hand. Nothing runs in the background: the rule
+  is evaluated on each read over the last `days` (1 to 30, 1 by default) and over the traces the reader may read.
+  `next` takes the item that entered first and that nobody else took in the last 15 minutes, with its span's input
+  and output. An item is done when feedback (`/traces/feedback`) stands on its span or trace, or when `done` says
+  so. `/browse {"op": "otel_queues", "days": 7}` lists the queues with how many items wait and how many are done,
+  and `{"op": "otel_queue", "queue": ..., "days": 7, "state": "waiting"}` lists one's items. Items on traces the
+  reader can't read are left out and not counted.
 - `/browse {"op": "otel_traces", "days": 7}` lists the traces the caller may read, each with its `session` (the id
   a span of it names as `gen_ai.conversation.id` or `session.id`; null where none does) and the traces it `links`
   to. With `"session": "<id>"` it lists that session's traces alone, oldest first, and `linked`: the traces outside

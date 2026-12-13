@@ -108,7 +108,7 @@ pub struct Reader<'a> {
 /// The `/browse` ops, as the Studio's read latency names them (`memstore_studio_read_seconds`): one of these, else
 /// `other`, never the caller's own text. `home`, `scopes`, `context` and `context_history` the server answers itself; the
 /// rest [`run`] does.
-const OPS: [&str; 24] = [
+const OPS: [&str; 29] = [
     "home",
     "context",
     "context_history",
@@ -133,6 +133,11 @@ const OPS: [&str; 24] = [
     "otel_trace",
     "otel_feedback",
     "otel_feedback_traces",
+    "otel_sets",
+    "otel_set",
+    "otel_set_export",
+    "otel_queues",
+    "otel_queue",
 ];
 
 /// A `/browse` request's op as a metric's label ([`OPS`]); a request naming none is an `ls`, as [`run`] takes it.
@@ -273,6 +278,15 @@ pub async fn run(
         "otel_feedback_traces" => {
             crate::trace_feedback::list(store, session.scope(), reader.who, req).await
         }
+        // The test sets made from traces and the queues of traces waiting for review (`crate::trace_sets`,
+        // `crate::trace_queues`): only the items on a trace the reader may read.
+        "otel_sets" => crate::trace_sets::list(store, session.scope(), reader.who, req).await,
+        "otel_set" => crate::trace_sets::read(store, session.scope(), reader.who, req).await,
+        "otel_set_export" => {
+            crate::trace_sets::export(store, session.scope(), reader.who, req).await
+        }
+        "otel_queues" => crate::trace_queues::list(store, session.scope(), reader.who, req).await,
+        "otel_queue" => crate::trace_queues::read(store, session.scope(), reader.who, req).await,
         "ls" => {
             let path: Vec<String> = match &req["path"] {
                 Value::Null => vec![],

@@ -884,6 +884,41 @@ async fn old_messages_age_out_for_everyone_and_a_purge_removes_them() {
         .await
         .unwrap();
     assert!(!in_files("xqfbold").is_empty() && !in_files("xqfbyoung").is_empty());
+    // So does an item of a test set or a review queue over traces (`memstore::otel_lists`); the list stays.
+    let listed = |tag: &str, kind: &str, episode: Option<&String>| memstore::otel_lists::ListRow {
+        row_id: tag.to_string(),
+        kind: kind.into(),
+        list_id: "kept".into(),
+        name: if episode.is_none() {
+            tag.to_string()
+        } else {
+            String::new()
+        },
+        trace_id: if episode.is_some() {
+            "ab".repeat(16)
+        } else {
+            String::new()
+        },
+        episodes: episode.into_iter().cloned().collect(),
+        author: "bob@acme.com".into(),
+        state: if episode.is_some() { "added" } else { "open" }.into(),
+        expected: episode.map(|_| format!("{tag} is the answer")),
+        ..Default::default()
+    };
+    store
+        .write_otel_lists(
+            &acme,
+            &[
+                listed("xqlistkept", "set", None),
+                listed("xqlistold", "set_item", Some(&old)),
+                listed("xqlistyoung", "set_item", Some(&young)),
+            ],
+        )
+        .await
+        .unwrap();
+    for t in ["xqlistkept", "xqlistold", "xqlistyoung"] {
+        assert!(!in_files(t).is_empty(), "{t} never stored");
+    }
     // Until a purge the aged-out messages are still stored; the purge removes them from every file, the record of
     // the conflict the old one's fact was in with them, and nothing else.
     assert!(!in_files("xqoldslack").is_empty() && !in_files("xqlensold").is_empty());
@@ -909,6 +944,7 @@ async fn old_messages_age_out_for_everyone_and_a_purge_removes_them() {
         "xqcallold",
         "xqspanold",
         "xqfbold",
+        "xqlistold",
         &old_fact,
     ] {
         assert_eq!(in_files(t), Vec::<PathBuf>::new(), "{t}");
@@ -938,6 +974,8 @@ async fn old_messages_age_out_for_everyone_and_a_purge_removes_them() {
         "xqcallyoung",
         "xqspanyoung",
         "xqfbyoung",
+        "xqlistyoung",
+        "xqlistkept",
     ] {
         assert!(!in_files(t).is_empty(), "{t} went with the purge");
     }

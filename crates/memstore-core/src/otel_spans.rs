@@ -226,6 +226,29 @@ impl Store {
             .collect())
     }
 
+    /// Every span of the traces `traces` in `scope`, whole, in one read: one per span and episode it is read
+    /// through.
+    pub async fn otel_traces_spans(
+        &self,
+        scope: &Scope,
+        traces: &[String],
+    ) -> Result<Vec<SpanRow>> {
+        let Some(table) = self.otel_spans_table(scope).await? else {
+            return Ok(vec![]);
+        };
+        if traces.is_empty() {
+            return Ok(vec![]);
+        }
+        let wanted: std::collections::HashSet<&str> = traces.iter().map(String::as_str).collect();
+        let is = iceberg::expr::Reference::new("trace_id")
+            .is_in(traces.iter().map(iceberg::spec::Datum::string));
+        let batches = crate::scan_rows(&table, None, Some(is)).await?;
+        Ok(rows_of(&batches, true)
+            .into_iter()
+            .filter(|s| wanted.contains(s.trace_id.as_str()))
+            .collect())
+    }
+
     /// The episode of each trace of `traces` whose conversation `writer` sent before (none for a trace it sent
     /// only spans of no conversation of, or nothing): the newest.
     pub async fn otel_trace_conversations(

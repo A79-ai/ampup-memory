@@ -2430,6 +2430,80 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
     for t in ["xqfbcarolstrace", "xqfbcarolgave", "xqfbbobkeeps"] {
         assert!(!in_files(t).is_empty(), "{t} never stored");
     }
+    // An item of a test set or a review queue over traces (`memstore::otel_lists`) goes with the episode its trace
+    // is read through, whoever added it, and with the person who added it; a list its maker is forgotten with
+    // takes every item along, whoever added them. A list of Bob's, and his item in it on his own trace, stay.
+    let in_list = |tag: &str, kind: &str, list: &str, author: &str, episode: Option<&String>| {
+        memstore::otel_lists::ListRow {
+            row_id: tag.to_string(),
+            kind: kind.into(),
+            list_id: list.into(),
+            name: if episode.is_none() {
+                format!("{tag} set")
+            } else {
+                String::new()
+            },
+            trace_id: if episode.is_some() {
+                "cd".repeat(16)
+            } else {
+                String::new()
+            },
+            episodes: episode.into_iter().cloned().collect(),
+            author: author.to_string(),
+            state: if episode.is_some() { "added" } else { "open" }.into(),
+            note: episode.map(|_| format!("{tag} should say so")),
+            ..Default::default()
+        }
+    };
+    store
+        .write_otel_lists(
+            &acme,
+            &[
+                in_list("xqlistbobsset", "set", "bobs", "bob@acme.com", None),
+                in_list("xqlistcarolsset", "queue", "carols", "Carol@acme.com", None),
+                in_list(
+                    "xqlistcarolstrace",
+                    "set_item",
+                    "bobs",
+                    "bob@acme.com",
+                    Some(&carol_org),
+                ),
+                in_list(
+                    "xqlistcaroladded",
+                    "set_item",
+                    "bobs",
+                    "Carol@acme.com",
+                    Some(&bob_org),
+                ),
+                in_list(
+                    "xqlistincarols",
+                    "queue_item",
+                    "carols",
+                    "bob@acme.com",
+                    Some(&bob_org),
+                ),
+                in_list(
+                    "xqlistbobkeeps",
+                    "set_item",
+                    "bobs",
+                    "bob@acme.com",
+                    Some(&bob_org),
+                ),
+            ],
+        )
+        .await
+        .unwrap();
+    let list_tags = [
+        "xqlistbobsset",
+        "xqlistcarolsset",
+        "xqlistcarolstrace",
+        "xqlistcaroladded",
+        "xqlistincarols",
+        "xqlistbobkeeps",
+    ];
+    for t in list_tags {
+        assert!(!in_files(t).is_empty(), "{t} never stored");
+    }
     // Traces' list of them as alice reads it, kept for her: Carol's among them.
     let otel = json!({"op": "otel_traces", "days": 30});
     let (status, text) = post(&format!("{s}/browse?org=acme"), &alice, &otel).await;
@@ -2702,6 +2776,10 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
         "xqspancarols",
         "xqfbcarolstrace",
         "xqfbcarolgave",
+        "xqlistcarolsset",
+        "xqlistcarolstrace",
+        "xqlistcaroladded",
+        "xqlistincarols",
     ]) {
         assert!(
             in_files(t).is_empty(),
@@ -2728,6 +2806,8 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
         "xqcallbobkeeps",
         "xqspanbobkeeps",
         "xqfbbobkeeps",
+        "xqlistbobsset",
+        "xqlistbobkeeps",
     ]) {
         assert!(!in_files(t).is_empty(), "{t} lost by forgetting carol");
     }

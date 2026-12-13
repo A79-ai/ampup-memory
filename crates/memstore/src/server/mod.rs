@@ -7857,6 +7857,14 @@ async fn handle(
             json!({"error": "POST {trace_id, span_id?, value: good|bad|<label>, note?} (or {conversation_id, service?, ...}; withdraw: true in place of a value) to /traces/feedback"}),
         ));
     }
+    // Test sets and review queues over those traces (`crate::trace_sets`, `crate::trace_queues`): a reader's writes.
+    let trace_lists_route = !internal && (path == "/traces/sets" || path == "/traces/queues");
+    if trace_lists_route && req.method() != hyper::Method::POST {
+        return Ok(reply(
+            StatusCode::METHOD_NOT_ALLOWED,
+            json!({"error": "POST {op: create|add|remove, ...} to /traces/sets, {op: create|add|next|done, ...} to /traces/queues"}),
+        ));
+    }
     let log_route = !internal && path == "/log_answer";
     if log_route && req.method() != hyper::Method::POST {
         return Ok(reply(
@@ -7927,6 +7935,7 @@ async fn handle(
         && !log_route
         && !feedback_route
         && !trace_feedback_route
+        && !trace_lists_route
         && !runs_route
         && !traces_route
         && !transcripts_route
@@ -9266,7 +9275,10 @@ async fn handle(
     // main, never by a viewer), on what they may read; the org's (or team's) own ingest key in its own memory, as
     // `/acl` and `/retract` take it, on the spans it sent, for one of its application's users. Nobody else: a
     // reader or writer service key, another org's key.
-    if trace_feedback_route {
+    // `/traces/sets` and `/traces/queues`: a person's writes to the test sets and review queues over those traces
+    // (`crate::trace_sets`, `crate::trace_queues`), taken where their feedback is and from no key: an ingest key
+    // reads nothing, and a set or a queue is read.
+    if trace_feedback_route || trace_lists_route {
         use crate::people::directory::KeyRole;
         let Some(who) = who.clone() else {
             return Ok(reply(StatusCode::NOT_FOUND, json!({"error": "not here"})));
@@ -9277,6 +9289,7 @@ async fn handle(
         });
         let ingest_key = matches!((&via.key, own), (Some(k), Some(Ok(own)))
             if k.role == KeyRole::Ingest
+                && trace_feedback_route
                 && own == scope
                 && named_scope(&req_query).is_none()
                 && !matches!(scope, Scope::Org | Scope::User(_)));
@@ -9293,10 +9306,18 @@ async fn handle(
             ) == Writes::Scope;
         if !ingest_key && !person {
             let why = match (&via.key, via.read_only) {
+                (Some(k), _) if k.role == KeyRole::Ingest && trace_lists_route => format!(
+                    "{} sends traces and gives feedback on them: a person who reads and writes this memory keeps its test sets and review queues",
+                    who.user()
+                ),
                 (Some(k), _) if k.role == KeyRole::Ingest => {
                     format!("{} gives feedback on its own org's traces only", who.user())
                 }
                 (_, true) => reads_only_why(&who, &via, None),
+                _ if trace_lists_route => format!(
+                    "{scope}'s test sets and review queues aren't changed by {} here: a person who reads and writes this memory keeps them",
+                    who.user()
+                ),
                 _ => format!(
                     "feedback on {scope}'s traces isn't taken from {} here: a person who reads and writes this memory gives it, or the ingest key that sent the trace",
                     who.user()
@@ -9327,7 +9348,13 @@ async fn handle(
         };
         let done = async {
             let pii = store.directory().await?.dir.redacts_pii(&scope);
-            crate::trace_feedback::give(&store, &scope, giver, pii, &args).await
+            match path.as_str() {
+                "/traces/sets" => crate::trace_sets::write(&store, &scope, &who, pii, &args).await,
+                "/traces/queues" => {
+                    crate::trace_queues::write(&store, &scope, &who, pii, &args).await
+                }
+                _ => crate::trace_feedback::give(&store, &scope, giver, pii, &args).await,
+            }
         };
         return Ok(match done.await {
             Ok(v) => reply(StatusCode::OK, v),
@@ -11740,6 +11767,8 @@ const PERSONAL_KEY_ROUTES: &[&str] = &[
     "/runs/reward",
     "/feedback",
     "/traces/feedback",
+    "/traces/sets",
+    "/traces/queues",
     "/pin",
     "/mcp",
 ];
