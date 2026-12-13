@@ -337,6 +337,7 @@ impl EpisodeKind {
 pub enum Connector {
     Slack,
     Github,
+    Gitlab,
     Ampup,
     Gong,
     Zoom,
@@ -362,6 +363,7 @@ impl Connector {
     pub const PREFIXES: &[(&str, Connector)] = &[
         ("slack:", Connector::Slack),
         ("github:", Connector::Github),
+        ("gitlab:", Connector::Gitlab),
         ("ampup:", Connector::Ampup),
         ("gong:", Connector::Gong),
         ("zoom:", Connector::Zoom),

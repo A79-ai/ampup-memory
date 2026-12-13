@@ -1631,7 +1631,7 @@ pub struct Lens {
 
 /// The connectors a lens may name ([`lens_prefixes`]).
 pub const LENS_CONNECTORS: &[&str] = &[
-    "crm", "ampup", "email", "slack", "github", "linear", "calendar", "calls", "mcp",
+    "crm", "ampup", "email", "slack", "github", "gitlab", "linear", "calendar", "calls", "mcp",
 ];
 
 /// The source prefixes a connector's episodes are filed under; `None` for a connector no lens can read.
@@ -1648,6 +1648,7 @@ pub fn lens_prefixes(connector: &str) -> Option<&'static [&'static str]> {
         "email" => &["email:", "gmail:", "outlook:"],
         "slack" => &["slack:"],
         "github" => &["github:", "git:"],
+        "gitlab" => &["gitlab:"],
         "linear" => &["linear:"],
         "calendar" => &["calendar:"],
         "calls" => &["gong:", "fireflies:", "fathom:", "granola:", "zoom:"],

@@ -3,6 +3,7 @@ import { call } from "./api";
 import { Markdown } from "./markdown";
 import type { Focus, Selection } from "./types";
 import { transport, type RepoConnection } from "../transport";
+import { forgeName, GITLAB_MARK, repoOfKey } from "../studio/forge";
 import { usePoll } from "./poll";
 import { Icon, Logo } from "./ui";
 import { useOrgLabel } from "./orgLabel";
@@ -189,16 +190,34 @@ function GitHubMark({ size = 14 }: { size?: number }) {
   );
 }
 
-/** The mark of where a skill comes from: GitHub's for a repository's, the host's brand (else the Studio's) for one
- * the memory compiled. */
+/** GitLab's mark: a skill read from a GitLab project. */
+function GitLabMark({ size = 14 }: { size?: number }) {
+  return (
+    <svg viewBox="0 0 24 24" width={size} height={size} aria-hidden className="rs-mark">
+      <path fill="currentColor" d={GITLAB_MARK} />
+    </svg>
+  );
+}
+
+/** A skill's repository by its key: GitHub's `owner/repo` as is, a GitLab project's `gitlab~a~b/c` as `a/b/c`. */
+const repoName = (repo: string | null | undefined) => (repo ? repoOfKey(repo).name : "");
+/** Where a skill's repository is, in the page's words: GitHub or GitLab. */
+const forgeOf = (repo: string | null | undefined) => forgeName(repoOfKey(repo ?? "").forge);
+
+/** The mark of where a skill comes from: GitHub's (or GitLab's) for a repository's, the host's brand (else the
+ * Studio's) for one the memory compiled. */
 function SourceMark({
   origin,
+  repo,
   size = 14,
 }: {
   origin: "repo" | "compiled" | "imported";
+  /** The repository's key, for a repository's skill. */
+  repo?: string | null;
   size?: number;
 }) {
-  if (origin === "repo") return <GitHubMark size={size} />;
+  if (origin === "repo")
+    return repoOfKey(repo ?? "").forge === "gitlab" ? <GitLabMark size={size} /> : <GitHubMark size={size} />;
   if (origin === "imported")
     return (
       <span className="rs-mark">
@@ -232,7 +251,7 @@ export const groupOrigin = (g: string): Summary["origin"] =>
 
 /** The Skills list's type filter (`type` in the link): where a skill comes from, in the words the page uses. */
 const TYPES: { id: Summary["origin"]; label: string }[] = [
-  { id: "repo", label: "GitHub" },
+  { id: "repo", label: "Repository" },
   { id: "compiled", label: "Compiled" },
   { id: "imported", label: "Imported" },
 ];
@@ -242,7 +261,7 @@ const typeLabel = (o: Summary["origin"]) =>
 const sourceOf = (s: { repo: string | null; origin: string }) =>
   s.repo ?? s.origin;
 const sourceLabel = (src: string) =>
-  TYPES.some((t) => t.id === src) ? typeLabel(src as Summary["origin"]) : src;
+  TYPES.some((t) => t.id === src) ? typeLabel(src as Summary["origin"]) : repoName(src);
 /** The sources in the order the filter lists them: the repositories by name, then Imported, then Compiled. */
 const sourceOrder = (a: string, b: string) => {
   const rank = (x: string) => (x === "compiled" ? 2 : x === "imported" ? 1 : 0);
@@ -265,7 +284,7 @@ const awaitingPr = (p: Pick<Proposal, "approved" | "pr">) =>
   (p.pr?.at ?? 0) < p.approved.at &&
   Date.now() * 1000 - p.approved.at < PR_WAIT_US;
 
-/** A proposal's pull request, as a chip linking to it on GitHub. */
+/** A proposal's pull request (a GitLab merge request), as a chip linking to it on GitHub (GitLab). */
 function PrChip({
   pr,
   approved,
@@ -290,7 +309,10 @@ function PrChip({
     <span
       className={`rs-badge ${pr.state === "merged" ? "is-keep" : pr.state === "open" ? "is-revise" : ""}`}
     >
-      PR {pr.number ? `#${pr.number}` : ""} {label}
+      {pr.url?.includes("/-/merge_requests/")
+        ? `MR ${pr.number ? `!${pr.number}` : ""}`
+        : `PR ${pr.number ? `#${pr.number}` : ""}`}{" "}
+      {label}
     </span>
   );
   return pr.url ? (
@@ -425,6 +447,8 @@ function sourceInWords(id: string): string {
   if (upload) return `Uploaded · ${upload[1]}`;
   const gh = /^github:([^#\s]+)/.exec(id);
   if (gh) return `GitHub · ${gh[1]}`;
+  const gl = /^gitlab:([^#\s]+)/.exec(id);
+  if (gl) return `GitLab · ${gl[1]}`;
   const web = /^(?:web:)?(https?:\/\/\S+)/.exec(id);
   if (web) return web[1]!;
   const kind = id.split(":")[0] ?? id;
@@ -885,12 +909,12 @@ function Versions({ d, onOpen }: { d: Detail; onOpen: (i: number) => void }) {
                 <span className="rs-version-what">
                   {i === vs.length - 1
                     ? d.origin === "repo"
-                      ? "Read from GitHub"
+                      ? `Read from ${forgeOf(d.repo)}`
                       : d.origin === "imported"
                         ? "Imported"
                         : "Compiled"
                     : d.origin === "repo"
-                      ? "Changed on GitHub"
+                      ? `Changed on ${forgeOf(d.repo)}`
                       : d.origin === "imported"
                         ? "Imported again"
                         : "Compiled again"}{" "}
@@ -942,7 +966,7 @@ function VersionModal({
       title={
         at === vs.length - 1
           ? d.origin === "repo"
-            ? "Read from GitHub"
+            ? `Read from ${forgeOf(d.repo)}`
             : d.origin === "imported"
               ? "Imported"
               : "Compiled"
@@ -1035,13 +1059,13 @@ function ReviewModal({
             {d.origin === "repo" ? (
               prs ? (
                 <>
-                  A pull request changes <code>{d.path}</code> in {d.repo} and
-                  nothing else; a person merges it on GitHub. Closing it
+                  A {forgeOf(d.repo) === "GitLab" ? "merge" : "pull"} request changes <code>{d.path}</code> in{" "}
+                  {repoName(d.repo)} and nothing else; a person merges it on {forgeOf(d.repo)}. Closing it
                   unmerged tells the next review not to propose it again.
                 </>
               ) : (
                 <>
-                  Nothing is written to {d.repo}: copy it into{" "}
+                  Nothing is written to {repoName(d.repo)}: copy it into{" "}
                   <code>{d.path}</code> and open a pull request, or leave it.
                 </>
               )
@@ -1090,7 +1114,7 @@ function ReviewModal({
               title={
                 p.pr?.state === "closed"
                   ? "Its pull request was closed without merging: the reviewers rejected it. Open it again anyway?"
-                  : "Approve this revision: a pull request changing this SKILL.md is opened on GitHub"
+                  : `Approve this revision: a ${forgeOf(d.repo) === "GitLab" ? "merge" : "pull"} request changing this SKILL.md is opened on ${forgeOf(d.repo)}`
               }
             >
               <Icon name="branch" size={13} />{" "}
@@ -1393,12 +1417,12 @@ function SkillPage({
           <h2>{d.title ?? d.name}</h2>
           <div className="rs-where">
             <span className="rs-chip">
-              <SourceMark origin={d.origin} size={12} />
-              {d.origin === "repo" ? "From GitHub" : d.origin === "imported" ? IMPORTED : COMPILED}
+              <SourceMark origin={d.origin} repo={d.repo} size={12} />
+              {d.origin === "repo" ? `From ${forgeOf(d.repo)}` : d.origin === "imported" ? IMPORTED : COMPILED}
             </span>
             {d.origin === "repo" ? (
               <code>
-                {d.repo} · {d.path}
+                {repoName(d.repo)} · {d.path}
               </code>
             ) : (
               <code>skill:{d.name}</code>
@@ -1708,7 +1732,7 @@ export function RepoSkills({
     : ofType.filter(
         (s) =>
           !words ||
-          [s.name, s.title, s.description, s.repo].some((t) =>
+          [s.name, s.title, s.description, repoName(s.repo)].some((t) =>
             t?.toLowerCase().includes(words),
           ),
       );
@@ -1836,7 +1860,7 @@ export function RepoSkills({
                       ...repos.map(
                         (r): [string, string] => [
                           r,
-                          `${r} (${bySource[r] ?? 0})`,
+                          `${repoName(r)} (${bySource[r] ?? 0})`,
                         ],
                       ),
                     ]}
@@ -2036,8 +2060,8 @@ function SkillItem({
         <span className="lv-item-meta">
           <span className="lv-c">
             <span className="lv-tag rs-item-src" title={s.path ?? undefined}>
-              <SourceMark origin={s.origin} size={12} />
-              {s.origin === "repo" && s.repo ? s.repo : typeLabel(s.origin)}
+              <SourceMark origin={s.origin} repo={s.repo} size={12} />
+              {s.origin === "repo" && s.repo ? repoName(s.repo) : typeLabel(s.origin)}
             </span>
           </span>
           <span className="lv-c lv-c-num ap-muted">
@@ -2129,13 +2153,13 @@ function NoRepos({
   const href = transport().connectRepos?.(sel);
   return (
     <div className={`card ${compact ? "rs-side rs-connect" : "rs-empty"}`}>
-      <GitHubMark size={20} />
+      {conn?.provider === "gitlab" ? <GitLabMark size={20} /> : <GitHubMark size={20} />}
       <strong>
         {conn ? "Reading your repos' skills" : "No repository skills yet"}
       </strong>
       {conn ? (
         <span className="muted">
-          GitHub is connected{conn.account ? ` (${conn.account})` : ""}.{" "}
+          {forgeName(conn.provider ?? "github")} is connected{conn.account ? ` (${conn.account})` : ""}.{" "}
           {conn.repos > 0
             ? `The SKILL.md files in its ${conn.repos} synced ${conn.repos === 1 ? "repo" : "repos"} show here once a repo's first sync has read them, usually within a few minutes.`
             : "Its repos are starting to sync, and their SKILL.md files show here once they are read."}{" "}

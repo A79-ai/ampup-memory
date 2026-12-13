@@ -22,7 +22,7 @@ function hostName(host: string): string {
 }
 
 /**
- * A URL said short: a GitHub pull request or issue as `owner/repo#12`, a repository as `owner/repo`, anything else as
+ * A URL said short: a GitHub pull request or issue as `owner/repo#12` (a GitLab merge request as `group/project!12`), a repository as `owner/repo`, anything else as
  * its host and the last part of its path (`gist · LLM_UI_SMELLS.md`), or the host alone. `text` is all of it, for
  * plain text; `host` and `file` are its two parts, for a chip that sets them apart.
  */
@@ -40,6 +40,13 @@ export function shortUrl(url: string): { text: string; host: string; file?: stri
     if ((path[2] === "pull" || path[2] === "issues") && /^\d+$/.test(path[3] ?? ""))
       return { text: `${repo}#${path[3]}`, host: repo, file: `#${path[3]}` };
     if (path.length === 2) return { text: repo, host: repo };
+  }
+  // A GitLab merge request or issue, on any instance: `<group/…/project>/-/merge_requests/<n>`.
+  const dash = path.indexOf("-");
+  if (dash >= 2 && /^\d+$/.test(path[dash + 2] ?? "")) {
+    const project = path.slice(0, dash).join("/");
+    const mark = path[dash + 1] === "merge_requests" ? "!" : path[dash + 1] === "issues" ? "#" : null;
+    if (mark) return { text: `${project}${mark}${path[dash + 2]}`, host: project, file: `${mark}${path[dash + 2]}` };
   }
   const file = path[path.length - 1];
   return file ? { text: `${host} · ${file}`, host, file } : { text: host, host };

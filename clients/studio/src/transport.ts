@@ -148,7 +148,9 @@ export interface Capabilities {
 
 /** A host's connector reading repositories (`repoConnection`): where it is installed, and how many it syncs. */
 export interface RepoConnection {
-  /** The account it is installed on (a GitHub org or user), when the host knows it. */
+  /** Where the repositories are: GitHub unless the host says GitLab. */
+  provider?: "github" | "gitlab";
+  /** The account it is installed on (a GitHub org or user, a GitLab group), when the host knows it. */
   account?: string;
   /** The repositories it syncs: none yet while a connection made just now starts them. */
   repos: number;

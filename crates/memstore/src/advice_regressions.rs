@@ -178,7 +178,7 @@ async fn read_scope(
 ) -> Result<Vec<(String, i64, Arc<Pr>)>> {
     let vis = session.vis();
     let ids: Vec<(String, String, i64)> = session
-        .sourced(store, who, &["github:"])
+        .sourced(store, who, &["github:", "gitlab:"])
         .await?
         .into_iter()
         .filter(|(id, source, _)| {
@@ -298,14 +298,10 @@ fn parse(source: &str, body: &str) -> Option<Pr> {
             files,
         )
     } else {
-        // The PR ingest: `# <title> (pr <repo>#<n>, merged <day>)`, `By <login> · <url>`, the description, then
+        // The PR ingest: `# <title> (pr <repo>#<n>, merged <day>)` (a GitLab merge request's `(mr <project>!<n>, …)`), `By <login> · <url>`, the description, then
         // `## Files changed` (`- <path> (+a −d)`), `## Reviews` and `## Discussion`. The description may hold
         // sections of its own, so it ends at the last of the ingest's.
-        let head = first.strip_prefix("# ")?;
-        let i = head.rfind(" (pr ")?;
-        let (title, tail) = (&head[..i], &head[i + " (pr ".len()..]);
-        let (pr, _) = tail.split_once(", merged ")?;
-        let (repo, n) = pr.rsplit_once('#')?;
+        let (title, repo, n, _) = crate::error_leads::ingest_head(first)?;
         let rest = text.split_once('\n').map_or("", |(_, r)| r);
         let rest = match rest.split_once('\n') {
             Some((by, r)) if by.starts_with("By ") => r,

@@ -14,6 +14,7 @@ import type { DocVersion, Selection } from "../memory/types";
 import { RangeSeg, useAdviceScope } from "./adviceScope";
 import { CloseButton, FilterSection, ListBar, SearchBox, Seg, SortFilter, splitClass, TileFilter, useFill } from "./listKit";
 import { Avatar, Person, personLabel, SessionTable, WentChip } from "./sessionTable";
+import { prHref, prNumber } from "./forge";
 
 // Studio's Learned page: each lesson AmpUp Memory learned from how runs went (memstore's `/lessons`, through
 // `Transport.call(sel, "lessons")`), its text first, then the runs it was learned from and the sessions it was
@@ -46,6 +47,8 @@ interface LearnedFrom {
 /** A PR a session opened or pushed to, as `/lessons` names it. */
 interface ServedPr {
   repo: string;
+  /** A GitLab merge request's instance; none for a GitHub PR. */
+  host?: string | null;
   number: number | null;
   state: string;
 }
@@ -377,7 +380,8 @@ export function distinctPrs(prs: ServedPr[]): ServedPr[] {
 }
 
 function PrChip({ p }: { p: ServedPr }) {
-  const name = `${p.repo}${p.number != null ? `#${p.number}` : ""}`;
+  const name = `${p.repo}${p.number != null ? prNumber(p.number, p.host) : ""}`;
+  const href = p.number != null ? prHref(p.repo, p.number, p.host) : undefined;
   const tone =
     p.state === "merged" ? "ok" : p.state === "reverted" || p.state === "regression" ? "bad" : "";
   const label = (
@@ -385,10 +389,10 @@ function PrChip({ p }: { p: ServedPr }) {
       <span className="mono">{name}</span> {p.state}
     </>
   );
-  return p.number != null ? (
+  return href ? (
     <a
       className={`lr-pr ${tone && `lr-pr-${tone}`}`}
-      href={`https://github.com/${p.repo}/pull/${p.number}`}
+      href={href}
       target="_blank"
       rel="noreferrer"
     >

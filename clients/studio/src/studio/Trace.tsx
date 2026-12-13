@@ -1298,6 +1298,8 @@ export function Trace({
     },
   );
   const prRepos = [...new Set(links.map((p) => p.repo))];
+  // A GitLab project's instance, by the merge requests that name it, so its chip links there.
+  const hostOf = new Map(links.flatMap((p) => (p.host ? [[p.repo, p.host] as const] : [])));
   // The repository it ran in, said once where it is also one it changed: `owner/name` alike whatever the case, and a
   // bare name (no owner kept) alike with the `owner/name` of that name.
   const sameRepo = (a: string, b: string) => {
@@ -1814,14 +1816,14 @@ export function Trace({
               {ranIn && (
                 <>
                   <span>{changedRanIn ? "Ran in and changed" : "Ran in"}</span>
-                  <RepoChip repo={ranShown ?? ranIn} />
+                  <RepoChip repo={ranShown ?? ranIn} host={hostOf.get(ranShown ?? ranIn)} />
                 </>
               )}
               {changedElse.length > 0 && (
                 <>
                   <span>{!ranIn ? "Changed" : changedRanIn ? "also changed" : "changed"}</span>
                   {changedElse.map((r) => (
-                    <RepoChip key={r} repo={r} />
+                    <RepoChip key={r} repo={r} host={hostOf.get(r)} />
                   ))}
                 </>
               )}
