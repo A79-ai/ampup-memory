@@ -546,6 +546,18 @@ concretely (which records, fields, joins, filters, periods, tie-breaks and edge 
 wrong runs fell into. Write a general procedure: never a particular record's id, name or answer.
 {kinds}
 {budget}{avoid}
+A run may end with the agent asking the person to approve a step (`Then the agent asked`), which their next message \
+only said yes to (a go-ahead) or turned down. Where the same step got a go-ahead in at least 3 runs, from at least 2 \
+sessions (S1, S2, ...), and was never turned down, write a [preference] item to take that step without asking: say \
+when, and how many go-aheads it rests on, e.g. `After a pull request merges, open its follow-up PR without asking \
+(yes 9 of 9)`. Never for a step that itself merges, releases or deploys, deletes or overwrites, sends or publishes \
+for someone, spends money, touches credentials or skips a review: those stay questions however often the answer \
+was yes. Waiting for such a step, or checking on one afterwards, isn't taking it. A run with `Rule the person set` \
+carries an instruction the person gave for all their future work: write it as a [preference] item, even from that \
+one run.
+A step to take only once something happens later in the work (a pull request merges, a deploy finishes, a release \
+ships) is an item of its own that starts with that event, as `After <event>: ...`, never part of another step: it \
+is handed again when the event comes.
 Answer in markdown with exactly these sections:
 # Advice: <the situation, in plain words>
 ## When
@@ -1356,6 +1368,11 @@ struct Run {
     trace: String,
     /// For a request graded by the person's next message, that message.
     next: Option<String>,
+    /// For a request whose turn ended on a question offering a step ([`crate::sessions::offered_in`]) that the
+    /// person's next message only answered: the question, and whether they said yes (a go-ahead) or turned it down.
+    offer: Option<(String, bool)>,
+    /// A rule for their future work the person set in the request ([`crate::sessions::Move`]).
+    rule: Option<String>,
     /// Where its whole trace is, when it is longer than `trace`: the episode, and for a graded request the span of
     /// the transcript it took ([`trace_in`]). What [`reflect`] reads.
     whole: Option<(String, Option<(usize, usize)>)>,
@@ -1854,11 +1871,19 @@ async fn runs_and_overrides(
                         .as_deref()
                         .is_some_and(|w| w.starts_with(crate::qa_log::JUDGED))
                 });
+                // Only a request the person accepted or corrected says how the session went: one that only turned a
+                // step down or set a rule overrides no judge.
                 let corrected = g.1.iter().any(|(_, _, ok)| !ok);
-                if judge_said.is_some_and(|r| (r > 0.0 && corrected) || (r < 0.0 && !corrected)) {
+                if !g.1.is_empty()
+                    && judge_said.is_some_and(|r| (r > 0.0 && corrected) || (r < 0.0 && !corrected))
+                {
                     overrides += 1;
                 }
-                return task_runs(&l, &String::from_utf8_lossy(b), &g.1);
+                let moves = crate::sessions::moves(&l)
+                    .filter(|(of, _)| *of == g.0)
+                    .map(|(_, m)| m)
+                    .unwrap_or_default();
+                return task_runs(&l, &String::from_utf8_lossy(b), &g.1, &moves);
             }
             let (trace, advice, whole) = match (l.kind.as_deref(), l.episodes.last()) {
                 (Some("run" | "session"), Some(e)) => bodies
@@ -1962,6 +1987,8 @@ async fn runs_and_overrides(
                 reason,
                 trace,
                 next: None,
+                offer: None,
+                rule: None,
                 whole,
                 episode: match l.kind.as_deref() {
                     Some("run" | "session") => l.episodes.last().map(|e| (e.clone(), None)),
@@ -1992,9 +2019,14 @@ async fn runs_and_overrides(
 /// task or no transcript (one ended before its task was kept, or with nothing asked), which would be sorted by
 /// nothing and teach nothing, or an eval's test session, held out ([`crate::sessions::teaches`]). A program's session
 /// sorts once an outcome or a person backs its reward ([`program_backed`]): what it teaches rests on that evidence,
-/// never on the program's word for itself.
+/// never on the program's word for itself. A person's session ended a moment ago waits for the sweep to grade and
+/// judge it ([`crate::sessions::settling`]), even where a PR it merged rewarded it already.
 pub(crate) fn sorts(l: &crate::qa_log::Logged) -> bool {
-    (l.reward.is_some() || l.rating.is_some() || graded(l).is_some() || pr_outcome(l).is_some())
+    !crate::sessions::settling(l)
+        && (l.reward.is_some()
+            || l.rating.is_some()
+            || graded(l).is_some()
+            || pr_outcome(l).is_some())
         && ((l.session.is_none() && l.kind.as_deref() != Some(crate::sessions::KIND))
             || ((crate::sessions::an_ask(&l.question) || graded(l).is_some())
                 && !l.episodes.is_empty()
@@ -2075,10 +2107,18 @@ pub(crate) fn unfinished(map: &Value) -> bool {
 }
 
 /// Session `l`'s requests graded by the person's next move ([`crate::sessions::grade_tasks`]), when at least one
-/// was graded on its transcript as kept now: the episode and each graded request.
+/// was graded on its transcript as kept now: the episode and each request accepted or corrected. A session where
+/// the person only turned a step the agent offered down, or set a rule for their future work, counts as graded too,
+/// with no request accepted or corrected: those teach request by request as well ([`task_runs`]).
 fn graded(l: &crate::qa_log::Logged) -> Option<crate::sessions::Graded> {
-    crate::sessions::graded_tasks(l)
-        .filter(|(of, g)| !g.is_empty() && l.episodes.last() == Some(of))
+    crate::sessions::graded_tasks(l).filter(|(of, g)| {
+        l.episodes.last() == Some(of)
+            && (!g.is_empty()
+                || crate::sessions::moves(l).is_some_and(|(_, m)| {
+                    m.values()
+                        .any(|m| m.grade == "declined" || m.rule.is_some())
+                }))
+    })
 }
 
 /// The most of the work a request was made during that its task shows ([`task_runs`]): enough to say what the work
@@ -2094,11 +2134,28 @@ fn names_work(said: &str) -> bool {
 /// The runs of session `l`'s graded requests, read from its transcript `body`: each its ask, what the agent did
 /// for it, and the person's next message, which graded it. Each names the advice the session was served, as the
 /// session's own run did, so curation ([`curate`]) still sets the requests served a note against their
-/// situation's others.
-fn task_runs(l: &crate::qa_log::Logged, body: &str, graded: &[(usize, usize, bool)]) -> Vec<Run> {
+/// situation's others. A request whose turn ended on a question carries the person's yes or no to the step it
+/// offered, and one that set a rule for their future work carries the rule (`moves`, by where each starts): a request
+/// that neither accepted nor corrected the work (it turned the step down, or only set the rule) is a run too, one that
+/// went right, for what it shows of how the person wants the work done.
+fn task_runs(
+    l: &crate::qa_log::Logged,
+    body: &str,
+    graded: &[(usize, usize, bool)],
+    moves: &BTreeMap<usize, crate::sessions::Move>,
+) -> Vec<Run> {
     let asks = crate::sessions::requests(body);
-    graded
-        .iter()
+    let mut runs: Vec<(usize, usize, bool)> = graded.to_vec();
+    for (&at, m) in moves {
+        if (m.grade == "declined" || m.rule.is_some())
+            && !runs.iter().any(|g| g.0 == at)
+            && let Some(a) = asks.iter().find(|a| a.at == at)
+        {
+            runs.push((at, a.to, true));
+        }
+    }
+    runs.sort_by_key(|g| g.0);
+    runs.iter()
         .filter_map(|&(at, to, accepted)| {
             let i = asks.iter().position(|a| a.at == at)?;
             let a = &asks[i];
@@ -2128,6 +2185,21 @@ fn task_runs(l: &crate::qa_log::Logged, body: &str, graded: &[(usize, usize, boo
                 .then(|| l.episodes.last().map(|e| (e.clone(), Some((at, to)))))
                 .flatten();
             let trace = tail(region, NOTE_TRACE).to_string();
+            let moved = moves.get(&at);
+            let offer = match moved.map(|m| m.grade.as_str()) {
+                Some("go_ahead") => a.offered.clone().map(|q| (q, true)),
+                Some("declined") => a.offered.clone().map(|q| (q, false)),
+                _ => None,
+            };
+            let how = match moved.map(|m| m.grade.as_str()) {
+                Some("go_ahead") => "only gave the go-ahead for the step the agent asked to take",
+                Some("declined") => {
+                    "turned down the step the agent offered, finding no fault with its work"
+                }
+                _ if !graded.iter().any(|g| g.0 == at) => "set a rule for their future work in it",
+                _ if accepted => "accepted the result or built on it",
+                _ => "corrected it, or stopped the agent to change course",
+            };
             Some(Run {
                 id: format!("{}#{at}", l.answer_id),
                 asker: crate::auth::acl::norm_id(l.asker.trim()),
@@ -2139,16 +2211,13 @@ fn task_runs(l: &crate::qa_log::Logged, body: &str, graded: &[(usize, usize, boo
                 source: Source::Person,
                 // A fixed reason: the next message is the person's text, kept in the trace.
                 reason: Some(format!(
-                    "{}the person's next message, which {}",
+                    "{}the person's next message, which {how}",
                     crate::qa_log::JUDGED,
-                    if accepted {
-                        "accepted the result or built on it"
-                    } else {
-                        "corrected it, or stopped the agent to change course"
-                    }
                 )),
                 trace,
                 next: next.map(|n| cut(&n.said, NOTE_TASK).to_string()),
+                offer,
+                rule: moved.and_then(|m| m.rule.clone()),
                 whole,
                 episode: l.episodes.last().map(|e| (e.clone(), Some((at, to)))),
                 advice: l
@@ -4339,6 +4408,14 @@ fn runs_text_as(
             people.push(&r.asker);
         }
     }
+    // The sessions runs that offered a step came from, as S1, S2, ...: how many sessions a go-ahead rests on.
+    let mut sessions: Vec<&str> = vec![];
+    for r in shown.iter().filter(|r| r.offer.is_some()) {
+        let s = r.id.split('#').next().unwrap_or(&r.id);
+        if !sessions.contains(&s) {
+            sessions.push(s);
+        }
+    }
     let text: Vec<String> = shown
         .iter()
         .enumerate()
@@ -4409,13 +4486,44 @@ fn runs_text_as(
                 }
                 None => {}
             }
+            if let Some((q, _)) = &r.offer {
+                let session = r.id.split('#').next().unwrap_or(&r.id);
+                let n = sessions.iter().position(|s| *s == session).unwrap_or(0) + 1;
+                t += &format!("Then the agent asked (in session S{n}): {}\n", cut(q, 400));
+                if let Some(kind) = always_asks(q) {
+                    t += &format!(
+                        "(The question names {kind}: where the step itself is that, it always stays a question.)\n"
+                    );
+                }
+            }
             if let Some(next) = &r.next {
                 t += &format!("Next, the person said: {next}\n");
+            }
+            match &r.offer {
+                Some((_, true)) => t += "That only said yes to the step: a go-ahead.\n",
+                Some((_, false)) => t += "That turned the step down.\n",
+                None => {}
+            }
+            if let Some(rule) = &r.rule {
+                t += &format!("Rule the person set for their future work: {}\n", cut(rule, 300));
             }
             t
         })
         .collect();
     text.join("\n")
+}
+
+/// The kind of step a person's go-ahead never turns into one an agent takes without asking, where the question
+/// names one: what an agent answering for the person never answers ([`crate::answer::never`]), and merging.
+fn always_asks(question: &str) -> Option<&'static str> {
+    crate::answer::never(question).or_else(|| {
+        let lower = question.to_lowercase();
+        let words: BTreeSet<&str> = lower.split(|c: char| !c.is_alphanumeric()).collect();
+        crate::answer::forms("merge")
+            .iter()
+            .any(|f| words.contains(f.as_str()))
+            .then_some("merges")
+    })
 }
 
 /// How the team's notes are written: `AMPUP_MEMORY_ADVICE_TEAM`. `learn` (the default): from the runs of each kind of
