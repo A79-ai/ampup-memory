@@ -1618,16 +1618,30 @@ function useStoredTypes(sel: Selection): string[] {
   return types;
 }
 
+/** What makes two facts one row: the same thing, field and value, both current or both ended. The memory keeps a
+ * fact for each source that said it, and a search folds those copies into one hit and sends the rest with it. */
+const rowKey = (f: Fact) =>
+  [f.entity, f.predicate, f.value.trim(), f.valid_to == null ? "" : "ended"].join("\u0000");
+
 /** A search's hits as the page lists them: each hit, then the facts it brought (its entity's other facts from the
- * same sources, which the memory groups under it), each fact once. */
-function flatHits(hits: Hit[], seen = new Set<string>()): Fact[] {
+ * same sources, which the memory groups under it). A fact that says what a row above already says isn't a row of
+ * its own: its sources join that row's. `seen` carries the rows across lists, so a later list doesn't repeat one. */
+function flatHits(hits: Hit[], seen = new Map<string, Fact>()): Fact[] {
   const out: Fact[] = [];
   for (const h of hits)
-    for (const x of [h, ...(h.facts ?? [])])
-      if (!seen.has(x.fact_id)) {
-        seen.add(x.fact_id);
-        out.push(x);
+    for (const x of [h, ...(h.facts ?? [])]) {
+      const key = rowKey(x);
+      const row = seen.get(key);
+      if (row) {
+        for (const e of x.source_episodes)
+          if (!row.source_episodes.includes(e)) row.source_episodes.push(e);
+        continue;
       }
+      // A copy, so adding a copy's sources changes this page's row and not the search's answer, which is kept.
+      const own = { ...x, source_episodes: [...x.source_episodes] };
+      seen.set(key, own);
+      out.push(own);
+    }
   return out;
 }
 
@@ -1641,7 +1655,7 @@ const GRAPH_GROUPS: [number | undefined, string][] = [
 ];
 function graphGroups(hits: Hit[]): [string, Fact[]][] | null {
   if (!hits.some((h) => h.graph)) return null;
-  const seen = new Set<string>();
+  const seen = new Map<string, Fact>();
   return GRAPH_GROUPS.map(([d, title]): [string, Fact[]] => [
     title,
     // Its score before the groups were set apart, so its bar compares it with the rest of its group.
