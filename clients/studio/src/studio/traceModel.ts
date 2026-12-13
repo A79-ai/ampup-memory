@@ -189,13 +189,16 @@ function labelOf(s: Span, role: Role): string {
   return s.name || "(no name)";
 }
 
-/** The trace's spans as the model its page draws. `kind`: the server's word for it, where it says. */
-export function traceModel(traceId: string, spans: Span[], kind?: string | null): TraceModel {
+/** The trace's spans as the model its page draws. `kind`: the server's word for it, where it says. `now` (ns), for
+ * a trace still under way: its time runs to then, and so does a span that has not ended. */
+export function traceModel(traceId: string, spans: Span[], kind?: string | null, now?: bigint): TraceModel {
   const steps = otelSteps(spans);
   const sum = summary(traceId, spans, steps);
   const starts = spans.map((s) => s.start).filter((t) => t > 0n);
   const t0 = starts.length ? starts.reduce((a, b) => (b < a ? b : a)) : 0n;
-  const t1 = spans.reduce((a, s) => (s.end > a ? s.end : a), t0);
+  // Its last end, or the start of a span that began after every end (one with no end), or now while it runs.
+  const last = spans.reduce((a, s) => (s.end > a ? s.end : s.start > a ? s.start : a), t0);
+  const t1 = now != null && now > last ? now : last;
   const ids = new Set(spans.map((s) => s.id));
   const byId = new Map<string, Node>();
   const make = (s: Span): Node => {

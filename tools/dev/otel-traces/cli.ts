@@ -3,6 +3,8 @@
 import { check } from "./check";
 import { fixtures, type Fixture } from "./fixtures";
 import { fixtures2 } from "./fixtures2";
+import { fixtures3 } from "./fixtures3";
+import { checkCompare, checkLive } from "./compare";
 import { checkFeedback, type Post } from "./feedback";
 import { checkKinds } from "./kinds";
 import { checkSessions } from "./sessions";
@@ -30,17 +32,22 @@ const browse = async <T>(body: object): Promise<T> => {
   return r.json() as Promise<T>;
 };
 const post: Post = async (path, body) => {
-  const r = await fetch(`${base}${path}`, { method: "POST", headers, body: JSON.stringify(body) });
+  // A span it sends is the fixtures': readable by the local reader, as they are.
+  const as = path === "/v1/traces" ? { ...headers, "x-memstore-readers": "group:local" } : headers;
+  const r = await fetch(`${base}${path}`, { method: "POST", headers: as, body: JSON.stringify(body) });
   return { status: r.status, body: await r.json().catch(() => null) };
 };
 
 // check.sh's own receiver is sent a trace of every kind (fixtures.ts), readable by the local reader: an outside
 // agent's among them, which memstore's own work never makes. `send` alone sends them and checks nothing.
 let sent: Fixture[] | undefined;
+// When the fixture of a trace still under way started: a few seconds ago.
+let liveAt: bigint | undefined;
 if (process.env.OTEL_CHECK_FIXTURES === "1" || process.argv[4] === "send") {
   // Started a few minutes ago, so no span ends after now.
   const t0 = BigInt(Date.now() - 180_000) * 1_000_000n;
-  sent = [...fixtures(t0), ...fixtures2(t0 - 120_000_000_000n)];
+  liveAt = BigInt(Date.now() - 8_000) * 1_000_000n;
+  sent = [...fixtures(t0), ...fixtures2(t0 - 120_000_000_000n), ...fixtures3(t0 - 240_000_000_000n, liveAt)];
   for (const f of sent) {
     const r = await fetch(`${base}/v1/traces`, {
       method: "POST",
@@ -62,6 +69,9 @@ const viewsOk = await checkViews(browse, console.log, opts);
 const sessionsOk = await checkSessions(browse, console.log, opts);
 const feedbackOk = await checkFeedback(browse, post, console.log, opts);
 const toolsOk = await checkTools(browse, console.log, opts);
+const compareOk = await checkCompare(browse, console.log, opts);
+// Last of the fixtures' checks: it ends the running trace.
+const liveOk = await checkLive(browse, post, console.log, { ...opts, liveAt });
 const ok = await check(
   browse,
   service || undefined,
@@ -72,4 +82,4 @@ const ok = await check(
     settledMs,
   },
 );
-process.exit(ok && kindsOk && viewsOk && sessionsOk && feedbackOk && toolsOk ? 0 : 1);
+process.exit(ok && kindsOk && viewsOk && sessionsOk && feedbackOk && toolsOk && compareOk && liveOk ? 0 : 1);

@@ -37,6 +37,10 @@
 #     Task's sub-agent's steps sit under it in the conversation; every row's tokens and cost add up to the header's,
 #     cached input tokens apart; a search inside a trace finds a span by name, attribute, input or output; and
 #     the list's search (`q`) finds a trace by its id, service or root's name.
+#   - two traces compared, an agent's graph and a running trace (compare.ts), on its own receiver's fixtures
+#     (fixtures3.ts): two agent turns line up step by step with what changed marked and two fact checks by
+#     statement; a graph's edges count what followed what; a trace whose top span has not come is listed as
+#     unfinished and read as running, and no more once that span comes or nothing of it is recent.
 #
 # To look at the traces it checked in Studio, keep the receiver's store: OTEL_CHECK_KEEP=<dir> tools/dev/otel-traces/check.sh,
 # then `ampup-memory serve --local <dir>` and open Traces.

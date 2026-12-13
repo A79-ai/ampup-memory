@@ -428,3 +428,39 @@
   padding: 8px 0 8px 12px;
   border-left: 2px solid var(--rule);
 }
+
+/* The list: a trace still under way, and the tick boxes that pick two to compare. */
+.trs-running {
+  color: var(--watch);
+  font-weight: 600;
+}
+.trs-tickable {
+  position: relative;
+}
+.trs-tick {
+  position: absolute;
+  left: -5px;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 12px;
+  height: 12px;
+  margin: 0;
+  opacity: 0;
+  z-index: 1;
+}
+.trs-tickable:hover > .trs-tick,
+.trs-tick:focus-visible,
+.trs-ticked > .trs-tick {
+  opacity: 1;
+}
+.trs-compare {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  margin: 0;
+  background: var(--sheet, var(--bg));
+  border-bottom: 1px solid var(--line);
+}

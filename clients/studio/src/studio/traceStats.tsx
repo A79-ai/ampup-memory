@@ -444,6 +444,8 @@ export function OtelItem({
   who,
   on,
   pick,
+  running,
+  tick,
 }: {
   t: OtelListed;
   /** The feedback given on it and its spans, where any was: its row says "1 marked wrong", or "has feedback". */
@@ -451,6 +453,10 @@ export function OtelItem({
   who: boolean;
   on: boolean;
   pick: () => void;
+  /** It is still under way (traceLive.ts): its row says so in place of how long it took. */
+  running?: boolean;
+  /** Its tick box, where two traces can be ticked to compare. */
+  tick?: { on: boolean; flip: () => void };
 }) {
   const at = Date.parse(t.started_at) * 1000;
   const dash = <span className="ap-muted">—</span>;
@@ -462,10 +468,21 @@ export function OtelItem({
   const summary = spec.summary(facts);
   const plain = failed && summary.endsWith(failed) ? summary.slice(0, -failed.length).replace(/ · $/, "") : summary;
   return (
-    <li>
+    <li className={tick ? `trs-tickable${tick.on ? " trs-ticked" : ""}` : undefined}>
+      {tick && (
+        <input
+          type="checkbox"
+          className="trs-tick"
+          checked={tick.on}
+          onChange={tick.flip}
+          aria-label={`Tick to compare: ${title || t.trace_id}`}
+          title="Tick two traces to compare them"
+        />
+      )}
       <button
         className={`lv-item trs-otel${on ? " on" : ""}`}
         aria-current={on || undefined}
+        data-running={running || undefined}
         data-trace={otelId(t.trace_id)}
         data-trace-kind={spec.kind}
         onClick={pick}
@@ -475,7 +492,8 @@ export function OtelItem({
             {title || "(no root span)"}
             <span className="trs-otel-tag">
               OTel · {t.service}
-              {t.root && t.root !== title ? ` · ${t.root}` : ""} · {ms(t.duration_ms)}
+              {t.root && t.root !== title ? ` · ${t.root}` : ""} ·{" "}
+              {running ? <span className="trs-running">running</span> : ms(t.duration_ms)}
             </span>
           </span>
           <span className="lv-item-ago" title={when(at)}>

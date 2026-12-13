@@ -22,6 +22,7 @@ import {
 import { bySpan } from "./traceFeedback";
 import { FeedbackBar, type Feedback } from "./traceFeedbackUi";
 import { count, money } from "./traceStats";
+import { inNode } from "./traceGraph";
 import { searchTrace, shareOf, subAgent, useOf, type Use } from "./traceTools";
 
 /** A row's height, and how many show before the rows scroll under the pinned header. */
@@ -54,6 +55,11 @@ export interface SpanState {
   id: string | null;
   /** The page was opened by a link to a span: the waterfall shows wherever it sits. */
   linked: boolean;
+  /** The node of the agent's graph the waterfall is narrowed to (traceGraph.ts's key); none, every span. */
+  focus: string | null;
+  setFocus: (key: string | null) => void;
+  /** The trace is still under way: a span with no end is running, not lost. */
+  running: boolean;
   tab: string | null;
   shown: Shown;
   pick: (id: string | null, tab?: string | null) => void;
@@ -62,14 +68,18 @@ export interface SpanState {
 
 /** The open span is in the page's link (`?span=<span id>`), so the link to a trace with a span open is a link to
  * that span: opened, the page shows the trace with that span's drawer open and its row in view. */
-export function useSpanState(): SpanState {
+export function useSpanState(running = false): SpanState {
   const [span, setSpan] = useOption("span");
   const [tab, setTab] = useState<string | null>(null);
   const [shown, setShown] = useState<Shown>("all");
   const [linked] = useState(!!span);
+  const [focus, setFocus] = useState<string | null>(null);
   return {
     id: span || null,
     linked,
+    focus,
+    setFocus,
+    running,
     tab,
     shown,
     pick: (id, t = null) => {
@@ -94,9 +104,9 @@ export function nameOf(n: Node): { name: string; more?: string } {
 }
 
 /** What became of a span, where its row says more than its name. */
-function fateOf(n: Node): string {
+function fateOf(n: Node, running: boolean): string {
   if (n.failed) return n.noEnd ? "no end" : n.errorType || "failed";
-  if (n.noEnd) return "no end";
+  if (n.noEnd) return running ? "running" : "no end";
   if (n.retryOf) return "recovered";
   if (n.failedBelow > 0) return plural(n.failedBelow, "error");
   return "";
@@ -307,6 +317,14 @@ export function Waterfall({
             </>
           )}
         </div>
+        {st.focus && (
+          <div className="tv-focus" data-focus={st.focus}>
+            Only {st.focus.replace(/^(model|tool):/, "")}: {plural(rows.length, "span")}
+            <button type="button" className="tv-lk" onClick={() => st.setFocus(null)}>
+              Show every span
+            </button>
+          </div>
+        )}
         <div className="tv-filters" role="toolbar" aria-label="Which spans">
           {filters
             .filter(([id, , n]) => id === "all" || id === "errors" || n > 0)
@@ -416,10 +434,10 @@ export function Waterfall({
               const isOpen = n.group || n.sub ? opened.has(n.id) : !shut.has(n.id);
               const u = use.by.get(n.id);
               const found = hit.get(n.id);
-              const fate = fateOf(n);
-              const bad = n.failed || (n.noEnd && n.role !== "person");
+              const fate = fateOf(n, st.running);
+              const bad = n.failed || (n.noEnd && n.role !== "person" && !st.running);
               const { name, more } = nameOf(n);
-              const flat = st.shown !== "all" && st.shown !== "errors";
+              const flat = (st.shown !== "all" && st.shown !== "errors") || !!st.focus;
               const choose = () => (n.group ? toggle(n) : st.pick(st.id === n.id ? null : n.id));
               return (
                 <div
@@ -480,8 +498,8 @@ export function Waterfall({
                       {costSaid(u)}
                     </span>
                   )}
-                  <span className={`tv-time${n.noEnd ? " tv-bad" : ""}`}>
-                    {n.role === "person" ? "" : n.noEnd ? "no end" : took(selfTime ? n.self : n.end - n.start)}
+                  <span className={`tv-time${n.noEnd && !st.running ? " tv-bad" : ""}`}>
+                    {n.role === "person" ? "" : n.noEnd ? (st.running ? "running" : "no end") : took(selfTime ? n.self : n.end - n.start)}
                   </span>
                 </div>
               );
@@ -1151,7 +1169,14 @@ export function Spans({ m, st, other, note, fb }: { m: TraceModel; st: SpanState
     if (groups.some((g) => !opened.has(g))) setOpened((o) => new Set([...o, ...groups]));
     if (folded.some((f) => shut.has(f))) setShut((o) => new Set([...o].filter((x) => !folded.includes(x))));
   }, [picked]);
-  const rows = useMemo(() => rowsOf(m, st.shown, opened, shut), [m, st.shown, opened, shut]);
+  // Narrowed to a node of the agent's graph: its runs alone, in the order they started.
+  const rows = useMemo(
+    () =>
+      st.focus
+        ? [...m.calls, ...m.tools].filter((n) => inNode(n, st.focus!)).sort((a, b) => (a.start < b.start ? -1 : a.start > b.start ? 1 : 0))
+        : rowsOf(m, st.shown, opened, shut),
+    [m, st.shown, st.focus, opened, shut],
+  );
   // A span the link names that isn't this trace's (the link was another trace's) is taken out of it.
   useEffect(() => {
     if (st.id && !m.byId.has(st.id)) st.pick(null);
