@@ -1,0 +1,397 @@
+/* The Traces table (traceTable.tsx): a framed table with a tinted header in small capitals, rows a fixed height
+   apart, a tick box at each row's start, sortable headers, a Columns menu, and a pill of actions for what is ticked.
+   Only under .lv-cols-trace-table: the other lists keep learned.css's look. */
+
+.lv-cols-trace-table {
+  --tt-gutter: 44px;
+  --tt-head-bg: color-mix(in srgb, var(--line) 30%, var(--bg, var(--surface)));
+}
+
+/* The tick box: always shown, in a gutter of its own. */
+.lv-cols-trace-table .tt-tick {
+  left: 18px;
+  width: 14px;
+  height: 14px;
+  opacity: 0.55;
+  accent-color: var(--ink);
+  cursor: pointer;
+}
+.lv-cols-trace-table .trs-tickable:hover > .tt-tick,
+.lv-cols-trace-table .trs-ticked > .tt-tick,
+.lv-cols-trace-table .tt-head > .tt-tick:checked,
+.lv-cols-trace-table .tt-head > .tt-tick:indeterminate {
+  opacity: 1;
+}
+.lv-cols-trace-table .tt-row > .lv-item {
+  padding-left: var(--tt-gutter);
+}
+.lv-cols-trace-table .tt-row.trs-ticked > .lv-item {
+  background: color-mix(in srgb, var(--ink) 5%, transparent);
+}
+
+.lv-cols-trace-table .tt-head {
+  display: none;
+}
+.lv-list.lv-cols-trace-table .lv-item-title {
+  font-family: var(--sans);
+  font-size: 14px;
+  font-weight: 500;
+}
+
+@container lv-list (min-width: 820px) {
+  .lv-list.lv-cols-trace-table .lv-items {
+    padding: 0;
+    margin: 0 20px 20px;
+    border: 1px solid var(--line);
+    border-top: 0;
+    border-radius: 0 0 8px 8px;
+    overflow: hidden;
+  }
+  .lv-list.lv-cols-trace-table .lv-thead.tt-head,
+  .lv-list.lv-cols-trace-table .tt-row > .lv-item {
+    column-gap: 14px;
+  }
+  .lv-list.lv-cols-trace-table .lv-thead.tt-head {
+    display: grid;
+    position: sticky;
+    align-items: center;
+    height: 34px;
+    margin: 12px 20px 0;
+    padding: 0 16px 0 var(--tt-gutter);
+    border: 1px solid var(--line);
+    border-radius: 8px 8px 0 0;
+    background: var(--tt-head-bg);
+    color: var(--muted);
+    font-size: 11.5px;
+    font-weight: 500;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+  }
+  .lv-cols-trace-table .tt-head > [role="columnheader"] {
+    min-width: 0;
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+  }
+  .lv-cols-trace-table .tt-head > .lv-c-num {
+    text-align: right;
+  }
+  .lv-list.lv-cols-trace-table .tt-row > .lv-item {
+    min-height: 50px;
+    padding: 8px 16px 8px var(--tt-gutter);
+    border-bottom: 1px solid var(--line);
+  }
+  .lv-cols-trace-table .tt-row:last-child > .lv-item {
+    border-bottom: 0;
+  }
+  .lv-cols-trace-table .tt-row > .lv-item:hover {
+    background: color-mix(in srgb, var(--ink) 4%, transparent);
+  }
+  .lv-cols-trace-table .tt-row > .lv-item.on {
+    background: color-mix(in srgb, var(--ink) 8%, transparent);
+  }
+  /* A name in one line, in the page's own type, its service and time under it. */
+  .lv-list.lv-cols-trace-table .lv-item-title {
+    overflow: hidden;
+    font-family: var(--sans);
+    font-size: 14px;
+    font-weight: 500;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+  }
+  .lv-cols-trace-table .trs-otel-tag {
+    font-weight: 400;
+    text-overflow: ellipsis;
+  }
+}
+
+/* A sortable header: its name and an arrow, both arrows faint until it is the one sorted by. */
+.tt-sort {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 100%;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  letter-spacing: inherit;
+  text-transform: inherit;
+  cursor: pointer;
+}
+.tt-sort:hover,
+.tt-sort.on {
+  color: var(--ink);
+}
+.tt-sort-t {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+/* The arrow sits right of the name, every column alike: hidden until hovered, kept where the column is sorted by. */
+.tt-arrow {
+  flex: none;
+  opacity: 0;
+  transition: opacity 0.12s;
+}
+.tt-sort:hover .tt-arrow,
+.tt-sort:focus-visible .tt-arrow {
+  opacity: 0.45;
+}
+.tt-sort.on .tt-arrow {
+  opacity: 1;
+}
+
+/* Status: a dot in its tone, and a word. */
+.tt-status {
+  font-size: 13px;
+}
+.tt-dot {
+  display: inline-block;
+  flex: none;
+  vertical-align: 1px;
+  margin-right: 7px;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--faint);
+}
+.tt-status[data-tone="ok"] .tt-dot {
+  background: var(--ok);
+}
+.tt-status[data-tone="bad"] .tt-dot {
+  background: var(--out);
+}
+.tt-status[data-tone="bad"] .tt-status-t {
+  color: color-mix(in srgb, var(--out) 80%, var(--ink));
+}
+.tt-status[data-tone="warn"] .tt-dot {
+  background: var(--warn);
+}
+.tt-status[data-tone="warn"] .tt-status-t {
+  color: color-mix(in srgb, var(--warn) 85%, var(--ink));
+}
+.tt-status[data-tone="run"] .tt-dot {
+  background: var(--watch);
+  animation: tt-pulse 1.4s ease-in-out infinite;
+}
+.tt-status[data-tone="none"] .tt-status-t {
+  color: var(--muted);
+}
+.tt-status .trs-fb {
+  margin-left: 2px;
+}
+@keyframes tt-pulse {
+  50% {
+    opacity: 0.35;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .tt-status[data-tone="run"] .tt-dot {
+    animation: none;
+  }
+}
+
+.tt-usage {
+  font-size: 12.5px;
+  color: var(--muted);
+}
+
+/* The Columns menu. */
+.tt-cols {
+  position: relative;
+  flex: none;
+}
+.tt-cols-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.tt-cols-menu {
+  position: absolute;
+  right: 0;
+  top: calc(100% + 6px);
+  z-index: 20;
+  min-width: 200px;
+  padding: 6px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--sheet, var(--bg));
+  box-shadow: var(--shadow-lg);
+}
+.tt-cols-top {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: 4px 8px 8px;
+  font-size: 13px;
+  font-weight: 600;
+}
+.tt-cols-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  font-size: 13px;
+  cursor: pointer;
+}
+.tt-cols-item:hover {
+  background: var(--hover, color-mix(in srgb, var(--ink) 6%, transparent));
+}
+.tt-cols-item > input {
+  margin: 0;
+  accent-color: var(--ink);
+}
+
+/* What is ticked: a pill at the foot of the list, and the form an action opens above it. */
+.tt-bar-wrap {
+  position: fixed;
+  left: 50%;
+  bottom: 20px;
+  z-index: 30;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  transform: translateX(-50%);
+  max-width: calc(100vw - 32px);
+}
+.tt-bar {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 5px 6px 5px 14px;
+  border: 1px solid var(--line-strong, var(--line));
+  border-radius: 10px;
+  background: var(--sheet, var(--bg));
+  box-shadow: var(--shadow-lg);
+  font-size: 13px;
+  white-space: nowrap;
+}
+.tt-bar-n {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-variant-numeric: tabular-nums;
+}
+.tt-bar-x {
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border: 0;
+  border-radius: 4px;
+  background: none;
+  color: var(--muted);
+  font-size: 15px;
+  line-height: 1;
+  cursor: pointer;
+}
+.tt-bar-x:hover {
+  color: var(--ink);
+  background: color-mix(in srgb, var(--ink) 8%, transparent);
+}
+.tt-bar-sep {
+  width: 1px;
+  height: 18px;
+  margin: 0 6px;
+  background: var(--line);
+}
+.tt-bar-b {
+  padding: 5px 10px;
+  border: 0;
+  border-radius: 6px;
+  background: none;
+  color: var(--ink);
+  font: inherit;
+  cursor: pointer;
+}
+.tt-bar-b:hover:not(:disabled),
+.tt-bar-b[aria-pressed="true"] {
+  background: color-mix(in srgb, var(--ink) 8%, transparent);
+}
+.tt-bar-b:disabled {
+  color: var(--faint);
+  cursor: default;
+}
+.tt-bar-said {
+  padding: 0 8px;
+  color: var(--muted);
+  font-size: 12px;
+}
+.tt-bar-panel {
+  width: min(440px, calc(100vw - 32px));
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--sheet, var(--bg));
+  box-shadow: var(--shadow-lg);
+}
+
+/* The page the table is on: as wide as the pane allows (a host that draws the page wide already has no cap), and
+   its tiles one short row, so more of the table shows. */
+.memory .pane-inner:has(> .studio.trc .lv-cols-trace-table) {
+  max-width: 1680px;
+}
+.trc:has(.lv-cols-trace-table) .trs-tiles {
+  padding: 8px 20px 4px;
+  gap: 10px;
+}
+.trc:has(.lv-cols-trace-table) .trs-tiles > div {
+  flex-direction: row;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 8px 12px;
+  border-radius: 8px;
+}
+.trc:has(.lv-cols-trace-table) .trs-tiles dd {
+  flex: none;
+  align-items: center;
+}
+
+/* Every column but the name centred under its header, numbers and dates too. */
+@container lv-list (min-width: 820px) {
+  .lv-list.lv-cols-trace-table .tt-head > [role="columnheader"]:not([data-col="name"]),
+  .lv-list.lv-cols-trace-table .tt-row .lv-item-meta > .lv-c,
+  .lv-list.lv-cols-trace-table .tt-row .lv-item-ago {
+    text-align: center;
+  }
+  /* The arrow's room is kept on both sides, so a centred name sits over the centre of its column. */
+  .lv-cols-trace-table .tt-head > [role="columnheader"]:not([data-col="name"]) .tt-sort {
+    padding-left: 16px;
+  }
+}
+
+/* What needs a look, beside the name: a run under way, one that failed, a session that went wrong. */
+.tt-flag {
+  display: inline-block;
+  margin-left: 8px;
+  padding: 0 7px;
+  border-radius: 999px;
+  font-family: var(--sans);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 18px;
+  vertical-align: 1px;
+}
+.tt-flag[data-tone="bad"] {
+  background: color-mix(in srgb, var(--out) 14%, transparent);
+  color: color-mix(in srgb, var(--out) 85%, var(--ink));
+}
+.tt-flag[data-tone="run"] {
+  background: color-mix(in srgb, var(--watch) 16%, transparent);
+  color: color-mix(in srgb, var(--watch) 85%, var(--ink));
+}
+.tt-unit,
+.tt-more {
+  color: var(--faint);
+  font-family: var(--sans);
+  font-size: 11px;
+}
+.tt-model {
+  font-size: 12.5px;
+}
+.tt-tokens {
+  font-size: 12.5px;
+}
