@@ -6996,8 +6996,12 @@ async fn ingest_traces(
     let (mut stored_spans, mut stored_calls) = (vec![], vec![]);
     if !built.cited.is_empty() {
         let store = state.store.read().unwrap().clone();
-        store.write_otel_spans(scope, &built.cited).await?;
-        store.write_otel_calls(scope, &built.cited_calls).await?;
+        // Two tables, a commit each: at once.
+        tokio::try_join!(
+            store.write_otel_spans(scope, &built.cited),
+            store.write_otel_calls(scope, &built.cited_calls)
+        )?;
+        memstore_core::phases::mark("traces: cited spans written");
         stored_spans.extend(built.cited.iter().cloned());
         stored_calls.extend(built.cited_calls.iter().cloned());
     }
@@ -7043,8 +7047,11 @@ async fn ingest_traces(
             };
         }
         let store = state.store.read().unwrap().clone();
-        store.write_otel_calls(scope, &calls).await?;
-        store.write_otel_spans(scope, &spans).await?;
+        tokio::try_join!(
+            store.write_otel_calls(scope, &calls),
+            store.write_otel_spans(scope, &spans)
+        )?;
+        memstore_core::phases::mark("traces: spans written");
         stored_spans.extend(spans);
         stored_calls.extend(calls);
     }
@@ -7056,6 +7063,7 @@ async fn ingest_traces(
         {
             eprintln!("scoring the traces stored in {scope} failed: {e:#}");
         }
+        memstore_core::phases::mark("traces: scored");
     }
     eprintln!(
         "traces by {actor} into {scope}: {} spans, {} stored, {} in {} conversations",

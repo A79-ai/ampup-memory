@@ -42,7 +42,8 @@
 //! judges). Only a trace that was sent is linked to, and only while this process remembers it ([`MADE`]).
 //!
 //! Never in a request's way: a finished span is handed to a bounded queue without waiting (dropped, and counted,
-//! when the queue is full), and a thread of its own batches the queue and posts it. The export's own HTTP calls are
+//! when the queue is full), and a thread of its own batches the queue and posts it, again a few times while the
+//! receiver can't take it. The export's own HTTP calls are
 //! not model calls and make no span. A call that makes no request (a reply the model-call cache gave) makes none
 //! either.
 
@@ -66,10 +67,17 @@ const QUEUE_BYTES: usize = 32 << 20;
 const BATCH: usize = 256;
 /// Bytes of spans in one export, about: well under what a receiver takes in one body.
 const BATCH_BYTES: usize = 3 << 20;
-/// How long a span waits for others to go out with it.
-const EVERY: Duration = Duration::from_secs(5);
-/// How long one export may take.
-const TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a span waits for others to go out with it. A receiver pays about the same for an export of one span
+/// as for one of hundreds (each is a commit of its own), so fewer, fuller exports are what it keeps up with.
+const EVERY: Duration = Duration::from_secs(15);
+/// How long one export may take: a receiver busy with other writes takes some seconds to commit one.
+const TIMEOUT: Duration = Duration::from_secs(30);
+/// Sends of one export, at most, while the receiver can't be reached, times out, or says it is busy (a 408, 429 or
+/// 5xx), each after a longer wait: the receiver keeps one row per span however often it is sent, so a send that
+/// timed out after it was stored does no harm sent again.
+const TRIES: u32 = 6;
+/// The wait before the second send of an export; each later one waits twice as long as the one before.
+const RETRY_FIRST: Duration = Duration::from_secs(5);
 
 /// A round of background work goes on being one trace until its loop turns to another scope or org, or until it
 /// has been quiet this long.
@@ -1140,7 +1148,8 @@ static EXPORT: LazyLock<Option<Export>> = LazyLock::new(|| {
     Some(Export { tx, orgs })
 });
 
-/// Sends the queue's spans in batches until every sender is gone.
+/// Sends the queue's spans in batches until every sender is gone. An export that failed for a reason that passes
+/// ([`TRIES`]) is sent again, unchanged, while the spans that came since wait behind it.
 async fn export(
     endpoint: String,
     headers: Vec<(String, String)>,
@@ -1154,7 +1163,7 @@ async fn export(
             return;
         }
     };
-    let send = |spans: Vec<Value>| {
+    let post = |spans: &[Value]| {
         let body = json!({"resourceSpans": [{
             "resource": resource,
             "scopeSpans": [{"scope": {"name": "memstore", "version": env!("CARGO_PKG_VERSION")}, "spans": spans}],
@@ -1166,31 +1175,41 @@ async fn export(
         for (k, v) in &headers {
             req = req.header(k, v);
         }
-        let n = spans_len(&body);
         async move {
-            let failed = match req.send().await {
-                Ok(r) if r.status().is_success() => None,
-                Ok(r) => Some(format!(
-                    "{}: {}",
-                    r.status(),
-                    cut(&r.text().await.unwrap_or_default(), 300)
-                )),
-                Err(e) => Some(format!("{e}")),
-            };
-            if let Some(why) = failed {
-                let dropped = DROPPED.fetch_add(n, Ordering::Relaxed) + n;
-                say_failed(&why, dropped);
+            match req.send().await {
+                Ok(r) if r.status().is_success() => Sent::Done,
+                Ok(r) => {
+                    let status = r.status();
+                    let after = r
+                        .headers()
+                        .get(reqwest::header::RETRY_AFTER)
+                        .and_then(|v| v.to_str().ok()?.trim().parse::<u64>().ok())
+                        .map(Duration::from_secs);
+                    let why = format!(
+                        "{status}: {}",
+                        cut(&r.text().await.unwrap_or_default(), 300)
+                    );
+                    match status.as_u16() {
+                        408 | 429 | 500..=599 => Sent::Again(why, after),
+                        _ => Sent::Refused(why),
+                    }
+                }
+                Err(e) => Sent::Again(causes(&e), None),
             }
         }
     };
-    let (mut batch, mut bytes) = (Vec::new(), 0usize);
+    // What is waiting to go out, oldest first: the export being tried again (if one is) and the spans since.
+    let (mut batch, mut bytes) = (Vec::<(Value, usize)>::new(), 0usize);
+    // The export being tried again: how many spans at the head of `batch` it holds, its sends so far, and when
+    // the next one may be.
+    let mut again: Option<(usize, u32, tokio::time::Instant)> = None;
     let mut tick = tokio::time::interval(EVERY);
     loop {
-        let (full, done, last) = tokio::select! {
+        let (due, done, last) = tokio::select! {
             m = rx.recv() => match m {
                 Some(Msg::Span(s, size)) => {
                     bytes += size;
-                    batch.push(s);
+                    batch.push((s, size));
                     (batch.len() >= BATCH || bytes >= BATCH_BYTES, None, false)
                 }
                 Some(Msg::Flush(done)) => (true, Some(done), false),
@@ -1202,10 +1221,44 @@ async fn export(
                 (true, None, false)
             }
         };
-        if full && !batch.is_empty() {
-            send(std::mem::take(&mut batch)).await;
-            QUEUED.fetch_sub(bytes, Ordering::Relaxed);
-            bytes = 0;
+        // Leaving (a flush, or every sender gone), the export being tried again goes now, once more, and each export
+        // after it once.
+        let leaving = done.is_some() || last;
+        while due && !batch.is_empty() {
+            let (n, tries) = match again {
+                Some((n, tries, at)) if leaving || tokio::time::Instant::now() >= at => (n, tries),
+                Some(_) => break,
+                None => (head(&batch), 0),
+            };
+            let spans: Vec<Value> = batch[..n].iter().map(|(s, _)| s.clone()).collect();
+            let gone = |batch: &mut Vec<(Value, usize)>, bytes: &mut usize| {
+                let size: usize = batch.drain(..n).map(|(_, size)| size).sum();
+                *bytes -= size;
+                QUEUED.fetch_sub(size, Ordering::Relaxed);
+            };
+            match post(&spans).await {
+                Sent::Done => {
+                    again = None;
+                    gone(&mut batch, &mut bytes);
+                }
+                Sent::Again(why, after) if tries + 1 < TRIES && !leaving => {
+                    let wait = after
+                        .unwrap_or(RETRY_FIRST * 2u32.pow(tries))
+                        .max(RETRY_FIRST);
+                    say_failed(
+                        &format!("{why}; sending it again in {} s", wait.as_secs()),
+                        DROPPED.load(Ordering::Relaxed),
+                    );
+                    again = Some((n, tries + 1, tokio::time::Instant::now() + wait));
+                    break;
+                }
+                Sent::Again(why, _) | Sent::Refused(why) => {
+                    again = None;
+                    gone(&mut batch, &mut bytes);
+                    let dropped = DROPPED.fetch_add(n as u64, Ordering::Relaxed) + n as u64;
+                    say_failed(&why, dropped);
+                }
+            }
         }
         if let Some(done) = done {
             let _ = done.send(());
@@ -1216,10 +1269,41 @@ async fn export(
     }
 }
 
-fn spans_len(body: &Value) -> u64 {
-    body["resourceSpans"][0]["scopeSpans"][0]["spans"]
-        .as_array()
-        .map_or(0, |a| a.len() as u64)
+/// What became of one send of an export.
+enum Sent {
+    Done,
+    /// Failed for a reason that may pass (the receiver unreached, slow or busy), and when it said to try again.
+    Again(String, Option<Duration>),
+    /// Refused for a reason that won't pass: the spans are dropped.
+    Refused(String),
+}
+
+/// How many of `batch`'s first spans make one export: at most [`BATCH`] spans and about [`BATCH_BYTES`].
+fn head(batch: &[(Value, usize)]) -> usize {
+    let mut bytes = 0;
+    batch
+        .iter()
+        .take(BATCH)
+        .take_while(|(_, size)| {
+            bytes += size;
+            bytes - size < BATCH_BYTES
+        })
+        .count()
+}
+
+/// An HTTP error and what caused it (a timeout, a refused connection...), which its own words leave out.
+fn causes(e: &reqwest::Error) -> String {
+    let mut out = e.to_string();
+    let mut at: Option<&dyn std::error::Error> = std::error::Error::source(e);
+    while let Some(c) = at {
+        out.push_str(": ");
+        out.push_str(&c.to_string());
+        at = c.source();
+    }
+    if e.is_timeout() {
+        out.push_str(&format!(" (no answer in {} s)", TIMEOUT.as_secs()));
+    }
+    out
 }
 
 /// An export that failed, said at most once a minute.
