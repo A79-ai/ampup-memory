@@ -12256,7 +12256,7 @@ async fn skill_review_op(
             // the proposal shows there at once.
             crate::kept_answers::changed(&scope.namespace(), "a skill's revision proposed");
             // What it rests on is the engine's to check, as `get` serves it.
-            p.as_object_mut().map(|o| o.remove("rests_on"));
+            rs::shown(&mut p);
             Ok(json!({"proposal": p}))
         }
         // An imported skill's revision the dream applied, undone: served as imported again.
@@ -12271,7 +12271,7 @@ async fn skill_review_op(
         }
         "approve" => {
             if !may_review {
-                return Err(bad("a pull request is approved by the memory's admins"));
+                return Err(bad("a revision is approved by the memory's admins"));
             }
             let s = one().await?;
             let p = rs::approve(store, scope, who, &s).await.map_err(refused)?;

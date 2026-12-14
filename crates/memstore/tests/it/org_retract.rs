@@ -1531,14 +1531,24 @@ async fn a_skill_s_proposal_goes_with_its_skill() {
 }
 
 /// The learning model's answers to a skill's revision (`crate::skill_dream`): a reconciliation, then the rule
-/// ledger's operations, one rule holding `tag` (so what is left of it on disk can be looked for), resting on the
-/// session that used the skill. Anything else it is asked gets nothing to keep.
+/// ledger's operations, a rule for each session it is shown, resting on that session alone and holding `tag` and the
+/// last word of the session's task (so what is left of each on disk can be looked for). Anything else it is asked
+/// gets nothing to keep.
 fn dreamed(prompt: &str, tag: &str) -> String {
     if prompt.contains("You maintain the rule ledger") {
-        json!({"summary": "Add the missing check.", "ops": [{"op": "add", "section": "always",
-            "status": "observed", "text": format!("Run the {tag} check before you ship."), "sessions": ["S1"],
-            "because": "a session that skipped it was corrected"}]})
-        .to_string()
+        let ops: Vec<Value> = prompt
+            .split("\"session\": \"S")
+            .skip(1)
+            .filter_map(|chunk| {
+                let label = chunk.split('"').next()?;
+                let task = chunk.split("\"task\": \"").nth(1)?.split('"').next()?;
+                let word = task.split_whitespace().last()?;
+                Some(json!({"op": "add", "section": "always", "status": "observed",
+                    "text": format!("Run the {tag}{word} check before you ship."), "sessions": [format!("S{label}")],
+                    "because": "a session that skipped it was corrected"}))
+            })
+            .collect();
+        json!({"summary": "Add the missing check.", "ops": ops}).to_string()
     } else if prompt.contains("You improve a team's agent skill") {
         format!("## Rules to add or change\n1. Run the {tag} check before you ship (S1).")
     } else {
@@ -1549,9 +1559,14 @@ fn dreamed(prompt: &str, tag: &str) -> String {
 /// A session of `who`'s whose agent loaded skill `name` (a `Skill` call in its transcript) and was corrected, ended:
 /// what a skill's revision is drawn from. Answers its session id.
 async fn used_skill(s: &str, who: &str, name: &str) -> String {
+    used_skill_for(s, who, name, "ship the release").await
+}
+
+/// [`used_skill`], for `task`.
+async fn used_skill_for(s: &str, who: &str, name: &str, task: &str) -> String {
     let mcp = format!("{s}/mcp?org=acme");
     let call = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "start_session",
-        "arguments": {"context": "ship the release"}}});
+        "arguments": {"context": task}}});
     let (status, v) = post(&mcp, who, &[], &call).await;
     assert_eq!(status, 200, "{v}");
     let started: Value =
@@ -1563,11 +1578,11 @@ async fn used_skill(s: &str, who: &str, name: &str) -> String {
         .to_string();
     assert!(!sid.is_empty(), "{v}");
     let transcript = format!(
-        "User: ship the release\n  tool Skill {{\"skill\":\"{name}\"}}\nClaude: shipped\n\
+        "User: {task}\n  tool Skill {{\"skill\":\"{name}\"}}\nClaude: shipped\n\
          User: you skipped the release check, run it first\nClaude: ran it and shipped again\n"
     );
     let call = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "end_session",
-        "arguments": {"session_id": sid, "task": "ship the release", "transcript": transcript}}});
+        "arguments": {"session_id": sid, "task": task, "transcript": transcript}}});
     let (status, v) = post(&mcp, who, &[], &call).await;
     assert_eq!(status, 200, "{v}");
     assert!(
@@ -1601,16 +1616,26 @@ where
 
 /// An imported skill the dream revised (`crate::skill_dream`) is served revised to the agents that load it, and the
 /// revision goes with the sessions it rests on: hidden the moment one is deleted (the skill served as imported
-/// again), and erased from storage, its bytes with it, by the purge that erases the session. An admin's undo serves
-/// it as imported too, and only an admin undoes one.
+/// again); the next revision keeps only the rules that rest on none of them, and the purge erases the rest from
+/// storage, its bytes with it. An admin's undo serves it as imported too, and later revisions wait for an admin to
+/// apply them; only an admin undoes or applies one.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_imported_skill_s_revision_goes_with_its_sessions() {
     if !crate::own_process("org_retract::an_imported_skill_s_revision_goes_with_its_sessions") {
         return;
     }
     let tag = "zzdreamrevisiontag";
-    let (url, _asked) =
-        crate::access_flow::stand_in_model(move |prompt| dreamed(prompt, tag)).await;
+    // Once `QUIET`, the model proposes nothing: what a revision holds then is what it kept.
+    static QUIET: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let (url, _asked) = crate::access_flow::stand_in_model(move |prompt| {
+        if QUIET.load(std::sync::atomic::Ordering::SeqCst)
+            && prompt.contains("You maintain the rule ledger")
+        {
+            return json!({"summary": "Nothing new.", "ops": []}).to_string();
+        }
+        dreamed(prompt, tag)
+    })
+    .await;
     unsafe {
         std::env::set_var("AMPUP_MEMORY_MODEL_CACHE", "off");
         std::env::set_var("AMPUP_MEMORY_EXTRACT", "off");
@@ -1715,26 +1740,61 @@ async fn an_imported_skill_s_revision_goes_with_its_sessions() {
     until(&bob, &|md| !md.is_empty()).await;
     assert!(!served(&bob).await.contains(tag));
     // Bob's session used it and was corrected; the dream's revision of it (an admin's, now) is applied at once.
-    let sid = used_skill(&s, &bob, "ship").await;
+    let (alpha, beta) = (format!("{tag}alpha"), format!("{tag}beta"));
+    let first = used_skill_for(&s, &bob, "ship", "ship the release alpha").await;
     let (status, v) = skills(&bob, json!({"op": "review", "skill": "ship"})).await;
     assert_eq!(status, 400, "only an admin asks for a revision: {v}");
     let v = revised(|| skills(&alice, json!({"op": "review", "skill": "ship"}))).await;
     assert!(v["proposal"]["applied"].is_object(), "{v}");
-    assert!(v["proposal"].get("rests_on").is_none(), "{v}");
+    assert!(!v.to_string().contains("rests_on"), "{v}");
     for who in [&alice, &bob] {
-        until(who, &|md| md.contains(tag) && md.contains("1. Build.")).await;
+        until(who, &|md| md.contains(&alpha) && md.contains("1. Build.")).await;
     }
     // An admin's undo serves it as imported again; a member can't undo it.
     let (status, v) = skills(&bob, json!({"op": "undo", "skill": "ship"})).await;
     assert_eq!(status, 400, "{v}");
-    assert!(served(&bob).await.contains(tag));
+    assert!(served(&bob).await.contains(&alpha));
     let (status, v) = skills(&alice, json!({"op": "undo", "skill": "ship"})).await;
     assert_eq!(status, 200, "{v}");
+    assert!(!v.to_string().contains("rests_on"), "{v}");
     until(&bob, &|md| !md.contains(tag) && md.contains("1. Build.")).await;
-    // Revised again, then the session it rests on deleted: served as imported again the moment it goes.
-    revised(|| skills(&alice, json!({"op": "review", "skill": "ship"}))).await;
-    until(&bob, &|md| md.contains(tag)).await;
-    let source = format!("mcp:remember_memory:bob@acme.com:memstore:session:{sid}");
+    // Revised again after the undo: kept, but not served until an admin applies it.
+    let v = revised(|| skills(&alice, json!({"op": "review", "skill": "ship"}))).await;
+    assert!(
+        v["proposal"]["held"].is_object() && v["proposal"]["applied"].is_null(),
+        "{v}"
+    );
+    let (status, got) = skills(&alice, json!({"op": "get", "skill": "ship"})).await;
+    assert_eq!(status, 200, "{got}");
+    assert!(got["proposal"]["held"].is_object(), "{got}");
+    assert!(!served(&bob).await.contains(tag));
+    let (status, v) = skills(&bob, json!({"op": "approve", "skill": "ship"})).await;
+    assert_eq!(status, 400, "only an admin applies a revision: {v}");
+    let (status, v) = skills(&alice, json!({"op": "approve", "skill": "ship"})).await;
+    assert_eq!(status, 200, "{v}");
+    until(&bob, &|md| md.contains(&alpha)).await;
+    // A second session; the next revision (applied by itself again) holds a rule from each.
+    let second = used_skill_for(&s, &bob, "ship", "ship the release beta").await;
+    let t = Instant::now();
+    loop {
+        let (status, v) = skills(&alice, json!({"op": "review", "skill": "ship"})).await;
+        assert_eq!(status, 200, "{v}");
+        if v["proposal"]["skill_md"]
+            .as_str()
+            .is_some_and(|md| md.contains(&beta))
+        {
+            assert!(v["proposal"]["applied"].is_object(), "{v}");
+            break;
+        }
+        assert!(
+            t.elapsed() < Duration::from_secs(20),
+            "never read the second session: {v}"
+        );
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+    until(&bob, &|md| md.contains(&alpha) && md.contains(&beta)).await;
+    // The first session deleted: the revision is served as imported again the moment it goes.
+    let source = format!("mcp:remember_memory:bob@acme.com:memstore:session:{first}");
     let (status, v) = post(
         &format!("{s}/retract"),
         ADMIN_KEY,
@@ -1751,11 +1811,21 @@ async fn an_imported_skill_s_revision_goes_with_its_sessions() {
         assert_eq!(status, 200, "{v}");
         assert!(!v.to_string().contains(tag), "{v}");
     }
-    // The purge erases the session and the revision resting on it: nothing of it is left on disk.
+    // The next revision, the model proposing nothing new, keeps the rule resting on the second session alone, and
+    // nothing drawn from the first (its rule, the revision undone before), and is served again.
+    QUIET.store(true, std::sync::atomic::Ordering::SeqCst);
+    let v = revised(|| skills(&alice, json!({"op": "review", "skill": "ship"}))).await;
+    let kept = v.to_string();
+    assert!(kept.contains(&beta) && !kept.contains(&alpha), "{v}");
+    for who in [&alice, &bob] {
+        until(who, &|md| md.contains(&beta) && !md.contains(&alpha)).await;
+    }
+    // The purge erases the first session and every revision drawn from it: nothing of it is left on disk.
     let ns = Scope::org("acme").unwrap().namespace();
     store.purge_retracted_in(&ns).await.unwrap();
-    let left = files_with(dir.path(), "\u{0}", tag);
+    let left = files_with(dir.path(), "\u{0}", &alpha);
     assert!(left.is_empty(), "the revision is still on disk: {left:?}");
+    let _ = second;
 }
 
 /// An org's proposed context (`crate::context_review`) goes with the runs it rests on. Made from the corrections

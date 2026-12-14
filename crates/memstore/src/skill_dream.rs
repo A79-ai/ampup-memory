@@ -29,12 +29,16 @@
 //!
 //! **Kept with what it rests on.** The ledger, the revision and what each operation rests on are the skill's
 //! proposal (`skill-proposals/...`, the engine's own record): served only while every session it rests on is there,
-//! and erased with any of them. A session forgotten takes the revision away at once, an imported skill is served as it
-//! was imported again, and the next pass learns afresh from the sessions that remain.
+//! and erased with any of them. A session forgotten (or past its retention) takes the revision away at once, and an
+//! imported skill is served as it was imported again. The next pass, that night, keeps what doesn't rest on it
+//! ([`salvage`]): the rules and amendments citing other sessions alone, the revisions rejected before that don't
+//! rest on it, whether an admin holds the revisions; all it said of itself is written anew. One the purge erased
+//! first is learned afresh.
 //!
 //! **Undone.** An admin may undo an imported skill's revision (`/skills/review {op: "undo"}`): it is served as
-//! imported again, its ledger is cleared, and what it said is kept among the revisions rejected, which every later
-//! pass is shown so it doesn't propose them again without new evidence.
+//! imported again, its ledger is cleared, and every rule it held is kept among the revisions rejected, which every
+//! later pass is shown so it doesn't propose them again without new evidence. Later revisions are kept but not
+//! served until an admin applies one (`{op: "approve"}`).
 //!
 //! **When.** In the nightly maintenance window, after the facts' dream, in every org that doesn't turn it off (its
 //! `skill_review` setting), whether or not the facts' dream is on: at most `AMPUP_MEMORY_DREAM_SKILLS` skills a scope a
@@ -196,9 +200,13 @@ pub async fn pass(
         .collect();
     let graded = rs::grade_many(store, scope, &who, &library, &all).await?;
     let last = rs::proposals(&session, store, &library).await?;
+    let there = rs::proposed(&session);
     let mut queue = vec![];
     for ((skill, (g, used)), last) in library.into_iter().zip(graded).zip(last) {
-        if rs::due(&used, &g, last.as_ref(), now) {
+        // A revision kept but not served (a session it rests on gone) is due at once: what remains of it is served
+        // again ([`salvage`]).
+        let hidden = last.is_none() && there.contains(&rs::proposal_key(&skill));
+        if (hidden && !used.is_empty()) || rs::due(&used, &g, last.as_ref(), now) {
             queue.push((g.failed, skill));
         }
     }
@@ -313,7 +321,11 @@ pub async fn revise(
         ))
         .into());
     }
-    let before = rs::current(store, scope, skill).await?;
+    let before = match rs::kept(store, scope, skill).await? {
+        Some((b, gone)) if gone.is_empty() => Some(b),
+        Some((b, gone)) => Some(salvage(&b, &gone)),
+        None => None,
+    };
     let rejected: Vec<Value> = before
         .as_ref()
         .and_then(|b| b["rejected"].as_array().cloned())
@@ -447,6 +459,7 @@ pub async fn revise(
     // A revision is what the ledger makes of the skill, whether this pass changed the ledger or an earlier one did
     // (a pull request not merged yet, an imported skill served revised).
     let revise = revised.trim() != skill.body.trim();
+    let held = before.as_ref().map_or(Value::Null, |b| b["held"].clone());
     let same_as_before = before.as_ref().is_some_and(|b| {
         b["undone"].is_null()
             && b["skill_episode"].as_str() == Some(skill.episode_id.as_str())
@@ -508,9 +521,13 @@ pub async fn revise(
                 proposal[k] = b[k].clone();
             }
         }
-    } else if revise && skill.origin == Origin::Imported {
-        // An imported skill is the memory's own: served revised at once. A repository's waits for its pull request.
+    } else if revise && skill.origin == Origin::Imported && held.is_null() {
+        // An imported skill is the memory's own: served revised at once, unless an admin undid a revision of it
+        // (`held`: it waits for an admin to apply it). A repository's waits for its pull request.
         proposal["applied"] = json!({"by": who.user(), "at": now_micros()});
+    }
+    if !held.is_null() {
+        proposal["held"] = held;
     }
     if dry_run {
         let mut shown = proposal.clone();
@@ -520,6 +537,46 @@ pub async fn revise(
     }
     rs::keep(store, scope, skill, &proposal).await?;
     Ok(proposal)
+}
+
+/// What a proposal kept keeps of itself once episodes it rests on are `gone`: the ledger's rules and amendments
+/// that rest on none of them, the rejected revisions that rest on none of them (one that doesn't say what it rests on
+/// goes), its pull request (what the request holds only if it rests on none of them), and whether an admin holds
+/// its revisions. What it said of itself (its summary, changes, revised text) goes: the pass writes them anew.
+pub fn salvage(before: &Value, gone: &BTreeSet<String>) -> Value {
+    let clear = |v: &Value| {
+        v["rests_on"].as_array().is_some_and(|a| {
+            !a.is_empty()
+                && a.iter()
+                    .filter_map(Value::as_str)
+                    .all(|e| !gone.contains(e))
+        })
+    };
+    let mut ledger: Ledger = serde_json::from_value(before["ledger"].clone()).unwrap_or_default();
+    ledger
+        .rules
+        .retain(|r| !r.rests_on.iter().any(|e| gone.contains(e)));
+    ledger
+        .amends
+        .retain(|a| !a.rests_on.iter().any(|e| gone.contains(e)));
+    let rejected: Vec<Value> = before["rejected"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|r| clear(r))
+        .cloned()
+        .collect();
+    let mut pr = before["pr"].clone();
+    if pr["holds"].is_object() && !clear(&pr["holds"]) {
+        pr["holds"] = json!({"proposed_at": pr["holds"]["proposed_at"]});
+    }
+    json!({
+        "ledger": ledger,
+        "rejected": rejected,
+        "pr": pr,
+        "held": before["held"],
+        "undone": before["undone"],
+    })
 }
 
 /// Applies the model's `ops` to `ledger`, keeping only what code allows: each cites a session `labels` holds, a

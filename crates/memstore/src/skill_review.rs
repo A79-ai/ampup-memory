@@ -20,9 +20,10 @@
 //! **Revisions.** The dream revises a skill from what came of the sessions that used it ([`crate::skill_dream`]:
 //! reconciled against their errors and corrections, kept as a rule ledger), and keeps the result as the skill's
 //! proposal, the engine's own document under [`PROPOSALS`]. An imported skill is served revised at once
-//! ([`with_revisions`]) until an admin undoes it ([`undo`]); a repository's goes to its pull request, which the org's
-//! connector opens on its own or once an admin approves it; nothing is written to a repository by the engine itself,
-//! and a compiled skill stays as its compile wrote it.
+//! ([`with_revisions`]) until an admin undoes it ([`undo`]); after an undo, later revisions wait for an admin to
+//! apply them ([`approve`]). A repository's goes to its pull request, which the org's connector opens on its own or
+//! once an admin approves it; nothing is written to a repository by the engine itself, and a compiled skill stays as
+//! its compile wrote it.
 //!
 //! **Who reads one.** A proposal is kept for the engine alone ([`KEEPER`]) and served only by [`proposal`]: to whoever
 //! may read its skill now (so a change to the repository's readers applies to it at once), and only while every
@@ -1458,7 +1459,7 @@ pub async fn proposal(session: &Session, store: &Store, skill: &Skill) -> Result
         return Ok(None);
     }
     v["stale"] = json!(v["skill_episode"].as_str() != Some(skill.episode_id.as_str()));
-    v.as_object_mut().map(|o| o.remove("rests_on"));
+    shown(&mut v);
     Ok(Some(v))
 }
 
@@ -1583,18 +1584,60 @@ pub async fn undo(store: &Store, scope: &Scope, who: &Principal, skill: &Skill) 
     if !p["applied"].is_object() || !p["undone"].is_null() {
         return Err(refuse(format!("{} has no revision applied", skill.key)));
     }
+    // Every rule and amendment the revision held is rejected, not only what its last pass changed, with the
+    // sessions they rest on (they go with them).
+    let ledger = &p["ledger"];
+    let rules: Vec<Value> = ledger["rules"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|r| r["status"] != "refuted")
+        .filter_map(|r| r["text"].as_str())
+        .chain(
+            ledger["amends"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|a| a["new"].as_str()),
+        )
+        .map(|t| json!(cut(t, 400)))
+        .collect();
     let mut rejected = p["rejected"].as_array().cloned().unwrap_or_default();
-    rejected.push(
-        json!({"summary": p["summary"], "changes": p["changes"], "reason": "undone by an admin"}),
-    );
+    rejected.push(json!({
+        "summary": p["summary"], "changes": p["changes"], "rules": rules, "reason": "undone by an admin",
+        "rests_on": p["rests_on"],
+    }));
     let from = rejected.len().saturating_sub(MAX_REJECTED);
     p["rejected"] = json!(rejected[from..]);
     p["undone"] = json!({"by": who.user(), "at": now_micros()});
+    // Later revisions wait for an admin to apply them ([`approve`]): the dream doesn't serve again by itself what
+    // an admin took away.
+    p["held"] = p["undone"].clone();
     p["ledger"] = Value::Null;
     keep(store, scope, skill, &p).await?;
-    p.as_object_mut().map(|o| o.remove("rests_on"));
+    shown(&mut p);
     p["stale"] = json!(false);
     Ok(p)
+}
+
+/// `p` as it is served: without the episodes it rests on (its own, its ledger's, its rejected revisions' and its
+/// pull request's), which are the engine's to check.
+pub fn shown(p: &mut Value) {
+    // Read with `pointer_mut`: indexing a missing field mutably would add it.
+    p.as_object_mut().map(|o| o.remove("rests_on"));
+    for list in ["/ledger/rules", "/ledger/amends", "/rejected"] {
+        for v in p
+            .pointer_mut(list)
+            .and_then(Value::as_array_mut)
+            .into_iter()
+            .flatten()
+        {
+            v.as_object_mut().map(|o| o.remove("rests_on"));
+        }
+    }
+    if let Some(o) = p.pointer_mut("/pr/holds").and_then(Value::as_object_mut) {
+        o.remove("rests_on");
+    }
 }
 
 /// A request about a skill that can't be met, said back to its caller as is.
@@ -1616,6 +1659,29 @@ pub(crate) async fn keep(
     skill: &Skill,
     proposal: &Value,
 ) -> Result<()> {
+    // What it rests on covers what it keeps of earlier revisions too (the rejected ones, the one its pull request
+    // holds): their words were drawn from their sessions, so they go with them.
+    let mut proposal = proposal.clone();
+    let ids = |v: &Value| -> Vec<String> {
+        v.as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(str::to_string)
+            .collect()
+    };
+    let mut on: std::collections::BTreeSet<String> =
+        ids(&proposal["rests_on"]).into_iter().collect();
+    for earlier in proposal["rejected"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .chain(std::iter::once(&proposal["pr"]["holds"]))
+    {
+        on.extend(ids(&earlier["rests_on"]));
+    }
+    proposal["rests_on"] = json!(on.into_iter().collect::<Vec<_>>());
+    let proposal = &proposal;
     let keeper = format!("user:{KEEPER}");
     let mut ep = Episode::sourced(REVIEW_SOURCE, &serde_json::to_vec(proposal)?, &[&keeper])
         .version_of(&proposal_key(skill))
@@ -1625,6 +1691,31 @@ pub(crate) async fn keep(
         .commit_derived(scope, "skill-review", &[ep], &[], &[], &[])
         .await?;
     Ok(())
+}
+
+/// `skill`'s newest proposal as kept (what it rests on included), whether or not everything it rests on is there,
+/// with the episodes it rests on that are gone: what a revision salvages ([`crate::skill_dream`]), never served.
+pub(crate) async fn kept(
+    store: &Store,
+    scope: &Scope,
+    skill: &Skill,
+) -> Result<Option<(Value, std::collections::BTreeSet<String>)>> {
+    let session = store.pin(scope, crate::MAIN).await?;
+    let Some(body) = session.engine_document(store, &proposal_key(skill)).await? else {
+        return Ok(None);
+    };
+    let Ok(v) = serde_json::from_slice::<Value>(&body) else {
+        return Ok(None);
+    };
+    let gone = v["rests_on"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .filter(|e| session.vis().is_gone(e))
+        .map(str::to_string)
+        .collect();
+    Ok(Some((v, gone)))
 }
 
 /// `skill`'s newest proposal as kept (what it rests on included), while everything it rests on is there.
@@ -1676,18 +1767,55 @@ fn revises(skill: &Skill, p: &Value) -> std::result::Result<(), String> {
     Ok(())
 }
 
-/// An admin approves `skill`'s proposed revision for a pull request: kept on the proposal (`approved`), which the
-/// org's connector then opens (or updates, while one is open). Answers the proposal as `get` serves it.
+/// An admin approves `skill`'s proposed revision: a repository's for a pull request, kept on the proposal
+/// (`approved`), which the org's connector then opens (or updates, while one is open); an imported one's is applied
+/// ([`apply`]). Answers the proposal as `get` serves it.
 pub async fn approve(
     store: &Store,
     scope: &Scope,
     who: &Principal,
     skill: &Skill,
 ) -> Result<Value> {
+    if skill.origin == Origin::Imported {
+        return apply(store, scope, who, skill).await;
+    }
     let mut p = current_revision(store, scope, skill).await?;
     p["approved"] = json!({"by": who.user(), "at": now_micros()});
     keep(store, scope, skill, &p).await?;
-    p.as_object_mut().map(|o| o.remove("rests_on"));
+    shown(&mut p);
+    p["stale"] = json!(false);
+    Ok(p)
+}
+
+/// An admin applies an imported skill's revision the dream holds (one made after an undo) or one undone: it is
+/// served revised at once, and later revisions are applied by the dream again.
+async fn apply(store: &Store, scope: &Scope, who: &Principal, skill: &Skill) -> Result<Value> {
+    let refuse = |m: String| -> anyhow::Error { Refused(m).into() };
+    let Some(mut p) = current(store, scope, skill).await? else {
+        return Err(refuse(format!("{} has no revision", skill.key)));
+    };
+    if p["verdict"] != "revise" || p["skill_md"].as_str().is_none_or(|md| md.trim().is_empty()) {
+        return Err(refuse(format!("{} has no revision to apply", skill.key)));
+    }
+    if p["skill_episode"].as_str() != Some(skill.episode_id.as_str()) {
+        return Err(refuse(format!(
+            "{} changed since its revision was made: the next pass revises the new version",
+            skill.key
+        )));
+    }
+    if p["applied"].is_object() && p["undone"].is_null() {
+        return Err(refuse(format!(
+            "{}'s revision is applied already",
+            skill.key
+        )));
+    }
+    p["applied"] = json!({"by": who.user(), "at": now_micros()});
+    if let Some(o) = p.as_object_mut() {
+        o.remove("undone");
+        o.remove("held");
+    }
+    keep(store, scope, skill, &p).await?;
+    shown(&mut p);
     p["stale"] = json!(false);
     Ok(p)
 }
@@ -1719,7 +1847,7 @@ pub async fn pr_reported(store: &Store, scope: &Scope, skill: &Skill, pr: &Value
     let before = &p["pr"];
     let holds = match pr["revision"].as_i64() {
         Some(r) if p["proposed_at"].as_i64() == Some(r) => {
-            json!({"proposed_at": r, "summary": p["summary"], "changes": p["changes"]})
+            json!({"proposed_at": r, "summary": p["summary"], "changes": p["changes"], "rests_on": p["rests_on"]})
         }
         Some(r) if before["holds"]["proposed_at"].as_i64() == Some(r) => before["holds"].clone(),
         Some(r) => json!({"proposed_at": r}),
@@ -1744,6 +1872,7 @@ pub async fn pr_reported(store: &Store, scope: &Scope, skill: &Skill, pr: &Value
         };
         rejected.push(json!({
             "summary": what["summary"], "changes": what["changes"], "reason": kept["reason"], "pr": kept["url"],
+            "rests_on": what["rests_on"],
         }));
         let from = rejected.len().saturating_sub(MAX_REJECTED);
         p["rejected"] = json!(rejected[from..]);
@@ -2449,7 +2578,7 @@ pub async fn merge_copy(store: &Store, scope: &Scope, who: &Principal, t: &Twins
         "an imported copy proposed into its repository",
     );
     let mut p = proposal;
-    p.as_object_mut().map(|o| o.remove("rests_on"));
+    shown(&mut p);
     p["stale"] = json!(false);
     Ok(p)
 }
