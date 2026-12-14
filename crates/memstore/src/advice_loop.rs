@@ -711,7 +711,7 @@ fn off(var: &str) -> bool {
 }
 
 /// Whether unrewarded runs are judged: unless `AMPUP_MEMORY_ADVICE_JUDGE=off` (see the module's doc).
-pub(crate) fn judging() -> bool {
+pub fn judging() -> bool {
     !off("AMPUP_MEMORY_ADVICE_JUDGE")
 }
 

@@ -28,7 +28,10 @@
 //!    in batches as it goes, so one cut off keeps what it committed before). A pass cut off, or one that left work,
 //!    doesn't end the night's dreaming: once the window has closed, the dream's hourly look goes on with it until
 //!    nothing is left or the scope's day of calls is spent (`AMPUP_MEMORY_DREAM_CALLS_PER_DAY`). Deletion never
-//!    waits on it either: forget and retract take effect on request, not here;
+//!    waits on it either: forget and retract take effect on request, not here. Then the skills' dream
+//!    (`crate::skill_dream`, in every org that doesn't turn its `skill_review` setting off, whether or not the facts'
+//!    dream is on): each skill with new evidence revised from the sessions that used it, within
+//!    `AMPUP_MEMORY_DREAM_SKILLS_BUDGET` (default `10m`), logged and never in the way of what follows either;
 //! 2. the rewrites: the scope's tables listed once, and each past its threshold compacted (`compaction`), what
 //!    cites episodes first and the episodes last; the files a rewrite replaced are deleted as it lands, and what an
 //!    interrupted one left is finished. Where the scope's org turned on the scheduled purge (`Settings::purge`),
@@ -357,6 +360,38 @@ pub async fn dream_step(store: &Store, scope: &Scope, budget: Duration) -> Resul
     }
 }
 
+/// The skills' dream in `scope` (`crate::skill_dream::pass`), bounded by `budget` and never failing: what it did, or
+/// why it didn't, for the night's line. `excerpts`: whether what happened after a skill was loaded is read.
+async fn run_skill_dream(store: &Store, scope: &Scope, budget: Duration, excerpts: bool) -> Value {
+    let started = Instant::now();
+    if crate::limits::paused(scope.org_name()) {
+        return json!({"result": "paused_by_org_limits"});
+    }
+    let cx = match crate::extract::Extractor::advice_from_env() {
+        Ok(Some(cx)) => cx,
+        Ok(None) => return json!({"result": "no_learning_model"}),
+        Err(e) => return json!({"result": "failed", "error": super::writer::redacted(&e)}),
+    };
+    // No skill starts past 85% of the budget, so the one in flight finishes and is kept.
+    let until = Instant::now() + budget.mul_f64(0.85);
+    let pass = crate::skill_dream::pass(
+        store,
+        scope,
+        &cx,
+        excerpts,
+        crate::skill_dream::per_night(),
+        Some(until),
+        false,
+    );
+    let mut out = match tokio::time::timeout(budget, pass).await {
+        Ok(Ok(r)) => json!(r),
+        Ok(Err(e)) => json!({"result": "failed", "error": super::writer::redacted(&e)}),
+        Err(_) => json!({"result": "timed_out", "budget_ms": budget.as_millis() as u64}),
+    };
+    out["duration_ms"] = json!(started.elapsed().as_millis() as u64);
+    out
+}
+
 /// [`dream_step`], bounded by `budget` and never failing: what it did, or why it didn't, for the night's line.
 async fn run_dream(store: &Store, scope: &Scope, budget: Duration) -> Value {
     let started = Instant::now();
@@ -416,6 +451,13 @@ fn failed(ended: &mut Ended, e: &anyhow::Error) -> Value {
     json!({"result": if throttled { "throttled" } else { "failed" }, "error": super::writer::redacted(e)})
 }
 
+/// Where the skills' dream runs in a scope's turn (its org's `skill_review` setting), and whether it reads what
+/// happened after a skill was loaded (where the scope learns from its sessions).
+#[derive(Clone, Copy, Debug)]
+struct SkillStep {
+    excerpts: bool,
+}
+
 /// Where a scope's org asked for the scheduled purge (`Settings::purge`): the org's incarnation, for its audit row.
 #[derive(Clone, Copy, Debug)]
 struct Purges {
@@ -431,6 +473,7 @@ async fn turn(
     night: &Night,
     deadline: DateTime<Utc>,
     purges: Option<Purges>,
+    skills: Option<SkillStep>,
 ) -> (Ended, Value) {
     let started = Instant::now();
     let mut ended = Ended::Done;
@@ -447,6 +490,18 @@ async fn turn(
             "dream".into(),
             run_dream(store, scope, c.dream.min(left())).await,
         );
+        if let Some(k) = skills {
+            o.insert(
+                "skills".into(),
+                run_skill_dream(
+                    store,
+                    scope,
+                    crate::skill_dream::budget().min(left()),
+                    k.excerpts,
+                )
+                .await,
+            );
+        }
     }
     // 2. The rewrites, each table past its threshold, each only with budget left. The age triggers are read as of
     // the window's close: a table compacted at this hour last night is due again tonight.
@@ -752,7 +807,7 @@ async fn pass(
     // The system tables first, once a night, by the default cell.
     let mut first = true;
     if cell::is_default() {
-        let (ended, l) = turn(&store, None, c, night, deadline, None).await;
+        let (ended, l) = turn(&store, None, c, night, deadline, None, None).await;
         line(ended, &l);
         first = false;
     }
@@ -773,6 +828,19 @@ async fn pass(
         let org = dir.orgs.get(scope.org_name()?)?;
         dir.purges(scope).then_some(Purges {
             incarnation: org.created_at,
+        })
+    };
+    // Where the skills' dream runs: every org that doesn't turn `skill_review` off (none tonight if the directory
+    // can't be read), and a fixed scope's own server.
+    let skills = |scope: &Scope| -> Option<SkillStep> {
+        let fixed = st.fixed() && *scope == st.scope;
+        let on = fixed
+            || scope
+                .org_name()
+                .is_some_and(|o| dir.as_ref().is_some_and(|d| d.skill_review(o)));
+        let learns = fixed || dir.as_ref().is_some_and(|d| d.learns_advice(scope));
+        on.then_some(SkillStep {
+            excerpts: crate::advice_loop::judging() && learns,
         })
     };
     // This cell's scopes, least recently maintained first; those finished earlier tonight (before a restart, or a
@@ -828,7 +896,15 @@ async fn pass(
         running.step(format!("maintenance night {scope}"));
         let (ended, mut l) = crate::log_org::with(
             scope.org_name(),
-            turn(&store, Some(&scope), c, night, deadline, purges(&scope)),
+            turn(
+                &store,
+                Some(&scope),
+                c,
+                night,
+                deadline,
+                purges(&scope),
+                skills(&scope),
+            ),
         )
         .await;
         match ended {

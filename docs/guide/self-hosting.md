@@ -122,16 +122,24 @@ carries `AMPUP_MEMORY_SENTRY_TOKEN_FILE` and `AMPUP_MEMORY_SENTRY_URL` and reads
 branch's tree each round, with the token `github` uses. Each is a version of the document
 `repo-skills/OWNER/REPO/<path>` (source `github:OWNER/REPO#skill/<path>`), written again only when its blob changed.
 A session's skill uses are read from its transcript as it ends; `/skills/review` (`list`, `get`, `review`) grades a
-skill by what came of those sessions and the votes on `skill:<name>` (`/feedback`), and `review` writes a proposed
-revision under `skill-proposals/` for the skill's readers (`list` with `proposed: true` lists only the skills that
+skill by what came of those sessions and the votes on `skill:<name>` (`/feedback`), and `review` revises it now, as
+the nightly window does, writing the revision under `skill-proposals/` for the skill's readers (`list` with `proposed: true` lists only the skills that
 have one). A file removed from the repository stays in memory.
-`serve` also reviews by itself, every `AMPUP_MEMORY_SKILL_REVIEW_SECS` (default an hour), in every org that doesn't
-set `skill_review` false: a repository's skill or a compiled one, once it has new evidence since its last review
-(five sessions that used it, one that failed, a new vote against it, or the skill changed), at most once a day a skill
-and three a scope a round. A repository skill's revision can become a pull request where a connector opens them (the hosted console's
-GitHub connector): an admin approves it (`/skills/review {op: approve}`), and the org's own ingest key lists what to
-open (`connector_list`) and says what came of each (`pr`: open, merged, or closed with the reviewers' reason, which
-the next review is told so it doesn't propose the same again).
+The nightly maintenance window revises skills by itself (the skills' dream, after the facts' dream, whether or not
+that is on), in every org that doesn't set `skill_review` false: each imported or repository skill with new evidence
+since its last revision (five sessions that used it, one that failed, a new vote against it, or the skill changed), at
+most `AMPUP_MEMORY_DREAM_SKILLS` (default 10) a scope a night within `AMPUP_MEMORY_DREAM_SKILLS_BUDGET` (default
+`10m`). Each is two calls to the learning model: one reconciles the sessions that went wrong against what shows why
+(an error, the person's correction, a reward's reason, a vote's reason) and notes what went right; the other turns
+that into operations on the skill's rule ledger (add, reword, merge, refute, amend), each citing the sessions it rests
+on, which code applies. The revision keeps the skill's own text and adds a section of what was learned. An imported
+skill is served revised at once (`/skills/review {op: undo}` serves it as imported again); a repository skill's
+revision can become a pull request where a connector opens them (the hosted console's GitHub connector): on its own
+where the org turned that on, else once an admin approves it (`/skills/review {op: approve}`). The org's own ingest
+key lists what to open (`connector_list`) and says what came of each (`pr`: open, merged, or closed with the
+reviewers' reason, which the next revision is told so it doesn't propose the same again). A revision rests on the
+sessions it was drawn from: forgetting any of them takes it away. `ampup-memory dream <scope> --skills [--dry-run]`
+runs a pass by hand.
 
 `ampup-memory sources add slack CHANNEL [--since DATE] [--dir DIR]` reads a Slack channel (its name without `#`, or
 its id) the same way, with a bot token from a Slack app you make in your own workspace, `SLACK_BOT_TOKEN` in the

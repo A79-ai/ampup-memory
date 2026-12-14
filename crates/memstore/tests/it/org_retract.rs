@@ -1187,13 +1187,7 @@ async fn a_skill_s_proposal_goes_with_its_skill() {
     }
     // The learning model a review asks: a revision that holds a tag, so what is left of it on disk can be looked for.
     let tag = "zzproposaltag";
-    let (url, asked) = crate::access_flow::stand_in_model(move |_| {
-        json!({"verdict": "revise", "summary": "Add the missing check.",
-               "changes": [{"what": "a check", "why": "a session failed without it"}],
-               "skill_md": format!("---\nname: ship\n---\n\n# Ship\n\n1. Build.\n2. Check {tag} first.\n")})
-        .to_string()
-    })
-    .await;
+    let (url, asked) = crate::access_flow::stand_in_model(move |prompt| dreamed(prompt, tag)).await;
     unsafe {
         std::env::set_var("AMPUP_MEMORY_MODEL_CACHE", "off");
         std::env::set_var("AMPUP_MEMORY_EXTRACT", "off");
@@ -1266,6 +1260,8 @@ async fn a_skill_s_proposal_goes_with_its_skill() {
         "body": "---\nname: ship\ndescription: Ship a release.\n---\n\n# Ship\n\n1. Build.\n"}]});
     let (status, v) = post(&format!("{s}/ingest"), &feed, &[], &skill).await;
     assert_eq!(status, 200, "{v}");
+    // Bob's session used it: what a revision is drawn from.
+    used_skill(&s, &bob, "ship").await;
     let review = |who: &str| {
         let who = who.to_string();
         let s = s.clone();
@@ -1279,10 +1275,9 @@ async fn a_skill_s_proposal_goes_with_its_skill() {
             .await
         }
     };
-    let (status, v) = review(&alice).await;
-    assert_eq!(status, 200, "{v}");
+    let v = revised(|| review(&alice)).await;
     assert_eq!(v["proposal"]["verdict"], "revise", "{v}");
-    assert_eq!(asked.lock().unwrap().len(), 1);
+    assert!(!asked.lock().unwrap().is_empty());
     let get = async |who: &str| {
         post(
             &format!("{s}/skills/review"),
@@ -1533,6 +1528,234 @@ async fn a_skill_s_proposal_goes_with_its_skill() {
     store.purge_retracted_in(&ns).await.unwrap();
     let left = files_with(dir.path(), "\u{0}", tag);
     assert!(left.is_empty(), "the proposal is still on disk: {left:?}");
+}
+
+/// The learning model's answers to a skill's revision (`crate::skill_dream`): a reconciliation, then the rule
+/// ledger's operations, one rule holding `tag` (so what is left of it on disk can be looked for), resting on the
+/// session that used the skill. Anything else it is asked gets nothing to keep.
+fn dreamed(prompt: &str, tag: &str) -> String {
+    if prompt.contains("You maintain the rule ledger") {
+        json!({"summary": "Add the missing check.", "ops": [{"op": "add", "section": "always",
+            "status": "observed", "text": format!("Run the {tag} check before you ship."), "sessions": ["S1"],
+            "because": "a session that skipped it was corrected"}]})
+        .to_string()
+    } else if prompt.contains("You improve a team's agent skill") {
+        format!("## Rules to add or change\n1. Run the {tag} check before you ship (S1).")
+    } else {
+        "{}".to_string()
+    }
+}
+
+/// A session of `who`'s whose agent loaded skill `name` (a `Skill` call in its transcript) and was corrected, ended:
+/// what a skill's revision is drawn from. Answers its session id.
+async fn used_skill(s: &str, who: &str, name: &str) -> String {
+    let mcp = format!("{s}/mcp?org=acme");
+    let call = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "start_session",
+        "arguments": {"context": "ship the release"}}});
+    let (status, v) = post(&mcp, who, &[], &call).await;
+    assert_eq!(status, 200, "{v}");
+    let started: Value =
+        serde_json::from_str(v["result"]["content"][0]["text"].as_str().unwrap_or("{}"))
+            .unwrap_or_default();
+    let sid = started["session_id"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    assert!(!sid.is_empty(), "{v}");
+    let transcript = format!(
+        "User: ship the release\n  tool Skill {{\"skill\":\"{name}\"}}\nClaude: shipped\n\
+         User: you skipped the release check, run it first\nClaude: ran it and shipped again\n"
+    );
+    let call = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "end_session",
+        "arguments": {"session_id": sid, "task": "ship the release", "transcript": transcript}}});
+    let (status, v) = post(&mcp, who, &[], &call).await;
+    assert_eq!(status, 200, "{v}");
+    assert!(
+        v["error"].is_null() && v["result"]["isError"] != true,
+        "{v}"
+    );
+    memstore::sessions::flush().await.unwrap();
+    sid
+}
+
+/// Asks `review` (a skill's revision now) until it has read the session that used the skill (a write that only adds
+/// may be read a moment behind): its answer, once it revises.
+async fn revised<F, Fut>(review: F) -> Value
+where
+    F: Fn() -> Fut,
+    Fut: std::future::Future<Output = (u16, Value)>,
+{
+    let t = Instant::now();
+    loop {
+        let (status, v) = review().await;
+        if status == 200 && v["proposal"]["verdict"] == "revise" {
+            return v;
+        }
+        assert!(
+            t.elapsed() < Duration::from_secs(20),
+            "never revised: {status} {v}"
+        );
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+}
+
+/// An imported skill the dream revised (`crate::skill_dream`) is served revised to the agents that load it, and the
+/// revision goes with the sessions it rests on: hidden the moment one is deleted (the skill served as imported
+/// again), and erased from storage, its bytes with it, by the purge that erases the session. An admin's undo serves
+/// it as imported too, and only an admin undoes one.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_imported_skill_s_revision_goes_with_its_sessions() {
+    if !crate::own_process("org_retract::an_imported_skill_s_revision_goes_with_its_sessions") {
+        return;
+    }
+    let tag = "zzdreamrevisiontag";
+    let (url, _asked) =
+        crate::access_flow::stand_in_model(move |prompt| dreamed(prompt, tag)).await;
+    unsafe {
+        std::env::set_var("AMPUP_MEMORY_MODEL_CACHE", "off");
+        std::env::set_var("AMPUP_MEMORY_EXTRACT", "off");
+        std::env::set_var("AMPUP_MEMORY_ADVICE", "openai");
+        std::env::set_var("AMPUP_MEMORY_ADVICE_URL", &url);
+        std::env::set_var("AMPUP_MEMORY_ADVICE_KEY", "stand-in");
+        std::env::set_var("AMPUP_MEMORY_ADVICE_MODEL", "stand-in");
+    }
+    let issuer = start_idp().await;
+    let dir = tempfile::tempdir().unwrap();
+    let catalog = platform::local(&format!("file://{}", dir.path().display()))
+        .await
+        .unwrap();
+    let store =
+        Store::new(catalog.clone()).with_index_base(dir.path().join("index").display().to_string());
+    store.ensure_scope(&Scope::Org).await.unwrap();
+    let keys = json!([{"id": "platform", "sha256": auth::hex(&sha2::Sha256::digest(ADMIN_KEY.as_bytes())),
+                       "user": "svc:platform", "admin": true}]);
+    let auth = TokenAuth::new(Some(&keys.to_string()), None)
+        .unwrap()
+        .allow_local_issuers()
+        .with_oidc(
+            OidcConfig::discover(&issuer, vec![CLIENT_ID.into()])
+                .await
+                .unwrap(),
+        );
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(serve_with(
+        port,
+        Scope::Org,
+        vec![],
+        Options {
+            listener: Some(listener),
+            catalog: Some(catalog.clone()),
+            index_base: Some(store.index_base().to_string()),
+            token_auth: Some(auth),
+            directory_only: true,
+            ..Default::default()
+        },
+    ));
+    let s = format!("http://127.0.0.1:{port}");
+    let up = Instant::now();
+    while reqwest::get(&s).await.is_err() {
+        assert!(
+            up.elapsed() < Duration::from_secs(30),
+            "server never came up"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    for change in [
+        json!({"op": "create_org", "org": "acme", "admin": "alice@acme.com"}),
+        json!({"op": "invite", "org": "acme", "members": [{"user": "bob@acme.com"}]}),
+    ] {
+        let (status, body) = post(&format!("{s}/admin"), ADMIN_KEY, &[], &change).await;
+        assert_eq!(status, 200, "{change}: {body}");
+    }
+    let (alice, bob) = (
+        id_token(&issuer, "alice@acme.com"),
+        id_token(&issuer, "bob@acme.com"),
+    );
+    let in_acme = [("x-memstore-org", "acme")];
+    let skills = async |who: &str, body: Value| {
+        post(&format!("{s}/skills/review"), who, &in_acme, &body).await
+    };
+    // Alice imports a skill for the whole org.
+    let (status, v) = skills(
+        &alice,
+        json!({"op": "import", "share": "org", "skills": [{"path": "ship/SKILL.md",
+            "body": "---\nname: ship\ndescription: Ship a release.\n---\n\n# Ship\n\n1. Build.\n"}]}),
+    )
+    .await;
+    assert_eq!(status, 200, "{v}");
+    // As agents are served it: the skills client's sync.
+    let served = async |who: &str| -> String {
+        let (status, v) = skills(who, json!({"op": "imported"})).await;
+        assert_eq!(status, 200, "{v}");
+        v["skills"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|k| k["name"] == "ship")
+            .map(|k| k["skill_md"].as_str().unwrap().to_string())
+            .unwrap_or_default()
+    };
+    // Until `who` is served what `holds` says (a write that only adds may be read a moment behind).
+    let until = async |who: &str, holds: &dyn Fn(&str) -> bool| {
+        let t = Instant::now();
+        loop {
+            let md = served(who).await;
+            if holds(&md) {
+                return;
+            }
+            let (_, got) = skills(who, json!({"op": "get", "skill": "ship"})).await;
+            assert!(
+                t.elapsed() < Duration::from_secs(15),
+                "never served as expected: {md}\n{got}"
+            );
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    };
+    until(&bob, &|md| !md.is_empty()).await;
+    assert!(!served(&bob).await.contains(tag));
+    // Bob's session used it and was corrected; the dream's revision of it (an admin's, now) is applied at once.
+    let sid = used_skill(&s, &bob, "ship").await;
+    let (status, v) = skills(&bob, json!({"op": "review", "skill": "ship"})).await;
+    assert_eq!(status, 400, "only an admin asks for a revision: {v}");
+    let v = revised(|| skills(&alice, json!({"op": "review", "skill": "ship"}))).await;
+    assert!(v["proposal"]["applied"].is_object(), "{v}");
+    assert!(v["proposal"].get("rests_on").is_none(), "{v}");
+    for who in [&alice, &bob] {
+        until(who, &|md| md.contains(tag) && md.contains("1. Build.")).await;
+    }
+    // An admin's undo serves it as imported again; a member can't undo it.
+    let (status, v) = skills(&bob, json!({"op": "undo", "skill": "ship"})).await;
+    assert_eq!(status, 400, "{v}");
+    assert!(served(&bob).await.contains(tag));
+    let (status, v) = skills(&alice, json!({"op": "undo", "skill": "ship"})).await;
+    assert_eq!(status, 200, "{v}");
+    until(&bob, &|md| !md.contains(tag) && md.contains("1. Build.")).await;
+    // Revised again, then the session it rests on deleted: served as imported again the moment it goes.
+    revised(|| skills(&alice, json!({"op": "review", "skill": "ship"}))).await;
+    until(&bob, &|md| md.contains(tag)).await;
+    let source = format!("mcp:remember_memory:bob@acme.com:memstore:session:{sid}");
+    let (status, v) = post(
+        &format!("{s}/retract"),
+        ADMIN_KEY,
+        &in_acme,
+        &json!({"source": source}),
+    )
+    .await;
+    assert_eq!(status, 200, "{v}");
+    assert!(v["retracted"].as_u64().unwrap_or(0) >= 1, "{v}");
+    for who in [&alice, &bob] {
+        let md = served(who).await;
+        assert!(!md.contains(tag) && md.contains("1. Build."), "{md}");
+        let (status, v) = skills(who, json!({"op": "get", "skill": "ship"})).await;
+        assert_eq!(status, 200, "{v}");
+        assert!(!v.to_string().contains(tag), "{v}");
+    }
+    // The purge erases the session and the revision resting on it: nothing of it is left on disk.
+    let ns = Scope::org("acme").unwrap().namespace();
+    store.purge_retracted_in(&ns).await.unwrap();
+    let left = files_with(dir.path(), "\u{0}", tag);
+    assert!(left.is_empty(), "the revision is still on disk: {left:?}");
 }
 
 /// An org's proposed context (`crate::context_review`) goes with the runs it rests on. Made from the corrections
