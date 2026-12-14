@@ -32,6 +32,7 @@ import { COMPARE_MIN, count, type Arm, type ModelUse } from "./traceStats";
 import { cutAt, headline, withShortUrls } from "./urls";
 import { UrlText } from "./UrlText";
 import { CloseButton } from "./listKit";
+import { optionsOf } from "../memory/hashOptions";
 
 // One conversation from the answer log (`admin {op: "conversation"}`), as a tidy stack read top to bottom: what it
 // is (its name, or its first message, who ran it, with what and for how long), what it cost, memory's effect on it
@@ -1008,17 +1009,36 @@ export type Embedded = {
   onClose: () => void;
 };
 
-/** A trace's bar beside the list: back to it (narrow), open as a page, close. */
+/**
+ * A trace's controls beside the list, in the corner of its title row: open it in a new tab, and close it. Narrow, where
+ * it takes the list's place, "← All traces" goes back to the list above it.
+ */
 export function PanelBar({ onBack, onFull, onClose }: Embedded) {
+  const open = optionsOf(location.hash).get("open");
+  // Its own page's link (`#/conversation/<entry>`), for a new tab; without one, the page opens here.
+  const href = open ? `${location.pathname}${location.search}#/conversation/${encodeURIComponent(open)}` : null;
+  const icon = (
+    <svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true" focusable="false">
+      <path d="M9 2.5h4.5V7M13.5 2.5 7.5 8.5M12 9.5v3a1 1 0 0 1-1 1H3.5a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1h3" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />
+    </svg>
+  );
   return (
     <div className="tr-panel-bar">
       <button type="button" className="ap-link lv-back" onClick={onBack}>
         ← All traces
       </button>
-      <button type="button" className="ap-btn2 tr-panel-full" onClick={onFull}>
-        Open full page
-      </button>
-      <CloseButton onClose={onClose} />
+      <span className="tr-panel-acts">
+        {href ? (
+          <a className="tr-panel-ic" href={href} target="_blank" rel="noopener noreferrer" title="Open in a new tab" aria-label="Open in a new tab">
+            {icon}
+          </a>
+        ) : (
+          <button type="button" className="tr-panel-ic" onClick={onFull} title="Open as a page" aria-label="Open as a page">
+            {icon}
+          </button>
+        )}
+        <CloseButton onClose={onClose} />
+      </span>
     </div>
   );
 }

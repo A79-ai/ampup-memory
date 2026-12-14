@@ -144,16 +144,55 @@
 .trc-detail > .tr {
   padding-top: 16px;
 }
+.trc-detail {
+  position: relative;
+}
+/* Wide, its open-in-a-new-tab and close sit in the corner of the title row, taking no row of their own: the title row
+   leaves them room. Narrow, the bar is a row again, with "← All traces". */
 .tr-panel-bar {
+  position: absolute;
+  top: 16px;
+  right: 16px;
+  z-index: 2;
   display: flex;
   align-items: center;
   gap: 8px;
 }
+.trc-detail .tr-head-top {
+  padding-right: 76px;
+}
 .tr-panel-bar > .lv-back {
   margin-bottom: 0;
 }
-.tr-panel-full {
+.tr-panel-acts {
+  display: flex;
+  align-items: center;
+  gap: 4px;
   margin-left: auto;
+}
+.tr-panel-ic {
+  display: grid;
+  place-items: center;
+  width: 30px;
+  height: 30px;
+  padding: 0;
+  border: 0;
+  border-radius: 8px;
+  background: none;
+  color: var(--muted);
+  cursor: pointer;
+}
+.tr-panel-ic:hover {
+  background: var(--hover, color-mix(in srgb, var(--ink) 8%, transparent));
+  color: var(--ink);
+}
+@media (max-width: 860px) {
+  .tr-panel-bar {
+    position: static;
+  }
+  .trc-detail .tr-head-top {
+    padding-right: 0;
+  }
 }
 /* The page's heading, at the column's size. */
 .trc-detail .tr-title {
