@@ -3110,6 +3110,23 @@ async fn too_many_connections(mut conn: tokio::net::TcpStream) {
     let _ = conn.shutdown().await;
 }
 
+/// A turn to store one export to `/v1/traces`, while fewer than `AMPUP_MEMORY_TRACE_INGESTS` (4) are being stored;
+/// none past it. An export's commits share the store with the requests of the people this server answers, so
+/// traces arriving in a burst wait their turn at their sender (a 503 and `retry-after`, which OTLP senders send
+/// again) rather than taking the store from them.
+fn trace_ingest_turn() -> Option<tokio::sync::OwnedSemaphorePermit> {
+    static TURNS: std::sync::LazyLock<Arc<tokio::sync::Semaphore>> =
+        std::sync::LazyLock::new(|| {
+            let n = std::env::var("AMPUP_MEMORY_TRACE_INGESTS")
+                .ok()
+                .and_then(|v| v.trim().parse::<usize>().ok())
+                .filter(|n| *n > 0)
+                .unwrap_or(4);
+            Arc::new(tokio::sync::Semaphore::new(n))
+        });
+    TURNS.clone().try_acquire_owned().ok()
+}
+
 /// The answer past a cap on requests at once (`ratelimit::Caps`): 503 for this server's, 429 for a caller's.
 fn busy(status: StatusCode) -> Response<Full<Bytes>> {
     let body = match status {
@@ -6975,6 +6992,7 @@ async fn ingest_traces(
     };
     let bad = |e: anyhow::Error| BadRequest(format!("{e:#}"));
     let decoded = crate::otel::decode(raw, meta, pii).map_err(bad)?;
+    memstore_core::phases::mark("traces: decoded");
     // Who sent the spans, to whom: a key's org and name (or the caller), and the readers it names. A trace whose
     // conversation the same sender sent before to the same readers has its late spans (a root that ended last) read
     // through that conversation's episode; to other readers, they are listed as any span of no conversation is.
@@ -6991,6 +7009,7 @@ async fn ingest_traces(
             .otel_trace_conversations(scope, &writer, &decoded.unplaced())
             .await?
     };
+    memstore_core::phases::mark("traces: conversations looked up");
     let mut built = crate::otel::build(decoded, meta, namespace, &writer, &known).map_err(bad)?;
     // What was stored, each citing its episode: what the scope's scoring rules are checked on.
     let (mut stored_spans, mut stored_calls) = (vec![], vec![]);
@@ -8226,6 +8245,9 @@ async fn handle(
             match operator_ingest_scope(&state, sel_org.as_deref(), sel_team.as_deref()).await {
                 Ok(scope) => match &otel_meta {
                     Some(meta) => {
+                        let Some(_turn) = trace_ingest_turn() else {
+                            return Ok(busy(StatusCode::SERVICE_UNAVAILABLE));
+                        };
                         let done =
                             ingest_traces(&state, &scope, &actor, &body, meta, None, false, false)
                                 .await;
@@ -9351,6 +9373,9 @@ async fn handle(
             return Ok(reply(limit_status(&l), l.body()));
         }
         if let Some(meta) = &otel_meta {
+            let Some(_turn) = trace_ingest_turn() else {
+                return Ok(busy(StatusCode::SERVICE_UNAVAILABLE));
+            };
             let done = ingest_traces(
                 &state,
                 &scope,
