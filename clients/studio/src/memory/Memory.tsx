@@ -38,6 +38,7 @@ import { OtelSession } from "../studio/OtelSession";
 import { OtelCompare } from "../studio/OtelCompare";
 import { isOtelCompare } from "../studio/traceCompare";
 import { Traces, type Whose } from "../studio/Traces";
+import { Telemetry } from "../studio/Telemetry";
 import {
   NAVIGATE,
   optionsOf,
@@ -79,6 +80,7 @@ import "../theme.css";
 //   #/advice                    Advice's trail  #/branches  Branches  #/owners  Owners
 //   #/learned/<lesson>          Learned (what it learned, a lesson picked: studio/Learned.tsx's `lessonId`)
 //   #/serving                   Serving (when advice is served, and why not)
+//   #/telemetry?tab=            OpenTelemetry (its dashboard, prompts, review queues, test sets, alerts, connection)
 //   #/not-answered              Not answered  #/conversation/<entry>/<view>  a conversation's trace, its filter
 //   #/review/<proposal>         Review (owner review: the inbox, or one proposal)
 //   #/graph/<entity>            Graph (the entities and their links, one picked)
@@ -165,6 +167,8 @@ function toHash(f: Focus | null): string {
       return at("learned", encodeURIComponent(f.lesson ?? ""));
     case "serving":
       return at("serving");
+    case "telemetry":
+      return at("telemetry");
     case "branches":
       return at("branches");
     case "owners":
@@ -230,6 +234,8 @@ function fromHash(hash: string): Focus | null {
       return { kind: "learned", lesson: decodeURIComponent(rest) || undefined };
     case "serving":
       return { kind: "serving" };
+    case "telemetry":
+      return { kind: "telemetry" };
     case "branches":
       return { kind: "branches" };
     case "import":
@@ -310,6 +316,7 @@ type Section =
   | "advice"
   | "learned"
   | "serving"
+  | "telemetry"
   | "branches"
   | "owners"
   | "gaps"
@@ -387,6 +394,8 @@ function sectionOf(f: Focus | null, start: Section): Section {
     case "serving":
       // Serving's lookup tables sit under the Advice page's diagnostics.
       return "advice";
+    case "telemetry":
+      return "telemetry";
     case "handover":
     case "advice":
     case "learned":
@@ -518,6 +527,16 @@ const SECTIONS: { group: string; items: Item[] }[] = [
         icon: "notes",
         to: { kind: "folder", path: ["sessions"] },
         reads: true,
+      },
+      // OpenTelemetry: the model-call traces' dashboard, prompts, review queues, test sets and alerts, off Traces' list.
+      // Not listed: Traces links to it, and a host links to it from its own pages (a console's Sources).
+      {
+        id: "telemetry",
+        label: "OpenTelemetry",
+        icon: "notes",
+        to: { kind: "telemetry" },
+        reads: true,
+        hide: true,
       },
     ],
   },
@@ -663,6 +682,8 @@ export interface MemoryStudioProps {
   goals?: React.ReactNode;
   /** The host's Handover section (slot `handover`), for the org's admins: the first section when given. */
   handover?: React.ReactNode;
+  /** The host's part of OpenTelemetry's page (slot `telemetry`): where traces are sent and the keys that send them. */
+  telemetry?: React.ReactNode;
   /**
    * The org's admin (a member who may read people's activity, advice trails and branches). Unset, whoever the
    * transport's `admin` capability allows (the local caller, once their server lets them).
@@ -708,6 +729,8 @@ export interface StudioNavGroup {
 }
 export interface StudioNavigation {
   groups: StudioNavGroup[];
+  /** The section open, listed or not (`telemetry`, OpenTelemetry's page, isn't: a host lights its own link to it). */
+  open?: string;
 }
 
 /** The pages' outer box, telling every page below whether the reader may change the memory (`CanWrite`). */
@@ -746,6 +769,7 @@ export function MemoryStudio({
   start = "home",
   goals,
   handover,
+  telemetry,
   admin: isAdmin,
   theme = "system",
   connect,
@@ -1042,6 +1066,7 @@ export function MemoryStudio({
                 : undefined,
         })),
       })),
+      open: lit,
     });
     // `visible` is rebuilt every render: its key says when it changed.
   }, [navigationKey, onNavigation]);
@@ -1101,6 +1126,23 @@ export function MemoryStudio({
       ))}
     </aside>
   );
+
+  if (section === "telemetry") {
+    return (
+      <Frame root={root} write={can.write} label={orgLabel}>
+        {nav}
+        <section className="studio-goals">
+          <Telemetry
+            key={memoryKey}
+            sel={sel}
+            onTrace={goTrace}
+            onTraces={() => go({ kind: "folder", path: ["sessions"] })}
+            connection={telemetry}
+          />
+        </section>
+      </Frame>
+    );
+  }
 
   if (section === "handover") {
     return (
@@ -1715,6 +1757,7 @@ export function MemoryStudio({
                       }
                       onWhose={admin ? tracesWhose : undefined}
                       onAdvice={(lesson) => go({ kind: "learned", lesson })}
+                      onTelemetry={() => go({ kind: "telemetry" })}
                     />
                   ) : (
                     folder

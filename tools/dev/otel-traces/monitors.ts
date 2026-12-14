@@ -1,4 +1,4 @@
-// What tools/dev/otel-traces/check.sh asserts of trace monitoring as Studio's Overview, Prompts and Alerts tabs and
+// What tools/dev/otel-traces/check.sh asserts of trace monitoring as Studio's OpenTelemetry page (Dashboard, Prompts, Alerts) and
 // a trace's auto-scores read it (traceMonitors.ts): on its own receiver alone (it writes), as its one caller (an
 // admin of the memory it serves),
 //   - a scoring rule set, then four traces of a service of their own sent: the failed tool run of one is scored on
