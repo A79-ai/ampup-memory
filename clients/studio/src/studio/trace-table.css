@@ -91,13 +91,23 @@
     background: color-mix(in srgb, var(--ink) 8%, transparent);
   }
   /* A name in one line, in the page's own type, its service and time under it. */
+  /* A long name is cut, never its Running or Failed tag: the tag keeps its width, the name takes what is left. */
   .lv-list.lv-cols-trace-table .lv-item-title {
-    overflow: hidden;
+    display: flex;
+    align-items: center;
+    min-width: 0;
     font-family: var(--sans);
     font-size: 14px;
     font-weight: 500;
     white-space: nowrap;
+  }
+  .lv-cols-trace-table .lv-item-title > .tt-name {
+    min-width: 0;
+    overflow: hidden;
     text-overflow: ellipsis;
+  }
+  .lv-cols-trace-table .lv-item-title > .tt-flag {
+    flex: none;
   }
   .lv-cols-trace-table .trs-otel-tag {
     font-weight: 400;
