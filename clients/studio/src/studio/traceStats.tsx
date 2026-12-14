@@ -20,6 +20,8 @@ export type AgentRow = {
   user?: string;
   title: string;
   asked_at: number;
+  /** When it ended (µs); none while it runs. */
+  ended_at?: number | null;
   arm: "advice" | "holdout";
   notes: Named[];
   kind?: Named | null;
