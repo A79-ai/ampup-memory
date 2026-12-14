@@ -375,13 +375,17 @@ function AgentView(p: ViewProps) {
   return (
     <>
       <Header p={p} spec={SPECS.agent} st={st} />
-      <div className="tv-tabs" role="tablist" aria-label="How its steps are shown">
-        <button type="button" role="tab" aria-selected={tab === ""} className={`tv-tab${tab === "" ? " on" : ""}`} onClick={() => pick("")}>
-          Timeline
-        </button>
-        <button type="button" role="tab" aria-selected={tab === "graph"} className={`tv-tab${tab === "graph" ? " on" : ""}`} onClick={() => pick("graph")}>
-          Graph
-        </button>
+      <div className="tv-seg" role="radiogroup" aria-label="How its steps are shown">
+        {(
+          [
+            ["", "Timeline"],
+            ["graph", "Graph"],
+          ] as const
+        ).map(([id, label]) => (
+          <button key={id} type="button" role="radio" aria-checked={tab === id} className={tab === id ? "on" : ""} onClick={() => pick(id)}>
+            {label}
+          </button>
+        ))}
       </div>
       {tab === "graph" && (
         <div className="tr-card tg-card">

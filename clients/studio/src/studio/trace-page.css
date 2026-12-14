@@ -98,10 +98,10 @@
   gap: 6px;
   font-size: 12px;
   padding: 4px 10px;
-  min-height: 28px;
+  height: 28px;
   box-sizing: border-box;
-  border-radius: 6px;
-  border: 1px solid var(--rule);
+  border-radius: 999px;
+  border: 1px solid var(--rule-soft);
   background: var(--sheet);
   color: var(--ink-2);
   cursor: pointer;
