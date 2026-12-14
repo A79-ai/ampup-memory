@@ -35,9 +35,6 @@ export function useTelemetryOffered(sel: Selection): TelemetryOffered {
   };
 }
 
-/** Whether the reader has any of it: Traces links here only then. */
-export const anyTelemetry = (o: TelemetryOffered) => o.metrics || o.prompts || o.lists || o.alerts;
-
 const LEDES: Record<Part, string> = {
   "": "Your OpenTelemetry traces over time: how many, how they failed, how long they took, what they cost, and what was scored or said of them.",
   prompts: "Each prompt your model calls named, its versions side by side: how each did, and what changed from one to the next.",

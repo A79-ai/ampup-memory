@@ -26,7 +26,6 @@ import { isListedRunning, LIST_EVERY_MS } from "./traceLive";
 import { feedbackIndex, wrongOf, type FeedbackCounts } from "./traceFeedback";
 import { useFeedbackTraces } from "./traceFeedbackUi";
 import { useRead } from "./traceMonitorsUi";
-import { anyTelemetry, useTelemetryOffered } from "./Telemetry";
 import type { ScoredTraces } from "./traceMonitors";
 import { groupBySession, type Grouped } from "./traceSession";
 import {
@@ -468,22 +467,13 @@ export function telemetryHashOf(hash: string): string | null {
   return `#/telemetry${rest ? `?${rest}` : ""}`;
 }
 
-export function Traces(p: Omit<TracesProps, "tabs" | "otelLink"> & { onTelemetry?: () => void }) {
+export function Traces(p: Omit<TracesProps, "tabs">) {
   const moved = telemetryHashOf(location.hash);
   useEffect(() => {
     if (moved) location.replace(`${location.pathname}${location.search}${moved}`);
   }, [moved]);
-  const offered = useTelemetryOffered(p.sel);
-  const { onTelemetry, ...rest } = p;
   const tabs = <TracesTabs overview={p.whose === "overview"} onWhose={p.onWhose} />;
-  // Where the reader has any of OpenTelemetry's parts, a quiet line beside the title leads there.
-  const otelLink =
-    onTelemetry && anyTelemetry(offered) ? (
-      <button type="button" className="trc-otel-link" onClick={onTelemetry}>
-        Dashboards, prompts, review queues and alerts are in <b>OpenTelemetry</b>
-      </button>
-    ) : null;
-  return <TraceSessions {...rest} tabs={tabs} otelLink={otelLink} />;
+  return <TraceSessions {...p} tabs={tabs} />;
 }
 
 function TraceSessions({
@@ -498,7 +488,6 @@ function TraceSessions({
   onWhose,
   onAdvice,
   tabs,
-  otelLink,
 }: {
   sel: Selection;
   whose: Whose;
@@ -522,8 +511,6 @@ function TraceSessions({
   onAdvice?: (note: string) => void;
   /** The page's tabs, drawn under its title. */
   tabs?: React.ReactNode;
-  /** A link to OpenTelemetry's page, beside the title, where the reader has any of it. */
-  otelLink?: React.ReactNode;
 }) {
   const mine = whose === "mine";
   const overview = whose === "overview";
@@ -948,7 +935,6 @@ function TraceSessions({
           <h1>Traces</h1>
           <p className="ap-muted">{lede}</p>
         </div>
-        {otelLink}
       </header>
       {tabs}
       {overview ? (

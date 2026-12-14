@@ -529,7 +529,7 @@ const SECTIONS: { group: string; items: Item[] }[] = [
         reads: true,
       },
       // OpenTelemetry: the model-call traces' dashboard, prompts, review queues, test sets and alerts, off Traces' list.
-      // Not listed: Traces links to it, and a host links to it from its own pages (a console's Sources).
+      // Not listed: a host links to it from its own pages (a console's Sources).
       {
         id: "telemetry",
         label: "OpenTelemetry",
@@ -1757,7 +1757,6 @@ export function MemoryStudio({
                       }
                       onWhose={admin ? tracesWhose : undefined}
                       onAdvice={(lesson) => go({ kind: "learned", lesson })}
-                      onTelemetry={() => go({ kind: "telemetry" })}
                     />
                   ) : (
                     folder
