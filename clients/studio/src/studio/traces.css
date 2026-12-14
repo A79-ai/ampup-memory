@@ -503,3 +503,136 @@
   background: var(--sheet, var(--bg));
   border-bottom: 1px solid var(--line);
 }
+
+/* A trace being read: the page's shape, faint and shimmering, under a bar running across the top. */
+.tr-loading {
+  position: relative;
+}
+.tr-load-bar {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 2px;
+  overflow: hidden;
+  border-radius: 2px;
+}
+.tr-load-bar::after {
+  content: "";
+  position: absolute;
+  inset: 0 auto 0 0;
+  width: 35%;
+  background: linear-gradient(90deg, transparent, var(--tv-model, var(--ink)), transparent);
+  animation: tr-load-run 1.2s ease-in-out infinite;
+}
+.tr-load {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding-top: 8px;
+  padding-right: 76px;
+}
+.tr-sk {
+  display: block;
+  border-radius: 6px;
+  background: linear-gradient(
+    90deg,
+    color-mix(in srgb, var(--ink) 7%, transparent) 0%,
+    color-mix(in srgb, var(--ink) 14%, transparent) 50%,
+    color-mix(in srgb, var(--ink) 7%, transparent) 100%
+  );
+  background-size: 200% 100%;
+  animation: tr-sk-shine 1.4s ease-in-out infinite;
+}
+.tr-sk-title {
+  height: 22px;
+  width: 78%;
+}
+.tr-sk-short {
+  width: 44%;
+}
+.tr-sk-line {
+  height: 12px;
+  width: 30%;
+  margin-top: 4px;
+}
+.tr-sk-chips {
+  display: flex;
+  gap: 8px;
+}
+.tr-sk-chip {
+  height: 12px;
+}
+.tr-sk-wf {
+  margin-top: 22px;
+  margin-right: -76px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.tr-sk-row {
+  display: grid;
+  grid-template-columns: minmax(200px, 2fr) 3fr;
+  align-items: center;
+  height: 26px;
+  gap: 12px;
+}
+.tr-sk-name {
+  height: 11px;
+}
+.tr-sk-lane {
+  position: relative;
+  height: 10px;
+}
+.tr-sk-span {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+}
+.tr-load-said {
+  margin-top: 12px;
+  opacity: 0;
+  animation: tr-load-say 0.2s ease 1.2s forwards;
+}
+@keyframes tr-load-run {
+  from {
+    transform: translateX(-100%);
+  }
+  to {
+    transform: translateX(300%);
+  }
+}
+@keyframes tr-sk-shine {
+  from {
+    background-position: 100% 0;
+  }
+  to {
+    background-position: -100% 0;
+  }
+}
+@keyframes tr-load-say {
+  to {
+    opacity: 1;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .tr-load-bar::after,
+  .tr-sk {
+    animation: none;
+  }
+  .tr-load-said {
+    animation: none;
+    opacity: 1;
+  }
+}
+@media (max-width: 860px) {
+  .tr-load {
+    padding-right: 0;
+  }
+  .tr-sk-wf {
+    margin-right: 0;
+  }
+}

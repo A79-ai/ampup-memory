@@ -1010,6 +1010,50 @@ export type Embedded = {
 };
 
 /**
+ * What a trace's page shows while it is read: the shape of the page to come (a title, its line of figures, a waterfall's
+ * rows), drawn faint and shimmering, under a thin bar that runs across the top. `label` says what is read, for a screen
+ * reader and below the rows after a moment.
+ */
+export function TraceLoading({ label, embedded }: { label: string; embedded?: Embedded | null }) {
+  const rows = [
+    [0, 92],
+    [6, 34],
+    [10, 48],
+    [52, 8],
+    [58, 30],
+    [14, 62],
+    [20, 40],
+  ];
+  return (
+    <div className="studio tr tr-loading" role="status" aria-live="polite" aria-busy="true">
+      {embedded && <PanelBar {...embedded} />}
+      <div className="tr-load-bar" aria-hidden="true" />
+      <div className="tr-load" aria-hidden="true">
+        <span className="tr-sk tr-sk-title" />
+        <span className="tr-sk tr-sk-title tr-sk-short" />
+        <span className="tr-sk tr-sk-line" />
+        <div className="tr-sk-chips">
+          {[64, 88, 44, 72, 56].map((w, i) => (
+            <span key={i} className="tr-sk tr-sk-chip" style={{ width: w }} />
+          ))}
+        </div>
+        <div className="tr-sk-wf">
+          {rows.map(([at, w], i) => (
+            <div key={i} className="tr-sk-row">
+              <span className="tr-sk tr-sk-name" style={{ width: `${46 + ((i * 17) % 40)}%`, marginLeft: i ? 14 : 0 }} />
+              <span className="tr-sk-lane">
+                <span className="tr-sk tr-sk-span" style={{ left: `${at}%`, width: `${w}%` }} />
+              </span>
+            </div>
+          ))}
+        </div>
+      </div>
+      <p className="tr-muted tr-small tr-load-said">{label}</p>
+    </div>
+  );
+}
+
+/**
  * A trace's controls beside the list, in the corner of its title row: open it in a new tab, and close it. Narrow, where
  * it takes the list's place, "← All traces" goes back to the list above it.
  */
@@ -1252,13 +1296,7 @@ export function Trace({
         </p>
       </div>
     );
-  if (!c)
-    return (
-      <div className="studio tr">
-        {embedded && <PanelBar {...embedded} />}
-        <p className="tr-muted">Reading the session…</p>
-      </div>
-    );
+  if (!c) return <TraceLoading label="Reading the session…" embedded={embedded} />;
 
   const many = segments.length > 1;
   const convs = segments.flatMap((g) => (g.c ? [g.c] : []));

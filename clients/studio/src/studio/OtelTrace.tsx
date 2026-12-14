@@ -12,7 +12,7 @@ import { errorText } from "../transport";
 import type { Selection } from "../memory/types";
 import { OTEL, spansOf, type OtelTraceAnswer } from "./otelSteps";
 import type { OpenEntry } from "./traceLinks";
-import { PanelBar, type Embedded } from "./Trace";
+import { PanelBar, TraceLoading, type Embedded } from "./Trace";
 import type { FeedbackTarget } from "./traceFeedback";
 import { useFeedback } from "./traceFeedbackUi";
 import { ListsSel } from "./traceListsUi";
@@ -98,7 +98,7 @@ export function OtelTrace({
     </div>
   );
   if (got?.error) return said(errorText(got.error), true);
-  if (!a) return said("Reading the trace…");
+  if (!a) return <TraceLoading label="Reading the trace…" embedded={embedded} />;
   if (!m.spans.length) return said("No span of this trace is yours to read, or it is gone.");
 
   const { View } = asGeneric ? VIEWS.generic : viewOf(m.kind);
