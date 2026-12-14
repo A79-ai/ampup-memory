@@ -1549,6 +1549,186 @@ function diffLines(
   return out;
 }
 
+/** `a` changed into `b` word by word: the line diff, with each run of changed lines diffed again by words, so an
+ * edit inside a line shows as the words it struck and the words it put in. */
+function diffWords(
+  a: string,
+  b: string,
+): { op: " " | "-" | "+"; text: string }[] {
+  const out: { op: " " | "-" | "+"; text: string }[] = [];
+  const push = (op: " " | "-" | "+", text: string) => {
+    if (!text) return;
+    const last = out[out.length - 1];
+    if (last && last.op === op) last.text += text;
+    else out.push({ op, text });
+  };
+  const rows = diffLines(a, b);
+  let i = 0;
+  while (i < rows.length) {
+    if (rows[i]!.op === " ") {
+      push(" ", rows[i]!.line + "\n");
+      i++;
+      continue;
+    }
+    const gone: string[] = [];
+    const put: string[] = [];
+    while (i < rows.length && rows[i]!.op !== " ") {
+      (rows[i]!.op === "-" ? gone : put).push(rows[i]!.line);
+      i++;
+    }
+    const x = gone.length ? (gone.join("\n") + "\n").split(/(\s+)/) : [];
+    const y = put.length ? (put.join("\n") + "\n").split(/(\s+)/) : [];
+    if (!x.length || !y.length || x.length * y.length > 2_000_000) {
+      push("-", x.join(""));
+      push("+", y.join(""));
+      continue;
+    }
+    const n = x.length;
+    const m = y.length;
+    const w = m + 1;
+    const t = new Uint32Array((n + 1) * w);
+    for (let p = n - 1; p >= 0; p--)
+      for (let q = m - 1; q >= 0; q--)
+        t[p * w + q] =
+          x[p] === y[q]
+            ? t[(p + 1) * w + q + 1]! + 1
+            : Math.max(t[(p + 1) * w + q]!, t[p * w + q + 1]!);
+    let p = 0;
+    let q = 0;
+    while (p < n && q < m) {
+      if (x[p] === y[q]) {
+        push(" ", x[p++]!);
+        q++;
+      } else if (t[(p + 1) * w + q]! >= t[p * w + q + 1]!) push("-", x[p++]!);
+      else push("+", y[q++]!);
+    }
+    while (p < n) push("-", x[p++]!);
+    while (q < m) push("+", y[q++]!);
+  }
+  return out;
+}
+
+/** Atlas's answer to an edit: the whole text as it changed it, and what it changed. */
+export type AtlasEdit = { text: string; summary: string };
+
+/** Atlas's button over the text and the box that asks it what to change: Enter sends, Shift or ⌘+Enter is a new
+ * line. Locked (`locked`) while Atlas's last change is neither saved nor undone. */
+function AtlasAsk({
+  locked,
+  onAsk,
+}: {
+  locked: boolean;
+  onAsk: (instruction: string) => Promise<string | null>;
+}) {
+  const [open, setOpen] = useState(false);
+  const [ask, setAsk] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState<string | null>(null);
+  const send = async () => {
+    const q = ask.trim();
+    if (!q || busy) return;
+    setBusy(true);
+    setErr(null);
+    const why = await onAsk(q);
+    setBusy(false);
+    if (why) setErr(why);
+    else {
+      setAsk("");
+      setOpen(false);
+    }
+  };
+  return (
+    <div className="lv-atlas">
+      <button
+        type="button"
+        className={`lv-atlas-btn${open ? " on" : ""}`}
+        disabled={locked}
+        aria-expanded={open}
+        onClick={() => {
+          setOpen(!open);
+          setErr(null);
+        }}
+      >
+        <span aria-hidden className="lv-atlas-mark">
+          Λ
+        </span>{" "}
+        Edit with Atlas
+      </button>
+      {locked && (
+        <span className="lv-atlas-tip" role="tooltip">
+          Save or undo Atlas's changes before editing with Atlas again.
+        </span>
+      )}
+      {open && !locked && (
+        <div className="lv-atlas-pop" role="dialog" aria-label="Edit with Atlas">
+          <label htmlFor="lv-atlas-ask">What should Atlas change?</label>
+          <div className="lv-atlas-row">
+            <textarea
+              id="lv-atlas-ask"
+              autoFocus
+              value={ask}
+              disabled={busy}
+              rows={3}
+              maxLength={2000}
+              placeholder="Add a pitfall, tighten step 2, …"
+              onChange={(e) => setAsk(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Escape") setOpen(false);
+                else if (
+                  e.key === "Enter" &&
+                  !e.shiftKey &&
+                  !e.metaKey &&
+                  !e.ctrlKey &&
+                  !e.nativeEvent.isComposing
+                ) {
+                  e.preventDefault();
+                  void send();
+                }
+              }}
+            />
+            <button
+              type="button"
+              className="lv-atlas-send"
+              aria-label="Send to Atlas"
+              disabled={!ask.trim() || busy}
+              onClick={() => void send()}
+            >
+              {busy ? (
+                <span className="lv-atlas-spin" aria-hidden />
+              ) : (
+                <svg
+                  width="14"
+                  height="14"
+                  viewBox="0 0 16 16"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="2"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                  aria-hidden
+                >
+                  <path d="M3 8h10M9 4l4 4-4 4" />
+                </svg>
+              )}
+            </button>
+          </div>
+          {err ? (
+            <span className="ap-error ap-small" role="alert">
+              {err}
+            </span>
+          ) : (
+            <span className="ap-muted ap-small">
+              {busy
+                ? "Atlas is editing…"
+                : "Enter to send · ⌘+Enter for a new line"}
+            </span>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
 /** One version's text, read once per page (`/browse {op: "episode"}`). */
 const versionText = new Map<string, Promise<string>>();
 function readVersion(sel: Selection, id: string): Promise<string> {
@@ -1865,6 +2045,7 @@ function Editor({
   onRatify,
   onDelete,
   onCancel,
+  onAtlas,
 }: {
   l: Lesson;
   next: number;
@@ -1875,10 +2056,41 @@ function Editor({
   onRatify: (text: string, summary: string, changed: boolean) => Promise<void>;
   onDelete: () => Promise<void>;
   onCancel: () => void;
+  /** Atlas's rewrite of the text as asked (`/admin {op: "atlas_edit"}`). */
+  onAtlas: (text: string, instruction: string) => Promise<AtlasEdit>;
 }) {
   const start = plain(l.lesson ?? "");
   const [text, setText] = useState(start);
   const [summary, setSummary] = useState("");
+  // Atlas's last change, until it is saved or undone: the text before it, what it said it changed, the summary it
+  // wrote (kept only while the person hasn't changed it), and whether its changes show.
+  const [atlas, setAtlas] = useState<{
+    before: string;
+    said: string;
+    summary: string;
+    show: boolean;
+  } | null>(null);
+  const askAtlas = async (instruction: string): Promise<string | null> => {
+    try {
+      const r = await onAtlas(text.trim(), instruction);
+      if (r.text.trim() === text.trim())
+        return r.summary ? `Atlas changed nothing: ${r.summary}` : "Atlas changed nothing.";
+      const said = r.summary || "Atlas edited the text";
+      const sum = `Edited with Atlas: ${said.charAt(0).toUpperCase()}${said.slice(1)}`;
+      setAtlas({ before: text, said, summary: sum, show: true });
+      if (!summary.trim()) setSummary(sum);
+      setText(r.text.trim());
+      return null;
+    } catch (e) {
+      return errorText(e);
+    }
+  };
+  const undoAtlas = () => {
+    if (!atlas) return;
+    setText(atlas.before);
+    if (summary === atlas.summary) setSummary("");
+    setAtlas(null);
+  };
   const [busy, setBusy] = useState<"save" | "delete" | "ratify" | null>(null);
   const [sure, setSure] = useState(false);
   const changed = text.trim() !== start;
@@ -1916,14 +2128,63 @@ function Editor({
             : "The team's advice, as agents read it. Saving makes a new version, kept as written: learning no longer rewrites it."}
         </p>
       )}
-      <textarea
-        className="lv-edit-text"
-        value={text}
-        onChange={(e) => setText(e.target.value)}
-        spellCheck={false}
-        aria-label="The note's markdown"
-        rows={Math.min(24, Math.max(10, text.split("\n").length + 2))}
-      />
+      {atlas && (
+        <div className="lv-atlas-said" role="status">
+          <span>
+            <span aria-hidden className="lv-atlas-mark">
+              Λ
+            </span>{" "}
+            {atlas.said.charAt(0).toUpperCase() + atlas.said.slice(1)}. Review,
+            then save.
+          </span>
+          <span className="lv-atlas-acts">
+            <button
+              className="ap-link"
+              onClick={() => setAtlas({ ...atlas, show: !atlas.show })}
+            >
+              {atlas.show ? "Hide changes" : "Show changes"}
+            </button>
+            <button className="ap-link" onClick={undoAtlas}>
+              Undo
+            </button>
+          </span>
+        </div>
+      )}
+      <div className="lv-edit-box">
+        <AtlasAsk locked={atlas !== null} onAsk={askAtlas} />
+        {atlas?.show ? (
+          <div
+            className="lv-edit-text lv-atlas-diff"
+            role="button"
+            tabIndex={0}
+            title="Click to edit"
+            aria-label="Atlas's changes: click to edit"
+            onClick={() => setAtlas({ ...atlas, show: false })}
+            onKeyDown={(e) => {
+              if (e.key === "Enter") setAtlas({ ...atlas, show: false });
+            }}
+          >
+            {diffWords(atlas.before.trim(), text.trim()).map((d, i) =>
+              d.op === "-" ? (
+                <del key={i}>{d.text}</del>
+              ) : d.op === "+" ? (
+                <ins key={i}>{d.text}</ins>
+              ) : (
+                <span key={i}>{d.text}</span>
+              ),
+            )}
+          </div>
+        ) : (
+          <textarea
+            className="lv-edit-text"
+            value={text}
+            onChange={(e) => setText(e.target.value)}
+            spellCheck={false}
+            aria-label="The note's markdown"
+            rows={Math.min(24, Math.max(10, text.split("\n").length + 2))}
+          />
+        )}
+      </div>
       <label className="lv-edit-sum">
         <span>Summary</span>
         <input
@@ -1957,7 +2218,11 @@ function Editor({
         )}
         <span className="lv-edit-right">
           <span className="ap-muted ap-small">
-            {changed ? `${plural(lines, "line")} changed` : "No changes yet"}
+            {!changed
+              ? "No changes yet"
+              : atlas
+                ? "Unsaved changes"
+                : `${plural(lines, "line")} changed`}
           </span>
           <button
             className="ap-btn2"
@@ -2420,6 +2685,14 @@ function Detail({
             setEditing(false);
             setReview(false);
           }}
+          onAtlas={(text, instruction) =>
+            call<AtlasEdit>({ org: sel.org, team: sel.team }, "admin", {
+              op: "atlas_edit",
+              kind: "advice",
+              text,
+              instruction,
+            })
+          }
         />
       )}
       {!editing && !review && (
