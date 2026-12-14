@@ -24,8 +24,9 @@
 //! - an org deleted only in the directory (a delete that stopped halfway) can't be created again until
 //!   `org delete` is run again, which finishes it;
 //! - `memstore org delete acme --confirm acme` (the operator): acme's key and people are refused, its
-//!   tags are in no file under the warehouse or the index, its rows are gone from the audit and key usage
-//!   tables, and stay gone when a server that heard of the delete late flushes what it held for acme (or for
+//!   tags are in no file under the warehouse or the index (nor the context its admin wrote for it and its team, which
+//!   the directory's log and a snapshot held: the snapshot taken after agrees with the log), its rows are gone from
+//!   the audit and key usage tables, and stay gone when a server that heard of the delete late flushes what it held for acme (or for
 //!   acme created again since), and globex is untouched; the delete's process removes the local copies of acme's
 //!   index vectors (the rerank's, every layout's) and no other; all along the server's maintenance window compacts the ledger, and
 //!   a compaction after the delete leaves no ledger file naming acme's scopes;
@@ -3487,6 +3488,23 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
     // Answers kept for acme and its team in the answers servers share.
     share_answer(&acme, "xqacmeanswer").await;
     share_answer(&a1, "xqteamanswer").await;
+    // Acme's admin writes the org's context and its team a1's, and the directory is snapshotted: the text is in the
+    // directory's log (every change of it is) and in the snapshot's state until acme is deleted.
+    let context_tags = ["xqacmecontext", "xqteamcontext"];
+    for (team, tag) in [(None, context_tags[0]), (Some("a1"), context_tags[1])] {
+        let (code, body) = admin_as(
+            s,
+            &alice,
+            json!({"op": "set_settings", "org": "acme", "team": team,
+                   "settings": {"context": format!("# Acme\n\nA release ships once {tag} passes.\n")}}),
+        )
+        .await;
+        assert_eq!(code, 200, "{body}");
+    }
+    admin(s, json!({"op": "snapshot"})).await;
+    for t in context_tags {
+        assert!(!in_files(t).is_empty(), "{t} should be in the warehouse");
+    }
     // Acme is deleted by the operator: only with its name repeated. Its commits are in the ledger until then.
     assert!(
         !ledger_with("memory_org_acme").is_empty(),
@@ -3572,6 +3590,7 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
         .iter()
         .chain(&carol_tags)
         .chain(&["xqacmeanswer", "xqteamanswer"])
+        .chain(&context_tags)
     {
         assert!(
             in_files(t).is_empty(),
@@ -3579,6 +3598,14 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
             in_files(t)
         );
     }
+    // With acme's settings changes gone from the log and the snapshots taken before replaced, the newest snapshot
+    // is the one taken after them, and what the log folds to.
+    let check = admin(s, json!({"op": "check_directory"})).await;
+    assert_eq!(check["agrees"], true, "{check}");
+    assert!(
+        check["check"]["snapshot"].is_array(),
+        "no snapshot: {check}"
+    );
     // Nobody is written down as a recent reader of its Home any more.
     assert_eq!(readers_with("bob@acme.com"), Vec::<PathBuf>::new());
     // Its rows are gone from the audit and key usage tables (read with a fresh store, no cache).

@@ -10,7 +10,7 @@ Code is cited as `file:function`, because line numbers go stale.
 
 | Table (`memory_system.`) | What it holds | Written by | Read by |
 |---|---|---|---|
-| `directory` | The log: one row per change (`at, actor, op, org, team, user, role, detail, version`). Rows are only ever appended. | `Store::append_directory_with` (a CAS commit) | `Store::directory` (the fold), `Store::directory_events` (the whole log: audit, checks) |
+| `directory` | The log: one row per change (`at, actor, op, org, team, user, role, detail, version`). Rows are only ever appended, but for one removal: when an org's purge finishes, every `org.settings` change of a deleted org (its context and other settings) is dropped, and every snapshot replaced by a new one (`offboard::drop_deleted_settings`). | `Store::append_directory_with` (a CAS commit) | `Store::directory` (the fold), `Store::directory_events` (the whole log: audit, checks) |
 | `directory_snapshot` | The log folded: `at, events, digest, format, state, taken_at, actor, seal` | `Store::directory_written` (every 500 changes, `AMPUP_MEMORY_DIRECTORY_SNAPSHOT_EVERY`), `/admin {"op":"snapshot"}` | `Store::fold_directory_from`, on a server's first load only |
 | `key_usage` | When each key was last used: `sha256, org, name, at`. Kept apart from the log so the log stays small. | `server::flush_key_uses`, at most once per key per hour, through `Store::append_key_usage`, which writes no use of a key the directory (read then) no longer has in its org | `Directory::with_usage` (`show`, `apikey list`) |
 | `audit` | Sign-ins, refusals, key use, each stamped with `org` and `org_created_at` (the incarnation) | `audit::Audit::flush` (every 60 s, `AMPUP_MEMORY_AUDIT_FLUSH_SECS`), through `Store::append_audit`, which writes no row of an org the directory (read then) no longer has as that incarnation (`audit::row_stays`) | `audit::collect`, `audit::collect_operator` |
@@ -141,7 +141,7 @@ directory as it is when the change commits. The fold does not re-check them.
 |---|---|---|
 | live | Normal operation. `created_at` names this incarnation. | `apply_events` |
 | purging | Nothing is served. Every key, provider and member is gone. `CreateOrg` is refused, and an `org.create` some other planner wrote is not folded. Running `DeleteOrg` again finishes the purge. An engine from before purging stops at the `org.delete` (version 2), so it can't plan the name again. | `plan` (`CreateOrg`, `DeleteOrg`); `apply_events` (`org.create`); `PURGE_VERSION`; `directory::apply` |
-| purged | The memory is gone. A lagging replica may still have written to it. `CreateOrg` purges the namespaces again before creating. | `directory::apply` (`purge_memory`, before `append_directory_with`) |
+| purged | The memory is gone. Its `org.settings` changes are gone from the log, and the snapshots that held them replaced. A lagging replica may still have written to it. `CreateOrg` purges the namespaces again before creating. | `directory::apply` (`purge_memory`, before `append_directory_with`) |
 | re-created | This is a new org. Old audit rows and old changes are hidden from it. | `audit::collect` (the incarnation filter) |
 
 ## 2. Who may write each event

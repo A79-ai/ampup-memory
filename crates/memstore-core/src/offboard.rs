@@ -4306,8 +4306,9 @@ pub async fn purge_team(
 }
 
 /// `memstore org delete`, after the directory change: purge the org's namespaces and its search indexes,
-/// remove its rows from the ledger, the audit table and the key usage table, and record the delete in the audit log
-/// under no org (the org is gone; only the operator sees it). Can be run again.
+/// remove its rows from the ledger, the audit table and the key usage table, drop the settings changes of every
+/// deleted org from the directory's log ([`drop_deleted_settings`]), and record the delete in the audit log under
+/// no org (the org is gone; only the operator sees it). Can be run again.
 pub async fn purge_org(store: &Store, actor: &str, org: &str) -> Result<usize> {
     let (namespaces, tables) = purge_memory(store, org).await?;
     let ledger_rows = store.forget_ledger(org).await?;
@@ -4324,6 +4325,7 @@ pub async fn purge_org(store: &Store, actor: &str, org: &str) -> Result<usize> {
     let usage_rows = store
         .rewrite_table(SYSTEM_NS, KEY_USAGE, &mut not_org)
         .await?;
+    let settings_rows = drop_deleted_settings(store, actor).await?;
     let mut e = crate::audit::Entry {
         at: chrono::Utc::now().timestamp_micros(),
         kind: crate::audit::Kind::Change,
@@ -4340,10 +4342,91 @@ pub async fn purge_org(store: &Store, actor: &str, org: &str) -> Result<usize> {
         incarnation: None,
     };
     e.detail = Some(format!(
-        "delete org {org}: {namespaces} namespaces and {tables} tables purged; {ledger_rows} ledger, {audit_rows} audit and {usage_rows} key usage rows removed"
+        "delete org {org}: {namespaces} namespaces and {tables} tables purged; {ledger_rows} ledger, {audit_rows} audit, {usage_rows} key usage and {settings_rows} settings rows removed"
     ));
     store.append_audit(&[e]).await?;
     Ok(tables)
+}
+
+/// Remove from the directory's log every `org.settings` change made before its org's newest `org.delete`: the
+/// settings of an org that is gone, among them the context its admins wrote about it and its teams
+/// ([`crate::people::directory::Settings::context`]), which would otherwise outlive it in the log and in every
+/// snapshot of it. Each deleted org's, so an org deleted before this ran is cleared too; never a change made after
+/// its org was created again (the new incarnation's). Returns how many changes were removed.
+///
+/// The fold of what is left is the same directory: a deleted org is no longer in it, and nothing of its settings
+/// outlives it there. The log only loses rows, so every server whose fold counted them sees the count no longer
+/// agree and replays the log at its next read ([`Store::directory`]).
+///
+/// Snapshots go first, by their own rule, so a run stopped after them or after the log is finished by the next:
+/// every snapshot folded only up to a change before the newest delete may hold a deleted org's settings in its
+/// state, and is dropped; one that folds the delete holds none. Then, if anything was dropped, a new snapshot is
+/// taken of the log as it is now, and taken once more if the check against the log finds another server's,
+/// folded before the rows went, newer than it. A snapshot is only a shortcut (without one, loading replays the
+/// log): one that can't be taken is logged, never a reason to stop the purge.
+pub async fn drop_deleted_settings(store: &Store, actor: &str) -> Result<usize> {
+    let events = store.directory_events().await?;
+    let mut deleted: HashMap<String, i64> = HashMap::new();
+    for e in events.iter().filter(|e| e.op == "org.delete") {
+        let at = deleted.entry(e.org.clone()).or_insert(e.at);
+        *at = (*at).max(e.at);
+    }
+    let Some(newest) = deleted.values().max().copied() else {
+        return Ok(0);
+    };
+    let snapshots = store
+        .rewrite_table(SYSTEM_NS, DIRECTORY_SNAPSHOT, &mut |b| {
+            Ok(timestamps(b, "at")
+                .into_iter()
+                .map(|at| Some(at.is_some_and(|at| at >= newest)))
+                .collect())
+        })
+        .await?;
+    let gone = |op: &str, org: &str, at: i64| {
+        op == "org.settings" && deleted.get(org).is_some_and(|d| at < *d)
+    };
+    let removed = if events.iter().any(|e| gone(&e.op, &e.org, e.at)) {
+        let mut keep = |b: &RecordBatch| -> Result<BooleanArray> {
+            let (at, op, org) = (
+                timestamps(b, "at"),
+                optional_strings(b, "op"),
+                optional_strings(b, "org"),
+            );
+            Ok((0..b.num_rows())
+                .map(|i| match (&op[i], &org[i], at[i]) {
+                    (Some(op), Some(org), Some(at)) => Some(!gone(op, org, at)),
+                    _ => Some(true),
+                })
+                .collect())
+        };
+        store.rewrite_table(SYSTEM_NS, DIRECTORY, &mut keep).await?
+    } else {
+        0
+    };
+    if snapshots + removed > 0 {
+        for _ in 0..2 {
+            if let Err(e) = store.snapshot_directory(actor).await {
+                eprintln!(
+                    "directory: no snapshot taken after dropping deleted orgs' settings (loading replays the log until the next): {e:#}"
+                );
+                break;
+            }
+            match store.check_directory().await {
+                Ok(c) if c.problems.is_empty() => break,
+                Ok(c) => eprintln!(
+                    "directory: the newest snapshot disagrees with the log after dropping deleted orgs' settings, taking another: {}",
+                    c.problems.join("; ")
+                ),
+                Err(e) => {
+                    eprintln!(
+                        "directory: not checked after dropping deleted orgs' settings: {e:#}"
+                    );
+                    break;
+                }
+            }
+        }
+    }
+    Ok(removed)
 }
 
 /// `memstore users forget`: take `user` out of the org (or, for the operator with no org named, every
