@@ -1,9 +1,9 @@
-// The parts every kind of trace's page shares: the waterfall (one time axis, an overview that zooms it, filters, the
+// The parts every kind of trace's page shares: the waterfall (one time axis that zooms, filters, the
 // critical path, self time, same-name siblings folded into a group, rows drawn only while in view under a pinned
 // header, failures marked beside the scrollbar) and the drawer a span opens in, with a body for each kind of span.
 // Each kind's view (traceViews.tsx) lays these out with what is its own.
 import "./trace-views.css";
-import { Fragment, useEffect, useMemo, useRef, useState } from "react";
+import { Fragment, useEffect, useMemo, useRef, useState, useLayoutEffect } from "react";
 import { useOption } from "../memory/hashOptions";
 import { Markdown } from "../memory/markdown";
 import { SPAN_KIND, attrsOf, costOf, first, modelOf, tokensOf, type KeyValue, type Span } from "./otelSteps";
@@ -33,8 +33,8 @@ import { searchTrace, shareOf, subAgent, useOf, type Use } from "./traceTools";
 /** A row's height, and how many show before the rows scroll under the pinned header. */
 const ROW = 28;
 const ROWS = 16;
-/** The waterfall's toolbar, overview strip and axis, and a little room below it: what the rows share the window with. */
-const CHROME = 190;
+/** The waterfall's toolbar and axis, and a little room below it: what the rows share the window with. */
+const CHROME = 130;
 
 /** Rows the window has room for below the waterfall's own header: never fewer than [`ROWS`]. */
 function useFit(): number {
@@ -47,8 +47,6 @@ function useFit(): number {
   }, []);
   return n;
 }
-/** Spans drawn in the overview: past these it is as full as it reads. */
-const OVERVIEW = 400;
 /** Lines of a tool's output shown before the rest is left to download. */
 const OUTPUT_LINES = 200;
 
@@ -160,7 +158,7 @@ export function Waterfall({
 }) {
   const whole = Number(m.t1 - m.t0) || 1;
   const fr = (t: bigint) => Number(t - m.t0) / whole;
-  // The window of the trace's time the axis shows: the whole, until the overview is dragged.
+  // The window of the trace's time the axis shows: the whole, until the axis is dragged across.
   const [win, setWin] = useState<[number, number]>([0, 1]);
   const [drag, setDrag] = useState<[number, number] | null>(null);
   const [critical, setCritical] = useState(true);
@@ -239,16 +237,7 @@ export function Waterfall({
     if (n) st.pick(n.id, "output");
   };
 
-  const overview = useMemo(() => {
-    const all: Node[] = [];
-    const walk = (n: Node) => {
-      if (!n.group && n.span && n.parent) all.push(n);
-      n.children.forEach(walk);
-    };
-    m.top.forEach(walk);
-    return all.sort((a, b) => (a.start < b.start ? -1 : 1)).slice(0, OVERVIEW);
-  }, [m]);
-  const strip = useRef<HTMLDivElement>(null);
+  const strip = useRef<HTMLSpanElement>(null);
   const where = (e: React.PointerEvent) => {
     const r = strip.current!.getBoundingClientRect();
     return Math.min(1, Math.max(0, (e.clientX - r.left) / (r.width || 1)));
@@ -324,6 +313,64 @@ export function Waterfall({
               </button>
             </>
           )}
+          {errors.length > 0 && (
+            <button type="button" className="tv-f tv-f-err" onClick={nextError} title="Go to the next span that failed">
+              Next error ↓ {errorAt >= 0 ? `${errorAt + 1} of ${errors.length}` : `· ${errors.length}`}
+            </button>
+          )}
+          <SpanMenu
+            changed={st.shown !== "all" || !critical || selfTime}
+            label={filters.find(([id]) => id === st.shown)?.[1] ?? "All"}
+          >
+            <div className="tv-view-h">Show</div>
+            <div role="radiogroup" aria-label="Which spans">
+              {filters
+                .filter(([id, , n]) => id === "all" || id === "errors" || n > 0)
+                .map(([id, label, n]) => (
+                  <button
+                    key={id}
+                    type="button"
+                    role="radio"
+                    aria-checked={st.shown === id}
+                    className={`tv-view-i${id === "errors" && n > 0 ? " tv-f-err" : ""}`}
+                    onClick={() => st.setShown(id)}
+                  >
+                    <span className="tv-view-mark" aria-hidden="true" />
+                    {label}
+                    <span className="tv-view-n">{n.toLocaleString()}</span>
+                  </button>
+                ))}
+            </div>
+            <div className="tv-view-h">Options</div>
+            <button type="button" role="switch" aria-checked={critical} className="tv-view-i" onClick={() => setCritical(!critical)}>
+              <span className="tv-view-check" aria-hidden="true" />
+              Critical path
+              <span className="tv-view-n">the spans the trace waited on</span>
+            </button>
+            <button type="button" role="switch" aria-checked={selfTime} className="tv-view-i" onClick={() => setSelfTime(!selfTime)}>
+              <span className="tv-view-check" aria-hidden="true" />
+              Self time
+              <span className="tv-view-n">less the time in its children</span>
+            </button>
+              <div className="tv-legend" aria-hidden="true">
+                {m.calls.some((n) => n.wait) && (
+                  <span>
+                    <i className="tv-key tv-key-wait" /> waiting for first token
+                  </span>
+                )}
+                {m.calls.length > 0 && (
+                  <span>
+                    <i className="tv-key tv-key-model" /> model
+                  </span>
+                )}
+                {m.tools.length > 0 && (
+                  <span>
+                    <i className="tv-key tv-key-tool" /> tool
+                  </span>
+                )}
+                {note && <span>{note}</span>}
+              </div>
+          </SpanMenu>
         </div>
         {st.focus && (
           <div className="tv-focus" data-focus={st.focus}>
@@ -333,87 +380,30 @@ export function Waterfall({
             </button>
           </div>
         )}
-        <div className="tv-filters" role="toolbar" aria-label="Which spans">
-          {filters
-            .filter(([id, , n]) => id === "all" || id === "errors" || n > 0)
-            .map(([id, label, n]) => (
-              <button
-                key={id}
-                type="button"
-                className={`tv-f${st.shown === id ? " on" : ""}${id === "errors" && n > 0 ? " tv-f-err" : ""}`}
-                aria-pressed={st.shown === id}
-                onClick={() => st.setShown(id)}
-              >
-                {label} {n.toLocaleString()}
-              </button>
-            ))}
-          <span className="tv-sep" aria-hidden="true" />
-          <button type="button" className={`tv-f${critical ? " tv-f-on2" : ""}`} aria-pressed={critical} onClick={() => setCritical(!critical)}>
-            Critical path {critical ? "on" : "off"}
-          </button>
-          <button type="button" className={`tv-f${selfTime ? " tv-f-on2" : ""}`} aria-pressed={selfTime} onClick={() => setSelfTime(!selfTime)}>
-            Self time
-          </button>
-          {errors.length > 0 && (
-            <button type="button" className="tv-f tv-next" onClick={nextError}>
-              Next error ↓ {errorAt >= 0 ? `${errorAt + 1} of ${errors.length}` : `· ${errors.length}`}
-            </button>
-          )}
-        </div>
-        <div className="tv-legend" aria-hidden="true">
-          {m.calls.some((n) => n.wait) && (
-            <span>
-              <i className="tv-key tv-key-wait" /> waiting for first token
-            </span>
-          )}
-          {m.calls.length > 0 && (
-            <span>
-              <i className="tv-key tv-key-model" /> model
-            </span>
-          )}
-          {m.tools.length > 0 && (
-            <span>
-              <i className="tv-key tv-key-tool" /> tool
-            </span>
-          )}
-          {note && <span>{note}</span>}
-        </div>
-        <div
-          className="tv-overview"
-          ref={strip}
-          title="Drag to zoom the waterfall to a window; click to see the whole trace again"
-          onPointerDown={(e) => {
-            (e.target as Element).setPointerCapture?.(e.pointerId);
-            const x = where(e);
-            setDrag([x, x]);
-          }}
-          onPointerMove={(e) => drag && setDrag([drag[0], where(e)])}
-          onPointerUp={() => {
-            if (!drag) return;
-            const [a, b] = [Math.min(...drag), Math.max(...drag)];
-            setWin(b - a < 0.01 ? [0, 1] : [a, b]);
-            setDrag(null);
-          }}
-        >
-          {overview.map((n, i) => (
-            <span
-              key={n.id}
-              className={`tv-mini tv-bar-${n.role}${n.failed ? " tv-bar-err" : ""}`}
-              style={{
-                top: `${3 + (i % 10) * 3}px`,
-                left: `${Math.min(99.5, fr(n.start) * 100)}%`,
-                width: `${Math.max(0.3, (fr(n.end) - fr(n.start)) * 100)}%`,
-              }}
-            />
-          ))}
-          {box && <span className="tv-window" style={{ left: `${box[0]! * 100}%`, width: `${(box[1]! - box[0]!) * 100}%` }} />}
-        </div>
         <div className="tv-row tv-axis" aria-hidden="true">
           <span>Span{zoomed ? " · zoomed" : ""}</span>
-          <span className="tv-ticks">
+          {/* The time axis zooms: drag across it to see that window, click it to see the whole trace again. */}
+          <span
+            className="tv-ticks"
+            ref={strip}
+            title="Drag across the time to zoom to it; click to see the whole trace again"
+            onPointerDown={(e) => {
+              (e.target as Element).setPointerCapture?.(e.pointerId);
+              const x = where(e);
+              setDrag([x, x]);
+            }}
+            onPointerMove={(e) => drag && setDrag([drag[0], where(e)])}
+            onPointerUp={() => {
+              if (!drag) return;
+              const [a, b] = [Math.min(...drag), Math.max(...drag)];
+              setWin(b - a < 0.01 ? [0, 1] : [a, b]);
+              setDrag(null);
+            }}
+          >
             {ticks.map((t, i) => (
               <span key={i}>{t}</span>
             ))}
+            {drag && box && <span className="tv-window" style={{ left: `${box[0]! * 100}%`, width: `${(box[1]! - box[0]!) * 100}%` }} />}
           </span>
           {spends && (
             <span className="tv-use tv-use-tok" title="Tokens in and out: a model call's own, or a row's calls added up">
@@ -459,7 +449,9 @@ export function Waterfall({
                   <span className="tv-name" style={{ paddingLeft: flat ? 0 : n.depth * 14 }}>
                     {kids && !flat ? (
                       <button type="button" className="tv-tw" aria-expanded={isOpen} aria-label={isOpen ? "Fold" : "Unfold"} onClick={() => toggle(n)}>
-                        {isOpen ? "▾" : "▸"}
+                        <svg viewBox="0 0 12 12" width="12" height="12" aria-hidden="true">
+                          <path d="M4.5 2.5 8 6l-3.5 3.5" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" />
+                        </svg>
                       </button>
                     ) : (
                       <span className="tv-tw" aria-hidden="true" />
@@ -1333,8 +1325,8 @@ export function SpanDrawer({ m, n, st, order, fb }: { m: TraceModel; n: Node; st
   );
 }
 
-/** The waterfall with the drawer the picked span opens in: beside it where there is room, below it where there is
- * not. j and k step to the next and the previous span, Esc closes the drawer. */
+/** The waterfall with the drawer the picked span opens in, docked at the foot of the window. j and k step to the next
+ * and the previous span, Esc closes the drawer. */
 export function Spans({ m, st, other, note, fb }: { m: TraceModel; st: SpanState; other?: string; note?: string; fb?: Feedback }) {
   // Groups open only once asked; a span's children show until it is folded shut.
   const [opened, setOpened] = useState<Set<string>>(new Set());
@@ -1378,6 +1370,33 @@ export function Spans({ m, st, other, note, fb }: { m: TraceModel; st: SpanState
     return () => clearTimeout(t);
   }, [m]);
   const order = useMemo(() => rows.filter((n) => !n.group), [rows]);
+  // Opening a span keeps its row in view (above the drawer, where it docks at the foot of the window), and closing it
+  // puts every scroll back where it was before the first span opened, however many were stepped through since.
+  const box = useRef<HTMLDivElement>(null);
+  const was = useRef(st.id);
+  const kept = useRef<[Element, number][] | null>(null);
+  useLayoutEffect(() => {
+    const before = was.current;
+    was.current = st.id;
+    if (before === st.id) return;
+    if (!before && st.id) {
+      const all: [Element, number][] = [];
+      for (let e: Element | null = box.current; e; e = e.parentElement)
+        if (e.scrollHeight > e.clientHeight && /auto|scroll/.test(getComputedStyle(e).overflowY)) all.push([e, e.scrollTop]);
+      const page = document.scrollingElement;
+      if (page) all.push([page, page.scrollTop]);
+      box.current?.querySelectorAll(".tv-rows").forEach((e) => all.push([e, e.scrollTop]));
+      kept.current = all;
+    }
+    if (st.id) {
+      const id = st.id;
+      const f = requestAnimationFrame(() => document.getElementById(`tv-row-${id}`)?.scrollIntoView({ block: "nearest" }));
+      return () => cancelAnimationFrame(f);
+    }
+    const back = kept.current;
+    kept.current = null;
+    back?.forEach(([e, top]) => (e.scrollTop = top));
+  }, [st.id]);
   const keys = (e: React.KeyboardEvent) => {
     const t = e.target as HTMLElement;
     if (e.metaKey || e.ctrlKey || e.altKey || /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName)) return;
@@ -1398,7 +1417,7 @@ export function Spans({ m, st, other, note, fb }: { m: TraceModel; st: SpanState
     st.pick(to.id);
   };
   return (
-    <div className={`tv-spans${picked ? " tv-spans-open" : ""}`} tabIndex={-1} onKeyDown={keys}>
+    <div ref={box} className={`tv-spans${picked ? " tv-spans-open" : ""}`} tabIndex={-1} onKeyDown={keys}>
       <Waterfall m={m} st={st} rows={rows} opened={opened} shut={shut} toggle={toggle} other={other} note={note} fb={fb} />
       {picked && <SpanDrawer m={m} n={picked} st={st} order={order} fb={fb} />}
     </div>
@@ -1410,4 +1429,42 @@ function SpanScores({ id }: { id: string }) {
   const scores = useScores();
   const on = useMemo(() => scoresBySpan(scores).get(id) ?? [], [scores, id]);
   return <ScorePills scores={on} what="span" />;
+}
+
+/** The waterfall's view menu, beside its search: which spans are shown, its options and the colours' key. */
+function SpanMenu({ changed, label, children }: { changed: boolean; label: string; children: React.ReactNode }) {
+  const [open, setOpen] = useState(false);
+  const box = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!open) return;
+    const away = (e: MouseEvent) => box.current && !box.current.contains(e.target as globalThis.Node) && setOpen(false);
+    const esc = (e: KeyboardEvent) => e.key === "Escape" && setOpen(false);
+    document.addEventListener("mousedown", away);
+    document.addEventListener("keydown", esc);
+    return () => {
+      document.removeEventListener("mousedown", away);
+      document.removeEventListener("keydown", esc);
+    };
+  }, [open]);
+  return (
+    <div className="tv-view" ref={box}>
+      <button
+        type="button"
+        className={`tv-f tv-view-btn${changed ? " tv-f-on2" : ""}`}
+        aria-haspopup="true"
+        aria-expanded={open}
+        onClick={() => setOpen(!open)}
+      >
+        <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true">
+          <path d="M2 4h12M4.5 8h7M7 12h2" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" />
+        </svg>
+        {label}
+      </button>
+      {open && (
+        <div className="tv-view-pop" role="dialog" aria-label="Which spans and how">
+          {children}
+        </div>
+      )}
+    </div>
+  );
 }

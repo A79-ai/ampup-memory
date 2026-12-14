@@ -400,8 +400,22 @@
   font-size: 11px;
 }
 .tt-model {
-  font-size: 12.5px;
+  font-size: 13px;
 }
 .tt-tokens {
-  font-size: 12.5px;
+  font-size: 13px;
+}
+
+/* One family on a row: the name and the figures in the page's sans, the figures in even-width digits so a column lines
+   up, the units a size down. Mono is for ids and code alone. */
+.lv-cols-trace-table .lv-c {
+  font-family: var(--sans);
+  font-size: 13px;
+}
+.lv-cols-trace-table .lv-c-num {
+  font-variant-numeric: tabular-nums;
+}
+.lv-cols-trace-table .tt-unit,
+.lv-cols-trace-table .tt-more {
+  font-size: 12px;
 }

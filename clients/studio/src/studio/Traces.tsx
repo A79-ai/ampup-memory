@@ -14,7 +14,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { ApiError, errorText } from "../transport";
 import { browse } from "../memory/api";
 import { ago, humanize, when } from "../memory/format";
-import { setOptions, useChoice, useOption } from "../memory/hashOptions";
+import { setOptions, useChoice, useOption, useStickyOptions } from "../memory/hashOptions";
 import type { Listing, Selection } from "../memory/types";
 import { noteName, Trace } from "./Trace";
 import { OtelTrace } from "./OtelTrace";
@@ -72,6 +72,14 @@ import {
 
 /** Whose sessions: the reader's own, everyone's, the team's person by person, or the team side by side. */
 export type Whose = "mine" | "all" | "team" | "overview";
+/** The Filter opens as a dialog: its sections are many. */
+const FILTER_MODAL = { title: "Filter traces", note: "Saved filter preferences" };
+
+/** The options the Traces list's Filter sets, kept between visits (`useStickyOptions`). */
+const FILTER_KEYS = ["days", "arm", "outcome", "topic", "started", "source", "service", "type", "group", "feedback", "scored"] as const;
+/** Each of them at its default (left out of the link): the Filter's Reset to default. */
+const CLEARED: Record<string, null> = Object.fromEntries(FILTER_KEYS.map((k) => [k, null]));
+
 /** The Sessions tab's views, an admin's to pick in its Filter. */
 const WHOSE: [Whose, string][] = [
   ["all", "All"],
@@ -591,6 +599,8 @@ function TraceSessions({
   const names = agents?.key === scope ? agents.names : null;
   const agent = named || names?.[0] || "";
 
+  // The Filter's choices are kept between visits: a link naming none of them opens on the reader's last.
+  useStickyOptions("studio.traces.filter", FILTER_KEYS);
   const [days, setDays] = useChoice("days", WINDOWS, 30);
   const [arm, setArm] = useOption("arm");
   const [outcome, setOutcome] = useOption("outcome");
@@ -995,8 +1005,11 @@ function TraceSessions({
           <ListBar open={false}>
             <SearchBox value={typed} onChange={setTyped} label="Search people" />
             <SortFilter
+              modal={FILTER_MODAL}
               narrowed={!!started || days !== 30}
               onClear={() => {
+                // Every filter back to its default, what is kept for the next visit too.
+                setOptions(CLEARED);
                 setStarted(null);
                 setDays(30);
               }}
@@ -1020,8 +1033,11 @@ function TraceSessions({
             <ListBar open={picked}>
               {otelOffered && <SearchBox value={typed} onChange={setTyped} label="Search traces" />}
               <SortFilter
+              modal={FILTER_MODAL}
                 narrowed={!!onWhose || !!via || !!service || days !== 30}
                 onClear={() => {
+                  // Every filter back to its default, what is kept for the next visit too.
+                  setOptions(CLEARED);
                   setSource(null);
                   setService(null);
                   setDays(30);
@@ -1096,6 +1112,7 @@ function TraceSessions({
           <ListBar open={picked}>
             <SearchBox value={typed} onChange={setTyped} label={otelOffered ? "Search traces" : "Search sessions"} />
             <SortFilter
+              modal={FILTER_MODAL}
               narrowed={
                 // The reader's own, or the team's: to an admin, a narrowing of everyone's.
                 (!!onWhose && whose !== "all") ||
@@ -1111,6 +1128,8 @@ function TraceSessions({
                 !!scored
               }
               onClear={() => {
+                // Every filter back to its default, what is kept for the next visit too.
+                setOptions(CLEARED);
                 setScored("");
                 setArm(null);
                 setOutcome(null);
@@ -1226,6 +1245,7 @@ function TraceSessions({
           <ListBar open={picked}>
             <SearchBox value={typed} onChange={setTyped} label="Search sessions" />
             <SortFilter
+              modal={FILTER_MODAL}
               narrowed={
                 (!!onWhose && whose !== "all") ||
                 !!arm ||
@@ -1236,6 +1256,8 @@ function TraceSessions({
                 (!!named && named !== names?.[0])
               }
               onClear={() => {
+                // Every filter back to its default, what is kept for the next visit too.
+                setOptions(CLEARED);
                 setArm(null);
                 setOutcome(null);
                 setKind(null);

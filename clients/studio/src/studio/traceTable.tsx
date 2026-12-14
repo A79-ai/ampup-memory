@@ -215,7 +215,7 @@ const TONES: Tone[] = ["bad", "warn", "run", "none", "ok"];
 
 export const COLS: Col[] = [
   { id: "name", label: "Name", w: "minmax(200px, 2.6fr)", fixed: true, def: true, key: (r) => r.name.toLowerCase() },
-  { id: "person", label: "Triggered by", tip: "Who or what started it: a person, or the service of the agent or job that sent the trace", w: "minmax(120px, 1fr)", def: true, wideOnly: true, key: (r) => r.person?.toLowerCase() ?? null },
+  { id: "person", label: "Triggered by", tip: "Who or what started it: a person, or the service of the agent or job that sent the trace", w: "minmax(144px, 1fr)", def: true, wideOnly: true, key: (r) => r.person?.toLowerCase() ?? null },
   { id: "type", label: "Type", tip: "An OpenTelemetry trace's type; a session's topic", w: "minmax(96px, 0.8fr)", def: true, wideOnly: true, key: (r) => r.type.toLowerCase() },
   { id: "model", label: "Model", tip: "The model its calls were made with; the busiest first where there were several", w: "minmax(110px, 1fr)", def: true, wideOnly: true, key: (r) => r.models[0]?.toLowerCase() ?? null },
   { id: "calls", label: "Turns", tip: "Its model calls: an agent's turns", w: "76px", num: true, def: true, wideOnly: true, key: (r) => r.calls },
@@ -360,7 +360,7 @@ const dash = <span className="ap-muted">—</span>;
 const n = (v: number | null, f: (v: number) => string = (v) => v.toLocaleString()) => (v == null ? dash : f(v));
 
 function Cell({ c, r }: { c: Col; r: TRow }) {
-  const cls = `lv-c${c.wideOnly ? " lv-c-t" : ""}${c.num ? " lv-c-num trs-mono" : ""}`;
+  const cls = `lv-c${c.wideOnly ? " lv-c-t" : ""}${c.num ? " lv-c-num" : ""}`;
   switch (c.id) {
     case "person":
       return (

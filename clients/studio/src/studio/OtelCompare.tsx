@@ -10,7 +10,7 @@ import { browse } from "../memory/api";
 import { errorText } from "../transport";
 import type { Selection } from "../memory/types";
 import { entryHref, otelId, spansOf, type OtelTraceAnswer } from "./otelSteps";
-import { PageLink, PanelBar, stamp, type Embedded } from "./Trace";
+import { PageLink, PanelBar, TraceLoading, stamp, type Embedded } from "./Trace";
 import { align, comparedOf, figures, otelCompareId, tally, verdicts, type Pair } from "./traceCompare";
 import { factsOf, specOf } from "./traceKinds";
 import type { OpenEntry } from "./traceLinks";
@@ -82,7 +82,7 @@ export function OtelCompare({
   );
   if (!ids) return said("A comparison names two traces by their ids.", true);
   if (a.error || b.error) return said(errorText(a.error ?? b.error), true);
-  if (!a.ready || !b.ready || !a.m || !b.m) return said("Reading the two traces…");
+  if (!a.ready || !b.ready || !a.m || !b.m) return <TraceLoading label="Reading the two traces…" embedded={embedded} />;
   const [ma, mb] = [a.m, b.m];
   if (!ma.spans.length || !mb.spans.length)
     return said(`No span of the ${!ma.spans.length ? "first" : "second"} trace is yours to read, or it is gone.`);

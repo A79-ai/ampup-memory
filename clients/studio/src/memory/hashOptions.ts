@@ -1,4 +1,4 @@
-import { useCallback, useMemo, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useMemo, useRef, useSyncExternalStore } from "react";
 
 // A view's options (a tab, a window, a row opened, a filter) ride in the link after the view, as a query in the
 // hash: `#/not-answered?days=7&open=<entry>`. The view's own segments are URI-encoded, so a bare `?` only ever starts the
@@ -43,8 +43,19 @@ export function setOptions(change: Record<string, string | null>) {
   const next = `${viewOf(h) || "#"}${p.size ? `?${p}` : ""}`;
   if (next === h) return;
   history.replaceState(history.state, "", `${location.pathname}${location.search}${next}`);
-  dispatchEvent(new Event(NAVIGATE));
+  settingOptions = true;
+  optionsSet++;
+  try {
+    dispatchEvent(new Event(NAVIGATE));
+  } finally {
+    settingOptions = false;
+  }
 }
+
+/** Whether the link is changing by `setOptions` (a choice on the page) rather than by a move to a page. */
+let settingOptions = false;
+/** How many times `setOptions` has changed the link: a choice since a page last looked. */
+let optionsSet = 0;
 
 /** Replaces the view in the link, keeping its options: a pick within a view (a node of the graph). */
 export function replaceView(view: string) {
@@ -79,6 +90,57 @@ export function useChoice<T extends string | number>(
   const [raw, set] = useOption(key, String(fallback));
   const value = allowed.find((a) => String(a) === raw) ?? fallback;
   return [value, useCallback((v: T) => set(String(v)), [set])];
+}
+
+/**
+ * Options a reader's choice of keeps between visits (a list's filters): kept in the browser under `store` as the link
+ * holds them, and put back on the link when a view opens naming none of them. A link that names any of them is
+ * followed as it is (a shared link shows what it was shared with). Clearing them all clears what is kept.
+ */
+export function useStickyOptions(store: string, keys: readonly string[]) {
+  const hash = useSyncExternalStore(subscribe, readHash);
+  // Put back what is kept when the page opens, or is moved to, on a link naming none of them. A choice on the page
+  // (`setOptions`) is never undone so, nor is Reset to default, which leaves nothing kept.
+  useEffect(() => {
+    const back = () => {
+      if (settingOptions) return;
+      const p = optionsOf(location.hash);
+      if (keys.some((k) => p.has(k))) return;
+      let kept: Record<string, unknown> = {};
+      try {
+        kept = JSON.parse(localStorage.getItem(store) ?? "{}") as Record<string, unknown>;
+      } catch {
+        kept = {};
+      }
+      const put = Object.fromEntries(keys.flatMap((k) => (typeof kept[k] === "string" && kept[k] ? [[k, kept[k] as string]] : [])));
+      if (Object.keys(put).length) setOptions(put);
+    };
+    back();
+    addEventListener("hashchange", back);
+    addEventListener("popstate", back);
+    addEventListener(NAVIGATE, back);
+    return () => {
+      removeEventListener("hashchange", back);
+      removeEventListener("popstate", back);
+      removeEventListener(NAVIGATE, back);
+    };
+  }, [store, keys]);
+  // Keep what the link holds after a choice on the page (or a putting back above), never after a page merely opened or
+  // moved to: a link naming none of them is not a choice of none.
+  const seen = useRef(optionsSet);
+  useEffect(() => {
+    if (optionsSet === seen.current) return;
+    seen.current = optionsSet;
+    // The link as it is now: a putting back in this same commit has changed it since this render read it.
+    const p = optionsOf(location.hash);
+    const now = JSON.stringify(Object.fromEntries(keys.flatMap((k) => (p.has(k) ? [[k, p.get(k)!]] : []))));
+    try {
+      if (now !== "{}") localStorage.setItem(store, now);
+      else localStorage.removeItem(store);
+    } catch {
+      // A browser that keeps nothing (private, full) still filters; the choice just isn't kept.
+    }
+  }, [hash, store, keys]);
 }
 
 /** An on/off option. */

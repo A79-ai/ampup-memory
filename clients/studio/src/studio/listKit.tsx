@@ -5,6 +5,7 @@
 import "./advice-page.css";
 import "./learned.css";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { Icon } from "../memory/ui";
 
 /**
@@ -141,6 +142,7 @@ export function SortFilter<S extends string>({
   setDesc,
   narrowed,
   onClear,
+  modal,
   children,
 }: {
   /** Each sort's id, name and what it counts; none, the list keeps the order it comes in. */
@@ -152,14 +154,36 @@ export function SortFilter<S extends string>({
   /** Whether a filter is on (the button is lit). */
   narrowed: boolean;
   onClear: () => void;
+  /**
+   * Open as a dialog over the page rather than a popover under the button, for a long set of filters: its own title,
+   * its sections scrolling between a header and a footer that stay, and in the footer `note` (what is kept) beside
+   * "Reset to default" (`onClear`) and Done.
+   */
+  modal?: { title?: string; note?: string };
   children?: React.ReactNode;
 }) {
   const [open, setOpen] = useState(false);
   const box = useRef<HTMLDivElement>(null);
+  const btn = useRef<HTMLButtonElement>(null);
+  const dlg = useRef<HTMLDivElement>(null);
+  const close = () => {
+    setOpen(false);
+    btn.current?.focus();
+  };
+  // The page's root, the outermost `.studio` around the button.
+  const root = () => {
+    let r: Element | null = null;
+    for (let e = box.current?.closest(".studio") ?? null; e; e = e.parentElement?.closest(".studio") ?? null) r = e;
+    return r;
+  };
+  useEffect(() => {
+    if (open && modal) dlg.current?.focus();
+  }, [open, modal]);
   useEffect(() => {
     if (!open) return;
+    // A dialog closes on its backdrop, its close and Done; a popover on a click anywhere else.
     const away = (e: MouseEvent) =>
-      box.current && !box.current.contains(e.target as Node) && setOpen(false);
+      !modal && box.current && !box.current.contains(e.target as Node) && setOpen(false);
     const esc = (e: KeyboardEvent) => e.key === "Escape" && setOpen(false);
     document.addEventListener("mousedown", away);
     document.addEventListener("keydown", esc);
@@ -167,11 +191,12 @@ export function SortFilter<S extends string>({
       document.removeEventListener("mousedown", away);
       document.removeEventListener("keydown", esc);
     };
-  }, [open]);
+  }, [open, modal]);
   const sorted = sorts?.length ? sorts : null;
   return (
     <div className="lv-sf" ref={box}>
       <button
+        ref={btn}
         className={`lv-sf-btn${narrowed ? " on" : ""}`}
         aria-expanded={open}
         aria-haspopup="dialog"
@@ -182,7 +207,7 @@ export function SortFilter<S extends string>({
         </svg>
         {sorted ? (sorted.find(([id]) => id === sort)?.[1] ?? "Sort & filter") : "Filter"}
       </button>
-      {open && (
+      {open && !modal && (
         <div className="lv-sf-pop" role="dialog" aria-label={sorted ? "Sort and filter" : "Filter"}>
           {sorted && setSort && setDesc && (
             <>
@@ -232,6 +257,82 @@ export function SortFilter<S extends string>({
           </div>
         </div>
       )}
+      {open &&
+        modal &&
+        // Outside the page's `.studio`, whose container query would hold a fixed box to itself: the backdrop takes the
+        // root's classes instead (its controls are styled under them), without its container query.
+        createPortal(
+          <div
+            className={`${root()?.className ?? ""} lv-sf-back`}
+            style={{ containerType: "normal" }}
+            onMouseDown={(e) => e.target === e.currentTarget && close()}
+          >
+            <div
+              ref={dlg}
+              tabIndex={-1}
+              className="lv-sf-pop lv-sf-modal"
+              role="dialog"
+              aria-modal="true"
+              aria-label={modal.title ?? (sorted ? "Sort and filter" : "Filter")}
+            >
+              <div className="lv-sf-mhead">
+                <h2>{modal.title ?? (sorted ? "Sort and filter" : "Filter")}</h2>
+                <button className="lv-sf-x" aria-label="Close" title="Close" onClick={close}>
+                  <Icon name="close" size={16} />
+                </button>
+              </div>
+              <div className="lv-sf-mbody">
+          {sorted && setSort && setDesc && (
+            <>
+              <div className="lv-sf-h">Sort by</div>
+              <div role="radiogroup" aria-label="Sort by" className="lv-sf-sorts">
+                {sorted.map(([id, label, what]) => (
+                  <div key={id} className="lv-sf-sort">
+                    <button
+                      role="radio"
+                      aria-checked={sort === id}
+                      className="lv-sf-radio"
+                      onClick={() => setSort(id)}
+                    >
+                      <span className="lv-sf-dot" aria-hidden />
+                      {label}
+                    </button>
+                    <span className="ap-muted lv-sf-what">{what}</span>
+                    <button
+                      className={`lv-sf-dir${sort === id ? " on" : ""}`}
+                      aria-label={`${label}: ${sort === id && !desc ? "lowest first" : "highest first"}`}
+                      title={sort === id && !desc ? "Lowest first" : "Highest first"}
+                      onClick={() => {
+                        if (sort === id) setDesc(!desc);
+                        else {
+                          setSort(id);
+                          setDesc(true);
+                        }
+                      }}
+                    >
+                      {sort === id && !desc ? "↑" : "↓"}
+                    </button>
+                  </div>
+                ))}
+              </div>
+              {children && <hr />}
+            </>
+          )}
+                {children}
+              </div>
+              <div className="lv-sf-foot lv-sf-mfoot">
+                {modal.note && <span className="ap-muted lv-sf-note">{modal.note}</span>}
+                <button className="lv-sf-reset" onClick={onClear}>
+                  Reset to default
+                </button>
+                <button className="lv-sf-done" onClick={close}>
+                  Done
+                </button>
+              </div>
+            </div>
+          </div>,
+          root()?.parentElement ?? document.body,
+        )}
     </div>
   );
 }

@@ -19,7 +19,7 @@ import {
   type OtelSessionAnswer,
   type OtelTraceAnswer,
 } from "./otelSteps";
-import { CopyId, PageLink, PanelBar, stamp, type Embedded } from "./Trace";
+import { CopyId, PageLink, PanelBar, TraceLoading, stamp, type Embedded } from "./Trace";
 import { badgeOf, feedbackIndex, recordsOn } from "./traceFeedback";
 import { FeedbackList, FeedbackNote, FeedbackThumbs, useFeedback, useFeedbackTraces } from "./traceFeedbackUi";
 import { ActionMenu } from "./traceSpans";
@@ -113,7 +113,7 @@ export function OtelSession({
     </div>
   );
   if (got?.error) return said(errorText(got.error), true);
-  if (!a) return said("Reading the session…");
+  if (!a) return <TraceLoading label="Reading the session…" embedded={embedded} />;
   if (!m.turns.length && !m.background.length)
     return said(`No trace of this session from the last ${DAYS} days is yours to read.`);
 

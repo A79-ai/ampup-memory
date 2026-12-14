@@ -32,6 +32,7 @@ import { COMPARE_MIN, count, type Arm, type ModelUse } from "./traceStats";
 import { cutAt, headline, withShortUrls } from "./urls";
 import { UrlText } from "./UrlText";
 import { CloseButton } from "./listKit";
+import { optionsOf } from "../memory/hashOptions";
 
 // One conversation from the answer log (`admin {op: "conversation"}`), as a tidy stack read top to bottom: what it
 // is (its name, or its first message, who ran it, with what and for how long), what it cost, memory's effect on it
@@ -1008,17 +1009,80 @@ export type Embedded = {
   onClose: () => void;
 };
 
-/** A trace's bar beside the list: back to it (narrow), open as a page, close. */
+/**
+ * What a trace's page shows while it is read: the shape of the page to come (a title, its line of figures, a waterfall's
+ * rows), drawn faint and shimmering, under a thin bar that runs across the top. `label` says what is read, for a screen
+ * reader alone.
+ */
+export function TraceLoading({ label, embedded }: { label: string; embedded?: Embedded | null }) {
+  const rows = [
+    [0, 92],
+    [6, 34],
+    [10, 48],
+    [52, 8],
+    [58, 30],
+    [14, 62],
+    [20, 40],
+  ];
+  return (
+    <div className="studio tr tr-loading" role="status" aria-live="polite" aria-busy="true">
+      {embedded && <PanelBar {...embedded} />}
+      <div className="tr-load-bar" aria-hidden="true" />
+      <div className="tr-load" aria-hidden="true">
+        <span className="tr-sk tr-sk-title" />
+        <span className="tr-sk tr-sk-title tr-sk-short" />
+        <span className="tr-sk tr-sk-line" />
+        <div className="tr-sk-chips">
+          {[64, 88, 44, 72, 56].map((w, i) => (
+            <span key={i} className="tr-sk tr-sk-chip" style={{ width: w }} />
+          ))}
+        </div>
+        <div className="tr-sk-wf">
+          {rows.map(([at, w], i) => (
+            <div key={i} className="tr-sk-row">
+              <span className="tr-sk tr-sk-name" style={{ width: `${46 + ((i * 17) % 40)}%`, marginLeft: i ? 14 : 0 }} />
+              <span className="tr-sk-lane">
+                <span className="tr-sk tr-sk-span" style={{ left: `${at}%`, width: `${w}%` }} />
+              </span>
+            </div>
+          ))}
+        </div>
+      </div>
+      <p className="tr-muted tr-small tr-load-said">{label}</p>
+    </div>
+  );
+}
+
+/**
+ * A trace's controls beside the list, in the corner of its title row: open it in a new tab, and close it. Narrow, where
+ * it takes the list's place, "← All traces" goes back to the list above it.
+ */
 export function PanelBar({ onBack, onFull, onClose }: Embedded) {
+  const open = optionsOf(location.hash).get("open");
+  // Its own page's link (`#/conversation/<entry>`), for a new tab; without one, the page opens here.
+  const href = open ? `${location.pathname}${location.search}#/conversation/${encodeURIComponent(open)}` : null;
+  const icon = (
+    <svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true" focusable="false">
+      <path d="M9 2.5h4.5V7M13.5 2.5 7.5 8.5M12 9.5v3a1 1 0 0 1-1 1H3.5a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1h3" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />
+    </svg>
+  );
   return (
     <div className="tr-panel-bar">
       <button type="button" className="ap-link lv-back" onClick={onBack}>
         ← All traces
       </button>
-      <button type="button" className="ap-btn2 tr-panel-full" onClick={onFull}>
-        Open full page
-      </button>
-      <CloseButton onClose={onClose} />
+      <span className="tr-panel-acts">
+        {href ? (
+          <a className="tr-panel-ic" href={href} target="_blank" rel="noopener noreferrer" title="Open in a new tab" aria-label="Open in a new tab">
+            {icon}
+          </a>
+        ) : (
+          <button type="button" className="tr-panel-ic" onClick={onFull} title="Open as a page" aria-label="Open as a page">
+            {icon}
+          </button>
+        )}
+        <CloseButton onClose={onClose} />
+      </span>
     </div>
   );
 }
@@ -1232,13 +1296,7 @@ export function Trace({
         </p>
       </div>
     );
-  if (!c)
-    return (
-      <div className="studio tr">
-        {embedded && <PanelBar {...embedded} />}
-        <p className="tr-muted">Reading the session…</p>
-      </div>
-    );
+  if (!c) return <TraceLoading label="Reading the session…" embedded={embedded} />;
 
   const many = segments.length > 1;
   const convs = segments.flatMap((g) => (g.c ? [g.c] : []));
