@@ -7059,7 +7059,7 @@ async fn ingest_traces(
 }
 
 /// The scopes whose trace alerts a round checks: the served one on a server that identifies no one, else every
-/// org's and team's the directory holds.
+/// org's and team's the directory holds whose memory is this cell's.
 async fn trace_alert_scopes(state: &Arc<State>, store: &Store) -> Vec<Scope> {
     if state.fixed() {
         return vec![state.scope.clone()];
@@ -7068,7 +7068,12 @@ async fn trace_alert_scopes(state: &Arc<State>, store: &Store) -> Vec<Scope> {
         return vec![];
     };
     let mut out = vec![];
-    for (name, org) in &dir.orgs {
+    // This cell's orgs alone: another cell's memory is its servers' to check, and opening it here is refused.
+    for (name, org) in dir
+        .orgs
+        .iter()
+        .filter(|(name, _)| memstore_core::cell::holds_org(name))
+    {
         out.extend(Scope::org(name).ok());
         out.extend(org.teams.keys().filter_map(|t| Scope::team(name, t).ok()));
     }
