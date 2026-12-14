@@ -60,7 +60,8 @@ export function ms(n: number): string {
   if (n < 1000) return `${Math.round(n)}ms`;
   if (n < 10_000) return `${(n / 1000).toFixed(1)}s`;
   if (n < 60_000) return `${Math.round(n / 1000)}s`;
-  return n < 3_600_000 ? `${Math.round(n / 60_000)}m` : `${(n / 3_600_000).toFixed(1)}h`;
+  if (n < 3_600_000) return `${Math.round(n / 60_000)}m`;
+  return n < 86_400_000 ? `${(n / 3_600_000).toFixed(1)}h` : `${(n / 86_400_000).toFixed(1)}d`;
 }
 
 
@@ -102,7 +103,8 @@ export function rowOfSession(r: AgentRow): TRow {
     tokens: r.tokens ?? null,
     ...sessionUse(r),
     cost: r.cost_usd ?? null,
-    ms: null,
+    // From its first request to its end (both µs); none while it runs, nor for a backfilled one, which ends when it began.
+    ms: !r.running && r.ended_at != null && r.ended_at > r.asked_at ? (r.ended_at - r.asked_at) / 1000 : null,
     at: r.asked_at,
     person: r.user,
     advice: { held: r.arm === "holdout", notes: r.notes },
@@ -218,7 +220,7 @@ export const COLS: Col[] = [
   { id: "model", label: "Model", tip: "The model its calls were made with; the busiest first where there were several", w: "minmax(110px, 1fr)", def: true, wideOnly: true, key: (r) => r.models[0]?.toLowerCase() ?? null },
   { id: "calls", label: "Turns", tip: "Its model calls: an agent's turns", w: "76px", num: true, def: true, wideOnly: true, key: (r) => r.calls },
   { id: "tokens", label: "Tokens", tip: "Tokens into its model calls (prompts, cached reads included) and out of them (replies); sorted by the two together", w: "minmax(160px, 1fr)", num: true, def: true, wideOnly: true, key: (r) => r.tokens },
-  { id: "duration", label: "Time taken", w: "108px", num: true, def: true, wideOnly: true, key: (r) => r.ms },
+  { id: "duration", label: "Time taken", tip: "How long it ran: a trace from its first span to its last; a session from its first request to its end", w: "108px", num: true, def: true, wideOnly: true, key: (r) => r.ms },
   { id: "cost", label: "Cost", w: "76px", num: true, def: true, key: (r) => r.cost },
   { id: "status", label: "Status", tip: "How it went: Running; Failed (its top span failed); errors, recovered (a step failed, the run still finished); a session's outcome", w: "minmax(112px, 0.9fr)", def: false, key: (r) => TONES.indexOf(r.status.tone) },
   { id: "tools", label: "Tools", tip: "Tool runs", w: "56px", num: true, def: false, wideOnly: true, key: (r) => r.tools },
