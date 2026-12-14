@@ -158,7 +158,7 @@ impl Config {
 }
 
 /// `24h`, `90m`, `45s`, `2d`, or a number of seconds.
-pub(super) fn duration(s: &str) -> Result<Duration> {
+pub(crate) fn duration(s: &str) -> Result<Duration> {
     let s = s.trim();
     let (n, per) = match s.char_indices().last() {
         Some((i, 'd')) => (&s[..i], 86_400),

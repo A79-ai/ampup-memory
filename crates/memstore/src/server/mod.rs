@@ -2167,64 +2167,7 @@ pub async fn serve_with(
         Ok(None) => {}
         Err(e) => eprintln!("owner reviews aren't decided by a model: {e:#}"),
     }
-    // Skills reviewed by the learning model (`crate::skill_review`), in every org unless its admins turned it off
-    // (`skill_review`): each skill with new evidence since its last review (sessions that used it, a failure, a vote
-    // against it, its file changed) gets a revision proposed, at most once a day a skill. Without a learning model
-    // nothing is reviewed.
-    match crate::extract::Extractor::advice_from_env() {
-        Ok(Some(cx)) => {
-            let st = state.clone();
-            let every = crate::skill_review::every();
-            eprintln!(
-                "reviewing skills with {} every {}s where it's turned on",
-                cx.model(),
-                every.as_secs()
-            );
-            let lst = state.clone();
-            lst.background("skill_review", async move {
-                // What makes a skill due comes with time (sessions end, votes are given), not only with a scope's
-                // writes: a scope is gone over until it has stood a day (each 10 minutes while nothing is due), and
-                // one whose review failed (the model's API down) is gone over again the next round.
-                let mut walk = ScopeWalk::waiting(Duration::from_secs(26 * 3600))
-                    .every(Duration::from_secs(600))
-                    .rechecked(Duration::from_secs(3600));
-                loop {
-                    tokio::time::sleep(every).await;
-                    if !st.writer.holds() {
-                        continue;
-                    }
-                    let running = crate::running::running("skill_review round");
-                    let store = st.writing_store();
-                    let dir = crate::people::directory::Directory::load(&store).await.ok();
-                    for scope in walk.next(&st, &store).await {
-                        if !st.writer.holds() {
-                            break;
-                        }
-                        let on = (st.fixed() && scope == st.scope)
-                            || scope
-                                .org_name()
-                                .is_some_and(|o| dir.as_ref().is_some_and(|d| d.skill_review(o)));
-                        if !on || crate::limits::paused(scope.org_name()) {
-                            continue;
-                        }
-                        // What happened after a skill was used is read only where the scope learns from sessions.
-                        let excerpts = crate::advice_loop::judging()
-                            && ((st.fixed() && scope == st.scope)
-                                || dir.as_ref().is_some_and(|d| d.learns_advice(&scope)));
-                        running.step(format!("skill_review {scope}"));
-                        let round = crate::skill_review::round(&store, &scope, &cx, excerpts);
-                        match crate::log_org::with(scope.org_name(), round).await {
-                            Ok(r) if r.due > 0 => eprintln!("skill review {scope}: {r:?}"),
-                            Ok(_) => walk.settled(&scope),
-                            Err(e) => eprintln!("skill review {scope}: failed: {e:#}"),
-                        }
-                    }
-                }
-            });
-        }
-        Ok(None) => {}
-        Err(e) => eprintln!("skills aren't reviewed: {e:#}"),
-    }
+    // Skills are revised by the nightly dream (`crate::skill_dream`, in the maintenance window's turn of each scope).
     // Each scope's context is reviewed against how people corrected the judging of its runs and sessions
     // (`crate::context_review`): where enough corrections came from enough people, the learning model proposes a
     // revision of the scope's context for its admins to approve, at most once a day a scope. Nothing changes the
@@ -12245,7 +12188,10 @@ async fn skill_review_op(
         // `{unchanged: true}` and no text. It is only ever compared with the caller's own list, never used to pick
         // what is read.
         "imported" => {
-            let skills = rs::imported(session, store, who).await?;
+            // As agents are served them: an imported skill the dream revised is its revision.
+            let skills =
+                rs::with_revisions(session, store, rs::imported(session, store, who).await?)
+                    .await?;
             if let Some(held) = args["held"].as_object() {
                 let same = held.len() == skills.len()
                     && skills
@@ -12303,17 +12249,29 @@ async fn skill_review_op(
                 return Err(bad("no learning model is set here (AMPUP_MEMORY_ADVICE)"));
             };
             let all = sessions().await?;
-            let mut p = rs::review(store, scope, who, &cx, &s, &all, learns).await?;
+            let mut p = rs::review(store, scope, who, &cx, &s, &all, learns)
+                .await
+                .map_err(refused)?;
             // The scope's kept answers (its Skills lists among them) are worked out again on their next read, so
             // the proposal shows there at once.
             crate::kept_answers::changed(&scope.namespace(), "a skill's revision proposed");
             // What it rests on is the engine's to check, as `get` serves it.
-            p.as_object_mut().map(|o| o.remove("rests_on"));
+            rs::shown(&mut p);
+            Ok(json!({"proposal": p}))
+        }
+        // An imported skill's revision the dream applied, undone: served as imported again.
+        "undo" => {
+            if !may_review {
+                return Err(bad("a revision is undone by the memory's admins"));
+            }
+            let s = one().await?;
+            let p = rs::undo(store, scope, who, &s).await.map_err(refused)?;
+            crate::kept_answers::changed(&scope.namespace(), "a skill's revision undone");
             Ok(json!({"proposal": p}))
         }
         "approve" => {
             if !may_review {
-                return Err(bad("a pull request is approved by the memory's admins"));
+                return Err(bad("a revision is approved by the memory's admins"));
             }
             let s = one().await?;
             let p = rs::approve(store, scope, who, &s).await.map_err(refused)?;
@@ -12322,7 +12280,7 @@ async fn skill_review_op(
             Ok(json!({"proposal": p}))
         }
         op => Err(bad(&format!(
-            "op is list, get, review, approve, import, imported, retire_copy or merge_copy, not {op:?}"
+            "op is list, get, review, approve, undo, import, imported, retire_copy or merge_copy, not {op:?}"
         ))),
     }
 }
@@ -19138,15 +19096,17 @@ async fn skills_text(
     let imported = |name: &str| {
         let key = format!("{}{name}", crate::skill_review::IMPORTED);
         async move {
-            anyhow::Ok(
-                match session.document(store, who, &key, None).await? {
-                    Some((id, at, body)) => {
-                        crate::skill_review::Skill::of_document(&key, id, at, &body)
-                    }
-                    None => None,
+            let Some(s) = (match session.document(store, who, &key, None).await? {
+                Some((id, at, body)) => {
+                    crate::skill_review::Skill::of_document(&key, id, at, &body)
                 }
-                .map(|s| crate::skill_review::as_loaded(&s)),
-            )
+                None => None,
+            }) else {
+                return anyhow::Ok(None);
+            };
+            // As the dream revised it, where a revision stands.
+            let s = crate::skill_review::with_revisions(session, store, vec![s]).await?;
+            anyhow::Ok(s.first().map(crate::skill_review::as_loaded))
         }
     };
     if let Some(name) = skill.and_then(|k| k.strip_prefix("imported:")) {

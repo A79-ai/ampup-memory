@@ -1546,9 +1546,10 @@ pub struct Settings {
     /// unless set false (where a decisions model is configured: without one, every proposal waits for its owners).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_review: Option<bool>,
-    /// Whether `serve` reviews the org's skills by itself (`memstore::skill_review`): a skill with new evidence since
-    /// its last review (sessions that used it, a failure, a vote against it) gets a revision proposed by the
-    /// learning model, for its readers to take or leave. An org setting; on unless set false.
+    /// Whether the nightly dream revises the org's skills (`memstore::skill_dream`): an imported or repository skill
+    /// with new evidence since its last revision (sessions that used it, a failure, a vote against it) is revised by
+    /// the learning model from those sessions, an imported one served revised at once, a repository's proposed for
+    /// its pull request. An org setting; on unless set false.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub skill_review: Option<bool>,
     /// Whether the scope's schema grows with what extraction meets (`memstore::schema_growth`): where several
@@ -3304,7 +3305,7 @@ impl Directory {
             .unwrap_or(true)
     }
 
-    /// Whether `serve` reviews `org`'s skills by itself (its `skill_review` setting): on unless the org set it false.
+    /// Whether the nightly dream revises `org`'s skills (its `skill_review` setting): on unless the org set it false.
     pub fn skill_review(&self, org: &str) -> bool {
         self.orgs
             .get(org)

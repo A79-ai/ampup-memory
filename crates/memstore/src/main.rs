@@ -506,6 +506,11 @@ doesn't ask)."
         /// How many passes --report covers, newest first (1 to 100)
         #[arg(long, default_value_t = 10, requires = "report")]
         passes: usize,
+        /// Dream over the scope's skills instead: revise each imported or repository skill with new evidence from
+        /// the sessions that used it, as the nightly window does (`AMPUP_MEMORY_ADVICE` picks the learning model).
+        /// With --dry-run, print each revision as a JSON line and keep nothing
+        #[arg(long, conflicts_with_all = ["prune", "report", "calls"])]
+        skills: bool,
         /// A `serve --local` directory, instead of the catalog the environment names (stop the server first)
         #[arg(long)]
         local: Option<PathBuf>,
@@ -2649,6 +2654,23 @@ async fn prune_plan(store: &Store, scope: &str) -> Result<()> {
 }
 
 /// `memstore dream`: one pass, or with `dry_run` what a pass would do.
+/// `dream --skills`: the skills' dream in `scope` now (`memstore::skill_dream::pass`), every skill due, reading what
+/// happened after a skill was loaded where the scope learns from its sessions.
+async fn dream_skills(store: &Store, scope: &str, dry_run: bool) -> Result<()> {
+    let cx = memstore::extract::Extractor::advice_from_env()?
+        .ok_or_else(|| anyhow::anyhow!("no learning model is set here (AMPUP_MEMORY_ADVICE)"))?;
+    let scope = Scope::parse(scope)?;
+    let dir = memstore::people::directory::Directory::load(store)
+        .await
+        .ok();
+    let excerpts =
+        memstore::advice_loop::judging() && dir.as_ref().is_none_or(|d| d.learns_advice(&scope));
+    let r = memstore::skill_dream::pass(store, &scope, &cx, excerpts, usize::MAX, None, dry_run)
+        .await?;
+    eprintln!("{}", serde_json::to_string(&r)?);
+    Ok(())
+}
+
 async fn dream(store: &Store, scope: &str, dry_run: bool, calls: Option<usize>) -> Result<()> {
     let ex =
         memstore::extract::Extractor::dream_from_env()?.ok_or_else(|| anyhow::anyhow!(NO_MODEL))?;
@@ -2897,9 +2919,13 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
             prune,
             report,
             passes,
+            skills,
             local: Some(dir),
         } => {
             let store = local_store(dir).await?;
+            if *skills {
+                return dream_skills(&store, scope, *dry_run).await;
+            }
             if *report {
                 return dream_report(&store, scope, *passes).await;
             }
@@ -3936,6 +3962,12 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
             branch,
             ..
         } => extract(&store, &scope, &branch, limit, dry_run).await?,
+        Cmd::Dream {
+            scope,
+            skills: true,
+            dry_run,
+            ..
+        } => dream_skills(&store, &scope, dry_run).await?,
         Cmd::Dream {
             scope,
             report: true,
