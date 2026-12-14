@@ -127,7 +127,7 @@ the nightly window does, writing the revision under `skill-proposals/` for the s
 have one). A file removed from the repository stays in memory.
 The nightly maintenance window revises skills by itself (the skills' dream, after the facts' dream, whether or not
 that is on), in every org that doesn't set `skill_review` false: each imported or repository skill with new evidence
-since its last revision (five sessions that used it, one that failed, a new vote against it, or the skill changed), at
+since its last revision (three sessions that used it, one that failed, a new vote against it, or the skill changed), at
 most `AMPUP_MEMORY_DREAM_SKILLS` (default 10) a scope a night within `AMPUP_MEMORY_DREAM_SKILLS_BUDGET` (default
 `10m`). Each is two calls to the learning model: one reconciles the sessions that went wrong against what shows why
 (an error, the person's correction, a reward's reason, a vote's reason) and notes what went right; the other turns

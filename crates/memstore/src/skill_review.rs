@@ -131,7 +131,7 @@ const MAX_USES: usize = 50;
 /// Longest skill a revision takes.
 pub(crate) const MAX_SKILL: usize = 60_000;
 /// New sessions that used a skill since its last revision that make it due by themselves.
-pub const ENOUGH_USES: usize = 5;
+pub const ENOUGH_USES: usize = 3;
 
 /// Where a skill comes from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
