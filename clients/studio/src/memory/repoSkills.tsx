@@ -1929,7 +1929,7 @@ export function RepoSkills({
               </small>
             </TileFilter>
           </dl>
-          <div ref={split} className={splitClass(!!skill, !!skill && !listOnly)}>
+          <div ref={split} className={splitClass(!!skill, !!skill && !listOnly, "rs-split")}>
             <aside
               className="lv-list lv-cols-skills rs-col-list"
               aria-label="Skills"

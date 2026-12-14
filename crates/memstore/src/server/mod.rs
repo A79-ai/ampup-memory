@@ -11032,6 +11032,7 @@ async fn handle(
                 "get" => "skills get",
                 "review" => "skills review",
                 "import" => "skills import",
+                "from_repo" => "skills from repo",
                 "imported" => "skills imported",
                 // The org's connector's, not a person's.
                 "connector_list" | "pr" => "skills connector",
@@ -12241,6 +12242,30 @@ async fn skill_review_op(
                 .await
                 .map_err(refused)
         }
+        // A public repository's SKILL.md files (on github.com for now), with their text, for the person to look over and
+        // import (`import`) as their own: Studio's "From public repo". It writes nothing; only a public repository is
+        // read.
+        "from_repo" => {
+            if keyed && !may_review {
+                return Err(bad("skills are imported by the memory's people, not a key"));
+            }
+            let repo = args["repo"]
+                .as_str()
+                .filter(|r| !r.trim().is_empty() && r.len() <= 2_000)
+                .ok_or_else(|| {
+                    bad("from_repo takes repo: a public repository's link, or OWNER/REPO on github.com")
+                })?;
+            let found = crate::sources::skills::public(repo)
+                .await
+                .map_err(|e| bad(&format!("{e:#}")))?;
+            eprintln!(
+                "skills from_repo: {} read {} ({} files) in {scope}",
+                who.user(),
+                found.repo,
+                found.files.len()
+            );
+            Ok(serde_json::to_value(found)?)
+        }
         "review" => {
             if !may_review {
                 return Err(bad("a review is asked for by the memory's admins"));
@@ -12281,7 +12306,7 @@ async fn skill_review_op(
             Ok(json!({"proposal": p}))
         }
         op => Err(bad(&format!(
-            "op is list, get, review, approve, undo, import, imported, retire_copy or merge_copy, not {op:?}"
+            "op is list, get, review, approve, undo, import, from_repo, imported, retire_copy or merge_copy, not {op:?}"
         ))),
     }
 }

@@ -199,3 +199,236 @@ where
     p.cursor = Some(now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
     Ok(())
 }
+
+/// Most `SKILL.md` files one public repository's import lists.
+const MAX_PUBLIC: usize = 100;
+/// Most bytes of skills one public repository's read answers: the rest are listed as left out.
+const MAX_PUBLIC_BYTES: usize = 5 * 1024 * 1024;
+/// `SKILL.md` files read at once from a public repository.
+const READS_AT_ONCE: usize = 8;
+
+/// Where a public repository's files are read from: `AMPUP_MEMORY_GITHUB_RAW`, else GitHub's raw host.
+fn raw() -> String {
+    std::env::var("AMPUP_MEMORY_GITHUB_RAW")
+        .unwrap_or_else(|_| "https://raw.githubusercontent.com".into())
+        .trim_end_matches('/')
+        .to_string()
+}
+
+/// A public repository's skills as an import reads them ([`public`]).
+#[derive(Debug, serde::Serialize)]
+pub struct Public {
+    /// `OWNER/REPO`.
+    pub repo: String,
+    /// The branch, tag or commit read.
+    #[serde(rename = "ref")]
+    pub git_ref: String,
+    /// The folder read (empty: the whole repository).
+    pub folder: String,
+    /// Each `SKILL.md` read: its path in the repository, its text and its size in bytes.
+    pub files: Vec<PublicFile>,
+    /// Each one left out, and why.
+    pub skipped: Vec<Value>,
+    /// More were there than [`MAX_PUBLIC`], or than GitHub lists at once: some are left out.
+    pub truncated: bool,
+}
+
+#[derive(Debug, serde::Serialize)]
+pub struct PublicFile {
+    pub path: String,
+    pub body: String,
+    pub size: usize,
+}
+
+/// What a person names a public repository by: `OWNER/REPO`, its `https://github.com/OWNER/REPO` page, or a folder or
+/// `SKILL.md` in it (`.../tree/<ref>/<folder>`, `.../blob/<ref>/<path>`): the repository, the ref named (none: its
+/// default branch) and the folder or file (none: all of it). A ref with a `/` in it can't be told from its folder
+/// in a link: the first segment is read as the ref.
+pub fn parse_public(spec: &str) -> Result<(String, Option<String>, String)> {
+    let s = spec.trim().trim_end_matches('/');
+    let s = s
+        .strip_prefix("https://")
+        .or_else(|| s.strip_prefix("http://"))
+        .unwrap_or(s);
+    let s = s.strip_prefix("www.").unwrap_or(s);
+    // Only github.com: another host (`gitlab.com/...`), an SSH remote or another scheme is refused, not read as an
+    // owner named after it.
+    let s = match s.strip_prefix("github.com/") {
+        Some(rest) => rest,
+        None if s.contains("://")
+            || s.starts_with("git@")
+            || s.split('/')
+                .next()
+                .is_some_and(|h| h.contains('.') || h.contains(':')) =>
+        {
+            bail!(
+                "only public repositories on github.com are read: OWNER/REPO, or its https://github.com/OWNER/REPO link"
+            )
+        }
+        None => s,
+    };
+    let s = s.split(['?', '#']).next().unwrap_or_default();
+    let mut parts = s.split('/').filter(|p| !p.is_empty());
+    let (Some(owner), Some(name)) = (parts.next(), parts.next()) else {
+        bail!("name a repository as OWNER/REPO, or its https://github.com/OWNER/REPO link");
+    };
+    let repo = format!("{owner}/{}", name.trim_end_matches(".git"));
+    super::github::check_repo(&repo)?;
+    let rest: Vec<&str> = parts.collect();
+    let (git_ref, folder) = match rest.as_slice() {
+        [] => (None, String::new()),
+        ["tree" | "blob", r, path @ ..] => (Some(r.to_string()), path.join("/")),
+        _ => bail!(
+            "a link into a repository names a branch: https://github.com/{repo}/tree/<branch>/<folder>"
+        ),
+    };
+    let ok = |t: &str| {
+        !t.is_empty()
+            && t.len() <= 255
+            && !t.split('/').any(|p| p == ".." || p == ".")
+            && t.chars()
+                .all(|c| c.is_ascii_alphanumeric() || "-_./@+".contains(c))
+    };
+    if let Some(r) = &git_ref
+        && !ok(r)
+    {
+        bail!("{r:?} isn't a branch, tag or commit");
+    }
+    if !folder.is_empty() && !ok(&folder) {
+        bail!("{folder:?} isn't a folder of the repository");
+    }
+    Ok((repo, git_ref, folder))
+}
+
+#[derive(Deserialize)]
+struct Visibility {
+    default_branch: String,
+    #[serde(default)]
+    private: bool,
+    #[serde(default)]
+    visibility: Option<String>,
+}
+
+/// A public GitHub repository's `SKILL.md` files (all of it, or under a folder, on a branch), with their text, for a
+/// person to import as their own skills ([`crate::skill_review::import`]). Only a public repository is read: this
+/// machine's token, where it has one, only lifts GitHub's rate limit, and a repository it shows to be private or
+/// internal is refused, so no one imports from a repository they couldn't read themselves. Files are read from
+/// GitHub's raw host with no token at all.
+pub async fn public(spec: &str) -> Result<Public> {
+    let (repo, git_ref, folder) = parse_public(spec)?;
+    let token = github_token().await;
+    let base = api();
+    let info: Visibility = match get(
+        &format!("{base}/repos/{repo}"),
+        token.as_deref(),
+        "application/vnd.github+json",
+    )
+    .await
+    {
+        Ok(r) => r.json().await?,
+        Err(e) if format!("{e:#}").contains("not found") => {
+            bail!("{repo} isn't a public repository on GitHub (or doesn't exist)")
+        }
+        Err(e) => return Err(e),
+    };
+    if info.private || info.visibility.as_deref().is_some_and(|v| v != "public") {
+        bail!("{repo} isn't a public repository on GitHub (or doesn't exist)");
+    }
+    let git_ref = git_ref.unwrap_or(info.default_branch);
+    let tree: Tree = match get(
+        &format!("{base}/repos/{repo}/git/trees/{git_ref}?recursive=1"),
+        token.as_deref(),
+        "application/vnd.github+json",
+    )
+    .await
+    {
+        Ok(r) => r.json().await?,
+        Err(e) if format!("{e:#}").contains("not found") => {
+            bail!("{repo} has no branch, tag or commit {git_ref:?}")
+        }
+        Err(e) => return Err(e),
+    };
+    let within = |p: &str| folder.is_empty() || p == folder || p.starts_with(&format!("{folder}/"));
+    let found: Vec<&Entry> = tree
+        .tree
+        .iter()
+        .filter(|e| e.kind == "blob" && is_skill(&e.path) && within(&e.path))
+        .collect();
+    let truncated = tree.truncated || found.len() > MAX_PUBLIC;
+    let mut skipped = vec![];
+    let mut want = vec![];
+    for e in found.into_iter().take(MAX_PUBLIC) {
+        match e.size {
+            Some(s) if s > MAX_BYTES => skipped.push(json!({
+                "path": e.path, "why": format!("it is over {} KB", MAX_BYTES / 1024),
+            })),
+            _ => want.push(e.path.clone()),
+        }
+    }
+    use futures::StreamExt;
+    let raw = raw();
+    let read: Vec<(String, Result<String>)> = futures::stream::iter(want.into_iter().map(|path| {
+        let url = format!("{raw}/{repo}/{git_ref}/{path}");
+        async move {
+            let body = async {
+                let r = get(&url, None, "text/plain").await?;
+                Ok::<_, anyhow::Error>(r.text().await?)
+            }
+            .await;
+            (path, body)
+        }
+    }))
+    .buffered(READS_AT_ONCE)
+    .collect()
+    .await;
+    let mut files = vec![];
+    let mut total = 0;
+    for (path, body) in read {
+        match body {
+            Ok(b) if b.trim().is_empty() => {
+                skipped.push(json!({"path": path, "why": "it is empty"}))
+            }
+            Ok(b) if b.len() > MAX_BYTES => skipped.push(json!({
+                "path": path, "why": format!("it is over {} KB", MAX_BYTES / 1024),
+            })),
+            Ok(b) if total + b.len() > MAX_PUBLIC_BYTES => skipped.push(json!({
+                "path": path,
+                "why": format!(
+                    "the skills before it are {} MB, the most one read lists: name its folder to import it",
+                    MAX_PUBLIC_BYTES / 1024 / 1024
+                ),
+            })),
+            Ok(b) => {
+                total += b.len();
+                files.push(PublicFile {
+                    size: b.len(),
+                    path,
+                    body: b,
+                })
+            }
+            Err(e) => {
+                eprintln!("skills from github: {repo} {path}: {e:#}");
+                skipped.push(json!({"path": path, "why": "it couldn't be read from GitHub"}));
+            }
+        }
+    }
+    files.sort_by(|a, b| a.path.cmp(&b.path));
+    if files.is_empty() && skipped.is_empty() {
+        bail!(
+            "{repo} has no SKILL.md {} on {git_ref}",
+            if folder.is_empty() {
+                "files".to_string()
+            } else {
+                format!("under {folder}")
+            }
+        );
+    }
+    Ok(Public {
+        repo,
+        git_ref,
+        folder,
+        files,
+        skipped,
+        truncated,
+    })
+}
