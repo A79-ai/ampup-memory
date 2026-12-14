@@ -42,8 +42,8 @@
 //! judges). Only a trace that was sent is linked to, and only while this process remembers it ([`MADE`]).
 //!
 //! Never in a request's way: a finished span is handed to a bounded queue without waiting (dropped, and counted,
-//! when the queue is full), and a thread of its own batches the queue and posts it, again a few times while the
-//! receiver can't take it. The export's own HTTP calls are
+//! when the queue is full), and a thread of its own batches the queue and posts it, and posts it again while the
+//! receiver can't take it, as the OTLP spec says ([`Settings`]). The export's own HTTP calls are
 //! not model calls and make no span. A call that makes no request (a reply the model-call cache gave) makes none
 //! either.
 
@@ -58,26 +58,60 @@ use tokio::sync::mpsc;
 
 /// Longest text of one message part kept in a span, in characters; the rest is cut and said to be.
 pub const MAX_TEXT: usize = 32_000;
-/// Spans waiting to be sent, at most: past this a finished span is dropped rather than waited for.
-const QUEUE: usize = 4096;
 /// Bytes of spans waiting to be sent, about, at most: a span carries whole prompts, and a burst of replies (a batch
 /// run's) or a receiver that hangs must not pile them up in memory. Past this a finished span is dropped.
 const QUEUE_BYTES: usize = 32 << 20;
-/// Spans in one export, at most.
-const BATCH: usize = 256;
 /// Bytes of spans in one export, about: well under what a receiver takes in one body.
 const BATCH_BYTES: usize = 3 << 20;
-/// How long a span waits for others to go out with it. A receiver pays about the same for an export of one span
-/// as for one of hundreds (each is a commit of its own), so fewer, fuller exports are what it keeps up with.
-const EVERY: Duration = Duration::from_secs(15);
-/// How long one export may take: a receiver busy with other writes takes some seconds to commit one.
-const TIMEOUT: Duration = Duration::from_secs(30);
-/// Sends of one export, at most, while the receiver can't be reached, times out, or says it is busy (a 408, 429 or
-/// 5xx), each after a longer wait: the receiver keeps one row per span however often it is sent, so a send that
-/// timed out after it was stored does no harm sent again.
-const TRIES: u32 = 6;
-/// The wait before the second send of an export; each later one waits twice as long as the one before.
+
+/// How the exporter batches and sends, from OpenTelemetry's own variables and with their defaults: the batch span
+/// processor's (`OTEL_BSP_*`) and the OTLP exporter's timeout. Retries follow the OTLP spec (the codes it names
+/// retryable, `Retry-After` honoured, otherwise exponential backoff with jitter) with the OpenTelemetry Collector's
+/// exporter defaults: 5 s first, each wait 1.5 times the last up to 30 s, each varied by up to half either way, and
+/// given up 5 minutes after the first failure.
+struct Settings {
+    /// Spans waiting to be sent, at most (`OTEL_BSP_MAX_QUEUE_SIZE`, 2048): past it a finished span is dropped.
+    queue: usize,
+    /// Spans in one export, at most (`OTEL_BSP_MAX_EXPORT_BATCH_SIZE`, 512).
+    batch: usize,
+    /// How long a span waits for others to go out with it (`OTEL_BSP_SCHEDULE_DELAY`, 5000 ms).
+    every: Duration,
+    /// How long one send may take (`OTEL_EXPORTER_OTLP_TRACES_TIMEOUT`, else `OTEL_EXPORTER_OTLP_TIMEOUT`, 10000 ms).
+    timeout: Duration,
+}
+
+static SETTINGS: LazyLock<Settings> = LazyLock::new(|| {
+    let num = |names: &[&str], default: u64| {
+        names
+            .iter()
+            .find_map(|n| std::env::var(n).ok()?.trim().parse::<u64>().ok())
+            .filter(|n| *n > 0)
+            .unwrap_or(default)
+    };
+    let queue = num(&["OTEL_BSP_MAX_QUEUE_SIZE"], 2048) as usize;
+    Settings {
+        queue,
+        // At most the queue, as the specification says.
+        batch: (num(&["OTEL_BSP_MAX_EXPORT_BATCH_SIZE"], 512) as usize).min(queue),
+        every: Duration::from_millis(num(&["OTEL_BSP_SCHEDULE_DELAY"], 5000)),
+        timeout: Duration::from_millis(num(
+            &[
+                "OTEL_EXPORTER_OTLP_TRACES_TIMEOUT",
+                "OTEL_EXPORTER_OTLP_TIMEOUT",
+            ],
+            10_000,
+        )),
+    }
+});
+
+/// The wait before the first retry of an export.
 const RETRY_FIRST: Duration = Duration::from_secs(5);
+/// Each wait is this many times the last.
+const RETRY_GROWS: f64 = 1.5;
+/// The longest wait between two sends of an export.
+const RETRY_MOST: Duration = Duration::from_secs(30);
+/// An export still failing this long after its first failure is dropped (and counted).
+const RETRY_FOR: Duration = Duration::from_secs(300);
 
 /// A round of background work goes on being one trace until its loop turns to another scope or org, or until it
 /// has been quiet this long.
@@ -1123,7 +1157,7 @@ static EXPORT: LazyLock<Option<Export>> = LazyLock::new(|| {
         })
         .filter(|v| !v.is_empty());
     let resource = resource();
-    let (tx, rx) = mpsc::channel(QUEUE);
+    let (tx, rx) = mpsc::channel(SETTINGS.queue);
     let started = std::thread::Builder::new()
         .name("genai-trace-export".into())
         .spawn(move || {
@@ -1149,14 +1183,14 @@ static EXPORT: LazyLock<Option<Export>> = LazyLock::new(|| {
 });
 
 /// Sends the queue's spans in batches until every sender is gone. An export that failed for a reason that passes
-/// ([`TRIES`]) is sent again, unchanged, while the spans that came since wait behind it.
+/// (see [`Settings`]) is sent again, unchanged, while the spans that came since wait behind it.
 async fn export(
     endpoint: String,
     headers: Vec<(String, String)>,
     resource: Value,
     mut rx: mpsc::Receiver<Msg>,
 ) {
-    let http = match reqwest::Client::builder().timeout(TIMEOUT).build() {
+    let http = match reqwest::Client::builder().timeout(SETTINGS.timeout).build() {
         Ok(c) => c,
         Err(e) => {
             eprintln!("traces: no HTTP client to export model calls with: {e}");
@@ -1177,7 +1211,20 @@ async fn export(
         }
         async move {
             match req.send().await {
-                Ok(r) if r.status().is_success() => Sent::Done,
+                // A partial success is not sent again (the OTLP spec says never to); what it rejected is counted.
+                Ok(r) if r.status().is_success() => {
+                    let v: Value = r.json().await.unwrap_or(Value::Null);
+                    let p = &v["partialSuccess"];
+                    match p["rejectedSpans"]
+                        .as_u64()
+                        .or_else(|| p["rejectedSpans"].as_str()?.parse().ok())
+                    {
+                        Some(n) if n > 0 => {
+                            Sent::Partly(n, cut(p["errorMessage"].as_str().unwrap_or(""), 300))
+                        }
+                        _ => Sent::Done,
+                    }
+                }
                 Ok(r) => {
                     let status = r.status();
                     let after = r
@@ -1189,8 +1236,9 @@ async fn export(
                         "{status}: {}",
                         cut(&r.text().await.unwrap_or_default(), 300)
                     );
+                    // The codes the OTLP spec says to retry; it says never to retry any other.
                     match status.as_u16() {
-                        408 | 429 | 500..=599 => Sent::Again(why, after),
+                        408 | 429 | 502 | 503 | 504 => Sent::Again(why, after),
                         _ => Sent::Refused(why),
                     }
                 }
@@ -1200,17 +1248,18 @@ async fn export(
     };
     // What is waiting to go out, oldest first: the export being tried again (if one is) and the spans since.
     let (mut batch, mut bytes) = (Vec::<(Value, usize)>::new(), 0usize);
-    // The export being tried again: how many spans at the head of `batch` it holds, its sends so far, and when
-    // the next one may be.
-    let mut again: Option<(usize, u32, tokio::time::Instant)> = None;
-    let mut tick = tokio::time::interval(EVERY);
+    // The export being tried again: how many spans at the head of `batch` it holds, when it first failed, the
+    // wait the next failure grows from, and when it is sent next.
+    let mut again: Option<Again> = None;
+    let mut tick = tokio::time::interval(SETTINGS.every);
     loop {
+        let next = again.as_ref().map(|a| a.at);
         let (due, done, last) = tokio::select! {
             m = rx.recv() => match m {
                 Some(Msg::Span(s, size)) => {
                     bytes += size;
                     batch.push((s, size));
-                    (batch.len() >= BATCH || bytes >= BATCH_BYTES, None, false)
+                    (batch.len() >= SETTINGS.batch || bytes >= BATCH_BYTES, None, false)
                 }
                 Some(Msg::Flush(done)) => (true, Some(done), false),
                 None => (true, None, true),
@@ -1220,15 +1269,16 @@ async fn export(
                 end_quiet_rounds(false);
                 (true, None, false)
             }
+            _ = async { tokio::time::sleep_until(next.unwrap()).await }, if next.is_some() => (true, None, false),
         };
         // Leaving (a flush, or every sender gone), the export being tried again goes now, once more, and each export
         // after it once.
         let leaving = done.is_some() || last;
         while due && !batch.is_empty() {
-            let (n, tries) = match again {
-                Some((n, tries, at)) if leaving || tokio::time::Instant::now() >= at => (n, tries),
+            let n = match &again {
+                Some(a) if leaving || tokio::time::Instant::now() >= a.at => a.n,
                 Some(_) => break,
-                None => (head(&batch), 0),
+                None => head(&batch),
             };
             let spans: Vec<Value> = batch[..n].iter().map(|(s, _)| s.clone()).collect();
             let gone = |batch: &mut Vec<(Value, usize)>, bytes: &mut usize| {
@@ -1236,20 +1286,38 @@ async fn export(
                 *bytes -= size;
                 QUEUED.fetch_sub(size, Ordering::Relaxed);
             };
+            let failed_at = again.as_ref().map_or_else(Instant::now, |a| a.since);
             match post(&spans).await {
                 Sent::Done => {
                     again = None;
                     gone(&mut batch, &mut bytes);
                 }
-                Sent::Again(why, after) if tries + 1 < TRIES && !leaving => {
-                    let wait = after
-                        .unwrap_or(RETRY_FIRST * 2u32.pow(tries))
-                        .max(RETRY_FIRST);
+                Sent::Partly(rejected, why) => {
+                    again = None;
+                    gone(&mut batch, &mut bytes);
+                    let dropped = DROPPED.fetch_add(rejected, Ordering::Relaxed) + rejected;
                     say_failed(
-                        &format!("{why}; sending it again in {} s", wait.as_secs()),
+                        &format!("the receiver rejected {rejected} of {n} spans: {why}"),
+                        dropped,
+                    );
+                }
+                Sent::Again(why, after) if !leaving && failed_at.elapsed() < RETRY_FOR => {
+                    let base = again
+                        .as_ref()
+                        .map_or(RETRY_FIRST, |a| a.base.mul_f64(RETRY_GROWS).min(RETRY_MOST));
+                    // As the receiver asks; else the backoff, varied by up to half either way so senders that
+                    // failed together don't come back together.
+                    let wait = after.unwrap_or_else(|| base.mul_f64(0.5 + rand::random::<f64>()));
+                    say_failed(
+                        &format!("{why}; sending it again in {} s", wait.as_secs().max(1)),
                         DROPPED.load(Ordering::Relaxed),
                     );
-                    again = Some((n, tries + 1, tokio::time::Instant::now() + wait));
+                    again = Some(Again {
+                        n,
+                        since: failed_at,
+                        base,
+                        at: tokio::time::Instant::now() + wait,
+                    });
                     break;
                 }
                 Sent::Again(why, _) | Sent::Refused(why) => {
@@ -1269,21 +1337,36 @@ async fn export(
     }
 }
 
+/// An export being tried again.
+struct Again {
+    /// How many spans at the head of the batch it holds.
+    n: usize,
+    /// When it first failed.
+    since: Instant,
+    /// The wait before its next send, before jitter: what the next failure's grows from.
+    base: Duration,
+    /// When it is sent next.
+    at: tokio::time::Instant,
+}
+
 /// What became of one send of an export.
 enum Sent {
     Done,
+    /// Taken, but for the spans it rejected (how many, and why): not sent again.
+    Partly(u64, String),
     /// Failed for a reason that may pass (the receiver unreached, slow or busy), and when it said to try again.
     Again(String, Option<Duration>),
     /// Refused for a reason that won't pass: the spans are dropped.
     Refused(String),
 }
 
-/// How many of `batch`'s first spans make one export: at most [`BATCH`] spans and about [`BATCH_BYTES`].
+/// How many of `batch`'s first spans make one export: at most `OTEL_BSP_MAX_EXPORT_BATCH_SIZE` spans and about
+/// [`BATCH_BYTES`].
 fn head(batch: &[(Value, usize)]) -> usize {
     let mut bytes = 0;
     batch
         .iter()
-        .take(BATCH)
+        .take(SETTINGS.batch)
         .take_while(|(_, size)| {
             bytes += size;
             bytes - size < BATCH_BYTES
@@ -1301,7 +1384,10 @@ fn causes(e: &reqwest::Error) -> String {
         at = c.source();
     }
     if e.is_timeout() {
-        out.push_str(&format!(" (no answer in {} s)", TIMEOUT.as_secs()));
+        out.push_str(&format!(
+            " (no answer in {} ms)",
+            SETTINGS.timeout.as_millis()
+        ));
     }
     out
 }
