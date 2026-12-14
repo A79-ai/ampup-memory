@@ -19,7 +19,7 @@ curl -fsSL https://raw.githubusercontent.com/A79-ai/ampup-memory/main/install.sh
 Then see what your last 30 days of Claude Code sessions read twice:
 [three commands](#2-index-your-claude-code-sessions-and-open-the-ui).
 
-<p align="center"><img src="docs/assets/readme/advice.png" alt="The Studio's Advice page: a team note, Fix rounding in invoice or proration amounts, learned from 4 people and 16 runs, with when to use it, two steps, a pitfall, and its activity" width="820"><br><sub>Advice learned from 16 runs by 4 people: when to use it, the steps, and the pitfall to avoid (sample data)</sub></p>
+<p align="center"><img src="docs/assets/readme/learn-loop.gif" alt="An agent fixes a billing total that is a cent off by rounding the total once, and finance's check fails (expected 0.36, got 0.38). AmpUp Memory learns a note from the graded runs: round each line to the cent with ROUND_HALF_EVEN, then add the lines; quantizing only the total keeps the cent error. On a new refund ticket the agent is served that note and finance's check passes the first time." width="820"><br><sub>A real run: Claude Haiku on a small billing repo, graded by finance's checks, with the note AmpUp Memory learned</sub></p>
 
 **[Docs](https://docs.ampup.ai/ampup-memory/overview)** · **[Website](https://www.ampup.ai/ampup-memory)** ·
 [Quickstart](https://docs.ampup.ai/ampup-memory/quickstart) · [Benchmarks](benchmarks/README.md)
@@ -70,7 +70,11 @@ flowchart LR
 ## See it
 
 The Studio, AmpUp Memory's web UI, on sample data. It runs at <http://127.0.0.1:8080/studio/> with any local server.
-Its Advice page is shown at the top of this page.
+
+**Advice learned from successful runs.** A team note learned from 16 runs by 4 people: when to use it, the steps,
+the pitfall to avoid, and how often it was served and helped.
+
+<p align="center"><img src="docs/assets/readme/advice.png" alt="The Studio's Advice page: a team note, Fix rounding in invoice or proration amounts, learned from 4 people and 16 runs, with when to use it, two steps, a pitfall, and its activity" width="820"></p>
 
 **Every session as a trace.** Each session with how it went, the advice it was handed and whether that helped, and
 every tool call it made.
