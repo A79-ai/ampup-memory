@@ -974,14 +974,27 @@ async fn hold_transcript(
     l: &Logged,
     ep: Episode,
 ) -> Result<()> {
+    hold_record(store, scope, asker, l.asked_at, &l.answer_id, ep).await
+}
+
+/// Holds `ep`, a record of session `session` (its transcript, or its conversation so far), written by `asker`, for the
+/// next [`flush`], as [`hold_transcript`] does.
+async fn hold_record(
+    store: &Store,
+    scope: &Scope,
+    asker: &str,
+    asked_at: i64,
+    session: &str,
+    ep: Episode,
+) -> Result<()> {
     let k = key(store, scope, &ep.episode_id);
     let t = HeldTranscript {
         ep: std::sync::Arc::new(ep),
         store: store.clone(),
         scope: scope.clone(),
         asker: asker.to_string(),
-        asked_at: l.asked_at,
-        session: l.answer_id.clone(),
+        asked_at,
+        session: session.to_string(),
     };
     let (size, budget) = (t.size(), transcript_budget());
     let until = tokio::time::Instant::now() + ROOM_WAIT;
@@ -1006,7 +1019,7 @@ async fn hold_transcript(
         FLUSH_NOW.notify_one();
         if tokio::time::timeout_at(until, room).await.is_err() {
             return Err(end_busy(
-                &l.answer_id,
+                session,
                 "this server holds as many transcripts as it takes until a flush writes them",
             ));
         }
@@ -1028,6 +1041,41 @@ fn held_transcripts(server: usize, ns: &str) -> std::collections::HashSet<String
         .filter(|(s, n, _)| *s == server && n == ns)
         .map(|(_, _, id)| id.clone())
         .collect()
+}
+
+/// Session `id`'s conversation so far as held for the next flush ([`keep_conversation`]), by the document key each
+/// is a version of ([`conversation_key`], or a hook's part of it, [`part_key`]), the newest held of each key. Held
+/// conversations are kept to their session's ACL by its asker, so `who` reads those its asker wrote (None: all, as an
+/// admin reads their people's activity).
+fn held_conversation(
+    store: &Store,
+    scope: &Scope,
+    who: Option<&Principal>,
+    id: &str,
+) -> Vec<(String, std::sync::Arc<Episode>)> {
+    let (server, ns, whole) = (store.server_id(), scope.namespace(), conversation_key(id));
+    let mut newest: BTreeMap<String, std::sync::Arc<Episode>> = BTreeMap::new();
+    let held = TRANSCRIPTS.lock().unwrap();
+    for ((s, n, _), t) in &held.by_id {
+        let Some(k) = t.ep.document.as_deref() else {
+            continue;
+        };
+        if *s != server
+            || *n != ns
+            || t.session != id
+            || !(k == whole || k.strip_prefix(&whole).is_some_and(|r| r.starts_with('/')))
+            || who.is_some_and(|w| w.user() != t.asker)
+        {
+            continue;
+        }
+        if newest
+            .get(k)
+            .is_none_or(|e| e.occurred_at < t.ep.occurred_at)
+        {
+            newest.insert(k.to_string(), t.ep.clone());
+        }
+    }
+    newest.into_iter().collect()
 }
 
 /// The bodies of episodes `ids` of `scope` ([`Store::episode_bodies`]), a session's transcript still held for the next
@@ -1513,9 +1561,7 @@ pub async fn flush() -> Result<usize> {
     let held: Vec<(Key, Held)> = held
         .into_iter()
         .filter(|((server, ns, _), h)| {
-            !h.l.episodes
-                .iter()
-                .any(|e| pending.contains(&(*server, ns.clone(), e.clone())))
+            !names_held(&h.l).any(|e| pending.contains(&(*server, ns.clone(), e.to_string())))
         })
         .collect();
     if held.is_empty() {
@@ -1763,6 +1809,16 @@ async fn commit_held(group: Vec<(Key, HeldTranscript)>) -> Vec<(Key, HeldTranscr
     }
 }
 
+/// The episodes session row `l` names that a flush may hold back ([`TRANSCRIPTS`]): those its entry cites (its end's
+/// transcript), and its conversation so far ([`keep_conversation`]). A flush commits a row only once none of them is
+/// still held, so a committed row never names a record that isn't on main.
+fn names_held(l: &Logged) -> impl Iterator<Item = &str> {
+    l.episodes
+        .iter()
+        .map(String::as_str)
+        .chain(l.session.as_ref().and_then(|s| s.conversation.as_deref()))
+}
+
 /// Drops from [`TRANSCRIPTS`] those a flush wrote (`landed`) or dropped (`gone`, `refused`), each unless held again
 /// since (its session ended again with the same transcript: that copy is the next flush's). The rows of the
 /// `refused` ones no longer name them. Tells the ends waiting for room ([`hold_transcript`]).
@@ -1796,9 +1852,18 @@ async fn settle_transcripts(
             continue;
         }
         let row = key(&t.store, &t.scope, &t.session);
-        if let Some(h) = buffer.get(&row).filter(|h| h.l.episodes.contains(&k.2)) {
+        if let Some(h) = buffer
+            .get(&row)
+            .filter(|h| names_held(&h.l).any(|e| e == k.2))
+        {
             let mut l = h.l.clone();
             Arc::make_mut(&mut l.episodes).retain(|e| *e != k.2);
+            // A conversation so far it held: the session is kept without it, as one whose keep failed is.
+            if let Some(s) = l.session.as_mut()
+                && s.conversation.as_deref() == Some(k.2.as_str())
+            {
+                s.conversation = None;
+            }
             let (store, scope, actor) = (h.store.clone(), h.scope.clone(), h.actor.clone());
             hold(&mut buffer, &store, &scope, &actor, l);
         }
@@ -2610,7 +2675,7 @@ pub async fn advise(
     found: Option<crate::advice::Advised>,
     conversation: Option<&str>,
 ) -> Result<Served> {
-    let id = l.answer_id.clone();
+    let (id, asked_at) = (l.answer_id.clone(), l.asked_at);
     let s = l.session.as_mut().expect("a session");
     if s.ended_at.is_some() {
         return Err(refuse(format!("session {id} has ended")));
@@ -2621,7 +2686,18 @@ pub async fn advise(
     // Past the person's day's ceiling on mid-session keeps (a client stuck sending steps), the step's conversation
     // waits for the session's end: its advice still goes out.
     let conversation = conversation.filter(|_| within_day(scope, who.user(), Ceiling::Keeps));
-    let kept = match keep_conversation(store, scope, who, signed, &id, s, conversation, None).await
+    let kept = match keep_conversation(
+        store,
+        scope,
+        who,
+        signed,
+        &id,
+        s,
+        asked_at,
+        conversation,
+        None,
+    )
+    .await
     {
         Ok(kept) => kept,
         Err(e) => {
@@ -2904,6 +2980,7 @@ async fn keep_conversation(
     signed: &str,
     id: &str,
     s: &mut SessionPart,
+    asked_at: i64,
     conversation: Option<&str>,
     part: Option<Part>,
 ) -> Result<bool> {
@@ -2926,9 +3003,15 @@ async fn keep_conversation(
     });
     // The same conversation as last kept (a hook sending it again with nothing said since) is kept already: a
     // write of it again would only make the next read look at what main holds.
+    //
+    // Held for the next flush rather than committed here: a commit took 2-3 s on the hosted stores, and every
+    // get_advice and Stop that brought more conversation waited for it. The flush commits it before the row naming
+    // it ([`flush`]), checks it as a commit here did (held on main already, taken away on main, its asker still in
+    // their org), and until then its readers read it from the buffer ([`held_conversation`]).
     if s.conversation.as_deref() != Some(ep.episode_id.as_str()) {
-        commit_unless_held(store, scope, who.user(), &ep).await?;
-        s.conversation = Some(ep.episode_id.into());
+        let ep_id = ep.episode_id.clone();
+        hold_record(store, scope, who.user(), asked_at, id, ep).await?;
+        s.conversation = Some(ep_id.into());
     }
     // The PRs it opened or pushed to so far, so what becomes of one finds the session while it is still open.
     crate::session_prs::merge(
@@ -3296,19 +3379,30 @@ pub async fn stitched(
     let prefix = format!("{}/", conversation_key(id));
     let pinned = store.pin(scope, MAIN).await?;
     let vis = pinned.vis();
-    let mut parts: Vec<(u64, u64, &str)> = vis
+    let span = |k: &str| -> Option<(u64, u64)> {
+        let (from, to) = k.strip_prefix(&prefix)?.split_once('-')?;
+        Some((from.parse().ok()?, to.parse().ok()?))
+    };
+    let mut by_key: BTreeMap<String, (u64, u64, String)> = vis
         .document_versions(&prefix)
         .into_iter()
         .filter_map(|(k, versions)| {
-            let (from, to) = k.strip_prefix(&prefix)?.split_once('-')?;
+            let (from, to) = span(k)?;
             let id = match who {
                 Some(w) => vis.version_at(k, w, None)?.1,
                 // Newest first.
                 None => versions.first().copied()?,
             };
-            Some((from.parse().ok()?, to.parse().ok()?, id))
+            Some((k.to_string(), (from, to, id.to_string())))
         })
         .collect();
+    // A part held for the next flush is newer than what main has of its key.
+    for (k, ep) in held_conversation(store, scope, who, id) {
+        if let Some((from, to)) = span(&k) {
+            by_key.insert(k, (from, to, ep.episode_id.clone()));
+        }
+    }
+    let mut parts: Vec<(u64, u64, String)> = by_key.into_values().collect();
     // By start, the furthest reaching first.
     parts.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)));
     let mut reached: Option<u64> = None;
@@ -3320,12 +3414,12 @@ pub async fn stitched(
             continue;
         }
         reached = Some(to);
-        read.push(ep.to_string());
+        read.push(ep);
     }
     if read.is_empty() {
         return Ok(None);
     }
-    let mut bodies = store.episode_bodies(scope, read.clone()).await?;
+    let mut bodies = bodies(store, scope, read.clone()).await?;
     let text = read
         .iter()
         .filter_map(|e| bodies.remove(e))
@@ -3353,6 +3447,14 @@ async fn last_kept(
     // wrote (a few lines of its own) at a step.
     if let Some(t) = stitched(store, scope, Some(&who), id).await? {
         return Ok(Some(t));
+    }
+    // A whole conversation held for the next flush is newer than main's.
+    let whole = conversation_key(id);
+    if let Some((_, ep)) = held_conversation(store, scope, Some(&who), id)
+        .into_iter()
+        .find(|(k, _)| *k == whole)
+    {
+        return Ok(Some(String::from_utf8_lossy(&ep.body).into_owned()));
     }
     Ok(store
         .document(scope, &who, &conversation_key(id), None)
@@ -3448,6 +3550,7 @@ pub async fn keep(
 ) -> Result<()> {
     let mut l = Box::pin(find(store, scope, who, id)).await?;
     let reopened = reopen_idle(&mut l);
+    let asked_at = l.asked_at;
     let s = l.session.as_mut().expect("a session");
     if s.ended_at.is_some() {
         return Err(refuse(format!("session {id} has ended")));
@@ -3461,6 +3564,7 @@ pub async fn keep(
         signed,
         id,
         s,
+        asked_at,
         Some(conversation),
         part,
     ))
@@ -4118,7 +4222,7 @@ pub async fn revisit(
     moment: Moment,
     conversation: Option<&str>,
 ) -> Result<Option<Revisited>> {
-    let id = l.answer_id.clone();
+    let (id, asked_at) = (l.answer_id.clone(), l.asked_at);
     let s = l.session.as_mut().expect("a session");
     if s.ended_at.is_some() {
         return Err(refuse(format!("session {id} has ended")));
@@ -4136,6 +4240,7 @@ pub async fn revisit(
         signed,
         &id,
         s,
+        asked_at,
         conversation,
         None,
     ))
