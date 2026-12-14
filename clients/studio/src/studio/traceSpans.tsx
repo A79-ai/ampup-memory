@@ -3,7 +3,7 @@
 // header, failures marked beside the scrollbar) and the drawer a span opens in, with a body for each kind of span.
 // Each kind's view (traceViews.tsx) lays these out with what is its own.
 import "./trace-views.css";
-import { Fragment, useEffect, useMemo, useRef, useState } from "react";
+import { Fragment, useEffect, useMemo, useRef, useState, useLayoutEffect } from "react";
 import { useOption } from "../memory/hashOptions";
 import { Markdown } from "../memory/markdown";
 import { SPAN_KIND, attrsOf, costOf, first, modelOf, tokensOf, type KeyValue, type Span } from "./otelSteps";
@@ -1325,8 +1325,8 @@ export function SpanDrawer({ m, n, st, order, fb }: { m: TraceModel; n: Node; st
   );
 }
 
-/** The waterfall with the drawer the picked span opens in: beside it where there is room, below it where there is
- * not. j and k step to the next and the previous span, Esc closes the drawer. */
+/** The waterfall with the drawer the picked span opens in, docked at the foot of the window. j and k step to the next
+ * and the previous span, Esc closes the drawer. */
 export function Spans({ m, st, other, note, fb }: { m: TraceModel; st: SpanState; other?: string; note?: string; fb?: Feedback }) {
   // Groups open only once asked; a span's children show until it is folded shut.
   const [opened, setOpened] = useState<Set<string>>(new Set());
@@ -1370,6 +1370,33 @@ export function Spans({ m, st, other, note, fb }: { m: TraceModel; st: SpanState
     return () => clearTimeout(t);
   }, [m]);
   const order = useMemo(() => rows.filter((n) => !n.group), [rows]);
+  // Opening a span keeps its row in view (above the drawer, where it docks at the foot of the window), and closing it
+  // puts every scroll back where it was before the first span opened, however many were stepped through since.
+  const box = useRef<HTMLDivElement>(null);
+  const was = useRef(st.id);
+  const kept = useRef<[Element, number][] | null>(null);
+  useLayoutEffect(() => {
+    const before = was.current;
+    was.current = st.id;
+    if (before === st.id) return;
+    if (!before && st.id) {
+      const all: [Element, number][] = [];
+      for (let e: Element | null = box.current; e; e = e.parentElement)
+        if (e.scrollHeight > e.clientHeight && /auto|scroll/.test(getComputedStyle(e).overflowY)) all.push([e, e.scrollTop]);
+      const page = document.scrollingElement;
+      if (page) all.push([page, page.scrollTop]);
+      box.current?.querySelectorAll(".tv-rows").forEach((e) => all.push([e, e.scrollTop]));
+      kept.current = all;
+    }
+    if (st.id) {
+      const id = st.id;
+      const f = requestAnimationFrame(() => document.getElementById(`tv-row-${id}`)?.scrollIntoView({ block: "nearest" }));
+      return () => cancelAnimationFrame(f);
+    }
+    const back = kept.current;
+    kept.current = null;
+    back?.forEach(([e, top]) => (e.scrollTop = top));
+  }, [st.id]);
   const keys = (e: React.KeyboardEvent) => {
     const t = e.target as HTMLElement;
     if (e.metaKey || e.ctrlKey || e.altKey || /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName)) return;
@@ -1390,7 +1417,7 @@ export function Spans({ m, st, other, note, fb }: { m: TraceModel; st: SpanState
     st.pick(to.id);
   };
   return (
-    <div className={`tv-spans${picked ? " tv-spans-open" : ""}`} tabIndex={-1} onKeyDown={keys}>
+    <div ref={box} className={`tv-spans${picked ? " tv-spans-open" : ""}`} tabIndex={-1} onKeyDown={keys}>
       <Waterfall m={m} st={st} rows={rows} opened={opened} shut={shut} toggle={toggle} other={other} note={note} fb={fb} />
       {picked && <SpanDrawer m={m} n={picked} st={st} order={order} fb={fb} />}
     </div>

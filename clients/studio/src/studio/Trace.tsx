@@ -1012,7 +1012,7 @@ export type Embedded = {
 /**
  * What a trace's page shows while it is read: the shape of the page to come (a title, its line of figures, a waterfall's
  * rows), drawn faint and shimmering, under a thin bar that runs across the top. `label` says what is read, for a screen
- * reader and below the rows after a moment.
+ * reader alone.
  */
 export function TraceLoading({ label, embedded }: { label: string; embedded?: Embedded | null }) {
   const rows = [

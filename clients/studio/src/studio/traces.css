@@ -593,9 +593,12 @@
   bottom: 0;
 }
 .tr-load-said {
-  margin-top: 12px;
-  opacity: 0;
-  animation: tr-load-say 0.2s ease 1.2s forwards;
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
 }
 @keyframes tr-load-run {
   from {
@@ -613,19 +616,10 @@
     background-position: -100% 0;
   }
 }
-@keyframes tr-load-say {
-  to {
-    opacity: 1;
-  }
-}
 @media (prefers-reduced-motion: reduce) {
   .tr-load-bar::after,
   .tr-sk {
     animation: none;
-  }
-  .tr-load-said {
-    animation: none;
-    opacity: 1;
   }
 }
 @media (max-width: 860px) {

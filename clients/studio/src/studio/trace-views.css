@@ -707,17 +707,21 @@ button.tv-tw:hover {
 .tv-attrs {
   padding: 0;
 }
-@container tv-spans (min-width: 900px) {
-  .tv-spans-open {
-    grid-template-columns: minmax(0, 1fr) 360px;
-  }
-  .tv-spans-open .tv-row {
-    grid-template-columns: var(--tv-name-col) minmax(0, var(--tv-lane-share)) 56px;
-  }
-  .tv-drawer {
-    position: sticky;
-    top: 8px;
-  }
+/* The drawer docks at the foot of the window as a sheet, at every width: the waterfall scrolls above it, and a picked
+   row is kept clear of it. */
+.tv-spans-open > .tv-drawer {
+  position: sticky;
+  bottom: 0;
+  z-index: 3;
+  max-height: min(52vh, 560px);
+  box-shadow: 0 -12px 32px rgb(0 0 0 / 0.28);
+}
+/* Only its body scrolls: the header, tabs and footer keep their height. */
+.tv-spans-open > .tv-drawer > :not(.tv-dr-body) {
+  flex: none;
+}
+.tv-spans-open .tv-row {
+  scroll-margin-bottom: calc(min(52vh, 560px) + 16px);
 }
 @container tv-spans (max-width: 560px) {
   .tv-row {
@@ -1281,14 +1285,6 @@ button.tv-tw:hover {
 }
 .tv-wf-use.tv-wf-cached .tv-row {
   grid-template-columns: var(--tv-name-col) minmax(0, var(--tv-lane-share)) 92px 52px 96px 60px;
-}
-@container tv-spans (min-width: 900px) {
-  .tv-spans-open .tv-wf-use .tv-row {
-    grid-template-columns: var(--tv-name-col) minmax(0, var(--tv-lane-share)) 86px 92px 52px;
-  }
-  .tv-spans-open .tv-wf-use.tv-wf-cached .tv-row {
-    grid-template-columns: var(--tv-name-col) minmax(0, var(--tv-lane-share)) 86px 48px 92px 52px;
-  }
 }
 @container tv-spans (max-width: 700px) {
   .tv-wf-use .tv-use-tok,
