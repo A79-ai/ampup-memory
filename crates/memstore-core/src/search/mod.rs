@@ -3064,8 +3064,15 @@ impl Progress {
         parts: &[(&str, String)],
     ) -> Result<()> {
         for (name, uri) in parts {
-            if let Ok(d) = crate::search::open_ds(uri).await {
-                self.versions.insert(name.to_string(), d.version().version);
+            // An empty part may not exist yet. An unreadable version, though, would
+            // let rollback undo recorded rows (including a carry whose source is gone).
+            match crate::search::open_ds(uri).await {
+                Ok(d) => {
+                    self.versions.insert(name.to_string(), d.version().version);
+                }
+                Err(lance::Error::DatasetNotFound { .. }) if !self.versions.contains_key(*name) => {
+                }
+                Err(e) => return Err(e).with_context(|| format!("record progress of {uri}")),
             }
         }
         let versions = serde_json::to_string(&self.versions)?;

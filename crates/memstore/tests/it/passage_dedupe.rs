@@ -19,6 +19,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use memstore::auth::{self, OidcConfig, TokenAuth};
+use memstore::search::passages::{self, v2 as dedupe};
 use memstore::server::{Options, serve_with};
 use memstore::{Episode, Scope, Store, platform};
 use serde_json::{Value, json};
@@ -149,6 +150,7 @@ async fn a_text_several_people_hold_reaches_each_only_through_their_own_copy() {
     }
     unsafe {
         std::env::set_var("AMPUP_MEMORY_PASSAGE_DEDUPE", "on");
+        std::env::set_var("AMPUP_MEMORY_INDEX_RETRIES", "0");
         // The server's own index update stays out of the way of the test's.
         std::env::set_var("AMPUP_MEMORY_CATALOG_REFRESH_SECS", "3600");
     }
@@ -225,9 +227,10 @@ async fn a_text_several_people_hold_reaches_each_only_through_their_own_copy() {
     let ids = [&a_old, &a_new, &b].map(|e| e.episode_id.clone());
     assert_eq!(ids.iter().collect::<HashSet<_>>().len(), 3);
     store
-        .commit(&scope, "test", &[a_old, a_new, b], &[])
+        .commit(&scope, "test", &[a_old, a_new], &[])
         .await
         .unwrap();
+    store.commit(&scope, "test", &[b], &[]).await.unwrap();
     let [a_old, a_new, b] = ids;
     index(&store, &scope).await;
     let v2 = memstore::search::passages::v2::holding;
@@ -380,6 +383,61 @@ async fn a_text_several_people_hold_reaches_each_only_through_their_own_copy() {
     finds(s, "alice", &alice, json!({}), &[]).await;
     finds(s, "bob", &bob, json!({}), &["slack:bob"]).await;
     assert!(!opens(s, &alice, &a_old).await);
+
+    // Compact while Alice's forgotten copies are still stored. Interrupt the carry after its
+    // append by making the progress dataset readable but unable to write a new data file.
+    store
+        .rewrite_in(
+            Some(&scope),
+            memstore::EPISODES,
+            true,
+            None,
+            &memstore::offboard::quiet,
+        )
+        .await
+        .unwrap()
+        .expect("episodes compacted");
+    let interrupt = |dir: String| {
+        let data = PathBuf::from(dir).join("staged.lance/data");
+        let saved = data.with_file_name("saved");
+        std::fs::rename(&data, &saved).unwrap();
+        std::fs::write(&data, []).unwrap();
+        move || {
+            std::fs::remove_file(&data).unwrap();
+            std::fs::rename(&saved, &data).unwrap();
+        }
+    };
+    let restore = interrupt(passages::dir_uri(&store, &scope));
+    passages::update(&store, &scope).await.unwrap_err();
+    restore();
+    let restore = interrupt(dedupe::dir_uri(&store, &scope));
+    dedupe::update(&store, &scope).await.unwrap_err();
+    restore();
+    // Bob's unchanged row was copied alongside the original three. Forgetting each of
+    // Alice's notes wrote a new ACL commit, so neither old row is a carry target.
+    assert_eq!(v2(&store, &scope, TAG).await.unwrap(), (1, 4));
+    finds(s, "alice", &alice, json!({}), &[]).await;
+    finds(s, "carol", &carol, json!({}), &[]).await;
+    // Stop again with a recorded carry and one changed row written. The next update
+    // must finish the other row without duplicating the carry.
+    unsafe {
+        std::env::set_var("AMPUP_MEMORY_INDEX_CHUNK_ROWS", "4");
+        std::env::set_var("AMPUP_MEMORY_INDEX_PASSAGE_DEDUPE_BUDGET_SECS", "0");
+    }
+    assert_eq!(dedupe::update(&store, &scope).await.unwrap(), (1, 0, 0));
+    unsafe {
+        std::env::remove_var("AMPUP_MEMORY_INDEX_CHUNK_ROWS");
+        std::env::remove_var("AMPUP_MEMORY_INDEX_PASSAGE_DEDUPE_BUDGET_SECS");
+    }
+    let (written, marked, _) = dedupe::update(&store, &scope).await.unwrap();
+    assert!(marked > 0);
+    assert_eq!(written, 1, "only the last changed row needs its body");
+    let (written, marked, _) = passages::update(&store, &scope).await.unwrap();
+    assert!(marked > 0);
+    assert_eq!(written, 2, "the first layout also reuses Bob's row");
+    assert_eq!(v2(&store, &scope, TAG).await.unwrap(), (1, 3));
+    finds(s, "alice", &alice, json!({}), &[]).await;
+    finds(s, "bob", &bob, json!({}), &["slack:bob"]).await;
 
     // Alice's copies erased: the text stays, held for bob's alone.
     store

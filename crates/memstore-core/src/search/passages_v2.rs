@@ -610,22 +610,10 @@ pub async fn update(store: &Store, scope: &Scope) -> Result<(usize, usize, usize
     let mut progress = search::Progress::load(&dir).await?;
     progress.roll_back(&parts).await?;
     let resumed: usize = fresh.iter().map(|(k, _)| progress.written(k)).sum();
-    // Files the index marks that a table rewrite replaced: their occurrences are carried to the files that hold
-    // their rows now ([`super::carry`]) rather than written again, when no earlier update is to be resumed.
-    let replaced: Vec<String> = held
-        .iter()
-        .filter(|k| !current.contains(k))
-        .cloned()
-        .collect();
-    let carrying = progress.files().is_empty() && !replaced.is_empty() && !fresh.is_empty();
-    // The occurrences as they were before the clear below, to carry from.
-    let before = match carrying {
-        true => open(&o_uri).await?,
-        false => None,
-    };
+    let staged = progress.files();
     let mut clear: Vec<String> = held
         .iter()
-        .chain(&progress.files())
+        .chain(&staged)
         .filter(|k| !current.contains(k))
         .cloned()
         .collect::<HashSet<_>>()
@@ -634,27 +622,26 @@ pub async fn update(store: &Store, scope: &Scope) -> Result<(usize, usize, usize
     let stale = clear.len();
     // Rows of files about to be added are cleared too when no recorded chunk wrote any (rows of a chunk not recorded
     // since one was are undone by the roll back above), so a crashed update is redone cleanly.
-    if progress.files().is_empty() {
+    if staged.is_empty() {
         clear.extend(fresh.iter().map(|(k, _)| (*k).clone()));
     }
-    // The texts the cleared occurrences name: those no occurrence names once this update has written go.
-    let mut gone: HashSet<String> = HashSet::new();
-    if let Some(o) = open(&o_uri).await?
-        && !clear.is_empty()
+    let replaced = &clear[..stale];
+    let carrying = staged.is_empty() && !replaced.is_empty() && !fresh.is_empty();
+    // Collect keys from both sets before either is cleared. Only texts left unnamed after
+    // the carry and all new writes are orphans.
+    let mut gone = HashSet::new();
+    let mut before = None;
+    if !clear.is_empty()
+        && let Some(o) = open(&o_uri).await?
     {
         gone = keys_of_files(&o, &clear).await?;
-        for u in [&o_uri, &f_uri] {
-            if let Some(d) = open(u).await? {
-                for keys in clear.chunks(500) {
-                    search::retrying(&format!("clear {u}"), || {
-                        let d = d.clone();
-                        let filter = search::in_list(keys);
-                        async move { Ok(search::at_newest(d).await?.delete(&filter).await?) }
-                    })
-                    .await?;
-                }
-            }
-        }
+        let now = if carrying {
+            before = Some(o);
+            &clear[stale..]
+        } else {
+            &clear[..]
+        };
+        clear_files(&o_uri, &f_uri, now).await?;
     }
     static CHECKED: std::sync::LazyLock<Mutex<HashSet<String>>> =
         std::sync::LazyLock::new(Default::default);
@@ -710,21 +697,22 @@ pub async fn update(store: &Store, scope: &Scope) -> Result<(usize, usize, usize
     let fresh_keys: Vec<&String> = fresh.iter().map(|(k, _)| *k).collect();
     let mut carried = HashSet::new();
     if let Some(before) = &before {
+        running.step(format!(
+            "deduplicated passage index of {scope}: carry from {} replaced files",
+            replaced.len()
+        ));
         let c = super::carry(
             before,
             &o_uri,
             &f_uri,
-            &replaced,
+            replaced,
             &fresh_keys,
             super::carry_targets(&fresh, &keep, retired),
             Arc::default(),
         )
         .await?;
-        if c.written > 0 {
-            progress
-                .record(&[(search::CARRIED.to_string(), c.written)], &parts)
-                .await?;
-        }
+        record_carry(&mut progress, &parts, &clear, c.written).await?;
+        clear_files(&o_uri, &f_uri, replaced).await?;
         eprintln!(
             "memstore: deduplicated passage index of {}: carried {} occurrences of {} episodes from {} replaced files \
              to {} new ones",
