@@ -215,13 +215,20 @@ struct Unit {
     closed: std::sync::atomic::AtomicBool,
     /// When its work ended, once it has.
     ended: AtomicU64,
-    /// Units inside it whose spans aren't settled yet: its own waits for them ([`Unit::settle`]), as a request that
-    /// answers while the work it started (an advice routing still under way) goes on.
-    open: AtomicUsize,
-    /// When the last of the units inside it ended.
-    inner_end: AtomicU64,
-    /// Its span is settled: sent, or (no call made in it or in the units inside it) never to be.
-    settled: std::sync::atomic::AtomicBool,
+    /// The units inside it, as its span waits for them ([`Unit::settle`]).
+    inner: Mutex<Inner>,
+}
+
+/// What a unit's span waits for: the units inside it whose spans aren't settled yet, as a request that answers while
+/// the work it started (an advice routing still under way) goes on.
+#[derive(Default)]
+struct Inner {
+    open: usize,
+    /// When the last of them ended.
+    end: u64,
+    /// Its span is settled: sent, or (no call made in it or in the units inside it) never to be. No unit joins it
+    /// then.
+    settled: bool,
 }
 
 impl Unit {
@@ -232,9 +239,14 @@ impl Unit {
         named: bool,
     ) -> Arc<Unit> {
         let now = now_nanos();
-        if let Some(p) = &parent {
-            p.open.fetch_add(1, Ordering::SeqCst);
-        }
+        // Inside `parent` while its span waits: one already settled would never name it, nor be sent if it wasn't.
+        let parent = parent.filter(|p| {
+            let mut i = p.inner.lock().unwrap();
+            if !i.settled {
+                i.open += 1;
+            }
+            !i.settled
+        });
         Arc::new(Unit {
             task,
             kind: Mutex::new(None),
@@ -253,9 +265,7 @@ impl Unit {
             named,
             closed: Default::default(),
             ended: AtomicU64::new(0),
-            open: AtomicUsize::new(0),
-            inner_end: AtomicU64::new(0),
-            settled: Default::default(),
+            inner: Default::default(),
         })
     }
 
@@ -289,20 +299,26 @@ impl Unit {
     /// work ended (a request that answered while the routing it started goes on): the calls are counted only then,
     /// and its span is what their spans name as their parent.
     fn settle(&self) {
-        if self.open.load(Ordering::SeqCst) > 0 || !self.closed.load(Ordering::SeqCst) {
-            return;
-        }
-        if self.settled.swap(true, Ordering::SeqCst) {
-            return;
-        }
-        let end = self
-            .ended
-            .load(Ordering::SeqCst)
-            .max(self.inner_end.load(Ordering::SeqCst));
+        self.settle_now(false);
+    }
+
+    /// [`Unit::settle`], or with `now` whatever units inside it are still under way (the process is exiting).
+    fn settle_now(&self, now: bool) {
+        let end = {
+            let mut i = self.inner.lock().unwrap();
+            if i.settled || (i.open > 0 && !now) || !self.closed.load(Ordering::SeqCst) {
+                return;
+            }
+            i.settled = true;
+            self.ended.load(Ordering::SeqCst).max(i.end)
+        };
         self.send(end);
         if let Some(p) = &self.parent {
-            p.inner_end.fetch_max(end, Ordering::SeqCst);
-            p.open.fetch_sub(1, Ordering::SeqCst);
+            {
+                let mut i = p.inner.lock().unwrap();
+                i.open = i.open.saturating_sub(1);
+                i.end = i.end.max(end);
+            }
             p.settle();
         }
     }
@@ -778,6 +794,9 @@ fn end_quiet_rounds(all: bool) {
     };
     for u in ending {
         u.close(None);
+        if all {
+            u.settle_now(true);
+        }
     }
 }
 
