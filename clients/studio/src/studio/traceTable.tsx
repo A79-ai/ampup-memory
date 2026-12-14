@@ -217,13 +217,13 @@ export const COLS: Col[] = [
   { id: "type", label: "Type", tip: "An OpenTelemetry trace's type; a session's topic", w: "minmax(96px, 0.8fr)", def: true, wideOnly: true, key: (r) => r.type.toLowerCase() },
   { id: "model", label: "Model", tip: "The model its calls were made with; the busiest first where there were several", w: "minmax(110px, 1fr)", def: true, wideOnly: true, key: (r) => r.models[0]?.toLowerCase() ?? null },
   { id: "calls", label: "Turns", tip: "Its model calls: an agent's turns", w: "76px", num: true, def: true, wideOnly: true, key: (r) => r.calls },
-  { id: "tokens", label: "Tokens", tip: "Tokens into its model calls (prompts, cached reads included) and out of them (replies); sorted by the two together", w: "minmax(120px, 0.9fr)", num: true, def: true, wideOnly: true, key: (r) => r.tokens },
+  { id: "tokens", label: "Tokens", tip: "Tokens into its model calls (prompts, cached reads included) and out of them (replies); sorted by the two together", w: "minmax(160px, 1fr)", num: true, def: true, wideOnly: true, key: (r) => r.tokens },
   { id: "duration", label: "Time taken", w: "108px", num: true, def: true, wideOnly: true, key: (r) => r.ms },
   { id: "cost", label: "Cost", w: "76px", num: true, def: true, key: (r) => r.cost },
   { id: "status", label: "Status", tip: "How it went: Running; Failed (its top span failed); errors, recovered (a step failed, the run still finished); a session's outcome", w: "minmax(112px, 0.9fr)", def: false, key: (r) => TONES.indexOf(r.status.tone) },
   { id: "tools", label: "Tools", tip: "Tool runs", w: "56px", num: true, def: false, wideOnly: true, key: (r) => r.tools },
   { id: "advice", label: "Advice", tip: "The advice a session was given", w: "72px", def: "sessions", wideOnly: true },
-  { id: "started", label: "Started", w: "88px", num: true, fixed: true, def: true, key: (r) => r.at },
+  { id: "started", label: "Started", w: "108px", num: true, fixed: true, def: true, key: (r) => r.at },
 ];
 
 export type Sort = { by: ColId; desc: boolean };
