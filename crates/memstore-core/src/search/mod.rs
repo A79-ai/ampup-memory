@@ -4920,8 +4920,8 @@ pub struct Parts {
     pub time: f32,
     /// Ranked ahead of every fact outside the time the query names (`TIME_MODE` 1).
     pub time_first: bool,
-    /// With [`Rank::graph`], its part from the walk's list (see [`graph`]): `1 / (k + its rank there)`, scaled by
-    /// its origin; 0 when the walk didn't find it.
+    /// With [`Rank::graph`], what a fact only the walk brought in scored (see [`graph`]): `WALK_SCALE` of its own
+    /// match, its time tier not counted; 0 for a fact the searches found.
     pub walk: f32,
     /// With [`Rank::graph`] and a query that names an entity: 0 for that entity's facts, 1 for those of what is one
     /// link from it. None for the rest, and when the query names none.

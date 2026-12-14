@@ -5,8 +5,8 @@
 //! - The graph only brings in what the two searches didn't find. A walk goes one link each way from the center, the
 //!   entity the query names by identifier ([`super::named_entities`]) when the reader may read it, else from the
 //!   entities behind the best hits ([`from`]). One link, not three: through a repository, three links reach every
-//!   pull request in it. A fact the walk adds scores [`WALK_SCALE`] of its own match; a fact the searches found
-//!   gains nothing from being linked.
+//!   pull request in it. A fact the walk adds scores [`WALK_SCALE`] of its own match (its time tier, if any, kept whole); a fact the
+//!   searches found gains nothing from being linked.
 //! - Tiers, each wholly before the next ([`super::TIER`]): with a center, its facts in the order a search of them
 //!   alone ranks them, then the facts of what is one link from it; then the facts in the time the query names;
 //!   then the rest, each tier by score.
@@ -117,6 +117,41 @@ async fn neighbours(
     Ok(near)
 }
 
+/// The main list with what only the walk found after it, and where each fact is in it.
+///
+/// The main list's scores are its keyword and meaning matches; a deeper pool's hits come after the first pool's
+/// (see `search_why_once`), so its scores are kept from rising above those before them. The walk only brings in
+/// what the two searches didn't find: a fact it adds scores [`WALK_SCALE`] of its own match, and one the searches
+/// found gains nothing from being linked. A fact in the time the query names keeps that tier whole, so it still
+/// comes before every fact outside it: only its match is scaled.
+fn merge(main: Vec<Hit>, walk: Vec<Hit>) -> (Vec<Hit>, HashMap<FactId, usize>) {
+    let mut merged: Vec<Hit> = vec![];
+    let mut at: HashMap<FactId, usize> = HashMap::new();
+    let mut ceiling = f32::INFINITY;
+    for mut h in main {
+        h.score = h.score.min(ceiling);
+        ceiling = h.score;
+        at.insert(h.fact.fact_id.clone(), merged.len());
+        merged.push(h);
+    }
+    for mut h in walk {
+        if at.contains_key(&h.fact.fact_id) {
+            continue;
+        }
+        let tier = match h.parts.time_first {
+            true => TIER,
+            false => 0.0,
+        };
+        h.parts.walk = (h.score - tier) * WALK_SCALE;
+        h.score = h.parts.walk + tier;
+        h.parts.keyword = 0.0;
+        h.parts.meaning = 0.0;
+        at.insert(h.fact.fact_id.clone(), merged.len());
+        merged.push(h);
+    }
+    (merged, at)
+}
+
 /// [`super::search_why`] ranked by the graph too (see the module).
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn search_why_graph(
@@ -208,30 +243,7 @@ pub(super) async fn search_why_graph(
         }
     };
 
-    // Merge. The main list's scores are its keyword and meaning matches; a deeper pool's hits come after the
-    // first pool's (see `search_why_once`), so its scores are kept from rising above those before them.
-    let mut merged: Vec<Hit> = vec![];
-    let mut at: HashMap<FactId, usize> = HashMap::new();
-    let mut ceiling = f32::INFINITY;
-    for mut h in main {
-        h.score = h.score.min(ceiling);
-        ceiling = h.score;
-        at.insert(h.fact.fact_id.clone(), merged.len());
-        merged.push(h);
-    }
-    // The walk only brings in what the two searches didn't find: a fact it adds scores `WALK_SCALE` of its own
-    // match, and one the searches found gains nothing from being linked.
-    for mut h in walk {
-        if at.contains_key(&h.fact.fact_id) {
-            continue;
-        }
-        h.score *= WALK_SCALE;
-        h.parts.walk = h.score;
-        h.parts.keyword = 0.0;
-        h.parts.meaning = 0.0;
-        at.insert(h.fact.fact_id.clone(), merged.len());
-        merged.push(h);
-    }
+    let (mut merged, mut at) = merge(main, walk);
 
     // With a center, rerank by distance from it: its facts in the order a search of them ranks them, then the facts
     // of what is one link from it, then the rest.
@@ -307,4 +319,116 @@ pub(super) async fn search_why_graph(
         .filter(|m| !shown.contains(&m.hit.fact.fact_id))
         .collect();
     Ok((out, missed))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Fact;
+
+    /// The best match a fact can score.
+    const BEST: f32 = super::super::KEYWORD_WEIGHT + super::super::MEANING_WEIGHT;
+
+    /// A hit for fact `id` with `score`, as `ranked` leaves it: in the time the query names when `in_time`, its
+    /// score then already raised by the time tier.
+    fn hit(id: &str, score: f32, in_time: bool) -> Hit {
+        let mut fact = Fact::new("topic:t", "says", id);
+        fact.fact_id = id.into();
+        let mut parts = super::super::Parts {
+            fusion: "weighted",
+            keyword: score * 0.6,
+            meaning: score * 0.4,
+            time_first: in_time,
+            ..Default::default()
+        };
+        parts.time = 1.0;
+        Hit {
+            fact,
+            terms_matched: 1,
+            bm25: 1.0,
+            distance: Some(0.5),
+            score: match in_time {
+                true => score + TIER,
+                false => score,
+            },
+            written_by: None,
+            recency: 1.0,
+            from_tail: false,
+            signals: [0.0; 3],
+            in_window: in_time,
+            group: vec![],
+            origin: None,
+            parts,
+        }
+    }
+
+    fn scores(hits: &[Hit]) -> Vec<(String, f32)> {
+        hits.iter()
+            .map(|h| (h.fact.fact_id.to_string(), h.score))
+            .collect()
+    }
+
+    /// A fact the searches found gains nothing from the walk finding it too, however high the walk ranks it.
+    #[test]
+    fn a_fact_the_searches_found_gains_nothing_from_being_linked() {
+        let main = vec![hit("a", 5.0, false), hit("b", 3.0, false)];
+        let walk = vec![hit("b", 6.0, false)];
+        let (merged, at) = merge(main, walk);
+        assert_eq!(
+            scores(&merged),
+            [("a".to_string(), 5.0), ("b".to_string(), 3.0)]
+        );
+        assert_eq!(merged[1].parts.walk, 0.0);
+        assert!(merged[1].parts.keyword > 0.0, "its own parts are kept");
+        assert_eq!(at.len(), 2);
+    }
+
+    /// A fact only the walk found is brought in at half its own match, and says the walk brought it.
+    #[test]
+    fn a_fact_only_the_walk_found_counts_half_its_match() {
+        let main = vec![hit("a", 5.0, false), hit("b", 3.0, false)];
+        let walk = vec![hit("c", 4.0, false)];
+        let (merged, at) = merge(main, walk);
+        let c = &merged[at[&FactId::from("c")]];
+        assert_eq!(c.score, 4.0 * WALK_SCALE);
+        assert_eq!(c.parts.walk, c.score);
+        assert_eq!((c.parts.keyword, c.parts.meaning), (0.0, 0.0));
+        // The better match of two is still ahead of it: as well matched, a found fact beats a linked one.
+        assert!(merged[0].score > c.score && merged[1].score > c.score);
+    }
+
+    /// The best walk-only fact never reaches the score of an equal match the searches found, whatever the match.
+    #[test]
+    fn a_linked_fact_never_outranks_an_equal_match_the_searches_found() {
+        let (merged, at) = merge(vec![hit("a", BEST, false)], vec![hit("c", BEST, false)]);
+        assert!(merged[at[&FactId::from("c")]].score < merged[0].score);
+    }
+
+    /// A walk-only fact in the time the query names keeps the time tier whole: only its match is halved. So it
+    /// comes after the in-time facts the searches found that match as well, and before every fact outside the
+    /// time, even the best match there.
+    #[test]
+    fn a_walk_only_fact_in_the_named_time_keeps_its_time_tier() {
+        let best_outside = hit("out", BEST, false);
+        let main = vec![hit("in", 4.0, true), best_outside];
+        let walk = vec![hit("linked-in", 4.0, true), hit("linked-out", 4.0, false)];
+        let (merged, at) = merge(main, walk);
+        let of = |id: &str| merged[at[&FactId::from(id)]].clone();
+        assert_eq!(of("linked-in").score, TIER + 4.0 * WALK_SCALE);
+        assert_eq!(of("linked-in").parts.walk, 4.0 * WALK_SCALE);
+        assert!(of("in").score > of("linked-in").score);
+        assert!(of("linked-in").score > of("out").score);
+        assert!(of("linked-in").score >= TIER, "it left the time tier");
+        assert_eq!(of("linked-out").score, 4.0 * WALK_SCALE);
+    }
+
+    /// A deeper pool's hits never rise above those before them, as before the walk was merged in.
+    #[test]
+    fn a_deeper_pools_hits_stay_below_those_before_them() {
+        let (merged, _) = merge(vec![hit("a", 2.0, false), hit("b", 3.0, false)], vec![]);
+        assert_eq!(
+            scores(&merged),
+            [("a".to_string(), 2.0), ("b".to_string(), 2.0)]
+        );
+    }
 }
