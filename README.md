@@ -19,7 +19,7 @@ curl -fsSL https://raw.githubusercontent.com/A79-ai/ampup-memory/main/install.sh
 Then see what your last 30 days of Claude Code sessions read twice:
 [three commands](#2-index-your-claude-code-sessions-and-open-the-ui).
 
-<p align="center"><img src="docs/assets/readme/memory-replay.png" alt="Memory Replay: 18 sessions replayed, 127k tokens of tool output read, 78k of them read again after an earlier session had them, led by src/billing/invoices.py in 9 sessions" width="760"><br><sub>Memory Replay on sample sessions: what the agent read again after an earlier session already had it</sub></p>
+<p align="center"><img src="docs/assets/readme/advice.png" alt="The Studio's Advice page: a team note, Fix rounding in invoice or proration amounts, learned from 4 people and 16 runs, with when to use it, two steps, a pitfall, and its activity" width="820"><br><sub>Advice learned from 16 runs by 4 people: when to use it, the steps, and the pitfall to avoid (sample data)</sub></p>
 
 **[Docs](https://docs.ampup.ai/ampup-memory/overview)** · **[Website](https://www.ampup.ai/ampup-memory)** ·
 [Quickstart](https://docs.ampup.ai/ampup-memory/quickstart) · [Benchmarks](benchmarks/README.md)
@@ -70,11 +70,7 @@ flowchart LR
 ## See it
 
 The Studio, AmpUp Memory's web UI, on sample data. It runs at <http://127.0.0.1:8080/studio/> with any local server.
-
-**Advice learned from successful runs.** A team note learned from 16 runs by 4 people: when to use it, the steps,
-the pitfall to avoid, and how often it was served and helped.
-
-<p align="center"><img src="docs/assets/readme/advice.png" alt="The Studio's Advice page: a team note, Fix rounding in invoice or proration amounts, learned from 4 people and 16 runs, with when to use it, two steps, a pitfall, and its activity" width="820"></p>
+Its Advice page is shown at the top of this page.
 
 **Every session as a trace.** Each session with how it went, the advice it was handed and whether that helped, and
 every tool call it made.
@@ -133,8 +129,6 @@ install or sign in to.
 
 `index --open` opens **Memory Replay**: the lookups your sessions repeated, the tokens that wasted, and advice drawn
 from your corrections.
-
-<p align="center"><img src="docs/assets/readme/memory-replay.png" alt="Memory Replay: 18 sessions replayed, 127k tokens of tool output read, 78k of them read again after an earlier session had them, led by src/billing/invoices.py in 9 sessions" width="760"><br><sub>Memory Replay, from sample sessions</sub></p>
 
 In the Studio:
 
