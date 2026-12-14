@@ -28,6 +28,7 @@ use reads::Reads;
 mod advice_calls;
 mod advice_merge_ops;
 mod agent_run;
+mod atlas;
 mod cards;
 pub mod cell;
 pub mod compaction;
@@ -13062,6 +13063,7 @@ const LOCAL_ADMIN_OPS: &[&str] = &[
     "ratify_advice",
     "write_advice",
     "edit_own_advice",
+    "atlas_edit",
     "learn_advice",
     "merge_advice",
     "unmerge_advice",
@@ -14864,6 +14866,57 @@ async fn directory_change(
             if hold { "held" } else { "released" }
         );
         return Ok(json!({"org": org, "scope": scope.to_string(), "held": held}));
+    }
+    if req["op"] == "atlas_edit" {
+        // Atlas: a note's text rewritten as its editor asks (`atlas`), on this server's model account. It reads and
+        // writes no memory: the text comes back to the editor, who saves it as any edit, so it is open to any person
+        // of the org (a key has nothing to edit), stopped and metered as an ask is, and held to a most a day.
+        let org = req["org"].as_str().unwrap_or_default();
+        crate::check_name("org", org).map_err(|e| Invalid(e.to_string()))?;
+        if via.key.is_some() {
+            return Err(Refused(format!(
+                "{} is a key: only a person edits with Atlas",
+                who.user()
+            ))
+            .into());
+        }
+        if via.local_admin.is_none() {
+            let team = req["team"].as_str().filter(|t| !t.is_empty());
+            let store = state.store.read().unwrap().clone();
+            Directory::load(&store)
+                .await?
+                .resolve(who.user(), via, Some(org), team)
+                .map_err(|e| Refused(format!("{e:#}")))?;
+        }
+        let ask = atlas::Ask::parse(&req).map_err(Invalid)?;
+        if let Some(why) = stopped_why(state, "ask") {
+            return Err(Invalid(why).into());
+        }
+        if let Some(l) = crate::limits::model_gate(Some(org)) {
+            return Err(l.into());
+        }
+        atlas::take(who.user()).map_err(Invalid)?;
+        crate::usage::METER.op(crate::usage::Op::Ask { byok: state.byok }, who.user());
+        return match Box::pin(atlas::run(ask)).await {
+            Ok(v) => {
+                eprintln!("atlas_edit: {} in {org}", who.user());
+                Ok(v)
+            }
+            Err(e) => Err(Invalid(match e.downcast_ref::<ToolError>() {
+                Some(m) => m.0.clone(),
+                None => {
+                    let why = format!("{e:#}");
+                    eprintln!("atlas_edit failed: {why}");
+                    if why.contains("401 Unauthorized") || why.contains("403 Forbidden") {
+                        "Atlas's model refused this server's key: check the server's model key"
+                            .into()
+                    } else {
+                        "Atlas couldn't reach its model: try again".into()
+                    }
+                }
+            })
+            .into()),
+        };
     }
     if req["op"] == "edit_own_advice" {
         // A person's own advice note changed as they write it, or taken out (no `note`): `crate::advice::write_note` in
