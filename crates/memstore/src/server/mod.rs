@@ -3110,21 +3110,40 @@ async fn too_many_connections(mut conn: tokio::net::TcpStream) {
     let _ = conn.shutdown().await;
 }
 
-/// A turn to store one export to `/v1/traces`, while fewer than `AMPUP_MEMORY_TRACE_INGESTS` (4) are being stored;
-/// none past it. An export's commits share the store with the requests of the people this server answers, so
-/// traces arriving in a burst wait their turn at their sender (a 503 and `retry-after`, which OTLP senders send
-/// again) rather than taking the store from them.
-fn trace_ingest_turn() -> Option<tokio::sync::OwnedSemaphorePermit> {
+/// A turn to store one export to `/v1/traces` in `scope`: while fewer than `AMPUP_MEMORY_TRACE_INGESTS` (4) are
+/// being stored, and fewer than half of them (at least one) in `scope`'s org; none past either. An export's commits
+/// share the store with the requests of the people this server answers, so traces arriving in a burst wait their
+/// turn at their sender (a 503 and `retry-after`, which OTLP senders send again) rather than taking the store from
+/// them, and one org's burst never takes every turn from the others'.
+fn trace_ingest_turn(
+    scope: &Scope,
+) -> Option<(
+    tokio::sync::OwnedSemaphorePermit,
+    tokio::sync::OwnedSemaphorePermit,
+)> {
+    static TOTAL: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| {
+        std::env::var("AMPUP_MEMORY_TRACE_INGESTS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .filter(|n| *n > 0)
+            .unwrap_or(4)
+    });
     static TURNS: std::sync::LazyLock<Arc<tokio::sync::Semaphore>> =
-        std::sync::LazyLock::new(|| {
-            let n = std::env::var("AMPUP_MEMORY_TRACE_INGESTS")
-                .ok()
-                .and_then(|v| v.trim().parse::<usize>().ok())
-                .filter(|n| *n > 0)
-                .unwrap_or(4);
-            Arc::new(tokio::sync::Semaphore::new(n))
-        });
-    TURNS.clone().try_acquire_owned().ok()
+        std::sync::LazyLock::new(|| Arc::new(tokio::sync::Semaphore::new(*TOTAL)));
+    static ORGS: std::sync::LazyLock<
+        std::sync::Mutex<HashMap<String, Arc<tokio::sync::Semaphore>>>,
+    > = std::sync::LazyLock::new(Default::default);
+    let org = scope.org_name().unwrap_or_default().to_string();
+    let mine = {
+        let mut orgs = ORGS.lock().unwrap();
+        // An org's that no export holds a turn of is forgotten: what an org has is never more than it uses.
+        orgs.retain(|_, s| s.available_permits() < (*TOTAL / 2).max(1));
+        orgs.entry(org)
+            .or_insert_with(|| Arc::new(tokio::sync::Semaphore::new((*TOTAL / 2).max(1))))
+            .clone()
+    };
+    let own = mine.try_acquire_owned().ok()?;
+    Some((own, TURNS.clone().try_acquire_owned().ok()?))
 }
 
 /// The answer past a cap on requests at once (`ratelimit::Caps`): 503 for this server's, 429 for a caller's.
@@ -8245,7 +8264,7 @@ async fn handle(
             match operator_ingest_scope(&state, sel_org.as_deref(), sel_team.as_deref()).await {
                 Ok(scope) => match &otel_meta {
                     Some(meta) => {
-                        let Some(_turn) = trace_ingest_turn() else {
+                        let Some(_turn) = trace_ingest_turn(&scope) else {
                             return Ok(busy(StatusCode::SERVICE_UNAVAILABLE));
                         };
                         let done =
@@ -9373,7 +9392,7 @@ async fn handle(
             return Ok(reply(limit_status(&l), l.body()));
         }
         if let Some(meta) = &otel_meta {
-            let Some(_turn) = trace_ingest_turn() else {
+            let Some(_turn) = trace_ingest_turn(&scope) else {
                 return Ok(busy(StatusCode::SERVICE_UNAVAILABLE));
             };
             let done = ingest_traces(
