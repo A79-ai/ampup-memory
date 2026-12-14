@@ -575,6 +575,45 @@ pub(super) struct Carried {
     seen: HashSet<[u8; 16]>,
 }
 
+/// Clear rows before their marks. During a carry, clear only unrecorded output first: the
+/// replaced files and their marks are the retry source until the carry is recorded.
+async fn clear_files(rows: &str, marks: &str, files: &[String]) -> Result<()> {
+    if files.is_empty() {
+        return Ok(());
+    }
+    for u in [rows, marks] {
+        if let Some(d) = open(u).await? {
+            for keys in files.chunks(500) {
+                search::retrying(&format!("clear {u}"), || {
+                    let d = d.clone();
+                    let filter = search::in_list(keys);
+                    async move { Ok(search::at_newest(d).await?.delete(&filter).await?) }
+                })
+                .await?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Remember both sides of the carry until the update commits. A later chunk's rollback can
+/// restore the old rows after their marks are gone, and another rewrite can replace the new
+/// files before they are marked. Either way the next update must know which rows to clear.
+/// Zero advances no file's offset: only individual episodes have been carried.
+async fn record_carry(
+    progress: &mut search::Progress,
+    parts: &[(&str, String)],
+    files: &[String],
+    written: usize,
+) -> Result<()> {
+    if written > 0 {
+        let mut through: Vec<_> = files.iter().map(|k| (k.clone(), 0)).collect();
+        through.push((search::CARRIED.to_string(), written));
+        progress.record(&through, parts).await?;
+    }
+    Ok(())
+}
+
 /// Carry the index rows of the files a table rewrite replaced (`stale`: marked, and no longer the table's) to the
 /// files now holding their table rows, instead of writing those rows again from their bodies. A compaction copies
 /// every row as it is into a few new files, so every file is new to the index, which used to read, chunk and write
@@ -584,7 +623,7 @@ pub(super) struct Carried {
 /// and commit, so the same body and passages) that an update would write passages from now. A row the rewrite left
 /// out (an erasure's), a retired version, or a row of an episode the new files no longer hold in that version is in
 /// no target, so its index rows stay cleared, as before; and chunks `dropped` names (a prune's copies) stay out.
-/// The rows are read from `before` (the index as it was before the update cleared the stale files' rows) and
+/// The rows are read from `before` (the index as it was when the update started) and
 /// appended to the index at `live` in one commit, under the new file's key, still unmarked: reads trust them once
 /// the update marks the new files, as rows it wrote. Nothing is carried when the index at `live` is gone (dropped
 /// meanwhile): it is never made again here. And when the index is dropped while rows are carried (an erasure: its
@@ -930,17 +969,10 @@ async fn update_first(store: &Store, scope: &Scope) -> Result<(usize, usize, usi
             scope.namespace()
         );
     }
-    // Files the index marks that a table rewrite replaced: their rows are carried to the files that hold them now
-    // ([`carry`]) rather than written again, when no earlier update is to be resumed.
-    let replaced: Vec<String> = held
-        .iter()
-        .filter(|k| !current.contains(k))
-        .cloned()
-        .collect();
-    let carrying = progress.files().is_empty() && !replaced.is_empty() && !fresh.is_empty();
+    let staged = progress.files();
     let mut clear: Vec<String> = held
         .iter()
-        .chain(&progress.files())
+        .chain(&staged)
         .filter(|k| !current.contains(k))
         .cloned()
         .collect::<HashSet<_>>()
@@ -961,24 +993,25 @@ async fn update_first(store: &Store, scope: &Scope) -> Result<(usize, usize, usi
     if !fresh.is_empty() {
         before.extend(open(&p_uri).await?);
     }
-    let first = before.first().cloned();
+    let replaced = &clear[..stale];
+    let source = before
+        .first()
+        .filter(|_| staged.is_empty() && !replaced.is_empty());
     // Carrying, most rows need no vector: found only once a chunk has rows to write.
-    let mut reuse = match carrying {
-        true => None,
-        false => Some(search::Reuse::of(before.clone(), &clear).await?),
+    let mut reuse = match source {
+        Some(_) => None,
+        None => Some(search::Reuse::of(before.clone(), &clear).await?),
     };
-    for u in [&p_uri, &f_uri] {
-        if let Some(d) = open(u).await? {
-            for keys in clear.chunks(500) {
-                search::retrying(&format!("clear {u}"), || {
-                    let d = d.clone();
-                    let filter = search::in_list(keys);
-                    async move { Ok(search::at_newest(d).await?.delete(&filter).await?) }
-                })
-                .await?;
-            }
-        }
-    }
+    clear_files(
+        &p_uri,
+        &f_uri,
+        if source.is_some() {
+            &clear[stale..]
+        } else {
+            &clear
+        },
+    )
+    .await?;
     // Rows written twice (two updates that once ran at once both wrote a file) are looked for once a process
     // and each night (`tidy_night`): the table counts no passages to tell a surplus by, as the facts index's
     // update does.
@@ -1022,7 +1055,7 @@ async fn update_first(store: &Store, scope: &Scope) -> Result<(usize, usize, usi
     let copies = Arc::new(pruned_copies(store, scope, &vis).await?);
     let fresh_keys: Vec<&String> = fresh.iter().map(|(k, _)| *k).collect();
     let mut carried = HashSet::new();
-    if carrying && let Some(first) = &first {
+    if let Some(first) = source {
         running.step(format!(
             "passage index of {scope}: carry from {} replaced files",
             replaced.len()
@@ -1031,17 +1064,14 @@ async fn update_first(store: &Store, scope: &Scope) -> Result<(usize, usize, usi
             first,
             &p_uri,
             &f_uri,
-            &replaced,
+            replaced,
             &fresh_keys,
             carry_targets(&fresh, &keep, retired),
             copies.clone(),
         )
         .await?;
-        if c.written > 0 {
-            progress
-                .record(&[(search::CARRIED.to_string(), c.written)], &parts)
-                .await?;
-        }
+        record_carry(&mut progress, &parts, &clear, c.written).await?;
+        clear_files(&p_uri, &f_uri, replaced).await?;
         eprintln!(
             "memstore: passage index of {}: carried {} passages of {} episodes from {} replaced files to {} new ones",
             scope.namespace(),
