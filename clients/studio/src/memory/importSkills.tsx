@@ -5,7 +5,8 @@ import type { Selection } from "./types";
 import { transport } from "../transport";
 import { Icon } from "./ui";
 
-// Import skills (Skills' "Import skills", anyone who reads the memory): SKILL.md files uploaded here, or sent from a project with
+// Import skills (Skills' "Import skills", anyone who reads the memory): SKILL.md files uploaded here, read from a public repository
+// (memstore's `from_repo`, github.com for now, then `import` as an upload is), or sent from a project with
 // `ampup-memory-client skills push`, become skills read by the importer alone, or everyone in the memory where they
 // say so (memstore's `/skills/review` `import`, its `share`). Each is named by
 // its frontmatter's `name`, else its folder (`<name>/SKILL.md`); the same words as the version there change nothing.
@@ -445,7 +446,197 @@ function Cli({ sel }: { sel: Selection }) {
   );
 }
 
-/** The dialog: Upload or CLI. */
+/** What memstore's `from_repo` read from a public repository: its SKILL.md files with their text, and those left out. */
+type Found = {
+  repo: string;
+  ref: string;
+  folder: string;
+  files: { path: string; body: string; size: number }[];
+  skipped: { path: string; why: string }[];
+  truncated: boolean;
+};
+
+/** From public repo: a public repository's SKILL.md files (all of it, or a folder's), found by memstore, looked over, then
+ * imported as the importer's own skills, as an upload is. */
+function FromRepo({ sel, onImported }: { sel: Selection; onImported: () => void }) {
+  const [repo, setRepo] = useState("");
+  const [found, setFound] = useState<Found | null>(null);
+  const [chosen, setChosen] = useState<Set<string>>(new Set());
+  const [busy, setBusy] = useState<"find" | "import" | null>(null);
+  const [done, setDone] = useState<Imported | null>(null);
+  const [dups, setDups] = useState<Picked[]>([]);
+  const [error, setError] = useState<string | null>(null);
+  const [share, setShare] = useState<Share>("me");
+
+  const find = () => {
+    if (!repo.trim() || busy) return;
+    setBusy("find");
+    setError(null);
+    setDone(null);
+    setDups([]);
+    setFound(null);
+    call<Found>(sel, "skills", { op: "from_repo", repo: repo.trim() })
+      .then((f) => {
+        setFound(f);
+        setChosen(new Set(f.files.map((x) => x.path)));
+      })
+      .catch((e: Error) => setError(e.message))
+      .finally(() => setBusy(null));
+  };
+  // A SKILL.md at the repository's root is sent as `<repo>/SKILL.md`: one with no frontmatter `name` is named for the
+  // repository, as one in a folder is for its folder.
+  const picked = (): Picked[] =>
+    (found?.files ?? [])
+      .filter((f) => chosen.has(f.path))
+      .map(({ path, body, size }) => ({
+        path: path.includes("/") ? path : `${found!.repo.split("/")[1]}/${path}`,
+        body,
+        size,
+      }));
+  const run = (list: Picked[], copies: boolean) => {
+    setBusy("import");
+    setError(null);
+    importAll(sel, list, share, copies)
+      .then((r) => {
+        if (copies) {
+          setDone((was) =>
+            was
+              ? {
+                  imported: [...was.imported, ...r.imported],
+                  updated: [...was.updated, ...r.updated],
+                  unchanged: [...was.unchanged, ...r.unchanged],
+                  refused: [...was.refused.filter((x) => !x.duplicate_of?.length), ...r.refused],
+                  duplicates: [...(was.duplicates ?? []), ...(r.duplicates ?? [])],
+                }
+              : r,
+          );
+          setDups([]);
+        } else {
+          const already = new Set(r.refused.filter((x) => x.duplicate_of?.length).map((x) => x.path));
+          setDups(list.filter((p) => already.has(p.path)));
+          setDone(r);
+          setFound(null);
+        }
+        if (r.imported.length || r.updated.length) onImported();
+      })
+      .catch((e: Error) => setError(e.message))
+      .finally(() => setBusy(null));
+  };
+  const toggle = (path: string) =>
+    setChosen((was) => {
+      const next = new Set(was);
+      if (next.has(path)) next.delete(path);
+      else next.add(path);
+      return next;
+    });
+  const n = chosen.size;
+  return (
+    <div className="is-pane">
+      <p className="muted">
+        Import the SKILL.md files of a public repository, or of one folder in it (on github.com for now). They become
+        your imported skills, as an upload does: a copy as they are now, which changes only when you import them
+        again.
+      </p>
+      <form
+        className="is-gh-find"
+        onSubmit={(e) => {
+          e.preventDefault();
+          find();
+        }}
+      >
+        <input
+          className="field mono"
+          value={repo}
+          onChange={(e) => setRepo(e.target.value)}
+          placeholder="owner/repo, or https://github.com/owner/repo/tree/main/skills"
+          spellCheck={false}
+          aria-label="Public repository or folder"
+          disabled={busy !== null}
+        />
+        <button type="submit" className="btn" disabled={!repo.trim() || busy !== null}>
+          {busy === "find" ? "Finding…" : "Find skills"}
+        </button>
+      </form>
+      {found && (
+        <>
+          <p className="muted rs-small">
+            {found.files.length} {found.files.length === 1 ? "skill" : "skills"} in <code>{found.repo}</code> on{" "}
+            <code>{found.ref}</code>
+            {found.folder && (
+              <>
+                {" "}
+                under <code>{found.folder}</code>
+              </>
+            )}
+            {found.truncated && " (the repository has more than are listed here: name a folder to see the rest)"}
+          </p>
+          <label className="is-share">
+            <span>Who reads them</span>
+            <select value={share} onChange={(e) => setShare(e.target.value as Share)} disabled={busy !== null}>
+              <option value="me">Only me: my agents load them, nobody else's</option>
+              <option value="org">Everyone in this memory: every person's agents load them</option>
+            </select>
+          </label>
+          {found.files.length > 1 && (
+            <p className="rs-small">
+              <button
+                type="button"
+                className="link"
+                onClick={() =>
+                  setChosen(n === found.files.length ? new Set() : new Set(found.files.map((f) => f.path)))
+                }
+              >
+                {n === found.files.length ? "Select none" : "Select all"}
+              </button>
+            </p>
+          )}
+          <ul className="is-files is-gh-list">
+            {found.files.map((f) => (
+              <li key={f.path}>
+                <input
+                  type="checkbox"
+                  checked={chosen.has(f.path)}
+                  onChange={() => toggle(f.path)}
+                  aria-label={`Import ${f.path}`}
+                />
+                <code title={f.path}>{f.path}</code>
+                <span className="muted rs-small">{(f.size / 1024).toFixed(1)} KB</span>
+              </li>
+            ))}
+          </ul>
+          {found.skipped.length > 0 && (
+            <ul className="is-notes muted">
+              {found.skipped.map((x) => (
+                <li key={x.path}>
+                  {x.path}: {x.why}
+                </li>
+              ))}
+            </ul>
+          )}
+        </>
+      )}
+      {error && <p className="rs-error">{error}</p>}
+      {done && <Result r={done} />}
+      {done && dups.length > 0 && (
+        <Already r={done} busy={busy !== null} onCopies={() => run(dups, true)} />
+      )}
+      {found && (
+        <div className="is-actions">
+          <button
+            type="button"
+            className="btn btn-primary"
+            disabled={!n || busy !== null}
+            onClick={() => run(picked(), false)}
+          >
+            {busy === "import" ? "Importing…" : `Import ${n} ${n === 1 ? "skill" : "skills"}`}
+          </button>
+        </div>
+      )}
+    </div>
+  );
+}
+
+/** The dialog: Upload, From public repo or CLI. */
 export function ImportSkills({
   sel,
   onClose,
@@ -456,11 +647,11 @@ export function ImportSkills({
   /** Something new was imported: the list reads again. */
   onImported: () => void;
 }) {
-  const [tab, setTab] = useState<"upload" | "cli">("upload");
+  const [tab, setTab] = useState<"upload" | "repo" | "cli">("upload");
   return (
     <Modal title="Import skills" onClose={onClose}>
       <div className="is-tabs" role="tablist">
-        {(["upload", "cli"] as const).map((t) => (
+        {(["upload", "repo", "cli"] as const).map((t) => (
           <button
             key={t}
             type="button"
@@ -469,11 +660,17 @@ export function ImportSkills({
             className={tab === t ? "is-on" : ""}
             onClick={() => setTab(t)}
           >
-            {t === "upload" ? "Upload" : "CLI"}
+            {t === "upload" ? "Upload" : t === "repo" ? "From public repo" : "CLI"}
           </button>
         ))}
       </div>
-      {tab === "upload" ? <Upload sel={sel} onImported={onImported} /> : <Cli sel={sel} />}
+      {tab === "upload" ? (
+        <Upload sel={sel} onImported={onImported} />
+      ) : tab === "repo" ? (
+        <FromRepo sel={sel} onImported={onImported} />
+      ) : (
+        <Cli sel={sel} />
+      )}
     </Modal>
   );
 }

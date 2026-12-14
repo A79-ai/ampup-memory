@@ -1324,6 +1324,16 @@
     border-bottom: 1px solid var(--line);
     font-size: var(--t-sm);
   }
+  .rs-viewer-head code {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .rs-viewer-head .rs-small {
+    flex: none;
+    white-space: nowrap;
+  }
   .rs-file {
     padding: var(--s3) var(--s4);
     max-height: 620px;
@@ -1476,11 +1486,30 @@
       flex-wrap: wrap;
     }
   }
+  /* A skill's page beside the list is narrow on a wide window. By the page's own width, its review and history stay
+     beside the content in a narrower column, and a file's list (it has one file, which its viewer names) gives the
+     file its width, so a file is never squeezed to a few letters a line. */
+  .rs-page {
+    container-type: inline-size;
+  }
+  @container (max-width: 760px) {
+    .rs-grid {
+      grid-template-columns: minmax(0, 1fr) 240px;
+      gap: var(--s3);
+    }
+    .rs-files {
+      grid-template-columns: minmax(0, 1fr);
+    }
+    .rs-tree {
+      display: none;
+    }
+  }
 
   /* Import skills */
   .is-tabs {
     display: grid;
-    grid-template-columns: 1fr 1fr;
+    grid-auto-flow: column;
+    grid-auto-columns: 1fr;
     gap: 4px;
     padding: 4px;
     border-radius: 10px;
@@ -1664,6 +1693,23 @@
     display: flex;
     flex-direction: column;
     gap: 4px;
+  }
+  .is-gh-find {
+    display: flex;
+    gap: var(--s2);
+  }
+  .is-gh-find input {
+    flex: 1;
+    min-width: 0;
+  }
+  .is-gh-list {
+    max-height: 320px;
+    overflow: auto;
+  }
+  .is-gh-list input[type="checkbox"] {
+    flex: none;
+    width: auto;
+    margin: 0;
   }
 }
 
@@ -2214,6 +2260,12 @@
 }
 .rs-detail .rs-page {
   max-width: none;
+}
+/* With a skill open beside it, the list is narrower than Advice's, so the skill's page has room for its file. */
+@media (min-width: 861px) {
+  .lv-split.rs-split.picked {
+    grid-template-columns: minmax(220px, 260px) minmax(0, 1fr);
+  }
 }
 .rs-detail-bar {
   display: flex;
