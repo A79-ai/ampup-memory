@@ -3054,6 +3054,43 @@ async fn too_many_connections(mut conn: tokio::net::TcpStream) {
     let _ = conn.shutdown().await;
 }
 
+/// A turn to store one export to `/v1/traces` in `scope` (the turns it holds, none when there is no cap), where
+/// `AMPUP_MEMORY_TRACE_INGESTS` caps them: while fewer than it are being stored, and fewer than half of it (at least
+/// one) in `scope`'s org; none past either. Unset, there is no cap. An export's commits share the store with the
+/// requests of the people this server answers: with a cap, traces arriving in a burst wait their turn at their
+/// sender (a 503 and `retry-after`, which OTLP senders send again), and one org's burst never takes every turn
+/// from the others'.
+fn trace_ingest_turn(scope: &Scope) -> Option<Vec<tokio::sync::OwnedSemaphorePermit>> {
+    static TOTAL: std::sync::LazyLock<Option<usize>> = std::sync::LazyLock::new(|| {
+        std::env::var("AMPUP_MEMORY_TRACE_INGESTS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .filter(|n| *n > 0)
+    });
+    static TURNS: std::sync::LazyLock<Arc<tokio::sync::Semaphore>> =
+        std::sync::LazyLock::new(|| Arc::new(tokio::sync::Semaphore::new(TOTAL.unwrap_or(1))));
+    static ORGS: std::sync::LazyLock<
+        std::sync::Mutex<HashMap<String, Arc<tokio::sync::Semaphore>>>,
+    > = std::sync::LazyLock::new(Default::default);
+    let Some(total) = *TOTAL else {
+        return Some(vec![]);
+    };
+    let org = scope.org_name().unwrap_or_default().to_string();
+    let per_org = (total / 2).max(1);
+    // Taken under the lock: an org's count is never forgotten between finding it and taking from it.
+    let own = {
+        let mut orgs = ORGS.lock().unwrap();
+        // An org's that no export holds a turn of is forgotten: what an org has is never more than it uses.
+        orgs.retain(|_, s| s.available_permits() < per_org);
+        orgs.entry(org)
+            .or_insert_with(|| Arc::new(tokio::sync::Semaphore::new(per_org)))
+            .clone()
+            .try_acquire_owned()
+            .ok()?
+    };
+    Some(vec![own, TURNS.clone().try_acquire_owned().ok()?])
+}
+
 /// The answer past a cap on requests at once (`ratelimit::Caps`): 503 for this server's, 429 for a caller's.
 fn busy(status: StatusCode) -> Response<Full<Bytes>> {
     let body = match status {
@@ -6919,6 +6956,7 @@ async fn ingest_traces(
     };
     let bad = |e: anyhow::Error| BadRequest(format!("{e:#}"));
     let decoded = crate::otel::decode(raw, meta, pii).map_err(bad)?;
+    memstore_core::phases::mark("traces: decoded");
     // Who sent the spans, to whom: a key's org and name (or the caller), and the readers it names. A trace whose
     // conversation the same sender sent before to the same readers has its late spans (a root that ended last) read
     // through that conversation's episode; to other readers, they are listed as any span of no conversation is.
@@ -6935,6 +6973,7 @@ async fn ingest_traces(
             .otel_trace_conversations(scope, &writer, &decoded.unplaced())
             .await?
     };
+    memstore_core::phases::mark("traces: conversations looked up");
     let mut built = crate::otel::build(decoded, meta, namespace, &writer, &known).map_err(bad)?;
     // What was stored, each citing its episode: what the scope's scoring rules are checked on.
     let (mut stored_spans, mut stored_calls) = (vec![], vec![]);
@@ -8170,6 +8209,9 @@ async fn handle(
             match operator_ingest_scope(&state, sel_org.as_deref(), sel_team.as_deref()).await {
                 Ok(scope) => match &otel_meta {
                     Some(meta) => {
+                        let Some(_turn) = trace_ingest_turn(&scope) else {
+                            return Ok(busy(StatusCode::SERVICE_UNAVAILABLE));
+                        };
                         let done =
                             ingest_traces(&state, &scope, &actor, &body, meta, None, false, false)
                                 .await;
@@ -9295,6 +9337,9 @@ async fn handle(
             return Ok(reply(limit_status(&l), l.body()));
         }
         if let Some(meta) = &otel_meta {
+            let Some(_turn) = trace_ingest_turn(&scope) else {
+                return Ok(busy(StatusCode::SERVICE_UNAVAILABLE));
+            };
             let done = ingest_traces(
                 &state,
                 &scope,
