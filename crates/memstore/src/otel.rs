@@ -1811,9 +1811,9 @@ fn row_says(row: &Value, q: &str) -> bool {
             .is_some_and(|a| a.values().any(said))
 }
 
-/// Each model call's tokens and reported cost by `trace:span`, as stored for it at ingest ([`Span::call`]); a tool
-/// run's row says only that it is one (`None`).
-type Usage = HashMap<String, Option<(i64, i64, f64)>>;
+/// Each model call's tokens, reported cost and model by `trace:span`, as stored for it at ingest ([`Span::call`]);
+/// a tool run's row says only that it is one (`None`).
+type Usage = HashMap<String, Option<(i64, i64, f64, String)>>;
 
 /// One trace as a list says it, from the `spans` of it a reader may read (at least one), their heads alone.
 fn listed_row(trace: &str, spans: &[crate::otel_spans::SpanRow], usage: &Usage) -> Value {
@@ -1846,14 +1846,19 @@ fn listed_row(trace: &str, spans: &[crate::otel_spans::SpanRow], usage: &Usage) 
     );
     let (mut input, mut output, mut cost) = (0, 0, 0.0);
     let (mut call_rows, mut tool_rows) = (0, 0);
+    // The models its calls were made with, by how many calls each made.
+    let mut models: HashMap<&str, usize> = HashMap::new();
     for row in unique
         .iter()
         .filter_map(|id| usage.get(&format!("{trace}:{id}")))
     {
         match row {
-            Some((i, o, c)) => {
+            Some((i, o, c, m)) => {
                 (input, output, cost) = (input + i, output + o, cost + c);
                 call_rows += 1;
+                if !m.is_empty() {
+                    *models.entry(m.as_str()).or_default() += 1;
+                }
             }
             None => tool_rows += 1,
         }
@@ -1876,6 +1881,11 @@ fn listed_row(trace: &str, spans: &[crate::otel_spans::SpanRow], usage: &Usage) 
         .map(|s| s.span_id.as_str())
         .collect::<HashSet<_>>()
         .len();
+    let models = {
+        let mut m: Vec<(&str, usize)> = models.into_iter().collect();
+        m.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
+        m.into_iter().map(|(name, _)| name).collect::<Vec<_>>()
+    };
     json!({
         "trace_id": trace,
         "service": root.service,
@@ -1899,6 +1909,8 @@ fn listed_row(trace: &str, spans: &[crate::otel_spans::SpanRow], usage: &Usage) 
         "input_tokens": (input + output > 0).then_some(input),
         "output_tokens": (input + output > 0).then_some(output),
         "cost": (cost > 0.0).then(|| (cost * 1e6).round() / 1e6),
+        // The models its calls said, the one that made the most calls first; none where no call said one.
+        "models": models,
     })
 }
 
@@ -1931,7 +1943,8 @@ async fn list_traces(
         .into_iter()
         .filter(|c| c.started_at >= since && vis.can_see_episode(&c.episode, who))
         .map(|c| {
-            let model = (c.kind == "model").then_some((c.input_tokens, c.output_tokens, c.cost));
+            let model =
+                (c.kind == "model").then_some((c.input_tokens, c.output_tokens, c.cost, c.name));
             (c.call_id, model)
         })
         .collect();

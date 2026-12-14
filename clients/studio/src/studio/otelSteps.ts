@@ -115,6 +115,8 @@ export interface OtelListed {
   input_tokens?: number | null;
   output_tokens?: number | null;
   cost?: number | null;
+  /** The models its calls were made with, the one that made the most calls first; absent from older servers. */
+  models?: string[];
   /** The prompt versions its model calls say they were made from (`gen_ai.prompt.*`); absent from older servers. */
   prompts?: { name: string; version: string; calls: number }[];
 }

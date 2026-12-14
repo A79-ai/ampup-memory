@@ -100,3 +100,8 @@ body {
     display: none;
   }
 }
+
+/* This shell's header and padding take 90px: the sections fill the rest of the window. */
+.local-main .memory {
+  --pane-h: max(520px, calc(100dvh - 92px));
+}

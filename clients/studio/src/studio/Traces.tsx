@@ -34,16 +34,25 @@ import { TraceAlerts } from "./TraceAlerts";
 import { useMetricsOffered, useMonitorsOffered, usePromptsOffered, useRead } from "./traceMonitorsUi";
 import type { ScoredTraces } from "./traceMonitors";
 import { groupBySession, type Grouped } from "./traceSession";
+import {
+  ColumnsMenu,
+  gridOf,
+  rowOfGroup,
+  rowOfOtel,
+  rowOfSession,
+  SelectBar,
+  sortRows,
+  TableHead,
+  TableRow,
+  useTableView,
+  type TRow,
+} from "./traceTable";
 import { KIND_ORDER, SPECS, factsOfListed, specOf } from "./traceKinds";
 import { TeamOverview } from "./TeamOverview";
 import { asked, plainQuestion, usePages, type Entry } from "./Admin";
 import {
   Insights,
-  OtelItem,
-  OtelSessionItem,
   StatTiles,
-  TraceHead,
-  TraceItem,
   type AgentRow,
   type Day,
   type Insight,
@@ -821,54 +830,67 @@ function TraceSessions({
     const sum = (of: (c: FeedbackCounts) => number) => all.reduce((a, c) => a + of(c), 0);
     return { feedback: sum((c) => c.feedback), good: sum((c) => c.good), bad: sum((c) => c.bad), relabelled: sum((c) => c.relabelled) };
   };
-  // Two traces ticked in the list open side by side; a third ticked takes the first's place.
+  // The table: the columns shown and the order sorted in, then what is ticked (by what each row opens), with a
+  // shift-click ticking every row between it and the last ticked.
+  const view = useTableView(whose !== "mine" && !user, items.some((x) => "s" in x));
   const [ticked, setTicked] = useState<string[]>([]);
-  const tick = (id: string) => setTicked((old) => (old.includes(id) ? old.filter((x) => x !== id) : [...old, id].slice(-2)));
-  const compareBar = ticked.length > 0 && (
-    <p className="ap-small lv-pad trs-compare" data-ticked={ticked.length}>
-      {ticked.length === 2 ? "2 traces ticked." : "1 trace ticked: tick another to compare the two."}
-      {ticked.length === 2 && (
-        <button type="button" className="ap-link" onClick={() => onTrace(otelCompareId(ticked[0]!, ticked[1]!))}>
-          Compare them
-        </button>
-      )}
-      <button type="button" className="ap-link" onClick={() => setTicked([])}>
-        Clear
-      </button>
-    </p>
-  );
-  const otelList = (who: boolean, rows: Grouped[]) =>
-    rows.map((x) =>
-      "g" in x ? (
-        <OtelSessionItem
-          key={`session:${x.g.session}`}
-          session={x.g.session}
-          traces={x.g.traces}
-          fb={sessionFeedback(x.g.session, x.g.traces)}
-          who={who}
-          on={otelSessionId(x.g.session) === open}
-          pick={() => {
-            setListOnly(false);
-            setOpen(otelSessionId(x.g.session));
-          }}
+  const lastTick = useRef<string | null>(null);
+  const rowOf = (x: { s: AgentRow } | Grouped): TRow =>
+    "s" in x
+      ? rowOfSession(x.s)
+      : "g" in x
+        ? rowOfGroup(x.g.session, x.g.traces, sessionFeedback(x.g.session, x.g.traces))
+        : rowOfOtel(x.o, given.traces.get(x.o.trace_id), auto.get(x.o.trace_id), otel.running.has(x.o.trace_id));
+  const tableOf = (who: boolean, list: ({ s: AgentRow } | Grouped)[], tail?: React.ReactNode) => {
+    const rows = sortRows(list.map(rowOf), (r) => r, view.sort);
+    const keys = rows.map((r) => r.key);
+    const on = new Set(ticked.filter((k) => keys.includes(k)));
+    const flipOne = (k: string, shift: boolean) => {
+      const from = lastTick.current ? keys.indexOf(lastTick.current) : -1;
+      const to = keys.indexOf(k);
+      setTicked((old) => {
+        const set = new Set(old);
+        const turnOn = !set.has(k);
+        const span = shift && from >= 0 ? keys.slice(Math.min(from, to), Math.max(from, to) + 1) : [k];
+        for (const x of span) if (turnOn) set.add(x); else set.delete(x);
+        return [...set];
+      });
+      lastTick.current = k;
+    };
+    return (
+      <>
+        <TableHead
+          view={view}
+          all={rows.length > 0 && on.size === rows.length}
+          some={on.size > 0}
+          flipAll={() => setTicked(on.size === rows.length ? [] : keys)}
         />
-      ) : (
-        <OtelItem
-          key={x.o.trace_id}
-          t={x.o}
-          fb={given.traces.get(x.o.trace_id)}
-          auto={auto.get(x.o.trace_id)}
-          who={who}
-          on={`otel:${x.o.trace_id}` === open}
-          running={otel.running.has(x.o.trace_id)}
-          tick={{ on: ticked.includes(x.o.trace_id), flip: () => tick(x.o.trace_id) }}
-          pick={() => {
-            setListOnly(false);
-            setOpen(`otel:${x.o.trace_id}`);
-          }}
+        <ul className="lv-items">
+          {rows.map((r) => (
+            <TableRow
+              key={r.key}
+              r={r}
+              view={view}
+              on={r.key === open}
+              ticked={on.has(r.key)}
+              flip={(shift) => flipOne(r.key, shift)}
+              pick={() => {
+                setListOnly(false);
+                setOpen(r.key);
+              }}
+            />
+          ))}
+          {tail}
+        </ul>
+        <SelectBar
+          rows={rows.filter((r) => on.has(r.key))}
+          sortedNote={view.sorted && src.more.next ? `Sorted among the ${rows.length.toLocaleString()} read so far` : undefined}
+          onCompare={(x, y) => onTrace(otelCompareId(x.replace(/^otel:/, ""), y.replace(/^otel:/, "")))}
+          onClear={() => setTicked([])}
         />
-      ),
+      </>
     );
+  };
 
   const split = useRef<HTMLDivElement>(null);
   useFill(split, src.ready && !src.error && !src.blocked && !overview);
@@ -1018,6 +1040,7 @@ function TraceSessions({
                   </FilterSection>
                 )}
               </SortFilter>
+              {otelOffered && <ColumnsMenu view={view} />}
             </ListBar>
           )}
           <p className="ap-pad ap-muted">
@@ -1033,13 +1056,9 @@ function TraceSessions({
           </p>
           {otelRows.length > 0 && (
             <div ref={split} className={splitClass(!!open, picked)}>
-              <aside className="lv-list lv-cols-trace-table" aria-label="Traces" ref={column} onKeyDown={flip}>
+              <aside className="lv-list lv-cols-trace-table" style={gridOf(view.cols)} aria-label="Traces" ref={column} onKeyDown={flip}>
                 {otelNote && <p className="ap-muted ap-small lv-pad trs-otel-note">{otelNote}</p>}
-              {compareBar}
-                <TraceHead who={false} />
-                <ul className="lv-items">
-                  {otelList(false, group === "session" ? groupBySession(otelRows) : otelRows.map((o) => ({ o })))}
-                </ul>
+                {tableOf(false, group === "session" ? groupBySession(otelRows) : otelRows.map((o) => ({ o })))}
               </aside>
               {detail}
             </div>
@@ -1069,7 +1088,11 @@ function TraceSessions({
         )
       ) : table ? (
         <>
-          {/* Its search and filter over the tiles, as every list's: the tiles count what they leave. */}
+          {/* The headline figures first, then the search and filter over the table (the tiles count what the filter
+              leaves). They count sessions alone, so with none in the window they would only say "—": not shown. */}
+          {via !== "otel" && own.answer!.totals.sessions > 0 && (
+            <StatTiles totals={own.answer!.totals} days={own.answer!.days} byDay={own.answer!.by_day!} />
+          )}
           <ListBar open={picked}>
             <SearchBox value={typed} onChange={setTyped} label={otelOffered ? "Search traces" : "Search sessions"} />
             <SortFilter
@@ -1157,11 +1180,8 @@ function TraceSessions({
                 <Seg label="Period" items={PERIODS} on={String(days)} set={(v) => setDays(Number(v) as Days)} />
               </FilterSection>
             </SortFilter>
+            <ColumnsMenu view={view} />
           </ListBar>
-          {/* The tiles and what stands out count sessions alone: OpenTelemetry's traces aren't in them. */}
-          {via !== "otel" && (
-            <StatTiles totals={own.answer!.totals} days={own.answer!.days} byDay={own.answer!.by_day!} />
-          )}
           {/* Beside an open trace, the list keeps the height they would take. */}
           {!open && via !== "otel" && (
             <Insights list={own.answer!.insights ?? []} onTopic={(k) => setKind(k)} everyone={!mine} />
@@ -1169,36 +1189,15 @@ function TraceSessions({
           <div ref={split} className={splitClass(!!open, picked)}>
             <aside
               className={`lv-list lv-cols-trace-table${who ? " lv-cols-who" : ""}`}
+              style={gridOf(view.cols)}
               aria-label="Sessions"
               ref={column}
               onKeyDown={flip}
             >
               {otelNote && <p className="ap-muted ap-small lv-pad trs-otel-note">{otelNote}</p>}
-              {compareBar}
               {items.length ? (
-                <>
-                  <TraceHead who={who} />
-                  <ul className="lv-items">
-                    {items.map((x) =>
-                      !("s" in x) ? (
-                        otelList(who, [x])
-                      ) : (
-                        <TraceItem
-                          key={x.s.id}
-                          r={x.s}
-                          who={who}
-                          on={x.s.id === open}
-                          pick={() => {
-                            setListOnly(false);
-                            setOpen(x.s.id);
-                          }}
-                        />
-                      ),
-                    )}
-                    {/* Reaching it reads the next page. */}
-                    <li ref={end} aria-hidden />
-                  </ul>
-                </>
+                // Reaching its last row reads the next page.
+                tableOf(who, items, <li ref={end} aria-hidden />)
               ) : (
                 <p className="ap-muted lv-pad">
                   {typed || arm || outcome || kind || started || service || fed || type

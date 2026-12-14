@@ -114,7 +114,8 @@ export function AddToListForm({
   onDone,
   onCancel,
 }: {
-  target: ItemTarget;
+  /** One item, or several ticked in the list: each added to the one list picked. */
+  target: ItemTarget | ItemTarget[];
   what: "trace" | "span";
   which: "set" | "queue";
   onDone: (said: string) => void;
@@ -180,6 +181,24 @@ async function listOf(sel: Selection, area: "trace_sets" | "trace_queues", on: s
   return l;
 }
 
+/** Adds each item to the list, one after another: what it says when done ("Added to Smoke." or "Added 4 of 5 to
+ * Smoke: the server refused 1."). Throws only where none was added. */
+async function addEach(items: ItemTarget[], add: (t: ItemTarget) => Promise<unknown>, to: string): Promise<string> {
+  let ok = 0;
+  let last: unknown;
+  for (const t of items) {
+    try {
+      await add(t);
+      ok++;
+    } catch (x) {
+      last = x;
+    }
+  }
+  if (!ok) throw last;
+  if (ok === items.length) return items.length === 1 ? `Added to ${to}.` : `Added ${ok} to ${to}.`;
+  return `Added ${ok} of ${items.length} to ${to}: the server refused ${items.length - ok} (${errorText(last)}).`;
+}
+
 function AddToSet({
   sel,
   target,
@@ -188,7 +207,7 @@ function AddToSet({
   onCancel,
 }: {
   sel: Selection;
-  target: ItemTarget;
+  target: ItemTarget | ItemTarget[];
   what: string;
   onDone: (said: string) => void;
   onCancel: () => void;
@@ -202,6 +221,8 @@ function AddToSet({
   const [note, setNote] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  const many = Array.isArray(target) ? target : [target];
+  const one = many.length === 1;
   const picked = on || (sets?.length ? sets[0]!.id : sets ? NEW : "");
   return (
     <form
@@ -213,8 +234,8 @@ function AddToSet({
         setError("");
         listOf(sel, "trace_sets", picked, name)
           .then(async (l) => {
-            await call(sel, "trace_sets", setAddBody(l.id, target, { expected, label, note }));
-            onDone(`Added to ${l.name || sets?.find((s) => s.id === l.id)?.name || "the set"}.`);
+            const to = l.name || sets?.find((s) => s.id === l.id)?.name || "the set";
+            onDone(await addEach(many, (t) => call(sel, "trace_sets", setAddBody(l.id, t, { expected: one ? expected : "", label, note })), to));
           })
           .catch((x: unknown) => {
             setBusy(false);
@@ -223,6 +244,9 @@ function AddToSet({
       }}
     >
       <ListPick lists={sets} what="set" on={picked} set={setOn} name={name} setName={setName} />
+      {/* An expected reply is one item's: ticked together, items are added without one. */}
+      {one && (
+        <>
       <label className="tf-label">
         {label ? "Expected label" : "Expected reply"} (optional)
         {label ? (
@@ -234,13 +258,15 @@ function AddToSet({
       <label className="tl-check">
         <input type="checkbox" checked={label} onChange={(e) => setLabel(e.target.checked)} /> A short label, not a reply
       </label>
+        </>
+      )}
       <label className="tf-label">
         Note (optional)
         <input className="tf-input" maxLength={2000} value={note} onChange={(e) => setNote(e.target.value)} />
       </label>
       <div className="tf-choices">
         <button type="submit" className="tv-f on" disabled={busy || !picked || (picked === NEW && !name.trim())}>
-          Add this {what}
+          {one ? `Add this ${what}` : `Add these ${many.length} ${what}s`}
         </button>
         <button type="button" className="tv-f" onClick={onCancel}>
           Cancel
@@ -263,7 +289,7 @@ function AddToQueue({
   onCancel,
 }: {
   sel: Selection;
-  target: ItemTarget;
+  target: ItemTarget | ItemTarget[];
   what: string;
   onDone: (said: string) => void;
   onCancel: () => void;
@@ -275,6 +301,8 @@ function AddToQueue({
   const [note, setNote] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  const many = Array.isArray(target) ? target : [target];
+  const one = many.length === 1;
   const picked = on || (queues?.length ? queues[0]!.id : queues ? NEW : "");
   return (
     <form
@@ -286,8 +314,8 @@ function AddToQueue({
         setError("");
         listOf(sel, "trace_queues", picked, name)
           .then(async (l) => {
-            await call(sel, "trace_queues", queueAddBody(l.id, target, note));
-            onDone(`Added to ${l.name || queues?.find((q) => q.id === l.id)?.name || "the queue"}.`);
+            const to = l.name || queues?.find((q) => q.id === l.id)?.name || "the queue";
+            onDone(await addEach(many, (t) => call(sel, "trace_queues", queueAddBody(l.id, t, note)), to));
           })
           .catch((x: unknown) => {
             setBusy(false);
@@ -302,7 +330,7 @@ function AddToQueue({
       </label>
       <div className="tf-choices">
         <button type="submit" className="tv-f on" disabled={busy || !picked || (picked === NEW && !name.trim())}>
-          Add this {what}
+          {one ? `Add this ${what}` : `Add these ${many.length} ${what}s`}
         </button>
         <button type="button" className="tv-f" onClick={onCancel}>
           Cancel
