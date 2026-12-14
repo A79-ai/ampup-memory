@@ -211,7 +211,24 @@ struct Unit {
     failed: AtomicU64,
     /// Named by the code that runs it ([`within`]), not a round of a background loop ([`rounds`]).
     named: bool,
+    /// Its work is over: it takes no more calls and no more units inside it.
     closed: std::sync::atomic::AtomicBool,
+    /// When its work ended, once it has.
+    ended: AtomicU64,
+    /// The units inside it, as its span waits for them ([`Unit::settle`]).
+    inner: Mutex<Inner>,
+}
+
+/// What a unit's span waits for: the units inside it whose spans aren't settled yet, as a request that answers while
+/// the work it started (an advice routing still under way) goes on.
+#[derive(Default)]
+struct Inner {
+    open: usize,
+    /// When the last of them ended.
+    end: u64,
+    /// Its span is settled: sent, or (no call made in it or in the units inside it) never to be. No unit joins it
+    /// then.
+    settled: bool,
 }
 
 impl Unit {
@@ -222,6 +239,14 @@ impl Unit {
         named: bool,
     ) -> Arc<Unit> {
         let now = now_nanos();
+        // Inside `parent` while its span waits: one already settled would never name it, nor be sent if it wasn't.
+        let parent = parent.filter(|p| {
+            let mut i = p.inner.lock().unwrap();
+            if !i.settled {
+                i.open += 1;
+            }
+            !i.settled
+        });
         Arc::new(Unit {
             task,
             kind: Mutex::new(None),
@@ -239,6 +264,8 @@ impl Unit {
             failed: AtomicU64::new(0),
             named,
             closed: Default::default(),
+            ended: AtomicU64::new(0),
+            inner: Default::default(),
         })
     }
 
@@ -256,17 +283,53 @@ impl Unit {
         }
     }
 
-    /// Sends its span, once, where a call was made in it: from its start to `end` (else its last call's end).
+    /// Ends its work at `end` (else its last call's end), once: its span goes ([`Unit::settle`]) once the units
+    /// inside it have ended too.
     fn close(&self, end: Option<u64>) {
-        if self.closed.swap(true, Ordering::Relaxed) {
+        if self.closed.swap(true, Ordering::SeqCst) {
             return;
         }
+        let end = end.unwrap_or_else(|| self.touched.load(Ordering::Relaxed));
+        self.ended.store(end, Ordering::SeqCst);
+        self.settle();
+    }
+
+    /// Sends its span, once its work and that of every unit inside it is over, where a call was made in it or in
+    /// them: from its start to when the last of them ended. A unit inside it may make its first call after its own
+    /// work ended (a request that answered while the routing it started goes on): the calls are counted only then,
+    /// and its span is what their spans name as their parent.
+    fn settle(&self) {
+        self.settle_now(false);
+    }
+
+    /// [`Unit::settle`], or with `now` whatever units inside it are still under way (the process is exiting).
+    fn settle_now(&self, now: bool) {
+        let end = {
+            let mut i = self.inner.lock().unwrap();
+            if i.settled || (i.open > 0 && !now) || !self.closed.load(Ordering::SeqCst) {
+                return;
+            }
+            i.settled = true;
+            self.ended.load(Ordering::SeqCst).max(i.end)
+        };
+        self.send(end);
+        if let Some(p) = &self.parent {
+            {
+                let mut i = p.inner.lock().unwrap();
+                i.open = i.open.saturating_sub(1);
+                i.end = i.end.max(end);
+            }
+            p.settle();
+        }
+    }
+
+    /// Sends its span, ending at `end`, where a call was made in it.
+    fn send(&self, end: u64) {
         let calls = self.calls.load(Ordering::Relaxed);
         let failed = self.failed.load(Ordering::Relaxed);
         let Some(e) = EXPORT.as_ref().filter(|_| calls > 0) else {
             return;
         };
-        let end = end.unwrap_or_else(|| self.touched.load(Ordering::Relaxed));
         let mut attrs = Map::new();
         attrs.insert("memstore.task".into(), json!(self.task));
         if let Some(o) = self.org.lock().unwrap().as_ref() {
@@ -371,7 +434,8 @@ pub fn makes(what: &str) {
     }
     let key = made_key(what);
     if u.closed.load(Ordering::Relaxed) {
-        // Its span was sent already where it made a call: work it left running (a write after its answer).
+        // Its work is over, its span sent or on its way where it made a call: work it left running (a write after
+        // its answer).
         if u.calls.load(Ordering::Relaxed) > 0 {
             MADE.lock().unwrap().put(key, (u.trace, u.span));
         }
@@ -730,6 +794,9 @@ fn end_quiet_rounds(all: bool) {
     };
     for u in ending {
         u.close(None);
+        if all {
+            u.settle_now(true);
+        }
     }
 }
 
