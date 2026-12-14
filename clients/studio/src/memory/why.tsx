@@ -17,14 +17,16 @@ import { useCanWrite } from "./writes";
 interface Signals {
   keyword: { part: number; bm25: number; terms_matched: number; terms: number };
   meaning: { part: number; similarity: number | null };
-  origin: { scale: number; origin: string | null };
+  origin: { scale: number; step?: number; origin: string | null };
   time: { in_window: boolean; scale: number; first: boolean };
   recency?: { scale: number };
+  /** The graph's part: what a fact only a link brought in scored, and how far it is from what the search names. */
+  walk?: { part: number; distance: number | null; lift: number };
 }
 interface Explain {
   rank?: number;
   score: number;
-  fusion: "blend" | "rrf" | null;
+  fusion: "weighted" | "blend" | "rrf" | null;
   signals: Signals;
   from_tail: boolean;
 }
@@ -236,9 +238,11 @@ function Legend({ fusion }: { fusion?: string | null }) {
         <i className="why-sw why-sw-mn" /> Meaning
       </span>
       <span className="why-muted">
-        {fusion === "rrf"
-          ? "Fused by rank (too few matches on one side to blend scores)"
-          : "Score: 40% meaning, 60% keyword, each against the best match; then origin and time"}
+        {fusion === "weighted"
+          ? "Score: up to 5 for the keyword match plus up to 3 for the meaning match. An agent's fact gives way only to one that matches as well. What the search names comes first, then the time asked about, then the rest"
+          : fusion === "rrf"
+            ? "Fused by rank (too few matches on one side to blend scores)"
+            : "Score: 40% meaning, 60% keyword, each against the best match; then origin and time"}
       </span>
     </p>
   );
@@ -251,7 +255,12 @@ function Bars({ e, top }: { e?: Explain; top: number }) {
   const mn = part(e, "meaning");
   const s = e.signals;
   const flags: string[] = [];
+  if (s.walk?.distance === 0) flags.push("what the search names: ranked first");
+  else if (s.walk?.distance === 1) flags.push("one link from what the search names: ranked next");
+  else if (s.walk && s.walk.part > 0) flags.push("found through a link, not by the search: counts half");
   if (s.origin.scale !== 1) flags.push(`×${+s.origin.scale.toFixed(2)} only an agent wrote it`);
+  if (s.origin.step)
+    flags.push(`−${s.origin.step.toFixed(2)} only an agent wrote it: a tie-break, nothing more`);
   if (s.time.first) flags.push("in the time asked about: ranked first");
   if (s.time.scale < 1) flags.push(`×${+s.time.scale.toFixed(2)} names another time`);
   if (s.time.scale > 1) flags.push(`×${s.time.scale.toFixed(2)} in the time asked about`);
@@ -272,6 +281,11 @@ function Bars({ e, top }: { e?: Explain; top: number }) {
           words {s.keyword.terms_matched}/{s.keyword.terms}
         </span>
         <span>meaning {s.meaning.similarity != null ? s.meaning.similarity.toFixed(2) : "—"}</span>
+        {e.fusion === "weighted" && (
+          <span>
+            points: keyword {kw.toFixed(2)} + meaning {mn.toFixed(2)}
+          </span>
+        )}
         <span>score {e.score.toFixed(2)}</span>
       </span>
       {flags.length > 0 && <span className="why-flags why-small">{flags.join(" · ")}</span>}

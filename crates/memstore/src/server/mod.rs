@@ -17478,7 +17478,7 @@ fn why_json(h: &search::Hit, rank: usize, terms: usize) -> Value {
         "signals": {
             "keyword": {"part": p.keyword, "bm25": h.bm25, "terms_matched": h.terms_matched, "terms": terms},
             "meaning": {"part": p.meaning, "similarity": p.similarity},
-            "origin": {"scale": p.origin, "origin": h.origin.map(|o| o.name())},
+            "origin": {"scale": p.origin, "step": p.agent_step, "origin": h.origin.map(|o| o.name())},
             "time": {"in_window": h.in_window, "scale": p.time, "first": p.time_first},
         },
         "bm25": h.bm25, "terms_matched": h.terms_matched, "distance": h.distance,

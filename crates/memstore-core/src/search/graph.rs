@@ -1,18 +1,15 @@
-//! Fact search ranked by the graph too ([`Rank::graph`]), as Graphiti (Zep's open-source graph memory) ranks:
+//! Fact search ranked by the graph too ([`Rank::graph`]).
 //!
-//! - Three ranked lists. The keyword and the meaning lists are the usual ones, fused by reciprocal rank with
-//!   Graphiti's k ([`k`]) in place of the blend (see `ranked`). The third is a walk: the facts one link from where it
-//!   starts, ranked against the query.
-//! - The walk starts from the center, the entity the query names by identifier ([`super::named_entities`]) when the
-//!   reader may read it, else from the entities behind the best hits ([`from`]), as Graphiti does when told nowhere to
-//!   start. It goes one link each way, not Graphiti's three: through a repository, three links reach every pull
-//!   request in it. And it starts one link out: the starting entities' own facts are already the best hits, so the
-//!   walk lists only what they link to and what links to them.
-//! - The lists are merged by rank: a fact scores `1 / (k + rank)` in each list it is in, summed. A hit's keyword and
-//!   meaning parts are as `ranked` scored them; its walk part is scaled by its origin as they are (an agent's note
-//!   counts `AGENT_SCALE` as much).
-//! - With a center, Graphiti's node-distance rerank: the center's facts first, in the order a search of them alone
-//!   ranks them, then the facts of what is one link from it, then the rest, each by its merged score.
+//! - A fact's score is how well it matched, not where it came in a list: `KEYWORD_WEIGHT` times its keyword match
+//!   plus `MEANING_WEIGHT` times its similarity to the query, each between 0 and 1 (see `ranked`).
+//! - The graph only brings in what the two searches didn't find. A walk goes one link each way from the center, the
+//!   entity the query names by identifier ([`super::named_entities`]) when the reader may read it, else from the
+//!   entities behind the best hits ([`from`]). One link, not three: through a repository, three links reach every
+//!   pull request in it. A fact the walk adds scores [`WALK_SCALE`] of its own match; a fact the searches found
+//!   gains nothing from being linked.
+//! - Tiers, each wholly before the next ([`super::TIER`]): with a center, its facts in the order a search of them
+//!   alone ranks them, then the facts of what is one link from it; then the facts in the time the query names;
+//!   then the rest, each tier by score.
 //!
 //! A link is read as the entity page reads it: a fact's `value_ref`, or a value that is an entity id, out; another
 //! entity's fact whose `value_ref` or value is it, in. Only facts the reader may read count, so a link they can't see
@@ -23,7 +20,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use anyhow::Result;
 
 use super::{
-    Col, Filter, Hit, IndexPin, Lit, Miss, Rank, knob, named_entities, scan, search_why_once,
+    Col, Filter, Hit, IndexPin, Lit, Miss, Rank, TIER, knob, named_entities, scan, search_why_once,
 };
 use crate::{FactId, Principal, Scope, Store};
 
@@ -32,11 +29,8 @@ pub fn from_env() -> bool {
     knob("GRAPH", 1.0) > 0.0
 }
 
-/// The reciprocal-rank constant of the graph ranking (`AMPUP_MEMORY_RANK_GRAPH_K`): Graphiti's 1, so a list's first
-/// fact scores 1, its second ½ and its third ⅓.
-pub fn k() -> f32 {
-    knob("GRAPH_K", 1.0).max(0.01)
-}
+/// What a fact only the walk found scores of its own match.
+const WALK_SCALE: f32 = 0.5;
 
 /// Hits at least each list holds (`AMPUP_MEMORY_RANK_GRAPH_LIST`): Graphiti's lists are twice the hits asked, so a
 /// page of 30 ranks over lists of 60.
@@ -214,9 +208,8 @@ pub(super) async fn search_why_graph(
         }
     };
 
-    // Merge by rank. The main list's scores are its keyword and meaning ranks; a deeper pool's hits come after the
+    // Merge. The main list's scores are its keyword and meaning matches; a deeper pool's hits come after the
     // first pool's (see `search_why_once`), so its scores are kept from rising above those before them.
-    let rrf = k();
     let mut merged: Vec<Hit> = vec![];
     let mut at: HashMap<FactId, usize> = HashMap::new();
     let mut ceiling = f32::INFINITY;
@@ -226,27 +219,18 @@ pub(super) async fn search_why_graph(
         at.insert(h.fact.fact_id.clone(), merged.len());
         merged.push(h);
     }
-    for (r, mut h) in walk.into_iter().enumerate() {
-        // An agent's note counts `AGENT_SCALE` as much here too, as `ranked` scaled its other parts.
-        let scale = match h.parts.origin > 0.0 {
-            true => h.parts.origin,
-            false => 1.0,
-        };
-        let part = scale / (rrf + r as f32);
-        match at.get(&h.fact.fact_id) {
-            Some(&i) => {
-                merged[i].score += part;
-                merged[i].parts.walk = part;
-            }
-            None => {
-                h.score = part;
-                h.parts.keyword = 0.0;
-                h.parts.meaning = 0.0;
-                h.parts.walk = part;
-                at.insert(h.fact.fact_id.clone(), merged.len());
-                merged.push(h);
-            }
+    // The walk only brings in what the two searches didn't find: a fact it adds scores `WALK_SCALE` of its own
+    // match, and one the searches found gains nothing from being linked.
+    for mut h in walk {
+        if at.contains_key(&h.fact.fact_id) {
+            continue;
         }
+        h.score *= WALK_SCALE;
+        h.parts.walk = h.score;
+        h.parts.keyword = 0.0;
+        h.parts.meaning = 0.0;
+        at.insert(h.fact.fact_id.clone(), merged.len());
+        merged.push(h);
     }
 
     // With a center, rerank by distance from it: its facts in the order a search of them ranks them, then the facts
@@ -293,8 +277,8 @@ pub(super) async fn search_why_graph(
             .then(ia.cmp(ib))
     });
     // Each group is scored above every later one, so a merge of scopes by score keeps the order: no merged score
-    // reaches `step` (three lists at most 1/k each, and 1 more for the time the query names).
-    let step = 3.0 / rrf + 2.0;
+    // reaches `step` (a match and the time tier together stay under two tiers).
+    let step = 2.0 * TIER;
     let mut out: Vec<Hit> = vec![];
     let mut shown: HashSet<FactId> = HashSet::new();
     for (d, _, mut h) in ranked {

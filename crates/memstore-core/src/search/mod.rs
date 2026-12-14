@@ -75,6 +75,28 @@ pub const DIVERSITY_DECAY: f32 = 0.9;
 /// are a convex blend of normalized matches, so it outranks one only by matching at least a quarter better (1 /
 /// 0.8). Modest on purpose, as recency's floor is: it orders near-ties and leaves a clearly better match on top.
 pub const AGENT_SCALE: f32 = 0.8;
+/// In the graph ranking a fact only an agent wrote scores this much less, in place of [`AGENT_SCALE`]: its scores
+/// say how well a fact matched (0 to 8), so a scale would bury an agent's better answer under what matched worse.
+/// This only breaks near-ties: a fact a person stated or a system observed comes first when the two match within
+/// 0.05 of each other. A fixed step, not a comparison of pairs, so a merge of scopes by score keeps the order.
+pub const AGENT_STEP: f32 = 0.05;
+/// The graph ranking's score is `KEYWORD_WEIGHT` times a fact's keyword match plus `MEANING_WEIGHT` times its
+/// similarity to the query, each between 0 and 1: how well it matched, not where it came in a list.
+pub const KEYWORD_WEIGHT: f32 = 5.0;
+pub const MEANING_WEIGHT: f32 = 3.0;
+/// A keyword match counts only when the fact holds at least this share of the query's words, each counted by how
+/// rare it is, so one shared common word is no match and one shared rare word is.
+pub const KEYWORD_BAR: f32 = 0.25;
+/// The keyword score for each of the query's words (a fact's BM25 over how many words the query has) that counts as
+/// half a full keyword match: a match is `x / (x + KEYWORD_HALF)` times the share of the query's words the fact
+/// holds, so it nears 1 as the score grows and no fact gets full marks for being the best of a weak lot. Set from
+/// a real memory's scores: there a candidate's score for each word is 3.7 at the median and 7.6 at the 90th
+/// percentile, and a fact holding every word scores 8 to 12, so about 0.8 of a full match.
+pub const KEYWORD_HALF: f32 = 2.5;
+/// The gap between tiers of the graph ranking: more than any match can score, so a tier's facts all come before the
+/// next tier's whatever they scored. The tiers: the facts of what the query names, those one link from it, the
+/// facts in the time the query names, the rest. Kept in the score, so a merge of scopes by score keeps them.
+pub const TIER: f32 = KEYWORD_WEIGHT + MEANING_WEIGHT + 1.0;
 
 /// How hits are ordered beyond how well they match.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -97,11 +119,10 @@ pub struct Rank {
     /// asked for; no keyword rescoring of vector-only candidates, no time window, no near-duplicate folding and
     /// no groups. Passages ignore it.
     pub classic: bool,
-    /// Rank facts by the graph too, as Graphiti does (`Settings::graph_ranking`, see [`graph`]): the keyword and
-    /// meaning lists fused by reciprocal rank with k = `GRAPH_K` (1) instead of blended, then merged by rank with a
-    /// third list, the facts one link from the entity the query names (else from the entities behind its best
-    /// hits); when the query names one, its facts come first, then those one link from it, then the rest. `classic`
-    /// wins over it. Passages ignore it.
+    /// Rank facts by the graph too (`Settings::graph_ranking`, see [`graph`]): a fact scores `KEYWORD_WEIGHT` of
+    /// its keyword match plus `MEANING_WEIGHT` of its similarity, and the facts one link from the entity the query
+    /// names (else from the entities behind its best hits) are brought in below; when the query names one, its
+    /// facts come first, then those one link from it, then the rest. `classic` wins over it. Passages ignore it.
     pub graph: bool,
     /// Once a fact search holds this many hits, it ranks a deeper pool for the rest of its `k` only before this
     /// instant. A judged search asks for more hits than it shows, so the recall judge can move some up, and the
@@ -4878,9 +4899,10 @@ pub struct Hit {
 /// plus 1 when `time_first`. Recency, when on, is already in both sides ([`Hit::recency`]).
 #[derive(Debug, Clone, Default)]
 pub struct Parts {
-    /// How the two sides were fused: `blend` (`ALPHA` of min-max normalized meaning, the rest of normalized keyword)
-    /// or `rrf` (reciprocal-rank fusion, with fewer than 3 hits on a side, the classic ranking, or the graph ranking
-    /// with its own k). Empty: not scored.
+    /// How the two sides were fused: `weighted` (the graph ranking: `KEYWORD_WEIGHT` of the keyword match plus
+    /// `MEANING_WEIGHT` of the similarity), `blend` (`ALPHA` of min-max normalized meaning, the rest of normalized
+    /// keyword) or `rrf` (reciprocal-rank fusion, with fewer than 3 hits on a side, or the classic ranking). Empty:
+    /// not scored.
     pub fusion: &'static str,
     /// The keyword side's part of the score.
     pub keyword: f32,
@@ -4888,8 +4910,11 @@ pub struct Parts {
     pub meaning: f32,
     /// Cosine similarity to the query, when the fact was among the nearest.
     pub similarity: Option<f32>,
-    /// The scale its origin gave the score: `AGENT_SCALE` for what only an agent wrote, else 1.
+    /// The scale its origin gave the score: `AGENT_SCALE` for what only an agent wrote, else 1 (always 1 in the
+    /// graph ranking, see `agent_step`).
     pub origin: f32,
+    /// What its origin took off the score in the graph ranking: `AGENT_STEP` for what only an agent wrote, else 0.
+    pub agent_step: f32,
     /// The scale the time the query names gave it: `TIME_DAMP` for a value naming only other times, `1 + TIME_BOOST`
     /// in time with `TIME_MODE` 2, else 1.
     pub time: f32,
@@ -5516,11 +5541,12 @@ pub async fn search_why(
             store, scope, vis, pin, who, query, k, valid_at, filter, rank, explain,
         )
     };
-    match once().await {
+    let (hits, missed) = match once().await {
         // Handles to versions since dropped are opened again, and the search run once more.
         Err(e) if pin.is_none() && reload_if_missing(store, scope, &e) => once().await,
         r => r,
-    }
+    }?;
+    Ok((hits, missed))
 }
 
 /// [`search_why_once`], with the facts about what the query names by identifier ([`named_entities`]) first: every
@@ -6671,8 +6697,7 @@ async fn ranked(
     // a fact lacks counts 0); with fewer than 3 hits in a list its scores say little, and reciprocal-rank
     // fusion (k = 60) ranks instead.
     let alpha = knob("ALPHA", 0.4);
-    // The graph ranking fuses by reciprocal rank always, with Graphiti's k (`graph::k`), so that a third list, the
-    // walk's, can be merged the same way (see `graph`).
+    // The graph ranking adds the two matches themselves, weighted (below).
     let by_graph = rank.graph && !rank.classic;
     if n_kw >= 3 && n_sem >= 3 && !rank.classic && !by_graph && knob("RRF", 0.0) == 0.0 {
         let span = |v: &mut dyn Iterator<Item = f32>| {
@@ -6695,11 +6720,45 @@ async fn ranked(
             h.parts.keyword = (1.0 - alpha) * k;
             h.parts.meaning = alpha * s;
         }
+    } else if by_graph {
+        // Weighted scores: a keyword match is its score for each of the query's words on a fixed curve
+        // (`KEYWORD_HALF`), times the share of the query's words the fact holds, each word counted by how rare it
+        // is among the facts found (nothing under `KEYWORD_BAR`); meaning is the similarity itself.
+        let held: Vec<HashSet<String>> = out
+            .iter()
+            .map(|h| {
+                let text = format!(
+                    "{} {}",
+                    fact_text(&h.fact.entity, &h.fact.predicate, &h.fact.value),
+                    h.fact.quote.as_deref().unwrap_or_default()
+                );
+                stems(&text).intersection(&q_stems).cloned().collect()
+            })
+            .collect();
+        let n = out.len() as f32;
+        let rarity: HashMap<&String, f32> = q_stems
+            .iter()
+            .map(|s| {
+                let df = held.iter().filter(|m| m.contains(s)).count() as f32;
+                (s, (1.0 + (n - df + 0.5) / (df + 0.5)).ln())
+            })
+            .collect();
+        let all: f32 = rarity.values().sum::<f32>().max(f32::EPSILON);
+        for (h, m) in out.iter_mut().zip(&held) {
+            let share = m.iter().map(|s| rarity[s]).sum::<f32>() / all;
+            let each = kw(h) / q_stems.len().max(1) as f32;
+            let k = match h.bm25 > 0.0 && share >= KEYWORD_BAR {
+                true => each / (each + KEYWORD_HALF) * share,
+                false => 0.0,
+            };
+            let s = sim(h).unwrap_or(0.0);
+            h.parts.keyword = KEYWORD_WEIGHT * k;
+            h.parts.meaning = MEANING_WEIGHT * s;
+            h.score = h.parts.keyword + h.parts.meaning;
+            h.parts.fusion = "weighted";
+        }
     } else {
-        let rrf_k = match by_graph {
-            true => graph::k(),
-            false => RRF_K,
-        };
+        let rrf_k = RRF_K;
         out.sort_by(|a, b| kw(b).total_cmp(&kw(a)).then(tiebreak(a, b)));
         for (r, h) in out.iter_mut().filter(|h| h.bm25 > 0.0).enumerate() {
             h.score += 1.0 / (rrf_k + r as f32);
@@ -6720,14 +6779,20 @@ async fn ranked(
         h.parts.origin = 1.0;
         h.parts.time = 1.0;
     }
-    // What only an agent wrote ranks below what was observed or stated about as well matched (`AGENT_SCALE`). The
+    // What only an agent wrote ranks below what was observed or stated about as well matched: in the graph ranking
+    // by a fixed step that only breaks near-ties (`AGENT_STEP`), else by a scale (`AGENT_SCALE`). The
     // classic ranking is the ranking as it was, so it is left alone.
     let agent = knob("AGENT", AGENT_SCALE);
     for h in out.iter_mut() {
         h.origin = vis.fact_origin(&h.fact);
         if h.origin == Some(crate::origin::Origin::Agent) && !rank.classic {
-            h.score *= agent;
-            h.parts.origin = agent;
+            if by_graph {
+                h.parts.agent_step = AGENT_STEP.min(h.score);
+                h.score -= h.parts.agent_step;
+            } else {
+                h.score *= agent;
+                h.parts.origin = agent;
+            }
         }
     }
     // The time the query names: a fact stated in it, or whose value names one of its years, is in time; one
@@ -6753,8 +6818,12 @@ async fn ranked(
         }
         if mode == 1 {
             // In time first, each side in score order.
+            let first = match by_graph {
+                true => TIER,
+                false => 1.0,
+            };
             for h in out.iter_mut().filter(|h| h.in_window) {
-                h.score += 1.0;
+                h.score += first;
                 h.parts.time_first = true;
             }
         }
