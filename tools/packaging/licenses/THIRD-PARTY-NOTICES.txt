@@ -21,7 +21,7 @@ Contents
 1. RUST CRATES
 ================================================================================
 
-addr2line 0.25.1 (Apache-2.0 OR MIT) https://github.com/gimli-rs/addr2line
+addr2line 0.27.1 (Apache-2.0 OR MIT) https://github.com/gimli-rs/addr2line
 adler2 2.0.1 (0BSD OR MIT OR Apache-2.0) https://github.com/oyvindln/adler2
 adobe-cmap-parser 0.4.1 (MIT) https://github.com/jrmuizel/adobe-cmap-parser
 aead 0.5.2 (MIT OR Apache-2.0) https://github.com/RustCrypto/traits
@@ -41,7 +41,7 @@ anstream 1.0.0 (MIT OR Apache-2.0) https://github.com/rust-cli/anstyle.git
 anstyle 1.0.14 (MIT OR Apache-2.0) https://github.com/rust-cli/anstyle.git
 anstyle-parse 1.0.0 (MIT OR Apache-2.0) https://github.com/rust-cli/anstyle.git
 anstyle-query 1.1.5 (MIT OR Apache-2.0) https://github.com/rust-cli/anstyle.git
-anyhow 1.0.104 (MIT OR Apache-2.0) https://github.com/dtolnay/anyhow
+anyhow 1.0.105 (MIT OR Apache-2.0) https://github.com/dtolnay/anyhow
 apache-avro 0.21.0 (Apache-2.0) https://github.com/apache/avro-rs
 arc-swap 1.9.2 (MIT OR Apache-2.0) https://github.com/vorner/arc-swap
 arcstr 1.2.0 (Apache-2.0 OR MIT OR Zlib) https://github.com/thomcc/arcstr
@@ -49,7 +49,7 @@ array-init 2.1.0 (MIT OR Apache-2.0) https://github.com/Manishearth/array-init/
 arrayref 0.3.9 (BSD-2-Clause) https://github.com/droundy/arrayref
 arrayvec 0.7.8 (MIT OR Apache-2.0) https://github.com/bluss/arrayvec
 arrow 58.4.0 (Apache-2.0) https://github.com/apache/arrow-rs
-arrow-arith 58.4.0 (Apache-2.0) https://github.com/apache/arrow-rs
+arrow-arith 58.4.2 (Apache-2.0) https://github.com/apache/arrow-rs
 arrow-array 58.4.2 (Apache-2.0 AND MIT) https://github.com/apache/arrow-rs
 arrow-buffer 58.4.2 (Apache-2.0) https://github.com/apache/arrow-rs
 arrow-cast 58.4.0 (Apache-2.0) https://github.com/apache/arrow-rs
@@ -102,7 +102,7 @@ aws-types 1.6.0 (Apache-2.0) https://github.com/smithy-lang/smithy-rs
 axum 0.8.9 (MIT) https://github.com/tokio-rs/axum
 axum-core 0.5.6 (MIT) https://github.com/tokio-rs/axum
 backon 1.6.0 (Apache-2.0) https://github.com/Xuanwo/backon
-backtrace 0.3.76 (MIT OR Apache-2.0) https://github.com/rust-lang/backtrace-rs
+backtrace 0.3.77 (MIT OR Apache-2.0) https://github.com/rust-lang/backtrace-rs
 base16ct 0.2.0 (Apache-2.0 OR MIT) https://github.com/RustCrypto/formats/tree/master/base16ct
 base16ct 1.0.0 (Apache-2.0 OR MIT) https://github.com/RustCrypto/formats
 base64 0.13.1 (MIT OR Apache-2.0) https://github.com/marshallpierce/rust-base64
@@ -131,7 +131,7 @@ bumpalo 3.20.3 (MIT OR Apache-2.0) https://github.com/fitzgen/bumpalo
 bytemuck 1.25.2 (Zlib OR Apache-2.0 OR MIT) https://github.com/Lokathor/bytemuck
 bytemuck_derive 1.12.1 (Zlib OR Apache-2.0 OR MIT) https://github.com/Lokathor/bytemuck
 byteorder 1.5.0 (Unlicense OR MIT) https://github.com/BurntSushi/byteorder
-bytes 1.12.1 (MIT) https://github.com/tokio-rs/bytes
+bytes 1.12.2 (MIT) https://github.com/tokio-rs/bytes
 bytes-utils 0.1.4 (Apache-2.0 OR MIT) https://github.com/vorner/bytes-utils
 castaway 0.2.4 (MIT) https://github.com/sagebind/castaway
 cbc 0.1.2 (MIT OR Apache-2.0) https://github.com/RustCrypto/block-modes
@@ -141,7 +141,7 @@ cfg-if 1.0.5 (MIT OR Apache-2.0) https://github.com/rust-lang/cfg-if
 chacha20 0.9.1 (Apache-2.0 OR MIT) https://github.com/RustCrypto/stream-ciphers
 chacha20 0.10.2 (MIT OR Apache-2.0) https://github.com/RustCrypto/stream-ciphers
 chacha20poly1305 0.10.1 (Apache-2.0 OR MIT) https://github.com/RustCrypto/AEADs/tree/master/chacha20poly1305
-chrono 0.4.45 (Apache-2.0 OR MIT) https://github.com/chronotope/chrono
+chrono 0.4.46 (Apache-2.0 OR MIT) https://github.com/chronotope/chrono
 chrono-tz 0.10.4 (MIT OR Apache-2.0) https://github.com/chronotope/chrono-tz
 cipher 0.4.4 (MIT OR Apache-2.0) https://github.com/RustCrypto/traits
 cipher 0.5.2 (MIT OR Apache-2.0) https://github.com/RustCrypto/traits
@@ -203,36 +203,36 @@ darling_macro 0.24.1 (MIT) https://github.com/TedDriggs/darling
 dary_heap 0.3.9 (MIT OR Apache-2.0) https://github.com/hanmertens/dary_heap
 dashmap 6.2.1 (MIT) https://github.com/xacrimon/dashmap
 data-encoding 2.11.1 (MIT) https://github.com/ia0/data-encoding
-datafusion 54.1.0 (Apache-2.0) https://github.com/apache/datafusion
-datafusion-catalog 54.1.0 (Apache-2.0) https://github.com/apache/datafusion
-datafusion-catalog-listing 54.1.0 (Apache-2.0) https://github.com/apache/datafusion
-datafusion-common 54.1.0 (Apache-2.0) https://github.com/apache/datafusion
-datafusion-common-runtime 54.1.0 (Apache-2.0) https://github.com/apache/datafusion
-datafusion-datasource 54.1.0 (Apache-2.0) https://github.com/apache/datafusion
-datafusion-datasource-arrow 54.1.0 (Apache-2.0) https://github.com/apache/datafusion
-datafusion-datasource-csv 54.1.0 (Apache-2.0) https://github.com/apache/datafusion
-datafusion-datasource-json 54.1.0 (Apache-2.0) https://github.com/apache/datafusion
-datafusion-doc 54.1.0 (Apache-2.0) https://github.com/apache/datafusion
-datafusion-execution 54.1.0 (Apache-2.0) https://github.com/apache/datafusion
-datafusion-expr 54.1.0 (Apache-2.0) https://github.com/apache/datafusion
-datafusion-expr-common 54.1.0 (Apache-2.0) https://github.com/apache/datafusion
-datafusion-functions 54.1.0 (Apache-2.0) https://github.com/apache/datafusion
-datafusion-functions-aggregate 54.1.0 (Apache-2.0) https://github.com/apache/datafusion
-datafusion-functions-aggregate-common 54.1.0 (Apache-2.0) https://github.com/apache/datafusion
-datafusion-functions-nested 54.1.0 (Apache-2.0) https://github.com/apache/datafusion
-datafusion-functions-table 54.1.0 (Apache-2.0) https://github.com/apache/datafusion
-datafusion-functions-window 54.1.0 (Apache-2.0) https://github.com/apache/datafusion
-datafusion-functions-window-common 54.1.0 (Apache-2.0) https://github.com/apache/datafusion
-datafusion-macros 54.1.0 (Apache-2.0) https://github.com/apache/datafusion
-datafusion-optimizer 54.1.0 (Apache-2.0) https://github.com/apache/datafusion
-datafusion-physical-expr 54.1.0 (Apache-2.0) https://github.com/apache/datafusion
-datafusion-physical-expr-adapter 54.1.0 (Apache-2.0) https://github.com/apache/datafusion
-datafusion-physical-expr-common 54.1.0 (Apache-2.0) https://github.com/apache/datafusion
-datafusion-physical-optimizer 54.1.0 (Apache-2.0) https://github.com/apache/datafusion
-datafusion-physical-plan 54.1.0 (Apache-2.0) https://github.com/apache/datafusion
-datafusion-pruning 54.1.0 (Apache-2.0) https://github.com/apache/datafusion
-datafusion-session 54.1.0 (Apache-2.0) https://github.com/apache/datafusion
-datafusion-sql 54.1.0 (Apache-2.0) https://github.com/apache/datafusion
+datafusion 54.2.0 (Apache-2.0) https://github.com/apache/datafusion
+datafusion-catalog 54.2.0 (Apache-2.0) https://github.com/apache/datafusion
+datafusion-catalog-listing 54.2.0 (Apache-2.0) https://github.com/apache/datafusion
+datafusion-common 54.2.0 (Apache-2.0) https://github.com/apache/datafusion
+datafusion-common-runtime 54.2.0 (Apache-2.0) https://github.com/apache/datafusion
+datafusion-datasource 54.2.0 (Apache-2.0) https://github.com/apache/datafusion
+datafusion-datasource-arrow 54.2.0 (Apache-2.0) https://github.com/apache/datafusion
+datafusion-datasource-csv 54.2.0 (Apache-2.0) https://github.com/apache/datafusion
+datafusion-datasource-json 54.2.0 (Apache-2.0) https://github.com/apache/datafusion
+datafusion-doc 54.2.0 (Apache-2.0) https://github.com/apache/datafusion
+datafusion-execution 54.2.0 (Apache-2.0) https://github.com/apache/datafusion
+datafusion-expr 54.2.0 (Apache-2.0) https://github.com/apache/datafusion
+datafusion-expr-common 54.2.0 (Apache-2.0) https://github.com/apache/datafusion
+datafusion-functions 54.2.0 (Apache-2.0) https://github.com/apache/datafusion
+datafusion-functions-aggregate 54.2.0 (Apache-2.0) https://github.com/apache/datafusion
+datafusion-functions-aggregate-common 54.2.0 (Apache-2.0) https://github.com/apache/datafusion
+datafusion-functions-nested 54.2.0 (Apache-2.0) https://github.com/apache/datafusion
+datafusion-functions-table 54.2.0 (Apache-2.0) https://github.com/apache/datafusion
+datafusion-functions-window 54.2.0 (Apache-2.0) https://github.com/apache/datafusion
+datafusion-functions-window-common 54.2.0 (Apache-2.0) https://github.com/apache/datafusion
+datafusion-macros 54.2.0 (Apache-2.0) https://github.com/apache/datafusion
+datafusion-optimizer 54.2.0 (Apache-2.0) https://github.com/apache/datafusion
+datafusion-physical-expr 54.2.0 (Apache-2.0) https://github.com/apache/datafusion
+datafusion-physical-expr-adapter 54.2.0 (Apache-2.0) https://github.com/apache/datafusion
+datafusion-physical-expr-common 54.2.0 (Apache-2.0) https://github.com/apache/datafusion
+datafusion-physical-optimizer 54.2.0 (Apache-2.0) https://github.com/apache/datafusion
+datafusion-physical-plan 54.2.0 (Apache-2.0) https://github.com/apache/datafusion
+datafusion-pruning 54.2.0 (Apache-2.0) https://github.com/apache/datafusion
+datafusion-session 54.2.0 (Apache-2.0) https://github.com/apache/datafusion
+datafusion-sql 54.2.0 (Apache-2.0) https://github.com/apache/datafusion
 debugid 0.8.0 (Apache-2.0) https://github.com/getsentry/rust-debugid
 der 0.7.10 (Apache-2.0 OR MIT) https://github.com/RustCrypto/formats/tree/master/der
 der 0.8.3 (Apache-2.0 OR MIT) https://github.com/RustCrypto/formats
@@ -278,7 +278,7 @@ filetime 0.2.30 (MIT OR Apache-2.0) https://github.com/alexcrichton/filetime
 find-crate 0.6.3 (Apache-2.0 OR MIT) https://github.com/taiki-e/find-crate
 fixedbitset 0.5.7 (MIT OR Apache-2.0) https://github.com/petgraph/fixedbitset
 flatbuffers 25.12.19 (Apache-2.0) https://github.com/google/flatbuffers
-flate2 1.1.10 (MIT OR Apache-2.0) https://github.com/rust-lang/flate2-rs
+flate2 1.1.11 (MIT OR Apache-2.0) https://github.com/rust-lang/flate2-rs
 fluent 0.17.0 (Apache-2.0 OR MIT) https://github.com/projectfluent/fluent-rs
 fluent-bundle 0.16.0 (Apache-2.0 OR MIT) https://github.com/projectfluent/fluent-rs
 fluent-langneg 0.13.1 (Apache-2.0 OR MIT) https://github.com/projectfluent/fluent-langneg-rs
@@ -307,7 +307,7 @@ getrandom 0.3.4 (MIT OR Apache-2.0) https://github.com/rust-random/getrandom
 getrandom 0.4.3 (MIT OR Apache-2.0) https://github.com/rust-random/getrandom
 ghash 0.5.1 (Apache-2.0 OR MIT) https://github.com/RustCrypto/universal-hashes
 ghash 0.6.0 (Apache-2.0 OR MIT) https://github.com/RustCrypto/universal-hashes
-gimli 0.32.3 (MIT OR Apache-2.0) https://github.com/gimli-rs/gimli
+gimli 0.34.1 (MIT OR Apache-2.0) https://github.com/gimli-rs/gimli
 glob 0.3.4 (MIT OR Apache-2.0) https://github.com/rust-lang/glob
 group 0.13.0 (MIT OR Apache-2.0) https://github.com/zkcrypto/group
 group 0.14.0 (MIT OR Apache-2.0) https://github.com/zkcrypto/group
@@ -327,7 +327,7 @@ hostname 0.4.2 (MIT) https://github.com/djc/hostname
 hpke 0.12.0 (MIT OR Apache-2.0) https://github.com/rozbb/rust-hpke
 htmd 0.6.1 (Apache-2.0) https://github.com/letmutex/htmd
 html5ever 0.40.1 (MIT OR Apache-2.0) https://github.com/servo/html5ever
-http 1.5.0 (MIT OR Apache-2.0) https://github.com/hyperium/http
+http 1.6.0 (MIT OR Apache-2.0) https://github.com/hyperium/http
 http-body 1.1.0 (MIT) https://github.com/hyperium/http-body
 http-body-util 0.1.5 (MIT) https://github.com/hyperium/http-body
 httparse 1.10.1 (MIT OR Apache-2.0) https://github.com/seanmonstar/httparse
@@ -335,9 +335,9 @@ httpdate 1.0.3 (MIT OR Apache-2.0) https://github.com/pyfisch/httpdate
 humantime 2.4.0 (MIT OR Apache-2.0) https://github.com/chronotope/humantime
 hybrid-array 0.2.3 (MIT OR Apache-2.0) https://github.com/RustCrypto/hybrid-array
 hybrid-array 0.4.15 (MIT OR Apache-2.0) https://github.com/RustCrypto/hybrid-array
-hyper 1.12.0 (MIT) https://github.com/hyperium/hyper
+hyper 1.13.1 (MIT) https://github.com/hyperium/hyper
 hyper-rustls 0.27.10 (Apache-2.0 OR ISC OR MIT) https://github.com/rustls/hyper-rustls
-hyper-util 0.1.21 (MIT) https://github.com/hyperium/hyper-util
+hyper-util 0.1.22 (MIT) https://github.com/hyperium/hyper-util
 hyperloglogplus 0.4.1 (MIT) https://github.com/tabac/hyperloglog.rs
 i18n-config 0.4.8 (MIT) https://github.com/kellpossible/cargo-i18n/tree/master/i18n-config
 i18n-embed 0.16.0 (MIT) https://github.com/kellpossible/cargo-i18n/tree/master/i18n-embed
@@ -367,7 +367,7 @@ indexmap 2.14.2 (Apache-2.0 OR MIT) https://github.com/indexmap-rs/indexmap
 indicatif 0.18.6 (MIT) https://github.com/console-rs/indicatif
 inout 0.1.4 (MIT OR Apache-2.0) https://github.com/RustCrypto/utils
 inout 0.2.6 (MIT OR Apache-2.0) https://github.com/RustCrypto/utils
-instant-acme 0.8.5 (Apache-2.0) https://github.com/djc/instant-acme
+instant-acme 0.8.6 (Apache-2.0) https://github.com/djc/instant-acme
 integer-encoding 3.0.4 (MIT) https://github.com/dermesser/integer-encoding-rs
 intl-memoizer 0.5.3 (Apache-2.0 OR MIT) https://github.com/projectfluent/fluent-rs
 intl_pluralrules 7.0.2 (Apache-2.0 OR MIT) https://github.com/zbraniecki/pluralrules
@@ -414,7 +414,7 @@ lexical-parse-integer 1.0.6 (MIT OR Apache-2.0) https://github.com/Alexhuszagh/r
 lexical-util 1.0.7 (MIT OR Apache-2.0) https://github.com/Alexhuszagh/rust-lexical
 lexical-write-float 1.0.6 (MIT OR Apache-2.0) https://github.com/Alexhuszagh/rust-lexical
 lexical-write-integer 1.0.6 (MIT OR Apache-2.0) https://github.com/Alexhuszagh/rust-lexical
-libc 0.2.190 (MIT OR Apache-2.0) https://github.com/rust-lang/libc
+libc 0.2.191 (MIT OR Apache-2.0) https://github.com/rust-lang/libc
 libloading 0.9.1 (ISC) https://github.com/nagisa/rust_libloading/
 libm 0.2.16 (MIT) https://github.com/rust-lang/compiler-builtins
 libsais-rs 0.2.2 (Apache-2.0) https://github.com/henriksson-lab/libsais-rs
@@ -461,7 +461,7 @@ num-conv 0.2.2 (MIT OR Apache-2.0) https://github.com/jhpratt/num-conv
 num-integer 0.1.47 (MIT OR Apache-2.0) https://github.com/rust-num/num-integer
 num-traits 0.2.19 (MIT OR Apache-2.0) https://github.com/rust-num/num-traits
 num_cpus 1.17.0 (MIT OR Apache-2.0) https://github.com/seanmonstar/num_cpus
-object 0.37.3 (Apache-2.0 OR MIT) https://github.com/gimli-rs/object
+object 0.40.0 (Apache-2.0 OR MIT) https://github.com/gimli-rs/object
 object_store 0.13.2 (MIT OR Apache-2.0) https://github.com/apache/arrow-rs-object-store
 object_store 0.14.2 (MIT OR Apache-2.0) https://github.com/apache/arrow-rs-object-store
 object_store_opendal 0.60.4 (Apache-2.0) https://github.com/apache/opendal
@@ -554,8 +554,8 @@ proc-macro-error-attr3 3.1.1 (MIT OR Apache-2.0) https://github.com/gamma0987/pr
 proc-macro-error3 3.1.1 (MIT OR Apache-2.0) https://github.com/gamma0987/proc-macro-error3
 proc-macro2 1.0.107 (MIT OR Apache-2.0) https://github.com/dtolnay/proc-macro2
 prometheus 0.14.0 (Apache-2.0) https://github.com/tikv/rust-prometheus
-prost 0.14.4 (Apache-2.0) https://github.com/tokio-rs/prost
-prost-derive 0.14.4 (Apache-2.0) https://github.com/tokio-rs/prost
+prost 0.14.6 (Apache-2.0) https://github.com/tokio-rs/prost
+prost-derive 0.14.6 (Apache-2.0) https://github.com/tokio-rs/prost
 prost-types 0.14.4 (Apache-2.0) https://github.com/tokio-rs/prost
 quick-xml 0.39.4 (MIT) https://github.com/tafia/quick-xml
 quick-xml 0.41.0 (MIT) https://github.com/tafia/quick-xml
@@ -577,7 +577,7 @@ rawpointer 0.2.1 (MIT OR Apache-2.0) https://github.com/bluss/rawpointer/
 rayon 1.12.0 (MIT OR Apache-2.0) https://github.com/rayon-rs/rayon
 rayon-cond 0.4.0 (Apache-2.0 OR MIT) https://github.com/cuviper/rayon-cond
 rayon-core 1.13.0 (MIT OR Apache-2.0) https://github.com/rayon-rs/rayon
-rcgen 0.14.10 (MIT OR Apache-2.0) https://github.com/rustls/rcgen
+rcgen 0.14.12 (MIT OR Apache-2.0) https://github.com/rustls/rcgen
 ref-cast 1.0.27 (MIT OR Apache-2.0) https://github.com/dtolnay/ref-cast
 ref-cast-impl 1.0.27 (MIT OR Apache-2.0) https://github.com/dtolnay/ref-cast
 regex 1.13.1 (MIT OR Apache-2.0) https://github.com/rust-lang/regex
@@ -606,8 +606,8 @@ rustc-demangle 0.1.28 (MIT OR Apache-2.0) https://github.com/rust-lang/rustc-dem
 rustc-hash 2.1.3 (Apache-2.0 OR MIT) https://github.com/rust-lang/rustc-hash
 rusticata-macros 4.1.0 (MIT OR Apache-2.0) https://github.com/rusticata/rusticata-macros.git
 rustix 1.1.5 (Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT) https://github.com/bytecodealliance/rustix
-rustls 0.23.46 (Apache-2.0 OR MIT OR ISC) https://github.com/rustls/rustls
-rustls-native-certs 0.8.4 (Apache-2.0 OR ISC OR MIT) https://github.com/rustls/rustls-native-certs
+rustls 0.23.49 (Apache-2.0 OR MIT OR ISC) https://github.com/rustls/rustls
+rustls-native-certs 0.8.5 (Apache-2.0 OR ISC OR MIT) https://github.com/rustls/rustls-native-certs
 rustls-pki-types 1.15.1 (MIT OR Apache-2.0) https://github.com/rustls/pki-types
 rustls-platform-verifier 0.7.1 (MIT OR Apache-2.0) https://github.com/rustls/rustls-platform-verifier
 rustls-webpki 0.103.15 (ISC) https://github.com/rustls/webpki
@@ -617,8 +617,8 @@ safetensors 0.8.0 (Apache-2.0) https://github.com/huggingface/safetensors
 salsa20 0.10.2 (MIT OR Apache-2.0) https://github.com/RustCrypto/stream-ciphers
 salsa20 0.11.0 (MIT OR Apache-2.0) https://github.com/RustCrypto/stream-ciphers
 same-file 1.0.6 (Unlicense OR MIT) https://github.com/BurntSushi/same-file
-schemars 1.2.2 (MIT) https://github.com/GREsau/schemars
-schemars_derive 1.2.2 (MIT) https://github.com/GREsau/schemars
+schemars 1.2.3 (MIT) https://github.com/GREsau/schemars
+schemars_derive 1.2.3 (MIT) https://github.com/GREsau/schemars
 scopeguard 1.2.0 (MIT OR Apache-2.0) https://github.com/bluss/scopeguard
 scrypt 0.11.0 (MIT OR Apache-2.0) https://github.com/RustCrypto/password-hashes/tree/master/scrypt
 scrypt 0.12.0 (MIT OR Apache-2.0) https://github.com/RustCrypto/password-hashes
@@ -629,21 +629,21 @@ security-framework 3.7.0 (MIT OR Apache-2.0) https://github.com/kornelski/rust-s
 security-framework-sys 2.17.0 (MIT OR Apache-2.0) https://github.com/kornelski/rust-security-framework
 self_cell 1.3.0 (Apache-2.0 OR GPL-2.0-only) https://github.com/Voultapher/self_cell
 semver 1.0.28 (MIT OR Apache-2.0) https://github.com/dtolnay/semver
-sentry 0.49.3 (MIT) https://github.com/getsentry/sentry-rust
-sentry-anyhow 0.49.3 (MIT) https://github.com/getsentry/sentry-rust
-sentry-backtrace 0.49.3 (MIT) https://github.com/getsentry/sentry-rust
-sentry-contexts 0.49.3 (MIT) https://github.com/getsentry/sentry-rust
-sentry-core 0.49.3 (MIT) https://github.com/getsentry/sentry-rust
-sentry-panic 0.49.3 (MIT) https://github.com/getsentry/sentry-rust
-sentry-types 0.49.3 (MIT) https://github.com/getsentry/sentry-rust
+sentry 0.49.6 (MIT) https://github.com/getsentry/sentry-rust
+sentry-anyhow 0.49.6 (MIT) https://github.com/getsentry/sentry-rust
+sentry-backtrace 0.49.6 (MIT) https://github.com/getsentry/sentry-rust
+sentry-contexts 0.49.6 (MIT) https://github.com/getsentry/sentry-rust
+sentry-core 0.49.6 (MIT) https://github.com/getsentry/sentry-rust
+sentry-panic 0.49.6 (MIT) https://github.com/getsentry/sentry-rust
+sentry-types 0.49.6 (MIT) https://github.com/getsentry/sentry-rust
 seq-macro 0.3.6 (MIT OR Apache-2.0) https://github.com/dtolnay/seq-macro
-serde 1.0.229 (MIT OR Apache-2.0) https://github.com/serde-rs/serde
+serde 1.0.230 (MIT OR Apache-2.0) https://github.com/serde-rs/serde
 serde-big-array 0.5.1 (MIT OR Apache-2.0) https://github.com/est31/serde-big-array
 serde_bytes 0.11.19 (MIT OR Apache-2.0) https://github.com/serde-rs/bytes
-serde_core 1.0.229 (MIT OR Apache-2.0) https://github.com/serde-rs/serde
-serde_derive 1.0.229 (MIT OR Apache-2.0) https://github.com/serde-rs/serde
+serde_core 1.0.230 (MIT OR Apache-2.0) https://github.com/serde-rs/serde
+serde_derive 1.0.230 (MIT OR Apache-2.0) https://github.com/serde-rs/serde
 serde_derive_internals 0.30.0 (MIT OR Apache-2.0) https://github.com/serde-rs/serde
-serde_json 1.0.151 (MIT OR Apache-2.0) https://github.com/serde-rs/json
+serde_json 1.0.157 (MIT OR Apache-2.0) https://github.com/serde-rs/json
 serde_path_to_error 0.1.20 (MIT OR Apache-2.0) https://github.com/dtolnay/path-to-error
 serde_repr 0.1.21 (MIT OR Apache-2.0) https://github.com/dtolnay/serde-repr
 serde_urlencoded 0.7.1 (MIT OR Apache-2.0) https://github.com/nox/serde_urlencoded
@@ -653,7 +653,7 @@ serdect 0.2.0 (Apache-2.0 OR MIT) https://github.com/RustCrypto/formats/tree/mas
 sha1 0.10.7 (MIT OR Apache-2.0) https://github.com/RustCrypto/hashes
 sha1 0.11.0 (MIT OR Apache-2.0) https://github.com/RustCrypto/hashes
 sha2 0.10.9 (MIT OR Apache-2.0) https://github.com/RustCrypto/hashes
-sha2 0.11.0 (MIT OR Apache-2.0) https://github.com/RustCrypto/hashes
+sha2 0.11.3 (MIT OR Apache-2.0) https://github.com/RustCrypto/hashes
 sha3 0.10.9 (MIT OR Apache-2.0) https://github.com/RustCrypto/hashes
 shlex 2.0.1 (MIT OR Apache-2.0) https://github.com/comex/rust-shlex
 signal-hook-registry 1.4.8 (MIT OR Apache-2.0) https://github.com/vorner/signal-hook
@@ -713,16 +713,16 @@ tiny-keccak 2.0.2 (CC0-1.0)
 tinystr 0.8.4 (Unicode-3.0) https://github.com/unicode-org/icu4x
 tinyvec 1.13.3 (Zlib OR Apache-2.0 OR MIT) https://github.com/Lokathor/tinyvec
 tokenizers 0.23.2 (Apache-2.0) https://github.com/huggingface/tokenizers
-tokio 1.53.2 (MIT) https://github.com/tokio-rs/tokio
+tokio 1.54.2 (MIT) https://github.com/tokio-rs/tokio
 tokio-macros 2.7.2 (MIT) https://github.com/tokio-rs/tokio
 tokio-rustls 0.26.6 (MIT OR Apache-2.0) https://github.com/rustls/tokio-rustls
 tokio-stream 0.1.19 (MIT) https://github.com/tokio-rs/tokio
 tokio-util 0.7.19 (MIT) https://github.com/tokio-rs/tokio
 toml 0.5.11 (MIT OR Apache-2.0) https://github.com/toml-rs/toml
-toml_datetime 1.1.2+spec-1.1.0 (MIT OR Apache-2.0) https://github.com/toml-rs/toml
-toml_edit 0.25.16+spec-1.1.0 (MIT OR Apache-2.0) https://github.com/toml-rs/toml
-toml_parser 1.1.4+spec-1.1.0 (MIT OR Apache-2.0) https://github.com/toml-rs/toml
-toml_writer 1.1.3+spec-1.1.0 (MIT OR Apache-2.0) https://github.com/toml-rs/toml
+toml_datetime 1.1.3+spec-1.1.0 (MIT OR Apache-2.0) https://github.com/toml-rs/toml
+toml_edit 0.25.21+spec-1.1.0 (MIT OR Apache-2.0) https://github.com/toml-rs/toml
+toml_parser 1.1.7+spec-1.1.0 (MIT OR Apache-2.0) https://github.com/toml-rs/toml
+toml_writer 1.2.0+spec-1.1.0 (MIT OR Apache-2.0) https://github.com/toml-rs/toml
 tower 0.5.3 (MIT) https://github.com/tower-rs/tower
 tower-http 0.6.11 (MIT) https://github.com/tower-rs/tower-http
 tower-layer 0.3.3 (MIT) https://github.com/tower-rs/tower
@@ -767,7 +767,7 @@ utf8-ranges 1.0.5 (Unlicense OR MIT) https://github.com/BurntSushi/utf8-ranges
 utf8-zero 0.8.1 (MIT OR Apache-2.0) https://github.com/algesten/utf8-zero
 utf8_iter 1.0.4 (Apache-2.0 OR MIT) https://github.com/hsivonen/utf8_iter
 utf8parse 0.2.2 (Apache-2.0 OR MIT) https://github.com/alacritty/vte
-uuid 1.27.0 (Apache-2.0 OR MIT) https://github.com/uuid-rs/uuid
+uuid 1.29.3 (Apache-2.0 OR MIT) https://github.com/uuid-rs/uuid
 vsimd 0.8.0 (MIT) https://github.com/Nugine/simd
 walkdir 2.5.0 (Unlicense OR MIT) https://github.com/BurntSushi/walkdir
 want 0.3.2 (MIT) https://github.com/seanmonstar/want
@@ -795,7 +795,7 @@ zeroize_derive 1.5.0 (Apache-2.0 OR MIT) https://github.com/RustCrypto/utils
 zerotrie 0.2.5 (Unicode-3.0) https://github.com/unicode-org/icu4x
 zerovec 0.11.8 (Unicode-3.0) https://github.com/unicode-org/icu4x
 zerovec-derive 0.11.6 (Unicode-3.0) https://github.com/unicode-org/icu4x
-zip 9.8.2 (MIT) https://github.com/zip-rs/zip2
+zip 9.9.0 (MIT) https://github.com/zip-rs/zip2
 zlib-rs 0.6.8 (Zlib) https://github.com/trifectatechfoundation/zlib-rs
 zmij 1.0.23 (MIT) https://github.com/dtolnay/zmij
 zopfli 0.8.4 (Apache-2.0) https://github.com/zopfli-rs/zopfli
@@ -1666,7 +1666,7 @@ Used by:
 --------------------------------------------------------------------------------
 Apache License 2.0 (Apache-2.0)
 Used by:
-  arrow-arith 58.4.0
+  arrow-arith 58.4.2
   arrow-array 58.4.2
   arrow-buffer 58.4.2
   arrow-cast 58.4.0
@@ -2843,36 +2843,36 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 --------------------------------------------------------------------------------
 Apache License 2.0 (Apache-2.0)
 Used by:
-  datafusion-catalog-listing 54.1.0
-  datafusion-catalog 54.1.0
-  datafusion-common-runtime 54.1.0
-  datafusion-common 54.1.0
-  datafusion-datasource-arrow 54.1.0
-  datafusion-datasource-csv 54.1.0
-  datafusion-datasource-json 54.1.0
-  datafusion-datasource 54.1.0
-  datafusion-doc 54.1.0
-  datafusion-execution 54.1.0
-  datafusion-expr-common 54.1.0
-  datafusion-expr 54.1.0
-  datafusion-functions-aggregate-common 54.1.0
-  datafusion-functions-aggregate 54.1.0
-  datafusion-functions-nested 54.1.0
-  datafusion-functions-table 54.1.0
-  datafusion-functions-window-common 54.1.0
-  datafusion-functions-window 54.1.0
-  datafusion-functions 54.1.0
-  datafusion-macros 54.1.0
-  datafusion-optimizer 54.1.0
-  datafusion-physical-expr-adapter 54.1.0
-  datafusion-physical-expr-common 54.1.0
-  datafusion-physical-expr 54.1.0
-  datafusion-physical-optimizer 54.1.0
-  datafusion-physical-plan 54.1.0
-  datafusion-pruning 54.1.0
-  datafusion-session 54.1.0
-  datafusion-sql 54.1.0
-  datafusion 54.1.0
+  datafusion-catalog-listing 54.2.0
+  datafusion-catalog 54.2.0
+  datafusion-common-runtime 54.2.0
+  datafusion-common 54.2.0
+  datafusion-datasource-arrow 54.2.0
+  datafusion-datasource-csv 54.2.0
+  datafusion-datasource-json 54.2.0
+  datafusion-datasource 54.2.0
+  datafusion-doc 54.2.0
+  datafusion-execution 54.2.0
+  datafusion-expr-common 54.2.0
+  datafusion-expr 54.2.0
+  datafusion-functions-aggregate-common 54.2.0
+  datafusion-functions-aggregate 54.2.0
+  datafusion-functions-nested 54.2.0
+  datafusion-functions-table 54.2.0
+  datafusion-functions-window-common 54.2.0
+  datafusion-functions-window 54.2.0
+  datafusion-functions 54.2.0
+  datafusion-macros 54.2.0
+  datafusion-optimizer 54.2.0
+  datafusion-physical-expr-adapter 54.2.0
+  datafusion-physical-expr-common 54.2.0
+  datafusion-physical-expr 54.2.0
+  datafusion-physical-optimizer 54.2.0
+  datafusion-physical-plan 54.2.0
+  datafusion-pruning 54.2.0
+  datafusion-session 54.2.0
+  datafusion-sql 54.2.0
+  datafusion 54.2.0
 --------------------------------------------------------------------------------
 
 
@@ -5949,7 +5949,7 @@ Used by:
   iceberg-catalog-rest 0.10.1
   iceberg-storage-opendal 0.10.1
   iceberg 0.10.1
-  instant-acme 0.8.5
+  instant-acme 0.8.6
   jsonb 0.5.6
   mea 0.6.7
   opendal 0.57.0
@@ -7247,10 +7247,10 @@ Used by:
   clap_builder 4.6.7
   clap_derive 4.6.7
   clap_lex 1.1.1
-  toml_datetime 1.1.2+spec-1.1.0
-  toml_edit 0.25.16+spec-1.1.0
-  toml_parser 1.1.4+spec-1.1.0
-  toml_writer 1.1.3+spec-1.1.0
+  toml_datetime 1.1.3+spec-1.1.0
+  toml_edit 0.25.21+spec-1.1.0
+  toml_parser 1.1.7+spec-1.1.0
+  toml_writer 1.2.0+spec-1.1.0
 --------------------------------------------------------------------------------
 
                                  Apache License
@@ -8952,7 +8952,7 @@ limitations under the License.
 --------------------------------------------------------------------------------
 Apache License 2.0 (Apache-2.0)
 Used by:
-  http 1.5.0
+  http 1.6.0
 --------------------------------------------------------------------------------
 
                               Apache License
@@ -11885,7 +11885,7 @@ limitations under the License.
 --------------------------------------------------------------------------------
 Apache License 2.0 (Apache-2.0)
 Used by:
-  chrono 0.4.45
+  chrono 0.4.46
   core_detect 1.0.0
   rsa 0.10.0
   weezl 0.1.12
@@ -12096,7 +12096,7 @@ limitations under the License.
 --------------------------------------------------------------------------------
 Apache License 2.0 (Apache-2.0)
 Used by:
-  addr2line 0.25.1
+  addr2line 0.27.1
   ahash 0.8.12
   arc-swap 1.9.2
   arrayvec 0.7.8
@@ -12106,7 +12106,7 @@ Used by:
   async-compression 0.4.50
   async-lock 3.4.2
   atomic-waker 1.1.2
-  backtrace 0.3.76
+  backtrace 0.3.77
   base64 0.13.1
   base64 0.22.1
   base64 0.23.1
@@ -12142,11 +12142,11 @@ Used by:
   fastrand 2.5.0
   filetime 0.2.30
   fixedbitset 0.5.7
-  flate2 1.1.10
+  flate2 1.1.11
   fnv 1.0.7
   form_urlencoded 1.2.2
   futures-timer 3.0.4
-  gimli 0.32.3
+  gimli 0.34.1
   glob 0.3.4
   group 0.13.0
   group 0.14.0
@@ -12178,7 +12178,7 @@ Used by:
   num-integer 0.1.47
   num-traits 0.2.19
   num_cpus 1.17.0
-  object 0.37.3
+  object 0.40.0
   oid-registry 0.8.1
   once_cell 1.21.4
   openssl-probe 0.2.1
@@ -12187,9 +12187,9 @@ Used by:
   parking_lot_core 0.9.12
   percent-encoding 2.3.2
   petgraph 0.8.3
-  prost-derive 0.14.4
+  prost-derive 0.14.6
   prost-types 0.14.4
-  prost 0.14.4
+  prost 0.14.6
   rawpointer 0.2.1
   rayon-cond 0.4.0
   rayon-core 1.13.0
@@ -12203,8 +12203,8 @@ Used by:
   rustc-demangle 0.1.28
   rusticata-macros 4.1.0
   rustix 1.1.5
-  rustls-native-certs 0.8.4
-  rustls 0.23.46
+  rustls-native-certs 0.8.5
+  rustls 0.23.49
   scopeguard 1.2.0
   security-framework-sys 2.17.0
   security-framework 3.7.0
@@ -12237,7 +12237,7 @@ Used by:
   unicode-segmentation 1.13.3
   unicode-width 0.2.2
   url 2.5.8
-  uuid 1.27.0
+  uuid 1.29.3
   web_atoms 0.3.0
   x509-parser 0.18.1
   xattr 1.6.1
@@ -13159,7 +13159,7 @@ Used by:
   sha1 0.10.7
   sha1 0.11.0
   sha2 0.10.9
-  sha2 0.11.0
+  sha2 0.11.3
   sha3 0.10.9
   signature 2.2.0
   signature 3.0.0
@@ -15348,7 +15348,7 @@ Used by:
   age-core 0.12.0
   age 0.12.1
   allocator-api2 0.2.21
-  anyhow 1.0.104
+  anyhow 1.0.105
   asn1-rs-impl 0.2.0
   async-trait 0.1.92
   asyncband 0.7.3
@@ -15401,7 +15401,7 @@ Used by:
   itoa 1.0.18
   kem 0.3.0-pre.0
   lance-namespace-reqwest-client 0.13.0
-  libc 0.2.190
+  libc 0.2.191
   miniz_oxide 0.8.9
   miniz_oxide 0.9.1
   monostate-impl 0.1.18
@@ -15435,7 +15435,7 @@ Used by:
   rand 0.8.8
   rand 0.9.5
   rand_chacha 0.9.0
-  rcgen 0.14.10
+  rcgen 0.14.12
   ref-cast-impl 1.0.27
   ref-cast 1.0.27
   rustc-hash 2.1.3
@@ -15444,12 +15444,12 @@ Used by:
   semver 1.0.28
   seq-macro 0.3.6
   serde-big-array 0.5.1
-  serde 1.0.229
+  serde 1.0.230
   serde_bytes 0.11.19
-  serde_core 1.0.229
-  serde_derive 1.0.229
+  serde_core 1.0.230
+  serde_derive 1.0.230
   serde_derive_internals 0.30.0
-  serde_json 1.0.151
+  serde_json 1.0.157
   serde_path_to_error 0.1.20
   serde_repr 0.1.21
   serde_urlencoded 0.7.1
@@ -18237,7 +18237,7 @@ under the original license.
 --------------------------------------------------------------------------------
 MIT License (MIT)
 Used by:
-  schemars 1.2.2
+  schemars 1.2.3
 --------------------------------------------------------------------------------
 
 #![allow(clippy::all)]
@@ -18382,7 +18382,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 --------------------------------------------------------------------------------
 MIT License (MIT)
 Used by:
-  hyper 1.12.0
+  hyper 1.13.1
 --------------------------------------------------------------------------------
 
 Copyright (c) 2014-2026 Sean McArthur
@@ -18511,7 +18511,7 @@ DEALINGS IN THE SOFTWARE.
 --------------------------------------------------------------------------------
 MIT License (MIT)
 Used by:
-  bytes 1.12.1
+  bytes 1.12.2
 --------------------------------------------------------------------------------
 
 Copyright (c) 2018 Carl Lerche
@@ -18804,7 +18804,7 @@ DEALINGS IN THE SOFTWARE.
 --------------------------------------------------------------------------------
 MIT License (MIT)
 Used by:
-  hyper-util 0.1.21
+  hyper-util 0.1.22
 --------------------------------------------------------------------------------
 
 Copyright (c) 2023-2025 Sean McArthur
@@ -19209,8 +19209,8 @@ SOFTWARE.
 --------------------------------------------------------------------------------
 MIT License (MIT)
 Used by:
-  schemars 1.2.2
-  schemars_derive 1.2.2
+  schemars 1.2.3
+  schemars_derive 1.2.3
 --------------------------------------------------------------------------------
 
 MIT License
@@ -19449,13 +19449,13 @@ SOFTWARE.
 --------------------------------------------------------------------------------
 MIT License (MIT)
 Used by:
-  sentry-anyhow 0.49.3
-  sentry-backtrace 0.49.3
-  sentry-contexts 0.49.3
-  sentry-core 0.49.3
-  sentry-panic 0.49.3
-  sentry-types 0.49.3
-  sentry 0.49.3
+  sentry-anyhow 0.49.6
+  sentry-backtrace 0.49.6
+  sentry-contexts 0.49.6
+  sentry-core 0.49.6
+  sentry-panic 0.49.6
+  sentry-types 0.49.6
+  sentry 0.49.6
 --------------------------------------------------------------------------------
 
 MIT License
@@ -19746,7 +19746,7 @@ MIT License (MIT)
 Used by:
   tokio-stream 0.1.19
   tokio-util 0.7.19
-  tokio 1.53.2
+  tokio 1.54.2
 --------------------------------------------------------------------------------
 
 MIT License
@@ -19946,7 +19946,7 @@ SOFTWARE.
 MIT License (MIT)
 Used by:
   tracing-core 0.1.36
-  zip 9.8.2
+  zip 9.9.0
 --------------------------------------------------------------------------------
 
 The MIT License (MIT)
@@ -21602,7 +21602,7 @@ and donated to the Apache Avro project in 2020.
 --------------------------------------------------------------------------------
 Used by:
   arrow 58.4.0
-  arrow-arith 58.4.0
+  arrow-arith 58.4.2
   arrow-array 58.4.2
   arrow-buffer 58.4.2
   arrow-cast 58.4.0
@@ -21646,36 +21646,36 @@ The Apache Software Foundation (https://www.apache.org/).
 
 --------------------------------------------------------------------------------
 Used by:
-  datafusion 54.1.0
-  datafusion-catalog 54.1.0
-  datafusion-catalog-listing 54.1.0
-  datafusion-common 54.1.0
-  datafusion-common-runtime 54.1.0
-  datafusion-datasource 54.1.0
-  datafusion-datasource-arrow 54.1.0
-  datafusion-datasource-csv 54.1.0
-  datafusion-datasource-json 54.1.0
-  datafusion-doc 54.1.0
-  datafusion-execution 54.1.0
-  datafusion-expr 54.1.0
-  datafusion-expr-common 54.1.0
-  datafusion-functions 54.1.0
-  datafusion-functions-aggregate 54.1.0
-  datafusion-functions-aggregate-common 54.1.0
-  datafusion-functions-nested 54.1.0
-  datafusion-functions-table 54.1.0
-  datafusion-functions-window 54.1.0
-  datafusion-functions-window-common 54.1.0
-  datafusion-macros 54.1.0
-  datafusion-optimizer 54.1.0
-  datafusion-physical-expr 54.1.0
-  datafusion-physical-expr-adapter 54.1.0
-  datafusion-physical-expr-common 54.1.0
-  datafusion-physical-optimizer 54.1.0
-  datafusion-physical-plan 54.1.0
-  datafusion-pruning 54.1.0
-  datafusion-session 54.1.0
-  datafusion-sql 54.1.0
+  datafusion 54.2.0
+  datafusion-catalog 54.2.0
+  datafusion-catalog-listing 54.2.0
+  datafusion-common 54.2.0
+  datafusion-common-runtime 54.2.0
+  datafusion-datasource 54.2.0
+  datafusion-datasource-arrow 54.2.0
+  datafusion-datasource-csv 54.2.0
+  datafusion-datasource-json 54.2.0
+  datafusion-doc 54.2.0
+  datafusion-execution 54.2.0
+  datafusion-expr 54.2.0
+  datafusion-expr-common 54.2.0
+  datafusion-functions 54.2.0
+  datafusion-functions-aggregate 54.2.0
+  datafusion-functions-aggregate-common 54.2.0
+  datafusion-functions-nested 54.2.0
+  datafusion-functions-table 54.2.0
+  datafusion-functions-window 54.2.0
+  datafusion-functions-window-common 54.2.0
+  datafusion-macros 54.2.0
+  datafusion-optimizer 54.2.0
+  datafusion-physical-expr 54.2.0
+  datafusion-physical-expr-adapter 54.2.0
+  datafusion-physical-expr-common 54.2.0
+  datafusion-physical-optimizer 54.2.0
+  datafusion-physical-plan 54.2.0
+  datafusion-pruning 54.2.0
+  datafusion-session 54.2.0
+  datafusion-sql 54.2.0
 --------------------------------------------------------------------------------
 
 Apache DataFusion
