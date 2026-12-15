@@ -1455,9 +1455,23 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
             "moment": "done", "conversation_so_far": "User: xqcarolconvo the launch plan goes to legal first"}}});
     let (status, raw) = post(&format!("{s}/mcp?org=acme"), &carol, &call).await;
     assert_eq!(status, 200, "{raw}");
+    // The step holds it for the next flush, as an end holds its transcript; flushed, it is on main for the forget to
+    // take.
+    memstore::sessions::flush().await.unwrap();
     assert!(
         !in_files("xqcarolconvo").is_empty(),
         "her conversation so far wasn't kept: {raw}"
+    );
+    // A later step's conversation is still held as she is forgotten: the flush after the forget drops it, never
+    // writing it.
+    let call = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {"name": "get_advice", "arguments": {"session_id": sid, "question": "wrap up the launch plan",
+            "moment": "done", "conversation_so_far": "User: xqcarolheldconvo legal signed off"}}});
+    let (status, raw) = post(&format!("{s}/mcp?org=acme"), &carol, &call).await;
+    assert_eq!(status, 200, "{raw}");
+    assert!(
+        in_files("xqcarolheldconvo").is_empty(),
+        "her later conversation was committed, not held: {raw}"
     );
     let call = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
         "params": {"name": "remember_memory", "arguments": {"source": "notes", "body": "xqcarolbranch owner note",
@@ -2846,6 +2860,7 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
     for t in carol_tags.iter().chain(&[
         "xqcarolsession",
         "xqcarolconvo",
+        "xqcarolheldconvo",
         "xqscriptmixed",
         "xqscriptcarols",
         "xqcallcarols",
@@ -4522,6 +4537,8 @@ async fn a_tenant_user_is_forgotten_and_a_tenant_deleted_for_good() {
         assert_eq!(status, 404, "globex {path}: {body}");
     }
 
+    // The stop held it for the next flush; flushed, it is on main for the forget to take.
+    memstore::sessions::flush().await.unwrap();
     assert!(
         !files_with(dir.path(), "xtenantstopconvo").is_empty(),
         "the stop's conversation is kept"
