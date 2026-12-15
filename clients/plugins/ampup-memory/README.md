@@ -197,6 +197,17 @@ so the memory is on from that chat. Cursor's prompt hook can't add context, so a
 its first prompt: the `ampup-memory-advice` skill asks for it instead. Use the plugin or
 `ampup-memory hooks install --harness cursor`, not both, or every session's hooks run twice.
 
+## In VS Code
+
+VS Code's Copilot agent takes the plugin's hooks (`com.github.copilot/hooks/hooks.json`) and skills. Install it with
+**Chat: Install Plugin from Source** (Cmd/Ctrl-Shift-P) and this repository, reload the window, and sign in once in a
+terminal with `~/.local/bin/ampup-memory-client join <server>` (the plugin installs the client at the first chat's
+start). Each chat is then an AmpUp Memory session: its start recalls what the memory knows, its first prompt hands
+the agent the session's id and advice, and its end is recorded to learn from. Its MCP server is `mcp.json`'s (a
+local server by default), so the agent's own calls (`get_advice`, `search_memory`, `remember_memory`) work where that
+server runs. Use the plugin or `ampup-memory-client hooks install --harness copilot`, not both, or every hook runs
+twice.
+
 ## In Codex
 
 Codex reads the portable manifest (`plugin.json`, `mcp.json`, `skills/`):
