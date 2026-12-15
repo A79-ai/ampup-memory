@@ -626,6 +626,9 @@ async fn run(dir: PathBuf, c: FrontConfig, keyed: u16, engine_port: u16) -> Resu
     // One crypto provider for every TLS connection this process makes (its listener, ACME, client metadata
     // documents): ring. The engine's dependencies build aws-lc-rs as well, and with two providers built and none
     // installed, rustls panics at the first connection that doesn't name one.
+    // ring has no post-quantum key exchange (rustls 0.23.49 deprecates its default_provider for that); moving to
+    // aws-lc-rs changes every TLS connection the front makes, so it is a change of its own.
+    #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
     let listen: SocketAddr = c
         .listen()

@@ -177,6 +177,9 @@ fn tls_config(test_root: Option<&str>) -> Result<Arc<rustls::ClientConfig>> {
     if roots.is_empty() {
         bail!("no trusted roots to check the client's metadata host with");
     }
+    // ring has no post-quantum key exchange (rustls 0.23.49 deprecates its default_provider for that); moving to
+    // aws-lc-rs changes every TLS connection the front makes, so it is a change of its own.
+    #[allow(deprecated)]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let c = rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()?
