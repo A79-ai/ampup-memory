@@ -9,7 +9,7 @@
 //! | codex | `~/.codex/hooks.json` | `~/.codex/config.toml` | session start; advice and facts at the first prompt |
 //! | gemini | `~/.gemini/settings.json` | the same | session start; advice and facts at the first prompt |
 //! | cursor | `~/.cursor/hooks.json` | `~/.cursor/mcp.json` | session start (Cursor's prompt hook can't add context) |
-//! | copilot | `~/.copilot/hooks/ampup-memory.json` | `~/.copilot/mcp-config.json` | session start (the same) |
+//! | copilot (the CLI, and VS Code's agent) | `~/.copilot/hooks/ampup-memory.json` | `~/.copilot/mcp-config.json` | session start; advice and facts at the first prompt |
 //! | openhands | `~/.openhands/hooks.json` | `~/.openhands/mcp.json` | session start; advice and facts at the first prompt |
 //!
 //! Every harness records its sessions as runs when they compact or end, as the Claude Code plugin does; its
@@ -1096,7 +1096,8 @@ pub fn apply_with(
                 }
                 servers.insert(MCP_SERVER.into(), entry);
             }
-            prune(&mut doc, "mcpServers");
+            // `mcpServers` stays, empty or not: Copilot (the CLI, and VS Code's agent) refuses to start a session when
+            // its mcp-config.json has none ("mcpServers: Required").
             let changed = write(
                 &path,
                 &format!("{:#}\n", doc),

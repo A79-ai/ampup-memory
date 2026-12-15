@@ -243,8 +243,9 @@ A link gives the editor the tools, not the hooks. In Cursor, the plugin (**Custo
 [In Cursor](../../clients/plugins/ampup-memory/README.md#in-cursor)) or `ampup-memory-client hooks install --harness
 cursor` adds them: the session's start then recalls what the memory knows, and its end is recorded to learn from.
 Both bring the MCP server too, so with either the link isn't needed. In VS Code, Copilot's agent runs the Copilot
-CLI's engine and reads its `~/.copilot`, so `ampup-memory-client hooks install --harness copilot` gives it the hooks
-and the MCP server (reload the window after).
+CLI's engine and reads its `~/.copilot`: the plugin gives it the hooks
+([In VS Code](../../clients/plugins/ampup-memory/README.md#in-vs-code)), or `ampup-memory-client hooks install
+--harness copilot` gives it the hooks and the MCP server (reload the window after).
 
 ## Hosts without hooks
 
