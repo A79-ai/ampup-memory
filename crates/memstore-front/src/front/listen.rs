@@ -148,13 +148,15 @@ pub fn cert_info(pem: &str) -> Result<CertInfo> {
 }
 
 fn server_config(certs: Arc<Certs>) -> Result<Arc<rustls::ServerConfig>> {
-    let mut c = rustls::ServerConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .context("TLS versions")?
-    .with_no_client_auth()
-    .with_cert_resolver(certs);
+    // ring has no post-quantum key exchange (rustls 0.23.49 deprecates its default_provider for that); moving to
+    // aws-lc-rs changes every TLS connection the front makes, so it is a change of its own.
+    #[allow(deprecated)]
+    let provider = rustls::crypto::ring::default_provider();
+    let mut c = rustls::ServerConfig::builder_with_provider(Arc::new(provider))
+        .with_safe_default_protocol_versions()
+        .context("TLS versions")?
+        .with_no_client_auth()
+        .with_cert_resolver(certs);
     c.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec(), ACME_TLS_ALPN.to_vec()];
     Ok(Arc::new(c))
 }

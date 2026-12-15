@@ -91,7 +91,10 @@ export class AmpUpMemory {
   private readonly timeoutMs: number;
 
   constructor(server: string, token: string | null, opts: Options = {}) {
-    this.server = server.replace(/\/+$/, "");
+    // A loop, not `/\/+$/`: that regex rescans a long run of slashes once per slash.
+    let end = server.length;
+    while (end > 0 && server[end - 1] === "/") end--;
+    this.server = server.slice(0, end);
     this.token = token;
     this.headers = identity(opts);
     this.tenant = opts.tenant;

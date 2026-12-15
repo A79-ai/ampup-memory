@@ -145,8 +145,10 @@ fn now_secs() -> u64 {
 /// (`sessions`: the agent's hooks open and close its sessions) is what `hooks install` passes as `mcp --hooks`.
 pub async fn bridge(hooks: Option<&str>) -> Result<()> {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+    let mut hooks = hooks.map(str::to_string);
     // Its own `User-Agent` ([`BRIDGE_AGENT`]): what it forwards is an agent's own call, never the hook client's.
-    let mut client = std::sync::Arc::new(Client::from_env(Duration::from_secs(120)).bridged(hooks));
+    let mut client =
+        std::sync::Arc::new(Client::from_env(Duration::from_secs(120)).bridged(hooks.as_deref()));
     // A sign-in made while the agent runs (`/ampup-memory:login --org <org>`) is used from the next message on.
     let config_at = || {
         std::fs::metadata(crate::client::config_dir().join("config.json"))
@@ -192,7 +194,24 @@ pub async fn bridge(hooks: Option<&str>) -> Result<()> {
         let now = config_at();
         if now != seen {
             seen = now;
-            client = std::sync::Arc::new(Client::from_env(Duration::from_secs(120)).bridged(hooks));
+            client = std::sync::Arc::new(
+                Client::from_env(Duration::from_secs(120)).bridged(hooks.as_deref()),
+            );
+        }
+        // An MCP entry written before `hooks install` passed `--hooks sessions` names no mode: where our hooks ran for
+        // the agent `initialize` names, they open and close its sessions, so it isn't offered to open its own.
+        if client.hooks.is_none()
+            && msg["method"] == "initialize"
+            && hooks_ran_for(
+                msg["params"]["clientInfo"]["name"]
+                    .as_str()
+                    .unwrap_or_default(),
+            )
+        {
+            hooks = Some("sessions".to_string());
+            client = std::sync::Arc::new(
+                Client::from_env(Duration::from_secs(120)).bridged(hooks.as_deref()),
+            );
         }
         let (client, out) = (client.clone(), out.clone());
         let answer = async move {
@@ -2062,6 +2081,21 @@ pub(crate) fn ran_marker(harness: Harness) -> std::path::PathBuf {
     crate::client::config_dir().join(format!("hooks/ran-{}", harness.name()))
 }
 
+/// Whether `client`, an MCP client's `clientInfo.name` (`codex-mcp-client`), is a harness our hooks ran for here
+/// ([`ran_marker`]). Not Cline's: its install leaves sessions to the agent where the user keeps their own TaskStart.
+fn hooks_ran_for(client: &str) -> bool {
+    let client = client.to_ascii_lowercase();
+    Harness::ALL
+        .into_iter()
+        .filter(|h| *h != Harness::Cline)
+        .any(|h| {
+            client
+                .strip_prefix(h.name())
+                .is_some_and(|rest| !rest.starts_with(|c: char| c.is_ascii_alphanumeric()))
+                && ran_marker(h).exists()
+        })
+}
+
 /// Run one hook for `harness`.
 pub async fn run_in(event: &str, harness: Harness) -> Result<()> {
     if event == "status" {
@@ -2368,6 +2402,9 @@ async fn run_event(event: &str, harness: Harness) -> Result<()> {
             let opening = detached.then(|| keep_opening(&input)).flatten();
             if detached || harness.start_waits() {
                 prune_markers();
+            }
+            if harness == Harness::Codex {
+                let _ = crate::hook_install::mark_codex_mcp_hooked();
             }
             if detached {
                 // A server this start (or another session's) is starting: the session opens on it once ready.

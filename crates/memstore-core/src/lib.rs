@@ -5754,6 +5754,35 @@ impl Session {
         .await
     }
 
+    /// [`Session::search_why`] ranked by the graph, its candidates unmerged ([`search::search_candidates`]).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn search_candidates(
+        &self,
+        store: &Store,
+        who: &Principal,
+        query: &str,
+        k: usize,
+        valid_at: Option<i64>,
+        filter: Option<&search::Filter>,
+        rank: search::Rank,
+        explain: bool,
+    ) -> Result<search::graph::Candidates> {
+        search::search_candidates(
+            store,
+            &self.scope,
+            &self.vis,
+            self.index.as_deref(),
+            who,
+            query,
+            k,
+            valid_at,
+            filter,
+            rank,
+            explain,
+        )
+        .await
+    }
+
     /// Whether the session sees episode `episode_id` committed and the principal may read it.
     pub fn can_read_episode(&self, episode_id: &str, who: &Principal) -> bool {
         self.vis.can_see_episode(episode_id, who)

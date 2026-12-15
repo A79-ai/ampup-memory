@@ -107,6 +107,7 @@ htmd.workspace = true
 tar.workspace = true
 flate2.workspace = true
 prost.workspace = true
+opentelemetry-proto.workspace = true
 
 [dev-dependencies]
 # Leak and deletion tests read the data files' rows (tests/it/main.rs `stored_bytes`).

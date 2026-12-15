@@ -1,11 +1,15 @@
-# Weekly version updates, grouped so each ecosystem opens at most one PR a week (security
-# updates still open on their own as soon as an advisory lands).
+# Weekly version updates that merge without porting work: each ecosystem's patch and minor bumps in one PR, and
+# a major bump in a PR of its own, to take on purpose. Security updates still open on their own as soon as an
+# advisory lands.
 version: 2
 updates:
+  # Cargo.lock only, within the ranges Cargo.toml allows. A new arrow, datafusion or iceberg has to match the one
+  # lance builds on, and the crypto and auth crates are a change to review, so those bumps are made by hand.
   - package-ecosystem: cargo
     directory: /
     schedule:
       interval: weekly
+    versioning-strategy: lockfile-only
     open-pull-requests-limit: 5
     groups:
       cargo:
@@ -18,6 +22,7 @@ updates:
     groups:
       actions:
         patterns: ["*"]
+        update-types: ["minor", "patch"]
 
   - package-ecosystem: npm
     directories: ["/clients/studio", "/clients/sdk/typescript"]
@@ -27,6 +32,7 @@ updates:
     groups:
       npm:
         patterns: ["*"]
+        update-types: ["minor", "patch"]
 
   - package-ecosystem: pip
     directory: /clients/sdk/python
@@ -35,8 +41,12 @@ updates:
     groups:
       pip:
         patterns: ["*"]
+        update-types: ["minor", "patch"]
 
+  # The build image's Rust moves with rust-toolchain.toml, which is bumped on purpose; the runtime image still updates.
   - package-ecosystem: docker
     directory: /tools/deploy/docker
     schedule:
       interval: weekly
+    ignore:
+      - dependency-name: rust

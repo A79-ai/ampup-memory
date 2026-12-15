@@ -837,17 +837,19 @@ pub async fn tag_versions(dir: &str, c: &Coverage, tag: &str) -> Result<()> {
     Ok(())
 }
 
-/// A part of an index as a pinned read sees it: the dataset at the version `c` names.
+/// A part of an index as a pinned read sees it: the dataset at the version `c` names, opened at that version (one
+/// manifest read, where opening the newest and checking out this one took two: on production a pinned passage index
+/// took 0.8-1.1 s to open, its three parts one after another).
 pub async fn checkout(dir: &str, c: &Coverage, part: &str) -> Result<Option<Dataset>> {
     let Some(v) = c.versions.get(part) else {
         return Ok(None);
     };
-    let ds = crate::search::open_ds(&format!("{dir}/{part}.lance"))
+    let ds = open_ds_at(&format!("{dir}/{part}.lance"), Some(*v))
         .await
-        .with_context(|| format!("open {dir}/{part}.lance"))?;
-    Ok(Some(ds.checkout_version(*v).await.with_context(|| {
-        format!("{dir}/{part}.lance has no version {v} any more")
-    })?))
+        .with_context(|| {
+            format!("open {dir}/{part}.lance at version {v} (gone, or no such version)")
+        })?;
+    Ok(Some(ds))
 }
 
 /// Refuse a pinned index built with another configuration than this store reads with (another embedding
@@ -1963,11 +1965,19 @@ pub fn memory_report() -> String {
 /// (a write first, to append or find there is none), so another cell's index is refused here
 /// ([`crate::cell::check_uri`]) and never read or written.
 pub(crate) async fn open_ds(uri: &str) -> lance::Result<Dataset> {
+    open_ds_at(uri, None).await
+}
+
+/// [`open_ds`] at `version`, read straight from that version's manifest: not the newest one's, then this one's.
+async fn open_ds_at(uri: &str, version: Option<u64>) -> lance::Result<Dataset> {
     crate::cell::check_uri(uri).map_err(|e| lance::Error::invalid_input_source(Box::new(e)))?;
-    lance::dataset::builder::DatasetBuilder::from_uri(uri)
-        .with_session(session())
-        .load()
-        .await
+    let b = lance::dataset::builder::DatasetBuilder::from_uri(uri).with_session(session());
+    match version {
+        Some(v) => b.with_version(v),
+        None => b,
+    }
+    .load()
+    .await
 }
 
 pub(crate) fn index_knob(name: &str, default: usize) -> usize {
@@ -4911,6 +4921,9 @@ pub struct Parts {
     /// What the distance rerank added to its score to keep the groups apart when scopes' hits are merged by score
     /// (see [`graph`]): `score - lift` is its merged score.
     pub lift: f32,
+    /// How directly the decisions model judged the fact answers the query (0 to 1), where it ordered the search
+    /// (`Settings::judged_ranking`); None where it didn't.
+    pub judged: Option<f32>,
 }
 
 /// A fact the search found and the caller may read that isn't among the hits, and why ([`search_why`]). A fact the
@@ -5520,6 +5533,39 @@ pub async fn search_why(
 ) -> Result<(Vec<Hit>, Vec<Miss>)> {
     let once = || {
         search_why_named(
+            store, scope, vis, pin, who, query, k, valid_at, filter, rank, explain,
+        )
+    };
+    match once().await {
+        // Handles to versions since dropped are opened again, and the search run once more.
+        Err(e) if pin.is_none() && reload_if_missing(store, scope, &e) => once().await,
+        r => r,
+    }
+}
+
+/// What a search ranked by the graph ([`Rank::graph`], not [`Rank::classic`]) finds, unmerged ([`graph::Candidates`]):
+/// [`search_why`] is these merged by [`graph::merge_by_rank`]. A caller that orders the candidates itself asks for
+/// these; any other ranking has no candidates of its own and is refused.
+#[allow(clippy::too_many_arguments)]
+pub async fn search_candidates(
+    store: &Store,
+    scope: &Scope,
+    vis: &crate::Vis,
+    pin: Option<&IndexPin>,
+    who: &Principal,
+    query: &str,
+    k: usize,
+    valid_at: Option<i64>,
+    filter: Option<&Filter>,
+    rank: Rank,
+    explain: bool,
+) -> Result<graph::Candidates> {
+    anyhow::ensure!(
+        rank.graph && !rank.classic,
+        "only a search ranked by the graph has candidates"
+    );
+    let once = || {
+        graph::candidates(
             store, scope, vis, pin, who, query, k, valid_at, filter, rank, explain,
         )
     };

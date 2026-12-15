@@ -100,3 +100,4 @@ age.workspace = true
 tar.workspace = true
 flate2.workspace = true
 prost.workspace = true
+opentelemetry-proto.workspace = true
