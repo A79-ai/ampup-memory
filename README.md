@@ -1,6 +1,6 @@
 <p align="center"><img src="docs/assets/logo.svg" alt="AmpUp Memory logo" width="96" height="96"></p>
 
-# AmpUp Memory: Learn from Agent Trajectories
+# AmpUp Memory
 
 [![CI](https://github.com/A79-ai/ampup-memory/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/A79-ai/ampup-memory/actions/workflows/ci.yml?query=branch%3Amain)
 [![License: Apache-2.0](https://img.shields.io/github/license/A79-ai/ampup-memory)](LICENSE)
@@ -8,11 +8,25 @@
 [![PyPI](https://img.shields.io/pypi/v/ampup-memory?label=PyPI%20ampup-memory&color=brightgreen)](https://pypi.org/project/ampup-memory/)
 [![npm](https://img.shields.io/npm/v/ampup-memory?label=npm%20ampup-memory&color=brightgreen)](https://www.npmjs.com/package/ampup-memory)
 
-The memory for agents that gets better with use: it learns advice from successful runs and serves it before
-the next one.
+**Your coding agent re-reads the same files and repeats the same mistakes, session after session. AmpUp Memory
+learns what worked in past runs and hands that advice to the next one.** It runs on your laptop, it's written in
+Rust, and with Claude Code there's no API key to set.
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/A79-ai/ampup-memory/main/install.sh | sh
+```
+
+Then see what your last 30 days of Claude Code sessions read twice:
+[three commands](#2-index-your-claude-code-sessions-and-open-the-ui).
+
+<p align="center"><img src="docs/assets/readme/learn-loop.gif" alt="Three past sessions each take the same two wrong turns before reaching the right answer. AmpUp Memory learns one advice note from them: when to use it, what worked in the runs that passed, and the wrong turn to avoid. The next session starts with that note and reaches the right answer without the wrong turns." width="820"><br><sub>How it works: it learns a note from your past sessions and gives it to the next one</sub></p>
 
 **[Docs](https://docs.ampup.ai/ampup-memory/overview)** · **[Website](https://www.ampup.ai/ampup-memory)** ·
 [Quickstart](https://docs.ampup.ai/ampup-memory/quickstart) · [Benchmarks](benchmarks/README.md)
+
+If it's useful to you, a star helps other people find it.
+
+## Results on public benchmarks
 
 <!-- generated:begin chart -->
 <p align="center">
@@ -119,8 +133,6 @@ install or sign in to.
 
 `index --open` opens **Memory Replay**: the lookups your sessions repeated, the tokens that wasted, and advice drawn
 from your corrections.
-
-<p align="center"><img src="docs/assets/readme/memory-replay.png" alt="Memory Replay: 18 sessions replayed, 127k tokens of tool output read, 78k of them read again after an earlier session had them, led by src/billing/invoices.py in 9 sessions" width="760"><br><sub>Memory Replay, from sample sessions</sub></p>
 
 In the Studio:
 
@@ -354,6 +366,10 @@ See [CONTRIBUTING.md](.github/CONTRIBUTING.md); contributions need the [CLA](.gi
 ```bash
 cargo test --features dylib    # runs on a local in-memory catalog, with servers inside the test process
 ```
+
+## Star history
+
+<a href="https://star-history.com/#A79-ai/ampup-memory&Date"><img src="https://api.star-history.com/svg?repos=A79-ai/ampup-memory&type=Date" alt="Star history of A79-ai/ampup-memory" width="600"></a>
 
 ## License
 
