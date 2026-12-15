@@ -390,6 +390,18 @@ pub fn build(
     let mut placed: BTreeMap<(String, String), usize> = BTreeMap::new();
     for ((service, conv), mut spans) in convs {
         spans.sort_by_key(|s| (s.start, s.end));
+        // A Claude Code session's traces say what its tools returned, not what was asked or answered: theirs is the
+        // session's listing ([`session_documents`]). Its log events' prompts and answers make a conversation.
+        let said = |s: &&Span| service != CLAUDE_CODE || !s.is_tool();
+        if service == CLAUDE_CODE
+            && render(
+                &service,
+                &spans.iter().filter(said).cloned().collect::<Vec<_>>(),
+            )
+            .is_none()
+        {
+            continue;
+        }
         let Some(body) = render(&service, &spans) else {
             continue;
         };
@@ -641,8 +653,19 @@ fn listing(service: &str, spans: &[Span]) -> String {
                 .as_ref()
                 .map(|e| format!(", error: {}", first(e, 200)))
                 .unwrap_or_default();
+            // A tool's name and what it returned, where its span says them: what was read or run, findable.
+            let tool = match s.is_tool() {
+                true => {
+                    let returned = s
+                        .attr("gen_ai.tool.call.result")
+                        .map(|r| format!(" returned {}", first(&r.replace('\n', " "), 300)))
+                        .unwrap_or_default();
+                    format!(": {}{returned}", first(&s.tool(), 60))
+                }
+                false => String::new(),
+            };
             out.push_str(&format!(
-                "{}- {} ({}, {ms:.1} ms{error})\n",
+                "{}- {} ({}, {ms:.1} ms{error}){tool}\n",
                 "  ".repeat(depth.min(12)),
                 first(&s.name, 200),
                 KINDS.get(s.whole.kind as usize).copied().unwrap_or("span"),
@@ -810,6 +833,38 @@ fn links_of(trace: &str, spans: &[crate::otel_spans::SpanRow]) -> Vec<Link> {
     out
 }
 
+/// The span event Claude Code puts a tool's result in (its span says only the tool's name and input).
+const TOOL_OUTPUT: &str = "tool.output";
+
+/// `attrs` with the result of a tool its `outputs` events say, as `gen_ai.tool.call.result`, where no attribute
+/// says one: a single text (a file's content, a command's output) as itself, more as their JSON.
+fn with_tool_output(
+    mut attrs: Map<String, Value>,
+    outputs: impl Iterator<Item = Map<String, Value>>,
+) -> Map<String, Value> {
+    if attrs.contains_key("gen_ai.tool.call.result") {
+        return attrs;
+    }
+    let said: Vec<String> = outputs
+        .filter(|o| !o.is_empty())
+        .map(|o| {
+            let texts: Vec<&str> = o
+                .iter()
+                .filter(|(k, _)| !matches!(k.as_str(), "file_path" | "path"))
+                .filter_map(|(_, v)| v.as_str())
+                .collect();
+            match texts.as_slice() {
+                [one] => one.to_string(),
+                _ => Value::Object(o).to_string(),
+            }
+        })
+        .collect();
+    if !said.is_empty() {
+        attrs.insert("gen_ai.tool.call.result".into(), json!(said.join("\n")));
+    }
+    attrs
+}
+
 /// A stored span's name and attributes again, as it arrived: enough for it to say what it is
 /// ([`Span::is_call`], [`Span::is_tool`]).
 fn stored(row: &crate::otel_spans::SpanRow) -> Option<Span> {
@@ -823,9 +878,25 @@ fn stored(row: &crate::otel_spans::SpanRow) -> Option<Span> {
             Some((a["key"].as_str()?.to_string(), value))
         })
         .collect();
+    let pairs = |v: &Value| -> Map<String, Value> {
+        v.as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|a| {
+                let value = a["value"].as_object()?.values().next()?.clone();
+                Some((a["key"].as_str()?.to_string(), value))
+            })
+            .collect()
+    };
+    let outputs = span["events"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|e| e["name"] == TOOL_OUTPUT)
+        .map(|e| pairs(&e["attributes"]));
     Some(Span {
         name: row.name.clone(),
-        attrs,
+        attrs: with_tool_output(attrs, outputs),
         ..Default::default()
     })
 }
@@ -1569,7 +1640,13 @@ fn spans_of(req: &pb::ExportTraceServiceRequest) -> Vec<Span> {
                     name: s.name.clone(),
                     start: s.start_time_unix_nano,
                     end: s.end_time_unix_nano,
-                    attrs: pb_attrs(&s.attributes),
+                    attrs: with_tool_output(
+                        pb_attrs(&s.attributes),
+                        s.events
+                            .iter()
+                            .filter(|e| e.name == TOOL_OUTPUT)
+                            .map(|e| pb_attrs(&e.attributes)),
+                    ),
                     error,
                     service: service.clone(),
                     links: s
