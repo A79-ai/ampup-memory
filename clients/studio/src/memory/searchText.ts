@@ -15,8 +15,8 @@ export function readSearch(text: string): Found {
   }
   const results: Found["results"] = [];
   for (const l of lines) {
-    const start = /^\d+\. (\S+) · ([^[]+?)(?: \[e\d+\])?\s*$/.exec(l);
-    if (start) results.push({ entity: start[1]!, when: start[2]!.trim(), lines: [] });
+    const start = resultStart(l);
+    if (start) results.push({ ...start, lines: [] });
     else if (results.length && /^\s{2,}\S/.test(l))
       results[results.length - 1]!.lines.push(l.trim());
   }
@@ -28,6 +28,20 @@ export function readSearch(text: string): Found {
  * what it points at where a search shows it: the entity, the team whose memory its result is in (`in team:acme/eng`
  * reads `eng`), and the episode.
  */
+/**
+ * A result's first line, `1. deal:42 · 2026-10-26 [e3]`: its subject and when, less a trailing marker. Read in steps,
+ * not one regex: a lazy `when` beside `\s*$` rescans a long run of spaces once per space.
+ */
+function resultStart(l: string): { entity: string; when: string } | undefined {
+  const m = /^\d+\. (\S+) · ([\s\S]*)$/.exec(l);
+  if (!m) return undefined;
+  let when = m[2]!.trimEnd();
+  const marked = /^([\s\S]*) \[e\d+\]$/.exec(when);
+  if (marked) when = marked[1]!;
+  if (!when || when.includes("[")) return undefined;
+  return { entity: m[1]!, when: when.trim() };
+}
+
 export type Cited = { marker: string; entity?: string; team?: string; episode?: string };
 
 /** The team a result's first line says it is in (`· in team:acme/eng` → `eng`), if any. */
@@ -80,8 +94,8 @@ export function citeIndex(searches: string[]): (part: string) => Cited {
       }
       else if (line.trim() && !/^\s{2,}\S/.test(line)) at = undefined;
       if (!at) continue;
-      for (const m of line.matchAll(/\[(e\d+)([^\]]*)\]/g))
-        for (const part of citeParts(m[1]! + m[2]!)) {
+      for (const m of line.matchAll(/\[(e\d[^[\]]*)\]/g))
+        for (const part of citeParts(m[1]!)) {
           exact.set(markerKey(part), at);
           const e = part.split(/\s/)[0]!;
           if (!mine.has(e)) mine.set(e, at);

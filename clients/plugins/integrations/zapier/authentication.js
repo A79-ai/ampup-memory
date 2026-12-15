@@ -1,9 +1,12 @@
 // Any AmpUp Memory server Zapier can reach: the hosted service with an API key, or a personal server at its public
 // URL with a key. Zapier runs in the cloud, so a server only on your own machine (127.0.0.1) can't be reached.
-const server = (bundle) =>
-  String(bundle.authData.server_url || '')
-    .trim()
-    .replace(/\/+$/, '');
+// The URL less its trailing slashes; a loop, not `/\/+$/`, which rescans a long run of slashes once per slash.
+const server = (bundle) => {
+  const url = String(bundle.authData.server_url || '').trim();
+  let end = url.length;
+  while (end > 0 && url[end - 1] === '/') end--;
+  return url.slice(0, end);
+};
 
 // Adds the key, org and team to every request to the server, each only when it is set.
 const addHeaders = (request, z, bundle) => {

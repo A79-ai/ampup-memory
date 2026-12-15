@@ -48,14 +48,22 @@ const SPELLED: Record<string, string> = {
 const PHRASES: [RegExp, string][] = [[/\bclaude code\b/gi, "Claude Code"]];
 
 /** An ISO date or time (`2026-10-26`, a UTC day folder), or an email: shown as it is, never as words. */
-const AS_IS = /^(\d{4}-\d{2}-\d{2}([T ].*)?|[^\s@]+@[^\s@]+\.[^\s@]+)$/;
+const asIs = (s: string): boolean => /^\d{4}-\d{2}-\d{2}([T ].*)?$/.test(s) || isEmail(s);
+/** `name@host.tld`: one `@` with text before it, no spaces, a `.` inside what follows. Read in steps, not
+ * `[^\s@]+@[^\s@]+\.[^\s@]+`, whose two runs either side of a `.` rescan a long `.`-strewn string. */
+function isEmail(s: string): boolean {
+  const at = s.indexOf("@");
+  if (at < 1 || s.indexOf("@", at + 1) >= 0 || /\s/.test(s)) return false;
+  const dot = s.indexOf(".", at + 2);
+  return dot > 0 && dot < s.length - 1;
+}
 
 /** `close_date` as "Close date", `seats-target` as "Seats target"; a compiled skill's `review-a-pr~847aa47c` as
  * "Review a PR" (the `~` and hash after it tell versions apart, not what it is). Acronyms and product names keep
  * their spelling (`claude_code` "Claude Code", `github` "GitHub", `meddpicc_champion` "MEDDPICC champion"); a date
  * or an email is left as it is. */
 export function humanize(s: string): string {
-  if (AS_IS.test(s.trim())) return s;
+  if (asIs(s.trim())) return s;
   const t = s
     .replace(/~[0-9a-f]{6,}$/, "")
     .replace(/[_-]+/g, " ")

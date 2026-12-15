@@ -1,5 +1,13 @@
 // No imports, so the tests (NodeNext, no JSX) can load it.
 
+/** `s` less the run of `chars` (and, with `space`, whitespace) it ends with. A loop, not `/[…]+$/`: that regex
+ * rescans a long run once per char. */
+function trimEndOf(s: string, chars: string, space = false): string {
+  let end = s.length;
+  while (end > 0 && (chars.includes(s[end - 1]!) || (space && /\s/.test(s[end - 1]!)))) end--;
+  return s.slice(0, end);
+}
+
 /** One entry of list_advice's answer, as far as the playground reads it. */
 export type AdviceEntry = {
   situation?: string;
@@ -43,11 +51,11 @@ export function situationTask(
       : title
         ? keyed(title)
         : (e.when?.trim() ?? "");
-  t = t.replace(/^when\s+/i, "").replace(/[\s.?!:;,]+$/, "");
+  t = trimEndOf(t.replace(/^when\s+/i, ""), ".?!:;,", true);
   if (!t || (!title && t.length > TASK_CHARS)) return undefined;
   if (t.length > max) {
     const cut = t.slice(0, max);
-    t = `${cut.slice(0, Math.max(cut.lastIndexOf(" "), max / 2)).replace(/[\s,;:]+$/, "")}…`;
+    t = `${trimEndOf(cut.slice(0, Math.max(cut.lastIndexOf(" "), max / 2)), ",;:", true)}…`;
   }
   return /^[A-Z]{2}/.test(t) ? t : t.charAt(0).toLowerCase() + t.slice(1);
 }
