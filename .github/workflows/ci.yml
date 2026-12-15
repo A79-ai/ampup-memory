@@ -227,8 +227,24 @@ jobs:
       # The mock sign-in provider (tools/dev/byoc-signin/mock_idp.py) signs ID tokens: cryptography and pyjwt.
       - name: Python for the mock sign-in provider
         run: python3 -m venv "$RUNNER_TEMP/py" && "$RUNNER_TEMP/py/bin/pip" install -q cryptography pyjwt
+      # Each harness's sandbox is kept under one folder, so a failure's logs (the engine's, the stub model's calls,
+      # the hooks') go up with the run.
       - name: Harness e2e
-        run: PATH="$RUNNER_TEMP/py/bin:$PATH" BIN=target/debug tools/dev/harness-e2e/check.sh
+        run: |
+          mkdir -p "$RUNNER_TEMP/harness-e2e"
+          PATH="$RUNNER_TEMP/py/bin:$PATH" TMPDIR="$RUNNER_TEMP/harness-e2e" BIN="$PWD/target/debug" \
+            tools/dev/harness-e2e/check.sh --keep
+      - name: Keep the harness e2e logs
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: harness-e2e-logs
+          retention-days: 7
+          path: |
+            ${{ runner.temp }}/harness-e2e/harness-e2e-*/serve.log
+            ${{ runner.temp }}/harness-e2e/harness-e2e-*/stub.jsonl
+            ${{ runner.temp }}/harness-e2e/harness-e2e-*/query-*.txt
+            ${{ runner.temp }}/harness-e2e/harness-e2e-*/tmp/memstore-hooks/log-*
 
   # The BYOC / BYOVPC IAM templates (tools/deploy/iam) and the GCP module (tools/deploy/gcp/terraform): format, validate, the
   # offline plan tests that check what the vendor's role may and may not do, and every AWS action against AWS's

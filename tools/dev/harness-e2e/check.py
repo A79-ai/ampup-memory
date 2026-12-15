@@ -114,7 +114,8 @@ class Sandbox:
         self.harness = harness
         # Personal mode: one person's own engine, `serve --local` (no sign-in; every caller is its one caller).
         self.personal = personal
-        self.bindir = Path(bindir)
+        # Absolute: the hooks run from each session's own folder, where a relative path names nothing.
+        self.bindir = Path(bindir).resolve()
         self.root = Path(tempfile.mkdtemp(prefix=f"harness-e2e-{harness}-"))
         self.keep = keep
         self.home = self.root / "home"
@@ -146,6 +147,11 @@ class Sandbox:
         env.update(AMPUP_MEMORY_CONFIG_DIR=str(self.config_dir(person or self.person)),
                    AMPUP_MEMORY_INSTALL_DIR=str(self.bindir), AMPUP_MEMORY_CLIENT_UPDATE="off",
                    AMPUP_MEMORY_AUTOSTART="0")
+        # No other client on PATH: where the launcher can't find the build in AMPUP_MEMORY_INSTALL_DIR it takes the
+        # first client on PATH (a developer's own install), and the run would test that instead.
+        env["PATH"] = os.pathsep.join(
+            d for d in env.get("PATH", "").split(os.pathsep)
+            if d and not any((Path(d) / n).exists() for n in ("ampup-memory-client", "memstore-client")))
         if self.personal:
             # The local engine, by URL: nothing to sign in to.
             env["AMPUP_MEMORY_URL"] = self.url
@@ -453,6 +459,11 @@ def run_harness(name, bindir, keep, settle_secs, personal=False):
                         f"{name}: hook `{r['cmd']}` wrote to stderr: {r['stderr'][-300:]}")
             err = ad.output_error(r["stdout"])
             fails.check(not err, f"{name}: hook `{r['cmd']}` printed {err}: {r['stdout'][:200]!r}")
+        # The hooks ran the build under test: the plugin's launcher installed no client of its own (a released one,
+        # downloaded to ~/.local/bin) into the sandbox, which it does when it can't find the one it was pointed at.
+        installed = sb.home / ".local" / "bin"
+        for f in installed.glob("ampup-memory-client*") if installed.is_dir() else []:
+            fails.check(False, f"{name}: a client was installed at {f}: the hooks didn't all run the build under test")
         for e in errors_in_hook_logs(sb):
             fails.check(False, f"{name}: hook log: {e}")
         for e in errors_in_serve_log(sb):
