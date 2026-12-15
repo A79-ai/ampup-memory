@@ -150,6 +150,12 @@ In the Claude desktop app, `/plugin` opens its plugin settings instead: there, *
 index step for you. The plugin starts the local server itself when nothing is running on port 8080
 (`AMPUP_MEMORY_AUTOSTART=0` turns that off). Other agents: [coding agents](https://docs.ampup.ai/ampup-memory/coding-agents).
 
+Cursor or VS Code: one click adds the running server's MCP tools
+([for the hosted server, and the hooks](https://docs.ampup.ai/ampup-memory/coding-agents#cursor-and-vs-code-in-one-click)).
+
+[![Add to Cursor](https://cursor.com/deeplink/mcp-install-dark.svg)](https://cursor.com/en/install-mcp?name=ampup-memory&config=eyJ1cmwiOiJodHRwOi8vMTI3LjAuMC4xOjgwODAvbWNwIn0%3D)
+[![Add to VS Code](https://img.shields.io/badge/VS_Code-Add_AmpUp_Memory-0098FF?logo=visualstudiocode&logoColor=white)](https://vscode.dev/redirect/mcp/install?name=ampup-memory&config=%7B%22type%22%3A%22http%22%2C%22url%22%3A%22http%3A%2F%2F127.0.0.1%3A8080%2Fmcp%22%7D)
+
 To keep the server running with no terminal open, install it as a background service (a LaunchAgent on macOS, a
 systemd user unit on Linux):
 
