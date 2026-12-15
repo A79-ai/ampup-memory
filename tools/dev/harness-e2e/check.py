@@ -110,8 +110,10 @@ class Failures(list):
 class Sandbox:
     """One harness's run: its own home, server, stub model and hook environment."""
 
-    def __init__(self, harness, bindir, keep):
+    def __init__(self, harness, bindir, keep, personal=False):
         self.harness = harness
+        # Personal mode: one person's own engine, `serve --local` (no sign-in; every caller is its one caller).
+        self.personal = personal
         self.bindir = Path(bindir)
         self.root = Path(tempfile.mkdtemp(prefix=f"harness-e2e-{harness}-"))
         self.keep = keep
@@ -144,7 +146,37 @@ class Sandbox:
         env.update(AMPUP_MEMORY_CONFIG_DIR=str(self.config_dir(person or self.person)),
                    AMPUP_MEMORY_INSTALL_DIR=str(self.bindir), AMPUP_MEMORY_CLIENT_UPDATE="off",
                    AMPUP_MEMORY_AUTOSTART="0")
+        if self.personal:
+            # The local engine, by URL: nothing to sign in to.
+            env["AMPUP_MEMORY_URL"] = self.url
         return env
+
+    def model_env(self):
+        """The engine's model (the stub) and its background rounds, sped up from minutes to seconds."""
+        stub = f"http://127.0.0.1:{self.model_port}/v1"
+        return dict(
+            AMPUP_MEMORY_MODEL_DIR=os.environ.get("AMPUP_MEMORY_MODEL_DIR",
+                                                  str(Path.home() / ".cache/memstore/models")),
+            AMPUP_MEMORY_EXTRACT="openai", AMPUP_MEMORY_EXTRACT_URL=stub, AMPUP_MEMORY_EXTRACT_MODEL="stand-in",
+            AMPUP_MEMORY_DECIDE="off", AMPUP_MEMORY_MODEL_CACHE="off", AMPUP_MEMORY_ADVICE_HOLDOUT="0",
+            AMPUP_MEMORY_SESSION_SWEEP_SECS="3", AMPUP_MEMORY_SESSION_FLUSH_SECS="2",
+            AMPUP_MEMORY_SESSION_JUDGE_WAIT_SECS="1", AMPUP_MEMORY_ADVICE_SECS="5",
+            AMPUP_MEMORY_ADVICE_MIN_NEW="1",
+            # A day of one person's sessions replayed in seconds: past the hooks' per-person start rate (20, then 6 a
+            # minute), which is there for scripts running dozens of agents.
+            AMPUP_MEMORY_HOOK_START_RATE="off",
+        )
+
+    def start_personal(self):
+        """A stub model and one person's own engine, `serve --local` on a directory of its own."""
+        env = dict(self.base_env(), **self.model_env())
+        self.serve_log = self.root / "serve.log"
+        self.procs.append(subprocess.Popen(
+            [str(self.bindir / "ampup-memory"), "serve", "org", str(self.port), "--local", str(self.root / "local")],
+            env=env, stdout=open(self.serve_log, "w"), stderr=subprocess.STDOUT))
+        wait_for("the engine", lambda: self.get("/health") is not None, 120)
+        self.tokens = {"me": None}
+        self.person = "me"
 
     def start(self):
         """A stub model, a mock sign-in provider, and the engine as a team's deployment runs it (token identity, org
@@ -154,6 +186,8 @@ class Sandbox:
         self.procs.append(subprocess.Popen(
             [sys.executable, "-I", str(HERE / "stub.py"), str(self.model_port), str(self.stub_log)],
             stdout=subprocess.DEVNULL, stderr=open(self.root / "stub.err", "w")))
+        if self.personal:
+            return self.start_personal()
         self.persona = self.root / "persona"
         self.persona.write_text("admin")
         idp_env = dict(self.base_env(), MOCK_IDP_TTL="3600")
@@ -171,25 +205,13 @@ class Sandbox:
                               "--admin"], env=op_env, capture_output=True, text=True, check=True)
         self.op_key = re.search(r"msk_[A-Za-z0-9_-]+", out.stdout + out.stderr).group(0)
 
-        env = self.base_env()
-        stub = f"http://127.0.0.1:{self.model_port}/v1"
+        env = dict(self.base_env(), **self.model_env())
         env.update(
             AMPUP_MEMORY_PLATFORM="local", AMPUP_MEMORY_WAREHOUSE=f"file://{self.root / 'warehouse'}",
             AMPUP_MEMORY_INDEX_URI=str(self.root / "index"), AMPUP_MEMORY_CALLER_IDENTITY="token",
             AMPUP_MEMORY_API_KEYS=str(keys), AMPUP_MEMORY_ALLOW_LOCAL_ISSUERS="1",
             AMPUP_MEMORY_PRIVATE_ISSUER_HOSTS=f"acme=127.0.0.1:{self.idp_port}", AMPUP_MEMORY_PUBLIC_URL=self.url,
             AMPUP_MEMORY_SECRET_KEY=base64.b64encode(os.urandom(32)).decode(), AMPUP_MEMORY_SERVE_BIND="127.0.0.1",
-            AMPUP_MEMORY_MODEL_DIR=os.environ.get("AMPUP_MEMORY_MODEL_DIR",
-                                                  str(Path.home() / ".cache/memstore/models")),
-            AMPUP_MEMORY_EXTRACT="openai", AMPUP_MEMORY_EXTRACT_URL=stub, AMPUP_MEMORY_EXTRACT_MODEL="stand-in",
-            AMPUP_MEMORY_DECIDE="off", AMPUP_MEMORY_MODEL_CACHE="off", AMPUP_MEMORY_ADVICE_HOLDOUT="0",
-            # The background rounds sped up from minutes to seconds: sessions graded and advice learned at once.
-            AMPUP_MEMORY_SESSION_SWEEP_SECS="3", AMPUP_MEMORY_SESSION_FLUSH_SECS="2",
-            AMPUP_MEMORY_SESSION_JUDGE_WAIT_SECS="1", AMPUP_MEMORY_ADVICE_SECS="5",
-            AMPUP_MEMORY_ADVICE_MIN_NEW="1",
-            # A day of one person's sessions replayed in seconds: past the hooks' per-person start rate (20, then 6 a
-            # minute), which is there for scripts running dozens of agents.
-            AMPUP_MEMORY_HOOK_START_RATE="off",
         )
         self.serve_log = self.root / "serve.log"
         self.procs.append(subprocess.Popen(
@@ -258,7 +280,7 @@ class Sandbox:
     def call(self, method, path, body=None, person=None):
         """A request to the engine, as `person` (signed in) or as nobody."""
         headers = {"content-type": "application/json"}
-        if person:
+        if person and self.tokens.get(person):
             headers["authorization"] = f"Bearer {self.tokens[person]}"
         req = urllib.request.Request(self.url + path, method=method, headers=headers,
                                      data=None if body is None else json.dumps(body).encode())
@@ -362,10 +384,11 @@ def errors_in_serve_log(sb):
     return out
 
 
-def run_harness(name, bindir, keep, settle_secs):
+def run_harness(name, bindir, keep, settle_secs, personal=False):
     ad = adapters.ADAPTERS[name]
     fails = Failures()
-    sb = Sandbox(name, bindir, keep)
+    sb = Sandbox(name, bindir, keep, personal)
+    name = f"{name} (personal)" if personal else name
     print(f"== {name}  ({sb.root})", flush=True)
     try:
         sb.start()
@@ -380,9 +403,10 @@ def run_harness(name, bindir, keep, settle_secs):
         seen = {}
         for t in TRACES:
             n = seen[t["topic"]] = seen.get(t["topic"], -1) + 1
-            sb.person = PEOPLE_ORDER[n % len(PEOPLE_ORDER)]
+            people = list(sb.tokens)
+            sb.person = people[n % len(people)]
             ad.replay(sb, hooks, t)
-        sb.person = PEOPLE_ORDER[0]
+        sb.person = next(iter(sb.tokens))
         sb.settle(settle_secs)
 
         want = sorted(next(s[1] for s in t["steps"] if s[0] == "user") for t in TRACES)
@@ -403,7 +427,7 @@ def run_harness(name, bindir, keep, settle_secs):
 
         print(f"  {len(QUERIES)} queries", flush=True)
         for q in QUERIES:
-            sb.person = PEOPLE_ORDER[0]
+            sb.person = next(iter(sb.tokens))
             ctx = ad.query(sb, hooks, q) or ""
             (sb.root / f"query-{q['id']}.txt").write_text(ctx)
             blocks = advice_blocks(ctx)
@@ -444,6 +468,9 @@ def main():
     ap.add_argument("--bin", default=str(REPO / "target/debug"), help="where ampup-memory and ampup-memory-client are")
     ap.add_argument("--keep", action="store_true", help="keep each sandbox (store, logs) for a look")
     ap.add_argument("--settle", type=float, default=60, help="seconds to let hook copies finish after ingest")
+    ap.add_argument("--mode", choices=["team", "personal", "both"], default="both",
+                    help="team: a team's deployment, two people signed in (team advice); personal: one person's own "
+                         "`serve --local` (their own advice); both (the default)")
     a = ap.parse_args()
     unknown = [h for h in a.harness if h not in adapters.ADAPTERS]
     if unknown:
@@ -454,7 +481,8 @@ def main():
     before = hashlib.sha256(client.read_bytes()).hexdigest()
     allf = []
     for h in a.harness:
-        allf += run_harness(h, a.bin, a.keep, a.settle)
+        for personal in {"team": [False], "personal": [True], "both": [False, True]}[a.mode]:
+            allf += run_harness(h, a.bin, a.keep, a.settle, personal)
     if hashlib.sha256(client.read_bytes()).hexdigest() != before:
         allf.append(f"{client} changed during the run: a hook replaced the client under test")
     print()

@@ -29,9 +29,11 @@ def uid():
 
 
 def advice_learned(sb):
-    """How many notes of advice the org's learning wrote (Studio's Advice list)."""
+    """How many notes of advice learning wrote (Studio's Advice list): the team's, or on a personal engine the one
+    person's own (`mine`)."""
     r = sb.call("POST", "/advice/list", {"filters": {}}, next(iter(sb.tokens))) or {}
-    return len([a for a in r.get("advice") or [] if not str(a.get("key", a.get("path", ""))).startswith("mine")])
+    mine = [str(a.get("key", a.get("path", ""))).startswith("mine") for a in r.get("advice") or []]
+    return sum(mine) if sb.personal else mine.count(False)
 
 
 def wait_inbox(sb, sid, timeout=30):
