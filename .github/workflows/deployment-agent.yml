@@ -2,8 +2,8 @@ name: Deployment agent
 
 # The deployment agent's own suite (crates/memstore/tests/it/deployment_agent.rs): signed desired state, upgrade
 # windows, image rollout and rollback, cosign signatures, and actions, against a stand-in Kubernetes API, registry
-# and control plane. It is left out of CI's default run (.config/nextest.toml) and runs here instead: by hand, and
-# from the control plane's production promotion, which runs it on the engine build it is about to ship.
+# and control plane. It is left out of CI's default run (.config/nextest.toml) and runs here, by hand; the control
+# plane's production promotion runs the same suite on the engine build it is about to ship (its deployment-agent.yml).
 # Run it on a branch with "Use workflow from": no free-form ref, so only main's own code ever saves its cache.
 on:
   workflow_dispatch:
