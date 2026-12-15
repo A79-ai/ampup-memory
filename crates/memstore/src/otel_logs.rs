@@ -330,18 +330,19 @@ fn items<'a>(v: &'a Value, keys: &[&str]) -> impl Iterator<Item = &'a Value> {
     field(v, keys).as_array().into_iter().flatten()
 }
 
-/// The array under the first of `keys` that `v` has, taken out of it (every naming removed).
+/// The array under the first of `keys` that `v` has, taken out of it, by the rule [`field`] reads it with (so what
+/// is counted is what is converted); every naming is removed.
 fn take(v: &mut Value, keys: &[&str]) -> Vec<Value> {
     let Some(o) = v.as_object_mut() else {
         return vec![];
     };
-    let mut out = vec![];
+    let first = keys.iter().find(|k| o.contains_key(**k)).copied();
+    let out = match first.and_then(|k| o.remove(k)) {
+        Some(Value::Array(a)) => a,
+        _ => vec![],
+    };
     for k in keys {
-        if let Some(Value::Array(a)) = o.remove(*k)
-            && out.is_empty()
-        {
-            out = a;
-        }
+        o.remove(*k);
     }
     out
 }
