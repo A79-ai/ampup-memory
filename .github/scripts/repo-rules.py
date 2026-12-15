@@ -19,11 +19,13 @@ TESTS = "crates/memstore/tests"
 
 # Tests exist only for what can't be undone once it ships: memory reaching someone who must not read it, and memory
 # that was deleted surviving. A change to one of those paths extends the module that covers it; nothing else gets a
-# new module (no load, latency, CLI or feature tests) unless a maintainer asks for one.
+# new module (no load, latency, CLI or feature tests) unless a maintainer asks for one. `deployment_agent` is the
+# one a maintainer asked for: what a customer's install runs unattended (signed upgrades, rollback, cosign), run on
+# its own by .github/workflows/deployment-agent.yml, never in the default suite.
 TEST_MODULES = {
     "access_flow", "advice_files", "advice_fit", "advice_hold", "advice_never_blocks_agents", "advice_reads",
     "advice_versions", "agent_cells", "cache_budget", "cells", "classic_ranking", "compile_settings", "dream_jobs",
-    "dream_prune", "error_leads", "facts_generation", "governance", "hooked_sessions", "hooks_never_block",
+    "deployment_agent", "dream_prune", "error_leads", "facts_generation", "governance", "hooked_sessions", "hooks_never_block",
     "index_known_cap", "index_old_versions", "isolation", "kept_notes", "listing", "local_serve", "mcp_act_as",
     "merge_subjects", "note_subjects", "offboarding", "ontology", "org_retract", "passage_dedupe",
     "personal_advice", "queued_records", "rest_catalog", "retention", "security_review",
