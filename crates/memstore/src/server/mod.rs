@@ -30,6 +30,7 @@ mod advice_merge_ops;
 mod agent_run;
 mod atlas;
 mod cards;
+mod fact_search;
 pub mod cell;
 pub mod compaction;
 mod conflict_ops;
@@ -17303,66 +17304,30 @@ async fn facts(
     };
     let session: &Session = &reads;
     let now = session.now();
-    // The scope's admins may have asked for the earlier ranking (`Settings::classic_ranking`).
-    let (classic, graph) = match store.directory().await {
-        Ok(d) => (
-            d.dir.ranks_classic(session.scope()),
-            d.dir.ranks_by_graph(session.scope()),
-        ),
-        Err(_) => (false, search::graph::from_env()),
-    };
-    // The scope's admins may have asked for the graph too (`Settings::graph_ranking`); the classic ranking wins.
-    let graph = graph && !classic;
-    // Newer facts rank a little higher, as of `rank_at`, else `valid_at` when it is a time, else as of the
-    // session's time.
-    let rank = search::Rank {
-        as_of: Some(
-            rank_at
-                .or(valid_at.filter(|&t| t < i64::MAX))
-                .unwrap_or(now),
-        ),
-        diverse: false,
-        // Each hit brings its entity's other facts from its source episodes, as `facts` (one slot of `k`),
-        // unless the scope ranks the classic way.
-        group: match classic {
-            true => 0,
-            false => search::knob("GROUP", search::GROUP as f32) as usize,
-        },
-        classic,
-        graph,
+    // Ranked as the scope's admins ask; with `explain`, the candidates the caller may read that aren't hits, and
+    // why (never one they may not read).
+    let plan = fact_search::Plan {
+        query,
+        depth: offset + wide + 1,
+        valid_at,
+        rank_at,
+        tags,
+        filter,
+        explain,
+        ranking: fact_search::Ranking::Scope,
         // Past the hits this page shows, a deeper pool's are only for the judge, which doesn't run past
         // `judged_until`. An explanation reads every pool's misses, as before.
         widen_until: judged_until
             .filter(|_| !explain)
             .map(|until| (offset + k + 1, until)),
     };
-    // Only facts carrying every tag asked for, and matching `filter`, before ranking.
-    let mut only: Vec<search::Filter> = tags
-        .iter()
-        .map(|t| search::Filter::Contains(search::Col::Tags, format!(",{t},")))
-        .collect();
-    only.extend(filter.cloned());
-    // Each scope read is searched with this scope's ranking, and the hits merged (`Reads::search`).
-    let only = (!only.is_empty()).then_some(search::Filter::And(only));
-    // With `explain`, the candidates the caller may read that aren't hits, and why (never one they may not read).
     let (
         reads::Scoped {
             items: mut found,
             from,
         },
         mut missed,
-    ) = reads
-        .search_why(
-            store,
-            who,
-            query,
-            offset + wide + 1,
-            valid_at,
-            only.as_ref(),
-            rank,
-            explain,
-        )
-        .await?;
+    ) = fact_search::search(&reads, store, who, &plan).await?;
     crate::phases::mark("fact search");
     let more = found.len() > offset + k;
     // The hit past this page is one ranked below it; those of earlier pages were shown there.
@@ -17386,24 +17351,11 @@ async fn facts(
     missed.retain(|(_, m)| !shown_before.contains(&m.hit.fact.fact_id));
     let found: Vec<_> = found.drain(..).skip(offset).take(wide).collect();
     let found = match judge {
+        // Each hit judged with the facts grouped with it; a moved hit keeps only those the model is sure of.
         true => {
-            let lines = |h: &search::Hit| {
-                std::iter::once(&h.fact)
-                    .chain(&h.group)
-                    .map(crate::recall_judge::line)
-                    .collect()
-            };
-            // A moved hit keeps only its facts the model is sure of.
-            let narrow = |h: &mut search::Hit, keep: &[bool]| {
-                let mut i = 0;
-                h.group.retain(|_| {
-                    i += 1;
-                    keep.get(i - 1).copied().unwrap_or(false)
-                });
-            };
-            let kept =
-                crate::recall_judge::judged(query, found, k, started.elapsed(), lines, narrow)
-                    .await;
+            let lines = fact_search::Lines::WithGroup;
+            let (kept, _) =
+                fact_search::judge(query, found, k, started.elapsed(), lines).await;
             crate::phases::mark("recall judged");
             kept
         }
