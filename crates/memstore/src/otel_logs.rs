@@ -102,51 +102,58 @@ pub struct AsTraces {
 /// in it that carry words ([`AsTraces`]), in OTLP JSON.
 pub fn as_traces(raw: &[u8], meta: &crate::otel::Meta) -> Result<AsTraces> {
     let raw = crate::otel::unzip(raw, meta.gzip)?;
-    let logs: Value = match raw.iter().all(u8::is_ascii_whitespace) {
+    let mut logs: Value = match raw.iter().all(u8::is_ascii_whitespace) {
         true => json!({}),
         false if meta.protobuf => {
             let req: lpb::ExportLogsServiceRequest = prost::Message::decode(raw.as_slice())
                 .context("body is not an OTLP protobuf logs export")?;
+            let n: usize = req
+                .resource_logs
+                .iter()
+                .flat_map(|r| &r.scope_logs)
+                .map(|s| s.log_records.len())
+                .sum();
+            if n > MAX_RECORDS {
+                bail!("{n} log records in one export: send at most {MAX_RECORDS} at a time");
+            }
             json_of(&req)
         }
         false => serde_json::from_slice(&raw)
             .context("body is neither OTLP JSON nor, by its content type, protobuf")?,
     };
-    let (mut records, mut kept) = (0, 0);
+    drop(raw);
+    // Counted before anything is converted: an export past the cap costs no more than its parse.
+    let records: usize = items(&logs, &["resourceLogs", "resource_logs"])
+        .flat_map(|rl| items(rl, &["scopeLogs", "scope_logs"]))
+        .map(|sl| items(sl, &["logRecords", "log_records"]).count())
+        .sum();
+    if records > MAX_RECORDS {
+        bail!("{records} log records in one export: send at most {MAX_RECORDS} at a time");
+    }
+    let mut kept = 0;
     let mut resource_spans = vec![];
-    for rl in items(&logs, &["resourceLogs", "resource_logs"]) {
+    // Each resource and scope is moved, not copied: its records are taken out and only the spans go back in.
+    for mut rl in take(&mut logs, &["resourceLogs", "resource_logs"]) {
         let mut scope_spans = vec![];
-        for sl in items(rl, &["scopeLogs", "scope_logs"]) {
-            let mut spans = vec![];
-            for r in items(sl, &["logRecords", "log_records"]) {
-                records += 1;
-                if let Some(s) = span_of(r) {
-                    spans.push(s);
-                }
-            }
+        for mut sl in take(&mut rl, &["scopeLogs", "scope_logs"]) {
+            let spans: Vec<Value> = take(&mut sl, &["logRecords", "log_records"])
+                .iter()
+                .filter_map(span_of)
+                .collect();
             kept += spans.len();
             if !spans.is_empty() {
-                let mut ss = sl.clone();
-                if let Some(o) = ss.as_object_mut() {
-                    o.remove("logRecords");
-                    o.remove("log_records");
+                if let Some(o) = sl.as_object_mut() {
                     o.insert("spans".into(), Value::Array(spans));
                 }
-                scope_spans.push(ss);
+                scope_spans.push(sl);
             }
         }
         if !scope_spans.is_empty() {
-            let mut rs = rl.clone();
-            if let Some(o) = rs.as_object_mut() {
-                o.remove("scopeLogs");
-                o.remove("scope_logs");
+            if let Some(o) = rl.as_object_mut() {
                 o.insert("scopeSpans".into(), Value::Array(scope_spans));
             }
-            resource_spans.push(rs);
+            resource_spans.push(rl);
         }
-    }
-    if records > MAX_RECORDS {
-        bail!("{records} log records in one export: send at most {MAX_RECORDS} at a time");
     }
     Ok(AsTraces {
         traces: json!({"resourceSpans": resource_spans})
@@ -321,6 +328,22 @@ fn field<'a>(v: &'a Value, keys: &[&str]) -> &'a Value {
 
 fn items<'a>(v: &'a Value, keys: &[&str]) -> impl Iterator<Item = &'a Value> {
     field(v, keys).as_array().into_iter().flatten()
+}
+
+/// The array under the first of `keys` that `v` has, taken out of it (every naming removed).
+fn take(v: &mut Value, keys: &[&str]) -> Vec<Value> {
+    let Some(o) = v.as_object_mut() else {
+        return vec![];
+    };
+    let mut out = vec![];
+    for k in keys {
+        if let Some(Value::Array(a)) = o.remove(*k)
+            && out.is_empty()
+        {
+            out = a;
+        }
+    }
+    out
 }
 
 /// A non-empty string.
