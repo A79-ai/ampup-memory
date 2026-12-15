@@ -10,6 +10,7 @@ import { errorText } from "../transport";
 import type { Selection } from "../memory/types";
 import { agoOf } from "./traceFeedbackUi";
 import { useRead } from "./traceMonitorsUi";
+import { NewButton, OtelEmpty, RowsSkeleton } from "./otelKit";
 import {
   ALERT_METRICS,
   alertRuleBody,
@@ -73,7 +74,7 @@ export function TraceAlerts({ sel }: { sel: Selection }) {
     );
   };
 
-  if (list.a === undefined) return <p className="ap-pad ap-muted">Reading the rules…</p>;
+  if (list.a === undefined) return <RowsSkeleton label="Reading the rules" />;
   if (list.a === null)
     return (
       <p className="ap-pad ap-error" role="alert">
@@ -86,9 +87,8 @@ export function TraceAlerts({ sel }: { sel: Selection }) {
   return (
     <section className="tl-page tm-alerts" aria-label="Alerts">
       <p className="tl-pad ap-muted ap-small tm-lede">
-        Scoring rules mark spans and traces as they are stored (source &ldquo;auto&rdquo;): what arrives after a rule is set,
-        never what came before, and never by a model. Alert rules watch a figure over a window of the traces their author
-        can read, and send what fired to that author&rsquo;s own webhook. Only the org&rsquo;s admins see this tab.
+        A scoring rule marks only what arrives after it is set, never by a model. An alert rule reads the traces its author
+        can read and posts to that author&rsquo;s webhook. Only the org&rsquo;s admins see Alerts.
       </p>
       {said && (
         <p className={`tl-pad tr-small ${said.bad ? "tv-bad" : "tv-ok"}`} role={said.bad ? "alert" : "status"} data-said={said.bad ? "error" : "ok"}>
@@ -107,7 +107,11 @@ export function TraceAlerts({ sel }: { sel: Selection }) {
           busy={busy}
           onDelete={(r) => void send({ op: "delete_rule", kind: "score", name: r.name }, `Deleted ${r.name}.`)}
           edit={(r, close) => <ScoreForm rule={r} busy={busy} send={send} onDone={close} />}
-          none="No scoring rule yet."
+          none={
+            <OtelEmpty icon="rule" title="No scoring rules yet" compact>
+              Mark traces as they arrive: a tool that failed, a call slower or costlier than you allow, a reply that was cut off.
+            </OtelEmpty>
+          }
         />
         <NewRule label="New scoring rule">{(close) => <ScoreForm busy={busy} send={send} onDone={close} taken={a.score_rules} />}</NewRule>
       </div>
@@ -150,7 +154,12 @@ export function TraceAlerts({ sel }: { sel: Selection }) {
           busy={busy}
           onDelete={(r) => void send({ op: "delete_rule", kind: "alert", name: r.name }, `Deleted ${r.name}.`)}
           edit={(r, close) => <AlertForm rule={r} busy={busy} send={send} onDone={close} />}
-          none="No alert rule yet."
+          none={
+            <OtelEmpty icon="bell" title="No alert rules yet" compact>
+              Watch a figure over a window (errors, p95 latency, cost, auto-score hits) and be told on your webhook when it
+              crosses the line you set.
+            </OtelEmpty>
+          }
         />
         <NewRule label="New alert rule">{(close) => <AlertForm busy={busy} send={send} onDone={close} taken={a.alert_rules} />}</NewRule>
       </div>
@@ -266,10 +275,10 @@ function RuleTable<R extends ScoreRule | AlertRule>({
   busy: boolean;
   onDelete: (r: R) => void;
   edit: (r: R, close: () => void) => React.ReactNode;
-  none: string;
+  none: React.ReactNode;
 }) {
   const [editing, setEditing] = useState<string | null>(null);
-  if (!rows.length) return <p className="ap-muted">{none}</p>;
+  if (!rows.length) return <>{none}</>;
   return (
     <table className="tv-table tl-table tm-rules" data-rules={rows.length}>
       <thead>
@@ -321,9 +330,9 @@ function NewRule({ label, children }: { label: string; children: (close: () => v
   const [open, setOpen] = useState(false);
   return (
     <div className="tm-new">
-      <button type="button" className={`tv-f${open ? " on" : ""}`} aria-expanded={open} onClick={() => setOpen(!open)}>
+      <NewButton open={open} onClick={() => setOpen(!open)}>
         {label}
-      </button>
+      </NewButton>
       {open && children(() => setOpen(false))}
     </div>
   );

@@ -14,6 +14,7 @@ import type { Selection } from "../memory/types";
 import { agoOf } from "./traceFeedbackUi";
 import { expectedOf, exportName, keyOf, openOf, targetOf, textOf, type SetExport, type SetItem } from "./traceLists";
 import { canChangeLists, useSet, useSets } from "./traceListsUi";
+import { NewButton, OtelEmpty, RowsSkeleton } from "./otelKit";
 
 export function TestSets({ sel, onTrace }: { sel: Selection; onTrace: (id: string) => void }) {
   const [setId, setSet] = useOption("set");
@@ -80,9 +81,9 @@ export function TestSets({ sel, onTrace }: { sel: Selection; onTrace: (id: strin
       <section className="tl-page" aria-label="Test sets">
         {can && (
           <div className="tf-choices tl-pad">
-            <button type="button" className={`tv-f${making ? " on" : ""}`} aria-expanded={making} onClick={() => setMaking(!making)}>
+            <NewButton open={making} onClick={() => setMaking(!making)}>
               New set
-            </button>
+            </NewButton>
             {making && (
               <form
                 className="tf-choices"
@@ -105,16 +106,27 @@ export function TestSets({ sel, onTrace }: { sel: Selection; onTrace: (id: strin
           </div>
         )}
         {sets.a === undefined ? (
-          <p className="ap-pad ap-muted">Reading the sets…</p>
+          <RowsSkeleton label="Reading the sets" />
         ) : sets.a === null ? (
           <p className="ap-pad ap-error" role="alert">
             {errorText(sets.error)}
           </p>
         ) : !sets.a.sets.length ? (
-          <p className="ap-pad ap-muted">
-            No test sets yet. A set gathers spans and traces with the reply each should have given, to run an
-            evaluation over: open a trace and use &ldquo;Add to test set&rdquo; on it or on one of its spans.
-          </p>
+          <OtelEmpty
+            icon="set"
+            title="No test sets yet"
+            steps={[
+              "Make a set and name it for what it checks (refunds, SQL answers, tone).",
+              <>
+                Open a trace and use &ldquo;Add to test set&rdquo; on it or on one of its spans; write the reply it should have
+                given.
+              </>,
+              "Export the set as JSONL and run it against a new prompt or model before it ships.",
+            ]}
+          >
+            A test set keeps real inputs from your traces with the answer each should get, so a change can be checked
+            against them.
+          </OtelEmpty>
         ) : (
           <table className="tv-table tl-table" data-sets={sets.a.sets.length}>
             <thead>

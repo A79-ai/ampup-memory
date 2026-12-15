@@ -8,6 +8,7 @@ import { useChoice, useOption } from "../memory/hashOptions";
 import { errorText } from "../transport";
 import type { Selection } from "../memory/types";
 import { Seg } from "./listKit";
+import { DashboardSkeleton } from "./otelKit";
 import { BarChart, figureText, useRead } from "./traceMonitorsUi";
 import { barsOf, groupsOf, METRICS, type MetricsAnswer, type MetricsBy } from "./traceMonitors";
 
@@ -69,7 +70,7 @@ export function TraceMetrics({ sel }: { sel: Selection }) {
         {a ? `, a bar each ${a.step}` : ""}). Someone who reads other traces sees other figures.
       </p>
       {a === undefined ? (
-        <p className="ap-pad ap-muted">Reading the figures…</p>
+        <DashboardSkeleton />
       ) : (
         <>
           <dl className="trs-tiles tm-tiles">

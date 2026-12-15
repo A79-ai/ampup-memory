@@ -14,6 +14,7 @@ import { setOptions, useChoice, useOption } from "../memory/hashOptions";
 import { errorText } from "../transport";
 import type { Selection } from "../memory/types";
 import { OtelTrace } from "./OtelTrace";
+import { NewButton, OtelEmpty, RowsSkeleton } from "./otelKit";
 import { KIND_ORDER, specOf } from "./traceKinds";
 import {
   NO_RULE,
@@ -130,9 +131,9 @@ export function TraceReview({ sel, onTrace }: { sel: Selection; onTrace: (id: st
     <aside className="lv-list tl-list" aria-label="Review queues">
       {can && (
         <div className="tl-pad">
-          <button type="button" className={`tv-f${making ? " on" : ""}`} aria-expanded={making} onClick={() => setMaking(!making)}>
+          <NewButton open={making} onClick={() => setMaking(!making)}>
             New queue
-          </button>
+          </NewButton>
         </div>
       )}
       {making && (
@@ -147,16 +148,27 @@ export function TraceReview({ sel, onTrace }: { sel: Selection; onTrace: (id: st
         />
       )}
       {queues.a === undefined ? (
-        <p className="ap-pad ap-muted">Reading the queues…</p>
+        <RowsSkeleton label="Reading the queues" />
       ) : queues.a === null ? (
         <p className="ap-pad ap-error" role="alert">
           {errorText(queues.error)}
         </p>
       ) : !queues.a.queues.length ? (
-        <p className="ap-pad ap-muted">
-          No review queues yet. A queue gathers the spans and traces that need a person&rsquo;s feedback: by a rule (a
-          kind, a service, failures, what a judge said) or by hand, with &ldquo;Add to review queue&rdquo; on a trace.
-        </p>
+        !making && (
+          <OtelEmpty
+            icon="queue"
+            title="No review queues yet"
+            steps={[
+              "Make a queue and give it a rule: failed spans, one service, a kind of call, or a low judge score.",
+              <>
+                Matching traces land in it as they arrive; add any other with &ldquo;Add to review queue&rdquo; on a trace.
+              </>,
+              "A reviewer works through it one item at a time; their thumbs and notes are kept on the trace.",
+            ]}
+          >
+            A review queue is where people judge what your agents did, so you know which answers were good.
+          </OtelEmpty>
+        )
       ) : (
         <ul className="lv-items" data-queues={queues.a.queues.length}>
           {queues.a.queues.map((x) => (
