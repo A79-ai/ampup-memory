@@ -11,6 +11,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use anyhow::Result;
 use serde_json::{Value, json};
 
+use super::fact_search;
 use super::reads::{self, Reads};
 use super::{ToolError, page_start, unmentioned};
 use crate::episode_types::{self, Header, Unit};
@@ -324,37 +325,27 @@ pub(super) async fn search(
         None => reads.clone(),
     };
     let now = reads.now();
-    let rank = search::Rank {
-        as_of: Some(
-            ask.rank_at
-                .or(ask.valid_at.filter(|&t| t < i64::MAX))
-                .unwrap_or(now),
-        ),
-        diverse: false,
-        // Results are grouped per entity below.
-        group: 0,
-        classic: false,
-        graph: false,
+    // Keyword and meaning blended, no graph and no grouping: results are grouped per entity below.
+    let plan = fact_search::Plan {
+        query: ask.query,
+        depth: POOL,
+        valid_at: ask.valid_at,
+        rank_at: ask.rank_at,
+        tags: ask.tags,
+        filter: ask.only,
+        explain: false,
+        ranking: fact_search::Ranking::Blend,
         widen_until: None,
     };
+    // Source text is ranked as the facts are.
+    let rank = fact_search::rank(&reads, store, &plan).await;
     // Whole records and names as they stood when the search asks about: then, the window's end, or now.
     let record_at = ask.valid_at.or(ask.rank_at).or(Some(i64::MAX));
-    let mut only: Vec<search::Filter> = ask
-        .tags
-        .iter()
-        .map(|t| search::Filter::Contains(search::Col::Tags, format!(",{t},")))
-        .collect();
-    only.extend(ask.only.cloned());
-    let only = (!only.is_empty()).then_some(search::Filter::And(only));
-    let facts = reads.search(
-        store,
-        who,
-        ask.query,
-        POOL,
-        ask.valid_at,
-        only.as_ref(),
-        rank,
-    );
+    let facts = async {
+        fact_search::search(&reads, store, who, &plan)
+            .await
+            .map(|(hits, _)| hits)
+    };
     // Source text that matches, for the first page (see below): searched while the facts are.
     let passage_filter = search::passages::PassageFilter {
         occurred_from: ask.since,
@@ -427,28 +418,16 @@ pub(super) async fn search(
 
     // Judged, the first page only (`judge`): the pool in the judge's order, a fact the answer needs though it shares
     // no words with the query moved up after search's best, and kept below where facts that share none are not.
-    let moved: std::sync::Mutex<HashSet<FactId>> = Default::default();
-    let pool = match ask.judge && offset == 0 {
+    let (pool, moved) = match ask.judge && offset == 0 {
         true => {
             let all = pool.len();
-            let lines = |h: &search::Hit| vec![crate::recall_judge::line(&h.fact)];
-            let judged = crate::recall_judge::judged(
-                ask.query,
-                pool,
-                all,
-                searched,
-                lines,
-                |h: &mut search::Hit, _: &[bool]| {
-                    moved.lock().unwrap().insert(h.fact.fact_id.clone());
-                },
-            )
-            .await;
+            let lines = fact_search::Lines::Own;
+            let judged = fact_search::judge(ask.query, pool, all, searched, lines).await;
             crate::phases::mark("recall judge");
             judged
         }
-        false => pool,
+        false => (pool, HashSet::new()),
     };
-    let moved = moved.into_inner().unwrap();
     // Facts that share a content word with the query, when any does; else what is nearest in meaning.
     let words = Words::of(ask.query, &pool);
     let total = pool.len();
