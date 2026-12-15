@@ -1733,6 +1733,15 @@ fn claude_input(mut input: Value, harness: Harness) -> Value {
                 set("prompt", text(&original["lastUserInput"]));
             }
         }
+        Harness::Copilot => {
+            let session = text(&original["sessionId"])
+                .or_else(|| text(&original["session_id"]))
+                .unwrap_or_default();
+            set(
+                "transcript_path",
+                copilot_transcript(&session, text(&original["transcriptPath"])),
+            );
+        }
         Harness::OpenHands => {
             set("hook_event_name", text(&original["event_type"]));
             set("cwd", text(&original["working_dir"]));
@@ -1828,6 +1837,38 @@ fn hermes_transcript(session: &str, extra: &Value) -> Option<String> {
     text.push('\n');
     write_whole(&path, &text).ok()?;
     Some(path.display().to_string())
+}
+
+/// Copilot's transcript: the file its hook names where that exists. VS Code's Copilot agent names `events.json` but
+/// writes `events.jsonl`, and names none at a session's end, so else the session's `events.jsonl` under
+/// `COPILOT_HOME` (`~/.copilot`), where it is.
+fn copilot_transcript(session: &str, named: Option<String>) -> Option<String> {
+    if let Some(n) = &named {
+        if Path::new(n).exists() {
+            return named;
+        }
+        let l = format!("{n}l");
+        if n.ends_with(".json") && Path::new(&l).exists() {
+            return Some(l);
+        }
+    }
+    if session.is_empty() || session.contains(['/', '\\']) || session.contains("..") {
+        return None;
+    }
+    let home = std::env::var("COPILOT_HOME")
+        .ok()
+        .filter(|h| !h.is_empty())
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            std::env::var("HOME")
+                .ok()
+                .map(|h| Path::new(&h).join(".copilot"))
+        })?;
+    let f = home
+        .join("session-state")
+        .join(session)
+        .join("events.jsonl");
+    f.exists().then(|| f.display().to_string())
 }
 
 /// OpenHands keeps a conversation as one JSON file an event (`<conversations>/<id, no dashes>/events/`), not a

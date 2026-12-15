@@ -199,14 +199,22 @@ its first prompt: the `ampup-memory-advice` skill asks for it instead. Use the p
 
 ## In VS Code
 
-VS Code's Copilot agent takes the plugin's hooks (`com.github.copilot/hooks/hooks.json`) and skills. Install it with
-**Chat: Install Plugin from Source** (Cmd/Ctrl-Shift-P) and this repository, reload the window, and sign in once in a
-terminal with `~/.local/bin/ampup-memory-client join <server>` (the plugin installs the client at the first chat's
-start). Each chat is then an AmpUp Memory session: its start recalls what the memory knows, its first prompt hands
-the agent the session's id and advice, and its end is recorded to learn from. Its MCP server is `mcp.json`'s,
-`ampup-memory-client mcp`, signed in as the client is, so the agent can also search, remember and ask for advice
-itself; it is told the hooks open and close the session. Use the plugin or `ampup-memory-client hooks install --harness copilot`, not both, or every hook runs
-twice.
+VS Code's Copilot agent takes the plugin's hooks (`com.github.copilot/hooks/hooks.json`), skills and MCP server.
+To add it:
+
+1. Open the Command Palette (Cmd/Ctrl-Shift-P) and run **Chat: Add Plugin Marketplace**, with `A79-ai/ampup-memory`.
+2. Open **Chat: Customizations** > **Plugins** > **Browse**, find **ampup-memory** and click **Install**.
+3. Reload the window (**Developer: Reload Window**).
+4. Sign in once, in a terminal: `~/.local/bin/ampup-memory-client join https://memory-api.ampup.ai` (or your team's
+   server). The plugin installs the client at the first chat's start if it isn't there yet.
+
+Each chat is then an AmpUp Memory session: its start recalls what the memory knows, its first prompt hands the agent
+the session's id and advice, each stop sends the conversation, and its end (when VS Code closes the chat, such as on
+a reload) records it to learn from. The MCP server is `mcp.json`'s, `ampup-memory-client mcp`, signed in as the client
+is, so the agent can also search, remember and ask for advice itself; it is told the hooks open and close the
+session. **Chat: Install Plugin from Source** with this repository doesn't work: it looks for a plugin at the
+repository's root, and this one is a marketplace. Use the plugin or `ampup-memory-client hooks install --harness
+copilot`, not both, or every hook runs twice.
 
 ## In Codex
 
