@@ -2892,8 +2892,13 @@ async fn a_dream_merges_an_id_spelled_two_ways_for_its_audience_alone() {
     };
     const MERGED: &str = r#""pr:acme/webapp#412"|"summary"|"zzslack speeds up search""#;
     const LINKED: &str = r#""thread:c1:100"|"discussed"|"pr:acme/webapp#412""#;
-    // The org reads one pull request, under the form the schema states, with the thread's link to it.
-    let seen = read(alice.clone(), |v| v.contains(MERGED)).await;
+    // The org reads one pull request, under the form the schema states, with the thread's link to it. A merge lands
+    // in two commits (the copies, then what they moved ends), so the read waits for the second: between them both
+    // ids are readable by design, and a server catching up can answer from there.
+    let seen = read(alice.clone(), |v| {
+        v.contains(MERGED) && !v.contains("acme_webapp_412")
+    })
+    .await;
     assert!(seen.contains(LINKED), "{seen}");
     assert!(!seen.contains("acme_webapp_412"), "{seen}");
     assert!(!seen.contains("bobsecret"), "{seen}");
@@ -2970,7 +2975,11 @@ async fn a_dream_merges_an_id_spelled_two_ways_for_its_audience_alone() {
         }
     };
     review("undo_dream_decision").await;
-    let seen = read(alice.clone(), |v| v.contains("acme_webapp_412")).await;
+    // As the merge, its undo can be read half landed: wait for the link back on the old id and the copy gone.
+    let seen = read(alice.clone(), |v| {
+        v.contains(r#""thread:c1:100"|"discussed"|"pr:acme_webapp_412""#) && !v.contains(MERGED)
+    })
+    .await;
     assert!(
         seen.contains(r#""thread:c1:100"|"discussed"|"pr:acme_webapp_412""#)
             && !seen.contains(MERGED),
