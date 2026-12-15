@@ -33,13 +33,16 @@ this machine's sign-in or agents is read or written.
   - four sessions hand work to a sub-agent;
   - each session ends rated the way the harness lets a person rate it.
 - **The checks:**
-  - The engine lists exactly those ten sessions, each person reading their own. For Codex this also shows that a
-    sub-agent's own rollout is left out.
+  - The engine lists exactly those ten sessions, each person reading their own. For Codex, a sub-agent's thread fires
+    its own hooks naming its own rollout, so this also shows that rollout is kept in its parent's session rather than
+    recorded as an eleventh.
   - A note is learned for each kind of task. The background rounds are sped up to seconds.
   - **Five queries**, each opening a new session: each of the four on a kind of task gets that kind's advice and no
     other, where that harness hands it to the agent. The fifth, of no kind, gets none.
   - Every hook exits 0 within its timeout, writes nothing to stderr, and prints nothing or that harness's JSON.
-  - The hooks' logs and the engine's log hold no error.
+  - The hooks' logs hold no error. In the engine's log, every request's `outcome=` is `ok`, `none` or `served`, and no
+    line reports a failed call or round.
+  - The client under test is the one built: a hook's self-update must not have replaced it.
 
 The stub model knows the three kinds of task by their words. It sorts runs, writes each kind's note, routes a question
 to its kind (or `none`) and grades a request accepted when the next message thanks the agent. So a pass shows the

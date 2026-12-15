@@ -26,6 +26,7 @@ failure.
 
 import argparse
 import base64
+import hashlib
 import json
 import os
 import re
@@ -186,6 +187,9 @@ class Sandbox:
             AMPUP_MEMORY_SESSION_SWEEP_SECS="3", AMPUP_MEMORY_SESSION_FLUSH_SECS="2",
             AMPUP_MEMORY_SESSION_JUDGE_WAIT_SECS="1", AMPUP_MEMORY_ADVICE_SECS="5",
             AMPUP_MEMORY_ADVICE_MIN_NEW="1",
+            # A day of one person's sessions replayed in seconds: past the hooks' per-person start rate (20, then 6 a
+            # minute), which is there for scripts running dozens of agents.
+            AMPUP_MEMORY_HOOK_START_RATE="off",
         )
         self.serve_log = self.root / "serve.log"
         self.procs.append(subprocess.Popen(
@@ -218,15 +222,23 @@ class Sandbox:
         env = dict(self.base_env(), AMPUP_MEMORY_CONFIG_DIR=str(self.config_dir(person)))
         p = subprocess.Popen([str(self.bindir / "ampup-memory-client"), "join", self.url, "--no-browser"], env=env,
                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-        seen = ""
-        for line in p.stdout:
+        lines = adapters.lines_of(p.stdout)
+        seen, end = "", time.time() + 60
+        while time.time() < end:
+            line = lines.get(end)
+            if line is None:
+                break
             seen += line
             m = re.search(re.escape(self.idp) + r"/authorize\S*", line)
             if m:
                 urllib.request.urlopen(m.group(0), timeout=30).read()
                 break
-        rest, _ = p.communicate(timeout=60)
-        seen += rest or ""
+        try:
+            p.wait(60)
+        except subprocess.TimeoutExpired:
+            p.kill()
+        while (line := lines.get(time.time() + 1)) is not None:
+            seen += line
         if p.returncode != 0 or "Signed in as" not in seen:
             raise RuntimeError(f"join as {person} failed ({p.returncode}): {seen[-400:]}")
 
@@ -326,10 +338,26 @@ def errors_in_hook_logs(sb):
     return out
 
 
+# What a request's outcome in the engine's log may be (`outcome=`): anything else is a request that went wrong.
+OUTCOMES = {"ok", "none", "served"}
+# The engine logs a failed background round or call as its own words then the error's (`{e:#}`), with no level:
+# these are the words such lines use. Counts of nothing (`0 failed`, `0 refused`) are not failures.
+ENGINE_ERROR = re.compile(r"panicked|\berror\b|\bfailed\b|\brefused\b|timed out|unavailable|not recorded|"
+                          r"aren't judged|couldn't|can't|cannot", re.I)
+# Counts of nothing, a round's JSON summary (its counters are named for what can go wrong) and the periodic
+# resource lines are not failures.
+NOTHING = re.compile(r"\b0 (failed|refused)\b|refused for their form|the sort refused|the model refused|"
+                     r"refused for now|\{.*\}", re.I)
+STATS = ("memory: ", "catalog in the last minute", "background rounds")
+
+
 def errors_in_serve_log(sb):
     out = []
     for line in sb.serve_log.read_text(errors="replace").splitlines():
-        if re.search(r"panicked|\bERROR\b|: error[: ]", line):
+        m = re.search(r"outcome=([a-z_]+)", line)
+        if m and m.group(1) not in OUTCOMES:
+            out.append(line.strip()[:300])
+        elif not line.startswith(STATS) and ENGINE_ERROR.search(NOTHING.sub("", line)):
             out.append(line.strip()[:300])
     return out
 
@@ -420,9 +448,15 @@ def main():
     unknown = [h for h in a.harness if h not in adapters.ADAPTERS]
     if unknown:
         sys.exit(f"unknown harness {unknown}; known: {list(adapters.ADAPTERS)}")
+    # The hooks run the client in --bin, which a hook's self-update could replace with a released one: the run must
+    # have tested the build it was given.
+    client = Path(a.bin) / "ampup-memory-client"
+    before = hashlib.sha256(client.read_bytes()).hexdigest()
     allf = []
     for h in a.harness:
         allf += run_harness(h, a.bin, a.keep, a.settle)
+    if hashlib.sha256(client.read_bytes()).hexdigest() != before:
+        allf.append(f"{client} changed during the run: a hook replaced the client under test")
     print()
     if allf:
         print(f"FAILED: {len(allf)}")

@@ -343,10 +343,19 @@ class Codex(ClaudeCode):
                 meta(cp, child, {"subagent": {"thread_spawn": {"parent_thread_id": sid, "depth": 1}}}, parent=sid)
                 item(cp, "response_item", {"type": "message", "role": "user",
                                            "content": [{"type": "input_text", "text": prompt}]})
+                # The sub-agent's thread fires its own hooks, naming its own rollout (whose `source` says it's a
+                # sub-agent's): the plugin must keep it in its parent's session, not record a session of its own.
+                child_base = {"session_id": child, "transcript_path": str(cp), "cwd": str(cwd),
+                              "model": "gpt-5-codex"}
+                self.fire(sb, hooks, "SessionStart", dict(child_base, source="startup"), cwd)
+                self.fire(sb, hooks, "UserPromptSubmit", dict(child_base, prompt=prompt), cwd)
                 for s in sub:
                     call(cp, s[1], s[2], s[3])
                 item(cp, "response_item", {"type": "message", "role": "assistant",
                                            "content": [{"type": "output_text", "text": result}]})
+                self.fire(sb, hooks, "Stop", dict(child_base, stop_hook_active=False,
+                                                  last_assistant_message=result), cwd)
+                # No SessionEnd: a thread ends with its turn; the session ends when the process exits.
                 item(tp, "response_item", {"type": "function_call_output", "call_id": cid,
                                            "output": json.dumps({"agent_id": child, "result": result})})
         if rate:
@@ -378,6 +387,28 @@ class Codex(ClaudeCode):
         return "\n".join(c for c in ctx if c)
 
 
+class lines_of:
+    """A pipe's lines, read on a thread of their own, so a reader can wait for the next one with a deadline."""
+
+    def __init__(self, pipe):
+        import queue
+        import threading
+        self.q = queue.Queue()
+
+        def pump():
+            for line in pipe:
+                self.q.put(line)
+            self.q.put(None)
+        threading.Thread(target=pump, daemon=True).start()
+
+    def get(self, deadline):
+        import queue
+        try:
+            return self.q.get(timeout=max(0.0, deadline - time.time()))
+        except queue.Empty:
+            return None
+
+
 def mcp_call(sb, config, root_var, root, cwd, tool, args, timeout=60):
     """One tool call through the MCP server a harness's config names (command, args, env), the way the harness
     starts it: initialize, then the call; the text of its answer. A failed call is recorded as a failed hook run."""
@@ -397,9 +428,10 @@ def mcp_call(sb, config, root_var, root, cwd, tool, args, timeout=60):
         p.stdin.write(json.dumps(m) + "\n")
         p.stdin.flush()
     out, answer, end = "", None, time.time() + timeout
+    lines = lines_of(p.stdout)
     while time.time() < end:
-        line = p.stdout.readline()
-        if not line:
+        line = lines.get(end)
+        if line is None:
             break
         out += line
         try:
