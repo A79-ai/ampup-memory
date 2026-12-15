@@ -5540,6 +5540,39 @@ pub async fn search_why(
     }
 }
 
+/// What a search ranked by the graph ([`Rank::graph`], not [`Rank::classic`]) finds, unmerged ([`graph::Candidates`]):
+/// [`search_why`] is these merged by [`graph::merge_by_rank`]. A caller that orders the candidates itself asks for
+/// these; any other ranking has no candidates of its own and is refused.
+#[allow(clippy::too_many_arguments)]
+pub async fn search_candidates(
+    store: &Store,
+    scope: &Scope,
+    vis: &crate::Vis,
+    pin: Option<&IndexPin>,
+    who: &Principal,
+    query: &str,
+    k: usize,
+    valid_at: Option<i64>,
+    filter: Option<&Filter>,
+    rank: Rank,
+    explain: bool,
+) -> Result<graph::Candidates> {
+    anyhow::ensure!(
+        rank.graph && !rank.classic,
+        "only a search ranked by the graph has candidates"
+    );
+    let once = || {
+        graph::candidates(
+            store, scope, vis, pin, who, query, k, valid_at, filter, rank, explain,
+        )
+    };
+    match once().await {
+        // Handles to versions since dropped are opened again, and the search run once more.
+        Err(e) if pin.is_none() && reload_if_missing(store, scope, &e) => once().await,
+        r => r,
+    }
+}
+
 /// [`search_why_once`], with the facts about what the query names by identifier ([`named_entities`]) first: every
 /// pull request of a repo shares its URL's words, so the rankings alone put any of them ahead of the one asked.
 /// They are found by a search filtered to those entities, so a reader sees only those it may.
