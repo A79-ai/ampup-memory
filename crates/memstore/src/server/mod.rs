@@ -6961,7 +6961,7 @@ async fn ingest_traces(
         store.directory().await?.dir.redacts_pii(scope)
     };
     let bad = |e: anyhow::Error| BadRequest(format!("{e:#}"));
-    let decoded = crate::otel::decode(raw, meta, pii).map_err(bad)?;
+    let mut decoded = crate::otel::decode(raw, meta, pii).map_err(bad)?;
     memstore_core::phases::mark("traces: decoded");
     // Who sent the spans, to whom: a key's org and name (or the caller), and the readers it names. A trace whose
     // conversation the same sender sent before to the same readers has its late spans (a root that ended last) read
@@ -6973,6 +6973,15 @@ async fn ingest_traces(
         },
         meta,
     );
+    // A span this sender stored before (an exporter's retry, or the same span again in a batch grouped otherwise) is
+    // the same span: it is left out, so it is neither stored nor counted twice.
+    let already = {
+        let store = state.store.read().unwrap().clone();
+        let stored = store
+            .otel_spans_stored(scope, &writer, &decoded.ids())
+            .await?;
+        decoded.without(&stored)
+    };
     let known = {
         let store = state.store.read().unwrap().clone();
         store
@@ -6981,6 +6990,7 @@ async fn ingest_traces(
     };
     memstore_core::phases::mark("traces: conversations looked up");
     let mut built = crate::otel::build(decoded, meta, namespace, &writer, &known).map_err(bad)?;
+    built.already = already;
     // What was stored, each citing its episode: what the scope's scoring rules are checked on.
     let (mut stored_spans, mut stored_calls) = (vec![], vec![]);
     if !built.cited.is_empty() {
@@ -7055,9 +7065,10 @@ async fn ingest_traces(
         memstore_core::phases::mark("traces: scored");
     }
     eprintln!(
-        "traces by {actor} into {scope}: {} spans, {} stored, {} in {} conversations",
-        built.spans,
+        "traces by {actor} into {scope}: {} spans, {} stored, {} stored before, {} in {} conversations",
+        built.spans + built.already,
         built.spans - built.rejected,
+        built.already,
         built.kept,
         built.conversations
     );

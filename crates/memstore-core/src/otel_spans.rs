@@ -319,6 +319,44 @@ impl Store {
         .await
     }
 
+    /// Which of `spans` (trace id, span id) `writer` stored before, in any export: a span is one span however
+    /// many times, and in however many batches, its exporter sends it.
+    pub async fn otel_spans_stored(
+        &self,
+        scope: &Scope,
+        writer: &str,
+        spans: &[(String, String)],
+    ) -> Result<std::collections::HashSet<(String, String)>> {
+        if spans.is_empty() {
+            return Ok(Default::default());
+        }
+        let wanted: std::collections::HashSet<&(String, String)> = spans.iter().collect();
+        let traces: std::collections::BTreeSet<&str> =
+            spans.iter().map(|(t, _)| t.as_str()).collect();
+        let (wanted, traces) = (&wanted, &traces);
+        self.spans_read(scope, |table| async move {
+            let is = iceberg::expr::Reference::new("trace_id")
+                .is_in(traces.iter().map(|t| iceberg::spec::Datum::string(*t)));
+            let cols = ["trace_id", "span_id", "writer"];
+            let mut stored = std::collections::HashSet::new();
+            for b in crate::scan_rows(&table, Some(&cols), Some(is)).await? {
+                let (trace, span, w) = (
+                    strings(&b, "trace_id"),
+                    strings(&b, "span_id"),
+                    strings(&b, "writer"),
+                );
+                for i in 0..b.num_rows() {
+                    let pair = (trace[i].clone(), span[i].clone());
+                    if w[i] == writer && wanted.contains(&pair) {
+                        stored.insert(pair);
+                    }
+                }
+            }
+            Ok(stored)
+        })
+        .await
+    }
+
     /// Record `rows` in `scope`: each span read through an episode written before it.
     pub async fn write_otel_spans(&self, scope: &Scope, rows: &[SpanRow]) -> Result<()> {
         if rows.is_empty() {

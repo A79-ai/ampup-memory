@@ -137,6 +137,8 @@ pub struct Built {
     pub why: String,
     /// How many episodes the body holds.
     pub ingest_episodes: usize,
+    /// Spans of the export left out as stored before ([`Decoded::without`]).
+    pub already: usize,
 }
 
 impl Built {
@@ -198,6 +200,23 @@ pub struct Decoded {
 }
 
 impl Decoded {
+    /// Its spans' ids, each a trace id and a span id: what makes a span the same span in another export.
+    pub fn ids(&self) -> Vec<(String, String)> {
+        self.spans
+            .iter()
+            .map(|s| (s.trace.clone(), s.id.clone()))
+            .collect()
+    }
+
+    /// Leaves out the spans of `stored` (stored before by the same sender to the same readers): an exporter's
+    /// retry, or a span it sends again in another batch, is not a second span. How many it left out.
+    pub fn without(&mut self, stored: &HashSet<(String, String)>) -> usize {
+        let before = self.spans.len();
+        self.spans
+            .retain(|s| !stored.contains(&(s.trace.clone(), s.id.clone())));
+        before - self.spans.len()
+    }
+
     /// Its traces with no AI span in this export: a trace whose conversation came in an earlier one goes with it.
     pub fn unplaced(&self) -> Vec<String> {
         let mut ai: HashSet<&str> = HashSet::new();
@@ -454,7 +473,7 @@ pub fn build(
 fn conversation(trace: &str, spans: &[Span]) -> String {
     spans
         .iter()
-        .find_map(|s| CONVERSATION.iter().find_map(|k| text(s.attrs.get(*k))))
+        .find_map(Span::conversation)
         .unwrap_or_else(|| trace.to_string())
 }
 
@@ -552,6 +571,9 @@ fn unzip(raw: &[u8], gzip: bool) -> Result<Vec<u8>> {
     Ok(out)
 }
 
+/// Claude Code's `service.name`.
+const CLAUDE_CODE: &str = "claude-code";
+
 /// Attributes naming a conversation, in the order they are trusted.
 const CONVERSATION: [&str; 7] = [
     "gen_ai.conversation.id",
@@ -583,10 +605,12 @@ const TOTAL_TOKENS: [&str; 3] = [
     "ai.usage.totalTokens",
     "llm.token_count.total",
 ];
-const COST: [&str; 3] = [
+const COST: [&str; 4] = [
     "gen_ai.usage.total_cost",
     "gen_ai.usage.cost",
     "llm.cost.total",
+    // Claude Code's, in US dollars.
+    "cost_usd",
 ];
 
 /// Where a model call says the prompt it was made from, and that prompt's version: OpenTelemetry's GenAI names
@@ -819,9 +843,8 @@ impl Span {
         } else if self.is_tool() || self.op() == "invoke_agent" {
             out.insert(TOOL.into(), json!(true));
         }
-        if let Some(id) = CONVERSATION
-            .iter()
-            .find_map(|k| self.attr(k))
+        if let Some(id) = self
+            .conversation()
             .filter(|id| id.chars().count() <= MAX_LISTED_TEXT)
         {
             out.insert(SESSION.into(), json!(id));
@@ -840,6 +863,18 @@ impl Span {
             true => String::new(),
             false => Value::Object(out).to_string(),
         }
+    }
+
+    /// The conversation it says it is in ([`CONVERSATION`]). A Claude Code session's sub-agents name themselves in
+    /// `gen_ai.conversation.id` and the session in `session.id`, the transcript's and the plugin's session id: its
+    /// spans, a sub-agent's (nested or not) as much as the main agent's, are of their session.
+    fn conversation(&self) -> Option<String> {
+        if self.service == CLAUDE_CODE
+            && let Some(id) = self.attr("session.id")
+        {
+            return Some(id);
+        }
+        CONVERSATION.iter().find_map(|k| self.attr(k))
     }
 
     fn attr(&self, k: &str) -> Option<String> {
