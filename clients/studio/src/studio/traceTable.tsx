@@ -83,7 +83,11 @@ function sessionUse(r: AgentRow): Pick<TRow, "input" | "output" | "models"> {
   };
 }
 
-export function rowOfSession(r: AgentRow): TRow {
+/** A session's row; `traces` are the OpenTelemetry traces of the same session, which fill in what its hooks sent
+ * no figures for (its tokens and cost) and nothing else. */
+export function rowOfSession(r: AgentRow, traces: OtelListed[] = []): TRow {
+  const sum = (of: (t: OtelListed) => number | null | undefined) =>
+    traces.some((t) => of(t) != null) ? traces.reduce((a, t) => a + (of(t) ?? 0), 0) : null;
   return {
     key: r.id,
     what: "session",
@@ -100,9 +104,9 @@ export function rowOfSession(r: AgentRow): TRow {
           : { tone: "none", text: "No outcome" },
     calls: r.turns ?? null,
     tools: r.tool_calls ?? null,
-    tokens: r.tokens ?? null,
+    tokens: r.tokens ?? sum((t) => (t.input_tokens == null ? null : t.input_tokens + (t.output_tokens ?? 0))),
     ...sessionUse(r),
-    cost: r.cost_usd ?? null,
+    cost: r.cost_usd ?? sum((t) => t.cost),
     // From its first request to its end (both µs); none while it runs, nor for a backfilled one, which ends when it began.
     ms: !r.running && r.ended_at != null && r.ended_at > r.asked_at ? (r.ended_at - r.asked_at) / 1000 : null,
     at: r.asked_at,

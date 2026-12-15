@@ -219,6 +219,20 @@ impl Decoded {
         before - self.spans.len()
     }
 
+    /// The Claude Code sessions its spans are of: each session's spans from one sender are read through one
+    /// episode, the first its spans came in ([`build`]), found again by [`session_documents`].
+    pub fn sessions(&self) -> Vec<String> {
+        let mut out: Vec<String> = self
+            .spans
+            .iter()
+            .filter(|s| s.service == CLAUDE_CODE)
+            .filter_map(Span::conversation)
+            .collect();
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+
     /// Its traces with no AI span in this export: a trace whose conversation came in an earlier one goes with it.
     pub fn unplaced(&self) -> Vec<String> {
         let mut ai: HashSet<&str> = HashSet::new();
@@ -338,13 +352,16 @@ pub fn writer(sender: &str, meta: &Meta) -> String {
 /// conversations each become an episode, and the spans of none (an application's HTTP handlers and database calls,
 /// a gateway's spans with no words) one more per service, listing them; every span is kept whole, citing one of them.
 /// A trace of no conversation in this export whose conversation this key sent before (`known`: trace to its
-/// episode) is read through that episode.
+/// episode) is read through that episode. A Claude Code session's spans, which say no words, are listed in an
+/// episode of the session's own rather than the service's: one per sender, the first its spans came in
+/// (`sessions`: session to that episode), so a session of many exports is one episode, not one per export.
 pub fn build(
     decoded: Decoded,
     meta: &Meta,
     namespace: &str,
     writer: &str,
     known: &std::collections::HashMap<String, String>,
+    sessions: &std::collections::HashMap<String, String>,
 ) -> Result<Built> {
     let spans = decoded.spans;
     let copy = copy_of(writer);
@@ -397,8 +414,10 @@ pub fn build(
             "acl": meta.readers,
         }));
     }
-    // Every span in its trace's conversation's episode; those of none, by service, in a listing of their own.
+    // Every span in its trace's conversation's episode; those of none, by service, in a listing of their own, but
+    // a Claude Code session's, in its session's.
     let mut loose: BTreeMap<String, Vec<Span>> = BTreeMap::new();
+    let mut by_session: BTreeMap<String, Vec<Span>> = BTreeMap::new();
     for (trace, spans) in by_trace {
         match conv_of.get(&trace).and_then(|k| placed.get(k)) {
             Some(&i) => built
@@ -425,11 +444,73 @@ pub fn build(
                     );
             }
             None => {
-                for s in spans {
-                    loose.entry(s.service.clone()).or_default().push(s);
+                // A Claude Code session's spans: in the episode its first export made, else in one made now.
+                let session = (spans[0].service == CLAUDE_CODE)
+                    .then(|| spans.iter().find_map(Span::conversation))
+                    .flatten();
+                match session {
+                    Some(session) => match sessions.get(&session) {
+                        Some(episode) => {
+                            built
+                                .cited
+                                .extend(spans.iter().map(|s| crate::otel_spans::SpanRow {
+                                    episode: episode.clone(),
+                                    ..s.row(writer, true)
+                                }));
+                            let ai: Vec<Span> =
+                                spans.iter().filter(|s| s.is_ai()).cloned().collect();
+                            built
+                                .cited_calls
+                                .extend(calls(&ai, CLAUDE_CODE, &name(&session)).map(|c| {
+                                    crate::otel_calls::CallRow {
+                                        episode: episode.clone(),
+                                        ..c
+                                    }
+                                }));
+                        }
+                        None => by_session.entry(session).or_default().extend(spans),
+                    },
+                    None => {
+                        for s in spans {
+                            loose.entry(s.service.clone()).or_default().push(s);
+                        }
+                    }
                 }
             }
         }
+    }
+    // A Claude Code session's spans this sender sends for the first time: an episode of the session's own, under
+    // the prefix its later exports find it by.
+    for (session, mut spans) in by_session {
+        spans.sort_by_key(|s| (s.start, s.end));
+        let mut ids: Vec<String> = spans
+            .iter()
+            .map(|s| format!("{}:{}", s.trace, s.id))
+            .collect();
+        ids.sort_unstable();
+        let part = &digest(&ids.join(","))[..16];
+        let start = spans.iter().map(|s| s.start).filter(|t| *t > 0).min();
+        let i = episodes.len();
+        built
+            .span_rows
+            .extend(spans.iter().map(|s| (i, s.row(writer, true))));
+        let mut traces: BTreeMap<&str, Vec<Span>> = BTreeMap::new();
+        for s in spans.iter().filter(|s| s.is_ai()) {
+            traces.entry(s.trace.as_str()).or_default().push(s.clone());
+        }
+        let conv = name(&session);
+        for ai in traces.values() {
+            built
+                .calls
+                .extend(calls(ai, CLAUDE_CODE, &conv).map(|c| (i, c)));
+        }
+        episodes.push(json!({
+            "source": format!("otel:{CLAUDE_CODE}:{conv}:{copy}"),
+            "document": format!("{}{part}", session_documents(namespace, writer, &session)),
+            "body": listing(CLAUDE_CODE, &spans),
+            "occurred_at": start.map_or_else(crate::now_micros, |t| (t / 1000) as i64),
+            "acl": meta.readers,
+        }));
     }
     for (service, mut spans) in loose {
         spans.sort_by_key(|s| (s.start, s.end));
@@ -477,6 +558,19 @@ pub fn build(
 /// other's readers; the same sender's retry to the same readers is the same episode again.
 fn copy_of(writer: &str) -> String {
     digest(writer)[..16].to_string()
+}
+
+/// Where the episode of one Claude Code session's spans from one sender (`writer`, which names its readers too) is
+/// kept: a document under this prefix. Each episode is a document of its own, never a new version of another (a
+/// version hides the one before it, and with it every span read through that one), so a session's later exports
+/// find the first by this prefix and cite it ([`build`]'s `sessions`).
+pub fn session_documents(namespace: &str, writer: &str, session: &str) -> String {
+    format!(
+        "otel/{}/{CLAUDE_CODE}/{}/{}/",
+        name(namespace),
+        name(session),
+        copy_of(writer)
+    )
 }
 
 /// The conversation a trace's spans say they are in, or the trace itself.

@@ -6988,8 +6988,36 @@ async fn ingest_traces(
             .otel_trace_conversations(scope, &writer, &decoded.unplaced())
             .await?
     };
+    // The episode each Claude Code session of the export already has from this sender to these readers: its spans
+    // join it. A document's name is anyone's to write through `/ingest`, so only an episode its readers are exactly
+    // this export's is joined: spans never reach a reader the sender didn't name.
+    let sessions = {
+        let store = state.store.read().unwrap().clone();
+        let vis = store.visibility(scope, crate::MAIN).await?;
+        let readers: HashSet<&String> = meta.readers.iter().collect();
+        decoded
+            .sessions()
+            .into_iter()
+            .filter_map(|session| {
+                let prefix = crate::otel::session_documents(namespace, &writer, &session);
+                let first =
+                    vis.document_versions(&prefix)
+                        .into_iter()
+                        .flat_map(|(_, versions)| versions)
+                        .find(|id| {
+                            !vis.is_gone(id)
+                                && vis.acls.get(*id).is_some_and(|acl| {
+                                    acl.iter().collect::<HashSet<_>>() == readers
+                                })
+                        })?
+                        .to_string();
+                Some((session, first))
+            })
+            .collect::<HashMap<String, String>>()
+    };
     memstore_core::phases::mark("traces: conversations looked up");
-    let mut built = crate::otel::build(decoded, meta, namespace, &writer, &known).map_err(bad)?;
+    let mut built =
+        crate::otel::build(decoded, meta, namespace, &writer, &known, &sessions).map_err(bad)?;
     built.already = already;
     // What was stored, each citing its episode: what the scope's scoring rules are checked on.
     let (mut stored_spans, mut stored_calls) = (vec![], vec![]);
