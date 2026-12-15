@@ -4,12 +4,19 @@
 /** A URL in text: from `http(s)://` to the next space, less the punctuation that closes the sentence around it. */
 const URL_RE = /https?:\/\/[^\s<>"'`]+/g;
 
+/** `s` less the run of `chars` it ends with. A loop, not `/[…]+$/`: that regex rescans a long run once per char. */
+function trimEndOf(s: string, chars: string): string {
+  let end = s.length;
+  while (end > 0 && chars.includes(s[end - 1]!)) end--;
+  return s.slice(0, end);
+}
+
 /** Where a URL's own text ends: the sentence's `.`, `,`, `)`, … after it aren't part of it. */
 function trimUrl(raw: string): string {
-  let u = raw.replace(/[.,;:!?'"’”]+$/, "");
+  let u = trimEndOf(raw, ".,;:!?'\"’”");
   // A `)` closes the URL only when the URL opened one (a Wikipedia page's `(…)`).
   while (u.endsWith(")") && (u.match(/\(/g)?.length ?? 0) < (u.match(/\)/g)?.length ?? 0))
-    u = u.slice(0, -1).replace(/[.,;:!?]+$/, "");
+    u = trimEndOf(u.slice(0, -1), ".,;:!?");
   return u;
 }
 
