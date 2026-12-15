@@ -1,9 +1,9 @@
 //! Table compaction, in `serve`'s nightly maintenance window (`maintenance`): every table of every scope, and of
 //! the system namespace, merged once it holds too many data files. The directory is also compacted during the day,
 //! past `AMPUP_MEMORY_DIRECTORY_COMPACT_FILES` (100) data files ([`watch_directory`]): every directory change is a
-//! file, and every read of a change another server made plans them all. So is each scope's facts' tail, past
-//! `AMPUP_MEMORY_FACTS_TAIL_FILES` (100) data files ([`watch_facts_tail`]): only the small files appended since
-//! the night, the large ones kept as they are. So are a scope's tables that no read's state is made from (the
+//! file, and every read of a change another server made plans them all. So is each scope's facts' tail, and its trace
+//! spans' and calls', past `AMPUP_MEMORY_FACTS_TAIL_FILES` (100) data files ([`watch_facts_tail`]): only the small
+//! files appended since the night, the large ones kept as they are. So are a scope's tables that no read's state is made from (the
 //! extraction records, summary requests and feedback, [`watch_scopes`]), past `AMPUP_MEMORY_DAY_COMPACT_FILES` (200).
 //!
 //! Every commit appends a data file and a manifest to each table it writes, and a cold read reads them all: the
@@ -337,7 +337,8 @@ async fn warmed_up(st: &State) {
     }
 }
 
-/// A scope's facts compacted during the day too, the tail only. Each extraction commit appends a small data file to
+/// A scope's facts compacted during the day too, the tail only (and its trace tables' the same way, [`TAIL_TABLES`],
+/// with no index to update). Each extraction commit appends a small data file to
 /// the scope's facts, a busy scope some fifty an hour, and a cold read plans every one; the nightly window compacts
 /// them all again, but by evening a read planned hundreds. A whole rewrite by day would make every file new to the
 /// search index, the large ones included, so this merges only the files appended since: every
@@ -386,22 +387,33 @@ pub(super) fn watch_facts_tail(st: &Arc<State>, window: super::maintenance::Wind
                     break;
                 }
                 round.step(format!("facts_tail_compaction {scope}"));
-                let r = crate::log_org::with(
-                    scope.org_name(),
-                    facts_tail(&store, &scope, files, base_bytes),
-                )
-                .await;
-                match r {
-                    Ok(true) => walk.settled(&scope),
-                    Ok(false) => {}
-                    Err(e) if crate::is_transient(&e) => {
-                        eprintln!(
-                            "facts tail compaction: the catalog is throttling, the round ends at {scope}: {}",
-                            super::writer::redacted(&e)
-                        );
-                        break;
+                let mut settled = true;
+                let mut throttled = false;
+                for table in TAIL_TABLES {
+                    let r = crate::log_org::with(
+                        scope.org_name(),
+                        tail(&store, &scope, table, files, base_bytes),
+                    )
+                    .await;
+                    match r {
+                        Ok(true) => {}
+                        Ok(false) => settled = false,
+                        Err(e) if crate::is_transient(&e) => {
+                            eprintln!(
+                                "tail compaction: the catalog is throttling, the round ends at {scope}: {}",
+                                super::writer::redacted(&e)
+                            );
+                            throttled = true;
+                            break;
+                        }
+                        Err(_) => settled = false,
                     }
-                    Err(_) => {}
+                }
+                if throttled {
+                    break;
+                }
+                if settled {
+                    walk.settled(&scope);
                 }
             }
         }
@@ -409,14 +421,32 @@ pub(super) fn watch_facts_tail(st: &Arc<State>, window: super::maintenance::Wind
     Ok(())
 }
 
-/// One scope's look for [`watch_facts_tail`]: its facts' tail merged when it holds more than `files` data files,
-/// then its fact index updated. True when nothing is left to do there until it changes; an error (logged here) is
-/// returned for the round to tell a throttled catalog.
-async fn facts_tail(store: &Store, scope: &Scope, files: u64, base_bytes: u64) -> Result<bool> {
+/// The tables [`watch_facts_tail`] merges the tail of: the facts, and a scope's traces' spans and calls. Every
+/// export to `/v1/traces` appends a small file to each trace table, a busy trace org some two hundred and fifty an
+/// hour, and a trace's late spans (a root that ends after its calls) are placed by a read of every one (thousands by
+/// the afternoon: 25 to 45 s, against a sender's timeout).
+const TAIL_TABLES: [&str; 3] = [
+    crate::FACTS,
+    crate::otel_spans::OTEL_SPANS,
+    crate::otel_calls::OTEL_CALLS,
+];
+
+/// One scope's look at `table` for [`watch_facts_tail`]: its tail merged when it holds more than `files` data files,
+/// then (the facts) its fact index updated. True when nothing is left to do there until it changes; an error (logged
+/// here) is returned for the round to tell a throttled catalog.
+async fn tail(
+    store: &Store,
+    scope: &Scope,
+    table: &str,
+    files: u64,
+    base_bytes: u64,
+) -> Result<bool> {
     let t = Target {
         scope: Some(scope),
-        table: crate::FACTS,
+        table,
     };
+    // Only the facts are indexed: the trace tables need neither the index turn nor an update after.
+    let facts = table == crate::FACTS;
     let failed = |e: anyhow::Error| {
         let mut line =
             json!({"trigger": "tail", "result": "failed", "error": super::writer::redacted(&e)});
@@ -424,7 +454,7 @@ async fn facts_tail(store: &Store, scope: &Scope, files: u64, base_bytes: u64) -
         eprintln!("{}: {line}", t.kind().0);
         e
     };
-    let before = match store.status_in(Some(scope), crate::FACTS).await {
+    let before = match store.status_in(Some(scope), table).await {
         Ok(Some(s)) => s,
         Ok(None) => return Ok(true),
         Err(e) => return Err(failed(e)),
@@ -435,13 +465,25 @@ async fn facts_tail(store: &Store, scope: &Scope, files: u64, base_bytes: u64) -
     let waited = Instant::now();
     // The server's index turn, and the scope's across servers, for the swap and the update after it.
     let deadline = chrono::Utc::now() + chrono::Duration::minutes(5);
-    let Some(_indexing) = super::Indexing::wait(deadline).await else {
-        return Ok(false);
+    let _indexing = match facts {
+        true => match super::Indexing::wait(deadline).await {
+            Some(i) => Some(i),
+            None => return Ok(false),
+        },
+        false => None,
     };
-    let turn = super::writer::Turn::acquire(store, &format!("index:{scope}"), deadline)
-        .await
-        .map_err(failed)?;
-    let indexed = turn.store(store);
+    let turn = match facts {
+        true => Some(
+            super::writer::Turn::acquire(store, &format!("index:{scope}"), deadline)
+                .await
+                .map_err(failed)?,
+        ),
+        false => None,
+    };
+    let indexed = match &turn {
+        Some(turn) => turn.store(store),
+        None => store.clone(),
+    };
     // One heavy background job at a time (`crate::priority::heavy_turn`): the merge holds the tail's rows and the
     // index update their vectors, beside a full visibility build or a keep-warm touch otherwise.
     let _heavy = crate::priority::heavy_turn().await;
@@ -449,11 +491,11 @@ async fn facts_tail(store: &Store, scope: &Scope, files: u64, base_bytes: u64) -
     let wait = waited.elapsed();
     let started = Instant::now();
     let result = indexed
-        .compact_tail(scope, crate::FACTS, base_bytes, files as usize)
+        .compact_tail(scope, table, base_bytes, files as usize)
         .await;
     let took = started.elapsed();
     let reindex = match &result {
-        Ok(Some(_)) => {
+        Ok(Some(_)) if facts => {
             let at = Instant::now();
             Some(match crate::search::update(&indexed, scope).await {
                 Ok((rows, _)) => json!({"result": "ok", "fact_rows": rows,
@@ -464,16 +506,14 @@ async fn facts_tail(store: &Store, scope: &Scope, files: u64, base_bytes: u64) -
         }
         _ => None,
     };
-    turn.finish(&indexed).await;
+    if let Some(turn) = turn {
+        turn.finish(&indexed).await;
+    }
     // Fewer files outside the base than it takes: nothing written, nothing to say.
     if matches!(result, Ok(None)) {
         return Ok(true);
     }
-    let after = store
-        .status_in(Some(scope), crate::FACTS)
-        .await
-        .ok()
-        .flatten();
+    let after = store.status_in(Some(scope), table).await.ok().flatten();
     let mut line = json!({
         "trigger": "tail",
         "data_files_before": before.data_files,

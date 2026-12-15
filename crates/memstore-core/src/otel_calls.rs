@@ -92,7 +92,20 @@ impl Store {
     /// first. The same span ids sent again in another conversation (another sender's, other readers) are rows of
     /// their own: each read only where its own episode is.
     pub async fn otel_calls(&self, scope: &Scope) -> Result<Vec<CallRow>> {
-        let rows = self.side_rows(&scope.namespace(), OTEL_CALLS).await?;
+        // The table's small files are merged during the day too, and the merge deletes the ones it replaced at once:
+        // rows another server loaded just before find them gone ([`crate::retry::is_swept`]), loaded again they don't.
+        let ns = scope.namespace();
+        let mut tries = 0u64;
+        let rows = loop {
+            match self.side_rows(&ns, OTEL_CALLS).await {
+                Err(e) if crate::retry::is_swept(&e) && tries < 5 => {
+                    tries += 1;
+                    self.invalidate(&ns, OTEL_CALLS);
+                    tokio::time::sleep(std::time::Duration::from_millis(20 * tries)).await;
+                }
+                r => break r?,
+            }
+        };
         let mut newest: HashMap<(String, String), (i64, CallRow)> = HashMap::new();
         for b in rows.iter() {
             let (id, eps, service, conv, kind, name) = (
