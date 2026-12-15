@@ -183,10 +183,17 @@ beside the old `MEMSTORE_URL` and `MEMSTORE_ORG`, with the same values, until ev
 
 ## In Cursor
 
-The plugin gives Cursor the skills, its commands, the hooks and the MCP server. Add it from this repository (Cursor
-reads `.cursor-plugin/marketplace.json`), then sign in with `/ampup-memory-login` in a chat. Like Claude Code's, it
-installs `ampup-memory-client` itself: the first chat's start waits for it (a few MB), so the memory is on from that
-chat. Cursor's prompt hook can't add context, so a session gets what the memory knows at its start, but no advice at
+The plugin gives Cursor the skills, its commands, the hooks and the MCP server. To add it:
+
+1. Open **Customize** in Cursor's sidebar, then **Plugins**.
+2. Next to **Installed**, click **+ Add** → **From GitHub Repository**.
+3. In **Import Marketplace**, put `https://github.com/A79-ai/ampup-memory` under **Repository**, keep **Scope** on
+   **User** (every project) or pick the project, and click **Import**.
+4. Add **ampup-memory** from the marketplace it imported, then reload the window (**Developer: Reload Window**).
+5. Start a new chat and run `/ampup-memory-login` to sign in.
+
+Like Claude Code's, the plugin installs `ampup-memory-client` itself: the first chat's start waits for it (a few MB),
+so the memory is on from that chat. Cursor's prompt hook can't add context, so a session gets what the memory knows at its start, but no advice at
 its first prompt: the `ampup-memory-advice` skill asks for it instead. Use the plugin or
 `ampup-memory hooks install --harness cursor`, not both, or every session's hooks run twice.
 
