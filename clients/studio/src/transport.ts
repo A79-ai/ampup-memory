@@ -42,8 +42,9 @@ export function retryable(e: unknown): boolean {
  *
  * - `browse`  `{op, path?, id?, limit?, after?, days?}`: memstore's `/browse` (the tree, an episode, the
  *             branches, the schema, advice usage).
- * - `search`  `{query}`: the 30 best-matching facts, answered as `{facts}` (memstore's `/search` answers
- *             `{replies: [[...facts]]}` to `{calls: [[query, 30, -1]]}`).
+ * - `search`  `{query}`: the 30 best-matching facts and the source text that matches from episodes none of them
+ *             cites, answered as `{facts, passages}` (memstore's `/search` answers `{replies: [{hits, passages}]}`
+ *             to `{calls: [[query, 30, -1, 0, null, true]]}`).
  * - `me`      `{}`: who the memory says the caller is (memstore's `GET /me`).
  * - `lessons` `{space?, person?, key?, since?, limit?}`: what the memory learned (memstore's `/lessons`).
  * - `mcp`     `{method: "tools/list" | "tools/call", params?}`: one JSON-RPC call to memstore's `/mcp`, answered

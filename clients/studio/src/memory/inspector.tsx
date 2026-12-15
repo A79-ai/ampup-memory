@@ -1553,6 +1553,19 @@ function usePeople(sel: Selection, admin: boolean): string[] {
 /** A hit of `search_memory` as JSON: a fact, and the entity's other facts it was grouped with. */
 type Hit = Fact & { facts?: Fact[] };
 
+/** Source text a search found in an episode no hit cites (a session, an advice, an item with no facts yet): only
+ * what the reader may read, and only text that says one of the query's words. */
+type Passage = {
+  episode_id: string;
+  episode_type?: string | null;
+  source: string;
+  occurred_at: number;
+  text: string;
+};
+
+/** What the search page shows: the facts, and the source text no fact cites. */
+type Searched = { facts: Hit[]; passages?: Passage[] };
+
 /**
  * A search narrowed by its facets: memstore's `search_memory` (as an agent calls it) with the dates, the
  * episode types and the entity type, as JSON. Unnarrowed, the page's own `/search` answers (and is kept).
@@ -1562,7 +1575,7 @@ async function facetSearch(
   f: Facets,
   sel: Selection,
   offSchema = false,
-): Promise<{ facts: Fact[] }> {
+): Promise<{ facts: Fact[]; passages: Passage[] }> {
   // `type` filters on the type the schema gave each fact as it was written, so a type the schema doesn't declare
   // matches nothing there (its facts were written untyped): those are asked for unfiltered, and kept here by
   // their entity id's type.
@@ -1583,8 +1596,10 @@ async function facetSearch(
   const text = (r.content ?? []).map((c) => c.text ?? "").join("\n");
   if (r.isError) throw new Error(text || "search_memory failed");
   // A list of hits, or (from a server that also answers passages) `{hits, passages}`.
-  const answered = JSON.parse(text || "[]") as Hit[] | { hits?: Hit[] };
+  const answered = JSON.parse(text || "[]") as Hit[] | { hits?: Hit[]; passages?: Passage[] };
   const hits = Array.isArray(answered) ? answered : (answered.hits ?? []);
+  // Narrowed to an entity type, the source text isn't: it names no type, so none is shown.
+  const passages = Array.isArray(answered) || f.type ? [] : (answered.passages ?? []);
   const seen = new Set<string>();
   const facts: Fact[] = [];
   for (const h of hits)
@@ -1593,7 +1608,7 @@ async function facetSearch(
         seen.add(x.fact_id);
         facts.push(x);
       }
-  return { facts: byId ? facts.slice(0, 30) : facts };
+  return { facts: byId ? facts.slice(0, 30) : facts, passages };
 }
 
 /** The entity types the memory holds, as the Explorer lists them (`entities`): what was read on this page, else
@@ -1722,9 +1737,9 @@ function SearchPane({
         ? personSearch(query, facets, sel)
         : on
           ? facetSearch(query, facets, sel, offSchema(facets.type))
-          : search<{ facts: Hit[] }>(query, sel),
+          : search<Searched>(query, sel),
     [query, sel, JSON.stringify(facets), offSchema(facets.type)],
-    on ? undefined : () => keptSearch<{ facts: Hit[] }>(query, sel),
+    on ? undefined : () => keptSearch<Searched>(query, sel),
   );
   const set = (p: Partial<Facets>) => setFacets({ ...facets, ...p });
   return (
@@ -1830,25 +1845,33 @@ function SearchPane({
         )}
       </div>
       <Loading s={s} retry={retry}>
-        {(r) => {
+        {(r: Searched) => {
           const groups = graphGroups(r.facts);
+          const passages = r.passages ?? [];
+          const text = passages.length > 0 && (
+            <SourceText passages={passages} query={query} onFocus={onFocus} />
+          );
+          if (!r.facts.length && text) return text;
           return r.facts.length ? (
-            groups ? (
-              groups.map(([title, facts]) => (
-                <div key={title} className="search-group">
-                  <h2 className="eyebrow">{title}</h2>
-                  <Facts facts={facts} onFocus={onFocus} showEntity entityTypes={entityTypes} />
-                </div>
-              ))
-            ) : (
-              <Facts
-                facts={flatHits(r.facts)}
-                onFocus={onFocus}
-                showEntity
-                entityTypes={entityTypes}
-                weak={r.facts.every((f) => f.weak)}
-              />
-            )
+            <>
+              {groups ? (
+                groups.map(([title, facts]) => (
+                  <div key={title} className="search-group">
+                    <h2 className="eyebrow">{title}</h2>
+                    <Facts facts={facts} onFocus={onFocus} showEntity entityTypes={entityTypes} />
+                  </div>
+                ))
+              ) : (
+                <Facts
+                  facts={flatHits(r.facts)}
+                  onFocus={onFocus}
+                  showEntity
+                  entityTypes={entityTypes}
+                  weak={r.facts.every((f) => f.weak)}
+                />
+              )}
+              {text}
+            </>
           ) : (
             <EmptyState icon="search" title="No matching facts">
               {facets.person
@@ -1863,6 +1886,55 @@ function SearchPane({
         }}
       </Loading>
     </section>
+  );
+}
+
+/**
+ * The source text a search found in episodes none of its facts cites: what was said or written that no fact was
+ * drawn from yet (a session, an advice, a pull request just arrived). One per episode, which opens it.
+ */
+function SourceText({
+  passages,
+  query,
+  onFocus,
+}: {
+  passages: Passage[];
+  query: string;
+  onFocus: (f: Focus) => void;
+}) {
+  // The query's words, marked where the text says them.
+  const words = wordsOf(query);
+  const re = words.length
+    ? new RegExp(`(${words.map((w) => w.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|")})`, "giu")
+    : null;
+  const marked = (t: string) =>
+    re ? t.split(re).map((part, i) => (i % 2 ? <mark key={i}>{part}</mark> : part)) : t;
+  return (
+    <div className="search-group source-text">
+      <h2 className="eyebrow">Source text with no fact</h2>
+      <ul className="card source-text-list">
+        {passages.map((p) => (
+          <li key={p.episode_id}>
+            <button
+              className="source-text-item"
+              title={p.episode_id}
+              onClick={() => onFocus({ kind: "episode", id: p.episode_id })}
+            >
+              <span>
+                <span className="chip">
+                  {p.episode_type ? humanize(p.episode_type) : sourceKind(p.source).label}
+                </span>{" "}
+                <span className="source-text-title">{sourceTitle(p.source)}</span>{" "}
+                <span className="muted" title={when(p.occurred_at)}>
+                  {ago(p.occurred_at)}
+                </span>
+              </span>
+              <span className="source-text-body">{marked(p.text)}</span>
+            </button>
+          </li>
+        ))}
+      </ul>
+    </div>
   );
 }
 

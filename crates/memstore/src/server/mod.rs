@@ -16805,7 +16805,18 @@ async fn search_rows(
             // optional: which page, as an offset or the cursor a previous page returned; the answer is then
             // {"hits", "cursor"} (the cursor of the next page, or null)
             let page = &r[arg + 4];
-            let (hits, next, _, _) = facts(
+            // optional: also answer, on the first page, the source text that matches from episodes no hit cites
+            // (a session, an advice, a PR with no facts yet): the answer is then {"hits", "passages", "cursor"}.
+            // Only what the reader may read, and only text that says one of the query's words ([`uncited_passages`]).
+            let first = page.is_null() || page.as_u64() == Some(0);
+            let with_passages = r[arg + 5].as_bool().unwrap_or(false);
+            let pool = async {
+                match with_passages && first {
+                    true => Some(passage_pool(reads, &store, who, query, (None, None)).await),
+                    false => None,
+                }
+            };
+            let searched = facts(
                 reads,
                 &store,
                 who,
@@ -16819,11 +16830,22 @@ async fn search_rows(
                 &[],
                 None,
                 false,
-            )
-            .await?;
-            match page {
-                Value::Null => json!(hits),
-                _ => json!({"hits": hits, "cursor": next}),
+            );
+            let (searched, pool) = tokio::join!(searched, pool);
+            let (hits, next, gone, _) = searched?;
+            match (pool, page) {
+                (Some(pool), _) => {
+                    // A left-out claim's episodes count as cited, as in `search_memory`: their text is left out too.
+                    let cited: Vec<Value> = hits
+                        .iter()
+                        .cloned()
+                        .chain(gone.iter().map(|(_, e)| json!({"source_episodes": e})))
+                        .collect();
+                    let passages = uncited_passages(reads, query, pool?, &cited, &[]);
+                    json!({"hits": hits, "passages": passages, "cursor": next})
+                }
+                (None, Value::Null) => json!(hits),
+                (None, _) => json!({"hits": hits, "cursor": next}),
             }
         };
         if result.get("error").is_none() {

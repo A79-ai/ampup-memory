@@ -2321,6 +2321,49 @@
     margin: 0 0 var(--s2);
   }
 
+  /* The source text a search found in episodes no fact cites (Retrieval › Facts): one row per episode. */
+  .source-text-list {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+  }
+  .source-text-list > li + li {
+    border-top: 1px solid var(--line);
+  }
+  .source-text-item {
+    display: flex;
+    flex-direction: column;
+    gap: var(--s1);
+    width: 100%;
+    padding: var(--s3) var(--s4);
+    border: 0;
+    background: none;
+    color: inherit;
+    font: inherit;
+    text-align: left;
+    cursor: pointer;
+  }
+  .source-text-item:hover {
+    background: var(--hover);
+  }
+  .source-text-body mark {
+    background: var(--accent-soft);
+    color: inherit;
+    border-radius: 2px;
+  }
+  .source-text-title {
+    font-weight: 500;
+  }
+  .source-text-body {
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    color: var(--muted);
+    display: -webkit-box;
+    -webkit-line-clamp: 4;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+  }
+
   /* A search's facets (Retrieval › Facts): when the facts were stated, what they cite, their entity's type. */
   .search-summary {
     margin: 0 0 var(--s4);

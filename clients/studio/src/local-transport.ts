@@ -53,11 +53,18 @@ export class LocalTransport implements Transport {
       case "browse":
         return this.send<T>("POST", "/browse", sel, body);
       case "search": {
-        // The best 30 facts, current and past (memstore's `/search` takes a batch of calls).
-        const r = await this.send<{ replies?: unknown[][] }>("POST", "/search", sel, {
-          calls: [[body.query, 30, -1]],
+        // The best 30 facts, current and past (memstore's `/search` takes a batch of calls), and the source text
+        // that matches from episodes none of them cites (`[query, k, valid_at, snippet_chars, page, passages]`).
+        const r = await this.send<{ replies?: unknown[] }>("POST", "/search", sel, {
+          calls: [[body.query, 30, -1, 0, null, true]],
         });
-        return { facts: r.replies?.[0] ?? [] } as T;
+        // `{hits, passages}`, or (from a server before passages) the facts alone.
+        const a = r.replies?.[0] as unknown[] | { hits?: unknown[]; passages?: unknown[] } | undefined;
+        return (
+          Array.isArray(a) || !a
+            ? { facts: a ?? [], passages: [] }
+            : { facts: a.hits ?? [], passages: a.passages ?? [] }
+        ) as T;
       }
       case "me":
         return this.send<T>("GET", "/me", sel);
