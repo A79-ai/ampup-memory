@@ -36,18 +36,18 @@ pub(super) struct Plan<'a> {
     pub widen_until: Option<(usize, Instant)>,
 }
 
-/// The hits of `plan` across the scopes `reads` reads, best first, each with the scope it is from, and with
-/// `explain` the candidates that aren't hits.
+/// The hits of `plan` across the scopes `reads` reads, ranked by `rank` (see [`rank`]), best first, each with
+/// the scope it is from, and with `explain` the candidates that aren't hits.
 pub(super) async fn search(
     reads: &Reads,
     store: &Store,
     who: &Principal,
     plan: &Plan<'_>,
+    rank: search::Rank,
 ) -> Result<(
     reads::Scoped<search::Hit, FactId>,
     Vec<(usize, search::Miss)>,
 )> {
-    let rank = rank(reads, store, plan).await;
     // Only facts carrying every tag asked for, and matching `filter`, before ranking.
     let mut only: Vec<search::Filter> = plan
         .tags
