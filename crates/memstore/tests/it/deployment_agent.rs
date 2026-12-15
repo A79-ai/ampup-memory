@@ -1675,7 +1675,10 @@ async fn with_no_cosign_key_and_no_opt_in_nothing_is_applied_but_actions_run() {
         .await;
     assert!(ok, "{err}");
     assert!(err.contains("WARNING: --allow-unsigned-images"), "{err}");
-    assert!(err.contains("WARNING: applying us-docker.pkg.dev/acme/memstore/engine:1.3.0@"), "{err}");
+    assert!(
+        err.contains("WARNING: applying us-docker.pkg.dev/acme/memstore/engine:1.3.0@"),
+        "{err}"
+    );
     assert_eq!(
         r.kube.lock().unwrap().images,
         vec![format!("{REPO}:1.3.0@{DIGEST}")]

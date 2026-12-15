@@ -10,7 +10,6 @@
 #![recursion_limit = "256"]
 
 mod access_flow;
-mod deployment_agent;
 mod advice_files;
 mod advice_fit;
 mod advice_hold;
@@ -22,6 +21,7 @@ mod cache_budget;
 mod cells;
 mod classic_ranking;
 mod compile_settings;
+mod deployment_agent;
 mod dream_jobs;
 mod dream_prune;
 mod error_leads;
