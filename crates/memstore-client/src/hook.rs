@@ -1937,6 +1937,24 @@ fn openhands_transcript(session: &str) -> Option<String> {
 }
 
 /// The first of `keys` the hook input carries as text: each harness names its fields its own way.
+/// How the Codex app opens a request it makes for itself (the next message it suggests for the composer).
+const CODEX_APP_REQUEST: &str = "This is an app-generated request";
+
+/// Whether hook `input` (as the harness sent it) is from a conversation the harness runs for itself rather than for
+/// the person: the Codex app, after each turn, asks for the next message to suggest in its composer in an ephemeral
+/// thread of its own, which runs the hooks like any other (its `transcript_path` is null: an ephemeral thread
+/// writes none; a thread the person works in always has one). Taken for the person's, each of those opened a
+/// session of a few seconds holding only Codex's request, with a recall and an advice lookup, and slowed the
+/// suggestion by the first prompt's wait. A `codex exec --ephemeral` run is skipped alike: it keeps no transcript, so
+/// none of its work could reach the memory anyway.
+fn harness_own_run(input: &Value, harness: Harness) -> bool {
+    harness == Harness::Codex
+        && (input.get("transcript_path").is_some_and(Value::is_null)
+            || input["prompt"]
+                .as_str()
+                .is_some_and(|p| p.trim_start().starts_with(CODEX_APP_REQUEST)))
+}
+
 fn field<'a>(input: &'a Value, keys: &[&str]) -> Option<&'a str> {
     keys.iter()
         .find_map(|k| input[*k].as_str().filter(|v| !v.is_empty()))
@@ -2026,6 +2044,10 @@ async fn run_event(event: &str, harness: Harness) -> Result<()> {
     let mut raw = String::new();
     std::io::stdin().read_to_string(&mut raw)?;
     let input: Value = serde_json::from_str(&raw).context("hook input is not JSON")?;
+    // A conversation the harness runs for itself, not the person: no session, no recall, nothing kept.
+    if harness_own_run(&input, harness) {
+        return Ok(());
+    }
     // In Claude Code's names from here on, whatever the agent called them; a copy is handed the same.
     let input = claude_input(input, harness);
     let raw = input.to_string();
@@ -2285,6 +2307,9 @@ async fn run_event(event: &str, harness: Harness) -> Result<()> {
             match advised {
                 Ok(a) => say(harness, &input, "Stop", &[a])?,
                 Err(e) => warn(format!("no advice: {e:#}")),
+            }
+            if !keep && let Err(e) = keep_trailing(&client, &input, harness).await {
+                warn(format!("the session's conversation wasn't kept: {e:#}"));
             }
             remembered
         }
@@ -4596,6 +4621,8 @@ fn trace_since(input: &Value, harness: Harness) -> Segment {
 fn trace_within(entries: &[Value], from: usize, to: usize, harness: Harness) -> Segment {
     let to = to.min(entries.len());
     let mut seg = segment(entries.get(from.min(to)..to).unwrap_or_default(), harness);
+    // What its model calls used, read with what came before it: where the total stood and which model ran.
+    seg.usage = usage_for(&entries[..to], from.min(to), harness);
     // The names come where the servers connect, at the transcript's start, before this session may have begun.
     let marked = |id: &String| seg.trace.contains(&format!(" mcp__{id}__"));
     seg.connectors = index::named_servers(entries)
@@ -4668,6 +4695,44 @@ fn keep_due(input: &Value) -> bool {
     !fresh && std::fs::write(&m, "").is_ok()
 }
 
+/// A Stop that came within [`KEEP_EVERY`] of the last send sent nothing: so that its turn (what was said, what its
+/// model calls used) still reaches the memory when no later Stop comes (the person went away, or the conversation
+/// was short, and a harness that never ends its sessions, as the Codex app, leaves the server to end it idle), its
+/// copy waits until the next send is due and sends it then. A later Stop takes the wait over, and this copy leaves.
+/// Nobody waits on the copy.
+async fn keep_trailing(client: &Client, input: &Value, harness: Harness) -> Result<()> {
+    if std::env::var("AMPUP_MEMORY_CAPTURE").unwrap_or_default() == "off"
+        || session_id(input).is_none()
+    {
+        return Ok(());
+    }
+    let (Some(kept), Some(next)) = (
+        marker("kept", session_of(input)),
+        marker("keepnext", session_of(input)),
+    ) else {
+        return Ok(());
+    };
+    let mine = format!("{} {:?}", std::process::id(), std::time::SystemTime::now());
+    std::fs::write(&next, &mine)?;
+    loop {
+        let since = std::fs::metadata(&kept)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .unwrap_or(KEEP_EVERY);
+        let left = KEEP_EVERY.saturating_sub(since);
+        tokio::time::sleep(left.min(Duration::from_secs(5)) + Duration::from_millis(100)).await;
+        // A later Stop waits instead (or sent already), or the conversation ended: its end sends the rest.
+        if std::fs::read_to_string(&next).ok().as_deref() != Some(mine.as_str()) || ended(input) {
+            return Ok(());
+        }
+        if left <= Duration::from_secs(5) && keep_due(input) {
+            let _ = std::fs::remove_file(&next);
+            return keep_session(client, input, harness).await;
+        }
+    }
+}
+
 /// Sends what the session's conversation gained since the last part the memory took (its trace from that entry on,
 /// within [`KEEP_CHARS`]) with a Stop event, which the server keeps with no model call: as a part of its own
 /// (`conversation_from`..`conversation_to`, entries of the harness's transcript), stitched with the others where it is
@@ -4713,9 +4778,7 @@ async fn keep_session(client: &Client, input: &Value, harness: Harness) -> Resul
     }
     // What its model calls used so far, over the session's whole stretch as `end_session` sends it at the end: the
     // server keeps the latest, so a session ended idle (one its harness never ended) still has its usage.
-    if harness.claude_lines()
-        && let Some(u) = usage_of(&entries[start..to])
-    {
+    if let Some(u) = usage_for(&entries[..to], start, harness) {
         args["usage"] = u;
     }
     // The name the harness gave the conversation so far, so an open session shows by it.
@@ -5087,7 +5150,7 @@ fn ended(input: &Value) -> bool {
 fn forget_session(input: &Value) {
     for kind in [
         "session", "advised", "asked", "prompts", "from", "kept", "keptto", "opening", "handed",
-        "lined", "said", "opens",
+        "lined", "said", "opens", "keepnext",
     ] {
         if let Some(m) = marker(kind, session_of(input)) {
             let _ = std::fs::remove_file(m);
@@ -5460,8 +5523,8 @@ struct Segment {
     outcome: Option<String>,
     calls: usize,
     said: usize,
-    /// What its model calls used ([`usage_of`]): none where the transcript carries no usage (a harness other than
-    /// Claude Code's).
+    /// What its model calls used ([`usage_for`]): none where the transcript carries no usage (a harness other than
+    /// Claude Code's or Codex's).
     usage: Option<Value>,
     /// The names its MCP servers gave themselves, by server id, for the servers whose answers its trace marks
     /// ([`index::named_servers`]): what the memory calls those connectors.
@@ -5566,6 +5629,155 @@ fn usage_of(entries: &[Value]) -> Option<Value> {
         e[2] += n("cache_read_input_tokens");
         e[3] += n("output_tokens");
         e[4] += 1;
+    }
+    if models.is_empty() {
+        return None;
+    }
+    let models: serde_json::Map<String, Value> = models
+        .into_iter()
+        .map(|(m, [input, cache_write, cache_read, output, calls])| {
+            (
+                m,
+                json!({"input": input, "cache_write": cache_write, "cache_read": cache_read,
+                       "output": output, "calls": calls}),
+            )
+        })
+        .collect();
+    let by_tool: serde_json::Map<String, Value> = by_tool
+        .into_iter()
+        .map(|(t, [calls, errors])| (t, json!({"calls": calls, "errors": errors.min(calls)})))
+        .collect();
+    Some(
+        json!({"models": models, "tool_calls": tools, "tool_errors": errors.min(tools), "tools": by_tool}),
+    )
+}
+
+/// What `entries`' model calls from entry `from` on used, from the harness's transcript, shaped as [`usage_of`]'s:
+/// Claude Code's (and the harnesses that write its lines) and Codex's ([`codex_usage_of`]). None for any other
+/// harness, and where no entry carries usage.
+fn usage_for(entries: &[Value], from: usize, harness: Harness) -> Option<Value> {
+    match harness {
+        Harness::Codex => codex_usage_of(entries, from),
+        h if h.claude_lines() => usage_of(entries.get(from..).unwrap_or_default()),
+        _ => None,
+    }
+}
+
+/// What `entries` (Codex's rollout lines) from entry `from` on used, as [`usage_of`] counts Claude Code's: per model, the tokens read
+/// (uncached, written to the cache, read from it), written, and how many calls; and the tools the agent called, by
+/// name, with those whose result says it failed. Codex counts cached tokens inside `input_tokens`, so uncached input
+/// is what is left of it.
+///
+/// A Codex from late 2026 writes a `token_usage_record` for each model response, with its model; one before it
+/// writes only `token_count` events, each with the thread's running total, so each call is the total's growth since
+/// the event before it (the first one's own `last_token_usage`; a repeated total, as a rate-limit update writes, is
+/// no call), under the model the turn ran on (`turn_context`). The entries before `from` only say which model ran
+/// and where the total stood: a session that starts partway through a conversation counts from there. A sub-agent's calls are in its own rollout, as a
+/// Claude Code sub-agent's are left out. Counts alone, never text.
+fn codex_usage_of(entries: &[Value], from: usize) -> Option<Value> {
+    // input, cache write, cache read, output, calls.
+    let mut models: std::collections::BTreeMap<String, [u64; 5]> = Default::default();
+    let mut add = |model: &str, u: &Value, calls: u64| {
+        let n = |k: &str| u[k].as_u64().unwrap_or(0);
+        let model = clip(model, 100);
+        if !models.contains_key(&model) && models.len() >= USAGE_MODELS_MAX {
+            return;
+        }
+        let e = models.entry(model).or_default();
+        let (cached, written) = (n("cached_input_tokens"), n("cache_write_input_tokens"));
+        e[0] += n("input_tokens").saturating_sub(cached + written);
+        e[1] += written;
+        e[2] += cached;
+        e[3] += n("output_tokens");
+        e[4] += calls;
+    };
+    let records = entries.iter().any(|v| v["type"] == "token_usage_record");
+    let mut seen = std::collections::HashSet::new();
+    let mut model = "unknown".to_string();
+    let mut total: Option<[u64; 4]> = None;
+    let mut tools = 0u64;
+    let mut errors = 0u64;
+    let mut by_tool: std::collections::BTreeMap<String, [u64; 2]> = Default::default();
+    let mut call_tool: std::collections::HashMap<String, String> = Default::default();
+    for (i, v) in entries.iter().enumerate() {
+        let p = &v["payload"];
+        let counted = i >= from;
+        match (v["type"].as_str(), p["type"].as_str()) {
+            (Some("turn_context"), _) => {
+                if let Some(m) = p["model"].as_str().filter(|m| !m.is_empty()) {
+                    model = m.to_string();
+                }
+            }
+            (Some("token_usage_record"), _) if counted => {
+                if let Some(id) = p["response_id"].as_str().filter(|i| !i.is_empty())
+                    && !seen.insert(id.to_string())
+                {
+                    continue;
+                }
+                let m = p["model"].as_str().filter(|m| !m.is_empty());
+                add(m.unwrap_or(&model), &p["usage"], 1);
+            }
+            (Some("event_msg"), Some("token_count")) if !records => {
+                let t = &p["info"]["total_token_usage"];
+                if !t.is_object() {
+                    continue;
+                }
+                let n = |u: &Value, k: &str| u[k].as_u64().unwrap_or(0);
+                let now = [
+                    n(t, "input_tokens"),
+                    n(t, "cached_input_tokens"),
+                    n(t, "cache_write_input_tokens"),
+                    n(t, "output_tokens"),
+                ];
+                if !counted {
+                    total = Some(now);
+                    continue;
+                }
+                let grown = match total {
+                    None => p["info"]["last_token_usage"].clone(),
+                    Some(before) if now == before => continue,
+                    // A total that went down (a thread compacted or rewritten): this event's own call.
+                    Some(before) if now.iter().zip(before).any(|(a, b)| *a < b) => {
+                        p["info"]["last_token_usage"].clone()
+                    }
+                    Some(b) => json!({
+                        "input_tokens": now[0] - b[0], "cached_input_tokens": now[1] - b[1],
+                        "cache_write_input_tokens": now[2] - b[2], "output_tokens": now[3] - b[3],
+                    }),
+                };
+                total = Some(now);
+                add(&model, &grown, 1);
+            }
+            (Some("response_item"), Some(kind)) if counted => {
+                let name = match kind {
+                    "function_call" | "custom_tool_call" => p["name"].as_str().unwrap_or("unknown"),
+                    "local_shell_call" => "shell",
+                    "web_search_call" => "web_search",
+                    "function_call_output" | "custom_tool_call_output" => {
+                        // A function's output says whether it failed (`success: false`); a custom tool's never does.
+                        if p["output"]["success"].as_bool() == Some(false) {
+                            errors += 1;
+                            if let Some(t) = p["call_id"].as_str().and_then(|id| call_tool.get(id))
+                                && let Some(e) = by_tool.get_mut(t)
+                            {
+                                e[1] += 1;
+                            }
+                        }
+                        continue;
+                    }
+                    _ => continue,
+                };
+                tools += 1;
+                let name = clip(name, 100);
+                if by_tool.contains_key(&name) || by_tool.len() < USAGE_TOOLS_MAX {
+                    by_tool.entry(name.clone()).or_default()[0] += 1;
+                    if let Some(id) = p["call_id"].as_str() {
+                        call_tool.insert(id.to_string(), name);
+                    }
+                }
+            }
+            _ => {}
+        }
     }
     if models.is_empty() {
         return None;
@@ -5867,7 +6079,7 @@ fn segment(entries: &[Value], harness: Harness) -> Segment {
         outcome: None,
         calls: 0,
         said: 0,
-        usage: harness.claude_lines().then(|| usage_of(entries)).flatten(),
+        usage: usage_for(entries, 0, harness),
         connectors: Default::default(),
         name: title_of(entries),
     };

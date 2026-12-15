@@ -213,9 +213,9 @@ export const openingOnly = (t: string | undefined): boolean => !!t && t.includes
 export const openingNote = (automated: boolean | undefined) =>
   `Only the first message reached the memory: the ${automated ? "run" : "session"} ended before its conversation was sent.`;
 
-/** Why a session shows no usage, from how it ended: Claude Code sends a session's usage once, when the
- * conversation ends, so a session the memory ended for idling, one still open, or one from a harness that sends
- * none has none to show. */
+/** Why a session shows no usage, from how it ended: Claude Code and Codex send a session's usage as it goes and
+ * when the conversation ends, so a session still open, one ended before any was sent, or one from a harness that
+ * sends none has none to show. */
 export function noUsageNote(s: {
   endedBy?: string | null;
   running?: boolean;
@@ -223,8 +223,8 @@ export function noUsageNote(s: {
   harness?: string | null;
 }): string {
   if (s.running) return "Usage shows once the session ends.";
-  if (s.harness && !s.harness.startsWith("claude-code")) return `${s.harness} sends no usage.`;
-  if (s.endedBy === "idle") return "Ended for being idle before Claude Code sent its usage.";
+  if (s.harness && !/^(claude-code|codex)/.test(s.harness)) return `${s.harness} sends no usage.`;
+  if (s.endedBy === "idle") return "Ended for being idle before its usage was sent.";
   if (s.automated) return "A script ran this session, and no usage came with it.";
   return "No usage was sent for this session.";
 }
