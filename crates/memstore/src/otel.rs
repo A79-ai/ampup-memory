@@ -71,6 +71,8 @@ use sha2::{Digest, Sha256};
 
 /// Where OTLP/HTTP sends traces.
 pub const PATH: &str = "/v1/traces";
+/// The attribute marking a span that was a log event ([`crate::otel_logs`]).
+pub const LOG_EVENT: &str = "ampup.log_event";
 /// The header that names who may read what a request sends: ACL entries, comma-separated.
 pub const READERS: &str = "x-memstore-readers";
 /// Most bytes a gzipped export may unpack to: what `/ingest` takes unzipped, and what the write budget charges it.
@@ -556,7 +558,7 @@ const KINDS: [&str; 6] = [
     "span", "internal", "server", "client", "producer", "consumer",
 ];
 
-fn unzip(raw: &[u8], gzip: bool) -> Result<Vec<u8>> {
+pub fn unzip(raw: &[u8], gzip: bool) -> Result<Vec<u8>> {
     if !gzip {
         return Ok(raw.to_vec());
     }
@@ -1080,7 +1082,8 @@ fn render(service: &str, spans: &[Span]) -> Option<String> {
             say(s.start, format!("Tool {}", first(&tool, 60)), t, &mut turns);
             continue;
         }
-        if has_calls && !s.is_call() {
+        // A log event read as a span ([`crate::otel_logs`]) says words no call span carries: an agent's answer.
+        if has_calls && !s.is_call() && s.attrs.get(LOG_EVENT) != Some(&Value::Bool(true)) {
             continue;
         }
         for (who, text) in inputs(s) {
@@ -1521,7 +1524,8 @@ fn pb_any(v: &pb::AnyValue) -> Value {
         Some(V::ArrayValue(a)) => Value::Array(a.values.iter().map(pb_any).collect()),
         Some(V::KvlistValue(kv)) => Value::Object(pb_attrs(&kv.values)),
         Some(V::BytesValue(b)) => Value::String(crate::otlp::hex(b)),
-        None => Value::Null,
+        // An index into a profile's string table: a trace has none, so it reads as no value.
+        Some(V::StringValueStrindex(_)) | None => Value::Null,
     }
 }
 

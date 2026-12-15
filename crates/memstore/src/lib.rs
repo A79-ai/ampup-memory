@@ -101,6 +101,7 @@ pub mod connector_answers;
 pub mod contributors;
 pub mod fact_reuse;
 pub mod otel;
+pub mod otel_logs;
 pub mod otlp;
 pub mod people;
 pub mod pii;
