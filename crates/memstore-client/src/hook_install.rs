@@ -404,11 +404,17 @@ fn hooks_for(harness: Harness, url: Option<&str>, org: Option<&str>) -> Vec<(&'s
             ),
             ("sessionEnd", json!({"command": c("end"), "timeout": 30})),
         ],
-        // event → [{type, bash, timeoutSec}]; no prompt hook (the same).
+        // event → [{type, bash, timeoutSec}]. Its prompt hook adds context (`additionalContext`): the session's id
+        // and advice reach the agent there, in the Copilot CLI and in VS Code's Copilot agent, which runs the CLI's
+        // engine and reads the same ~/.copilot.
         Harness::Copilot => vec![
             (
                 "sessionStart",
                 json!({"type": "command", "bash": c("session-start"), "timeoutSec": 30}),
+            ),
+            (
+                "userPromptSubmitted",
+                json!({"type": "command", "bash": c("prompt"), "timeoutSec": 30}),
             ),
             (
                 "agentStop",
