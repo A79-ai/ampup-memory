@@ -1,8 +1,9 @@
 //! Fact search as every caller runs it: Studio's `/search`, `search_memory` (its JSON answer and its text answer,
 //! `super::cards`), the prompt hook's recall and `ask_memory`. A caller says what it searches for ([`Plan`]): the
 //! words, how deep, as of when, which tags and filter, and whether its hits come grouped. Every caller's order is the
-//! scope's: this module reads the scope's ranking settings, builds the search's [`search::Rank`], searches every scope read (`Reads::search_why`)
-//! and, where the caller asks, has the decisions model judge the hits ([`judge`]). Paging, filling hits in and
+//! scope's: this module reads the scope's ranking settings, builds the search's [`search::Rank`], gathers what every
+//! scope read finds into one pool before anything orders it (`Reads::candidates`), orders it ([`order`]) and, where
+//! the caller asks, has the decisions model judge the hits ([`judge`]). Paging, filling hits in and
 //! writing the answer stay with the caller.
 
 use std::collections::HashSet;
@@ -56,9 +57,24 @@ pub(super) async fn search(
         .collect();
     only.extend(plan.filter.cloned());
     let only = (!only.is_empty()).then_some(search::Filter::And(only));
-    // Each scope read is searched with this scope's ranking, and the hits merged (`Reads::search_why`).
-    reads
-        .search_why(
+    // Ranked by the graph, every scope's candidates are gathered into one pool and only then ordered ([`order`]).
+    // Any other ranking (the classic one) merges in each scope as it always has (`Reads::search_why`).
+    if !(rank.graph && !rank.classic) {
+        return reads
+            .search_why(
+                store,
+                who,
+                plan.query,
+                plan.depth,
+                plan.valid_at,
+                only.as_ref(),
+                rank,
+                plan.explain,
+            )
+            .await;
+    }
+    let pool = reads
+        .candidates(
             store,
             who,
             plan.query,
@@ -66,6 +82,39 @@ pub(super) async fn search(
             plan.valid_at,
             only.as_ref(),
             rank,
+            plan.explain,
+        )
+        .await?;
+    order(reads, store, pool, plan).await
+}
+
+/// The order a search's pool is shown in: the graph ranking's merge in each scope ([`search::graph::merge_by_rank`]:
+/// its lists merged by rank, the center's facts first, then those one link from it), then the scopes merged as every
+/// fact search merges them (`Reads::combine`), at most `plan.depth` hits.
+async fn order(
+    reads: &Reads,
+    store: &Store,
+    pool: reads::Pool,
+    plan: &Plan<'_>,
+) -> Result<(
+    reads::Scoped<search::Hit, FactId>,
+    Vec<(usize, search::Miss)>,
+)> {
+    let reads::Pool { scopes, sources } = pool;
+    let mut lists = Vec::with_capacity(scopes.len());
+    let mut missed = vec![];
+    for (i, found) in scopes.into_iter().enumerate() {
+        let (hits, m) = found.map(search::graph::merge_by_rank).unwrap_or_default();
+        missed.extend(m.into_iter().map(|m| (i, m)));
+        lists.push(hits);
+    }
+    reads
+        .combine(
+            store,
+            lists,
+            missed,
+            Some(&sources),
+            plan.depth,
             plan.explain,
         )
         .await

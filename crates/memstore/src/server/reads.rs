@@ -78,6 +78,19 @@ static SEARCHES: std::sync::LazyLock<crate::kept_answers::Kept<Searched>> =
         crate::kept_answers::Kept::new_if(500, |s: &Searched| s.whole).stopped_unwatched()
     });
 
+/// One scope's candidates for a fact search ranked by the graph ([`search::graph::Candidates`]), and whether it ranked
+/// with every vector it would have had given longer.
+struct Found {
+    candidates: search::graph::Candidates,
+    whole: bool,
+}
+
+/// Each scope's candidates, kept as [`SEARCHES`] keeps hits: per reader, ask and memory state.
+static CANDIDATES: std::sync::LazyLock<crate::kept_answers::Kept<Found>> =
+    std::sync::LazyLock::new(|| {
+        crate::kept_answers::Kept::new_if(500, |f: &Found| f.whole).stopped_unwatched()
+    });
+
 /// The searches [`SEARCHES`] keeps, for the server's memory log: each answer's hits and misses with their facts.
 pub(super) fn memory_report() -> String {
     let heap = |n: usize| if n == 0 { 0 } else { n.div_ceil(16) * 16 };
@@ -116,8 +129,25 @@ pub(super) fn memory_report() -> String {
             + s.hits.iter().map(hit).sum::<usize>()
             + s.misses.iter().map(|m| hit(&m.hit)).sum::<usize>()
     });
+    let list = |l: &Vec<search::Hit>| {
+        heap(l.capacity() * std::mem::size_of::<search::Hit>()) + l.iter().map(hit).sum::<usize>()
+    };
+    let (m, found) = CANDIDATES.held(|f| {
+        let c = &f.candidates;
+        list(&c.main)
+            + list(&c.walk)
+            + list(&c.center_hits)
+            + heap(c.missed.capacity() * std::mem::size_of::<search::Miss>())
+            + c.missed.iter().map(|m| hit(&m.hit)).sum::<usize>()
+            + c.centers.iter().chain(&c.near).map(text).sum::<usize>()
+    });
     crate::metrics::sized_part("kept searches", bytes);
-    format!("kept searches {n} ({} MB)", bytes >> 20)
+    crate::metrics::sized_part("kept search candidates", found);
+    format!(
+        "kept searches {n} ({} MB), candidates {m} ({} MB)",
+        bytes >> 20,
+        found >> 20
+    )
 }
 
 /// [`Session::search_why`], answered from [`SEARCHES`] when the same reader asked the same of the same memory state.
@@ -144,38 +174,10 @@ async fn kept_search(
     explain: bool,
 ) -> Result<(Vec<search::Hit>, Vec<search::Miss>)> {
     let direct = || s.search_why(store, who, query, k, valid_at, filter, rank, explain);
-    let recency = rank.classic || search::knob("RECENCY", 0.0) > 0.0;
-    if explain || recency || !s.on_main_now() || s.index_pin().is_some() {
+    let Some((at, key)) = keep_as(store, s, who, query, k, valid_at, filter, rank, explain).await?
+    else {
         return direct().await;
-    }
-    let mark = crate::kept_answers::Mark::read(store, s.scope()).await?;
-    let now = store.lagging_visibility(s.scope(), MAIN).await?;
-    if !std::ptr::eq(s.vis(), &*now) {
-        return direct().await;
-    }
-    let mut at = crate::kept_answers::At::of(mark, &now);
-    at.heads.push(format!(
-        "facts index {:?}",
-        search::current_versions(store, s.scope()).await?
-    ));
-    // The day a query's relative time words are read as of: the ranking's, else today (as the ranking reads it).
-    let day = rank
-        .as_of
-        .filter(|&t| t > 0 && t < i64::MAX)
-        .and_then(chrono::DateTime::from_timestamp_micros)
-        .map(|d| d.date_naive())
-        .unwrap_or_else(|| chrono::Utc::now().date_naive());
-    // A search that may stop widening short of `k` (`Rank::widen_until`) is kept apart from one that never does,
-    // so a search that wants all `k` is never answered with a shorter list; one ranked by the graph
-    // (`Rank::graph`), from one that isn't, so switching the setting changes the next answer.
-    let key = format!(
-        "{}\n{k}\n{valid_at:?}\n{filter:?}\n{day}\n{}\n{}\n{:?}\n{}\n{query}",
-        crate::kept_answers::reader_key(who),
-        rank.group,
-        rank.diverse,
-        rank.widen_until.map(|(enough, _)| enough),
-        rank.graph,
-    );
+    };
     let (store2, s2, who2, query2, filter2) = (
         store.clone(),
         s.clone(),
@@ -212,6 +214,121 @@ async fn kept_search(
         )
         .await?;
     Ok((got.hits.clone(), got.misses.clone()))
+}
+
+/// Where [`kept_search`] and [`kept_candidates`] keep the answer to this ask: the memory state it was worked out at and
+/// its key. None: it is worked out each time (an explanation, a ranking by recency, a read not of main as it is now).
+#[allow(clippy::too_many_arguments)]
+async fn keep_as(
+    store: &Store,
+    s: &Session,
+    who: &Principal,
+    query: &str,
+    k: usize,
+    valid_at: Option<i64>,
+    filter: Option<&search::Filter>,
+    rank: search::Rank,
+    explain: bool,
+) -> Result<Option<(crate::kept_answers::At, String)>> {
+    let recency = rank.classic || search::knob("RECENCY", 0.0) > 0.0;
+    if explain || recency || !s.on_main_now() || s.index_pin().is_some() {
+        return Ok(None);
+    }
+    let mark = crate::kept_answers::Mark::read(store, s.scope()).await?;
+    let now = store.lagging_visibility(s.scope(), MAIN).await?;
+    if !std::ptr::eq(s.vis(), &*now) {
+        return Ok(None);
+    }
+    let mut at = crate::kept_answers::At::of(mark, &now);
+    at.heads.push(format!(
+        "facts index {:?}",
+        search::current_versions(store, s.scope()).await?
+    ));
+    // The day a query's relative time words are read as of: the ranking's, else today (as the ranking reads it).
+    let day = rank
+        .as_of
+        .filter(|&t| t > 0 && t < i64::MAX)
+        .and_then(chrono::DateTime::from_timestamp_micros)
+        .map(|d| d.date_naive())
+        .unwrap_or_else(|| chrono::Utc::now().date_naive());
+    // A search that may stop widening short of `k` (`Rank::widen_until`) is kept apart from one that never does,
+    // so a search that wants all `k` is never answered with a shorter list; one ranked by the graph
+    // (`Rank::graph`), from one that isn't, so switching the setting changes the next answer.
+    let key = format!(
+        "{}\n{k}\n{valid_at:?}\n{filter:?}\n{day}\n{}\n{}\n{:?}\n{}\n{query}",
+        crate::kept_answers::reader_key(who),
+        rank.group,
+        rank.diverse,
+        rank.widen_until.map(|(enough, _)| enough),
+        rank.graph,
+    );
+    Ok(Some((at, key)))
+}
+
+/// [`Session::search_candidates`], kept as [`kept_search`] keeps hits.
+#[allow(clippy::too_many_arguments)]
+async fn kept_candidates(
+    store: &Store,
+    s: &Session,
+    who: &Principal,
+    query: &str,
+    k: usize,
+    valid_at: Option<i64>,
+    filter: Option<&search::Filter>,
+    rank: search::Rank,
+    explain: bool,
+) -> Result<search::graph::Candidates> {
+    let direct = || s.search_candidates(store, who, query, k, valid_at, filter, rank, explain);
+    let Some((at, key)) = keep_as(store, s, who, query, k, valid_at, filter, rank, explain).await?
+    else {
+        return direct().await;
+    };
+    let (store2, s2, who2, query2, filter2) = (
+        store.clone(),
+        s.clone(),
+        who.clone(),
+        query.to_string(),
+        filter.cloned(),
+    );
+    let got = CANDIDATES
+        .get(
+            &s.scope().namespace(),
+            &key,
+            at,
+            false,
+            move || async move {
+                let before = search::unembedded();
+                let candidates = s2
+                    .search_candidates(
+                        &store2,
+                        &who2,
+                        &query2,
+                        k,
+                        valid_at,
+                        filter2.as_ref(),
+                        rank,
+                        false,
+                    )
+                    .await?;
+                Ok(Found {
+                    candidates,
+                    whole: search::unembedded() == before,
+                })
+            },
+        )
+        .await?;
+    Ok(got.candidates.clone())
+}
+
+/// One fact search ranked by the graph, gathered from every scope read before anything orders it: each scope's
+/// candidates, and what tells two scopes' copies of one record apart. An ordering of the whole pool sees every
+/// candidate at once; the graph ranking's own merges each scope's, then the scopes ([`Reads::combine`]).
+pub(super) struct Pool {
+    /// Each scope's candidates, at the scope's index ([`Reads::scope_at`]); None where its search failed.
+    pub scopes: Vec<Option<search::graph::Candidates>>,
+    /// The source of each episode a candidate cites, read from its scope: a candidate whose episodes (or their
+    /// record) another scope's candidate has is the same thing found twice ([`dedup`]).
+    pub sources: HashMap<String, String>,
 }
 
 /// Items read across scopes, best first, and the scope each came from where it isn't the caller's own (by fact id
@@ -483,14 +600,10 @@ impl Reads {
         };
         if !self.fans_out() {
             let (items, missed) = one(&self.own).await?;
-            self.note(items.len(), served_episodes(&items));
-            return Ok((
-                Scoped {
-                    items,
-                    from: HashMap::new(),
-                },
-                missed.into_iter().map(|m| (0, m)).collect(),
-            ));
+            let missed = missed.into_iter().map(|m| (0, m)).collect();
+            return self
+                .combine(store, vec![items], missed, None, k, explain)
+                .await;
         }
         let (own, also) = tokio::join!(
             one(&self.own),
@@ -512,11 +625,95 @@ impl Reads {
             })
             .collect();
         let lists = self.lists(own?, also, "search");
+        self.combine(store, lists, missed, None, k, explain).await
+    }
+
+    /// The candidates of a fact search ranked by the graph ([`Session::search_candidates`]) in every scope read, as
+    /// one pool, before anything orders them ([`Pool`]). A scope whose search fails has none, as in
+    /// [`Reads::search_why`].
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn candidates(
+        &self,
+        store: &Store,
+        who: &Principal,
+        query: &str,
+        k: usize,
+        valid_at: Option<i64>,
+        filter: Option<&search::Filter>,
+        rank: search::Rank,
+        explain: bool,
+    ) -> Result<Pool> {
+        let one = move |s: &Session| {
+            let who = self.reader(s, who);
+            let s = s.clone();
+            async move {
+                kept_candidates(store, &s, &who, query, k, valid_at, filter, rank, explain).await
+            }
+        };
+        if !self.fans_out() {
+            return Ok(Pool {
+                scopes: vec![Some(one(&self.own).await?)],
+                sources: HashMap::new(),
+            });
+        }
+        let (own, also) = tokio::join!(
+            one(&self.own),
+            futures::future::join_all(self.also.iter().map(one))
+        );
+        let also = also.into_iter().map(|r| r.map(|c| vec![c])).collect();
+        let scopes: Vec<Option<search::graph::Candidates>> = self
+            .lists(vec![own?], also, "search")
+            .into_iter()
+            .map(|mut l| l.pop())
+            .collect();
+        let hits: Vec<Vec<&search::Hit>> = scopes
+            .iter()
+            .map(|c| c.iter().flat_map(|c| c.hits()).collect())
+            .collect();
         let sources = self
-            .sources(store, &lists, |h: &search::Hit| {
+            .sources(store, &hits, |h: &&search::Hit| {
                 h.fact.source_episodes.iter().map(|s| s.as_str()).collect()
             })
             .await?;
+        Ok(Pool { scopes, sources })
+    }
+
+    /// Each scope's hits of one fact search (`lists[i]` from [`Reads::scope_at`]`(i)`, best first) and their misses,
+    /// as one list: merged by score, what another scope already showed left out, the first `k` kept, and with
+    /// `explain` the hits the merge left out among the misses. `sources` (each cited episode's source), when the
+    /// caller read them already; else read here. Reading only the caller's own scope, its hits as they are.
+    pub(super) async fn combine(
+        &self,
+        store: &Store,
+        lists: Vec<Vec<search::Hit>>,
+        mut missed: Vec<(usize, search::Miss)>,
+        sources: Option<&HashMap<String, String>>,
+        k: usize,
+        explain: bool,
+    ) -> Result<(Scoped<search::Hit, FactId>, Vec<(usize, search::Miss)>)> {
+        if !self.fans_out() {
+            let items = lists.into_iter().next().unwrap_or_default();
+            self.note(items.len(), served_episodes(&items));
+            return Ok((
+                Scoped {
+                    items,
+                    from: HashMap::new(),
+                },
+                missed,
+            ));
+        }
+        let read;
+        let sources = match sources {
+            Some(s) => s,
+            None => {
+                read = self
+                    .sources(store, &lists, |h: &search::Hit| {
+                        h.fact.source_episodes.iter().map(|s| s.as_str()).collect()
+                    })
+                    .await?;
+                &read
+            }
+        };
         let all: Vec<(usize, search::Hit)> = match explain {
             true => lists
                 .iter()
@@ -529,7 +726,7 @@ impl Reads {
             merge(lists, |h: &search::Hit| h.score),
             |h| h.fact.source_episodes.iter().map(|s| s.as_str()).collect(),
             |_| None,
-            &sources,
+            sources,
         );
         let out = scoped(merged, k, |h| h.fact.fact_id.clone());
         self.note(out.items.len(), served_episodes(&out.items));
