@@ -1,7 +1,7 @@
 //! Fact search as every caller runs it: Studio's `/search`, `search_memory` (its JSON answer and its text answer,
 //! `super::cards`), the prompt hook's recall and `ask_memory`. A caller says what it searches for ([`Plan`]): the
-//! words, how deep, as of when, which tags and filter, and how its order is set ([`Ranking`]). This module reads the
-//! scope's ranking settings, builds the search's [`search::Rank`], searches every scope read (`Reads::search_why`)
+//! words, how deep, as of when, which tags and filter, and whether its hits come grouped. Every caller's order is the
+//! scope's: this module reads the scope's ranking settings, builds the search's [`search::Rank`], searches every scope read (`Reads::search_why`)
 //! and, where the caller asks, has the decisions model judge the hits ([`judge`]). Paging, filling hits in and
 //! writing the answer stay with the caller.
 
@@ -13,18 +13,6 @@ use anyhow::Result;
 
 use super::reads::{self, Reads};
 use crate::{FactId, Principal, Store, search};
-
-/// How a search's order is set.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(super) enum Ranking {
-    /// As the scope's admins ask (`Settings::classic_ranking`, `Settings::graph_ranking`): the classic ranking, or
-    /// the graph's, else keyword and meaning blended. Each hit brings its entity's other facts from its source
-    /// episodes (`Rank::group`), unless the scope ranks the classic way.
-    Scope,
-    /// Keyword and meaning blended, no graph walk and no grouping: `search_memory`'s text answer, which groups
-    /// the facts per entity itself.
-    Blend,
-}
 
 /// One fact search, as a caller asks it.
 pub(super) struct Plan<'a> {
@@ -40,7 +28,10 @@ pub(super) struct Plan<'a> {
     pub filter: Option<&'a search::Filter>,
     /// With each scope's candidates the caller may read that aren't hits, and why.
     pub explain: bool,
-    pub ranking: Ranking,
+    /// Each hit brings its entity's other facts from its source episodes (`Rank::group`), unless the scope ranks
+    /// the classic way. Off for a caller that groups the facts per entity itself (`search_memory`'s text answer):
+    /// a grouped fact is not a hit of its own, so it would be missing from that caller's pool.
+    pub grouped: bool,
     /// A deeper pool only for the judge, read only until then (`Rank::widen_until`).
     pub widen_until: Option<(usize, Instant)>,
 }
@@ -82,24 +73,19 @@ pub(super) async fn search(
 
 /// The ranking `plan` searches with (and a caller's source-text search beside it).
 pub(super) async fn rank(reads: &Reads, store: &Store, plan: &Plan<'_>) -> search::Rank {
-    let (classic, graph) = match plan.ranking {
-        Ranking::Blend => (false, false),
-        // The scope's admins may have asked for the earlier ranking (`Settings::classic_ranking`), or for the
-        // graph (`Settings::graph_ranking`); the classic ranking wins.
-        Ranking::Scope => {
-            let (classic, graph) = match store.directory().await {
-                Ok(d) => (
-                    d.dir.ranks_classic(reads.scope()),
-                    d.dir.ranks_by_graph(reads.scope()),
-                ),
-                Err(_) => (false, search::graph::from_env()),
-            };
-            (classic, graph && !classic)
-        }
+    // The scope's admins may have asked for the earlier ranking (`Settings::classic_ranking`), or for the graph
+    // (`Settings::graph_ranking`); the classic ranking wins.
+    let (classic, graph) = match store.directory().await {
+        Ok(d) => (
+            d.dir.ranks_classic(reads.scope()),
+            d.dir.ranks_by_graph(reads.scope()),
+        ),
+        Err(_) => (false, search::graph::from_env()),
     };
-    let group = match (plan.ranking, classic) {
-        (Ranking::Scope, false) => search::knob("GROUP", search::GROUP as f32) as usize,
-        _ => 0,
+    let graph = graph && !classic;
+    let group = match plan.grouped && !classic {
+        true => search::knob("GROUP", search::GROUP as f32) as usize,
+        false => 0,
     };
     search::Rank {
         as_of: Some(

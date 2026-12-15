@@ -325,7 +325,8 @@ pub(super) async fn search(
         None => reads.clone(),
     };
     let now = reads.now();
-    // Keyword and meaning blended, no graph and no grouping: results are grouped per entity below.
+    // Ranked as the scope ranks every fact search, as Studio's search and the JSON answer are; not grouped, as the
+    // facts are grouped per entity below.
     let plan = fact_search::Plan {
         query: ask.query,
         depth: POOL,
@@ -334,7 +335,7 @@ pub(super) async fn search(
         tags: ask.tags,
         filter: ask.only,
         explain: false,
-        ranking: fact_search::Ranking::Blend,
+        grouped: false,
         widen_until: None,
     };
     // Source text is ranked as the facts are.

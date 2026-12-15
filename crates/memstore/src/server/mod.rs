@@ -17314,7 +17314,7 @@ async fn facts(
         tags,
         filter,
         explain,
-        ranking: fact_search::Ranking::Scope,
+        grouped: true,
         // Past the hits this page shows, a deeper pool's are only for the judge, which doesn't run past
         // `judged_until`. An explanation reads every pool's misses, as before.
         widen_until: judged_until
