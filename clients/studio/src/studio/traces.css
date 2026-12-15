@@ -157,9 +157,15 @@
   display: flex;
   align-items: center;
   gap: 8px;
+  height: 28px;
 }
+/* The title row leaves the bar room, and its pills sit on the bar's line, with no step between them. */
 .trc-detail .tr-head-top {
-  padding-right: 76px;
+  padding-right: 72px;
+}
+.trc-detail .tr-head-pills {
+  padding-top: 0;
+  gap: 6px;
 }
 .tr-panel-bar > .lv-back {
   margin-bottom: 0;
@@ -167,23 +173,34 @@
 .tr-panel-acts {
   display: flex;
   align-items: center;
-  gap: 4px;
+  gap: 2px;
   margin-left: auto;
 }
-.tr-panel-ic {
+/* Wide, a hairline sets the panel's own controls apart from the trace's. */
+.trc-detail .tr-panel-acts::before {
+  content: "";
+  width: 1px;
+  height: 16px;
+  margin-right: 6px;
+  background: var(--rule-soft);
+}
+.tr-panel-ic,
+.tr-panel-acts .lv-close {
   display: grid;
   place-items: center;
-  width: 30px;
-  height: 30px;
+  width: 28px;
+  height: 28px;
+  margin: 0;
   padding: 0;
   border: 0;
-  border-radius: 8px;
+  border-radius: 999px;
   background: none;
   color: var(--muted);
   cursor: pointer;
 }
-.tr-panel-ic:hover {
-  background: var(--hover, color-mix(in srgb, var(--ink) 8%, transparent));
+.tr-panel-ic:hover,
+.tr-panel-acts .lv-close:hover {
+  background: var(--hover, color-mix(in srgb, var(--ink) 9%, transparent));
   color: var(--ink);
 }
 @media (max-width: 860px) {
@@ -192,6 +209,9 @@
   }
   .trc-detail .tr-head-top {
     padding-right: 0;
+  }
+  .trc-detail .tr-panel-acts::before {
+    display: none;
   }
 }
 /* The page's heading, at the column's size. */

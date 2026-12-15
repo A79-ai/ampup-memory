@@ -1,4 +1,4 @@
-// What tools/dev/otel-traces/check.sh asserts of test sets and review queues as Studio's Review and Test sets tabs
+// What tools/dev/otel-traces/check.sh asserts of test sets and review queues as Studio's OpenTelemetry page (Review queues, Test sets)
 // read them (traceLists.ts): on its own receiver alone (it writes), with the fixtures sent there,
 //   - a set holds a judged span with the reply it should have given and a trace with a label and a note; the set's
 //     list counts two, each item reads the input and output its span holds now and what it should have been, the

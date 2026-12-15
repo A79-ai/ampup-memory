@@ -14,7 +14,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { ApiError, errorText } from "../transport";
 import { browse } from "../memory/api";
 import { ago, humanize, when } from "../memory/format";
-import { setOptions, useChoice, useOption, useStickyOptions } from "../memory/hashOptions";
+import { optionsOf, setOptions, useChoice, useOption, useStickyOptions } from "../memory/hashOptions";
 import type { Listing, Selection } from "../memory/types";
 import { noteName, Trace } from "./Trace";
 import { OtelTrace } from "./OtelTrace";
@@ -25,13 +25,7 @@ import { isOtelCompare, otelCompareId } from "./traceCompare";
 import { isListedRunning, LIST_EVERY_MS } from "./traceLive";
 import { feedbackIndex, wrongOf, type FeedbackCounts } from "./traceFeedback";
 import { useFeedbackTraces } from "./traceFeedbackUi";
-import { useListsOffered } from "./traceListsUi";
-import { TraceReview } from "./TraceReview";
-import { TestSets } from "./TestSets";
-import { TraceMetrics } from "./TraceMetrics";
-import { TracePrompts } from "./TracePrompts";
-import { TraceAlerts } from "./TraceAlerts";
-import { useMetricsOffered, useMonitorsOffered, usePromptsOffered, useRead } from "./traceMonitorsUi";
+import { useRead } from "./traceMonitorsUi";
 import type { ScoredTraces } from "./traceMonitors";
 import { groupBySession, type Grouped } from "./traceSession";
 import {
@@ -439,20 +433,10 @@ function AdviceOf({ r }: { r: Row }) {
   );
 }
 
-/** Which tab of Traces is open: the sessions (or an admin's Overview), a reader's Overview, the prompt versions, the
- * review queues, the test sets, or an admin's alerts. */
-type Tab = "" | "overview" | "prompts" | "review" | "sets" | "alerts";
-const TABS = ["", "overview", "prompts", "review", "sets", "alerts"] as const;
-
-/** Which of Traces' tabs the server (and host) offer this reader: each is hidden where its read isn't answered. */
-type Offered = { metrics: boolean; prompts: boolean; lists: boolean; alerts: boolean };
-
-/** Traces' tabs: Sessions, Overview (an admin's whole team; else the reader's own figures over time), Prompts,
- * Review and Test sets where the server keeps queues and sets, and Alerts for an org admin. */
-function TracesTabs({ tab, overview, onWhose, offered }: { tab: Tab; overview: boolean; onWhose?: (whose: Whose) => void; offered: Offered }) {
-  if (!onWhose && !offered.metrics && !offered.prompts && !offered.lists && !offered.alerts) return null;
-  const to = (t: Tab) =>
-    setOptions({ tab: t || null, show: null, open: null, span: null, item: null, queue: null, set: null, pver: null, mgroup: null });
+/** Traces' tabs, an org admin's: Sessions and the team's Overview. Its other parts (the figures over time, Prompts,
+ * Review queues, Test sets, Alerts) are OpenTelemetry's page now (Telemetry.tsx). */
+function TracesTabs({ overview, onWhose }: { overview: boolean; onWhose?: (whose: Whose) => void }) {
+  if (!onWhose) return null;
   const one = (label: string, on: boolean, go: () => void, id: string) => (
     <button role="tab" aria-selected={on} className={`lv-tab${on ? " on" : ""}`} data-tab={id} onClick={() => !on && go()}>
       {label}
@@ -460,80 +444,36 @@ function TracesTabs({ tab, overview, onWhose, offered }: { tab: Tab; overview: b
   );
   return (
     <div className="trc-views" role="tablist" aria-label="Traces">
-      {one("Sessions", !tab && !overview, () => (overview && onWhose ? onWhose("all") : to("")), "sessions")}
-      {onWhose
-        ? one("Overview", !tab && overview, () => onWhose("overview"), "overview")
-        : offered.metrics && one("Overview", tab === "overview", () => to("overview"), "overview")}
-      {offered.prompts && one("Prompts", tab === "prompts", () => to("prompts"), "prompts")}
-      {offered.lists && one("Review", tab === "review", () => to("review"), "review")}
-      {offered.lists && one("Test sets", tab === "sets", () => to("sets"), "sets")}
-      {offered.alerts && one("Alerts", tab === "alerts", () => to("alerts"), "alerts")}
+      {one("Sessions", !overview, () => onWhose("all"), "sessions")}
+      {one("Overview", overview, () => onWhose("overview"), "overview")}
     </div>
   );
 }
 
 type TracesProps = Parameters<typeof TraceSessions>[0];
 
-const LEDES: Record<Exclude<Tab, "">, string> = {
-  overview: "Your OpenTelemetry traces over time: how many, how they failed, how long they took, what they cost, and what was scored or said of them.",
-  prompts: "Each prompt your model calls named, its versions side by side: how each did, and what changed from one to the next.",
-  review: "Review queues: the spans and traces waiting for a person's feedback, by a rule or added by hand.",
-  sets: "Test sets made from traces: each item's input and output, with the reply it should have given.",
-  alerts: "Scoring rules, alert rules and your webhook: what marks a trace as it is stored, and what tells you when a figure goes wrong.",
-};
+/** The tabs Traces had that are OpenTelemetry's page now: a link to one (`#/sessions?tab=…`) opens it there. */
+const MOVED = new Set(["overview", "prompts", "review", "sets", "alerts"]);
 
-export function Traces(p: Omit<TracesProps, "tabs" | "metrics">) {
-  const [asked] = useChoice("tab", TABS, "");
-  const offered: Offered = {
-    metrics: useMetricsOffered(p.sel) === true,
-    prompts: usePromptsOffered(p.sel) === true,
-    lists: useListsOffered(p.sel) === true,
-    alerts: useMonitorsOffered(p.sel) === true,
-  };
-  // A tab the server doesn't offer (or an admin's Overview, which is theirs by `show`) opens as Sessions.
-  const tab: Tab =
-    asked === "overview"
-      ? offered.metrics && !p.onWhose
-        ? asked
-        : ""
-      : asked === "prompts"
-        ? offered.prompts
-          ? asked
-          : ""
-        : asked === "review" || asked === "sets"
-          ? offered.lists
-            ? asked
-            : ""
-          : asked === "alerts" && offered.alerts
-            ? asked
-            : "";
-  const tabs = <TracesTabs tab={tab} overview={p.whose === "overview"} onWhose={p.onWhose} offered={offered} />;
-  if (!tab) return <TraceSessions {...p} tabs={tabs} metrics={offered.metrics} />;
-  const onTrace = (id: string) => p.onTrace(id);
-  return (
-    <div className="studio ap lr ad trc" data-traces-tab={tab}>
-      <header className="lv-top">
-        <div>
-          <h1>Traces</h1>
-          <p className="ap-muted">{LEDES[tab]}</p>
-        </div>
-      </header>
-      {tabs}
-      <div className="tv tl-tab">
-        {tab === "overview" ? (
-          <TraceMetrics sel={p.sel} />
-        ) : tab === "prompts" ? (
-          <TracePrompts sel={p.sel} onTrace={onTrace} />
-        ) : tab === "alerts" ? (
-          <TraceAlerts sel={p.sel} />
-        ) : tab === "review" ? (
-          <TraceReview sel={p.sel} onTrace={onTrace} />
-        ) : (
-          <TestSets sel={p.sel} onTrace={onTrace} />
-        )}
-      </div>
-    </div>
-  );
+/** OpenTelemetry's page for a link to one of Traces' old tabs, with what the tab read (its item, queue, set, …). */
+export function telemetryHashOf(hash: string): string | null {
+  const o = optionsOf(hash);
+  const tab = o.get("tab");
+  if (!tab || !MOVED.has(tab)) return null;
+  const q = new URLSearchParams();
+  for (const [k, v] of o) if (k !== "tab" && k !== "show" && k !== "open" && k !== "span") q.set(k, v);
+  if (tab !== "overview") q.set("tab", tab);
+  const rest = q.toString();
+  return `#/telemetry${rest ? `?${rest}` : ""}`;
+}
+
+export function Traces(p: Omit<TracesProps, "tabs">) {
+  const moved = telemetryHashOf(location.hash);
+  useEffect(() => {
+    if (moved) location.replace(`${location.pathname}${location.search}${moved}`);
+  }, [moved]);
+  const tabs = <TracesTabs overview={p.whose === "overview"} onWhose={p.onWhose} />;
+  return <TraceSessions {...p} tabs={tabs} />;
 }
 
 function TraceSessions({
@@ -548,7 +488,6 @@ function TraceSessions({
   onWhose,
   onAdvice,
   tabs,
-  metrics,
 }: {
   sel: Selection;
   whose: Whose;
@@ -572,8 +511,6 @@ function TraceSessions({
   onAdvice?: (note: string) => void;
   /** The page's tabs, drawn under its title. */
   tabs?: React.ReactNode;
-  /** The server keeps figures over time (`otel_metrics`): an admin's Overview charts them above the team's. */
-  metrics?: boolean;
 }) {
   const mine = whose === "mine";
   const overview = whose === "overview";
@@ -1022,7 +959,6 @@ function TraceSessions({
               </FilterSection>
             </SortFilter>
           </ListBar>
-          {metrics && <TraceMetrics sel={sel} />}
           <TeamOverview sel={sel} days={days} started={started} q={typed} onUser={onUser} onTrace={onTrace} />
         </>
       ) : mine && names && !names.length && !named ? (

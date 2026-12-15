@@ -166,6 +166,8 @@ export type Focus =
   /** What it learned, a lesson picked (`lessonId` in studio/Learned.tsx). */
   | { kind: "learned"; lesson?: string }
   | { kind: "serving" }
+  /** OpenTelemetry: the model-call traces' dashboard, prompts, review queues, test sets, alerts and connection. */
+  | { kind: "telemetry" }
   | { kind: "branches" }
   | { kind: "owners" }
   | { kind: "gaps" }

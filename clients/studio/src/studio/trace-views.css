@@ -1300,30 +1300,45 @@ button.tv-tw:hover {
   font-weight: 600;
 }
 
-/* An agent's steps as a graph, and the tabs that pick it. */
-.tv-tabs {
-  display: flex;
-  gap: 4px;
-  border-bottom: 1px solid var(--rule-soft);
+/* An agent's steps as a graph or a timeline: one pill-shaped toggle that picks which. */
+.tv-seg {
+  align-self: flex-start;
+  display: inline-flex;
+  gap: 2px;
+  padding: 3px;
+  border: 1px solid var(--rule-soft);
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--ink) 4%, transparent);
 }
-.tv-tab {
+.tv-seg button {
   font: inherit;
-  font-size: 13px;
-  padding: 6px 12px;
+  font-size: 12.5px;
+  font-weight: 500;
+  line-height: 1;
+  padding: 6px 14px;
   border: 0;
-  border-bottom: 2px solid transparent;
+  border-radius: 999px;
   background: none;
   color: var(--ink-2);
   cursor: pointer;
+  transition: background 0.15s ease, color 0.15s ease, box-shadow 0.15s ease;
 }
-.tv-tab.on {
+.tv-seg button:hover:not(.on) {
   color: var(--ink);
-  border-bottom-color: var(--ink);
-  font-weight: 600;
 }
-.tv-tab:focus-visible {
+.tv-seg button.on {
+  background: color-mix(in srgb, var(--ink) 13%, var(--sheet));
+  color: var(--ink);
+  box-shadow: 0 0 0 1px var(--rule-soft), 0 1px 2px rgb(0 0 0 / 0.18);
+}
+.tv-seg button:focus-visible {
   outline: 2px solid var(--accent);
-  outline-offset: -2px;
+  outline-offset: 1px;
+}
+@media (prefers-reduced-motion: reduce) {
+  .tv-seg button {
+    transition: none;
+  }
 }
 .tg-card {
   padding: 12px;
@@ -1804,6 +1819,12 @@ button.tv-tw:hover {
 }
 .tr-head-pills > .tv-tools {
   margin: 0;
+  gap: 2px;
+}
+.tr-head-pills .tv-ib {
+  width: 28px;
+  height: 28px;
+  border-radius: 999px;
 }
 
 /* A message drawn as Markdown, with Raw to see it as sent. */
