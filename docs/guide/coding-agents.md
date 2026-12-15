@@ -238,8 +238,9 @@ code --add-mcp '{"name":"ampup-memory","type":"http","url":"http://127.0.0.1:808
 
 and for Cursor, `"ampup-memory": {"url": "http://127.0.0.1:8080/mcp"}` under `mcpServers` in `~/.cursor/mcp.json`.
 
-A link gives the editor the tools, not the hooks. In Cursor, the plugin
-([In Cursor](../../clients/plugins/ampup-memory/README.md#in-cursor)) or `ampup-memory-client hooks install --harness
+A link gives the editor the tools, not the hooks. In Cursor, the plugin (**Customize** → **Plugins** → **+ Add** →
+**From GitHub Repository**, `https://github.com/A79-ai/ampup-memory`; the steps are in
+[In Cursor](../../clients/plugins/ampup-memory/README.md#in-cursor)) or `ampup-memory-client hooks install --harness
 cursor` adds them: the session's start then recalls what the memory knows, and its end is recorded to learn from.
 Both bring the MCP server too, so with either the link isn't needed. VS Code's agent has no hooks here yet: it runs
 the loop as a host without hooks (below).
