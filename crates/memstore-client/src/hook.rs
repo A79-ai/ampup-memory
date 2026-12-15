@@ -1733,6 +1733,15 @@ fn claude_input(mut input: Value, harness: Harness) -> Value {
                 set("prompt", text(&original["lastUserInput"]));
             }
         }
+        Harness::Copilot => {
+            let session = text(&original["sessionId"])
+                .or_else(|| text(&original["session_id"]))
+                .unwrap_or_default();
+            set(
+                "transcript_path",
+                copilot_transcript(&session, text(&original["transcriptPath"])),
+            );
+        }
         Harness::OpenHands => {
             set("hook_event_name", text(&original["event_type"]));
             set("cwd", text(&original["working_dir"]));
@@ -1828,6 +1837,38 @@ fn hermes_transcript(session: &str, extra: &Value) -> Option<String> {
     text.push('\n');
     write_whole(&path, &text).ok()?;
     Some(path.display().to_string())
+}
+
+/// Copilot's transcript: the file its hook names where that exists. VS Code's Copilot agent names `events.json` but
+/// writes `events.jsonl`, and names none at a session's end, so else the session's `events.jsonl` under
+/// `COPILOT_HOME` (`~/.copilot`), where it is.
+fn copilot_transcript(session: &str, named: Option<String>) -> Option<String> {
+    if let Some(n) = &named {
+        if Path::new(n).exists() {
+            return named;
+        }
+        let l = format!("{n}l");
+        if n.ends_with(".json") && Path::new(&l).exists() {
+            return Some(l);
+        }
+    }
+    if session.is_empty() || session.contains(['/', '\\']) || session.contains("..") {
+        return None;
+    }
+    let home = std::env::var("COPILOT_HOME")
+        .ok()
+        .filter(|h| !h.is_empty())
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            std::env::var("HOME")
+                .ok()
+                .map(|h| Path::new(&h).join(".copilot"))
+        })?;
+    let f = home
+        .join("session-state")
+        .join(session)
+        .join("events.jsonl");
+    f.exists().then(|| f.display().to_string())
 }
 
 /// OpenHands keeps a conversation as one JSON file an event (`<conversations>/<id, no dashes>/events/`), not a
@@ -2169,7 +2210,7 @@ async fn run_event(event: &str, harness: Harness) -> Result<()> {
         if event == "session-start" {
             let client = Client::from_env(Duration::from_secs(1));
             if client.unsigned_remote() {
-                let hint = sign_in_hint(&client);
+                let hint = sign_in_hint(&client, harness);
                 return say(harness, &input, harness.event(true), &[Some(hint)]);
             }
             if client.local_by_default() {
@@ -2319,7 +2360,7 @@ async fn run_event(event: &str, harness: Harness) -> Result<()> {
             harness,
             &input,
             harness.event(true),
-            &[Some(sign_in_hint(&client))],
+            &[Some(sign_in_hint(&client, harness))],
         ),
         "session-start" => {
             // The copy says it is still opening the session for as long as it is, so a prompt meanwhile doesn't
@@ -3688,18 +3729,23 @@ fn recalled_or_none(recalled: Result<Option<String>>) -> Option<String> {
 }
 
 /// What a session's start says when nobody is signed in to the team's server ([`Client::unsigned_remote`]).
-fn sign_in_hint(client: &Client) -> String {
+/// The command it names is the agent's own: Cursor's plugin calls it /ampup-memory-login.
+fn sign_in_hint(client: &Client, harness: Harness) -> String {
+    let login = match harness {
+        Harness::Cursor => "/ampup-memory-login",
+        _ => "/ampup-memory:login",
+    };
     if !client.has_server() {
         return format!(
             "AmpUp Memory (the team memory) is off here: no server is named and nobody is signed in on this \
-             machine. Tell the user once, briefly, to run /ampup-memory:login <server> --org <org> (or {} in a \
+             machine. Tell the user once, briefly, to run {login} <server> --org <org> (or {} in a \
              terminal), then carry on with their request.",
             crate::client::sign_in_hint()
         );
     }
     format!(
         "AmpUp Memory (the team memory) is off here: nobody is signed in to {} on this machine. Tell the user \
-         once, briefly, to run /ampup-memory:login (or {} in a terminal), then carry on with their request.",
+         once, briefly, to run {login} (or {} in a terminal), then carry on with their request.",
         client.url,
         crate::client::sign_in_hint()
     )

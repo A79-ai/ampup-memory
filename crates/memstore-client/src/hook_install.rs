@@ -9,7 +9,7 @@
 //! | codex | `~/.codex/hooks.json` | `~/.codex/config.toml` | session start; advice and facts at the first prompt |
 //! | gemini | `~/.gemini/settings.json` | the same | session start; advice and facts at the first prompt |
 //! | cursor | `~/.cursor/hooks.json` | `~/.cursor/mcp.json` | session start (Cursor's prompt hook can't add context) |
-//! | copilot | `~/.copilot/hooks/ampup-memory.json` | `~/.copilot/mcp-config.json` | session start (the same) |
+//! | copilot (the CLI, and VS Code's agent) | `~/.copilot/hooks/ampup-memory.json` | `~/.copilot/mcp-config.json` | session start; advice and facts at the first prompt |
 //! | openhands | `~/.openhands/hooks.json` | `~/.openhands/mcp.json` | session start; advice and facts at the first prompt |
 //!
 //! Every harness records its sessions as runs when they compact or end, as the Claude Code plugin does; its
@@ -404,11 +404,17 @@ fn hooks_for(harness: Harness, url: Option<&str>, org: Option<&str>) -> Vec<(&'s
             ),
             ("sessionEnd", json!({"command": c("end"), "timeout": 30})),
         ],
-        // event → [{type, bash, timeoutSec}]; no prompt hook (the same).
+        // event → [{type, bash, timeoutSec}]. Its prompt hook adds context (`additionalContext`): the session's id
+        // and advice reach the agent there, in the Copilot CLI and in VS Code's Copilot agent, which runs the CLI's
+        // engine and reads the same ~/.copilot.
         Harness::Copilot => vec![
             (
                 "sessionStart",
                 json!({"type": "command", "bash": c("session-start"), "timeoutSec": 30}),
+            ),
+            (
+                "userPromptSubmitted",
+                json!({"type": "command", "bash": c("prompt"), "timeoutSec": 30}),
             ),
             (
                 "agentStop",
@@ -1090,7 +1096,8 @@ pub fn apply_with(
                 }
                 servers.insert(MCP_SERVER.into(), entry);
             }
-            prune(&mut doc, "mcpServers");
+            // `mcpServers` stays, empty or not: Copilot (the CLI, and VS Code's agent) refuses to start a session when
+            // its mcp-config.json has none ("mcpServers: Required").
             let changed = write(
                 &path,
                 &format!("{:#}\n", doc),

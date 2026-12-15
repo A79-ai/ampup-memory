@@ -409,6 +409,11 @@
     font-size: var(--t-xs);
   }
 
+  /* Org review's skill revisions, above the dream's decisions and their note. */
+  .rv-skills {
+    margin-bottom: var(--s4);
+  }
+
   /* an entity's owner panel */
   .rv-entity {
     margin-bottom: var(--s5);
