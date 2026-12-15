@@ -100,6 +100,7 @@ pub mod agent_sessions;
 pub mod connector_answers;
 pub mod contributors;
 pub mod fact_reuse;
+pub mod jev_rank;
 pub mod otel;
 pub mod otlp;
 pub mod people;

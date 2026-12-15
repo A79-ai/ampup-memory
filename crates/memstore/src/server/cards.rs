@@ -337,6 +337,11 @@ pub(super) async fn search(
         explain: false,
         grouped: false,
         widen_until: None,
+        // The prompt hook's recall (`judge`) has its 1.5 s; an agent's search mid-task, longer.
+        jev: match ask.judge {
+            true => crate::jev_rank::Budget::HOOK,
+            false => crate::jev_rank::Budget::AGENT,
+        },
     };
     // Source text is ranked as the facts are.
     let rank = fact_search::rank(&reads, store, &plan).await;
@@ -345,7 +350,7 @@ pub(super) async fn search(
     let facts = async {
         fact_search::search(&reads, store, who, &plan)
             .await
-            .map(|(hits, _)| hits)
+            .map(|found| (found.hits, found.judged))
     };
     // Source text that matches, for the first page (see below): searched while the facts are.
     let passage_filter = search::passages::PassageFilter {
@@ -397,10 +402,13 @@ pub(super) async fn search(
         a.map_err(|e| eprintln!("search_memory: arrivals: {}", super::writer::redacted(&e)))
             .ok()
     });
-    let reads::Scoped {
-        items: pool,
-        from: hit_scope,
-    } = pool?;
+    let (
+        reads::Scoped {
+            items: pool,
+            from: hit_scope,
+        },
+        ranked_by_model,
+    ) = pool?;
 
     // A name nothing mentions, said once, on the first page: checked while the claims of absence are (below).
     let as_json: Vec<Value> = match offset {
@@ -419,7 +427,8 @@ pub(super) async fn search(
 
     // Judged, the first page only (`judge`): the pool in the judge's order, a fact the answer needs though it shares
     // no words with the query moved up after search's best, and kept below where facts that share none are not.
-    let (pool, moved) = match ask.judge && offset == 0 {
+    // A search the decisions model already ordered (`Settings::judged_ranking`) isn't judged again.
+    let (pool, moved) = match ask.judge && offset == 0 && !ranked_by_model {
         true => {
             let all = pool.len();
             let lines = fact_search::Lines::Own;
@@ -433,7 +442,8 @@ pub(super) async fn search(
     let words = Words::of(ask.query, &pool);
     let total = pool.len();
     let shared = pool.iter().any(|h| words.in_fact(&h.fact));
-    let pool: Vec<search::Hit> = match shared {
+    // Not for a search the decisions model ordered: it ranks up what answers the query without sharing its words.
+    let pool: Vec<search::Hit> = match shared && !ranked_by_model {
         true => pool
             .into_iter()
             .filter(|h| words.in_fact(&h.fact) || moved.contains(&h.fact.fact_id))

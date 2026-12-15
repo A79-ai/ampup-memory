@@ -30,7 +30,6 @@ mod advice_merge_ops;
 mod agent_run;
 mod atlas;
 mod cards;
-mod fact_search;
 pub mod cell;
 pub mod compaction;
 mod conflict_ops;
@@ -39,6 +38,7 @@ mod dream_jobs;
 pub mod dream_review;
 mod episode_page;
 mod fact_retract;
+mod fact_search;
 mod file_keys;
 mod governance;
 mod held;
@@ -17203,10 +17203,13 @@ async fn facts(
     Vec<Value>,
 )> {
     let started = std::time::Instant::now();
+    // A scope whose search the decisions model orders (`Settings::judged_ranking`) is never judged the recall
+    // judge's way too, so its search isn't widened for that judge.
+    let by_model = fact_search::ranks_judged(reads, store).await;
     // Judged (a first prompt's recall, [`crate::recall_judge`]): a wider pool, judged down to `k` before the hits
     // are filled in, as one page. Only while the judging can still run: it never does without a decisions model,
     // and skips a search that took too long, so past then search's own first `k` are all a wider pool would show.
-    let judged_until = judge
+    let judged_until = (judge && !by_model)
         .then(|| crate::recall_judge::runs_until(query, started))
         .flatten();
     let wide = match judged_until {
@@ -17267,14 +17270,20 @@ async fn facts(
         widen_until: judged_until
             .filter(|_| !explain)
             .map(|until| (offset + k + 1, until)),
+        // The prompt hook's recall (`judge`) has its 1.5 s; an agent's or Studio's search, longer.
+        jev: match judge {
+            true => crate::jev_rank::Budget::HOOK,
+            false => crate::jev_rank::Budget::AGENT,
+        },
     };
-    let (
-        reads::Scoped {
+    let fact_search::Found {
+        hits: reads::Scoped {
             items: mut found,
             from,
         },
         mut missed,
-    ) = fact_search::search(&reads, store, who, &plan).await?;
+        judged: ranked_by_model,
+    } = fact_search::search(&reads, store, who, &plan).await?;
     crate::phases::mark("fact search");
     let more = found.len() > offset + k;
     // The hit past this page is one ranked below it; those of earlier pages were shown there.
@@ -17297,18 +17306,20 @@ async fn facts(
         .collect();
     missed.retain(|(_, m)| !shown_before.contains(&m.hit.fact.fact_id));
     let found: Vec<_> = found.drain(..).skip(offset).take(wide).collect();
+    // A search the decisions model already ordered (`Settings::judged_ranking`) isn't judged again.
+    let judge = judge && !ranked_by_model;
     let found = match judge {
         // Each hit judged with the facts grouped with it; a moved hit keeps only those the model is sure of.
         true => {
             let lines = fact_search::Lines::WithGroup;
-            let (kept, _) =
-                fact_search::judge(query, found, k, started.elapsed(), lines).await;
+            let (kept, _) = fact_search::judge(query, found, k, started.elapsed(), lines).await;
             crate::phases::mark("recall judged");
             kept
         }
         false => found,
     };
-    let next = match (more && !judge, pin) {
+    // A search the model orders is ordered afresh each time: no next page until its order is kept (`Settings::judged_ranking`).
+    let next = match (more && !judge && !ranked_by_model, pin) {
         (false, _) => None,
         (true, Some(p)) => Some(format!(
             "{}.{fingerprint}.{}",
@@ -17544,6 +17555,10 @@ fn why_json(h: &search::Hit, rank: usize, terms: usize) -> Value {
     if p.walk > 0.0 || p.graph_distance.is_some() {
         v["signals"]["walk"] =
             json!({"part": p.walk, "distance": p.graph_distance, "lift": p.lift});
+    }
+    // What the decisions model judged, where it ordered the search (`crate::jev_rank`).
+    if let Some(j) = p.judged {
+        v["signals"]["judged"] = json!({"relevant": j});
     }
     v
 }

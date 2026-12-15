@@ -2,9 +2,10 @@
 //! `super::cards`), the prompt hook's recall and `ask_memory`. A caller says what it searches for ([`Plan`]): the
 //! words, how deep, as of when, which tags and filter, and whether its hits come grouped. Every caller's order is the
 //! scope's: this module reads the scope's ranking settings, builds the search's [`search::Rank`], gathers what every
-//! scope read finds into one pool before anything orders it (`Reads::candidates`), orders it ([`order`]) and, where
-//! the caller asks, has the decisions model judge the hits ([`judge`]). Paging, filling hits in and
-//! writing the answer stay with the caller.
+//! scope read finds into one pool before anything orders it (`Reads::candidates`), orders it ([`order`]): by the
+//! graph ranking's merge, or, where the scope asks (`Settings::judged_ranking`), by the decisions model
+//! (`crate::jev_rank`). Elsewhere, where the caller asks, the decisions model judges the hits
+//! the recall judge's way ([`judge`]). Paging, filling hits in and writing the answer stay with the caller.
 
 use std::collections::HashSet;
 use std::sync::Mutex;
@@ -35,19 +36,29 @@ pub(super) struct Plan<'a> {
     pub grouped: bool,
     /// A deeper pool only for the judge, read only until then (`Rank::widen_until`).
     pub widen_until: Option<(usize, Instant)>,
+    /// Where the scope's search is ordered by the decisions model: how much of the pool it judges and how long it
+    /// is waited for (the prompt hook's recall has less time than an agent).
+    pub jev: crate::jev_rank::Budget,
 }
 
-/// The hits of `plan` across the scopes `reads` reads, best first, each with the scope it is from, and with
-/// `explain` the candidates that aren't hits.
+/// What a fact search found: its hits across the scopes read, best first, each with the scope it is from; with
+/// `explain`, the candidates that aren't hits; and whether the scope's search is ordered by the decisions model
+/// (`Settings::judged_ranking`). Then the recall judge doesn't judge it again, and its pages aren't paged on: the model
+/// orders each search afresh.
+pub(super) struct Found {
+    pub hits: reads::Scoped<search::Hit, FactId>,
+    pub missed: Vec<(usize, search::Miss)>,
+    pub judged: bool,
+}
+
+/// What `plan` finds across the scopes `reads` reads ([`Found`]).
 pub(super) async fn search(
     reads: &Reads,
     store: &Store,
     who: &Principal,
     plan: &Plan<'_>,
-) -> Result<(
-    reads::Scoped<search::Hit, FactId>,
-    Vec<(usize, search::Miss)>,
-)> {
+) -> Result<Found> {
+    let started = Instant::now();
     let rank = rank(reads, store, plan).await;
     // Only facts carrying every tag asked for, and matching `filter`, before ranking.
     let mut only: Vec<search::Filter> = plan
@@ -60,7 +71,7 @@ pub(super) async fn search(
     // Ranked by the graph, every scope's candidates are gathered into one pool and only then ordered ([`order`]).
     // Any other ranking (the classic one) merges in each scope as it always has (`Reads::search_why`).
     if !(rank.graph && !rank.classic) {
-        return reads
+        let (hits, missed) = reads
             .search_why(
                 store,
                 who,
@@ -71,8 +82,14 @@ pub(super) async fn search(
                 rank,
                 plan.explain,
             )
-            .await;
+            .await?;
+        return Ok(Found {
+            hits,
+            missed,
+            judged: false,
+        });
     }
+    let judged = ranks_judged(reads, store).await;
     let pool = reads
         .candidates(
             store,
@@ -85,39 +102,88 @@ pub(super) async fn search(
             plan.explain,
         )
         .await?;
-    order(reads, store, pool, plan).await
+    order(reads, store, pool, plan, judged.then_some(started)).await
 }
 
-/// The order a search's pool is shown in: the graph ranking's merge in each scope ([`search::graph::merge_by_rank`]:
-/// its lists merged by rank, the center's facts first, then those one link from it), then the scopes merged as every
-/// fact search merges them (`Reads::combine`), at most `plan.depth` hits.
+/// The order a search's pool is shown in, at most `plan.depth` hits: the graph ranking's merge in each scope
+/// ([`search::graph::merge_by_rank`]: its lists merged by rank, the center's facts first, then those one link from
+/// it), then the scopes merged as every fact search merges them (`Reads::combine`). `judged_since`, where the scope
+/// asks the decisions model to order it (since when the search ran): the graph ranking's best `plan.jev.pool`, every
+/// scope's merged and deduplicated, ordered by the model (`crate::jev_rank::order`), then cut; the
+/// graph ranking's order where the model can't answer in time.
 async fn order(
     reads: &Reads,
     store: &Store,
     pool: reads::Pool,
     plan: &Plan<'_>,
-) -> Result<(
-    reads::Scoped<search::Hit, FactId>,
-    Vec<(usize, search::Miss)>,
-)> {
+    judged_since: Option<Instant>,
+) -> Result<Found> {
     let reads::Pool { scopes, sources } = pool;
+    // Judged, the model orders more than a page, so it can bring up what the graph ranking put below it.
+    let take = match judged_since {
+        Some(_) => plan.depth.max(plan.jev.pool),
+        None => plan.depth,
+    };
     let mut lists = Vec::with_capacity(scopes.len());
     let mut missed = vec![];
     for (i, found) in scopes.into_iter().enumerate() {
-        let (hits, m) = found.map(search::graph::merge_by_rank).unwrap_or_default();
+        let (hits, m) = found
+            .map(|mut c| {
+                c.k = c.k.max(take);
+                search::graph::merge_by_rank(c)
+            })
+            .unwrap_or_default();
         missed.extend(m.into_iter().map(|m| (i, m)));
         lists.push(hits);
     }
-    reads
-        .combine(
-            store,
-            lists,
+    let Some(since) = judged_since else {
+        let (hits, missed) = reads
+            .combine(store, lists, missed, Some(&sources), take, plan.explain)
+            .await?;
+        return Ok(Found {
+            hits,
             missed,
-            Some(&sources),
-            plan.depth,
-            plan.explain,
-        )
-        .await
+            judged: false,
+        });
+    };
+    let (mut hits, mut missed) = reads
+        .combine_unserved(store, lists, missed, Some(&sources), take, plan.explain)
+        .await?;
+    let pooled = std::mem::take(&mut hits.items);
+    hits.items = match crate::jev_rank::order(plan.query, pooled, plan.jev, since.elapsed()).await {
+        Ok(ordered) => ordered,
+        Err(as_found) => as_found,
+    };
+    crate::phases::mark("jev ranked");
+    // Cut to what the caller reads; with `explain`, what the cut leaves out is a candidate ranked below it.
+    let cut = hits.items.split_off(plan.depth.min(hits.items.len()));
+    for h in cut {
+        let i = hits.from.remove(&h.fact.fact_id).unwrap_or(0);
+        if plan.explain {
+            let cut = search::Cut::Below;
+            missed.push((i, search::Miss { hit: h, cut }));
+        }
+    }
+    reads.served(&hits.items);
+    Ok(Found {
+        hits,
+        missed,
+        judged: true,
+    })
+}
+
+/// Whether the scope `reads` reads has its fact search ordered by the decisions model (`Settings::judged_ranking`):
+/// only what the graph ranking finds is, so only where the graph ranking is on and the classic one off. A directory
+/// that can't be read leaves the graph ranking's order. A caller that widens its search for the recall judge asks
+/// this first: a search the model orders isn't judged again.
+pub(super) async fn ranks_judged(reads: &Reads, store: &Store) -> bool {
+    match store.directory().await {
+        Ok(d) => {
+            let scope = reads.scope();
+            d.dir.ranks_judged(scope) && d.dir.ranks_by_graph(scope) && !d.dir.ranks_classic(scope)
+        }
+        Err(_) => false,
+    }
 }
 
 /// The ranking `plan` searches with (and a caller's source-text search beside it).
