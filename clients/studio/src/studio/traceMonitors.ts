@@ -36,6 +36,8 @@ export interface MetricsAnswer {
   series: ({ points: MetricPoint[] } & Partial<Record<MetricsBy, string>>)[];
   /** The window's figures, each trace counted once (by model, a trace is in every model's series it called). */
   total: MetricPoint;
+  /** The names of the ingest keys that sent the window's traces this reader reads, to narrow by (`key`). */
+  keys?: string[];
 }
 
 /** The figures Overview charts, each read from a point: null where the bucket can't say (no trace, no latency). */

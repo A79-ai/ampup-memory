@@ -2,12 +2,13 @@
 // the reader can read over the last 1, 7 or 30 days (`mdays`), from memstore's `/browse {op: "otel_metrics"}`.
 // Tiles from the window's total (each trace counted once), and a bar chart of each figure a bucket at a time (an
 // hour for 1 day, else a day, UTC). Grouped (`mby`: service, kind or model), a table of the groups; one picked
-// (`mgroup`) is charted alone. Every figure is of what this reader can read, never the whole org's.
+// (`mgroup`) is charted alone. One Filter holds the window, the grouping and the ingest key (`mkey`); none is on until
+// picked, and each one on shows as a chip beside it. Every figure is of what this reader can read, never the whole org's.
 import { useMemo } from "react";
 import { useChoice, useOption } from "../memory/hashOptions";
 import { errorText } from "../transport";
 import type { Selection } from "../memory/types";
-import { Seg } from "./listKit";
+import { FilterSection, Pick, Seg, SortFilter } from "./listKit";
 import { DashboardSkeleton } from "./otelKit";
 import { BarChart, figureText, useRead } from "./traceMonitorsUi";
 import { barsOf, groupsOf, METRICS, type MetricsAnswer, type MetricsBy } from "./traceMonitors";
@@ -19,8 +20,17 @@ export function TraceMetrics({ sel }: { sel: Selection }) {
   const [days, setDays] = useChoice("mdays", DAYS, 7);
   const [by, setBy] = useChoice("mby", BYS, "");
   const [group, setGroup] = useOption("mgroup");
-  const whole = useRead<MetricsAnswer>(sel, useMemo(() => ({ op: "otel_metrics", days }), [days]));
-  const grouped = useRead<MetricsAnswer>(sel, useMemo(() => (by ? { op: "otel_metrics", days, by } : null), [days, by]));
+  const [key, setKey] = useOption("mkey");
+  const whole = useRead<MetricsAnswer>(sel, useMemo(() => ({ op: "otel_metrics", days, ...(key ? { key } : {}) }), [days, key]));
+  const grouped = useRead<MetricsAnswer>(sel, useMemo(() => (by ? { op: "otel_metrics", days, by, ...(key ? { key } : {}) } : null), [days, by, key]));
+  // The keys to pick from: those the window's traces came with (kept while one is picked, so it can be changed).
+  const keys = useMemo(() => {
+    const k = new Set(whole.a?.keys ?? []);
+    if (key) k.add(key);
+    return [...k].sort();
+  }, [whole.a, key]);
+  const windowText = days === 1 ? "Last 24 hours" : `Last ${days} days`;
+  const BY_TEXT: Record<string, string> = { service: "Service", kind: "Kind", model: "Model" };
   const a = whole.a;
   const groups = useMemo(() => (grouped.a ? groupsOf(grouped.a) : []), [grouped.a]);
   const picked = by && groups.some((g) => g.name === group) ? group : "";
@@ -47,23 +57,59 @@ export function TraceMetrics({ sel }: { sel: Selection }) {
     : [];
   return (
     <section className="tm-metrics tv" aria-label="Trace metrics" data-days={days} data-by={by || undefined}>
-      <div className="tm-bar-top">
+      <div className="tm-bar-top tm-filterbar">
         <h2 className="tl-title">OpenTelemetry traces over time</h2>
-        <Seg label="Window" items={DAYS.map((d): [string, string] => [String(d), d === 1 ? "24h" : `${d}d`])} on={String(days)} set={(v) => setDays(Number(v) as (typeof DAYS)[number])} />
-        <Seg
-          label="Group by"
-          items={[
-            ["", "No grouping"],
-            ["service", "Service"],
-            ["kind", "Kind"],
-            ["model", "Model"],
-          ]}
-          on={by}
-          set={(v) => {
-            setBy(v as (typeof BYS)[number]);
+        <SortFilter
+          narrowed={!!key || !!by || days !== 7}
+          onClear={() => {
+            setDays(7);
+            setBy("");
             setGroup(null);
+            setKey(null);
           }}
-        />
+        >
+          <FilterSection title="Time window">
+            <Seg label="Window" items={DAYS.map((d): [string, string] => [String(d), d === 1 ? "24h" : `${d}d`])} on={String(days)} set={(v) => setDays(Number(v) as (typeof DAYS)[number])} />
+          </FilterSection>
+          <FilterSection title="Ingest key">
+            <Pick label="Ingest key" items={[["", "Any key"], ...keys.map((k): [string, string] => [k, k])]} on={key ?? ""} set={(v) => setKey(v || null)} />
+          </FilterSection>
+          <FilterSection title="Group by">
+            <Seg
+              label="Group by"
+              items={[
+                ["", "None"],
+                ["service", "Service"],
+                ["kind", "Kind"],
+                ["model", "Model"],
+              ]}
+              on={by}
+              set={(v) => {
+                setBy(v as (typeof BYS)[number]);
+                setGroup(null);
+              }}
+            />
+          </FilterSection>
+        </SortFilter>
+        <span className="tm-chip tm-chip-window">{windowText}</span>
+        {key && (
+          <button type="button" className="tm-chip" onClick={() => setKey(null)} aria-label={`Remove the ingest key filter ${key}`}>
+            Key: <strong>{key}</strong> <span aria-hidden="true">×</span>
+          </button>
+        )}
+        {by && (
+          <button
+            type="button"
+            className="tm-chip"
+            onClick={() => {
+              setBy("");
+              setGroup(null);
+            }}
+            aria-label="Stop grouping"
+          >
+            By {BY_TEXT[by]?.toLowerCase()} <span aria-hidden="true">×</span>
+          </button>
+        )}
       </div>
       <p className="ap-muted ap-small tm-lede">
         Of the traces you can read, by when each started (UTC

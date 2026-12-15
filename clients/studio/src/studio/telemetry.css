@@ -466,3 +466,47 @@
 .otel .otel-main td:first-child > .tv-lk:hover {
   text-decoration: underline;
 }
+
+/* The Dashboard's one Filter, then a chip for the window and one for each filter on (× removes it). */
+.otel .tm-filterbar {
+  gap: 8px;
+}
+.tm-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 28px;
+  padding: 0 12px;
+  font: inherit;
+  font-size: 12px;
+  color: var(--ink-2);
+  background: color-mix(in srgb, var(--ink) 6%, transparent);
+  border: 1px solid transparent;
+  border-radius: 999px;
+}
+button.tm-chip {
+  cursor: pointer;
+  color: var(--ink);
+}
+button.tm-chip:hover {
+  border-color: var(--rule);
+}
+.tm-chip strong {
+  font-weight: 600;
+}
+.tm-chip-window {
+  background: none;
+  border-color: var(--rule-soft, var(--rule));
+}
+/* The Filter opens under itself to the right, over the part, never over the rail. */
+.otel .tm-filterbar .lv-sf-pop {
+  left: 0;
+  right: auto;
+}
+/* "New set": its name and its button on one line beside the toggle. */
+.otel .otel-main .tl-page > .tf-choices form.tf-choices {
+  flex-wrap: nowrap;
+}
+.otel .otel-main .tl-page > .tf-choices form .tf-input {
+  width: 240px;
+}

@@ -112,6 +112,7 @@ impl Rule {
             ("service", &self.ask.service),
             ("kind", &self.ask.kind),
             ("model", &self.ask.model),
+            ("key", &self.ask.key),
             ("prompt", &self.prompt),
         ] {
             if let Some(x) = x {
@@ -233,6 +234,7 @@ pub async fn evaluate(
             ("service", &rule.ask.service),
             ("kind", &rule.ask.kind),
             ("model", &rule.ask.model),
+            ("key", &rule.ask.key),
         ] {
             if let Some(x) = x {
                 query[k] = json!(x);
