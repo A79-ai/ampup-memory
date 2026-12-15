@@ -108,9 +108,9 @@ pub(super) async fn search(
 /// The order a search's pool is shown in, at most `plan.depth` hits: the graph ranking's merge in each scope
 /// ([`search::graph::merge_by_rank`]: its lists merged by rank, the center's facts first, then those one link from
 /// it), then the scopes merged as every fact search merges them (`Reads::combine`). `judged_since`, where the scope
-/// asks the decisions model to order it (since when the search ran): the graph ranking's best `plan.jev.pool`, every
-/// scope's merged and deduplicated, ordered by the model (`crate::jev_rank::order`), then cut; the
-/// graph ranking's order where the model can't answer in time.
+/// asks the decisions model to order it (since when the search ran): the first `jev_rank::per_list` facts of each
+/// list, every scope's, each once, ordered by the model (`crate::jev_rank::order`), the rest after them in the graph
+/// ranking's order, then cut; the graph ranking's order where the model can't answer in time.
 async fn order(
     reads: &Reads,
     store: &Store,
@@ -119,17 +119,24 @@ async fn order(
     judged_since: Option<Instant>,
 ) -> Result<Found> {
     let reads::Pool { scopes, sources } = pool;
-    // Judged, the model orders more than a page, so it can bring up what the graph ranking put below it.
-    let take = match judged_since {
-        Some(_) => plan.depth.max(plan.jev.pool),
-        None => plan.depth,
-    };
+    // Judged, the model is asked about the first `jev_rank::per_list` facts of each list (keyword, meaning, the walk
+    // and the named entity's), whatever the merge would have made of them: each scope's lists are merged whole, so
+    // every one of them is there to be asked about, and the merge's order is only what's kept where the model can't
+    // answer, and the order of the rest.
+    let judged = judged_since.is_some();
+    let per = crate::jev_rank::per_list();
+    let mut asked: HashSet<FactId> = HashSet::new();
+    let mut take = plan.depth;
     let mut lists = Vec::with_capacity(scopes.len());
     let mut missed = vec![];
     for (i, found) in scopes.into_iter().enumerate() {
         let (hits, m) = found
             .map(|mut c| {
-                c.k = c.k.max(take);
+                if judged {
+                    asked.extend(c.firsts(per));
+                    c.k = c.k.max(c.listed());
+                    take += c.listed();
+                }
                 search::graph::merge_by_rank(c)
             })
             .unwrap_or_default();
@@ -149,11 +156,15 @@ async fn order(
     let (mut hits, mut missed) = reads
         .combine_unserved(store, lists, missed, Some(&sources), take, plan.explain)
         .await?;
-    let pooled = std::mem::take(&mut hits.items);
+    // The facts the model is asked about, in the merge's order, and the rest after them in it.
+    let (pooled, rest): (Vec<search::Hit>, Vec<search::Hit>) = std::mem::take(&mut hits.items)
+        .into_iter()
+        .partition(|h| asked.contains(&h.fact.fact_id));
     hits.items = match crate::jev_rank::order(plan.query, pooled, plan.jev, since.elapsed()).await {
         Ok(ordered) => ordered,
         Err(as_found) => as_found,
     };
+    hits.items.extend(rest);
     crate::phases::mark("jev ranked");
     // Cut to what the caller reads; with `explain`, what the cut leaves out is a candidate ranked below it.
     let cut = hits.items.split_off(plan.depth.min(hits.items.len()));

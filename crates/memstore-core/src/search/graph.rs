@@ -155,6 +155,38 @@ impl Candidates {
             .filter(move |h| seen.insert(h.fact.fact_id.clone()))
     }
 
+    /// The first `n` facts of each list, each fact once: the keyword list's and the meaning list's (read apart from
+    /// `main`, where they're fused: a fact's part from a side is `1 / (k + its rank there)`, so the larger the part,
+    /// the higher it ranked on that side), the walk's, and the named entity's. Nothing merged or ranked: what a
+    /// model asked to order the search is shown (`jev_rank`). `main` holds the fused lists' best (at least 60), so a
+    /// fact in either side's first 20 is nearly always in it.
+    pub fn firsts(&self, n: usize) -> HashSet<FactId> {
+        let side = |part: fn(&Hit) -> f32| {
+            let mut on: Vec<&Hit> = self.main.iter().filter(|h| part(h) > 0.0).collect();
+            on.sort_by(|a, b| part(b).total_cmp(&part(a)));
+            on.into_iter()
+                .take(n)
+                .map(|h| h.fact.fact_id.clone())
+                .collect::<Vec<_>>()
+        };
+        side(|h| h.parts.keyword)
+            .into_iter()
+            .chain(side(|h| h.parts.meaning))
+            .chain(self.walk.iter().take(n).map(|h| h.fact.fact_id.clone()))
+            .chain(
+                self.center_hits
+                    .iter()
+                    .take(n)
+                    .map(|h| h.fact.fact_id.clone()),
+            )
+            .collect()
+    }
+
+    /// How many hits its lists hold together, a fact in two counted twice.
+    pub fn listed(&self) -> usize {
+        self.main.len() + self.walk.len() + self.center_hits.len()
+    }
+
     /// Without the facts `drop` holds, from every list: another scope's copy is kept instead.
     pub fn without(mut self, drop: &HashSet<FactId>) -> Candidates {
         for l in [&mut self.main, &mut self.walk, &mut self.center_hits] {

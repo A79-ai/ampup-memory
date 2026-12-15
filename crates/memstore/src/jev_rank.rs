@@ -38,6 +38,13 @@ const RELEVANT: &str = "The user is searching their team's work memory: code, pu
     architecture, decisions and customers. Does this fact give direct context, a decision or an answer for the \
     user's query, rather than only sharing words with it? The fact: ";
 
+/// Facts the model is asked about from each of a search's lists (keyword, meaning, the graph walk and the entity the
+/// query names), each fact once: up to 60 where the query names nothing. Set by `AMPUP_MEMORY_RANK_JUDGED_PER_LIST`
+/// (20 when unset; at least 1).
+pub fn per_list() -> usize {
+    search::knob("JUDGED_PER_LIST", 20.0).max(1.0) as usize
+}
+
 /// Facts per request, at most: a search's requests are all sent at once, so smaller ones answer sooner. Set by
 /// `AMPUP_MEMORY_RANK_JUDGED_PER_REQUEST` (5 when unset; at least 1).
 fn per_request() -> usize {
@@ -51,12 +58,9 @@ const KEPT_FOR: Duration = Duration::from_secs(10 * 60);
 /// Most scores kept in process: the oldest are dropped past it.
 const KEPT_MAX: usize = 50_000;
 
-/// How much of a search's candidate pool is judged, and how long the model is waited for.
+/// How long the model is waited for.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Budget {
-    /// Candidates judged at most, the graph ranking's best: more than a page, so the model can bring up what ranked
-    /// below it.
-    pub pool: usize,
     /// The longest the model is waited for, its requests all sent at once.
     pub wait: Duration,
     /// A search that took longer than this isn't judged, its caller having no time left for the model.
@@ -64,9 +68,8 @@ pub struct Budget {
 }
 
 impl Budget {
-    /// An agent's search mid-task, and Studio's: 60 to 100 candidates, a model that takes up to 2 s.
+    /// An agent's search mid-task, and Studio's: a model that takes up to 2 s.
     pub const AGENT: Budget = Budget {
-        pool: 80,
         wait: Duration::from_secs(2),
         searched_by: None,
     };
@@ -74,7 +77,6 @@ impl Budget {
     /// The prompt hook's recall (`judge`), which waits 1.5 s for all of it: the recall judge's own budget
     /// (`crate::recall_judge`).
     pub const HOOK: Budget = Budget {
-        pool: 60,
         wait: Duration::from_millis(450),
         searched_by: Some(Duration::from_millis(600)),
     };
@@ -396,11 +398,14 @@ pub async fn order(
         .map(|(p, h)| p || is_named(&h.fact, &named))
         .collect();
     let mut order: Vec<usize> = (0..hits.len()).collect();
+    // Then, where the query names an entity, its facts, then those of what is one link from it, then the rest
+    // (`Parts::graph_distance`), the model's score ordering each group.
+    let group = |i: usize| hits[i].parts.graph_distance.unwrap_or(2);
     order.sort_by(|&a, &b| match (pin[a], pin[b]) {
         (true, true) => std::cmp::Ordering::Equal,
         (true, false) => std::cmp::Ordering::Less,
         (false, true) => std::cmp::Ordering::Greater,
-        (false, false) => score[b].total_cmp(&score[a]),
+        (false, false) => group(a).cmp(&group(b)).then(score[b].total_cmp(&score[a])),
     });
     eprintln!(
         "jev rank ({variant:?}, {} pinned): {} facts ordered ({} scores kept from before) in {} ms",
