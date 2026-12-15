@@ -36,6 +36,12 @@ default_server=https://memory-api.ampup.ai
 if [ -n "$default_server" ] && [ -z "${AMPUP_MEMORY_DEFAULT_SERVER:-}" ]; then
   export AMPUP_MEMORY_DEFAULT_SERVER=$default_server
 fi
+# Copilot (VS Code's agent) starts the plugin's MCP server with COPILOT_PLUGIN_ROOT set, and runs the plugin's hooks,
+# which open and close each session: its agent isn't told to do it as well. Codex, which starts the same server from
+# mcp.json but runs no hooks of the plugin's, is.
+if [ "${1:-}" = mcp ] && [ -n "${COPILOT_PLUGIN_ROOT:-}" ] && [ -z "${AMPUP_MEMORY_HOOKS:-}" ]; then
+  export AMPUP_MEMORY_HOOKS=sessions
+fi
 # Every hook runs this, on every tool call: the common path forks nothing (no $(...), no uname), as each fork costs
 # tens of milliseconds in Git Bash on Windows.
 case $0 in
