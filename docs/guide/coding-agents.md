@@ -171,7 +171,7 @@ config.
 | codex | `~/.codex/hooks.json`, `[mcp_servers.ampup-memory]` in `~/.codex/config.toml` | session start; advice and facts at the first prompt |
 | gemini | `hooks` and `mcpServers` in `~/.gemini/settings.json` | session start; advice and facts at the first prompt |
 | cursor | `~/.cursor/hooks.json`, `~/.cursor/mcp.json` | session start (its prompt hook can't add context, so no advice) |
-| copilot | `~/.copilot/hooks/ampup-memory.json`, `~/.copilot/mcp-config.json` | session start (the same) |
+| copilot (the Copilot CLI, and Copilot's agent in VS Code) | `~/.copilot/hooks/ampup-memory.json`, `~/.copilot/mcp-config.json` | session start; advice and facts at the first prompt |
 | droid (Factory) | `~/.factory/hooks.json`, `~/.factory/mcp.json` | session start; advice and facts at the first prompt |
 | qwen (Qwen Code) | `hooks` and `mcpServers` in `~/.qwen/settings.json` | session start; advice and facts at the first prompt |
 | hermes | `hooks` and `mcp_servers` in `~/.hermes/config.yaml`, its commands approved in `~/.hermes/shell-hooks-allowlist.json` (`HERMES_HOME` moves both) | advice and facts at the first prompt (only `pre_llm_call` can add context) |
@@ -242,8 +242,9 @@ A link gives the editor the tools, not the hooks. In Cursor, the plugin (**Custo
 **From GitHub Repository**, `https://github.com/A79-ai/ampup-memory`; the steps are in
 [In Cursor](../../clients/plugins/ampup-memory/README.md#in-cursor)) or `ampup-memory-client hooks install --harness
 cursor` adds them: the session's start then recalls what the memory knows, and its end is recorded to learn from.
-Both bring the MCP server too, so with either the link isn't needed. VS Code's agent has no hooks here yet: it runs
-the loop as a host without hooks (below).
+Both bring the MCP server too, so with either the link isn't needed. In VS Code, Copilot's agent runs the Copilot
+CLI's engine and reads its `~/.copilot`, so `ampup-memory-client hooks install --harness copilot` gives it the hooks
+and the MCP server (reload the window after).
 
 ## Hosts without hooks
 
