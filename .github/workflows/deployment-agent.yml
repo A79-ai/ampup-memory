@@ -4,12 +4,9 @@ name: Deployment agent
 # windows, image rollout and rollback, cosign signatures, and actions, against a stand-in Kubernetes API, registry
 # and control plane. It is left out of CI's default run (.config/nextest.toml) and runs here instead: by hand, and
 # from the control plane's production promotion, which runs it on the engine build it is about to ship.
+# Run it on a branch with "Use workflow from": no free-form ref, so only main's own code ever saves its cache.
 on:
   workflow_dispatch:
-    inputs:
-      ref:
-        description: "Branch, tag or commit to test"
-        default: main
 
 permissions:
   contents: read
@@ -25,11 +22,10 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-        with:
-          ref: ${{ inputs.ref }}
+      # Its own cache, saved only from main (the action's rule), so it never evicts CI's.
       - uses: ./.github/actions/rust
         with:
-          target: test
+          target: deployment-agent
       - uses: taiki-e/install-action@5488ac5a951645ce95062214902ac4b6bc1a1037 # v2.87.32
         with:
           tool: nextest
