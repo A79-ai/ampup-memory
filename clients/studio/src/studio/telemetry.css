@@ -73,6 +73,230 @@
   outline: 2px solid var(--accent);
   outline-offset: 2px;
 }
+/* The page's header, then each part's own title and what it is for. */
+.otel-top p {
+  max-width: 720px;
+}
+.otel-head {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 2px 0 16px;
+  margin-bottom: 4px;
+  border-bottom: 1px solid var(--rule-soft, var(--rule));
+}
+.otel-head h2 {
+  margin: 0;
+  font-size: 17px;
+  font-weight: 600;
+  color: var(--ink);
+}
+.otel-head p {
+  margin: 0;
+  max-width: 760px;
+  font-size: 13px;
+  line-height: 1.55;
+}
+/* The Dashboard names itself above: its own title would say it twice. */
+.otel .tm-metrics .tm-bar-top > .tl-title {
+  display: none;
+}
+.otel .tl-pad:first-child,
+.otel .tm-bar-top {
+  padding-left: 0;
+  padding-right: 0;
+}
+.otel-none {
+  padding: 24px;
+}
+
+/* Read, not yet answered: the shape of what comes, shimmering. */
+.otel-sk {
+  display: block;
+  border-radius: 6px;
+  background: linear-gradient(
+    90deg,
+    color-mix(in srgb, var(--ink) 6%, transparent) 0%,
+    color-mix(in srgb, var(--ink) 11%, transparent) 50%,
+    color-mix(in srgb, var(--ink) 6%, transparent) 100%
+  );
+  background-size: 200% 100%;
+  animation: tr-sk-shine 1.4s ease-in-out infinite;
+}
+.otel-rl-sk {
+  cursor: default;
+  padding: 11px 10px;
+}
+.otel-rl-sk:hover {
+  background: none;
+}
+.otel-sk-dash {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding-top: 14px;
+}
+.otel-sk-tiles {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(128px, 1fr));
+  gap: 8px;
+}
+.otel-sk-tile,
+.otel-sk-chart {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  padding: 12px;
+  border: 1px solid var(--rule-soft, var(--rule));
+  border-radius: 10px;
+}
+.otel-sk-charts {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(170px, 1fr));
+  gap: 8px;
+}
+.otel-sk-bars {
+  display: grid;
+  grid-template-columns: repeat(7, 1fr);
+  align-items: end;
+  gap: 4px;
+  height: 80px;
+}
+.otel-sk-rows {
+  display: flex;
+  flex-direction: column;
+  padding-top: 8px;
+}
+.otel-sk-row {
+  display: flex;
+  justify-content: space-between;
+  padding: 14px 2px;
+  border-bottom: 1px solid var(--rule-soft, var(--rule));
+}
+@media (prefers-reduced-motion: reduce) {
+  .otel-sk {
+    animation: none;
+  }
+}
+
+/* A part with nothing in it yet: what it is for, how something lands in it. */
+.otel-empty {
+  display: flex;
+  gap: 16px;
+  margin-top: 18px;
+  padding: 22px 24px;
+  border: 1px dashed color-mix(in srgb, var(--ink) 18%, transparent);
+  border-radius: 14px;
+  background: color-mix(in srgb, var(--ink) 2.5%, transparent);
+  max-width: 760px;
+}
+.otel-empty.compact {
+  margin: 8px 0 10px;
+  padding: 14px 16px;
+  gap: 12px;
+}
+.otel-empty-ic {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 38px;
+  height: 38px;
+  border-radius: 10px;
+  border: 1px solid var(--rule);
+  color: var(--ink-2);
+  background: var(--sheet, transparent);
+}
+.otel-empty.compact .otel-empty-ic {
+  width: 30px;
+  height: 30px;
+  border-radius: 8px;
+}
+.otel-empty-body {
+  min-width: 0;
+}
+.otel-empty h3 {
+  margin: 2px 0 4px;
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--ink);
+}
+.otel-empty p {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.55;
+  color: var(--ink-2);
+}
+.otel-empty-steps {
+  margin: 14px 0 0;
+  padding: 0;
+  list-style: none;
+  counter-reset: otel-step;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.otel-empty-steps li {
+  counter-increment: otel-step;
+  display: flex;
+  gap: 10px;
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--ink-2);
+}
+.otel-empty-steps li::before {
+  content: counter(otel-step);
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 20px;
+  height: 20px;
+  margin-top: 0;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--ink);
+  background: color-mix(in srgb, var(--ink) 9%, transparent);
+}
+.otel-empty-act {
+  margin-top: 16px;
+}
+
+/* A part's primary action: "New queue", "New set", "New alert rule". */
+.otel-new {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 30px;
+  padding: 0 14px 0 12px;
+  font: inherit;
+  font-size: 13px;
+  font-weight: 500;
+  border: 1px solid transparent;
+  border-radius: 999px;
+  background: var(--ink);
+  color: var(--sheet, #fff);
+  cursor: pointer;
+}
+.otel-new:hover {
+  background: color-mix(in srgb, var(--ink) 86%, transparent);
+}
+.otel-new.on {
+  background: none;
+  color: var(--ink);
+  border-color: var(--rule);
+}
+.otel-new:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+.otel-new:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+.otel .tm-new {
+  margin-top: 4px;
+}
+
 @media (max-width: 860px) {
   .otel-body {
     flex-direction: column;
@@ -88,4 +312,201 @@
   .otel-rsec {
     display: none;
   }
+}
+
+/* The Dashboard inside the page: flush with the part's title, its eight tiles on one row where they fit. */
+.otel .tm-metrics {
+  border-bottom: 0;
+  padding-top: 14px;
+}
+.otel .tm-metrics p.tm-lede {
+  margin: 8px 0 0;
+}
+.otel .tm-metrics .trs-tiles {
+  grid-template-columns: repeat(auto-fit, minmax(118px, 1fr));
+  gap: 8px;
+  padding: 14px 0 16px;
+}
+.otel .tm-metrics .tm-charts {
+  grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+  gap: 8px;
+  padding: 0;
+}
+
+/* Each part's own bars and sections, flush with its title rather than padded for a full-width tab. */
+.otel .otel-main .tl-tools,
+.otel .otel-main .lv-bar {
+  background: none;
+  border: 0;
+  padding: 14px 0 6px;
+}
+.otel .otel-main .tl-pad {
+  padding-left: 0;
+  padding-right: 0;
+}
+.otel .otel-main .tm-section {
+  padding: 18px 0;
+}
+.otel .otel-main .tm-alerts p.tm-lede {
+  padding: 14px 0 4px;
+}
+.otel .otel-main .lv-list {
+  border: 0;
+  background: none;
+}
+.otel .otel-main .tl-page {
+  padding: 4px 0 32px;
+}
+.otel-empty code {
+  white-space: nowrap;
+}
+
+/* One button language across every part: a secondary is an outlined pill, a primary (a form's submit, a part's
+   "New …") is the solid one; both 30px, the same type. Inputs and selects match their height. */
+.otel .otel-main .tv-f {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 30px;
+  min-height: 30px;
+  padding: 0 14px;
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--ink);
+  background: none;
+  border: 1px solid var(--rule);
+  border-radius: 999px;
+}
+.otel .otel-main .tv-f:hover:not(:disabled) {
+  border-color: var(--ink-2);
+  background: none;
+}
+.otel .otel-main .tv-f.on,
+.otel .otel-main button[type="submit"].tv-f {
+  background: var(--ink);
+  border-color: var(--ink);
+  color: var(--sheet);
+}
+.otel .otel-main .tv-f.on:hover:not(:disabled),
+.otel .otel-main button[type="submit"].tv-f:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--ink) 86%, transparent);
+}
+.otel .otel-main .tv-f:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+.otel .otel-main .tv-f:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+.otel .otel-main .tf-input {
+  height: 30px;
+  padding: 0 10px;
+  border-radius: 8px;
+  font-size: 13px;
+}
+.otel .otel-main textarea.tf-input {
+  height: auto;
+  padding: 8px 10px;
+}
+/* A form opened under its button: framed as one card, its actions at the end. */
+.otel .otel-main .tl-form,
+.otel .otel-main .tm-form {
+  margin-top: 10px;
+  padding: 16px;
+  border: 1px solid var(--rule);
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--ink) 2.5%, transparent);
+  max-width: 760px;
+}
+.otel .otel-main .tl-new {
+  margin: 12px 0;
+}
+.otel .otel-main .tm-form label {
+  white-space: nowrap;
+}
+/* A row's own actions (Edit, Delete, Export): the same outlined pill, a size down to sit in a table row. */
+.otel .otel-main .tv-lk {
+  display: inline-flex;
+  align-items: center;
+  height: 26px;
+  padding: 0 11px;
+  font: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--ink);
+  text-decoration: none;
+  background: none;
+  border: 1px solid var(--rule);
+  border-radius: 999px;
+  cursor: pointer;
+}
+.otel .otel-main .tv-lk:hover:not(:disabled) {
+  border-color: var(--ink-2);
+}
+.otel .otel-main .tm-acts,
+.otel .otel-main .tl-acts {
+  display: flex;
+  gap: 6px;
+  justify-content: flex-end;
+}
+.otel .otel-main .tl-table,
+.otel .otel-main .tv-table {
+  max-width: 760px;
+}
+/* A set's name in its table stays a link: it names the row, it isn't an action. */
+.otel .otel-main td:first-child > .tv-lk {
+  height: auto;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  font-size: 13px;
+}
+.otel .otel-main td:first-child > .tv-lk:hover {
+  text-decoration: underline;
+}
+
+/* The Dashboard's one Filter, then a chip for the window and one for each filter on (× removes it). */
+.otel .tm-filterbar {
+  gap: 8px;
+}
+.tm-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 28px;
+  padding: 0 12px;
+  font: inherit;
+  font-size: 12px;
+  color: var(--ink-2);
+  background: color-mix(in srgb, var(--ink) 6%, transparent);
+  border: 1px solid transparent;
+  border-radius: 999px;
+}
+button.tm-chip {
+  cursor: pointer;
+  color: var(--ink);
+}
+button.tm-chip:hover {
+  border-color: var(--rule);
+}
+.tm-chip strong {
+  font-weight: 600;
+}
+.tm-chip-window {
+  background: none;
+  border-color: var(--rule-soft, var(--rule));
+}
+/* The Filter opens under itself to the right, over the part, never over the rail. */
+.otel .tm-filterbar .lv-sf-pop {
+  left: 0;
+  right: auto;
+}
+/* "New set": its name and its button on one line beside the toggle. */
+.otel .otel-main .tl-page > .tf-choices form.tf-choices {
+  flex-wrap: nowrap;
+}
+.otel .otel-main .tl-page > .tf-choices form .tf-input {
+  width: 240px;
 }

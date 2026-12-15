@@ -16,6 +16,7 @@ import { TraceMetrics } from "./TraceMetrics";
 import { TracePrompts } from "./TracePrompts";
 import { TraceAlerts } from "./TraceAlerts";
 import { useMetricsOffered, useMonitorsOffered, usePromptsOffered } from "./traceMonitorsUi";
+import { DashboardSkeleton, Sk } from "./otelKit";
 
 /** Which part is open: the Dashboard (`""`; `overview` was its name on Traces), Prompts, Review queues, Test sets,
  * Alerts, or the host's Connection. */
@@ -23,25 +24,50 @@ type Part = "" | "prompts" | "review" | "sets" | "alerts" | "connection";
 const PARTS = ["", "overview", "prompts", "review", "sets", "alerts", "connection"] as const;
 
 /** The parts of OpenTelemetry the server (and host) offer this reader: each hidden where its read isn't answered. */
-export type TelemetryOffered = { metrics: boolean; prompts: boolean; lists: boolean; alerts: boolean };
+export type TelemetryOffered = { metrics: boolean; prompts: boolean; lists: boolean; alerts: boolean; ready: boolean };
 
-/** What the server answers of OpenTelemetry for this reader (`null` while asked). */
+/** What the server answers of OpenTelemetry for this reader; `ready` once every read has answered, so the rail is
+ * drawn whole rather than an item at a time. */
 export function useTelemetryOffered(sel: Selection): TelemetryOffered {
+  const m = useMetricsOffered(sel);
+  const p = usePromptsOffered(sel);
+  const l = useListsOffered(sel);
+  const a = useMonitorsOffered(sel);
   return {
-    metrics: useMetricsOffered(sel) === true,
-    prompts: usePromptsOffered(sel) === true,
-    lists: useListsOffered(sel) === true,
-    alerts: useMonitorsOffered(sel) === true,
+    metrics: m === true,
+    prompts: p === true,
+    lists: l === true,
+    alerts: a === true,
+    ready: m !== undefined && p !== undefined && l !== undefined && a !== undefined,
   };
 }
 
-const LEDES: Record<Part, string> = {
-  "": "Your OpenTelemetry traces over time: how many, how they failed, how long they took, what they cost, and what was scored or said of them.",
-  prompts: "Each prompt your model calls named, its versions side by side: how each did, and what changed from one to the next.",
-  review: "Review queues: the spans and traces waiting for a person's feedback, by a rule or added by hand.",
-  sets: "Test sets made from traces: each item's input and output, with the reply it should have given.",
-  alerts: "Scoring rules, alert rules and your webhook: what marks a trace as it is stored, and what tells you when a figure goes wrong.",
-  connection: "Where your agents, SDKs and AI gateways send their traces, and the keys that decide who reads them.",
+/** Each part's title and what it is for, drawn above it. */
+const PART: Record<Part, { title: string; about: string }> = {
+  "": {
+    title: "Dashboard",
+    about: "How many traces arrived, how many failed, how long they took, what they cost, and what was scored or said of them, day by day.",
+  },
+  prompts: {
+    title: "Prompts",
+    about: "Every prompt your model calls name, with its versions side by side: how each version did, and what changed between them.",
+  },
+  review: {
+    title: "Review queues",
+    about: "Spans and traces waiting for a person to judge them. A rule fills a queue (failures, a service, a low judge score), or anyone adds a trace by hand; a reviewer works through it and their feedback is kept on the trace.",
+  },
+  sets: {
+    title: "Test sets",
+    about: "Real inputs taken from your traces, each with the reply it should have given, to check a new prompt or model against before it ships.",
+  },
+  alerts: {
+    title: "Alerts",
+    about: "Scoring rules mark traces as they arrive (a failed tool, a slow call, a costly one). Alert rules watch a figure and post to your webhook when it goes wrong.",
+  },
+  connection: {
+    title: "Ingest keys and endpoint",
+    about: "Where your agents, SDKs and AI gateways send their traces, and the keys that decide who reads them.",
+  },
 };
 
 export function Telemetry({
@@ -78,35 +104,63 @@ export function Telemetry({
         {label}
       </button>
     );
+  const rail = (
+    <nav className="otel-rail" aria-label="OpenTelemetry">
+      {item("", "Dashboard")}
+      {item("prompts", "Prompts")}
+      {item("review", "Review queues")}
+      {item("sets", "Test sets")}
+      {item("alerts", "Alerts")}
+      {connection && (
+        <>
+          <span className="otel-rsec">Connection</span>
+          {item("connection", "Ingest keys and endpoint")}
+        </>
+      )}
+    </nav>
+  );
   return (
-    <div className="studio ap lr ad trc otel" data-telemetry-part={part ?? "none"}>
-      <header className="lv-top">
+    <div className="studio ap lr ad trc otel" data-telemetry-part={!offered.ready ? "reading" : (part ?? "none")}>
+      <header className="lv-top otel-top">
         <div>
           <h1>OpenTelemetry</h1>
-          <p className="ap-muted">{part !== undefined ? LEDES[part] : LEDES[""]}</p>
+          <p className="ap-muted">
+            What your agents&rsquo; model calls add up to, from the traces they send: the figures over time, the prompts
+            behind them, and the queues, test sets and alerts your team keeps on them.
+          </p>
         </div>
         <button type="button" className="otel-pill" onClick={onTraces}>
           Open traces
         </button>
       </header>
-      {part === undefined ? (
-        <p className="ap-muted">This server keeps no OpenTelemetry figures, prompts, queues or alerts for you yet.</p>
+      {!offered.ready ? (
+        // Asked of the server at once: drawn whole when every part has answered, its shape until then.
+        <div className="otel-body">
+          <nav className="otel-rail" aria-hidden="true">
+            {[62, 48, 74, 54, 40].map((w, i) => (
+              <span key={i} className="otel-rl otel-rl-sk">
+                <Sk w={`${w}%`} h={10} />
+              </span>
+            ))}
+          </nav>
+          <div className="otel-main">
+            <div className="otel-head">
+              <Sk w={120} h={16} />
+              <Sk w="60%" h={10} />
+            </div>
+            <DashboardSkeleton />
+          </div>
+        </div>
+      ) : part === undefined ? (
+        <p className="ap-muted otel-none">This server keeps no OpenTelemetry figures, prompts, queues or alerts for you yet.</p>
       ) : (
         <div className="otel-body">
-          <nav className="otel-rail" aria-label="OpenTelemetry">
-            {item("", "Dashboard")}
-            {item("prompts", "Prompts")}
-            {item("review", "Review queues")}
-            {item("sets", "Test sets")}
-            {item("alerts", "Alerts")}
-            {connection && (
-              <>
-                <span className="otel-rsec">Connection</span>
-                {item("connection", "Ingest keys and endpoint")}
-              </>
-            )}
-          </nav>
+          {rail}
           <div className="otel-main tv tl-tab">
+            <div className="otel-head">
+              <h2>{PART[part].title}</h2>
+              <p className="ap-muted">{PART[part].about}</p>
+            </div>
             {part === "" ? (
               <TraceMetrics sel={sel} />
             ) : part === "prompts" ? (

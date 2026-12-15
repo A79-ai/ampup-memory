@@ -10,6 +10,7 @@ import type { Selection } from "../memory/types";
 import type { OtelTracesAnswer } from "./otelSteps";
 import { agoOf } from "./traceFeedbackUi";
 import { Seg } from "./listKit";
+import { OtelEmpty, RowsSkeleton } from "./otelKit";
 import { figureText, useRead } from "./traceMonitorsUi";
 import {
   calledVersion,
@@ -66,16 +67,26 @@ export function TracePrompts({ sel, onTrace }: { sel: Selection; onTrace: (id: s
         </span>
       </div>
       {read.a === undefined ? (
-        <p className="ap-pad ap-muted">Reading the prompts…</p>
+        <RowsSkeleton label="Reading the prompts" />
       ) : read.a === null ? (
         <p className="ap-pad ap-error" role="alert">
           {errorText(read.error)}
         </p>
       ) : !groups.length ? (
-        <p className="ap-pad ap-muted">
-          No model call you can read named its prompt in this window. A call that sets <code>gen_ai.prompt.name</code> and{" "}
-          <code>gen_ai.prompt.version</code> on its span (or Langfuse&rsquo;s prompt attributes) is listed here by version.
-        </p>
+        <OtelEmpty
+          icon="prompt"
+          title="No named prompts in this window"
+          steps={[
+            <>
+              Set <code>gen_ai.prompt.name</code> and <code>gen_ai.prompt.version</code> on a model call&rsquo;s span (Langfuse&rsquo;s
+              prompt attributes work too).
+            </>,
+            "Send the trace as usual: each version is listed here with its calls, failures, latency and cost.",
+            "Pick two versions to see what changed and how each did.",
+          ]}
+        >
+          Prompts appear once your model calls say which prompt and version they used.
+        </OtelEmpty>
       ) : (
         <div className="tm-prompt-list" data-prompts={groups.length}>
           {groups.map((g) => (

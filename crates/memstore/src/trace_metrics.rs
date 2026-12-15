@@ -6,7 +6,9 @@
 //! `output_tokens`, `cost` (as the calls reported it), `auto_scores` (scores the scope's rules found,
 //! [`crate::trace_scores`]) and `bad_feedback` (feedback that stands and says `bad`, [`crate::trace_feedback`]).
 //! With `by` (`service`, `kind` or `model`), one series per service, kind of trace or model; by model, a trace is
-//! counted in each model it called, and a call in its own model's. `service`, `kind` and `model` narrow to one.
+//! counted in each model it called, and a call in its own model's. `service`, `kind` and `model` narrow to one, and
+//! `key` to the traces an ingest key sent (by its name, as the key list says it); `keys` lists the names of the keys
+//! that sent the traces of the window the reader reads, to narrow by.
 //!
 //! Every figure is of what the reader may read: a span, a call, a score and feedback each where every episode it is
 //! read through is. A trace counts only the spans of it the reader reads.
@@ -105,6 +107,8 @@ pub struct Ask {
     pub service: Option<String>,
     pub kind: Option<String>,
     pub model: Option<String>,
+    /// The name of the ingest key that sent a trace.
+    pub key: Option<String>,
 }
 
 impl Ask {
@@ -131,8 +135,16 @@ impl Ask {
             service: text("service")?,
             kind: text("kind")?,
             model: text("model")?,
+            key: text("key")?,
         })
     }
+}
+
+/// The ingest key a span was sent with, by its name: its writer is `key:<org>/<name> to <readers>`. None for a span a
+/// caller sent itself.
+fn key_of(writer: &str) -> Option<&str> {
+    let sender = writer.split(" to ").next()?.strip_prefix("key:")?;
+    sender.split_once('/').map(|(_, name)| name)
 }
 
 /// A reader's traces between `since` and `until` (µs), added up into buckets of `step` µs from `since`, by group
@@ -146,6 +158,21 @@ pub(crate) async fn points(
     step: i64,
     ask: &Ask,
 ) -> Result<BTreeMap<String, BTreeMap<i64, Point>>> {
+    Ok(points_keys(store, scope, who, since, until, step, ask)
+        .await?
+        .0)
+}
+
+/// [`points`], and the names of the keys that sent the window's traces the reader reads (whatever `ask` narrows to).
+pub(crate) async fn points_keys(
+    store: &Store,
+    scope: &Scope,
+    who: &Principal,
+    since: i64,
+    until: i64,
+    step: i64,
+    ask: &Ask,
+) -> Result<(BTreeMap<String, BTreeMap<i64, Point>>, BTreeSet<String>)> {
     let vis = store.visibility(scope, MAIN).await?;
     let reads = |e: &str| vis.can_see_episode(e, who);
     let mut by_trace: BTreeMap<String, Vec<SpanRow>> = BTreeMap::new();
@@ -185,8 +212,11 @@ pub(crate) async fn points(
         *bads.entry(f.trace_id.as_str()).or_default() += 1;
     }
     let mut out: BTreeMap<String, BTreeMap<i64, Point>> = BTreeMap::new();
+    let mut keys = BTreeSet::new();
     for (trace, spans) in &by_trace {
         let heads: Vec<&SpanRow> = spans.iter().collect();
+        let sent_by: BTreeSet<&str> = heads.iter().filter_map(|s| key_of(&s.writer)).collect();
+        keys.extend(sent_by.iter().map(|k| k.to_string()));
         let service = {
             let ids: HashSet<&str> = heads.iter().map(|s| s.span_id.as_str()).collect();
             heads
@@ -206,6 +236,10 @@ pub(crate) async fn points(
                 .model
                 .as_ref()
                 .is_some_and(|m| !models.contains(m.as_str()))
+            || ask
+                .key
+                .as_ref()
+                .is_some_and(|k| !sent_by.contains(k.as_str()))
         {
             continue;
         }
@@ -242,7 +276,7 @@ pub(crate) async fn points(
             }
         }
     }
-    Ok(out)
+    Ok((out, keys))
 }
 
 /// The figures of `groups`' points (by group), added up over all their buckets.
@@ -273,7 +307,7 @@ pub async fn read(store: &Store, scope: &Scope, who: &Principal, req: &Value) ->
     let now = crate::now_micros();
     let until = (now / step + 1) * step;
     let since = until - days as i64 * 86_400_000_000;
-    let groups = points(store, scope, who, since, until, step, &ask).await?;
+    let (groups, keys) = points_keys(store, scope, who, since, until, step, &ask).await?;
     // The window's total counts a trace once: by model, one trace may be in several series.
     let whole = match &ask.by {
         None => total(&groups),
@@ -313,6 +347,7 @@ pub async fn read(store: &Store, scope: &Scope, who: &Principal, req: &Value) ->
         "until": fmt(until),
         "by": ask.by,
         "series": series,
+        "keys": keys,
         "total": whole.shown(&fmt(since)),
     }))
 }
