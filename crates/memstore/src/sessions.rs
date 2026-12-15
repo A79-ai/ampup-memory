@@ -321,6 +321,7 @@ pub(crate) fn an_ask(t: &str) -> bool {
         && !t.starts_with("This session is being continued")
         && !t.starts_with("[Request interrupted")
         && !t.starts_with("Tool loaded.")
+        && !harness_own_request(t)
         // The harness's own tags, not a prompt that starts with markup of the user's, and what a helper agent or
         // another session sent in the person's place.
         && ![
@@ -336,6 +337,38 @@ pub(crate) fn an_ask(t: &str) -> bool {
         .iter()
         .any(|p| t.starts_with(p))
 }
+
+/// How the Codex app opens the requests it makes for itself, in threads of its own that run the hooks like the
+/// person's: after each turn it asks for the next message to suggest in its composer, for task suggestions and a
+/// safety check of them, and its memory agents write and consolidate its own notes. A client that doesn't tell those
+/// threads apart (before client v0.1.56) opened a session for each, holding only Codex's request, and the model in
+/// them opened more where its MCP entry names no hooks mode. Nothing the person asked is in them.
+const HARNESS_OWN_REQUESTS: [&str; 6] = [
+    "This is an app-generated request",
+    "You are an expert at upholding safety and compliance standards",
+    "Generate 0 to 3 hyperpersonalized suggestions",
+    "## Memory Writing Agent",
+    "Consolidate the supplied rollout summaries",
+    "Classify Codex ambient suggestion candidates",
+];
+
+/// Whether `t`, a user turn, is a request the harness made for itself ([`HARNESS_OWN_REQUESTS`]), not the person.
+/// The task suggestions' request opens with a `# Overview` heading on a line of its own, which is all a transcript's
+/// `User: ` line or a cut task may hold of it.
+pub(crate) fn harness_own_request(t: &str) -> bool {
+    let t = t.trim();
+    match t.strip_prefix(TASK_SUGGESTIONS_HEADING) {
+        Some(rest) => rest.trim().is_empty() || starts_own(rest.trim_start()),
+        None => starts_own(t),
+    }
+}
+
+fn starts_own(t: &str) -> bool {
+    HARNESS_OWN_REQUESTS.iter().any(|p| t.starts_with(p))
+}
+
+/// The heading the Codex app's task suggestions' request opens with.
+const TASK_SUGGESTIONS_HEADING: &str = "# Overview";
 
 /// Whether a hook's step asks with a message that steers the work under way rather than starting any: one the person
 /// sent mid-turn, or one the harness or a helper agent sent in their place (a task notification, a subagent's
@@ -1268,8 +1301,9 @@ fn opening_transcript(l: &Logged) -> Option<String> {
 }
 
 /// Ends `empty` the sessions in `scope` that ended with nothing asked and nothing kept (before ending them so
-/// was what [`end`] did), as they would end now: out of the activity, the day's count and advice. A session with a
-/// task or a transcript is never touched. With `dry_run`, only counts them. The rows are written as `actor`'s (the
+/// was what [`end`] did), or that the harness opened for a request of its own ([`harness_own_request`]), as they would
+/// end now: out of the activity, the day's count and advice. Any other session with a task or a transcript is never
+/// touched. With `dry_run`, only counts them. The rows are written as `actor`'s (the
 /// admin who asked). Their count per person.
 pub async fn clear_empty(
     store: &Store,
@@ -1277,15 +1311,23 @@ pub async fn clear_empty(
     actor: &str,
     dry_run: bool,
 ) -> Result<BTreeMap<String, usize>> {
+    // Or one the harness opened for a request of its own ([`harness_own_request`]), whatever it kept, was served
+    // or was rated: nothing the person asked is in it.
+    let ended = |l: &Logged| {
+        l.session
+            .as_ref()
+            .is_some_and(|s| s.ended_at.is_some() && s.ended().is_none_or(Ended::counts))
+    };
     let empty = |l: &Logged| {
-        l.session.as_ref().is_some_and(|s| {
-            s.ended_at.is_some() && s.ended().is_none_or(Ended::counts) && s.conversation.is_none()
-        }) && l.question.trim().is_empty()
-            && l.episodes.is_empty()
-            && l.answer.is_none()
-            && l.reward.is_none()
-            && l.rating.is_none()
-            && l.cited.is_empty()
+        ended(l)
+            && (harness_own_request(&l.question)
+                || l.session.as_ref().is_some_and(|s| s.conversation.is_none())
+                    && l.question.trim().is_empty()
+                    && l.episodes.is_empty()
+                    && l.answer.is_none()
+                    && l.reward.is_none()
+                    && l.rating.is_none()
+                    && l.cited.is_empty())
     };
     // As [`list`] reads: the log and the held rows under one settling read, so no row leaves the buffer for the
     // log unseen in between. A session's held row is its newest (reopened, ended, its task named since the log's):
@@ -5197,13 +5239,31 @@ pub async fn end(
         None if !discard => opening_transcript(&l),
         t => t,
     };
+    // A conversation the harness held with itself (the Codex app's suggestion and memory threads): its first
+    // request is the harness's own, so nothing the person said or did is in it, and it is kept as nothing. Its
+    // first request names it whoever opened it: the hooks, or the model in that thread.
+    let named_own = harness_own_request(&l.question);
+    let sent = transcript.is_some();
+    let transcript = transcript.filter(|t| {
+        !named_own
+            && (an_ask(&l.question)
+                || !t
+                    .lines()
+                    .filter_map(|l| l.strip_prefix("User: "))
+                    .any(harness_own_request)
+                || first_said(t).is_some())
+    });
+    // Its first request the harness's own, or (opened before anything was asked, its request never named) a
+    // transcript dropped above for holding only the harness's requests.
+    let own = named_own || sent && transcript.is_none() && !an_ask(&l.question);
     // Nothing asked and nothing kept (a session opened and closed, or left, before its first prompt): nothing to
     // show or learn from: it ends `empty`, out of the day's count, the activity and the judge's work.
-    let empty = !discard
-        && transcript.is_none()
-        && outcome.is_none()
-        && reward.is_none()
-        && l.question.trim().is_empty();
+    let empty = !discard && own
+        || !discard
+            && transcript.is_none()
+            && outcome.is_none()
+            && reward.is_none()
+            && l.question.trim().is_empty();
     let s = l.session.as_mut().expect("a session");
     // The sweep ends a session with no arguments; an agent (or its hook) with its own.
     // Cut by its hook where the next message started another task ([`crate::task_turns`]): where its stretch of the

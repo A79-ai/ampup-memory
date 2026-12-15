@@ -18602,8 +18602,10 @@ async fn mcp(
                     let started = started
                         .map(|((l, served), (remembered, later))| {
                             // What the person opened with, in their words: the preferences in it are kept.
-                            if args["keep"].as_bool() != Some(false) {
-                                let said = args["context"].as_str().unwrap_or_default();
+                            let said = args["context"].as_str().unwrap_or_default();
+                            if args["keep"].as_bool() != Some(false)
+                                && !crate::sessions::harness_own_request(said)
+                            {
                                 crate::sessions::keep_later(
                                     &store,
                                     scope,
@@ -20126,6 +20128,11 @@ async fn open_session(
         crate::sessions::start(store, session.scope(), who, &acl, args, None, false, today).await?;
     crate::phases::mark("session opened");
     let context = args["context"].as_str().unwrap_or_default().trim();
+    // Nothing for a request the harness made for itself ([`crate::sessions::harness_own_request`]).
+    let context = match crate::sessions::harness_own_request(context) {
+        true => "",
+        false => context,
+    };
     // Nothing is routed for a program's session unless its scope asks ([`routes_for`]).
     let context = match context.is_empty() || routes_for(store, session.scope(), &l).await {
         true => context,
@@ -20473,6 +20480,13 @@ async fn session_advice(
     }
     let mut l = crate::sessions::active_in(store, session.scope(), who, id, read).await?;
     recorder_writes(via, &l)?;
+    // A request the harness made for itself (the Codex app's suggestion and memory threads): nothing to advise on,
+    // and its session ends `empty` (`crate::sessions::harness_own_request`).
+    if crate::sessions::harness_own_request(question)
+        || crate::sessions::harness_own_request(&l.question)
+    {
+        return Ok(std::sync::Arc::new(Served::None));
+    }
     // Where in the session the question came, read before it names the task: its first request, a later message
     // (with `seen`, the conversation it was asked in), or the agent's own words.
     let place = match agent {
@@ -20489,7 +20503,8 @@ async fn session_advice(
     // A hook's question is what the person typed, and the conversation it sends holds their messages: the
     // preferences in them are kept ([`crate::keep`]). An agent's question and account are its own words, and a
     // hook's step (`decide`) asks about the agent's work.
-    if keep && !agent && !decide {
+    // Not a request the harness made for itself (`crate::sessions::harness_own_request`): nobody said it.
+    if keep && !agent && !decide && !crate::sessions::harness_own_request(question) {
         crate::sessions::keep_later(store, session.scope(), &l, &signed, question, false);
         if let Some(c) = conversation {
             crate::sessions::keep_later(store, session.scope(), &l, &signed, c, true);
