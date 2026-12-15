@@ -7809,7 +7809,10 @@ async fn handle(
     let team_clear = team_csv && req.method() == hyper::Method::DELETE;
     let installations = !internal && path == "/installations";
     // `/v1/traces`: OpenTelemetry traces, held to everything `/ingest` holds a write to ([`crate::otel`]).
-    let otlp = !internal && path == crate::otel::PATH;
+    // `/v1/logs`: OpenTelemetry logs, the log events that carry an agent's words read as spans of their traces
+    // ([`crate::otel_logs`]), then written as `/v1/traces` writes.
+    let otlp_logs = !internal && path == crate::otel_logs::PATH;
+    let otlp = otlp_logs || (!internal && path == crate::otel::PATH);
     let otel_meta = otlp.then(|| crate::otel::Meta::of(req.headers()));
     let ingest = !internal && (path == "/ingest" || otlp);
     let remember_route = !internal && path == "/remember";
@@ -9349,7 +9352,11 @@ async fn handle(
                 json!({"error": "ingest writes to main as it is now: drop the branch and snapshot (at)"}),
             ));
         }
-        let route = if otlp { crate::otel::PATH } else { "/ingest" };
+        let route = match (otlp_logs, otlp) {
+            (true, _) => crate::otel_logs::PATH,
+            (_, true) => crate::otel::PATH,
+            _ => "/ingest",
+        };
         record_use(&state, person.as_ref(), &via, &scope, route, true).await;
         if let Some(r) = stopped(&state, "ingest") {
             return Ok(r);
@@ -9362,6 +9369,41 @@ async fn handle(
             let Some(_turn) = trace_ingest_turn(&scope) else {
                 return Ok(busy(StatusCode::SERVICE_UNAVAILABLE));
             };
+            if otlp_logs {
+                let logs = match crate::otel_logs::as_traces(&body, meta) {
+                    Ok(l) => l,
+                    Err(e) => {
+                        return Ok(reply(
+                            StatusCode::BAD_REQUEST,
+                            json!({"error": format!("{e:#}")}),
+                        ));
+                    }
+                };
+                let as_json = crate::otel::Meta {
+                    protobuf: false,
+                    gzip: false,
+                    readers: meta.readers.clone(),
+                };
+                let done = ingest_traces(
+                    &state,
+                    &scope,
+                    &who,
+                    &logs.traces,
+                    &as_json,
+                    via.key.as_ref(),
+                    tenant_ingest,
+                    local_ingest,
+                )
+                .await;
+                eprintln!(
+                    "logs by {who} into {scope}: {} records, {} with words read as spans",
+                    logs.records, logs.kept
+                );
+                return Ok(match done {
+                    Ok(b) => crate::otel_logs::reply(&b, meta),
+                    Err(e) => traces_reply(Err(e), meta),
+                });
+            }
             let done = ingest_traces(
                 &state,
                 &scope,

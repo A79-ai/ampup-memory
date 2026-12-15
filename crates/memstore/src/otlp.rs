@@ -226,6 +226,11 @@ fn string(v: &Value, keys: &[&str]) -> String {
     field(v, keys).as_str().unwrap_or_default().to_string()
 }
 
+/// A 64-bit number written as a string or a number (0 where it is neither).
+pub fn u64_text(v: &Value) -> u64 {
+    u64_of(v)
+}
+
 fn u64_of(v: &Value) -> u64 {
     match v {
         Value::String(s) => s.trim().parse().unwrap_or(0),
