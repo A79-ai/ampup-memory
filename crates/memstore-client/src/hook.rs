@@ -2362,6 +2362,9 @@ async fn run_event(event: &str, harness: Harness) -> Result<()> {
             if detached || harness.start_waits() {
                 prune_markers();
             }
+            if harness == Harness::Codex {
+                let _ = crate::hook_install::mark_codex_mcp_hooked();
+            }
             if detached {
                 // A server this start (or another session's) is starting: the session opens on it once ready.
                 if client.local_by_default() {
