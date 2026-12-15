@@ -1524,7 +1524,8 @@ fn pb_any(v: &pb::AnyValue) -> Value {
         Some(V::ArrayValue(a)) => Value::Array(a.values.iter().map(pb_any).collect()),
         Some(V::KvlistValue(kv)) => Value::Object(pb_attrs(&kv.values)),
         Some(V::BytesValue(b)) => Value::String(crate::otlp::hex(b)),
-        None => Value::Null,
+        // An index into a profile's string table: a trace has none, so it reads as no value.
+        Some(V::StringValueStrindex(_)) | None => Value::Null,
     }
 }
 

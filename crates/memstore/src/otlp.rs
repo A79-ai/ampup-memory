@@ -9,191 +9,29 @@ use anyhow::{Context, Result};
 use base64::Engine as _;
 use serde_json::{Map, Value, json};
 
-/// The trace messages of opentelemetry-proto, by their field numbers.
+/// The trace messages of opentelemetry-proto, as the `opentelemetry-proto` crate generates them.
 pub mod pb {
-    #[derive(Clone, PartialEq, prost::Message)]
-    pub struct ExportTraceServiceRequest {
-        #[prost(message, repeated, tag = "1")]
-        pub resource_spans: Vec<ResourceSpans>,
-    }
-    #[derive(Clone, PartialEq, prost::Message)]
-    pub struct ExportTraceServiceResponse {
-        #[prost(message, optional, tag = "1")]
-        pub partial_success: Option<PartialSuccess>,
-    }
-    #[derive(Clone, PartialEq, prost::Message)]
-    pub struct PartialSuccess {
-        #[prost(int64, tag = "1")]
-        pub rejected_spans: i64,
-        #[prost(string, tag = "2")]
-        pub error_message: String,
-    }
-    #[derive(Clone, PartialEq, prost::Message)]
-    pub struct ResourceSpans {
-        #[prost(message, optional, tag = "1")]
-        pub resource: Option<Resource>,
-        #[prost(message, repeated, tag = "2")]
-        pub scope_spans: Vec<ScopeSpans>,
-        #[prost(string, tag = "3")]
-        pub schema_url: String,
-    }
-    #[derive(Clone, PartialEq, prost::Message)]
-    pub struct Resource {
-        #[prost(message, repeated, tag = "1")]
-        pub attributes: Vec<KeyValue>,
-        #[prost(uint32, tag = "2")]
-        pub dropped_attributes_count: u32,
-        #[prost(message, repeated, tag = "3")]
-        pub entity_refs: Vec<EntityRef>,
-    }
-    #[derive(Clone, PartialEq, prost::Message)]
-    pub struct EntityRef {
-        #[prost(string, tag = "1")]
-        pub schema_url: String,
-        #[prost(string, tag = "2")]
-        pub r#type: String,
-        #[prost(string, repeated, tag = "3")]
-        pub id_keys: Vec<String>,
-        #[prost(string, repeated, tag = "4")]
-        pub description_keys: Vec<String>,
-    }
-    #[derive(Clone, PartialEq, prost::Message)]
-    pub struct ScopeSpans {
-        #[prost(message, optional, tag = "1")]
-        pub scope: Option<InstrumentationScope>,
-        #[prost(message, repeated, tag = "2")]
-        pub spans: Vec<Span>,
-        #[prost(string, tag = "3")]
-        pub schema_url: String,
-    }
-    #[derive(Clone, PartialEq, prost::Message)]
-    pub struct InstrumentationScope {
-        #[prost(string, tag = "1")]
-        pub name: String,
-        #[prost(string, tag = "2")]
-        pub version: String,
-        #[prost(message, repeated, tag = "3")]
-        pub attributes: Vec<KeyValue>,
-        #[prost(uint32, tag = "4")]
-        pub dropped_attributes_count: u32,
-    }
-    #[derive(Clone, PartialEq, prost::Message)]
-    pub struct Span {
-        #[prost(bytes = "vec", tag = "1")]
-        pub trace_id: Vec<u8>,
-        #[prost(bytes = "vec", tag = "2")]
-        pub span_id: Vec<u8>,
-        #[prost(string, tag = "3")]
-        pub trace_state: String,
-        #[prost(bytes = "vec", tag = "4")]
-        pub parent_span_id: Vec<u8>,
-        #[prost(fixed32, tag = "16")]
-        pub flags: u32,
-        #[prost(string, tag = "5")]
-        pub name: String,
-        #[prost(int32, tag = "6")]
-        pub kind: i32,
-        #[prost(fixed64, tag = "7")]
-        pub start_time_unix_nano: u64,
-        #[prost(fixed64, tag = "8")]
-        pub end_time_unix_nano: u64,
-        #[prost(message, repeated, tag = "9")]
-        pub attributes: Vec<KeyValue>,
-        #[prost(uint32, tag = "10")]
-        pub dropped_attributes_count: u32,
-        #[prost(message, repeated, tag = "11")]
-        pub events: Vec<Event>,
-        #[prost(uint32, tag = "12")]
-        pub dropped_events_count: u32,
-        #[prost(message, repeated, tag = "13")]
-        pub links: Vec<Link>,
-        #[prost(uint32, tag = "14")]
-        pub dropped_links_count: u32,
-        #[prost(message, optional, tag = "15")]
-        pub status: Option<Status>,
-    }
-    #[derive(Clone, PartialEq, prost::Message)]
-    pub struct Event {
-        #[prost(fixed64, tag = "1")]
-        pub time_unix_nano: u64,
-        #[prost(string, tag = "2")]
-        pub name: String,
-        #[prost(message, repeated, tag = "3")]
-        pub attributes: Vec<KeyValue>,
-        #[prost(uint32, tag = "4")]
-        pub dropped_attributes_count: u32,
-    }
-    #[derive(Clone, PartialEq, prost::Message)]
-    pub struct Link {
-        #[prost(bytes = "vec", tag = "1")]
-        pub trace_id: Vec<u8>,
-        #[prost(bytes = "vec", tag = "2")]
-        pub span_id: Vec<u8>,
-        #[prost(string, tag = "3")]
-        pub trace_state: String,
-        #[prost(message, repeated, tag = "4")]
-        pub attributes: Vec<KeyValue>,
-        #[prost(uint32, tag = "5")]
-        pub dropped_attributes_count: u32,
-        #[prost(fixed32, tag = "6")]
-        pub flags: u32,
-    }
-    #[derive(Clone, PartialEq, prost::Message)]
-    pub struct Status {
-        #[prost(string, tag = "2")]
-        pub message: String,
-        #[prost(int32, tag = "3")]
-        pub code: i32,
-    }
-    #[derive(Clone, PartialEq, prost::Message)]
-    pub struct KeyValue {
-        #[prost(string, tag = "1")]
-        pub key: String,
-        #[prost(message, optional, tag = "2")]
-        pub value: Option<AnyValue>,
-    }
-    #[derive(Clone, PartialEq, prost::Message)]
-    pub struct AnyValue {
-        #[prost(oneof = "any_value::Value", tags = "1, 2, 3, 4, 5, 6, 7")]
-        pub value: Option<any_value::Value>,
-    }
-    pub mod any_value {
-        // OTLP's own names for its value kinds.
-        #[allow(clippy::enum_variant_names)]
-        #[derive(Clone, PartialEq, prost::Oneof)]
-        pub enum Value {
-            #[prost(string, tag = "1")]
-            StringValue(String),
-            #[prost(bool, tag = "2")]
-            BoolValue(bool),
-            #[prost(int64, tag = "3")]
-            IntValue(i64),
-            #[prost(double, tag = "4")]
-            DoubleValue(f64),
-            #[prost(message, tag = "5")]
-            ArrayValue(super::ArrayValue),
-            #[prost(message, tag = "6")]
-            KvlistValue(super::KeyValueList),
-            #[prost(bytes = "vec", tag = "7")]
-            BytesValue(Vec<u8>),
-        }
-    }
-    #[derive(Clone, PartialEq, prost::Message)]
-    pub struct ArrayValue {
-        #[prost(message, repeated, tag = "1")]
-        pub values: Vec<AnyValue>,
-    }
-    #[derive(Clone, PartialEq, prost::Message)]
-    pub struct KeyValueList {
-        #[prost(message, repeated, tag = "1")]
-        pub values: Vec<KeyValue>,
-    }
+    pub use opentelemetry_proto::tonic::collector::trace::v1::{
+        ExportTracePartialSuccess as PartialSuccess, ExportTraceServiceRequest,
+        ExportTraceServiceResponse,
+    };
+    pub use opentelemetry_proto::tonic::common::v1::{
+        AnyValue, ArrayValue, EntityRef, InstrumentationScope, KeyValue, KeyValueList, any_value,
+    };
+    pub use opentelemetry_proto::tonic::resource::v1::Resource;
+    pub use opentelemetry_proto::tonic::trace::v1::span::{Event, Link};
+    pub use opentelemetry_proto::tonic::trace::v1::{ResourceSpans, ScopeSpans, Span, Status};
 }
 
 use pb::any_value::Value as V;
 
 pub fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+/// An id as OTLP JSON may write it (hex, or base64 as the generic protobuf mapping writes bytes), in hex.
+pub fn id_hex(s: &str) -> String {
+    hex(&unhex(s))
 }
 
 fn unhex(s: &str) -> Vec<u8> {
@@ -283,6 +121,7 @@ fn kvs(v: &Value, keys: &[&str]) -> Vec<pb::KeyValue> {
         .map(|kv| pb::KeyValue {
             key: string(kv, &["key"]),
             value: kv.get("value").map(any_from_json),
+            key_strindex: 0,
         })
         .collect()
 }
@@ -484,7 +323,8 @@ pub fn any_json(v: &pb::AnyValue) -> Value {
         Some(V::BytesValue(b)) => {
             json!({"bytesValue": base64::engine::general_purpose::STANDARD.encode(b)})
         }
-        None => json!({}),
+        // An index into a profile's string table: a trace has none, so it reads as no value.
+        Some(V::StringValueStrindex(_)) | None => json!({}),
     }
 }
 

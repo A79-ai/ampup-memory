@@ -23,71 +23,12 @@ use sha2::{Digest, Sha256};
 /// Where OTLP/HTTP sends logs.
 pub const PATH: &str = "/v1/logs";
 
-/// The logs messages of opentelemetry-proto, by their field numbers (`logs/v1`, `collector/logs/v1`).
+/// The logs messages of opentelemetry-proto (`logs/v1`, `collector/logs/v1`), as the `opentelemetry-proto` crate
+/// generates them.
 pub mod lpb {
-    use crate::otlp::pb::{AnyValue, InstrumentationScope, KeyValue, Resource};
-
-    #[derive(Clone, PartialEq, prost::Message)]
-    pub struct ExportLogsServiceRequest {
-        #[prost(message, repeated, tag = "1")]
-        pub resource_logs: Vec<ResourceLogs>,
-    }
-    #[derive(Clone, PartialEq, prost::Message)]
-    pub struct ResourceLogs {
-        #[prost(message, optional, tag = "1")]
-        pub resource: Option<Resource>,
-        #[prost(message, repeated, tag = "2")]
-        pub scope_logs: Vec<ScopeLogs>,
-        #[prost(string, tag = "3")]
-        pub schema_url: String,
-    }
-    #[derive(Clone, PartialEq, prost::Message)]
-    pub struct ScopeLogs {
-        #[prost(message, optional, tag = "1")]
-        pub scope: Option<InstrumentationScope>,
-        #[prost(message, repeated, tag = "2")]
-        pub log_records: Vec<LogRecord>,
-        #[prost(string, tag = "3")]
-        pub schema_url: String,
-    }
-    #[derive(Clone, PartialEq, prost::Message)]
-    pub struct LogRecord {
-        #[prost(fixed64, tag = "1")]
-        pub time_unix_nano: u64,
-        #[prost(fixed64, tag = "11")]
-        pub observed_time_unix_nano: u64,
-        #[prost(int32, tag = "2")]
-        pub severity_number: i32,
-        #[prost(string, tag = "3")]
-        pub severity_text: String,
-        #[prost(message, optional, tag = "5")]
-        pub body: Option<AnyValue>,
-        #[prost(message, repeated, tag = "6")]
-        pub attributes: Vec<KeyValue>,
-        #[prost(uint32, tag = "7")]
-        pub dropped_attributes_count: u32,
-        #[prost(fixed32, tag = "8")]
-        pub flags: u32,
-        #[prost(bytes = "vec", tag = "9")]
-        pub trace_id: Vec<u8>,
-        #[prost(bytes = "vec", tag = "10")]
-        pub span_id: Vec<u8>,
-        #[prost(string, tag = "12")]
-        pub event_name: String,
-    }
-    /// The answer to a logs export: the same fields, by number, as a traces export's.
-    #[derive(Clone, PartialEq, prost::Message)]
-    pub struct ExportLogsServiceResponse {
-        #[prost(message, optional, tag = "1")]
-        pub partial_success: Option<ExportLogsPartialSuccess>,
-    }
-    #[derive(Clone, PartialEq, prost::Message)]
-    pub struct ExportLogsPartialSuccess {
-        #[prost(int64, tag = "1")]
-        pub rejected_log_records: i64,
-        #[prost(string, tag = "2")]
-        pub error_message: String,
-    }
+    pub use opentelemetry_proto::tonic::collector::logs::v1::{
+        ExportLogsPartialSuccess, ExportLogsServiceRequest, ExportLogsServiceResponse,
+    };
 }
 
 /// What a logs export came to: the traces export its kept events make (OTLP JSON), and how many records it held
@@ -207,8 +148,14 @@ fn json_of(req: &lpb::ExportLogsServiceRequest) -> Value {
 
 /// A log record as the span it is read as (OTLP JSON), or None where it carries no words or names no trace.
 fn span_of(r: &Value) -> Option<Value> {
-    let trace = text(field(r, &["traceId", "trace_id"]))?;
-    let parent = text(field(r, &["spanId", "span_id"])).unwrap_or_default();
+    // Ids in hex however they were written, so a record is the same span sent as protobuf or as either JSON form.
+    let trace = text(field(r, &["traceId", "trace_id"])).map(|t| crate::otlp::id_hex(&t))?;
+    if trace.is_empty() {
+        return None;
+    }
+    let parent = text(field(r, &["spanId", "span_id"]))
+        .map(|s| crate::otlp::id_hex(&s))
+        .unwrap_or_default();
     let mut attrs: Vec<Value> = items(r, &["attributes"]).cloned().collect();
     let attr = |k: &str| {
         attrs

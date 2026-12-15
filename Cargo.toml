@@ -81,6 +81,7 @@ axum = { version = "0.8", default-features = false, features = ["http1", "http2"
 hex = "0.4.3"
 # OTLP/HTTP protobuf traces (crates/memstore/src/otel.rs): the prost lance already builds, its messages declared there.
 prost = "0.14.4"
+opentelemetry-proto = { version = "0.33.1", default-features = false, features = ["gen-tonic-messages", "trace", "logs"] }
 http = "1.5.0"
 humantime = "2.4.0"
 if-addrs = "0.15.0"
