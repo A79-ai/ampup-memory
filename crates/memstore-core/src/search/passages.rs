@@ -1490,6 +1490,7 @@ async fn recheck(
     let dropped = DROPPED.load(std::sync::atomic::Ordering::SeqCst);
     // The deduplicated layout once it is on and built for the scope, else the first.
     let v2 = v2::reads(store, scope).await?;
+    crate::phases::mark("passage index: layout");
     let (dir, r_uri, f_uri, o_uri) = match v2 {
         true => (
             v2::dir_uri(store, scope),
@@ -1501,7 +1502,9 @@ async fn recheck(
     };
     // The manifest before the parts: a record that lands after them is seen as a change at the next check.
     let manifest_version = search::manifest_version(&dir).await?;
+    crate::phases::mark("passage index: manifest");
     let files = open(&f_uri).await?;
+    crate::phases::mark("passage index: files");
     let version = files.as_ref().map(|f| f.version().version);
     let version_of = |d: &Option<Dataset>| d.as_ref().map(|d| d.version().version);
     let same = match &cached {
@@ -1511,15 +1514,21 @@ async fn recheck(
                 && o.files_version == version
                 && search::in_current_session(&[&o.passages, &o.occurrences]) =>
         {
-            o.manifest_version == manifest_version
-                || (version_of(&open(&r_uri).await?) == version_of(&o.passages)
-                    && match &o_uri {
-                        Some(u) => version_of(&open(u).await?) == version_of(&o.occurrences),
-                        None => true,
-                    })
+            // The parts' versions, read together: each is written before `files`, so neither needs the other first.
+            o.manifest_version == manifest_version || {
+                let (r, occ) = tokio::try_join!(open(&r_uri), async {
+                    match &o_uri {
+                        Some(u) => open(u).await,
+                        None => Ok(None),
+                    }
+                })?;
+                version_of(&r) == version_of(&o.passages)
+                    && (o_uri.is_none() || version_of(&occ) == version_of(&o.occurrences))
+            }
         }
         _ => false,
     };
+    crate::phases::mark("passage index: checked");
     let fresh = match &cached {
         Some(o) if same => OpenIndex {
             checked: std::time::Instant::now(),
@@ -1531,20 +1540,22 @@ async fn recheck(
             v2,
             held: o.held.clone(),
         },
-        _ => OpenIndex {
-            checked: std::time::Instant::now(),
-            loaded: std::time::Instant::now(),
-            files_version: version,
-            manifest_version,
-            // `files` is written last, so without it the first build (of a new scope, or after a forget or a purge
-            // dropped the index) is still under way: `passages` may exist with no full-text index yet, and a keyword
-            // query on it fails. Nothing is trusted from it until `files` lands; episodes are read directly.
-            passages: match &files {
-                Some(_) => {
+        _ => {
+            // The parts, once `files` is read (they are written before it), opened together with its coverage.
+            let (passages, occurrences, held) = tokio::try_join!(
+                // `files` is written last, so without it the first build (of a new scope, or after a forget or a
+                // purge dropped the index) is still under way: `passages` may exist with no full-text index yet, and
+                // a keyword query on it fails. Nothing is trusted from it until `files` lands; episodes are read
+                // directly.
+                async {
+                    let Some(_) = &files else {
+                        return anyhow::Ok(None);
+                    };
                     let ds = open(&r_uri).await?;
                     // Its keyword postings first, as for the facts index (`search::warm_keywords`): left to the
                     // searches, a cold keyword list read them a term at a time from object storage, 0.6 s at the
-                    // median and up to 5.7 s for a trimmed prompt on a production deployment's passages, against 25 ms loaded.
+                    // median and up to 5.7 s for a trimmed prompt on a production deployment's passages, against 25
+                    // ms loaded.
                     if let Some(ds) = &ds {
                         let t0 = std::time::Instant::now();
                         // The vector partitions only in a background re-check (`search::load_index`).
@@ -1563,20 +1574,33 @@ async fn recheck(
                             );
                         }
                     }
-                    ds
-                }
-                None => None,
-            },
-            occurrences: match (&files, &o_uri) {
-                (Some(_), Some(u)) => open(u).await?,
-                _ => None,
-            },
-            v2,
-            held: Arc::new(match &files {
-                Some(f) => search::covered(f).await?,
-                None => HashSet::new(),
-            }),
-        },
+                    Ok(ds)
+                },
+                async {
+                    match (&files, &o_uri) {
+                        (Some(_), Some(u)) => open(u).await,
+                        _ => Ok(None),
+                    }
+                },
+                async {
+                    match &files {
+                        Some(f) => search::covered(f).await,
+                        None => Ok(HashSet::new()),
+                    }
+                },
+            )?;
+            crate::phases::mark("passage index: opened");
+            OpenIndex {
+                checked: std::time::Instant::now(),
+                loaded: std::time::Instant::now(),
+                files_version: version,
+                manifest_version,
+                passages,
+                occurrences,
+                v2,
+                held: Arc::new(held),
+            }
+        }
     };
     if let Some(o) = &cached
         && !same
