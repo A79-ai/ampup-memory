@@ -21,14 +21,14 @@ repository = "https://github.com/A79-ai/ampup-memory"
 homepage = "https://github.com/A79-ai/ampup-memory"
 
 [workspace.dependencies]
-aes-gcm = "0.10"
-base64 = "0.22"
+aes-gcm = "0.11"
+base64 = "0.23"
 anyhow = "1.0.104"
-arrow-arith = "58"
-arrow-array = "58"
-arrow-data = "58"
-arrow-schema = "58"
-arrow-select = "58"
+arrow-arith = "60"
+arrow-array = "60"
+arrow-data = "60"
+arrow-schema = "60"
+arrow-select = "60"
 async-trait = "0.1.92"
 bytes = "1.12.1"
 chrono = "0.4.45"
@@ -37,8 +37,8 @@ chrono-tz = "0.10"
 clap = { version = "4.5", features = ["derive", "env"] }
 csv = "1.3"
 futures = "0.3.34"
-iceberg = "0.10.1"
-iceberg-catalog-rest = "0.10.1"
+iceberg = "0.11.0"
+iceberg-catalog-rest = "0.11.0"
 # The AWS catalog (AMPUP_MEMORY_PLATFORM=aws): Glue, only with memstore-core's `cloud` feature. Its update_table is
 # a compare-and-set on Glue's table VersionId, which the ledger's commits rely on.
 iceberg-catalog-glue = "0.10.1"
@@ -53,20 +53,20 @@ aws-sigv4 = "1"
 reqsign-core = "3"
 reqsign-aws-v4 = "3"
 # The data files' writer settings (zstd, row-group size): the parquet iceberg already builds, with its features.
-parquet = { version = "58", default-features = false, features = ["zstd"] }
+parquet = { version = "60", default-features = false, features = ["zstd"] }
 # Cloud storage (gcs, azdls, s3) only with memstore-core's `cloud` feature: a local file warehouse needs fs alone.
-iceberg-storage-opendal = { version = "0.10.1", default-features = false, features = ["opendal-fs", "opendal-memory"] }
+iceberg-storage-opendal = { version = "0.11.0", default-features = false, features = ["opendal-fs", "opendal-memory"] }
 # The embedding cache's object store (crates/memstore-core/src/search/embed_cache.rs) and the model-call cache's
 # (crates/memstore/src/extract/cache.rs), and the writer lease's (crates/memstore/src/server/writer.rs, which takes
 # azdls for abfss:// catalogs): the opendal iceberg-storage-opendal already builds.
 # The cloud services (gcs, s3, azdls) only with memstore-core's `cloud` feature.
-opendal = { version = "0.57", features = ["services-fs"] }
+opendal = { version = "0.59", features = ["services-fs"] }
 # Only the object stores memstore keeps indexes in (a local path, and gs://, s3://, abfss:// with memstore-core's
 # `cloud` feature). Lance's defaults add OSS, COS, TOS, GooseFS, Hugging Face and geo: 113 build units, about an
 # eighth of a cold build.
 lance = { version = "13", default-features = false }
 # Named metrics written as SQL, run over a reader's visible facts: the DataFusion Lance already builds, with its features.
-datafusion = { version = "54", default-features = false, features = ["crypto_expressions", "datetime_expressions", "encoding_expressions", "nested_expressions", "regex_expressions", "sql", "string_expressions", "unicode_expressions"] }
+datafusion = { version = "55", default-features = false, features = ["crypto_expressions", "datetime_expressions", "encoding_expressions", "nested_expressions", "regex_expressions", "sql", "string_expressions", "unicode_expressions"] }
 lance-index = "13"
 lance-tokenizer = "13"
 toml_edit = "0.25"
@@ -84,12 +84,12 @@ prost = "0.14.4"
 opentelemetry-proto = { version = "0.33.1", default-features = false, features = ["gen-tonic-messages", "trace", "logs"] }
 http = "1.5.0"
 humantime = "2.4.0"
-if-addrs = "0.15.0"
+if-addrs = "0.16.0"
 instant-acme = { version = "0.8.5", default-features = false, features = ["ring", "hyper-rustls"] }
 rcgen = { version = "0.14.10", default-features = false, features = ["ring", "pem", "x509-parser"] }
 ring = "0.17.14"
 # Personal mode's backups (crates/memstore-front, `personal` feature): tar.gz, encrypted with age (X25519).
-age = { version = "0.12.1", default-features = false }
+age = { version = "0.13.0", default-features = false }
 tar = { version = "0.4.46", default-features = false }
 flate2 = { version = "1.1.10", default-features = false, features = ["zlib-rs"] }
 rustls = { version = "0.23.45", default-features = false, features = ["ring", "std", "tls12", "logging"] }
@@ -118,16 +118,16 @@ fastembed = { version = "7.1.1", default-features = false, features = ["hf-hub-r
 ort = { version = "=2.0.0-rc.13", default-features = false }
 lance-linalg = "13"
 lance-core = "13"
-roaring = "0.11.5"
-jsonwebtoken = { version = "11.1.0", features = ["aws_lc_rs"] }
+roaring = "0.12.0"
+jsonwebtoken = { version = "12.0.0", features = ["aws_lc_rs"] }
 # The crypto reqsign (storage request signing for GCS, S3 and Azure) uses, from the same revision as its
 # [patch.crates-io] entries below: that revision resolves crypto through a provider the process installs
 # (memstore_core::install_crypto).
 reqsign-crypto-rustcrypto = { git = "https://github.com/apache/reqsign", rev = "e47af66f13cd1e0575fecbb231a4b57f509f8306" }
-rand = "0.8"
-parking_lot = "0.12"
+rand = "0.10"
+parking_lot = "0.13"
 # The index cache every index dataset shares (crates/memstore-core/src/search/cache.rs): the version Lance already builds.
-quick_cache = "0.6"
+quick_cache = "0.8"
 # statvfs, for the disk_usage alert (crates/memstore/src/alerts.rs).
 libc = "0.2"
 tikv-jemalloc-ctl = { version = "0.6", features = ["stats"] }
@@ -137,7 +137,7 @@ tikv-jemallocator = { version = "0.6", features = ["profiling"] }
 backtrace = "0.3.76"
 prometheus = { version = "0.14", default-features = false }
 schemars = { version = "1", features = ["chrono04"] }
-ed25519-dalek = { version = "2.2", features = ["rand_core"] }
+ed25519-dalek = { version = "3.0", features = ["rand_core"] }
 # The deployment agent checks cosign image signatures (ECDSA P-256); the tests also use its JWKs.
 p256 = { version = "0.13", features = ["jwk", "pem"] }
 rsa = { version = "0.10", features = ["encoding"] }
@@ -147,7 +147,7 @@ pdf-extract = "0.12"
 zip = { version = "9", default-features = false, features = ["deflate"] }
 quick-xml = "0.42"
 # A web page added in Studio, as Markdown (crates/memstore/src/doc_text.rs).
-htmd = "0.6"
+htmd = "0.7"
 
 [profile.dev]
 debug = false
