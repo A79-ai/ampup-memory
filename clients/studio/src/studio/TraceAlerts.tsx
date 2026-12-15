@@ -152,7 +152,10 @@ export function TraceAlerts({ sel }: { sel: Selection }) {
           what={(r) => alertText(r)}
           mine={mine}
           busy={busy}
-          onDelete={(r) => void send({ op: "delete_rule", kind: "alert", name: r.name }, `Deleted ${r.name}.`)}
+          onDelete={(r) => {
+            setRan(null);
+            void send({ op: "delete_rule", kind: "alert", name: r.name }, `Deleted ${r.name}.`);
+          }}
           edit={(r, close) => <AlertForm rule={r} busy={busy} send={send} onDone={close} />}
           none={
             <OtelEmpty icon="bell" title="No alert rules yet" compact>
@@ -219,8 +222,8 @@ function Webhook({ url, busy, send }: { url: string | null; busy: boolean; send:
         ) : (
           <span className="ap-muted">None set: firings are recorded here, and sent nowhere.</span>
         )}
-        <button type="button" className={`tv-f${open ? " on" : ""}`} aria-expanded={open} onClick={() => setOpen(!open)}>
-          {url ? "Replace" : "Set webhook"}
+        <button type="button" className="tv-f" aria-expanded={open} onClick={() => setOpen(!open)}>
+          {open ? "Cancel" : url ? "Replace" : "Set webhook"}
         </button>
         {url && (
           <button type="button" className="tv-f" disabled={busy} onClick={() => void send({ op: "delete_webhook" }, "Your webhook is deleted.")}>
@@ -380,7 +383,7 @@ function ScoreForm({ rule, busy, send, onDone, taken }: { rule?: ScoreRule; busy
         </label>
       )}
       <label>
-        Service <span className="ap-muted">(optional)</span>
+        <span>Service <span className="ap-muted">(optional)</span></span>
         <input className="tf-input" name="service" value={service} onChange={(e) => setService(e.target.value)} />
       </label>
       {problem && <span className="tv-bad ap-small">{problem}</span>}
@@ -452,15 +455,15 @@ function AlertForm({ rule, busy, send, onDone, taken }: { rule?: AlertRule; busy
       ) : (
         <>
           <label>
-            Service <span className="ap-muted">(optional)</span>
+            <span>Service <span className="ap-muted">(optional)</span></span>
             <input className="tf-input" name="service" value={service} onChange={(e) => setService(e.target.value)} />
           </label>
           <label>
-            Kind <span className="ap-muted">(optional)</span>
+            <span>Kind <span className="ap-muted">(optional)</span></span>
             <input className="tf-input" name="kind" value={kind} onChange={(e) => setKind(e.target.value)} />
           </label>
           <label>
-            Model <span className="ap-muted">(optional)</span>
+            <span>Model <span className="ap-muted">(optional)</span></span>
             <input className="tf-input" name="model" value={model} onChange={(e) => setModel(e.target.value)} />
           </label>
         </>

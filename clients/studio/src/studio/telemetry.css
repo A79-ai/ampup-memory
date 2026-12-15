@@ -360,3 +360,109 @@
 .otel-empty code {
   white-space: nowrap;
 }
+
+/* One button language across every part: a secondary is an outlined pill, a primary (a form's submit, a part's
+   "New …") is the solid one; both 30px, the same type. Inputs and selects match their height. */
+.otel .otel-main .tv-f {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 30px;
+  min-height: 30px;
+  padding: 0 14px;
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--ink);
+  background: none;
+  border: 1px solid var(--rule);
+  border-radius: 999px;
+}
+.otel .otel-main .tv-f:hover:not(:disabled) {
+  border-color: var(--ink-2);
+  background: none;
+}
+.otel .otel-main .tv-f.on,
+.otel .otel-main button[type="submit"].tv-f {
+  background: var(--ink);
+  border-color: var(--ink);
+  color: var(--sheet);
+}
+.otel .otel-main .tv-f.on:hover:not(:disabled),
+.otel .otel-main button[type="submit"].tv-f:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--ink) 86%, transparent);
+}
+.otel .otel-main .tv-f:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+.otel .otel-main .tv-f:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+.otel .otel-main .tf-input {
+  height: 30px;
+  padding: 0 10px;
+  border-radius: 8px;
+  font-size: 13px;
+}
+.otel .otel-main textarea.tf-input {
+  height: auto;
+  padding: 8px 10px;
+}
+/* A form opened under its button: framed as one card, its actions at the end. */
+.otel .otel-main .tl-form,
+.otel .otel-main .tm-form {
+  margin-top: 10px;
+  padding: 16px;
+  border: 1px solid var(--rule);
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--ink) 2.5%, transparent);
+  max-width: 760px;
+}
+.otel .otel-main .tl-new {
+  margin: 12px 0;
+}
+.otel .otel-main .tm-form label {
+  white-space: nowrap;
+}
+/* A row's own actions (Edit, Delete, Export): the same outlined pill, a size down to sit in a table row. */
+.otel .otel-main .tv-lk {
+  display: inline-flex;
+  align-items: center;
+  height: 26px;
+  padding: 0 11px;
+  font: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--ink);
+  text-decoration: none;
+  background: none;
+  border: 1px solid var(--rule);
+  border-radius: 999px;
+  cursor: pointer;
+}
+.otel .otel-main .tv-lk:hover:not(:disabled) {
+  border-color: var(--ink-2);
+}
+.otel .otel-main .tm-acts,
+.otel .otel-main .tl-acts {
+  display: flex;
+  gap: 6px;
+  justify-content: flex-end;
+}
+.otel .otel-main .tl-table,
+.otel .otel-main .tv-table {
+  max-width: 760px;
+}
+/* A set's name in its table stays a link: it names the row, it isn't an action. */
+.otel .otel-main td:first-child > .tv-lk {
+  height: auto;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  font-size: 13px;
+}
+.otel .otel-main td:first-child > .tv-lk:hover {
+  text-decoration: underline;
+}

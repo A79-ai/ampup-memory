@@ -129,9 +129,9 @@ export function TraceReview({ sel, onTrace }: { sel: Selection; onTrace: (id: st
 
   const list = !queueId ? (
     <aside className="lv-list tl-list" aria-label="Review queues">
-      {can && (
+      {can && !making && (
         <div className="tl-pad">
-          <NewButton open={making} onClick={() => setMaking(!making)}>
+          <NewButton onClick={() => setMaking(true)}>
             New queue
           </NewButton>
         </div>
