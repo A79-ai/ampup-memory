@@ -762,6 +762,58 @@ async fn no_read_path_returns_memory_from_outside_the_callers_scope() {
     .await;
     assert_eq!(status, 200, "carol's feedback on her trace: {raw}");
     let person = |email: &str| id_token(&issuer, email);
+    // The same export, word for word, sent to two sets of readers is two copies, each its own readers' alone: Carol,
+    // who was sent it first, still reads hers once Dan is sent his, and each reads one copy, never the other's. (An
+    // episode's id covers who sent it and to whom, not only its words: the second never takes over the first's
+    // readers.) Ids of its own, so no other read below finds it.
+    let (same_trace, same_other) = (
+        "5a5e0a5e0a5e0a5e0a5e0a5e0a5e0a5e",
+        "5a5e1a5e1a5e1a5e1a5e1a5e1a5e1a5e",
+    );
+    let same = otlp_export("xotelsame")
+        .to_string()
+        .replace(OTEL_TRACE, same_trace)
+        .replace("6c9fa0c0f1e2d3b4a5968778695a4b3c", same_other)
+        // A prompt version of its own: who reads Carol's version is checked below.
+        .replace(r#""stringValue":"v7""#, r#""stringValue":"vsame""#);
+    for readers in ["user:carol@acme.com", "user:dan@acme.com"] {
+        let r = CLIENT
+            .post(format!("{s}/v1/traces"))
+            .bearer_auth(&a_ingest)
+            .header("content-type", "application/json")
+            .header("x-memstore-readers", readers)
+            .body(same.clone())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status().as_u16(), 200, "{}", r.text().await.unwrap());
+    }
+    for (who, want) in [
+        ("carol@acme.com", 2),
+        ("dan@acme.com", 2),
+        ("bob@acme.com", 0),
+        ("erin@globex.com", 0),
+    ] {
+        let start = Instant::now();
+        loop {
+            let (_, raw) = post(
+                &format!("{s}/browse?org=acme"),
+                &person(who),
+                &json!({"op": "otel_trace", "trace_id": same_trace}),
+            )
+            .await;
+            let v: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
+            let n = v["spans"].as_array().map_or(0, Vec::len);
+            if n == want {
+                break;
+            }
+            assert!(
+                n < want && start.elapsed() < Duration::from_secs(30),
+                "{who} reads {n} spans of the export sent to carol and to dan, not {want}: {raw}"
+            );
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    }
     // Aliases take names from everyone's: an org's own admin can't give it one, or point one at it.
     for (who, org) in [("alice@acme.com", "acme"), ("gary@globex.com", "globex")] {
         let (status, body) = post(
