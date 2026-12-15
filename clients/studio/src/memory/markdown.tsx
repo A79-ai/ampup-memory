@@ -16,7 +16,7 @@ export function Markdown({
   const inline = (s: string, at: number): React.ReactNode[] =>
     s
       .split(
-        /(\*\*[^*]+\*\*|`[^`]+`|\[[^[\]]+\]\(https?:\/\/[^)\s]+\)|\[(?:e\d|[a-z][a-z0-9_]*:[^\s\]])[^[\]\n]*\](?!\())/,
+        /(\*\*[^*]+\*\*|`[^`]+`|\[[^[\]]+\]\(https?:\/\/[^)\s[]+\)|\[(?:e\d|[a-z][a-z0-9_]*:[^\s\]])[^[\]\n]*\](?!\())/,
       )
       .map((part, i) => {
         const k = `${at}-${i}`;
