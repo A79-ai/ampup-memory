@@ -36,6 +36,18 @@ def advice_learned(sb):
     return sum(mine) if sb.personal else mine.count(False)
 
 
+def wait_open(sb, sid, timeout=30):
+    """Until the session the start hook opens in the background is open (its `session-<id>` marker): a person takes
+    seconds at least before the next hook, so a replay that went on at once would end a session still opening, which
+    the hooks then discard as opened for nothing."""
+    end = time.time() + timeout
+    while time.time() < end:
+        if (sb.marks() / f"session-{sid}").exists():
+            return True
+        time.sleep(0.2)
+    return False
+
+
 def wait_inbox(sb, sid, timeout=30):
     """A late answer the hook's copy filed for the session's next hook (advice arrives one hook late)."""
     end = time.time() + timeout
@@ -580,6 +592,114 @@ class Cursor(ClaudeCode):
         return None
 
 
+class Copilot(Cursor):
+    """The plugin as VS Code's Copilot agent loads it: com.github.copilot/hooks/hooks.json under PLUGIN_ROOT
+    (sessionStart, userPromptSubmitted, agentStop, preCompact, sessionEnd), each hook's input camelCase with its
+    `sessionId`, and its output `{"additionalContext"}`. Its transcript is `~/.copilot/session-state/<id>/events.jsonl`,
+    one `{type: "user.message" | "assistant.message", data: {content}}` an event; the plugin reads its text only, so
+    tool calls and a sub-agent's work show as the agent's words. With no `+` to type, a session teaches as Cursor's
+    does, by the engine grading each request by the person's next message.
+
+    Written from the plugin's hooks file and parser (hook.rs `copilot_transcript`, `normalized`), not checked
+    against a real Copilot transcript: none was at hand."""
+
+    name = "copilot"
+    root_var = "PLUGIN_ROOT"
+    hooks_file = "com.github.copilot/hooks/hooks.json"
+
+    def install(self, sb):
+        dest = sb.home / ".vscode/agent-plugins/ampup-memory"
+        shutil.copytree(PLUGIN, dest, symlinks=True)
+        self.plugin_root = dest
+        spec = json.loads((dest / self.hooks_file).read_text())["hooks"]
+        return {ev: [(h["command"], h.get("timeoutSec", 30)) for h in hs] for ev, hs in spec.items()}
+
+    def fire(self, sb, hooks, event, payload, cwd):
+        p = {"sessionId": payload["session_id"], "hookEventName": event, "timestamp": int(time.time() * 1000),
+             "cwd": str(cwd), "transcriptPath": payload.get("transcript_path")}
+        p.update({k: v for k, v in payload.items() if k not in ("session_id", "cwd", "transcript_path")})
+        return [sb.run_hook(cmd, p, t, cwd=cwd, env_extra=self.env()) for cmd, t in hooks.get(event, [])]
+
+    def transcript(self, sb, cwd, sid):
+        d = sb.home / ".copilot/session-state" / sid
+        d.mkdir(parents=True, exist_ok=True)
+        return d / "events.jsonl"
+
+    def replay(self, sb, hooks, trace, rate=True):
+        sid = uid()
+        cwd = sb.root / "src" / trace["repo"]
+        cwd.mkdir(parents=True, exist_ok=True)
+        tp = self.transcript(sb, cwd, sid)
+        tp.touch()
+
+        def event(kind, content):
+            with open(tp, "a") as f:
+                f.write(json.dumps({"type": kind, "id": uid(), "data": {"content": content}}) + "\n")
+
+        base = {"session_id": sid, "transcript_path": str(tp), "cwd": str(cwd)}
+        self.fire(sb, hooks, "sessionStart", dict(base, source="new"), cwd)
+        wait_open(sb, sid)
+        steps = list(trace["steps"])
+        if rate:
+            steps += [("user", "Thanks, that works."), ("say", "Glad it's sorted.")]
+        for step in steps:
+            if step[0] == "user":
+                event("user.message", step[1])
+                self.fire(sb, hooks, "userPromptSubmitted", dict(base, prompt=step[1]), cwd)
+            elif step[0] == "say":
+                event("assistant.message", step[1])
+                self.fire(sb, hooks, "agentStop", base, cwd)
+            elif step[0] == "tool":
+                event("assistant.message", f"Ran {step[1]}: {json.dumps(step[2])}\n{step[3]}")
+            elif step[0] == "agent":
+                _, desc, prompt, sub, result = step
+                event("assistant.message", f"Handed to a sub-agent ({desc}): {prompt}")
+                for s in sub:
+                    event("assistant.message", f"Sub-agent ran {s[1]}: {json.dumps(s[2])}\n{s[3]}")
+                event("assistant.message", f"Sub-agent result: {result}")
+        self.fire(sb, hooks, "sessionEnd", dict(base, reason="complete"), cwd)
+        return sid
+
+    def query(self, sb, hooks, q):
+        """A session start, then the first prompt, whose hook hands the agent the session's id and advice."""
+        sid = uid()
+        cwd = sb.root / "src" / q["repo"]
+        cwd.mkdir(parents=True, exist_ok=True)
+        tp = self.transcript(sb, cwd, sid)
+        tp.write_text(json.dumps({"type": "user.message", "id": uid(), "data": {"content": q["prompt"]}}) + "\n")
+        base = {"session_id": sid, "transcript_path": str(tp), "cwd": str(cwd)}
+        ctx = [self.context(r["stdout"]) for r in self.fire(sb, hooks, "sessionStart", dict(base, source="new"), cwd)]
+        wait_open(sb, sid)
+        ctx += [self.context(r["stdout"])
+                for r in self.fire(sb, hooks, "userPromptSubmitted", dict(base, prompt=q["prompt"]), cwd)]
+        self.delivered = "first prompt" if any(ADVICE in c for c in ctx) else None
+        if not self.delivered and wait_inbox(sb, sid):
+            # Advice one hook late: Copilot's next hook that adds context is the next prompt.
+            self.delivered = "second prompt"
+            ctx += [self.context(r["stdout"])
+                    for r in self.fire(sb, hooks, "userPromptSubmitted", dict(base, prompt="go on"), cwd)]
+        return "\n".join(c for c in ctx if c)
+
+    def context(self, stdout):
+        if not stdout.strip():
+            return ""
+        try:
+            return json.loads(stdout).get("additionalContext", "")
+        except ValueError:
+            return stdout
+
+    def output_error(self, stdout):
+        if not stdout.strip():
+            return None
+        try:
+            o = json.loads(stdout)
+        except ValueError:
+            return "output that isn't JSON"
+        if not isinstance(o, dict) or not isinstance(o.get("additionalContext", ""), str):
+            return "JSON without a text additionalContext"
+        return None
+
+
 ADVICE = "Advice from the team memory (AmpUp Memory)"
 
-ADAPTERS = {a.name: a for a in (ClaudeCode(), Codex(), Cursor())}
+ADAPTERS = {a.name: a for a in (ClaudeCode(), Codex(), Cursor(), Copilot())}

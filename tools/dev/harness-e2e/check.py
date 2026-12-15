@@ -433,7 +433,10 @@ def run_harness(name, bindir, keep, settle_secs, personal=False):
             blocks = advice_blocks(ctx)
             has = bool(blocks)
             said = [k for k, phrase in TOPICS.items() if any(phrase in b for b in blocks)]
-            print(f"    {q['id']} {'advice ' + ','.join(said) if has else 'none'}  {q['prompt'][:60]}", flush=True)
+            at = getattr(ad, "delivered", None)
+            ad.delivered = None
+            print(f"    {q['id']} {'advice ' + ','.join(said) if has else 'none'}{f' (at its {at})' if has and at else ''}"
+                  f"  {q['prompt'][:60]}", flush=True)
             if q["topic"]:
                 fails.check(has and said == [q["topic"]],
                             f"{name}: query {q['id']} ({q['prompt']!r}) should get the {q['topic']} advice "

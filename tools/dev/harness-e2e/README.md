@@ -10,7 +10,7 @@ Checks, for each agent harness the plugin supports, that a team's basic flow sti
 It is the regression gate for ingestion and advice retrieval.
 
 ```bash
-tools/dev/harness-e2e/check.sh                 # claude-code, codex, cursor
+tools/dev/harness-e2e/check.sh                 # claude-code, codex, cursor, copilot; team and personal
 tools/dev/harness-e2e/check.sh codex --keep    # one harness, its sandbox kept
 ```
 
@@ -56,9 +56,12 @@ judgement.
 | `claude-code` | plugin directory, `hooks/hooks.json` | a typed `+` | the prompt hook, or the next hook (one hook late) |
 | `codex` | `ampup-memory-client hooks install --harness codex` | a typed `+` | the prompt hook, or the next prompt |
 | `cursor` | plugin directory, `cursor/hooks.json` | the next message thanking the agent (graded) | `get_advice` through the plugin's MCP server (`cursor/mcp.json`); Cursor's start hook has no prompt |
+| `copilot` | plugin directory, `com.github.copilot/hooks/hooks.json` | the next message thanking the agent (graded) | the prompt hook, one prompt late: a task's advice reaches the agent at its second prompt (the plugin's Copilot hooks have no tool hook to hand it on sooner) |
 
-Claude Code's and Codex's transcript formats follow real transcripts. Cursor's follows the plugin's parser
-(`hook.rs`: `message_of`, `typed_in`); no real Cursor transcript was at hand to check it against.
+Claude Code's and Codex's transcript formats follow real transcripts. Cursor's and Copilot's follow the plugin's
+parser (`hook.rs`: `message_of`, `typed_in`, `copilot_transcript`, `normalized`); no real Cursor or Copilot
+transcript was at hand to check them against. Copilot's start hook opens its session in the background, so its
+replay waits for the session to open before the next hook, as a person's first message would.
 
 ## Adding a harness
 
@@ -70,8 +73,7 @@ Add a class to `adapters.py` and list it in `ADAPTERS`. Each class defines:
 - `query(sb, hooks, q)`: returns what reached the agent for a new session's first prompt;
 - `context(stdout)` and `output_error(stdout)`: the harness's hook output shape.
 
-Subclass the nearest existing adapter: Copilot is Claude Code's flow with `{"additionalContext"}` and
-`events.jsonl`. Gemini, Droid and Qwen are `hooks install` harnesses like Codex.
+Subclass the nearest existing adapter. Gemini, Droid and Qwen are `hooks install` harnesses like Codex.
 
 ## When it fails
 
