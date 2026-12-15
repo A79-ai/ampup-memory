@@ -6989,8 +6989,48 @@ async fn ingest_traces(
             .otel_trace_conversations(scope, &writer, &decoded.unplaced())
             .await?
     };
+    // The episode each Claude Code session of the export already has from this sender to these readers: its spans
+    // join it. A document's name is anyone's to write through `/ingest`, so only an episode its readers are exactly
+    // this export's is joined: spans never reach a reader the sender didn't name.
+    let sessions = {
+        let store = state.store.read().unwrap().clone();
+        let vis = store.visibility(scope, crate::MAIN).await?;
+        let readers: HashSet<&String> = meta.readers.iter().collect();
+        // Each session's episodes under its prefix, oldest first, still read by exactly these readers.
+        let candidates: Vec<(String, Vec<String>)> = decoded
+            .sessions()
+            .into_iter()
+            .map(|session| {
+                let prefix = crate::otel::session_documents(namespace, &writer, &session);
+                let ids =
+                    vis.document_versions(&prefix)
+                        .into_iter()
+                        .flat_map(|(_, versions)| versions)
+                        .filter(|id| {
+                            !vis.is_gone(id)
+                                && vis.acls.get(*id).is_some_and(|acl| {
+                                    acl.iter().collect::<HashSet<_>>() == readers
+                                })
+                        })
+                        .map(str::to_string)
+                        .collect();
+                (session, ids)
+            })
+            .collect();
+        // Only one this sender's own spans already cite: `/ingest` writes no span rows, so no other caller can
+        // plant a document under the prefix for these spans to be read through.
+        let all: Vec<String> = candidates.iter().flat_map(|(_, ids)| ids.clone()).collect();
+        let owned = store.otel_episodes_of_writer(scope, &writer, &all).await?;
+        candidates
+            .into_iter()
+            .filter_map(|(session, ids)| {
+                Some((session, ids.into_iter().find(|id| owned.contains(id))?))
+            })
+            .collect::<HashMap<String, String>>()
+    };
     memstore_core::phases::mark("traces: conversations looked up");
-    let mut built = crate::otel::build(decoded, meta, namespace, &writer, &known).map_err(bad)?;
+    let mut built =
+        crate::otel::build(decoded, meta, namespace, &writer, &known, &sessions).map_err(bad)?;
     built.already = already;
     // What was stored, each citing its episode: what the scope's scoring rules are checked on.
     let (mut stored_spans, mut stored_calls) = (vec![], vec![]);

@@ -150,7 +150,8 @@ export const isOtelSession = (id: string | null | undefined): id is string =>
   !!id && id.startsWith(OTEL_SESSION);
 export const otelSessionId = (session: string) => `${OTEL_SESSION}${session}`;
 /** Where a trace's or a session's page is (`#/conversation/<entry>`). */
-export const entryHref = (entry: string) => `#/conversation/${encodeURIComponent(entry)}`;
+export const entryHref = (entry: string) =>
+  `#/conversation/${encodeURIComponent(entry)}`;
 
 /** A value as memstore reads an attribute (`pb_any`): a string, number, boolean, list or object. */
 export function anyValue(v: AnyValue | undefined): unknown {
@@ -179,6 +180,32 @@ export function attrsOf(kvs: KeyValue[] | undefined): Record<string, unknown> {
   const out: Record<string, unknown> = {};
   for (const kv of kvs ?? []) out[kv.key] = anyValue(kv.value);
   return out;
+}
+
+/** `attrs` with the result its `tool.output` events say (Claude Code's: its tool span names only the tool and its
+ * input) as `gen_ai.tool.call.result`, where no attribute says one, as otel.rs's `with_tool_output` does: one text
+ * (a file's content, a command's output) as itself, more as their JSON. */
+function withToolOutput(
+  attrs: Record<string, unknown>,
+  events: OtlpSpan["events"],
+): Record<string, unknown> {
+  if (attrs["gen_ai.tool.call.result"] != null) return attrs;
+  const said = (events ?? [])
+    .filter((e) => e.name === "tool.output")
+    .map((e) => attrsOf(e.attributes))
+    .filter((o) => Object.keys(o).length > 0)
+    .map((o) => {
+      const texts = Object.entries(o)
+        .filter(
+          ([k, v]) =>
+            k !== "file_path" && k !== "path" && typeof v === "string",
+        )
+        .map(([, v]) => v as string);
+      return texts.length === 1 ? texts[0]! : JSON.stringify(o);
+    });
+  return said.length > 0
+    ? { ...attrs, "gen_ai.tool.call.result": said.join("\n") }
+    : attrs;
 }
 
 /** A span read: its ids, name, times (ns, exact), attributes as values, status, and the row it came in. */
@@ -224,7 +251,7 @@ export function spansOf(rows: OtelRow[]): Span[] {
       kind: s.kind ?? 0,
       start: nano(s.startTimeUnixNano),
       end: nano(s.endTimeUnixNano),
-      attrs: attrsOf(s.attributes),
+      attrs: withToolOutput(attrsOf(s.attributes), s.events),
       status,
       ...(status === 2 ? { error: s.status?.message || "error" } : {}),
       service: text(res["service.name"]) ?? "app",
@@ -320,7 +347,8 @@ export function isCall(s: Span): boolean {
 /** A span counted as a model call: a call, or, in a trace of none, an agent's run that says its tokens (an
  * OpenInference Agent SDK run, one AGENT span per run), as memstore counts it (otel.rs's `is_counted`). */
 const isCounted = (s: Span, hasCalls: boolean) =>
-  isCall(s) || (!hasCalls && oiKind(s) === "AGENT" && tokensOf(s).some((n) => n > 0));
+  isCall(s) ||
+  (!hasCalls && oiKind(s) === "AGENT" && tokensOf(s).some((n) => n > 0));
 
 export const modelOf = (s: Span) => MODEL.map((k) => attr(s, k)).find(Boolean);
 
@@ -451,7 +479,11 @@ function indexed(
     const e = by.get(i) ?? {};
     if (field === roleK) e.r = text(v);
     // A content said as a list, one attribute an item (`….message.content.0`), joined by lines.
-    else if (field === contentK || (field.startsWith(contentK) && /^\.\d+$/.test(field.slice(contentK.length)))) {
+    else if (
+      field === contentK ||
+      (field.startsWith(contentK) &&
+        /^\.\d+$/.test(field.slice(contentK.length)))
+    ) {
       const t = text(v);
       if (t != null) e.c = e.c == null ? t : `${e.c}\n${t}`;
     }
@@ -486,8 +518,20 @@ export function inputs(s: Span): Said[] {
   for (const k of ["gen_ai.prompt", "span.input"])
     if (has(s, k)) out.push(...messages(s.attrs[k], "User"));
   out.push(...indexed(s, "gen_ai.prompt.", ".role", ".content", "User"));
-  out.push(...indexed(s, "llm.input_messages.", ".message.role", ".message.content", "User"));
-  if (!out.length && ["LLM", "AGENT"].includes(oiKind(s)) && has(s, "input.value")) {
+  out.push(
+    ...indexed(
+      s,
+      "llm.input_messages.",
+      ".message.role",
+      ".message.content",
+      "User",
+    ),
+  );
+  if (
+    !out.length &&
+    ["LLM", "AGENT"].includes(oiKind(s)) &&
+    has(s, "input.value")
+  ) {
     const v = s.attrs["input.value"];
     const p = parsed(v);
     out.push(
@@ -534,7 +578,9 @@ export function outputs(s: Span): Said[] {
     }
   // Not where the output messages are said: a reply that only calls tools has no content there, and its
   // `output.value` is that message as JSON.
-  const said = Object.keys(s.attrs).some((k) => k.startsWith("llm.output_messages."));
+  const said = Object.keys(s.attrs).some((k) =>
+    k.startsWith("llm.output_messages."),
+  );
   if (!out.length && !said && ["LLM", "AGENT"].includes(oiKind(s))) {
     const o = attr(s, "output.value");
     if (o != null) out.push(["Assistant", o]);
@@ -545,7 +591,12 @@ export function outputs(s: Span): Said[] {
 /** A step of an OpenTelemetry trace: when it happened (ns), and the span it was read from. `task`: it is a tool
  * run named `Task` that started a sub-agent, whose steps follow it, each naming it as `under` (the Task's span);
  * its `result` is that sub-agent's answer. */
-export type OtelStep = Step & { at: bigint; span: string; under?: string; task?: Task };
+export type OtelStep = Step & {
+  at: bigint;
+  span: string;
+  under?: string;
+  task?: Task;
+};
 
 /** What a `Task` tool run's arguments say of the sub-agent it starts. */
 export interface Task {
@@ -554,16 +605,26 @@ export interface Task {
   prompt?: string;
 }
 
-const TOOL_ARGS = ["gen_ai.tool.call.arguments", "ai.toolCall.args", "input.value"];
+const TOOL_ARGS = [
+  "gen_ai.tool.call.arguments",
+  "ai.toolCall.args",
+  "input.value",
+];
 
 /** What a tool run named `Task` says it starts: a sub-agent, by its arguments' `description`, `subagent_type` and
  * `prompt` (as coding agents' Task tool sends them). None for any other span. */
 export function taskOf(s: Span): Task | null {
   if (!isTool(s) || toolOf(s) !== "Task") return null;
-  const a = parsed(TOOL_ARGS.map((k) => s.attrs[k]).find((v) => text(v) != null));
+  const a = parsed(
+    TOOL_ARGS.map((k) => s.attrs[k]).find((v) => text(v) != null),
+  );
   if (!isObj(a)) return null;
   const word = (v: unknown) => text(v)?.trim() || undefined;
-  const out = { description: word(a.description), type: word(a.subagent_type), prompt: word(a.prompt) };
+  const out = {
+    description: word(a.description),
+    type: word(a.subagent_type),
+    prompt: word(a.prompt),
+  };
   return out.description || out.type ? out : null;
 }
 
@@ -597,14 +658,20 @@ export function otelSteps(spans: Span[]): OtelStep[] {
   if (tasks.size)
     for (const s of spans) {
       const seen = new Set<string>();
-      for (let p = byId.get(s.parent); p && !seen.has(p.id); p = byId.get(p.parent)) {
+      for (
+        let p = byId.get(s.parent);
+        p && !seen.has(p.id);
+        p = byId.get(p.parent)
+      ) {
         seen.add(p.id);
         if (tasks.has(p.id)) under.set(s.id, p);
       }
     }
   // Where the model calls carry their messages the turn's span only repeats them (an outer span's output is all
   // its calls' at once), so it is read only where they carry none.
-  const callsSay = spans.some((s) => isCall(s) && inputs(s).length + outputs(s).length > 0);
+  const callsSay = spans.some(
+    (s) => isCall(s) && inputs(s).length + outputs(s).length > 0,
+  );
   // Where the tools ran in spans of their own, a message's tool calls and results are said by those spans: a tool's
   // message is left out, and an assistant's keeps only its text (the next call re-sends "text + tool call", which
   // would otherwise read as a second, different reply).
@@ -616,7 +683,9 @@ export function otelSteps(spans: Span[]): OtelStep[] {
         : who === "Assistant"
           ? t
               .split("\n")
-              .filter((l) => !l.startsWith("calls ") && !l.startsWith("returned "))
+              .filter(
+                (l) => !l.startsWith("calls ") && !l.startsWith("returned "),
+              )
               .join("\n")
           : t;
   // `own`: a model call's own answer, said whatever came before. It is no re-sent history, and two calls may well
@@ -632,7 +701,8 @@ export function otelSteps(spans: Span[]): OtelStep[] {
     const kind = task ? "text" : (KIND_OF[who] ?? "text");
     out.push({
       kind,
-      label: kind === "tool" ? "Tool result" : task ? "Sent to the sub-agent" : who,
+      label:
+        kind === "tool" ? "Tool result" : task ? "Sent to the sub-agent" : who,
       text: t,
       at,
       span: s.id,
@@ -698,14 +768,16 @@ export function otelSteps(spans: Span[]): OtelStep[] {
   // In the order the calls started, each call's reply right after what it was sent (calls that ran side by side
   // would otherwise list every prompt before any reply), the order said kept within a call.
   const began = new Map(spans.map((s) => [s.id, s.start]));
-  const key = (s: OtelStep) => (late.has(s) ? s.at : (began.get(s.span) ?? s.at));
+  const key = (s: OtelStep) =>
+    late.has(s) ? s.at : (began.get(s.span) ?? s.at);
   // A sub-agent's steps follow its Task's, in their own order, whatever else ran beside them.
   for (const s of out) {
     const t = under.get(s.span);
     if (t) s.under = t.id;
   }
   const group = (s: OtelStep) => (s.under ? began.get(s.under)! : key(s));
-  const cmp = (a: bigint | number, b: bigint | number) => (a < b ? -1 : a > b ? 1 : 0);
+  const cmp = (a: bigint | number, b: bigint | number) =>
+    a < b ? -1 : a > b ? 1 : 0;
   return out
     .map((s, i) => ({ s, i, g: group(s), w: s.under ? 1 : 0, k: key(s) }))
     .sort((a, b) => cmp(a.g, b.g) || a.w - b.w || cmp(a.k, b.k) || a.i - b.i)
