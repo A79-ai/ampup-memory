@@ -343,7 +343,7 @@ pub(super) async fn search(
     // Whole records and names as they stood when the search asks about: then, the window's end, or now.
     let record_at = ask.valid_at.or(ask.rank_at).or(Some(i64::MAX));
     let facts = async {
-        fact_search::search(&reads, store, who, &plan)
+        fact_search::search(&reads, store, who, &plan, rank)
             .await
             .map(|(hits, _)| hits)
     };

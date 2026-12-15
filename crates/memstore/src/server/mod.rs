@@ -30,7 +30,6 @@ mod advice_merge_ops;
 mod agent_run;
 mod atlas;
 mod cards;
-mod fact_search;
 pub mod cell;
 pub mod compaction;
 mod conflict_ops;
@@ -39,6 +38,7 @@ mod dream_jobs;
 pub mod dream_review;
 mod episode_page;
 mod fact_retract;
+mod fact_search;
 mod file_keys;
 mod governance;
 mod held;
@@ -17274,7 +17274,14 @@ async fn facts(
             from,
         },
         mut missed,
-    ) = fact_search::search(&reads, store, who, &plan).await?;
+    ) = fact_search::search(
+        &reads,
+        store,
+        who,
+        &plan,
+        fact_search::rank(&reads, store, &plan).await,
+    )
+    .await?;
     crate::phases::mark("fact search");
     let more = found.len() > offset + k;
     // The hit past this page is one ranked below it; those of earlier pages were shown there.
@@ -17301,8 +17308,7 @@ async fn facts(
         // Each hit judged with the facts grouped with it; a moved hit keeps only those the model is sure of.
         true => {
             let lines = fact_search::Lines::WithGroup;
-            let (kept, _) =
-                fact_search::judge(query, found, k, started.elapsed(), lines).await;
+            let (kept, _) = fact_search::judge(query, found, k, started.elapsed(), lines).await;
             crate::phases::mark("recall judged");
             kept
         }

@@ -154,15 +154,6 @@ impl Candidates {
             .chain(&self.center_hits)
             .filter(move |h| seen.insert(h.fact.fact_id.clone()))
     }
-
-    /// Without the facts `drop` holds, from every list: another scope's copy is kept instead.
-    pub fn without(mut self, drop: &HashSet<FactId>) -> Candidates {
-        for l in [&mut self.main, &mut self.walk, &mut self.center_hits] {
-            l.retain(|h| !drop.contains(&h.fact.fact_id));
-        }
-        self.missed.retain(|m| !drop.contains(&m.hit.fact.fact_id));
-        self
-    }
 }
 
 /// [`super::search_why`] ranked by the graph too (see the module): what [`candidates`] finds, merged by
