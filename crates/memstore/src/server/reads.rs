@@ -678,11 +678,34 @@ impl Reads {
         Ok(Pool { scopes, sources })
     }
 
+    /// [`Reads::combine_unserved`], its hits noted as what the read returned ([`Reads::served`]).
+    pub(super) async fn combine(
+        &self,
+        store: &Store,
+        lists: Vec<Vec<search::Hit>>,
+        missed: Vec<(usize, search::Miss)>,
+        sources: Option<&HashMap<String, String>>,
+        k: usize,
+        explain: bool,
+    ) -> Result<(Scoped<search::Hit, FactId>, Vec<(usize, search::Miss)>)> {
+        let out = self
+            .combine_unserved(store, lists, missed, sources, k, explain)
+            .await?;
+        self.served(&out.0.items);
+        Ok(out)
+    }
+
+    /// Note fact search hits as what the read returned, with the episodes they are from (the audit row's).
+    pub(super) fn served(&self, hits: &[search::Hit]) {
+        self.note(hits.len(), served_episodes(hits));
+    }
+
     /// Each scope's hits of one fact search (`lists[i]` from [`Reads::scope_at`]`(i)`, best first) and their misses,
     /// as one list: merged by score, what another scope already showed left out, the first `k` kept, and with
     /// `explain` the hits the merge left out among the misses. `sources` (each cited episode's source), when the
-    /// caller read them already; else read here. Reading only the caller's own scope, its hits as they are.
-    pub(super) async fn combine(
+    /// caller read them already; else read here. Reading only the caller's own scope, its hits as they are. Not
+    /// noted as returned: a caller that orders the list again and cuts it notes what it returns.
+    pub(super) async fn combine_unserved(
         &self,
         store: &Store,
         lists: Vec<Vec<search::Hit>>,
@@ -693,7 +716,6 @@ impl Reads {
     ) -> Result<(Scoped<search::Hit, FactId>, Vec<(usize, search::Miss)>)> {
         if !self.fans_out() {
             let items = lists.into_iter().next().unwrap_or_default();
-            self.note(items.len(), served_episodes(&items));
             return Ok((
                 Scoped {
                     items,
@@ -729,7 +751,6 @@ impl Reads {
             sources,
         );
         let out = scoped(merged, k, |h| h.fact.fact_id.clone());
-        self.note(out.items.len(), served_episodes(&out.items));
         if explain {
             let kept: HashSet<&FactId> = out.items.iter().map(|h| &h.fact.fact_id).collect();
             for (i, mut h) in all {

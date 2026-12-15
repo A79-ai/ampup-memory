@@ -4921,6 +4921,9 @@ pub struct Parts {
     /// What the distance rerank added to its score to keep the groups apart when scopes' hits are merged by score
     /// (see [`graph`]): `score - lift` is its merged score.
     pub lift: f32,
+    /// How directly the decisions model judged the fact answers the query (0 to 1), where it ordered the search
+    /// (`Settings::judged_ranking`); None where it didn't.
+    pub judged: Option<f32>,
 }
 
 /// A fact the search found and the caller may read that isn't among the hits, and why ([`search_why`]). A fact the
