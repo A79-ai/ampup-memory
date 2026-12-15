@@ -17323,7 +17323,7 @@ async fn facts(
         widen_until: judged_until
             .filter(|_| !explain)
             .map(|until| (offset + k + 1, until)),
-        // The prompt hook's recall (`judge`) has its 1.5 s; an agent's or Studio's search, longer.
+        // The prompt hook's recall (`judge`) also skips the model after a slow search, its 1.5 s being all it has.
         jev: match judge {
             true => crate::jev_rank::Budget::HOOK,
             false => crate::jev_rank::Budget::AGENT,

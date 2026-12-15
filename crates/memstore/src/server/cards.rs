@@ -337,7 +337,7 @@ pub(super) async fn search(
         explain: false,
         grouped: false,
         widen_until: None,
-        // The prompt hook's recall (`judge`) has its 1.5 s; an agent's search mid-task, longer.
+        // The prompt hook's recall (`judge`) also skips the model after a slow search, its 1.5 s being all it has.
         jev: match ask.judge {
             true => crate::jev_rank::Budget::HOOK,
             false => crate::jev_rank::Budget::AGENT,
