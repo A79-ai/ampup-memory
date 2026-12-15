@@ -165,6 +165,9 @@ pub struct Space {
     source: String,
     /// The person it belongs to ([`user_id`](crate::people::directory::user_id)); none for the team's.
     owner: Option<String>,
+    /// Who its owner is, as ACL entries, where no `user:` entry can name them: a server that identifies no one
+    /// keeps its one caller's own records to its groups ([`Space::mine_kept_to`]).
+    kept_to: Option<Vec<String>>,
 }
 
 impl Space {
@@ -173,6 +176,7 @@ impl Space {
             prefix: PREFIX.into(),
             source: SOURCE.into(),
             owner: None,
+            kept_to: None,
         }
     }
 
@@ -190,6 +194,17 @@ impl Space {
             prefix: format!("{MINE}{hash}/"),
             source: format!("{}{id}", crate::PERSONAL_ADVICE_SOURCE),
             owner: Some(id),
+            kept_to: None,
+        }
+    }
+
+    /// `user`'s own space where no `user:` entry can name them (a server that identifies no one's one caller): the
+    /// same space [`Space::mine`] finds for them, written for `acl`, the entries that caller's own sessions are kept
+    /// to there.
+    pub fn mine_kept_to(user: &str, acl: &[String]) -> Self {
+        Self {
+            kept_to: Some(acl.to_vec()),
+            ..Self::mine(user)
         }
     }
 
@@ -216,9 +231,29 @@ impl Space {
         if self.owner.is_some() { MINE_KEY } else { "" }
     }
 
-    /// The audience a space is written for, when it is one person's.
-    pub fn audience(&self) -> Option<String> {
-        self.owner.as_ref().map(|u| format!("user:{u}"))
+    /// The audience a space is written for, when it is one person's: them (`user:<id>`), or the entries it is kept
+    /// to ([`Space::mine_kept_to`]). Empty for the team's, and for a person no ACL entry can name with nothing to
+    /// keep it to: [`Space::own_acl`] refuses that one rather than fall back to the team's audience.
+    pub fn audience(&self) -> Vec<String> {
+        match (&self.owner, &self.kept_to) {
+            (Some(_), Some(acl)) => acl.clone(),
+            (Some(u), None) if crate::auth::is_user_id(u) => vec![format!("user:{u}")],
+            _ => vec![],
+        }
+    }
+
+    /// The ACL a space is read and written as: its owner's audience, or for the team's, `team`. A person's space
+    /// with no audience is refused, never written for the team's.
+    fn own_acl<'a>(&self, team: &'a [String]) -> Result<std::borrow::Cow<'a, [String]>> {
+        let own = self.audience();
+        match (&self.owner, own.is_empty()) {
+            (None, _) => Ok(std::borrow::Cow::Borrowed(team)),
+            (Some(_), false) => Ok(std::borrow::Cow::Owned(own)),
+            (Some(u), true) => Err(Refused(format!(
+                "{u} can't be named in an ACL, so their own advice couldn't be kept to them"
+            ))
+            .into()),
+        }
     }
 
     /// The document that holds the note a session was served as `key` (`mine:` names one of `user`'s own).
@@ -6490,8 +6525,8 @@ async fn learn_space_with(
         return Ok(Learned::default());
     }
     // A personal space is written for its owner, whatever audience the caller passed.
-    let own: Vec<String> = space.audience().into_iter().collect();
-    let acl = if own.is_empty() { acl } else { &own };
+    let own = space.own_acl(acl)?;
+    let acl = &*own;
     let (mut runs, overridden) = runs_and_overrides(store, scope, space.owner.as_deref()).await?;
     // The team learns nothing from the accounts its admins set apart (a shared login, an eval harness's): their
     // runs are left out, and any sorted before are taken out of the map, so no note rests on them.
@@ -8328,8 +8363,8 @@ pub async fn merge_plan(
     space: &Space,
     ask: bool,
 ) -> Result<crate::advice_merge::Plan> {
-    let own: Vec<String> = space.audience().into_iter().collect();
-    let acl = if own.is_empty() { acl } else { &own };
+    let own = space.own_acl(acl)?;
+    let acl = &*own;
     let who = reader(acl);
     let Some(map) = read_map(&store.pin(scope, crate::MAIN).await?, store, &who, space).await?
     else {
@@ -8364,8 +8399,8 @@ pub async fn unmerge(
     space: &Space,
     keys: &BTreeSet<String>,
 ) -> Result<Vec<String>> {
-    let own: Vec<String> = space.audience().into_iter().collect();
-    let acl = if own.is_empty() { acl } else { &own };
+    let own = space.own_acl(acl)?;
+    let acl = &*own;
     let session = store.pin(scope, crate::MAIN).await?;
     let who = reader(acl);
     let Some(mut map) = read_map(&session, store, &who, space).await? else {

@@ -901,14 +901,14 @@ pub async fn personal_soon(store: &Store, scope: &Scope, cx: &Extractor) -> Resu
             s.tried.clone(),
         )
     };
-    let by_person = rewarded_by_person(store, scope).await?;
+    let (by_person, fixed) = rewarded_by_person(store, scope).await?;
     let session = store.pin(scope, MAIN).await?;
     let min = min_new();
     let (mut due, mut waits) = (vec![], BTreeMap::new());
     // The runs looked at here that are new to their person's map still: a tried run that isn't is dropped.
     let (mut looked, mut unsorted) = (BTreeSet::new(), BTreeSet::new());
     for (person, runs) in &by_person {
-        if !crate::auth::is_user_id(person) {
+        if own_space(person, fixed.as_ref()).is_none() {
             continue;
         }
         if seen.get(person) == Some(&runs.len()) && !waiting.contains_key(person) {
@@ -963,7 +963,10 @@ pub async fn personal_soon(store: &Store, scope: &Scope, cx: &Extractor) -> Resu
                 .insert(person, now);
             continue;
         };
-        match learn_person(store, scope, &cx, &person, &new, &mut tried).await {
+        let Some(space) = own_space(&person, fixed.as_ref()) else {
+            continue;
+        };
+        match learn_person(store, scope, &cx, &space, &new, &mut tried).await {
             Some(notes) => learned += usize::from(notes > 0),
             // The model down: tried again once the throttle lets them.
             None => {
@@ -1026,12 +1029,12 @@ fn mine(id: &str) -> String {
 }
 
 /// Each person's runs and sessions a learn sorts ([`crate::advice::sorts`]), with whether someone gave each its
-/// reward ([`crate::advice::given`]), by person.
-async fn rewarded_by_person(
-    store: &Store,
-    scope: &Scope,
-) -> Result<BTreeMap<String, Vec<(String, bool)>>> {
+/// reward ([`crate::advice::given`]), by person; and the ACL the sessions of a server that identifies no one
+/// ([`crate::server::SERVICE_PRINCIPAL`]'s) are kept to, when every one of its rows is a session and they all agree on
+/// one ([`fixed_audience`]).
+async fn rewarded_by_person(store: &Store, scope: &Scope) -> Result<ByPerson> {
     let mut by_person: BTreeMap<String, Vec<(String, bool)>> = BTreeMap::new();
+    let mut fixed: Option<Option<Vec<String>>> = None;
     // With the session rows this server holds still (`crate::sessions::list`): a session graded a moment ago is
     // graded here, not a flush later.
     for l in crate::sessions::list(store, scope)
@@ -1040,12 +1043,51 @@ async fn rewarded_by_person(
         .filter(|l| crate::advice::sorts(l))
     {
         let given = crate::advice::given(&l);
+        let person = crate::auth::acl::norm_id(l.asker.trim());
+        if person == crate::server::SERVICE_PRINCIPAL {
+            // A run (`runs load`) carries no ACL here, and may be kept to other groups than the sessions: with one,
+            // nothing says the advice its text teaches would stay with its readers, so there is no space at all.
+            let acl = l.session.as_ref().map(|s| s.acl.to_vec());
+            fixed = Some(match (fixed, acl) {
+                (None, Some(acl)) => Some(acl),
+                (Some(Some(a)), Some(acl)) if a == acl => Some(a),
+                _ => None,
+            });
+        }
         by_person
-            .entry(crate::auth::acl::norm_id(l.asker.trim()))
+            .entry(person)
             .or_default()
             .push((l.answer_id.clone(), given));
     }
-    Ok(by_person)
+    let fixed = fixed.flatten().filter(|a| fixed_audience(a));
+    Ok((by_person, fixed))
+}
+
+type ByPerson = (BTreeMap<String, Vec<(String, bool)>>, Option<Vec<String>>);
+
+/// Whether `acl` may be a fixed-identity server's caller's own advice audience: the groups its sessions are kept to
+/// there (`own_acl` in the server), and nothing wider. No `*`, no person, no role: anything else is refused.
+fn fixed_audience(acl: &[String]) -> bool {
+    !acl.is_empty()
+        && acl.iter().all(|a| {
+            a.strip_prefix("group:")
+                .is_some_and(|g| !g.is_empty() && crate::auth::is_acl_id(g))
+        })
+}
+
+/// The space `person`'s own advice is learned in, if they have one: a person an ACL entry names, or a server that
+/// identifies no one's one caller, its advice kept to the groups its sessions are (`fixed`). Anyone else (a service
+/// key) has no space to write for.
+fn own_space(person: &str, fixed: Option<&Vec<String>>) -> Option<crate::advice::Space> {
+    if crate::auth::is_user_id(person) {
+        return Some(crate::advice::Space::mine(person));
+    }
+    match fixed {
+        Some(acl) if person == crate::server::SERVICE_PRINCIPAL => {
+            Some(crate::advice::Space::mine_kept_to(person, acl))
+        }
+        _ => None,
+    }
 }
 
 /// Of `person`'s `runs`, the ones their own map doesn't hold yet.
@@ -1098,12 +1140,11 @@ async fn learn_person(
     store: &Store,
     scope: &Scope,
     cx: &Extractor,
-    person: &str,
+    space: &crate::advice::Space,
     new: &[(String, bool)],
     tried: &mut BTreeSet<String>,
 ) -> Option<usize> {
-    let space = crate::advice::Space::mine(person);
-    match crate::advice::learn_in(store, scope, cx, &[], MIN_WRONG, &space).await {
+    match crate::advice::learn_in(store, scope, cx, &[], MIN_WRONG, space).await {
         Ok(l) => {
             tried.extend(new.iter().map(|(id, _)| mine(id)));
             if l.notes == 0 {
@@ -1148,14 +1189,15 @@ async fn personal(
     // and pinned again for the next person's.
     let mut session = None;
     let (mut learned, mut tries) = (0, 0);
-    for (person, runs) in rewarded_by_person(store, scope).await? {
+    let (by_person, fixed) = rewarded_by_person(store, scope).await?;
+    for (person, runs) in by_person {
         if tries >= max {
             break;
         }
         // An asker no ACL entry can name (a service key) has no space to write for.
-        if !crate::auth::is_user_id(&person) {
+        let Some(space) = own_space(&person, fixed.as_ref()) else {
             continue;
-        }
+        };
         let pinned = match session.take() {
             Some(s) => s,
             None => store.pin(scope, MAIN).await?,
@@ -1170,7 +1212,7 @@ async fn personal(
         };
         tries += 1;
         session = None;
-        if let Some(notes) = learn_person(store, scope, cx, &person, &new, tried).await {
+        if let Some(notes) = learn_person(store, scope, cx, &space, &new, tried).await {
             learned += usize::from(notes > 0);
         }
     }
