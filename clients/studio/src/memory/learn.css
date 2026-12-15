@@ -1432,6 +1432,11 @@
     padding: var(--s4);
     overflow: auto;
   }
+  /* The body scrolls as a whole: a part that scrolls on its own (a diff, a file) would otherwise shrink to a sliver
+     under a long list above it, since a flex item that clips may shrink to nothing. */
+  .rs-modal-body > * {
+    flex-shrink: 0;
+  }
   .rs-modal-foot {
     display: flex;
     align-items: center;
