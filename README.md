@@ -19,7 +19,7 @@ curl -fsSL https://raw.githubusercontent.com/A79-ai/ampup-memory/main/install.sh
 Then see what your last 30 days of Claude Code sessions read twice:
 [three commands](#2-index-your-claude-code-sessions-and-open-the-ui).
 
-<p align="center"><img src="docs/assets/readme/learn-loop.gif" alt="An agent fixes a billing total that is a cent off by rounding the total once, and finance's check fails (expected 0.36, got 0.38). AmpUp Memory learns a note from the graded runs: round each line to the cent with ROUND_HALF_EVEN, then add the lines; quantizing only the total keeps the cent error. On a new refund ticket the agent is served that note and finance's check passes the first time." width="820"><br><sub>A real run: Claude Haiku on a small billing repo, graded by finance's checks, with the note AmpUp Memory learned</sub></p>
+<p align="center"><img src="docs/assets/readme/learn-loop.gif" alt="Three past sessions each take the same two wrong turns before reaching the right answer. AmpUp Memory learns one advice note from them: when to use it, what worked in the runs that passed, and the wrong turn to avoid. The next session starts with that note and reaches the right answer without the wrong turns." width="820"><br><sub>How it works: it learns a note from your past sessions and gives it to the next one</sub></p>
 
 **[Docs](https://docs.ampup.ai/ampup-memory/overview)** · **[Website](https://www.ampup.ai/ampup-memory)** ·
 [Quickstart](https://docs.ampup.ai/ampup-memory/quickstart) · [Benchmarks](benchmarks/README.md)
