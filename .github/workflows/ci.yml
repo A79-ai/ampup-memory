@@ -42,7 +42,7 @@ jobs:
     steps:
       # A pull request's checkout is its merge commit: HEAD^1 is the base it merges into, so the diff is the pull
       # request's whole change however many commits, force-pushes or rebases it went through.
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 2
       - id: diff
@@ -63,7 +63,7 @@ jobs:
       && needs.changes.outputs.rust != 'false'
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/rust
         with:
           target: clippy
@@ -108,7 +108,7 @@ jobs:
       && needs.changes.outputs.notices != 'false'
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install the pinned toolchain
         run: rustup toolchain install && rustc -V
       # The script's pinned cargo-about, kept between runs so a run downloads it only when the pin changes.
@@ -116,7 +116,7 @@ jobs:
         id: about
         run: echo "version=$(sed -n 's/^ABOUT_VERSION=//p' .github/scripts/third-party-notices.sh)" >> "$GITHUB_OUTPUT"
       - name: Cache cargo-about
-        uses: actions/cache@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/memstore/cargo-about-${{ steps.about.outputs.version }}
           key: cargo-about-${{ steps.about.outputs.version }}-${{ runner.os }}-${{ runner.arch }}
@@ -140,8 +140,8 @@ jobs:
       && needs.changes.outputs.studio != 'false'
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24.22.2
           cache: npm
@@ -163,7 +163,7 @@ jobs:
       && needs.changes.outputs.rust != 'false'
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       # Pure local fixtures and fake servers: the search benchmark's failure gates, without latency measurements or
       # a live organization. Skipped where the benchmark isn't in the tree.
       - name: Search benchmark regression tests
@@ -174,11 +174,11 @@ jobs:
           target: test
       # The default local embedding model (fastembed, from Hugging Face) is downloaded on first use.
       - name: Cache the embedding model
-        uses: actions/cache@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/memstore/models
           key: embed-models-v1
-      - uses: taiki-e/install-action@5488ac5a951645ce95062214902ac4b6bc1a1037 # v2.87.32
+      - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
         with:
           tool: nextest
       - name: Build
@@ -214,7 +214,7 @@ jobs:
       && needs.changes.outputs.iam != 'false'
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Modules to check
         id: modules
         run: |
@@ -270,7 +270,7 @@ jobs:
       && needs.changes.outputs.numbers != 'false'
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Tables, chart and alt text are what numbers.json gives
         run: python3 benchmarks/tools/render.py --check
       - name: Every figure in the READMEs is in numbers.json
@@ -289,7 +289,7 @@ jobs:
     outputs:
       changed: ${{ steps.diff.outputs.changed }}
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
       - id: diff
@@ -309,7 +309,7 @@ jobs:
       run:
         shell: bash
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install the pinned toolchain
         run: rustup toolchain install && rustc -V
       - name: The plugin's Windows launcher is the build of its source
@@ -328,7 +328,7 @@ jobs:
             echo "::error file=clients/plugins/ampup-memory/bin/ampup-memory-client.exe::not the build of crates/ampup-memory-launcher: commit this run's ampup-memory-launcher artifact there"
             exit 1
           }
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: ampup-memory-launcher

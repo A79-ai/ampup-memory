@@ -25,7 +25,7 @@ runs:
           df -h / | tail -1
         fi
     - name: Install protoc
-      uses: taiki-e/install-action@5488ac5a951645ce95062214902ac4b6bc1a1037 # v2.87.32
+      uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
       with:
         tool: protoc
     - name: Install the pinned toolchain
@@ -40,7 +40,7 @@ runs:
         save-if: ${{ github.ref == 'refs/heads/main' }}
     # ort-sys downloads prebuilt ONNX Runtime binaries in its build script; a flaky CDN failed a cold build.
     - name: Cache the ONNX Runtime download
-      uses: actions/cache@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: ~/.cache/ort.pyke.io
         key: ort-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}
