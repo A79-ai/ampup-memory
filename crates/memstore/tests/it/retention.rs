@@ -869,6 +869,24 @@ async fn old_messages_age_out_for_everyone_and_a_purge_removes_them() {
         .await
         .unwrap();
     assert!(!in_files("xqspanold").is_empty() && !in_files("xqspanyoung").is_empty());
+    // The trace tables' small files are merged by day as well as at night (`trace_tail`): the old span and call,
+    // merged into one file with the young ones, still go with the purge, and the young ones stay.
+    store
+        .write_otel_spans(&acme, &[span("xqspanyoung2", &young)])
+        .await
+        .unwrap();
+    store
+        .write_otel_calls(&acme, &[call("xqcallyoung2", &young)])
+        .await
+        .unwrap();
+    for table in ["otel_spans", "otel_calls"] {
+        let merged = store
+            .compact_tail(&acme, table, u64::MAX, 2)
+            .await
+            .unwrap()
+            .expect("the small files are merged");
+        assert_eq!(merged.removed, 0, "{table}");
+    }
     // Feedback on a trace (`memstore::otel_feedback`) goes with the episode its trace is read through.
     let said = |note: &str, episode: &String| memstore::otel_feedback::FeedbackRow {
         feedback_id: note.to_string(),
@@ -994,7 +1012,9 @@ async fn old_messages_age_out_for_everyone_and_a_purge_removes_them() {
         "xqteamslack",
         "xqscriptyoung",
         "xqcallyoung",
+        "xqcallyoung2",
         "xqspanyoung",
+        "xqspanyoung2",
         "xqfbyoung",
         "xqlistyoung",
         "xqscoreyoung",

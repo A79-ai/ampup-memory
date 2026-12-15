@@ -181,49 +181,76 @@ impl Store {
         }
     }
 
+    /// `read` over the table as loaded now (`T`'s default when there is none), loaded and read again when one of its
+    /// files is gone: its small files are merged during the day too, on the writer lease's holder, whose swap deletes
+    /// the files it replaced at once, so a read on another server that loaded the table just before finds them gone
+    /// ([`crate::retry::is_swept`]). Loaded again, it names the merged ones.
+    async fn spans_read<T, F, Fut>(&self, scope: &Scope, read: F) -> Result<T>
+    where
+        T: Default,
+        F: Fn(iceberg::table::Table) -> Fut,
+        Fut: std::future::Future<Output = Result<T>>,
+    {
+        let mut tries = 0u64;
+        loop {
+            let Some(table) = self.otel_spans_table(scope).await? else {
+                return Ok(T::default());
+            };
+            match read(table).await {
+                Err(e) if crate::retry::is_swept(&e) && tries < 5 => {
+                    tries += 1;
+                    tokio::time::sleep(std::time::Duration::from_millis(20 * tries)).await;
+                }
+                r => return r,
+            }
+        }
+    }
+
     /// The spans of `scope` that started at or after `since` (µs), without their bodies: one per span and episode
     /// it is read through (the newest row of each), oldest first.
     pub async fn otel_span_heads(&self, scope: &Scope, since: i64) -> Result<Vec<SpanRow>> {
-        let Some(table) = self.otel_spans_table(scope).await? else {
-            return Ok(vec![]);
-        };
-        let after = iceberg::expr::Reference::new("started_at")
-            .greater_than_or_equal_to(iceberg::spec::Datum::timestamptz_micros(since));
-        // A table from before `listed_attrs` has no such column to select until a span is written to it.
-        let schema = table.metadata().current_schema();
-        let heads: Vec<&str> = HEADS
-            .into_iter()
-            .filter(|c| schema.field_by_name(c).is_some())
-            .collect();
-        let batches = crate::scan_rows(&table, Some(&heads), Some(after)).await?;
-        Ok(rows_of(&batches, false))
-            .map(|r| r.into_iter().filter(|s| s.started_at >= since).collect())
+        self.spans_read(scope, |table| async move {
+            let after = iceberg::expr::Reference::new("started_at")
+                .greater_than_or_equal_to(iceberg::spec::Datum::timestamptz_micros(since));
+            // A table from before `listed_attrs` has no such column to select until a span is written to it.
+            let schema = table.metadata().current_schema();
+            let heads: Vec<&str> = HEADS
+                .into_iter()
+                .filter(|c| schema.field_by_name(c).is_some())
+                .collect();
+            let batches = crate::scan_rows(&table, Some(&heads), Some(after)).await?;
+            Ok(rows_of(&batches, false)
+                .into_iter()
+                .filter(|s| s.started_at >= since)
+                .collect())
+        })
+        .await
     }
 
     /// Every episode a span of `scope` is read through, once each.
     pub async fn otel_span_episodes(&self, scope: &Scope) -> Result<Vec<String>> {
-        let Some(table) = self.otel_spans_table(scope).await? else {
-            return Ok(vec![]);
-        };
-        let mut seen = std::collections::HashSet::new();
-        for b in crate::scan_rows(&table, Some(&["episodes"]), None).await? {
-            seen.extend(strings(&b, "episodes"));
-        }
-        Ok(seen.into_iter().collect())
+        self.spans_read(scope, |table| async move {
+            let mut seen = std::collections::HashSet::new();
+            for b in crate::scan_rows(&table, Some(&["episodes"]), None).await? {
+                seen.extend(strings(&b, "episodes"));
+            }
+            Ok(seen.into_iter().collect())
+        })
+        .await
     }
 
     /// Every span of the trace `trace_id` in `scope`, whole: one per span and episode it is read through.
     pub async fn otel_trace_spans(&self, scope: &Scope, trace_id: &str) -> Result<Vec<SpanRow>> {
-        let Some(table) = self.otel_spans_table(scope).await? else {
-            return Ok(vec![]);
-        };
-        let is = iceberg::expr::Reference::new("trace_id")
-            .equal_to(iceberg::spec::Datum::string(trace_id));
-        let batches = crate::scan_rows(&table, None, Some(is)).await?;
-        Ok(rows_of(&batches, true)
-            .into_iter()
-            .filter(|s| s.trace_id == trace_id)
-            .collect())
+        self.spans_read(scope, |table| async move {
+            let is = iceberg::expr::Reference::new("trace_id")
+                .equal_to(iceberg::spec::Datum::string(trace_id));
+            let batches = crate::scan_rows(&table, None, Some(is)).await?;
+            Ok(rows_of(&batches, true)
+                .into_iter()
+                .filter(|s| s.trace_id == trace_id)
+                .collect())
+        })
+        .await
     }
 
     /// Every span of the traces `traces` in `scope`, whole, in one read: one per span and episode it is read
@@ -233,20 +260,21 @@ impl Store {
         scope: &Scope,
         traces: &[String],
     ) -> Result<Vec<SpanRow>> {
-        let Some(table) = self.otel_spans_table(scope).await? else {
-            return Ok(vec![]);
-        };
         if traces.is_empty() {
             return Ok(vec![]);
         }
         let wanted: std::collections::HashSet<&str> = traces.iter().map(String::as_str).collect();
-        let is = iceberg::expr::Reference::new("trace_id")
-            .is_in(traces.iter().map(iceberg::spec::Datum::string));
-        let batches = crate::scan_rows(&table, None, Some(is)).await?;
-        Ok(rows_of(&batches, true)
-            .into_iter()
-            .filter(|s| wanted.contains(s.trace_id.as_str()))
-            .collect())
+        let wanted = &wanted;
+        self.spans_read(scope, |table| async move {
+            let is = iceberg::expr::Reference::new("trace_id")
+                .is_in(traces.iter().map(iceberg::spec::Datum::string));
+            let batches = crate::scan_rows(&table, None, Some(is)).await?;
+            Ok(rows_of(&batches, true)
+                .into_iter()
+                .filter(|s| wanted.contains(s.trace_id.as_str()))
+                .collect())
+        })
+        .await
     }
 
     /// The episode of each trace of `traces` whose conversation `writer` sent before (none for a trace it sent
@@ -257,36 +285,38 @@ impl Store {
         writer: &str,
         traces: &[String],
     ) -> Result<HashMap<String, String>> {
-        let Some(table) = self.otel_spans_table(scope).await? else {
-            return Ok(HashMap::new());
-        };
         if traces.is_empty() {
             return Ok(HashMap::new());
         }
         let wanted: std::collections::HashSet<&str> = traces.iter().map(String::as_str).collect();
-        let is = iceberg::expr::Reference::new("trace_id")
-            .is_in(traces.iter().map(iceberg::spec::Datum::string));
-        let cols = ["trace_id", "episodes", "writer", "listed", "recorded_at"];
-        let mut newest: HashMap<String, (i64, String)> = HashMap::new();
-        for b in crate::scan_rows(&table, Some(&cols), Some(is)).await? {
-            let (trace, eps, w, listed, at) = (
-                strings(&b, "trace_id"),
-                strings(&b, "episodes"),
-                strings(&b, "writer"),
-                longs(&b, "listed"),
-                timestamps(&b, "recorded_at"),
-            );
-            for i in 0..b.num_rows() {
-                if w[i] != writer || listed[i] == Some(1) || !wanted.contains(trace[i].as_str()) {
-                    continue;
-                }
-                let at = at[i].unwrap_or_default();
-                if newest.get(&trace[i]).is_none_or(|(t, _)| *t < at) {
-                    newest.insert(trace[i].clone(), (at, eps[i].clone()));
+        let wanted = &wanted;
+        self.spans_read(scope, |table| async move {
+            let is = iceberg::expr::Reference::new("trace_id")
+                .is_in(traces.iter().map(iceberg::spec::Datum::string));
+            let cols = ["trace_id", "episodes", "writer", "listed", "recorded_at"];
+            let mut newest: HashMap<String, (i64, String)> = HashMap::new();
+            for b in crate::scan_rows(&table, Some(&cols), Some(is)).await? {
+                let (trace, eps, w, listed, at) = (
+                    strings(&b, "trace_id"),
+                    strings(&b, "episodes"),
+                    strings(&b, "writer"),
+                    longs(&b, "listed"),
+                    timestamps(&b, "recorded_at"),
+                );
+                for i in 0..b.num_rows() {
+                    if w[i] != writer || listed[i] == Some(1) || !wanted.contains(trace[i].as_str())
+                    {
+                        continue;
+                    }
+                    let at = at[i].unwrap_or_default();
+                    if newest.get(&trace[i]).is_none_or(|(t, _)| *t < at) {
+                        newest.insert(trace[i].clone(), (at, eps[i].clone()));
+                    }
                 }
             }
-        }
-        Ok(newest.into_iter().map(|(t, (_, e))| (t, e)).collect())
+            Ok(newest.into_iter().map(|(t, (_, e))| (t, e)).collect())
+        })
+        .await
     }
 
     /// Record `rows` in `scope`: each span read through an episode written before it.
