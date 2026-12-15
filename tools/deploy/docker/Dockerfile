@@ -5,7 +5,7 @@
 # Unlike tools/deploy/spcs/Dockerfile (which packages a binary built elsewhere) the runtime has a shell (busybox),
 # for jobs that run a script.
 # trixie, not bookworm: ort's prebuilt ONNX Runtime needs GCC 13+'s libstdc++.
-FROM rust:1.99-trixie AS chef
+FROM rust:1.100-trixie AS chef
 # libprotobuf-dev: the well-known .proto files (google/protobuf/empty.proto) Lance imports.
 RUN apt-get update && apt-get install -y --no-install-recommends protobuf-compiler libprotobuf-dev \
     && rm -rf /var/lib/apt/lists/*
