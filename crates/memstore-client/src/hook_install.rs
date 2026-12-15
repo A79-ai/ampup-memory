@@ -558,6 +558,45 @@ fn with_hooks(u: &str) -> String {
     format!("{u}{sep}hooks=sessions")
 }
 
+/// Run where Codex's hooks ran: an MCP entry in `~/.codex/config.toml` that reaches the server at a URL naming no
+/// `hooks` mode (written before `hooks install` added it, or by hand) gets `hooks=sessions`, so Codex's model stops
+/// opening a second session beside the hooks'. Codex reads it at its next start. Returns whether it changed.
+pub fn mark_codex_mcp_hooked() -> Result<bool> {
+    let path = home()?.join(".codex/config.toml");
+    let text = match std::fs::read_to_string(&path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e).with_context(|| format!("read {}", path.display())),
+    };
+    let mut toml: toml_edit::DocumentMut = text
+        .parse()
+        .with_context(|| format!("{} is not TOML", path.display()))?;
+    let Some(servers) = toml
+        .get_mut("mcp_servers")
+        .and_then(|s| s.as_table_like_mut())
+    else {
+        return Ok(false);
+    };
+    let mut changed = false;
+    for name in SERVER_NAMES {
+        let Some(url) = servers
+            .get_mut(name)
+            .and_then(|e| e.as_table_like_mut())
+            .and_then(|e| e.get_mut("url"))
+        else {
+            continue;
+        };
+        let Some(u) = url.as_str() else { continue };
+        let query = u.split_once('?').map_or("", |(_, q)| q);
+        if query.split('&').any(|p| p.starts_with("hooks=")) {
+            continue;
+        }
+        *url = toml_edit::value(with_hooks(u));
+        changed = true;
+    }
+    Ok(changed && write(&path, &toml.to_string(), false, false)?)
+}
+
 /// Codex runs no hook a person hasn't trusted, and asks again once an install changes them.
 const CODEX_TRUST: &str = "Codex skips new hooks until you trust them: run /hooks in Codex (in its app, Settings → \
                            Hooks) and trust AmpUp Memory's";
