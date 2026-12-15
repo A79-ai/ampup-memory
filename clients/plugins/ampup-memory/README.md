@@ -6,7 +6,7 @@ skills in [`skills/`](skills):
 | | Claude Code | Cursor | Codex | ChatGPT |
 |---|---|---|---|---|
 | Manifest | `.claude-plugin/plugin.json` | `.cursor-plugin/plugin.json` | `plugin.json` (Agent Plugins 1.0) | `plugin.json` (the same) |
-| MCP server | `ampup-memory-client mcp` (stdio, signed in as the CLI is; `ampup-memory mcp` where only AmpUp Memory is installed) | `ampup-memory mcp` | `mcp.json`'s server: a local one by default, a team's over HTTPS with OAuth sign-in | a team's server over HTTPS, OAuth sign-in |
+| MCP server | `ampup-memory-client mcp` (stdio, signed in as the CLI is; `ampup-memory mcp` where only AmpUp Memory is installed) | `ampup-memory mcp` | `mcp.json`'s: `ampup-memory-client mcp`, signed in as the CLI is | a team's server over HTTPS, OAuth sign-in |
 | Hooks | every session event, below | session start, stop, compaction, end | through `ampup-memory hooks install --harness codex` | none |
 | Commands | `/ampup-memory:login`, `good`, `bad`, `outcome`, `remember`, `search`, `forget`, `facts`, `advises`, `stats`, `index`, `status`; `+` or `-` alone rates the session | `ampup-memory-search`, `ampup-memory-remember` | none | none |
 
@@ -203,9 +203,9 @@ VS Code's Copilot agent takes the plugin's hooks (`com.github.copilot/hooks/hook
 **Chat: Install Plugin from Source** (Cmd/Ctrl-Shift-P) and this repository, reload the window, and sign in once in a
 terminal with `~/.local/bin/ampup-memory-client join <server>` (the plugin installs the client at the first chat's
 start). Each chat is then an AmpUp Memory session: its start recalls what the memory knows, its first prompt hands
-the agent the session's id and advice, and its end is recorded to learn from. Its MCP server is `mcp.json`'s (a
-local server by default), so the agent's own calls (`get_advice`, `search_memory`, `remember_memory`) work where that
-server runs. Use the plugin or `ampup-memory-client hooks install --harness copilot`, not both, or every hook runs
+the agent the session's id and advice, and its end is recorded to learn from. Its MCP server is `mcp.json`'s,
+`ampup-memory-client mcp`, signed in as the client is, so the agent can also search, remember and ask for advice
+itself; it is told the hooks open and close the session. Use the plugin or `ampup-memory-client hooks install --harness copilot`, not both, or every hook runs
 twice.
 
 ## In Codex
@@ -215,11 +215,11 @@ Codex reads the portable manifest (`plugin.json`, `mcp.json`, `skills/`):
 ```bash
 codex plugin marketplace add A79-ai/ampup-memory  # .agents/plugins/marketplace.json
 codex plugin add ampup-memory@ampup-memory
-codex mcp login ampup-memory                      # OAuth sign-in, once mcp.json names the team's server
+~/.local/bin/ampup-memory-client join <server>     # sign in once (the plugin installs the client)
 ```
 
-`mcp.json` names a local server (`http://127.0.0.1:8080/mcp`, `ampup-memory serve --local`), which needs no sign-in;
-a team running its own server changes that URL. The plugin declares no hooks (Codex runs a plugin's hooks only in
+`mcp.json` runs `ampup-memory-client mcp`, which reaches the server you signed in to (with none, `https://memory-api.ampup.ai`,
+or in personal mode the local server), and the agent opens and ends each session itself. The plugin declares no hooks (Codex runs a plugin's hooks only in
 its desktop app, after you trust them). For
 sessions recorded as runs, advice at the first prompt and rating a session with `+` or `-`, also run `ampup-memory hooks install --harness codex`.
 
@@ -228,7 +228,7 @@ sessions recorded as runs, advice at the first prompt and rating a session with 
 ChatGPT reads the same portable manifest. A workspace admin imports the plugin from this repository (**Admin** >
 **Plugins**) and chooses who gets it. Each person signs in to the team's server with OAuth when they first use it.
 ChatGPT runs no hooks, so the `ampup-memory-advice` skill opens and ends each session. ChatGPT can't reach a server on
-your machine, so the workspace's copy of `mcp.json` must name the team's server over HTTPS instead of the local one.
+your machine, so the workspace's copy of `mcp.json` must name the team's server over HTTPS instead of the client.
 
 Without hooks, what the user tells the agent outlasts the conversation only if it's written down. Two things make
 sure it is. The `ampup-memory-remember` skill and the server's instructions ask the agent to call `remember_memory` in
