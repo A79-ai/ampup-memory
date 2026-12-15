@@ -10,6 +10,7 @@
 #![recursion_limit = "256"]
 
 mod access_flow;
+mod deployment_agent;
 mod advice_files;
 mod advice_fit;
 mod advice_hold;
