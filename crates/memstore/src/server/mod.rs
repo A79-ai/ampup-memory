@@ -16858,25 +16858,46 @@ async fn search_rows(
             // optional: which page, as an offset or the cursor a previous page returned; the answer is then
             // {"hits", "cursor"} (the cursor of the next page, or null)
             let page = &r[arg + 4];
-            let (hits, next, _, _) = facts(
-                reads,
-                &store,
-                who,
-                query,
-                k,
-                valid_at,
-                None,
-                snippet_chars,
-                page,
-                false,
-                &[],
-                None,
-                false,
-            )
-            .await?;
-            match page {
-                Value::Null => json!(hits),
-                _ => json!({"hits": hits, "cursor": next}),
+            // optional: `true`, or an object of options ([`search_options`]). The answer is then
+            // {"hits", "passages", "cursor"} ([`search_with_source_text`]).
+            match search_options(&r[arg + 5]) {
+                Err(e) => json!({"error": e}),
+                Ok(Some(o)) => {
+                    search_with_source_text(
+                        reads,
+                        &store,
+                        who,
+                        query,
+                        k,
+                        valid_at,
+                        snippet_chars,
+                        page,
+                        &o,
+                    )
+                    .await?
+                }
+                Ok(None) => {
+                    let (hits, next, _, _) = facts(
+                        reads,
+                        &store,
+                        who,
+                        query,
+                        k,
+                        valid_at,
+                        None,
+                        snippet_chars,
+                        page,
+                        false,
+                        &[],
+                        None,
+                        false,
+                    )
+                    .await?;
+                    match page {
+                        Value::Null => json!(hits),
+                        _ => json!({"hits": hits, "cursor": next}),
+                    }
+                }
             }
         };
         if result.get("error").is_none() {
@@ -17010,6 +17031,7 @@ fn uncited_passages(
             .unwrap_or_else(|| p.passage.text.clone());
         let mut v = json!({
             "episode_id": e, "episode_type": kind, "source": p.passage.source,
+            "source_kind": p.passage.source_kind,
             "occurred_at": p.passage.occurred_at, "score": p.score,
             "text": best_window(&text, query, PASSAGE_CHARS),
         });
@@ -17022,6 +17044,163 @@ fn uncited_passages(
         }
     }
     out
+}
+
+/// `/search`'s options, its sixth argument: `true`, or an object naming any of [`SEARCH_OPTIONS`] as
+/// `search_memory` names them.
+struct SearchOptions {
+    /// `start_date` and `end_date`, as [`search_dates`] reads them: the facts first stated in that window, and
+    /// when recency is ranked as of.
+    window: Vec<search::Filter>,
+    rank_at: Option<i64>,
+    /// `episode_type`: only facts citing, and source text of, episodes of these types.
+    kinds: Vec<&'static str>,
+}
+const SEARCH_OPTIONS: [&str; 3] = ["start_date", "end_date", "episode_type"];
+/// The longest `/search` waits for its source text: past it the facts answer alone, and say so.
+// ponytail: one fixed wait; make it a knob if a deployment's passage index needs longer.
+const PASSAGE_WAIT: Duration = Duration::from_secs(10);
+
+/// [`SearchOptions`] of `v`; None when it is absent or `false` (the answer is then the facts alone, as before).
+/// An option nobody defined is a mistake the caller is told of, never ignored.
+fn search_options(v: &Value) -> std::result::Result<Option<SearchOptions>, String> {
+    match v {
+        Value::Null | Value::Bool(false) => Ok(None),
+        Value::Bool(true) => Ok(Some(SearchOptions {
+            window: vec![],
+            rank_at: None,
+            kinds: vec![],
+        })),
+        Value::Object(o) => {
+            if let Some(k) = o.keys().find(|k| !SEARCH_OPTIONS.contains(&k.as_str())) {
+                return Err(format!(
+                    "unknown option {k:?}: a search's options are {}",
+                    SEARCH_OPTIONS.join(", ")
+                ));
+            }
+            let (_, rank_at, window) = search_dates(v, None).map_err(|e| format!("{e:#}"))?;
+            Ok(Some(SearchOptions {
+                window,
+                rank_at,
+                kinds: episode_kinds(&v["episode_type"])?,
+            }))
+        }
+        _ => Err("a search's options are true or an object".into()),
+    }
+}
+
+/// `/search` with options: the facts, each naming its first episode's source and the kind of source that is
+/// (`source_kind`: `slack`, `github`, `advice`, …), and on the first page the source text that matches from
+/// episodes no hit cites (a session, an advice, a skill, a PR with no facts yet), each naming its kind too.
+/// The facts never wait on the source text: when that fails or takes longer than [`PASSAGE_WAIT`], the answer is
+/// the facts with `partial` naming what was left out. Only what the reader may read, as every search.
+#[allow(clippy::too_many_arguments)]
+async fn search_with_source_text(
+    reads: &Reads,
+    store: &Store,
+    who: &Principal,
+    query: &str,
+    k: usize,
+    valid_at: Option<i64>,
+    snippet_chars: usize,
+    page: &Value,
+    o: &SearchOptions,
+) -> Result<Value> {
+    // A window reads what was said in it, superseded or not, ranked as of its end ([`search_dates`]).
+    let (valid_at, rank_at) = match o.window.is_empty() {
+        true => (valid_at, None),
+        false => (None, o.rank_at),
+    };
+    let when = occurred_window(&o.window, rank_at);
+    let mut only = o.window.clone();
+    if !o.kinds.is_empty() {
+        let ids = o
+            .kinds
+            .iter()
+            .flat_map(|t| reads.episodes_of_type(t, who))
+            .collect();
+        only.push(search::Filter::Cites(search::Cited {
+            label: o.kinds.join(","),
+            ids: std::sync::Arc::new(ids),
+        }));
+    }
+    let only = (!only.is_empty()).then(|| search::Filter::and(only));
+    // The first page's source text is searched while the facts are.
+    let first = page.is_null() || page.as_u64() == Some(0);
+    let pool = async {
+        match first {
+            true => Some(
+                tokio::time::timeout(PASSAGE_WAIT, passage_pool(reads, store, who, query, when))
+                    .await,
+            ),
+            false => None,
+        }
+    };
+    let searched = facts(
+        reads,
+        store,
+        who,
+        query,
+        k,
+        valid_at,
+        rank_at,
+        snippet_chars,
+        page,
+        false,
+        &[],
+        only.as_ref(),
+        false,
+    );
+    let (searched, pool) = tokio::join!(searched, pool);
+    let (mut hits, next, gone, _) = searched?;
+    // Each hit's first episode's source and time, from the scopes read that let the caller read that episode.
+    let ids: Vec<String> = hits
+        .iter()
+        .filter_map(|h| h["source_episodes"][0].as_str().map(String::from))
+        .collect();
+    let mut sources: HashMap<String, (String, i64)> = HashMap::new();
+    for s in reads.sessions() {
+        sources.extend(s.episode_sources(store, who, &ids).await?);
+    }
+    for h in &mut hits {
+        let Some(e) = h["source_episodes"][0].as_str().map(String::from) else {
+            continue;
+        };
+        if let Some((source, at)) = sources.get(&e) {
+            h["source_kind"] = json!(search::passages::source_kind(source));
+            h["source"] = json!({"episode_id": e, "source": source, "occurred_at": at});
+        }
+    }
+    let mut partial = vec![];
+    let passages = match pool {
+        None => None,
+        Some(Ok(Ok(pool))) => {
+            // A left-out claim's episodes count as cited, as in `search_memory`: their text is left out too.
+            let cited: Vec<Value> = hits
+                .iter()
+                .cloned()
+                .chain(gone.iter().map(|(_, e)| json!({"source_episodes": e})))
+                .collect();
+            Some(uncited_passages(reads, query, pool, &cited, &o.kinds))
+        }
+        Some(Ok(Err(e))) => {
+            eprintln!("/search: source text: {}", writer::redacted(&e));
+            partial.push(json!({"part": "passages", "reason": "failed"}));
+            Some(vec![])
+        }
+        Some(Err(_)) => {
+            partial.push(json!({"part": "passages", "reason": "timed out"}));
+            Some(vec![])
+        }
+    };
+    let mut v = json!({"hits": hits, "cursor": next});
+    if let Some(p) = passages {
+        v["passages"] = json!(p);
+    }
+    if !partial.is_empty() {
+        v["partial"] = json!(partial);
+    }
+    Ok(v)
 }
 
 /// What arrived in a dated search's window as its JSON answer carries it ([`crate::arrivals`]): the window
