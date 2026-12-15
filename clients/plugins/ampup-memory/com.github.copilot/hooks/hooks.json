@@ -1,0 +1,40 @@
+{
+  "version": 1,
+  "hooks": {
+    "sessionStart": [
+      {
+        "type": "command",
+        "command": "\"${PLUGIN_ROOT}/bin/ampup-memory-client\" hook session-start --harness copilot",
+        "timeoutSec": 90
+      }
+    ],
+    "userPromptSubmitted": [
+      {
+        "type": "command",
+        "command": "\"${PLUGIN_ROOT}/bin/ampup-memory-client\" hook prompt --harness copilot",
+        "timeoutSec": 30
+      }
+    ],
+    "agentStop": [
+      {
+        "type": "command",
+        "command": "\"${PLUGIN_ROOT}/bin/ampup-memory-client\" hook stop --harness copilot",
+        "timeoutSec": 30
+      }
+    ],
+    "preCompact": [
+      {
+        "type": "command",
+        "command": "\"${PLUGIN_ROOT}/bin/ampup-memory-client\" hook session-end --harness copilot",
+        "timeoutSec": 30
+      }
+    ],
+    "sessionEnd": [
+      {
+        "type": "command",
+        "command": "\"${PLUGIN_ROOT}/bin/ampup-memory-client\" hook end --harness copilot",
+        "timeoutSec": 30
+      }
+    ]
+  }
+}

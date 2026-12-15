@@ -1,7 +1,7 @@
 {
   "mcpServers": {
     "ampup-memory": {
-      "command": "ampup-memory-client",
+      "command": "${CURSOR_PLUGIN_ROOT}/bin/ampup-memory-client",
       "args": ["mcp"],
       "env": { "AMPUP_MEMORY_HOOKS": "sessions" }
     }
