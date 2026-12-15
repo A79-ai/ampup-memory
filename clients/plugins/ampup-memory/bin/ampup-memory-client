@@ -36,6 +36,12 @@ default_server=https://memory-api.ampup.ai
 if [ -n "$default_server" ] && [ -z "${AMPUP_MEMORY_DEFAULT_SERVER:-}" ]; then
   export AMPUP_MEMORY_DEFAULT_SERVER=$default_server
 fi
+# Copilot (VS Code's agent) starts the plugin's MCP server with COPILOT_PLUGIN_ROOT set, and runs the plugin's hooks,
+# which open and close each session: its agent isn't told to do it as well. Codex, which starts the same server from
+# mcp.json but runs no hooks of the plugin's, is.
+if [ "${1:-}" = mcp ] && [ -n "${COPILOT_PLUGIN_ROOT:-}" ] && [ -z "${AMPUP_MEMORY_HOOKS:-}" ]; then
+  export AMPUP_MEMORY_HOOKS=sessions
+fi
 # Every hook runs this, on every tool call: the common path forks nothing (no $(...), no uname), as each fork costs
 # tens of milliseconds in Git Bash on Windows.
 case $0 in
@@ -148,13 +154,14 @@ fi
 if [ -n "$bin" ] && [ "$1 $2" = "hook session-start" ] && ! selfupdates "$bin"; then
   (update "$bin" 60 </dev/null >/dev/null 2>&1 &)
 fi
-# Grok Bot: a session's start, or a prompt where no start hook ran first, waits for the install (at most 75 seconds
-# for a start, 10 for a prompt, inside their hooks' timeouts) and then runs the client. The install runs on its own,
-# so a hook that times out never leaves it half done. stdin stays the hook's, and stdout its answer, which must be a
+# Grok Bot, Cursor and Copilot (VS Code's agent): a session's start, or a prompt where no start hook ran first, waits
+# for the install (at most 75 seconds for a start, 10 for a prompt, inside their hooks' timeouts) and then runs the
+# client, so the memory is on from the first session (Cursor and Copilot read a start's answer only as JSON, which the
+# background install below can't give). The install runs on its own, so a hook that times out never leaves it half done. stdin stays the hook's, and stdout its answer, which must be a
 # JSON object or nothing.
 if [ -z "$bin" ] && { [ "$1 $2" = "hook session-start" ] || [ "$1 $2" = "hook prompt" ]; }; then
   case " $* " in
-    *" --harness grok "*)
+    *" --harness grok "* | *" --harness cursor "* | *" --harness copilot "*)
       (install </dev/null >/dev/null 2>&1 &)
       wait=10
       [ "$2" = session-start ] && wait=75

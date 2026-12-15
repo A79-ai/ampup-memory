@@ -171,7 +171,7 @@ config.
 | codex | `~/.codex/hooks.json`, `[mcp_servers.ampup-memory]` in `~/.codex/config.toml` | session start; advice and facts at the first prompt |
 | gemini | `hooks` and `mcpServers` in `~/.gemini/settings.json` | session start; advice and facts at the first prompt |
 | cursor | `~/.cursor/hooks.json`, `~/.cursor/mcp.json` | session start (its prompt hook can't add context, so no advice) |
-| copilot | `~/.copilot/hooks/ampup-memory.json`, `~/.copilot/mcp-config.json` | session start (the same) |
+| copilot (the Copilot CLI, and Copilot's agent in VS Code) | `~/.copilot/hooks/ampup-memory.json`, `~/.copilot/mcp-config.json` | session start; advice and facts at the first prompt |
 | droid (Factory) | `~/.factory/hooks.json`, `~/.factory/mcp.json` | session start; advice and facts at the first prompt |
 | qwen (Qwen Code) | `hooks` and `mcpServers` in `~/.qwen/settings.json` | session start; advice and facts at the first prompt |
 | hermes | `hooks` and `mcp_servers` in `~/.hermes/config.yaml`, its commands approved in `~/.hermes/shell-hooks-allowlist.json` (`HERMES_HOME` moves both) | advice and facts at the first prompt (only `pre_llm_call` can add context) |
@@ -219,6 +219,33 @@ last session from a terminal: `ampup-memory-client hook outcome good|bad [why]`.
 
 `ampup-memory setup <server> --org <org> [--harness codex,cursor] [--dry-run]` signs in and sets up every agent it
 finds in one go, then runs `ampup-memory doctor`.
+
+## Cursor and VS Code in one click
+
+Each link adds the memory's MCP server to the editor, which asks before it saves it.
+
+| | Your own server (`ampup-memory serve --local`) | Hosted AmpUp Memory |
+|---|---|---|
+| Cursor | [Add to Cursor](https://cursor.com/en/install-mcp?name=ampup-memory&config=eyJ1cmwiOiJodHRwOi8vMTI3LjAuMC4xOjgwODAvbWNwIn0%3D) | [Add to Cursor](https://cursor.com/en/install-mcp?name=ampup-memory&config=eyJ1cmwiOiJodHRwczovL21lbW9yeS1hcGkuYW1wdXAuYWkvbWNwIn0%3D) |
+| VS Code | [Add to VS Code](https://vscode.dev/redirect/mcp/install?name=ampup-memory&config=%7B%22type%22%3A%22http%22%2C%22url%22%3A%22http%3A%2F%2F127.0.0.1%3A8080%2Fmcp%22%7D) | [Add to VS Code](https://vscode.dev/redirect/mcp/install?name=ampup-memory&config=%7B%22type%22%3A%22http%22%2C%22url%22%3A%22https%3A%2F%2Fmemory-api.ampup.ai%2Fmcp%22%7D) |
+
+The hosted server and a team's own server ask the editor to sign in at the first tool call, in the browser. If you
+belong to more than one org, name it on the URL (`…/mcp?org=acme`). The same by hand:
+
+```bash
+code --add-mcp '{"name":"ampup-memory","type":"http","url":"http://127.0.0.1:8080/mcp"}'
+```
+
+and for Cursor, `"ampup-memory": {"url": "http://127.0.0.1:8080/mcp"}` under `mcpServers` in `~/.cursor/mcp.json`.
+
+A link gives the editor the tools, not the hooks. In Cursor, the plugin (**Customize** → **Plugins** → **+ Add** →
+**From GitHub Repository**, `https://github.com/A79-ai/ampup-memory`; the steps are in
+[In Cursor](../../clients/plugins/ampup-memory/README.md#in-cursor)) or `ampup-memory-client hooks install --harness
+cursor` adds them: the session's start then recalls what the memory knows, and its end is recorded to learn from.
+Both bring the MCP server too, so with either the link isn't needed. In VS Code, Copilot's agent runs the Copilot
+CLI's engine and reads its `~/.copilot`: the plugin gives it the hooks
+([In VS Code](../../clients/plugins/ampup-memory/README.md#in-vs-code)), or `ampup-memory-client hooks install
+--harness copilot` gives it the hooks and the MCP server (reload the window after).
 
 ## Hosts without hooks
 
