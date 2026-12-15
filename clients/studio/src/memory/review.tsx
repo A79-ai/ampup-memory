@@ -6,7 +6,7 @@
 // (the owner or an admin keeps one or writes the right value), and the owner panel an entity's page
 // shows. Modelled on an approvals inbox: requests, not rows; completed ones stay as the record.
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { ApiError } from "./api";
+import { ApiError, call } from "./api";
 import { setOptions, useChoice, useFlag } from "./hashOptions";
 import { usePoll } from "./poll";
 import { ago, entityName, humanize, when } from "./format";
@@ -69,6 +69,32 @@ function useRead<T>(load: () => Promise<T>, deps: unknown[]) {
 }
 
 /* ---------- small pieces ---------- */
+
+/** A skill whose newest revision (the dream's, or one an admin asked for) nobody has acted on: the Skills page's
+ * Needs attention. */
+type SkillWaiting = {
+  key: string;
+  name: string;
+  origin: "repo" | "imported" | "compiled";
+  repo?: string | null;
+  proposal?: { verdict?: string; stale?: boolean; pr?: { state?: string } | null } | null;
+};
+type SkillsWaiting = { skills: SkillWaiting[]; total: number };
+const SKILLS_SHOWN = 20;
+const waits = (p: SkillWaiting["proposal"]) =>
+  !!p && p.verdict === "revise" && !p.stale && p.pr?.state !== "merged";
+/** The skills waiting, the newest page of them, and how many in all. An engine before the list's paging answers
+ * every skill and no count: those it would list are kept. */
+const skillsWaiting = (sel: Selection): Promise<SkillsWaiting> =>
+  call<{ skills: SkillWaiting[]; attention_total?: number }>(sel, "skills", {
+    op: "list",
+    attention: true,
+    limit: SKILLS_SHOWN,
+  }).then((r) => {
+    const skills = typeof r.attention_total === "number" ? r.skills : r.skills.filter((x) => waits(x.proposal));
+    return { skills: skills.slice(0, SKILLS_SHOWN), total: r.attention_total ?? skills.length };
+  });
+const revisionsSaid = (n: number) => `${n.toLocaleString()} skill ${n === 1 ? "revision" : "revisions"} waiting`;
 
 function StatusBadge({ status }: { status: ProposalStatus }) {
   return (
@@ -211,6 +237,12 @@ function Inbox({
         : Promise.resolve(null),
     [key, admin],
   );
+  // The skills the dream revised that wait on an admin, for Org review: a revision is the whole skill's, so it is
+  // reviewed on the Skills page, with its changes and its diff; here, what waits and a way there.
+  const sk = useRead(
+    () => (admin ? skillsWaiting(sel) : Promise.resolve(null)),
+    [key, admin],
+  );
   const [view, setView] = useChoice(
     "tab",
     ["needs", "org", "done", "history", "proposals", "conflicts"] as const,
@@ -245,7 +277,7 @@ function Inbox({
   // own), and every conflict on what they own. Each in all, not the page read. The whole org's dream decisions are
   // Org review's, as Home counts them.
   const needsN = buckets.mine.length + (dsMine.data?.counts.waiting ?? 0) + (own.data?.total ?? 0);
-  const orgN = ds.data?.counts.waiting ?? 0;
+  const orgN = (ds.data?.counts.waiting ?? 0) + (sk.data?.total ?? 0);
   const tab = (id: typeof view, label: string, n?: number, nTitle?: string) => (
     <button
       role="tab"
@@ -267,6 +299,7 @@ function Inbox({
     own.reload();
     ds.reload();
     dsMine.reload();
+    sk.reload();
   };
   // Refresh also reads the dream's lists afresh (a card acted on otherwise stays put, showing its new state).
   const [fresh, setFresh] = useState(0);
@@ -305,7 +338,12 @@ function Inbox({
     </div>
   );
   const banner = admin && (
-    <DreamBanner sel={sel} list={ds.data ?? undefined} onChanged={reloadAll} />
+    <DreamBanner
+      sel={sel}
+      list={ds.data ?? undefined}
+      skills={sk.data?.total}
+      onChanged={reloadAll}
+    />
   );
   if (view === "needs" || view === "org" || view === "done" || view === "history")
     return (
@@ -340,6 +378,9 @@ function Inbox({
         </p>
         {views}
         {banner}
+        {view === "org" && admin && sk.data && (
+          <SkillRevisions data={sk.data} onFocus={onFocus} />
+        )}
         {view === "needs" || (view === "org" && admin) ? (
           <NeedsYou
             key={view}
@@ -1150,14 +1191,71 @@ export function appliedSaid(st: DreamState): string {
   return st.week === undefined ? all : `${st.week.toLocaleString()} this week, ${all}`;
 }
 
+/** Org review's card of the skills the dream revised that wait on an admin, each opening its revision (its changes
+ * and diff) on the Skills page. */
+function SkillRevisions({ data, onFocus }: { data: SkillsWaiting; onFocus: (f: Focus) => void }) {
+  if (data.total === 0) return null;
+  const more = data.total - data.skills.length;
+  return (
+    <div className="card rv-ent rv-skills">
+      <div className="rv-ent-head">
+        <Icon name="skill" size={16} />
+        <div className="rv-ent-name">
+          <button className="link rv-ent-title" onClick={() => onFocus({ kind: "skill-proposals" })}>
+            Skills
+          </button>
+          <span className="muted rv-small">Revisions proposed from the sessions that used them</span>
+        </div>
+        <span className="muted rv-small rv-ent-n">
+          {data.total.toLocaleString()} {data.total === 1 ? "revision" : "revisions"}
+        </span>
+      </div>
+      <div className="rv-ent-rows">
+        {data.skills.map((x) => (
+          <div key={x.key} className="rv-er rv-er-waiting">
+            <div className="rv-er-kind">
+              <Icon name="skill" size={13} /> Revised
+            </div>
+            <div className="rv-er-main">
+              <div className="rv-er-body">{x.name}</div>
+              <div className="muted rv-small rv-er-meta">
+                {x.origin === "repo"
+                  ? `${x.repo ? `${x.repo} · ` : ""}a pull request once approved`
+                  : x.origin === "imported"
+                    ? "Imported skill"
+                    : "Compiled skill"}
+              </div>
+            </div>
+            <div className="rv-er-actions">
+              <button className="btn" onClick={() => onFocus({ kind: "skill-proposals", skill: x.key })}>
+                Review changes
+              </button>
+            </div>
+          </div>
+        ))}
+        {more > 0 && (
+          <div className="rv-er">
+            <button className="link rv-small" onClick={() => onFocus({ kind: "skill-proposals" })}>
+              {more.toLocaleString()} more on the Skills page
+            </button>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
 /** "Dreamt 14:02: ended 2, linked 1, named 1, 1 new waiting for you", and Dream now. */
 function DreamBanner({
   sel,
   list,
+  skills,
   onChanged,
 }: {
   sel: Selection;
   list?: DreamList;
+  /** How many of the skills it revised wait on an admin. */
+  skills?: number;
   onChanged: () => void;
 }) {
   const [busy, setBusy] = useState(false);
@@ -1204,6 +1302,7 @@ function DreamBanner({
         ) : (
           <DreamSaid st={st} whenClass="muted" />
         )}
+        {!live && !!skills && <span> {revisionsSaid(skills)}.</span>}
         {!live && st.applied > 0 && (
           <span className="muted"> Applied on its own: {appliedSaid(st)}.</span>
         )}
