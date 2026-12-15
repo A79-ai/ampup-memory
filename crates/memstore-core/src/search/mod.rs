@@ -837,17 +837,19 @@ pub async fn tag_versions(dir: &str, c: &Coverage, tag: &str) -> Result<()> {
     Ok(())
 }
 
-/// A part of an index as a pinned read sees it: the dataset at the version `c` names.
+/// A part of an index as a pinned read sees it: the dataset at the version `c` names, opened at that version (one
+/// manifest read, where opening the newest and checking out this one took two: on production a pinned passage index
+/// took 0.8-1.1 s to open, its three parts one after another).
 pub async fn checkout(dir: &str, c: &Coverage, part: &str) -> Result<Option<Dataset>> {
     let Some(v) = c.versions.get(part) else {
         return Ok(None);
     };
-    let ds = crate::search::open_ds(&format!("{dir}/{part}.lance"))
+    let ds = open_ds_at(&format!("{dir}/{part}.lance"), Some(*v))
         .await
-        .with_context(|| format!("open {dir}/{part}.lance"))?;
-    Ok(Some(ds.checkout_version(*v).await.with_context(|| {
-        format!("{dir}/{part}.lance has no version {v} any more")
-    })?))
+        .with_context(|| {
+            format!("open {dir}/{part}.lance at version {v} (gone, or no such version)")
+        })?;
+    Ok(Some(ds))
 }
 
 /// Refuse a pinned index built with another configuration than this store reads with (another embedding
@@ -1963,11 +1965,19 @@ pub fn memory_report() -> String {
 /// (a write first, to append or find there is none), so another cell's index is refused here
 /// ([`crate::cell::check_uri`]) and never read or written.
 pub(crate) async fn open_ds(uri: &str) -> lance::Result<Dataset> {
+    open_ds_at(uri, None).await
+}
+
+/// [`open_ds`] at `version`, read straight from that version's manifest: not the newest one's, then this one's.
+async fn open_ds_at(uri: &str, version: Option<u64>) -> lance::Result<Dataset> {
     crate::cell::check_uri(uri).map_err(|e| lance::Error::invalid_input_source(Box::new(e)))?;
-    lance::dataset::builder::DatasetBuilder::from_uri(uri)
-        .with_session(session())
-        .load()
-        .await
+    let b = lance::dataset::builder::DatasetBuilder::from_uri(uri).with_session(session());
+    match version {
+        Some(v) => b.with_version(v),
+        None => b,
+    }
+    .load()
+    .await
 }
 
 pub(crate) fn index_knob(name: &str, default: usize) -> usize {
