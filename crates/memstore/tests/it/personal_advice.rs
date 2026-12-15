@@ -3,7 +3,10 @@
 //! - another person, asking as themselves or for their space, is served none of it and can list none of its documents,
 //!   and the team's advice (never learned here) offers them nothing from it either;
 //! - forgetting the person deletes it (`offboarding`'s path, `Store::forget_in`): their map and notes are gone
-//!   for everyone, and the engine's own read of the map finds none.
+//!   for everyone, and the engine's own read of the map finds none;
+//! - `serve --local`'s one caller, whom no `user:` entry can name, has its own advice kept to the groups its runs
+//!   and sessions are: served to that caller, never to a caller of other groups nor to a person, and never written
+//!   for anyone when there is nothing to keep it to.
 
 use memstore::advice::{Format, Serving, Space};
 use memstore::extract;
@@ -237,6 +240,111 @@ async fn a_persons_own_advice_is_theirs_alone_and_goes_when_they_do() {
             .is_none(),
         "the engine still reads alice's map"
     );
+}
+
+#[tokio::test]
+async fn the_local_callers_own_advice_is_kept_to_its_groups() {
+    if !crate::own_process("personal_advice::the_local_callers_own_advice_is_kept_to_its_groups") {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let url = model().await;
+    unsafe {
+        std::env::set_var("AMPUP_MEMORY_MODEL_CACHE", "off");
+        std::env::set_var("AMPUP_MEMORY_EXTRACT", "openai");
+        std::env::set_var("AMPUP_MEMORY_EXTRACT_URL", &url);
+        std::env::set_var("AMPUP_MEMORY_EXTRACT_MODEL", "stand-in");
+    }
+    let store = crate::local_store(&dir.path().join("store")).await;
+    let ex = extract::Extractor::from_env().unwrap().unwrap();
+    let scope = Scope::Org;
+    store.ensure_scope(&scope).await.unwrap();
+    // As `serve --local` keeps them: the one caller's runs, readable by its groups.
+    let local_groups = vec!["local".to_string()];
+    let runs: Vec<_> = (0..9)
+        .map(|n| {
+            serde_json::json!({"task": format!("Rank the top accounts by churn risk for week {n}"),
+                "trace": format!("step {n}: queried the table"), "outcome": "done",
+                "reward": if n % 3 == 0 { 1 } else { -1 }, "reason": "checked against the report"})
+        })
+        .collect();
+    memstore::runs::load(&store, &scope, None, &local_groups, &runs)
+        .await
+        .unwrap();
+    let caller = "service caller";
+
+    // Nothing to keep it to: refused, nothing written for anyone.
+    let unkept =
+        memstore::advice::learn_in(&store, &scope, &ex, &[], 3, &Space::mine(caller)).await;
+    assert!(
+        unkept.is_err(),
+        "a space no ACL entry names was written: {unkept:?}"
+    );
+    let session = store.pin(&scope, memstore::MAIN).await.unwrap();
+    assert!(
+        session
+            .engine_document(&store, &Space::mine(caller).map())
+            .await
+            .unwrap()
+            .is_none(),
+        "a map was written for a caller no ACL entry names"
+    );
+
+    let kept = Space::mine_kept_to(caller, &["group:local".to_string()]);
+    let done = memstore::advice::learn_in(&store, &scope, &ex, &[], 3, &kept)
+        .await
+        .unwrap();
+    assert_eq!(done.runs, 9, "the local caller's runs: {done:?}");
+
+    let serving = Serving {
+        format: Format::Notes,
+        max_chars: None,
+        procedures: false,
+        skills: Default::default(),
+    };
+    let session = store.pin(&scope, memstore::MAIN).await.unwrap();
+    let ask = |who: Principal| {
+        let (session, store, ex) = (&session, &store, &ex);
+        async move {
+            memstore::advice::get_in(
+                session,
+                store,
+                &who,
+                ex,
+                "rank accounts by churn",
+                serving,
+                None,
+                // As the server finds a caller's own space: by its id alone.
+                &Space::mine(who.user()),
+            )
+            .await
+            .unwrap()
+        }
+    };
+
+    // The local caller, reading as its groups, is served its own note.
+    let got = ask(Principal::new(caller, &["local"]))
+        .await
+        .expect("the local caller is served its own advice");
+    assert_eq!(got.key, "mine:work/do-it");
+    // The same id reading as other groups (a keyed caller's) or none, and a person outside those groups, are served
+    // none and list none of it: it is kept to exactly the groups the caller's runs are.
+    for who in [
+        Principal::new(caller, &["other"]),
+        Principal::new(caller, &[]),
+        Principal::new("alice", &["other"]),
+    ] {
+        assert!(
+            ask(who.clone()).await.is_none(),
+            "{who:?} was served the local caller's advice"
+        );
+        assert!(
+            session
+                .documents(&who, memstore::advice::MINE, None)
+                .is_empty(),
+            "{who:?} lists the local caller's advice"
+        );
+    }
 }
 
 /// The server's timer round learns the team's advice and each person's own in one pass, neither starving the other
