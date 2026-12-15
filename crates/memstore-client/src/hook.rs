@@ -2169,7 +2169,7 @@ async fn run_event(event: &str, harness: Harness) -> Result<()> {
         if event == "session-start" {
             let client = Client::from_env(Duration::from_secs(1));
             if client.unsigned_remote() {
-                let hint = sign_in_hint(&client);
+                let hint = sign_in_hint(&client, harness);
                 return say(harness, &input, harness.event(true), &[Some(hint)]);
             }
             if client.local_by_default() {
@@ -2319,7 +2319,7 @@ async fn run_event(event: &str, harness: Harness) -> Result<()> {
             harness,
             &input,
             harness.event(true),
-            &[Some(sign_in_hint(&client))],
+            &[Some(sign_in_hint(&client, harness))],
         ),
         "session-start" => {
             // The copy says it is still opening the session for as long as it is, so a prompt meanwhile doesn't
@@ -3688,18 +3688,23 @@ fn recalled_or_none(recalled: Result<Option<String>>) -> Option<String> {
 }
 
 /// What a session's start says when nobody is signed in to the team's server ([`Client::unsigned_remote`]).
-fn sign_in_hint(client: &Client) -> String {
+/// The command it names is the agent's own: Cursor's plugin calls it /ampup-memory-login.
+fn sign_in_hint(client: &Client, harness: Harness) -> String {
+    let login = match harness {
+        Harness::Cursor => "/ampup-memory-login",
+        _ => "/ampup-memory:login",
+    };
     if !client.has_server() {
         return format!(
             "AmpUp Memory (the team memory) is off here: no server is named and nobody is signed in on this \
-             machine. Tell the user once, briefly, to run /ampup-memory:login <server> --org <org> (or {} in a \
+             machine. Tell the user once, briefly, to run {login} <server> --org <org> (or {} in a \
              terminal), then carry on with their request.",
             crate::client::sign_in_hint()
         );
     }
     format!(
         "AmpUp Memory (the team memory) is off here: nobody is signed in to {} on this machine. Tell the user \
-         once, briefly, to run /ampup-memory:login (or {} in a terminal), then carry on with their request.",
+         once, briefly, to run {login} (or {} in a terminal), then carry on with their request.",
         client.url,
         crate::client::sign_in_hint()
     )

@@ -183,12 +183,12 @@ beside the old `MEMSTORE_URL` and `MEMSTORE_ORG`, with the same values, until ev
 
 ## In Cursor
 
-The plugin gives Cursor the skills, three commands, the hooks and the MCP server. Like Claude Code, it needs the
-`ampup-memory-client` binary on your `PATH` (the `install.sh` above) and a sign-in (`ampup-memory-client join <server> --org <org>`). Cursor's prompt hook can't
-add context, so a session gets what the memory knows at its start, but no advice at its first prompt: the
-`ampup-memory-advice` skill asks for it instead. Install it from this repository in Cursor's plugin settings
-(`.cursor-plugin/marketplace.json` lists it). Use the plugin or `ampup-memory hooks install --harness cursor`, not
-both, or every session's hooks run twice.
+The plugin gives Cursor the skills, its commands, the hooks and the MCP server. Add it from this repository (Cursor
+reads `.cursor-plugin/marketplace.json`), then sign in with `/ampup-memory-login` in a chat. Like Claude Code's, it
+installs `ampup-memory-client` itself: the first chat's start waits for it (a few MB), so the memory is on from that
+chat. Cursor's prompt hook can't add context, so a session gets what the memory knows at its start, but no advice at
+its first prompt: the `ampup-memory-advice` skill asks for it instead. Use the plugin or
+`ampup-memory hooks install --harness cursor`, not both, or every session's hooks run twice.
 
 ## In Codex
 

@@ -148,13 +148,14 @@ fi
 if [ -n "$bin" ] && [ "$1 $2" = "hook session-start" ] && ! selfupdates "$bin"; then
   (update "$bin" 60 </dev/null >/dev/null 2>&1 &)
 fi
-# Grok Bot: a session's start, or a prompt where no start hook ran first, waits for the install (at most 75 seconds
-# for a start, 10 for a prompt, inside their hooks' timeouts) and then runs the client. The install runs on its own,
-# so a hook that times out never leaves it half done. stdin stays the hook's, and stdout its answer, which must be a
+# Grok Bot and Cursor: a session's start, or a prompt where no start hook ran first, waits for the install (at most 75
+# seconds for a start, 10 for a prompt, inside their hooks' timeouts) and then runs the client, so the memory is on
+# from the first session (Cursor reads a start's answer only as JSON, which the background install below can't
+# give). The install runs on its own, so a hook that times out never leaves it half done. stdin stays the hook's, and stdout its answer, which must be a
 # JSON object or nothing.
 if [ -z "$bin" ] && { [ "$1 $2" = "hook session-start" ] || [ "$1 $2" = "hook prompt" ]; }; then
   case " $* " in
-    *" --harness grok "*)
+    *" --harness grok "* | *" --harness cursor "*)
       (install </dev/null >/dev/null 2>&1 &)
       wait=10
       [ "$2" = session-start ] && wait=75
