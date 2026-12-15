@@ -57,8 +57,10 @@
 //! it, never merged into an earlier part (two replicas, or two exports at once, would lose spans): document
 //! `otel/<key>/<service>/<conversation>/<part>`, the part named by its spans' ids, so an exporter's retry is the same
 //! part and replaces it, and one key never shadows what another key sent. The source is
-//! `otel:<service>:<conversation>` (`otel:<service>:spans` for a listing). A model doesn't read traces (`agent_trace`
-//! uses none).
+//! `otel:<service>:<conversation>:<copy>` (`otel:<service>:spans:<copy>` for a listing), and the document is
+//! `otel/<key>/<service>/<conversation>/<copy>/<part>`: `<copy>` names who sent it and to whom ([`copy_of`]). An
+//! episode's id is its source's and body's, so without it the same spans sent to two sets of readers would be one
+//! episode, read by whoever was sent it last. A model doesn't read traces (`agent_trace` uses none).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Read as _;
@@ -347,6 +349,7 @@ pub fn build(
     known: &std::collections::HashMap<String, String>,
 ) -> Result<Built> {
     let spans = decoded.spans;
+    let copy = copy_of(writer);
     let mut built = Built {
         spans: spans.len(),
         ..Built::default()
@@ -388,8 +391,8 @@ pub fn build(
             .extend(calls(&spans, &service, &conv).map(|c| (i, c)));
         let start = spans.iter().map(|s| s.start).filter(|t| *t > 0).min();
         episodes.push(json!({
-            "source": format!("otel:{service}:{conv}"),
-            "document": format!("otel/{}/{service}/{conv}/{part}", name(namespace)),
+            "source": format!("otel:{service}:{conv}:{copy}"),
+            "document": format!("otel/{}/{service}/{conv}/{copy}/{part}", name(namespace)),
             "body": body,
             // Microseconds; a span with no time is dated now.
             "occurred_at": start.map_or_else(crate::now_micros, |t| (t / 1000) as i64),
@@ -457,8 +460,8 @@ pub fn build(
         }
         let service_name = name(&service);
         episodes.push(json!({
-            "source": format!("otel:{service_name}:spans"),
-            "document": format!("otel/{}/{service_name}/spans/{part}", name(namespace)),
+            "source": format!("otel:{service_name}:spans:{copy}"),
+            "document": format!("otel/{}/{service_name}/spans/{copy}/{part}", name(namespace)),
             "body": listing(&service, &spans),
             "occurred_at": start.map_or_else(crate::now_micros, |t| (t / 1000) as i64),
             "acl": meta.readers,
@@ -469,6 +472,13 @@ pub fn build(
         built.ingest = Some(json!({"episodes": episodes}).to_string().into_bytes());
     }
     Ok(built)
+}
+
+/// Which copy of what it sent an episode is: its sender's and readers' (`writer`), as a short digest. Two sets of
+/// readers sent the same spans each get an episode of their own, its id another's, so neither takes over the
+/// other's readers; the same sender's retry to the same readers is the same episode again.
+fn copy_of(writer: &str) -> String {
+    digest(writer)[..16].to_string()
 }
 
 /// The conversation a trace's spans say they are in, or the trace itself.
