@@ -1719,22 +1719,33 @@ async fn index_for(
     if let Some(o) = OPEN.lock().unwrap().get(&key).cloned() {
         return Ok(o);
     }
-    let files = search::checkout(&dir, c, "files").await?;
+    // The parts are opened at once: none needs another, and each is a storage round trip or more.
+    let ((files_version, held), passages, occurrences) = tokio::try_join!(
+        async {
+            let files = search::checkout(&dir, c, "files").await?;
+            let held = match &files {
+                Some(f) => search::covered(f).await?,
+                None => HashSet::new(),
+            };
+            anyhow::Ok((files.as_ref().map(|f| f.version().version), held))
+        },
+        search::checkout(&dir, c, ranked),
+        async {
+            match v2 {
+                true => search::checkout(&dir, c, "occurrences").await,
+                false => Ok(None),
+            }
+        },
+    )?;
     let o = Arc::new(OpenIndex {
         checked: std::time::Instant::now(),
         loaded: std::time::Instant::now(),
-        files_version: files.as_ref().map(|f| f.version().version),
+        files_version,
         manifest_version: None,
-        passages: search::checkout(&dir, c, ranked).await?,
-        occurrences: match v2 {
-            true => search::checkout(&dir, c, "occurrences").await?,
-            false => None,
-        },
+        passages,
+        occurrences,
         v2,
-        held: Arc::new(match &files {
-            Some(f) => search::covered(f).await?,
-            None => HashSet::new(),
-        }),
+        held: Arc::new(held),
     });
     OPEN.lock().unwrap().insert(key, o.clone());
     Ok(o)
