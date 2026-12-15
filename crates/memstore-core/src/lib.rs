@@ -6836,12 +6836,30 @@ impl Store {
     /// chunked as this one chunks.
     pub fn renewed_without(&self, scope: &Scope) -> Store {
         let ns = scope.namespace();
-        let prefix = format!("{ns}.");
+        self.renewed_keeping(&|n| n != ns)
+    }
+
+    /// [`Store::renewed_without`] after a delete of `org` (`memstore org delete`, or its memory cleared): what this
+    /// store holds of every namespace but the org's and its teams' ([`Store::org_namespaces`]). The system tables the
+    /// delete rewrote (the ledger, the audit log, key usage, the directory's) were dropped from this store as each
+    /// was rewritten, so they are read again; every other org's tables, plans and visibility states are kept. A
+    /// store made anew instead dropped them all, and every server's next read of any org waited for a full reload of
+    /// the ledger and the org's tables (37 s on staging, for an export the delete had nothing to do with).
+    pub fn renewed_without_org(&self, org: &str) -> Store {
+        let own = format!("memory_org_{org}");
+        let teams = format!("{own}__team_");
+        self.renewed_keeping(&|n| n != own && !n.starts_with(&teams))
+    }
+
+    /// A fresh store on the same catalog holding what this one holds of the namespaces `keep` says yes to
+    /// ([`Store::renewed_without`]).
+    fn renewed_keeping(&self, keep: &(dyn Fn(&str) -> bool + Sync)) -> Store {
+        // A cache key is `<namespace>.<table>`: neither has a dot of its own.
+        let other = |k: &String| keep(k.split_once('.').map_or(k.as_str(), |(n, _)| n));
         let fresh = Store::new(self.catalog())
             .sharing_directory(self)
             .with_index_base(self.index_base())
             .with_chunking(self.chunking().0, self.chunking().1);
-        let other = |k: &String| !k.starts_with(&prefix);
         fresh.cache.entries.lock().unwrap().extend(
             self.cache
                 .entries
@@ -6859,14 +6877,14 @@ impl Store {
                 .lock()
                 .unwrap()
                 .iter()
-                .filter(|(n, _)| **n != ns)
+                .filter(|(n, _)| keep(n))
                 .map(|(n, at)| (n.clone(), *at)),
         );
         fresh.cache.clock.store(
             self.cache.clock.load(std::sync::atomic::Ordering::Relaxed),
             std::sync::atomic::Ordering::Relaxed,
         );
-        let keep = |n: &String| *n != ns;
+        let keep = |n: &String| keep(n);
         let mut plans = self.plans.lock().unwrap().clone();
         plans.retain(|n, _| keep(n));
         *fresh.plans.lock().unwrap() = plans;

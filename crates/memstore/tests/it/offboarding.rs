@@ -17,7 +17,8 @@
 //!   deleted;
 //! - the operator clears an org's memory (`clear_org`, its name repeated) and keeps the org: its admin and
 //!   another org's are refused and an unconfirmed clear changes nothing; after it nothing of the org's memory is
-//!   read or stored, and its admin still signs in and writes to it;
+//!   read or stored (its team's included, which the server held in its cache when the clear landed, keeping every
+//!   other org's), and its admin still signs in and writes to it;
 //! - initech's admin deletes its team t1 and its memory (`purge_team`, the team's name repeated): a plain member and
 //!   another org's admin are refused and an unconfirmed purge changes nothing; after it t1 made again holds nothing
 //!   of the old t1, a session held from before the purge included, no file holds it, and initech's memory stays;
@@ -3177,6 +3178,30 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
         |r| r.as_ref().is_some_and(|r| r.contains("xqclearme")),
     )
     .await;
+    // And a team's, read too: the server holds both scopes' tables when the clear lands, and keeps every other org's
+    // after it (`Store::renewed_without_org`), so the org's teams must go with the org.
+    for c in [
+        json!({"op": "create_team", "org": "initech", "team": "t0"}),
+        json!({"op": "add_to_team", "org": "initech", "team": "t0", "users": ["ivy@initech.com"]}),
+    ] {
+        admin(s, c).await;
+    }
+    let cleared_team = remember(
+        s,
+        "?org=initech&team=t0",
+        &ivy,
+        "xqclearteam the t0 owner note",
+    )
+    .await;
+    until(
+        s,
+        "?org=initech&team=t0",
+        &ivy,
+        &[&cleared_team],
+        "t0's note read",
+        |r| r.as_ref().is_some_and(|r| r.contains("xqclearteam")),
+    )
+    .await;
     for who in [&ivy, &alice] {
         let (status, body) = admin_as(
             s,
@@ -3214,11 +3239,18 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
         |r| r.as_ref().is_some_and(|r| !r.contains("xqclearme")),
     )
     .await;
-    assert!(
-        in_files("xqclearme").is_empty(),
-        "{:?}",
-        in_files("xqclearme")
-    );
+    until(
+        s,
+        "?org=initech&team=t0",
+        &ivy,
+        &[&cleared_team],
+        "t0 cleared",
+        |r| r.as_ref().is_some_and(|r| !r.contains("xqclearteam")),
+    )
+    .await;
+    for t in ["xqclearme", "xqclearteam"] {
+        assert!(in_files(t).is_empty(), "{t}: {:?}", in_files(t));
+    }
     // A clear done where a session ivy opened before it is still held (another server's buffer, flushed after):
     // what it held is older than the clear, and is not initech's any more.
     let call = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "start_session",

@@ -935,13 +935,27 @@ impl Store {
         min_base_bytes: u64,
         min_files: usize,
     ) -> Result<Option<Compacted>> {
+        self.compact_tail_in(Some(scope), name, min_base_bytes, min_files)
+            .await
+    }
+
+    /// [`Store::compact_tail`] of a table of `scope`, or of a system table for None: the ledger gains a file with
+    /// every commit, and a full read of it (a server's start, a reload after an org's delete rewrote it) reads
+    /// them all. Every row kept: a purged team's ledger rows go with the nightly compaction only.
+    pub async fn compact_tail_in(
+        &self,
+        scope: Option<&Scope>,
+        name: &str,
+        min_base_bytes: u64,
+        min_files: usize,
+    ) -> Result<Option<Compacted>> {
         let tail = Tail {
             min_base_bytes,
             min_files: min_files.max(2),
         };
         let r = self
             .rewrite(
-                &scope.namespace(),
+                &scope.map_or(SYSTEM_NS.to_string(), Scope::namespace),
                 name,
                 &mut keep_all,
                 true,

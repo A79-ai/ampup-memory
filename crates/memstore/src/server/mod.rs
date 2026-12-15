@@ -2227,8 +2227,9 @@ pub async fn serve_with(
     // holds twice that. Each round also reads the ledger's status for its metrics. Nothing is rewritten here: the
     // ledger's and each scope's summaries' compaction run in the nightly maintenance window (`maintenance`,
     // `AMPUP_MEMORY_MAINTAIN_WINDOW`), which this timer's rounds open; the directory's also during the day
-    // (`compaction::watch_directory`), each scope's facts' tail (`compaction::watch_facts_tail`), and a scope's tables
-    // that no read's state is made from (`compaction::watch_scopes`).
+    // (`compaction::watch_directory`), the ledger's tail (`compaction::watch_ledger_tail`), each scope's facts' tail
+    // (`compaction::watch_facts_tail`), and a scope's tables that no read's state is made from
+    // (`compaction::watch_scopes`).
     let compact = compaction::Config::from_env()?;
     let window = maintenance::Config::from_env()?;
     let every = std::env::var("AMPUP_MEMORY_MAINTAIN_SECS")
@@ -2307,6 +2308,11 @@ pub async fn serve_with(
             }
         }));
         compaction::watch_facts_tail(&state, window.window.clone())?;
+        compaction::watch_ledger_tail(
+            &state,
+            &compaction::Config::from_env()?,
+            window.window.clone(),
+        )?;
         // The window is looked at as often as the rounds run, at least every minute.
         let day_window = window.window.clone();
         maintenance::start(&state, window, Duration::from_secs(every.min(60)));
@@ -15794,7 +15800,13 @@ async fn after_org_delete(state: &State, org: &str) {
         .unwrap()
         .retain(|s| s.org_name() != Some(org));
     state.key_uses.lock().unwrap().retain(|_, u| u.org != org);
-    renew_store(state);
+    // A fresh store holding what this one held of every other org ([`Store::renewed_without_org`]), as after a
+    // team's purge: a store made cold had the next read of every org on this server wait for the ledger and its
+    // own tables to load again in full.
+    {
+        let mut store = state.store.write().unwrap();
+        *store = Arc::new(store.renewed_without_org(org));
+    }
     if let Err(e) = crate::extract::train_log::purge_org(org).await {
         eprintln!("training log: not purged of org {org}: {e:#}");
     }

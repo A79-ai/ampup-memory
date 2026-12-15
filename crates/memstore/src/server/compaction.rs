@@ -1,7 +1,8 @@
 //! Table compaction, in `serve`'s nightly maintenance window (`maintenance`): every table of every scope, and of
 //! the system namespace, merged once it holds too many data files. The directory is also compacted during the day,
 //! past `AMPUP_MEMORY_DIRECTORY_COMPACT_FILES` (100) data files ([`watch_directory`]): every directory change is a
-//! file, and every read of a change another server made plans them all. So is each scope's facts' tail, and its trace
+//! file, and every read of a change another server made plans them all. So is the ledger's tail, past
+//! `AMPUP_MEMORY_LEDGER_TAIL_FILES` (100) data files ([`watch_ledger_tail`]). So is each scope's facts' tail, and its trace
 //! spans' and calls', past `AMPUP_MEMORY_FACTS_TAIL_FILES` (100) data files ([`watch_facts_tail`]): only the small
 //! files appended since the night, the large ones kept as they are. So are a scope's tables that no read's state is made from (the
 //! extraction records, summary requests and feedback, [`watch_scopes`]), past `AMPUP_MEMORY_DAY_COMPACT_FILES` (200).
@@ -308,6 +309,54 @@ pub(super) fn watch_directory(st: &Arc<State>, c: Config) -> Result<()> {
     Ok(())
 }
 
+/// The ledger's tail merged during the day, as a scope's facts' is ([`watch_facts_tail`]). Every commit to any scope
+/// appends a file to the ledger, a busy deployment's day thousands (staging: some 300 after the night's compaction,
+/// 7,000 by evening), and every full read of it reads them all: a server's start, and a reload on every server after
+/// an org's delete rewrote it (30 to 60 s each, which a request reading memory waited for). Every
+/// `AMPUP_MEMORY_LEDGER_TAIL_SECS` (default 600; 0: never), the first time [`first_round`] after the warm-up, outside
+/// the maintenance window, the writer lease's holder in the default cell (the system tables are its) merges the
+/// ledger's files under `AMPUP_MEMORY_LEDGER_TAIL_BASE_BYTES` (1 MiB) into one once it holds more than
+/// `AMPUP_MEMORY_LEDGER_TAIL_FILES` (100) ([`crate::Store::compact_tail_in`]): the same compare-and-set swap as the
+/// night's, commits landing meanwhile carried over, every row kept (a purged team's rows still go at night). The
+/// files at or over the base size are never read: a pass merges a few hours' commits at most, and every other
+/// server's next read of the ledger reads only the merged file, its rows of the others held as they were. Off with
+/// `AMPUP_MEMORY_LEDGER_COMPACT=off`, `AMPUP_MEMORY_COMPACT=off` or `AMPUP_MEMORY_MAINTAIN_SECS=0`; a `serve`-role
+/// server leaves it to its cell's worker. Each run logs a `ledger compaction: {...}` line with `"trigger":"tail"`
+/// and appends an audit row.
+pub(super) fn watch_ledger_tail(
+    st: &Arc<State>,
+    c: &Config,
+    window: super::maintenance::Window,
+) -> Result<()> {
+    let every = env_count("AMPUP_MEMORY_LEDGER_TAIL_SECS", 600)?;
+    let files = env_count("AMPUP_MEMORY_LEDGER_TAIL_FILES", 100)?;
+    let base_bytes = env_count("AMPUP_MEMORY_LEDGER_TAIL_BASE_BYTES", 1 << 20)?;
+    if every == 0 || !c.on || !Config::tables_from_env()?.on || !crate::cell::is_default() {
+        return Ok(());
+    }
+    let first_wait = first_round(every)?;
+    let st2 = st.clone();
+    st.background("ledger_tail_compaction", async move {
+        let st = st2;
+        let open = || window.open_at(chrono::Utc::now(), None).is_some();
+        warmed_up(&st).await;
+        let mut wait = first_wait;
+        loop {
+            tokio::time::sleep(wait).await;
+            wait = Duration::from_secs(every);
+            if !st.writer.holds() || open() {
+                continue;
+            }
+            // Named in a memory jump's line while it runs ([`crate::running`]).
+            let _round = crate::running::running("ledger_tail_compaction round");
+            let store = st.writing_store();
+            // A run logs its own line and audit row; not due, it says nothing.
+            let _ = tail(&store, None, crate::LEDGER, files, base_bytes).await;
+        }
+    });
+    Ok(())
+}
+
 /// A number from the environment, `default` when unset.
 fn env_count(k: &str, default: u64) -> Result<u64> {
     match std::env::var(k).ok().filter(|v| !v.trim().is_empty()) {
@@ -392,7 +441,7 @@ pub(super) fn watch_facts_tail(st: &Arc<State>, window: super::maintenance::Wind
                 for table in TAIL_TABLES {
                     let r = crate::log_org::with(
                         scope.org_name(),
-                        tail(&store, &scope, table, files, base_bytes),
+                        tail(&store, Some(&scope), table, files, base_bytes),
                     )
                     .await;
                     match r {
@@ -431,22 +480,20 @@ const TAIL_TABLES: [&str; 3] = [
     crate::otel_calls::OTEL_CALLS,
 ];
 
-/// One scope's look at `table` for [`watch_facts_tail`]: its tail merged when it holds more than `files` data files,
-/// then (the facts) its fact index updated. True when nothing is left to do there until it changes; an error (logged
-/// here) is returned for the round to tell a throttled catalog.
+/// One scope's look at `table` for [`watch_facts_tail`] (the system's for None, [`watch_ledger_tail`]): its tail
+/// merged when it holds more than `files` data files, then (the facts) its fact index updated. True when nothing is
+/// left to do there until it changes; an error (logged here) is returned for the round to tell a throttled catalog.
 async fn tail(
     store: &Store,
-    scope: &Scope,
+    scope: Option<&Scope>,
     table: &str,
     files: u64,
     base_bytes: u64,
 ) -> Result<bool> {
-    let t = Target {
-        scope: Some(scope),
-        table,
-    };
-    // Only the facts are indexed: the trace tables need neither the index turn nor an update after.
-    let facts = table == crate::FACTS;
+    let t = Target { scope, table };
+    // Only a scope's facts are indexed: the trace tables and the ledger need neither the index turn nor an update.
+    let indexed_scope = scope.filter(|_| table == crate::FACTS);
+    let facts = indexed_scope.is_some();
     let failed = |e: anyhow::Error| {
         let mut line =
             json!({"trigger": "tail", "result": "failed", "error": super::writer::redacted(&e)});
@@ -454,7 +501,7 @@ async fn tail(
         eprintln!("{}: {line}", t.kind().0);
         e
     };
-    let before = match store.status_in(Some(scope), table).await {
+    let before = match store.status_in(scope, table).await {
         Ok(Some(s)) => s,
         Ok(None) => return Ok(true),
         Err(e) => return Err(failed(e)),
@@ -472,13 +519,13 @@ async fn tail(
         },
         false => None,
     };
-    let turn = match facts {
-        true => Some(
+    let turn = match indexed_scope {
+        Some(scope) => Some(
             super::writer::Turn::acquire(store, &format!("index:{scope}"), deadline)
                 .await
                 .map_err(failed)?,
         ),
-        false => None,
+        None => None,
     };
     let indexed = match &turn {
         Some(turn) => turn.store(store),
@@ -491,11 +538,11 @@ async fn tail(
     let wait = waited.elapsed();
     let started = Instant::now();
     let result = indexed
-        .compact_tail(scope, table, base_bytes, files as usize)
+        .compact_tail_in(scope, table, base_bytes, files as usize)
         .await;
     let took = started.elapsed();
-    let reindex = match &result {
-        Ok(Some(_)) if facts => {
+    let reindex = match (&result, indexed_scope) {
+        (Ok(Some(_)), Some(scope)) => {
             let at = Instant::now();
             Some(match crate::search::update(&indexed, scope).await {
                 Ok((rows, _)) => json!({"result": "ok", "fact_rows": rows,
@@ -513,7 +560,7 @@ async fn tail(
     if matches!(result, Ok(None)) {
         return Ok(true);
     }
-    let after = store.status_in(Some(scope), table).await.ok().flatten();
+    let after = store.status_in(scope, table).await.ok().flatten();
     let mut line = json!({
         "trigger": "tail",
         "data_files_before": before.data_files,
