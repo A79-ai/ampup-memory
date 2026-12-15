@@ -6995,23 +6995,35 @@ async fn ingest_traces(
         let store = state.store.read().unwrap().clone();
         let vis = store.visibility(scope, crate::MAIN).await?;
         let readers: HashSet<&String> = meta.readers.iter().collect();
-        decoded
+        // Each session's episodes under its prefix, oldest first, still read by exactly these readers.
+        let candidates: Vec<(String, Vec<String>)> = decoded
             .sessions()
             .into_iter()
-            .filter_map(|session| {
+            .map(|session| {
                 let prefix = crate::otel::session_documents(namespace, &writer, &session);
-                let first =
+                let ids =
                     vis.document_versions(&prefix)
                         .into_iter()
                         .flat_map(|(_, versions)| versions)
-                        .find(|id| {
+                        .filter(|id| {
                             !vis.is_gone(id)
                                 && vis.acls.get(*id).is_some_and(|acl| {
                                     acl.iter().collect::<HashSet<_>>() == readers
                                 })
-                        })?
-                        .to_string();
-                Some((session, first))
+                        })
+                        .map(str::to_string)
+                        .collect();
+                (session, ids)
+            })
+            .collect();
+        // Only one this sender's own spans already cite: `/ingest` writes no span rows, so no other caller can
+        // plant a document under the prefix for these spans to be read through.
+        let all: Vec<String> = candidates.iter().flat_map(|(_, ids)| ids.clone()).collect();
+        let owned = store.otel_episodes_of_writer(scope, &writer, &all).await?;
+        candidates
+            .into_iter()
+            .filter_map(|(session, ids)| {
+                Some((session, ids.into_iter().find(|id| owned.contains(id))?))
             })
             .collect::<HashMap<String, String>>()
     };

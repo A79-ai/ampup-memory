@@ -319,6 +319,36 @@ impl Store {
         .await
     }
 
+    /// Which of `episodes` the spans `writer` stored cite: episodes `/v1/traces` filed for that sender, which no
+    /// other caller can make so (`/ingest` writes no span rows).
+    pub async fn otel_episodes_of_writer(
+        &self,
+        scope: &Scope,
+        writer: &str,
+        episodes: &[String],
+    ) -> Result<std::collections::HashSet<String>> {
+        if episodes.is_empty() {
+            return Ok(Default::default());
+        }
+        let wanted: std::collections::HashSet<&str> = episodes.iter().map(String::as_str).collect();
+        let wanted = &wanted;
+        self.spans_read(scope, |table| async move {
+            let is = iceberg::expr::Reference::new("episodes")
+                .is_in(episodes.iter().map(iceberg::spec::Datum::string));
+            let mut found = std::collections::HashSet::new();
+            for b in crate::scan_rows(&table, Some(&["episodes", "writer"]), Some(is)).await? {
+                let (eps, w) = (strings(&b, "episodes"), strings(&b, "writer"));
+                for i in 0..b.num_rows() {
+                    if w[i] == writer && wanted.contains(eps[i].as_str()) {
+                        found.insert(eps[i].clone());
+                    }
+                }
+            }
+            Ok(found)
+        })
+        .await
+    }
+
     /// Which of `spans` (trace id, span id) `writer` stored before, in any export: a span is one span however
     /// many times, and in however many batches, its exporter sends it.
     pub async fn otel_spans_stored(
