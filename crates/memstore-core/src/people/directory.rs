@@ -1440,8 +1440,8 @@ pub struct Settings {
     /// graph ranking's candidates, every scope's gathered into one pool, sorted by how directly the model judges
     /// each answers the query, a pull request or ticket the query names exactly first. Where the model can't answer
     /// in time, the graph ranking's own order. Only with the graph
-    /// ranking on and the classic one off. Unset, the server's `AMPUP_MEMORY_RANK_JUDGED` decides (off unless set
-    /// to 1).
+    /// ranking on and the classic one off. Unset, the server's `AMPUP_MEMORY_RANK_JUDGED` decides (on unless set
+    /// to 0).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub judged_ranking: Option<bool>,
     /// Whether the scope's reads mark what its schema says has gone stale (`crate::freshness`): a value not
@@ -3507,10 +3507,10 @@ impl Directory {
     }
 
     /// Whether fact search in `scope` is ordered by the decisions model (`Settings::judged_ranking`): its team's
-    /// setting, else its org's, else the server's `AMPUP_MEMORY_RANK_JUDGED` (off unless set to 1), which a scope
+    /// setting, else its org's, else the server's `AMPUP_MEMORY_RANK_JUDGED` (on unless set to 0), which a scope
     /// the directory doesn't hold also gets.
     pub fn ranks_judged(&self, scope: &crate::Scope) -> bool {
-        let env = std::env::var("AMPUP_MEMORY_RANK_JUDGED").is_ok_and(|v| v.trim() == "1");
+        let env = std::env::var("AMPUP_MEMORY_RANK_JUDGED").map_or(true, |v| v.trim() != "0");
         self.setting(scope, |s| s.judged_ranking, env)
     }
 

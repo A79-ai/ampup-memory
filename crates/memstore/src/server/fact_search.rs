@@ -174,13 +174,17 @@ async fn order(
 
 /// Whether the scope `reads` reads has its fact search ordered by the decisions model (`Settings::judged_ranking`):
 /// only what the graph ranking finds is, so only where the graph ranking is on and the classic one off. A directory
-/// that can't be read leaves the graph ranking's order. A caller that widens its search for the recall judge asks
-/// this first: a search the model orders isn't judged again.
+/// that can't be read leaves the graph ranking's order, and so does a server with no decisions model on its
+/// extraction's route (`Decider::on_extraction_route`): its searches page and are judged as before. A caller that
+/// widens its search for the recall judge asks this first: a search the model orders isn't judged again.
 pub(super) async fn ranks_judged(reads: &Reads, store: &Store) -> bool {
     match store.directory().await {
         Ok(d) => {
             let scope = reads.scope();
-            d.dir.ranks_judged(scope) && d.dir.ranks_by_graph(scope) && !d.dir.ranks_classic(scope)
+            d.dir.ranks_judged(scope)
+                && d.dir.ranks_by_graph(scope)
+                && !d.dir.ranks_classic(scope)
+                && matches!(crate::decide::Decider::on_extraction_route(), Ok(Some(_)))
         }
         Err(_) => false,
     }

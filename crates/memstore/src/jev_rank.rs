@@ -38,8 +38,11 @@ const RELEVANT: &str = "The user is searching their team's work memory: code, pu
     architecture, decisions and customers. Does this fact give direct context, a decision or an answer for the \
     user's query, rather than only sharing words with it? The fact: ";
 
-/// Facts per request.
-const PER_REQUEST: usize = 20;
+/// Facts per request, at most: a search's requests are all sent at once, so smaller ones answer sooner. Set by
+/// `AMPUP_MEMORY_RANK_JUDGED_PER_REQUEST` (5 when unset; at least 1).
+fn per_request() -> usize {
+    search::knob("JUDGED_PER_REQUEST", 5.0).max(1.0) as usize
+}
 
 /// How long a kept score is read: a search asked again within it (an agent's next step, a retried prompt) asks the
 /// model only about facts it hasn't scored.
@@ -54,7 +57,7 @@ pub struct Budget {
     /// Candidates judged at most, the graph ranking's best: more than a page, so the model can bring up what ranked
     /// below it.
     pub pool: usize,
-    /// The longest the model is waited for, its requests sent together.
+    /// The longest the model is waited for, its requests all sent at once.
     pub wait: Duration,
     /// A search that took longer than this isn't judged, its caller having no time left for the model.
     pub searched_by: Option<Duration>,
@@ -328,7 +331,7 @@ pub async fn order(
     if !ask.is_empty() {
         let state = json!({"user_query": query.chars().take(3_000).collect::<String>()});
         let requests: Vec<_> = ask
-            .chunks(PER_REQUEST)
+            .chunks(per_request())
             .map(|chunk| {
                 let questions = chunk
                     .iter()

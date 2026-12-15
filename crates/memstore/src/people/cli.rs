@@ -372,7 +372,7 @@ pub enum OrgCmd {
         #[arg(long)]
         graph_ranking: Option<bool>,
         /// Order fact search by the decisions model, a pull request or ticket the query names first; the graph
-        /// ranking's own order when the model can't answer in time (default: the server's AMPUP_MEMORY_RANK_JUDGED, off)
+        /// ranking's own order when the model can't answer in time (default: the server's AMPUP_MEMORY_RANK_JUDGED, on)
         #[arg(long)]
         judged_ranking: Option<bool>,
         /// Mark what the schema says has gone stale on read: values past their predicate's freshness_days, and
