@@ -36,31 +36,50 @@ def advice_learned(sb):
     return sum(mine) if sb.personal else mine.count(False)
 
 
-def wait_open(sb, sid, timeout=30):
+def wait_open(sb, sid, timeout=90):
     """Until the session the start hook opens in the background is open (its `session-<id>` marker): a person takes
     seconds at least before the next hook, so a replay that went on at once would end a session still opening, which
-    the hooks then discard as opened for nothing."""
+    the hooks then discard as opened for nothing. A session that never opens fails the run, with the markers."""
     end = time.time() + timeout
     while time.time() < end:
         if (sb.marks() / f"session-{sid}").exists():
-            return True
+            return
         time.sleep(0.2)
-    return False
+    marks = sorted(p.name for p in sb.marks().iterdir()) if sb.marks().is_dir() else []
+    log = sb.marks() / "log-session-end"
+    raise TimeoutError(f"the start hook opened no session for {sid} in {timeout}s (markers: {marks}; "
+                       f"session-end log: {log.read_text()[-300:] if log.exists() else 'none'})")
 
 
-def wait_inbox(sb, sid, timeout=30):
-    """A late answer the hook's copy filed for the session's next hook (advice arrives one hook late)."""
-    end = time.time() + timeout
-    while time.time() < end:
-        d = sb.marks()
-        if d.is_dir() and any(f.name.startswith(f"inbox-{sid}") for f in d.iterdir()):
+def wait_inbox(sb, sid, timeout=60):
+    """A late answer the hook's copy filed for the session's next hook (advice arrives one hook late). Nothing is coming
+    only once a copy was seen at work and has finished, or none has started at all in 15 s: on a loaded machine a copy
+    can take seconds to start, so its absence at first says nothing."""
+    start, seen, quiet = time.time(), False, None
+    has = lambda: sb.marks().is_dir() and any(f.name.startswith(f"inbox-{sid}") for f in sb.marks().iterdir())
+    while time.time() < start + timeout:
+        if has():
             return True
-        if not sb.copies_running() and time.time() > end - timeout + 3:
-            # Nothing at work and nothing filed: nothing is coming.
-            if not (d.is_dir() and any(f.name.startswith(f"inbox-{sid}") for f in d.iterdir())):
-                return False
+        if sb.copies_running():
+            seen, quiet = True, None
+        else:
+            quiet = quiet or time.time()
+            if (seen and time.time() - quiet > 1.5) or (not seen and time.time() - start > 15):
+                return has()
         time.sleep(0.3)
-    return False
+    return has()
+
+
+def idle(sb, timeout=60):
+    """Until no copy a hook left at work is running (1.5 s without one): a person ends a session long after its last
+    prompt's lookups have finished, so a replay that ended it at once would end it under a lookup still running."""
+    start, quiet = time.time(), None
+    while time.time() < start + timeout:
+        if sb.copies_running():
+            quiet = None
+        elif time.time() - (quiet := quiet or time.time()) > 1.5:
+            return
+        time.sleep(0.3)
 
 
 # --- Claude Code -------------------------------------------------------------------------------------------------
@@ -188,6 +207,7 @@ class ClaudeCode:
             # The person rates the session: a typed `+`.
             line("user", {"role": "user", "content": "+"})
             self.fire(sb, hooks, "UserPromptSubmit", dict(base, prompt="+"), cwd)
+        idle(sb)
         self.fire(sb, hooks, "SessionEnd", dict(base, reason="other"), cwd)
         return sid
 
@@ -375,6 +395,7 @@ class Codex(ClaudeCode):
         if rate:
             turn(tp, "+")
             self.fire(sb, hooks, "UserPromptSubmit", dict(base, prompt="+", turn_id=st["turn"]), cwd)
+        idle(sb)
         self.fire(sb, hooks, "SessionEnd", dict(base, reason="exit"), cwd)
         return sid
 
@@ -545,6 +566,7 @@ class Cursor(ClaudeCode):
                 for s in sub:
                     tool(s[1], s[2], s[3])
                 line("tool", [{"type": "tool_result", "content": result}])
+        idle(sb)
         self.fire(sb, hooks, "sessionEnd", dict(base, reason="completed"), cwd)
         return sid
 
@@ -657,6 +679,7 @@ class Copilot(Cursor):
                 for s in sub:
                     event("assistant.message", f"Sub-agent ran {s[1]}: {json.dumps(s[2])}\n{s[3]}")
                 event("assistant.message", f"Sub-agent result: {result}")
+        idle(sb)
         self.fire(sb, hooks, "sessionEnd", dict(base, reason="complete"), cwd)
         return sid
 

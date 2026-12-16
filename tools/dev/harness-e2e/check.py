@@ -168,6 +168,8 @@ class Sandbox:
             AMPUP_MEMORY_SESSION_SWEEP_SECS="3", AMPUP_MEMORY_SESSION_FLUSH_SECS="2",
             AMPUP_MEMORY_SESSION_JUDGE_WAIT_SECS="1", AMPUP_MEMORY_ADVICE_SECS="5",
             AMPUP_MEMORY_ADVICE_MIN_NEW="1",
+            # Each note written once: the queries' own sessions would otherwise rewrite one in the middle of them.
+            AMPUP_MEMORY_ADVICE_NOTE_MIN_NEW="1000",
             # A day of one person's sessions replayed in seconds: past the hooks' per-person start rate (20, then 6 a
             # minute), which is there for scripts running dozens of agents.
             AMPUP_MEMORY_HOOK_START_RATE="off",
@@ -442,6 +444,16 @@ def run_harness(name, bindir, keep, settle_secs, personal=False):
             wait_for("advice learned", lambda: adapters.advice_learned(sb) >= 3, 240, 3)
         except TimeoutError as e:
             fails.check(False, f"{name}: {e} (serve.log tail: {sb.serve_log.read_text()[-600:]!r})")
+
+        # A note is listed a few seconds before it is served (the engine rebuilds what each caller may read in the
+        # background): ask a topic's question until its advice reaches the session, then the checked queries.
+        print("  wait for advice to be served", flush=True)
+        probe = dict(next(q for q in QUERIES if q.get("topic") == "billing-tests"), id="probe",
+                     prompt="Get the billing test suite green again")
+        try:
+            wait_for("advice served", lambda: ADVICE_LEAD in (ad.query(sb, hooks, probe) or ""), 120, 2)
+        except TimeoutError as e:
+            fails.check(False, f"{name}: {e}: notes are listed but none reached a session")
 
         print(f"  {len(QUERIES)} queries", flush=True)
         for q in QUERIES:
