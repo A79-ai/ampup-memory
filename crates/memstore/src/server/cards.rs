@@ -13,6 +13,7 @@ use serde_json::{Value, json};
 
 use super::fact_search;
 use super::reads::{self, Reads};
+use super::universal;
 use super::{ToolError, page_start, unmentioned};
 use crate::episode_types::{self, Header, Unit};
 use crate::{Episode, FactId, Principal, Store, search};
@@ -43,8 +44,6 @@ const EPISODES_PER_RESULT: usize = 3;
 /// Passages shown at least, from episodes no result cites (first page only): the page's `k` slots its results
 /// leave free go to passages too, so a search over source text with no facts shows as many as it asked for.
 const PASSAGES: usize = 3;
-/// Passages searched per one shown: an episode's chunks often rank together, and one is shown per episode.
-const PASSAGE_POOL_PER: usize = 4;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum Order {
@@ -286,6 +285,21 @@ impl Card {
 
 /// The text answer to `ask`, from every scope read (`Reads`): each result and source from another scope than the
 /// caller's own names it.
+/// A search of source text's items; none where it failed (the facts still answer) or wasn't run (a later page).
+fn found_items(found: Option<anyhow::Result<Vec<universal::Item>>>) -> Vec<universal::Item> {
+    match found {
+        Some(Ok(items)) => items,
+        Some(Err(e)) => {
+            eprintln!(
+                "search_memory: source text: {}",
+                super::writer::redacted(&e)
+            );
+            vec![]
+        }
+        None => vec![],
+    }
+}
+
 pub(super) async fn search(
     reads: &Reads,
     store: &Store,
@@ -337,41 +351,32 @@ pub(super) async fn search(
         explain: false,
         grouped: false,
         widen_until: None,
-        // The prompt hook's recall (`judge`) also skips the model after a slow search, its 1.5 s being all it has.
-        jev: match ask.judge {
-            true => crate::jev_rank::Budget::HOOK,
-            false => crate::jev_rank::Budget::AGENT,
-        },
     };
-    // Source text is ranked as the facts are.
     let rank = fact_search::rank(&reads, store, &plan).await;
     // Whole records and names as they stood when the search asks about: then, the window's end, or now.
     let record_at = ask.valid_at.or(ask.rank_at).or(Some(i64::MAX));
-    let facts = async {
-        fact_search::search(&reads, store, who, &plan, rank)
-            .await
-            .map(|found| (found.hits, found.judged))
-    };
-    // Source text that matches, for the first page (see below): searched while the facts are.
-    let passage_filter = search::passages::PassageFilter {
-        occurred_from: ask.since,
-        occurred_to: ask.until,
-        ..Default::default()
-    };
+    // The search every caller runs (`universal`): what the query names first, a pull request or ticket among it where
+    // fact search's graph walk starts; then the facts and the items source text finds, searched at once.
+    let by_name = universal::by_name(&reads, store, who, ask.query).await;
+    crate::phases::mark("by name");
+    let facts = search::naming(
+        by_name.entities.clone(),
+        fact_search::search(&reads, store, who, &plan, rank),
+    );
+    // Items source text finds, for the first page (see below): searched while the facts are.
     let source_text = async {
         match offset {
             0 => Some(
-                reads
-                    .passages(
-                        store,
-                        who,
-                        Some(ask.query),
-                        &passage_filter,
-                        ask.k.max(PASSAGES) * PASSAGE_POOL_PER,
-                        rank,
-                    )
-                    .await
-                    .map(|p| p.items),
+                universal::source_text(
+                    &reads,
+                    store,
+                    who,
+                    ask.query,
+                    (ask.since, ask.until),
+                    &[],
+                    ask.kinds,
+                )
+                .await,
             ),
             _ => None,
         }
@@ -393,7 +398,7 @@ pub(super) async fn search(
             _ => None,
         }
     };
-    let (pool, found, arrived) = tokio::join!(facts, source_text, arrived);
+    let (pool, found_text, arrived) = tokio::join!(facts, source_text, arrived);
     crate::phases::mark("facts and passages");
     // How long the search took, as the judge weighs it: past its limit the results are search's own.
     let searched = started.elapsed();
@@ -402,13 +407,25 @@ pub(super) async fn search(
         a.map_err(|e| eprintln!("search_memory: arrivals: {}", super::writer::redacted(&e)))
             .ok()
     });
-    let (
-        reads::Scoped {
-            items: pool,
-            from: hit_scope,
-        },
-        ranked_by_model,
-    ) = pool?;
+    let mut found = pool?;
+    // A search of source text that fails leaves the facts to answer.
+    let mut items: Vec<universal::Item> = found_items(found_text);
+    // Every row ranked once, at the end (`universal::rank`): the facts fact search gathered for the model and the
+    // items, in one batch. The prompt hook's recall (`judge`) also skips the model after a slow search, its 1.5 s
+    // being all it has.
+    let budget = match ask.judge {
+        true => crate::jev_rank::Budget::HOOK,
+        false => crate::jev_rank::Budget::AGENT,
+    };
+    universal::rank(
+        &reads, ask.query, &mut found, &mut items, POOL, false, budget, searched,
+    )
+    .await;
+    let ranked_by_model = found.judged;
+    let reads::Scoped {
+        items: pool,
+        from: hit_scope,
+    } = found.hits;
 
     // A name nothing mentions, said once, on the first page: checked while the claims of absence are (below).
     let as_json: Vec<Value> = match offset {
@@ -571,35 +588,31 @@ pub(super) async fn search(
         .flat_map(|h| h.fact.source_episodes.iter().map(|s| s.as_str()))
         .chain(gone.iter().map(String::as_str))
         .collect();
-    let mut passages: Vec<search::passages::PassageHit> = vec![];
-    if let Some(found) = found {
-        let mut seen = HashSet::new();
-        // A scope with no source text indexed answers with facts alone.
-        passages = found
-            .unwrap_or_else(|e| {
-                eprintln!("search_memory: passages: {e:#}");
-                vec![]
-            })
-            .into_iter()
-            .filter(|p| !cited.contains(p.passage.episode_id.as_str()))
-            .filter(|p| {
-                ask.kinds.is_empty()
-                    || reads
-                        .episode_type(&p.passage.episode_id)
-                        .is_some_and(|k| ask.kinds.contains(&k))
-            })
-            .filter(|p| words.content.is_empty() || words.in_text(&p.passage.text))
-            .filter(|p| seen.insert(p.passage.episode_id.clone()))
-            .take(ask.k.saturating_sub(window.len()).max(PASSAGES))
-            .collect();
-    }
+    // Items no result cites, best first (source text found them of the kinds asked, saying one of the query's words);
+    // and what the query names, first, on the first page.
+    let named_rows: Vec<universal::Item> = match offset {
+        0 => by_name.items,
+        _ => vec![],
+    };
+    let passages: Vec<universal::Item> = items
+        .into_iter()
+        .filter(|i| !cited.contains(i.episode_id.as_str()))
+        .filter(|i| !named_rows.iter().any(|n| n.episode_id == i.episode_id))
+        .filter(|i| words.content.is_empty() || words.in_text(&i.text))
+        .take(ask.k.saturating_sub(window.len()).max(PASSAGES))
+        .collect();
 
     // Name the shown results by their episodes.
     let mut wanted: Vec<String> = window
         .iter()
         .flat_map(|c| c.episodes().into_iter().take(EPISODES_PER_RESULT))
         .collect();
-    wanted.extend(passages.iter().map(|p| p.passage.episode_id.clone()));
+    wanted.extend(
+        named_rows
+            .iter()
+            .chain(&passages)
+            .map(|p| p.episode_id.clone()),
+    );
     // The names of the results and of the ids their found facts give, wanted unless their episodes name them (below):
     // read beside the results' other facts and their episodes rather than after them, as those read nothing
     // these need. The ids only the other facts give are named after, as before.
@@ -904,6 +917,11 @@ pub(super) async fn search(
         body.push_str(&text);
         shown += 1;
     }
+    // What the query names, ahead of every result.
+    let mut first = String::new();
+    for p in &named_rows {
+        first.push_str(&out.passage(p));
+    }
     let mut also = String::new();
     for p in &passages {
         let (refs, named) = (out.refs.clone(), out.named.clone());
@@ -981,9 +999,14 @@ pub(super) async fn search(
         text.push_str(arrived.trim_end());
     }
     text.push_str("\n\n");
+    if !first.is_empty() {
+        text.push_str("What you named:\n");
+        text.push_str(&first);
+        text.push('\n');
+    }
     text.push_str(&body);
     if !also.is_empty() {
-        text.push_str("\nSource text that matches, in episodes no result above cites:\n");
+        text.push_str("\nAlso matching, in episodes no result above cites:\n");
         text.push_str(&also);
     }
     if !out.refs.is_empty() {
@@ -1430,18 +1453,22 @@ impl<'a> Text<'a> {
         text
     }
 
-    /// A passage's episode, named, with its best-matching line.
-    fn passage(&mut self, p: &search::passages::PassageHit) -> String {
-        let e = &p.passage.episode_id;
+    /// An item's episode (`universal::Item`), its kind and title, with its best-matching line.
+    fn passage(&mut self, p: &universal::Item) -> String {
+        let e = &p.episode_id;
         let r = self.eref(e);
         let s = self.sources.get(e);
         let mut first = format!(
             "- {} · {}",
-            time(s.map_or(p.passage.occurred_at, |s| s.occurred_at)),
-            s.map_or(p.passage.source_kind.as_str(), |s| s.kind)
+            time(s.map_or(p.occurred_at, |s| s.occurred_at)),
+            p.kind
         );
-        if let Some(t) = s.and_then(|s| s.header.title.as_ref()) {
-            first.push_str(&format!(" · \"{}\"", clip(t, 120)));
+        match s.and_then(|s| s.header.title.as_ref()) {
+            Some(t) => first.push_str(&format!(" · \"{}\"", clip(t, 120))),
+            None if !p.title.is_empty() => {
+                first.push_str(&format!(" · \"{}\"", clip(&p.title, 120)))
+            }
+            None => {}
         }
         if let Some(subject) = s.and_then(|s| s.header.subject.as_ref()) {
             first.push_str(&format!(" · {subject}"));
@@ -1450,7 +1477,7 @@ impl<'a> Text<'a> {
         let line = match self.best_unit(e) {
             Some(u) => self.said(e, u),
             None => {
-                let text = one_line(&p.passage.text);
+                let text = one_line(&p.text);
                 let title = s.and_then(|s| s.header.title.as_deref()).map(one_line);
                 let text = title
                     .and_then(|t| text.strip_prefix(t.as_str()).map(str::trim_start))
