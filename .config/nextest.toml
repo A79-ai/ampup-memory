@@ -1,6 +1,9 @@
 [profile.ci]
 # Run every test even after one fails, so one CI run reports them all.
 fail-fast = false
+# The deployment agent's suite runs on its own, by hand and before each production promotion
+# (.github/workflows/deployment-agent.yml), not on every push.
+default-filter = "not test(/^deployment_agent::/)"
 # A failing test's output where it fails, and again in the summary.
 failure-output = "immediate-final"
 # Flag a test still running after a minute; kill it after five.

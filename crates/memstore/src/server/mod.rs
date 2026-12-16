@@ -38,6 +38,7 @@ mod dream_jobs;
 pub mod dream_review;
 mod episode_page;
 mod fact_retract;
+mod fact_search;
 mod file_keys;
 mod governance;
 mod held;
@@ -6988,8 +6989,48 @@ async fn ingest_traces(
             .otel_trace_conversations(scope, &writer, &decoded.unplaced())
             .await?
     };
+    // The episode each Claude Code session of the export already has from this sender to these readers: its spans
+    // join it. A document's name is anyone's to write through `/ingest`, so only an episode its readers are exactly
+    // this export's is joined: spans never reach a reader the sender didn't name.
+    let sessions = {
+        let store = state.store.read().unwrap().clone();
+        let vis = store.visibility(scope, crate::MAIN).await?;
+        let readers: HashSet<&String> = meta.readers.iter().collect();
+        // Each session's episodes under its prefix, oldest first, still read by exactly these readers.
+        let candidates: Vec<(String, Vec<String>)> = decoded
+            .sessions()
+            .into_iter()
+            .map(|session| {
+                let prefix = crate::otel::session_documents(namespace, &writer, &session);
+                let ids =
+                    vis.document_versions(&prefix)
+                        .into_iter()
+                        .flat_map(|(_, versions)| versions)
+                        .filter(|id| {
+                            !vis.is_gone(id)
+                                && vis.acls.get(*id).is_some_and(|acl| {
+                                    acl.iter().collect::<HashSet<_>>() == readers
+                                })
+                        })
+                        .map(str::to_string)
+                        .collect();
+                (session, ids)
+            })
+            .collect();
+        // Only one this sender's own spans already cite: `/ingest` writes no span rows, so no other caller can
+        // plant a document under the prefix for these spans to be read through.
+        let all: Vec<String> = candidates.iter().flat_map(|(_, ids)| ids.clone()).collect();
+        let owned = store.otel_episodes_of_writer(scope, &writer, &all).await?;
+        candidates
+            .into_iter()
+            .filter_map(|(session, ids)| {
+                Some((session, ids.into_iter().find(|id| owned.contains(id))?))
+            })
+            .collect::<HashMap<String, String>>()
+    };
     memstore_core::phases::mark("traces: conversations looked up");
-    let mut built = crate::otel::build(decoded, meta, namespace, &writer, &known).map_err(bad)?;
+    let mut built =
+        crate::otel::build(decoded, meta, namespace, &writer, &known, &sessions).map_err(bad)?;
     built.already = already;
     // What was stored, each citing its episode: what the scope's scoring rules are checked on.
     let (mut stored_spans, mut stored_calls) = (vec![], vec![]);
@@ -17255,10 +17296,13 @@ async fn facts(
     Vec<Value>,
 )> {
     let started = std::time::Instant::now();
+    // A scope whose search the decisions model orders (`Settings::judged_ranking`) is never judged the recall
+    // judge's way too, so its search isn't widened for that judge.
+    let by_model = fact_search::ranks_judged(reads, store).await;
     // Judged (a first prompt's recall, [`crate::recall_judge`]): a wider pool, judged down to `k` before the hits
     // are filled in, as one page. Only while the judging can still run: it never does without a decisions model,
     // and skips a search that took too long, so past then search's own first `k` are all a wider pool would show.
-    let judged_until = judge
+    let judged_until = (judge && !by_model)
         .then(|| crate::recall_judge::runs_until(query, started))
         .flatten();
     let wide = match judged_until {
@@ -17303,66 +17347,43 @@ async fn facts(
     };
     let session: &Session = &reads;
     let now = session.now();
-    // The scope's admins may have asked for the earlier ranking (`Settings::classic_ranking`).
-    let (classic, graph) = match store.directory().await {
-        Ok(d) => (
-            d.dir.ranks_classic(session.scope()),
-            d.dir.ranks_by_graph(session.scope()),
-        ),
-        Err(_) => (false, search::graph::from_env()),
-    };
-    // The scope's admins may have asked for the graph too (`Settings::graph_ranking`); the classic ranking wins.
-    let graph = graph && !classic;
-    // Newer facts rank a little higher, as of `rank_at`, else `valid_at` when it is a time, else as of the
-    // session's time.
-    let rank = search::Rank {
-        as_of: Some(
-            rank_at
-                .or(valid_at.filter(|&t| t < i64::MAX))
-                .unwrap_or(now),
-        ),
-        diverse: false,
-        // Each hit brings its entity's other facts from its source episodes, as `facts` (one slot of `k`),
-        // unless the scope ranks the classic way.
-        group: match classic {
-            true => 0,
-            false => search::knob("GROUP", search::GROUP as f32) as usize,
-        },
-        classic,
-        graph,
+    // Ranked as the scope's admins ask; with `explain`, the candidates the caller may read that aren't hits, and
+    // why (never one they may not read).
+    let plan = fact_search::Plan {
+        query,
+        depth: offset + wide + 1,
+        valid_at,
+        rank_at,
+        tags,
+        filter,
+        explain,
+        grouped: true,
         // Past the hits this page shows, a deeper pool's are only for the judge, which doesn't run past
         // `judged_until`. An explanation reads every pool's misses, as before.
         widen_until: judged_until
             .filter(|_| !explain)
             .map(|until| (offset + k + 1, until)),
+        // The prompt hook's recall (`judge`) has its 1.5 s; an agent's or Studio's search, longer.
+        jev: match judge {
+            true => crate::jev_rank::Budget::HOOK,
+            false => crate::jev_rank::Budget::AGENT,
+        },
     };
-    // Only facts carrying every tag asked for, and matching `filter`, before ranking.
-    let mut only: Vec<search::Filter> = tags
-        .iter()
-        .map(|t| search::Filter::Contains(search::Col::Tags, format!(",{t},")))
-        .collect();
-    only.extend(filter.cloned());
-    // Each scope read is searched with this scope's ranking, and the hits merged (`Reads::search`).
-    let only = (!only.is_empty()).then_some(search::Filter::And(only));
-    // With `explain`, the candidates the caller may read that aren't hits, and why (never one they may not read).
-    let (
-        reads::Scoped {
+    let fact_search::Found {
+        hits: reads::Scoped {
             items: mut found,
             from,
         },
         mut missed,
-    ) = reads
-        .search_why(
-            store,
-            who,
-            query,
-            offset + wide + 1,
-            valid_at,
-            only.as_ref(),
-            rank,
-            explain,
-        )
-        .await?;
+        judged: ranked_by_model,
+    } = fact_search::search(
+        &reads,
+        store,
+        who,
+        &plan,
+        fact_search::rank(&reads, store, &plan).await,
+    )
+    .await?;
     crate::phases::mark("fact search");
     let more = found.len() > offset + k;
     // The hit past this page is one ranked below it; those of earlier pages were shown there.
@@ -17385,31 +17406,20 @@ async fn facts(
         .collect();
     missed.retain(|(_, m)| !shown_before.contains(&m.hit.fact.fact_id));
     let found: Vec<_> = found.drain(..).skip(offset).take(wide).collect();
+    // A search the decisions model already ordered (`Settings::judged_ranking`) isn't judged again.
+    let judge = judge && !ranked_by_model;
     let found = match judge {
+        // Each hit judged with the facts grouped with it; a moved hit keeps only those the model is sure of.
         true => {
-            let lines = |h: &search::Hit| {
-                std::iter::once(&h.fact)
-                    .chain(&h.group)
-                    .map(crate::recall_judge::line)
-                    .collect()
-            };
-            // A moved hit keeps only its facts the model is sure of.
-            let narrow = |h: &mut search::Hit, keep: &[bool]| {
-                let mut i = 0;
-                h.group.retain(|_| {
-                    i += 1;
-                    keep.get(i - 1).copied().unwrap_or(false)
-                });
-            };
-            let kept =
-                crate::recall_judge::judged(query, found, k, started.elapsed(), lines, narrow)
-                    .await;
+            let lines = fact_search::Lines::WithGroup;
+            let (kept, _) = fact_search::judge(query, found, k, started.elapsed(), lines).await;
             crate::phases::mark("recall judged");
             kept
         }
         false => found,
     };
-    let next = match (more && !judge, pin) {
+    // A search the model orders is ordered afresh each time: no next page until its order is kept (`Settings::judged_ranking`).
+    let next = match (more && !judge && !ranked_by_model, pin) {
         (false, _) => None,
         (true, Some(p)) => Some(format!(
             "{}.{fingerprint}.{}",
@@ -17645,6 +17655,10 @@ fn why_json(h: &search::Hit, rank: usize, terms: usize) -> Value {
     if p.walk > 0.0 || p.graph_distance.is_some() {
         v["signals"]["walk"] =
             json!({"part": p.walk, "distance": p.graph_distance, "lift": p.lift});
+    }
+    // What the decisions model judged, where it ordered the search (`crate::jev_rank`).
+    if let Some(j) = p.judged {
+        v["signals"]["judged"] = json!({"relevant": j});
     }
     v
 }

@@ -14,11 +14,23 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { ApiError, errorText } from "../transport";
 import { browse } from "../memory/api";
 import { ago, humanize, when } from "../memory/format";
-import { optionsOf, setOptions, useChoice, useOption, useStickyOptions } from "../memory/hashOptions";
+import {
+  optionsOf,
+  setOptions,
+  useChoice,
+  useOption,
+  useStickyOptions,
+} from "../memory/hashOptions";
 import type { Listing, Selection } from "../memory/types";
 import { noteName, Trace } from "./Trace";
 import { OtelTrace } from "./OtelTrace";
-import { isOtel, isOtelSession, otelSessionId, type OtelListed, type OtelTracesAnswer } from "./otelSteps";
+import {
+  isOtel,
+  isOtelSession,
+  otelSessionId,
+  type OtelListed,
+  type OtelTracesAnswer,
+} from "./otelSteps";
 import { OtelSession } from "./OtelSession";
 import { OtelCompare } from "./OtelCompare";
 import { isOtelCompare, otelCompareId } from "./traceCompare";
@@ -47,6 +59,7 @@ import { asked, plainQuestion, usePages, type Entry } from "./Admin";
 import {
   Insights,
   StatTiles,
+  money,
   type AgentRow,
   type Day,
   type Insight,
@@ -67,12 +80,29 @@ import {
 /** Whose sessions: the reader's own, everyone's, the team's person by person, or the team side by side. */
 export type Whose = "mine" | "all" | "team" | "overview";
 /** The Filter opens as a dialog: its sections are many. */
-const FILTER_MODAL = { title: "Filter traces", note: "Saved filter preferences" };
+const FILTER_MODAL = {
+  title: "Filter traces",
+  note: "Saved filter preferences",
+};
 
 /** The options the Traces list's Filter sets, kept between visits (`useStickyOptions`). */
-const FILTER_KEYS = ["days", "arm", "outcome", "topic", "started", "source", "service", "type", "group", "feedback", "scored"] as const;
+const FILTER_KEYS = [
+  "days",
+  "arm",
+  "outcome",
+  "topic",
+  "started",
+  "source",
+  "service",
+  "type",
+  "group",
+  "feedback",
+  "scored",
+] as const;
 /** Each of them at its default (left out of the link): the Filter's Reset to default. */
-const CLEARED: Record<string, null> = Object.fromEntries(FILTER_KEYS.map((k) => [k, null]));
+const CLEARED: Record<string, null> = Object.fromEntries(
+  FILTER_KEYS.map((k) => [k, null]),
+);
 
 /** The Sessions tab's views, an admin's to pick in its Filter. */
 const WHOSE: [Whose, string][] = [
@@ -99,7 +129,8 @@ type Row = {
 };
 type Tile = [label: string, value: number | null, small: string];
 
-const plural = (n: number, what: string) => `${n.toLocaleString()} ${what}${n === 1 ? "" : "s"}`;
+const plural = (n: number, what: string) =>
+  `${n.toLocaleString()} ${what}${n === 1 ? "" : "s"}`;
 
 type Answer = {
   days: number;
@@ -157,7 +188,11 @@ const OTEL_DAYS = 30;
 function useOtel(sel: Selection, on: boolean, days: number) {
   const d = Math.min(days, OTEL_DAYS);
   const key = `${JSON.stringify([sel.org, sel.team, sel.branch])}:${d}`;
-  const [got, setGot] = useState<{ key: string; at: number; a?: OtelTracesAnswer } | null>(null);
+  const [got, setGot] = useState<{
+    key: string;
+    at: number;
+    a?: OtelTracesAnswer;
+  } | null>(null);
   // Read again while a trace of it is running (`beat`), the rows read staying meanwhile.
   const [beat, setBeat] = useState(0);
   useEffect(() => {
@@ -165,7 +200,13 @@ function useOtel(sel: Selection, on: boolean, days: number) {
     let live = true;
     browse<OtelTracesAnswer>({ op: "otel_traces", days: d }, sel).then(
       (a) => live && setGot({ key, at: Date.now(), a }),
-      () => live && setGot((old) => (old?.key === key && old.a ? { ...old, at: Date.now() } : { key, at: Date.now() })),
+      () =>
+        live &&
+        setGot((old) =>
+          old?.key === key && old.a
+            ? { ...old, at: Date.now() }
+            : { key, at: Date.now() },
+        ),
     );
     return () => {
       live = false;
@@ -173,13 +214,27 @@ function useOtel(sel: Selection, on: boolean, days: number) {
   }, [key, on, beat]);
   const a = got?.key === key ? got.a : undefined;
   const at = got?.at ?? 0;
-  const running = useMemo(() => new Set((a?.traces ?? []).filter((t) => isListedRunning(t, at)).map((t) => t.trace_id)), [a, at]);
+  const running = useMemo(
+    () =>
+      new Set(
+        (a?.traces ?? [])
+          .filter((t) => isListedRunning(t, at))
+          .map((t) => t.trace_id),
+      ),
+    [a, at],
+  );
   useEffect(() => {
     if (!on || !running.size) return;
     const t = setTimeout(() => setBeat((n) => n + 1), LIST_EVERY_MS);
     return () => clearTimeout(t);
   }, [on, running, at]);
-  return { traces: a?.traces ?? [], total: a?.total ?? 0, days: d, ok: !!a, running };
+  return {
+    traces: a?.traces ?? [],
+    total: a?.total ?? 0,
+    days: d,
+    ok: !!a,
+    running,
+  };
 }
 
 /** The traces a search finds beyond those loaded: where the window holds more than the list was sent, the server
@@ -187,7 +242,9 @@ function useOtel(sel: Selection, on: boolean, days: number) {
  * again, which adds nothing. */
 function useOtelSearch(sel: Selection, on: boolean, days: number, q: string) {
   const key = `${JSON.stringify([sel.org, sel.team, sel.branch])}:${days}:${q}`;
-  const [got, setGot] = useState<{ key: string; traces: OtelListed[] } | null>(null);
+  const [got, setGot] = useState<{ key: string; traces: OtelListed[] } | null>(
+    null,
+  );
   useEffect(() => {
     if (!on || !q) return;
     let live = true;
@@ -243,7 +300,9 @@ function useSessions(
   const req = useMemo(
     () => ({
       op: "agent_sessions",
-      ...(everyone ? { whose: "all", ...(user ? { user } : {}) } : { harness: agent }),
+      ...(everyone
+        ? { whose: "all", ...(user ? { user } : {}) }
+        : { harness: agent }),
       days,
       ...(q ? { q } : {}),
       ...(arm ? { arm } : {}),
@@ -269,29 +328,41 @@ function useSessions(
     browse<Answer>(req, sel).then(
       (data) =>
         // A server before `whose` lists the reader's own whatever was asked: not everyone's.
-        live && setGot(everyone && data.of !== "everyone" ? { key, older: true } : { key, data }),
+        live &&
+        setGot(
+          everyone && data.of !== "everyone"
+            ? { key, older: true }
+            : { key, data },
+        ),
       (error: unknown) =>
         everyone
-          ? live && setGot(error instanceof ApiError && error.status === 400 ? { key, older: true } : { key, error })
-          :
-        browse<Listing>({ op: "ls", path: ["sessions", agent], limit: 1000 }, sel).then(
-          (l) =>
-            live &&
-            setGot({
-              key,
-              filed: l.children
-                .filter((c) => c.episode_id)
-                .map((c) => ({
-                  id: c.episode_id!,
-                  episode: c.episode_id!,
-                  title: c.title || c.name,
-                  at: c.occurred_at ?? c.latest ?? 0,
-                  held: false,
-                  notes: [],
-                })),
-            }),
-          (error: unknown) => live && setGot({ key, error }),
-        ),
+          ? live &&
+            setGot(
+              error instanceof ApiError && error.status === 400
+                ? { key, older: true }
+                : { key, error },
+            )
+          : browse<Listing>(
+              { op: "ls", path: ["sessions", agent], limit: 1000 },
+              sel,
+            ).then(
+              (l) =>
+                live &&
+                setGot({
+                  key,
+                  filed: l.children
+                    .filter((c) => c.episode_id)
+                    .map((c) => ({
+                      id: c.episode_id!,
+                      episode: c.episode_id!,
+                      title: c.title || c.name,
+                      at: c.occurred_at ?? c.latest ?? 0,
+                      held: false,
+                      notes: [],
+                    })),
+                }),
+              (error: unknown) => live && setGot({ key, error }),
+            ),
     );
     return () => {
       live = false;
@@ -299,11 +370,18 @@ function useSessions(
   }, [key, n, on]);
   const cur = got?.key === key ? got : null;
   const data = cur?.data;
-  const [more, setMore] = useState<{ key: string; rows: AgentRow[]; next: string | null } | null>(null);
+  const [more, setMore] = useState<{
+    key: string;
+    rows: AgentRow[];
+    next: string | null;
+  } | null>(null);
   const [busy, setBusy] = useState(false);
   const extra = more?.key === key ? more : null;
   const next = extra ? extra.next : (data?.next ?? null);
-  const raw = useMemo(() => [...(data?.rows ?? []), ...(extra?.rows ?? [])], [data, extra]);
+  const raw = useMemo(
+    () => [...(data?.rows ?? []), ...(extra?.rows ?? [])],
+    [data, extra],
+  );
   const rows = useMemo(
     () =>
       cur?.filed ??
@@ -315,7 +393,10 @@ function useSessions(
           user: r.user,
           held: r.arm === "holdout",
           outcome: r.running ? "running" : (r.outcome ?? undefined),
-          notes: r.notes.map((x) => ({ key: x.key, name: x.situation || x.category || x.key })),
+          notes: r.notes.map((x) => ({
+            key: x.key,
+            name: x.situation || x.category || x.key,
+          })),
         }),
       ),
     [cur, data, extra],
@@ -334,7 +415,11 @@ function useSessions(
         setBusy(true);
         try {
           const page = await browse<Answer>({ ...req, after: next }, sel);
-          setMore({ key, rows: [...(extra?.rows ?? []), ...page.rows], next: page.next });
+          setMore({
+            key,
+            rows: [...(extra?.rows ?? []), ...page.rows],
+            next: page.next,
+          });
         } finally {
           setBusy(false);
         }
@@ -343,7 +428,11 @@ function useSessions(
     tiles: t
       ? [
           ["Sessions", t.sessions, `in ${data!.days} days`],
-          ["Advice served", t.advice.sessions, `of ${everyone ? "" : "your "}${plural(t.sessions, "session")}`],
+          [
+            "Advice served",
+            t.advice.sessions,
+            `of ${everyone ? "" : "your "}${plural(t.sessions, "session")}`,
+          ],
           ["Held out", t.holdout.sessions, "sessions, to compare"],
         ]
       : // The folder says nothing of advice: the count shows once the server lists sessions with it.
@@ -359,13 +448,28 @@ function useSessions(
 }
 
 /** Every person's sessions and runs from the answer log, or one person's. */
-function useEveryone(sel: Selection, on: boolean, days: Days, user: string): Source & { people: string[] } {
+function useEveryone(
+  sel: Selection,
+  on: boolean,
+  days: Days,
+  user: string,
+): Source & { people: string[] } {
   const pages = usePages(
     sel,
-    on ? { op: "activity", sinceDays: days, ...(user ? { user } : {}), limit: 100, light: true } : null,
+    on
+      ? {
+          op: "activity",
+          sinceDays: days,
+          ...(user ? { user } : {}),
+          limit: 100,
+          light: true,
+        }
+      : null,
   );
   const off =
-    pages.error instanceof ApiError && pages.error.status === 403 && /activity/i.test(pages.error.message);
+    pages.error instanceof ApiError &&
+    pages.error.status === 403 &&
+    /activity/i.test(pages.error.message);
   const rows = useMemo(
     () =>
       asked(pages.entries)
@@ -374,14 +478,20 @@ function useEveryone(sel: Selection, on: boolean, days: Days, user: string): Sou
           const served = e.session?.served ?? [];
           return {
             id: e.id,
-            title: plainQuestion(e.question || e.goal || "") || "(no request kept)",
+            title:
+              plainQuestion(e.question || e.goal || "") || "(no request kept)",
             at: e.updated_at || e.asked_at,
             user: e.user,
-            held: !served.length && (e.session?.arm === "holdout" || !!e.session?.withheld?.length),
+            held:
+              !served.length &&
+              (e.session?.arm === "holdout" || !!e.session?.withheld?.length),
             outcome: outcomeOf(e),
             notes: served.map((key) => ({ key, name: noteName(key) })),
             topic: e.topic
-              ? { key: e.topic.key, name: e.topic.situation || e.topic.category || e.topic.key }
+              ? {
+                  key: e.topic.key,
+                  name: e.topic.situation || e.topic.category || e.topic.key,
+                }
               : undefined,
           };
         }),
@@ -404,7 +514,11 @@ function useEveryone(sel: Selection, on: boolean, days: Days, user: string): Sou
     tiles: [
       ["Sessions", sessions, `in ${days} days`],
       ["People", people.length, `active in ${days} days`],
-      ["Advice served", rows.filter((r) => r.notes.length).length, `of ${plural(rows.length, "session")} listed`],
+      [
+        "Advice served",
+        rows.filter((r) => r.notes.length).length,
+        `of ${plural(rows.length, "session")} listed`,
+      ],
     ],
     narrowed: false,
     people: people.map((p) => p.user).sort(),
@@ -425,7 +539,10 @@ function AdviceOf({ r }: { r: Row }) {
   const [first, ...rest] = r.notes;
   return (
     <>
-      <span className="lv-tag lv-tag-team trc-note" title={r.notes.map((x) => x.name).join("\n")}>
+      <span
+        className="lv-tag lv-tag-team trc-note"
+        title={r.notes.map((x) => x.name).join("\n")}
+      >
         {first!.name}
       </span>
       {rest.length > 0 && <span className="ap-muted">+{rest.length} more</span>}
@@ -435,10 +552,22 @@ function AdviceOf({ r }: { r: Row }) {
 
 /** Traces' tabs, an org admin's: Sessions and the team's Overview. Its other parts (the figures over time, Prompts,
  * Review queues, Test sets, Alerts) are OpenTelemetry's page now (Telemetry.tsx). */
-function TracesTabs({ overview, onWhose }: { overview: boolean; onWhose?: (whose: Whose) => void }) {
+function TracesTabs({
+  overview,
+  onWhose,
+}: {
+  overview: boolean;
+  onWhose?: (whose: Whose) => void;
+}) {
   if (!onWhose) return null;
   const one = (label: string, on: boolean, go: () => void, id: string) => (
-    <button role="tab" aria-selected={on} className={`lv-tab${on ? " on" : ""}`} data-tab={id} onClick={() => !on && go()}>
+    <button
+      role="tab"
+      aria-selected={on}
+      className={`lv-tab${on ? " on" : ""}`}
+      data-tab={id}
+      onClick={() => !on && go()}
+    >
       {label}
     </button>
   );
@@ -461,7 +590,9 @@ export function telemetryHashOf(hash: string): string | null {
   const tab = o.get("tab");
   if (!tab || !MOVED.has(tab)) return null;
   const q = new URLSearchParams();
-  for (const [k, v] of o) if (k !== "tab" && k !== "show" && k !== "open" && k !== "span") q.set(k, v);
+  for (const [k, v] of o)
+    if (k !== "tab" && k !== "show" && k !== "open" && k !== "span")
+      q.set(k, v);
   if (tab !== "overview") q.set("tab", tab);
   const rest = q.toString();
   return `#/telemetry${rest ? `?${rest}` : ""}`;
@@ -470,9 +601,12 @@ export function telemetryHashOf(hash: string): string | null {
 export function Traces(p: Omit<TracesProps, "tabs">) {
   const moved = telemetryHashOf(location.hash);
   useEffect(() => {
-    if (moved) location.replace(`${location.pathname}${location.search}${moved}`);
+    if (moved)
+      location.replace(`${location.pathname}${location.search}${moved}`);
   }, [moved]);
-  const tabs = <TracesTabs overview={p.whose === "overview"} onWhose={p.onWhose} />;
+  const tabs = (
+    <TracesTabs overview={p.whose === "overview"} onWhose={p.onWhose} />
+  );
   return <TraceSessions {...p} tabs={tabs} />;
 }
 
@@ -516,7 +650,9 @@ function TraceSessions({
   const overview = whose === "overview";
   // The agents the reader has sessions with: the folders under `sessions/` (the ended days aside).
   const scope = JSON.stringify([sel.org, sel.team, sel.branch]);
-  const [agents, setAgents] = useState<{ key: string; names: string[] } | null>(null);
+  const [agents, setAgents] = useState<{ key: string; names: string[] } | null>(
+    null,
+  );
   useEffect(() => {
     if (!mine) return;
     let live = true;
@@ -525,7 +661,9 @@ function TraceSessions({
         live &&
         setAgents({
           key: scope,
-          names: l.children.filter((c) => c.kind === "folder" && c.name !== "ended").map((c) => c.name),
+          names: l.children
+            .filter((c) => c.kind === "folder" && c.name !== "ended")
+            .map((c) => c.name),
         }),
       () => live && setAgents({ key: scope, names: [] }),
     );
@@ -565,20 +703,54 @@ function TraceSessions({
   const [group, setGroup] = useOption("group");
   const otel = useOtel(sel, !overview, days);
   // A search reaches the traces of the window that the list wasn't sent.
-  const otelMore = useOtelSearch(sel, !overview && otel.ok && otel.total > otel.traces.length, otel.days, q);
+  const otelMore = useOtelSearch(
+    sel,
+    !overview && otel.ok && otel.total > otel.traces.length,
+    otel.days,
+    q,
+  );
   // Which of them were given feedback (the Filter's Feedback, and each row's "1 marked wrong"): any, or only those
   // something was marked wrong in.
-  const [fed, setFed] = useChoice("feedback", ["", "any", "wrong"] as const, "");
-  const feedback = useFeedbackTraces(sel, !overview && otel.ok && otel.traces.length > 0, days);
+  const [fed, setFed] = useChoice(
+    "feedback",
+    ["", "any", "wrong"] as const,
+    "",
+  );
+  const feedback = useFeedbackTraces(
+    sel,
+    !overview && otel.ok && otel.traces.length > 0,
+    days,
+  );
   const given = useMemo(() => feedbackIndex(feedback), [feedback]);
   // The traces the scope's scoring rules found something in (the Filter's Auto-score, and each row's mark).
   const [scored, setScored] = useChoice("scored", ["", "auto"] as const, "");
   const autoRead = useRead<ScoredTraces>(
     sel,
-    useMemo(() => (!overview && otel.ok && otel.traces.length > 0 ? { op: "otel_scores", days: Math.min(days, OTEL_DAYS) } : null), [overview, otel.ok, otel.traces.length > 0, days]),
+    useMemo(
+      () =>
+        !overview && otel.ok && otel.traces.length > 0
+          ? { op: "otel_scores", days: Math.min(days, OTEL_DAYS) }
+          : null,
+      [overview, otel.ok, otel.traces.length > 0, days],
+    ),
   );
-  const auto = useMemo(() => new Map((autoRead.a?.traces ?? []).map((t) => [t.trace_id, t])), [autoRead.a]);
-  const own = useSessions(sel, !overview && (mine || !!onWhose), !mine, mine ? "" : user, agent, days, q, arm, outcome, kind, started);
+  const auto = useMemo(
+    () => new Map((autoRead.a?.traces ?? []).map((t) => [t.trace_id, t])),
+    [autoRead.a],
+  );
+  const own = useSessions(
+    sel,
+    !overview && (mine || !!onWhose),
+    !mine,
+    mine ? "" : user,
+    agent,
+    days,
+    q,
+    arm,
+    outcome,
+    kind,
+    started,
+  );
   // The sessions a script started, left out of the list (a person's alone is the default).
   const scripted = !started ? (own.answer?.automated_sessions ?? 0) : 0;
   // Where the server says what each session used and cost (it sends its days), the page is a table.
@@ -595,23 +767,34 @@ function TraceSessions({
     const w = typed.trim().toLowerCase();
     return src.rows.filter(
       (r) =>
-        (!w || `${r.title} ${r.user ?? ""} ${r.topic?.name ?? ""}`.toLowerCase().includes(w)) &&
-        (!arm || (arm === "holdout" ? r.held : !r.held && r.notes.length > 0)) &&
+        (!w ||
+          `${r.title} ${r.user ?? ""} ${r.topic?.name ?? ""}`
+            .toLowerCase()
+            .includes(w)) &&
+        (!arm ||
+          (arm === "holdout" ? r.held : !r.held && r.notes.length > 0)) &&
         (!outcome || r.outcome === outcome) &&
-        (!kind || (!!r.topic && (r.topic.key === kind || r.topic.key.startsWith(`${kind}/`)))),
+        (!kind ||
+          (!!r.topic &&
+            (r.topic.key === kind || r.topic.key.startsWith(`${kind}/`)))),
     );
   }, [src.rows, src.narrowed, typed, arm, outcome, kind]);
   // Everyone's topics, of the sessions listed so far (the server counts only the reader's own): most sessions first.
   const listedKinds = useMemo(() => {
     if (mine) return [];
-    const by = new Map<string, { key: string; name: string; sessions: number }>();
+    const by = new Map<
+      string,
+      { key: string; name: string; sessions: number }
+    >();
     for (const r of all.rows) {
       if (!r.topic) continue;
       const k = by.get(r.topic.key) ?? { ...r.topic, sessions: 0 };
       k.sessions += 1;
       by.set(r.topic.key, k);
     }
-    return [...by.values()].sort((a, b) => b.sessions - a.sessions || a.name.localeCompare(b.name));
+    return [...by.values()].sort(
+      (a, b) => b.sessions - a.sessions || a.name.localeCompare(b.name),
+    );
   }, [mine, all.rows]);
 
   // The next page as the end of the list nears in its column.
@@ -635,7 +818,10 @@ function TraceSessions({
   // The OpenTelemetry traces listed: the service picked and the words searched for. A filter only sessions answer
   // (their outcome, advice, topic or person) leaves them out, as Source "Agent sessions" does.
   const via = otel.ok ? source : "";
-  const services = useMemo(() => [...new Set(otel.traces.map((t) => t.service))].sort(), [otel.traces]);
+  const services = useMemo(
+    () => [...new Set(otel.traces.map((t) => t.service))].sort(),
+    [otel.traces],
+  );
   const otelOffered = otel.ok && (otel.traces.length > 0 || !!source);
   const sessionOnly = !!arm || !!outcome || !!kind || !!user;
   // Those of the service picked and the words searched for, of every type: what the Type filter counts.
@@ -654,17 +840,26 @@ function TraceSessions({
     if (!w || w !== q.toLowerCase() || !otelMore.length) return found;
     // With those the server found in the rest of the window, newest first.
     const have = new Set(otel.traces.map((t) => t.trace_id));
-    const rest = otelMore.filter((t) => !have.has(t.trace_id) && (!service || t.service === service));
-    return rest.length ? [...found, ...rest].sort((a, b) => otelAt(b) - otelAt(a)) : found;
+    const rest = otelMore.filter(
+      (t) => !have.has(t.trace_id) && (!service || t.service === service),
+    );
+    return rest.length
+      ? [...found, ...rest].sort((a, b) => otelAt(b) - otelAt(a))
+      : found;
   }, [otel.ok, otel.traces, otelMore, q, via, sessionOnly, service, typed]);
   const otelRows = useMemo(() => {
-    const said = (c: FeedbackCounts | undefined) => !!c && (fed === "wrong" ? wrongOf(c) > 0 : c.feedback > 0);
+    const said = (c: FeedbackCounts | undefined) =>
+      !!c && (fed === "wrong" ? wrongOf(c) > 0 : c.feedback > 0);
     return otelFound.filter(
       (t) =>
         (!type || specOf(t.kind).kind === type) &&
         (!scored || auto.has(t.trace_id)) &&
         // Grouped by session, a session someone gave feedback on keeps its traces: its row says so.
-        (!fed || said(given.traces.get(t.trace_id)) || (group === "session" && !!t.session && said(given.sessions.get(t.session)))),
+        (!fed ||
+          said(given.traces.get(t.trace_id)) ||
+          (group === "session" &&
+            !!t.session &&
+            said(given.sessions.get(t.session)))),
     );
   }, [otelFound, type, fed, given, group, scored, auto]);
   const types = useMemo(
@@ -682,10 +877,19 @@ function TraceSessions({
     // A type is an OpenTelemetry trace's: picking one leaves the sessions out, as Source does.
     const sess = via === "otel" || type || fed || scored ? [] : (own.raw ?? []);
     const floor =
-      via === "" && own.more.next && sess.length ? Math.min(...sess.map((r) => r.asked_at)) : -Infinity;
-    const listed = otelRows.filter((t) => otelAt(t) >= floor);
+      via === "" && own.more.next && sess.length
+        ? Math.min(...sess.map((r) => r.asked_at))
+        : -Infinity;
+    // A session its hooks recorded is one row with its OpenTelemetry traces: they open from it, not as a row more.
+    const threads = new Set(
+      sess.map((r) => r.thread).filter((t): t is string => !!t),
+    );
+    const listed = otelRows.filter(
+      (t) => otelAt(t) >= floor && !(t.session && threads.has(t.session)),
+    );
     // Grouped by session, a session's traces are one row, where its newest sits; a trace of no session is its own.
-    const ot: Grouped[] = group === "session" ? groupBySession(listed) : listed.map((o) => ({ o }));
+    const ot: Grouped[] =
+      group === "session" ? groupBySession(listed) : listed.map((o) => ({ o }));
     const at = (x: Grouped) => otelAt("g" in x ? x.g.traces[0]! : x.o);
     const out: ({ s: AgentRow } | Grouped)[] = [];
     let j = 0;
@@ -700,7 +904,9 @@ function TraceSessions({
   const otelNote =
     via !== "sessions" && otel.ok && otelRows.length > 0
       ? [
-          days > OTEL_DAYS ? `OpenTelemetry traces go back ${OTEL_DAYS} days at most: those listed are from the last ${OTEL_DAYS}.` : "",
+          days > OTEL_DAYS
+            ? `OpenTelemetry traces go back ${OTEL_DAYS} days at most: those listed are from the last ${OTEL_DAYS}.`
+            : "",
           otel.total > otel.traces.length
             ? `The newest ${otel.traces.length.toLocaleString()} of ${otel.total.toLocaleString()} OpenTelemetry traces are listed.`
             : "",
@@ -711,13 +917,21 @@ function TraceSessions({
   const sourceFilter = otelOffered && (
     <>
       <FilterSection title="Source">
-        <Seg label="Source" items={SOURCES} on={via} set={(v) => setSource(v || null)} />
+        <Seg
+          label="Source"
+          items={SOURCES}
+          on={via}
+          set={(v) => setSource(v || null)}
+        />
       </FilterSection>
       {via !== "sessions" && services.length > 1 && (
         <FilterSection title="Service">
           <Pick
             label="Service"
-            items={[["", "Any"], ...services.map((x): [string, string] => [x, x])]}
+            items={[
+              ["", "Any"],
+              ...services.map((x): [string, string] => [x, x]),
+            ]}
             on={service}
             set={(v) => setService(v || null)}
           />
@@ -725,23 +939,30 @@ function TraceSessions({
       )}
       {via !== "sessions" && otel.traces.length > 0 && (
         <FilterSection title="Type">
-          <Pick label="Type" items={[["", "Any"], ...types]} on={type} set={(v) => setType(v || null)} />
-        </FilterSection>
-      )}
-      {via !== "sessions" && feedback && (feedback.total > 0 || feedback.total_sessions > 0 || !!fed) && (
-        <FilterSection title="Feedback">
-          <Seg
-            label="Feedback"
-            items={[
-              ["", "Any"],
-              ["any", "Has feedback"],
-              ["wrong", "Marked wrong"],
-            ]}
-            on={fed}
-            set={(v) => setFed((v || "") as typeof fed)}
+          <Pick
+            label="Type"
+            items={[["", "Any"], ...types]}
+            on={type}
+            set={(v) => setType(v || null)}
           />
         </FilterSection>
       )}
+      {via !== "sessions" &&
+        feedback &&
+        (feedback.total > 0 || feedback.total_sessions > 0 || !!fed) && (
+          <FilterSection title="Feedback">
+            <Seg
+              label="Feedback"
+              items={[
+                ["", "Any"],
+                ["any", "Has feedback"],
+                ["wrong", "Marked wrong"],
+              ]}
+              on={fed}
+              set={(v) => setFed((v || "") as typeof fed)}
+            />
+          </FilterSection>
+        )}
       {via !== "sessions" && (auto.size > 0 || !!scored) && (
         <FilterSection title="Auto-score">
           <Seg
@@ -770,25 +991,60 @@ function TraceSessions({
       )}
     </>
   );
+  // Each session's OpenTelemetry traces, by the session they name: a session its hooks recorded reads them.
+  const tracesOf = useMemo(() => {
+    const by = new Map<string, OtelListed[]>();
+    for (const t of otelRows)
+      if (t.session) by.set(t.session, [...(by.get(t.session) ?? []), t]);
+    return by;
+  }, [otelRows]);
   // A session's feedback as its grouped row counts it: what was said of the session, and of each of its traces.
-  const sessionFeedback = (session: string, traces: OtelListed[]): FeedbackCounts | undefined => {
-    const all = [given.sessions.get(session), ...traces.map((t) => given.traces.get(t.trace_id))].filter((c): c is FeedbackCounts => !!c);
+  const sessionFeedback = (
+    session: string,
+    traces: OtelListed[],
+  ): FeedbackCounts | undefined => {
+    const all = [
+      given.sessions.get(session),
+      ...traces.map((t) => given.traces.get(t.trace_id)),
+    ].filter((c): c is FeedbackCounts => !!c);
     if (!all.length) return undefined;
-    const sum = (of: (c: FeedbackCounts) => number) => all.reduce((a, c) => a + of(c), 0);
-    return { feedback: sum((c) => c.feedback), good: sum((c) => c.good), bad: sum((c) => c.bad), relabelled: sum((c) => c.relabelled) };
+    const sum = (of: (c: FeedbackCounts) => number) =>
+      all.reduce((a, c) => a + of(c), 0);
+    return {
+      feedback: sum((c) => c.feedback),
+      good: sum((c) => c.good),
+      bad: sum((c) => c.bad),
+      relabelled: sum((c) => c.relabelled),
+    };
   };
   // The table: the columns shown and the order sorted in, then what is ticked (by what each row opens), with a
   // shift-click ticking every row between it and the last ticked.
-  const view = useTableView(whose !== "mine" && !user, items.some((x) => "s" in x));
+  const view = useTableView(
+    whose !== "mine" && !user,
+    items.some((x) => "s" in x),
+  );
   const [ticked, setTicked] = useState<string[]>([]);
   const lastTick = useRef<string | null>(null);
   const rowOf = (x: { s: AgentRow } | Grouped): TRow =>
     "s" in x
-      ? rowOfSession(x.s)
+      ? rowOfSession(x.s, x.s.thread ? tracesOf.get(x.s.thread) : undefined)
       : "g" in x
-        ? rowOfGroup(x.g.session, x.g.traces, sessionFeedback(x.g.session, x.g.traces))
-        : rowOfOtel(x.o, given.traces.get(x.o.trace_id), auto.get(x.o.trace_id), otel.running.has(x.o.trace_id));
-  const tableOf = (who: boolean, list: ({ s: AgentRow } | Grouped)[], tail?: React.ReactNode) => {
+        ? rowOfGroup(
+            x.g.session,
+            x.g.traces,
+            sessionFeedback(x.g.session, x.g.traces),
+          )
+        : rowOfOtel(
+            x.o,
+            given.traces.get(x.o.trace_id),
+            auto.get(x.o.trace_id),
+            otel.running.has(x.o.trace_id),
+          );
+  const tableOf = (
+    who: boolean,
+    list: ({ s: AgentRow } | Grouped)[],
+    tail?: React.ReactNode,
+  ) => {
     const rows = sortRows(list.map(rowOf), (r) => r, view.sort);
     const keys = rows.map((r) => r.key);
     const on = new Set(ticked.filter((k) => keys.includes(k)));
@@ -798,8 +1054,13 @@ function TraceSessions({
       setTicked((old) => {
         const set = new Set(old);
         const turnOn = !set.has(k);
-        const span = shift && from >= 0 ? keys.slice(Math.min(from, to), Math.max(from, to) + 1) : [k];
-        for (const x of span) if (turnOn) set.add(x); else set.delete(x);
+        const span =
+          shift && from >= 0
+            ? keys.slice(Math.min(from, to), Math.max(from, to) + 1)
+            : [k];
+        for (const x of span)
+          if (turnOn) set.add(x);
+          else set.delete(x);
         return [...set];
       });
       lastTick.current = k;
@@ -831,8 +1092,16 @@ function TraceSessions({
         </ul>
         <SelectBar
           rows={rows.filter((r) => on.has(r.key))}
-          sortedNote={view.sorted && src.more.next ? `Sorted among the ${rows.length.toLocaleString()} read so far` : undefined}
-          onCompare={(x, y) => onTrace(otelCompareId(x.replace(/^otel:/, ""), y.replace(/^otel:/, "")))}
+          sortedNote={
+            view.sorted && src.more.next
+              ? `Sorted among the ${rows.length.toLocaleString()} read so far`
+              : undefined
+          }
+          onCompare={(x, y) =>
+            onTrace(
+              otelCompareId(x.replace(/^otel:/, ""), y.replace(/^otel:/, "")),
+            )
+          }
           onClear={() => setTicked([])}
         />
       </>
@@ -850,7 +1119,11 @@ function TraceSessions({
       return;
     }
     if (e.key !== "ArrowDown" && e.key !== "ArrowUp") return;
-    const items = [...(column.current?.querySelectorAll<HTMLButtonElement>("button.lv-item") ?? [])];
+    const items = [
+      ...(column.current?.querySelectorAll<HTMLButtonElement>(
+        "button.lv-item",
+      ) ?? []),
+    ];
     const i = items.indexOf(document.activeElement as HTMLButtonElement);
     const to = i < 0 ? undefined : items[i + (e.key === "ArrowDown" ? 1 : -1)];
     if (!to) return;
@@ -859,6 +1132,12 @@ function TraceSessions({
     to.scrollIntoView({ block: "nearest" });
     if (open && to.dataset.trace) setOpen(to.dataset.trace);
   };
+  // The session picked, where its hooks recorded it: the OpenTelemetry traces of the same session open from it.
+  const openThread = (own.raw ?? []).find((r) => r.id === open)?.thread ?? null;
+  const openTraces = (openThread && tracesOf.get(openThread)) || [];
+  const openCost = openTraces.some((t) => t.cost != null)
+    ? openTraces.reduce((a, t) => a + (t.cost ?? 0), 0)
+    : null;
   const detail = open ? (
     <article className="lv-detail trc-detail" aria-label="Trace">
       {isOtelCompare(open) ? (
@@ -898,20 +1177,46 @@ function TraceSessions({
           }}
         />
       ) : (
-      <Trace
-        key={open}
-        sel={sel}
-        id={open}
-        onUser={onUser}
-        onEpisode={onEpisode}
-        onOpen={setOpen}
-        onAdvice={onAdvice}
-        embedded={{
-          onBack: () => setListOnly(true),
-          onFull: () => onTrace(open),
-          onClose: () => setOpen(null),
-        }}
-      />
+        <Trace
+          key={open}
+          sel={sel}
+          id={open}
+          traced={
+            <>
+              {openTraces.length > 0 && openThread && (
+                <p className="ap-muted ap-small lv-pad trs-traced">
+                  {openTraces[0]!.service} sent{" "}
+                  {plural(openTraces.length, "OpenTelemetry trace")} of this
+                  session too, with each tool call&rsquo;s output and each model
+                  call&rsquo;s time and cost
+                  {openCost != null && (
+                    <>
+                      : {money(openCost)} in all, its sub-agents&rsquo; model
+                      calls included
+                    </>
+                  )}
+                  .{" "}
+                  <button
+                    type="button"
+                    className="ap-link"
+                    onClick={() => setOpen(otelSessionId(openThread))}
+                  >
+                    Open its traces
+                  </button>
+                </p>
+              )}
+            </>
+          }
+          onUser={onUser}
+          onEpisode={onEpisode}
+          onOpen={setOpen}
+          onAdvice={onAdvice}
+          embedded={{
+            onBack: () => setListOnly(true),
+            onFull: () => onTrace(open),
+            onClose: () => setOpen(null),
+          }}
+        />
       )}
     </article>
   ) : null;
@@ -940,7 +1245,11 @@ function TraceSessions({
       {overview ? (
         <>
           <ListBar open={false}>
-            <SearchBox value={typed} onChange={setTyped} label="Search people" />
+            <SearchBox
+              value={typed}
+              onChange={setTyped}
+              label="Search people"
+            />
             <SortFilter
               modal={FILTER_MODAL}
               narrowed={!!started || days !== 30}
@@ -952,14 +1261,31 @@ function TraceSessions({
               }}
             >
               <FilterSection title="Started by">
-                <Seg label="Started by" items={STARTED} on={started} set={(v) => setStarted(v || null)} />
+                <Seg
+                  label="Started by"
+                  items={STARTED}
+                  on={started}
+                  set={(v) => setStarted(v || null)}
+                />
               </FilterSection>
               <FilterSection title="Period">
-                <Seg label="Period" items={PERIODS} on={String(days)} set={(v) => setDays(Number(v) as Days)} />
+                <Seg
+                  label="Period"
+                  items={PERIODS}
+                  on={String(days)}
+                  set={(v) => setDays(Number(v) as Days)}
+                />
               </FilterSection>
             </SortFilter>
           </ListBar>
-          <TeamOverview sel={sel} days={days} started={started} q={typed} onUser={onUser} onTrace={onTrace} />
+          <TeamOverview
+            sel={sel}
+            days={days}
+            started={started}
+            q={typed}
+            onUser={onUser}
+            onTrace={onTrace}
+          />
         </>
       ) : mine && names && !names.length && !named ? (
         <>
@@ -967,9 +1293,15 @@ function TraceSessions({
               OpenTelemetry traces the reader may read, with their own filters. */}
           {(onWhose || otelOffered) && (
             <ListBar open={picked}>
-              {otelOffered && <SearchBox value={typed} onChange={setTyped} label="Search traces" />}
+              {otelOffered && (
+                <SearchBox
+                  value={typed}
+                  onChange={setTyped}
+                  label="Search traces"
+                />
+              )}
               <SortFilter
-              modal={FILTER_MODAL}
+                modal={FILTER_MODAL}
                 narrowed={!!onWhose || !!via || !!service || days !== 30}
                 onClear={() => {
                   // Every filter back to its default, what is kept for the next visit too.
@@ -983,12 +1315,22 @@ function TraceSessions({
                 {sourceFilter}
                 {onWhose && (
                   <FilterSection title="Whose">
-                    <Seg label="Whose" items={WHOSE} on={whose} set={(w) => w !== whose && onWhose(w)} />
+                    <Seg
+                      label="Whose"
+                      items={WHOSE}
+                      on={whose}
+                      set={(w) => w !== whose && onWhose(w)}
+                    />
                   </FilterSection>
                 )}
                 {otelOffered && (
                   <FilterSection title="Period">
-                    <Seg label="Period" items={PERIODS} on={String(days)} set={(v) => setDays(Number(v) as Days)} />
+                    <Seg
+                      label="Period"
+                      items={PERIODS}
+                      on={String(days)}
+                      set={(v) => setDays(Number(v) as Days)}
+                    />
                   </FilterSection>
                 )}
               </SortFilter>
@@ -996,11 +1338,16 @@ function TraceSessions({
             </ListBar>
           )}
           <p className="ap-pad ap-muted">
-            No sessions of yours yet. They show here once an agent with AmpUp Memory's hooks ends one.
+            No sessions of yours yet. They show here once an agent with AmpUp
+            Memory's hooks ends one.
             {onWhose && (
               <>
                 {" "}
-                <button type="button" className="ap-link trc-all" onClick={() => onWhose("all")}>
+                <button
+                  type="button"
+                  className="ap-link trc-all"
+                  onClick={() => onWhose("all")}
+                >
                   See everyone&rsquo;s
                 </button>
               </>
@@ -1008,9 +1355,24 @@ function TraceSessions({
           </p>
           {otelRows.length > 0 && (
             <div ref={split} className={splitClass(!!open, picked)}>
-              <aside className="lv-list lv-cols-trace-table" style={gridOf(view.cols)} aria-label="Traces" ref={column} onKeyDown={flip}>
-                {otelNote && <p className="ap-muted ap-small lv-pad trs-otel-note">{otelNote}</p>}
-                {tableOf(false, group === "session" ? groupBySession(otelRows) : otelRows.map((o) => ({ o })))}
+              <aside
+                className="lv-list lv-cols-trace-table"
+                style={gridOf(view.cols)}
+                aria-label="Traces"
+                ref={column}
+                onKeyDown={flip}
+              >
+                {otelNote && (
+                  <p className="ap-muted ap-small lv-pad trs-otel-note">
+                    {otelNote}
+                  </p>
+                )}
+                {tableOf(
+                  false,
+                  group === "session"
+                    ? groupBySession(otelRows)
+                    : otelRows.map((o) => ({ o })),
+                )}
               </aside>
               {detail}
             </div>
@@ -1043,10 +1405,18 @@ function TraceSessions({
           {/* The headline figures first, then the search and filter over the table (the tiles count what the filter
               leaves). They count sessions alone, so with none in the window they would only say "—": not shown. */}
           {via !== "otel" && own.answer!.totals.sessions > 0 && (
-            <StatTiles totals={own.answer!.totals} days={own.answer!.days} byDay={own.answer!.by_day!} />
+            <StatTiles
+              totals={own.answer!.totals}
+              days={own.answer!.days}
+              byDay={own.answer!.by_day!}
+            />
           )}
           <ListBar open={picked}>
-            <SearchBox value={typed} onChange={setTyped} label={otelOffered ? "Search traces" : "Search sessions"} />
+            <SearchBox
+              value={typed}
+              onChange={setTyped}
+              label={otelOffered ? "Search traces" : "Search sessions"}
+            />
             <SortFilter
               modal={FILTER_MODAL}
               narrowed={
@@ -1083,14 +1453,22 @@ function TraceSessions({
               {sourceFilter}
               {onWhose && (
                 <FilterSection title="Whose">
-                  <Seg label="Whose" items={WHOSE} on={whose} set={(w) => w !== whose && onWhose(w)} />
+                  <Seg
+                    label="Whose"
+                    items={WHOSE}
+                    on={whose}
+                    set={(w) => w !== whose && onWhose(w)}
+                  />
                 </FilterSection>
               )}
               {!mine && (
                 <FilterSection title="Person">
                   <Pick
                     label="Person"
-                    items={[["", "Everyone"], ...people.map((p): [string, string] => [p, p])]}
+                    items={[
+                      ["", "Everyone"],
+                      ...people.map((p): [string, string] => [p, p]),
+                    ]}
                     on={user}
                     set={(p) => onUser(p || undefined)}
                   />
@@ -1100,7 +1478,10 @@ function TraceSessions({
                 <FilterSection title="Agent">
                   <Pick
                     label="Agent"
-                    items={names!.map((a): [string, string] => [a, humanize(a)])}
+                    items={names!.map((a): [string, string] => [
+                      a,
+                      humanize(a),
+                    ])}
                     on={agent}
                     set={onAgent}
                   />
@@ -1123,23 +1504,47 @@ function TraceSessions({
                 </FilterSection>
               )}
               <FilterSection title="Outcome">
-                <Seg label="Outcome" items={OUTCOMES} on={outcome} set={(v) => setOutcome(v || null)} />
+                <Seg
+                  label="Outcome"
+                  items={OUTCOMES}
+                  on={outcome}
+                  set={(v) => setOutcome(v || null)}
+                />
               </FilterSection>
               <FilterSection title="Started by">
-                <Seg label="Started by" items={STARTED} on={started} set={(v) => setStarted(v || null)} />
+                <Seg
+                  label="Started by"
+                  items={STARTED}
+                  on={started}
+                  set={(v) => setStarted(v || null)}
+                />
               </FilterSection>
               <FilterSection title="Advice">
-                <Seg label="Advice" items={ARMS} on={arm} set={(v) => setArm(v || null)} />
+                <Seg
+                  label="Advice"
+                  items={ARMS}
+                  on={arm}
+                  set={(v) => setArm(v || null)}
+                />
               </FilterSection>
               <FilterSection title="Period">
-                <Seg label="Period" items={PERIODS} on={String(days)} set={(v) => setDays(Number(v) as Days)} />
+                <Seg
+                  label="Period"
+                  items={PERIODS}
+                  on={String(days)}
+                  set={(v) => setDays(Number(v) as Days)}
+                />
               </FilterSection>
             </SortFilter>
             <ColumnsMenu view={view} />
           </ListBar>
           {/* Beside an open trace, the list keeps the height they would take. */}
           {!open && via !== "otel" && (
-            <Insights list={own.answer!.insights ?? []} onTopic={(k) => setKind(k)} everyone={!mine} />
+            <Insights
+              list={own.answer!.insights ?? []}
+              onTopic={(k) => setKind(k)}
+              everyone={!mine}
+            />
           )}
           <div ref={split} className={splitClass(!!open, picked)}>
             <aside
@@ -1149,25 +1554,44 @@ function TraceSessions({
               ref={column}
               onKeyDown={flip}
             >
-              {otelNote && <p className="ap-muted ap-small lv-pad trs-otel-note">{otelNote}</p>}
+              {otelNote && (
+                <p className="ap-muted ap-small lv-pad trs-otel-note">
+                  {otelNote}
+                </p>
+              )}
               {items.length ? (
                 // Reaching its last row reads the next page.
                 tableOf(who, items, <li ref={end} aria-hidden />)
               ) : (
                 <p className="ap-muted lv-pad">
-                  {typed || arm || outcome || kind || started || service || fed || type
+                  {typed ||
+                  arm ||
+                  outcome ||
+                  kind ||
+                  started ||
+                  service ||
+                  fed ||
+                  type
                     ? "Nothing matches."
                     : via === "otel"
                       ? `No OpenTelemetry traces in the last ${Math.min(days, OTEL_DAYS)} days.`
                       : `No ${otel.ok ? "traces" : "sessions"} in the last ${days} days.`}
                 </p>
               )}
-              {src.more.busy && <p className="ap-muted ap-small lv-pad">Reading more…</p>}
+              {src.more.busy && (
+                <p className="ap-muted ap-small lv-pad">Reading more…</p>
+              )}
               {scripted > 0 && !src.more.next && (
                 <p className="ap-muted ap-small lv-pad">
-                  {scripted === 1 ? "1 session" : `${scripted.toLocaleString()} sessions`} run by scripts (
-                  <code>claude -p</code>, an SDK) {scripted === 1 ? "is" : "are"} hidden.{" "}
-                  <button className="trs-show" onClick={() => setStarted("all")}>
+                  {scripted === 1
+                    ? "1 session"
+                    : `${scripted.toLocaleString()} sessions`}{" "}
+                  run by scripts (<code>claude -p</code>, an SDK){" "}
+                  {scripted === 1 ? "is" : "are"} hidden.{" "}
+                  <button
+                    className="trs-show"
+                    onClick={() => setStarted("all")}
+                  >
                     Show them too
                   </button>
                 </p>
@@ -1179,7 +1603,11 @@ function TraceSessions({
       ) : (
         <>
           <ListBar open={picked}>
-            <SearchBox value={typed} onChange={setTyped} label="Search sessions" />
+            <SearchBox
+              value={typed}
+              onChange={setTyped}
+              label="Search sessions"
+            />
             <SortFilter
               modal={FILTER_MODAL}
               narrowed={
@@ -1206,14 +1634,22 @@ function TraceSessions({
             >
               {onWhose && (
                 <FilterSection title="Whose">
-                  <Seg label="Whose" items={WHOSE} on={whose} set={(w) => w !== whose && onWhose(w)} />
+                  <Seg
+                    label="Whose"
+                    items={WHOSE}
+                    on={whose}
+                    set={(w) => w !== whose && onWhose(w)}
+                  />
                 </FilterSection>
               )}
               {!mine && (
                 <FilterSection title="Person">
                   <Pick
                     label="Person"
-                    items={[["", "Everyone"], ...people.map((p): [string, string] => [p, p])]}
+                    items={[
+                      ["", "Everyone"],
+                      ...people.map((p): [string, string] => [p, p]),
+                    ]}
                     on={user}
                     set={(p) => onUser(p || undefined)}
                   />
@@ -1223,7 +1659,10 @@ function TraceSessions({
                 <FilterSection title="Agent">
                   <Pick
                     label="Agent"
-                    items={names!.map((a): [string, string] => [a, humanize(a)])}
+                    items={names!.map((a): [string, string] => [
+                      a,
+                      humanize(a),
+                    ])}
                     on={agent}
                     set={onAgent}
                   />
@@ -1235,7 +1674,10 @@ function TraceSessions({
                     label="Topic"
                     items={[
                       ["", "Any"],
-                      ...listedKinds.map((k): [string, string] => [k.key, `${k.name} (${k.sessions})`]),
+                      ...listedKinds.map((k): [string, string] => [
+                        k.key,
+                        `${k.name} (${k.sessions})`,
+                      ]),
                     ]}
                     on={kind}
                     set={(v) => setKind(v || null)}
@@ -1243,10 +1685,20 @@ function TraceSessions({
                 </FilterSection>
               )}
               <FilterSection title="Outcome">
-                <Seg label="Outcome" items={OUTCOMES} on={outcome} set={(v) => setOutcome(v || null)} />
+                <Seg
+                  label="Outcome"
+                  items={OUTCOMES}
+                  on={outcome}
+                  set={(v) => setOutcome(v || null)}
+                />
               </FilterSection>
               <FilterSection title="Advice">
-                <Seg label="Advice" items={ARMS} on={arm} set={(v) => setArm(v || null)} />
+                <Seg
+                  label="Advice"
+                  items={ARMS}
+                  on={arm}
+                  set={(v) => setArm(v || null)}
+                />
               </FilterSection>
               <FilterSection title="Period">
                 <Seg
@@ -1263,7 +1715,8 @@ function TraceSessions({
               <div key={label}>
                 <dt>{label}</dt>
                 <dd>
-                  {value === null ? "—" : value.toLocaleString()} <small>{small}</small>
+                  {value === null ? "—" : value.toLocaleString()}{" "}
+                  <small>{small}</small>
                 </dd>
               </div>
             ))}
@@ -1307,8 +1760,15 @@ function TraceSessions({
                           ) : null}
                         </span>
                         <span className="lv-item-meta">
-                          {who && <span className="lv-c ap-muted trc-who">{r.user ?? ""}</span>}
-                          <span className="lv-c ap-muted trc-topic" title={r.topic?.name}>
+                          {who && (
+                            <span className="lv-c ap-muted trc-who">
+                              {r.user ?? ""}
+                            </span>
+                          )}
+                          <span
+                            className="lv-c ap-muted trc-topic"
+                            title={r.topic?.name}
+                          >
                             {r.topic?.name ?? ""}
                           </span>
                           <span className="lv-c trc-advice">
@@ -1322,10 +1782,14 @@ function TraceSessions({
                 </ul>
               ) : (
                 <p className="ap-muted lv-pad">
-                  {typed || arm || outcome || kind ? "Nothing matches." : `No sessions in the last ${days} days.`}
+                  {typed || arm || outcome || kind
+                    ? "Nothing matches."
+                    : `No sessions in the last ${days} days.`}
                 </p>
               )}
-              {src.more.busy && <p className="ap-muted ap-small lv-pad">Reading more…</p>}
+              {src.more.busy && (
+                <p className="ap-muted ap-small lv-pad">Reading more…</p>
+              )}
             </aside>
             {detail}
           </div>

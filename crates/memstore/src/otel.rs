@@ -57,8 +57,10 @@
 //! it, never merged into an earlier part (two replicas, or two exports at once, would lose spans): document
 //! `otel/<key>/<service>/<conversation>/<part>`, the part named by its spans' ids, so an exporter's retry is the same
 //! part and replaces it, and one key never shadows what another key sent. The source is
-//! `otel:<service>:<conversation>` (`otel:<service>:spans` for a listing). A model doesn't read traces (`agent_trace`
-//! uses none).
+//! `otel:<service>:<conversation>:<copy>` (`otel:<service>:spans:<copy>` for a listing), and the document is
+//! `otel/<key>/<service>/<conversation>/<copy>/<part>`: `<copy>` names who sent it and to whom ([`copy_of`]). An
+//! episode's id is its source's and body's, so without it the same spans sent to two sets of readers would be one
+//! episode, read by whoever was sent it last. A model doesn't read traces (`agent_trace` uses none).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Read as _;
@@ -219,6 +221,20 @@ impl Decoded {
         before - self.spans.len()
     }
 
+    /// The Claude Code sessions its spans are of: each session's spans from one sender are read through one
+    /// episode, the first its spans came in ([`build`]), found again by [`session_documents`].
+    pub fn sessions(&self) -> Vec<String> {
+        let mut out: Vec<String> = self
+            .spans
+            .iter()
+            .filter(|s| s.service == CLAUDE_CODE)
+            .filter_map(Span::conversation)
+            .collect();
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+
     /// Its traces with no AI span in this export: a trace whose conversation came in an earlier one goes with it.
     pub fn unplaced(&self) -> Vec<String> {
         let mut ai: HashSet<&str> = HashSet::new();
@@ -338,15 +354,19 @@ pub fn writer(sender: &str, meta: &Meta) -> String {
 /// conversations each become an episode, and the spans of none (an application's HTTP handlers and database calls,
 /// a gateway's spans with no words) one more per service, listing them; every span is kept whole, citing one of them.
 /// A trace of no conversation in this export whose conversation this key sent before (`known`: trace to its
-/// episode) is read through that episode.
+/// episode) is read through that episode. A Claude Code session's spans, which say no words, are listed in an
+/// episode of the session's own rather than the service's: one per sender, the first its spans came in
+/// (`sessions`: session to that episode), so a session of many exports is one episode, not one per export.
 pub fn build(
     decoded: Decoded,
     meta: &Meta,
     namespace: &str,
     writer: &str,
     known: &std::collections::HashMap<String, String>,
+    sessions: &std::collections::HashMap<String, String>,
 ) -> Result<Built> {
     let spans = decoded.spans;
+    let copy = copy_of(writer);
     let mut built = Built {
         spans: spans.len(),
         ..Built::default()
@@ -372,6 +392,18 @@ pub fn build(
     let mut placed: BTreeMap<(String, String), usize> = BTreeMap::new();
     for ((service, conv), mut spans) in convs {
         spans.sort_by_key(|s| (s.start, s.end));
+        // A Claude Code session's traces say what its tools returned, not what was asked or answered: theirs is the
+        // session's listing ([`session_documents`]). Its log events' prompts and answers make a conversation.
+        let said = |s: &&Span| service != CLAUDE_CODE || !s.is_tool();
+        if service == CLAUDE_CODE
+            && render(
+                &service,
+                &spans.iter().filter(said).cloned().collect::<Vec<_>>(),
+            )
+            .is_none()
+        {
+            continue;
+        }
         let Some(body) = render(&service, &spans) else {
             continue;
         };
@@ -388,16 +420,18 @@ pub fn build(
             .extend(calls(&spans, &service, &conv).map(|c| (i, c)));
         let start = spans.iter().map(|s| s.start).filter(|t| *t > 0).min();
         episodes.push(json!({
-            "source": format!("otel:{service}:{conv}"),
-            "document": format!("otel/{}/{service}/{conv}/{part}", name(namespace)),
+            "source": format!("otel:{service}:{conv}:{copy}"),
+            "document": format!("otel/{}/{service}/{conv}/{copy}/{part}", name(namespace)),
             "body": body,
             // Microseconds; a span with no time is dated now.
             "occurred_at": start.map_or_else(crate::now_micros, |t| (t / 1000) as i64),
             "acl": meta.readers,
         }));
     }
-    // Every span in its trace's conversation's episode; those of none, by service, in a listing of their own.
+    // Every span in its trace's conversation's episode; those of none, by service, in a listing of their own, but
+    // a Claude Code session's, in its session's.
     let mut loose: BTreeMap<String, Vec<Span>> = BTreeMap::new();
+    let mut by_session: BTreeMap<String, Vec<Span>> = BTreeMap::new();
     for (trace, spans) in by_trace {
         match conv_of.get(&trace).and_then(|k| placed.get(k)) {
             Some(&i) => built
@@ -424,11 +458,73 @@ pub fn build(
                     );
             }
             None => {
-                for s in spans {
-                    loose.entry(s.service.clone()).or_default().push(s);
+                // A Claude Code session's spans: in the episode its first export made, else in one made now.
+                let session = (spans[0].service == CLAUDE_CODE)
+                    .then(|| spans.iter().find_map(Span::conversation))
+                    .flatten();
+                match session {
+                    Some(session) => match sessions.get(&session) {
+                        Some(episode) => {
+                            built
+                                .cited
+                                .extend(spans.iter().map(|s| crate::otel_spans::SpanRow {
+                                    episode: episode.clone(),
+                                    ..s.row(writer, true)
+                                }));
+                            let ai: Vec<Span> =
+                                spans.iter().filter(|s| s.is_ai()).cloned().collect();
+                            built
+                                .cited_calls
+                                .extend(calls(&ai, CLAUDE_CODE, &name(&session)).map(|c| {
+                                    crate::otel_calls::CallRow {
+                                        episode: episode.clone(),
+                                        ..c
+                                    }
+                                }));
+                        }
+                        None => by_session.entry(session).or_default().extend(spans),
+                    },
+                    None => {
+                        for s in spans {
+                            loose.entry(s.service.clone()).or_default().push(s);
+                        }
+                    }
                 }
             }
         }
+    }
+    // A Claude Code session's spans this sender sends for the first time: an episode of the session's own, under
+    // the prefix its later exports find it by.
+    for (session, mut spans) in by_session {
+        spans.sort_by_key(|s| (s.start, s.end));
+        let mut ids: Vec<String> = spans
+            .iter()
+            .map(|s| format!("{}:{}", s.trace, s.id))
+            .collect();
+        ids.sort_unstable();
+        let part = &digest(&ids.join(","))[..16];
+        let start = spans.iter().map(|s| s.start).filter(|t| *t > 0).min();
+        let i = episodes.len();
+        built
+            .span_rows
+            .extend(spans.iter().map(|s| (i, s.row(writer, true))));
+        let mut traces: BTreeMap<&str, Vec<Span>> = BTreeMap::new();
+        for s in spans.iter().filter(|s| s.is_ai()) {
+            traces.entry(s.trace.as_str()).or_default().push(s.clone());
+        }
+        let conv = name(&session);
+        for ai in traces.values() {
+            built
+                .calls
+                .extend(calls(ai, CLAUDE_CODE, &conv).map(|c| (i, c)));
+        }
+        episodes.push(json!({
+            "source": format!("otel:{CLAUDE_CODE}:{conv}:{copy}"),
+            "document": format!("{}{part}", session_documents(namespace, writer, &session)),
+            "body": listing(CLAUDE_CODE, &spans),
+            "occurred_at": start.map_or_else(crate::now_micros, |t| (t / 1000) as i64),
+            "acl": meta.readers,
+        }));
     }
     for (service, mut spans) in loose {
         spans.sort_by_key(|s| (s.start, s.end));
@@ -457,8 +553,8 @@ pub fn build(
         }
         let service_name = name(&service);
         episodes.push(json!({
-            "source": format!("otel:{service_name}:spans"),
-            "document": format!("otel/{}/{service_name}/spans/{part}", name(namespace)),
+            "source": format!("otel:{service_name}:spans:{copy}"),
+            "document": format!("otel/{}/{service_name}/spans/{copy}/{part}", name(namespace)),
             "body": listing(&service, &spans),
             "occurred_at": start.map_or_else(crate::now_micros, |t| (t / 1000) as i64),
             "acl": meta.readers,
@@ -469,6 +565,26 @@ pub fn build(
         built.ingest = Some(json!({"episodes": episodes}).to_string().into_bytes());
     }
     Ok(built)
+}
+
+/// Which copy of what it sent an episode is: its sender's and readers' (`writer`), as a short digest. Two sets of
+/// readers sent the same spans each get an episode of their own, its id another's, so neither takes over the
+/// other's readers; the same sender's retry to the same readers is the same episode again.
+fn copy_of(writer: &str) -> String {
+    digest(writer)[..16].to_string()
+}
+
+/// Where the episode of one Claude Code session's spans from one sender (`writer`, which names its readers too) is
+/// kept: a document under this prefix. Each episode is a document of its own, never a new version of another (a
+/// version hides the one before it, and with it every span read through that one), so a session's later exports
+/// find the first by this prefix and cite it ([`build`]'s `sessions`).
+pub fn session_documents(namespace: &str, writer: &str, session: &str) -> String {
+    format!(
+        "otel/{}/{CLAUDE_CODE}/{}/{}/",
+        name(namespace),
+        name(session),
+        copy_of(writer)
+    )
 }
 
 /// The conversation a trace's spans say they are in, or the trace itself.
@@ -539,8 +655,19 @@ fn listing(service: &str, spans: &[Span]) -> String {
                 .as_ref()
                 .map(|e| format!(", error: {}", first(e, 200)))
                 .unwrap_or_default();
+            // A tool's name and what it returned, where its span says them: what was read or run, findable.
+            let tool = match s.is_tool() {
+                true => {
+                    let returned = s
+                        .attr("gen_ai.tool.call.result")
+                        .map(|r| format!(" returned {}", first(&r.replace('\n', " "), 300)))
+                        .unwrap_or_default();
+                    format!(": {}{returned}", first(&s.tool(), 60))
+                }
+                false => String::new(),
+            };
             out.push_str(&format!(
-                "{}- {} ({}, {ms:.1} ms{error})\n",
+                "{}- {} ({}, {ms:.1} ms{error}){tool}\n",
                 "  ".repeat(depth.min(12)),
                 first(&s.name, 200),
                 KINDS.get(s.whole.kind as usize).copied().unwrap_or("span"),
@@ -708,6 +835,38 @@ fn links_of(trace: &str, spans: &[crate::otel_spans::SpanRow]) -> Vec<Link> {
     out
 }
 
+/// The span event Claude Code puts a tool's result in (its span says only the tool's name and input).
+const TOOL_OUTPUT: &str = "tool.output";
+
+/// `attrs` with the result of a tool its `outputs` events say, as `gen_ai.tool.call.result`, where no attribute
+/// says one: a single text (a file's content, a command's output) as itself, more as their JSON.
+fn with_tool_output(
+    mut attrs: Map<String, Value>,
+    outputs: impl Iterator<Item = Map<String, Value>>,
+) -> Map<String, Value> {
+    if attrs.contains_key("gen_ai.tool.call.result") {
+        return attrs;
+    }
+    let said: Vec<String> = outputs
+        .filter(|o| !o.is_empty())
+        .map(|o| {
+            let texts: Vec<&str> = o
+                .iter()
+                .filter(|(k, _)| !matches!(k.as_str(), "file_path" | "path"))
+                .filter_map(|(_, v)| v.as_str())
+                .collect();
+            match texts.as_slice() {
+                [one] => one.to_string(),
+                _ => Value::Object(o).to_string(),
+            }
+        })
+        .collect();
+    if !said.is_empty() {
+        attrs.insert("gen_ai.tool.call.result".into(), json!(said.join("\n")));
+    }
+    attrs
+}
+
 /// A stored span's name and attributes again, as it arrived: enough for it to say what it is
 /// ([`Span::is_call`], [`Span::is_tool`]).
 fn stored(row: &crate::otel_spans::SpanRow) -> Option<Span> {
@@ -721,9 +880,25 @@ fn stored(row: &crate::otel_spans::SpanRow) -> Option<Span> {
             Some((a["key"].as_str()?.to_string(), value))
         })
         .collect();
+    let pairs = |v: &Value| -> Map<String, Value> {
+        v.as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|a| {
+                let value = a["value"].as_object()?.values().next()?.clone();
+                Some((a["key"].as_str()?.to_string(), value))
+            })
+            .collect()
+    };
+    let outputs = span["events"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|e| e["name"] == TOOL_OUTPUT)
+        .map(|e| pairs(&e["attributes"]));
     Some(Span {
         name: row.name.clone(),
-        attrs,
+        attrs: with_tool_output(attrs, outputs),
         ..Default::default()
     })
 }
@@ -1468,7 +1643,13 @@ fn spans_of(req: &pb::ExportTraceServiceRequest) -> Vec<Span> {
                     name: s.name.clone(),
                     start: s.start_time_unix_nano,
                     end: s.end_time_unix_nano,
-                    attrs: pb_attrs(&s.attributes),
+                    attrs: with_tool_output(
+                        pb_attrs(&s.attributes),
+                        s.events
+                            .iter()
+                            .filter(|e| e.name == TOOL_OUTPUT)
+                            .map(|e| pb_attrs(&e.attributes)),
+                    ),
                     error,
                     service: service.clone(),
                     links: s

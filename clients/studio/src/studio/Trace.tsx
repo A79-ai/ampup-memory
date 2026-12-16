@@ -89,7 +89,10 @@ interface Conversation {
        * judge's own reading then kept as `judge_outcome`; absent where it is the judge's. */
       outcome_by?: string;
       reason?: string;
-      notes?: Record<string, { helped?: boolean | null; applied?: boolean | null; why?: string }>;
+      notes?: Record<
+        string,
+        { helped?: boolean | null; applied?: boolean | null; why?: string }
+      >;
     };
     /** What memory's reads saved it, as Home's reuse prices them: absent where none is known (it ended before these
      * were kept, or its reads weren't held). */
@@ -131,7 +134,13 @@ interface NoteEffect {
   served: boolean;
   withheld: boolean;
   looked_up: number;
-  evidence: { served: number; applied: number; helped: number; not_helped: number; redundant: number };
+  evidence: {
+    served: number;
+    applied: number;
+    helped: number;
+    not_helped: number;
+    redundant: number;
+  };
   decided: { served: number; withheld: number };
   sessions: number;
   value_points: number | null;
@@ -144,12 +153,20 @@ interface NoteEffect {
 interface AdviceEffect {
   min_sessions: number;
   notes: NoteEffect[];
-  situation: { key: string; days: number; of: "everyone" | "you"; advice: Arm; holdout: Arm } | null;
+  situation: {
+    key: string;
+    days: number;
+    of: "everyone" | "you";
+    advice: Arm;
+    holdout: Arm;
+  } | null;
 }
 
 /** What a model used in a session; `cost_by`, what each kind of token cost at its list price, where the engine says
  * (none does yet: the split is shown by tokens until then). */
-type ModelUsage = ModelUse & { cost_by?: Partial<Record<TokenKind, number>> | null };
+type ModelUsage = ModelUse & {
+  cost_by?: Partial<Record<TokenKind, number>> | null;
+};
 
 /** What a session used, as its client sent it (memstore's `activity::entry`). */
 interface Usage {
@@ -198,7 +215,10 @@ export function StepView({
   const body = s.result != null ? `${s.text}\n→ ${s.result}` : s.text;
   const [open, setOpen] = useState(body.length <= LONG || linked);
   // A fact search the agent made: its explanation, the recorded query run again with `explain`.
-  const args = s.tool && isSearch(s.tool) && s.kind !== "error" ? searchArgs(s.text) : null;
+  const args =
+    s.tool && isSearch(s.tool) && s.kind !== "error"
+      ? searchArgs(s.text)
+      : null;
   const [why, setWhy] = useState(false);
   return (
     <li
@@ -222,14 +242,22 @@ export function StepView({
                 ? "Said by the harness"
                 : s.label || s.kind}
           </span>
-          {s.tool && <span className="mono st-small st-quiet">{shortTool(s.tool)}</span>}
+          {s.tool && (
+            <span className="mono st-small st-quiet">{shortTool(s.tool)}</span>
+          )}
           {body.length > LONG && (
             <button className="st-link st-small" onClick={() => setOpen(!open)}>
-              {open ? "Shorten" : `Show all ${body.length.toLocaleString()} characters`}
+              {open
+                ? "Shorten"
+                : `Show all ${body.length.toLocaleString()} characters`}
             </button>
           )}
           {args && (
-            <button className="st-link st-small" aria-expanded={why} onClick={() => setWhy(!why)}>
+            <button
+              className="st-link st-small"
+              aria-expanded={why}
+              onClick={() => setWhy(!why)}
+            >
               {why ? "Hide why" : "Why these results"}
             </button>
           )}
@@ -239,7 +267,12 @@ export function StepView({
         </div>
         {args && why && (
           <div className="st-step-why">
-            <Why sel={sel} args={args} replay={{ at }} title="Why these results" />
+            <Why
+              sel={sel}
+              args={args}
+              replay={{ at }}
+              title="Why these results"
+            />
           </div>
         )}
       </div>
@@ -270,7 +303,10 @@ interface Segment {
 }
 
 const conversationOf = (sel: Selection, id: string) =>
-  call<Conversation>({ org: sel.org, team: sel.team }, "admin", { op: "conversation", id });
+  call<Conversation>({ org: sel.org, team: sel.team }, "admin", {
+    op: "conversation",
+    id,
+  });
 
 /** The lookup outcomes that gave the session advice. */
 const GIVEN = new Set(OUTCOMES.filter((o) => o.given).map((o) => o.id));
@@ -290,7 +326,10 @@ const VERDICT: Record<Verdict, string> = {
   not_applied: "Didn't fit the task",
   unjudged: "Not judged yet",
 };
-const verdictOf = (v?: { helped?: boolean | null; applied?: boolean | null }): Verdict =>
+const verdictOf = (v?: {
+  helped?: boolean | null;
+  applied?: boolean | null;
+}): Verdict =>
   v?.helped === true
     ? "helped"
     : v?.applied === false
@@ -312,7 +351,8 @@ const OUTCOME_READ = /^judged: how the session went, by (.+)$/;
 function rewardWhy(reason: string | null | undefined): string | null {
   const r = reason?.trim();
   if (!r) return null;
-  if (OUTCOME_READ.test(r) || /^judged: the judge's reading of /.test(r)) return null;
+  if (OUTCOME_READ.test(r) || /^judged: the judge's reading of /.test(r))
+    return null;
   const marked: [string, (w: string) => string][] = [
     ["judged: can't tell: ", (w) => `The judge couldn't tell: ${w}`],
     ["judged: ", (w) => `The judge: ${w}`],
@@ -329,9 +369,15 @@ function rewardWhy(reason: string | null | undefined): string | null {
 
 /** How the session went, by whose word: the person's rating, else the outcome the server settled from what happened
  * (its PRs, the rating, how its requests were answered: `outcome_by` "people"), else the judge's. */
-function wentOf(c: Conversation): { label: string; tone: "ok" | "bad" | "quiet"; by: string } {
-  if (c.rating === "helpful") return { label: "Went well", tone: "ok", by: "rated by the person" };
-  if (c.rating === "not_helpful") return { label: "Went wrong", tone: "bad", by: "rated by the person" };
+function wentOf(c: Conversation): {
+  label: string;
+  tone: "ok" | "bad" | "quiet";
+  by: string;
+} {
+  if (c.rating === "helpful")
+    return { label: "Went well", tone: "ok", by: "rated by the person" };
+  if (c.rating === "not_helpful")
+    return { label: "Went wrong", tone: "bad", by: "rated by the person" };
   const v = c.session?.verdicts;
   const o = v?.outcome;
   const settledBy = OUTCOME_READ.exec(c.reward_reason?.trim() ?? "")?.[1];
@@ -343,14 +389,21 @@ function wentOf(c: Conversation): { label: string; tone: "ok" | "bad" | "quiet";
       : "by the judge";
   if (o === "succeeded") return { label: "Went well", tone: "ok", by };
   if (o === "failed") return { label: "Went wrong", tone: "bad", by };
-  if (v?.outcome_by === "people") return { label: "Not confirmed", tone: "quiet", by: "not settled yet" };
-  return { label: "Not confirmed", tone: "quiet", by: o ? "the judge couldn't tell" : "not judged yet" };
+  if (v?.outcome_by === "people")
+    return { label: "Not confirmed", tone: "quiet", by: "not settled yet" };
+  return {
+    label: "Not confirmed",
+    tone: "quiet",
+    by: o ? "the judge couldn't tell" : "not judged yet",
+  };
 }
 
-export const plural = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
+export const plural = (n: number, one: string, many = `${one}s`) =>
+  `${n} ${n === 1 ? one : many}`;
 
 /** Whether a step is the agent asking memory for advice itself (`get_advice`). */
-const isAdviceCall = (s: Step) => !!s.tool && shortTool(s.tool) === "get_advice" && s.kind !== "error";
+const isAdviceCall = (s: Step) =>
+  !!s.tool && shortTool(s.tool) === "get_advice" && s.kind !== "error";
 
 /** A string field of a call's arguments, read even where the trace cut the JSON short. */
 function argOf(text: string, name: string): string | undefined {
@@ -365,7 +418,12 @@ function argOf(text: string, name: string): string | undefined {
 }
 
 /** What a `get_advice` call asked and came back with: the note its answer names (`Situation: \`<key>\``). */
-function adviceCall(s: Step): { question?: string; moment?: string; key?: string; empty: boolean } {
+function adviceCall(s: Step): {
+  question?: string;
+  moment?: string;
+  key?: string;
+  empty: boolean;
+} {
   const r = s.result ?? "";
   const key = /Situation:\s*`([^`]+)`/.exec(r)?.[1];
   return {
@@ -422,7 +480,11 @@ export function Steps({
   for (const i of idx) {
     const s = all[i]!;
     if (s.kind === "error") errors++;
-    const n = s.tool ? shortTool(s.tool) : s.label === HARNESS ? "harness" : s.label || s.kind;
+    const n = s.tool
+      ? shortTool(s.tool)
+      : s.label === HARNESS
+        ? "harness"
+        : s.label || s.kind;
     if (!names.includes(n)) names.push(n);
   }
   return (
@@ -431,7 +493,9 @@ export function Steps({
         <span>
           Ran {plural(idx.length, "step")}: {names.slice(0, 4).join(", ")}
           {names.length > 4 ? ` and ${names.length - 4} more` : ""}
-          {errors > 0 && <span className="tr-bad"> · {plural(errors, "error")}</span>}
+          {errors > 0 && (
+            <span className="tr-bad"> · {plural(errors, "error")}</span>
+          )}
         </span>
         <span aria-hidden="true">{open ? "Hide ▴" : "Show ▾"}</span>
       </button>
@@ -462,7 +526,10 @@ function Handed({
   n: number;
   h: { event: string; key?: string };
   who: string;
-  verdicts?: Record<string, { helped?: boolean | null; applied?: boolean | null; why?: string }>;
+  verdicts?: Record<
+    string,
+    { helped?: boolean | null; applied?: boolean | null; why?: string }
+  >;
   served: string[];
   onAdvice?: (note: string) => void;
   lessonOf: (k: string) => string;
@@ -474,14 +541,19 @@ function Handed({
     <div className="tr-handed" id={`st-step-${n}`}>
       <span className="tr-given-dot" aria-hidden="true" />
       Advice handed here
-      <span className="tr-muted"> {HOOK_AT[h.event] ?? `by the ${h.event} hook`}</span>
+      <span className="tr-muted">
+        {" "}
+        {HOOK_AT[h.event] ?? `by the ${h.event} hook`}
+      </span>
       {k ? (
         <>
           {": "}
           <b>{noteName(k)}</b>
           <span className="tr-muted">
             {" · "}
-            {k.startsWith("mine:") ? `${who.split("@")[0]}'s own` : "team advice"}
+            {k.startsWith("mine:")
+              ? `${who.split("@")[0]}'s own`
+              : "team advice"}
           </span>{" "}
           {v && <span className={`tr-pill tr-pill-${v}`}>{VERDICT[v]}</span>}{" "}
           {onAdvice && (
@@ -491,7 +563,9 @@ function Handed({
           )}
         </>
       ) : (
-        <span className="tr-muted">: lines of the advice the session was given</span>
+        <span className="tr-muted">
+          : lines of the advice the session was given
+        </span>
       )}
     </div>
   );
@@ -511,7 +585,10 @@ function AskedFor({
   s: Step;
   n: number;
   who: string;
-  verdicts?: Record<string, { helped?: boolean | null; applied?: boolean | null; why?: string }>;
+  verdicts?: Record<
+    string,
+    { helped?: boolean | null; applied?: boolean | null; why?: string }
+  >;
   served: string[];
   onAdvice?: (note: string) => void;
   lessonOf: (k: string) => string;
@@ -519,37 +596,53 @@ function AskedFor({
 }) {
   const [open, setOpen] = useState(false);
   const a = adviceCall(s);
-  const v = a.key && served.includes(a.key) ? verdictOf(verdicts?.[a.key]) : null;
+  const v =
+    a.key && served.includes(a.key) ? verdictOf(verdicts?.[a.key]) : null;
   return (
     <div className="tr-asked" id={`st-step-${n}`}>
       <div className="tr-asked-head">
         <span>
           <span className="tr-given-dot" aria-hidden="true" />
           <b>Asked memory for advice</b>
-          {a.moment && MOMENT[a.moment] && <span className="tr-muted"> {MOMENT[a.moment]}</span>}
+          {a.moment && MOMENT[a.moment] && (
+            <span className="tr-muted"> {MOMENT[a.moment]}</span>
+          )}
         </span>
-        <button className="tr-link tr-quiet tr-small" aria-expanded={open} onClick={() => setOpen(!open)}>
+        <button
+          className="tr-link tr-quiet tr-small"
+          aria-expanded={open}
+          onClick={() => setOpen(!open)}
+        >
           {open ? "Hide the call ▴" : "The call ▾"}
         </button>
       </div>
-      {a.question && <div className="tr-asked-q">&ldquo;{a.question}&rdquo;</div>}
+      {a.question && (
+        <div className="tr-asked-q">&ldquo;{a.question}&rdquo;</div>
+      )}
       <div className="tr-asked-got">
         {a.key ? (
           <>
             Got: <b>{noteName(a.key)}</b>
             <span className="tr-muted">
               {" · "}
-              {a.key.startsWith("mine:") ? `${who.split("@")[0]}'s own` : "team advice"}
+              {a.key.startsWith("mine:")
+                ? `${who.split("@")[0]}'s own`
+                : "team advice"}
             </span>{" "}
             {v && <span className={`tr-pill tr-pill-${v}`}>{VERDICT[v]}</span>}{" "}
             {onAdvice && (
-              <button className="tr-link" onClick={() => onAdvice(lessonOf(a.key!))}>
+              <button
+                className="tr-link"
+                onClick={() => onAdvice(lessonOf(a.key!))}
+              >
                 Open advice →
               </button>
             )}
           </>
         ) : a.empty ? (
-          <span className="tr-muted">Got nothing: no advice fit what it asked.</span>
+          <span className="tr-muted">
+            Got nothing: no advice fit what it asked.
+          </span>
         ) : (
           <span className="tr-muted">{(s.result ?? "").slice(0, 200)}</span>
         )}
@@ -584,7 +677,8 @@ interface Spend {
   parts: number;
 }
 
-const addOpt = (a: number | null, b: number | null | undefined) => (b == null ? a : (a ?? 0) + b);
+const addOpt = (a: number | null, b: number | null | undefined) =>
+  b == null ? a : (a ?? 0) + b;
 
 function spendOf(us: Usage[]): Spend | null {
   if (!us.length) return null;
@@ -620,7 +714,10 @@ function spendOf(us: Usage[]): Spend | null {
             cost_by:
               had.cost_by && m.cost_by
                 ? Object.fromEntries(
-                    TOKEN_KINDS.map(({ k }) => [k, (had.cost_by![k] ?? 0) + (m.cost_by![k] ?? 0)]),
+                    TOKEN_KINDS.map(({ k }) => [
+                      k,
+                      (had.cost_by![k] ?? 0) + (m.cost_by![k] ?? 0),
+                    ]),
                   )
                 : null,
           }
@@ -632,11 +729,17 @@ function spendOf(us: Usage[]): Spend | null {
   if (models.length) {
     s.calls = models.reduce((n, m) => n + m.calls, 0);
     s.byKind = Object.fromEntries(
-      TOKEN_KINDS.map(({ k }) => [k, models.reduce((n, m) => n + (m[k] ?? 0), 0)]),
+      TOKEN_KINDS.map(({ k }) => [
+        k,
+        models.reduce((n, m) => n + (m[k] ?? 0), 0),
+      ]),
     ) as Record<TokenKind, number>;
     if (everyModelSplit)
       s.costByKind = Object.fromEntries(
-        TOKEN_KINDS.map(({ k }) => [k, models.reduce((n, m) => n + (m.cost_by?.[k] ?? 0), 0)]),
+        TOKEN_KINDS.map(({ k }) => [
+          k,
+          models.reduce((n, m) => n + (m.cost_by?.[k] ?? 0), 0),
+        ]),
       ) as Record<TokenKind, number>;
   }
   return s;
@@ -682,7 +785,12 @@ export function stamp(us: number, sameDay = false): string {
   const d = new Date(us / 1000);
   return sameDay
     ? d.toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" })
-    : d.toLocaleString(undefined, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
+    : d.toLocaleString(undefined, {
+        month: "short",
+        day: "numeric",
+        hour: "numeric",
+        minute: "2-digit",
+      });
 }
 
 /** A part's transcript as its steps, without the outcome its end may append (`sessions::transcript_episode`
@@ -691,7 +799,10 @@ export function stamp(us: number, sameDay = false): string {
  * is taken as the outcome only when cutting it drops no step but the text it made, so a step is never lost to it. A
  * transcript cut to its end (`cut`) has lost its heading, but not the outcome after it: there it is read from the
  * start, as `sessions::asks` does. */
-function withoutOutcome(t: string, cut = false): { got: Step[]; outcome?: string } {
+function withoutOutcome(
+  t: string,
+  cut = false,
+): { got: Step[]; outcome?: string } {
   const whole = () => ({ got: steps(t) });
   const head = t.indexOf("\nTrace:\n");
   if (head < 0 && !cut) return whole();
@@ -701,17 +812,25 @@ function withoutOutcome(t: string, cut = false): { got: Step[]; outcome?: string
   // With the line kept, the outcome runs on as the last step's text, or is one step of loose text after a call.
   const kept = steps(t);
   const more = kept.slice(got.length);
-  if (kept.length > got.length + 1 || more.some((s) => s.kind !== "text")) return { got: kept };
+  if (kept.length > got.length + 1 || more.some((s) => s.kind !== "text"))
+    return { got: kept };
   return { got, outcome: t.slice(at + "\n\nOutcome: ".length).trim() };
 }
 
 /** The repository a transcript's heading names (`Repo: owner/name`), when it is cut whole. */
-const headRepo = (t: string) => /^Repo: (\S+)$/m.exec(t.slice(0, t.indexOf("\nTrace:\n") + 1 || 400))?.[1];
+const headRepo = (t: string) =>
+  /^Repo: (\S+)$/m.exec(t.slice(0, t.indexOf("\nTrace:\n") + 1 || 400))?.[1];
 
 const squash = (t: string) => t.replace(/\s+/g, " ").trim();
 
 /** A button that copies the session's id (or what `what` names), showing its first characters. */
-export function CopyId({ id, what = "session" }: { id: string; what?: string }) {
+export function CopyId({
+  id,
+  what = "session",
+}: {
+  id: string;
+  what?: string;
+}) {
   const [copied, setCopied] = useState(false);
   useEffect(() => {
     if (!copied) return;
@@ -730,9 +849,29 @@ export function CopyId({ id, what = "session" }: { id: string; what?: string }) 
         }}
       >
         {copied ? "Copied" : id.slice(0, 8)}
-        <svg width="12" height="12" viewBox="0 0 16 16" aria-hidden="true" focusable="false">
-          <rect x="5" y="5" width="9" height="9" rx="1.5" fill="none" stroke="currentColor" strokeWidth="1.5" />
-          <path d="M11 3.5V3a1 1 0 0 0-1-1H3a1 1 0 0 0-1 1v7a1 1 0 0 0 1 1h.5" fill="none" stroke="currentColor" strokeWidth="1.5" />
+        <svg
+          width="12"
+          height="12"
+          viewBox="0 0 16 16"
+          aria-hidden="true"
+          focusable="false"
+        >
+          <rect
+            x="5"
+            y="5"
+            width="9"
+            height="9"
+            rx="1.5"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="1.5"
+          />
+          <path
+            d="M11 3.5V3a1 1 0 0 0-1-1H3a1 1 0 0 0-1 1v7a1 1 0 0 0 1 1h.5"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="1.5"
+          />
         </svg>
       </button>
       <span className="st-sr" role="status">
@@ -743,12 +882,21 @@ export function CopyId({ id, what = "session" }: { id: string; what?: string }) 
 }
 
 /** A link that a click follows in the page (`go`) and a middle click opens apart. */
-export function PageLink({ href, go, children }: { href: string; go?: () => void; children: React.ReactNode }) {
+export function PageLink({
+  href,
+  go,
+  children,
+}: {
+  href: string;
+  go?: () => void;
+  children: React.ReactNode;
+}) {
   return (
     <a
       href={href}
       onClick={(e) => {
-        if (!go || e.metaKey || e.ctrlKey || e.shiftKey || e.button !== 0) return;
+        if (!go || e.metaKey || e.ctrlKey || e.shiftKey || e.button !== 0)
+          return;
         e.preventDefault();
         go();
       }}
@@ -761,33 +909,49 @@ export function PageLink({ href, go, children }: { href: string; go?: () => void
 /** What the conversation cost, and what it spent it on. */
 function SpendPanel({ s, merged }: { s: Spend; merged: number }) {
   const names = Object.keys(s.models);
-  const read = s.byKind ? s.byKind.input + s.byKind.cache_write + s.byKind.cache_read : 0;
-  const cachedPct = s.byKind && read > 0 ? Math.round((100 * s.byKind.cache_read) / read) : null;
+  const read = s.byKind
+    ? s.byKind.input + s.byKind.cache_write + s.byKind.cache_read
+    : 0;
+  const cachedPct =
+    s.byKind && read > 0
+      ? Math.round((100 * s.byKind.cache_read) / read)
+      : null;
   const byCost = s.costByKind;
   const shares = byCost ?? s.byKind;
   const total = shares ? Object.values(shares).reduce((a, b) => a + b, 0) : 0;
-  const unpriced = names.filter((n) => s.models[n]!.cost_usd == null).map(modelName);
+  const unpriced = names
+    .filter((n) => s.models[n]!.cost_usd == null)
+    .map(modelName);
   const tiles: { value: string; small: string; title?: string }[] = [];
   if (s.cost != null)
     tiles.push({
       value: cents(s.cost),
-      small: merged > 0 ? `total · ${cents(s.cost / merged)} per merged PR` : "total",
+      small:
+        merged > 0
+          ? `total · ${cents(s.cost / merged)} per merged PR`
+          : "total",
     });
   else
     tiles.push({
       value: "—",
-      small: unpriced.length ? `no list price for ${unpriced.join(", ")}` : "not priced",
+      small: unpriced.length
+        ? `no list price for ${unpriced.join(", ")}`
+        : "not priced",
     });
   tiles.push({
     value: count(s.tokens),
-    small: cachedPct != null ? `tokens · ${cachedPct}% read from cache` : "tokens",
+    small:
+      cachedPct != null ? `tokens · ${cachedPct}% read from cache` : "tokens",
     title: `${s.tokens.toLocaleString()} tokens`,
   });
-  if (s.calls != null) tiles.push({ value: s.calls.toLocaleString(), small: "model calls" });
+  if (s.calls != null)
+    tiles.push({ value: s.calls.toLocaleString(), small: "model calls" });
   if (s.toolCalls != null)
     tiles.push({
       value: s.toolCalls.toLocaleString(),
-      small: s.toolErrors ? `tool calls · ${plural(s.toolErrors, "error")}` : "tool calls",
+      small: s.toolErrors
+        ? `tool calls · ${plural(s.toolErrors, "error")}`
+        : "tool calls",
     });
   const pricedAt =
     s.cost == null
@@ -798,7 +962,8 @@ function SpendPanel({ s, merged }: { s: Spend; merged: number }) {
   const barLabel =
     shares && total > 0
       ? `${byCost ? "Cost" : "Tokens"} by kind: ${TOKEN_KINDS.map(
-          ({ k, label }) => `${label.toLowerCase()} ${byCost ? cents(byCost[k]) : count(shares[k])}`,
+          ({ k, label }) =>
+            `${label.toLowerCase()} ${byCost ? cents(byCost[k]) : count(shares[k])}`,
         ).join(", ")}`
       : null;
   return (
@@ -806,7 +971,9 @@ function SpendPanel({ s, merged }: { s: Spend; merged: number }) {
       <div className="tr-card-head">
         <h2 id="tr-spend-h">Spend</h2>
         <span className="tr-muted tr-small">
-          {[pricedAt, s.parts > 1 ? `over ${s.parts} parts` : null].filter(Boolean).join(" · ")}
+          {[pricedAt, s.parts > 1 ? `over ${s.parts} parts` : null]
+            .filter(Boolean)
+            .join(" · ")}
         </span>
       </div>
       <div className="tr-tiles">
@@ -822,7 +989,11 @@ function SpendPanel({ s, merged }: { s: Spend; merged: number }) {
           <div className="tr-bar" role="img" aria-label={barLabel ?? undefined}>
             {TOKEN_KINDS.map(({ k }) =>
               shares[k] > 0 ? (
-                <div key={k} className={`tr-bar-${k}`} style={{ flexGrow: shares[k] / total, flexBasis: 0 }} />
+                <div
+                  key={k}
+                  className={`tr-bar-${k}`}
+                  style={{ flexGrow: shares[k] / total, flexBasis: 0 }}
+                />
               ) : null,
             )}
           </div>
@@ -841,7 +1012,11 @@ function SpendPanel({ s, merged }: { s: Spend; merged: number }) {
               </span>
             ))}
           </div>
-          {!byCost && <p className="tr-muted tr-small tr-split-note">Split by tokens, not by what each kind cost.</p>}
+          {!byCost && (
+            <p className="tr-muted tr-small tr-split-note">
+              Split by tokens, not by what each kind cost.
+            </p>
+          )}
         </div>
       )}
     </section>
@@ -851,11 +1026,23 @@ function SpendPanel({ s, merged }: { s: Spend; merged: number }) {
 /** A small share as a person reads it: "4%", "0.4%", "<0.1%". */
 function share(part: number, whole: number): string {
   const p = (100 * part) / whole;
-  return p < 0.1 ? "<0.1%" : p < 10 ? `${p.toFixed(1).replace(/\.0$/, "")}%` : `${Math.round(p)}%`;
+  return p < 0.1
+    ? "<0.1%"
+    : p < 10
+      ? `${p.toFixed(1).replace(/\.0$/, "")}%`
+      : `${Math.round(p)}%`;
 }
 
 /** What memory's reads saved the session: the sources it didn't read again, priced, with how that is worked out. */
-function SavedBlock({ s, cost, part }: { s: Savings; cost: number | null; part: boolean }) {
+function SavedBlock({
+  s,
+  cost,
+  part,
+}: {
+  s: Savings;
+  cost: number | null;
+  part: boolean;
+}) {
   const saved = s.saved_usd;
   const sources = `${plural(s.facts_served, "fact")} from ${plural(s.episodes, "source")}`;
   const of = part ? "this part's" : "this session's";
@@ -866,7 +1053,9 @@ function SavedBlock({ s, cost, part }: { s: Savings; cost: number | null; part: 
       : [
           `${s.reread_tokens.toLocaleString()} tokens not re-read`,
           sources,
-          ...(saved > 0 && cost ? [`${share(saved, cost)} of ${of} ${cents(cost)}`] : []),
+          ...(saved > 0 && cost
+            ? [`${share(saved, cost)} of ${of} ${cents(cost)}`]
+            : []),
         ];
   const recall = s.recall?.facts_served ?? 0;
   return (
@@ -907,22 +1096,36 @@ function SavedBlock({ s, cost, part }: { s: Savings; cost: number | null; part: 
               )}
             </dl>
             <p>
-              Each source a served fact came from, counted once a day, at {modelName(s.read_as)}&rsquo;s input list
-              price
-              {s.extraction_usd != null ? ", less what extracting the facts cost" : ""}. An estimate, not a
-              comparison with sessions without memory.
+              Each source a served fact came from, counted once a day, at{" "}
+              {modelName(s.read_as)}&rsquo;s input list price
+              {s.extraction_usd != null
+                ? ", less what extracting the facts cost"
+                : ""}
+              . An estimate, not a comparison with sessions without memory.
             </p>
             {s.reread_usd != null && s.extraction_usd == null && (
-              <p>What extracting the facts cost isn&rsquo;t known here, so it isn&rsquo;t taken off.</p>
+              <p>
+                What extracting the facts cost isn&rsquo;t known here, so it
+                isn&rsquo;t taken off.
+              </p>
             )}
-            {s.reread_usd == null && <p>{modelName(s.read_as)} has no list price here, so it isn&rsquo;t priced.</p>}
+            {s.reread_usd == null && (
+              <p>
+                {modelName(s.read_as)} has no list price here, so it isn&rsquo;t
+                priced.
+              </p>
+            )}
             {s.unsized_uses > 0 && (
               <p>
-                {plural(s.unsized_uses, "read")} of a source whose size couldn&rsquo;t be read left out.
+                {plural(s.unsized_uses, "read")} of a source whose size
+                couldn&rsquo;t be read left out.
               </p>
             )}
             {recall > 0 && (
-              <p>Hooks also recalled {plural(recall, "fact")} unasked; not counted.</p>
+              <p>
+                Hooks also recalled {plural(recall, "fact")} unasked; not
+                counted.
+              </p>
             )}
           </InfoTip>
         </span>
@@ -934,8 +1137,15 @@ function SavedBlock({ s, cost, part }: { s: Savings; cost: number | null; part: 
 
 /** Points of success rate as a line says them: "+12 points over held out". */
 function points(v: number): string {
-  const n = Math.abs(v) < 1 && v !== 0 ? Math.abs(v).toFixed(1) : String(Math.round(Math.abs(v)));
-  return v > 0 ? `+${n} points over held out` : v < 0 ? `${n} points under held out` : "level with held out";
+  const n =
+    Math.abs(v) < 1 && v !== 0
+      ? Math.abs(v).toFixed(1)
+      : String(Math.round(Math.abs(v)));
+  return v > 0
+    ? `+${n} points over held out`
+    : v < 0
+      ? `${n} points under held out`
+      : "level with held out";
 }
 
 /** What a note is known to do over the team's sessions, in one line. */
@@ -944,7 +1154,9 @@ function NoteEvidence({ e, min }: { e: NoteEffect; min: number }) {
   const short = e.decided.withheld < e.decided.served ? "withheld" : "served";
   const k = Math.min(e.decided.served, e.decided.withheld);
   const used =
-    e.evidence.applied > 0 ? `helped ${e.evidence.helped} of ${e.evidence.applied} times it was applied` : null;
+    e.evidence.applied > 0
+      ? `helped ${e.evidence.helped} of ${e.evidence.applied} times it was applied`
+      : null;
   return (
     <div
       className="tr-evidence"
@@ -957,12 +1169,15 @@ function NoteEvidence({ e, min }: { e: NoteEffect; min: number }) {
       Across the team:{" "}
       {v != null ? (
         <>
-          <b className={v > 0 ? "tr-good" : v < 0 ? "tr-bad" : undefined}>{points(v)}</b>
+          <b className={v > 0 ? "tr-good" : v < 0 ? "tr-bad" : undefined}>
+            {points(v)}
+          </b>
           {` · ${plural(e.sessions, "session")}`}
         </>
       ) : (
         <>
-          too few sessions to compare yet ({k} of {min} {short === "withheld" ? "held out" : "given it"})
+          too few sessions to compare yet ({k} of {min}{" "}
+          {short === "withheld" ? "held out" : "given it"})
         </>
       )}
       {used ? ` · ${used}` : ""}
@@ -985,16 +1200,20 @@ function SituationLine({ s }: { s: NonNullable<AdviceEffect["situation"]> }) {
         title={`Given advice: ${a.went_well} of ${a.with_outcome} went well. Held out: ${h.went_well} of ${h.with_outcome}.`}
       >
         Sessions given advice for {name} went well{" "}
-        <b className={ra > rh ? "tr-good" : ra < rh ? "tr-bad" : undefined}>{Math.round(100 * ra)}%</b> vs{" "}
-        {Math.round(100 * rh)}% held out <span className="tr-muted tr-small">({over})</span>
+        <b className={ra > rh ? "tr-good" : ra < rh ? "tr-bad" : undefined}>
+          {Math.round(100 * ra)}%
+        </b>{" "}
+        vs {Math.round(100 * rh)}% held out{" "}
+        <span className="tr-muted tr-small">({over})</span>
       </p>
     );
   }
   return (
     <p className="tr-situation">
       Sessions given advice for {name}: too few outcomes to compare yet,{" "}
-      {a.with_outcome} given advice and {h.sessions ? h.with_outcome : "none"} held out so far ({COMPARE_MIN} each
-      needed) <span className="tr-muted tr-small">({over})</span>
+      {a.with_outcome} given advice and {h.sessions ? h.with_outcome : "none"}{" "}
+      held out so far ({COMPARE_MIN} each needed){" "}
+      <span className="tr-muted tr-small">({over})</span>
     </p>
   );
 }
@@ -1014,7 +1233,13 @@ export type Embedded = {
  * rows), drawn faint and shimmering, under a thin bar that runs across the top. `label` says what is read, for a screen
  * reader alone.
  */
-export function TraceLoading({ label, embedded }: { label: string; embedded?: Embedded | null }) {
+export function TraceLoading({
+  label,
+  embedded,
+}: {
+  label: string;
+  embedded?: Embedded | null;
+}) {
   const rows = [
     [0, 92],
     [6, 34],
@@ -1025,7 +1250,12 @@ export function TraceLoading({ label, embedded }: { label: string; embedded?: Em
     [20, 40],
   ];
   return (
-    <div className="studio tr tr-loading" role="status" aria-live="polite" aria-busy="true">
+    <div
+      className="studio tr tr-loading"
+      role="status"
+      aria-live="polite"
+      aria-busy="true"
+    >
       {embedded && <PanelBar {...embedded} />}
       <div className="tr-load-bar" aria-hidden="true" />
       <div className="tr-load" aria-hidden="true">
@@ -1040,9 +1270,18 @@ export function TraceLoading({ label, embedded }: { label: string; embedded?: Em
         <div className="tr-sk-wf">
           {rows.map(([at, w], i) => (
             <div key={i} className="tr-sk-row">
-              <span className="tr-sk tr-sk-name" style={{ width: `${46 + ((i * 17) % 40)}%`, marginLeft: i ? 14 : 0 }} />
+              <span
+                className="tr-sk tr-sk-name"
+                style={{
+                  width: `${46 + ((i * 17) % 40)}%`,
+                  marginLeft: i ? 14 : 0,
+                }}
+              />
               <span className="tr-sk-lane">
-                <span className="tr-sk tr-sk-span" style={{ left: `${at}%`, width: `${w}%` }} />
+                <span
+                  className="tr-sk tr-sk-span"
+                  style={{ left: `${at}%`, width: `${w}%` }}
+                />
               </span>
             </div>
           ))}
@@ -1060,10 +1299,25 @@ export function TraceLoading({ label, embedded }: { label: string; embedded?: Em
 export function PanelBar({ onBack, onFull, onClose }: Embedded) {
   const open = optionsOf(location.hash).get("open");
   // Its own page's link (`#/conversation/<entry>`), for a new tab; without one, the page opens here.
-  const href = open ? `${location.pathname}${location.search}#/conversation/${encodeURIComponent(open)}` : null;
+  const href = open
+    ? `${location.pathname}${location.search}#/conversation/${encodeURIComponent(open)}`
+    : null;
   const icon = (
-    <svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true" focusable="false">
-      <path d="M9 2.5h4.5V7M13.5 2.5 7.5 8.5M12 9.5v3a1 1 0 0 1-1 1H3.5a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1h3" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />
+    <svg
+      width="16"
+      height="16"
+      viewBox="0 0 16 16"
+      aria-hidden="true"
+      focusable="false"
+    >
+      <path
+        d="M9 2.5h4.5V7M13.5 2.5 7.5 8.5M12 9.5v3a1 1 0 0 1-1 1H3.5a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1h3"
+        fill="none"
+        stroke="currentColor"
+        strokeWidth="1.5"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
     </svg>
   );
   return (
@@ -1073,11 +1327,24 @@ export function PanelBar({ onBack, onFull, onClose }: Embedded) {
       </button>
       <span className="tr-panel-acts">
         {href ? (
-          <a className="tr-panel-ic" href={href} target="_blank" rel="noopener noreferrer" title="Open in a new tab" aria-label="Open in a new tab">
+          <a
+            className="tr-panel-ic"
+            href={href}
+            target="_blank"
+            rel="noopener noreferrer"
+            title="Open in a new tab"
+            aria-label="Open in a new tab"
+          >
             {icon}
           </a>
         ) : (
-          <button type="button" className="tr-panel-ic" onClick={onFull} title="Open as a page" aria-label="Open as a page">
+          <button
+            type="button"
+            className="tr-panel-ic"
+            onClick={onFull}
+            title="Open as a page"
+            aria-label="Open as a page"
+          >
             {icon}
           </button>
         )}
@@ -1096,9 +1363,12 @@ export function Trace({
   onAdvice,
   onTraces,
   embedded,
+  traced,
 }: {
   sel: Selection;
   id: string;
+  /** What else recorded the same session (its OpenTelemetry traces), shown under its header. */
+  traced?: React.ReactNode;
   onUser: (u: string) => void;
   onEpisode: (id: string) => void;
   /** Opens another session of the same conversation as the one traced. */
@@ -1111,7 +1381,11 @@ export function Trace({
    * breadcrumb. */
   embedded?: Embedded;
 }) {
-  const [got, setGot] = useState<{ id: string; c?: Conversation; error?: unknown } | null>(null);
+  const [got, setGot] = useState<{
+    id: string;
+    c?: Conversation;
+    error?: unknown;
+  } | null>(null);
   useEffect(() => {
     let live = true;
     conversationOf(sel, id).then(
@@ -1132,7 +1406,9 @@ export function Trace({
         : [],
     [c],
   );
-  const [others, setOthers] = useState<Record<string, { c?: Conversation; error?: unknown }>>({});
+  const [others, setOthers] = useState<
+    Record<string, { c?: Conversation; error?: unknown }>
+  >({});
   useEffect(() => {
     let live = true;
     setOthers({});
@@ -1140,7 +1416,8 @@ export function Trace({
       if (p.id === id) continue;
       conversationOf(sel, p.id).then(
         (o) => live && setOthers((m) => ({ ...m, [p.id]: { c: o } })),
-        (error: unknown) => live && setOthers((m) => ({ ...m, [p.id]: { error } })),
+        (error: unknown) =>
+          live && setOthers((m) => ({ ...m, [p.id]: { error } })),
       );
     }
     return () => {
@@ -1162,10 +1439,18 @@ export function Trace({
       const conv = part.id === id ? c : others[part.id]?.c;
       const from = all.length;
       if (conv?.transcript_text) {
-        const { outcome, got } = withoutOutcome(conv.transcript_text, !!conv.transcript_cut);
+        const { outcome, got } = withoutOutcome(
+          conv.transcript_text,
+          !!conv.transcript_cut,
+        );
         all.push(...got);
-        const last = [...got].reverse().find((s) => s.kind === "assistant" && !s.tool);
-        if (outcome && !(last && squash(last.text).includes(squash(outcome).slice(0, 400))))
+        const last = [...got]
+          .reverse()
+          .find((s) => s.kind === "assistant" && !s.tool);
+        if (
+          outcome &&
+          !(last && squash(last.text).includes(squash(outcome).slice(0, 400)))
+        )
           outcomes.set(segments.length, outcome);
       }
       segments.push({
@@ -1215,7 +1500,9 @@ export function Trace({
   useEffect(() => {
     if (!toDetails) return;
     detailsRef.current?.scrollIntoView({ block: "start", behavior: "smooth" });
-    detailsRef.current?.querySelector<HTMLElement>(".tr-fold")?.focus({ preventScroll: true });
+    detailsRef.current
+      ?.querySelector<HTMLElement>(".tr-fold")
+      ?.focus({ preventScroll: true });
     setToDetails(false);
   }, [toDetails]);
   const [jump, setJump] = useState<number | null>(null);
@@ -1228,7 +1515,11 @@ export function Trace({
     });
 
   /** A turn's steps after its ask: each reply on its own, each run of other steps as one fold (keyed by its first). */
-  type Piece = { reply: number } | { asked: number } | { handed: number } | { run: number[] };
+  type Piece =
+    | { reply: number }
+    | { asked: number }
+    | { handed: number }
+    | { run: number[] };
   const pieces = (t: Turn): Piece[] => {
     const out: Piece[] = [];
     for (const i of t.steps) {
@@ -1258,7 +1549,8 @@ export function Trace({
         if (t.ask !== i && !t.steps.includes(i)) continue;
         setTurnOpen((m) => new Map(m).set(firstOf(t), true));
         for (const p of pieces(t))
-          if ("run" in p && p.run.includes(i)) setOpened((o) => new Set(o).add(p.run[0]!));
+          if ("run" in p && p.run.includes(i))
+            setOpened((o) => new Set(o).add(p.run[0]!));
       }
     setJump(i);
   }
@@ -1274,7 +1566,9 @@ export function Trace({
 
   /** When the part holding step `i` ran (µs). */
   const segmentAt = (i: number) =>
-    segments.find((g) => i >= g.from && i < g.to)?.part.asked_at ?? c?.asked_at ?? 0;
+    segments.find((g) => i >= g.from && i < g.to)?.part.asked_at ??
+    c?.asked_at ??
+    0;
   const stepRow = (i: number) => (
     <StepView
       key={i}
@@ -1296,7 +1590,8 @@ export function Trace({
         </p>
       </div>
     );
-  if (!c) return <TraceLoading label="Reading the session…" embedded={embedded} />;
+  if (!c)
+    return <TraceLoading label="Reading the session…" embedded={embedded} />;
 
   const many = segments.length > 1;
   const convs = segments.flatMap((g) => (g.c ? [g.c] : []));
@@ -1312,7 +1607,12 @@ export function Trace({
   // What it is: the name its harness gave it, else its first message as a heading.
   const first = segments[0]?.c ?? c;
   const name = convs.map((x) => x.session?.name?.trim()).find(Boolean);
-  const prompt = (first.question || segments[0]?.part.question || c.question || "").trim();
+  const prompt = (
+    first.question ||
+    segments[0]?.part.question ||
+    c.question ||
+    ""
+  ).trim();
   const title =
     name ||
     c.goal ||
@@ -1321,21 +1621,30 @@ export function Trace({
   // When it ran, over every part: from the first's start to the last's end. Only an end the session says (its
   // `ended_at`) ends it: a row's `updated_at` moves when it is rated or judged. Until every part is read, the
   // conversation's end and what it spent aren't known.
-  const start = Math.min(...segments.map((g) => g.c?.asked_at ?? g.part.asked_at));
+  const start = Math.min(
+    ...segments.map((g) => g.c?.asked_at ?? g.part.asked_at),
+  );
   const lastSeg = segments[segments.length - 1];
   const endedAt = loadingParts ? null : (lastSeg?.c?.session?.ended_at ?? null);
   const end = endedAt ?? start;
   const stillOpen = !loadingParts && !endedAt && c.kind === "session";
-  const sameDay = new Date(start / 1000).toDateString() === new Date(end / 1000).toDateString();
+  const sameDay =
+    new Date(start / 1000).toDateString() ===
+    new Date(end / 1000).toDateString();
   // What it ran with: the harness, and the model that did most of the work.
   const spend = loadingParts
     ? null
-    : spendOf(convs.flatMap((x) => (x.session?.usage ? [x.session.usage] : [])));
-  const models = spend ? Object.entries(spend.models).sort((a, b) => b[1].calls - a[1].calls) : [];
+    : spendOf(
+        convs.flatMap((x) => (x.session?.usage ? [x.session.usage] : [])),
+      );
+  const models = spend
+    ? Object.entries(spend.models).sort((a, b) => b[1].calls - a[1].calls)
+    : [];
   const model = models[0] ? modelName(models[0][0]) : null;
   const ranWith = [
     c.session?.harness,
-    model && (models.length > 1 ? `${model} + ${models.length - 1} more` : model),
+    model &&
+      (models.length > 1 ? `${model} + ${models.length - 1} more` : model),
   ]
     .filter(Boolean)
     .join(" · ");
@@ -1343,31 +1652,48 @@ export function Trace({
   const ranIn =
     convs.map((x) => x.session?.repo_full).find(Boolean) ??
     convs
-      .map((x) => (x.transcript_text && !x.transcript_cut ? headRepo(x.transcript_text) : undefined))
+      .map((x) =>
+        x.transcript_text && !x.transcript_cut
+          ? headRepo(x.transcript_text)
+          : undefined,
+      )
       .find((r) => r?.includes("/")) ??
     convs.map((x) => x.session?.repo).find(Boolean) ??
     null;
   const links = distinctPrs(convs.flatMap((x) => x.session?.prs ?? []));
   const prs = links.filter((p) => p.number != null);
-  const branches = [...new Set(links.flatMap((p) => (p.branch ? [`${p.repo}\u0000${p.branch}`] : [])))].map(
-    (k) => {
-      const [repo, branch] = k.split("\u0000") as [string, string];
-      return { repo, branch };
-    },
-  );
+  const branches = [
+    ...new Set(
+      links.flatMap((p) => (p.branch ? [`${p.repo}\u0000${p.branch}`] : [])),
+    ),
+  ].map((k) => {
+    const [repo, branch] = k.split("\u0000") as [string, string];
+    return { repo, branch };
+  });
   const prRepos = [...new Set(links.map((p) => p.repo))];
   // A GitLab project's instance, by the merge requests that name it, so its chip links there.
-  const hostOf = new Map(links.flatMap((p) => (p.host ? [[p.repo, p.host] as const] : [])));
+  const hostOf = new Map(
+    links.flatMap((p) => (p.host ? [[p.repo, p.host] as const] : [])),
+  );
   // The repository it ran in, said once where it is also one it changed: `owner/name` alike whatever the case, and a
   // bare name (no owner kept) alike with the `owner/name` of that name.
   const sameRepo = (a: string, b: string) => {
     const [x, y] = [a.toLowerCase(), b.toLowerCase()];
-    return x === y || (!x.includes("/") && y.endsWith(`/${x}`)) || (!y.includes("/") && x.endsWith(`/${y}`));
+    return (
+      x === y ||
+      (!x.includes("/") && y.endsWith(`/${x}`)) ||
+      (!y.includes("/") && x.endsWith(`/${y}`))
+    );
   };
   const changedRanIn = !!ranIn && prRepos.some((r) => sameRepo(r, ranIn));
-  const changedElse = ranIn ? prRepos.filter((r) => !sameRepo(r, ranIn)) : prRepos;
+  const changedElse = ranIn
+    ? prRepos.filter((r) => !sameRepo(r, ranIn))
+    : prRepos;
   // A bare name it ran in is shown as the `owner/name` of the PRs it changed there, which links.
-  const ranShown = ranIn && !ranIn.includes("/") ? (prRepos.find((r) => sameRepo(r, ranIn)) ?? ranIn) : ranIn;
+  const ranShown =
+    ranIn && !ranIn.includes("/")
+      ? (prRepos.find((r) => sameRepo(r, ranIn)) ?? ranIn)
+      : ranIn;
   const merged = prs.filter((p) => prState(p) === "merged").length;
   const showWent = !!(verdicts?.outcome || c.rating || c.reward != null);
 
@@ -1385,7 +1711,10 @@ export function Trace({
   const own = segments.find((g) => g.part.id === id);
   const ownTurns = own ? turns(all, own.from, own.to) : [];
   const turnOf = (i: number) =>
-    ownTurns.find((t) => i >= firstOf(t) && i <= (t.steps[t.steps.length - 1] ?? firstOf(t)));
+    ownTurns.find(
+      (t) =>
+        i >= firstOf(t) && i <= (t.steps[t.steps.length - 1] ?? firstOf(t)),
+    );
   const firstAsk = ownTurns.find((t) => t.ask != null) ?? ownTurns[0];
   const firstTurn = firstAsk ? firstOf(firstAsk) : undefined;
   const placed = new Set<string>();
@@ -1414,7 +1743,8 @@ export function Trace({
       const s = all[i]!;
       if (!isAdviceCall(s)) continue;
       const t = turns(all, g.from, g.to).find(
-        (t) => i >= firstOf(t) && i <= (t.steps[t.steps.length - 1] ?? firstOf(t)),
+        (t) =>
+          i >= firstOf(t) && i <= (t.steps[t.steps.length - 1] ?? firstOf(t)),
       );
       const k = adviceCall(s).key ?? "get_advice";
       if (t) give(firstOf(t), k);
@@ -1430,13 +1760,16 @@ export function Trace({
   }
   // A turn opens where advice was given; the rest stay rows until opened.
   const isOpen = (lo: number) => turnOpen.get(lo) ?? givenIn.has(lo);
-  const everyLo = segments.flatMap((g) => turns(all, g.from, g.to).map(firstOf));
+  const everyLo = segments.flatMap((g) =>
+    turns(all, g.from, g.to).map(firstOf),
+  );
   const asked = segments.reduce(
     (n, g) => n + turns(all, g.from, g.to).filter((t) => t.ask != null).length,
     0,
   );
   const allOpen = everyLo.length > 0 && everyLo.every(isOpen);
-  const lessonOf = (k: string) => (k.startsWith("mine:") ? `${k}@${c.user}` : k);
+  const lessonOf = (k: string) =>
+    k.startsWith("mine:") ? `${k}@${c.user}` : k;
   const lookups = c.session?.lookups?.length ?? 0;
   // What memory saved it and what its advice is known to do (absent from older engines and sessions). Nothing served
   // and nothing saved folds the whole of it into one line.
@@ -1447,11 +1780,19 @@ export function Trace({
   const situation = effect?.situation ?? null;
   const fold = served.length === 0 && !saves;
   const memLine = [
-    lookups ? `No advice served in ${plural(lookups, "lookup")}` : "No advice served",
-    c.cited.length ? `${plural(c.cited.length, "fact")} cited` : "no facts cited",
+    lookups
+      ? `No advice served in ${plural(lookups, "lookup")}`
+      : "No advice served",
+    c.cited.length
+      ? `${plural(c.cited.length, "fact")} cited`
+      : "no facts cited",
     savings && !saves ? "nothing saved by reuse" : null,
-    c.session?.arm === "holdout" ? "held out to compare: advice was found and withheld on purpose" : null,
-    (c.session?.withheld?.length ?? 0) > 0 ? `withheld: ${c.session!.withheld!.map(noteName).join(", ")}` : null,
+    c.session?.arm === "holdout"
+      ? "held out to compare: advice was found and withheld on purpose"
+      : null,
+    (c.session?.withheld?.length ?? 0) > 0
+      ? `withheld: ${c.session!.withheld!.map(noteName).join(", ")}`
+      : null,
     showWent ? null : went.by,
     many && fold ? "in this part" : null,
   ].filter(Boolean) as string[];
@@ -1463,7 +1804,8 @@ export function Trace({
         if (i < lo || i > (t.steps[t.steps.length - 1] ?? lo)) continue;
         setTurnOpen((m) => new Map(m).set(lo, true));
         for (const p of pieces(t))
-          if ("run" in p && p.run.includes(i)) setOpened((o) => new Set(o).add(p.run[0]!));
+          if ("run" in p && p.run.includes(i))
+            setOpened((o) => new Set(o).add(p.run[0]!));
       }
     setLanded(`${id}:${i + 1}`);
     linkStep(i + 1);
@@ -1473,7 +1815,11 @@ export function Trace({
   // A part whose first message alone reached the memory says so over that message.
   const partOf = (g: Segment) => (
     <>
-      {g.opening && <p className="tr-muted">{openingNote(g.c?.session?.harness?.endsWith(":sdk"))}</p>}
+      {g.opening && (
+        <p className="tr-muted">
+          {openingNote(g.c?.session?.harness?.endsWith(":sdk"))}
+        </p>
+      )}
       {turnsOf(g)}
     </>
   );
@@ -1509,16 +1855,24 @@ export function Trace({
                 : [],
           );
           const marked = notes.filter(
-            (k) => k !== "get_advice" && k !== "advice" && !askedKeys.includes(k),
+            (k) =>
+              k !== "get_advice" && k !== "advice" && !askedKeys.includes(k),
           );
-          const who = ask ? (ask.label === "User" || !ask.label ? person : ask.label) : null;
-          const replies = t.steps.filter((i) => all[i]!.kind === "assistant" && !all[i]!.tool).length;
+          const who = ask
+            ? ask.label === "User" || !ask.label
+              ? person
+              : ask.label
+            : null;
+          const replies = t.steps.filter(
+            (i) => all[i]!.kind === "assistant" && !all[i]!.tool,
+          ).length;
           const errors = t.steps.filter((i) => all[i]!.kind === "error").length;
           const rest = t.steps.length - replies;
           // A turn's one reply goes without saying, unless it is all there is.
           const meta = [
             rest > 0 && plural(rest, "step"),
-            (replies !== 1 || rest === 0) && plural(replies, "reply", "replies"),
+            (replies !== 1 || rest === 0) &&
+              plural(replies, "reply", "replies"),
           ].filter(Boolean) as string[];
           const turnName = ask
             ? headline(ask.text, 72)
@@ -1540,7 +1894,9 @@ export function Trace({
               >
                 <span className="tr-row-n mono">{n}</span>
                 <span className="tr-row-main">
-                  <span className={`tr-row-name ${ask ? "" : "tr-muted"}`}>{turnName}</span>
+                  <span className={`tr-row-name ${ask ? "" : "tr-muted"}`}>
+                    {turnName}
+                  </span>
                   {showRaw && (
                     <span className="tr-row-said">
                       <UrlText text={flat} link={false} />
@@ -1569,7 +1925,9 @@ export function Trace({
                 </span>
               </button>
               {open && (
-                <div className={`tr-turn-body ${notes.length ? "tr-turn-advice" : ""}`}>
+                <div
+                  className={`tr-turn-body ${notes.length ? "tr-turn-advice" : ""}`}
+                >
                   {ask && (
                     <div className="tr-said">
                       <button
@@ -1596,10 +1954,15 @@ export function Trace({
                             Advice given here: <b>{noteName(k)}</b>
                             <span className="tr-muted">
                               {" "}
-                              · {k.startsWith("mine:") ? `${person}'s own` : "team advice"}
+                              ·{" "}
+                              {k.startsWith("mine:")
+                                ? `${person}'s own`
+                                : "team advice"}
                             </span>{" "}
                             {served.includes(k) && (
-                              <span className={`tr-pill tr-pill-${v}`}>{VERDICT[v]}</span>
+                              <span className={`tr-pill tr-pill-${v}`}>
+                                {VERDICT[v]}
+                              </span>
                             )}
                           </li>
                         );
@@ -1632,7 +1995,9 @@ export function Trace({
                       />
                     ) : "reply" in p ? (
                       <div key={p.reply} id={`st-step-${p.reply + 1}`}>
-                        <div className="tr-who tr-who-claude">{all[p.reply]!.label || "Claude"}</div>
+                        <div className="tr-who tr-who-claude">
+                          {all[p.reply]!.label || "Claude"}
+                        </div>
                         <Reply text={all[p.reply]!.text} />
                       </div>
                     ) : (
@@ -1658,7 +2023,9 @@ export function Trace({
     const o = outcomes.get(k);
     return o ? (
       <div className="tr-outcome">
-        <div className="tr-who tr-who-claude">How the session ended, as its harness said</div>
+        <div className="tr-who tr-who-claude">
+          How the session ended, as its harness said
+        </div>
         <Reply text={o} />
       </div>
     ) : null;
@@ -1675,7 +2042,10 @@ export function Trace({
             Traces
           </PageLink>
           <span aria-hidden="true">/</span>
-          <PageLink href={`#/sessions?show=all&user=${encodeURIComponent(c.user)}`} go={() => onUser(c.user)}>
+          <PageLink
+            href={`#/sessions?show=all&user=${encodeURIComponent(c.user)}`}
+            go={() => onUser(c.user)}
+          >
             <span title={c.user}>{person}</span>
           </PageLink>
           <span aria-hidden="true">/</span>
@@ -1693,7 +2063,10 @@ export function Trace({
               </span>
             )}
             {showWent && went.tone !== "quiet" && (
-              <span className={`tr-pill tr-pill-${went.tone} tr-pill-big`} title={went.by}>
+              <span
+                className={`tr-pill tr-pill-${went.tone} tr-pill-big`}
+                title={went.by}
+              >
                 {went.label}
               </span>
             )}
@@ -1708,7 +2081,10 @@ export function Trace({
           </p>
         )}
         <div className="tr-meta">
-          <PageLink href={`#/sessions?show=all&user=${encodeURIComponent(c.user)}`} go={() => onUser(c.user)}>
+          <PageLink
+            href={`#/sessions?show=all&user=${encodeURIComponent(c.user)}`}
+            go={() => onUser(c.user)}
+          >
             <span title={c.user}>{person}</span>
           </PageLink>
           {ranWith && <span>{ranWith}</span>}
@@ -1721,11 +2097,13 @@ export function Trace({
           {asked > 0 && <span>{plural(asked, "turn")}</span>}
           {many && (
             <span>
-              part {segments.findIndex((g) => g.part.id === id) + 1} of {segments.length}
+              part {segments.findIndex((g) => g.part.id === id) + 1} of{" "}
+              {segments.length}
             </span>
           )}
         </div>
       </header>
+      {traced}
 
       {spend ? (
         <SpendPanel s={spend} merged={merged} />
@@ -1769,12 +2147,21 @@ export function Trace({
             </div>
             {savings &&
               (saves ? (
-                <SavedBlock s={savings} cost={c.session?.usage?.cost_usd ?? null} part={many} />
+                <SavedBlock
+                  s={savings}
+                  cost={c.session?.usage?.cost_usd ?? null}
+                  part={many}
+                />
               ) : (
-                <p className="tr-muted tr-small">Nothing saved by reuse: no source it would have read again was sized.</p>
+                <p className="tr-muted tr-small">
+                  Nothing saved by reuse: no source it would have read again was
+                  sized.
+                </p>
               ))}
             {served.length === 0 ? (
-              <p className={`tr-muted tr-small ${saves ? "tr-rule" : ""}`}>{memLine.join(" · ")}.</p>
+              <p className={`tr-muted tr-small ${saves ? "tr-rule" : ""}`}>
+                {memLine.join(" · ")}.
+              </p>
             ) : (
               <>
                 <p className={`tr-lead ${savings ? "tr-rule" : ""}`}>
@@ -1782,7 +2169,9 @@ export function Trace({
                     ? "1 piece of advice was given."
                     : `${served.length} pieces of advice were given.`}{" "}
                   {judged === 0 ? (
-                    <span className="tr-muted">The judge hasn't read this session yet.</span>
+                    <span className="tr-muted">
+                      The judge hasn't read this session yet.
+                    </span>
                   ) : helped === 0 ? (
                     <span>None of it changed what the agent did.</span>
                   ) : (
@@ -1804,25 +2193,37 @@ export function Trace({
                     const e = effectOf.get(k);
                     return (
                       <li key={k}>
-                        <span className={`tr-pill tr-pill-${v}`}>{VERDICT[v]}</span>
+                        <span className={`tr-pill tr-pill-${v}`}>
+                          {VERDICT[v]}
+                        </span>
                         <div className="tr-note">
                           <div>
                             <b>{noteName(k)}</b>
                             <span className="tr-muted">
                               {" · "}
-                              {k.startsWith("mine:") ? `${person}'s own` : "team advice"}
+                              {k.startsWith("mine:")
+                                ? `${person}'s own`
+                                : "team advice"}
                             </span>
                           </div>
                           {why && <div className="tr-why">{why}</div>}
-                          {e && <NoteEvidence e={e} min={effect!.min_sessions} />}
+                          {e && (
+                            <NoteEvidence e={e} min={effect!.min_sessions} />
+                          )}
                           <div className="tr-acts">
                             {onAdvice && (
-                              <button className="tr-link" onClick={() => onAdvice(lessonOf(k))}>
+                              <button
+                                className="tr-link"
+                                onClick={() => onAdvice(lessonOf(k))}
+                              >
                                 Open advice →
                               </button>
                             )}
                             {version && (
-                              <button className="tr-link tr-quiet" onClick={() => onEpisode(version)}>
+                              <button
+                                className="tr-link tr-quiet"
+                                onClick={() => onEpisode(version)}
+                              >
                                 The version it was given
                               </button>
                             )}
@@ -1837,7 +2238,8 @@ export function Trace({
             {situation && <SituationLine s={situation} />}
             {served.length > 0 && (c.session?.withheld?.length ?? 0) > 0 && (
               <p className="tr-muted tr-small">
-                Withheld to compare: {c.session!.withheld!.map(noteName).join(", ")}.
+                Withheld to compare:{" "}
+                {c.session!.withheld!.map(noteName).join(", ")}.
               </p>
             )}
             {laterSteps > 0 && (
@@ -1856,13 +2258,19 @@ export function Trace({
           </section>
         ))}
 
-      {!(ranIn || links.length > 0 || showWent) && <Judge sel={sel} id={id} reward={c.reward} card />}
+      {!(ranIn || links.length > 0 || showWent) && (
+        <Judge sel={sel} id={id} reward={c.reward} card />
+      )}
       {(ranIn || links.length > 0 || showWent) && (
         <section className="tr-card" aria-labelledby="tr-changed-h">
-          <h2 id="tr-changed-h">{ranIn || links.length ? "What it changed" : "How it went"}</h2>
+          <h2 id="tr-changed-h">
+            {ranIn || links.length ? "What it changed" : "How it went"}
+          </h2>
           {showWent && (
             <div className="tr-went">
-              <span className={`tr-pill tr-pill-${went.tone}`}>{went.label}</span>{" "}
+              <span className={`tr-pill tr-pill-${went.tone}`}>
+                {went.label}
+              </span>{" "}
               <span className="tr-muted tr-small">{went.by}</span>
               {verdicts?.reason && <p className="tr-text">{verdicts.reason}</p>}
               {rewardSaid && <p className="tr-text tr-muted">{rewardSaid}</p>}
@@ -1874,12 +2282,21 @@ export function Trace({
               {ranIn && (
                 <>
                   <span>{changedRanIn ? "Ran in and changed" : "Ran in"}</span>
-                  <RepoChip repo={ranShown ?? ranIn} host={hostOf.get(ranShown ?? ranIn)} />
+                  <RepoChip
+                    repo={ranShown ?? ranIn}
+                    host={hostOf.get(ranShown ?? ranIn)}
+                  />
                 </>
               )}
               {changedElse.length > 0 && (
                 <>
-                  <span>{!ranIn ? "Changed" : changedRanIn ? "also changed" : "changed"}</span>
+                  <span>
+                    {!ranIn
+                      ? "Changed"
+                      : changedRanIn
+                        ? "also changed"
+                        : "changed"}
+                  </span>
                   {changedElse.map((r) => (
                     <RepoChip key={r} repo={r} host={hostOf.get(r)} />
                   ))}
@@ -1891,7 +2308,10 @@ export function Trace({
                   {branches.map((b, i) => (
                     <span key={`${b.repo}:${b.branch}`}>
                       {i > 0 && ", "}
-                      <span className="mono tr-branch" title={`${b.repo}: ${b.branch}`}>
+                      <span
+                        className="mono tr-branch"
+                        title={`${b.repo}: ${b.branch}`}
+                      >
                         {b.branch}
                       </span>
                     </span>
@@ -1905,7 +2325,9 @@ export function Trace({
           ) : (
             ranIn &&
             c.kind !== "answer" && (
-              <p className="tr-muted tr-small tr-none">No PRs found in its transcript.</p>
+              <p className="tr-muted tr-small tr-none">
+                No PRs found in its transcript.
+              </p>
             )
           )}
         </section>
@@ -1920,21 +2342,27 @@ export function Trace({
             <button
               type="button"
               className="tr-link"
-              onClick={() => setTurnOpen(new Map(everyLo.map((lo) => [lo, !allOpen])))}
+              onClick={() =>
+                setTurnOpen(new Map(everyLo.map((lo) => [lo, !allOpen])))
+              }
             >
               {allOpen ? "Collapse all" : "Expand all"}
             </button>
           )}
         </div>
         {convs.some((x) => x.transcript_cut) && (
-          <p className="tr-muted tr-small">Its beginning is cut: the last 200,000 characters.</p>
+          <p className="tr-muted tr-small">
+            Its beginning is cut: the last 200,000 characters.
+          </p>
         )}
         {/* A conversation of first messages alone has no steps to line up: its parts say so instead. */}
         {segments.some((g) => g.c?.transcript_text && !g.opening) && (
           <TraceTimeline
             all={all}
             breaks={segments.slice(1).map((g) => g.from)}
-            given={new Map([...givenIn].map(([lo, ks]) => [lo, ks.map(noteName)]))}
+            given={
+              new Map([...givenIn].map(([lo, ks]) => [lo, ks.map(noteName)]))
+            }
             linked={linked ?? undefined}
             onPick={pick}
           />
@@ -1946,11 +2374,16 @@ export function Trace({
                   <b>
                     Part {k + 1} of {segments.length}
                   </b>
-                  <span className="tr-muted tr-small">{when(g.part.asked_at)}</span>
+                  <span className="tr-muted tr-small">
+                    {when(g.part.asked_at)}
+                  </span>
                   {g.part.id === id ? (
                     <span className="tr-muted tr-small">this session</span>
                   ) : (
-                    <button className="tr-link" onClick={() => onOpen(g.part.id)}>
+                    <button
+                      className="tr-link"
+                      onClick={() => onOpen(g.part.id)}
+                    >
                       Open this session
                     </button>
                   )}
@@ -1966,13 +2399,19 @@ export function Trace({
               </>
             )}
         {loadingParts && many && (
-          <p className="tr-muted tr-small">Reading the conversation's other parts…</p>
+          <p className="tr-muted tr-small">
+            Reading the conversation's other parts…
+          </p>
         )}
         {c.kind === "answer" && c.answer && <Reply text={c.answer} />}
       </section>
 
       <section className="tr-card" ref={detailsRef}>
-        <button className="tr-fold" aria-expanded={details} onClick={() => setDetails(!details)}>
+        <button
+          className="tr-fold"
+          aria-expanded={details}
+          onClick={() => setDetails(!details)}
+        >
           <span>
             Details: advice lookups ({lookups}), arm, reward, episodes
           </span>
@@ -2025,7 +2464,11 @@ export function Trace({
             ) : (
               <p className="st-chips">
                 {c.episodes.map((e) => (
-                  <button key={e} className="st-chip mono" onClick={() => onEpisode(e)}>
+                  <button
+                    key={e}
+                    className="st-chip mono"
+                    onClick={() => onEpisode(e)}
+                  >
                     {e.slice(0, 12)}
                   </button>
                 ))}

@@ -16,6 +16,8 @@ export type ModelUse = {
 };
 export type AgentRow = {
   id: string;
+  /** The harness's own id for the conversation (Claude Code's session id): its OpenTelemetry traces name it too. */
+  thread?: string | null;
   /** Whose it is, in everyone's list (`whose: "all"`). */
   user?: string;
   title: string;

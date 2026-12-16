@@ -4921,6 +4921,9 @@ pub struct Parts {
     /// What the distance rerank added to its score to keep the groups apart when scopes' hits are merged by score
     /// (see [`graph`]): `score - lift` is its merged score.
     pub lift: f32,
+    /// How directly the decisions model judged the fact answers the query (0 to 1), where it ordered the search
+    /// (`Settings::judged_ranking`); None where it didn't.
+    pub judged: Option<f32>,
 }
 
 /// A fact the search found and the caller may read that isn't among the hits, and why ([`search_why`]). A fact the
@@ -5530,6 +5533,39 @@ pub async fn search_why(
 ) -> Result<(Vec<Hit>, Vec<Miss>)> {
     let once = || {
         search_why_named(
+            store, scope, vis, pin, who, query, k, valid_at, filter, rank, explain,
+        )
+    };
+    match once().await {
+        // Handles to versions since dropped are opened again, and the search run once more.
+        Err(e) if pin.is_none() && reload_if_missing(store, scope, &e) => once().await,
+        r => r,
+    }
+}
+
+/// What a search ranked by the graph ([`Rank::graph`], not [`Rank::classic`]) finds, unmerged ([`graph::Candidates`]):
+/// [`search_why`] is these merged by [`graph::merge_by_rank`]. A caller that orders the candidates itself asks for
+/// these; any other ranking has no candidates of its own and is refused.
+#[allow(clippy::too_many_arguments)]
+pub async fn search_candidates(
+    store: &Store,
+    scope: &Scope,
+    vis: &crate::Vis,
+    pin: Option<&IndexPin>,
+    who: &Principal,
+    query: &str,
+    k: usize,
+    valid_at: Option<i64>,
+    filter: Option<&Filter>,
+    rank: Rank,
+    explain: bool,
+) -> Result<graph::Candidates> {
+    anyhow::ensure!(
+        rank.graph && !rank.classic,
+        "only a search ranked by the graph has candidates"
+    );
+    let once = || {
+        graph::candidates(
             store, scope, vis, pin, who, query, k, valid_at, filter, rank, explain,
         )
     };

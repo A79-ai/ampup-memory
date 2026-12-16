@@ -123,7 +123,82 @@ async fn neighbours(
     Ok(near)
 }
 
-/// [`super::search_why`] ranked by the graph too (see the module).
+/// What a search ranked by the graph found in one scope, before any of it is merged (see the module): each list in its
+/// own order, each hit with its keyword and meaning parts as `ranked` scored them. [`merge_by_rank`] merges it as the
+/// graph ranking does; a caller may order it another way.
+#[derive(Clone, Debug)]
+pub struct Candidates {
+    /// The hits the search returns at most.
+    pub k: usize,
+    /// The keyword and meaning lists fused by reciprocal rank, best first; a deeper pool's hits after the first's.
+    pub main: Vec<Hit>,
+    /// The facts one link from where the walk started, ranked against the query, best first.
+    pub walk: Vec<Hit>,
+    /// The entities the query names by identifier that the reader may read: the center. Empty: no center.
+    pub centers: Vec<String>,
+    /// The center's facts, ranked against the query alone, best first.
+    pub center_hits: Vec<Hit>,
+    /// The entities one link from the center (else from the entities behind the best hits).
+    pub near: Vec<String>,
+    /// With `explain`, the candidates the main list found that aren't among its hits, and why.
+    pub missed: Vec<Miss>,
+}
+
+impl Candidates {
+    /// Every hit of every list, each fact once, in list order: main, walk, then the center's.
+    pub fn hits(&self) -> impl Iterator<Item = &Hit> {
+        let mut seen = HashSet::new();
+        self.main
+            .iter()
+            .chain(&self.walk)
+            .chain(&self.center_hits)
+            .filter(move |h| seen.insert(h.fact.fact_id.clone()))
+    }
+
+    /// The first `n` facts of each list, each fact once: the keyword list's and the meaning list's (read apart from
+    /// `main`, where they're fused: a fact's part from a side is `1 / (k + its rank there)`, so the larger the part,
+    /// the higher it ranked on that side), the walk's, and the named entity's. Nothing merged or ranked: what a
+    /// model asked to order the search is shown (`jev_rank`). `main` holds the fused lists' best (at least 60), so a
+    /// fact in either side's first 20 is nearly always in it.
+    pub fn firsts(&self, n: usize) -> HashSet<FactId> {
+        let side = |part: fn(&Hit) -> f32| {
+            let mut on: Vec<&Hit> = self.main.iter().filter(|h| part(h) > 0.0).collect();
+            on.sort_by(|a, b| part(b).total_cmp(&part(a)));
+            on.into_iter()
+                .take(n)
+                .map(|h| h.fact.fact_id.clone())
+                .collect::<Vec<_>>()
+        };
+        side(|h| h.parts.keyword)
+            .into_iter()
+            .chain(side(|h| h.parts.meaning))
+            .chain(self.walk.iter().take(n).map(|h| h.fact.fact_id.clone()))
+            .chain(
+                self.center_hits
+                    .iter()
+                    .take(n)
+                    .map(|h| h.fact.fact_id.clone()),
+            )
+            .collect()
+    }
+
+    /// How many hits its lists hold together, a fact in two counted twice.
+    pub fn listed(&self) -> usize {
+        self.main.len() + self.walk.len() + self.center_hits.len()
+    }
+
+    /// Without the facts `drop` holds, from every list: another scope's copy is kept instead.
+    pub fn without(mut self, drop: &HashSet<FactId>) -> Candidates {
+        for l in [&mut self.main, &mut self.walk, &mut self.center_hits] {
+            l.retain(|h| !drop.contains(&h.fact.fact_id));
+        }
+        self.missed.retain(|m| !drop.contains(&m.hit.fact.fact_id));
+        self
+    }
+}
+
+/// [`super::search_why`] ranked by the graph too (see the module): what [`candidates`] finds, merged by
+/// [`merge_by_rank`].
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn search_why_graph(
     store: &Store,
@@ -138,6 +213,28 @@ pub(super) async fn search_why_graph(
     rank: Rank,
     explain: bool,
 ) -> Result<(Vec<Hit>, Vec<Miss>)> {
+    let found = candidates(
+        store, scope, vis, pin, who, query, k_hits, valid_at, filter, rank, explain,
+    )
+    .await?;
+    Ok(merge_by_rank(found))
+}
+
+/// The three lists a search ranked by the graph merges, and its center (see the module), unmerged.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn candidates(
+    store: &Store,
+    scope: &Scope,
+    vis: &crate::Vis,
+    pin: Option<&IndexPin>,
+    who: &Principal,
+    query: &str,
+    k_hits: usize,
+    valid_at: Option<i64>,
+    filter: Option<&Filter>,
+    rank: Rank,
+    explain: bool,
+) -> Result<Candidates> {
     let list = k_hits.max(list());
     let within = |only: Filter| Filter::and(filter.cloned().into_iter().chain([only]));
     let (main, missed) = search_why_once(
@@ -214,6 +311,30 @@ pub(super) async fn search_why_graph(
         }
     };
 
+    Ok(Candidates {
+        k: k_hits,
+        main,
+        walk,
+        centers,
+        center_hits,
+        near,
+        missed,
+    })
+}
+
+/// The graph ranking's merge of what [`candidates`] found: the lists merged by rank, then, with a center, its facts
+/// first, then those one link from it, then the rest (see the module). At most `k` hits; with `explain`, what the
+/// main list missed that the merge doesn't show.
+pub fn merge_by_rank(found: Candidates) -> (Vec<Hit>, Vec<Miss>) {
+    let Candidates {
+        k: k_hits,
+        main,
+        walk,
+        centers,
+        center_hits,
+        near,
+        missed,
+    } = found;
     // Merge by rank. The main list's scores are its keyword and meaning ranks; a deeper pool's hits come after the
     // first pool's (see `search_why_once`), so its scores are kept from rising above those before them.
     let rrf = k();
@@ -322,5 +443,5 @@ pub(super) async fn search_why_graph(
         .into_iter()
         .filter(|m| !shown.contains(&m.hit.fact.fact_id))
         .collect();
-    Ok((out, missed))
+    (out, missed)
 }

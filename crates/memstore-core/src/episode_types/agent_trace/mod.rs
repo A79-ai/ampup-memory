@@ -1,6 +1,6 @@
 //! An application's AI agent at work, from the OpenTelemetry traces the application sends (`POST /v1/traces`, read
 //! by the server's `otel` module): one conversation, or one trace where there is no conversation id, per episode,
-//! its source `otel:<service>:<conversation>`. The body is a title, a line about the run (the service, the model,
+//! its source `otel:<service>:<conversation>:<copy>`, the copy naming who sent it and to whom. The body is a title, a line about the run (the service, the model,
 //! how many model and tool calls, tokens, cost, time, errors), then its turns, each opening a paragraph with who
 //! said it and when:
 //!
