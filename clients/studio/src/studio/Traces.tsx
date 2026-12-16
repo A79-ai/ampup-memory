@@ -30,6 +30,7 @@ import {
   otelSessionId,
   type OtelListed,
   type OtelTracesAnswer,
+  bySessionPart,
 } from "./otelSteps";
 import { OtelSession } from "./OtelSession";
 import { OtelCompare } from "./OtelCompare";
@@ -884,12 +885,14 @@ function TraceSessions({
     const threads = new Set(
       sess.map((r) => r.thread).filter((t): t is string => !!t),
     );
+    // A trace shared by sessions is listed as each session's part: one a hook recorded reads its own part.
+    const folded = (t: OtelListed) => !!t.session && threads.has(t.session);
     const listed = otelRows.filter(
-      (t) => otelAt(t) >= floor && !(t.session && threads.has(t.session)),
+      (t) => otelAt(t) >= floor && !bySessionPart(t).every(folded),
     );
     // Grouped by session, a session's traces are one row, where its newest sits; a trace of no session is its own.
     const ot: Grouped[] = bySession
-      ? groupBySession(listed)
+      ? groupBySession(listed.flatMap(bySessionPart).filter((t) => !folded(t)))
       : listed.map((o) => ({ o }));
     const at = (x: Grouped) => otelAt("g" in x ? x.g.traces[0]! : x.o);
     const out: ({ s: AgentRow } | Grouped)[] = [];
@@ -995,7 +998,7 @@ function TraceSessions({
   // Each session's OpenTelemetry traces, by the session they name: a session its hooks recorded reads them.
   const tracesOf = useMemo(() => {
     const by = new Map<string, OtelListed[]>();
-    for (const t of otelRows)
+    for (const t of otelRows.flatMap(bySessionPart))
       if (t.session) by.set(t.session, [...(by.get(t.session) ?? []), t]);
     return by;
   }, [otelRows]);

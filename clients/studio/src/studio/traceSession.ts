@@ -100,5 +100,6 @@ export function groupBySession(rows: OtelListed[]): Grouped[] {
     }
   }
   // A session one listed trace names is that trace's row: its chip, on its page, opens the session.
-  return out.map((x) => ("g" in x && x.g.traces.length === 1 ? { o: x.g.traces[0]! } : x));
+  // A trace shared by sessions stays in each session's group: as a row of its own, its parts would be one row twice.
+  return out.map((x) => ("g" in x && x.g.traces.length === 1 && !x.g.traces[0]!.sessions ? { o: x.g.traces[0]! } : x));
 }

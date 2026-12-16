@@ -115,11 +115,25 @@ export interface OtelListed {
   input_tokens?: number | null;
   output_tokens?: number | null;
   cost?: number | null;
+  /** Where its spans are of more than one session (a run started from inside another session carries its trace
+   * on): each session's part, counted as the row counts the whole; absent otherwise and from older servers. */
+  sessions?: Record<string, OtelPart>;
   /** The models its calls were made with, the one that made the most calls first; absent from older servers. */
   models?: string[];
   /** The prompt versions its model calls say they were made from (`gen_ai.prompt.*`); absent from older servers. */
   prompts?: { name: string; version: string; calls: number }[];
 }
+
+/** One session's part of a trace whose spans are of more than one (`OtelListed.sessions`). */
+export type OtelPart = Pick<
+  OtelListed,
+  "spans" | "calls" | "tools" | "input_tokens" | "output_tokens" | "cost" | "started_at" | "duration_ms"
+>;
+
+/** A trace as each session it is of reads it: itself, or, where it is of more than one, each session's part of it
+ * with that session's numbers. */
+export const bySessionPart = (t: OtelListed): OtelListed[] =>
+  t.sessions ? Object.entries(t.sessions).map(([session, part]) => ({ ...t, ...part, session })) : [t];
 
 /** `/browse {op: "otel_traces", days, service?, q?}`: newest first, at most 200 of `total`; with `q`, those whose
  * row says it (its trace id, service, root span's name, kind, session or what its root says of it), of the whole
