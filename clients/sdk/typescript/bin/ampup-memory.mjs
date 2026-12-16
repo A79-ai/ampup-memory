@@ -128,7 +128,13 @@ if (!bin) fail(`couldn't find ${REPO}'s newest client release (its releases feed
 const args = process.argv.slice(2);
 // The client names this command in what it tells the person to run (`npx ampup-memory join …`), not its own name,
 // which isn't on their PATH.
-const env = { ...process.env, AMPUP_MEMORY_LAUNCHER: process.env.AMPUP_MEMORY_LAUNCHER || "npx ampup-memory" };
+// And, as the plugins do, the memory to sign in to where nothing else names one (AMPUP_MEMORY_URL or a saved sign-in
+// still win): without it a new person's `npx ampup-memory join` or `wrapped` has no server to go to.
+const env = {
+  ...process.env,
+  AMPUP_MEMORY_LAUNCHER: process.env.AMPUP_MEMORY_LAUNCHER || "npx ampup-memory",
+  AMPUP_MEMORY_DEFAULT_SERVER: process.env.AMPUP_MEMORY_DEFAULT_SERVER || "https://memory-api.ampup.ai",
+};
 const run = spawnSync(bin, args.length ? args : ["--help"], { stdio: "inherit", env });
 if (run.error) fail(`couldn't run ${bin}: ${run.error.message}`);
 process.exit(run.status ?? 1);
