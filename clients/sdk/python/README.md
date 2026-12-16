@@ -129,6 +129,26 @@ with memory:  # async with in async code
 It is middleware for `create_agent`, LangGraph's prebuilt agent since 1.0: it adds to each model call's system
 message and keeps the agent's last answer.
 
+### LangChain: retriever and tools
+
+```sh
+pip install "ampup-memory[langchain]"
+```
+
+```python
+from ampup_memory.integrations.langchain import AmpUpMemoryRetriever, memory_tools
+
+retriever = AmpUpMemoryRetriever(k=5)  # a LangChain retriever, for chains and pipelines
+docs = retriever.invoke("what did we decide about the retry policy?")
+
+tools = memory_tools()  # search_memory and remember_memory, for any agent that takes LangChain tools
+```
+
+Each document is one fact: its text is `entity predicate: value` and the source text it was read from; its metadata
+holds the fact's id, entity, predicate, value, when it held, its score and the episodes it came from (read one with
+`AmpUpMemory.episode`). Neither opens a memory session: for an agent whose every conversation should be one, with
+advice before each answer, use the LangGraph middleware above.
+
 ### Google ADK
 
 ```sh
