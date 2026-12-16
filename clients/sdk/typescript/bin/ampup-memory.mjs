@@ -126,6 +126,9 @@ const bin = tag ? await client(tag, triple) : kept();
 if (!bin) fail(`couldn't find ${REPO}'s newest client release (its releases feed and GitHub's API both failed), and none is kept here yet. Online? Over GitHub's hourly limit, set GITHUB_TOKEN`);
 
 const args = process.argv.slice(2);
-const run = spawnSync(bin, args.length ? args : ["--help"], { stdio: "inherit" });
+// The client names this command in what it tells the person to run (`npx ampup-memory join …`), not its own name,
+// which isn't on their PATH.
+const env = { ...process.env, AMPUP_MEMORY_LAUNCHER: process.env.AMPUP_MEMORY_LAUNCHER || "npx ampup-memory" };
+const run = spawnSync(bin, args.length ? args : ["--help"], { stdio: "inherit", env });
 if (run.error) fail(`couldn't run ${bin}: ${run.error.message}`);
 process.exit(run.status ?? 1);

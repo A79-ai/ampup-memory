@@ -1779,8 +1779,9 @@ async fn send(client: &Client, sessions: &[Session], console: &Console) -> Index
     };
     if client.unsigned_remote() {
         done.skipped = Some(format!(
-            "nobody is signed in to {}: `ampup-memory join` first",
-            client.url
+            "nobody is signed in to {}: sign in with {} first",
+            client.url,
+            crate::client::sign_in_hint()
         ));
         return done;
     }

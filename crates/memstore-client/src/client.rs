@@ -1499,8 +1499,12 @@ async fn request_join(
     Ok(())
 }
 
-/// How to sign in, with the command this machine has: memstore-client installed alone has no `auth login`.
-pub fn sign_in_hint() -> &'static str {
+/// How to sign in, with the command this person has: memstore-client installed alone has no `auth login`, and one
+/// run through a launcher (`npx ampup-memory`, which sets AMPUP_MEMORY_LAUNCHER) has neither binary on its PATH.
+pub fn sign_in_hint() -> String {
+    if let Some(l) = launcher() {
+        return format!("`{l} join <server> --org <org>`");
+    }
     let me = std::env::current_exe().ok();
     match me
         .as_deref()
@@ -1511,8 +1515,20 @@ pub fn sign_in_hint() -> &'static str {
             if n.starts_with(crate::naming::CLIENT_BIN)
                 || n.starts_with(crate::naming::OLD_CLIENT_BIN) =>
         {
-            "`ampup-memory-client join <server> --org <org>`"
+            "`ampup-memory-client join <server> --org <org>`".into()
         }
-        _ => "`ampup-memory auth login`",
+        _ => "`ampup-memory auth login`".into(),
     }
+}
+
+/// The command a launcher ran this client as (AMPUP_MEMORY_LAUNCHER, such as `npx ampup-memory`), for the commands
+/// a message tells the person to run; a plain short command only.
+fn launcher() -> Option<String> {
+    let l = std::env::var("AMPUP_MEMORY_LAUNCHER").ok()?;
+    let l = l.trim();
+    (!l.is_empty()
+        && l.len() <= 64
+        && l.chars()
+            .all(|c| c.is_ascii_alphanumeric() || " -_@./".contains(c)))
+    .then(|| l.to_string())
 }
