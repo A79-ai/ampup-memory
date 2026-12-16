@@ -314,6 +314,12 @@ export interface Transport {
    * Studio's mark.
    */
   compiledMark?(): React.ReactNode;
+  /**
+   * The Slack workspace's own URL (`https://acme.slack.com`), where a message's link starts, for a source that
+   * names a channel and a message but not the workspace (`slack:C0…:#general:<ts>`). Without one, only a source
+   * that is a link itself (`slack:https://acme.slack.com/archives/…`) opens in Slack.
+   */
+  slackWorkspaceUrl?(): string | undefined;
   /** An error as the pages say it. A host may act on one first (sign in again on a 401). */
   errorText?(e: unknown): string;
 }

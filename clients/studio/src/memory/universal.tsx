@@ -131,8 +131,34 @@ function refOf(source: string): { ref: string; url?: string } {
       ref: lin[2] ?? source,
       url: `https://linear.app/${lin[1]}/issue/${lin[2]}`,
     };
+  const slack = slackOf(source);
+  if (slack) return slack;
   const i = source.indexOf(":");
   return { ref: i < 0 ? source : source.slice(i + 1) };
+}
+
+/**
+ * A Slack thread's or message's link. A source that is one (`slack:https://acme.slack.com/archives/C0…/p…`) is
+ * opened as it is; one that names the channel and the message (`slack:C0…:#general:1780614906.960459`,
+ * `slack:<team>:thread:C0…:1780614906.960459`) only where the host names the workspace's URL.
+ */
+function slackOf(source: string): { ref: string; url?: string } | undefined {
+  const link =
+    /^slack:(https:\/\/[^/\s]+\.slack\.com\/archives\/([A-Z0-9]+)\/p\d+)/.exec(
+      source,
+    );
+  if (link) return { ref: `slack · ${link[2] ?? ""}`, url: link[1] };
+  const named =
+    /^slack:(?:[^:]+:thread:)?([CGD][A-Z0-9]+):(?:#([^:]+):)?(\d+)\.(\d+)$/.exec(
+      source,
+    );
+  if (!named) return undefined;
+  const [, channel, name, secs, micros] = named;
+  const base = transport().slackWorkspaceUrl?.()?.replace(/\/+$/, "");
+  return {
+    ref: name ? `slack · #${name}` : `slack · ${channel}`,
+    url: base ? `${base}/archives/${channel}/p${secs}${micros}` : undefined,
+  };
 }
 
 /**
@@ -243,7 +269,7 @@ export function UniversalSearch({
     ...(narrow.to ? { end_date: narrow.to } : {}),
   };
   const tab = TABS.find((t) => t.id === narrow.tab);
-  // Every kind (for the tabs and their counts), and the tab's own kinds when one is picked. A person narrows the
+  // Every kind (for the tabs), and the tab's own kinds when one is picked. A person narrows the
   // facts alone (memstore reads one person's facts, not their other items), so neither is asked then.
   const all = useAnswer(query, narrow.person ? null : dates, sel);
   const picked = useAnswer(
@@ -290,7 +316,6 @@ export function UniversalSearch({
       {base.status === "ok" && (
         <TabBar
           answer={base.data}
-          picked={tab && picked.status === "ok" ? picked.data : undefined}
           tab={narrow.tab}
           onTab={(t) => setNarrow({ tab: t })}
           narrow={narrow}
@@ -354,7 +379,6 @@ function countsOf(a: Answer): Map<string, number> {
 
 function TabBar({
   answer,
-  picked,
   tab,
   onTab,
   narrow,
@@ -362,7 +386,6 @@ function TabBar({
   people,
 }: {
   answer: Answer;
-  picked?: Answer;
   tab: string;
   onTab: (t: string) => void;
   narrow: Narrow;
@@ -370,7 +393,6 @@ function TabBar({
   people: string[];
 }) {
   const counts = countsOf(answer);
-  const own = picked ? countsOf(picked) : null;
   // The tabs in the order of the answer's groups (what it names first, then by best row).
   const order: string[] = [];
   for (const k of answer.groups ?? ["fact"]) {
@@ -378,9 +400,6 @@ function TabBar({
     if (!order.includes(t) && counts.get(t)) order.push(t);
   }
   for (const t of counts.keys()) if (!order.includes(t)) order.push(t);
-  // The facts come a page at a time: a full page has more after it.
-  const more = (id: string) => (id === "decisions" && answer.cursor ? "+" : "");
-  const total = [...counts.values()].reduce((a, b) => a + b, 0);
   const [open, setOpen] = useState(false);
   const box = useRef<HTMLDivElement>(null);
   useEffect(() => {
@@ -404,18 +423,14 @@ function TabBar({
           className={`chip ${tab === "all" ? "chip-on" : ""}`}
           onClick={() => onTab("all")}
         >
-          All{" "}
-          <span>
-            {total}
-            {answer.cursor ? "+" : ""}
-          </span>
+          All
         </button>
         {order
           .filter((id) => id !== "other")
           .map((id) => {
+            // No count: All holds one page of every kind together, so its numbers say how many came, not how many
+            // there are (All's 7 tickets are 20+ on the Tickets tab).
             const t = TABS.find((x) => x.id === id)!;
-            const n =
-              id === tab && own ? (own.get(id) ?? 0) : (counts.get(id) ?? 0);
             return (
               <button
                 key={id}
@@ -424,11 +439,7 @@ function TabBar({
                 className={`chip ${tab === id ? "chip-on" : ""}`}
                 onClick={() => onTab(id)}
               >
-                {t.label}{" "}
-                <span>
-                  {n}
-                  {more(id)}
-                </span>
+                {t.label}
               </button>
             );
           })}
@@ -658,13 +669,7 @@ function Results({
         return (
           <section key={g.tab.id} className="us-group">
             <div className="us-group-head">
-              <h3 className="h-section">
-                {g.tab.title}{" "}
-                <span className="count">
-                  {rows}
-                  {hasMore ? "+" : ""}
-                </span>
-              </h3>
+              <h3 className="h-section">{g.tab.title}</h3>
               {preview &&
                 g.tab.id !== "other" &&
                 (rows > PREVIEW || hasMore) && (
@@ -790,7 +795,9 @@ function NamedCard({
             ? "Open PR"
             : item.source.startsWith("linear:")
               ? "Open in Linear"
-              : "Open"}{" "}
+              : item.source.startsWith("slack:")
+                ? "Open in Slack"
+                : "Open"}{" "}
           <Icon name="arrow" size={12} />
         </a>
       ) : (
@@ -812,13 +819,19 @@ function FactRow({
   fact: FactHit;
   onFocus: (f: Focus) => void;
 }) {
-  const ep = fact.source_episodes[0];
   const what = entityName(fact.entity);
   const current = fact.valid_to == null;
+  // The fact alone: where it came from (a Slack thread, a PR) is a row of its own in that kind's group, so a click
+  // opens what the fact is about, with its other facts, not the episode it was drawn from.
+  const i = fact.entity.indexOf(":");
+  const path =
+    i < 0
+      ? ["entities", "_", fact.entity]
+      : ["entities", fact.entity.slice(0, i), fact.entity.slice(i + 1)];
   return (
     <button
       className="list-row us-row"
-      onClick={() => ep && onFocus({ kind: "episode", id: ep })}
+      onClick={() => onFocus({ kind: "entity", path })}
     >
       {badge("fact", humanize(fact.predicate))}
       <span className="us-row-main">
@@ -826,7 +839,6 @@ function FactRow({
         <span className="us-row-meta">
           {what.type ? `${what.type}: ` : ""}
           {what.name}
-          {fact.source_kind ? ` · ${fact.source_kind}` : ""}
         </span>
         {fact.quote && <span className="quote">{fact.quote}</span>}
       </span>
@@ -847,7 +859,10 @@ function ItemRow({
   item: Item;
   onFocus: (f: Focus) => void;
 }) {
-  const { ref } = refOf(item.source);
+  const { ref, url } = refOf(item.source);
+  // A Slack thread opens in Slack from its row as well; the row itself opens what the memory drew from it. Not a
+  // link inside the row's button (that can't hold one), and the memory's page for it is a click away for the keyboard.
+  const slack = item.source.startsWith("slack:") ? url : undefined;
   return (
     <button
       className="list-row us-row"
@@ -866,6 +881,18 @@ function ItemRow({
       </span>
       <span className="us-row-side">
         <span className="list-meta">{day(item.occurred_at)}</span>
+        {slack && (
+          <span
+            className="link us-row-open"
+            role="link"
+            onClick={(e) => {
+              e.stopPropagation();
+              window.open(slack, "_blank", "noopener,noreferrer");
+            }}
+          >
+            Open in Slack ↗
+          </span>
+        )}
       </span>
     </button>
   );
@@ -1069,24 +1096,38 @@ function Prose({ text }: { text: string }) {
         p
       ),
     );
-  const blocks = text.trim().split(/\n\s*\n/);
+  // A paragraph's lines, its text lines together and its list's apart: a model writes "Changes: - a - b" on one
+  // line now and then, and a line before a list in the same paragraph.
+  const bullet = /^\s*(?:[-*]|\d+\.)\s+/;
+  const blocks = text
+    .trim()
+    .replace(/([.:;])[ \t]+-[ \t]+(?=\S)/g, "$1\n- ")
+    .split(/\n\s*\n/)
+    .flatMap((b) => {
+      const runs: string[][] = [];
+      for (const l of b.split("\n")) {
+        const last = runs[runs.length - 1];
+        if (last && bullet.test(l) === bullet.test(last[0] ?? "")) last.push(l);
+        else runs.push([l]);
+      }
+      return runs;
+    });
   return (
     <div className="us-prose">
-      {blocks.map((b, i) => {
-        const lines = b.split("\n");
-        if (lines.every((l) => /^\s*(?:[-*]|\d+\.)\s+/.test(l)))
-          return (
-            <ol key={i} className="us-steps">
-              {lines.map((l, j) => (
-                <li key={j}>
-                  <span className="us-step-n">{j + 1}</span>
-                  <span>{inline(l.replace(/^\s*(?:[-*]|\d+\.)\s+/, ""))}</span>
-                </li>
-              ))}
-            </ol>
-          );
-        return <p key={i}>{inline(b)}</p>;
-      })}
+      {blocks.map((lines, i) =>
+        bullet.test(lines[0] ?? "") ? (
+          <ol key={i} className="us-steps">
+            {lines.map((l, j) => (
+              <li key={j}>
+                <span className="us-step-n">{j + 1}</span>
+                <span>{inline(l.replace(bullet, ""))}</span>
+              </li>
+            ))}
+          </ol>
+        ) : (
+          <p key={i}>{inline(lines.join("\n"))}</p>
+        ),
+      )}
     </div>
   );
 }
