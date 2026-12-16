@@ -128,6 +128,8 @@ pub mod obsidian;
 mod team_skills;
 #[path = "transcripts.rs"]
 mod transcripts;
+#[path = "wrapped.rs"]
+pub mod wrapped;
 pub use transcripts::without_memory;
 
 fn now_secs() -> u64 {
