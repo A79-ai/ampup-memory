@@ -351,10 +351,7 @@ class Sandbox:
                     self.long_lived.add(pid)
                     print(f"    (a client copy running {secs}s is not waited for: {args.strip()[:200]})", flush=True)
                 continue
-            if os.environ.get("HARNESS_IDLE") == "all" and since is not None:
-                if " hook stop" in args:
-                    continue
-            elif since is not None and secs > time.time() - since + 1:
+            if since is not None and secs > time.time() - since + 1:
                 continue
             found.append((pid, secs, args.strip()))
         return found

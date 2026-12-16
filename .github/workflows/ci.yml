@@ -232,13 +232,8 @@ jobs:
       - name: Harness e2e
         run: |
           mkdir -p "$RUNNER_TEMP/harness-e2e"
-          # TEMPORARY A/B (codex only): HARNESS_IDLE=all waits on every copy but the stop hook's.
-          for i in 1 2 3; do for mode in since all; do
-            echo "### AB run $i mode=$mode"
-            HARNESS_IDLE=$mode PATH="$RUNNER_TEMP/py/bin:$PATH" TMPDIR="$RUNNER_TEMP/harness-e2e" \
-              BIN="$PWD/target/debug" tools/dev/harness-e2e/check.sh codex 2>&1 | grep -E "^(ok|FAILED)|^ - " | cut -c1-200 \
-              | sed "s/^/### AB $mode: /" || true
-          done; done
+          PATH="$RUNNER_TEMP/py/bin:$PATH" TMPDIR="$RUNNER_TEMP/harness-e2e" BIN="$PWD/target/debug" \
+            tools/dev/harness-e2e/check.sh --keep
       - name: Keep the harness e2e logs
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -249,7 +244,8 @@ jobs:
             ${{ runner.temp }}/harness-e2e/harness-e2e-*/serve.log
             ${{ runner.temp }}/harness-e2e/harness-e2e-*/stub.jsonl
             ${{ runner.temp }}/harness-e2e/harness-e2e-*/query-*.txt
-            ${{ runner.temp }}/harness-e2e/harness-e2e-*/tmp/memstore-hooks/log-*
+            ${{ runner.temp }}/harness-e2e/harness-e2e-*/tmp/memstore-hooks/**
+            ${{ runner.temp }}/harness-e2e/harness-e2e-*/home/.codex/sessions/**
 
   # The BYOC / BYOVPC IAM templates (tools/deploy/iam) and the GCP module (tools/deploy/gcp/terraform): format, validate, the
   # offline plan tests that check what the vendor's role may and may not do, and every AWS action against AWS's
