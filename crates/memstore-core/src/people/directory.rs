@@ -1369,6 +1369,18 @@ pub struct Settings {
     /// At least 2: one person's memory never crosses. 0 unsets it, back to the org's (or the server's).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub share_people: Option<usize>,
+    /// The share of the scope's new sessions in the advice holdout arm (`crate::sessions`): routed, but served none
+    /// of the team's notes, so a note's effect is measured against them. Over the server's
+    /// `AMPUP_MEMORY_ADVICE_HOLDOUT` (0). 0 to 1; 0 unsets it, back to the org's (or the server's). Never applies in an
+    /// org of one person.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub advice_holdout: Option<f64>,
+    /// The share of the scope's new sessions handed none of their person's recent sessions at their start
+    /// (`crate::sessions::hand_over`), drawn apart from the advice holdout, so what the handover does is measured
+    /// against them. Over the server's `AMPUP_MEMORY_HANDOVER_HOLDOUT` (0). 0 to 1; 0 unsets it, back to the org's
+    /// (or the server's).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handover_holdout: Option<f64>,
     /// Whether a fact of a predicate the schema marks `share` (a repository's commands and conventions) that
     /// `share_people` people each showed in their own memory (their coding sessions, notes) is written once as the
     /// org's, in a sentence of words they all used, citing none of their sources (`memstore::facts_share`). An org
@@ -1718,6 +1730,8 @@ impl Settings {
             && self.advice_skills.is_none()
             && self.advice_learn_exclude.is_none()
             && self.share_people.is_none()
+            && self.advice_holdout.is_none()
+            && self.handover_holdout.is_none()
             && self.share_facts.is_none()
             && self.error_leads.is_none()
             && self.extract.is_none()
@@ -1845,6 +1859,12 @@ impl Settings {
         }
         if other.share_people.is_some() {
             self.share_people = other.share_people;
+        }
+        if other.advice_holdout.is_some() {
+            self.advice_holdout = other.advice_holdout;
+        }
+        if other.handover_holdout.is_some() {
+            self.handover_holdout = other.handover_holdout;
         }
         if other.share_facts.is_some() {
             self.share_facts = other.share_facts;
@@ -3436,6 +3456,20 @@ impl Directory {
         self.team_or_org(scope, |s| s.share_people.filter(|n| *n > 0))
     }
 
+    /// The share of `scope`'s new sessions in the advice holdout arm ([`Settings::advice_holdout`]): its team's
+    /// setting, else its org's (0 is unset); none (the server's) where neither sets it, or in a scope the directory
+    /// doesn't hold.
+    pub fn advice_holdout(&self, scope: &crate::Scope) -> Option<f64> {
+        self.team_or_org(scope, |s| s.advice_holdout.filter(|h| *h > 0.0))
+    }
+
+    /// The share of `scope`'s new sessions handed none of their person's recent sessions
+    /// ([`Settings::handover_holdout`]): its team's setting, else its org's (0 is unset); none (the server's) where
+    /// neither sets it, or in a scope the directory doesn't hold.
+    pub fn handover_holdout(&self, scope: &crate::Scope) -> Option<f64> {
+        self.team_or_org(scope, |s| s.handover_holdout.filter(|h| *h > 0.0))
+    }
+
     /// Whether `scope` shares facts enough people showed ([`Settings::share_facts`]): its org's setting; off where
     /// it isn't set, and in a scope the directory doesn't hold.
     pub fn shares_facts(&self, scope: &crate::Scope) -> bool {
@@ -4532,6 +4566,14 @@ pub(crate) fn check_values(settings: &Settings) -> Result<()> {
             "share_people is 2 to {MAX_SHARE_PEOPLE} people (0 unsets it): at 1, one person's memory would reach everyone"
         );
     }
+    for (name, share) in [
+        ("advice_holdout", settings.advice_holdout),
+        ("handover_holdout", settings.handover_holdout),
+    ] {
+        if share.is_some_and(|h| !(0.0..=1.0).contains(&h)) {
+            invalid!("{name} is a share of sessions, 0 to 1 (0 unsets it)");
+        }
+    }
     if settings
         .compile_batch
         .is_some_and(|n| n > MAX_COMPILE_BATCH)
@@ -5431,7 +5473,7 @@ fn plan_change(dir: &Directory, actor: &Actor, change: &Change) -> Result<Vec<Ev
             }
             if settings.is_empty() {
                 invalid!(
-                    "settings names nothing to set (settings: {{\"compile\": true|false, \"compile_sources\": [\"<source prefix>\" | \"*\"], \"compile_batch\": <sources>, \"compile_kind\": \"errors\"|\"changes\"|\"conversations\", \"compile_kind_sources\": [\"<source prefix>\"], \"compile_kinds\": {{\"<kind>\": [\"<source prefix>\"]}}, \"advice\": true|false, \"advice_procedures\": true|false, \"advice_scripts\": true|false, \"advice_evidence\": <people>, \"advice_learn_people\": <people>, \"advice_personal_runs\": <runs>|\"off\", \"advice_learn_exclude\": [\"<user id>\"], \"share_people\": <people>, \"share_facts\": true|false, \"advice_skills\": \"fallback\"|\"together\"|\"off\", \"error_leads\": true|false, \"extract\": true|false, \"train_log\": true|false, \"advice_traces\": true|false, \"classic_ranking\": true|false, \"graph_ranking\": true|false, \"judged_ranking\": true|false, \"purge\": true|false, \"activity\": true|false, \"session_branches\": true|false, \"auto_review\": true|false, \"skill_review\": true|false, \"schema_growth\": true|false, \"pii\": true|false, \"digest\": true|false, \"require_mfa\": true|false, \"require_sso\": true|false, \"freshness\": true|false, \"conflicts\": true|false, \"advice_curation\": true|false, \"advice_merge\": \"conservative\"|\"aggressive\", \"advice_automated\": true|false, \"advice_eval\": true|false, \"profile\": true|false, \"instructions\": \"default\"|\"purpose\", \"transcripts\": true|false, \"prune\": true|false, \"fact_checks\": true|false, \"notes_decide\": true|false, \"reads\": [\"team:<org>/<team>\"], \"lenses\": {{\"schema\": \"<built-in>\", \"version\": <n>, \"lenses\": [{{\"id\", \"name\", \"connector\", \"goals\", \"factTypes\", \"filter\"}}]}}, \"extract_model\" | \"compile_model\" | \"aip_model\" | \"advice_model\" | \"advice_route_model\" | \"judge_model\": \"<model>\", \"context\": \"<markdown>\"}})"
+                    "settings names nothing to set (settings: {{\"compile\": true|false, \"compile_sources\": [\"<source prefix>\" | \"*\"], \"compile_batch\": <sources>, \"compile_kind\": \"errors\"|\"changes\"|\"conversations\", \"compile_kind_sources\": [\"<source prefix>\"], \"compile_kinds\": {{\"<kind>\": [\"<source prefix>\"]}}, \"advice\": true|false, \"advice_procedures\": true|false, \"advice_scripts\": true|false, \"advice_evidence\": <people>, \"advice_learn_people\": <people>, \"advice_personal_runs\": <runs>|\"off\", \"advice_learn_exclude\": [\"<user id>\"], \"share_people\": <people>, \"advice_holdout\": <0 to 1>, \"handover_holdout\": <0 to 1>, \"share_facts\": true|false, \"advice_skills\": \"fallback\"|\"together\"|\"off\", \"error_leads\": true|false, \"extract\": true|false, \"train_log\": true|false, \"advice_traces\": true|false, \"classic_ranking\": true|false, \"graph_ranking\": true|false, \"judged_ranking\": true|false, \"purge\": true|false, \"activity\": true|false, \"session_branches\": true|false, \"auto_review\": true|false, \"skill_review\": true|false, \"schema_growth\": true|false, \"pii\": true|false, \"digest\": true|false, \"require_mfa\": true|false, \"require_sso\": true|false, \"freshness\": true|false, \"conflicts\": true|false, \"advice_curation\": true|false, \"advice_merge\": \"conservative\"|\"aggressive\", \"advice_automated\": true|false, \"advice_eval\": true|false, \"profile\": true|false, \"instructions\": \"default\"|\"purpose\", \"transcripts\": true|false, \"prune\": true|false, \"fact_checks\": true|false, \"notes_decide\": true|false, \"reads\": [\"team:<org>/<team>\"], \"lenses\": {{\"schema\": \"<built-in>\", \"version\": <n>, \"lenses\": [{{\"id\", \"name\", \"connector\", \"goals\", \"factTypes\", \"filter\"}}]}}, \"extract_model\" | \"compile_model\" | \"aip_model\" | \"advice_model\" | \"advice_route_model\" | \"judge_model\": \"<model>\", \"context\": \"<markdown>\"}})"
                 );
             }
             check_values(settings)?;

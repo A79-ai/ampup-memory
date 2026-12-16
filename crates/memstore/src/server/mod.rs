@@ -10734,7 +10734,7 @@ async fn handle(
                         with_leads(served_json(&served), &extra, args["max_chars"].as_u64());
                     v["session_id"] = json!(l.answer_id);
                     let recent =
-                        crate::sessions::recent(&store, &scope, who.user(), &l.answer_id).await;
+                        crate::sessions::hand_over(&store, &scope, &who, &l.answer_id).await;
                     if !recent.is_empty() {
                         v["your_recent_sessions"] = Value::Array(recent);
                     }
@@ -18919,7 +18919,7 @@ async fn mcp(
                             };
                             Ok(crate::sessions::with_recent(
                                 out,
-                                crate::sessions::recent(&store, scope, who.user(), &id).await,
+                                crate::sessions::hand_over(&store, scope, who, &id).await,
                             ))
                         }
                         Err(e) => Err(e),

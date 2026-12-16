@@ -70,7 +70,15 @@ replaces it. `by` is taken on the route alone: the `reward_run` MCP tool, whose 
 ### Holdout arm
 
 - `AMPUP_MEMORY_ADVICE_HOLDOUT` (0 to 1, default 0): that share of new sessions is routed but served nothing.
-  Comparing served against withheld outcomes measures lift.
+  Comparing served against withheld outcomes measures lift. An org or team sets its own share with the
+  `advice_holdout` setting (`set_settings {"settings": {"advice_holdout": 0.5}}`; 0 unsets it), so one org can run a
+  holdout without changing it for the others on the server. Never in an org of one person.
+- `AMPUP_MEMORY_HANDOVER_HOLDOUT` (0 to 1, default 0), or the `handover_holdout` setting: that share of new sessions,
+  drawn apart from the advice holdout, is handed none of its person's recent sessions at its start. Each session
+  keeps its handover arm (`handover_arm`: `handover` or `holdout`) and what its start handed it (`handover`: the
+  sessions' ids and harnesses and the characters sent, or in the holdout those withheld), shown by `/admin` `activity`
+  and `conversation`. What is kept is what the server sent: a hook client fitting it into its context's room may show
+  fewer lines.
 
 ### Recurrence
 
