@@ -1,6 +1,7 @@
 //! **GitHub.** A repository's issues and pull requests, each as of its last update (a later update is a new
-//! episode beside it), in the format a hosted deployment's GitHub connector writes: source `github:OWNER/REPO#N`,
-//! about `repo:OWNER/REPO` and `issue:`/`pr:OWNER/REPO#N`. The token is the one this machine already holds:
+//! version that retires the earlier ones, `replaces_source`, so a PR edited five times is one source, not five,
+//! and the facts only an older text held go with it), in the format a hosted deployment's GitHub connector
+//! writes: source `github:OWNER/REPO#N`, about `repo:OWNER/REPO` and `issue:`/`pr:OWNER/REPO#N`. The token is the one this machine already holds:
 //! `GITHUB_TOKEN` or `GH_TOKEN` in the server's environment, else `gh auth token` (`gh` on `PATH`, else where it
 //! installs: the background service starts with a bare `PATH`); a public repository is also
 //! read with none (at GitHub's lower unauthenticated rate). It is never written to a file or taken on the
@@ -160,7 +161,8 @@ async fn issues_since(
     }
 }
 
-/// An issue, or a pull request, as of its last update: the hosted GitHub connector's format.
+/// An issue, or a pull request, as of its last update: the hosted GitHub connector's format. It replaces the
+/// item's earlier versions (`replaces_source`), so search cites it once, as it stands now.
 pub(super) fn issue_episode(repo: &str, i: &Issue, acl: &[String]) -> Result<Value> {
     let kind = if i.pull_request.is_some() {
         "pr"
@@ -185,6 +187,7 @@ pub(super) fn issue_episode(repo: &str, i: &Issue, acl: &[String]) -> Result<Val
         "about": [format!("repo:{repo}"), format!("{kind}:{repo}#{n}")],
         "index_text": true,
         "body": body,
+        "replaces_source": true,
     }))
 }
 
