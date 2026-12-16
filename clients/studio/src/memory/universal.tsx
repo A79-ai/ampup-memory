@@ -1,6 +1,6 @@
 // Search: one search for everything (memstore's `/search` with options). What the query names comes first, as a
 // card, with an overview written from the memory (`ask_memory`); then every kind of thing it found, a group per
-// kind: facts and advice, pull requests, tickets, threads, sessions, skills. A tab asks the server for its kinds
+// kind: facts, advice, pull requests, tickets, threads, sessions, skills. A tab asks the server for its kinds
 // alone, so "Code" is a full page of pull requests, not the few the first answer held.
 import {
   useEffect,
@@ -59,12 +59,10 @@ type Answer = {
 /** A tab: a label, the group it heads, and the kinds it asks the server for. */
 type Tab = { id: string; label: string; title: string; kinds: string[] };
 const TABS: Tab[] = [
-  {
-    id: "decisions",
-    label: "Decisions",
-    title: "Decisions and learnings",
-    kinds: ["fact", "advice"],
-  },
+  // Its id stays "decisions": links saved with ?tab=decisions still open it.
+  { id: "decisions", label: "Facts", title: "Facts", kinds: ["fact"] },
+  // What the team learned to do: a section of its own, not rows after every fact, where a preview never reached it.
+  { id: "advice", label: "Advice", title: "Advice", kinds: ["advice"] },
   { id: "code", label: "Code", title: "Related code", kinds: ["pr"] },
   { id: "tickets", label: "Tickets", title: "Tickets", kinds: ["ticket"] },
   {
@@ -412,9 +410,10 @@ export function UniversalSearch({
             narrow.person ? null : tab ? { ...dates, kinds: tab.kinds } : dates
           }
           tab={narrow.person ? undefined : tab}
-          overview={!tab && !narrow.person}
-          // ask_memory answers from all time: no overview of a search narrowed to dates.
-          ask={!narrow.from && !narrow.to}
+          // A tab shows the card of what the query names too: the engine leaves it out of the tab's list.
+          card={!narrow.person}
+          // The overview is All's; ask_memory answers from all time: none for a search narrowed to dates.
+          ask={!tab && !narrow.from && !narrow.to}
           onTab={(t) => {
             setNarrow({ tab: t });
             window.scrollTo({ top: 0 });
@@ -632,7 +631,7 @@ function Results({
   answer,
   options,
   tab,
-  overview,
+  card,
   ask,
   onTab,
   onFocus,
@@ -644,7 +643,8 @@ function Results({
   /** The search's options, to ask for the facts' next page; none where it can't page (one person's facts). */
   options: Record<string, unknown> | null;
   tab?: Tab;
-  overview: boolean;
+  /** Whether the box of what the query names and the overview shows (none for one person's facts). */
+  card: boolean;
   /** Whether the overview is asked for (the named card shows either way). */
   ask: boolean;
   /** Opens a group in its own tab: all its rows, paged. */
@@ -677,7 +677,7 @@ function Results({
   const named = first.named;
   const facts = [...first.facts, ...more.facts];
   const items = first.items;
-  // The groups in the answer's order, each holding its tab's rows; facts and advice share one.
+  // The groups in the answer's order, each holding its tab's rows: facts first, then advice, then the rest.
   const groups: { tab: Tab; facts: FactHit[]; items: Item[] }[] = [];
   const groupOf = (t: Tab) => {
     let g = groups.find((x) => x.tab.id === t.id);
@@ -685,6 +685,7 @@ function Results({
     return g;
   };
   if (facts.length) groupOf(tabOf("fact")).facts.push(...facts);
+  if (items.some((i) => i.kind === "advice")) groupOf(tabOf("advice"));
   for (const i of items) groupOf(tabOf(i.kind)).items.push(i);
   // The answer's `groups` lead with what the query names, which is the card here, not a group: the groups go in
   // order of their best rated row where the decisions model rated them, else facts first, then items as found.
@@ -711,7 +712,7 @@ function Results({
 
   return (
     <div className="us-results">
-      {overview && (
+      {card && (lead || ask) && (
         <section className="card card-pad us-card" aria-label="Overview">
           {lead && <NamedCard item={lead} sel={sel} onFocus={onFocus} />}
           {ask && (
