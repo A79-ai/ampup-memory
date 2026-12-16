@@ -4591,6 +4591,14 @@ async fn advise(
             let mut raw = input.clone();
             raw["source"] = json!("startup");
             let _ = detach(&raw.to_string(), "session-start", harness);
+            return Ok(None);
+        }
+        // Still opening after the hook's own wait (a slow open, a busy machine): a copy, which waits as long as an
+        // opening takes, asks for this prompt once the session is open, and the next hook hands its answer on.
+        // Otherwise the task's advice is never asked for: the next prompt takes the session's first ask with its
+        // own words.
+        if opening && std::env::var_os(DETACHED).is_none() {
+            let _ = detach(&input.to_string(), "prompt", harness);
         }
         return Ok(None);
     };
