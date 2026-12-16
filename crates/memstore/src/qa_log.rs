@@ -317,7 +317,8 @@ pub async fn log(store: &Store, scope: &Scope, who: &Principal, args: &Value) ->
         let Some(rating) = rating else {
             return Err(refuse("rating an answer needs rating".into()));
         };
-        let Some(was) = list_where(store, scope, None, |l| {
+        // A session's row as it stands, one held for the next flush included: a session just ended is rated at once.
+        let Some(was) = crate::sessions::list_where(store, scope, |l| {
             l.answer_id == id && l.asker == who.user() && !internal(l)
         })
         .await?
@@ -325,6 +326,13 @@ pub async fn log(store: &Store, scope: &Scope, who: &Principal, args: &Value) ->
         .next() else {
             return Err(refuse(format!("no answer {id} that you logged")));
         };
+        // A session's rating goes onto its row as held, so the flush that writes the row keeps it.
+        if was.session.is_some() {
+            let mut l = Arc::unwrap_or_clone(was);
+            l.rating = Some(rating.into());
+            crate::sessions::rated(store, scope, who.user(), vec![l]);
+            return Ok(id.to_string());
+        }
         store
             .write_qa(
                 scope,

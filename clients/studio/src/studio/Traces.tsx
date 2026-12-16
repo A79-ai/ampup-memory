@@ -701,6 +701,8 @@ function TraceSessions({
   // Whether the OpenTelemetry traces of one session are listed as one row (the Filter's Group), which opens the
   // session's page.
   const [group, setGroup] = useOption("group");
+  // A session's OpenTelemetry traces are one row unless asked for each trace: one conversation, one row.
+  const bySession = group !== "trace";
   const otel = useOtel(sel, !overview, days);
   // A search reaches the traces of the window that the list wasn't sent.
   const otelMore = useOtelSearch(
@@ -857,9 +859,7 @@ function TraceSessions({
         // Grouped by session, a session someone gave feedback on keeps its traces: its row says so.
         (!fed ||
           said(given.traces.get(t.trace_id)) ||
-          (group === "session" &&
-            !!t.session &&
-            said(given.sessions.get(t.session)))),
+          (bySession && !!t.session && said(given.sessions.get(t.session)))),
     );
   }, [otelFound, type, fed, given, group, scored, auto]);
   const types = useMemo(
@@ -888,8 +888,9 @@ function TraceSessions({
       (t) => otelAt(t) >= floor && !(t.session && threads.has(t.session)),
     );
     // Grouped by session, a session's traces are one row, where its newest sits; a trace of no session is its own.
-    const ot: Grouped[] =
-      group === "session" ? groupBySession(listed) : listed.map((o) => ({ o }));
+    const ot: Grouped[] = bySession
+      ? groupBySession(listed)
+      : listed.map((o) => ({ o }));
     const at = (x: Grouped) => otelAt("g" in x ? x.g.traces[0]! : x.o);
     const out: ({ s: AgentRow } | Grouped)[] = [];
     let j = 0;
@@ -981,10 +982,10 @@ function TraceSessions({
           <Seg
             label="Group OpenTelemetry traces"
             items={[
-              ["", "Each trace"],
-              ["session", "By session"],
+              ["", "By session"],
+              ["trace", "Each trace"],
             ]}
-            on={group === "session" ? "session" : ""}
+            on={bySession ? "" : "trace"}
             set={(v) => setGroup(v || null)}
           />
         </FilterSection>
@@ -1369,7 +1370,7 @@ function TraceSessions({
                 )}
                 {tableOf(
                   false,
-                  group === "session"
+                  bySession
                     ? groupBySession(otelRows)
                     : otelRows.map((o) => ({ o })),
                 )}
