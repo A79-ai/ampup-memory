@@ -17,8 +17,8 @@
 //! to themselves (their notes, sessions, profile or own advice). Anywhere else (`/document`, `/mcp`, a team) it is
 //! refused there, as every other key outside its own scope is.
 //!
-//! Not covered: `ask_memory` needs an answer model (`AMPUP_MEMORY_ANSWER_MODEL`, Gemini on Vertex AI) and isn't
-//! offered without one; `/whoami` exists only behind Google sign-in; the internal port's service functions
+//! Not covered: `ask_memory` needs an answer model (`AMPUP_MEMORY_ANSWER`, or `AMPUP_MEMORY_ANSWER_MODEL`: Gemini
+//! on Vertex AI) and isn't offered without one; `/whoami` exists only behind Google sign-in; the internal port's service functions
 //! (`AMPUP_MEMORY_FN_PORT`) read the served scope as the app's wrapper names the caller, with no selection.
 
 use std::collections::{BTreeMap, HashMap};

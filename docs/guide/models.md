@@ -82,3 +82,10 @@ and the reply is parsed as any model's is.
 
 The `ask_memory` agent and `index`'s Memory Replay asked of the server (`POST /index/notes`) need a model that takes
 tool calls. They aren't available on a CLI: use a key, or Ollama, for those.
+
+`ask_memory`'s answers (and Studio's search overview, which shows them) have a switch of their own, off unless set,
+so a model set up for everything else doesn't also start answering questions: `AMPUP_MEMORY_ANSWER` names the backend,
+as `AMPUP_MEMORY_EXTRACT` does (`openrouter`, `anthropic`, `openai`, ...), and `AMPUP_MEMORY_ANSWER_MODEL` the model,
+the backend's small one by default (`anthropic/claude-haiku-5.5` on OpenRouter). Its key and URL are extraction's
+unless `AMPUP_MEMORY_ANSWER_KEY` or `_URL` are set. On Google Cloud, `AMPUP_MEMORY_ANSWER_MODEL` set alone to a Gemini
+model answers through Vertex AI as the engine's service account, as before.

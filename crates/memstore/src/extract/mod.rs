@@ -257,8 +257,9 @@ pub(crate) fn model_gate() -> Result<()> {
 }
 
 /// Tokens the extraction model read (`in`, and of those `in_cached`, read from the provider's prompt cache) and
-/// wrote (`out`) since the server started, from each reply's `usage` (extraction and aggregation; not
-/// `ask_memory`'s answers, which go through Vertex). Served on `/metrics` as `memstore_model_tokens_total`.
+/// wrote (`out`) since the server started, from each reply's `usage` (extraction and aggregation, and `ask_memory`'s
+/// answers on `AMPUP_MEMORY_ANSWER`'s model; not those through Vertex). Served on `/metrics` as
+/// `memstore_model_tokens_total`.
 pub static MODEL_TOKENS: std::sync::LazyLock<prometheus::IntCounterVec> =
     std::sync::LazyLock::new(|| {
         prometheus::IntCounterVec::new(
@@ -760,6 +761,29 @@ impl Extractor {
                                 })
                             })
                         })
+                        .flatten()
+                })
+            },
+            Tier::Small,
+        )
+    }
+
+    /// The model that writes `ask_memory`'s answers: `AMPUP_MEMORY_ANSWER` names its backend, as
+    /// `AMPUP_MEMORY_EXTRACT` does, and `AMPUP_MEMORY_ANSWER_MODEL` its model (the backend's small one when unset:
+    /// Claude Haiku 5.5 on OpenRouter). Its key, URL and region are extraction's unless its own are set. Only
+    /// `AMPUP_MEMORY_ANSWER` turns it on: a model set up for extraction, `AMPUP_MEMORY_LLM` or an OpenRouter key alone
+    /// doesn't, so a deployment that already runs a model gains no `ask_memory` it didn't ask for.
+    pub fn answer_from_env() -> Result<Option<Self>> {
+        let var = |k: &str| std::env::var(k).ok().filter(|v| !v.trim().is_empty());
+        if var("AMPUP_MEMORY_ANSWER").is_none() {
+            return Ok(None);
+        }
+        Self::from_vars(
+            "AMPUP_MEMORY_ANSWER",
+            |k| {
+                var(k).or_else(|| {
+                    (k != "AMPUP_MEMORY_ANSWER_MODEL")
+                        .then(|| var(&k.replacen("AMPUP_MEMORY_ANSWER", "AMPUP_MEMORY_EXTRACT", 1)))
                         .flatten()
                 })
             },

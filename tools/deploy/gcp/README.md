@@ -53,7 +53,8 @@ What the trial is and isn't:
   A trial's schema names no episodes to extract, so it extracts every episode goal-blind
   (`MEMSTORE_EXTRACT_GOAL_BLIND=1`). That is memstore's default in every org's scopes too, unless an org sets
   `set_settings {extract: false}`; the variable also turns it on in people's own scopes.
-  `ask_memory` is off until the answer model can be Haiku too; `search_memory` works.
+  `ask_memory` is off unless `AMPUP_MEMORY_ANSWER` names a backend (Haiku through OpenRouter, say), or
+  `AMPUP_MEMORY_ANSWER_MODEL` a Gemini model on Vertex AI; `search_memory` works.
 - **Labelled `memstore-trial=true`** and `memstore-expires=<date>`: `gcloud run services list --filter
   labels.memstore-trial=true` finds trials. Nothing deletes one on its own yet. To end it:
   `terraform destroy`, which also deletes the bucket and its data.

@@ -18314,7 +18314,7 @@ async fn mcp(
             // What the control plane's limits stop: new memory, and asks. Search and reads never stop.
             let gate = match name {
                 "remember_memory" if may_write && writes != Writes::No => Some("ingest"),
-                "ask_memory" if answer_model().is_some() => Some("ask"),
+                "ask_memory" if answerer().is_some() => Some("ask"),
                 _ => None,
             };
             if let Some(why) = gate.and_then(|g| stopped_why(state, g)) {
@@ -18736,7 +18736,7 @@ async fn mcp(
                         (None, None) => forget(state, &store, scope, who, eid).await,
                     }
                 }
-                "ask_memory" if answer_model().is_some() => ask(session, &store, who, args).await,
+                "ask_memory" if answerer().is_some() => ask(session, &store, who, args).await,
                 "skills" => skills_text(session, &store, who, args).await,
                 // A viewer records and grades nothing: not even a run of theirs from before they were one.
                 "record_run" | "reward_run" if via.read_only => {
@@ -19072,7 +19072,32 @@ fn inbox_table() -> Option<String> {
     })
 }
 
-/// `AMPUP_MEMORY_ANSWER_MODEL` (GCP: a Gemini model on Vertex AI) turns on `ask_memory`.
+/// What writes `ask_memory`'s answers.
+enum Answerer {
+    /// The engine's own model client, as `AMPUP_MEMORY_ANSWER` sets it up (`Extractor::answer_from_env`).
+    Model(crate::extract::Extractor),
+    /// A Gemini model on Vertex AI, as the engine's service account (GCP): `AMPUP_MEMORY_ANSWER_MODEL` alone.
+    Gemini(String),
+}
+
+/// What answers `ask_memory`, read on each call; None turns the tool off. `AMPUP_MEMORY_ANSWER` names a backend
+/// (`off`: none); else `AMPUP_MEMORY_ANSWER_MODEL` alone is a Gemini model on Vertex AI, as before it was.
+fn answerer() -> Option<Answerer> {
+    match crate::extract::Extractor::answer_from_env() {
+        Ok(Some(x)) => Some(Answerer::Model(x)),
+        Ok(None) if std::env::var("AMPUP_MEMORY_ANSWER").is_ok_and(|v| !v.trim().is_empty()) => {
+            None
+        }
+        Ok(None) => answer_model().map(Answerer::Gemini),
+        Err(e) => {
+            eprintln!("ask_memory is off: AMPUP_MEMORY_ANSWER: {e:#}");
+            None
+        }
+    }
+}
+
+/// `AMPUP_MEMORY_ANSWER_MODEL` (GCP: a Gemini model on Vertex AI) turns on `ask_memory` where
+/// `AMPUP_MEMORY_ANSWER` names no backend ([`answerer`]).
 fn answer_model() -> Option<String> {
     std::env::var("AMPUP_MEMORY_ANSWER_MODEL").ok().filter(|m| {
         !m.is_empty()
@@ -19264,7 +19289,7 @@ enum Listed {
 }
 
 impl Listed {
-    /// Read on each call, as the other tool switches are (`AMPUP_MEMORY_ANSWER_MODEL`).
+    /// Read on each call, as the other tool switches are (`AMPUP_MEMORY_ANSWER`, `AMPUP_MEMORY_ANSWER_MODEL`).
     fn from_env() -> Self {
         match std::env::var("AMPUP_MEMORY_MCP_TOOLS") {
             Ok(v) if v.trim().eq_ignore_ascii_case("all") => Listed::All,
@@ -19476,12 +19501,12 @@ fn tools(schema: Option<&crate::query::schema::Schema>) -> Value {
                 }},
         }),
     ];
-    if answer_model().is_some() {
+    if answerer().is_some() {
         tools.push(json!({
             "name": "ask_memory",
             "annotations": {"readOnlyHint": true, "openWorldHint": false},
             "description": "Answer a question from the team memory: the best-matching facts plus excerpts of the \
-                episodes they cite, answered by Gemini with [episode <id>] citations. Says \"unknown\" when the \
+                episodes they cite, answered by the memory's answer model with [episode <id>] citations. Says \"unknown\" when the \
                 memory doesn't cover it.",
             "inputSchema": {"type": "object", "properties": {
                 "question": {"type": "string"},
@@ -23997,7 +24022,7 @@ fn remember_acl(
     }
 }
 
-/// `ask_memory`: the SQL `ask` (tools/deploy/gcp/sql/ask.sql) as the caller, answered by Gemini.
+/// `ask_memory`: the SQL `ask` (tools/deploy/gcp/sql/ask.sql) as the caller, answered by [`answerer`]'s model.
 async fn ask(session: &Session, store: &Store, who: &Principal, args: &Value) -> Result<String> {
     let q = args["question"].as_str().unwrap_or_default();
     if q.trim().is_empty() {
@@ -24035,13 +24060,15 @@ async fn ask(session: &Session, store: &Store, who: &Principal, args: &Value) ->
     .await?;
     let mut sources = String::new();
     if args["use_sources"].as_bool().unwrap_or(true) {
-        // What the question names and the best items, by their best-matching text.
+        // What the question names and the best items, by their best-matching text. Each with its source
+        // (`github:owner/repo#420`): its title may be cut before the number, and its text holds no heading.
         for i in named.iter().chain(&items).take(5) {
             let e = &i.episode_id;
             sources.push_str(&format!(
-                "[episode {}] {} · {}\n{}\n\n",
+                "[episode {}] {} {} · {}\n{}\n\n",
                 &e[..e.len().min(12)],
                 i.kind,
+                i.source,
                 i.title,
                 i.text
             ));
@@ -24078,7 +24105,11 @@ async fn ask(session: &Session, store: &Store, who: &Principal, args: &Value) ->
             format!("\n\nSource excerpts:\n{sources}")
         }
     );
-    platform::gemini(&answer_model().unwrap_or_default(), &prompt).await
+    match answerer() {
+        Some(Answerer::Model(x)) => x.complete(&prompt).await,
+        Some(Answerer::Gemini(m)) => platform::gemini(&m, &prompt).await,
+        None => Err(ToolError("unknown tool".into()).into()),
+    }
 }
 
 /// At most `max` bytes of `body`: all of it when it fits, else a window centred on the first
