@@ -10,8 +10,8 @@ import { createPortal } from "react-dom";
 import { ApiError, browse, me as loadMe } from "./api";
 import { displayName } from "./format";
 import { Agent } from "./agent";
-import { ALL_PARTS, Ask, type AskParts } from "./ask";
 import { Inspector } from "./inspector";
+import { UniversalSearch } from "./universal";
 import { SchemaView, useOrgSchema } from "./schema";
 import { ContextView } from "./context";
 import { Tools } from "./tools";
@@ -265,20 +265,15 @@ function fromHash(hash: string): Focus | null {
       return { kind: "held" };
     case "ask":
     case "lookup": {
-      // `#/ask` is the Ask page, as the sidebar names it; with a question after it, a Look up's link from before.
+      // `#/ask` is the Ask page, as the sidebar names it. With a question after it, or `#/lookup/<parts>/<question>`,
+      // a link to Search's Look up from before: Search has no Look up now (an agent's view of the memory is what
+      // its MCP tools return), so the link searches for its question.
       if (name === "ask" && !rest) return { kind: "agent" };
       const i = rest.indexOf("/");
-      return i < 0
-        ? {
-            kind: "ask",
-            question: "",
-            parts: decodeURIComponent(rest) || "fae",
-          }
-        : {
-            kind: "ask",
-            parts: decodeURIComponent(rest.slice(0, i)),
-            question: decodeURIComponent(rest.slice(i + 1)),
-          };
+      return {
+        kind: "search",
+        query: i < 0 ? "" : decodeURIComponent(rest.slice(i + 1)),
+      };
     }
     case "search":
       return { kind: "search", query: decodeURIComponent(rest) };
@@ -1576,111 +1571,69 @@ export function MemoryStudio({
               />
             ) : section === "search" ? (
               <>
-                <div className="ask-modes" role="tablist" aria-label="Search">
-                  <button
-                    className="ask-mode"
-                    role="tab"
-                    aria-selected={focus?.kind !== "ask"}
-                    onClick={() => go({ kind: "search", query: query.trim() })}
-                  >
-                    Facts
-                  </button>
-                  <button
-                    className="ask-mode"
-                    role="tab"
-                    aria-selected={focus?.kind === "ask"}
-                    onClick={() =>
-                      go({ kind: "ask", question: "", parts: "fae" })
+                <form
+                  className="retrieval"
+                  role="search"
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    if (!query.trim()) return;
+                    // A new query keeps the search's filters (dates, person), not its tab.
+                    const o = optionsOf(location.hash);
+                    const keep = new URLSearchParams(
+                      [...o].filter(([k]) => ["from", "to", "person"].includes(k)),
+                    );
+                    const h = `${toHash({ kind: "search", query: query.trim() })}${keep.size ? `?${keep}` : ""}`;
+                    if (h !== location.hash) {
+                      if (!wide) setDrawer(false);
+                      navigate(`${location.pathname}${location.search}${h}`);
                     }
+                  }}
+                >
+                  <div className="search-box retrieval-box">
+                    <Icon name="search" size={16} />
+                    <input
+                      ref={searchRef}
+                      type="search"
+                      placeholder="Search PRs, people, customers, decisions"
+                      value={query}
+                      onChange={(e) => {
+                        setQuery(e.target.value);
+                        if (!e.target.value && searched)
+                          go({ kind: "search", query: "" });
+                      }}
+                      aria-label="Search memory"
+                    />
+                    <span className="kbd">⌘K</span>
+                  </div>
+                  <button
+                    className="btn btn-primary"
+                    type="submit"
+                    disabled={!query.trim()}
                   >
-                    Look up
+                    Search
                   </button>
-                </div>
-                {focus?.kind === "ask" ? (
-                  <Ask
+                </form>
+                {focus?.kind === "search" && focus.query ? (
+                  <UniversalSearch
+                    key={`${selKey}:${focus.query}`}
+                    query={focus.query}
                     sel={sel}
-                    question={focus.question}
-                    parts={partsOf(focus.parts)}
-                    onAsk={(question, p) =>
-                      go({ kind: "ask", question, parts: lettersOf(p) })
-                    }
                     onFocus={go}
+                    admin={admin}
                   />
                 ) : (
-                  <>
-                    <form
-                      className="retrieval"
-                      role="search"
-                      onSubmit={(e) => {
-                        e.preventDefault();
-                        if (query.trim())
-                          go({ kind: "search", query: query.trim() });
-                      }}
-                    >
-                      <div className="search-box retrieval-box">
-                        <Icon name="search" size={16} />
-                        <input
-                          ref={searchRef}
-                          type="search"
-                          placeholder="Search facts: what memory knows, with the quote and episode behind each"
-                          value={query}
-                          onChange={(e) => {
-                            setQuery(e.target.value);
-                            if (!e.target.value && searched)
-                              go({ kind: "search", query: "" });
-                          }}
-                          aria-label="Search facts"
-                        />
-                        <span className="kbd">⌘K</span>
-                      </div>
-                      <button
-                        className="btn btn-primary"
-                        type="submit"
-                        disabled={!query.trim()}
-                      >
-                        Search
-                      </button>
-                    </form>
-                    {focus?.kind === "search" && focus.query ? (
-                      <Inspector
-                        focus={focus}
-                        sel={sel}
-                        onFocus={go}
-                        schema={types}
-                        admin={admin}
-                        me={me?.user}
-                      />
-                    ) : (
-                      <div className="retrieval-start">
-                        <div className="eyebrow">Search</div>
-                        <h1 className="title">Search the org's memory</h1>
-                        <p className="muted">
-                          The 30 facts that best match, current and past, each
-                          with the quote it rests on and the episodes that say
-                          it. Searches read as you, so they find what you can
-                          read.
-                        </p>
-                        <p className="muted">
-                          To see what an agent gets for a question (facts,
-                          advice and the episodes behind them, through its
-                          tools), use{" "}
-                          <button
-                            className="link"
-                            onClick={() =>
-                              go({
-                                kind: "ask",
-                                question: query.trim(),
-                                parts: "fae",
-                              })
-                            }
-                          >
-                            Look up
-                          </button>
-                          .
-                        </p>
-                      </div>
-                    )}
-                  </>
+                  <div className="retrieval-start">
+                    <div className="eyebrow">Search</div>
+                    <h1 className="title">
+                      Search everything your team knows
+                    </h1>
+                    <p className="muted">
+                      PRs, decisions, Slack threads, tickets, advice, skills
+                      and Claude Code sessions, in one search. What you name
+                      comes first. Searches read as you, so they find what
+                      you can read.
+                    </p>
+                  </div>
                 )}
               </>
             ) : section === "context" ? (
@@ -1865,18 +1818,6 @@ export function MemoryPlayground({
     </Frame>
   );
 }
-
-/** Which parts a question uses, as its link spells them: `f` facts, `a` advice, `e` episodes. */
-function partsOf(letters: string | undefined): AskParts {
-  if (!letters) return ALL_PARTS;
-  return {
-    facts: letters.includes("f"),
-    advice: letters.includes("a"),
-    episodes: letters.includes("e"),
-  };
-}
-const lettersOf = (p: AskParts) =>
-  `${p.facts ? "f" : ""}${p.advice ? "a" : ""}${p.episodes ? "e" : ""}`;
 
 /** Whether a media query matches, kept up to date as the window changes. */
 function useMedia(query: string): boolean {

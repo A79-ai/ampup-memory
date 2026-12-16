@@ -1,0 +1,401 @@
+/* Search: one search for everything (universal.tsx). Only its layout: type, colour, cards, lists, chips, badges,
+   buttons and quotes are memory.css's own (.card, .list, .list-row, .chip, .badge, .btn, .quote, .h-section),
+   on its tokens. Under .memory, as memory.css is, so its reset of every element doesn't win. */
+.memory {
+  .us {
+    display: flex;
+    flex-direction: column;
+    gap: var(--s4);
+    margin-top: var(--s4);
+    padding-bottom: var(--s12);
+  }
+  .us-grow {
+    flex: 1;
+  }
+  .us-note {
+    margin: 0;
+    font-size: var(--t-sm);
+    color: var(--muted);
+  }
+
+  .us-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--s2);
+    padding-bottom: var(--s3);
+    border-bottom: 1px solid var(--line);
+  }
+  .us-tabs {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+  .us-tabs .chip {
+    cursor: pointer;
+    font-size: var(--t-sm);
+    padding: 4px var(--s3);
+  }
+  .us-tabs .chip span {
+    color: var(--muted);
+  }
+  .us-filters {
+    position: relative;
+  }
+  .us-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--accent);
+  }
+  .us-pop {
+    position: absolute;
+    right: 0;
+    top: calc(100% + var(--s2));
+    z-index: 5;
+    width: 300px;
+    max-width: 80vw;
+    display: flex;
+    flex-direction: column;
+    gap: var(--s4);
+    box-shadow: var(--shadow-lg);
+  }
+  .us-pop-part {
+    display: flex;
+    flex-direction: column;
+    gap: var(--s2);
+  }
+  .us-chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+  .us-chips .chip {
+    cursor: pointer;
+  }
+  .us-dates {
+    display: flex;
+    align-items: center;
+    gap: var(--s2);
+  }
+  .us-dates .field {
+    flex: 1;
+    min-width: 0;
+  }
+
+  .us-results {
+    display: flex;
+    flex-direction: column;
+    gap: var(--s2);
+  }
+  .us-card {
+    display: flex;
+    flex-direction: column;
+    gap: var(--s5);
+  }
+  /* No item the query names and no overview (no answering model): no empty card. */
+  .us-card:empty {
+    display: none;
+  }
+  .us-named {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--s3) var(--s5);
+    padding: var(--s4);
+    background: var(--surface-2);
+    border: 1px solid var(--line);
+    border-radius: var(--r);
+  }
+  .us-named-icon {
+    flex: none;
+    align-self: flex-start;
+    width: 40px;
+    height: 40px;
+    border-radius: var(--r);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    background: var(--accent-soft);
+    color: var(--accent-text);
+  }
+  .us-named-main {
+    flex: 1 1 260px;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: var(--s1);
+  }
+  .us-named-kind {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--s1) var(--s3);
+    margin: 0;
+  }
+  .us-named-kind .eyebrow {
+    margin: 0;
+  }
+  .us-named a.btn {
+    text-decoration: none;
+    color: var(--ink);
+  }
+  .us-named-kind code {
+    font-family: var(--mono);
+    letter-spacing: 0;
+    text-transform: none;
+    color: var(--ink-2);
+  }
+  .us-named .subtitle {
+    margin-top: 0;
+  }
+
+  .us-overview {
+    display: flex;
+    flex-direction: column;
+    gap: var(--s3);
+  }
+  .us-overview-head {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: var(--s2) var(--s3);
+  }
+  .us-overview-head h3 {
+    margin: 0;
+    font-size: var(--t-md);
+    font-weight: 650;
+  }
+  .us-overview-head .muted {
+    font-size: var(--t-sm);
+  }
+  .us-mark {
+    flex: none;
+    display: inline-flex;
+    align-items: center;
+    color: var(--ink);
+  }
+  .us-prose {
+    display: flex;
+    flex-direction: column;
+    gap: var(--s3);
+    font-size: var(--t-md);
+    line-height: 1.6;
+  }
+  .us-prose p {
+    margin: 0;
+  }
+  .us-cite {
+    margin-left: 2px;
+    padding: 0 5px;
+    border-radius: var(--r-sm);
+    background: var(--sunken);
+    color: var(--ink-2);
+    font-size: 11px;
+    font-weight: 600;
+  }
+  .us-steps {
+    margin: 0;
+    padding: 0;
+    list-style: none;
+    display: flex;
+    flex-direction: column;
+    gap: var(--s2);
+  }
+  .us-steps li {
+    display: flex;
+    gap: var(--s3);
+    align-items: flex-start;
+  }
+  .us-step-n {
+    flex: none;
+    width: 22px;
+    height: 22px;
+    border-radius: 50%;
+    background: var(--accent);
+    color: var(--accent-ink);
+    font-size: var(--t-xs);
+    font-weight: 600;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+  .us-sources {
+    display: flex;
+    flex-direction: column;
+    gap: var(--s2);
+  }
+  .us-sources ol {
+    margin: 0;
+    padding: 0;
+    list-style: none;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+  .us-src-toggle {
+    align-self: flex-start;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 0;
+    border: 0;
+    background: none;
+    color: var(--muted);
+    font-size: var(--t-sm);
+    cursor: pointer;
+  }
+  .us-src {
+    display: flex;
+    align-items: center;
+    gap: var(--s3);
+    width: 100%;
+    padding: var(--s1) 0;
+    border: 0;
+    background: none;
+    font-size: var(--t-sm);
+    text-align: left;
+    cursor: pointer;
+  }
+  .us-src-n {
+    flex: none;
+    min-width: 26px;
+    font-size: var(--t-xs);
+    font-weight: 600;
+    color: var(--muted);
+  }
+  .us-src-kind {
+    flex: none;
+    width: 56px;
+    font-size: var(--t-xs);
+    color: var(--muted);
+  }
+  .us-src-label {
+    flex: 1;
+    min-width: 0;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .us-group-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--s3);
+    margin: var(--s6) 0 var(--s3);
+  }
+  .us .us-group-head .h-section {
+    margin: 0;
+  }
+  .us .us-show-all {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 0;
+    border: 0;
+    background: none;
+    font-size: var(--t-sm);
+    font-weight: 550;
+    cursor: pointer;
+  }
+  .us .us-row {
+    align-items: flex-start;
+    gap: var(--s4);
+    padding: 14px var(--s5);
+    cursor: pointer;
+  }
+  .us .us-badge {
+    flex: none;
+    width: 96px;
+    justify-content: center;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .us-row-main {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+  .us-row-title {
+    font-size: var(--t-md);
+    font-weight: 550;
+    color: var(--ink);
+    overflow-wrap: anywhere;
+  }
+  .us-row-meta {
+    font-size: var(--t-xs);
+    color: var(--muted);
+  }
+  .us-row .quote {
+    margin-top: var(--s1);
+  }
+  .us-row-open {
+    font-size: var(--t-xs);
+    white-space: nowrap;
+  }
+  /* An item row: its button, and beside it the link to where it lives (GitHub, Linear, Slack). */
+  .us .us-item:hover {
+    background: var(--surface-2);
+  }
+  .us-row-hit {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    align-items: flex-start;
+    gap: var(--s4);
+    text-align: left;
+  }
+  .us-row-side {
+    flex: none;
+    display: flex;
+    flex-direction: column;
+    align-items: flex-end;
+    gap: 6px;
+  }
+  /* The shared vote control (vote.css) is drawn for the Studio's pages, which the reset above leaves alone. */
+  .us .ap-vote button {
+    display: inline-flex;
+    align-items: center;
+    padding: 4px 8px;
+    border: 0;
+    border-radius: 999px;
+    background: transparent;
+    font: inherit;
+    cursor: pointer;
+  }
+  .us .ap-vote button.on {
+    background: color-mix(in srgb, var(--ok) 16%, transparent);
+  }
+  .us .ap-vote button.on.bad {
+    background: color-mix(in srgb, var(--error) 14%, transparent);
+  }
+  .us .ap-vote .ap-muted {
+    color: var(--muted);
+  }
+  .us-end {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: var(--s3);
+    margin-top: var(--s6);
+    padding-top: var(--s5);
+    border-top: 1px solid var(--line);
+    font-size: var(--t-sm);
+  }
+  .us-end:empty {
+    display: none;
+  }
+
+  @media (max-width: 600px) {
+    .us-row {
+      flex-wrap: wrap;
+    }
+    .us-row-side {
+      flex-direction: row;
+      align-items: center;
+    }
+  }
+}

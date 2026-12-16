@@ -80,4 +80,19 @@ export const browse = <T>(req: Record<string, unknown>, sel: Selection) =>
 export const me = <T>(sel: Selection) => call<T>(sel, "me");
 export const search = <T>(query: string, sel: Selection) => read<T>("search", { query }, sel);
 
+/**
+ * One search for everything (memstore's `/search` with options): what the query names, the facts and the items
+ * found by their source text, each with its kind, and the kinds in order with how many of each. `options` are the
+ * route's own (`kinds`, `start_date`, `end_date`); `cursor` asks for the facts' next page.
+ */
+export const searchAll = <T>(
+  query: string,
+  options: Record<string, unknown>,
+  sel: Selection,
+  cursor?: string,
+) => read<T>("search", { query, options, ...(cursor ? { cursor } : {}) }, sel);
+/** What `searchAll(query, options, sel)` last answered on this page, if it has. */
+export const keptSearchAll = <T>(query: string, options: Record<string, unknown>, sel: Selection) =>
+  kept.get(keyOf("search", { query, options }, sel)) as T | undefined;
+
 export { when } from "./format";
