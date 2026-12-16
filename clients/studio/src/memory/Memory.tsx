@@ -1576,8 +1576,17 @@ export function MemoryStudio({
                   role="search"
                   onSubmit={(e) => {
                     e.preventDefault();
-                    if (query.trim())
-                      go({ kind: "search", query: query.trim() });
+                    if (!query.trim()) return;
+                    // A new query keeps the search's filters (dates, person), not its tab.
+                    const o = optionsOf(location.hash);
+                    const keep = new URLSearchParams(
+                      [...o].filter(([k]) => ["from", "to", "person"].includes(k)),
+                    );
+                    const h = `${toHash({ kind: "search", query: query.trim() })}${keep.size ? `?${keep}` : ""}`;
+                    if (h !== location.hash) {
+                      if (!wide) setDrawer(false);
+                      navigate(`${location.pathname}${location.search}${h}`);
+                    }
                   }}
                 >
                   <div className="search-box retrieval-box">

@@ -75,8 +75,8 @@ const TABS: Tab[] = [
   },
   {
     id: "sessions",
-    label: "Sessions",
-    title: "Claude Code sessions",
+    label: "Traces",
+    title: "Traces",
     kinds: ["session"],
   },
   { id: "skills", label: "Skills", title: "Skills", kinds: ["skill"] },
@@ -113,14 +113,19 @@ type Narrow = { tab: string; from: string; to: string; person: string };
 
 const isoDay = (d: Date) => d.toISOString().slice(0, 10);
 const daysAgo = (n: number) => isoDay(new Date(Date.now() - n * 86_400_000));
+/** A link's date: a day (`2026-12-01`), or a window back from today (`7d`), so a saved "Past week" keeps rolling. */
+const dayOf = (v: string) => (/^\d+d$/.test(v) ? daysAgo(parseInt(v, 10)) : v);
 
 /** A pull request's or ticket's reference and link from its source (`github:owner/repo#413`). */
 function refOf(source: string): { ref: string; url?: string } {
-  const gh = /^(?:github|gitlab):([^#\s]+)#(\d+)/.exec(source);
+  const gh = /^(github|gitlab):([^#\s]+)#(\d+)/.exec(source);
   if (gh)
     return {
-      ref: `${gh[1]} #${gh[2]}`,
-      url: `https://github.com/${gh[1]}/pull/${gh[2]}`,
+      ref: `${gh[2]} #${gh[3]}`,
+      url:
+        gh[1] === "gitlab"
+          ? `https://gitlab.com/${gh[2]}/-/merge_requests/${gh[3]}`
+          : `https://github.com/${gh[2]}/pull/${gh[3]}`,
     };
   // A Linear ticket, as its reader names it (`linear:<workspace url key>/<KEY-N>`).
   const lin = /^linear:([A-Za-z0-9_-]+)\/([A-Za-z][A-Za-z0-9]*-\d+)$/.exec(
@@ -265,8 +270,8 @@ export function UniversalSearch({
     });
   };
   const dates = {
-    ...(narrow.from ? { start_date: narrow.from } : {}),
-    ...(narrow.to ? { end_date: narrow.to } : {}),
+    ...(narrow.from ? { start_date: dayOf(narrow.from) } : {}),
+    ...(narrow.to ? { end_date: dayOf(narrow.to) } : {}),
   };
   const tab = TABS.find((t) => t.id === narrow.tab);
   // Every kind (for the tabs), and the tab's own kinds when one is picked. A person narrows the
@@ -285,8 +290,8 @@ export function UniversalSearch({
     setByPerson({ status: "loading" });
     let live = true;
     const f: Facets = {
-      from: narrow.from,
-      to: narrow.to,
+      from: dayOf(narrow.from),
+      to: dayOf(narrow.to),
       kinds: [],
       type: "",
       newest: false,
@@ -310,19 +315,21 @@ export function UniversalSearch({
 
   const base = narrow.person ? byPerson : all;
   const shown = narrow.person ? byPerson : tab ? picked : all;
+  // The bar stays while a search loads or fails, on the last answer's tabs: a filter being picked (its popover
+  // open) or one that failed can still be changed.
+  const lastBase = useRef<Answer>({});
+  if (base.status === "ok") lastBase.current = base.data;
 
   return (
     <section className="us">
-      {base.status === "ok" && (
-        <TabBar
-          answer={base.data}
-          tab={narrow.tab}
-          onTab={(t) => setNarrow({ tab: t })}
-          narrow={narrow}
-          setNarrow={setNarrow}
-          people={people}
-        />
-      )}
+      <TabBar
+        answer={base.status === "ok" ? base.data : lastBase.current}
+        tab={narrow.tab}
+        onTab={(t) => setNarrow({ tab: t })}
+        narrow={narrow}
+        setNarrow={setNarrow}
+        people={people}
+      />
       {narrow.person && (
         <p className="us-note">
           Narrowed to {narrow.person}: only their facts can be narrowed to a
@@ -335,6 +342,8 @@ export function UniversalSearch({
         <ErrorState message={shown.message} />
       ) : (
         <Results
+          // Its pages of facts and their cursor belong to one search: another tab or filter starts again.
+          key={JSON.stringify([query, narrow])}
           query={query}
           sel={sel}
           answer={shown.data}
@@ -343,6 +352,8 @@ export function UniversalSearch({
           }
           tab={narrow.person ? undefined : tab}
           overview={!tab && !narrow.person}
+          // ask_memory answers from all time: no overview of a search narrowed to dates.
+          ask={!narrow.from && !narrow.to}
           onTab={(t) => {
             setNarrow({ tab: t });
             window.scrollTo({ top: 0 });
@@ -474,14 +485,12 @@ function Filters({
   setNarrow: (p: Partial<Narrow>) => void;
   people: string[];
 }) {
-  const week = daysAgo(7);
-  const month = daysAgo(30);
   const time =
     !narrow.from && !narrow.to
       ? "any"
-      : narrow.from === week && !narrow.to
+      : narrow.from === "7d" && !narrow.to
         ? "week"
-        : narrow.from === month && !narrow.to
+        : narrow.from === "30d" && !narrow.to
           ? "month"
           : "custom";
   const [custom, setCustom] = useState(time === "custom");
@@ -505,11 +514,11 @@ function Filters({
           })}
           {pill(time === "week" && !custom, "Past week", () => {
             setCustom(false);
-            setNarrow({ from: week, to: "" });
+            setNarrow({ from: "7d", to: "" });
           })}
           {pill(time === "month" && !custom, "Past month", () => {
             setCustom(false);
-            setNarrow({ from: month, to: "" });
+            setNarrow({ from: "30d", to: "" });
           })}
           {pill(custom || time === "custom", "Custom", () => setCustom(true))}
         </div>
@@ -519,8 +528,8 @@ function Filters({
               type="date"
               className="field"
               aria-label="From"
-              value={narrow.from}
-              max={narrow.to || undefined}
+              value={dayOf(narrow.from)}
+              max={dayOf(narrow.to) || undefined}
               onChange={(e) => setNarrow({ from: e.target.value })}
             />
             <span className="muted">to</span>
@@ -528,8 +537,8 @@ function Filters({
               type="date"
               className="field"
               aria-label="To"
-              value={narrow.to}
-              min={narrow.from || undefined}
+              value={dayOf(narrow.to)}
+              min={dayOf(narrow.from) || undefined}
               onChange={(e) => setNarrow({ to: e.target.value })}
             />
           </div>
@@ -563,6 +572,7 @@ function Results({
   options,
   tab,
   overview,
+  ask,
   onTab,
   onFocus,
   narrowed,
@@ -574,6 +584,8 @@ function Results({
   options: Record<string, unknown> | null;
   tab?: Tab;
   overview: boolean;
+  /** Whether the overview is asked for (the named card shows either way). */
+  ask: boolean;
   /** Opens a group in its own tab: all its rows, paged. */
   onTab: (tab: string) => void;
   onFocus: (f: Focus) => void;
@@ -641,12 +653,14 @@ function Results({
       {overview && (
         <section className="card card-pad us-card" aria-label="Overview">
           {lead && <NamedCard item={lead} sel={sel} onFocus={onFocus} />}
-          <Overview
-            query={query}
-            sel={sel}
-            rows={{ named, facts, items }}
-            onFocus={onFocus}
-          />
+          {ask && (
+            <Overview
+              query={query}
+              sel={sel}
+              rows={{ named, facts, items }}
+              onFocus={onFocus}
+            />
+          )}
         </section>
       )}
       {partial && (
@@ -693,7 +707,8 @@ function Results({
         );
       })}
       <div className="us-end">
-        {tab && more.cursor && options ? (
+        {/* The cursor pages the facts: a tab of items alone gets one, and its Load more would add nothing. */}
+        {tab?.kinds.includes("fact") && more.cursor && options ? (
           <>
             <button className="btn" disabled={more.busy} onClick={nextPage}>
               {more.busy ? "Loading…" : "Load more"}
@@ -860,41 +875,41 @@ function ItemRow({
   onFocus: (f: Focus) => void;
 }) {
   const { ref, url } = refOf(item.source);
-  // A Slack thread opens in Slack from its row as well; the row itself opens what the memory drew from it. Not a
-  // link inside the row's button (that can't hold one), and the memory's page for it is a click away for the keyboard.
+  // A Slack thread opens in Slack from its row as well; the row itself opens what the memory drew from it. The
+  // link sits beside the row's button, not in it (a button can't hold a link), so the keyboard reaches both.
   const slack = item.source.startsWith("slack:") ? url : undefined;
   return (
-    <button
-      className="list-row us-row"
-      onClick={() => onFocus({ kind: "episode", id: item.episode_id })}
-    >
-      {badge(item.kind)}
-      <span className="us-row-main">
-        <span className="us-row-title">{titleOf(item)}</span>
-        <span className="us-row-meta">
-          {ref}
-          {item.source_kind ? ` · ${item.source_kind}` : ""}
-        </span>
-        {quoteOf(item.text) && (
-          <span className="quote">{quoteOf(item.text)}</span>
-        )}
-      </span>
-      <span className="us-row-side">
-        <span className="list-meta">{day(item.occurred_at)}</span>
-        {slack && (
-          <span
-            className="link us-row-open"
-            role="link"
-            onClick={(e) => {
-              e.stopPropagation();
-              window.open(slack, "_blank", "noopener,noreferrer");
-            }}
-          >
-            Open in Slack ↗
+    <div className="list-row us-row us-item">
+      <button
+        className="us-row-hit"
+        onClick={() => onFocus({ kind: "episode", id: item.episode_id })}
+      >
+        {badge(item.kind)}
+        <span className="us-row-main">
+          <span className="us-row-title">{titleOf(item)}</span>
+          <span className="us-row-meta">
+            {ref}
+            {item.source_kind ? ` · ${item.source_kind}` : ""}
           </span>
-        )}
-      </span>
-    </button>
+          {quoteOf(item.text) && (
+            <span className="quote">{quoteOf(item.text)}</span>
+          )}
+        </span>
+        <span className="us-row-side">
+          <span className="list-meta">{day(item.occurred_at)}</span>
+        </span>
+      </button>
+      {slack && (
+        <a
+          className="link us-row-open"
+          href={slack}
+          target="_blank"
+          rel="noopener noreferrer"
+        >
+          Open in Slack ↗
+        </a>
+      )}
+    </div>
   );
 }
 
@@ -917,6 +932,15 @@ type Asked =
  * The overview: `ask_memory`'s answer to the query, its `[episode <id>]` citations as numbers, each naming the row
  * it is. Only where the memory has an answering model (the tool is offered then).
  */
+/** ask_memory's answers on this page, by query and scope: going back to All shows the answer again, not a second
+ * search and model call. Kept until the page reloads. */
+const answered = new Map<string, { off: true } | { text: string }>();
+/** The asks under way, by the same key: a second view of the query waits for the first one's answer. */
+const asking = new Map<
+  string,
+  Promise<{ content?: { text?: string }[]; isError?: boolean }>
+>();
+
 function Overview({
   query,
   sel,
@@ -929,17 +953,42 @@ function Overview({
   onFocus: (f: Focus) => void;
 }) {
   const [a, setA] = useState<Asked>({ status: "loading" });
+  const key = JSON.stringify([query, sel.org, sel.team, sel.branch]);
   useEffect(() => {
+    const kept = answered.get(key);
+    if (kept) {
+      setA(
+        "off" in kept
+          ? { status: "off" }
+          : { status: "ok", ...cite(kept.text, rows) },
+      );
+      return;
+    }
     setA({ status: "loading" });
     let live = true;
-    mcp<{ content?: { text?: string }[]; isError?: boolean }>(
-      sel,
-      "tools/call",
-      {
-        name: "ask_memory",
-        arguments: { question: query },
-      },
-    ).then(
+    let ask = asking.get(key);
+    if (!ask) {
+      ask = mcp<{ content?: { text?: string }[]; isError?: boolean }>(
+        sel,
+        "tools/call",
+        { name: "ask_memory", arguments: { question: query } },
+      ).then(
+        (r) => {
+          if (!r.isError)
+            answered.set(key, {
+              text: (r.content ?? []).map((c) => c.text ?? "").join("\n"),
+            });
+          return r;
+        },
+        (e: Error) => {
+          if (/unknown tool/i.test(e.message)) answered.set(key, { off: true });
+          throw e;
+        },
+      );
+      asking.set(key, ask);
+      void ask.finally(() => asking.delete(key)).catch(() => {});
+    }
+    ask.then(
       (r) => {
         if (!live) return;
         const text = (r.content ?? []).map((c) => c.text ?? "").join("\n");
@@ -962,7 +1011,7 @@ function Overview({
     return () => {
       live = false;
     };
-  }, [query, sel.org, sel.team, sel.branch]);
+  }, [key]);
   const [srcOpen, setSrcOpen] = useState(false);
 
   // No answering model on this memory: no overview at all, rather than a box saying so on every search.
@@ -982,7 +1031,9 @@ function Overview({
             sel={sel}
             question={query}
             answer={a.text}
-            cited={rows.facts.map((f) => f.fact_id)}
+            // ask_memory reads its own facts, not the page's, and says which episodes it cites, not which
+            // facts: logging the page's facts would tie the rating to facts the answer never used.
+            cited={[]}
           />
         )}
       </div>
