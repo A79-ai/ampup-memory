@@ -48,7 +48,7 @@ Details of advice, runs and sessions: [advice.md](advice.md).
 
 | Route | Body | What it reads |
 |---|---|---|
-| `POST /search` | `{"data": [[row, query, k?, valid_at_µs?, snippet_chars?, …]]}` | Facts, ranked by keyword and meaning (`k` default 10; a negative `valid_at` searches all history) |
+| `POST /search` | `{"data": [[row, query, k?, valid_at_µs?, snippet_chars?, page?, options?]]}` | Facts, ranked by keyword and meaning (`k` default 10; a negative `valid_at` searches all history). With `options` (`true`, or an object of `start_date`, `end_date`, `episode_type`, as `search_memory` names them): `{hits, passages, cursor}`, each hit and passage with its `source_kind` (`slack`, `github`, `advice`, …), `passages` the source text that matches from episodes no hit cites, on the first page. When the source text can't be searched in time, the facts still answer and `partial` names what was left out |
 | `POST /query` | `{"data": [[row, <query JSON>]]}` | Typed queries, passages, metrics ([schemas-and-queries.md](schemas-and-queries.md)) |
 | `POST /episode` | `{"data": [[row, episode_id, near_text?, max_chars?]]}` | An episode's text |
 | `POST /document` | `{"data": [[row, key, at_µs?, max?]]}` | A document's version at a time; a key ending in `/` lists |

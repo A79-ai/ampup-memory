@@ -1832,6 +1832,12 @@ async fn no_read_path_returns_memory_from_outside_the_callers_scope() {
                     json!({"calls": [["owner", 50, -1, 400]]}),
                     Want::Facts,
                 ),
+                // With options: each fact's source, and the source text no fact cites, only as the caller reads.
+                (
+                    "/search",
+                    json!({"calls": [["owner", 50, -1, 400, null, true]]}),
+                    Want::Facts,
+                ),
                 (
                     "/query",
                     json!({"calls": [[{"find": "facts", "time": "all", "limit": 500}]]}),

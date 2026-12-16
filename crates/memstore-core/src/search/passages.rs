@@ -789,7 +789,8 @@ fn was_carried(carried: &HashSet<[u8; 16]>, file: &str, r: &EpisodeRow) -> bool 
     !carried.is_empty() && carried.contains(&identity(file, &r.id, &r.commit))
 }
 
-fn source_kind(source: &str) -> String {
+/// The kind of source `source` is: what comes before its first `:` (`slack`, `github`, `advice`).
+pub fn source_kind(source: &str) -> String {
     source.split(':').next().unwrap_or_default().to_lowercase()
 }
 
