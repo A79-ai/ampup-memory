@@ -1762,12 +1762,22 @@ async fn no_read_path_returns_memory_from_outside_the_callers_scope() {
     }
 
     let all_ids: Vec<Value> = tags.episodes.iter().map(|(id, _, _)| json!([id])).collect();
+    // Searches that name every episode by its id, a few to a search (`/search` names at most five things a query
+    // names): Carol's own first.
+    let named_ids: Vec<Value> = [&session_episode, &imported_episode, &trace_episode]
+        .into_iter()
+        .cloned()
+        .chain(tags.episodes.iter().map(|(id, _, _)| id.clone()))
+        .collect::<Vec<String>>()
+        .chunks(4)
+        .map(|ids| json!([ids.join(" "), 50, -1, 400, null, true]))
+        .collect();
     let entity_ids: Vec<String> = scopes.iter().map(|(_, t)| format!("deal:{t}")).collect();
     // Every caller with every selection, several at a time.
     let runs = callers
         .iter()
         .flat_map(|c| selections.iter().map(move |&sel| (c, sel)));
-    let (tags, entity_ids, all_ids) = (&tags, &entity_ids, &all_ids);
+    let (tags, entity_ids, all_ids, named_ids) = (&tags, &entity_ids, &all_ids, &named_ids);
     let session_episode = session_episode.as_str();
     let imported_episode = imported_episode.as_str();
     let trace_episode = trace_episode.as_str();
@@ -1837,6 +1847,13 @@ async fn no_read_path_returns_memory_from_outside_the_callers_scope() {
                     "/search",
                     json!({"calls": [["owner", 50, -1, 400, null, true]]}),
                     Want::Facts,
+                ),
+                // A search that names an episode by its id shows it as its own row (`named`), only to a caller
+                // who may read it: another's, named, is not found.
+                (
+                    "/search",
+                    json!({"calls": named_ids}),
+                    Want::Nothing,
                 ),
                 (
                     "/query",

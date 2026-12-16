@@ -5039,6 +5039,30 @@ pub fn fact_terms(query: &str) -> Vec<String> {
         .collect()
 }
 
+tokio::task_local! {
+    /// What a search's caller found its query names, as entity ids (`naming`): read in place of what the query names by
+    /// URL or `owner/repo#N` alone ([`named_entities`]).
+    static NAMED: Vec<String>;
+}
+
+/// `f`, its fact searches reading `named` as the entities the query names ([`named`]): the search's own lookup of what
+/// the query names (a bare `#413`, a ticket's key) found them, which its words alone don't spell out. Read within the
+/// task only: a search spawned elsewhere reads the query as [`named_entities`] does.
+pub async fn naming<F: std::future::Future>(named: Vec<String>, f: F) -> F::Output {
+    NAMED.scope(named, f).await
+}
+
+/// The entities `query` names, as the graph walk starts from them and a search puts their facts first: what the
+/// search's caller found it names ([`naming`]), else (it found none) what it names by URL or `owner/repo#N`
+/// ([`named_entities`]).
+pub fn named(query: &str) -> Vec<String> {
+    NAMED
+        .try_with(|n| n.clone())
+        .ok()
+        .filter(|n| !n.is_empty())
+        .unwrap_or_else(|| named_entities(query))
+}
+
 /// The pull requests a query names by URL or `owner/repo#N`, and the issues it names by URL, spelled as their facts'
 /// subjects are (`issue:owner/repo#N`, and `issue:owner_repo_N` as extraction may spell one): the GitHub
 /// ingester's `pr:A79-ai/agentapp#14348` (`sources/github_prs.rs`), and extraction's from a chat that links one,
@@ -5604,7 +5628,7 @@ async fn search_why_named(
         store, scope, vis, pin, who, query, k, valid_at, filter, rank, explain,
     )
     .await?;
-    let named = named_entities(query);
+    let named = named(query);
     // A classic ranking ranks as it did before, this lookup included.
     if named.is_empty() || rank.classic {
         return Ok((ranked, missed));

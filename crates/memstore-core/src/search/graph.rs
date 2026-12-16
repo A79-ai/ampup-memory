@@ -3,7 +3,7 @@
 //! - Three ranked lists. The keyword and the meaning lists are the usual ones, fused by reciprocal rank with
 //!   Graphiti's k ([`k`]) in place of the blend (see `ranked`). The third is a walk: the facts one link from where it
 //!   starts, ranked against the query.
-//! - The walk starts from the center, the entity the query names by identifier ([`super::named_entities`]) when the
+//! - The walk starts from the center, the entity the query names by identifier ([`super::named`]) when the
 //!   reader may read it, else from the entities behind the best hits ([`from`]), as Graphiti does when told nowhere to
 //!   start. It goes one link each way, not Graphiti's three: through a repository, three links reach every pull
 //!   request in it. And it starts one link out: the starting entities' own facts are already the best hits, so the
@@ -22,9 +22,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 
 use anyhow::Result;
 
-use super::{
-    Col, Filter, Hit, IndexPin, Lit, Miss, Rank, knob, named_entities, scan, search_why_once,
-};
+use super::{Col, Filter, Hit, IndexPin, Lit, Miss, Rank, knob, named, scan, search_why_once};
 use crate::{FactId, Principal, Scope, Store};
 
 /// Whether a scope that doesn't say ranks by the graph (`AMPUP_MEMORY_RANK_GRAPH`): on unless set to 0.
@@ -243,7 +241,7 @@ pub(super) async fn candidates(
     .await?;
 
     // The center: what the query names by identifier, as far as the reader may read it, its facts ranked alone.
-    let named = named_entities(query);
+    let named = named(query);
     let center_hits = match named.is_empty() {
         true => vec![],
         false => {

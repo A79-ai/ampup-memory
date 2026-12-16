@@ -1,18 +1,18 @@
-//! Fact search ordered by the decisions model (jev), where a scope asks for it (`Settings::judged_ranking`).
+//! A search's rows rated by the decisions model (jev): facts and items (a pull request, a ticket, a thread, a
+//! session, an advice note, a skill) alike, once, at the end of a search (`server::universal::rank`).
 //!
-//! Keyword, meaning and the graph walk only choose the candidates: the graph ranking's pool, every scope's gathered
-//! and deduplicated first (`server::fact_search`). The model reads each candidate's fact and says how directly it
-//! answers the query ([`RELEVANT`]); the pool is sorted by that alone, equal scores in the graph ranking's order. Only a
-//! pull request or ticket the query names exactly goes first whatever the model said ([`is_named`]): its own facts
-//! are often bare, so the model can't tell they're it.
+//! Keyword, meaning and the graph walk only choose the candidates: fact search gathers them (`server::fact_search`) and
+//! source text finds the items. The model reads each candidate's line (a fact's, or an item's title and best line) and
+//! says how directly it answers the query ([`RELEVANT`], [`RELEVANT_ITEM`]); the caller sorts by that alone. Nothing is
+//! pinned by score: what the query names comes back as its own row, ahead of the rest (`server::universal::by_name`).
 //!
 //! The question is written for work memory (code, pull requests, tickets, decisions, customers), not the recall
-//! judge's personal-chat ones (`crate::recall_judge`), and the whole pool is sorted, not two hits moved. On by
-//! default where the server has a decisions model (`server::fact_search::ranks_judged`).
+//! judge's personal-chat ones (`crate::recall_judge`). On by default where the server has a decisions model
+//! (`server::fact_search::ranks_judged`).
 //!
 //! Never slower than the caller can wait ([`Budget`]), and never a failed search: no decisions model, a model that
-//! hasn't answered in time, a failed request or a fact left unanswered, and the caller keeps the graph ranking's
-//! order. The model's scores are kept a while ([`KEPT_FOR`]), so an agent's repeated searches don't ask again.
+//! hasn't answered in time, a failed request or a row left unanswered, and the caller keeps the order the rows came
+//! in. The model's scores are kept a while ([`KEPT_FOR`]), so an agent's repeated searches don't ask again.
 
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
@@ -23,11 +23,14 @@ use memstore_core::genai_trace::{Prompt, with_prompt};
 use serde_json::json;
 
 use crate::decide::{Decider, Question};
-use crate::{FactId, search};
+use crate::search;
 
-/// The version of the question asked: part of every kept score's key, so a score from an earlier question is never
-/// read as one of this one's. Change it with [`RELEVANT`].
+/// The version of the question asked of a fact: part of every kept score's key, so a score from an earlier question is
+/// never read as one of this one's. Change it with [`RELEVANT`].
 pub const PROMPT_VERSION: &str = "jev_rank.v1";
+
+/// The version of the question asked of an item ([`RELEVANT_ITEM`]), as [`PROMPT_VERSION`] is of a fact's.
+pub const ITEM_PROMPT_VERSION: &str = "jev_rank.item.v1";
 
 /// Asked of each candidate. Work memory's queries name things (a pull request, a ticket, a customer) or ask why and
 /// how; a fact that only shares the query's words should rank below one that answers it. A stricter question (is it
@@ -37,14 +40,21 @@ const RELEVANT: &str = "The user is searching their team's work memory: code, pu
     architecture, decisions and customers. Does this fact give direct context, a decision or an answer for the \
     user's query, rather than only sharing words with it? The fact: ";
 
+/// Asked of each item: the same question as [`RELEVANT`], of a whole pull request, ticket, conversation, session,
+/// advice note or skill, read as its title and the line of it that best matches the query.
+const RELEVANT_ITEM: &str = "The user is searching their team's work memory: code, pull requests, tickets, \
+    architecture, decisions and customers. Does this item (a pull request, ticket, conversation, session, advice \
+    note or skill, given as its kind, title and the line of it that best matches the query) give direct context, a \
+    decision or an answer for the user's query, rather than only sharing words with it? The item: ";
+
 /// Facts the model is asked about from each of a search's lists (keyword, meaning, the graph walk and the entity the
-/// query names), each fact once: up to 60 where the query names nothing. Set by `AMPUP_MEMORY_RANK_JUDGED_PER_LIST`
+/// query names), each fact once: up to 80, and up to 60 where the query names nothing. Set by `AMPUP_MEMORY_RANK_JUDGED_PER_LIST`
 /// (20 when unset; at least 1).
 pub fn per_list() -> usize {
     search::knob("JUDGED_PER_LIST", 20.0).max(1.0) as usize
 }
 
-/// Facts per request, at most: a search's requests are all sent at once, so smaller ones answer sooner. Set by
+/// Rows per request, at most: a search's requests are all sent at once, so smaller ones answer sooner. Set by
 /// `AMPUP_MEMORY_RANK_JUDGED_PER_REQUEST` (5 when unset; at least 1).
 fn per_request() -> usize {
     search::knob("JUDGED_PER_REQUEST", 5.0).max(1.0) as usize
@@ -82,11 +92,11 @@ impl Budget {
     };
 }
 
-/// A kept score's key: the query (normalized, hashed), the fact, the question asked and the model asked.
+/// A kept score's key: the query (normalized, hashed), the row ([`Rated::id`]), the question asked and the model asked.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct Key {
     query: u64,
-    fact: FactId,
+    row: String,
     prompt: &'static str,
     model: String,
 }
@@ -130,190 +140,136 @@ fn query_key(query: &str) -> u64 {
     h.finish()
 }
 
-/// The pull requests and tickets `query` names exactly (`ampup-memory#369`, `PR 13786`, `PDE-6265`, `PDE 6265`): each
-/// as its number and, where the query gives one, the repo or ticket prefix before it, both reduced to letters and
-/// digits (`("369", "ampupmemory")`, `("6265", "pde")`).
-fn named_items(query: &str) -> Vec<(String, String)> {
-    let words: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
-    let mut named = Vec::new();
-    for (i, w) in words.iter().enumerate() {
-        let w: String = w
-            .trim_matches(|c: char| !c.is_alphanumeric() && c != '#')
-            .to_string();
-        let number: String = w
-            .chars()
-            .rev()
-            .take_while(char::is_ascii_digit)
-            .collect::<Vec<_>>()
-            .into_iter()
-            .rev()
-            .collect();
-        if number.len() < 2 {
-            continue;
-        }
-        let mut prefix: String = w[..w.len() - number.len()]
-            .chars()
-            .filter(char::is_ascii_alphanumeric)
-            .collect();
-        // `PDE 6265`: a bare number after a ticket prefix written apart.
-        if prefix.is_empty() && i > 0 && words[i - 1].chars().all(|c| c.is_ascii_alphabetic()) {
-            let before = words[i - 1].as_str();
-            if before != "pr"
-                && before != "pull"
-                && before != "issue"
-                && before != "ticket"
-                && before.len() <= 5
-            {
-                prefix = before.to_string();
-            }
-        }
-        named.push((number, prefix));
-    }
-    named
+/// One row the model rates: a fact, or an item (a pull request, a ticket, a thread, a session, an advice note, a skill).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Rated {
+    /// What its kept score is kept under: a fact's id, or `item:` and its episode's.
+    pub id: String,
+    /// What the model reads of it: a fact's line (`crate::recall_judge::line`), or an item's kind, title and best line.
+    pub line: String,
+    /// An item, asked [`RELEVANT_ITEM`]; else a fact, asked [`RELEVANT`].
+    pub item: bool,
 }
 
-/// Whether `fact` is itself one of the pull requests or tickets `named`: its entity is a `pr:` or `issue:` whose
-/// number is the named one (whole, not a part of a longer number) and that holds the named prefix, if any.
-fn is_named(fact: &crate::Fact, named: &[(String, String)]) -> bool {
-    let entity = fact.entity.as_str().to_lowercase();
-    if !(entity.starts_with("pr:") || entity.starts_with("issue:")) {
-        return false;
-    }
-    let flat: String = entity.chars().filter(char::is_ascii_alphanumeric).collect();
-    let tail: String = flat
-        .chars()
-        .rev()
-        .take_while(char::is_ascii_digit)
-        .collect::<Vec<_>>()
-        .into_iter()
-        .rev()
-        .collect();
-    named
-        .iter()
-        .any(|(number, prefix)| tail == *number && flat.contains(&format!("{prefix}{number}")))
-}
-
-/// `hits` (the graph ranking's order, best first, already deduplicated across scopes) ordered by the model for
-/// `query`: the pull request or ticket it names first, then by how directly the model judged each answers the query, equal scores in the graph
-/// ranking's order; each hit's score in its explanation (`Parts::judged`). `searched`: how long the search took.
-/// `Err` holds the hits as they came where the model can't order them in time.
-pub async fn order(
+/// How directly each of `rated` answers `query`, as the model says (0 to 1), in `rated`'s order; None where it can't
+/// say in time ([`Budget`]), the caller then keeping the order the rows came in. `searched`: how long the search took.
+/// Every row is asked in one batch: a fact and an item are rated by the same step, so their scores compare.
+pub async fn scores(
     query: &str,
-    mut hits: Vec<search::Hit>,
+    rated: &[Rated],
     budget: Budget,
     searched: Duration,
-) -> Result<Vec<search::Hit>, Vec<search::Hit>> {
-    if query.trim().is_empty() || hits.len() < 2 {
-        return Err(hits);
+) -> Option<Vec<f64>> {
+    if query.trim().is_empty() || rated.len() < 2 {
+        return None;
     }
     if budget.searched_by.is_some_and(|by| searched > by) {
         eprintln!(
             "jev rank: skipped, the search took {} ms",
             searched.as_millis()
         );
-        return Err(hits);
+        return None;
     }
-    // A query and the facts it found go only where extraction sends the organization's data.
+    // A query and the rows it found go only where extraction sends the organization's data.
     let d = match Decider::on_extraction_route() {
         Ok(Some(d)) => d,
-        Ok(None) => return Err(hits),
+        Ok(None) => return None,
         Err(e) => {
             eprintln!("jev rank: no decisions model ({e:#})");
-            return Err(hits);
+            return None;
         }
     };
     let started = Instant::now();
     let (q, model) = (query_key(query), d.model().to_string());
-    let key = |h: &search::Hit| Key {
+    let key = |r: &Rated| Key {
         query: q,
-        fact: h.fact.fact_id.clone(),
-        prompt: PROMPT_VERSION,
+        row: r.id.clone(),
+        prompt: match r.item {
+            true => ITEM_PROMPT_VERSION,
+            false => PROMPT_VERSION,
+        },
         model: model.clone(),
     };
-    let mut score: Vec<Option<f64>> = hits.iter().map(|h| SCORES.get(&key(h))).collect();
-    let ask: Vec<usize> = (0..hits.len()).filter(|&i| score[i].is_none()).collect();
+    let mut score: Vec<Option<f64>> = rated.iter().map(|r| SCORES.get(&key(r))).collect();
+    let ask: Vec<usize> = (0..rated.len()).filter(|&i| score[i].is_none()).collect();
     if !ask.is_empty() {
         let state = json!({"user_query": query.chars().take(3_000).collect::<String>()});
-        let requests: Vec<_> = ask
-            .chunks(per_request())
-            .map(|chunk| {
-                let questions = chunk
-                    .iter()
-                    .map(|&i| {
-                        let line = crate::recall_judge::line(&hits[i].fact);
-                        (
-                            format!("f{i}"),
-                            Question::Likely(format!("{RELEVANT}{line}")),
+        // Facts and items are asked apart, each request one question's: a request's prompt is its question's text.
+        let (items, facts): (Vec<usize>, Vec<usize>) = ask.iter().partition(|&&i| rated[i].item);
+        let requests: Vec<_> = [(facts, RELEVANT), (items, RELEVANT_ITEM)]
+            .into_iter()
+            .flat_map(|(rows, question)| {
+                rows.chunks(per_request())
+                    .map(|chunk| {
+                        let questions = chunk
+                            .iter()
+                            .map(|&i| {
+                                let line = rated[i].line.replace('\n', " ");
+                                (
+                                    format!("r{i}"),
+                                    Question::Likely(format!("{question}{line}")),
+                                )
+                            })
+                            .collect();
+                        // Each question is the request's question and a row: its fixed text is the question.
+                        with_prompt(
+                            Prompt::of("decide.jev_rank", &[question]),
+                            d.decide(&state, questions),
                         )
                     })
-                    .collect();
-                // Each question is RELEVANT and a fact: its fixed text is RELEVANT.
-                with_prompt(
-                    Prompt::of("decide.jev_rank", &[RELEVANT]),
-                    d.decide(&state, questions),
-                )
+                    .collect::<Vec<_>>()
             })
             .collect();
         let answered = tokio::time::timeout(budget.wait, futures::future::join_all(requests)).await;
         let Ok(answered) = answered else {
             eprintln!(
-                "jev rank: no decisions within {} ms, the graph ranking's order kept",
+                "jev rank: no decisions within {} ms, the order found kept",
                 budget.wait.as_millis()
             );
-            return Err(hits);
+            return None;
         };
         for a in answered {
             match a {
                 Ok(a) => {
                     for (name, answer) in a {
-                        let i = name.strip_prefix('f').and_then(|n| n.parse::<usize>().ok());
+                        let i = name.strip_prefix('r').and_then(|n| n.parse::<usize>().ok());
                         if let Some(s) = i.and_then(|i| score.get_mut(i)) {
                             *s = Some(answer.likely());
                         }
                     }
                 }
                 Err(e) => {
-                    eprintln!("jev rank: a request failed ({e:#}), the graph ranking's order kept");
-                    return Err(hits);
+                    eprintln!("jev rank: a request failed ({e:#}), the order found kept");
+                    return None;
                 }
             }
         }
         let unanswered = ask.iter().filter(|&&i| score[i].is_none()).count();
         if unanswered > 0 {
-            eprintln!("jev rank: {unanswered} facts unanswered, the graph ranking's order kept");
-            return Err(hits);
+            eprintln!("jev rank: {unanswered} rows unanswered, the order found kept");
+            return None;
         }
         for &i in &ask {
-            SCORES.put(key(&hits[i]), score[i].unwrap_or_default());
+            SCORES.put(key(&rated[i]), score[i].unwrap_or_default());
         }
     }
-    let score: Vec<f64> = score.into_iter().map(Option::unwrap_or_default).collect();
-    // Pinned hits first in the graph ranking's order, then the model's score; a stable sort, so equal
-    // scores keep the graph ranking's order.
-    // The pull request or ticket the query names exactly comes first whatever the model said: its own facts are often
-    // bare (`pr:… · repo: agentapp`), so the model can't tell they're it.
-    let named = named_items(query);
-    let pin: Vec<bool> = hits.iter().map(|h| is_named(&h.fact, &named)).collect();
-    let mut order: Vec<usize> = (0..hits.len()).collect();
-    // Then, where the query names an entity, its facts, then those of what is one link from it, then the rest
-    // (`Parts::graph_distance`), the model's score ordering each group.
-    let group = |i: usize| hits[i].parts.graph_distance.unwrap_or(2);
-    order.sort_by(|&a, &b| match (pin[a], pin[b]) {
-        (true, true) => std::cmp::Ordering::Equal,
-        (true, false) => std::cmp::Ordering::Less,
-        (false, true) => std::cmp::Ordering::Greater,
-        (false, false) => group(a).cmp(&group(b)).then(score[b].total_cmp(&score[a])),
-    });
     eprintln!(
-        "jev rank ({} pinned): {} facts ordered ({} scores kept from before) in {} ms",
-        pin.iter().filter(|&&p| p).count(),
-        hits.len(),
-        hits.len() - ask.len(),
+        "jev rank: {} rows rated ({} items, {} scores kept from before) in {} ms",
+        rated.len(),
+        rated.iter().filter(|r| r.item).count(),
+        rated.len() - ask.len(),
         started.elapsed().as_millis(),
     );
-    for (h, s) in hits.iter_mut().zip(&score) {
-        h.parts.judged = Some(*s as f32);
-    }
-    let mut taken: Vec<Option<search::Hit>> = hits.into_iter().map(Some).collect();
-    Ok(order.into_iter().filter_map(|i| taken[i].take()).collect())
+    Some(score.into_iter().map(Option::unwrap_or_default).collect())
+}
+
+/// `hits`' facts as the model rates them ([`Rated`]).
+pub fn facts(hits: &[search::Hit]) -> Vec<Rated> {
+    hits.iter()
+        .map(|h| Rated {
+            id: h.fact.fact_id.to_string(),
+            line: crate::recall_judge::line(&h.fact),
+            item: false,
+        })
+        .collect()
 }

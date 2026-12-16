@@ -1,0 +1,725 @@
+//! The search every caller runs: `/search`, `search_memory` (its JSON answer and its text answer, `super::cards`),
+//! the prompt hook's recall and `ask_memory`. Three paths find rows, and one step orders them:
+//!
+//! - By name ([`by_name`]): what the query names exactly (a pull request or ticket by its number, a session by its id,
+//!   a skill by its name, an advice note by its title) comes back as its own row, ahead of every other. A pull request
+//!   or ticket it finds is also where fact search's graph walk starts (`search::naming`), so a bare `#413` reads as
+//!   `owner/repo#413` does.
+//! - By facts (`super::fact_search`): keyword, meaning and the graph walk gather the facts; it ranks nothing itself.
+//! - By source text (`Reads::passages`): the episodes whose text matches, each one row of its kind ([`Kind`]): a pull
+//!   request, a ticket, a thread, a session, an advice note, a skill. Advice and skills are kept as documents whose text
+//!   is indexed, so source text finds them; their working files (indexes, graphs, candidates) are left out.
+//!
+//! Then the decisions model rates every row once, facts and items in one batch ([`rank`], `crate::jev_rank`), and the
+//! rows are grouped by kind, each group in order of its rows' scores, the groups in order of their best row ([`groups`]).
+//! Where the model can't rate them in time, or there is none, each path's own order is kept. Callers differ only in
+//! which kinds they ask for, how long the model may take (`jev_rank::Budget`), and how they write the rows.
+
+use std::collections::{HashMap, HashSet};
+use std::time::Duration;
+
+use serde_json::{Value, json};
+
+use super::fact_search;
+use super::reads::Reads;
+use crate::{Principal, Store, search};
+
+/// The kinds of row a search returns, as `/search`'s `kinds` option and each row's `kind` name them.
+pub(super) const KINDS: [&str; 7] = [
+    "fact", "pr", "ticket", "thread", "session", "advice", "skill",
+];
+
+/// An item: one episode the search found by its source text or by name, as one row of its kind.
+#[derive(Clone, Debug)]
+pub(super) struct Item {
+    /// Its kind ([`kind_of`]): `pr`, `ticket`, `thread`, `session`, `advice`, `skill`, or its source's kind
+    /// (`email`, `meeting`, …) for any other.
+    pub kind: String,
+    pub episode_id: String,
+    pub source: String,
+    pub occurred_at: i64,
+    /// What it is called: a pull request's or ticket's title, a skill's or advice note's, else its source.
+    pub title: String,
+    /// The part of its text that best matches the query.
+    pub text: String,
+    /// Source text's own score (reciprocal-rank fusion), or none for an item found by name.
+    pub score: f32,
+    /// The decisions model's score, once [`rank`] rated it.
+    pub judged: Option<f32>,
+    /// Found by name: pinned first, never rated.
+    pub named: bool,
+    /// The scope read it is from, across scopes.
+    pub scope: Option<String>,
+}
+
+impl Item {
+    /// What the decisions model reads of it: its kind, its title and its best line.
+    fn line(&self) -> String {
+        let text: String = self.text.chars().take(400).collect();
+        format!("{} · {} · {}", self.kind, self.title, text)
+    }
+
+    /// As a search's JSON answer writes it.
+    pub fn to_json(&self) -> Value {
+        let mut v = json!({
+            "kind": self.kind, "episode_id": self.episode_id, "source": self.source,
+            "source_kind": search::passages::source_kind(&self.source),
+            "occurred_at": self.occurred_at, "title": self.title, "text": self.text,
+            "score": self.score,
+        });
+        if let Some(j) = self.judged {
+            v["judged"] = json!(j);
+        }
+        if self.named {
+            v["named"] = json!(true);
+        }
+        if let Some(s) = &self.scope {
+            v["scope"] = json!(s);
+        }
+        v
+    }
+}
+
+/// Orders a search's rows once, at its end: the first `found.rate` facts fact search gathered for the model, and every
+/// item, rated in one batch (`crate::jev_rank::scores`). Each is then sorted by its score, equal scores keeping the
+/// order found; facts past `found.rate` keep theirs after them. Then the facts are cut to `depth` ([`fact_search::cut`]).
+/// Where the model can't rate them in time, or the scope isn't ordered by it, each path's own order is kept: the graph
+/// ranking's for facts, source text's for items. Named items are never rated: they come first.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn rank(
+    reads: &Reads,
+    query: &str,
+    found: &mut fact_search::Found,
+    items: &mut [Item],
+    depth: usize,
+    explain: bool,
+    budget: crate::jev_rank::Budget,
+    searched: Duration,
+) -> bool {
+    let judged = found.judged;
+    let mut rated_ok = false;
+    if judged {
+        let rate = found.rate.min(found.hits.items.len());
+        let mut rated = crate::jev_rank::facts(&found.hits.items[..rate]);
+        rated.extend(items.iter().map(|i| crate::jev_rank::Rated {
+            id: format!("item:{}", i.episode_id),
+            line: i.line(),
+            item: true,
+        }));
+        if let Some(scores) = crate::jev_rank::scores(query, &rated, budget, searched).await {
+            rated_ok = true;
+            let (facts, item_scores) = scores.split_at(rate);
+            let mut order: Vec<usize> = (0..rate).collect();
+            // A stable sort: equal scores keep the graph ranking's order.
+            order.sort_by(|&a, &b| facts[b].total_cmp(&facts[a]));
+            let mut taken: Vec<Option<search::Hit>> =
+                found.hits.items.drain(..rate).map(Some).collect();
+            let mut sorted: Vec<search::Hit> = order
+                .into_iter()
+                .filter_map(|i| {
+                    let mut h = taken[i].take()?;
+                    h.parts.judged = Some(facts[i] as f32);
+                    Some(h)
+                })
+                .collect();
+            sorted.append(&mut found.hits.items);
+            found.hits.items = sorted;
+            for (i, s) in items.iter_mut().zip(item_scores) {
+                i.judged = Some(*s as f32);
+            }
+            items.sort_by(|a, b| {
+                b.judged
+                    .unwrap_or_default()
+                    .total_cmp(&a.judged.unwrap_or_default())
+            });
+        }
+        crate::phases::mark("jev ranked");
+    }
+    fact_search::cut(reads, found, depth, explain);
+    rated_ok
+}
+
+/// The kinds of a search's rows in the order their groups are shown: the kinds in order of their best row's score,
+/// `fact`'s best being `facts` (None: no facts; the first fact's score). Where the model didn't rate them, facts first,
+/// then the items' kinds as source text found them. Kinds with no rows are left out.
+pub(super) fn groups(facts: Option<f32>, items: &[Item], judged: bool) -> Vec<String> {
+    let mut best: Vec<(String, f32, usize)> = vec![];
+    if let Some(f) = facts {
+        best.push(("fact".into(), f, 0));
+    }
+    for (i, item) in items.iter().enumerate() {
+        let score = item.judged.unwrap_or(f32::MIN);
+        match best.iter_mut().find(|(k, _, _)| *k == item.kind) {
+            Some(b) => b.1 = b.1.max(score),
+            None => best.push((item.kind.clone(), score, i + 1)),
+        }
+    }
+    match judged {
+        true => best.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.2.cmp(&b.2))),
+        false => best.sort_by_key(|b| b.2),
+    }
+    best.into_iter().map(|(k, _, _)| k).collect()
+}
+
+/// How many rows of each kind an answer has: facts and items, the named ones counted with their kind.
+pub(super) fn counts(facts: usize, named: &[Item], items: &[Item]) -> Value {
+    let mut out: serde_json::Map<String, Value> = serde_json::Map::new();
+    if facts > 0 {
+        out.insert("fact".into(), json!(facts));
+    }
+    for i in named.iter().chain(items) {
+        let n = out.get(&i.kind).and_then(Value::as_u64).unwrap_or(0);
+        out.insert(i.kind.clone(), json!(n + 1));
+    }
+    Value::Object(out)
+}
+
+/// `kinds` (a search's `kinds` option) checked: each one of [`KINDS`]. Empty asks for every kind.
+pub(super) fn kinds(v: &Value) -> std::result::Result<Vec<String>, String> {
+    let list: Vec<&Value> = match v {
+        Value::Null => return Ok(vec![]),
+        Value::String(_) => vec![v],
+        Value::Array(a) => a.iter().collect(),
+        _ => return Err("kinds is a kind or a list of them".into()),
+    };
+    list.into_iter()
+        .map(|k| match k.as_str() {
+            Some(k) if KINDS.contains(&k) => Ok(k.to_string()),
+            _ => Err(format!(
+                "unknown kind {k}: a search's kinds are {}",
+                KINDS.join(", ")
+            )),
+        })
+        .collect()
+}
+
+/// Whether a search asking for `kinds` reads facts (none asked, or `fact` among them).
+pub(super) fn wants_facts(kinds: &[String]) -> bool {
+    kinds.is_empty() || kinds.iter().any(|k| k == "fact")
+}
+
+/// Whether a search asking for `kinds` reads source text (none asked, or any kind but `fact`).
+pub(super) fn wants_items(kinds: &[String]) -> bool {
+    kinds.is_empty() || kinds.iter().any(|k| k != "fact")
+}
+
+/// Items a search keeps from source text at most, before the facts' episodes are left out: each is rated with the facts.
+const ITEMS: usize = 20;
+
+/// Source text read per search for its items, best first, before those that say none of the query's words and repeats
+/// of one episode are left out.
+const ITEM_POOL: usize = 40;
+
+/// Things a query names that a search looks up at most: past it, the rest of the query is only searched.
+const NAMED_MAX: usize = 5;
+
+/// What a query names exactly ([`by_name`]): each as its own row, and the pull requests and tickets among them as the
+/// entities fact search's graph walk starts from (`search::naming`).
+#[derive(Clone, Debug, Default)]
+pub(super) struct Named {
+    pub items: Vec<Item>,
+    pub entities: Vec<String>,
+}
+
+/// What `query` names exactly, as far as the reader may read it:
+///
+/// - a pull request or ticket by its number ([`numbers`]): `#413`, `ampup-memory#413`, `PR 413`, `PDE-6288`,
+///   `PDE 6288`, or by its URL or `owner/repo#N` (`search::named_entities`);
+/// - an episode by its id, a session by its id;
+/// - a skill by its name, an advice note by its situation (the query is the name, or holds it whole).
+///
+/// A lookup that fails names nothing: the search still runs.
+pub(super) async fn by_name(reads: &Reads, store: &Store, who: &Principal, query: &str) -> Named {
+    match named(reads, store, who, query).await {
+        Ok(n) => n,
+        Err(e) => {
+            eprintln!("search: by name: {}", super::writer::redacted(&e));
+            Named::default()
+        }
+    }
+}
+
+async fn named(
+    reads: &Reads,
+    store: &Store,
+    who: &Principal,
+    query: &str,
+) -> anyhow::Result<Named> {
+    let mut out = Named::default();
+    // Pull requests and tickets: the entities whose number the query names, then each one's own episode.
+    let numbers = numbers(query);
+    let mut entities: Vec<String> = search::named_entities(query);
+    if !numbers.is_empty() {
+        let range = |kind: &str| {
+            search::Filter::And(vec![
+                search::Filter::Cmp(
+                    search::Col::Entity,
+                    search::Op::Ge,
+                    search::Lit::Str(format!("{kind}:")),
+                ),
+                search::Filter::Cmp(
+                    search::Col::Entity,
+                    search::Op::Lt,
+                    search::Lit::Str(format!("{kind};")),
+                ),
+            ])
+        };
+        let filter = search::Filter::And(vec![
+            search::Filter::Or(vec![range("pr"), range("issue")]),
+            search::Filter::Or(
+                numbers
+                    .iter()
+                    .map(|(n, _)| search::Filter::Contains(search::Col::Entity, n.clone()))
+                    .collect(),
+            ),
+        ]);
+        for f in reads
+            .read_where(store, who, &filter, Some(i64::MAX))
+            .await?
+        {
+            let e = f.entity.to_string();
+            if is_named(&e, &numbers) && !entities.contains(&e) {
+                entities.push(e);
+            }
+        }
+    }
+    entities.truncate(NAMED_MAX * 2);
+    // Ids: an episode's, or a session's (its record's source ends `:session:<id>`).
+    let words: Vec<&str> = query
+        .split_whitespace()
+        .map(|w| w.trim_matches(|c: char| !c.is_alphanumeric() && c != '-'))
+        .filter(|w| looks_like_id(w))
+        .collect();
+    let mut wanted: Vec<String> = vec![];
+    for w in &words {
+        if reads.holder(w, who).is_some() && !wanted.iter().any(|x| x == w) {
+            wanted.push(w.to_string());
+        }
+    }
+    let sessions: Vec<&str> = words.iter().copied().filter(|w| is_uuid(w)).collect();
+    // Records by their source, in one pass over the episodes the reader may read: each named entity's own (an ingester
+    // writes a pull request's as `github:owner/repo#N`, a Linear ticket's as `linear:workspace/KEY`), a pull request
+    // or ticket whose number the query names (one with no facts yet too), and the session named by its id. An entity
+    // only extraction spelled (`pr:owner_repo_413`) is only where the walk starts.
+    let sources: Vec<String> = entities.iter().flat_map(|e| record_sources(e)).collect();
+    let mut prefixes: Vec<&str> = sources.iter().map(String::as_str).collect();
+    if !numbers.is_empty() {
+        prefixes.extend(["github:", "gitlab:", "linear:"]);
+    }
+    if !sessions.is_empty() {
+        prefixes.push("mcp:remember_memory:");
+    }
+    if !prefixes.is_empty() {
+        for s in reads.sessions() {
+            for (id, source, _) in s.sourced(store, who, &prefixes).await? {
+                let named = sources.contains(&source)
+                    || record_named(&source, &numbers)
+                    || sessions
+                        .iter()
+                        .any(|w| source.ends_with(&format!(":session:{w}")));
+                if named && !wanted.contains(&id) {
+                    wanted.push(id);
+                }
+            }
+        }
+    }
+    // Skills by name, advice notes by situation: the query is the name, or holds it whole.
+    let asked = slug(query);
+    if asked.contains('-') || asked.len() >= 6 {
+        for s in reads.sessions() {
+            let keys = s
+                .documents(who, crate::compile::SKILLS, None)
+                .into_iter()
+                .chain(s.documents(who, "advice/", None))
+                .chain(s.documents(who, "advice-mine/", None));
+            for key in keys {
+                if !is_titled_document(&key) {
+                    continue;
+                }
+                let name = key.rsplit('/').next().unwrap_or_default();
+                if names(&asked, name)
+                    && let Some((id, _, _)) = s.document(store, who, &key, None).await?
+                    && !wanted.contains(&id)
+                {
+                    wanted.push(id);
+                }
+            }
+        }
+    }
+    wanted.truncate(NAMED_MAX);
+    if !wanted.is_empty() {
+        let found = reads.episodes(store, who, &wanted).await?;
+        for id in &wanted {
+            let Some((i, ep)) = found.get(id) else {
+                continue;
+            };
+            let text = String::from_utf8_lossy(&ep.body);
+            let kind = kind_of(&ep.source, ep.document.as_deref(), &ep.about)
+                .unwrap_or_else(|| search::passages::source_kind(&ep.source));
+            out.items.push(Item {
+                kind,
+                episode_id: id.clone(),
+                source: ep.source.clone(),
+                occurred_at: ep.occurred_at,
+                title: title_of(&text),
+                text: super::best_window(&text, query, super::PASSAGE_CHARS),
+                score: 0.0,
+                judged: None,
+                named: true,
+                scope: reads
+                    .fans_out()
+                    .then(|| reads.session_at(*i).scope().to_string()),
+            });
+        }
+    }
+    out.entities = entities;
+    Ok(out)
+}
+
+/// The pull requests and tickets `query` names by number (`ampup-memory#369`, `#413`, `PR 13786`, `PDE-6265`,
+/// `PDE 6265`): each as its number and the repo or ticket prefix before it, if the query gives one, both reduced to
+/// letters and digits (`("369", "ampupmemory")`, `("6265", "pde")`). A bare number counts only after `#`, or after
+/// `pr`, `pull`, `mr`, `issue` or `ticket`: a year or an amount names nothing.
+fn numbers(query: &str) -> Vec<(String, String)> {
+    let words: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
+    let mut named = Vec::new();
+    for (i, w) in words.iter().enumerate() {
+        let w: String = w
+            .trim_matches(|c: char| !c.is_alphanumeric() && c != '#')
+            .to_string();
+        let number: String = w
+            .chars()
+            .rev()
+            .take_while(char::is_ascii_digit)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        if number.len() < 2 {
+            continue;
+        }
+        let before = &w[..w.len() - number.len()];
+        let mut prefix: String = before.chars().filter(char::is_ascii_alphanumeric).collect();
+        let marked = before.ends_with('#') || before.ends_with('-');
+        let after_word = i > 0
+            && matches!(
+                words[i - 1].as_str(),
+                "pr" | "pull" | "mr" | "issue" | "ticket"
+            );
+        // `PDE 6265`: a bare number after a ticket prefix written apart.
+        let mut apart = false;
+        if prefix.is_empty()
+            && before.is_empty()
+            && i > 0
+            && !after_word
+            && words[i - 1].chars().all(|c| c.is_ascii_alphabetic())
+            && (2..=5).contains(&words[i - 1].len())
+        {
+            prefix = words[i - 1].clone();
+            apart = true;
+        }
+        if marked || after_word || apart || !prefix.is_empty() {
+            named.push((number, prefix));
+        }
+    }
+    named
+}
+
+/// Whether `entity` is one of the pull requests or tickets `named`: a `pr:` or `issue:` whose number is the named one
+/// (whole, not a part of a longer number) and that holds the named prefix, if any.
+fn is_named(entity: &str, named: &[(String, String)]) -> bool {
+    let entity = entity.to_lowercase();
+    (entity.starts_with("pr:") || entity.starts_with("issue:")) && numbered(&entity, named)
+}
+
+/// Whether `source` is the record of one of the pull requests or tickets `named`, as an ingester writes it
+/// (`github:owner/repo#N`, `gitlab:group/project#!N`, `linear:workspace/KEY-N`): not a review thread, a repo's skill or
+/// a connector's state, which only name the number.
+fn record_named(source: &str, named: &[(String, String)]) -> bool {
+    let source = source.to_lowercase();
+    let record = match source.split_once(':') {
+        Some(("github" | "gitlab", id)) => match id.rsplit_once('#') {
+            Some((repo, n)) => {
+                let n = n.trim_start_matches('!');
+                repo.contains('/') && !n.is_empty() && n.chars().all(|c| c.is_ascii_digit())
+            }
+            None => false,
+        },
+        Some(("linear", id)) => id.contains('/'),
+        _ => false,
+    };
+    record && numbered(&source, named)
+}
+
+/// Whether `text` (an entity or a source, in lower case) ends in one of the `named` numbers, whole, after its prefix.
+fn numbered(text: &str, named: &[(String, String)]) -> bool {
+    let flat: String = text.chars().filter(char::is_ascii_alphanumeric).collect();
+    let tail: String = flat
+        .chars()
+        .rev()
+        .take_while(char::is_ascii_digit)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    named
+        .iter()
+        .any(|(number, prefix)| tail == *number && flat.contains(&format!("{prefix}{number}")))
+}
+
+/// The sources an ingester writes an entity's own record under: a GitHub pull request or issue
+/// (`pr:owner/repo#N` → `github:owner/repo#N`), a GitLab merge request (`pr:group/project!N` →
+/// `gitlab:group/project#!N`) or issue, a Linear ticket (`issue:workspace/KEY-1` → `linear:workspace/KEY-1`).
+fn record_sources(entity: &str) -> Vec<String> {
+    let Some((kind, id)) = entity.split_once(':') else {
+        return vec![];
+    };
+    match (kind, id.split_once('#'), id.rsplit_once('!')) {
+        ("pr", _, Some((project, n))) => vec![format!("gitlab:{project}#!{n}")],
+        ("pr" | "issue", Some((repo, n)), _) if !repo.contains('_') => {
+            vec![format!("github:{repo}#{n}"), format!("gitlab:{repo}#{n}")]
+        }
+        ("issue", None, _) if id.contains('/') => vec![format!("linear:{id}")],
+        _ => vec![],
+    }
+}
+
+/// Whether a word of a query may be an id: long, of letters, digits and dashes, with digits in it.
+fn looks_like_id(w: &str) -> bool {
+    w.len() >= 16
+        && w.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+        && w.chars().any(|c| c.is_ascii_digit())
+}
+
+/// Whether a word is a UUID, as a session's id is.
+fn is_uuid(w: &str) -> bool {
+    let parts: Vec<&str> = w.split('-').collect();
+    parts.iter().map(|p| p.len()).collect::<Vec<_>>() == [8, 4, 4, 4, 12]
+        && parts
+            .iter()
+            .all(|p| p.chars().all(|c| c.is_ascii_hexdigit()))
+}
+
+/// Text as a document's name is written: lower case, its words joined by `-`.
+fn slug(text: &str) -> String {
+    text.to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect::<Vec<_>>()
+        .join("-")
+}
+
+/// Whether the query (as [`slug`] writes it) names `name`: it is the name, or holds it whole, the name being of
+/// two words or more.
+fn names(asked: &str, name: &str) -> bool {
+    let name = slug(name);
+    !name.is_empty()
+        && (asked == name
+            || (name.contains('-') && format!("-{asked}-").contains(&format!("-{name}-"))))
+}
+
+/// Whether a document is a skill or an advice note, named by its key's last part, not one of their working files.
+fn is_titled_document(key: &str) -> bool {
+    if let Some(slug) = key.strip_prefix(crate::compile::SKILLS) {
+        return !crate::compile::is_index(key) && !slug.contains('/');
+    }
+    let advice = key.starts_with("advice/") || key.starts_with("advice-mine/");
+    advice
+        && key != crate::advice::INDEX
+        && !key.ends_with("/index")
+        && !key.ends_with("/map")
+        && key.matches('/').count() >= 2
+}
+
+/// An item's kind, from its episode's source, the document it is a version of and what it is about: `pr`, `ticket`,
+/// `thread`, `session`, `advice`, `skill`, else its source's kind (`email`, `meeting`, …). None for a working file
+/// no one searches for: an advice or skill index, a skill's graph, a candidate, a review, a connector's state.
+pub(super) fn kind_of(source: &str, document: Option<&str>, about: &[String]) -> Option<String> {
+    let kind = search::passages::source_kind(source);
+    let named = |k: &str| Some(k.to_string());
+    match kind.as_str() {
+        "github" | "gitlab" => {
+            if source.contains("#skill/") {
+                return named("skill");
+            }
+            if source.ends_with("#state") {
+                return None;
+            }
+            let pr = about.iter().any(|a| a.starts_with("pr:")) || source.contains("#!");
+            let issue = about.iter().any(|a| a.starts_with("issue:"));
+            match issue && !pr {
+                true => named("ticket"),
+                false => named("pr"),
+            }
+        }
+        "linear" | "jira" => named("ticket"),
+        "slack" => named("thread"),
+        "mcp" if source.contains(":memstore:session:") || source.contains(":claude-code:") => {
+            named("session")
+        }
+        "mcp" => named("note"),
+        "advice" => match document {
+            Some(k) if is_titled_document(k) => named("advice"),
+            _ => None,
+        },
+        "compile" => match document {
+            Some(k) if source == "compile:skills" && is_titled_document(k) => named("skill"),
+            _ => None,
+        },
+        _ => Some(kind),
+    }
+}
+
+/// The sources' kinds a search for `kinds` reads source text of: narrowed to them, or every source (empty) when it
+/// asks for every kind.
+fn source_kinds(kinds: &[String]) -> Vec<String> {
+    let mut out: Vec<&str> = vec![];
+    for k in kinds {
+        out.extend(match k.as_str() {
+            "pr" => &["github", "gitlab"][..],
+            "ticket" => &["linear", "jira", "github", "gitlab"][..],
+            "thread" => &["slack"][..],
+            "session" => &["mcp"][..],
+            "advice" => &["advice"][..],
+            "skill" => &["compile", "github"][..],
+            _ => &[][..],
+        });
+    }
+    out.sort();
+    out.dedup();
+    out.into_iter().map(String::from).collect()
+}
+
+/// An item's title: a pull request's or ticket's (its record's first line, less its `(pr …)` tail), a session's task,
+/// an advice note's situation, a skill's name, else its first line that says something.
+fn title_of(text: &str) -> String {
+    let t = crate::browse::title(text);
+    let t = t.strip_prefix("Advice:").map(str::trim).unwrap_or(&t);
+    match t.rfind(" (") {
+        Some(i) if t.ends_with(')') && i > 0 => t[..i].trim().to_string(),
+        _ => t.trim().to_string(),
+    }
+}
+
+/// The items source text finds for `query`: each episode whose text matches, as one row of its kind ([`kind_of`]), best
+/// first, at most [`ITEMS`]. Only what says one of the query's words (near in meaning alone isn't an answer), of the
+/// `kinds` asked (every kind when none) and of the episode types asked (`episode_types`, none for any). Advice and
+/// skills are searched apart too, so a long thread doesn't crowd out the note that answers. Only what the reader may
+/// read, as every search. A search that fails finds none: the facts still answer.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn source_text(
+    reads: &Reads,
+    store: &Store,
+    who: &Principal,
+    query: &str,
+    when: (Option<i64>, Option<i64>),
+    kinds: &[String],
+    episode_types: &[&str],
+) -> anyhow::Result<Vec<Item>> {
+    if query.trim().is_empty() || !wants_items(kinds) {
+        return Ok(vec![]);
+    }
+    let rank = search::Rank {
+        as_of: Some(when.1.unwrap_or_else(|| reads.now())),
+        diverse: true,
+        group: 0,
+        classic: false,
+        graph: false,
+        widen_until: None,
+    };
+    let filter = |source_kinds: Vec<String>| search::passages::PassageFilter {
+        occurred_from: when.0,
+        occurred_to: when.1,
+        source_kinds,
+        ..Default::default()
+    };
+    let wide = filter(source_kinds(kinds));
+    let notes = filter(vec!["advice".into(), "compile".into()]);
+    let (all, advice) = tokio::join!(
+        reads.passages(store, who, Some(query), &wide, ITEM_POOL, rank),
+        async {
+            match kinds.is_empty() {
+                true => Some(
+                    reads
+                        .passages(store, who, Some(query), &notes, ITEMS, rank)
+                        .await,
+                ),
+                false => None,
+            }
+        }
+    );
+    crate::phases::mark("passage search");
+    let all = all?;
+    let mut found = all.items;
+    let mut from = all.from;
+    if let Some(a) = advice.transpose()? {
+        found.extend(a.items);
+        from.extend(a.from);
+    }
+    let words = search::stems(query);
+    let mut seen = HashSet::new();
+    let mut out: Vec<(Item, search::passages::PassageHit)> = vec![];
+    // The advice and skills searched apart come after the rest: kept in their own right, not ahead of it.
+    for p in found {
+        let e = p.passage.episode_id.clone();
+        if seen.contains(&e) || search::stems(&p.passage.text).is_disjoint(&words) {
+            continue;
+        }
+        if !episode_types.is_empty()
+            && !reads
+                .episode_type(&e)
+                .is_some_and(|t| episode_types.contains(&t))
+        {
+            continue;
+        }
+        let document = reads.sessions().find_map(|s| s.vis().document_of(&e));
+        let Some(kind) = kind_of(&p.passage.source, document, &p.passage.about) else {
+            continue;
+        };
+        if !kinds.is_empty() && !kinds.contains(&kind) {
+            continue;
+        }
+        seen.insert(e.clone());
+        let item = Item {
+            kind,
+            episode_id: e.clone(),
+            source: p.passage.source.clone(),
+            occurred_at: p.passage.occurred_at,
+            title: String::new(),
+            text: super::passage_text(reads, &p, query),
+            score: p.score,
+            judged: None,
+            named: false,
+            scope: reads
+                .fans_out()
+                .then(|| reads.scope_of(&from, &e).to_string()),
+        };
+        out.push((item, p));
+        if out.len() == ITEMS {
+            break;
+        }
+    }
+    // Each one's title, from its record (read once per server, `crate::arrivals::titled`).
+    let ask: Vec<(String, String)> = out
+        .iter()
+        .map(|(i, _)| (i.episode_id.clone(), i.source.clone()))
+        .collect();
+    let mut titles: HashMap<String, String> = HashMap::new();
+    for s in reads.sessions() {
+        for (id, t) in crate::arrivals::titled(store, s, who, &ask).await? {
+            titles
+                .entry(id)
+                .or_insert_with(|| title_of(&t.shown().unwrap_or(t.title)));
+        }
+    }
+    Ok(out
+        .into_iter()
+        .map(|(mut i, p)| {
+            i.title = match titles.remove(&i.episode_id) {
+                Some(t) if !t.is_empty() && !t.starts_with("Session ") => t,
+                _ => title_of(&p.passage.text),
+            };
+            i
+        })
+        .collect())
+}

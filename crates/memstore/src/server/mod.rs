@@ -61,6 +61,7 @@ mod routing;
 mod signin;
 pub mod studio;
 mod tenants;
+mod universal;
 mod unsubscribe;
 mod upload;
 mod write_budget;
@@ -16921,7 +16922,9 @@ async fn search_rows(
                     .await?
                 }
                 Ok(None) => {
-                    let (hits, next, _, _) = facts(
+                    // Facts alone, the answer's shape as before: what the query names still sets where the graph
+                    // walk starts, and the facts are ranked as every search's are.
+                    let Searched { hits, next, .. } = facts(
                         reads,
                         &store,
                         who,
@@ -16935,6 +16938,7 @@ async fn search_rows(
                         &[],
                         None,
                         false,
+                        None,
                     )
                     .await?;
                     match page {
@@ -16972,8 +16976,7 @@ async fn search_rows(
 /// `hits` and a search for each name alone find. Plain words never count: a search for them always finds
 /// something near. At most four names, of a query of at most 300 characters: each name
 /// costs two searches.
-/// Passages `search_memory` adds to its facts: at most this many, each this many characters around the match.
-const PASSAGES: usize = 5;
+/// Source text a search shows of an item: this many characters around the match.
 const PASSAGE_CHARS: usize = 600;
 /// Episodes not read for facts yet that a dated search names, newest first ([`crate::arrivals`]).
 const ARRIVALS_LISTED: usize = 5;
@@ -16997,97 +17000,20 @@ fn episode_kinds(v: &Value) -> std::result::Result<Vec<&'static str>, String> {
         .collect()
 }
 
-/// The best passages for `query`, for [`uncited_passages`] to pick from: only of episodes that occurred in
-/// `when` (from, to), as the search's dates keep its facts ([`occurred_window`]), ranked as of its end.
-/// Independent of the facts found, so it runs while they are searched.
-async fn passage_pool(
-    reads: &Reads,
-    store: &Store,
-    who: &Principal,
-    query: &str,
-    when: (Option<i64>, Option<i64>),
-) -> Result<reads::Scoped<search::passages::PassageHit>> {
-    if query.trim().is_empty() {
-        return Ok(reads::Scoped {
-            items: vec![],
-            from: HashMap::new(),
-        });
-    }
-    let rank = search::Rank {
-        as_of: Some(when.1.unwrap_or_else(|| reads.now())),
-        diverse: true,
-        group: 0,
-        classic: false,
-        graph: false,
-        widen_until: None,
-    };
-    let filter = search::passages::PassageFilter {
-        occurred_from: when.0,
-        occurred_to: when.1,
-        ..Default::default()
-    };
-    let found = reads
-        .passages(store, who, Some(query), &filter, PASSAGES * 4, rank)
-        .await;
-    crate::phases::mark("passage search");
-    found
-}
-
-/// [`passage_pool`]'s passages from episodes none of `hits` cites (of `kinds`, when given), one per episode,
-/// each cut to the window that matches best.
-fn uncited_passages(
-    reads: &Reads,
-    query: &str,
-    found: reads::Scoped<search::passages::PassageHit>,
-    hits: &[Value],
-    kinds: &[&str],
-) -> Vec<Value> {
-    let reads::Scoped { items: found, from } = found;
-    let cited: HashSet<&str> = hits
-        .iter()
-        .flat_map(|h| h["source_episodes"].as_array().into_iter().flatten())
-        .filter_map(Value::as_str)
-        .collect();
-    // A passage near in meaning alone isn't an answer (a search always finds something near): it must say
-    // one of the query's words.
-    let words = search::stems(query);
-    let mut seen = HashSet::new();
-    let mut out = vec![];
-    for p in found {
-        let e = &p.passage.episode_id;
-        let kind = reads.episode_type(e);
-        if cited.contains(e.as_str())
-            || (!kinds.is_empty() && !kind.is_some_and(|k| kinds.contains(&k)))
-            || search::stems(&p.passage.text).is_disjoint(&words)
-            || !seen.insert(e.clone())
-        {
-            continue;
-        }
-        // A whole thread or call kept as JSON reads as its lines (`[0] Dana Reyes: …`).
-        let text = kind
-            .and_then(|k| crate::episode_types::by_name(k).ok())
-            .filter(|_| p.passage.text.trim_start().starts_with('{'))
-            .and_then(|t| {
-                let ep = crate::Episode::new(&p.passage.source, p.passage.text.as_bytes(), &[]);
-                t.units(&ep).ok()
-            })
-            .map(|u| crate::episode_types::render(&u))
-            .unwrap_or_else(|| p.passage.text.clone());
-        let mut v = json!({
-            "episode_id": e, "episode_type": kind, "source": p.passage.source,
-            "source_kind": p.passage.source_kind,
-            "occurred_at": p.passage.occurred_at, "score": p.score,
-            "text": best_window(&text, query, PASSAGE_CHARS),
-        });
-        if reads.fans_out() {
-            v["scope"] = json!(reads.scope_of(&from, e).to_string());
-        }
-        out.push(v);
-        if out.len() == PASSAGES {
-            break;
-        }
-    }
-    out
+/// The part of a passage's text that best matches `query`, at most [`PASSAGE_CHARS`]: a whole thread or call kept as
+/// JSON reads as its lines (`[0] Dana Reyes: …`).
+fn passage_text(reads: &Reads, p: &search::passages::PassageHit, query: &str) -> String {
+    let text = reads
+        .episode_type(&p.passage.episode_id)
+        .and_then(|k| crate::episode_types::by_name(k).ok())
+        .filter(|_| p.passage.text.trim_start().starts_with('{'))
+        .and_then(|t| {
+            let ep = crate::Episode::new(&p.passage.source, p.passage.text.as_bytes(), &[]);
+            t.units(&ep).ok()
+        })
+        .map(|u| crate::episode_types::render(&u))
+        .unwrap_or_else(|| p.passage.text.clone());
+    best_window(&text, query, PASSAGE_CHARS)
 }
 
 /// `/search`'s options, its sixth argument: `true`, or an object naming any of [`SEARCH_OPTIONS`] as
@@ -17098,9 +17024,11 @@ struct SearchOptions {
     window: Vec<search::Filter>,
     rank_at: Option<i64>,
     /// `episode_type`: only facts citing, and source text of, episodes of these types.
-    kinds: Vec<&'static str>,
+    types: Vec<&'static str>,
+    /// `kinds`: only rows of these kinds (`universal::KINDS`); every kind when none.
+    kinds: Vec<String>,
 }
-const SEARCH_OPTIONS: [&str; 3] = ["start_date", "end_date", "episode_type"];
+const SEARCH_OPTIONS: [&str; 4] = ["start_date", "end_date", "episode_type", "kinds"];
 /// The longest `/search` waits for its source text: past it the facts answer alone, and say so.
 // ponytail: one fixed wait; make it a knob if a deployment's passage index needs longer.
 const PASSAGE_WAIT: Duration = Duration::from_secs(10);
@@ -17113,6 +17041,7 @@ fn search_options(v: &Value) -> std::result::Result<Option<SearchOptions>, Strin
         Value::Bool(true) => Ok(Some(SearchOptions {
             window: vec![],
             rank_at: None,
+            types: vec![],
             kinds: vec![],
         })),
         Value::Object(o) => {
@@ -17126,18 +17055,22 @@ fn search_options(v: &Value) -> std::result::Result<Option<SearchOptions>, Strin
             Ok(Some(SearchOptions {
                 window,
                 rank_at,
-                kinds: episode_kinds(&v["episode_type"])?,
+                types: episode_kinds(&v["episode_type"])?,
+                kinds: universal::kinds(&v["kinds"])?,
             }))
         }
         _ => Err("a search's options are true or an object".into()),
     }
 }
 
-/// `/search` with options: the facts, each naming its first episode's source and the kind of source that is
-/// (`source_kind`: `slack`, `github`, `advice`, …), and on the first page the source text that matches from
-/// episodes no hit cites (a session, an advice, a skill, a PR with no facts yet), each naming its kind too.
-/// The facts never wait on the source text: when that fails or takes longer than [`PASSAGE_WAIT`], the answer is
-/// the facts with `partial` naming what was left out. Only what the reader may read, as every search.
+/// `/search` with options (`universal`): what the query names (`named`, each its own row, first), the facts, each
+/// naming its first episode's source and the kind of source that is (`source_kind`: `slack`, `github`, `advice`, …),
+/// and on the first page the items source text found that no fact shown cites (`passages`: a pull request, a ticket,
+/// a thread, a session, an advice note, a skill), each with its `kind` and `title`. Facts and items are ranked in one
+/// step; `groups` names the kinds in order of their best row, `counts` how many rows of each the answer has, and
+/// `judged` whether the decisions model ordered them. `kinds` narrows the rows to those kinds. Source text past
+/// [`PASSAGE_WAIT`], or failed, leaves the facts to answer alone, with `partial` naming what was left out. Only what
+/// the reader may read, as every search.
 #[allow(clippy::too_many_arguments)]
 async fn search_with_source_text(
     reads: &Reads,
@@ -17157,30 +17090,46 @@ async fn search_with_source_text(
     };
     let when = occurred_window(&o.window, rank_at);
     let mut only = o.window.clone();
-    if !o.kinds.is_empty() {
+    if !o.types.is_empty() {
         let ids = o
-            .kinds
+            .types
             .iter()
             .flat_map(|t| reads.episodes_of_type(t, who))
             .collect();
         only.push(search::Filter::Cites(search::Cited {
-            label: o.kinds.join(","),
+            label: o.types.join(","),
             ids: std::sync::Arc::new(ids),
         }));
     }
     let only = (!only.is_empty()).then(|| search::Filter::and(only));
-    // The first page's source text is searched while the facts are.
-    let first = page.is_null() || page.as_u64() == Some(0);
-    let pool = async {
-        match first {
-            true => Some(
-                tokio::time::timeout(PASSAGE_WAIT, passage_pool(reads, store, who, query, when))
-                    .await,
-            ),
-            false => None,
+    // The items source text finds, searched while the facts are, waited for at most PASSAGE_WAIT.
+    let partial: std::sync::Mutex<Vec<Value>> = Default::default();
+    let source_text = async {
+        let found = tokio::time::timeout(
+            PASSAGE_WAIT,
+            universal::source_text(reads, store, who, query, when, &o.kinds, &o.types),
+        )
+        .await;
+        match found {
+            Ok(Ok(items)) => items,
+            Ok(Err(e)) => {
+                eprintln!("/search: source text: {}", writer::redacted(&e));
+                partial
+                    .lock()
+                    .unwrap()
+                    .push(json!({"part": "passages", "reason": "failed"}));
+                vec![]
+            }
+            Err(_) => {
+                partial
+                    .lock()
+                    .unwrap()
+                    .push(json!({"part": "passages", "reason": "timed out"}));
+                vec![]
+            }
         }
     };
-    let searched = facts(
+    let found = facts(
         reads,
         store,
         who,
@@ -17194,9 +17143,24 @@ async fn search_with_source_text(
         &[],
         only.as_ref(),
         false,
-    );
-    let (searched, pool) = tokio::join!(searched, pool);
-    let (mut hits, next, gone, _) = searched?;
+        universal::wants_items(&o.kinds).then(|| Box::pin(source_text) as _),
+    )
+    .await?;
+    let Searched {
+        mut hits,
+        next,
+        named,
+        items,
+        judged,
+        ..
+    } = found;
+    if !universal::wants_facts(&o.kinds) {
+        hits.clear();
+    }
+    let named: Vec<universal::Item> = named
+        .into_iter()
+        .filter(|i| o.kinds.is_empty() || o.kinds.contains(&i.kind))
+        .collect();
     // Each hit's first episode's source and time, from the scopes read that let the caller read that episode.
     let ids: Vec<String> = hits
         .iter()
@@ -17207,6 +17171,7 @@ async fn search_with_source_text(
         sources.extend(s.episode_sources(store, who, &ids).await?);
     }
     for h in &mut hits {
+        h["kind"] = json!("fact");
         let Some(e) = h["source_episodes"][0].as_str().map(String::from) else {
             continue;
         };
@@ -17215,32 +17180,43 @@ async fn search_with_source_text(
             h["source"] = json!({"episode_id": e, "source": source, "occurred_at": at});
         }
     }
-    let mut partial = vec![];
-    let passages = match pool {
-        None => None,
-        Some(Ok(Ok(pool))) => {
-            // A left-out claim's episodes count as cited, as in `search_memory`: their text is left out too.
-            let cited: Vec<Value> = hits
-                .iter()
-                .cloned()
-                .chain(gone.iter().map(|(_, e)| json!({"source_episodes": e})))
-                .collect();
-            Some(uncited_passages(reads, query, pool, &cited, &o.kinds))
+    let first = page.is_null() || page.as_u64() == Some(0);
+    let fact_best = hits
+        .first()
+        .map(|h| h["judged"].as_f64().map_or(f32::MAX, |j| j as f32));
+    // What the query names comes first, then the kinds in order of their best row.
+    let mut groups: Vec<String> = vec![];
+    for k in named
+        .iter()
+        .map(|i| i.kind.clone())
+        .chain(universal::groups(fact_best, &items, judged))
+    {
+        if !groups.contains(&k) {
+            groups.push(k);
         }
-        Some(Ok(Err(e))) => {
-            eprintln!("/search: source text: {}", writer::redacted(&e));
-            partial.push(json!({"part": "passages", "reason": "failed"}));
-            Some(vec![])
-        }
-        Some(Err(_)) => {
-            partial.push(json!({"part": "passages", "reason": "timed out"}));
-            Some(vec![])
-        }
-    };
-    let mut v = json!({"hits": hits, "cursor": next});
-    if let Some(p) = passages {
-        v["passages"] = json!(p);
     }
+    let mut v = json!({
+        "hits": hits,
+        "cursor": next,
+        "judged": judged,
+    });
+    if first {
+        v["named"] = json!(
+            named
+                .iter()
+                .map(universal::Item::to_json)
+                .collect::<Vec<_>>()
+        );
+        v["passages"] = json!(
+            items
+                .iter()
+                .map(universal::Item::to_json)
+                .collect::<Vec<_>>()
+        );
+        v["groups"] = json!(groups);
+        v["counts"] = universal::counts(v["hits"].as_array().map_or(0, Vec::len), &named, &items);
+    }
+    let partial = partial.into_inner().unwrap();
     if !partial.is_empty() {
         v["partial"] = json!(partial);
     }
@@ -17456,6 +17432,24 @@ fn page_start(page: &Value, fingerprint: &str) -> Result<(usize, Option<Vec<crat
     }
 }
 
+/// What a search found ([`facts`]): its facts as its JSON answer writes them, the cursor of its next page, the claims
+/// of absence it left out (each with its episodes), with `explain` the candidates that aren't hits; what the query
+/// names (`universal::by_name`) and, where the caller searched source text too, the items it found that no fact shown
+/// cites, ranked with the facts in one step (`universal::rank`).
+struct Searched {
+    hits: Vec<Value>,
+    next: Option<String>,
+    gone: Vec<(FactId, Vec<String>)>,
+    missed: Vec<Value>,
+    named: Vec<universal::Item>,
+    items: Vec<universal::Item>,
+    /// Whether the decisions model ordered the rows: then their scores compare across kinds.
+    judged: bool,
+}
+
+/// The search every caller runs (`universal`): what the query names first, its facts (fact search's) and, given
+/// `source_text`, the items source text found, searched at once and ranked in one step at the end. A page of facts
+/// (`page`), each written as a JSON hit; the named rows and items on the first page.
 #[allow(clippy::too_many_arguments)]
 async fn facts(
     reads: &Reads,
@@ -17471,12 +17465,8 @@ async fn facts(
     tags: &[String],
     filter: Option<&search::Filter>,
     judge: bool,
-) -> Result<(
-    Vec<Value>,
-    Option<String>,
-    Vec<(FactId, Vec<String>)>,
-    Vec<Value>,
-)> {
+    source_text: Option<futures::future::BoxFuture<'_, Vec<universal::Item>>>,
+) -> Result<Searched> {
     let started = std::time::Instant::now();
     // A scope whose search the decisions model orders (`Settings::judged_ranking`) is never judged the recall
     // judge's way too, so its search isn't widened for that judge.
@@ -17529,6 +17519,10 @@ async fn facts(
     };
     let session: &Session = &reads;
     let now = session.now();
+    // By name, first: what the query names comes back as its own row (on the first page), and a pull request or
+    // ticket it names is where fact search's graph walk starts, every page alike (`search::naming`).
+    let named = universal::by_name(&reads, store, who, query).await;
+    crate::phases::mark("by name");
     // Ranked as the scope's admins ask; with `explain`, the candidates the caller may read that aren't hits, and
     // why (never one they may not read).
     let plan = fact_search::Plan {
@@ -17545,12 +17539,41 @@ async fn facts(
         widen_until: judged_until
             .filter(|_| !explain)
             .map(|until| (offset + k + 1, until)),
-        // The prompt hook's recall (`judge`) also skips the model after a slow search, its 1.5 s being all it has.
-        jev: match judge {
-            true => crate::jev_rank::Budget::HOOK,
-            false => crate::jev_rank::Budget::AGENT,
-        },
     };
+    // Facts and source text are searched at once; the facts are gathered, not ranked, where the model orders them.
+    let rank = fact_search::rank(&reads, store, &plan).await;
+    let gathering = search::naming(
+        named.entities.clone(),
+        fact_search::search(&reads, store, who, &plan, rank),
+    );
+    let first = offset == 0;
+    let source_text = async {
+        match (source_text, first) {
+            (Some(f), true) => f.await,
+            _ => vec![],
+        }
+    };
+    let (gathered, mut items) = tokio::join!(gathering, source_text);
+    let mut gathered = gathered?;
+    crate::phases::mark("fact search");
+    // Then every row is ranked once (`universal::rank`): the facts fact search gathered for the model and the items,
+    // in one batch. The prompt hook's recall (`judge`) also skips the model after a slow search, its 1.5 s being all
+    // it has.
+    let budget = match judge {
+        true => crate::jev_rank::Budget::HOOK,
+        false => crate::jev_rank::Budget::AGENT,
+    };
+    let rated = universal::rank(
+        &reads,
+        query,
+        &mut gathered,
+        &mut items,
+        plan.depth,
+        explain,
+        budget,
+        started.elapsed(),
+    )
+    .await;
     let fact_search::Found {
         hits: reads::Scoped {
             items: mut found,
@@ -17558,15 +17581,8 @@ async fn facts(
         },
         mut missed,
         judged: ranked_by_model,
-    } = fact_search::search(
-        &reads,
-        store,
-        who,
-        &plan,
-        fact_search::rank(&reads, store, &plan).await,
-    )
-    .await?;
-    crate::phases::mark("fact search");
+        ..
+    } = gathered;
     let more = found.len() > offset + k;
     // The hit past this page is one ranked below it; those of earlier pages were shown there.
     if explain && let Some(h) = found.get(offset + k) {
@@ -17709,6 +17725,10 @@ async fn facts(
             v["conflict"] = c.to_json();
         }
         origin_json(&mut v, h.origin, h.fact.valid_from);
+        // How directly the decisions model said it answers the query, where it rated it (`universal::rank`).
+        if let Some(j) = h.parts.judged {
+            v["judged"] = json!(j);
+        }
         // Only the best of what matched poorly (`weak_match`): the score ranks this answer's facts against each
         // other, so the nearest facts to a query nothing matches still score high.
         // A fact the graph ranking found by a link (`search::graph`) is there for the link, not for how it matched.
@@ -17806,7 +17826,29 @@ async fn facts(
         }
         false => vec![],
     };
-    Ok((hits, next, gone, missed))
+    // Items the facts shown already cite, or that are a row of their own by name, are left out: their facts stand for
+    // them. A left-out claim's episodes count as cited, so its text is left out with it.
+    let cited: HashSet<&str> = hits
+        .iter()
+        .flat_map(|h| h["source_episodes"].as_array().into_iter().flatten())
+        .filter_map(Value::as_str)
+        .chain(gone.iter().flat_map(|(_, e)| e.iter().map(String::as_str)))
+        .chain(named.items.iter().map(|i| i.episode_id.as_str()))
+        .collect();
+    items.retain(|i| !cited.contains(i.episode_id.as_str()));
+    let named = match first {
+        true => named.items,
+        false => vec![],
+    };
+    Ok(Searched {
+        hits,
+        next,
+        gone,
+        missed,
+        named,
+        items,
+        judged: rated,
+    })
 }
 
 /// Why a fact ranked where it did, as an explained search answers it (`explain`): its rank (none for a miss), its
@@ -18445,7 +18487,21 @@ async fn mcp(
                                 false => None,
                             }
                         };
-                        let (searched, pool, arrived) = tokio::join!(
+                        // The items source text finds, searched while the facts are and ranked with them in one
+                        // step (`universal`): a session, an advice note, a skill, a pull request with no facts yet.
+                        // A search of source text that fails leaves the facts to answer.
+                        let source_text = async {
+                            universal::source_text(reads, &store, who, query, when, &[], &kinds)
+                                .await
+                                .unwrap_or_else(|e| {
+                                    eprintln!(
+                                        "search_memory: source text: {}",
+                                        writer::redacted(&e)
+                                    );
+                                    vec![]
+                                })
+                        };
+                        let (searched, arrived) = tokio::join!(
                             facts(
                                 reads,
                                 &store,
@@ -18460,15 +18516,8 @@ async fn mcp(
                                 &tags,
                                 only.as_ref(),
                                 judge,
+                                Some(Box::pin(source_text)),
                             ),
-                            async {
-                                match first {
-                                    true => {
-                                        Some(passage_pool(reads, &store, who, query, when).await)
-                                    }
-                                    false => None,
-                                }
-                            },
                             arrived
                         );
                         // Not counted, the search still answers.
@@ -18480,36 +18529,37 @@ async fn mcp(
                             }
                         };
                         match searched {
-                            Ok((hits, next, gone, missed)) => {
+                            Ok(Searched {
+                                hits,
+                                next,
+                                gone,
+                                missed,
+                                named,
+                                items,
+                                ..
+                            }) => {
                                 let contradicted = gone.len();
                                 // A name the search asks about that nothing in memory mentions: say so, so the
                                 // reader stops looking rather than reading the nearest matches as an answer.
-                                // And the source text that matches from episodes no hit cites: what was said that
-                                // no fact was extracted from (a Slack thread off the goal, a remembered note).
-                                let found = match pool {
-                                    Some(pool) => match (
-                                        unmentioned(reads, &store, who, query, &hits).await,
-                                        pool,
-                                    ) {
-                                        (Ok(m), Ok(p)) => {
-                                            // A left-out claim's episodes count as cited: their text is left out too.
-                                            let left: Vec<Value> = gone
-                                                .iter()
-                                                .map(|(_, e)| json!({"source_episodes": e}))
-                                                .collect();
-                                            let cited: Vec<Value> =
-                                                hits.iter().cloned().chain(left).collect();
-                                            Ok((
-                                                m,
-                                                uncited_passages(reads, query, p, &cited, &kinds),
-                                            ))
-                                        }
-                                        (Err(e), _) | (_, Err(e)) => Err(e),
-                                    },
-                                    None => Ok((vec![], vec![])),
+                                let missing = match first {
+                                    true => unmentioned(reads, &store, who, query, &hits).await,
+                                    false => Ok(vec![]),
                                 };
-                                crate::phases::mark("unmentioned + uncited");
-                                found.map(|(missing, passages)| {
+                                crate::phases::mark("unmentioned");
+                                // What the query names, then the items no fact shown cites, best first: what was
+                                // said that no fact was extracted from (a Slack thread off the goal, a remembered
+                                // note, a skill).
+                                let passages: Vec<Value> = named
+                                    .iter()
+                                    .chain(&items)
+                                    .map(|i| {
+                                        let mut v = i.to_json();
+                                        v["episode_type"] =
+                                            json!(reads.episode_type(&i.episode_id));
+                                        v
+                                    })
+                                    .collect();
+                                missing.map(|missing| {
                             let plain = missing.is_empty()
                                 && passages.is_empty()
                                 && arrived.is_none()
@@ -23953,9 +24003,21 @@ async fn ask(session: &Session, store: &Store, who: &Principal, args: &Value) ->
     if q.trim().is_empty() {
         return Err(ToolError("question is required".into()).into());
     }
-    // ask_memory answers from the caller's own scope.
-    let (hits, _, _, _) = facts(
-        &Reads::alone(session.clone()),
+    // ask_memory answers from the caller's own scope, by the search every caller runs (`universal`): what the
+    // question names, its facts and the items source text finds, ranked in one step.
+    let reads = Reads::alone(session.clone());
+    let source_text = async {
+        universal::source_text(&reads, store, who, q, (None, None), &[], &[])
+            .await
+            .unwrap_or_else(|e| {
+                eprintln!("ask_memory: source text: {}", writer::redacted(&e));
+                vec![]
+            })
+    };
+    let Searched {
+        hits, named, items, ..
+    } = facts(
+        &reads,
         store,
         who,
         q,
@@ -23968,10 +24030,22 @@ async fn ask(session: &Session, store: &Store, who: &Principal, args: &Value) ->
         &[],
         None,
         false,
+        Some(Box::pin(source_text)),
     )
     .await?;
     let mut sources = String::new();
     if args["use_sources"].as_bool().unwrap_or(true) {
+        // What the question names and the best items, by their best-matching text.
+        for i in named.iter().chain(&items).take(5) {
+            let e = &i.episode_id;
+            sources.push_str(&format!(
+                "[episode {}] {} · {}\n{}\n\n",
+                &e[..e.len().min(12)],
+                i.kind,
+                i.title,
+                i.text
+            ));
+        }
         let mut seen = Vec::new();
         for h in &hits {
             for e in h["source_episodes"]
