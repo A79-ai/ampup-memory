@@ -601,8 +601,35 @@ fn title_of(text: &str) -> String {
     }
 }
 
+/// The words an item must say one of to be found for `query` ([`source_text`]): the query's own, except that a link
+/// to a pull request or ticket (`https://github.com/owner/repo/pull/42`, a GitLab merge request, a Linear issue)
+/// counts only by what it names (`42`). Its scheme, host and path (`https`, `github`, `com`, `pull`, the repository)
+/// are in nearly every coding session and pull request, so by themselves they let in everything.
+fn item_words(query: &str) -> HashSet<String> {
+    let kept: Vec<&str> = query
+        .split_whitespace()
+        .map(|w| linked_number(w).unwrap_or(w))
+        .collect();
+    search::stems(&kept.join(" "))
+}
+
+/// What a link to a pull request, merge request or ticket names: the path part after `pull`, `pulls`, `issues`,
+/// `issue` or `merge_requests` (`42`, `PDE-6290`). None for a word that isn't such a link.
+fn linked_number(word: &str) -> Option<&str> {
+    let (_, rest) = word.split_once("://")?;
+    let parts: Vec<&str> = rest.split(['/', '?', '#']).collect();
+    parts.windows(2).find_map(|p| {
+        let marks = matches!(
+            p[0].to_ascii_lowercase().as_str(),
+            "pull" | "pulls" | "issues" | "issue" | "merge_requests"
+        );
+        (marks && p[1].chars().any(|c| c.is_ascii_digit())).then_some(p[1])
+    })
+}
+
 /// The items source text finds for `query`: each episode whose text matches, as one row of its kind ([`kind_of`]), best
-/// first, at most [`ITEMS`]. Only what says one of the query's words (near in meaning alone isn't an answer), of the
+/// first, at most [`ITEMS`]. Only what says one of the query's words ([`item_words`]: near in meaning alone isn't an
+/// answer, nor a link's host alone), of the
 /// `kinds` asked (every kind when none) and of the episode types asked (`episode_types`, none for any). Advice and
 /// skills are searched apart too, so a long thread doesn't crowd out the note that answers. Only what the reader may
 /// read, as every search. A search that fails finds none: the facts still answer.
@@ -656,7 +683,7 @@ pub(super) async fn source_text(
         found.extend(a.items);
         from.extend(a.from);
     }
-    let words = search::stems(query);
+    let words = item_words(query);
     let mut seen = HashSet::new();
     let mut out: Vec<(Item, search::passages::PassageHit)> = vec![];
     // The advice and skills searched apart come after the rest: kept in their own right, not ahead of it.
