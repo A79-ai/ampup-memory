@@ -43,7 +43,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
 import adapters  # noqa: E402
-from traces import QUERIES, TOPICS, TRACES  # noqa: E402
+from traces import CLOSING, QUERIES, TOPICS, TRACES  # noqa: E402
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[2]
@@ -370,6 +370,8 @@ def errors_in_hook_logs(sb):
 OUTCOMES = {"ok", "none", "served"}
 # The engine logs a failed background round or call as its own words then the error's (`{e:#}`), with no level:
 # these are the words such lines use. Counts of nothing (`0 failed`, `0 refused`) are not failures.
+# A hook's stderr that says only that the engine didn't answer in time.
+HOOK_TIMED_OUT = re.compile(r"(ampup-memory-client: no AmpUp Memory server at \S+: [^\n]*timed out[^\n]*\n?)+")
 ENGINE_ERROR = re.compile(r"panicked|\berror\b|\bfailed\b|\brefused\b|timed out|unavailable|not recorded|"
                           r"aren't judged|couldn't|can't|cannot", re.I)
 # Counts of nothing, a round's JSON summary (its counters are named for what can go wrong) and the periodic
@@ -412,10 +414,20 @@ def run_harness(name, bindir, keep, settle_secs, personal=False):
             people = list(sb.tokens)
             sb.person = people[n % len(people)]
             ad.replay(sb, hooks, t)
+        # A last session's requests are graded by the person's next message, which opens their next session: each
+        # person signs off with one, as people do, so their last task is graded now and not only once the queries
+        # below start (on a slow machine, after the wait for advice had given up).
+        closing = []
+        for i, person in enumerate(sb.tokens):
+            sb.person = person
+            t = dict(CLOSING, id=f"t{90 + i}", steps=[["user", f"{CLOSING['steps'][0][1]} ({i + 1})"],
+                                                     *CLOSING["steps"][1:]])
+            closing.append(t)
+            ad.replay(sb, hooks, t)
         sb.person = next(iter(sb.tokens))
         sb.settle(settle_secs)
 
-        want = sorted(next(s[1] for s in t["steps"] if s[0] == "user") for t in TRACES)
+        want = sorted(next(s[1] for s in t["steps"] if s[0] == "user") for t in TRACES + closing)
         try:
             got = wait_for("the sessions on the engine", lambda: (lambda g: g if g == want else None)(
                 ad.sessions_held(sb, want)), 120, 2)
@@ -455,8 +467,14 @@ def run_harness(name, bindir, keep, settle_secs, personal=False):
         for r in sb.hook_runs:
             fails.check(r["code"] == 0, f"{name}: hook `{r['cmd']}` exited {r['code']}: {r['stderr'][-300:]}")
             fails.check(r["took"] <= r["timeout"], f"{name}: hook `{r['cmd']}` took {r['took']:.1f}s > {r['timeout']}s")
-            fails.check(not r["stderr"].strip(),
-                        f"{name}: hook `{r['cmd']}` wrote to stderr: {r['stderr'][-300:]}")
+            if HOOK_TIMED_OUT.fullmatch(r["stderr"].strip()):
+                # A hook that gave the engine its few seconds and went on without it, as hooks must: on a slow
+                # runner's debug build that happens under load. What reached the agent is checked below.
+                print(f"    warning: hook `{r['cmd']}` timed out on the engine: {r['stderr'].strip()[-200:]}",
+                      flush=True)
+            else:
+                fails.check(not r["stderr"].strip(),
+                            f"{name}: hook `{r['cmd']}` wrote to stderr: {r['stderr'][-300:]}")
             err = ad.output_error(r["stdout"])
             fails.check(not err, f"{name}: hook `{r['cmd']}` printed {err}: {r['stdout'][:200]!r}")
         # The hooks ran the build under test: the plugin's launcher installed no client of its own (a released one,

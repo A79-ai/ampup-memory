@@ -143,3 +143,10 @@ QUERIES = [
 
 def subagents(steps):
     return [s for s in steps if s[0] == "agent"]
+
+
+# Each person's sign-off after their sessions: its first message is the next message that grades their last task.
+CLOSING = {"repo": "web", "topic": None, "steps": [
+    ["user", "Thanks, that's all for today"],
+    ["say", "See you tomorrow."],
+]}
