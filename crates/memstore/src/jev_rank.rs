@@ -7,13 +7,12 @@
 //! are often bare, so the model can't tell they're it.
 //!
 //! The question is written for work memory (code, pull requests, tickets, decisions, customers), not the recall
-//! judge's personal-chat ones (`crate::recall_judge`), and the whole pool is sorted, not two hits moved. Whether a
-//! full sort beats the graph ranking, or pinning exact identifiers or the graph ranking's best does better
-//! ([`Variant`]), is what the offline eval decides before this is anyone's default.
+//! judge's personal-chat ones (`crate::recall_judge`), and the whole pool is sorted, not two hits moved. On by
+//! default where the server has a decisions model (`server::fact_search::ranks_judged`).
 //!
 //! Never slower than the caller can wait ([`Budget`]), and never a failed search: no decisions model, a model that
 //! hasn't answered in time, a failed request or a fact left unanswered, and the caller keeps the graph ranking's
-//! order. The model's scores are kept a while ([`Scores`]), so an agent's repeated searches don't ask again.
+//! order. The model's scores are kept a while ([`KEPT_FOR`]), so an agent's repeated searches don't ask again.
 
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
@@ -68,9 +67,10 @@ pub struct Budget {
 }
 
 impl Budget {
-    /// An agent's search mid-task, and Studio's: a model that takes up to 2 s.
+    /// An agent's search mid-task, and Studio's: the model waited for 0.45 s, as the prompt hook waits, past which
+    /// the graph ranking's order is kept.
     pub const AGENT: Budget = Budget {
-        wait: Duration::from_secs(2),
+        wait: Duration::from_millis(450),
         searched_by: None,
     };
 
@@ -84,30 +84,21 @@ impl Budget {
 
 /// A kept score's key: the query (normalized, hashed), the fact, the question asked and the model asked.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct Key {
+struct Key {
     query: u64,
     fact: FactId,
     prompt: &'static str,
     model: String,
 }
 
-/// Where the model's scores are kept: one interface, so a shared backend (Redis, where the server is given one) can
-/// stand in for the in-process one. A backend that fails or is slow answers nothing kept; a search never fails
-/// because of it.
-pub trait Scores: Send + Sync {
-    /// The score kept for `key`, if one is and it is fresh.
-    fn get(&self, key: &Key) -> Option<f64>;
-    /// Keep `score` for `key`.
-    fn put(&self, key: Key, score: f64);
-}
-
-/// Scores kept in this process, each read for [`KEPT_FOR`], at most [`KEPT_MAX`].
+/// The model's scores, kept in this process, each read for [`KEPT_FOR`], at most [`KEPT_MAX`].
 #[derive(Default)]
-pub struct InProcess {
+struct Scores {
     held: Mutex<HashMap<Key, (f64, Instant)>>,
 }
 
-impl Scores for InProcess {
+impl Scores {
+    /// The score kept for `key`, if one is and it is fresh.
     fn get(&self, key: &Key) -> Option<f64> {
         let held = self.held.lock().unwrap();
         held.get(key)
@@ -115,6 +106,7 @@ impl Scores for InProcess {
             .map(|(s, _)| *s)
     }
 
+    /// Keep `score` for `key`.
     fn put(&self, key: Key, score: f64) {
         let mut held = self.held.lock().unwrap();
         if held.len() >= KEPT_MAX {
@@ -128,7 +120,7 @@ impl Scores for InProcess {
 }
 
 /// The scores this server keeps.
-static SCORES: LazyLock<InProcess> = LazyLock::new(InProcess::default);
+static SCORES: LazyLock<Scores> = LazyLock::new(Scores::default);
 
 /// The query as a kept score's key reads it: the same words in any case and spacing are the same query.
 fn query_key(query: &str) -> u64 {
@@ -136,96 +128,6 @@ fn query_key(query: &str) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     words.join(" ").hash(&mut h);
     h.finish()
-}
-
-/// How the model's scores order the pool: what the offline eval compares before slice 6 makes one the default
-/// (and deletes this switch). Read from `AMPUP_MEMORY_RANK_JUDGED_VARIANT` on each search: `full` (the default),
-/// `pin-id` or `pin-top`. Eval-only, deliberately not a scope setting.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Variant {
-    /// The whole pool by the model's score.
-    Full,
-    /// Facts that carry an identifier the query names exactly (`#369`, `PDE-6265`, `13786`) first, in the graph
-    /// ranking's order; the rest as [`Variant::Full`].
-    PinIdentifier,
-    /// The graph ranking's best hit stays first; the rest as [`Variant::Full`].
-    PinTop,
-}
-
-impl Variant {
-    /// The variant this server runs, `full` when unset or unknown.
-    pub fn from_env() -> Variant {
-        match std::env::var("AMPUP_MEMORY_RANK_JUDGED_VARIANT")
-            .as_deref()
-            .map(str::trim)
-        {
-            Ok("pin-id") => Variant::PinIdentifier,
-            Ok("pin-top") => Variant::PinTop,
-            _ => Variant::Full,
-        }
-    }
-}
-
-/// The identifiers `query` names: each word with a digit in it, trimmed of punctuation (`ampup-memory#369`,
-/// `PDE-6265`, `13786`), and the number at the end of one (`369` of `ampup-memory#369`), lowercased.
-fn identifiers(query: &str) -> Vec<String> {
-    let mut ids = Vec::new();
-    for w in query.split_whitespace() {
-        let w = w
-            .trim_matches(|c: char| !c.is_alphanumeric() && c != '#')
-            .to_lowercase();
-        if !w.chars().any(|c| c.is_ascii_digit()) {
-            continue;
-        }
-        let tail: String = w
-            .chars()
-            .rev()
-            .take_while(char::is_ascii_digit)
-            .collect::<Vec<_>>()
-            .into_iter()
-            .rev()
-            .collect();
-        if tail.len() >= 2 && tail != w {
-            ids.push(tail);
-        }
-        ids.push(w);
-    }
-    ids
-}
-
-/// Whether `fact` carries one of `ids`: its entity or value holds it, a number only as a whole number (`369` is in
-/// `pr:a79_ai_ampup_memory_369` and `#369`, not in `13690`).
-fn carries(fact: &crate::Fact, ids: &[String]) -> bool {
-    let texts = [
-        fact.entity.as_str().to_lowercase(),
-        fact.value.to_lowercase(),
-    ];
-    ids.iter().any(|id| {
-        let number = id.chars().all(|c| c.is_ascii_digit());
-        texts.iter().any(|t| match number {
-            false => t.contains(id.as_str()),
-            true => t.match_indices(id.as_str()).any(|(at, _)| {
-                let before = t[..at].chars().next_back();
-                let after = t[at + id.len()..].chars().next();
-                !before.is_some_and(|c| c.is_ascii_digit())
-                    && !after.is_some_and(|c| c.is_ascii_digit())
-            }),
-        })
-    })
-}
-
-/// Which hits `variant` keeps where the graph ranking put them, ahead of the model's order.
-fn pinned(variant: Variant, query: &str, hits: &[search::Hit]) -> Vec<bool> {
-    match variant {
-        Variant::Full => vec![false; hits.len()],
-        Variant::PinTop => (0..hits.len()).map(|i| i == 0).collect(),
-        Variant::PinIdentifier => {
-            let ids = identifiers(query);
-            hits.iter()
-                .map(|h| !ids.is_empty() && carries(&h.fact, &ids))
-                .collect()
-        }
-    }
 }
 
 /// The pull requests and tickets `query` names exactly (`ampup-memory#369`, `PR 13786`, `PDE-6265`, `PDE 6265`): each
@@ -390,13 +292,8 @@ pub async fn order(
     // scores keep the graph ranking's order.
     // The pull request or ticket the query names exactly comes first whatever the model said: its own facts are often
     // bare (`pr:… · repo: agentapp`), so the model can't tell they're it.
-    let variant = Variant::from_env();
     let named = named_items(query);
-    let pin: Vec<bool> = pinned(variant, query, &hits)
-        .into_iter()
-        .zip(&hits)
-        .map(|(p, h)| p || is_named(&h.fact, &named))
-        .collect();
+    let pin: Vec<bool> = hits.iter().map(|h| is_named(&h.fact, &named)).collect();
     let mut order: Vec<usize> = (0..hits.len()).collect();
     // Then, where the query names an entity, its facts, then those of what is one link from it, then the rest
     // (`Parts::graph_distance`), the model's score ordering each group.
@@ -408,7 +305,7 @@ pub async fn order(
         (false, false) => group(a).cmp(&group(b)).then(score[b].total_cmp(&score[a])),
     });
     eprintln!(
-        "jev rank ({variant:?}, {} pinned): {} facts ordered ({} scores kept from before) in {} ms",
+        "jev rank ({} pinned): {} facts ordered ({} scores kept from before) in {} ms",
         pin.iter().filter(|&&p| p).count(),
         hits.len(),
         hits.len() - ask.len(),
