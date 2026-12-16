@@ -20391,6 +20391,29 @@ async fn open_session(
     // conversation is one session, recorded and read for facts once. Its advice is the next get_advice's.
     let (open, today) = crate::sessions::open_in_thread(store, session.scope(), who, args).await?;
     if let Some(l) = open {
+        // A hook's start with the first prompt that finds the session already opened without one (the harness's
+        // session-start hook, whose open in a copy reached the memory first: a program types its prompt at once) is
+        // that prompt's lookup: otherwise the task's advice is never routed, and the prompt goes without it.
+        let context = args["context"].as_str().unwrap_or_default().trim();
+        if !agent && !context.is_empty() && l.question.trim().is_empty() {
+            let also = advice_reads(state, store, session).await;
+            let max_chars = args["max_chars"].as_u64().map(|n| n.max(500) as usize);
+            let procedures = advice_procedures(args).unwrap_or_default();
+            let id = l.answer_id.to_string();
+            let served = Box::pin(session_advice(
+                session,
+                store,
+                (who, via),
+                (&id, None),
+                context,
+                (args["conversation"].as_str(), None),
+                (crate::advice::Format::from_env(), max_chars, procedures),
+                (false, args["keep"].as_bool() != Some(false), false),
+                also,
+            ))
+            .await?;
+            return Ok((l, served));
+        }
         return Ok((l, std::sync::Arc::new(crate::sessions::Served::None)));
     }
     // Its row is written once the advice is found, in the background (`crate::sessions::opened`). It counts the

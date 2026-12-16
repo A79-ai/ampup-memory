@@ -17,6 +17,10 @@ Only what the checks can't tell you. CI (`.github/workflows/ci.yml`) enforces th
 - A change to model-call traces (`genai_trace`, a model call's span, the OTLP receiver, Studio's Traces): run
   `tools/dev/otel-traces/check.sh`, which drives real calls to a stub model and checks every trace as Studio shows it.
   Against a deployment, run it with `--read` and `OTEL_CHECK_SETTLED_MS=900000`. Say in the PR what it reported.
+- A change to the plugin, its hooks or client (`clients/plugins/`, `crates/memstore-client`), or to how sessions are
+  ingested or advice is learned and served: run `tools/dev/harness-e2e/check.sh` (CI runs it too). It installs the
+  plugin per harness, ingests ten sessions through its hooks and checks advice reaches later prompts. A new harness
+  gets an adapter there. Say in the PR what passed.
 - Before changing the directory, authentication or a read path, read `docs/design/directory.md` and answer its §5 questions
   in the PR, and show that the caller who must be refused is refused.
 - Before you push: `cargo fmt --all --check`, `cargo clippy --all-targets --locked -- -D warnings`,

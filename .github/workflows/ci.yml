@@ -201,6 +201,52 @@ jobs:
         if: always()
         run: df -h / | tail -1
 
+  # The plugin's basic flow per agent harness (tools/dev/harness-e2e): installed into a sandbox, ten sessions ingested
+  # through its hooks against an engine with signed-in people, and advice learned from them reaching later prompts,
+  # with no hook or engine error. A stub model stands in, so it needs no key. A harness's run takes about 30 seconds after the build.
+  harness-e2e:
+    name: Harness e2e (ingest + advice)
+    needs: changes
+    timeout-minutes: 30
+    if: >-
+      !cancelled() && (github.event_name == 'workflow_dispatch' || !github.event.repository.private)
+      && needs.changes.outputs.rust != 'false'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: ./.github/actions/rust
+        with:
+          target: test
+      - name: Cache the embedding model
+        uses: actions/cache@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+        with:
+          path: ~/.cache/memstore/models
+          key: embed-models-v1
+      - name: Build
+        run: cargo build --locked --bin ampup-memory --bin ampup-memory-client
+      # The mock sign-in provider (tools/dev/byoc-signin/mock_idp.py) signs ID tokens: cryptography and pyjwt.
+      - name: Python for the mock sign-in provider
+        run: python3 -m venv "$RUNNER_TEMP/py" && "$RUNNER_TEMP/py/bin/pip" install -q cryptography pyjwt
+      # Each harness's sandbox is kept under one folder, so a failure's logs (the engine's, the stub model's calls,
+      # the hooks') go up with the run.
+      - name: Harness e2e
+        run: |
+          mkdir -p "$RUNNER_TEMP/harness-e2e"
+          PATH="$RUNNER_TEMP/py/bin:$PATH" TMPDIR="$RUNNER_TEMP/harness-e2e" BIN="$PWD/target/debug" \
+            tools/dev/harness-e2e/check.sh --keep
+      - name: Keep the harness e2e logs
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: harness-e2e-logs
+          retention-days: 7
+          path: |
+            ${{ runner.temp }}/harness-e2e/harness-e2e-*/serve.log
+            ${{ runner.temp }}/harness-e2e/harness-e2e-*/stub.jsonl
+            ${{ runner.temp }}/harness-e2e/harness-e2e-*/query-*.txt
+            ${{ runner.temp }}/harness-e2e/harness-e2e-*/tmp/memstore-hooks/**
+            ${{ runner.temp }}/harness-e2e/harness-e2e-*/home/.codex/sessions/**
+
   # The BYOC / BYOVPC IAM templates (tools/deploy/iam) and the GCP module (tools/deploy/gcp/terraform): format, validate, the
   # offline plan tests that check what the vendor's role may and may not do, and every AWS action against AWS's
   # published service reference. No cloud credentials: nothing is planned against a real account. Whichever of those
@@ -341,7 +387,7 @@ jobs:
   ok:
     name: CI ok
     if: always()
-    needs: [changes, lint, notices, studio, test, iam-templates, numbers, launcher-changed, windows-launcher]
+    needs: [changes, lint, notices, studio, test, harness-e2e, iam-templates, numbers, launcher-changed, windows-launcher]
     runs-on: ubuntu-24.04
     steps:
       - env:
@@ -355,7 +401,7 @@ jobs:
           if os.environ["PRIVATE"] == "true" and event != "workflow_dispatch":
               print("private repository: CI runs only when started by hand"); sys.exit(0)
           out = needs["changes"]["outputs"]
-          gate = {"lint": "rust", "test": "rust", "notices": "notices", "studio": "studio", "iam-templates": "iam",
+          gate = {"lint": "rust", "test": "rust", "harness-e2e": "rust", "notices": "notices", "studio": "studio", "iam-templates": "iam",
                   "numbers": "numbers"}
           bad = []
           for job, n in needs.items():
