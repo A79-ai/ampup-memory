@@ -51,8 +51,8 @@ fn newest_client(releases: &serde_json::Value) -> Option<(String, (u64, u64, u64
         .max_by_key(|(_, v)| *v)
 }
 
-/// A client release (`v0.1.7`) only: not a build that isn't one, nor the copy a server release bundles
-/// (`v0.1.0-rc.22`), which the public client releases would replace with a different program's version.
+/// A release (`v0.1.7`, or a server release's `v0.2.41`, whose client updates as the client release it was built
+/// beside): not a build that isn't one (`v0.1.7-3-g1a2b3c4`, `0.1.0`).
 fn enabled(current: &str) -> bool {
     current.starts_with('v')
         && !current.contains('-')
@@ -155,7 +155,12 @@ pub async fn now(current: &str) -> Option<PathBuf> {
     }
     let _ = std::fs::write(&stamp, b"");
     let (tag, newest) = latest().await?;
-    if Some(newest) <= version(current) {
+    // A server release's client (`v0.2.41`) is the client release it was built beside ([`crate::naming::CLIENT_BASE`]).
+    let mine = match crate::naming::CLIENT_BASE {
+        "" => version(current),
+        base => version(base),
+    };
+    if Some(newest) <= mine {
         return None;
     }
     let exe = std::env::current_exe().ok()?;

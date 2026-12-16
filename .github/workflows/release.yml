@@ -93,7 +93,11 @@ jobs:
         run: |
           case "$GITHUB_REF_NAME" in
             client-v*) echo "kind=client" >> "$GITHUB_OUTPUT"; echo "version=${GITHUB_REF_NAME#client-}" >> "$GITHUB_OUTPUT" ;;
-            *) echo "kind=server" >> "$GITHUB_OUTPUT"; echo "version=$GITHUB_REF_NAME" >> "$GITHUB_OUTPUT" ;;
+            *) echo "kind=server" >> "$GITHUB_OUTPUT"; echo "version=$GITHUB_REF_NAME" >> "$GITHUB_OUTPUT"
+               # The newest client release out now: this release's client updates as that one (build.rs).
+               base=$(git ls-remote --tags origin 'refs/tags/client-v*' | sed -En 's#.*refs/tags/client-v([0-9]+\.[0-9]+\.[0-9]+)$#\1#p' |
+                 sort -t. -k1,1n -k2,2n -k3,3n | tail -n 1)
+               echo "client_base=${base:+v$base}" >> "$GITHUB_OUTPUT" ;;
           esac
       - uses: ./.github/actions/rust
         with:
@@ -152,6 +156,7 @@ jobs:
         # against.
         env:
           AMPUP_MEMORY_RELEASE: ${{ steps.kind.outputs.version }}
+          AMPUP_MEMORY_CLIENT_BASE: ${{ steps.kind.outputs.client_base }}
           TARGET: ${{ matrix.target }}
         run: |
           slim=(--no-default-features --features slim)

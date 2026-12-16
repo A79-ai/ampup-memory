@@ -1623,6 +1623,57 @@ fn jemalloc_stats() -> String {
     )
 }
 
+/// `hook` and `mcp`, what an agent runs, are the client's commands: a release of this binary hands them to the
+/// `ampup-memory-client` installed beside it (install.sh puts both in one directory), the same code, which updates
+/// itself to each client release (memstore_client's `update`), where this binary never updates. Hooks installed by
+/// this binary (`ampup-memory hooks install`) name it, so they would otherwise run the release they were installed
+/// with for good. Not a build that isn't a release, a pinned `AMPUP_MEMORY_VERSION` or `AMPUP_MEMORY_CLIENT_UPDATE=off`;
+/// without the client beside it, or if it can't be run, this binary runs the command itself.
+fn client_runs_agents() {
+    let mut args = std::env::args_os().skip(1);
+    if !matches!(
+        args.next().as_deref().and_then(|a| a.to_str()),
+        Some("hook" | "mcp")
+    ) {
+        return;
+    }
+    let v = memstore::naming::SERVER_VERSION;
+    if !v.starts_with('v')
+        || v.contains('-')
+        || std::env::var_os("AMPUP_MEMORY_VERSION").is_some()
+        || std::env::var("AMPUP_MEMORY_CLIENT_UPDATE").as_deref() == Ok("off")
+    {
+        return;
+    }
+    let Ok(me) = std::env::current_exe().and_then(|p| p.canonicalize()) else {
+        return;
+    };
+    let Some(client) = me
+        .parent()
+        .map(|d| {
+            d.join(format!(
+                "{}{}",
+                memstore::naming::CLIENT_BIN,
+                std::env::consts::EXE_SUFFIX
+            ))
+        })
+        .filter(|c| c.is_file() && c.canonicalize().is_ok_and(|c| c != me))
+    else {
+        return;
+    };
+    let mut cmd = std::process::Command::new(client);
+    cmd.args(std::env::args_os().skip(1));
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        let _ = cmd.exec();
+    }
+    #[cfg(not(unix))]
+    if let Ok(s) = cmd.status() {
+        std::process::exit(s.code().unwrap_or(0));
+    }
+}
+
 fn main() -> Result<()> {
     // A document read for the server in a process of its own (`memstore::doc_text::isolated`): before anything starts.
     let mut args = std::env::args();
@@ -1635,6 +1686,8 @@ fn main() -> Result<()> {
     // The old names (MEMSTORE_*, ~/.memstore) read as the new ones, before anything reads them.
     // SAFETY: first in main: no other thread runs yet.
     unsafe { memstore::naming::startup() };
+    // An agent's hooks and MCP server run by this binary run the client beside it, which keeps itself current.
+    client_runs_agents();
     // A slim build asked to reach cloud storage runs the cloud build in its place (src/cloud_build.rs).
     #[cfg(not(feature = "cloud"))]
     memstore::cloud_build::exec_if_needed();
