@@ -1,0 +1,39 @@
+name: MCP Registry
+
+# Publishes server.json to the official MCP Registry (registry.modelcontextprotocol.io) as io.github.A79-ai/ampup-memory.
+# The registry trusts this repository's GitHub OIDC token for the io.github.A79-ai namespace, so no token or secret is
+# needed. Run it by hand after changing server.json; raise server.json's version first, since the registry refuses a
+# version it already holds. A pull request that touches server.json only validates it.
+on:
+  workflow_dispatch:
+  pull_request:
+    paths: ["server.json", ".github/workflows/mcp-registry.yml"]
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      # The OIDC token mcp-publisher signs in with.
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install mcp-publisher
+        env:
+          VERSION: v1.8.28
+          SHA256: 8ba42ca239ce11eea875c006dd258e7992ee0bbac2ebc8adcb3a5aeeb9493943
+        run: |
+          curl -fsSL -o mcp-publisher.tar.gz \
+            "https://github.com/modelcontextprotocol/registry/releases/download/$VERSION/mcp-publisher_linux_amd64.tar.gz"
+          echo "$SHA256  mcp-publisher.tar.gz" | sha256sum -c -
+          tar xzf mcp-publisher.tar.gz mcp-publisher
+      - name: Validate
+        run: ./mcp-publisher validate
+      - name: Publish
+        if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+        run: |
+          ./mcp-publisher login github-oidc
+          ./mcp-publisher publish

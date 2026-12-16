@@ -1,0 +1,24 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.A79-ai/ampup-memory",
+  "title": "AmpUp Memory",
+  "description": "Team memory for coding agents: advice learned from past runs, and what your team said and decided.",
+  "version": "0.2.41",
+  "websiteUrl": "https://docs.ampup.ai/ampup-memory/quickstart",
+  "repository": {
+    "url": "https://github.com/A79-ai/ampup-memory",
+    "source": "github"
+  },
+  "icons": [
+    {
+      "src": "https://raw.githubusercontent.com/A79-ai/ampup-memory/main/clients/plugins/ampup-memory/assets/logo.svg",
+      "mimeType": "image/svg+xml"
+    }
+  ],
+  "remotes": [
+    {
+      "type": "streamable-http",
+      "url": "https://memory-api.ampup.ai/mcp"
+    }
+  ]
+}
