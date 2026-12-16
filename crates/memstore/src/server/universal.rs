@@ -50,6 +50,9 @@ pub(super) struct Item {
     pub named: bool,
     /// The scope read it is from, across scopes.
     pub scope: Option<String>,
+    /// The document it is a version of (`skills/<slug>`, `repo-skills/OWNER/REPO/<path>`, `advice/<situation>`), where
+    /// it is one: what Studio's Skills and Advice pages key it by, so its row opens it there.
+    pub document: Option<String>,
 }
 
 impl Item {
@@ -75,6 +78,9 @@ impl Item {
         }
         if let Some(s) = &self.scope {
             v["scope"] = json!(s);
+        }
+        if let Some(d) = &self.document {
+            v["document"] = json!(d);
         }
         v
     }
@@ -417,6 +423,7 @@ async fn records(
             scope: reads
                 .fans_out()
                 .then(|| reads.session_at(*i).scope().to_string()),
+            document: ep.document.clone(),
         });
     }
     Ok(out)
@@ -776,6 +783,7 @@ pub(super) async fn source_text(
             scope: reads
                 .fans_out()
                 .then(|| reads.scope_of(&from, &e).to_string()),
+            document: document.map(str::to_string),
         };
         out.push((item, p));
         if out.len() == ITEMS {

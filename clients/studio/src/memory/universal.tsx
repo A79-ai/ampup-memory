@@ -32,6 +32,8 @@ type Item = {
   score?: number;
   judged?: number;
   named?: boolean;
+  /** The document it is a version of (`skills/<slug>`, `repo-skills/OWNER/REPO/<path>`), where it is one. */
+  document?: string;
 };
 
 /** A fact as the search answers it: its kind, and its first episode's source. */
@@ -141,7 +143,10 @@ function targetOf(item: Item): Target {
     if (id) return { hash: `#/sessions?open=${encodeURIComponent(id)}` };
   }
   if (item.kind === "skill") {
-    // A repository's skill is kept as document `repo-skills/OWNER/REPO/<path>`, the Skills page's key for it.
+    // The Skills page keys a skill by the document it is kept as: `skills/<slug>` for a compiled one,
+    // `repo-skills/OWNER/REPO/<path>` for a repository's. A server before it named the document: a repository's from
+    // its source, else the list.
+    if (item.document) return { focus: { kind: "repo-skills", skill: item.document } };
     const m = /^github:([^#\s]+)#skill\/(.+)$/.exec(item.source);
     return {
       focus: m
