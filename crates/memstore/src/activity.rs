@@ -706,8 +706,8 @@ pub async fn transcript(
     };
     let body = match transcript_of(l).filter(|_| kind_of(l) != "answer") {
         _ if parted.is_some() => parted,
-        Some(e) => store
-            .episode_bodies(scope, vec![e.to_string()])
+        // A transcript still held for the next flush is read from where it is held: a session just ended opens whole.
+        Some(e) => crate::sessions::bodies(store, scope, vec![e.to_string()])
             .await?
             .remove(e)
             .map(|b| String::from_utf8_lossy(&b).into_owned()),

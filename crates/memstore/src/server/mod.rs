@@ -14285,7 +14285,9 @@ async fn directory_change(
                 .resolve(who.user(), via, Some(org), team)
                 .map_err(|e| Refused(format!("{e:#}")))?;
             let id = req["id"].as_str().unwrap_or_default();
-            let log = crate::qa_log::list(&store, &scope, None).await?;
+            // With the session rows held for the next flush over the log's, as Traces lists them: a session the list
+            // shows opens at once, not after its row is written.
+            let log = crate::sessions::list(&store, &scope).await?;
             // Runs imported as the org's (`crate::runs::import`) are no person's activity: its admins read them
             // whatever the activity setting.
             let admin = dir.is_admin(who.user(), via, org);
@@ -14364,8 +14366,9 @@ async fn directory_change(
             return Ok(v);
         }
         // A page of the log: read through the last visibility state with what was recorded since, never waiting
-        // for a build of what was just written.
-        let log = crate::qa_log::list(&store, &scope, None).await?;
+        // for a build of what was just written, and the session rows held for the next flush over it (a session the
+        // Traces list shows opens at once).
+        let log = crate::sessions::list(&store, &scope).await?;
         let mut v = if req["op"] == "conversation" {
             let id = req["id"].as_str().unwrap_or_default();
             let Some(v) = crate::activity::transcript(&store, &scope, &log, id, true).await? else {
