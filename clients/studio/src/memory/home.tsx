@@ -326,15 +326,28 @@ interface AdviceUsage {
   }[];
 }
 
-/** A figure and its range (the middle 80% of resamples; none while too few sessions). */
+/** A figure and its range (the 95% interval over resamples of the people; none while too few). */
 type Spread = { low: number | null; mid: number; high: number | null };
 type Arms<T> = { advice: T; holdout: T };
+/** One intention-to-treat figure: each arm's, the difference (advice less holdout) and its 95% interval. */
+type IttFigure = {
+  advice: number | null;
+  holdout: number | null;
+  n: Arms<number>;
+  people: Arms<number>;
+  diff: number | null;
+  low: number | null;
+  high: number | null;
+};
 
 /** `/browse {op: "savings"}` (the memory's admins): advice against the sessions held out from it. */
 interface Savings {
   days: number;
   state: "off" | "waiting" | "early" | "estimate";
   holdout: { share: number; sessions: Arms<number>; early_below: number };
+  /** Every person session by the arm drawn as it opened (engines before it have none). */
+  itt?: { state: Savings["state"]; primary: IttFigure };
+  /** Routed sessions only: a diagnostic, not the randomized comparison. */
   saved: { cost_usd: Spread; per_session: { cost_usd: Arms<number | null> } } | null;
   quality: {
     state: string;
@@ -1056,6 +1069,11 @@ function ConnectorsPaid({
  * sessions behind the rates while they are too few to tell, said as counts instead.
  */
 type Effect = {
+  /** The share of graded requests the person corrected, with the team's notes against without (none from an older
+   * engine, which shows the routed figures as before). */
+  corrected: IttFigure | null;
+  /** Under the engine's early bar of sessions held out, over every person session by arm. */
+  correctedEarly: boolean;
   saved: Savings["saved"];
   rate: { advice: number; holdout: number } | null;
   worse: boolean;
@@ -1074,7 +1092,11 @@ function effectOf(s: Savings | undefined): Effect | null {
   const settled = s.quality?.state === "estimate" && high != null;
   const n = s.quality?.with_outcome;
   const of = (rate: number, n: number): [number, number] => [Math.round(rate * n), n];
+  const p = s.itt?.primary;
+  const corrected = p && p.advice != null && p.holdout != null && p.diff != null ? p : null;
   return {
+    corrected,
+    correctedEarly: s.itt?.state !== "estimate",
     saved: s.saved,
     rate,
     worse: !!rate && settled && high! < 0,
@@ -1100,9 +1122,13 @@ function Headline({ times, effect }: { times?: number; effect: Effect | null }) 
         <span className="sk hm-lede-sk" />
       </h1>
     );
-  // Said in the headline only once the comparison is past early: a handful of sessions is the tile's to qualify.
+  // Said in the headline only once the comparison is past early: a handful of sessions is the tile's to qualify. With
+  // every session compared by its arm (`corrected`), only a difference whose whole interval is below zero is said; the
+  // dollars, from routed sessions alone, never are.
+  const c = effect?.corrected;
+  const fewer = c && !effect!.correctedEarly && c.high != null && c.high < 0 ? c : null;
   const saved =
-    effect && !effect.worse && !effect.early && effect.saved && effect.saved.cost_usd.mid > 0
+    effect && !c && !effect.worse && !effect.early && effect.saved && effect.saved.cost_usd.mid > 0
       ? effect.saved.cost_usd.mid
       : null;
   return (
@@ -1110,7 +1136,11 @@ function Headline({ times, effect }: { times?: number; effect: Effect | null }) 
       {times === 0
         ? "Your agents haven't used memory in the last 30 days."
         : `Your agents used memory ${times.toLocaleString()} ${times === 1 ? "time" : "times"} this month${
-            saved != null ? ` and saved about ${dollars(saved)}` : ""
+            fewer
+              ? `, and people corrected their work less often with the team's notes (${pct(fewer.advice!)} of requests, ${pct(fewer.holdout!)} without)`
+              : saved != null
+                ? ` and saved about ${dollars(saved)}`
+                : ""
           }.`}
     </h1>
   );
@@ -1252,6 +1282,22 @@ function Bars({ what, days }: { what: string; days: [number, number][] }) {
 
 /** How it's measured, beside the Saved figure. */
 function EffectHow({ e }: { e: Effect }) {
+  if (e.corrected)
+    return (
+      <InfoTip label="How it's measured">
+        <p>
+          A share of sessions, picked at random as they open, is served none of the team&rsquo;s notes. Every
+          person&rsquo;s session of the last 30 days counts in the arm it was drawn into (programs, evals and shared
+          accounts left out), and each request in it is graded by the person&rsquo;s next message: accepted or
+          corrected.
+        </p>
+        <p>
+          The range is a 95% interval from resampling people, as one person&rsquo;s sessions aren&rsquo;t independent.
+          Cost is compared only over the sessions a note was routed in, so it is a guide, not the measure.{" "}
+          {e.held.toLocaleString()} {e.held === 1 ? "session was" : "sessions were"} held out.
+        </p>
+      </InfoTip>
+    );
   return (
     <InfoTip label="How it's measured">
       <p>
@@ -1270,6 +1316,7 @@ function EffectHow({ e }: { e: Effect }) {
 /** The holdout comparison: dollars saved against the sessions held out from memory, or, where tasks succeeded less
  * often with memory, that first. */
 function Effect({ e }: { e: Effect }) {
+  if (e.corrected) return <Corrected e={e} c={e.corrected} />;
   const s = e.saved;
   const per = s?.per_session.cost_usd;
   const widest = per && per.advice != null && per.holdout != null ? Math.max(per.advice, per.holdout) : 0;
@@ -1350,6 +1397,65 @@ function Effect({ e }: { e: Effect }) {
           ) : (
             "No range yet"
           )}
+        </span>
+        <EffectHow e={e} />
+      </p>
+    </>
+  );
+}
+
+/** Points, signed: `−5.3 points`. */
+const points = (d: number) => `${d < 0 ? "−" : d > 0 ? "+" : ""}${Math.abs(d * 100).toFixed(1)}`;
+
+/** The intention-to-treat comparison: how often people corrected their agents' work with the team's notes and
+ * without, the difference and its interval, and whether that interval settles it. The routed cost below it, a guide. */
+function Corrected({ e, c }: { e: Effect; c: IttFigure }) {
+  const range = c.low != null && c.high != null ? { low: c.low, high: c.high } : null;
+  const verdict = !range
+    ? "Too few people to give a range yet"
+    : range.high < 0
+      ? "Fewer corrections with the team's notes"
+      : range.low > 0
+        ? "More corrections with the team's notes: look at what they serve"
+        : "Not settled yet: the range includes no difference";
+  const s = e.saved;
+  return (
+    <>
+      <p className="hm-big">
+        <span className={`hm-big-n ${range && range.high < 0 ? "hm-good" : range && range.low > 0 ? "hm-bad" : ""}`}>
+          {pct(c.advice!)}
+        </span>
+        <span className="hm-big-of">of requests corrected with the team&rsquo;s notes, {pct(c.holdout!)} without</span>
+      </p>
+      <p className="hm-line">
+        {points(c.diff!)} points
+        {range && (
+          <>
+            {" "}
+            (95%: {points(range.low)} to {points(range.high)})
+          </>
+        )}
+      </p>
+      <p className="hm-small">
+        {verdict}. {c.n.advice.toLocaleString()} and {c.n.holdout.toLocaleString()} graded requests, from{" "}
+        {c.people.advice} and {c.people.holdout} people.
+        {e.correctedEarly && <> Early: few sessions held out so far.</>}
+      </p>
+      {s && (
+        <p className="hm-small">
+          Routed sessions only: cost {s.cost_usd.mid >= 0 ? "saved" : "added"} about {dollars(Math.abs(s.cost_usd.mid))}
+          {s.cost_usd.low != null && s.cost_usd.high != null && (
+            <>
+              {" "}
+              ({dollars(s.cost_usd.low)} to {dollars(s.cost_usd.high)})
+            </>
+          )}
+          , a guide.
+        </p>
+      )}
+      <p className="hm-small hm-split-line">
+        <span>
+          {e.held.toLocaleString()} {e.held === 1 ? "session" : "sessions"} held out
         </span>
         <EffectHow e={e} />
       </p>
