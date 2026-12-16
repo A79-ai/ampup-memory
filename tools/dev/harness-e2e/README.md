@@ -12,6 +12,7 @@ It is the regression gate for ingestion and advice retrieval.
 ```bash
 tools/dev/harness-e2e/check.sh                 # claude-code, codex, cursor, copilot; team and personal
 tools/dev/harness-e2e/check.sh codex --keep    # one harness, its sandbox kept
+tools/dev/harness-e2e/check.sh --jobs 1        # one run at a time (by default every harness and mode runs at once)
 ```
 
 A run takes about 30 seconds per harness after the build (89 s for all three on a laptop). It needs no model, no key and no harness installed.

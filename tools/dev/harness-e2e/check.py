@@ -545,6 +545,32 @@ def run_harness(name, bindir, keep, settle_secs, personal=False):
     return fails
 
 
+def run_parallel(runs, a):
+    """Each run in a process of its own (its sandbox, engine and stub are its own already), `a.jobs` at once; each
+    one's output printed whole as it finishes. The failures of each, as its last lines say them."""
+    import concurrent.futures as cf
+
+    def one(run):
+        h, personal = run
+        cmd = [sys.executable, str(Path(__file__).resolve()), h, "--mode", "personal" if personal else "team",
+               "--bin", str(a.bin), "--settle", str(a.settle), "--jobs", "1"] + (["--keep"] if a.keep else [])
+        started = time.time()
+        p = subprocess.run(cmd, capture_output=True, text=True)
+        return run, p, time.time() - started
+
+    allf = []
+    with cf.ThreadPoolExecutor(max_workers=a.jobs or len(runs)) as pool:
+        for fut in cf.as_completed([pool.submit(one, r) for r in runs]):
+            (h, personal), p, took = fut.result()
+            out = p.stdout + p.stderr
+            print(out.split("\n\nFAILED:")[0].split("\n\nok:")[0].rstrip(), f"\n  ({took:.0f} s)", flush=True)
+            if p.returncode:
+                name = f"{h} (personal)" if personal else h
+                lines = [l[3:] for l in out.splitlines() if l.startswith(" - ")]
+                allf += lines or [f"{name}: exited {p.returncode}: {out[-600:]!r}"]
+    return allf
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("harness", nargs="*", default=list(adapters.ADAPTERS))
@@ -554,6 +580,8 @@ def main():
     ap.add_argument("--mode", choices=["team", "personal", "both"], default="both",
                     help="team: a team's deployment, two people signed in (team advice); personal: one person's own "
                          "`serve --local` (their own advice); both (the default)")
+    ap.add_argument("--jobs", type=int, default=0,
+                    help="runs at once, each harness and mode in its own process (default: all of them; 1: one by one)")
     a = ap.parse_args()
     unknown = [h for h in a.harness if h not in adapters.ADAPTERS]
     if unknown:
@@ -562,10 +590,14 @@ def main():
     # have tested the build it was given.
     client = Path(a.bin) / "ampup-memory-client"
     before = hashlib.sha256(client.read_bytes()).hexdigest()
+    runs = [(h, personal) for h in a.harness
+            for personal in {"team": [False], "personal": [True], "both": [False, True]}[a.mode]]
     allf = []
-    for h in a.harness:
-        for personal in {"team": [False], "personal": [True], "both": [False, True]}[a.mode]:
+    if a.jobs == 1 or len(runs) == 1:
+        for h, personal in runs:
             allf += run_harness(h, a.bin, a.keep, a.settle, personal)
+    else:
+        allf = run_parallel(runs, a)
     if hashlib.sha256(client.read_bytes()).hexdigest() != before:
         allf.append(f"{client} changed during the run: a hook replaced the client under test")
     print()
