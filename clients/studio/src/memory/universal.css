@@ -167,16 +167,9 @@
   }
   .us-mark {
     flex: none;
-    width: 24px;
-    height: 24px;
-    border-radius: 50%;
-    background: var(--accent);
-    color: var(--accent-ink);
-    display: flex;
+    display: inline-flex;
     align-items: center;
-    justify-content: center;
-    font-size: var(--t-xs);
-    font-weight: 650;
+    color: var(--ink);
   }
   .us-prose {
     display: flex;

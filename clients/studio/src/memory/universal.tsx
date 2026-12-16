@@ -13,9 +13,10 @@ import { browse, keptSearchAll, searchAll } from "./api";
 import { day, entityName, humanize } from "./format";
 import { optionsOf, setOptions, subscribe } from "./hashOptions";
 import { personSearch, usePeople, type Facets } from "./inspector";
+import { transport } from "../transport";
 import { mcp } from "./tools";
 import type { Fact, Focus, Selection } from "./types";
-import { EmptyState, ErrorState, Icon, Skeleton } from "./ui";
+import { EmptyState, ErrorState, Icon, Logo, Skeleton } from "./ui";
 import "./vote.css";
 import "./universal.css";
 
@@ -120,6 +121,15 @@ function refOf(source: string): { ref: string; url?: string } {
     return {
       ref: `${gh[1]} #${gh[2]}`,
       url: `https://github.com/${gh[1]}/pull/${gh[2]}`,
+    };
+  // A Linear ticket, as its reader names it (`linear:<workspace url key>/<KEY-N>`).
+  const lin = /^linear:([A-Za-z0-9_-]+)\/([A-Za-z][A-Za-z0-9]*-\d+)$/.exec(
+    source,
+  );
+  if (lin)
+    return {
+      ref: lin[2] ?? source,
+      url: `https://linear.app/${lin[1]}/issue/${lin[2]}`,
     };
   const i = source.indexOf(":");
   return { ref: i < 0 ? source : source.slice(i + 1) };
@@ -776,7 +786,12 @@ function NamedCard({
       </div>
       {url ? (
         <a className="btn" href={url} target="_blank" rel="noreferrer">
-          Open PR <Icon name="arrow" size={12} />
+          {isPr
+            ? "Open PR"
+            : item.source.startsWith("linear:")
+              ? "Open in Linear"
+              : "Open"}{" "}
+          <Icon name="arrow" size={12} />
         </a>
       ) : (
         <button
@@ -926,13 +941,11 @@ function Overview({
   return (
     <div className="us-overview">
       <div className="us-overview-head">
-        <span className="us-mark">A</span>
+        {/* Atlas's mark: the host's AmpUp mark, as its header shows it, else Studio's own. */}
+        <span className="us-mark" aria-hidden>
+          {transport().compiledMark?.() ?? <Logo size={20} />}
+        </span>
         <h3>Atlas overview</h3>
-        {a.status === "ok" && a.cited.length > 0 && (
-          <span className="muted">
-            from {a.cited.length} {a.cited.length === 1 ? "source" : "sources"}
-          </span>
-        )}
         <span className="us-grow" />
         {a.status === "ok" && !unknown(a.text) && (
           <Helpful
