@@ -325,6 +325,14 @@ pub enum OrgCmd {
         /// else 3; 2 to 50, 0 unsets it)
         #[arg(long)]
         share_people: Option<usize>,
+        /// The share of new sessions in the advice holdout arm, routed but served none of the team's notes (default:
+        /// the server's AMPUP_MEMORY_ADVICE_HOLDOUT, else 0; 0 to 1, 0 unsets it; never in an org of one person)
+        #[arg(long)]
+        advice_holdout: Option<f64>,
+        /// The share of new sessions handed none of their person's recent sessions at their start, drawn apart from
+        /// the advice holdout (default: the server's AMPUP_MEMORY_HANDOVER_HOLDOUT, else 0; 0 to 1, 0 unsets it)
+        #[arg(long)]
+        handover_holdout: Option<f64>,
         /// Write a fact the schema marks share (a repo's commands and conventions) as the org's once share_people
         /// people each showed it in their own memory, in words they all used, citing none of their sources (an org
         /// setting; default false)
@@ -1330,6 +1338,8 @@ pub async fn run(cmd: &PeopleCmd, store: Option<&Store>) -> Result<()> {
             advice_skills,
             advice_learn_exclude,
             share_people,
+            advice_holdout,
+            handover_holdout,
             share_facts,
             error_leads,
             extract,
@@ -1399,6 +1409,8 @@ pub async fn run(cmd: &PeopleCmd, store: Option<&Store>) -> Result<()> {
                         .collect()
                 }),
                 share_people: *share_people,
+                advice_holdout: *advice_holdout,
+                handover_holdout: *handover_holdout,
                 share_facts: *share_facts,
                 error_leads: *error_leads,
                 extract: *extract,

@@ -1338,6 +1338,58 @@ async fn no_read_path_returns_memory_from_outside_the_callers_scope() {
             "{other} POST /sessions ({code}) lists carol's session: {raw}"
         );
     }
+    // Each start keeps on its row what it handed (`handover`, as the log's columns hold it once committed): carol's
+    // names her own sessions alone, and no one else's start names any of hers, handed or withheld.
+    memstore::sessions::flush().await.unwrap();
+    let start = Instant::now();
+    let log = loop {
+        let log = memstore::qa_log::list(&store, &Scope::org("acme").unwrap(), None)
+            .await
+            .unwrap();
+        let recorded = log.iter().any(|l| {
+            l.asker == "carol@acme.com"
+                && l.question.contains("what next")
+                && l.session
+                    .as_ref()
+                    .and_then(|s| s.handover.as_ref())
+                    .is_some_and(|h| h.handed.as_ref().is_some_and(|h| !h.is_empty()))
+        });
+        if recorded || start.elapsed() > Duration::from_secs(30) {
+            break log;
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    };
+    let carols: std::collections::HashSet<&str> = log
+        .iter()
+        .filter(|l| l.asker == "carol@acme.com")
+        .map(|l| l.answer_id.as_str())
+        .collect();
+    let named_to = |who: &str| -> Vec<String> {
+        log.iter()
+            .filter(|l| l.asker == who)
+            .filter_map(|l| l.session.as_ref()?.handover.clone())
+            .flat_map(|h| {
+                let h = (*h).clone();
+                h.handed
+                    .into_iter()
+                    .flatten()
+                    .chain(h.withheld)
+                    .map(|s| s.id)
+            })
+            .collect()
+    };
+    let hers = named_to("carol@acme.com");
+    assert!(
+        !hers.is_empty() && hers.iter().all(|id| carols.contains(id.as_str())),
+        "carol's start recorded sessions not hers: {hers:?}"
+    );
+    for other in ["alice@acme.com", "bob@acme.com", "carol+work@acme.com"] {
+        let theirs = named_to(other);
+        assert!(
+            theirs.iter().all(|id| !carols.contains(id.as_str())),
+            "{other}'s start recorded carol's sessions: {theirs:?}"
+        );
+    }
     // A session's own records may reach reads with the next background build of what they see
     // (`AMPUP_MEMORY_VIS_REFRESH_MS`): before anyone asks, carol reads her transcript.
     let start = Instant::now();

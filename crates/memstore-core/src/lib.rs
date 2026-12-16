@@ -16612,6 +16612,12 @@ fn qa_log_schema() -> Result<Schema> {
         // What memory's reads stood in for in it (JSON: per kind of read, the reads, facts served and used, and the
         // episodes the facts came from by id with their uses), as Home's reuse counts them: counts and ids alone.
         ("reuse", false, PrimitiveType::String),
+        // Its handover arm, drawn at its start apart from its advice arm: `handover` (handed its person's recent
+        // sessions) or `holdout` (handed none).
+        ("handover_arm", false, PrimitiveType::String),
+        // What its start handed it of its person's recent sessions (JSON: `handed` and, in the holdout, `withheld`,
+        // each a session's id and harness, and `chars`, the length of the list sent): ids alone, never their text.
+        ("handover", false, PrimitiveType::String),
     ])
 }
 

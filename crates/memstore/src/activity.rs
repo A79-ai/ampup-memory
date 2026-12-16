@@ -541,6 +541,13 @@ pub(crate) fn entry(l: &Logged) -> Value {
         if let Some(r) = &s.repo {
             v["session"]["repo"] = json!(r);
         }
+        // Its handover arm and what its start handed it of its person's own recent sessions (ids and harnesses, and
+        // the characters sent), or withheld in the handover's holdout ([`crate::sessions::hand_over`]).
+        if let Some(h) = &s.handover {
+            v["session"]["handover_arm"] = json!(h.arm);
+            v["session"]["handover"] =
+                json!({"handed": h.handed, "withheld": h.withheld, "chars": h.chars});
+        }
     }
     v
 }

@@ -194,6 +194,11 @@ pub struct SessionPart {
     /// allocator's 512-byte class ([`Pool`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reuse: Option<Box<BTreeMap<String, crate::fact_reuse::Kind>>>,
+    /// Its handover arm, drawn at its start apart from its advice arm, and the recent sessions of its person's its
+    /// start handed it, or withheld in that arm's holdout ([`crate::sessions::hand_over`]). None on a row from before
+    /// it was kept. Shared with the session's other rows decoded at once (`Pool`), as it rarely changes after its start.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handover: Option<Arc<crate::sessions::Handover>>,
 }
 
 /// A session's place in its conversation, as one task of several ([`crate::task_turns`]).
@@ -1682,6 +1687,10 @@ fn session_bytes(p: &SessionPart) -> usize {
         + json_bytes(&p.span)
         + shared_bytes(&p.name)
         + json_bytes(&p.reuse)
+        + p.handover.as_ref().map_or(0, |h| {
+            (alloc(16 + std::mem::size_of::<crate::sessions::Handover>()) + json_bytes(&**h))
+                .div_ceil(Arc::strong_count(h))
+        })
 }
 
 /// A served-versions map's share of its bytes (one tree node of about 544 bytes per 11 entries, and its text) over the
@@ -1870,6 +1879,8 @@ struct Pool {
     versions: Weakly<String, BTreeMap<String, String>>,
     prs: Weakly<String, Vec<crate::session_prs::Pr>>,
     answers: Weakly<String, Vec<crate::extract::answers::Answered>>,
+    /// Session handovers, by their arm and record as stored.
+    handovers: Weakly<String, crate::sessions::Handover>,
 }
 
 /// Values one decode hands the rows holding the same ([`Pool`]), held here only weakly: the pool is never one of a
@@ -1986,6 +1997,18 @@ impl Pool {
         self.answers
             .of_json(json, || serde_json::from_str(json).unwrap_or_default())
     }
+
+    fn handover(
+        &mut self,
+        arm: Option<&str>,
+        record: Option<&str>,
+    ) -> Option<Arc<crate::sessions::Handover>> {
+        let arm = arm?;
+        let key = format!("{arm}\n{}", record.unwrap_or_default());
+        Some(self.handovers.of_json(&key, || {
+            crate::sessions::Handover::from_columns(Some(arm), record).unwrap_or_default()
+        }))
+    }
 }
 
 /// `v` in an allocation of its own length: a list parsed or split grows by doubling, and a decoded row keeps it.
@@ -2024,6 +2047,7 @@ fn decode(rows: &[arrow_array::RecordBatch], pool: &mut Pool) -> Vec<Row> {
         let (thread, split, skills) = (oo("thread"), oo("split"), oo("skills"));
         let (repo, usage, answers) = (oo("repo"), oo("usage"), oo("answers"));
         let (topic, span, name, reuse) = (oo("topic"), oo("span"), oo("name"), oo("reuse"));
+        let (handover_arm, handover) = (oo("handover_arm"), oo("handover"));
         let ended = if has("ended_at") {
             timestamps(b, "ended_at")
         } else {
@@ -2112,6 +2136,7 @@ fn decode(rows: &[arrow_array::RecordBatch], pool: &mut Pool) -> Vec<Row> {
                             .as_deref()
                             .and_then(|v| serde_json::from_str(v).ok())
                             .map(Box::new),
+                        handover: pool.handover(handover_arm[i].as_deref(), handover[i].as_deref()),
                     }),
                 }),
             });
@@ -2655,6 +2680,14 @@ impl StoreQaLog for Store {
                                 .map(|r| serde_json::to_string(r).unwrap_or_default())
                         })
                     }),
+                ),
+                (
+                    "handover_arm",
+                    opt(&|l| sp(l, &|s| s.handover.as_ref().map(|h| h.arm.clone()))),
+                ),
+                (
+                    "handover",
+                    opt(&|l| sp(l, &|s| s.handover.as_ref().and_then(|h| h.record()))),
                 ),
             ],
             OnConflict::Recommit,

@@ -7,8 +7,10 @@
 //! A session is an entry of the answer log ([`crate::qa_log`], kind `session`), one row per step, the newest
 //! the session as it stands: its opening context as the question, the harness, its arm, the situations whose
 //! advice it was served (each once) and, in the holdout arm, the team's notes routed but withheld for comparison
-//! (`AMPUP_MEMORY_ADVICE_HOLDOUT`, the share of sessions in it, default 0; never in an org of one person, and a
-//! person's own `mine:` note is served in it all the same), the conversation so far, and once
+//! (the share of sessions in it: its team's or org's `advice_holdout` setting, else the server's
+//! `AMPUP_MEMORY_ADVICE_HOLDOUT`, default 0; never in an org of one person, and a person's own `mine:` note is served
+//! in it all the same), its handover arm, drawn apart ([`hand_over`]: the recent sessions of its person's it was
+//! handed at its start, or in the handover's holdout those withheld), the conversation so far, and once
 //! ended its outcome, its transcript (an episode of the caller's own, readable by them alone, like a run's
 //! trace) and an explicit reward, if given, which advice learns from as it does a run's.
 //!
@@ -86,36 +88,81 @@ fn max_per_day() -> usize {
         .unwrap_or(10_000)
 }
 
-/// The share of new sessions in the holdout arm: `AMPUP_MEMORY_ADVICE_HOLDOUT`, 0 to 1, default 0.
+/// The server's share of new sessions in the holdout arm: `AMPUP_MEMORY_ADVICE_HOLDOUT`, 0 to 1, default 0. A
+/// scope's own `advice_holdout` setting wins over it ([`advice_holdout_in`]).
 pub fn holdout_share() -> f64 {
     share("AMPUP_MEMORY_ADVICE_HOLDOUT", 0.0)
 }
 
-/// The arm a session withholds the team's advice in ([`holdout_share`]).
+/// The share of `scope`'s new sessions in the holdout arm: its team's or org's `advice_holdout` setting
+/// (`Directory::advice_holdout`), else the server's ([`holdout_share`]).
+pub fn advice_holdout_in(dir: &Directory, scope: &Scope) -> f64 {
+    dir.advice_holdout(scope)
+        .map_or_else(holdout_share, |h| h.clamp(0.0, 1.0))
+}
+
+/// The server's share of new sessions in the handover's holdout arm: `AMPUP_MEMORY_HANDOVER_HOLDOUT`, 0 to 1,
+/// default 0. A scope's own `handover_holdout` setting wins over it ([`handover_holdout_in`]).
+pub fn handover_holdout_share() -> f64 {
+    share("AMPUP_MEMORY_HANDOVER_HOLDOUT", 0.0)
+}
+
+/// The share of `scope`'s new sessions handed none of their person's recent sessions ([`hand_over`]): its team's or
+/// org's `handover_holdout` setting (`Directory::handover_holdout`), else the server's ([`handover_holdout_share`]).
+pub fn handover_holdout_in(dir: &Directory, scope: &Scope) -> f64 {
+    dir.handover_holdout(scope)
+        .map_or_else(handover_holdout_share, |h| h.clamp(0.0, 1.0))
+}
+
+/// The arm a session withholds the team's advice in ([`holdout_share`]), and the handover arm a session is handed
+/// none of its person's recent sessions in ([`hand_over`]).
 pub const HOLDOUT: &str = "holdout";
+/// The handover arm a session is handed its person's recent sessions in at its start ([`hand_over`]).
+pub const HANDOVER: &str = "handover";
 
 /// Whether `scope` holds more than one person. The holdout measures a team note's effect against the sessions it
 /// was withheld from, so where no team note can be learned (an org of one person, or no org) no session is in it.
-/// A directory that can't be read now gives no holdout: what was learned is served rather than held back.
-async fn several_people(store: &Store, scope: &Scope) -> bool {
+fn several_people(dir: &Directory, scope: &Scope) -> bool {
     let Some(org) = scope.org_name() else {
         return false;
     };
-    let Ok(d) = store.directory().await else {
-        return false;
-    };
-    d.dir.orgs.get(org).is_some_and(|o| {
+    dir.orgs.get(org).is_some_and(|o| {
         o.members
             .keys()
             // A viewer records no runs, so no team note is learned from them.
             .filter(|u| {
-                d.dir.holds_member(u, org, None)
+                dir.holds_member(u, org, None)
                     && o.members.get(*u) != Some(&crate::people::directory::Role::Viewer)
             })
             .take(2)
             .count()
             > 1
     })
+}
+
+/// A uniform draw in 0 to 1 from the server's random bits, never a caller's.
+fn draw() -> f64 {
+    let random = uuid::Uuid::new_v4();
+    u32::from_be_bytes(random.as_bytes()[..4].try_into().unwrap()) as f64 / u32::MAX as f64
+}
+
+/// The arms a new session in `scope` is drawn into, each by a draw of its own: the advice arm (`advice`, or
+/// [`HOLDOUT`] at [`advice_holdout_in`]'s share, and never in an org of one person) and the handover arm
+/// ([`HANDOVER`], or [`HOLDOUT`] at [`handover_holdout_in`]'s share). A directory that can't be read now holds out
+/// neither: what was learned is served, and the recent sessions handed, rather than held back.
+async fn draw_arms(store: &Store, scope: &Scope) -> (&'static str, &'static str) {
+    let Ok(d) = store.directory_behind().await else {
+        return ("advice", HANDOVER);
+    };
+    let advice = match draw() < advice_holdout_in(&d.dir, scope) && several_people(&d.dir, scope) {
+        true => HOLDOUT,
+        false => "advice",
+    };
+    let handover = match draw() < handover_holdout_in(&d.dir, scope) {
+        true => HOLDOUT,
+        false => HANDOVER,
+    };
+    (advice, handover)
 }
 
 fn share(var: &str, default: f64) -> f64 {
@@ -193,11 +240,19 @@ pub fn judge_wait() -> Duration {
 /// The most of a person's own ended sessions [`recent`] hands back at a start.
 const RECENT: usize = 3;
 
+/// A session of a person's handed to their next ([`recent`]): its id and harness, kept on the session it was handed to
+/// ([`Handover`]), and what the agent is shown of it.
+struct Recent {
+    id: String,
+    harness: Option<String>,
+    shown: Value,
+}
+
 /// What `user` did lately in `scope`: their own last [`RECENT`] ended sessions (a person's, not a program's; none
 /// discarded), newest first, but `except` (the session starting now). Each is its task, how it ended and how long
 /// ago, so an agent picks up where they left off from their second session on, with no advice learned yet, on a host
 /// with no hooks too. Only the caller's own: the log is read by asker, never another person's work.
-pub async fn recent(store: &Store, scope: &Scope, user: &str, except: &str) -> Vec<Value> {
+async fn recent(store: &Store, scope: &Scope, user: &str, except: &str) -> Vec<Recent> {
     // What a session must be to be listed, as its newest row says.
     let listed = |l: &Logged| {
         l.answer_id != except
@@ -244,9 +299,150 @@ pub async fn recent(store: &Store, scope: &Scope, user: &str, except: &str) -> V
             if let Some(o) = l.answer.as_deref().map(str::trim).filter(|o| !o.is_empty()) {
                 v["outcome"] = serde_json::json!(head(o, 200));
             }
-            v
+            Recent {
+                id: l.answer_id.clone(),
+                harness: l
+                    .session
+                    .as_ref()
+                    .and_then(|s| s.harness.as_deref())
+                    .map(String::from),
+                shown: v,
+            }
         })
         .collect()
+}
+
+/// A session's handover: its arm, drawn at its start apart from its advice arm ([`HANDOVER`], or [`HOLDOUT`] at the
+/// scope's `handover_holdout` share), and what its start handed it of its person's recent sessions ([`hand_over`]).
+/// Kept on its row (the answer log's `handover_arm` and `handover` columns) so a readout counts what the handover
+/// does. What it records is what the server sent: a hook client fitting the lines into its context's room may show
+/// fewer.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, serde::Deserialize)]
+pub struct Handover {
+    /// [`HANDOVER`] or [`HOLDOUT`]: its own column, not in the record ([`Handover::record`]).
+    #[serde(default)]
+    pub arm: String,
+    /// The sessions handed at its start, newest first: none where its start handed nothing (none ended yet, or its
+    /// arm is the holdout's), and absent where its opening hands none at all (a session a step or an end opened, a
+    /// held key's).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handed: Option<Vec<Handed>>,
+    /// In the holdout arm, the sessions its start would have handed it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub withheld: Vec<Handed>,
+    /// The characters sent: the length of the `your_recent_sessions` list as JSON, 0 where none was.
+    #[serde(default)]
+    pub chars: usize,
+}
+
+/// One of a person's sessions handed to (or withheld from) their next ([`Handover`]).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, serde::Deserialize)]
+pub struct Handed {
+    /// The session's id.
+    pub id: String,
+    /// The harness it ran in, as its row names it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harness: Option<String>,
+}
+
+impl Handover {
+    /// What its row's `handover` column keeps: all but its arm, which has a column of its own. None before its start
+    /// handed anything.
+    pub fn record(&self) -> Option<String> {
+        let record = self.handed.is_some() || !self.withheld.is_empty();
+        record.then(|| {
+            serde_json::to_string(&json!({
+                "handed": self.handed,
+                "withheld": self.withheld,
+                "chars": self.chars,
+            }))
+            .unwrap_or_default()
+        })
+    }
+
+    /// A row's handover from its `handover_arm` and `handover` columns: none where it has no arm (a row from before
+    /// the handover was kept).
+    pub fn from_columns(arm: Option<&str>, record: Option<&str>) -> Option<Self> {
+        let arm = arm?;
+        let mut h: Self = record
+            .and_then(|r| serde_json::from_str(r).ok())
+            .unwrap_or_default();
+        h.arm = arm.to_string();
+        Some(h)
+    }
+}
+
+/// What session `id`, which `who` just started in `scope`, is handed of their recent sessions ([`recent`]), to send
+/// as its `your_recent_sessions`, recorded on its row as it stands now: the sessions handed, their harnesses and the
+/// characters sent. In its handover holdout arm ([`Handover::arm`]) it is handed none, and those it would have been
+/// are recorded as withheld. Only `who`'s own sessions, as [`recent`] reads them.
+pub async fn hand_over(store: &Store, scope: &Scope, who: &Principal, id: &str) -> Vec<Value> {
+    let held_out = |l: &Logged| {
+        l.session
+            .as_ref()
+            .and_then(|s| s.handover.as_ref())
+            .is_some_and(|h| h.arm == HOLDOUT)
+    };
+    let held = BUFFER
+        .lock()
+        .unwrap()
+        .get(&key(store, scope, id))
+        .map(|h| held_out(&h.l));
+    let holdout = match held {
+        Some(h) => h,
+        None => Box::pin(find(store, scope, who, id))
+            .await
+            .is_ok_and(|l| held_out(&l)),
+    };
+    let recent = recent(store, scope, who.user(), id).await;
+    let of = |r: &Recent| Handed {
+        id: r.id.clone(),
+        harness: r.harness.clone(),
+    };
+    let (handed, withheld, shown) = match holdout {
+        true => (vec![], recent.iter().map(of).collect(), vec![]),
+        false => (
+            recent.iter().map(of).collect(),
+            vec![],
+            recent.into_iter().map(|r| r.shown).collect::<Vec<_>>(),
+        ),
+    };
+    let chars = match shown.is_empty() {
+        true => 0,
+        false => Value::Array(shown.clone()).to_string().chars().count(),
+    };
+    let record = |l: &mut Logged| {
+        let Some(s) = l.session.as_mut() else {
+            return;
+        };
+        let arm = s
+            .handover
+            .as_ref()
+            .map_or_else(|| HANDOVER.to_string(), |h| h.arm.clone());
+        s.handover = Some(Arc::new(Handover {
+            arm,
+            handed: Some(handed.clone()),
+            withheld: withheld.clone(),
+            chars,
+        }));
+    };
+    // Onto the row as it stands now, under the buffer's lock, never the one its start returned: a step held since
+    // keeps what it wrote.
+    {
+        let mut buffer = BUFFER.lock().unwrap();
+        if let Some(h) = buffer.get(&key(store, scope, id)) {
+            let mut l = h.l.clone();
+            record(&mut l);
+            hold(&mut buffer, store, scope, who.user(), l);
+            return shown;
+        }
+    }
+    // Flushed already: its row as the log has it.
+    if let Ok(mut l) = Box::pin(find(store, scope, who, id)).await {
+        record(&mut l);
+        put(store, scope, who.user(), l);
+    }
+    shown
 }
 
 /// `us` microseconds before now, in words.
@@ -262,7 +458,7 @@ fn ago(us: i64) -> String {
     }
 }
 
-/// `out` (a start's answer) with the person's [`recent`] sessions, where there are some.
+/// `out` (a start's answer) with the person's recent sessions it is handed ([`hand_over`]), where there are some.
 pub fn with_recent(out: String, recent: Vec<Value>) -> String {
     if recent.is_empty() {
         return out;
@@ -713,17 +909,10 @@ pub async fn start(
     let context = text(args, "context")
         .filter(|c| an_ask(c))
         .map_or_else(String::new, |c| crate::hook::redact(&head(c, MAX_CONTEXT)));
-    // A uniform draw from the server's random bits, never the id's: a caller naming its session can't pick its arm.
-    let random = uuid::Uuid::new_v4();
-    let draw =
-        u32::from_be_bytes(random.as_bytes()[..4].try_into().unwrap()) as f64 / u32::MAX as f64;
-    let arm = if draw < holdout_share() && several_people(store, scope).await {
-        HOLDOUT
-    } else {
-        "advice"
-    };
+    // Uniform draws from the server's random bits, never the id's: a caller naming its session can't pick its arms.
+    let (arm, handover) = draw_arms(store, scope).await;
     let mut l = Logged {
-        answer_id: named.map_or_else(|| random.to_string(), String::from),
+        answer_id: named.map_or_else(|| uuid::Uuid::new_v4().to_string(), String::from),
         asker: who.user().to_string(),
         question: context.into(),
         asked_at: now_micros(),
@@ -738,6 +927,10 @@ pub async fn start(
                 .and_then(|r| crate::advice::repo_key(&r))
                 .map(crate::SharedStr::from),
             span: span.map(Box::new),
+            handover: Some(Arc::new(Handover {
+                arm: handover.into(),
+                ..Default::default()
+            })),
             ..Default::default()
         }),
         ..Default::default()
@@ -805,11 +998,15 @@ pub async fn start(
             .or(followed);
         let thread = l.session.as_ref().and_then(|s| s.thread.clone());
         crate::task_turns::check_followed(who, thread.as_deref(), a, followed.as_ref())?;
-        if let (Some(f), Some(s)) = (
-            followed.and_then(|f| f.session.map(|s| s.arm)),
-            l.session.as_mut(),
-        ) {
-            s.arm = f;
+        if let (Some(f), Some(s)) = (followed.and_then(|f| f.session), l.session.as_mut()) {
+            s.arm = f.arm;
+            // Its handover arm too: what the task before it was handed (or not) is still in the agent's context.
+            if let Some(h) = f.handover {
+                s.handover = Some(Arc::new(Handover {
+                    arm: h.arm.clone(),
+                    ..Default::default()
+                }));
+            }
         }
     }
     hold(&mut buffer, store, scope, who.user(), l.clone());
