@@ -6004,6 +6004,59 @@ impl Session {
         Ok(out)
     }
 
+    /// The episodes whose source starts with one of `prefixes` and whose `about` names one of `entities` (case
+    /// aside), that the principal may read in this session, as [`Self::sourced`] gives them: a pull request's
+    /// tickets, say, as the Linear source writes each ticket about the pull requests attached to it
+    /// (`linear:` records about `pr:owner/repo#N`). No body is read.
+    pub async fn sourced_about(
+        &self,
+        store: &Store,
+        who: &Principal,
+        prefixes: &[&str],
+        entities: &[String],
+    ) -> Result<Vec<(String, String, i64)>> {
+        let entities: Vec<String> = entities.iter().map(|e| e.to_lowercase()).collect();
+        let mut out = vec![];
+        let mut seen = HashSet::new();
+        for b in store
+            .rows(&self.scope.namespace(), EPISODES)
+            .await?
+            .rows
+            .iter()
+        {
+            let source = string_column(b, "source");
+            let about = optional_strings(b, "about");
+            let rows: Vec<usize> = (0..source.len())
+                .filter(|&i| prefixes.iter().any(|p| source.value(i).starts_with(p)))
+                .filter(|&i| {
+                    about[i].as_deref().is_some_and(|a| {
+                        split_list(a)
+                            .iter()
+                            .any(|x| entities.contains(&x.to_lowercase()))
+                    })
+                })
+                .collect();
+            if rows.is_empty() {
+                continue;
+            }
+            let (id, commit) = (strings(b, "episode_id"), strings(b, "commit_id"));
+            let at = timestamps(b, "occurred_at");
+            for i in rows {
+                if self.vis.committed.contains(&commit[i])
+                    && self.vis.can_see_episode(&id[i], who)
+                    && seen.insert(id[i].clone())
+                {
+                    out.push((
+                        id[i].clone(),
+                        source.value(i).to_string(),
+                        at[i].unwrap_or_default(),
+                    ));
+                }
+            }
+        }
+        Ok(out)
+    }
+
     /// The version of document `key` that `who` sees in this session at `at` (microseconds since the
     /// epoch; `None` is now), as (episode id, occurred_at, body); see [`Store::document`].
     pub async fn document(

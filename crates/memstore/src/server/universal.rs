@@ -347,32 +347,78 @@ async fn named(
         }
     }
     wanted.truncate(NAMED_MAX);
-    if !wanted.is_empty() {
-        let found = reads.episodes(store, who, &wanted).await?;
-        for id in &wanted {
-            let Some((i, ep)) = found.get(id) else {
-                continue;
-            };
-            let text = String::from_utf8_lossy(&ep.body);
-            let kind = kind_of(&ep.source, ep.document.as_deref(), &ep.about)
-                .unwrap_or_else(|| search::passages::source_kind(&ep.source));
-            out.items.push(Item {
-                kind,
-                episode_id: id.clone(),
-                source: ep.source.clone(),
-                occurred_at: ep.occurred_at,
-                title: title_of(&text),
-                text: super::best_window(&text, query, super::PASSAGE_CHARS),
-                score: 0.0,
-                judged: None,
-                named: true,
-                scope: reads
-                    .fans_out()
-                    .then(|| reads.session_at(*i).scope().to_string()),
-            });
+    out.items = records(reads, store, who, query, &wanted).await?;
+    // A named pull request's tickets: those the ticket tracker linked it to, as its record says (the Linear source
+    // writes a ticket about each pull request attached to it, open, closed or merged: `pr:owner/repo#N`). A search
+    // for the PR then lists the ticket it answers, however the PR is titled, not only tickets that happen to say
+    // the PR's words.
+    let mut pulls: Vec<String> = entities
+        .iter()
+        .filter(|e| e.starts_with("pr:"))
+        .cloned()
+        .collect();
+    for i in out.items.iter().filter(|i| i.kind == "pr") {
+        if let Some(pr) = i.source.strip_prefix("github:").map(|r| format!("pr:{r}"))
+            && !pulls.contains(&pr)
+        {
+            pulls.push(pr);
         }
     }
+    if !pulls.is_empty() {
+        let mut tickets: Vec<String> = vec![];
+        for s in reads.sessions() {
+            for (id, _, _) in s
+                .sourced_about(store, who, &["linear:", "jira:"], &pulls)
+                .await?
+            {
+                if !wanted.contains(&id) && !tickets.contains(&id) {
+                    tickets.push(id);
+                }
+            }
+        }
+        tickets.truncate(NAMED_MAX);
+        out.items
+            .extend(records(reads, store, who, query, &tickets).await?);
+    }
     out.entities = entities;
+    Ok(out)
+}
+
+/// The records `ids` name, each as a named row of its kind, in that order: those the reader can't read are left out.
+async fn records(
+    reads: &Reads,
+    store: &Store,
+    who: &Principal,
+    query: &str,
+    ids: &[String],
+) -> anyhow::Result<Vec<Item>> {
+    if ids.is_empty() {
+        return Ok(vec![]);
+    }
+    let found = reads.episodes(store, who, ids).await?;
+    let mut out = vec![];
+    for id in ids {
+        let Some((i, ep)) = found.get(id) else {
+            continue;
+        };
+        let text = String::from_utf8_lossy(&ep.body);
+        let kind = kind_of(&ep.source, ep.document.as_deref(), &ep.about)
+            .unwrap_or_else(|| search::passages::source_kind(&ep.source));
+        out.push(Item {
+            kind,
+            episode_id: id.clone(),
+            source: ep.source.clone(),
+            occurred_at: ep.occurred_at,
+            title: title_of(&text),
+            text: super::best_window(&text, query, super::PASSAGE_CHARS),
+            score: 0.0,
+            judged: None,
+            named: true,
+            scope: reads
+                .fans_out()
+                .then(|| reads.session_at(*i).scope().to_string()),
+        });
+    }
     Ok(out)
 }
 
