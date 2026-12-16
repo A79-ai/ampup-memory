@@ -1,11 +1,14 @@
 {
   "name": "ampup-memory",
   "version": "0.3.0",
-  "description": "A thin TypeScript client for an AmpUp Memory server: team memory for coding agents",
+  "description": "A thin TypeScript client for an AmpUp Memory server: team memory for coding agents, and `npx ampup-memory <command>` to run its CLI",
   "license": "Apache-2.0",
   "type": "module",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
+  "bin": {
+    "ampup-memory": "bin/ampup-memory.mjs"
+  },
   "exports": {
     ".": {
       "types": "./dist/index.d.ts",
@@ -28,7 +31,7 @@
       "default": "./dist/integrations/mastra.js"
     }
   },
-  "files": ["dist", "LICENSE", "NOTICE"],
+  "files": ["dist", "bin", "LICENSE", "NOTICE"],
   "engines": {
     "node": ">=20"
   },

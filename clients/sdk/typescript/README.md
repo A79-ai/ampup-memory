@@ -200,6 +200,21 @@ reports inside a row (a bad query, say) throws it too, with status 200.
 
 The Python client with the same methods is [`ampup-memory`](https://github.com/A79-ai/ampup-memory/tree/main/clients/sdk/python) on PyPI.
 
+## From a terminal: `npx ampup-memory`
+
+The package also runs AmpUp Memory's client from a terminal, with nothing to install or build:
+
+```sh
+npx ampup-memory wrapped   # your Claude Code Wrapped: sign in, then a story page of your year, made on this machine
+npx ampup-memory join      # sign in and join your org's memory
+npx ampup-memory --help    # everything else the client does
+```
+
+It runs `ampup-memory-client`, the release built for this machine (macOS and Linux on arm64 or x86_64, Windows on
+x86_64), downloaded from this repository's releases the first time a command runs (never when the package is
+installed, so importing the SDK fetches nothing), checked against the checksum published beside it, and kept under
+`~/.ampup-memory/npx/` until a newer client is released. `AMPUP_MEMORY_VERSION=client-v<x.y.z>` runs a given one.
+
 ## License
 
 Apache-2.0.
