@@ -281,21 +281,33 @@ function useAnswer(
   sel: Selection,
 ): State<Answer> {
   const key = JSON.stringify([query, options, sel.org, sel.team, sel.branch]);
-  const [s, setS] = useState<State<Answer>>({ status: "loading" });
+  // Each answer with the search it answers: on the render a search changes, before the effect below has run, the
+  // last search's answer is never given for the new one (a list keyed by the search would take its cursor).
+  const [s, setS] = useState<{ key: string; state: State<Answer> }>({
+    key,
+    state: { status: "loading" },
+  });
   useEffect(() => {
     if (!options) return;
     const kept = keptSearchAll<Answer>(query, options, sel);
-    setS(kept ? { status: "ok", data: kept } : { status: "loading" });
+    setS({
+      key,
+      state: kept ? { status: "ok", data: kept } : { status: "loading" },
+    });
     let live = true;
     searchAll<Answer>(query, options, sel).then(
-      (data) => live && setS({ status: "ok", data }),
-      (e: Error) => live && setS({ status: "error", message: e.message }),
+      (data) => live && setS({ key, state: { status: "ok", data } }),
+      (e: Error) =>
+        live && setS({ key, state: { status: "error", message: e.message } }),
     );
     return () => {
       live = false;
     };
   }, [key]);
-  return s;
+  if (s.key === key) return s.state;
+  // Not answered yet: what this page last answered for it, or loading.
+  const kept = options && keptSearchAll<Answer>(query, options, sel);
+  return kept ? { status: "ok", data: kept } : { status: "loading" };
 }
 
 export function UniversalSearch({
