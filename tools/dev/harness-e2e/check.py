@@ -169,8 +169,6 @@ class Sandbox:
             AMPUP_MEMORY_SESSION_SWEEP_SECS="3", AMPUP_MEMORY_SESSION_FLUSH_SECS="2",
             AMPUP_MEMORY_SESSION_JUDGE_WAIT_SECS="1", AMPUP_MEMORY_ADVICE_SECS="5",
             AMPUP_MEMORY_ADVICE_MIN_NEW="1",
-            # Each note written once: the queries' own sessions would otherwise rewrite one in the middle of them.
-            AMPUP_MEMORY_ADVICE_NOTE_MIN_NEW="1000",
             # A day of one person's sessions replayed in seconds: past the hooks' per-person start rate (20, then 6 a
             # minute), which is there for scripts running dozens of agents.
             AMPUP_MEMORY_HOOK_START_RATE="off",
