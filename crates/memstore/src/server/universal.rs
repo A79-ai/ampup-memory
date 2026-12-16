@@ -410,7 +410,7 @@ async fn records(
             source: ep.source.clone(),
             occurred_at: ep.occurred_at,
             title: title_of(&text),
-            text: super::best_window(&text, query, super::PASSAGE_CHARS),
+            text: super::best_window(readable(&text), query, super::PASSAGE_CHARS),
             score: 0.0,
             judged: None,
             named: true,
@@ -636,10 +636,20 @@ fn source_kinds(kinds: &[String]) -> Vec<String> {
     out.into_iter().map(String::from).collect()
 }
 
+/// `text` as a person reads it: a compiled skill less its first line, the compiler's own record of it
+/// (`<!-- memstore skill {...} -->`: its slug, ACL, and the episodes and sources it was compiled from). Anything else
+/// as it is.
+fn readable(text: &str) -> &str {
+    match text.split_once('\n') {
+        Some((first, rest)) if first.starts_with("<!-- memstore skill ") => rest.trim_start(),
+        _ => text,
+    }
+}
+
 /// An item's title: a pull request's or ticket's (its record's first line, less its `(pr …)` tail), a session's task,
 /// an advice note's situation, a skill's name, else its first line that says something.
 fn title_of(text: &str) -> String {
-    let t = crate::browse::title(text);
+    let t = crate::browse::title(readable(text));
     let t = t.strip_prefix("Advice:").map(str::trim).unwrap_or(&t);
     match t.rfind(" (") {
         Some(i) if t.ends_with(')') && i > 0 => t[..i].trim().to_string(),
@@ -758,7 +768,7 @@ pub(super) async fn source_text(
                 .or_insert_with(|| title_of(&t.shown().unwrap_or(t.title)));
         }
     }
-    Ok(out
+    let mut items: Vec<Item> = out
         .into_iter()
         .map(|(mut i, p)| {
             i.title = match titles.remove(&i.episode_id) {
@@ -767,5 +777,34 @@ pub(super) async fn source_text(
             };
             i
         })
-        .collect())
+        .collect();
+    // A skill as a person reads it ([`readable`]): the passage that matched may be its compiler's record (the
+    // sources it was compiled from, which name every repository and pull request it learned from), and its title and
+    // excerpt were then that record. Each is read whole, kept only if the skill itself says one of the query's
+    // words, and titled and excerpted from it.
+    let skills: Vec<String> = items
+        .iter()
+        .filter(|i| i.kind == "skill")
+        .map(|i| i.episode_id.clone())
+        .collect();
+    if !skills.is_empty() {
+        let found = reads.episodes(store, who, &skills).await?;
+        items.retain_mut(|i| {
+            if i.kind != "skill" {
+                return true;
+            }
+            let Some((_, ep)) = found.get(&i.episode_id) else {
+                return true;
+            };
+            let body = String::from_utf8_lossy(&ep.body);
+            let text = readable(&body);
+            if search::stems(text).is_disjoint(&words) {
+                return false;
+            }
+            i.title = title_of(text);
+            i.text = super::best_window(text, query, super::PASSAGE_CHARS);
+            true
+        });
+    }
+    Ok(items)
 }
