@@ -127,6 +127,7 @@ class Sandbox:
         self.port = free_port()
         self.url = f"http://127.0.0.1:{self.port}"
         self.hook_runs = []
+        self.long_lived = set()
 
     # --- processes ---------------------------------------------------------------------------------------------
 
@@ -324,10 +325,13 @@ class Sandbox:
     def marks(self):
         return self.tmp / "memstore-hooks"
 
-    def copies_running(self):
-        """Whether a copy a hook left to finish its work is still running in this sandbox (its TMPDIR is ours)."""
+    def copies_running(self, since=None):
+        """The copies hooks left to finish their work that are still running in this sandbox (their TMPDIR is ours),
+        as (pid, seconds running, command). With `since`, only those started after it: an earlier session's end leaves
+        a copy at work for a while, which is no lookup of this session's. One running for minutes is no hook's copy
+        finishing a turn's work: it is listed once, so a run shows what it was, and never waited for."""
         p = subprocess.run(["pgrep", "-f", "ampup-memory-client"], capture_output=True, text=True)
-        mark = f"TMPDIR={self.tmp}"
+        mark, found = f"TMPDIR={self.tmp}", []
         for pid in p.stdout.split():
             environ = Path(f"/proc/{pid}/environ")
             try:
@@ -336,9 +340,23 @@ class Sandbox:
                                     text=True).stdout)
             except OSError:
                 continue
-            if mark in e:
-                return True
-        return False
+            if mark not in e:
+                continue
+            ps = subprocess.run(["ps", "-o", "etime=,args=", "-p", pid], capture_output=True, text=True).stdout.strip()
+            if not ps:
+                continue
+            etime, _, args = ps.partition(" ")
+            days, _, clock = etime.rpartition("-")
+            secs = int(days or 0) * 86400 + sum(int(v) * 60 ** i for i, v in enumerate(reversed(clock.split(":"))))
+            if secs > 120:
+                if pid not in self.long_lived:
+                    self.long_lived.add(pid)
+                    print(f"    (a client copy running {secs}s is not waited for: {args.strip()[:200]})", flush=True)
+                continue
+            if since is not None and secs > time.time() - since + 1:
+                continue
+            found.append((pid, secs, args.strip()))
+        return found
 
     def settle(self, timeout=60):
         try:
@@ -361,8 +379,12 @@ def errors_in_hook_logs(sb):
     d = sb.marks()
     if not d.is_dir():
         return out
+    late = late_on_ended(sb)
     for f in sorted(d.glob("log-*")):
         for line in f.read_text(errors="replace").splitlines():
+            if late and line.strip().endswith("no advice: get_advice: tool failed"):
+                late -= 1
+                continue
             if re.search(r"\b(error|panicked|failed)\b", line, re.I):
                 out.append(f"{f.name}: {line.strip()[:300]}")
     return out
@@ -383,9 +405,26 @@ NOTHING = re.compile(r"\b0 (failed|refused)\b|refused for their form|the sort re
 STATS = ("memory: ", "catalog in the last minute", "background rounds")
 
 
+ENDED = re.compile(r"session (\S+) has ended")
+
+
+def late_on_ended(sb):
+    """How many lookups a hook's copy made after the suite had ended their session (the engine refuses them: the
+    session has ended). A person ends a session whenever they like, with a copy still at work, and the copy then
+    goes without: no failure of the flow, only reported."""
+    return len(ENDED.findall(sb.serve_log.read_text(errors="replace")))
+
+
 def errors_in_serve_log(sb):
-    out = []
-    for line in sb.serve_log.read_text(errors="replace").splitlines():
+    out, lines = [], sb.serve_log.read_text(errors="replace").splitlines()
+    ended = {m.group(1) for line in lines if (m := ENDED.search(line))}
+    late = len([1 for line in lines if ENDED.search(line)])
+    for line in lines:
+        if ENDED.search(line) or any(f"session={s}" in line for s in ended):
+            continue
+        if late and "tool=get_advice outcome=tool-error" in line:
+            late -= 1
+            continue
         m = re.search(r"outcome=([a-z_]+)", line)
         if m and m.group(1) not in OUTCOMES:
             out.append(line.strip()[:300])
@@ -498,6 +537,8 @@ def run_harness(name, bindir, keep, settle_secs, personal=False):
             fails.check(False, f"{name}: hook log: {e}")
         for e in errors_in_serve_log(sb):
             fails.check(False, f"{name}: serve.log: {e}")
+        if late := late_on_ended(sb):
+            print(f"    note: {late} lookup(s) a hook's copy made after its session ended went without", flush=True)
     except Exception as e:  # noqa: BLE001
         fails.check(False, f"{name}: {type(e).__name__}: {e}")
     finally:

@@ -51,7 +51,7 @@ def wait_open(sb, sid, timeout=90):
                        f"session-end log: {log.read_text()[-300:] if log.exists() else 'none'})")
 
 
-def wait_inbox(sb, sid, timeout=60):
+def wait_inbox(sb, sid, since, timeout=60):
     """A late answer the hook's copy filed for the session's next hook (advice arrives one hook late). Nothing is coming
     only once a copy was seen at work and has finished, or none has started at all in 15 s: on a loaded machine a copy
     can take seconds to start, so its absence at first says nothing."""
@@ -60,7 +60,7 @@ def wait_inbox(sb, sid, timeout=60):
     while time.time() < start + timeout:
         if has():
             return True
-        if sb.copies_running():
+        if sb.copies_running(since):
             seen, quiet = True, None
         else:
             quiet = quiet or time.time()
@@ -70,16 +70,18 @@ def wait_inbox(sb, sid, timeout=60):
     return has()
 
 
-def idle(sb, timeout=60):
+def idle(sb, since, timeout=5):
     """Until no copy a hook left at work is running (1.5 s without one): a person ends a session long after its last
-    prompt's lookups have finished, so a replay that ended it at once would end it under a lookup still running."""
+    prompt's lookups have finished, so a replay that ended it at once would end it under a lookup still running. A
+    copy that waits on the conversation (the stop hook's) can outlast that: after a few seconds the session ends."""
     start, quiet = time.time(), None
     while time.time() < start + timeout:
-        if sb.copies_running():
+        if sb.copies_running(since):
             quiet = None
         elif time.time() - (quiet := quiet or time.time()) > 1.5:
             return
         time.sleep(0.3)
+
 
 
 # --- Claude Code -------------------------------------------------------------------------------------------------
@@ -122,6 +124,7 @@ class ClaudeCode:
         return out
 
     def replay(self, sb, hooks, trace, rate=True):
+        began = time.time()
         sid = uid()
         cwd = sb.root / "src" / trace["repo"]
         cwd.mkdir(parents=True, exist_ok=True)
@@ -207,12 +210,13 @@ class ClaudeCode:
             # The person rates the session: a typed `+`.
             line("user", {"role": "user", "content": "+"})
             self.fire(sb, hooks, "UserPromptSubmit", dict(base, prompt="+"), cwd)
-        idle(sb)
+        idle(sb, began)
         self.fire(sb, hooks, "SessionEnd", dict(base, reason="other"), cwd)
         return sid
 
     def query(self, sb, hooks, q):
         """A new session's first prompt: what reaches the agent at it and at the hook after (one hook late)."""
+        began = time.time()
         sid = uid()
         cwd = sb.root / "src" / q["repo"]
         cwd.mkdir(parents=True, exist_ok=True)
@@ -227,7 +231,8 @@ class ClaudeCode:
             ctx.append(self.context(r["stdout"]))
         for r in self.fire(sb, hooks, "UserPromptSubmit", dict(base, prompt=q["prompt"]), cwd):
             ctx.append(self.context(r["stdout"]))
-        wait_inbox(sb, sid)
+        if not any(ADVICE in c for c in ctx if c):
+            wait_inbox(sb, sid, began)
         inp = {"file_path": str(cwd / "README.md")}
         for r in self.fire(sb, hooks, "PreToolUse", dict(base, tool_name="Read", tool_input=inp), cwd):
             ctx.append(self.context(r["stdout"]))
@@ -308,6 +313,7 @@ class Codex(ClaudeCode):
         return d / f"rollout-{t.strftime('%Y-%m-%dT%H-%M-%S')}-{sid}.jsonl"
 
     def replay(self, sb, hooks, trace, rate=True):
+        began = time.time()
         sid = uid()
         cwd = sb.root / "src" / trace["repo"]
         cwd.mkdir(parents=True, exist_ok=True)
@@ -395,12 +401,13 @@ class Codex(ClaudeCode):
         if rate:
             turn(tp, "+")
             self.fire(sb, hooks, "UserPromptSubmit", dict(base, prompt="+", turn_id=st["turn"]), cwd)
-        idle(sb)
+        idle(sb, began)
         self.fire(sb, hooks, "SessionEnd", dict(base, reason="exit"), cwd)
         return sid
 
     def query(self, sb, hooks, q):
         """Codex waits for a first prompt's answer (up to 4 s), and hands later answers on at the next prompt."""
+        began = time.time()
         sid = uid()
         cwd = sb.root / "src" / q["repo"]
         cwd.mkdir(parents=True, exist_ok=True)
@@ -414,7 +421,7 @@ class Codex(ClaudeCode):
         for r in self.fire(sb, hooks, "UserPromptSubmit", dict(base, prompt=q["prompt"]), cwd):
             ctx.append(self.context(r["stdout"]))
         if not any(ADVICE in c for c in ctx):
-            wait_inbox(sb, sid)
+            wait_inbox(sb, sid, began)
             for r in self.fire(sb, hooks, "Stop", dict(base, stop_hook_active=False), cwd):
                 ctx.append(self.context(r["stdout"]))
             for r in self.fire(sb, hooks, "UserPromptSubmit", dict(base, prompt="go on"), cwd):
@@ -528,6 +535,7 @@ class Cursor(ClaudeCode):
         return d / f"{sid}.jsonl"
 
     def replay(self, sb, hooks, trace, rate=True):
+        began = time.time()
         sid = uid()
         cwd = sb.root / "src" / trace["repo"]
         cwd.mkdir(parents=True, exist_ok=True)
@@ -566,7 +574,7 @@ class Cursor(ClaudeCode):
                 for s in sub:
                     tool(s[1], s[2], s[3])
                 line("tool", [{"type": "tool_result", "content": result}])
-        idle(sb)
+        idle(sb, began)
         self.fire(sb, hooks, "sessionEnd", dict(base, reason="completed"), cwd)
         return sid
 
@@ -648,6 +656,7 @@ class Copilot(Cursor):
         return d / "events.jsonl"
 
     def replay(self, sb, hooks, trace, rate=True):
+        began = time.time()
         sid = uid()
         cwd = sb.root / "src" / trace["repo"]
         cwd.mkdir(parents=True, exist_ok=True)
@@ -679,12 +688,13 @@ class Copilot(Cursor):
                 for s in sub:
                     event("assistant.message", f"Sub-agent ran {s[1]}: {json.dumps(s[2])}\n{s[3]}")
                 event("assistant.message", f"Sub-agent result: {result}")
-        idle(sb)
+        idle(sb, began)
         self.fire(sb, hooks, "sessionEnd", dict(base, reason="complete"), cwd)
         return sid
 
     def query(self, sb, hooks, q):
         """A session start, then the first prompt, whose hook hands the agent the session's id and advice."""
+        began = time.time()
         sid = uid()
         cwd = sb.root / "src" / q["repo"]
         cwd.mkdir(parents=True, exist_ok=True)
@@ -696,7 +706,7 @@ class Copilot(Cursor):
         ctx += [self.context(r["stdout"])
                 for r in self.fire(sb, hooks, "userPromptSubmitted", dict(base, prompt=q["prompt"]), cwd)]
         self.delivered = "first prompt" if any(ADVICE in c for c in ctx) else None
-        if not self.delivered and wait_inbox(sb, sid):
+        if not self.delivered and wait_inbox(sb, sid, began):
             # Advice one hook late: Copilot's next hook that adds context is the next prompt.
             self.delivered = "second prompt"
             ctx += [self.context(r["stdout"])
