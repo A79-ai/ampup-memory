@@ -29,6 +29,12 @@ from=${AMPUP_MEMORY_INSTALL_FROM:-${MEMSTORE_INSTALL_FROM:-}}
 repo=${AMPUP_MEMORY_REPO:-${MEMSTORE_REPO:-A79-ai/ampup-memory}}
 
 case "$(uname -s)" in
+  # Windows: the client alone, by the plugin's installer (Git Bash), from the same release. What runs this on Windows
+  # is a client updating itself, from before it did so on its own there (its hook found Git Bash's sh).
+  MINGW* | MSYS* | CYGWIN*)
+    [ "$kind" = client ] || { echo "ampup-memory's server builds for macOS and Linux only: on Windows, AMPUP_MEMORY_INSTALL=client" >&2; exit 1; }
+    curl -fsSL --retry 3 "https://raw.githubusercontent.com/$repo/${version:-main}/clients/plugins/ampup-memory/bin/install.sh" | sh
+    exit ;;
   Darwin) os=apple-darwin ;;
   Linux) os=unknown-linux-gnu ;;
   *) echo "ampup-memory builds for macOS and Linux only, not $(uname -s)" >&2; exit 1 ;;
