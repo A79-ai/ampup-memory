@@ -203,14 +203,16 @@ jobs:
 
   # The plugin's basic flow per agent harness (tools/dev/harness-e2e): installed into a sandbox, ten sessions ingested
   # through its hooks against an engine with signed-in people, and advice learned from them reaching later prompts,
-  # with no hook or engine error. A stub model stands in, so it needs no key. A harness's run takes about 30 seconds after the build.
+  # with no hook or engine error. A stub model stands in, so it needs no key. All harnesses and modes run at once,
+  # about 90 seconds after the build. Not on pull requests: it runs on main's pushes (and by hand), where production's
+  # promotion reads its result for the engine's commit.
   harness-e2e:
     name: Harness e2e (ingest + advice)
     needs: changes
     timeout-minutes: 30
     if: >-
       !cancelled() && (github.event_name == 'workflow_dispatch' || !github.event.repository.private)
-      && needs.changes.outputs.rust != 'false'
+      && github.event_name != 'pull_request' && needs.changes.outputs.rust != 'false'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -410,6 +412,8 @@ jobs:
                   ok = True
               elif r != "skipped":
                   ok = False
+              elif job == "harness-e2e" and event == "pull_request":
+                  ok = True
               elif job in gate:
                   ok = out.get(gate[job]) == "false"
               elif job == "launcher-changed":
