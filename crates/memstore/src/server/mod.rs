@@ -18803,7 +18803,7 @@ async fn mcp(
                             start_session(state, session, &store, who, via, args, agent)
                         )),
                         Box::pin(async {
-                            let (mut about_you, remembered) =
+                            let (mut about_you, remembered, ids) =
                                 crate::keep::with_about(session, &store, who, state.fixed())
                                     .await
                                     .unwrap_or_else(|e| {
@@ -18839,14 +18839,19 @@ async fn mcp(
                                 about_you.clear();
                             }
                             let ((mine, team), later) = notes;
+                            // Whether its team's notes handed are recorded (`note_handed`): asked only when there are
+                            // some.
+                            let runs = !team.is_empty() && holdout_runs(&store, scope).await;
                             Ok::<_, anyhow::Error>((
                                 (crate::keep::about_first(about_you, mine), team),
                                 later,
+                                ids,
+                                runs,
                             ))
                         }),
                     );
                     let started = started
-                        .map(|((l, served), (remembered, later))| {
+                        .map(|((l, served), (remembered, later, ids, runs))| {
                             // What the person opened with, in their words: the preferences in it are kept.
                             let said = args["context"].as_str().unwrap_or_default();
                             if args["keep"].as_bool() != Some(false)
@@ -18867,13 +18872,39 @@ async fn mcp(
                                 &l.answer_id,
                                 later.is_some_and(|(m, t)| m + t > 0),
                             );
-                            note_recalled(
+                            // In the holdout arm, the team's shared notes are held back as its routed advice is, and
+                            // recorded so (`note_handed`); their own are handed all the same. The team's recorded
+                            // are the ones that fit beside their own, as `with_remembered` fits them: the ones that
+                            // would have gone out.
+                            let holdout = l
+                                .session
+                                .as_ref()
+                                .is_some_and(|s| s.arm == crate::sessions::HOLDOUT);
+                            let team = match remembered.1.is_empty() {
+                                true => vec![],
+                                false => ids.of(&crate::keep::within(
+                                    crate::keep::NOTES,
+                                    remembered.clone(),
+                                )
+                                .1),
+                            };
+                            let (remembered, _) = crate::keep::held_out(holdout, remembered);
+                            let (team, withheld) = match holdout {
+                                true => (vec![], team),
+                                false => (team, vec![]),
+                            };
+                            note_handed(
                                 &store,
                                 session,
                                 who,
                                 &l.answer_id,
                                 "start",
                                 &remembered.0,
+                                match runs {
+                                    true => team,
+                                    false => vec![],
+                                },
+                                withheld,
                             );
                             let out = session_started(
                                 &l,
@@ -18881,9 +18912,11 @@ async fn mcp(
                                 session.vis().episode_type_counts(who),
                             );
                             crate::phases::mark("answer built");
+                            // The count it says are kept, of the team's none there: none come with its first ask.
+                            let said_later = later.map(|(m, t)| (m, if holdout { 0 } else { t }));
                             (
                                 l.answer_id.clone(),
-                                crate::keep::with_remembered(out, remembered, later),
+                                crate::keep::with_remembered(out, remembered, said_later),
                             )
                         })
                         .map_err(runs_error);
@@ -21281,21 +21314,28 @@ async fn hand_late(
     }
 }
 
-/// Records in open session `id` which of `who`'s own notes the notes `handed` to it carry learned preferences of
-/// (`crate::advice_lookups::outcome::RECALLED`), at `moment`: their use, as the advice page counts it. On a task of
-/// its own, after the answer: the hook never waits for it.
-fn note_recalled(
+/// Records in open session `id`, at `moment`, what it was handed of what people asked to be remembered: which of
+/// `who`'s own notes the notes `handed` to it carry learned preferences of
+/// (`crate::advice_lookups::outcome::RECALLED`), their use as the advice page counts it; and the team-shared notes it
+/// was handed (`team`, ids) or held back in the holdout arm (`withheld`), for the holdout's comparison
+/// (`crate::advice_lookups::outcome::TEAM_SHARED`). Its callers pass the team's handed only while a holdout runs in
+/// its scope ([`holdout_runs`]): with none, a session's row is as it was. On a task of its own, after the answer, each
+/// in turn (two at once could each write the row over the other's): the hook never waits for it.
+#[allow(clippy::too_many_arguments)]
+fn note_handed(
     store: &Store,
     session: &Session,
     who: &Principal,
     id: &str,
     moment: &'static str,
     handed: &[String],
+    team: Vec<String>,
+    withheld: Vec<String>,
 ) {
-    if !handed
+    let recalls = handed
         .iter()
-        .any(|h| h.starts_with(crate::advice::LEARNED_MARK))
-    {
+        .any(|h| h.starts_with(crate::advice::LEARNED_MARK));
+    if !recalls && team.is_empty() && withheld.is_empty() {
         return;
     }
     let (store, session, who, id, handed) = (
@@ -21306,18 +21346,62 @@ fn note_recalled(
         handed.to_vec(),
     );
     crate::log_org::spawn(async move {
-        let keys = match crate::advice::recalled(&session, &store, &who, &handed).await {
-            Ok(k) => k,
-            Err(e) => {
-                eprintln!("advice: session {id}'s recalled preferences weren't recorded: {e:#}");
-                return;
-            }
+        let keys = match recalls {
+            true => crate::advice::recalled(&session, &store, &who, &handed)
+                .await
+                .unwrap_or_else(|e| {
+                    eprintln!(
+                        "advice: session {id}'s recalled preferences weren't recorded: {e:#}"
+                    );
+                    vec![]
+                }),
+            false => vec![],
         };
-        for k in keys {
-            let lookup = crate::advice_lookups::recall(moment, k);
+        let recalled = keys
+            .into_iter()
+            .map(|k| crate::advice_lookups::recall(moment, k));
+        use crate::advice_lookups::outcome::{TEAM_SHARED, TEAM_WITHHELD};
+        let shared = [(TEAM_SHARED, team), (TEAM_WITHHELD, withheld)]
+            .into_iter()
+            .filter(|(_, ids)| !ids.is_empty())
+            .map(|(o, ids)| crate::advice_lookups::shared(moment, o, ids));
+        for lookup in recalled.chain(shared) {
             crate::sessions::note_lookup(&store, session.scope(), &who, &id, Some(lookup)).await;
         }
     });
+}
+
+/// Whether a holdout runs in `scope`: its share of new sessions in the holdout arm is above 0
+/// (`crate::sessions::advice_holdout_in`; the server's `AMPUP_MEMORY_ADVICE_HOLDOUT` where the directory can't be read).
+async fn holdout_runs(store: &Store, scope: &Scope) -> bool {
+    match store.directory_behind().await {
+        Ok(d) => crate::sessions::advice_holdout_in(&d.dir, scope) > 0.0,
+        Err(_) => crate::sessions::holdout_share() > 0.0,
+    }
+}
+
+/// Whether session `id` of `who` is in the holdout arm (`crate::sessions::HOLDOUT`), whose team notes are held back:
+/// None where its row couldn't be read (by `until`, a hook's wait, where given). No session named is in no arm, and
+/// with no holdout running in `scope` ([`holdout_runs`]) the log isn't read: no new session is drawn into it.
+async fn held_out(
+    store: &Store,
+    scope: &Scope,
+    who: &Principal,
+    id: Option<&str>,
+    until: Option<Instant>,
+) -> Option<bool> {
+    let Some(id) = id else { return Some(false) };
+    if !holdout_runs(store, scope).await {
+        return Some(false);
+    }
+    let find = crate::sessions::find(store, scope, who, id);
+    let found = match until {
+        Some(u) => tokio::time::timeout_at(u.into(), find).await.ok()?,
+        None => find.await,
+    };
+    found
+        .ok()
+        .map(|l| l.session.is_some_and(|s| s.arm == crate::sessions::HOLDOUT))
 }
 
 /// Where in its session an advice call was asked (`crate::advice_lookups::Lookup::moment`): the moment it names,
@@ -21399,9 +21483,9 @@ async fn advise_tool(
     };
     let remembered = hook_first || owed;
     let question = args["question"].as_str().unwrap_or_default();
-    // The notes that bear on the task, within what they may take.
+    // The notes that bear on the task, within what they may take, and which shared note each of the team's is.
     let read_notes = || async {
-        let notes = crate::keep::for_session(session, store, who, state.fixed())
+        let (_, notes, ids) = crate::keep::with_about(session, store, who, state.fixed())
             .await
             .unwrap_or_else(|e| {
                 eprintln!(
@@ -21411,11 +21495,15 @@ async fn advise_tool(
                 Default::default()
             });
         let judge = crate::keep::judges(store, scope).await;
-        crate::keep::within(
+        let notes = crate::keep::within(
             crate::keep::NOTES,
             crate::keep::bearing_on(question, notes, judge).await,
-        )
+        );
+        (notes, ids)
     };
+    // Whether session `id` is in the holdout arm, where the team's notes are held back (`crate::keep::held_out`), as
+    // the early read found it: for what they leave of the advice's budget.
+    let mut early_arm = None;
     // The advice keeps the caller's `max_chars`: a hook's first ask has the notes in their own fields, beside it.
     // Where they come in the advice's text and the call names its budget (only a hook's may), they are read first
     // and the advice is fitted to what they leave of it. A call that hands none answers as it did without them.
@@ -21428,10 +21516,18 @@ async fn advise_tool(
                 Some(u) => tokio::time::timeout_at(u.into(), read_notes()).await.ok(),
                 None => Some(read_notes().await),
             };
-            let took =
-                crate::keep::text_with_notes(String::new(), notes.clone().unwrap_or_default())
-                    .chars()
-                    .count();
+            // What goes out with the advice: in the holdout arm, not the team's.
+            early_arm = match &notes {
+                Some(((_, team), _)) if !team.is_empty() => {
+                    held_out(store, scope, who, id, until).await
+                }
+                _ => Some(false),
+            };
+            let handed = notes.clone().map(|(n, _)| n).unwrap_or_default();
+            let handed = crate::keep::held_out(early_arm != Some(false), handed).0;
+            let took = crate::keep::text_with_notes(String::new(), handed)
+                .chars()
+                .count();
             early = Some(notes);
             if took == 0 {
                 args
@@ -21626,10 +21722,36 @@ async fn advise_tool(
     {
         crate::sessions::notes_at_start(scope, who, r, false);
     }
-    if let Some((mine, team)) = notes {
+    if let Some((notes, ids)) = notes {
         still_owed.id = None;
-        if let Some(sid) = resolved.as_deref().or(id) {
-            note_recalled(store, session, who, sid, lookup_moment(args), &mine);
+        let sid = resolved.as_deref().or(id);
+        // In the holdout arm the team's are held back, and recorded so; their own go out all the same. Where the arm
+        // isn't known (its session couldn't be read in time), the team's are held back too, and nothing is recorded
+        // of them: what a holdout compares is never handed unrecorded.
+        let arm = match early_arm {
+            Some(a) if notes.1.is_empty() || sid == id => Some(a),
+            _ if notes.1.is_empty() => Some(false),
+            _ => held_out(store, scope, who, sid, until).await,
+        };
+        let ((mine, team), withheld) = crate::keep::held_out(arm != Some(false), notes);
+        if let Some(sid) = sid {
+            let (shared, withheld) = match arm {
+                Some(_) if !team.is_empty() && holdout_runs(store, scope).await => {
+                    (ids.of(&team), vec![])
+                }
+                Some(_) => (vec![], ids.of(&withheld)),
+                None => (vec![], vec![]),
+            };
+            note_handed(
+                store,
+                session,
+                who,
+                sid,
+                lookup_moment(args),
+                &mine,
+                shared,
+                withheld,
+            );
         }
         if !hook_first {
             return Ok(crate::keep::text_with_notes(text, (mine, team)));

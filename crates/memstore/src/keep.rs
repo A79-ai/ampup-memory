@@ -1367,14 +1367,30 @@ pub async fn for_session(
     Ok(with_about(session, store, who, one_caller).await?.1)
 }
 
+/// Which shared note (its episode id) each of the team's lines [`with_about`] read is: what a session's record of
+/// the team's notes it was handed or held back names them by (`crate::advice_lookups::outcome::TEAM_SHARED`).
+#[derive(Clone, Debug, Default)]
+pub struct SharedIds(HashMap<String, String>);
+
+impl SharedIds {
+    /// The ids of `lines` (the team's, as handed), in their order.
+    pub fn of(&self, lines: &[String]) -> Vec<String> {
+        lines
+            .iter()
+            .filter_map(|l| self.0.get(l).cloned())
+            .collect()
+    }
+}
+
 /// [`for_session`], and before it their About you (`crate::about`) as a session's start hands it first, whatever
-/// its task: what they wrote of themselves and their profile's lines, none where they turned it off.
+/// its task: what they wrote of themselves and their profile's lines, none where they turned it off. After it, the
+/// ids of the team's lines ([`SharedIds`]).
 pub async fn with_about(
     session: &crate::Session,
     store: &crate::Store,
     who: &crate::Principal,
     one_caller: bool,
-) -> Result<(Vec<String>, (Vec<String>, Vec<String>))> {
+) -> Result<(Vec<String>, (Vec<String>, Vec<String>), SharedIds)> {
     let prefix = format!("{}:", crate::REMEMBER_SOURCE);
     let own = format!("{prefix}{}:", who.user());
     let shared_source = format!("{prefix}{SHARER}:shared");
@@ -1603,7 +1619,8 @@ pub async fn with_about(
         hs.iter()
             .zip(handed)
             .filter_map(|(h, t)| {
-                Some((Said::of(&h.text), format!("({}) {}", day(h.at), t?), h.line))
+                let line = format!("({}) {}", day(h.at), t?);
+                Some((Said::of(&h.text), line, h.line, h.notes.first().cloned()))
             })
             .take(HANDED)
             .collect::<Vec<_>>()
@@ -1618,14 +1635,14 @@ pub async fn with_about(
             .chain(
                 entries
                     .iter()
-                    .filter(|(_, _, l)| *l)
-                    .map(|(_, t, _)| t.clone()),
+                    .filter(|(_, _, l, _)| *l)
+                    .map(|(_, t, _, _)| t.clone()),
             )
             .collect(),
         false => vec![],
     };
     let (noted, mut mine): (Vec<Said>, Vec<String>) =
-        entries.into_iter().map(|(n, t, _)| (n, t)).unzip();
+        entries.into_iter().map(|(n, t, _, _)| (n, t)).unzip();
     crate::phases::mark("notes: checked");
     // The preferences their own advice learned from how they reacted to the work, where no note says them already.
     let mut learned: Vec<Said> = vec![];
@@ -1645,9 +1662,19 @@ pub async fn with_about(
             !noted.iter().chain(&learned).any(|m| m.says(&read))
         })
         .collect();
-    let team = checked(team).await.into_iter().map(|(_, t, _)| t).collect();
+    let mut ids = SharedIds::default();
+    let team = checked(team)
+        .await
+        .into_iter()
+        .map(|(_, t, _, id)| {
+            if let Some(id) = id {
+                ids.0.insert(t.clone(), id);
+            }
+            t
+        })
+        .collect();
     crate::phases::mark("notes: team checked");
-    Ok((about_you, (mine, team)))
+    Ok((about_you, (mine, team), ids))
 }
 
 /// The notes `who` wrote (`remember_memory`, the server's keep, a session's note; a run's trace and their profile
@@ -1947,6 +1974,19 @@ pub fn about_first(about: Vec<String>, mine: Vec<String>) -> Vec<String> {
         }
     }
     out
+}
+
+/// `notes` (the user's own and the team's, as handed) as a session `held_out` (in the holdout arm,
+/// `crate::sessions::HOLDOUT`) is handed them, and the team's it holds back: none of the team's there, as the team's
+/// routed advice isn't, and their own all the same. Else as they are, holding back none.
+pub fn held_out(
+    held_out: bool,
+    (mine, team): (Vec<String>, Vec<String>),
+) -> ((Vec<String>, Vec<String>), Vec<String>) {
+    match held_out {
+        true => ((mine, vec![]), team),
+        false => ((mine, team), vec![]),
+    }
 }
 
 /// `out` (`start_session`'s answer) with what the user and their team asked to be remembered, within [`NOTES`].

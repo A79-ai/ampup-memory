@@ -1661,7 +1661,12 @@ fn session_bytes(p: &SessionPart) -> usize {
             + opt_bytes(&k.key)
             + opt_bytes(&k.own)
             + opt_bytes(&k.beside)
-            + opt_bytes(&k.error);
+            + opt_bytes(&k.error)
+            + k.shared.as_ref().map_or(0, |v| {
+                alloc(std::mem::size_of::<Vec<String>>())
+                    + alloc(v.capacity() * std::mem::size_of::<String>())
+                    + v.iter().map(string_bytes).sum::<usize>()
+            });
         own.div_ceil(Arc::strong_count(k))
     };
     shared_bytes(&p.harness)
