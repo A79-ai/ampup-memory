@@ -422,8 +422,7 @@ export function UniversalSearch({
             narrow.person ? null : tab ? { ...dates, kinds: tab.kinds } : dates
           }
           tab={narrow.person ? undefined : tab}
-          // A tab shows the card of what the query names too: the engine leaves it out of the tab's list.
-          card={!narrow.person}
+          card={!tab && !narrow.person}
           // The overview is All's; ask_memory answers from all time: none for a search narrowed to dates.
           ask={!tab && !narrow.from && !narrow.to}
           onTab={(t) => {
@@ -688,7 +687,18 @@ function Results({
   };
   const named = first.named;
   const facts = [...first.facts, ...more.facts];
-  const items = first.items;
+  // On a tab, what the query names is its list's first row, as the others are (the search leaves it out of the
+  // list); on All it is the card above the overview.
+  const items = tab
+    ? [
+        ...named.filter(
+          (n) =>
+            tab.kinds.includes(n.kind) &&
+            !first.items.some((i) => i.episode_id === n.episode_id),
+        ),
+        ...first.items,
+      ]
+    : first.items;
   // The groups in the answer's order, each holding its tab's rows: facts first, then advice, then the rest.
   const groups: { tab: Tab; facts: FactHit[]; items: Item[] }[] = [];
   const groupOf = (t: Tab) => {
@@ -709,7 +719,7 @@ function Results({
     );
   if (answer.judged) groups.sort((a, b) => best(b) - best(a));
   const shown = groups.filter((g) => g.facts.length || g.items.length);
-  const lead = named[0];
+  const lead = tab ? undefined : named[0];
   const partial = answer.partial?.length ? answer.partial : null;
 
   if (!lead && !shown.length)
