@@ -93,6 +93,10 @@
     flex-direction: column;
     gap: var(--s5);
   }
+  /* No item the query names and no overview (no answering model): no empty card. */
+  .us-card:empty {
+    display: none;
+  }
   .us-named {
     display: flex;
     flex-wrap: wrap;

@@ -938,6 +938,9 @@ function Overview({
   }, [query, sel.org, sel.team, sel.branch]);
   const [srcOpen, setSrcOpen] = useState(false);
 
+  // No answering model on this memory: no overview at all, rather than a box saying so on every search.
+  if (a.status === "off") return null;
+
   return (
     <div className="us-overview">
       <div className="us-overview-head">
@@ -958,11 +961,6 @@ function Overview({
       </div>
       {a.status === "loading" ? (
         <Skeleton rows={3} />
-      ) : a.status === "off" ? (
-        <p className="muted">
-          An overview needs an answering model, and this memory has none turned
-          on.
-        </p>
       ) : a.status === "error" ? (
         <p className="muted">The overview couldn't be written: {a.message}</p>
       ) : unknown(a.text) ? (
