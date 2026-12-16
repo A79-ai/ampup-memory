@@ -1,19 +1,27 @@
-//! A person's preferences, kept by the server from what they type. Where no memstore hook records the conversation
-//! (ChatGPT, Claude Desktop, an IDE without the hooks), a preference the user states is kept only if the agent calls
-//! `remember_memory`, and agents often don't. So each message the person types, as it reaches the server (a
-//! session's opening, a hook's question, the conversation a hook sends every few minutes, the transcript at its
-//! end), is read once by one small model call, with the end of the assistant's reply before it ([`Typed`]). What
-//! it shows they want honoured in every session from now on is kept for them alone ([`from_user`]). What a
-//! session's work taught (a correction, a step that went wrong) is advice's to learn from its graded requests,
-//! not a note.
+//! A person's preferences and standing rules, kept by the server from what they type. Where no memstore hook records
+//! the conversation (ChatGPT, Claude Desktop, an IDE without the hooks), a preference the user states is kept only if
+//! the agent calls `remember_memory`, and agents often don't. So each message the person types, as it reaches the
+//! server (a session's opening, a hook's question, the conversation a hook sends every few minutes, the transcript at
+//! its end), is read once by one small model call, with the end of the assistant's reply before it ([`Typed`]). What
+//! it shows they want honoured in every session from now on is kept for them alone ([`from_user`]).
+//!
+//! **Standing rules from graded requests.** That reading leaves out what a message asks of the task at hand, and a
+//! correction ("no, production is read-only", "use the deploy script for that") reads as one. But a session's
+//! requests are graded once it ends (`crate::sessions::grade_tasks`), and the grader, in the same call, words as a
+//! `rule` what a request asked always to be done, or a correction that holds beyond its task. Each such rule is kept
+//! for the person as a note too ([`from_rules`]): no model call more, filed in their map by its words, and not kept
+//! again where their notes already say it or they forgot it. What else a session's work taught (a step that went
+//! wrong, how a kind of task is done) is advice's to learn from its graded requests, not a note.
 //!
 //! **A map, as advice has.** Each note is filed under a category and a topic in it (`keep:<category>:<topic>`
 //! after the person's signature), chosen from the person's own map so far and grown when nothing fits, so a
 //! person's notes read as folders, not as one list. A note the person's notes already say isn't kept again.
 //!
-//! What at least [`people`] people (the scope's `share_people`, 3 by default) said the same of is shared with everyone
-//! in the scope ([`share`]).
-//! `AMPUP_MEMORY_KEEP=off` turns both off.
+//! What at least [`people`] people (the scope's `share_people`, 3 by default, never below 2) said the same of is
+//! shared with everyone in the scope ([`share`]): a preference typed or a rule set alike, since both are kept notes.
+//! The sentence shared holds only words (up to their inflection: [`checked`]) that at least that many of those
+//! people's notes use, so no one's own detail reaches anyone else.
+//! `AMPUP_MEMORY_KEEP=off` turns all of it off.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::{LazyLock, Mutex};
@@ -379,11 +387,29 @@ pub(crate) fn says_something(sentence: &str) -> bool {
 }
 
 /// The words of a text the share's check finds in the notes of [`people`] people: its [`stems`] and its short
-/// names ([`short_names`]), so a tool's name one person wrote (`npm`) doesn't reach the team either.
+/// names ([`short_names`]), so a tool's name one person wrote (`npm`) doesn't reach the team either. Each as the
+/// full-text index stems it (`asked` and `asking` are `ask`, `pushes` and `pushing` `push`), so people who say the
+/// same thing in other forms of the same words are heard saying it; a word the index drops (a stop word) is kept as
+/// written.
 pub(crate) fn checked(text: &str) -> HashSet<String> {
-    let mut words = stems(text);
+    checked_forms(text).into_keys().collect()
+}
+
+/// [`checked`]'s words, each with one way the text writes it: what the rewrite is told it may use ([`share`]).
+fn checked_forms(text: &str) -> HashMap<String, String> {
+    let mut words: Vec<String> = stems(text).into_iter().collect();
     words.extend(short_names(text));
+    words.sort();
     words
+        .into_iter()
+        .map(|w| {
+            let key = crate::search::stems(&w)
+                .into_iter()
+                .min()
+                .unwrap_or_else(|| w.clone());
+            (key, w)
+        })
+        .collect()
 }
 
 /// A handed note's text without the day it leads with (`(2026-10-25) `).
@@ -552,59 +578,114 @@ pub async fn from_user_but(
     };
     let n = typed.len();
     let typed = &typed[n.saturating_sub(SAID_MAX)..];
-    let own = format!("user:{asker}");
-    // Their kept notes so far: the map they make, and the newest, which aren't kept again.
-    let view = {
-        use crate::aggregate::StoreAggregates;
-        store.aggregation_view(scope).await?
-    };
-    let mut map = BTreeSet::new();
-    let (mut ids, mut forgot) = (vec![], vec![]);
-    for e in &view.episodes {
-        let Some(rest) = e.source.strip_prefix(signed).filter(|r| is_kept(r)) else {
-            continue;
-        };
-        if !going.is_empty() && e.acl.iter().any(|a| a == crate::FORGOTTEN) {
-            forgot.push(e.id.clone());
-            continue;
-        }
-        if e.acl.as_slice() != std::slice::from_ref(&own) || going.contains(&e.id) {
-            continue;
-        }
-        if let Some((c, t)) = filed(rest) {
-            map.insert((c.to_string(), t.to_string()));
-        }
-        ids.push(e.id.clone());
-    }
-    let times = store.episode_times(scope, &ids).await?;
-    ids.sort_by_key(|id| std::cmp::Reverse(times.get(id).copied().unwrap_or(0)));
-    ids.truncate(ALREADY_MAX);
-    let mut already = vec![];
-    for chunk in ids.chunks(64) {
-        already.extend(
-            store
-                .episode_bodies(scope, chunk.to_vec())
-                .await?
-                .into_values()
-                .map(|b| String::from_utf8_lossy(&b).trim().to_string()),
-        );
-    }
-    // What they forgot: compared with, never shown to the model.
-    let mut forgotten = vec![];
-    for chunk in forgot.chunks(64) {
-        forgotten.extend(
-            store
-                .episode_bodies(scope, chunk.to_vec())
-                .await?
-                .into_values()
-                .map(|b| String::from_utf8_lossy(&b).trim().to_string()),
-        );
-    }
-    let map: Vec<(String, String)> = map.into_iter().collect();
-    let found = find(&model, typed, &map, &already).await?;
+    let mut so_far = SoFar::read(store, scope, asker, signed, going, !going.is_empty()).await?;
+    let found = find(&model, typed, &so_far.map, &so_far.already).await?;
     let found_n = found.len();
-    // Read again after the model calls: someone forgotten, offboarded or disabled meanwhile, or their org deleted,
-    // has nothing written for them after it.
+    let eps = write(
+        store,
+        scope,
+        asker,
+        signed,
+        found,
+        &mut so_far,
+        still_theirs,
+        preview,
+    )
+    .await?;
+    // Counts only, never what was said or who said it.
+    if preview.is_none() {
+        eprintln!(
+            "keep: {scope}: kept {} of {found_n} found in {} messages",
+            eps.len(),
+            typed.len()
+        );
+    }
+    Ok(eps)
+}
+
+/// What a person's kept notes are so far, as [`from_user_but`] and [`from_rules`] read them: the map they make
+/// (`category / topic`), the newest [`ALREADY_MAX`] notes' texts, and the texts of those they forgot (compared with,
+/// never shown to a model).
+struct SoFar {
+    map: Vec<(String, String)>,
+    already: Vec<String>,
+    forgotten: Vec<String>,
+}
+
+impl SoFar {
+    /// `asker`'s kept notes (signed `signed`, theirs alone) but `going`; the ones they forgot too where `forgot`.
+    async fn read(
+        store: &crate::Store,
+        scope: &crate::Scope,
+        asker: &str,
+        signed: &str,
+        going: &HashSet<String>,
+        forgot: bool,
+    ) -> Result<SoFar> {
+        let own = format!("user:{asker}");
+        let view = {
+            use crate::aggregate::StoreAggregates;
+            store.aggregation_view(scope).await?
+        };
+        let mut map = BTreeSet::new();
+        let (mut ids, mut forgotten_ids) = (vec![], vec![]);
+        for e in &view.episodes {
+            let Some(rest) = e.source.strip_prefix(signed).filter(|r| is_kept(r)) else {
+                continue;
+            };
+            if forgot && e.acl.iter().any(|a| a == crate::FORGOTTEN) {
+                forgotten_ids.push(e.id.clone());
+                continue;
+            }
+            if e.acl.as_slice() != std::slice::from_ref(&own) || going.contains(&e.id) {
+                continue;
+            }
+            if let Some((c, t)) = filed(rest) {
+                map.insert((c.to_string(), t.to_string()));
+            }
+            ids.push(e.id.clone());
+        }
+        let times = store.episode_times(scope, &ids).await?;
+        ids.sort_by_key(|id| std::cmp::Reverse(times.get(id).copied().unwrap_or(0)));
+        ids.truncate(ALREADY_MAX);
+        let texts = async |ids: Vec<String>| -> Result<Vec<String>> {
+            let mut out = vec![];
+            for chunk in ids.chunks(64) {
+                out.extend(
+                    store
+                        .episode_bodies(scope, chunk.to_vec())
+                        .await?
+                        .into_values()
+                        .map(|b| String::from_utf8_lossy(&b).trim().to_string()),
+                );
+            }
+            Ok(out)
+        };
+        Ok(SoFar {
+            map: map.into_iter().collect(),
+            already: texts(ids).await?,
+            forgotten: texts(forgotten_ids).await?,
+        })
+    }
+}
+
+/// Writes for `asker` each of `found` that their notes so far ([`SoFar`]) don't already say ([`same`]), as a note of
+/// theirs alone filed under its category and topic (`<signed>keep:<category>:<topic>`), with its fact. Nothing is
+/// written where `still_theirs` no longer holds, read now (the person forgotten, offboarded or disabled meanwhile, or
+/// their org deleted); with `preview`, nothing is written either, and what would be is added there. Answers the ids
+/// of the notes written (or that would be).
+#[allow(clippy::too_many_arguments)]
+async fn write(
+    store: &crate::Store,
+    scope: &crate::Scope,
+    asker: &str,
+    signed: &str,
+    found: Vec<Kept>,
+    so_far: &mut SoFar,
+    still_theirs: impl Fn(&crate::people::directory::Directory) -> bool,
+    preview: Option<&Mutex<Vec<String>>>,
+) -> Result<Vec<String>> {
+    let own = format!("user:{asker}");
     let dir = store.directory().await?;
     let dir = &dir.dir;
     if !still_theirs(dir) {
@@ -617,7 +698,12 @@ pub async fn from_user_but(
     };
     let mut eps = vec![];
     for k in found {
-        if already.iter().chain(&forgotten).any(|a| same(&k.text, a)) {
+        if so_far
+            .already
+            .iter()
+            .chain(&so_far.forgotten)
+            .any(|a| same(&k.text, a))
+        {
             continue;
         }
         let body = redact(&k.text);
@@ -627,7 +713,7 @@ pub async fn from_user_but(
             continue;
         };
         let source = format!("{signed}{SOURCE}:{category}:{topic}");
-        already.push(k.text);
+        so_far.already.push(k.text);
         eps.push(crate::Episode::sourced(
             &source,
             body.as_bytes(),
@@ -656,13 +742,94 @@ pub async fn from_user_but(
         let facts = crate::note_facts::facts_for(store, scope, &eps).await;
         store.commit(scope, asker, &eps, &facts).await?;
     }
+    Ok(eps.into_iter().map(|e| e.episode_id).collect())
+}
+
+/// The folder a standing rule with no folder of its own in a person's map is filed under ([`from_rules`]).
+pub const RULES: &str = "standing-rules";
+/// The most words of a rule its own topic is named with, where no topic of the person's map fits it ([`filed_rule`]).
+const RULE_TOPIC_WORDS: usize = 4;
+
+/// Where in a person's `map` a standing rule is filed, with no model: the topic of theirs that shares the most words
+/// of its topic ([`topic`]) with the rule, a shared word of the category counting half as much, so long as at least
+/// one of the topic's own words is the rule's; else [`RULES`], under a topic named from the rule's first few words
+/// that say what it is about (no how-word, [`GENERIC`], or stop word). None for a rule with no such word.
+fn filed_rule(rule: &str, map: &[(String, String)]) -> Option<(String, String)> {
+    let said = topic(rule);
+    let of = |slug: &str| topic(&slug.replace('-', " "));
+    let best = map
+        .iter()
+        .filter_map(|(c, t)| {
+            let on_topic = of(t).intersection(&said).count();
+            let in_area = of(c).intersection(&said).count();
+            (on_topic > 0).then_some((on_topic * 2 + in_area, c, t))
+        })
+        .max_by_key(|(score, _, _)| *score);
+    if let Some((_, c, t)) = best {
+        return Some((c.clone(), t.clone()));
+    }
+    let words: Vec<String> = specific(rule)
+        .split(' ')
+        .filter(|w| w.chars().count() >= 3 && !crate::search::stems(w).is_empty())
+        .take(RULE_TOPIC_WORDS)
+        .map(str::to_string)
+        .collect();
+    Some((RULES.to_string(), slug(&words.join(" "))?))
+}
+
+/// Keeps for `asker` (an ACL id) the standing rules their sessions set, as their grader worded them
+/// (`crate::sessions::grade_tasks`: a request that says how such work is always to be done, or corrects the agent in
+/// a way that holds beyond its task): each a note of theirs alone, as [`from_user`] keeps what they type, so the
+/// share pass ([`share`]) counts it with the rest of their notes. No model is asked: each is filed in their map by its
+/// words ([`filed_rule`]), and one their notes already say ([`same`]), or say of a note they forgot, isn't kept again,
+/// so a session graded again keeps nothing twice and nothing they took back. Nothing is written where `still_theirs`
+/// no longer holds once read. Answers the ids of the notes it kept; none where keeping is off or the asker can't be
+/// named in an ACL.
+pub async fn from_rules(
+    store: &crate::Store,
+    scope: &crate::Scope,
+    asker: &str,
+    signed: &str,
+    rules: Vec<String>,
+    still_theirs: impl Fn(&crate::people::directory::Directory) -> bool,
+) -> Result<Vec<String>> {
+    if !on() || rules.is_empty() || !crate::auth::is_user_id(asker) {
+        return Ok(vec![]);
+    }
+    let mut so_far = SoFar::read(store, scope, asker, signed, &HashSet::new(), true).await?;
+    let mut found: Vec<Kept> = vec![];
+    for rule in rules {
+        let text = rule.split_whitespace().collect::<Vec<_>>().join(" ");
+        if text.is_empty() || text.len() > 1000 || found.iter().any(|k| same(&k.text, &text)) {
+            continue;
+        }
+        let Some((category, topic)) = filed_rule(&text, &so_far.map) else {
+            continue;
+        };
+        found.push(Kept {
+            text,
+            category,
+            topic,
+        });
+    }
+    let found_n = found.len();
+    let eps = write(
+        store,
+        scope,
+        asker,
+        signed,
+        found,
+        &mut so_far,
+        still_theirs,
+        None,
+    )
+    .await?;
     // Counts only, never what was said or who said it.
     eprintln!(
-        "keep: {scope}: kept {} of {found_n} found in {} messages",
-        eps.len(),
-        typed.len()
+        "keep: {scope}: kept {} of {found_n} standing rules a session set",
+        eps.len()
     );
-    Ok(eps.into_iter().map(|e| e.episode_id).collect())
+    Ok(eps)
 }
 
 /// Who writes what [`share`] shares: no person's id (those are emails or `key:<org>/<name>`), under the
@@ -887,7 +1054,7 @@ pub async fn share(store: &crate::Store, scope: &crate::Scope, model: &Extractor
         let person = *people.entry(author).or_insert(k);
         let t: String = t.chars().take(SHARE_NOTE_CHARS).collect();
         lines.push(format!("[{}] (person {person}) {t}", lines.len() + 1));
-        by_line.push((author.as_str(), checked(&t)));
+        by_line.push((author.as_str(), checked_forms(&t)));
     }
     let joined = lines.join("\n");
     let fence = crate::extract::fence(&[&joined]);
@@ -920,7 +1087,7 @@ pub async fn share(store: &crate::Store, scope: &crate::Scope, model: &Extractor
     let (mut too_few, mut unbacked, mut empty, mut repeated) = (0, 0, 0, 0);
     let mut written: Vec<String> = vec![];
     for (text, named) in found {
-        let cited: Vec<&(&str, HashSet<String>)> = named
+        let cited: Vec<&(&str, HashMap<String, String>)> = named
             .iter()
             .filter_map(|n| n.checked_sub(1).and_then(|i| by_line.get(i)))
             .collect();
@@ -930,27 +1097,29 @@ pub async fn share(store: &crate::Store, scope: &crate::Scope, model: &Extractor
             continue;
         }
         // The model groups, but what crosses to the team is checked here: every word of the sentence is in the
-        // notes of at least n of the people cited, so no one's own detail (or a note's planted text)
-        // reaches anyone else. A sentence with other words is written again once, from those words alone.
-        let words: HashSet<String> = cited
+        // notes of at least n of the people cited (in some form of it: [`checked`]), so no one's own detail (or a
+        // note's planted text) reaches anyone else. A sentence with other words is written again once, from those
+        // words alone.
+        let words: HashMap<&String, &String> = cited
             .iter()
             .flat_map(|(_, ws)| ws.iter())
-            .filter(|w| {
+            .filter(|(w, _)| {
                 let by: HashSet<&str> = cited
                     .iter()
-                    .filter(|(_, ws)| ws.contains(*w))
+                    .filter(|(_, ws)| ws.contains_key(*w))
                     .map(|(a, _)| *a)
                     .collect();
                 by.len() >= n
             })
-            .cloned()
             .collect();
-        let backed = |t: &str| !t.is_empty() && checked(t).is_subset(&words);
+        let backed = |t: &str| !t.is_empty() && checked(t).iter().all(|w| words.contains_key(w));
         let text = match backed(&text) {
             true => text,
             false => {
-                let mut listed: Vec<&str> = words.iter().map(String::as_str).collect();
+                // Each word as one of the notes writes it.
+                let mut listed: Vec<&str> = words.values().map(|w| w.as_str()).collect();
                 listed.sort();
+                listed.dedup();
                 let (template, again) = memstore_core::prompt!(
                     "keep.rewrite",
                     [],

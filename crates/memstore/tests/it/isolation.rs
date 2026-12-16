@@ -8340,6 +8340,36 @@ async fn a_platform_key_reaches_only_the_tenants_it_names() {
 /// again, it answers the shared command alone where the sentence names it, else the sentence unchanged.
 /// Anything else (extraction) finds nothing.
 async fn share_model() -> String {
+    chat_stand_in(|prompt| {
+        if prompt.starts_with("Below are facts about the organization's own things") {
+            let all: Vec<usize> = prompt
+                .lines()
+                .filter_map(|l| l.strip_prefix('[')?.split_once(']')?.0.parse().ok())
+                .collect();
+            json!({"shared": [
+                {"text": "Run `make test-all` to run the tests, or `make test-xsecretcustomer` for xcontacttitle.", "notes": all},
+                {"text": "Run `make test-xsecretcustomer` for the customer build.", "notes": all},
+            ]})
+            .to_string()
+        } else if prompt.starts_with("Rewrite this") {
+            let sentence = prompt
+                .split("Sentence: ")
+                .nth(1)
+                .and_then(|r| r.split("\n\n").next())
+                .unwrap_or_default();
+            match sentence.contains("test-all") {
+                true => "Run `make test-all` to run the tests.".to_string(),
+                false => sentence.to_string(),
+            }
+        } else {
+            "{}".to_string()
+        }
+    })
+    .await
+}
+
+/// A stand-in chat model on a port of its own: each prompt's first message answered with what `answer` makes of it.
+async fn chat_stand_in(answer: fn(&str) -> String) -> String {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
         .await
@@ -8375,31 +8405,7 @@ async fn share_model() -> String {
                     .find_map(|m| m["content"].as_str())
                     .unwrap_or_default()
                     .to_string();
-                let content = if prompt
-                    .starts_with("Below are facts about the organization's own things")
-                {
-                    let all: Vec<usize> = prompt
-                        .lines()
-                        .filter_map(|l| l.strip_prefix('[')?.split_once(']')?.0.parse().ok())
-                        .collect();
-                    json!({"shared": [
-                        {"text": "Run `make test-all` to run the tests, or `make test-xsecretcustomer` for xcontacttitle.", "notes": all},
-                        {"text": "Run `make test-xsecretcustomer` for the customer build.", "notes": all},
-                    ]})
-                    .to_string()
-                } else if prompt.starts_with("Rewrite this") {
-                    let sentence = prompt
-                        .split("Sentence: ")
-                        .nth(1)
-                        .and_then(|r| r.split("\n\n").next())
-                        .unwrap_or_default();
-                    match sentence.contains("test-all") {
-                        true => "Run `make test-all` to run the tests.".to_string(),
-                        false => sentence.to_string(),
-                    }
-                } else {
-                    "{}".to_string()
-                };
+                let content = answer(&prompt);
                 let body = json!({"choices": [{"message": {"role": "assistant", "content": content}, "finish_reason": "stop"}],
                                   "usage": {"prompt_tokens": 10, "completion_tokens": 10}})
                 .to_string();
@@ -8682,6 +8688,236 @@ async fn an_org_fact_holds_only_what_enough_peoples_memories_show() {
     assert!(
         !answer.contains(SENTENCE),
         "the org fact outlived Ana's forget: {answer}"
+    );
+}
+
+/// A standing rule (`memstore::keep::from_rules`: what a person's graded requests asked always to be done, kept as a
+/// note of theirs alone) reaches everyone in the org once three members have each set it (`share_people` 3), as one
+/// sentence in words all three use (in some form: Ana writes "pushing", Ben "push", Cy "pushed"), and with none of
+/// anyone's own detail: Ana's rule also names a customer's tables (`xsecretcustomer`), and the stand-in model puts
+/// that in the sentence it groups the three notes under. Two members' rules, and an outsider's set in another org, are
+/// not enough. Sam, who set nothing, reads the shared sentence and no one's own note. A rule a person forgot isn't kept
+/// again when their session is graded again, and nothing is kept for someone who is no longer theirs to keep for.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_standing_rule_enough_members_set_is_shared_in_their_words_alone() {
+    if !crate::own_process(
+        "isolation::a_standing_rule_enough_members_set_is_shared_in_their_words_alone",
+    ) {
+        return;
+    }
+    const SENTENCE: &str = "Get approval before you push to production.";
+    let url = chat_stand_in(|prompt| {
+        if prompt.starts_with("Below are notes people asked an AI assistant to remember") {
+            let all: Vec<usize> = prompt
+                .lines()
+                .filter_map(|l| l.strip_prefix('[')?.split_once(']')?.0.parse().ok())
+                .collect();
+            json!({"shared": [{"text": "Get approval before pushing to production, and treat the \
+                                         xsecretcustomer tables as read-only.", "notes": all}]})
+            .to_string()
+        } else if prompt.starts_with("Rewrite this") {
+            SENTENCE.to_string()
+        } else {
+            "{}".to_string()
+        }
+    })
+    .await;
+    // SAFETY: this test runs in a process of its own (`own_process`), before its server starts.
+    unsafe {
+        std::env::set_var("AMPUP_MEMORY_EXTRACT", "openai");
+        std::env::set_var("AMPUP_MEMORY_EXTRACT_URL", &url);
+        std::env::set_var("AMPUP_MEMORY_MODEL_CACHE", "off");
+        std::env::set_var("AMPUP_MEMORY_DECIDE", "off");
+        std::env::remove_var("AMPUP_MEMORY_SHARE_PEOPLE");
+    }
+    let issuer = start_idp().await;
+    let dir = tempfile::tempdir().unwrap();
+    let catalog = platform::local_dir(dir.path()).await.unwrap();
+    let store =
+        Store::new(catalog.clone()).with_index_base(dir.path().join("index").display().to_string());
+    store.ensure_scope(&Scope::Org).await.unwrap();
+    let keys = json!([{"id": "platform", "sha256": auth::hex(&sha2::Sha256::digest(ADMIN_KEY.as_bytes())),
+                       "user": "svc:platform", "admin": true}]);
+    let tauth = TokenAuth::new(Some(&keys.to_string()), None)
+        .unwrap()
+        .allow_local_issuers()
+        .with_oidc(
+            OidcConfig::discover(&issuer, vec![CLIENT_ID.into()])
+                .await
+                .unwrap(),
+        );
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(serve_with(
+        port,
+        Scope::Org,
+        vec![],
+        Options {
+            listener: Some(listener),
+            catalog: Some(catalog.clone()),
+            index_base: Some(store.index_base().to_string()),
+            token_auth: Some(tauth),
+            ..Default::default()
+        },
+    ));
+    let s = format!("http://127.0.0.1:{port}");
+    let s = s.as_str();
+    let up = Instant::now();
+    while CLIENT.get(s).send().await.is_err() {
+        assert!(
+            up.elapsed() < Duration::from_secs(30),
+            "server never came up"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    for change in [
+        json!({"op": "create_org", "org": "acme", "admin": "alice@acme.com"}),
+        json!({"op": "invite", "org": "acme", "members": [
+            {"user": "ana@acme.com"}, {"user": "ben@acme.com"}, {"user": "cy@acme.com"},
+            {"user": "sam@acme.com"}]}),
+        json!({"op": "create_org", "org": "globex", "admin": "gus@globex.com"}),
+    ] {
+        admin(s, change).await;
+    }
+    let (acme, globex) = (Scope::org("acme").unwrap(), Scope::org("globex").unwrap());
+    let ex = memstore::extract::Extractor::from_env()
+        .unwrap()
+        .expect("a model");
+    // Each person's rule as their grader worded it, kept as their own note.
+    let keep = async |scope: &Scope, user: &str, rule: &str, theirs: bool| {
+        memstore::keep::from_rules(
+            &store,
+            scope,
+            user,
+            &format!("mcp:remember_memory:{user}:"),
+            vec![rule.to_string()],
+            |_| theirs,
+        )
+        .await
+        .unwrap()
+    };
+    let ana = keep(
+        &acme,
+        "ana@acme.com",
+        "Before pushing to production, get approval; the xsecretcustomer tables are read-only.",
+        true,
+    )
+    .await;
+    assert_eq!(ana.len(), 1, "Ana's rule is a note of hers");
+    keep(
+        &acme,
+        "ben@acme.com",
+        "Get approval before you push to production.",
+        true,
+    )
+    .await;
+    keep(
+        &globex,
+        "gus@globex.com",
+        "Get approval before anything is pushed to production.",
+        true,
+    )
+    .await;
+    assert_eq!(
+        memstore::keep::share(&store, &acme, &ex).await.unwrap(),
+        0,
+        "two members' rules, and an outsider's in another org, are shared with no one"
+    );
+    let cy = keep(
+        &acme,
+        "cy@acme.com",
+        "Before anything is pushed to production, get approval.",
+        true,
+    )
+    .await;
+    assert_eq!(cy.len(), 1, "Cy's rule is a note of hers");
+    assert_eq!(
+        memstore::keep::share(&store, &acme, &ex).await.unwrap(),
+        1,
+        "the rule three members set is shared, once"
+    );
+    let shared = Episode::sourced(
+        "mcp:remember_memory:memstore:shared",
+        SENTENCE.as_bytes(),
+        &["*"],
+    )
+    .episode_id;
+    let sam = id_token(&issuer, "sam@acme.com");
+    let read = async |episode: &str| {
+        let (_, raw) = mcp_call(
+            s,
+            "?org=acme",
+            &sam,
+            "get_episode",
+            json!({"episode_id": episode}),
+        )
+        .await;
+        tool_text(&raw).0
+    };
+    let mut answer = String::new();
+    let t = Instant::now();
+    while t.elapsed() < Duration::from_secs(20) {
+        let (_, raw) = mcp_call(
+            s,
+            "?org=acme",
+            &sam,
+            "search_memory",
+            json!({"query": "what approval do pushes to production need"}),
+        )
+        .await;
+        answer = tool_text(&raw).0;
+        if answer.contains(SENTENCE) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    assert!(answer.contains(SENTENCE), "Sam finds the rule: {answer}");
+    assert!(
+        !answer.contains("xsecretcustomer"),
+        "Sam read Ana's own detail: {answer}"
+    );
+    // Once the server has read the share pass's write (above), the shared note's episode holds the sentence alone.
+    assert_eq!(read(&shared).await.trim(), SENTENCE, "Sam reads the rule");
+    for (whose, id) in [("Ana's", &ana[0]), ("Cy's", &cy[0])] {
+        let text = read(id).await;
+        assert!(
+            !text.contains("production"),
+            "Sam read {whose} own note: {text}"
+        );
+    }
+    // Cy forgets her note: her session graded again sets the same rule, which isn't kept again.
+    let cy_token = id_token(&issuer, "cy@acme.com");
+    let (_, raw) = mcp_call(
+        s,
+        "?org=acme",
+        &cy_token,
+        "forget_memory",
+        json!({"episode_id": cy[0]}),
+    )
+    .await;
+    assert!(!tool_text(&raw).1, "{raw}");
+    let again = keep(
+        &acme,
+        "cy@acme.com",
+        "Before anything is pushed to production, get approval.",
+        true,
+    )
+    .await;
+    assert!(
+        again.is_empty(),
+        "a rule Cy forgot was kept again: {again:?}"
+    );
+    // Someone no longer the server's to keep for (forgotten, offboarded) gets nothing written.
+    let gone = keep(
+        &acme,
+        "ben@acme.com",
+        "Always run the linter before you push.",
+        false,
+    )
+    .await;
+    assert!(
+        gone.is_empty(),
+        "a rule was kept for someone gone: {gone:?}"
     );
 }
 
