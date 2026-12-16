@@ -465,6 +465,15 @@ pub fn build(
                 match session {
                     Some(session) => match sessions.get(&session) {
                         Some(episode) => {
+                            // What a sub-agent's tools returned is in no transcript the session keeps (its hooks
+                            // see the main thread's alone, and its log events don't say it): those spans are listed
+                            // in an episode of this export's, under the session, so it is found; the rest are read
+                            // through the session's.
+                            let (said, spans): (Vec<Span>, Vec<Span>) =
+                                spans.into_iter().partition(Span::sub_agent_returned);
+                            if !said.is_empty() {
+                                by_session.entry(session.clone()).or_default().extend(said);
+                            }
                             built
                                 .cited
                                 .extend(spans.iter().map(|s| crate::otel_spans::SpanRow {
@@ -807,6 +816,52 @@ fn session_of(
     })
 }
 
+/// A trace's spans by the session each is of, where they are of more than one: a span's own session, else the
+/// nearest span above it that names one, else the trace's ([`session_of`]). None where they are all of one.
+fn by_session(
+    spans: &[crate::otel_spans::SpanRow],
+) -> Option<BTreeMap<String, Vec<crate::otel_spans::SpanRow>>> {
+    let said = |s: &crate::otel_spans::SpanRow| -> Option<String> {
+        if !s.listed_attrs.contains("\"session\"") {
+            return None;
+        }
+        listed(s).get(SESSION)?.as_str().map(str::to_string)
+    };
+    let own: HashMap<&str, String> = spans
+        .iter()
+        .filter_map(|s| said(s).map(|id| (s.span_id.as_str(), id)))
+        .collect();
+    if own.values().collect::<HashSet<_>>().len() < 2 {
+        return None;
+    }
+    let parent: HashMap<&str, &str> = spans
+        .iter()
+        .map(|s| (s.span_id.as_str(), s.parent_span_id.as_str()))
+        .collect();
+    let ids: HashSet<&str> = spans.iter().map(|s| s.span_id.as_str()).collect();
+    let root = spans
+        .iter()
+        .find(|s| !ids.contains(s.parent_span_id.as_str()))
+        .unwrap_or(&spans[0]);
+    let fallback = session_of(root, spans).unwrap_or_default();
+    let mut out: BTreeMap<String, Vec<crate::otel_spans::SpanRow>> = BTreeMap::new();
+    for s in spans {
+        let mut at = s.span_id.as_str();
+        let mut hops = 0;
+        let id = loop {
+            if let Some(id) = own.get(at) {
+                break id.clone();
+            }
+            match parent.get(at) {
+                Some(p) if hops < spans.len() => (at, hops) = (*p, hops + 1),
+                _ => break fallback.clone(),
+            }
+        };
+        out.entry(id).or_default().push(s.clone());
+    }
+    Some(out)
+}
+
 /// The links the spans of trace `trace` (a reader's) name to other traces, each once.
 fn links_of(trace: &str, spans: &[crate::otel_spans::SpanRow]) -> Vec<Link> {
     let mut out: Vec<Link> = Vec::new();
@@ -1144,6 +1199,13 @@ impl Span {
     fn is_counted(&self, has_calls: bool) -> bool {
         self.is_call() || (!has_calls && self.kind() == "AGENT" && self.tokens() > 0.0)
     }
+    /// Whether it is a tool a sub-agent ran (Claude Code names the agent: `agent_id`) that says what it returned.
+    fn sub_agent_returned(&self) -> bool {
+        self.is_tool()
+            && self.attr("agent_id").is_some()
+            && self.attr("gen_ai.tool.call.result").is_some()
+    }
+
     fn is_tool(&self) -> bool {
         self.op() == "execute_tool" || self.name == "ai.toolCall" || self.kind() == "TOOL"
     }
@@ -2182,6 +2244,31 @@ async fn list_traces(
         .collect();
     let row = |trace: &str, spans: &[crate::otel_spans::SpanRow]| -> Value {
         let mut row = listed_row(trace, spans, &usage);
+        // Sessions that share a trace (a `claude -p` run from inside another session carries its trace on): each
+        // session's part as a row of its own says it, so none is credited another's calls.
+        if let Some(parts) = by_session(spans) {
+            row["sessions"] = parts
+                .iter()
+                .map(|(id, part)| {
+                    let r = listed_row(trace, part, &usage);
+                    let mut one = json!({});
+                    for k in [
+                        "spans",
+                        "calls",
+                        "tools",
+                        "input_tokens",
+                        "output_tokens",
+                        "cost",
+                        "started_at",
+                        "duration_ms",
+                    ] {
+                        one[k] = r[k].clone();
+                    }
+                    (id.clone(), one)
+                })
+                .collect::<serde_json::Map<String, Value>>()
+                .into();
+        }
         let named = links.get(trace).map(Vec::as_slice).unwrap_or_default();
         row["links"] = json!(links_json(named, |t| by_trace.contains_key(t)));
         row
@@ -2201,10 +2288,9 @@ async fn list_traces(
             continue;
         }
         let row = row(trace, spans);
-        if narrow
-            .session
-            .is_none_or(|id| row["session"].as_str() == Some(id))
-            && narrow.q.is_none_or(|q| row_says(&row, q))
+        if narrow.session.is_none_or(|id| {
+            row["session"].as_str() == Some(id) || row["sessions"].get(id).is_some()
+        }) && narrow.q.is_none_or(|q| row_says(&row, q))
         {
             list.push(row);
         }

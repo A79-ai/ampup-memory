@@ -83,8 +83,8 @@ function sessionUse(r: AgentRow): Pick<TRow, "input" | "output" | "models"> {
   };
 }
 
-/** A session's row; `traces` are the OpenTelemetry traces of the same session, which fill in what its hooks sent
- * no figures for (its tokens and cost) and nothing else. */
+/** A session's row; `traces` are the OpenTelemetry traces of the same session (each its own part of one it shares),
+ * whose tool runs, tokens and cost stand where they say them, its sub-agents' included, and nothing else. */
 export function rowOfSession(r: AgentRow, traces: OtelListed[] = []): TRow {
   const sum = (of: (t: OtelListed) => number | null | undefined) =>
     traces.some((t) => of(t) != null) ? traces.reduce((a, t) => a + (of(t) ?? 0), 0) : null;
@@ -103,10 +103,16 @@ export function rowOfSession(r: AgentRow, traces: OtelListed[] = []): TRow {
           ? { tone: "bad", text: "Went wrong" }
           : { tone: "none", text: "No outcome" },
     calls: r.turns ?? null,
-    tools: r.tool_calls ?? null,
-    tokens: r.tokens ?? sum((t) => (t.input_tokens == null ? null : t.input_tokens + (t.output_tokens ?? 0))),
+    // Its traces' numbers where they say them: they count its sub-agents' calls and the cost its sender reported,
+    // where its hooks' record counts the main thread's alone, priced at list rates.
+    tools: sum((t) => t.tools) ?? r.tool_calls ?? null,
+    tokens: sum((t) => (t.input_tokens == null ? null : t.input_tokens + (t.output_tokens ?? 0))) ?? r.tokens ?? null,
     ...sessionUse(r),
-    cost: r.cost_usd ?? sum((t) => t.cost),
+    ...(sum((t) => t.input_tokens) != null && {
+      input: sum((t) => t.input_tokens),
+      output: sum((t) => t.output_tokens),
+    }),
+    cost: sum((t) => t.cost) ?? r.cost_usd ?? null,
     // From its first request to its end (both µs); none while it runs, nor for a backfilled one, which ends when it began.
     ms: !r.running && r.ended_at != null && r.ended_at > r.asked_at ? (r.ended_at - r.asked_at) / 1000 : null,
     at: r.asked_at,
