@@ -12,6 +12,7 @@ import { displayName } from "./format";
 import { Agent } from "./agent";
 import { ALL_PARTS, Ask, type AskParts } from "./ask";
 import { Inspector } from "./inspector";
+import { UniversalSearch } from "./universal";
 import { SchemaView, useOrgSchema } from "./schema";
 import { ContextView } from "./context";
 import { Tools } from "./tools";
@@ -1583,7 +1584,7 @@ export function MemoryStudio({
                     aria-selected={focus?.kind !== "ask"}
                     onClick={() => go({ kind: "search", query: query.trim() })}
                   >
-                    Facts
+                    Search
                   </button>
                   <button
                     className="ask-mode"
@@ -1622,14 +1623,14 @@ export function MemoryStudio({
                         <input
                           ref={searchRef}
                           type="search"
-                          placeholder="Search facts: what memory knows, with the quote and episode behind each"
+                          placeholder="Search PRs, people, customers, decisions"
                           value={query}
                           onChange={(e) => {
                             setQuery(e.target.value);
                             if (!e.target.value && searched)
                               go({ kind: "search", query: "" });
                           }}
-                          aria-label="Search facts"
+                          aria-label="Search memory"
                         />
                         <span className="kbd">⌘K</span>
                       </div>
@@ -1642,23 +1643,24 @@ export function MemoryStudio({
                       </button>
                     </form>
                     {focus?.kind === "search" && focus.query ? (
-                      <Inspector
-                        focus={focus}
+                      <UniversalSearch
+                        key={`${selKey}:${focus.query}`}
+                        query={focus.query}
                         sel={sel}
                         onFocus={go}
-                        schema={types}
                         admin={admin}
-                        me={me?.user}
                       />
                     ) : (
                       <div className="retrieval-start">
                         <div className="eyebrow">Search</div>
-                        <h1 className="title">Search the org's memory</h1>
+                        <h1 className="title">
+                          Search everything your team knows
+                        </h1>
                         <p className="muted">
-                          The 30 facts that best match, current and past, each
-                          with the quote it rests on and the episodes that say
-                          it. Searches read as you, so they find what you can
-                          read.
+                          PRs, decisions, Slack threads, tickets, advice, skills
+                          and Claude Code sessions, in one search. What you name
+                          comes first. Searches read as you, so they find what
+                          you can read.
                         </p>
                         <p className="muted">
                           To see what an agent gets for a question (facts,

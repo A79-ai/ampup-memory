@@ -1488,7 +1488,7 @@ export const EPISODE_TYPES = [
  * What a search is narrowed to: when its facts were stated, the episodes they cite, their entity's type, and
  * (for the org's admins) the person whose notes or conversations they come from.
  */
-type Facets = {
+export type Facets = {
   from: string;
   to: string;
   kinds: string[];
@@ -1505,7 +1505,7 @@ const narrowed = (f: Facets) =>
  * notes or their sessions' and runs' transcripts, naming the query's words, then narrowed here by date and
  * entity type. The org's admins only; memstore leaves out what the admin can't read.
  */
-async function personSearch(query: string, f: Facets, sel: Selection): Promise<{ facts: Fact[] }> {
+export async function personSearch(query: string, f: Facets, sel: Selection): Promise<{ facts: Fact[] }> {
   const r = await call<{ facts: Fact[] }>({ org: sel.org, team: sel.team }, "admin", {
     op: "user_facts",
     user: f.person,
@@ -1526,7 +1526,7 @@ async function personSearch(query: string, f: Facets, sel: Selection): Promise<{
  * The org's members and whoever was active in its memory this year, for the admin's "by person" facet; none
  * where the org's activity setting is off (memstore refuses both reads then).
  */
-function usePeople(sel: Selection, admin: boolean): string[] {
+export function usePeople(sel: Selection, admin: boolean): string[] {
   const [people, setPeople] = useState<string[]>([]);
   useEffect(() => {
     if (!admin) return;
