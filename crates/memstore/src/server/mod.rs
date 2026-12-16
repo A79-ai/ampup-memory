@@ -24083,17 +24083,28 @@ async fn ask(session: &Session, store: &Store, who: &Principal, args: &Value) ->
     .await?;
     let mut sources = String::new();
     if args["use_sources"].as_bool().unwrap_or(true) {
-        // What the question names and the best items, by their best-matching text. Each with its source
+        // What the question names, whole (to 6000 characters): a pull request's or ticket's best-matching text
+        // is a snippet that can stop before its why, author or state, and an answer from it says what it
+        // couldn't see. Then the best items, by their best-matching text. Each with its source
         // (`github:owner/repo#420`): its title may be cut before the number, and its text holds no heading.
-        for i in named.iter().chain(&items).take(5) {
+        for (n, i) in named.iter().chain(&items).take(5).enumerate() {
             let e = &i.episode_id;
+            // the caller's own access applies, as for the cited episodes below
+            let whole = if n < named.len() {
+                session
+                    .episode_body(store, who, e)
+                    .await?
+                    .map(|b| excerpt(&String::from_utf8_lossy(&b), None, 6000))
+            } else {
+                None
+            };
             sources.push_str(&format!(
                 "[episode {}] {} {} · {}\n{}\n\n",
                 &e[..e.len().min(12)],
                 i.kind,
                 i.source,
                 i.title,
-                i.text
+                whole.as_deref().unwrap_or(&i.text)
             ));
         }
         let mut seen = Vec::new();
@@ -24116,11 +24127,19 @@ async fn ask(session: &Session, store: &Store, who: &Principal, args: &Value) ->
             }
         }
     }
+    // The query is often a few words that name something (`PR 340`, `#420 search`), not a question: what the
+    // memory knows about it is the answer. Its reader sees the answer alone, so nothing in it is about this
+    // prompt (the excerpts, what they cut off, what the memory lacks).
     let prompt = format!(
-        "Answer the question from the team memory below: facts (JSON, best match first) and, when present, \
-         excerpts of the source episodes the facts cite. Use the excerpts for detail and reasons; cite them as \
-         [episode <id>]. Be concise and name the people, features and dates involved. If the memory does not \
-         answer it, say \"unknown\".\n\nFacts: {}{}\n\nQuestion: {q}",
+        "Write a short answer from a team's memory to the query below. The query may be a question, or a few \
+         words that name something (a pull request, a ticket, a feature): then say what the memory shows about \
+         it. Below are facts (JSON, best match first) and the source episodes they come from (pull requests, \
+         tickets, threads, sessions).\n\n\
+         Start with one or two sentences that answer it directly: what it is or what happened, and why, with the \
+         people and dates involved. Then, only where they add something, up to four bullets of the key details, \
+         each on its own line starting with \"- \". Cite each point as [episode <id>]. Don't open by repeating an \
+         item's title or number. Don't mention the facts, the excerpts, this memory, or what they leave out. If \
+         nothing below is about the query, answer only \"unknown\".\n\nFacts: {}{}\n\nQuery: {q}",
         Value::from(hits),
         if sources.is_empty() {
             String::new()
