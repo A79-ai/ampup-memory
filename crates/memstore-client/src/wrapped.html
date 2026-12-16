@@ -1,0 +1,636 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Claude Code Wrapped · AmpUp Memory</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=DM+Mono:wght@400;500&family=DM+Sans:opsz,wght@9..40,400;9..40,500;9..40,600;9..40,700&family=PT+Serif:ital,wght@0,400;1,400&display=swap" rel="stylesheet">
+<style>
+:root{color-scheme:dark;
+  --bg:#0D0C0A;--bg2:#171612;--char:#232428;--ink:#171717;
+  --cream:#FDFCF7;--paper:#F2EFE8;--mute:#B8B4AB;
+  --gold:#FFB712;--gold-ink:#8A5A00;
+  --sage-b:#C2DBBE;--sage:#A8C9A4;--sage-base:#8DB18B;--sage-m:#5E885A;--sage-d:#4C7350;
+  --serif:"PT Serif",Georgia,serif;--sans:"DM Sans",system-ui,sans-serif;--mono:"DM Mono",ui-monospace,monospace}
+:root[data-theme=light],:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+html,body{height:100%;margin:0}
+body{background:var(--bg);color:var(--cream);font:400 16px/1.55 var(--sans);overflow:hidden;display:flex;flex-direction:column;-webkit-font-smoothing:antialiased}
+body::after{content:"";position:fixed;inset:0;z-index:5;pointer-events:none;opacity:.05;
+  background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='160' height='160'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='.9' numOctaves='2' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)'/%3E%3C/svg%3E")}
+.deck{flex:1;display:flex;overflow-x:auto;overflow-y:hidden;scroll-snap-type:x mandatory;scrollbar-width:none}
+.deck::-webkit-scrollbar{display:none}
+.s{flex:0 0 100%;scroll-snap-align:start;overflow-y:auto;overflow-x:hidden;display:flex;justify-content:center;position:relative}
+.in{width:100%;max-width:560px;padding:26px max(20px,env(safe-area-inset-left,0px)) 28px;display:flex;flex-direction:column;gap:16px;position:relative;z-index:1}
+.top{display:flex;justify-content:space-between;align-items:center;gap:12px;font:500 11.5px/1 var(--mono);letter-spacing:.1em;text-transform:uppercase}
+.top span:first-child{display:inline-flex;align-items:center;gap:9px;height:27px;padding:0 10px;border-radius:4px;box-shadow:inset 0 0 0 1px currentColor;opacity:.9}
+.top span:first-child::before{content:"";width:5px;height:5px;border-radius:50%;background:var(--gold);box-shadow:0 0 10px var(--gold)}
+.gold .top span:first-child::before{background:var(--ink);box-shadow:none}
+.top span:last-child{opacity:.6}
+h1,h2{font-weight:500;margin:0;text-wrap:balance}
+h1{font-size:clamp(42px,11vw,66px);line-height:1;letter-spacing:-.045em}
+h2{font-size:clamp(30px,8vw,46px);line-height:1.04;letter-spacing:-.04em}
+h1 em,h2 em,.lead em{font:italic 400 1.06em/1 var(--serif);letter-spacing:-.02em}
+.dark h1 em,.dark h2 em,.char h2 em{color:var(--gold)}
+.sdeep h2 em{color:var(--sage-b)}
+.big{font-weight:500;font-size:clamp(92px,30vw,176px);line-height:.88;letter-spacing:-.06em;font-variant-numeric:tabular-nums}
+.lead{font-size:clamp(17.5px,4.4vw,21px);font-weight:500;line-height:1.35;letter-spacing:-.01em;margin:0;text-wrap:pretty}
+p{margin:0}
+.src{margin-top:auto;font:400 12px/1.55 var(--mono);letter-spacing:.01em;opacity:.68;border-top:1px solid currentColor;padding-top:12px}
+.dark{background:var(--bg);color:var(--cream)}
+.char{background:var(--char);color:var(--cream)}
+.cream{background:var(--cream);color:var(--ink)}
+.paper{background:var(--paper);color:var(--ink)}
+.gold{background:var(--gold);color:var(--ink)}
+.sage{background:var(--sage);color:var(--ink)}
+.sdeep{background:var(--sage-d);color:var(--cream)}
+.glow{position:absolute;border-radius:50%;z-index:0;pointer-events:none;filter:blur(40px)}
+.logo{height:30px;width:auto;display:block}
+.brand{display:flex;align-items:center;gap:12px}
+.brand b{font:500 11.5px/1 var(--mono);letter-spacing:.12em;text-transform:uppercase;opacity:.7;padding-left:12px;border-left:1px solid currentColor}
+.term{background:var(--bg);color:var(--cream);border-radius:6px;padding:16px 18px;font:15px/1.5 var(--mono);box-shadow:inset 0 0 0 1px rgba(253,252,247,.14),0 24px 48px -24px rgba(0,0,0,.6)}
+.term b{color:var(--gold);font-weight:500}
+.dots{display:flex;gap:6px;margin-bottom:12px}.dots i{width:9px;height:9px;border-radius:50%;background:rgba(253,252,247,.18)}.dots i:first-child{background:var(--gold)}
+.cal{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px 10px}
+.mo span{font:500 11px/1 var(--mono);letter-spacing:.08em;text-transform:uppercase;display:block;margin-bottom:5px}
+.mo div{display:grid;grid-template-columns:repeat(7,minmax(0,1fr));gap:2px}
+.mo i{aspect-ratio:1;border-radius:1.5px;background:rgba(23,23,23,.07)}
+.mo i.e{background:none}.mo i.l1{background:var(--sage-b)}.mo i.l2{background:var(--sage-base)}.mo i.l3{background:var(--sage-d)}.mo i.l4{background:var(--gold);box-shadow:0 0 0 1px var(--ink)}
+.rows{display:flex;flex-direction:column;gap:9px}
+.row{display:grid;grid-template-columns:minmax(0,7.5em) minmax(0,1fr) auto;align-items:center;gap:10px;font-weight:500}
+.row .bar{height:16px;border-radius:2px;background:rgba(127,127,127,.18);overflow:hidden}
+.row .bar b{display:block;height:100%;background:var(--bc,currentColor);border-radius:2px;transform-origin:left}
+.row em{font:400 13px var(--mono);font-variant-numeric:tabular-nums}
+.paper .row .bar b{--bc:var(--sage-d)}
+.dark .row .bar b{--bc:var(--sage)}
+.dark .row:first-child .bar b{--bc:var(--gold)}
+.rank{display:flex;flex-direction:column;gap:14px}
+.rank div{display:grid;grid-template-columns:2.2em minmax(0,1fr);gap:2px 12px;align-items:baseline}
+.rank strong{font:italic 400 32px/1 var(--serif);grid-row:span 2;opacity:.85}
+.rank span{font-weight:500;font-size:21px;letter-spacing:-.02em;line-height:1.15;overflow-wrap:anywhere}
+.rank small{font:400 13px var(--mono);opacity:.72}
+.clock{display:flex;align-items:flex-end;gap:2px;height:130px}
+.clock b{flex:1;background:var(--sage);opacity:.55;border-radius:2px 2px 0 0;transform-origin:bottom}
+.clock b.pk{opacity:1;background:var(--gold);box-shadow:0 0 18px rgba(255,183,18,.5)}
+.axis{display:flex;justify-content:space-between;font:400 11px var(--mono);opacity:.65}
+.grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
+.tile{border-radius:6px;padding:14px;display:flex;flex-direction:column;gap:4px;min-height:128px}
+.tile strong{font-weight:500;font-size:clamp(38px,10vw,50px);line-height:.95;letter-spacing:-.05em}
+.tile span{font-weight:500;font-size:15px;line-height:1.25}
+.tile small{margin-top:auto;font:italic 400 14px var(--serif);opacity:.78}
+.tile.dark{box-shadow:inset 0 0 0 1px rgba(253,252,247,.16)}
+.trait{display:grid;grid-template-columns:7em minmax(0,1fr) 3em;gap:10px;align-items:center;font-size:14px;font-weight:500}
+.trait span:last-child{font:400 13px var(--mono);text-align:right}
+.trait .bar{height:6px;background:rgba(253,252,247,.14);border-radius:1px;overflow:hidden}.trait .bar b{display:block;height:100%;background:var(--sage)}
+.trait:first-child .bar b{background:var(--gold)}
+code{font:400 .9em var(--mono);background:rgba(23,23,23,.07);padding:1px 5px;border-radius:3px}
+.go{align-self:flex-start;font:600 16px var(--sans);background:var(--gold);color:var(--ink);border:0;border-radius:3px;padding:14px 26px;min-height:48px;cursor:pointer;box-shadow:0 14px 30px -12px rgba(255,183,18,.7)}
+.go:hover{background:#e0a20f}
+nav{display:flex;align-items:center;gap:12px;padding:10px 16px calc(10px + env(safe-area-inset-bottom,0px));background:var(--bg);border-top:1px solid rgba(253,252,247,.08);position:relative;z-index:6}
+nav .logo{height:20px;color:var(--cream)}
+nav button{font:500 15px var(--sans);background:#1d1c18;color:var(--cream);border:0;border-radius:3px;min-width:44px;min-height:44px;padding:0 16px;cursor:pointer;box-shadow:inset 0 0 0 1px rgba(253,252,247,.12)}
+nav button:disabled{opacity:.35;cursor:default}
+nav button:focus-visible,.go:focus-visible{outline:2px solid var(--sage);outline-offset:3px}
+.prog{flex:1;display:flex;gap:4px}.prog i{flex:1;height:3px;border-radius:1px;background:#2c2a25}.prog i.on{background:var(--gold)}
+#n{font:400 12px var(--mono);font-variant-numeric:tabular-nums;opacity:.7;min-width:3.8em;text-align:right}
+@media (max-width:420px){nav .logo{display:none}}
+.stats{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}
+.stats div{border-radius:6px;padding:12px;display:flex;flex-direction:column;gap:6px;box-shadow:inset 0 0 0 1px rgba(23,23,23,.16)}
+.stats strong{font-weight:500;font-size:clamp(30px,8vw,42px);line-height:1;letter-spacing:-.05em}
+.stats span{font:500 11px/1.3 var(--mono);letter-spacing:.06em;text-transform:uppercase;opacity:.75}
+.note{border-left:2px solid var(--sage-d);padding:2px 0 2px 12px;font-size:15px;line-height:1.45}
+.ptr{display:flex;flex-direction:column;gap:0}
+.ptr div{display:grid;grid-template-columns:3.4em minmax(0,1fr);gap:4px 14px;padding:13px 0;border-top:1px solid rgba(253,252,247,.12)}
+.ptr strong{font-weight:500;font-size:28px;line-height:1;letter-spacing:-.05em;color:var(--gold);grid-row:span 2}
+.ptr span{font-weight:500;font-size:16px;line-height:1.3}
+.ptr small{font-size:14px;line-height:1.4;color:var(--sage-b)}
+.cta{display:inline-flex;align-items:center;gap:10px;align-self:flex-start;font:600 16px var(--sans);background:var(--gold);color:var(--ink);text-decoration:none;border-radius:3px;padding:14px 24px;min-height:48px;box-shadow:0 14px 30px -12px rgba(255,183,18,.7)}
+.cta:hover{background:#e0a20f}
+.cta:focus-visible{outline:2px solid var(--sage);outline-offset:3px}
+.ctas{display:flex;flex-wrap:wrap;align-items:center;gap:12px;margin-top:6vh}
+.star{display:inline-flex;align-items:center;gap:10px;font:600 16px var(--sans);color:var(--cream);text-decoration:none;border-radius:3px;padding:14px 22px;min-height:48px;box-shadow:inset 0 0 0 1px rgba(253,252,247,.28)}
+.star svg{width:20px;height:20px;flex:none}
+.star b{color:var(--gold);font-weight:600}
+.star:hover{box-shadow:inset 0 0 0 1px var(--gold)}
+.star:focus-visible{outline:2px solid var(--sage);outline-offset:3px}
+.share{display:flex;flex-direction:column;gap:10px;margin-top:4vh;padding-top:16px;border-top:1px solid rgba(253,252,247,.14)}
+.shl{font:500 12px var(--mono);letter-spacing:.06em;text-transform:uppercase;color:var(--mute)}
+.shb{display:flex;flex-wrap:wrap;gap:12px}
+.shb button{width:60px;height:60px;padding:0;display:inline-flex;align-items:center;justify-content:center;border:0;border-radius:14px;cursor:pointer;color:var(--gold);background:rgba(253,252,247,.06);box-shadow:inset 0 0 0 1px rgba(253,252,247,.16)}
+.shb button:hover{background:rgba(253,252,247,.12);box-shadow:inset 0 0 0 1px var(--gold)}
+.shb button:focus-visible{outline:2px solid var(--sage);outline-offset:3px}
+.shb button.wk{opacity:.6;cursor:progress}
+.shb svg{width:34px;height:34px;display:block}
+.shb #pdf svg{width:28px;height:28px}
+.shs{font-size:14px;color:var(--sage-b);min-height:1.4em}
+.go-li{color:var(--gold);font-weight:600;text-decoration:underline;text-underline-offset:3px}
+.pdf *{animation:none!important;transition:none!important}
+.pdf .top span:first-child{box-shadow:none;border:1px solid currentColor}
+.pdf .stats div,.pdf .tile.dark,.pdf .term,.pdf .long div{box-shadow:none;border:1px solid rgba(127,127,127,.35)}
+#skills .row{grid-template-columns:minmax(0,9.5em) minmax(0,1fr) auto}
+.todo div{grid-template-columns:2em minmax(0,1fr);padding:11px 0}
+.todo strong{font:italic 400 24px/1 var(--serif)}
+.todo small{color:var(--mute)}
+.dark code{background:rgba(253,252,247,.09);color:var(--cream)}
+.hrs{display:grid;grid-template-columns:repeat(35,minmax(0,1fr));gap:3px;height:72px}
+.hrs i{background:var(--gold);border-radius:2px;transform-origin:bottom}
+.hrs i.d{background:#a8791a}
+.on .hrs i{animation:growy .6s cubic-bezier(.16,1,.3,1) both}
+.hax{display:grid;grid-template-columns:8fr 8fr 8fr 11fr 0fr;font:400 11px var(--mono);opacity:.6;margin-top:-8px}
+.hax span:last-child{text-align:right;white-space:nowrap;transform:translateX(-100%)}
+.meta{display:flex;flex-wrap:wrap;gap:6px 18px;font:400 13px var(--mono);color:var(--mute)}
+.meta b{font:500 15px var(--sans);color:var(--cream)}
+.sage .clock b{background:var(--ink);opacity:.28}
+.sage .clock b.pk{background:var(--ink);opacity:1;box-shadow:none}
+.char .row .bar b{--bc:var(--sage)}
+.char .row:first-child .bar b{--bc:var(--gold)}
+.on .row .bar b,.on .clock b{animation:grow .9s cubic-bezier(.16,1,.3,1) both}
+.on .clock b{animation-name:growy}
+@keyframes grow{from{transform:scaleX(0)}}@keyframes growy{from{transform:scaleY(0)}}
+.on .pop{animation:pop .8s cubic-bezier(.16,1,.3,1) both}
+@keyframes pop{from{transform:translateY(14px);opacity:0;filter:blur(6px)}}
+@media (prefers-reduced-motion:reduce){*{animation:none!important;scroll-behavior:auto!important}}
+</style>
+</head>
+<body>
+<div class="deck" id="deck" tabindex="-1">
+
+<section class="s dark" id="s-cover">
+  <div class="glow" style="width:70vmin;height:70vmin;right:-24vmin;top:-20vmin;background:radial-gradient(circle,rgba(255,183,18,.38),transparent 65%)"></div>
+  <div class="glow" style="width:60vmin;height:60vmin;left:-22vmin;bottom:-10vmin;background:radial-gradient(circle,rgba(168,201,164,.28),transparent 65%)"></div>
+  <div class="in">
+    <div class="brand"><i data-logo></i><b>Memory · Wrapped</b></div>
+    <div class="top"><span>Year in review</span><span id="cover-range"></span></div>
+    <p class="lead" id="cover-hi" style="margin-top:6vh;color:var(--mute)"></p>
+    <h1 id="cover-h"></h1>
+    <p class="lead" id="cover-lead"></p>
+    <button class="go" id="start" type="button">Start</button>
+    <p class="src" id="cover-src"></p>
+  </div>
+</section>
+
+<section class="s char" id="s-first">
+  <div class="glow" style="width:56vmin;height:56vmin;left:-20vmin;bottom:-18vmin;background:radial-gradient(circle,rgba(255,183,18,.25),transparent 65%)"></div>
+  <div class="in">
+    <div class="top"><span>Where it started</span><span class="sn"></span></div>
+    <h2 id="first-h"></h2>
+    <div class="term pop"><div class="dots"><i></i><i></i><i></i></div><b>&gt;</b> <span id="first"></span></div>
+    <p class="lead" id="first-lead"></p>
+    <p class="src">From ~/.claude/history.jsonl, which keeps every prompt you typed, all year.</p>
+  </div>
+</section>
+
+<section class="s cream" id="s-days">
+  <div class="in">
+    <div class="top"><span>Showing up</span><span class="sn"></span></div>
+    <h2 id="days-h"></h2>
+    <div class="cal" id="cal"></div>
+    <p class="lead" id="days-lead"></p>
+    <p class="src">Days and prompts from history.jsonl and stats-cache.json, whole year. Sage is prompts that day, deeper means more; gold is 250 or more.</p>
+  </div>
+</section>
+
+<section class="s sdeep" id="s-proj">
+  <div class="glow" style="width:52vmin;height:52vmin;right:-18vmin;bottom:-12vmin;background:radial-gradient(circle,rgba(194,219,190,.4),transparent 65%)"></div>
+  <div class="in">
+    <div class="top"><span>Your top projects</span><span class="sn"></span></div>
+    <h2 id="proj-h"></h2>
+    <div class="rank" id="proj"></div>
+    <p class="src">Prompts per project folder, from history.jsonl, whole year. Dated copies of a folder are counted as that folder.</p>
+  </div>
+</section>
+
+<section class="s dark" id="s-tokens">
+  <div class="glow" style="width:70vmin;height:70vmin;right:-24vmin;top:-18vmin;background:radial-gradient(circle,rgba(255,183,18,.3),transparent 65%)"></div>
+  <div class="in">
+    <div class="top"><span>By the token</span><span class="sn"></span></div>
+    <p class="lead">This year Claude worked through</p>
+    <div class="big pop" style="color:var(--gold)" id="tok-big"></div>
+    <h2>tokens for you.</h2>
+    <p class="lead" id="tok-lead"></p>
+    <div class="rows" id="tokens"></div>
+    <p class="note" style="border-color:var(--gold)">Long sessions cost more because Claude re-reads them every turn. With AmpUp Memory you can start fresh more often, and lose nothing.</p>
+    <p class="src" id="tok-src"></p>
+  </div>
+</section>
+
+<section class="s gold" id="s-value">
+  <div class="in">
+    <div class="top"><span>What it was worth</span><span class="sn"></span></div>
+    <p class="lead">At API list prices, your year of Claude Code was worth</p>
+    <div class="big pop" id="val-big"></div>
+    <p class="lead" id="val-lead"></p>
+    <p class="src" id="val-src"></p>
+  </div>
+</section>
+
+<section class="s paper" id="s-model">
+  <div class="glow" style="width:74vmin;height:74vmin;right:-26vmin;top:-22vmin;background:radial-gradient(circle,rgba(168,201,164,.55),transparent 65%)"></div>
+  <div class="in">
+    <div class="top"><span>Your top model</span><span class="sn"></span></div>
+    <div class="big pop" style="font-size:clamp(78px,24vw,140px)" id="model-big"></div>
+    <p class="lead" id="model-lead"></p>
+    <div class="rows" id="models"></div>
+    <p class="src" id="model-src"></p>
+  </div>
+</section>
+
+<section class="s dark" id="s-persona">
+  <div class="glow" style="width:72vmin;height:72vmin;right:-24vmin;top:-20vmin;background:radial-gradient(circle,rgba(255,183,18,.34),transparent 65%)"></div>
+  <div class="in">
+    <div class="top"><span>Your Claude personality</span><span class="sn"></span></div>
+    <h1 class="pop" id="persona-h"></h1>
+    <p class="lead" id="persona-lead"></p>
+    <div class="rows" id="traits"></div>
+    <p style="color:var(--mute)" id="persona-runner"></p>
+    <p class="src">Worked out from your tool, sub-agent, clock and session numbers. The bars show how well each type fits, the best fit at 100%.</p>
+  </div>
+</section>
+
+<section class="s char" id="s-tools">
+  <div class="in">
+    <div class="top"><span>Claude's toolbox</span><span class="sn"></span></div>
+    <h2 id="tools-h"></h2>
+    <div class="rows" id="tools"></div>
+    <p class="lead" style="margin-top:6px" id="mcp-h">Your most-used connectors</p>
+    <div class="rows" id="mcp"></div>
+    <p class="src" id="tools-src"></p>
+  </div>
+</section>
+
+<section class="s sage" id="s-hours">
+  <div class="in">
+    <div class="top"><span>Time well spent</span><span class="sn"></span></div>
+    <div class="big pop" id="hours-big"></div>
+    <h2 id="hours-h"></h2>
+    <div class="clock" id="clock"></div>
+    <div class="axis"><span>12 AM</span><span>6 AM</span><span>12 PM</span><span>6 PM</span><span>11 PM</span></div>
+    <p class="lead" id="hours-lead"></p>
+    <p class="src">Hours estimated from the time between your prompts in history.jsonl, whole year: gaps over 10 minutes don't count, parallel sessions count once, and time Claude kept working after your last prompt is left out. Clock: prompts by hour of day.</p>
+  </div>
+</section>
+
+<section class="s dark" id="s-long">
+  <div class="glow" style="width:64vmin;height:64vmin;right:-22vmin;top:-16vmin;background:radial-gradient(circle,rgba(255,183,18,.3),transparent 65%)"></div>
+  <div class="in">
+    <div class="top"><span>Your longest session</span><span class="sn"></span></div>
+    <h2 id="long-h"></h2>
+    <div class="hrs pop" id="hrs" role="img"></div>
+    <div class="hax" id="hax"></div>
+    <div class="meta" id="long-meta"></div>
+    <p class="lead" style="margin-top:4px">Have longer sessions with <em style="color:var(--gold)">AmpUp Memory</em></p>
+    <div class="ptr todo">
+      <div><strong>1</strong><span>Let Memory answer Claude's questions</span><small>It answers from decisions you already made. <code>/ampup-memory:autoanswer</code></small></div>
+      <div><strong>2</strong><span>Step away without the session stalling</span><small>After 10 quiet minutes, Memory says "go ahead" for you. <code>/ampup-memory:autoanswer away 10</code></small></div>
+      <div><strong>3</strong><span>Start every session briefed</span><small>Claude gets your team's advice for the task before it begins.</small></div>
+    </div>
+    <p class="src" id="long-src"></p>
+  </div>
+</section>
+
+<section class="s cream" id="s-slash">
+  <div class="in">
+    <div class="top"><span>On repeat</span><span class="sn"></span></div>
+    <h2 id="slash-h"></h2>
+    <p class="lead" id="slash-lead"></p>
+    <div class="rank" id="slash"></div>
+    <p class="src">Slash commands from history.jsonl, whole year.</p>
+  </div>
+</section>
+
+<section class="s paper" id="s-skills">
+  <div class="glow" style="width:64vmin;height:64vmin;left:-22vmin;bottom:-16vmin;background:radial-gradient(circle,rgba(168,201,164,.5),transparent 65%)"></div>
+  <div class="in">
+    <div class="top"><span>Your skills</span><span class="sn"></span></div>
+    <h2 id="skills-h"></h2>
+    <div class="stats" id="skills-stats"></div>
+    <div class="rows" id="skills"></div>
+    <p class="note" id="skills-note"></p>
+    <p class="src" id="skills-src"></p>
+  </div>
+</section>
+
+<section class="s sdeep" id="s-receipts">
+  <div class="in">
+    <div class="top"><span>The receipts</span><span class="sn"></span></div>
+    <h2>We counted the <em>little things</em> too.</h2>
+    <div class="grid" id="receipts"></div>
+    <p class="note" style="border-color:var(--gold)">Every Esc, and every nudge you typed mid-session, is feedback on how the session is going. AmpUp Memory learns from it, so the next session starts closer to what you wanted.</p>
+    <p class="src" id="receipts-src"></p>
+  </div>
+</section>
+
+<section class="s sdeep" id="s-fits">
+  <div class="glow" style="width:60vmin;height:60vmin;right:-22vmin;top:-18vmin;background:radial-gradient(circle,rgba(255,183,18,.28),transparent 65%)"></div>
+  <div class="in">
+    <div class="top"><span>Where Memory fits</span><span class="sn"></span></div>
+    <h2>Where AmpUp Memory <em>would have helped.</em></h2>
+    <div class="ptr" id="fits"></div>
+    <p class="src">Your numbers from the slides above.</p>
+  </div>
+</section>
+
+<section class="s dark" id="s-end">
+  <div class="glow" style="width:80vmin;height:80vmin;right:-26vmin;top:-22vmin;background:radial-gradient(circle,rgba(255,183,18,.4),transparent 65%)"></div>
+  <div class="glow" style="width:66vmin;height:66vmin;left:-24vmin;bottom:-14vmin;background:radial-gradient(circle,rgba(168,201,164,.3),transparent 65%)"></div>
+  <div class="in">
+    <div class="brand"><i data-logo></i><b>Memory</b></div>
+    <div class="top"><span id="end-tag"></span><span class="sn"></span></div>
+    <h1 style="margin-top:4vh" id="end-h"></h1>
+    <div class="ctas">
+      <a class="cta" id="end-cta" href="https://memory.ampup.ai/" target="_blank" rel="noopener">Start with AmpUp Memory →</a>
+      <a class="star" href="https://github.com/A79-ai/ampup-memory" target="_blank" rel="noopener" aria-label="Star AmpUp Memory on GitHub"><svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"/></svg><span><b>★</b> Star on GitHub</span></a>
+    </div>
+    <div class="share" data-noshot>
+      <p class="shl">Share your Wrapped</p>
+      <div class="shb">
+        <button type="button" id="pdf" aria-label="Download PDF" title="Download PDF"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4v11M7 10.5l5 5 5-5M5 20h14"/></svg></button>
+        <button type="button" id="li" aria-label="Download the PDF and post on LinkedIn" title="Download the PDF and post on LinkedIn"><svg viewBox="0 0 24 24"><rect x="1" y="1" width="22" height="22" rx="3" fill="#0A66C2"/><text x="12" y="17.6" text-anchor="middle" font-family="Arial,Helvetica,sans-serif" font-weight="700" font-size="14" fill="#fff">in</text></svg></button>
+        <button type="button" id="slack" aria-label="Copy for Slack" title="Copy for Slack"><svg viewBox="0 0 24 24"><g transform="rotate(0 12 12)" fill="#36C5F0"><rect x="1.5" y="8.6" width="9" height="3.4" rx="1.7"/><rect x="7.1" y="1.5" width="3.4" height="5.6" rx="1.7"/></g><g transform="rotate(90 12 12)" fill="#2EB67D"><rect x="1.5" y="8.6" width="9" height="3.4" rx="1.7"/><rect x="7.1" y="1.5" width="3.4" height="5.6" rx="1.7"/></g><g transform="rotate(180 12 12)" fill="#ECB22E"><rect x="1.5" y="8.6" width="9" height="3.4" rx="1.7"/><rect x="7.1" y="1.5" width="3.4" height="5.6" rx="1.7"/></g><g transform="rotate(270 12 12)" fill="#E01E5A"><rect x="1.5" y="8.6" width="9" height="3.4" rx="1.7"/><rect x="7.1" y="1.5" width="3.4" height="5.6" rx="1.7"/></g></svg></button>
+      </div>
+      <p class="shs" id="shs" aria-live="polite"></p>
+    </div>
+    <p class="src" id="end-src"></p>
+  </div>
+</section>
+
+</div>
+<nav aria-label="Slides">
+  <i data-logo></i>
+  <button id="prev" type="button" aria-label="Previous slide">←</button>
+  <div class="prog" id="prog"></div>
+  <span id="n"></span>
+  <button id="next" type="button" aria-label="Next slide">→</button>
+</nav>
+<script>
+{
+const D=/*WRAPPED_DATA*/null;
+const LOGO='<svg class="logo" role="img" aria-label="AmpUp" viewBox="0 0 132 45" fill="none" xmlns="http://www.w3.org/2000/svg"><path d="M18.4251 31.6608C20.8363 29.2496 20.3311 23.825 21.1782 23.825C22.0253 23.825 21.5201 29.1437 23.9313 31.5549C26.3426 33.9661 31.7671 33.5668 31.7671 34.4139C31.7671 35.261 26.3426 34.7558 23.9313 37.167C21.5201 39.5783 22.0253 45.0028 21.1782 45.0028C20.3311 45.0028 20.8363 39.5783 18.4251 37.167C16.0139 34.7558 10.5893 35.261 10.5893 34.4139C10.5893 33.5668 16.0139 34.072 18.4251 31.6608Z" fill="#FFB712"/><path d="M42.0673 32.9749C42.334 33.6685 41.8221 34.4139 41.079 34.4139H36.1336C35.2573 34.4139 34.4715 33.8743 34.1569 33.0564L21.9964 1.43901C21.7297 0.745438 22.2416 -6.49645e-08 22.9847 0L27.9301 4.32341e-07C28.8064 5.08948e-07 29.5922 0.539672 29.9068 1.35754L42.0673 32.9749Z" fill="currentColor"/><path d="M0.553901 32.9749C0.287142 33.6685 0.799103 34.4139 1.54221 34.4139H6.48762C7.3639 34.4139 8.14967 33.8743 8.46424 33.0564L20.6248 1.43901C20.8915 0.745438 20.3796 -6.49645e-08 19.6365 0L14.691 4.32341e-07C13.8148 5.08948e-07 13.029 0.539672 12.7144 1.35754L0.553901 32.9749Z" fill="currentColor"/><path d="M64.7565 16.994C68.1376 16.994 70.1399 19.1276 70.1399 22.9682V33.267C70.1399 33.8518 69.6659 34.3259 69.081 34.3259H65.8811C65.2963 34.3259 64.8222 33.8518 64.8222 33.267V24.6423C64.8222 22.1148 64.297 21.2613 62.4259 21.2613C60.7518 21.2613 59.7014 22.2789 59.7014 24.6095V33.267C59.7014 33.8518 59.2273 34.3259 58.6425 34.3259H55.5082C54.9234 34.3259 54.4493 33.8518 54.4493 33.267V24.6423C54.4493 22.1148 53.9241 21.2613 52.053 21.2613C50.4118 21.2613 49.3285 22.2789 49.3285 24.6095V33.267C49.3285 33.8518 48.8544 34.3259 48.2696 34.3259H45.1353C44.5505 34.3259 44.0764 33.8518 44.0764 33.267V18.5781C44.0764 17.9933 44.5505 17.5192 45.1353 17.5192H48.2696C48.8544 17.5192 49.3285 17.9933 49.3285 18.5781V19.9067C49.3285 19.9297 49.3471 19.9483 49.3701 19.9483C49.385 19.9483 49.3987 19.9404 49.4061 19.9275C50.2969 18.3929 52.13 16.994 54.6463 16.994C56.83 16.994 58.3664 18.1913 59.0308 19.9113C59.0393 19.9335 59.0606 19.9483 59.0844 19.9483C59.101 19.9483 59.1168 19.941 59.1277 19.9284C60.5666 18.2641 62.0428 16.994 64.7565 16.994Z" fill="currentColor"/><path d="M82.7503 16.994C87.2146 16.994 90.0705 20.4078 90.0705 25.9225C90.0705 31.4372 87.2146 34.8511 82.7503 34.8511C80.3369 34.8511 78.5716 33.555 77.905 32.669C77.8967 32.658 77.884 32.6518 77.8702 32.6518C77.846 32.6518 77.8265 32.6713 77.8265 32.6954V39.0771C77.8265 39.6619 77.3524 40.136 76.7676 40.136H73.6333C73.0485 40.136 72.5744 39.6619 72.5744 39.0771V18.5781C72.5744 17.9933 73.0485 17.5192 73.6333 17.5192H76.9895C77.4517 17.5192 77.8265 17.8939 77.8265 18.3562V19.1496C77.8265 19.1737 77.846 19.1933 77.8702 19.1933C77.884 19.1933 77.8967 19.1871 77.905 19.176C78.5716 18.2901 80.3369 16.994 82.7503 16.994ZM81.3717 30.912C83.5053 30.912 84.8183 29.2051 84.8183 25.9225C84.8183 22.64 83.5053 20.933 81.3717 20.933C79.238 20.933 77.925 22.64 77.925 25.9225C77.925 29.2051 79.238 30.912 81.3717 30.912Z" fill="currentColor"/><path d="M111.794 25.8569C111.794 31.6998 109.07 34.8511 101.979 34.8511C94.8891 34.8511 92.1646 31.6998 92.1646 25.8569V11.9145C92.1646 11.3297 92.6387 10.8556 93.2235 10.8556H97.0143C97.5991 10.8556 98.0732 11.3297 98.0732 11.9145V25.8569C98.0732 28.9097 99.3862 30.0257 101.979 30.0257C104.573 30.0257 105.886 28.9097 105.886 25.8569V11.9145C105.886 11.3297 106.36 10.8556 106.945 10.8556H110.735C111.32 10.8556 111.794 11.3297 111.794 11.9145V25.8569Z" fill="#FFB712"/><path d="M124.68 16.994C129.144 16.994 132 20.4078 132 25.9225C132 31.4372 129.144 34.8511 124.68 34.8511C122.267 34.8511 120.501 33.555 119.835 32.669C119.826 32.658 119.814 32.6518 119.8 32.6518C119.776 32.6518 119.756 32.6713 119.756 32.6954V39.0771C119.756 39.6619 119.282 40.136 118.697 40.136H115.563C114.978 40.136 114.504 39.6619 114.504 39.0771V18.5781C114.504 17.9933 114.978 17.5192 115.563 17.5192H118.919C119.381 17.5192 119.756 17.8939 119.756 18.3562V19.1496C119.756 19.1737 119.776 19.1933 119.8 19.1933C119.814 19.1933 119.826 19.1871 119.835 19.176C120.501 18.2901 122.267 16.994 124.68 16.994ZM123.301 30.912C125.435 30.912 126.748 29.2051 126.748 25.9225C126.748 22.64 125.435 20.933 123.301 20.933C121.168 20.933 119.855 22.64 119.855 25.9225C119.855 29.2051 121.168 30.912 123.301 30.912Z" fill="#FFB712"/></svg>';
+document.querySelectorAll('[data-logo]').forEach(e=>e.outerHTML=LOGO);
+const esc=s=>String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const fmt=n=>Math.round(n).toLocaleString('en-US');
+const $=id=>document.getElementById(id);
+const set=(id,html)=>{$(id).innerHTML=html};
+const drop=id=>$(id).remove();
+const pad=n=>String(n).padStart(2,'0');
+const MN=['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
+const MONTH=['January','February','March','April','May','June','July','August','September','October','November','December'];
+const key=d=>`${d.getFullYear()}-${pad(d.getMonth()+1)}-${pad(d.getDate())}`;
+const ofKey=k=>{const [y,m,d]=k.split('-').map(Number);return new Date(y,m-1,d)};
+const md=d=>`${MN[d.getMonth()]} ${d.getDate()}`;
+const big=n=>n>=1e9?`${(n/1e9).toFixed(1)}B`:n>=1e6?`${(n/1e6).toFixed(1)}M`:n>=1e3?`${(n/1e3).toFixed(1)}K`:String(n);
+const big2=n=>n>=1e9?`${(n/1e9).toFixed(2)}B`:n>=1e6?`${(n/1e6).toFixed(1)}M`:n>=1e3?`${(n/1e3).toFixed(1)}K`:String(n);
+const words=n=>n>=1e9?`${(n/1e9).toFixed(1)} billion`:n>=1e6?`${Math.round(n/1e6)} million`:fmt(n);
+const pct=x=>`${x>=.1?Math.round(x*100):(x*100).toFixed(1)}%`;
+const plural=(n,one,many)=>`${fmt(n)} ${n===1?one:many}`;
+const bars=(el,a,suffix='')=>{const m=Math.max(...a.map(x=>x[1]),1);$(el).innerHTML=a.map(([k,v,lab],i)=>`<div class="row"><span>${esc(k)}</span><div class="bar"><b style="width:${Math.max(1.5,v/m*100)}%;animation-delay:${i*70}ms"></b></div><em>${esc(lab??fmt(v)+suffix)}</em></div>`).join('')};
+const rank=(el,a)=>$(el).innerHTML=a.map((x,i)=>`<div><strong>${i+1}</strong><span>${esc(x[0])}</span><small>${esc(x[1])}</small></div>`).join('');
+
+if(!D){document.body.textContent='No data.';throw 0}
+const Y=D.year, X=D.detail, today=new Date();
+const P=(D.prompts||[]).map(m=>new Date(m*60000)).filter(d=>d.getFullYear()===Y).sort((a,b)=>a-b);
+
+// Days, from typed prompts and the days /stats saw.
+const heat={};
+for(const d of P){const k=key(d);heat[k]=(heat[k]||0)+1}
+for(const k of D.days_extra||[]) if(k.startsWith(String(Y))&&!(k in heat)) heat[k]=0;
+const days=Object.keys(heat).sort();
+let best=0,bestEnd=null,run=0,prev=null;
+for(const k of days){const d=ofKey(k);run=prev&&Math.round((d-prev)/864e5)===1?run+1:1;if(run>best){best=run;bestEnd=k}prev=d}
+const still=bestEnd===key(today);
+let loud=null;for(const k of days) if(!loud||heat[k]>heat[loud]) loud=k;
+
+// Time with Claude: the gaps between prompts, each at most 10 minutes.
+let ms=0;for(let i=1;i<P.length;i++) ms+=Math.min(P[i]-P[i-1],6e5);
+const H=ms/36e5;
+const hoursShown=H>=1000?Math.round(H/100)*100:H>=100?Math.round(H/10)*10:Math.round(H);
+const clock=new Array(24).fill(0),wk=new Array(7).fill(0);
+for(const d of P){clock[d.getHours()]++;wk[d.getDay()]++}
+const peak=clock.indexOf(Math.max(...clock));
+const hourLabel=h=>h===0?'12 AM':h<12?`${h} AM`:h===12?'12 PM':`${h-12} PM`;
+
+const per=X?`${md(new Date(X.from*1000))} – ${md(new Date(X.to*1000))}`:'';
+const spanDays=X?Math.max(1,Math.round((X.to-X.from)/86400)):0;
+const span=spanDays>=14?`${Math.round(spanDays/7)} weeks`:`${spanDays} days`;
+const slashMap=Object.fromEntries(D.slash||[]);
+const restarts=(slashMap['/clear']||0)+(slashMap['/resume']||0);
+
+// Cover
+const first=P[0],last=P[P.length-1];
+set('cover-range',first?`${md(first)} – ${md(last)}, ${Y}`:String(Y));
+set('cover-hi',D.name?`${esc(D.name)}, this is`:'This is');
+set('cover-h',`Your ${Y} with Claude Code, <em>remembered.</em>`);
+const topProj=(D.projects||[])[0],projShare=topProj?topProj[1]/Math.max(1,P.length):0;
+set('cover-lead',`${fmt(days.length)} days. ${plural(P.length,'prompt','prompts')}.`+(topProj?(projShare>=.4?` One very busy ${esc(topProj[0])}.`:` Most of it in ${esc(topProj[0])}.`):''));
+set('cover-src','Made from the Claude Code files on this computer.'+(D.automated?` Automated SDK runs (${fmt(D.automated)} of them) are left out.`:''));
+
+// First prompt
+if(D.first){const d=new Date(D.first.t*1000);set('first-h',`${MONTH[d.getMonth()]} ${d.getDate()}.<br>Your <em>first</em> prompt of the year:`);$('first').textContent=D.first.text;set('first-lead',(D.first.project?`In ${esc(D.first.project)}. `:'')+'Everything after this started with that one line.')} else drop('s-first');
+
+// Days active
+if(days.length){
+  set('days-h',`You showed up on <em>${plural(days.length,'day','days')}</em> this year.`);
+  const lvl=v=>v==null?'':v<50?'l1':v<120?'l2':v<250?'l3':'l4';
+  set('cal',MN.map((m,i)=>{const n=new Date(Y,i+1,0).getDate(),lead=new Date(Y,i,1).getDay();let c='<i class="e"></i>'.repeat(lead);for(let d=1;d<=n;d++){const k=`${Y}-${pad(i+1)}-${pad(d)}`;c+=`<i class="${lvl(heat[k])}" title="${k}: ${heat[k]||0}"></i>`}return `<div class="mo"><span>${m}</span><div>${c}</div></div>`}).join(''));
+  set('days-lead',`${plural(P.length,'prompt','prompts')}. Longest streak: ${plural(best,'day','days')}${still?', still going':`, ending ${md(ofKey(bestEnd))}`}.`+(loud&&heat[loud]?` Loudest day: ${md(ofKey(loud))}, with ${fmt(heat[loud])}.`:''));
+} else drop('s-days');
+
+// Top projects
+if((D.projects||[]).length){
+  set('proj-h',projShare>=.45?`${esc(topProj[0])} took <em>${pct(projShare)}</em> of your prompts.`:`<em>${esc(topProj[0])}</em> led the year.`);
+  rank('proj',D.projects.map(([n,c],i)=>[n,`${plural(c,'prompt','prompts')}`+(i===0?` · ${pct(c/Math.max(1,P.length))}`:'')]));
+} else drop('s-proj');
+
+// Tokens, value and models
+const T=D.tokens,tokFrom=T&&T.from?ofKey(T.from):null,tokTo=T&&T.to?ofKey(T.to):null;
+const tokPer=tokFrom&&tokTo?`${md(tokFrom)} – ${md(tokTo)}`:'';
+const tokSrc=T&&T.source==='transcripts'?'the transcripts':'stats-cache.json';
+const TT=T?T.input+T.output+T.cache_read+T.cache_write:0;
+if(TT){
+  set('tok-big',big(TT));
+  set('tok-lead',`Claude wrote ${words(T.output)} of them. <em style="color:var(--gold)">${pct(T.cache_read/TT)}</em> was Claude re-reading your conversation every turn*.`);
+  bars('tokens',[['Re-read',T.cache_read,big2(T.cache_read)],['Saved to cache',T.cache_write,big2(T.cache_write)],['Written',T.output,big2(T.output)],['New input',T.input,big2(T.input)]]);
+  set('tok-src',`*A 100-turn session re-reads its first turn 100 times, mostly from cache. Token totals from ${tokSrc}${tokPer?`, ${tokPer}`:''}.`);
+} else drop('s-tokens');
+
+if(D.usd>0){
+  set('val-big',`$${fmt(D.usd)}`);
+  const active=days.filter(k=>(!T||!T.from||k>=T.from)&&(!T||!T.to||k<=T.to)).length||days.length||1;
+  const perDay=D.usd/active;
+  const phi=z=>{const t=1/(1+.2316419*Math.abs(z)),d=.3989423*Math.exp(-z*z/2),p=d*t*(.3193815+t*(-.3565638+t*(1.781478+t*(-1.821256+t*1.330274))));return z>0?1-p:p};
+  const raw=(1-phi(Math.log(perDay)-Math.log(8.33)))*100;
+  const b=[.01,.1,.5,1,2,3,5,10,15,20,25,30,40,50].find(x=>raw<=x);
+  set('val-lead',`That's $${fmt(perDay)} for each active day. Anthropic says the average developer uses about $13 a day and 90% stay under $30`+(b?`, so that puts you around the top ${b}%.`:'.'));
+  set('val-src',`Token totals per model from ${tokSrc} × list price${tokPer?`, ${tokPer}`:''}. Not what you paid.`+(T&&T.source!=='transcripts'?' Includes any automated runs.':'')+' Top-percent is an estimate.');
+} else drop('s-value');
+
+const M=D.models||[],MT=M.reduce((a,m)=>a+m[1],0);
+if(M.length&&MT){
+  const [name]=M[0],sp=name.lastIndexOf(' ');
+  set('model-big',sp>0?`${esc(name.slice(0,sp))}<br><em style="font:italic 400 1em/1 var(--serif);letter-spacing:-.03em;color:var(--sage-d)">${esc(name.slice(sp+1))}</em>`:esc(name));
+  const rest=M.slice(1).filter(m=>m[1]/MT>=.03).slice(0,2).map(m=>m[0]);
+  set('model-lead',`${pct(M[0][1]/MT)} of the ${words(MT)} tokens Claude worked through for you this year ran on ${esc(name)}.`+(rest.length?` ${esc(rest.join(' and '))} carried most of the rest.`:''));
+  bars('models',M.slice(0,6).map(m=>[m[0],m[1],pct(m[1]/MT)]));
+  set('model-src',`Token totals per model from ${tokSrc}${tokPer?`, ${tokPer}`:''}.`);
+} else drop('s-model');
+
+// Personality, from the transcripts
+if(X&&X.tool_calls){
+  const tc=Math.max(1,X.tool_calls),conn=(X.tools.find(t=>t[0]==='Connectors')||[0,0])[1];
+  const night=P.length?P.filter(d=>d.getHours()>=22||d.getHours()<5).length/P.length:0;
+  const longH=X.longest?X.longest.minutes/60:0;
+  const types=[
+    ['Toolsmith',(conn+X.skill_runs)/tc/.08,'You built the tools that build the things. Connectors, skills and sub-agents run your workflow: you turned Claude into your own machine.',`${fmt(conn)} connector calls and ${fmt(X.skill_runs)} skill runs.`],
+    ['Delegator',X.subagents/Math.max(1,X.sessions)/1.8,'You hand the work off. Sub-agents fan out for you while you keep the whole picture.',`${fmt(X.subagents)} sub-agents sent off to work for you.`],
+    ['Builder',X.writes/tc/.15,'You came to make things: new files, big edits, whole systems.',`${fmt(X.writes)} files written or edited.`],
+    ['Marathoner',longH/48,'You go long: sessions that run for hours, one problem all the way down.',`A ${Math.round(longH)}-hour session.`],
+    ['Night owl',night/.25,'Your best work happens after dark.',`${pct(night)} of your prompts after 10 PM.`],
+    ['Reader',X.reads/tc/.3,'You read before you touch anything. Claude explores, you decide.',`${fmt(X.reads)} files read.`],
+  ].sort((a,b)=>b[1]-a[1]);
+  const [w,r]=types;
+  set('persona-h',`The <em>${esc(w[0])}</em>`);
+  set('persona-lead',w[2]);
+  set('traits',types.slice(0,4).map(t=>{const v=Math.round(t[1]/w[1]*100);return `<div class="trait"><span>${esc(t[0])}</span><div class="bar"><b style="width:${v}%"></b></div><span>${v}%</span></div>`}).join(''));
+  set('persona-runner',`Runner-up: The ${esc(r[0])}. ${r[3]}`);
+} else drop('s-persona');
+
+// Toolbox
+if(X&&X.tools.length){
+  const [tn,tv]=X.tools[0];
+  set('tools-h',`${per?'In the last '+span+', ':''}${esc(tn)} did the heavy lifting: <em>${fmt(tv)}</em> ${tn==='Bash'?'commands':'calls'}.`);
+  bars('tools',X.tools);
+  if(X.mcp.length){bars('mcp',X.mcp);document.querySelectorAll('#mcp .row').forEach(r=>{if(r.firstChild.textContent==='AmpUp Memory'){r.querySelector('.bar b').style.setProperty('--bc','var(--gold)');r.firstChild.style.color='var(--gold)'}})}else{drop('mcp-h');drop('mcp')}
+  set('tools-src',`Tool calls in the transcripts, ${per}. Claude Code keeps about 30 days of them.`);
+} else drop('s-tools');
+
+// Hours and clock
+if(P.length>1){
+  set('hours-big',fmt(hoursShown));
+  set('hours-h',`<em>hours</em> with Claude. You peak at ${hourLabel(peak)}.`);
+  const hm=Math.max(...clock,1);
+  set('clock',clock.map((v,i)=>`<b class="${i===peak?'pk':''}" style="height:${Math.max(1,v/hm*100)}%;animation-delay:${i*25}ms" title="${hourLabel(i)}: ${fmt(v)}"></b>`).join(''));
+  const wd=(wk[1]+wk[2]+wk[3]+wk[4]+wk[5])/Math.max(1,P.length);
+  set('hours-lead',(H>=48?`That's ${plural(Math.round(H/24),'full day','full days')}. `:'')+`Weekdays carry ${pct(wd)} of it.`);
+} else drop('s-hours');
+
+// Longest session
+const L=X&&X.longest;
+if(L&&L.minutes>=120){
+  const h=Math.max(1,Math.round(L.minutes/60)),n=Math.min(h,48),start=new Date(L.start*1000);
+  set('long-h',`One session. <em>${plural(h,'hour','hours')}.</em>`);
+  $('hrs').style.gridTemplateColumns=`repeat(${n},minmax(0,1fr))`;
+  $('hrs').setAttribute('aria-label',`${h} hours, one block per hour`);
+  set('hrs',Array.from({length:n},(_,i)=>`<i class="${Math.floor(i/8)%2?'d':''}" style="animation-delay:${i*22}ms"></i>`).join(''));
+  $('hax').style.cssText='display:flex;justify-content:space-between';
+  set('hax',`<span>${md(start)}</span><span>${h}h</span>`);
+  const every=Math.max(1,Math.round(L.minutes/Math.max(1,L.prompts)));
+  set('long-meta',(L.project?`<span><b>${esc(L.project)}</b></span>`:'')+`<span><b>${fmt(L.prompts)}</b> prompts</span><span><b>1</b> every ${every} min*</span><span><b>${(h/8).toFixed(1)}</b> workdays</span>`);
+  set('long-src',`One bar per hour${h>48?' (the first 48 shown)':''}; shades change every 8 hours (one workday). *${h} h × 60 ÷ ${fmt(L.prompts)} prompts ≈ one prompt every ${every} minutes. Session from the transcripts, ${md(start)}. Auto-answer is off by default; away mode is off until you set the minutes.`);
+} else drop('s-long');
+
+// Slash commands
+if((D.slash||[]).length){
+  const [c,n]=D.slash[0];
+  set('slash-h',`You typed ${esc(c)} <em>${plural(n,'time','times')}.</em>`);
+  set('slash-lead',restarts?'Fresh starts are a strategy, when something remembers for you. Here\'s what you reached for most:':'Here\'s what you reached for most:');
+  rank('slash',D.slash.map(([c,n])=>[c,plural(n,'time','times')]));
+} else drop('s-slash');
+
+// Skills
+if(X&&X.skills.length){
+  set('skills-h',`Claude ran your skills <em>${plural(X.skill_runs,'time','times')}</em> in ${span}.`);
+  set('skills-stats',`<div><strong>${fmt(X.skills_used)}</strong><span>Skills Claude used</span></div><div><strong>${fmt(X.skill_runs)}</strong><span>Skill runs</span></div>`);
+  bars('skills',X.skills,' runs');
+  const [sn,sc]=X.skills[0];
+  set('skills-note','In AmpUp Memory every skill gets its own page: where it ran, how those runs went, and the edits that follow. After 3 runs, Memory reviews a skill and suggests a fix'+(sc>=3?`, so ${esc(sn)} would have been reviewed ${plural(Math.floor(sc/3),'time','times')} by now.`:'.'));
+  set('skills-src',`Skill runs from the transcripts, ${per}. The review-after-3-runs rule is how Memory's skill review works today.`);
+} else drop('s-skills');
+
+// Receipts
+if(X){
+  const tiles=[['gold',X.please,'times you said please','Claude noticed.'],['cream',X.thanks,'times you said thanks',X.thanks?'Manners never go out of style.':'Results speak for themselves.'],['dark',X.esc,'times you hit Esc mid-answer','You knew what you wanted.'],['sage',X.commits,'commits Claude helped you make',X.pushes?`Plus ${fmt(X.pushes)} pushes.`:''],['paper',X.questions,'questions you asked',''],['char',X.absolutely_right,'times Claude said “absolutely right”',X.absolutely_right<10?'Restraint, mostly.':'It meant it every time.']];
+  set('receipts',tiles.map(([c,n,t,s])=>`<div class="tile ${c}"><strong>${fmt(n)}</strong><span>${esc(t)}</span><small>${esc(s)}</small></div>`).join(''));
+  set('receipts-src',`Counted in your typed prompts and Claude's replies, ${per}.`);
+} else drop('s-receipts');
+
+// Where Memory fits
+const fits=[];
+if(restarts) fits.push([restarts,'times you started over or reloaded a session',`${fmt(slashMap['/clear']||0)} /clear and ${fmt(slashMap['/resume']||0)} /resume. Memory keeps what each session learned, so a fresh start isn't a blank one.`]);
+if(X&&X.subagents) fits.push([X.subagents,'sub-agents that started cold','With Memory, each one gets the team\'s advice for its task before it begins.']);
+if(X&&X.esc) fits.push([X.esc,'times you stopped Claude mid-answer','Every Esc is feedback to Memory on how the session went. It learns what went wrong, so Claude doesn\'t make the same mistake next week.']);
+if(fits.length) set('fits',fits.map(([n,t,s])=>`<div><strong>${fmt(n)}</strong><span>${esc(t)}</span><small>${esc(s)}</small></div>`).join('')); else drop('s-fits');
+
+// The end
+set('end-tag',`See you in ${Y+1}`);
+set('end-h',`What are you changing <em>in ${Y+1}?</em>`);
+$('end-cta').href=`https://memory.ampup.ai/?utm_source=wrapped&utm_medium=cli&utm_campaign=wrapped_${Y}`;
+const made=new Date(D.made*1000);
+set('end-src',`Wrapped by AmpUp Memory · ${md(made)}, ${made.getFullYear()}. Made from three Claude Code files on this computer; only counts were kept, nothing uploaded.`);
+
+// The deck
+const deck=$('deck'),slides=[...deck.children],N=slides.length;
+slides.forEach((s,i)=>s.querySelectorAll('.sn').forEach(e=>e.textContent=`${i+1} / ${N}`));
+$('prog').innerHTML='<i></i>'.repeat(N);const pips=[...$('prog').children];
+let cur=0;
+const show=i=>{cur=i;slides.forEach((s,j)=>s.classList.toggle('on',j===i));pips.forEach((p,j)=>p.classList.toggle('on',j<=i));$('n').textContent=`${i+1} / ${N}`;$('prev').disabled=i===0;$('next').disabled=i===N-1};
+const go=i=>{i=Math.max(0,Math.min(N-1,i));slides[i].scrollIntoView({behavior:matchMedia('(prefers-reduced-motion:reduce)').matches?'auto':'smooth',inline:'start',block:'nearest'})};
+const io=new IntersectionObserver(es=>{for(const e of es)if(e.isIntersecting&&e.intersectionRatio>.6)show(slides.indexOf(e.target))},{root:deck,threshold:[.6]});
+slides.forEach(s=>io.observe(s));
+$('prev').onclick=()=>go(cur-1);$('next').onclick=()=>go(cur+1);$('start').onclick=()=>go(1);
+addEventListener('keydown',e=>{if(e.key==='ArrowRight'||e.key===' '){e.preventDefault();go(cur+1)}else if(e.key==='ArrowLeft'){e.preventDefault();go(cur-1)}});
+show(0);
+
+// Sharing: a PDF of the slides, made here in the browser (html2canvas and jsPDF, fetched only when asked for), a
+// LinkedIn post to attach it to, and a line for Slack. Nothing of the page is uploaded.
+{
+const S=$('shs'),say=m=>{S.textContent=m};
+const SITE=`https://memory.ampup.ai/?utm_source=wrapped&utm_medium=share&utm_campaign=wrapped_${Y}`;
+const LINE=`My ${Y} with Claude Code, wrapped by AmpUp Memory. Make yours: npx ampup-memory wrapped`;
+const LI='https://www.linkedin.com/feed/?shareActive=true&text='+encodeURIComponent(LINE+' '+SITE);
+const FN=`AmpUp Memory Wrapped ${Y}.pdf`;
+const liLink=lead=>{S.textContent=lead;const a=document.createElement('a');a.href=LI;a.target='_blank';a.rel='noopener';a.textContent='Open LinkedIn →';a.className='go-li';S.append(a);return a};
+$('slack').onclick=async()=>{const txt=LINE+' '+SITE;try{await navigator.clipboard.writeText(txt);say('Copied. Paste it in Slack, and attach the PDF if you downloaded it.')}catch(e){say('Copy this: '+txt)}};
+const load=src=>new Promise((ok,no)=>{const s=document.createElement('script');s.src=src;s.onload=ok;s.onerror=no;document.head.appendChild(s)});
+let blob=null,busy=false;
+async function makePdf(){
+  if(!window.html2canvas)await load('https://cdnjs.cloudflare.com/ajax/libs/html2canvas/1.4.1/html2canvas.min.js');
+  if(!window.jspdf)await load('https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js');
+  const W=640,H=800,host=document.createElement('div');
+  host.style.cssText=`position:fixed;left:-20000px;top:0;width:${W}px;height:${H}px;overflow:hidden`;
+  document.body.appendChild(host);document.documentElement.classList.add('pdf');
+  const doc=new jspdf.jsPDF({unit:'px',format:[W,H],hotfixes:['px_scaling']});
+  try{
+    for(let i=0;i<N;i++){
+      say(`Making page ${i+1} of ${N}…`);
+      const c=slides[i].cloneNode(true);
+      c.classList.add('on');c.querySelectorAll('[data-noshot],button').forEach(e=>e.remove());
+      c.style.cssText=`width:${W}px;height:${H}px;flex:none;overflow:hidden`;
+      host.replaceChildren(c);
+      const cv=await html2canvas(c,{scale:1080/W,logging:false,width:W,height:H,windowWidth:W,windowHeight:H});
+      if(i)doc.addPage([W,H]);
+      doc.addImage(cv.toDataURL('image/jpeg',.9),'JPEG',0,0,W,H);
+    }
+    return doc.output('blob');
+  }finally{host.remove();document.documentElement.classList.remove('pdf')}
+}
+const save=async()=>{
+  blob=blob||await makePdf();
+  const a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download=FN;document.body.append(a);a.click();a.remove();
+  setTimeout(()=>URL.revokeObjectURL(a.href),60000);
+};
+const run=async(btn,after)=>{
+  if(busy)return;busy=true;btn.classList.add('wk');
+  try{say('Making your PDF…');await save();after()}
+  catch(e){say('Couldn\'t make the PDF (it needs the internet once, for its two scripts). Try again in a moment.')}
+  finally{busy=false;btn.classList.remove('wk')}
+};
+$('pdf').onclick=()=>run($('pdf'),()=>say('Saved. Attach it to a LinkedIn post or a Slack message.'));
+// The LinkedIn tab opens from the click itself, before the PDF is made, so no pop-up blocker stops it.
+$('li').onclick=()=>{const w=window.open(LI,'_blank');if(w)w.opener=null;run($('li'),()=>{if(w)say('Saved. Attach the downloaded PDF to your LinkedIn post.');else liLink('Saved. Attach the downloaded PDF to your post: ')})};
+}
+}
+</script>
+</body>
+</html>

@@ -103,6 +103,23 @@ enum Cmd {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
+    /// Your year with Claude Code as a story page (Claude Code Wrapped): asks you to sign in first where nobody is,
+    /// then reads this machine's Claude Code files and writes the page beside the client's config, readable by you
+    /// alone. None of your history is sent anywhere
+    Wrapped {
+        /// The calendar year (default: this one)
+        #[arg(long)]
+        year: Option<i64>,
+        /// The name the cover greets (default: the first word of git's user.name)
+        #[arg(long)]
+        name: Option<String>,
+        /// Write the page without opening it
+        #[arg(long)]
+        no_open: bool,
+        /// Print the sign-in URL instead of opening a browser
+        #[arg(long)]
+        no_browser: bool,
+    },
     /// Whether this machine's memory works: the server, who is signed in, the org and how the last hook went
     Doctor,
     /// One of the memory's named metrics as JSON, answered as you see the memory (AMPUP_MEMORY_URL, AMPUP_MEMORY_TOKEN
@@ -357,6 +374,20 @@ async fn run() -> Result<()> {
                     .collect(),
                 share,
                 open: open && !no_open,
+            })
+            .await
+        }
+        Cmd::Wrapped {
+            year,
+            name,
+            no_open,
+            no_browser,
+        } => {
+            hook::wrapped::run(hook::wrapped::Options {
+                year,
+                name,
+                open: !no_open,
+                no_browser,
             })
             .await
         }
