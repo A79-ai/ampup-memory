@@ -116,6 +116,67 @@ const daysAgo = (n: number) => isoDay(new Date(Date.now() - n * 86_400_000));
 /** A link's date: a day (`2026-12-01`), or a window back from today (`7d`), so a saved "Past week" keeps rolling. */
 const dayOf = (v: string) => (/^\d+d$/.test(v) ? daysAgo(parseInt(v, 10)) : v);
 
+/** Where a row opens: the page the console shows for its kind, or the thing itself where it lives outside the memory. */
+type Target = { focus: Focus } | { hash: string } | { url: string };
+
+/** A fact's subject on the Facts page (`entities/<type>/<key>`). */
+const factsOf = (entity: string): Focus => {
+  const i = entity.indexOf(":");
+  return {
+    kind: "facts",
+    entity:
+      i < 0
+        ? ["entities", "_", entity]
+        : ["entities", entity.slice(0, i), entity.slice(i + 1)],
+  };
+};
+
+/**
+ * Where an item opens, as the console has it (its sidebar lists Facts, Skills, Traces and Advice, not the Explorer):
+ * a session's trace in Traces (its id is the answer log's entry, `?open=` there), a repository's skill on Skills, an
+ * advice note on Advice; a PR, ticket or thread where it lives (GitHub, GitLab, Linear, Slack). Anything else, and a
+ * session or link it can't tell, opens its episode.
+ */
+function targetOf(item: Item): Target {
+  if (item.kind === "session") {
+    const id = /:memstore:session:([A-Za-z0-9-]+)$/.exec(item.source)?.[1];
+    if (id) return { hash: `#/sessions?open=${encodeURIComponent(id)}` };
+  }
+  if (item.kind === "skill") {
+    // A repository's skill is kept as document `repo-skills/OWNER/REPO/<path>`, the Skills page's key for it.
+    const m = /^github:([^#\s]+)#skill\/(.+)$/.exec(item.source);
+    return {
+      focus: m
+        ? { kind: "repo-skills", skill: `repo-skills/${m[1]}/${m[2]}` }
+        : { kind: "repo-skills" },
+    };
+  }
+  // The search names an advice note's episode, not its lesson: the Advice page, every note.
+  if (item.kind === "advice") return { focus: { kind: "advice" } };
+  const { url } = refOf(item.source);
+  if (url) return { url };
+  return { focus: { kind: "episode", id: item.episode_id } };
+}
+
+/** Where an outside link opens, in words: `GitHub`, `Linear`. */
+const placeOf = (url: string) =>
+  /github\.com/.test(url)
+    ? "GitHub"
+    : /gitlab\.com/.test(url)
+      ? "GitLab"
+      : /linear\.app/.test(url)
+        ? "Linear"
+        : /slack\.com/.test(url)
+          ? "Slack"
+          : "new tab";
+
+/** Opens a target: a page of the Studio's, or an outside link in a new tab. */
+function openTarget(t: Target, onFocus: (f: Focus) => void) {
+  if ("url" in t) window.open(t.url, "_blank", "noopener,noreferrer");
+  else if ("hash" in t) location.hash = t.hash;
+  else onFocus(t.focus);
+}
+
 /** A pull request's or ticket's reference and link from its source (`github:owner/repo#413`). */
 function refOf(source: string): { ref: string; url?: string } {
   const gh = /^(github|gitlab):([^#\s]+)#(\d+)/.exec(source);
@@ -818,7 +879,7 @@ function NamedCard({
       ) : (
         <button
           className="btn"
-          onClick={() => onFocus({ kind: "episode", id: item.episode_id })}
+          onClick={() => openTarget(targetOf(item), onFocus)}
         >
           Open <Icon name="arrow" size={12} />
         </button>
@@ -837,16 +898,11 @@ function FactRow({
   const what = entityName(fact.entity);
   const current = fact.valid_to == null;
   // The fact alone: where it came from (a Slack thread, a PR) is a row of its own in that kind's group, so a click
-  // opens what the fact is about, with its other facts, not the episode it was drawn from.
-  const i = fact.entity.indexOf(":");
-  const path =
-    i < 0
-      ? ["entities", "_", fact.entity]
-      : ["entities", fact.entity.slice(0, i), fact.entity.slice(i + 1)];
+  // opens what the fact is about on the Facts page, with its other facts, not the episode it was drawn from.
   return (
     <button
       className="list-row us-row"
-      onClick={() => onFocus({ kind: "entity", path })}
+      onClick={() => onFocus(factsOf(fact.entity))}
     >
       {badge("fact", humanize(fact.predicate))}
       <span className="us-row-main">
@@ -875,15 +931,17 @@ function ItemRow({
   onFocus: (f: Focus) => void;
 }) {
   const { ref, url } = refOf(item.source);
-  // A Slack thread opens in Slack from its row as well; the row itself opens what the memory drew from it. The
-  // link sits beside the row's button, not in it (a button can't hold a link), so the keyboard reaches both.
-  const slack = item.source.startsWith("slack:") ? url : undefined;
+  // The row opens the memory's own page for it; where the item lives outside (GitHub, GitLab, Linear, Slack) only
+  // its link goes there. The link sits beside the row's button, not in it (a button can't hold a link).
+  const to = targetOf(item);
+  const here =
+    "url" in to
+      ? { focus: { kind: "episode", id: item.episode_id } as Focus }
+      : to;
+  const out = "url" in to ? to.url : url;
   return (
     <div className="list-row us-row us-item">
-      <button
-        className="us-row-hit"
-        onClick={() => onFocus({ kind: "episode", id: item.episode_id })}
-      >
+      <button className="us-row-hit" onClick={() => openTarget(here, onFocus)}>
         {badge(item.kind)}
         <span className="us-row-main">
           <span className="us-row-title">{titleOf(item)}</span>
@@ -899,14 +957,14 @@ function ItemRow({
           <span className="list-meta">{day(item.occurred_at)}</span>
         </span>
       </button>
-      {slack && (
+      {out && (
         <a
           className="link us-row-open"
-          href={slack}
+          href={out}
           target="_blank"
           rel="noopener noreferrer"
         >
-          Open in Slack ↗
+          Open in {placeOf(out)} ↗
         </a>
       )}
     </div>
@@ -920,6 +978,8 @@ type Cited = {
   kind: string;
   label: string;
   at?: number;
+  /** Where it opens, as its row does. */
+  to: Target;
 };
 
 type Asked =
@@ -1066,7 +1126,7 @@ function Overview({
                     <li key={c.id}>
                       <button
                         className="us-src"
-                        onClick={() => onFocus({ kind: "episode", id: c.id })}
+                        onClick={() => openTarget(c.to, onFocus)}
                       >
                         <span className="us-src-n">[{c.n}]</span>
                         <span className="us-src-kind">
@@ -1106,6 +1166,13 @@ function cite(
         kind: item.kind,
         label: titleOf(item),
         at: item.occurred_at,
+        // as its row's button opens: the memory's page, not the outside app
+        to: (() => {
+          const t = targetOf(item);
+          return "url" in t
+            ? { focus: { kind: "episode", id: item.episode_id } }
+            : t;
+        })(),
       };
     const fact = rows.facts.find((f) =>
       f.source_episodes.some((e) => e.startsWith(id)),
@@ -1116,8 +1183,15 @@ function cite(
         kind: "fact",
         label: fact.source?.source ?? fact.value,
         at: fact.source?.occurred_at ?? fact.valid_from,
+        // a source the answer read through one of the page's facts: that fact's subject, as its row opens
+        to: { focus: factsOf(fact.entity) },
       };
-    return { id, kind: "episode", label: `Episode ${id}` };
+    return {
+      id,
+      kind: "episode",
+      label: `Episode ${id}`,
+      to: { focus: { kind: "episode", id } },
+    };
   };
   const out = text.replace(/\[episodes? ([0-9a-f,\s]+)\]/gi, (_, ids: string) =>
     ids

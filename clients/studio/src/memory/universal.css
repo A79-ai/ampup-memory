@@ -336,7 +336,7 @@
     font-size: var(--t-xs);
     white-space: nowrap;
   }
-  /* An item row: its button and, for a Slack thread, the link beside it. */
+  /* An item row: its button, and beside it the link to where it lives (GitHub, Linear, Slack). */
   .us .us-item:hover {
     background: var(--surface-2);
   }
