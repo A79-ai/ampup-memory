@@ -559,15 +559,28 @@ def run_parallel(runs, a):
         return run, p, time.time() - started
 
     allf = []
+
+    def report(fut):
+        nonlocal allf
+        (h, personal), p, took = fut.result()
+        out = p.stdout + p.stderr
+        print(out.split("\n\nFAILED:")[0].split("\n\nok:")[0].rstrip(), f"\n  ({took:.0f} s)", flush=True)
+        if p.returncode:
+            name = f"{h} (personal)" if personal else h
+            lines = [l[3:] for l in out.splitlines() if l.startswith(" - ")]
+            allf += lines or [f"{name}: exited {p.returncode}: {out[-600:]!r}"]
+
+    # With no embedding model on this machine yet (a fresh runner), the first run fetches it alone: every engine
+    # fetching it at once into the one directory fails them all.
+    models = Path(os.environ.get("AMPUP_MEMORY_MODEL_DIR", str(Path.home() / ".cache/memstore/models")))
+    fetched = models.is_dir() and any(m.name.startswith("models--") for m in models.iterdir())
     with cf.ThreadPoolExecutor(max_workers=a.jobs or len(runs)) as pool:
+        if not fetched and len(runs) > 1:
+            print(f"no embedding model in {models} yet: the first run fetches it before the rest start", flush=True)
+            report(pool.submit(one, runs[0]))
+            runs = runs[1:]
         for fut in cf.as_completed([pool.submit(one, r) for r in runs]):
-            (h, personal), p, took = fut.result()
-            out = p.stdout + p.stderr
-            print(out.split("\n\nFAILED:")[0].split("\n\nok:")[0].rstrip(), f"\n  ({took:.0f} s)", flush=True)
-            if p.returncode:
-                name = f"{h} (personal)" if personal else h
-                lines = [l[3:] for l in out.splitlines() if l.startswith(" - ")]
-                allf += lines or [f"{name}: exited {p.returncode}: {out[-600:]!r}"]
+            report(fut)
     return allf
 
 
