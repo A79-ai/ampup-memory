@@ -63,6 +63,12 @@ fn versions() {
             .unwrap_or_else(|| crate_version.clone());
         println!("cargo:rustc-env={var}={version}");
     }
+    // A server release's client carries the server's version, above every client release's: the client release it
+    // stands for is the newest one out when it was built, which the release workflow names, so it updates once a
+    // newer one is out (`naming::CLIENT_BASE`).
+    println!("cargo:rerun-if-env-changed=AMPUP_MEMORY_CLIENT_BASE");
+    let base = std::env::var("AMPUP_MEMORY_CLIENT_BASE").unwrap_or_default();
+    println!("cargo:rustc-env=AMPUP_MEMORY_CLIENT_BASE={}", base.trim());
 }
 
 /// `git describe` of HEAD against the tags `<tags><digit>...`, less the `client-` of a client tag; None without git,

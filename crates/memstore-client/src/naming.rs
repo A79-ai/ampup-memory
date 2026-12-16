@@ -50,6 +50,9 @@ pub const SERVER_VERSION: &str = env!("AMPUP_MEMORY_SERVER_VERSION");
 /// What `ampup-memory-client --version` says: as [`SERVER_VERSION`], since the client's last release
 /// (`v0.1.35-2-g1a2b3c4`) for a build from a checkout.
 pub const CLIENT_VERSION: &str = env!("AMPUP_MEMORY_CLIENT_VERSION");
+/// In a server release's client, the newest client release out when it was built (`v0.1.56`), which it updates
+/// from as if it were that one; empty in any other build (build.rs).
+pub const CLIENT_BASE: &str = env!("AMPUP_MEMORY_CLIENT_BASE");
 
 /// The current name of setting `name`: `MEMSTORE_X` is `AMPUP_MEMORY_X`; any other name is itself.
 pub fn env_name(name: &str) -> Cow<'_, str> {
