@@ -1,8 +1,9 @@
 //! About what memory changed for a memory's agents: whether the team's notes made their work go better, and what
 //! their sessions cost, with the notes against without them (`/browse {op: "savings"}`, for the memory's admins).
 //!
-//! The comparison is the holdout's ([`crate::sessions::holdout_share`]): a share of sessions, picked at random as they
-//! open, is served none of the team's notes (a person's own notes, facts and search are served in both arms, so it
+//! The comparison is the holdout's (the scope's `advice_holdout`, else the server's share:
+//! [`crate::sessions::advice_holdout_in`]): a share of sessions, picked at random as they open, is served none of the
+//! team's notes (a person's own notes, facts and search are served in both arms, so it
 //! measures the team's notes, not memory as a whole). Anything else that changes (a model, the work, the people)
 //! reaches both arms alike, so what differs between them is the notes, and noise.
 //!
@@ -23,6 +24,9 @@
 //!   and a 95% interval from [`ITT_RESAMPLES`] resamples of the people (with replacement, seeded): one person's
 //!   sessions aren't independent of each other, so people are what is drawn. None while an arm has fewer than
 //!   [`MIN_PEOPLE`] people.
+//! - **The handover (`itt.handover`).** The same figures by the handover arm, drawn at a session's start apart from
+//!   its advice arm (`handover`, handed its person's recent sessions, against `holdout`, handed none:
+//!   [`crate::sessions::Handover`]), over the counted sessions whose start handed or withheld any.
 //! - **Routed sessions (`saved`, `quality`), a diagnostic.** Per kind of task (the first team situation a session was
 //!   routed: the note it was served or, held out, withheld), the holdout's median cost less the advice's, times the
 //!   advice sessions, added over the kinds with a priced session in each arm; and the success rate (by
@@ -105,10 +109,28 @@ const LEFT_OUT: [&str; 7] = [
 pub async fn run(store: &Store, scope: &Scope, days: u64) -> Result<Value> {
     let since = now_micros() - days as i64 * 86_400_000_000;
     let all = crate::sessions::list(store, scope).await?;
-    let apart: BTreeSet<String> = crate::advice::learn_excluded(store, scope)
-        .await
-        .into_iter()
-        .collect();
+    // The holdout shares and the accounts set apart, the scope's own: the server's shares and no account where the
+    // directory can't be read (said in the log).
+    let (apart, share, handover_share) =
+        match crate::people::directory::Directory::load(store).await {
+            Ok(d) => (
+                d.advice_learn_exclude(scope)
+                    .into_iter()
+                    .collect::<BTreeSet<String>>(),
+                crate::sessions::advice_holdout_in(&d, scope),
+                crate::sessions::handover_holdout_in(&d, scope),
+            ),
+            Err(e) => {
+                eprintln!(
+                    "savings {scope}: the directory wasn't read, so no account is set apart: {e:#}"
+                );
+                (
+                    BTreeSet::new(),
+                    crate::sessions::holdout_share(),
+                    crate::sessions::handover_holdout_share(),
+                )
+            }
+        };
     let mut kinds = Kinds::new();
     let (mut sessions, mut with_usage, mut unpriced) = (0usize, 0usize, 0usize);
     let mut arms = [0usize; 2];
@@ -116,6 +138,8 @@ pub async fn run(store: &Store, scope: &Scope, days: u64) -> Result<Value> {
     let mut older: BTreeMap<String, usize> = BTreeMap::new();
     let mut people: HashMap<String, usize> = HashMap::new();
     let mut rows: Vec<Row> = Vec::new();
+    // The sessions whose start handed them their person's recent sessions or withheld them, by handover arm.
+    let mut handover_rows: Vec<Row> = Vec::new();
     // The routed sessions by person, for the diagnostic's range: (kind, arm, figures).
     let mut routed_by: Vec<Vec<(String, usize, Sess)>> = Vec::new();
     let mut routed = [0usize; 2];
@@ -147,7 +171,7 @@ pub async fn run(store: &Store, scope: &Scope, days: u64) -> Result<Value> {
         }
         let (accepted, corrected) = requests(l);
         let prs = &session.prs;
-        rows.push(Row {
+        let row = Row {
             person,
             arm,
             accepted,
@@ -158,17 +182,25 @@ pub async fn run(store: &Store, scope: &Scope, days: u64) -> Result<Value> {
                 .any(|p| p.events.iter().any(|e| e.kind == "merged")),
             cost: s.cost,
             turns: s.turns,
-        });
+        };
+        rows.push(row);
+        if let Some(h) = session
+            .handover
+            .as_deref()
+            .filter(|h| h.handed.is_some() || !h.withheld.is_empty())
+        {
+            let arm = (h.arm == crate::sessions::HOLDOUT) as usize;
+            handover_rows.push(Row { arm, ..row });
+        }
         if let Some(k) = kind {
             routed[arm] += 1;
             routed_by[person].push((k.clone(), arm, s));
             kinds.entry(k).or_default()[arm].push(s);
         }
     }
-    let share = crate::sessions::holdout_share();
     let people_n = people.len();
     // The resamples are seconds of work on a large org's sessions: off the async workers.
-    let (saved, quality_answer, holdout_counted, cost_empty, mut itt) = tokio::task::spawn_blocking(move || {
+    let figures = tokio::task::spawn_blocking(move || {
         let has_cost = |s: &Sess| s.cost.is_some();
         let has_ok = |s: &Sess| s.ok.is_some();
         let cost = compare(&kinds, has_cost);
@@ -227,9 +259,26 @@ pub async fn run(store: &Store, scope: &Scope, days: u64) -> Result<Value> {
         });
         let holdout_counted = cost.values().map(|k| k[1].len()).sum::<usize>();
         let cost_empty = cost.is_empty();
-        (saved, quality_answer, holdout_counted, cost_empty, itt(&rows, people_n))
+        let handover = itt(&handover_rows, people_n, crate::sessions::HANDOVER);
+        let handover_held = handover_rows.iter().filter(|r| r.arm == 1).count();
+        (
+            saved,
+            quality_answer,
+            holdout_counted,
+            cost_empty,
+            itt(&rows, people_n, "advice"),
+            (handover, handover_held),
+        )
     })
     .await?;
+    let (
+        saved,
+        quality_answer,
+        holdout_counted,
+        cost_empty,
+        mut itt,
+        (mut handover, handover_held),
+    ) = figures;
     let ended = sessions + left_out.values().map(|a| a[0] + a[1]).sum::<usize>();
     let left: serde_json::Map<String, Value> = LEFT_OUT
         .iter()
@@ -240,6 +289,12 @@ pub async fn run(store: &Store, scope: &Scope, days: u64) -> Result<Value> {
         .collect();
     itt["state"] = json!(state(share, arms[1]));
     itt["arms"]["pooled_into_advice"] = json!(older);
+    handover["state"] = json!(state(handover_share, handover_held));
+    handover["share"] = json!(handover_share);
+    handover["compares"] = json!(
+        "the person sessions whose start handed or withheld their recent sessions, by the handover arm"
+    );
+    itt["handover"] = handover;
     let routing = |a: usize| {
         json!({"sessions": arms[a], "routed": routed[a],
                "share": (arms[a] > 0).then(|| routed[a] as f64 / arms[a] as f64)})
@@ -396,8 +451,9 @@ pub(crate) fn arms_of(
     json!({"advice": arm(arms[0]), "holdout": arm(arms[1])})
 }
 
-/// The intention-to-treat comparison of `rows`, sessions of `people` people.
-pub(crate) fn itt(rows: &[Row], people: usize) -> Value {
+/// The intention-to-treat comparison of `rows`, sessions of `people` people, its treated arm (0) named `treated`
+/// (`advice`, or `handover`) and the other `holdout`.
+pub(crate) fn itt(rows: &[Row], people: usize, treated: &str) -> Value {
     let count = |a: usize| rows.iter().filter(|r| r.arm == a).count();
     let people_in = |a: usize| {
         rows.iter()
@@ -429,23 +485,40 @@ pub(crate) fn itt(rows: &[Row], people: usize) -> Value {
         "method": "itt-v1",
         "compares": "every person session ended in the window, by the arm drawn as it opened",
         "arms": {
-            "advice": {"sessions": count(0), "people": people_in(0)},
+            treated: {"sessions": count(0), "people": people_in(0)},
             "holdout": {"sessions": count(1), "people": people_in(1)},
         },
         "interval": {"level": 0.95, "resamples": ITT_RESAMPLES, "of": "people"},
-        "primary": with_name(primary, "correction_share", "graded requests"),
+        "primary": named(primary, treated, "correction_share", "graded requests"),
         "secondary": {
-            "failed_by_requests": with_name(failed, "failed_by_requests", "sessions with a graded request"),
-            "any_correction": with_name(any, "any_correction", "sessions with a graded request"),
-            "pr_merged_given_opened": with_name(merged, "pr_merged_given_opened", "sessions that opened a pull request"),
-            "opened_pr": with_name(opened, "opened_pr", "sessions"),
-            "median_cost_usd": with_name(cost, "median_cost_usd", "sessions priced"),
-            "median_turns": with_name(turns, "median_turns", "sessions that sent their usage"),
+            "failed_by_requests": named(failed, treated, "failed_by_requests", "sessions with a graded request"),
+            "any_correction": named(any, treated, "any_correction", "sessions with a graded request"),
+            "pr_merged_given_opened":
+                named(merged, treated, "pr_merged_given_opened", "sessions that opened a pull request"),
+            "opened_pr": named(opened, treated, "opened_pr", "sessions"),
+            "median_cost_usd": named(cost, treated, "median_cost_usd", "sessions priced"),
+            "median_turns": named(turns, treated, "median_turns", "sessions that sent their usage"),
         },
     })
 }
 
-fn with_name(mut v: Value, metric: &str, n_of: &str) -> Value {
+/// Figure `v` ([`figure`]) with its metric and what its n counts, its treated arm named `treated`.
+fn named(mut v: Value, treated: &str, metric: &str, n_of: &str) -> Value {
+    if treated != "advice" {
+        let rename = |o: &mut Value| {
+            if let Some(o) = o.as_object_mut()
+                && let Some(x) = o.remove("advice")
+            {
+                o.insert(treated.to_string(), x);
+            }
+        };
+        for k in ["n", "people", "of"] {
+            if let Some(x) = v.get_mut(k) {
+                rename(x);
+            }
+        }
+        rename(&mut v);
+    }
     v["metric"] = json!(metric);
     v["n_of"] = json!(n_of);
     v
