@@ -276,7 +276,7 @@ async fn email_gate(opts: &Options) -> Result<bool> {
             println!(
                 "Your Claude Code Wrapped is ready. First, your email: we'll send it a 6-digit code."
             );
-            println!("(We'll also send you AmpUp Memory updates; unsubscribe anytime.)\n");
+            println!();
             let a = match &suggested {
                 Some(s) => ask(&format!("Press Enter to use {s}, or type another email: "))?,
                 None => ask("Type your email and press Enter: ")?,
