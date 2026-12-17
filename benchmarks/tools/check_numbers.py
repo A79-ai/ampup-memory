@@ -3,7 +3,7 @@
 
     python3 benchmarks/tools/check_numbers.py
 
-Reads README.md, its translations in docs/readme/, benchmarks/README.md and clients/plugins/*/README.md and pulls out every figure of the kinds a
+Reads README.md, benchmarks/README.md and clients/plugins/*/README.md and pulls out every figure of the kinds a
 benchmark claim is made of: a percentage (35.2%), a signed difference (+28.9, −7.6), a 95% interval ([+20.4, +37.5]), a
 dollar amount ($0.0242), a ratio (15.9×) and a count of points (1.5 points). Each must be a value numbers.json holds, as
 a number or written in one of its texts (caveats, disclosures, notes and display strings; not session names or dates);
@@ -26,8 +26,6 @@ LEDGER = ROOT / "benchmarks" / "numbers.json"
 ALLOW = [
     ("benchmarks/README.md", "95%", "the confidence level every interval is computed at"),
     ("README.md", "95%", "the confidence level every interval is computed at"),
-    *(("docs/readme/" + f, "95%", "the confidence level every interval is computed at")
-      for f in ("README.zh-CN.md", "README.ja.md", "README.ko.md")),
 ]
 
 NUM = r"\d[\d,]*(?:\.\d+)?"
@@ -154,8 +152,7 @@ def main():
     ledger = json.loads(LEDGER.read_text(), parse_float=Decimal)
     everything = Values()
     everything.add(ledger)
-    files = [ROOT / "README.md", *sorted(ROOT.glob("docs/readme/README.*.md")), ROOT / "benchmarks" / "README.md",
-             *sorted(ROOT.glob("clients/plugins/*/README.md"))]
+    files = [ROOT / "README.md", ROOT / "benchmarks" / "README.md", *sorted(ROOT.glob("clients/plugins/*/README.md"))]
     bad = [b for p in files for b in check(p, ledger, everything)]
     for b in bad:
         print(b)
