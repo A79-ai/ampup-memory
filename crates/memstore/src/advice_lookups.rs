@@ -67,8 +67,28 @@ pub struct Lookup {
     /// (`crate::advice_scripts`). Boxed: no other lookup has any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shared: Option<Box<Vec<String>>>,
+    /// The request it judged and where in the session it was asked, as the routing and the fit check read them
+    /// ([`Judged`]). Boxed: a lookup that routed nothing has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub judged: Option<Box<Judged>>,
     pub ms: u64,
 }
+
+/// What a lookup was asked, as the decisions model read it: the request (a hook's prompt, the agent's own words, a
+/// step's task) and its place in the session (`crate::advice_route::Asked`'s words: the first request, a later
+/// message, the agent's own call, a step with or without a new message). Redacted as the session's question is
+/// (`crate::sessions::name_task`) and cut to [`REQUEST_CHARS`]: a replay of the lookup reads what it judged instead
+/// of guessing which message it was. Kept on the session's row with the rest of its lookups, so read by whoever reads
+/// the session (its person, and the org's admins where its activity is shown), as its question and conversation are.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Judged {
+    pub request: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asked: Option<String>,
+}
+
+/// Most characters of a lookup's request kept ([`Judged`]).
+pub const REQUEST_CHARS: usize = 2_000;
 
 /// What a lookup can come to.
 pub mod outcome {
@@ -178,6 +198,8 @@ struct Trace {
     items: Option<(usize, usize)>,
     /// What went wrong on the way ([`trouble`]).
     trouble: Option<String>,
+    /// The request routed or judged, newest ([`judged`]).
+    judged: Option<Judged>,
 }
 
 tokio::task_local! {
@@ -206,6 +228,7 @@ fn fresh(moment: String, started: Instant, at: i64) -> RefCell<Trace> {
         when: None,
         items: None,
         trouble: None,
+        judged: None,
     })
 }
 
@@ -236,12 +259,16 @@ pub async fn apart<F: std::future::Future>(f: F) -> F::Output {
     }) else {
         return f.await;
     };
-    let (out, (steps, trouble)) = TRACE
+    let (out, (steps, trouble, judged)) = TRACE
         .scope(fresh(moment, started, at), async move {
             let out = f.await;
             let noted = TRACE.with(|t| {
                 let mut t = t.borrow_mut();
-                (std::mem::take(&mut t.steps), t.trouble.take())
+                (
+                    std::mem::take(&mut t.steps),
+                    t.trouble.take(),
+                    t.judged.take(),
+                )
             });
             (out, noted)
         })
@@ -251,6 +278,9 @@ pub async fn apart<F: std::future::Future>(f: F) -> F::Output {
         t.steps.splice(0..0, steps);
         if t.trouble.is_none() {
             t.trouble = trouble;
+        }
+        if t.judged.is_none() {
+            t.judged = judged;
         }
     });
     out
@@ -289,6 +319,25 @@ pub fn withheld_after(outcome: &'static str, key: &str) {
         {
             s.outcome = outcome;
         }
+    });
+}
+
+/// The lookup under way routed or judged `request`, asked at `asked` (the fit check's place words, when it read
+/// them): kept with it ([`Judged`]). A later note (the fit check after the routing) replaces an earlier one, and
+/// keeps the place it had when it brings none.
+pub fn judged(request: &str, asked: Option<&str>) {
+    let _ = TRACE.try_with(|t| {
+        let mut t = t.borrow_mut();
+        let cut = |s: &str| {
+            crate::hook::redact(&s.trim().chars().take(REQUEST_CHARS).collect::<String>())
+        };
+        let asked = asked
+            .map(cut)
+            .or_else(|| t.judged.as_mut().and_then(|j| j.asked.take()));
+        t.judged = Some(Judged {
+            request: cut(request),
+            asked,
+        });
     });
 }
 
@@ -370,6 +419,7 @@ pub fn finish(outcome: &str, key: Option<&str>) -> Option<Lookup> {
                 beside: None,
                 error: t.trouble.clone(),
                 shared: None,
+                judged: t.judged.clone().map(Box::new),
                 ms: t.started.elapsed().as_millis() as u64,
             })
         })

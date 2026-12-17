@@ -725,6 +725,7 @@ pub async fn fits(
     let head: String = advice.chars().take(3_000).collect();
     let mut state = serde_json::json!({"request": question});
     let asked = asked();
+    crate::advice_lookups::judged(question, asked.as_ref().map(|a| a.place.as_str()));
     let no_user_message = asked.as_ref().is_some_and(|a| a.no_user_message);
     if let Some(a) = asked {
         state["asked"] = serde_json::json!(a.place);
@@ -964,6 +965,7 @@ pub async fn fits_chat(
 ) -> Fit {
     let head: String = advice.chars().take(3_000).collect();
     let mut stated = String::new();
+    crate::advice_lookups::judged(question, asked().as_ref().map(|a| a.place.as_str()));
     if let Some(a) = asked() {
         stated += &format!("\n\nAsked: {}", a.place);
         if let Some(c) = &a.conversation {

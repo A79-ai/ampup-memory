@@ -17,8 +17,10 @@
 //! `AMPUP_MEMORY_ADVICE_TRACES_PER_DAY` (100,000) parts a day; past that the server answers 429 and the client sends again
 //! later. Forgetting them, a retention policy, offboarding their author and deleting the org remove them as any of
 //! their episodes. Only the org's admins (and the operator) read them all: `/admin {op: "advice_traces"}` answers one
-//! training example per call, the conversation up to and including the call (its `parentUuid` chain), the advice (an
-//! advisor's plaintext reply, or `get_advice`'s answer, when there is one) and the agent's next turn.
+//! training example per call, the conversation up to and including the call (its `parentUuid` chain, each line with its
+//! `uuid`, time and whether the harness wrote it, `isMeta`), the advice (an advisor's plaintext reply, or `get_advice`'s answer, when there is one) and the
+//! agent's next turn, with the call's ids (its own, its line's and its answer's), its hook's event and `get_advice`'s
+//! input: what joins it to the session's advice lookups (`crate::advice_lookups`), by the session's `thread` and time.
 //!
 //! Off unless the operator turns it on for the org (`Settings::advice_traces`); where the org's setting is unset,
 //! the server's `AMPUP_MEMORY_ADVICE_TRACES` decides (off unless on), which is for a server of one org (a local one):
@@ -146,6 +148,44 @@ fn scrubbed(v: &Value, pii: bool) -> Value {
     }
 }
 
+/// The ids a trace is joined by, as sent, where [`scrubbed`] masked them for looking random (an advisor call's
+/// `srvtoolu_…` id is long and mixed-case): each call's `call_id`, `line_uuid` and `result_uuid`, each line's `uuid` and
+/// `parentUuid`, and in its content each tool call's `id` and each result's `tool_use_id`, which tie a call to its
+/// answer and to the advice lookup it made. Only at those places, never in a tool's input or result, and only a value
+/// of an id's form (letters, digits, `-`, `_` and `.`) that is no known credential's.
+fn ids_kept(sent: &Value, kept: &mut Value) {
+    fn restore(sent: &Value, kept: &mut Value, keys: &[&str]) {
+        for k in keys {
+            if let Some(s) = sent[*k].as_str()
+                && id_ok(s)
+                && crate::hook::redact_known(s) == s
+                && kept.get(*k).is_some()
+            {
+                kept[*k] = json!(s);
+            }
+        }
+    }
+    // As [`scrubbed`] kept them: an array less its thinking.
+    fn items(v: &Value) -> impl Iterator<Item = &Value> {
+        v.as_array()
+            .into_iter()
+            .flatten()
+            .filter(|b| !matches!(b["type"].as_str(), Some("thinking" | "redacted_thinking")))
+    }
+    fn each(v: &mut Value) -> impl Iterator<Item = &mut Value> {
+        v.as_array_mut().into_iter().flatten()
+    }
+    for (s, k) in items(&sent["calls"]).zip(each(&mut kept["calls"])) {
+        restore(s, k, &["call_id", "line_uuid", "result_uuid"]);
+    }
+    for (s, k) in items(&sent["lines"]).zip(each(&mut kept["lines"])) {
+        restore(s, k, &["uuid", "parentUuid"]);
+        for (sb, kb) in items(&s["message"]["content"]).zip(each(&mut k["message"]["content"])) {
+            restore(sb, kb, &["id", "tool_use_id"]);
+        }
+    }
+}
+
 /// `POST /advice-traces`: keeps the caller's transcript `args` as their own episode, signed `signed` and readable
 /// by `acl`. Answers what was kept; `{kept: false, off: true}` where the scope doesn't keep them.
 pub async fn keep(
@@ -268,11 +308,13 @@ pub async fn keep(
     let files: Vec<Value> = files
         .iter()
         .map(|f| {
-            json!({
+            let mut kept = json!({
                 "file": f["file"],
                 "calls": scrubbed(&f["calls"], pii),
                 "lines": scrubbed(&f["lines"], pii),
-            })
+            });
+            ids_kept(f, &mut kept);
+            kept
         })
         .collect();
     let body = json!({
@@ -410,7 +452,12 @@ pub fn merged(parts: &[Value]) -> Value {
                 }
             }
             for c in f["calls"].as_array().into_iter().flatten() {
-                let id = c["call_id"].as_str().unwrap_or_default().to_string();
+                // By its line too: parts kept before ids were (`ids_kept`) hold every advisor call's as `[redacted]`.
+                let id = format!(
+                    "{}/{}",
+                    c["line_uuid"].as_str().unwrap_or_default(),
+                    c["call_id"].as_str().unwrap_or_default()
+                );
                 match at.get(&id) {
                     Some(&i) => calls[i] = c.clone(),
                     None => {
@@ -478,7 +525,8 @@ fn file_examples(
                 if l["type"] != "user" && l["type"] != "assistant" {
                     continue;
                 }
-                let line = json!({"type": l["type"], "message": l["message"]});
+                let line = json!({"type": l["type"], "uuid": l["uuid"], "timestamp": l["timestamp"],
+                                  "isMeta": l["isMeta"], "message": l["message"]});
                 size += line.to_string().len();
                 if size > MAX_EXAMPLE_BYTES && !prefix.is_empty() {
                     cut = true;
@@ -493,6 +541,10 @@ fn file_examples(
             let ex = json!({
                 "kind": c["kind"],
                 "call_id": c["call_id"],
+                "line_uuid": c["line_uuid"],
+                "result_uuid": c["result_uuid"],
+                "hook_event": c["hook_event"],
+                "input": c["input"],
                 "session_id": body["session_id"],
                 "file": file,
                 "author": body["author"],
