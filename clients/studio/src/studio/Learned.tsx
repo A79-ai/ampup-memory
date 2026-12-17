@@ -1,6 +1,6 @@
 import "./advice-page.css";
 import "./learned.css";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { ApiError, errorText } from "../transport";
 import { browse, call } from "../memory/api";
 import { ago, when } from "../memory/format";
@@ -12,7 +12,7 @@ import { useChoice, useOption } from "../memory/hashOptions";
 import { useOrgLabel } from "../memory/orgLabel";
 import type { DocVersion, Selection } from "../memory/types";
 import { RangeSeg, useAdviceScope } from "./adviceScope";
-import { CloseButton, FilterSection, ListBar, MetaList, MetaStyle, SearchBox, Seg, SortFilter, SplitResizer, splitClass, TileFilter, useCardMeta, useFill, type CardMeta, type MetaField } from "./listKit";
+import { BackLink, CloseButton, FilterSection, ListBar, ListHead, ListSplit, MetaList, MetaStyle, SearchBox, Seg, SidePanel, SortFilter, TileFilter, useCardMeta, useSidePanel, type CardMeta, type HeadCol, type MetaField } from "./listKit";
 import { Avatar, Person, personLabel, SessionTable, WentChip } from "./sessionTable";
 import { prHref, prNumber } from "./forge";
 
@@ -1049,19 +1049,15 @@ const ADVICE_FIELDS: MetaField[] = [
   { id: "status", label: "Status" },
 ];
 
-/** The list's column headings, shown when it is wide enough to be a table (learned.css). */
-function AdviceHead() {
-  return (
-    <div className="lv-thead" aria-hidden>
-      <span>Advice</span>
-      <span>Belongs to</span>
-      <span>Learned from</span>
-      <span className="lv-c-num">Served</span>
-      <span>Status</span>
-      <span>Learned</span>
-    </div>
-  );
-}
+/** The list's columns, as its rows lay them out. */
+const ADVICE_COLS: HeadCol[] = [
+  { label: "Advice" },
+  { label: "Belongs to" },
+  { label: "Learned from" },
+  { label: "Served", num: true },
+  { label: "Status" },
+  { label: "Learned" },
+];
 
 function ListItem({
   l,
@@ -2617,10 +2613,8 @@ function Detail({
     ["history", "History", null],
   ];
   return (
-    <article className="lv-detail" aria-label={l.situation}>
-      <button className="ap-link lv-back" onClick={onBack}>
-        ← All advice
-      </button>
+    <SidePanel label={l.situation}>
+      <BackLink what="advice" onBack={onBack} />
       <div className="lv-head">
         <h2>{l.situation || l.title}</h2>
         {!editing && !review && (
@@ -2750,7 +2744,7 @@ function Detail({
           </div>
         </>
       )}
-    </article>
+    </SidePanel>
   );
 }
 
@@ -2791,9 +2785,6 @@ export function Learned({
   const [sort, setSort] = useState<SortBy>("helpful");
   const [desc, setDesc] = useState(true);
   const [filter, setFilter] = useChoice<Filter>("filter", FILTER_IDS, "all");
-  // Narrow, a picked lesson takes the page; its back button returns to the list until another is picked.
-  const [listOnly, setListOnly] = useState(false);
-  useEffect(() => setListOnly(false), [lesson]);
   // The view; `n` reads it again (after a change), the last read kept on screen until the new one comes.
   const view = JSON.stringify([
     sel.org,
@@ -2894,7 +2885,8 @@ export function Learned({
       all.find((l) => l.key === lesson && same(l.owner, me)) ??
       all.find((l) => l.key === lesson))
     : undefined;
-  const open = !!picked && !listOnly;
+  // Narrow, a picked lesson takes the page; its back button returns to the list until another is picked.
+  const panel = useSidePanel(lesson, !!picked);
   // What each advice card says beside an open note (Metadata).
   const adviceMeta = useCardMeta("advice", ADVICE_FIELDS, ADVICE_FIELDS.map((f) => f.id));
   // The lesson picked with its text: read on its own when the list came without it (an engine that reads lists light).
@@ -2942,11 +2934,6 @@ export function Learned({
   // Whose a team note is, as its row says it: the team picked, or the org.
   const orgName = useOrgLabel(sel.org);
   const teamName = sel.team || orgName;
-  const split = useRef<HTMLDivElement>(null);
-  useFill(
-    split,
-    !!v && !cur?.error && (groups.some((g) => g.lessons > 0) || all.length > 0),
-  );
   const span = days ? `in ${days} days` : "in all";
 
   const tooOld =
@@ -2957,7 +2944,7 @@ export function Learned({
 
   // The search and filter: over the tiles, and beside an open note over the list's column alone.
   const bar = (
-          <ListBar open={open} title="Advice">
+          <ListBar title="Advice">
             <SearchBox value={query} onChange={setQuery} label="Search advice" />
             <AdviceFilter
               sort={sort}
@@ -3003,90 +2990,91 @@ export function Learned({
         </div>
       ) : (
         <>
-          {!open && bar}
-          <MetaStyle page="advice" meta={adviceMeta} />
-          <dl className="lv-tiles">
-            <div>
-              <dt>Served</dt>
-              <dd>
-                {totals.sessions.toLocaleString()}{" "}
-                <small>sessions {span}</small>
-              </dd>
-            </div>
-            <div>
-              <dt>Advice learned</dt>
-              <dd>
-                {totals.lessons.toLocaleString()}{" "}
-                <small>from {totals.runs.toLocaleString()} runs</small>
-              </dd>
-            </div>
-            <TileFilter
-              label="Needs review"
-              on={filter === "review"}
-              toggle={() => setFilter(filter === "review" ? "all" : "review")}
-            >
-              {cur?.done ? review.toLocaleString() : "…"}{" "}
-              <small>advice to ratify</small>
-            </TileFilter>
-          </dl>
-          <div
-            ref={split}
-            className={splitClass(!!picked, open)}
+          <ListSplit
+            state={panel}
+            bar={bar}
+            above={
+              <>
+                <MetaStyle page="advice" meta={adviceMeta} />
+                <dl className="lv-tiles">
+                  <div>
+                    <dt>Served</dt>
+                    <dd>
+                      {totals.sessions.toLocaleString()}{" "}
+                      <small>sessions {span}</small>
+                    </dd>
+                  </div>
+                  <div>
+                    <dt>Advice learned</dt>
+                    <dd>
+                      {totals.lessons.toLocaleString()}{" "}
+                      <small>from {totals.runs.toLocaleString()} runs</small>
+                    </dd>
+                  </div>
+                  <TileFilter
+                    label="Needs review"
+                    on={filter === "review"}
+                    toggle={() => setFilter(filter === "review" ? "all" : "review")}
+                  >
+                    {cur?.done ? review.toLocaleString() : "…"}{" "}
+                    <small>advice to ratify</small>
+                  </TileFilter>
+                </dl>
+              </>
+            }
+            list={{ label: "Advice", className: "lv-cols-advice", metaPage: "advice" }}
+            panel={
+              picked && !shownLesson ? (
+                <SidePanel label={picked.situation}>
+                  <p className="ap-pad ap-muted">Reading…</p>
+                </SidePanel>
+              ) : shownLesson ? (
+                <Detail
+                  key={lessonId(shownLesson)}
+                  sel={sel}
+                  l={shownLesson}
+                  me={me}
+                  admin={admin}
+                  days={v.days ?? days}
+                  person={person}
+                  onTrace={onTrace}
+                  onBack={panel.back}
+                  onClose={onClose}
+                  onChanged={() => setN((x) => x + 1)}
+                />
+              ) : null
+            }
           >
-            <SplitResizer />
-            <aside className="lv-list lv-cols-advice" aria-label="Advice" data-meta-page="advice">
-              {open && bar}
-              {list.length ? <AdviceHead /> : null}
-              {list.length ? (
-                <ul className="lv-items">
-                  {list.map((l) => (
-                    <ListItem
-                      key={lessonId(l)}
-                      l={l}
-                      me={me}
-                      team={teamName}
-                      on={picked === l}
-                      pick={() => {
-                        setListOnly(false);
-                        onLesson(lessonId(l));
-                      }}
-                    />
-                  ))}
-                </ul>
-              ) : (
-                <p className="ap-muted lv-pad">
-                  {query || filter !== "all"
-                    ? "Nothing matches."
-                    : "No advice in this view."}{" "}
-                  {show && (
-                    <button className="ap-link" onClick={() => setShow(null)}>
-                      Show all
-                    </button>
-                  )}
-                </p>
-              )}
-            </aside>
-            {picked && !shownLesson && (
-              <article className="lv-detail" aria-label={picked.situation}>
-                <p className="ap-pad ap-muted">Reading…</p>
-              </article>
+            {list.length ? <ListHead cols={ADVICE_COLS} /> : null}
+            {list.length ? (
+              <ul className="lv-items">
+                {list.map((l) => (
+                  <ListItem
+                    key={lessonId(l)}
+                    l={l}
+                    me={me}
+                    team={teamName}
+                    on={picked === l}
+                    pick={() => {
+                      panel.show();
+                      onLesson(lessonId(l));
+                    }}
+                  />
+                ))}
+              </ul>
+            ) : (
+              <p className="ap-muted lv-pad">
+                {query || filter !== "all"
+                  ? "Nothing matches."
+                  : "No advice in this view."}{" "}
+                {show && (
+                  <button className="ap-link" onClick={() => setShow(null)}>
+                    Show all
+                  </button>
+                )}
+              </p>
             )}
-            {shownLesson && (
-              <Detail
-                key={lessonId(shownLesson)}
-                sel={sel}
-                l={shownLesson}
-                me={me}
-                admin={admin}
-                days={v.days ?? days}
-                person={person}
-                onTrace={onTrace}
-                onBack={() => setListOnly(true)}
-                onClose={onClose}
-                onChanged={() => setN((x) => x + 1)}
-              />
-            )}
-          </div>
+          </ListSplit>
         </>
       )}
     </div>

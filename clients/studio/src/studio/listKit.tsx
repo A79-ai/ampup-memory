@@ -13,11 +13,17 @@ import { createContext, useContext, useEffect, useLayoutEffect, useRef, useState
 import { createPortal } from "react-dom";
 import { Icon } from "../memory/ui";
 
+/** Whether the list sits beside an open item (`ListSplit`): its bar moves over the list's column and goes compact. */
+const Beside = createContext(false);
+
 /**
  * The page's search and "Sort & filter", over its tiles: what they pick is what the tiles count. Narrow, with an item
- * open in the list's place, it hides, as the list does.
+ * open in the list's place, it hides, as the list does. Given to `ListSplit` as its `bar`, it knows from it whether an
+ * item is open beside the list; `open` is only for a bar placed on its own.
  */
-export function ListBar({ open, title, children }: { open: boolean; title?: string; children: React.ReactNode }) {
+export function ListBar({ open: given, title, children }: { open?: boolean; title?: string; children: React.ReactNode }) {
+  const beside = useContext(Beside);
+  const open = given ?? beside;
   // Over the list's column, the bar's height goes on the list as `--lv-bar-h`: its scrollbar starts under the bar.
   const bar = useRef<HTMLDivElement>(null);
   useLayoutEffect(() => {
@@ -468,6 +474,32 @@ export function CloseButton({ onClose }: { onClose: () => void }) {
   );
 }
 
+/** The link back to the list alone at the top of an open item ("← All advice"), shown narrow (learned.css). */
+export function BackLink({ what, onBack }: { what: string; onBack: () => void }) {
+  return (
+    <button type="button" className="ap-link lv-back" onClick={onBack}>
+      {`← All ${what}`}
+    </button>
+  );
+}
+
+/** The item open beside a list: the panel `ListSplit` slides in. Each page draws its own head inside it. */
+export function SidePanel({
+  label,
+  className,
+  children,
+}: {
+  label: string;
+  className?: string;
+  children: React.ReactNode;
+}) {
+  return (
+    <article className={className ? `lv-detail ${className}` : "lv-detail"} aria-label={label}>
+      {children}
+    </article>
+  );
+}
+
 /** How much of the page below `el` is not its own: what follows it and its containers' bottom padding. */
 function below(el: HTMLElement): number {
   let n = 0;
@@ -535,7 +567,7 @@ const LIST_W_MIN = 280;
  * arrow keys) to give either more room. The width is kept for next time, the same on every page, and a double click
  * puts it back. It sets `--lv-list-w` on the split it sits in.
  */
-export function SplitResizer() {
+function SplitResizer() {
   const handle = useRef<HTMLDivElement>(null);
   const [w, setW] = useState<number>(() => {
     const kept = Number(localStorage.getItem(LIST_W));
@@ -604,6 +636,166 @@ export function SplitResizer() {
         e.stopPropagation();
       }}
     />
+  );
+}
+
+/* ---------- A list with the item picked from it open beside it ---------- */
+
+/** Whether an item is picked from a list, and whether it shows beside the list. */
+export type PanelState = {
+  /** An item is picked. */
+  picked: boolean;
+  /** The picked item shows beside the list: narrow, its back link leaves the list alone until another is picked. */
+  beside: boolean;
+  /** The back link: the list alone. */
+  back: () => void;
+  /** Show the picked item again (picking the same one after going back). */
+  show: () => void;
+};
+
+/**
+ * The open item's state for a list: `key` names the item picked (none, the list alone); `picked` says whether it is
+ * one the page has (by default, any key). Picking another brings it beside the list again.
+ */
+export function useSidePanel(key: string | null | undefined, picked: boolean = !!key): PanelState {
+  const [listOnly, setListOnly] = useState(false);
+  useEffect(() => setListOnly(false), [key]);
+  return {
+    picked,
+    beside: picked && !listOnly,
+    back: () => setListOnly(true),
+    show: () => setListOnly(false),
+  };
+}
+
+/** The list column's own props: its name, and the page whose Metadata choices its cards follow (`MetaStyle`). */
+export type ListColumnProps = Omit<React.ComponentPropsWithRef<"aside">, "children" | "aria-label"> & {
+  label: string;
+  metaPage?: string;
+};
+
+/**
+ * A page's list and the item picked from it, the one layout Advice, Skills, Facts and Traces share: the search and
+ * filter (`bar`) over what the page puts `above` the list (its tiles), then the split running to the window's foot,
+ * the list in its own column and the item (`panel`) sliding in beside it from the right, with the edge between them
+ * dragged to resize. Beside an open item the bar moves over the list's column alone.
+ */
+export function ListSplit({
+  state,
+  bar,
+  above,
+  list,
+  panel,
+  className,
+  children,
+}: {
+  state: Pick<PanelState, "picked" | "beside">;
+  bar?: React.ReactNode;
+  above?: React.ReactNode;
+  list: ListColumnProps;
+  /** The open item, a `SidePanel`; none, the list alone. */
+  panel?: React.ReactNode;
+  /** The split's own class, for a page's styles (`trc-split`). */
+  className?: string;
+  /** The list column's content: its `ListHead`, its rows, its notes. */
+  children: React.ReactNode;
+}) {
+  const split = useRef<HTMLDivElement>(null);
+  useFill(split, true);
+  const { label, metaPage, className: listClass, ...aside } = list;
+  return (
+    <Beside.Provider value={state.beside}>
+      {!state.beside && bar}
+      {above}
+      <div ref={split} className={splitClass(state.picked, state.beside, className)}>
+        <aside
+          {...aside}
+          className={listClass ? `lv-list ${listClass}` : "lv-list"}
+          aria-label={label}
+          data-meta-page={metaPage}
+        >
+          {state.beside && bar}
+          {children}
+        </aside>
+        <SplitResizer />
+        {panel}
+      </div>
+    </Beside.Provider>
+  );
+}
+
+/* ---------- The list's column headings ---------- */
+
+/** One column heading: sortable when the head is given a sort and the column says so. */
+export type HeadCol<Id extends string = string> = {
+  label: React.ReactNode;
+  /** The column's id, on its heading as `data-col` and what `sort.by` names. */
+  id?: Id;
+  /** A count: set right, and sorted highest first at a first click. */
+  num?: boolean;
+  tip?: string;
+  sortable?: boolean;
+};
+
+export type HeadSort<Id extends string = string> = { by: Id; desc: boolean; sortBy: (id: Id) => void };
+
+/** The sort mark: one arrow, the way the column is sorted; on a column not sorted by, a faint one on hover saying the
+ * way a click would sort it. */
+const Arrow = ({ up }: { up: boolean }) => (
+  <svg className="tt-arrow" width="12" height="12" viewBox="0 0 12 12" aria-hidden>
+    <path
+      d={up ? "M6 2.5v7M3 5.5l3-3 3 3" : "M6 9.5v-7M3 6.5l3 3 3-3"}
+      stroke="currentColor"
+      strokeWidth="1.5"
+      fill="none"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+    />
+  </svg>
+);
+
+/**
+ * The list's column headings, the one header every list draws, shown when the list is wide enough to be a table
+ * (learned.css). With a `sort`, its sortable columns are buttons and it is the table's header row; without, it is
+ * only a picture of the columns, hidden from assistive tech (each row names its own cells).
+ */
+export function ListHead<Id extends string>({ cols, sort }: { cols: HeadCol<Id>[]; sort?: HeadSort<Id> }) {
+  if (!sort)
+    return (
+      <div className="lv-thead" aria-hidden>
+        {cols.map((c, i) => (
+          <span key={c.id ?? i} data-col={c.id} className={c.num ? "lv-c-num" : undefined} title={c.tip}>
+            {c.label}
+          </span>
+        ))}
+      </div>
+    );
+  return (
+    <div className="lv-thead tt-head" role="row">
+      {cols.map((c, i) => {
+        const id = c.id;
+        const on = id != null && sort.by === id;
+        return (
+          <span
+            key={c.id ?? i}
+            role="columnheader"
+            data-col={c.id}
+            className={c.num ? "lv-c-num" : undefined}
+            aria-sort={on ? (sort.desc ? "descending" : "ascending") : undefined}
+            title={c.tip}
+          >
+            {c.sortable && id != null ? (
+              <button type="button" className={`tt-sort${on ? " on" : ""}`} onClick={() => sort.sortBy(id)}>
+                <span className="tt-sort-t">{c.label}</span>
+                <Arrow up={on ? !sort.desc : !c.num} />
+              </button>
+            ) : (
+              c.label
+            )}
+          </span>
+        );
+      })}
+    </div>
   );
 }
 

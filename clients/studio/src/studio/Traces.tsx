@@ -61,16 +61,22 @@ import {
 import {
   FilterSection,
   ListBar,
+  ListHead,
+  ListSplit,
   Pick,
   SearchBox,
   Seg,
+  SidePanel,
   SortFilter,
-  SplitResizer,
-  splitClass,
   MetaList,
   useCardMeta,
-  useFill,
+  useSidePanel,
+  type HeadCol,
 } from "./listKit";
+
+/** The columns of the list an engine without the table sends, as its rows lay them out; Person in everyone's. */
+const SESSION_COLS: HeadCol[] = [{ label: "Session" }, { label: "Topic" }, { label: "Advice" }, { label: "When" }];
+const SESSION_COLS_WHO: HeadCol[] = [SESSION_COLS[0]!, { label: "Person" }, ...SESSION_COLS.slice(1)];
 
 /** Whose sessions: the reader's own, everyone's, the team's person by person, or the team side by side. */
 export type Whose = "mine" | "all" | "team" | "overview";
@@ -540,8 +546,7 @@ function TraceSessions({
   // The session whose trace is open beside the list (`?open=<entry>`); none, the list alone.
   const [open, setOpen] = useOption("open");
   // Narrow, the open trace takes the page; its back link returns to the list until another is picked.
-  const [listOnly, setListOnly] = useState(false);
-  useEffect(() => setListOnly(false), [open]);
+  const panel = useSidePanel(open);
   const [typed, setTyped] = useState("");
   const [q, setQ] = useState("");
   useEffect(() => {
@@ -797,7 +802,7 @@ function TraceSessions({
         : rowOfOtel(x.o, given.traces.get(x.o.trace_id), auto.get(x.o.trace_id), otel.running.has(x.o.trace_id));
   // Opening a trace from the table: the row keeps its place and grows into its card (listKit's useFill).
   const openRow = (key: string) => {
-    setListOnly(false);
+    panel.show();
     setOpen(key);
   };
   const tableOf = (who: boolean, list: ({ s: AgentRow } | Grouped)[], tail?: React.ReactNode) => {
@@ -824,9 +829,6 @@ function TraceSessions({
     );
   };
 
-  const split = useRef<HTMLDivElement>(null);
-  useFill(split, src.ready && !src.error && !src.blocked && !overview);
-  const picked = !!open && !listOnly;
   // ↑ and ↓ move along the list from the row in focus; with a trace open, the one moved to opens in its place.
   const flip = (e: React.KeyboardEvent<HTMLElement>) => {
     if (e.key === "Escape" && open) {
@@ -859,84 +861,50 @@ function TraceSessions({
       of: ss.length,
     };
   }, [items]);
-  const embedded = open
-    ? { onBack: () => setListOnly(true), onFull: () => onTrace(open), onClose: () => setOpen(null) }
-    : null;
+  // The open trace's own controls: back to the list alone (narrow), open in its own page, close.
+  const embedded = open ? { onBack: panel.back, onFull: () => onTrace(open), onClose: () => setOpen(null) } : null;
   // The session picked, where its hooks recorded it: the OpenTelemetry traces of the same session open from it.
   const openThread = (own.raw ?? []).find((r) => r.id === open)?.thread ?? null;
   const openTraces = (openThread && tracesOf.get(openThread)) || [];
   const openCost = openTraces.some((t) => t.cost != null) ? openTraces.reduce((a, t) => a + (t.cost ?? 0), 0) : null;
-  const detail = open ? (
-    <article className="lv-detail trc-detail trc-margin" aria-label="Trace">
-      <SectionIndex end={embedded && <PanelBar {...embedded} />} />
-      {isOtelCompare(open) ? (
-        <OtelCompare
-          key={open}
-          sel={sel}
-          id={open}
-          onOpen={setOpen}
-          embedded={{
-            onBack: () => setListOnly(true),
-            onFull: () => onTrace(open),
-            onClose: () => setOpen(null),
-          }}
-        />
-      ) : isOtelSession(open) ? (
-        <OtelSession
-          key={open}
-          sel={sel}
-          id={open}
-          onOpen={setOpen}
-          embedded={{
-            onBack: () => setListOnly(true),
-            onFull: () => onTrace(open),
-            onClose: () => setOpen(null),
-          }}
-        />
-      ) : isOtel(open) ? (
-        <OtelTrace
-          key={open}
-          sel={sel}
-          id={open}
-          onOpen={setOpen}
-          embedded={{
-            onBack: () => setListOnly(true),
-            onFull: () => onTrace(open),
-            onClose: () => setOpen(null),
-          }}
-        />
-      ) : (
-      <Trace
-        key={open}
-        sel={sel}
-        id={open}
-          traced={
-            openTraces.length > 0 &&
-            openThread && (
-              <p className="ap-muted ap-small lv-pad trs-traced">
-                {openTraces[0]!.service} sent {plural(openTraces.length, "OpenTelemetry trace")} of this session too, with
-                each tool call&rsquo;s output and each model call&rsquo;s time and cost
-                {openCost != null && <>: {money(openCost)} in all, its sub-agents&rsquo; model calls included</>}.{" "}
-                <button type="button" className="ap-link" onClick={() => setOpen(otelSessionId(openThread))}>
-                  Open its traces
-                </button>
-              </p>
-            )
-          }
-        onUser={onUser}
-        onEpisode={onEpisode}
-        onOpen={setOpen}
-        onAdvice={onAdvice}
-        typical={typical}
-        embedded={{
-          onBack: () => setListOnly(true),
-          onFull: () => onTrace(open),
-          onClose: () => setOpen(null),
-        }}
-      />
-      )}
-    </article>
-  ) : null;
+  const detail =
+    open && embedded ? (
+      <SidePanel label="Trace" className="trc-detail trc-margin">
+        <SectionIndex end={<PanelBar {...embedded} />} />
+        {isOtelCompare(open) ? (
+          <OtelCompare key={open} sel={sel} id={open} onOpen={setOpen} embedded={embedded} />
+        ) : isOtelSession(open) ? (
+          <OtelSession key={open} sel={sel} id={open} onOpen={setOpen} embedded={embedded} />
+        ) : isOtel(open) ? (
+          <OtelTrace key={open} sel={sel} id={open} onOpen={setOpen} embedded={embedded} />
+        ) : (
+          <Trace
+            key={open}
+            sel={sel}
+            id={open}
+            traced={
+              openTraces.length > 0 &&
+              openThread && (
+                <p className="ap-muted ap-small lv-pad trs-traced">
+                  {openTraces[0]!.service} sent {plural(openTraces.length, "OpenTelemetry trace")} of this session too,
+                  with each tool call&rsquo;s output and each model call&rsquo;s time and cost
+                  {openCost != null && <>: {money(openCost)} in all, its sub-agents&rsquo; model calls included</>}.{" "}
+                  <button type="button" className="ap-link" onClick={() => setOpen(otelSessionId(openThread))}>
+                    Open its traces
+                  </button>
+                </p>
+              )
+            }
+            onUser={onUser}
+            onEpisode={onEpisode}
+            onOpen={setOpen}
+            onAdvice={onAdvice}
+            typical={typical}
+            embedded={embedded}
+          />
+        )}
+      </SidePanel>
+    ) : null;
 
   const lede =
     whose === "mine"
@@ -952,7 +920,7 @@ function TraceSessions({
 
   // The search and filter, over the table; beside an open trace, over the list's column alone.
   const bar = (
-          <ListBar open={picked} title={overview ? "All memory" : "Traces"}>
+          <ListBar title={overview ? "All memory" : "Traces"}>
             <SearchBox value={typed} onChange={setTyped} label={otelOffered ? "Search traces" : "Search sessions"} />
             <SortFilter
               modal={FILTER_MODAL}
@@ -1058,7 +1026,7 @@ function TraceSessions({
       {tabs}
       {overview ? (
         <>
-          <ListBar open={false}>
+          <ListBar>
             <SearchBox value={typed} onChange={setTyped} label="Search people" />
             <SortFilter
               modal={FILTER_MODAL}
@@ -1097,7 +1065,7 @@ function TraceSessions({
           {/* An admin's Whose stays, so everyone's sessions are a click away when their own are none; and the
               OpenTelemetry traces the reader may read, with their own filters. */}
           {(onWhose || otelOffered) && (
-            <ListBar open={picked} title={overview ? "All memory" : "Traces"}>
+            <ListBar open={panel.beside} title={overview ? "All memory" : "Traces"}>
               {otelOffered && <SearchBox value={typed} onChange={setTyped} label="Search traces" />}
               <SortFilter
                 modal={FILTER_MODAL}
@@ -1139,14 +1107,21 @@ function TraceSessions({
             )}
           </p>
           {otelRows.length > 0 && (
-            <div ref={split} className={splitClass(!!open, picked, "trc-split")}>
-              <aside className="lv-list lv-cols-trace-table" style={gridOf(view.cols)} aria-label="Traces" ref={column} onKeyDown={flip}>
-                {otelNote && <p className="ap-muted ap-small lv-pad trs-otel-note">{otelNote}</p>}
-                {tableOf(false, bySession ? groupBySession(otelRows) : otelRows.map((o) => ({ o })))}
-              </aside>
-              <SplitResizer />
-              {detail}
-            </div>
+            <ListSplit
+              state={panel}
+              className="trc-split"
+              list={{
+                label: "Traces",
+                className: "lv-cols-trace-table",
+                style: gridOf(view.cols),
+                ref: column,
+                onKeyDown: flip,
+              }}
+              panel={detail}
+            >
+              {otelNote && <p className="ap-muted ap-small lv-pad trs-otel-note">{otelNote}</p>}
+              {tableOf(false, bySession ? groupBySession(otelRows) : otelRows.map((o) => ({ o })))}
+            </ListSplit>
           )}
         </>
       ) : src.blocked ? (
@@ -1162,64 +1137,61 @@ function TraceSessions({
         open ? (
           // A trace opened by its link shows at once; the list it sits beside comes when it has been read (a
           // list worked out again can take seconds, and the trace never needs it).
-          <div className={splitClass(true, picked, "trc-split")}>
-            <aside className="lv-list" aria-label="Sessions" aria-busy="true">
-              <p className="ap-pad ap-muted">Reading the sessions…</p>
-            </aside>
-            <SplitResizer />
-            {detail}
-          </div>
+          <ListSplit state={panel} className="trc-split" list={{ label: "Sessions", "aria-busy": true }} panel={detail}>
+            <p className="ap-pad ap-muted">Reading the sessions…</p>
+          </ListSplit>
         ) : (
           <p className="ap-pad ap-muted">Reading the sessions…</p>
         )
       ) : table ? (
-        <>
-          {/* The search and filter: over the table, and beside an open trace over the list's column alone. */}
-          {!open && bar}
-          {/* Beside an open trace, the list keeps the height they would take. */}
-          {!open && via !== "otel" && (
-            <Insights list={own.answer!.insights ?? []} onTopic={(k) => setKind(k)} everyone={!mine} />
-          )}
-          <div ref={split} className={splitClass(!!open, picked, "trc-split")}>
-            <aside
-              className={`lv-list lv-cols-trace-table${who ? " lv-cols-who" : ""}`}
-              style={gridOf(view.cols)}
-              aria-label="Sessions"
-              ref={column}
-              onKeyDown={flip}
-            >
-              {open && bar}
-              {otelNote && <p className="ap-muted ap-small lv-pad trs-otel-note">{otelNote}</p>}
-              {items.length ? (
-                // Reaching its last row reads the next page.
-                tableOf(who, items, <li ref={end} aria-hidden />)
-              ) : (
-                <p className="ap-muted lv-pad">
-                  {typed || arm || outcome || kind || started || service || fed || type
-                    ? "Nothing matches."
-                    : via === "otel"
-                      ? `No OpenTelemetry traces in the last ${Math.min(days, OTEL_DAYS)} days.`
-                      : `No ${otel.ok ? "traces" : "sessions"} in the last ${days} days.`}
-                </p>
-              )}
-              {src.more.busy && <p className="ap-muted ap-small lv-pad">Reading more…</p>}
-              {scripted > 0 && !src.more.next && (
-                <p className="ap-muted ap-small lv-pad">
-                  {scripted === 1 ? "1 session" : `${scripted.toLocaleString()} sessions`} run by scripts (
-                  <code>claude -p</code>, an SDK) {scripted === 1 ? "is" : "are"} hidden.{" "}
-                  <button className="trs-show" onClick={() => setStarted("all")}>
-                    Show them too
-                  </button>
-                </p>
-              )}
-            </aside>
-            <SplitResizer />
-            {detail}
-          </div>
-        </>
+          <ListSplit
+            state={panel}
+            className="trc-split"
+            // The search and filter: over the table, and beside an open trace over the list's column alone.
+            bar={bar}
+            // Beside an open trace, the list keeps the height they would take.
+            above={
+              !open &&
+              via !== "otel" && (
+                <Insights list={own.answer!.insights ?? []} onTopic={(k) => setKind(k)} everyone={!mine} />
+              )
+            }
+            list={{
+              label: "Sessions",
+              className: `lv-cols-trace-table${who ? " lv-cols-who" : ""}`,
+              style: gridOf(view.cols),
+              ref: column,
+              onKeyDown: flip,
+            }}
+            panel={detail}
+          >
+            {otelNote && <p className="ap-muted ap-small lv-pad trs-otel-note">{otelNote}</p>}
+            {items.length ? (
+              // Reaching its last row reads the next page.
+              tableOf(who, items, <li ref={end} aria-hidden />)
+            ) : (
+              <p className="ap-muted lv-pad">
+                {typed || arm || outcome || kind || started || service || fed || type
+                  ? "Nothing matches."
+                  : via === "otel"
+                    ? `No OpenTelemetry traces in the last ${Math.min(days, OTEL_DAYS)} days.`
+                    : `No ${otel.ok ? "traces" : "sessions"} in the last ${days} days.`}
+              </p>
+            )}
+            {src.more.busy && <p className="ap-muted ap-small lv-pad">Reading more…</p>}
+            {scripted > 0 && !src.more.next && (
+              <p className="ap-muted ap-small lv-pad">
+                {scripted === 1 ? "1 session" : `${scripted.toLocaleString()} sessions`} run by scripts (
+                <code>claude -p</code>, an SDK) {scripted === 1 ? "is" : "are"} hidden.{" "}
+                <button className="trs-show" onClick={() => setStarted("all")}>
+                  Show them too
+                </button>
+              </p>
+            )}
+          </ListSplit>
       ) : (
         <>
-          <ListBar open={picked} title={overview ? "All memory" : "Traces"}>
+          <ListBar open={panel.beside} title={overview ? "All memory" : "Traces"}>
             <SearchBox value={typed} onChange={setTyped} label="Search sessions" />
             <SortFilter
               modal={FILTER_MODAL}
@@ -1309,68 +1281,61 @@ function TraceSessions({
               </div>
             ))}
           </dl>
-          <div ref={split} className={splitClass(!!open, picked, "trc-split")}>
-            <aside
-              className={`lv-list lv-cols-traces${who ? " lv-cols-who" : ""}`}
-              aria-label="Sessions"
-              ref={column}
-              onKeyDown={flip}
-            >
-              {rows.length > 0 && (
-                <div className="lv-thead" aria-hidden>
-                  <span>Session</span>
-                  {who && <span>Person</span>}
-                  <span>Topic</span>
-                  <span>Advice</span>
-                  <span>When</span>
-                </div>
-              )}
-              {rows.length ? (
-                <ul className="lv-items">
-                  {rows.map((r) => (
-                    <li key={r.id}>
-                      <button
-                        className={`lv-item${r.id === open ? " on" : ""}`}
-                        aria-current={r.id === open || undefined}
-                        data-trace={r.episode ? undefined : r.id}
-                        onClick={() => {
-                          if (r.episode) return onEpisode(r.episode);
-                          setListOnly(false);
-                          setOpen(r.id);
-                        }}
-                      >
-                        <span className="lv-item-top">
-                          <span className="lv-item-title">{r.title}</span>
-                          {r.at ? (
-                            <span className="lv-item-ago" title={when(r.at)}>
-                              {ago(r.at)}
-                            </span>
-                          ) : null}
-                        </span>
-                        <span className="lv-item-meta">
-                          {who && <span className="lv-c ap-muted trc-who">{r.user ?? ""}</span>}
-                          <span className="lv-c ap-muted trc-topic" title={r.topic?.name}>
-                            {r.topic?.name ?? ""}
+          <ListSplit
+            state={panel}
+            className="trc-split"
+            list={{
+              label: "Sessions",
+              className: `lv-cols-traces${who ? " lv-cols-who" : ""}`,
+              ref: column,
+              onKeyDown: flip,
+            }}
+            panel={detail}
+          >
+            {rows.length > 0 && <ListHead cols={who ? SESSION_COLS_WHO : SESSION_COLS} />}
+            {rows.length ? (
+              <ul className="lv-items">
+                {rows.map((r) => (
+                  <li key={r.id}>
+                    <button
+                      className={`lv-item${r.id === open ? " on" : ""}`}
+                      aria-current={r.id === open || undefined}
+                      data-trace={r.episode ? undefined : r.id}
+                      onClick={() => {
+                        if (r.episode) return onEpisode(r.episode);
+                        panel.show();
+                        setOpen(r.id);
+                      }}
+                    >
+                      <span className="lv-item-top">
+                        <span className="lv-item-title">{r.title}</span>
+                        {r.at ? (
+                          <span className="lv-item-ago" title={when(r.at)}>
+                            {ago(r.at)}
                           </span>
-                          <span className="lv-c trc-advice">
-                            <AdviceOf r={r} />
-                          </span>
+                        ) : null}
+                      </span>
+                      <span className="lv-item-meta">
+                        {who && <span className="lv-c ap-muted trc-who">{r.user ?? ""}</span>}
+                        <span className="lv-c ap-muted trc-topic" title={r.topic?.name}>
+                          {r.topic?.name ?? ""}
                         </span>
-                      </button>
-                    </li>
-                  ))}
-                  <li ref={end} aria-hidden />
-                </ul>
-              ) : (
-                <p className="ap-muted lv-pad">
-                  {typed || arm || outcome || kind ? "Nothing matches." : `No sessions in the last ${days} days.`}
-                </p>
-              )}
-              {src.more.busy && <p className="ap-muted ap-small lv-pad">Reading more…</p>}
-            </aside>
-            <SplitResizer />
-            {detail}
-          </div>
+                        <span className="lv-c trc-advice">
+                          <AdviceOf r={r} />
+                        </span>
+                      </span>
+                    </button>
+                  </li>
+                ))}
+                <li ref={end} aria-hidden />
+              </ul>
+            ) : (
+              <p className="ap-muted lv-pad">
+                {typed || arm || outcome || kind ? "Nothing matches." : `No sessions in the last ${days} days.`}
+              </p>
+            )}
+            {src.more.busy && <p className="ap-muted ap-small lv-pad">Reading more…</p>}
+          </ListSplit>
         </>
       )}
     </div>

@@ -12,7 +12,7 @@ import { briefOfRow, SendToAgent } from "./sendToAgent";
 import { factsOfListed, specOf } from "./traceKinds";
 import { failuresSaid } from "./traceModel";
 import { ModelMark } from "./modelMark";
-import type { MetaField } from "./listKit";
+import { ListHead, type MetaField } from "./listKit";
 import anthropicIcon from "./providers/anthropic.png";
 import { count, money, since, type AgentRow, type Named } from "./traceStats";
 
@@ -308,45 +308,13 @@ export function sortRows<T>(rows: T[], rowOf: (x: T) => TRow, sort: Sort): T[] {
     .map((e) => e.x);
 }
 
-/** The sort mark: one arrow, the way the column is sorted; on a column not sorted by, a faint one on hover saying the
- * way a click would sort it. */
-const Arrow = ({ up }: { up: boolean }) => (
-  <svg className="tt-arrow" width="12" height="12" viewBox="0 0 12 12" aria-hidden>
-    <path d={up ? "M6 2.5v7M3 5.5l3-3 3 3" : "M6 9.5v-7M3 6.5l3 3 3-3"} stroke="currentColor" strokeWidth="1.5" fill="none" strokeLinecap="round" strokeLinejoin="round" />
-  </svg>
-);
-
-/** The header: each column, the sortable ones as buttons. */
+/** The table's header: listKit's `ListHead`, each column sortable by its value where it has one. */
 export function TableHead({ view }: { view: TableView }) {
   return (
-    <div className="lv-thead tt-head" role="row">
-      {view.cols.map((c) => {
-        const on = view.sort.by === c.id;
-        return (
-          <span
-            key={c.id}
-            role="columnheader"
-            data-col={c.id}
-            className={c.num ? "lv-c-num" : undefined}
-            aria-sort={on ? (view.sort.desc ? "descending" : "ascending") : undefined}
-            title={c.tip}
-          >
-            {c.key ? (
-              <button
-                type="button"
-                className={`tt-sort${on ? " on" : ""}`}
-                onClick={() => view.sortBy(c.id)}
-              >
-                <span className="tt-sort-t">{c.label}</span>
-                <Arrow up={on ? !view.sort.desc : !c.num} />
-              </button>
-            ) : (
-              c.label
-            )}
-          </span>
-        );
-      })}
-    </div>
+    <ListHead
+      cols={view.cols.map((c) => ({ id: c.id, label: c.label, num: c.num, tip: c.tip, sortable: !!c.key }))}
+      sort={{ by: view.sort.by, desc: view.sort.desc, sortBy: view.sortBy }}
+    />
   );
 }
 

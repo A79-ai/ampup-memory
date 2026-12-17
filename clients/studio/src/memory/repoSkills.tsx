@@ -12,20 +12,23 @@ import { ImportSkills } from "./importSkills";
 import { useOption } from "./hashOptions";
 import { SessionTable, WentChip } from "../studio/sessionTable";
 import {
+  BackLink,
   CloseButton,
   FilterSection,
   ListBar,
+  ListHead,
+  ListSplit,
   Pick,
   SearchBox,
   Seg,
+  SidePanel,
   SortFilter,
-  SplitResizer,
-  splitClass,
   TileFilter,
-  useFill,
   MetaList,
   MetaStyle,
   useCardMeta,
+  useSidePanel,
+  type HeadCol,
   type MetaField,
 } from "../studio/listKit";
 
@@ -1398,9 +1401,7 @@ function SkillPage({
     return (
       <div className="rs-page">
         <div className="rs-detail-bar">
-          <button type="button" className="ap-link lv-back" onClick={onBack}>
-            ← All skills
-          </button>
+          <BackLink what="skills" onBack={onBack} />
           <CloseButton onClose={onClose} />
         </div>
         {error ? (
@@ -1414,9 +1415,7 @@ function SkillPage({
   const sessions = d.uses ? yoursToRead(d).length : d.graded.uses;
   return (
     <div className="rs-page">
-      <button type="button" className="ap-link lv-back" onClick={onBack}>
-        ← All skills
-      </button>
+      <BackLink what="skills" onBack={onBack} />
       <div className="rs-head">
         <div className="rs-head-main">
           <h2>{d.title ?? d.name}</h2>
@@ -1707,11 +1706,8 @@ export function RepoSkills({
   // The next page as the end of the list comes into view.
   const end = useRef<HTMLLIElement | null>(null);
   const column = useRef<HTMLElement | null>(null);
-  const split = useRef<HTMLDivElement>(null);
   // Narrow, a picked skill takes the page; its back link returns to the list until another is picked.
-  const [listOnly, setListOnly] = useState(false);
-  useEffect(() => setListOnly(false), [skill]);
-  useFill(split, list !== null);
+  const panel = useSidePanel(skill);
   // What each skill card says beside an open skill (Metadata).
   const skillMeta = useCardMeta("skills", SKILL_FIELDS, SKILL_FIELDS.map((f) => f.id));
   useEffect(() => {
@@ -1782,7 +1778,7 @@ export function RepoSkills({
     onOpen(proposed ? { kind: "skill-proposals" } : { kind: "repo-skills" });
   // The search and filter: over the tiles, and beside an open skill over the list's column alone.
   const bar = list && (
-          <ListBar open={!!skill && !listOnly} title="Skills">
+          <ListBar title="Skills">
             <SearchBox value={q} onChange={setQ} label="Search skills" />
             <SortFilter
               meta={<MetaList meta={skillMeta} />}
@@ -1883,148 +1879,152 @@ export function RepoSkills({
       )}
       {list && (
         <>
-          {!(skill && !listOnly) && bar}
-          <MetaStyle page="skills" meta={skillMeta} />
-          <dl className="lv-tiles">
-            <div>
-              <dt>Used</dt>
-              <dd>
-                {uses.toLocaleString()}{" "}
-                <small>
-                  {uses === 1 ? "time" : "times"} · {recent.toLocaleString()}{" "}
-                  in 7 days
-                </small>
-              </dd>
-            </div>
-            <div>
-              <dt>Sessions that went well</dt>
-              <dd>
-                {well + wrong ? (
-                  <>
-                    {Math.round((100 * well) / (well + wrong))}%{" "}
+          <ListSplit
+            state={panel}
+            bar={bar}
+            above={
+              <>
+              <MetaStyle page="skills" meta={skillMeta} />
+              <dl className="lv-tiles">
+                <div>
+                  <dt>Used</dt>
+                  <dd>
+                    {uses.toLocaleString()}{" "}
                     <small>
-                      {well.toLocaleString()} of{" "}
-                      {(well + wrong).toLocaleString()}
+                      {uses === 1 ? "time" : "times"} · {recent.toLocaleString()}{" "}
+                      in 7 days
                     </small>
-                  </>
-                ) : (
-                  "—"
-                )}
-              </dd>
-            </div>
-            <div>
-              <dt>
-                {source
-                  ? sourceLabel(source)
-                  : type
-                    ? typeLabel(type)
-                    : "Skills"}
-              </dt>
-              <dd>
-                {allCount.toLocaleString()}{" "}
-                {!source && sources.length > 0 && (
+                  </dd>
+                </div>
+                <div>
+                  <dt>Sessions that went well</dt>
+                  <dd>
+                    {well + wrong ? (
+                      <>
+                        {Math.round((100 * well) / (well + wrong))}%{" "}
+                        <small>
+                          {well.toLocaleString()} of{" "}
+                          {(well + wrong).toLocaleString()}
+                        </small>
+                      </>
+                    ) : (
+                      "—"
+                    )}
+                  </dd>
+                </div>
+                <div>
+                  <dt>
+                    {source
+                      ? sourceLabel(source)
+                      : type
+                        ? typeLabel(type)
+                        : "Skills"}
+                  </dt>
+                  <dd>
+                    {allCount.toLocaleString()}{" "}
+                    {!source && sources.length > 0 && (
+                      <small>
+                        from {sources.length}{" "}
+                        {sources.length === 1 ? "source" : "sources"}
+                      </small>
+                    )}
+                  </dd>
+                </div>
+                <TileFilter
+                  label="Needs attention"
+                  on={proposed}
+                  toggle={() =>
+                    onOpen({ kind: proposed ? "repo-skills" : "skill-proposals" })
+                  }
+                >
+                  {attentionCount}{" "}
                   <small>
-                    from {sources.length}{" "}
-                    {sources.length === 1 ? "source" : "sources"}
+                    {attentionCount === 1 ? "revision" : "revisions"} proposed
                   </small>
-                )}
-              </dd>
-            </div>
-            <TileFilter
-              label="Needs attention"
-              on={proposed}
-              toggle={() =>
-                onOpen({ kind: proposed ? "repo-skills" : "skill-proposals" })
-              }
-            >
-              {attentionCount}{" "}
-              <small>
-                {attentionCount === 1 ? "revision" : "revisions"} proposed
-              </small>
-            </TileFilter>
-          </dl>
-          <div ref={split} className={splitClass(!!skill, !!skill && !listOnly, "rs-split")}>
-            <SplitResizer />
-            <aside
-              className="lv-list lv-cols-skills rs-col-list"
-              aria-label="Skills"
-              ref={column}
-              data-meta-page="skills"
-            >
-              {skill && !listOnly && bar}
-              {!proposed && !words && !type && !source && allCount === 0 && (
-                <div className="lv-pad">
-                  <NoRepos sel={sel} admin={mayReview} conn={conn} />
-                </div>
-              )}
-              {sideCard && (
-                <div className="lv-pad">
-                  <NoRepos sel={sel} admin={mayReview} conn={conn} compact />
-                </div>
-              )}
-              {shown.length === 0 && proposed && !words && (
+                </TileFilter>
+              </dl>
+              </>
+            }
+            className="rs-split"
+            list={{ label: "Skills", className: "lv-cols-skills rs-col-list", ref: column, metaPage: "skills" }}
+            panel={
+              skill && (
+                <SidePanel label="Skill" className="rs-detail">
+                  <SkillPage
+                    key={skill}
+                    sel={sel}
+                    skill={skill}
+                    onBack={panel.back}
+                    onClose={shut}
+                    onTrace={(id) => onOpen({ kind: "conversation", id })}
+                  />
+                </SidePanel>
+              )
+            }
+          >
+            {!proposed && !words && !type && !source && allCount === 0 && (
+              <div className="lv-pad">
+                <NoRepos sel={sel} admin={mayReview} conn={conn} />
+              </div>
+            )}
+            {sideCard && (
+              <div className="lv-pad">
+                <NoRepos sel={sel} admin={mayReview} conn={conn} compact />
+              </div>
+            )}
+            {shown.length === 0 && proposed && !words && (
+              <p className="ap-muted lv-pad">
+                Nothing needs attention. Skills are reviewed as sessions use
+                them; one shows here when its review proposes a change.
+              </p>
+            )}
+            {shown.length === 0 &&
+              (words || ((type || source) && !proposed)) && (
                 <p className="ap-muted lv-pad">
-                  Nothing needs attention. Skills are reviewed as sessions use
-                  them; one shows here when its review proposes a change.
+                  {words
+                    ? `No skill matches “${q}”.`
+                    : `No skills under ${sourceLabel(source ?? type!)} yet.`}
                 </p>
               )}
-              {shown.length === 0 &&
-                (words || ((type || source) && !proposed)) && (
-                  <p className="ap-muted lv-pad">
-                    {words
-                      ? `No skill matches “${q}”.`
-                      : `No skills under ${sourceLabel(source ?? type!)} yet.`}
-                  </p>
-                )}
-              {shown.length > 0 && (
-                <div className="lv-thead" aria-hidden>
-                  <span>Skill</span>
-                  <span>Source</span>
-                  <span className="lv-c-num">Used</span>
-                  <span className="lv-c-num">Went well</span>
-                  <span>Status</span>
-                  <span>Last used</span>
-                </div>
-              )}
-              {shown.length > 0 && (
-                <ul className="lv-items">
-                  {shown.map((s) => (
-                    <SkillItem
-                      key={s.key}
-                      s={s}
-                      on={s.key === skill}
-                      pick={() => {
-                        setListOnly(false);
-                        open(s);
-                      }}
-                    />
-                  ))}
-                  {/* Reaching it reads the next page. */}
-                  <li ref={end} aria-hidden />
-                </ul>
-              )}
-              {loading && (
-                <p className="ap-muted ap-small lv-pad">Reading more…</p>
-              )}
-            </aside>
-            {skill && (
-              <article className="lv-detail rs-detail" aria-label="Skill">
-                <SkillPage
-                  key={skill}
-                  sel={sel}
-                  skill={skill}
-                  onBack={() => setListOnly(true)}
-                  onClose={shut}
-                  onTrace={(id) => onOpen({ kind: "conversation", id })}
-                />
-              </article>
+            {shown.length > 0 && (
+              <ListHead cols={SKILL_COLS} />
             )}
-          </div>
+            {shown.length > 0 && (
+              <ul className="lv-items">
+                {shown.map((s) => (
+                  <SkillItem
+                    key={s.key}
+                    s={s}
+                    on={s.key === skill}
+                    pick={() => {
+                      panel.show();
+                      open(s);
+                    }}
+                  />
+                ))}
+                {/* Reaching it reads the next page. */}
+                <li ref={end} aria-hidden />
+              </ul>
+            )}
+            {loading && (
+              <p className="ap-muted ap-small lv-pad">Reading more…</p>
+            )}
+          </ListSplit>
         </>
       )}
     </div>
   );
 }
+
+/** The list's columns, as its rows lay them out. */
+const SKILL_COLS: HeadCol[] = [
+  { label: "Skill" },
+  { label: "Source" },
+  { label: "Used", num: true },
+  { label: "Went well", num: true },
+  { label: "Status" },
+  { label: "Last used" },
+];
 
 /** What a skill card can say under its title beside an open skill (the Metadata tab). */
 const SKILL_FIELDS: MetaField[] = [

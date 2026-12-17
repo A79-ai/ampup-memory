@@ -7,7 +7,7 @@ import { browse } from "../memory/api";
 import { displayName, humanize } from "../memory/format";
 import { Inspector } from "../memory/inspector";
 import { Icon } from "../memory/ui";
-import { CloseButton, FilterSection, ListBar, Pick, SearchBox, SortFilter, SplitResizer, splitClass, useFill } from "./listKit";
+import { BackLink, CloseButton, FilterSection, ListBar, ListHead, ListSplit, Pick, SearchBox, SidePanel, SortFilter, useSidePanel, type HeadCol } from "./listKit";
 import type {
   Child,
   Focus,
@@ -40,6 +40,9 @@ type Row = {
 };
 
 type SortBy = "facts" | "newest" | "name";
+/** The list's columns, as its rows lay them out. */
+const FACTS_COLS: HeadCol[] = [{ label: "Entity" }, { label: "Facts", num: true }];
+
 const SORTS: [SortBy, string, string][] = [
   ["facts", "Most facts", "facts"],
   ["newest", "Newest", "first named"],
@@ -211,8 +214,7 @@ export function FactsPage({
   const [sort, setSort] = useState<SortBy>("facts");
   const [desc, setDesc] = useState(true);
   // Narrow, a picked entity takes the page; its back link returns to the list until another is picked.
-  const [listOnly, setListOnly] = useState(false);
-  useEffect(() => setListOnly(false), [entity?.join("/")]);
+  const panel = useSidePanel(entity?.join("/"));
 
   const q = query.trim().toLowerCase();
   // Whether the types' listing adds up what each holds (an engine from before it doesn't).
@@ -281,8 +283,6 @@ export function FactsPage({
   // The entity the link names; none, the list alone.
   const picked = entity;
   const pickedRow = picked ? rows.find((r) => same(picked, r.path)) : undefined;
-  const split = useRef<HTMLDivElement>(null);
-  useFill(split, !!cur && !cur.error && types.length > 0);
   // Which types are open: one opened or closed by hand stays so until the search or the type filter changes; the
   // rest are open while searching, when one type is all the list holds, and for the entity picked; a flat list always.
   const [toggled, setToggled] = useState<Record<string, boolean>>({});
@@ -322,7 +322,7 @@ export function FactsPage({
 
   // The search and filter: over the tiles, and beside an open entity over the list's column alone.
   const bar = (
-          <ListBar open={!!picked && !listOnly} title="Facts">
+          <ListBar title="Facts">
             <SearchBox value={query} onChange={setQuery} label="Search entities" />
             <SortFilter
               sorts={SORTS}
@@ -386,208 +386,194 @@ export function FactsPage({
           about each entity shows here.
         </p>
       ) : (
-        <>
-          {!(picked && !listOnly) && bar}
-          <dl className="lv-tiles">
-            <div>
-              <dt>Facts</dt>
-              <dd>
-                {summed || cur.done ? totals.facts.toLocaleString() : "…"}{" "}
-                <small>you may read</small>
-              </dd>
-            </div>
-            <div>
-              <dt>Entities</dt>
-              <dd>
-                {totals.entities.toLocaleString()}{" "}
-                <small>
-                  {typed.length
-                    ? `of ${typed.length.toLocaleString()} ${typed.length === 1 ? "type" : "types"}${
-                        untyped ? " and untyped" : ""
-                      }`
-                    : "untyped"}
-                </small>
-              </dd>
-            </div>
-            {top ? (
-              <div>
-                <dt>Most entities</dt>
-                <dd>
-                  {humanize(top.name)} <small>{top.entities.toLocaleString()}</small>
-                </dd>
-              </div>
-            ) : null}
-            <div>
-              <dt>New this week</dt>
-              <dd>
-                {summed || cur.done ? totals.week.toLocaleString() : "…"}{" "}
-                <small>entities named</small>
-              </dd>
-            </div>
-          </dl>
-          <div ref={split} className={splitClass(!!picked, !!picked && !listOnly)}>
-            <SplitResizer />
-            <aside className="lv-list lv-cols-facts fp-list" aria-label="Entities">
-              {picked && !listOnly && bar}
-              {groups.length ? (
-                <div className="lv-thead" aria-hidden>
-                  <span>Entity</span>
-                  <span className="lv-c-num">Facts</span>
+          <ListSplit
+            state={panel}
+            bar={bar}
+            above={
+              <dl className="lv-tiles">
+                <div>
+                  <dt>Facts</dt>
+                  <dd>
+                    {summed || cur.done ? totals.facts.toLocaleString() : "…"}{" "}
+                    <small>you may read</small>
+                  </dd>
                 </div>
-              ) : null}
-              {groups.length ? (
-                <ul className="lv-items">
-                  {groups.map((g) => {
-                    const open = isOpen(g.name);
-                    const n = shown[g.name] ?? FIRST;
-                    const id = `fp-type-${g.name}`;
-                    return (
-                      <li key={g.name} className="fp-group">
-                        {flat ? null : (
-                          <button
-                            className="lv-item fp-type"
-                            aria-expanded={open}
-                            aria-controls={id}
-                            onClick={() => setToggled((t) => ({ ...t, [g.name]: !open }))}
-                          >
-                            <span className="lv-item-top">
-                              <span className="lv-item-title">
-                                <span className={`fp-caret${open ? " open" : ""}`} aria-hidden>
-                                  <Icon name="chevron" size={12} />
-                                </span>
-                                {typeName(g.name)}
-                                <span className="fp-type-count">
-                                  {(q ? g.items.length : g.entities).toLocaleString()}
-                                </span>
+                <div>
+                  <dt>Entities</dt>
+                  <dd>
+                    {totals.entities.toLocaleString()}{" "}
+                    <small>
+                      {typed.length
+                        ? `of ${typed.length.toLocaleString()} ${typed.length === 1 ? "type" : "types"}${
+                            untyped ? " and untyped" : ""
+                          }`
+                        : "untyped"}
+                    </small>
+                  </dd>
+                </div>
+                {top ? (
+                  <div>
+                    <dt>Most entities</dt>
+                    <dd>
+                      {humanize(top.name)} <small>{top.entities.toLocaleString()}</small>
+                    </dd>
+                  </div>
+                ) : null}
+                <div>
+                  <dt>New this week</dt>
+                  <dd>
+                    {summed || cur.done ? totals.week.toLocaleString() : "…"}{" "}
+                    <small>entities named</small>
+                  </dd>
+                </div>
+              </dl>
+            }
+            list={{ label: "Entities", className: "lv-cols-facts fp-list" }}
+            panel={
+              picked ? (
+                <SidePanel label={pickedRow?.title ?? picked.join("/")} className="fp-detail">
+                  <div className="fp-detail-bar">
+                    <BackLink what="entities" onBack={panel.back} />
+                    <CloseButton onClose={onClose} />
+                  </div>
+                  {/* The Explorer's entity page, in the memory browser's styles (scoped to `.memory`). */}
+                  <div className="memory fp-entity">
+                    <Inspector
+                      key={picked.join("/")}
+                      focus={{ kind: "entity", path: picked }}
+                      sel={sel}
+                      // Another entity it links to opens here too; anything else where it lives.
+                      onFocus={(f) => (f.kind === "entity" ? onPick(f.path) : onFocus(f))}
+                      schema={schema}
+                      admin={admin}
+                      me={me}
+                    />
+                  </div>
+                </SidePanel>
+              ) : null
+            }
+          >
+            {groups.length ? <ListHead cols={FACTS_COLS} /> : null}
+            {groups.length ? (
+              <ul className="lv-items">
+                {groups.map((g) => {
+                  const open = isOpen(g.name);
+                  const n = shown[g.name] ?? FIRST;
+                  const id = `fp-type-${g.name}`;
+                  return (
+                    <li key={g.name} className="fp-group">
+                      {flat ? null : (
+                        <button
+                          className="lv-item fp-type"
+                          aria-expanded={open}
+                          aria-controls={id}
+                          onClick={() => setToggled((t) => ({ ...t, [g.name]: !open }))}
+                        >
+                          <span className="lv-item-top">
+                            <span className="lv-item-title">
+                              <span className={`fp-caret${open ? " open" : ""}`} aria-hidden>
+                                <Icon name="chevron" size={12} />
+                              </span>
+                              {typeName(g.name)}
+                              <span className="fp-type-count">
+                                {(q ? g.items.length : g.entities).toLocaleString()}
                               </span>
                             </span>
-                            <span className="lv-item-meta">
-                              <span className="lv-c lv-c-num ap-muted">
-                                {g.facts != null ? (
-                                  <>
-                                    {g.facts.toLocaleString()}
-                                    <span className="lv-k"> {g.facts === 1 ? "fact" : "facts"}</span>
-                                  </>
-                                ) : g.failed ? (
-                                  "—"
-                                ) : (
-                                  "…"
-                                )}
-                              </span>
+                          </span>
+                          <span className="lv-item-meta">
+                            <span className="lv-c lv-c-num ap-muted">
+                              {g.facts != null ? (
+                                <>
+                                  {g.facts.toLocaleString()}
+                                  <span className="lv-k"> {g.facts === 1 ? "fact" : "facts"}</span>
+                                </>
+                              ) : g.failed ? (
+                                "—"
+                              ) : (
+                                "…"
+                              )}
                             </span>
-                          </button>
-                        )}
-                        {open && (
-                          <ul className={`fp-type-items${flat ? " fp-flat" : ""}`} id={id}>
-                            {g.failed ? (
-                              <li className="ap-small fp-type-note">
-                                <span className="ap-error">Couldn’t read these.</span>{" "}
-                                <button className="ap-link" onClick={() => retryType(g.name)}>
-                                  Try again
-                                </button>
-                              </li>
-                            ) : !g.read ? (
-                              <li className="ap-muted ap-small fp-type-note">Reading…</li>
-                            ) : (
-                              g.items.slice(0, n).map((r) => {
-                                const on = !!picked && same(picked, r.path);
-                                return (
-                                  <li key={r.path.join("/")}>
-                                    <button
-                                      className={`lv-item${on ? " on" : ""}`}
-                                      aria-current={on || undefined}
-                                      onClick={() => {
-                                        setListOnly(false);
-                                        onPick(r.path);
-                                      }}
-                                    >
-                                      <span className="lv-item-top">
-                                        <span className="lv-item-title">{r.title}</span>
+                          </span>
+                        </button>
+                      )}
+                      {open && (
+                        <ul className={`fp-type-items${flat ? " fp-flat" : ""}`} id={id}>
+                          {g.failed ? (
+                            <li className="ap-small fp-type-note">
+                              <span className="ap-error">Couldn’t read these.</span>{" "}
+                              <button className="ap-link" onClick={() => retryType(g.name)}>
+                                Try again
+                              </button>
+                            </li>
+                          ) : !g.read ? (
+                            <li className="ap-muted ap-small fp-type-note">Reading…</li>
+                          ) : (
+                            g.items.slice(0, n).map((r) => {
+                              const on = !!picked && same(picked, r.path);
+                              return (
+                                <li key={r.path.join("/")}>
+                                  <button
+                                    className={`lv-item${on ? " on" : ""}`}
+                                    aria-current={on || undefined}
+                                    onClick={() => {
+                                      panel.show();
+                                      onPick(r.path);
+                                    }}
+                                  >
+                                    <span className="lv-item-top">
+                                      <span className="lv-item-title">{r.title}</span>
+                                    </span>
+                                    <span className="lv-item-meta">
+                                      <span className="lv-c lv-c-num ap-muted">
+                                        {r.facts.toLocaleString()}
+                                        <span className="lv-k"> {r.facts === 1 ? "fact" : "facts"}</span>
                                       </span>
-                                      <span className="lv-item-meta">
-                                        <span className="lv-c lv-c-num ap-muted">
-                                          {r.facts.toLocaleString()}
-                                          <span className="lv-k"> {r.facts === 1 ? "fact" : "facts"}</span>
-                                        </span>
-                                      </span>
-                                    </button>
-                                  </li>
-                                );
-                              })
-                            )}
-                            {g.read && g.items.length > n && (
-                              <li className="fp-type-note">
-                                <button
-                                  className="ap-link"
-                                  onClick={() => setShown((m) => ({ ...m, [g.name]: n + MORE }))}
-                                >
-                                  Show more ({(g.items.length - n).toLocaleString()} left)
-                                </button>
-                              </li>
-                            )}
-                            {/* Read up to PER_TYPE: a type holding more says the list is short (the search
-                                reads only what is listed, so it can't find the rest). */}
-                            {g.read && !q && g.items.length < g.entities && (
-                              <li className="ap-muted ap-small fp-type-note">
-                                {g.items.length.toLocaleString()} of {g.entities.toLocaleString()} are read here; the
-                                Explorer lists every one.
-                              </li>
-                            )}
-                          </ul>
-                        )}
-                      </li>
-                    );
-                  })}
-                </ul>
-              ) : (
-                <p className="ap-muted lv-pad">
-                  {!reading ? (query || type ? "Nothing matches." : "No entities in this view.") : ""}
-                </p>
-              )}
-              {reading && (
-                <p className="ap-muted ap-small lv-pad">
-                  Reading {rows.length.toLocaleString()} of{" "}
-                  {types
-                    .filter((t) => wanted.includes(t.name))
-                    .reduce((n, t) => n + t.entities, 0)
-                    .toLocaleString()}
-                  …
-                </p>
-              )}
-            </aside>
-            {picked ? (
-              <article
-                className="lv-detail fp-detail"
-                aria-label={pickedRow?.title ?? picked.join("/")}
-              >
-                <div className="fp-detail-bar">
-                  <button
-                    className="ap-link lv-back"
-                    onClick={() => setListOnly(true)}
-                  >
-                    ← All entities
-                  </button>
-                  <CloseButton onClose={onClose} />
-                </div>
-                {/* The Explorer's entity page, in the memory browser's styles (scoped to `.memory`). */}
-                <div className="memory fp-entity">
-                  <Inspector
-                    key={picked.join("/")}
-                    focus={{ kind: "entity", path: picked }}
-                    sel={sel}
-                    // Another entity it links to opens here too; anything else where it lives.
-                    onFocus={(f) =>
-                      f.kind === "entity" ? onPick(f.path) : onFocus(f)
-                    }
-                    schema={schema}
-                    admin={admin}
-                    me={me}
-                  />
-                </div>
-              </article>
-            ) : null}
-          </div>
-        </>
+                                    </span>
+                                  </button>
+                                </li>
+                              );
+                            })
+                          )}
+                          {g.read && g.items.length > n && (
+                            <li className="fp-type-note">
+                              <button
+                                className="ap-link"
+                                onClick={() => setShown((m) => ({ ...m, [g.name]: n + MORE }))}
+                              >
+                                Show more ({(g.items.length - n).toLocaleString()} left)
+                              </button>
+                            </li>
+                          )}
+                          {/* Read up to PER_TYPE: a type holding more says the list is short (the search
+                              reads only what is listed, so it can't find the rest). */}
+                          {g.read && !q && g.items.length < g.entities && (
+                            <li className="ap-muted ap-small fp-type-note">
+                              {g.items.length.toLocaleString()} of {g.entities.toLocaleString()} are read here; the
+                              Explorer lists every one.
+                            </li>
+                          )}
+                        </ul>
+                      )}
+                    </li>
+                  );
+                })}
+              </ul>
+            ) : (
+              <p className="ap-muted lv-pad">
+                {!reading ? (query || type ? "Nothing matches." : "No entities in this view.") : ""}
+              </p>
+            )}
+            {reading && (
+              <p className="ap-muted ap-small lv-pad">
+                Reading {rows.length.toLocaleString()} of{" "}
+                {types
+                  .filter((t) => wanted.includes(t.name))
+                  .reduce((n, t) => n + t.entities, 0)
+                  .toLocaleString()}
+                …
+              </p>
+            )}
+          </ListSplit>
       )}
     </div>
   );
