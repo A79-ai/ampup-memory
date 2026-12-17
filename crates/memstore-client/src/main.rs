@@ -116,8 +116,14 @@ enum Cmd {
         /// Write the page without opening it
         #[arg(long)]
         no_open: bool,
-        /// Print the sign-in URL instead of opening a browser
+        /// The email to mail a code to, where the client can't ask for it (a Claude app)
         #[arg(long)]
+        email: Option<String>,
+        /// The code that was emailed
+        #[arg(long)]
+        code: Option<String>,
+        /// No longer used: Wrapped asks for an email, not a sign-in
+        #[arg(long, hide = true)]
         no_browser: bool,
     },
     /// Whether this machine's memory works: the server, who is signed in, the org and how the last hook went
@@ -381,13 +387,16 @@ async fn run() -> Result<()> {
             year,
             name,
             no_open,
-            no_browser,
+            email,
+            code,
+            no_browser: _,
         } => {
             hook::wrapped::run(hook::wrapped::Options {
                 year,
                 name,
                 open: !no_open,
-                no_browser,
+                email,
+                code,
             })
             .await
         }

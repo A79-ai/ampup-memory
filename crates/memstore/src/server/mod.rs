@@ -64,6 +64,7 @@ mod tenants;
 mod universal;
 mod unsubscribe;
 mod upload;
+mod wrapped_email;
 mod write_budget;
 pub mod writer;
 
@@ -2920,6 +2921,16 @@ async fn listen(
                                         let query =
                                             req.uri().query().unwrap_or_default().to_string();
                                         Ok(unsubscribe::route(state.clone(), req, query).await)
+                                    }
+                                    // Claude Code Wrapped's email check (`wrapped_email`): open to anyone, as it
+                                    // asks for no account; its sealed token carries the code.
+                                    Err(req)
+                                        if !internal
+                                            && wrapped_email::is_path(req.uri().path())
+                                            && (!state.loopback_only
+                                                || addressed_to_this_machine(req.headers())) =>
+                                    {
+                                        Ok(wrapped_email::route(state.clone(), req).await)
                                     }
                                     // The Studio (`studio`), on `serve --local` only: the files of a web page, which
                                     // call the routes `handle` answers.
