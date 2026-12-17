@@ -16939,6 +16939,7 @@ async fn search_rows(
                         None,
                         false,
                         None,
+                        None,
                     )
                     .await?;
                     match page {
@@ -17144,6 +17145,7 @@ async fn search_with_source_text(
         only.as_ref(),
         false,
         universal::wants_items(&o.kinds).then(|| Box::pin(source_text) as _),
+        None,
     )
     .await?;
     let Searched {
@@ -17466,6 +17468,7 @@ async fn facts(
     filter: Option<&search::Filter>,
     judge: bool,
     source_text: Option<futures::future::BoxFuture<'_, Vec<universal::Item>>>,
+    team: Option<&TeamNotes>,
 ) -> Result<Searched> {
     let started = std::time::Instant::now();
     // A scope whose search the decisions model orders (`Settings::judged_ranking`) is never judged the recall
@@ -17583,6 +17586,12 @@ async fn facts(
         judged: ranked_by_model,
         ..
     } = gathered;
+    // In a session of the holdout arm, nothing that rests on the team's shared notes alone ([`TeamNotes`]).
+    if let Some(t) = team {
+        t.hits(&mut found);
+        missed.retain(|(_, m)| !(t.only(&m.hit.fact.source_episodes) && t.drop));
+        t.items(&mut items);
+    }
     let more = found.len() > offset + k;
     // The hit past this page is one ranked below it; those of earlier pages were shown there.
     if explain && let Some(h) = found.get(offset + k) {
@@ -17837,7 +17846,13 @@ async fn facts(
         .collect();
     items.retain(|i| !cited.contains(i.episode_id.as_str()));
     let named = match first {
-        true => named.items,
+        true => {
+            let mut named = named.items;
+            if let Some(t) = team {
+                t.items(&mut named);
+            }
+            named
+        }
         false => vec![],
     };
     Ok(Searched {
@@ -18428,6 +18443,13 @@ async fn mcp(
                         }));
                     }
                     let only = (!only.is_empty()).then(|| search::Filter::and(only));
+                    // The session it reads in (a hook names its recall's with `in_session`): in the holdout arm, no
+                    // fact resting on the team's shared notes alone, nor their text ([`team_notes`]).
+                    let in_session = ["session_id", "in_session"]
+                        .iter()
+                        .find_map(|k| args[*k].as_str().map(str::trim).filter(|s| !s.is_empty()));
+                    let team = team_notes(&store, reads, who, in_session, hook).await;
+                    let notes = team.as_ref().map(|(t, _)| t);
                     let order = match args["order"].as_str() {
                         None | Some("relevance") => cards::Order::Relevance,
                         Some("newest") => cards::Order::Newest,
@@ -18440,7 +18462,7 @@ async fn mcp(
                             ));
                         }
                     };
-                    if !json_format {
+                    let answered = if !json_format {
                         let ask = cards::Ask {
                             query,
                             k,
@@ -18460,6 +18482,7 @@ async fn mcp(
                             dated,
                             judge: matches!(page, Value::Null)
                                 && args["judge"].as_bool() == Some(true),
+                            team: notes,
                         };
                         let cards = cards::search(reads, &store, who, &ask).await;
                         crate::phases::mark("cards search");
@@ -18517,6 +18540,7 @@ async fn mcp(
                                 only.as_ref(),
                                 judge,
                                 Some(Box::pin(source_text)),
+                                notes,
                             ),
                             arrived
                         );
@@ -18605,7 +18629,22 @@ async fn mcp(
                             }
                             Err(e) => Err(e),
                         }
+                    };
+                    // What it found of the team's shared notes, on the session it named: held back in the holdout
+                    // arm, handed in the other (a holdout runs: `team` is none otherwise).
+                    if let (Some((t, arm)), Some(sid)) = (&team, in_session) {
+                        let moment = if hook { "recall" } else { "search" };
+                        crate::sessions::note_team(
+                            &store,
+                            scope,
+                            who,
+                            sid,
+                            moment,
+                            (*arm, true),
+                            t.found(),
+                        );
                     }
+                    answered
                 }
                 "get_episode" => match args["document"].as_str().filter(|d| !d.is_empty()) {
                     Some(key) => document_text(reads, &store, who, key, args).await,
@@ -18841,7 +18880,8 @@ async fn mcp(
                             let ((mine, team), later) = notes;
                             // Whether its team's notes handed are recorded (`note_handed`): asked only when there are
                             // some.
-                            let runs = !team.is_empty() && holdout_runs(&store, scope).await;
+                            let runs = !team.is_empty()
+                                && crate::sessions::holdout_runs(&store, scope).await;
                             Ok::<_, anyhow::Error>((
                                 (crate::keep::about_first(about_you, mine), team),
                                 later,
@@ -21319,7 +21359,7 @@ async fn hand_late(
 /// (`crate::advice_lookups::outcome::RECALLED`), their use as the advice page counts it; and the team-shared notes it
 /// was handed (`team`, ids) or held back in the holdout arm (`withheld`), for the holdout's comparison
 /// (`crate::advice_lookups::outcome::TEAM_SHARED`). Its callers pass the team's handed only while a holdout runs in
-/// its scope ([`holdout_runs`]): with none, a session's row is as it was. On a task of its own, after the answer, each
+/// its scope ([`crate::sessions::holdout_runs`]): with none, a session's row is as it was. On a task of its own, after the answer, each
 /// in turn (two at once could each write the row over the other's): the hook never waits for it.
 #[allow(clippy::too_many_arguments)]
 fn note_handed(
@@ -21371,37 +21411,111 @@ fn note_handed(
     });
 }
 
-/// Whether a holdout runs in `scope`: its share of new sessions in the holdout arm is above 0
-/// (`crate::sessions::advice_holdout_in`; the server's `AMPUP_MEMORY_ADVICE_HOLDOUT` where the directory can't be read).
-async fn holdout_runs(store: &Store, scope: &Scope) -> bool {
-    match store.directory_behind().await {
-        Ok(d) => crate::sessions::advice_holdout_in(&d.dir, scope) > 0.0,
-        Err(_) => crate::sessions::holdout_share() > 0.0,
+/// What a search or a hook's recall does with the team's notes while a holdout runs in its scope: their shared notes
+/// (`crate::keep::shared_notes`) and the notes of their advice (`crate::advice::PREFIX`). In a session of the holdout
+/// arm, or one whose arm isn't known, a fact that cites only shared notes and the text of either are left out of what
+/// it answers, as the shared notes are at the session's start (`crate::keep::held_out`) and the advice's lines are
+/// whenever it is routed; facts from documents, systems and conversations stay, and so does what is the person's
+/// own. In the advice arm they stay. Either way it keeps which notes the search found (`found`), for the session's
+/// record (`crate::sessions::note_team`).
+struct TeamNotes {
+    /// The shared notes, by episode id.
+    ids: HashSet<String>,
+    /// Whether what rests on them alone is left out.
+    drop: bool,
+    /// The team's notes the search found, by episode id: shared notes a fact it found cites alone, and those whose
+    /// text it found.
+    found: std::sync::Mutex<std::collections::BTreeSet<String>>,
+}
+
+impl TeamNotes {
+    /// Whether a fact citing `sources` rests on the team's shared notes alone, kept as found where it does.
+    fn only<S: AsRef<str>>(&self, sources: &[S]) -> bool {
+        let only = !sources.is_empty() && sources.iter().all(|e| self.ids.contains(e.as_ref()));
+        if only {
+            let mut found = self.found.lock().unwrap();
+            found.extend(sources.iter().map(|e| e.as_ref().to_string()));
+        }
+        only
+    }
+
+    /// `hits` as the session reads them: where the notes are left out, none resting on them alone, as a hit or
+    /// grouped with one.
+    fn hits(&self, hits: &mut Vec<search::Hit>) {
+        hits.retain_mut(|h| {
+            if self.only(&h.fact.source_episodes) {
+                return !self.drop;
+            }
+            h.group
+                .retain(|f| !(self.only(&f.source_episodes) && self.drop));
+            true
+        });
+    }
+
+    /// `items` (source text found, what the query names) as the session reads them: where the notes are left out,
+    /// none of their text.
+    fn items(&self, items: &mut Vec<universal::Item>) {
+        items.retain(|i| {
+            let theirs = self.only(std::slice::from_ref(&i.episode_id)) || self.advice(i);
+            !(theirs && self.drop)
+        });
+    }
+
+    /// Whether `i` is a note of the team's advice (a person's own is theirs, under `crate::advice::MINE`), kept as
+    /// found where it is.
+    fn advice(&self, i: &universal::Item) -> bool {
+        let team = i.kind == "advice"
+            && i.document
+                .as_deref()
+                .is_some_and(|d| d.starts_with(crate::advice::PREFIX));
+        if team {
+            self.found.lock().unwrap().insert(i.episode_id.clone());
+        }
+        team
+    }
+
+    /// The team's notes found, by episode id.
+    fn found(&self) -> Vec<String> {
+        self.found.lock().unwrap().iter().cloned().collect()
     }
 }
 
-/// Whether session `id` of `who` is in the holdout arm (`crate::sessions::HOLDOUT`), whose team notes are held back:
-/// None where its row couldn't be read (by `until`, a hook's wait, where given). No session named is in no arm, and
-/// with no holdout running in `scope` ([`holdout_runs`]) the log isn't read: no new session is drawn into it.
-async fn held_out(
+/// The [`TeamNotes`] of a search in `who`'s session `id`, and that session's arm (`crate::sessions::held_out`: true
+/// in the holdout arm, None where it isn't known). A hook's recall that names no session (`hook`; its session may not
+/// be open yet) is of no known arm: the notes are left out of it and nothing is recorded, so what a holdout compares
+/// is never handed unrecorded. None while no holdout runs in `scope`, and for another search naming no session,
+/// which is in no arm: those answer as they did.
+async fn team_notes(
     store: &Store,
-    scope: &Scope,
+    reads: &Reads,
     who: &Principal,
     id: Option<&str>,
-    until: Option<Instant>,
-) -> Option<bool> {
-    let Some(id) = id else { return Some(false) };
-    if !holdout_runs(store, scope).await {
-        return Some(false);
+    hook: bool,
+) -> Option<(TeamNotes, Option<bool>)> {
+    let scope = reads.scope();
+    if (id.is_none() && !hook) || !crate::sessions::holdout_runs(store, scope).await {
+        return None;
     }
-    let find = crate::sessions::find(store, scope, who, id);
-    let found = match until {
-        Some(u) => tokio::time::timeout_at(u.into(), find).await.ok()?,
-        None => find.await,
+    let arm = match id {
+        Some(_) => crate::sessions::held_out(store, scope, who, id, None).await,
+        None => None,
     };
-    found
-        .ok()
-        .map(|l| l.session.is_some_and(|s| s.arm == crate::sessions::HOLDOUT))
+    let mut ids = HashSet::new();
+    for s in reads.sessions() {
+        match crate::keep::shared_notes(s, store).await {
+            Ok(found) => ids.extend(found),
+            Err(e) => eprintln!(
+                "search_memory: {}'s shared notes weren't read: {e:#}",
+                s.scope()
+            ),
+        }
+    }
+    let notes = TeamNotes {
+        ids,
+        drop: arm != Some(false),
+        found: Default::default(),
+    };
+    Some((notes, arm))
 }
 
 /// Where in its session an advice call was asked (`crate::advice_lookups::Lookup::moment`): the moment it names,
@@ -21519,7 +21633,7 @@ async fn advise_tool(
             // What goes out with the advice: in the holdout arm, not the team's.
             early_arm = match &notes {
                 Some(((_, team), _)) if !team.is_empty() => {
-                    held_out(store, scope, who, id, until).await
+                    crate::sessions::held_out(store, scope, who, id, until).await
                 }
                 _ => Some(false),
             };
@@ -21731,12 +21845,14 @@ async fn advise_tool(
         let arm = match early_arm {
             Some(a) if notes.1.is_empty() || sid == id => Some(a),
             _ if notes.1.is_empty() => Some(false),
-            _ => held_out(store, scope, who, sid, until).await,
+            _ => crate::sessions::held_out(store, scope, who, sid, until).await,
         };
         let ((mine, team), withheld) = crate::keep::held_out(arm != Some(false), notes);
         if let Some(sid) = sid {
             let (shared, withheld) = match arm {
-                Some(_) if !team.is_empty() && holdout_runs(store, scope).await => {
+                Some(_)
+                    if !team.is_empty() && crate::sessions::holdout_runs(store, scope).await =>
+                {
                     (ids.of(&team), vec![])
                 }
                 Some(_) => (vec![], ids.of(&withheld)),
@@ -22064,17 +22180,34 @@ async fn session_fire(
         if crate::sessions::recorded(&l) {
             return Ok(json!({"op": "none", "text": "", "why": "recorded", "confidence": 0.0}));
         }
-        let answered = Box::pin(crate::answer::respond(
+        // In the holdout arm, not with the team's shared notes; which of them it read, or held back, is recorded.
+        let held_out = l
+            .session
+            .as_ref()
+            .is_some_and(|s| s.arm == crate::sessions::HOLDOUT);
+        let (answered, team) = Box::pin(crate::answer::respond(
             session,
             store,
             who,
             one_caller,
-            &event.kind,
+            (&event.kind, held_out),
             answer,
         ))
         .await
         .map_err(|e| crate::runs::Refused(format!("{e:#}")))?;
         crate::phases::mark("answered");
+        if !team.is_empty() {
+            let runs = held_out || crate::sessions::holdout_runs(store, session.scope()).await;
+            crate::sessions::note_team(
+                store,
+                session.scope(),
+                who,
+                &l.answer_id,
+                "answer",
+                (Some(held_out), runs),
+                team,
+            );
+        }
         return Ok(answered);
     }
     // A stop that sends a part answers once it is kept ([`get_advice_tool`]).
@@ -24201,6 +24334,7 @@ async fn ask(session: &Session, store: &Store, who: &Principal, args: &Value) ->
         None,
         false,
         Some(Box::pin(source_text)),
+        None,
     )
     .await?;
     let mut sources = String::new();
