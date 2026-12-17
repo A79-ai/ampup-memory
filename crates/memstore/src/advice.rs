@@ -139,6 +139,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::advice_curate as curate;
+use crate::advice_generic as generic;
 use crate::extract::train_log;
 use crate::extract::{Extractor, Refused};
 use crate::{Episode, Principal, Scope, Session, Store};
@@ -849,6 +850,17 @@ struct Map {
     /// the sessions the candidate isn't, until the runs served each settle which one is kept.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     trials: BTreeMap<String, Trial>,
+    /// Notes retired because the judge found every step of them redundant often enough ([`curb`], [`Curbed::spent`]):
+    /// served to no one, listed with why. Every learn decides again, so a rewrite with a step agents need serves the
+    /// note again. Never an admin's note.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    redundant: BTreeSet<String>,
+    /// Items the curb would drop as redundant ([`spent_item`]), checked once each against the rules people set in
+    /// their graded requests ([`crate::advice_generic::corrected_by`]): a note's key → item id → whether rules of
+    /// enough people say the same, which spares it. A lesson several people corrected agents on stays in its note,
+    /// for the standing rules every task is handed to take up ([`crate::keep`]).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    corrected: BTreeMap<String, BTreeMap<String, bool>>,
     /// Team notes an org admin wrote ([`write_admin`]): a note's key → who wrote it and the label they gave where it
     /// came from. Served as written, ratified by the admin's word, and pinned: no learn writes it again, trims it,
     /// withholds it, merges its situation away or takes it out of the map, whatever runs come in, until an admin
@@ -1018,6 +1030,10 @@ struct Pinned {
     at: i64,
 }
 
+/// Why a note retired as redundant ([`Map::redundant`]) is served to no one, as listings say it.
+const RETIRED_REDUNDANT: &str =
+    "every step is one agents took anyway: the judge found each redundant often enough";
+
 /// What a document key's end marks as a note's candidate rather than the note ([`Space::trial_note`]).
 const TRIAL_SUFFIX: &str = "~trial";
 
@@ -1032,6 +1048,10 @@ struct Trial {
     written: Written,
     /// When the trial began (µs): only runs since then compare the two.
     since: i64,
+    /// The candidate's earlier versions (episode ids), before learning curbed it while on trial ([`curb`]): runs
+    /// served one of them were served the candidate.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    earlier: Vec<String>,
 }
 
 /// Whether a note's rewrite is tried against it before it replaces it (`AMPUP_MEMORY_ADVICE_TRIALS`, on unless set to
@@ -1363,8 +1383,42 @@ impl Map {
             })
     }
 
-    /// The notes the index serves: none withheld by reward, held by an admin or of the conversation itself. A note
-    /// whose runs aren't backed is served too ([`Map::needs_backing`]: it isn't ratified).
+    /// The ids of note `k`'s items the curb spares: rules enough people set say the same ([`Map::corrected`]).
+    fn spared(&self, k: &str) -> BTreeSet<String> {
+        self.corrected
+            .get(k)
+            .map(|m| {
+                m.iter()
+                    .filter(|(_, c)| **c)
+                    .map(|(id, _)| id.clone())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Retires note `k` as redundant where every step of it is ([`Curbed::spent`]), or serves it again where not
+    /// ([`Map::redundant`]).
+    fn redundant_now(&mut self, k: &str, spent: bool, space: &Space) {
+        let changed = match spent {
+            true => self.redundant.insert(k.to_string()),
+            false => self.redundant.remove(k),
+        };
+        if changed {
+            eprintln!(
+                "advice {}{k}: {}",
+                space.tag(),
+                match spent {
+                    true =>
+                        "every step is one agents took anyway (the judge found each redundant often enough): the \
+                             note is retired, served to no one",
+                    false => "the note has a step agents need again: served again",
+                }
+            );
+        }
+    }
+
+    /// The notes the index serves: none withheld by reward, held by an admin, retired as redundant or of the
+    /// conversation itself. A note whose runs aren't backed is served too ([`Map::needs_backing`]: it isn't ratified).
     fn served_notes(&self) -> BTreeSet<String> {
         let conversation = self.conversation();
         self.notes
@@ -1372,6 +1426,7 @@ impl Map {
             .filter(|k| {
                 !self.withheld.contains_key(*k)
                     && !self.held.contains(*k)
+                    && !self.redundant.contains(*k)
                     && !conversation.contains(*k)
             })
             .cloned()
@@ -1570,6 +1625,16 @@ pub struct Learned {
     /// Notes written or edited into a broken form ([`malformed`]) and refused: the one before stays.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub malformed: usize,
+    /// Items a team note's writer or editor added that the gate dropped as generic practice
+    /// ([`crate::advice_generic`]).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub generic: usize,
+    /// Items the gate found generic but kept, as rules several people set say the same.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub generic_corrected: usize,
+    /// Notes refused because every step their writer wrote was generic practice ([`Generic`]): the one before stays.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub generic_notes: usize,
     /// Notes with new runs left as they were because nobody was served or routed to them lately, and none of their
     /// runs was graded lately (`AMPUP_MEMORY_ADVICE_EDIT_IDLE_DAYS`).
     #[serde(default, skip_serializing_if = "is_zero")]
@@ -2429,6 +2494,7 @@ async fn withheld(store: &Store, scope: &Scope, map: Option<&Map>) -> BTreeSet<S
         return BTreeSet::new();
     };
     let mut out = m.held.clone();
+    out.extend(m.redundant.iter().cloned());
     out.extend(m.conversation());
     if !m.withheld.is_empty() && curate::on(store, scope).await {
         out.extend(m.withheld.keys().cloned());
@@ -2854,6 +2920,9 @@ pub async fn trail(
             if m.held.contains(k) {
                 v["held"] = json!(true);
             }
+            if m.redundant.contains(k) {
+                v["retired"] = json!(RETIRED_REDUNDANT);
+            }
             if let Some(why) = m.unbacked(k).filter(|_| !counted) {
                 v["needs_backing"] = json!(why);
             }
@@ -3155,6 +3224,9 @@ pub async fn usage(
                 }
                 if m.held.contains(&bare) {
                     v["held"] = json!(true);
+                }
+                if m.redundant.contains(&bare) {
+                    v["retired"] = json!(RETIRED_REDUNDANT);
                 }
                 if let Some(why) = unbacked.filter(|_| !mine) {
                     v["needs_backing"] = json!(why);
@@ -4661,6 +4733,7 @@ async fn promote(
     runs: &[&Run],
     min_people: usize,
     store: &Store,
+    checked: Option<Checked<'_>>,
 ) -> Result<Option<(String, bool)>> {
     let this = key(category, situation);
     let mut by_person: BTreeMap<&str, Vec<&Run>> = BTreeMap::new();
@@ -4768,7 +4841,13 @@ async fn promote(
         (None, _) => Ok(None),
         (Some(_), None) => Ok(Some((String::new(), false))),
         (Some(_), Some(_)) if bad.is_some() => Err(Malformed(bad.unwrap_or_default()).into()),
-        (Some(_), Some(n)) => Ok(Some((n, backed_step))),
+        (Some(_), Some(n)) => match checked {
+            Some(c) => Ok(Some((
+                ungeneric(c, &this, &format!("{category}: {situation}"), when, &n).await?,
+                backed_step,
+            ))),
+            None => Ok(Some((n, backed_step))),
+        },
     }
 }
 
@@ -4788,6 +4867,7 @@ async fn note(
     avoid: &[String],
     reflector: Option<&Extractor>,
     store: &Store,
+    checked: Option<Checked<'_>>,
 ) -> Result<Option<(String, bool)>> {
     let this = key(category, situation);
     let shown = note_runs(runs);
@@ -4885,7 +4965,13 @@ async fn note(
     if let Some(why) = bad {
         return Err(Malformed(why).into());
     }
-    Ok(kept.and_then(|k| k.0).map(|n| (n, backed_step)))
+    let kept = match (kept.and_then(|k| k.0), checked) {
+        (Some(n), Some(c)) => {
+            Some(ungeneric(c, &this, &format!("{category}: {situation}"), when, &n).await?)
+        }
+        (n, _) => n,
+    };
+    Ok(kept.map(|n| (n, backed_step)))
 }
 
 /// What an item cites as resting on ([`NOTE_KINDS`]): `(runs: R2, R5)` or `(runs: procedures)`. The item without
@@ -5218,6 +5304,7 @@ async fn edit(
     (served, tally): (&str, &BTreeMap<(String, String), ItemTally>),
     reflector: Option<&Extractor>,
     store: &Store,
+    checked: Option<Checked<'_>>,
 ) -> Result<Option<(String, curate::Edits, bool)>> {
     let this = key(category, situation);
     let shown = note_runs(runs);
@@ -5352,6 +5439,21 @@ async fn edit(
             })
         })
         .collect();
+    let edits = match checked {
+        Some(c) => {
+            ungeneric_edits(
+                c,
+                &this,
+                &format!("{category}: {situation}"),
+                when,
+                old,
+                &parsed,
+                edits,
+            )
+            .await
+        }
+        None => edits,
+    };
     let (edited, done) = curate::apply(&parsed, &edits);
     log.verdict(json!({"well_formed": true, "edits": done, "unbacked_dropped": unbacked}))
         .await;
@@ -5572,8 +5674,20 @@ fn budget_rule() -> String {
 }
 
 /// Sessions the judge must have found an item redundant in (the agent did what it says, and would have without the
-/// note), with none it helped in, before learning drops the item from its note ([`curb`]).
+/// note) before learning drops the item from its note ([`curb`]), and [`REDUNDANT_PER_HELPED`] times as many as it
+/// helped in.
 const REDUNDANT_DROP: usize = 3;
+
+/// How many sessions the judge must have found an item redundant in for each it helped in, for the item to be dropped
+/// ([`curb`]). With none it helped in required, one helped verdict kept an item for good: on one org, items
+/// redundant in 13 sessions and helped in 1 stayed served. The judge's verdict on an item varies with the session, so
+/// one helped session is weak ground for keeping it forever.
+const REDUNDANT_PER_HELPED: usize = 3;
+
+/// Whether the judge's verdicts on an item (`t`) are enough to drop it ([`curb`]).
+fn spent_item(t: ItemTally) -> bool {
+    t.redundant >= REDUNDANT_DROP && t.redundant >= REDUNDANT_PER_HELPED * t.helped
+}
 
 /// The sections whose items [`curb`] may drop to keep a note within [`NOTE_BUDGET`]: those served, but When.
 const CURBED: [&str; 5] = [
@@ -5605,8 +5719,11 @@ fn item_value(section: &str, item: &str, t: ItemTally) -> i64 {
 /// What [`curb`] dropped from a note.
 #[derive(Debug, Default)]
 struct Curbed {
-    /// Items the judge found redundant in [`REDUNDANT_DROP`] sessions or more, and helpful in none.
+    /// Items the judge found redundant often enough ([`spent_item`]).
     redundant: usize,
+    /// Whether every step of the note is such an item (none spared): the note is retired, not served
+    /// ([`Map::redundant`]), and its text is left as it was.
+    spent: bool,
     /// Items dropped to bring it within [`NOTE_BUDGET`].
     over_budget: usize,
     /// What an agent was served of it before, and is now, in characters.
@@ -5615,10 +5732,14 @@ struct Curbed {
 }
 
 /// `note` (whose items the judge's verdicts name under `served`, its key as sessions name it) without the items the
-/// judge found redundant in at least [`REDUNDANT_DROP`] sessions and helped in none ([`item_tallies`], counterfactual
-/// verdicts only), then, given a `budget`, while what an agent is served of it runs past it, without its
-/// lowest-value item ([`item_value`]; of equal value, the later). Whole items only, never its last step, so a curbed
-/// note is never [`malformed`] for it; When is kept whole even past the budget. What it dropped.
+/// judge found redundant often enough ([`spent_item`]; [`item_tallies`], counterfactual verdicts only) but those in
+/// `spared` (rules several people set say the same: [`crate::advice_generic`]), then, given a `budget`, while what an
+/// agent is served of it runs past it, without its lowest-value item ([`item_value`]; of equal value, the later).
+/// Whole items only, never its last step for the budget, so a curbed note is never [`malformed`] for it; When is
+/// kept whole even past the budget. Where every step is redundant so, the note is left as it was and said spent
+/// ([`Curbed::spent`]): a note of steps agents take anyway is retired, never served with its steps gone. Item ids
+/// name a lesson across the note's versions ([`curate::mint_id`]), the trial's rewrite too, so their verdicts add up.
+/// What it dropped.
 ///
 /// Only a note the model has just written or edited, told the budget, is cut to it: there it trims what the writer
 /// ran over by. A note written before is cut only by the judge's evidence. Cut to the budget by kind and position
@@ -5629,6 +5750,7 @@ fn curb(
     note: &str,
     served: &str,
     tally: &BTreeMap<(String, String), ItemTally>,
+    spared: &BTreeSet<String>,
     today: chrono::NaiveDate,
     budget: Option<usize>,
 ) -> (String, Curbed) {
@@ -5670,15 +5792,18 @@ fn curb(
         ..Curbed::default()
     };
     let mut drop: BTreeSet<usize> = BTreeSet::new();
-    for (i, (section, item)) in items.iter().enumerate() {
-        let t = judged(item);
-        if t.redundant >= REDUNDANT_DROP
-            && t.helped == 0
-            && (section != "Steps" || steps_left(&drop) > 1)
+    for (i, (_, item)) in items.iter().enumerate() {
+        if spent_item(judged(item)) && !curate::item_id(item).is_some_and(|id| spared.contains(id))
         {
             drop.insert(i);
             done.redundant += 1;
         }
+    }
+    if steps_left(&BTreeSet::new()) > 0 && steps_left(&drop) == 0 {
+        done.spent = true;
+        done.redundant = 0;
+        done.after = done.before;
+        return (note.to_string(), done);
     }
     let mut text = without(&drop);
     while let Some(budget) = budget
@@ -5786,6 +5911,231 @@ pub(crate) fn malformed(note: &str) -> Option<String> {
 /// A note refused for its form ([`malformed`]): the note it would replace stays.
 #[derive(Debug)]
 pub(crate) struct Malformed(pub String);
+
+/// A note refused because every step its writer wrote is generic practice ([`ungeneric`]): the note it would replace
+/// stays, and the next is asked for once enough new runs come in, as after [`Malformed`].
+#[derive(Debug)]
+pub(crate) struct Generic(pub usize);
+
+impl std::fmt::Display for Generic {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "every step it wrote is generic practice ({} items dropped)",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for Generic {}
+
+/// Judged sessions an item must have helped in for the generic gate never to ask of it ([`ungeneric`]).
+const HELPED_KEEP: usize = 2;
+
+/// What checks a team note's writer and editor for generic practice ([`crate::advice_generic`]), with the judge's
+/// verdicts on items, by note key and item id ([`item_tallies`]).
+type Checked<'a> = (
+    &'a generic::Gate<'a>,
+    &'a BTreeMap<(String, String), ItemTally>,
+);
+
+/// An item as the decisions model is asked of it: without its id or its marker, its continuation lines kept.
+fn asked_item(item: &str) -> String {
+    let plain = curate::without_ids(item);
+    let (first, rest) = plain.split_once('\n').unwrap_or((&plain, ""));
+    let first = item_text(first).unwrap_or(first).trim();
+    match rest.trim().is_empty() {
+        true => first.to_string(),
+        false => format!("{first}\n{}", rest.trim_end()),
+    }
+}
+
+/// `note`, team note `key`'s (of `situation`, `category: situation`, whose When is `when`), as its writer wrote it,
+/// without the items of its [`KINDED`] sections the gate finds generic practice ([`generic::Gate::generic`]). An
+/// item already in the note that helped agents in [`HELPED_KEEP`] judged sessions is never asked. [`Generic`] where
+/// no step is left.
+async fn ungeneric(
+    (gate, tally): Checked<'_>,
+    key: &str,
+    situation: &str,
+    when: &str,
+    note: &str,
+) -> Result<String> {
+    let items = std::cell::RefCell::new(vec![]);
+    map_items(note, |_, item| {
+        items.borrow_mut().push(item.to_string());
+        Some(item.to_string())
+    });
+    let items = items.into_inner();
+    if items.is_empty() {
+        return Ok(note.to_string());
+    }
+    let proven: Vec<bool> = items
+        .iter()
+        .map(|item| {
+            let id = curate::item_id(item)
+                .map(String::from)
+                .unwrap_or_else(|| curate::mint_id(key, item, 0));
+            tally
+                .get(&(key.to_string(), id))
+                .is_some_and(|t| t.helped >= HELPED_KEEP)
+        })
+        .collect();
+    let asked: Vec<String> = items.iter().map(|i| asked_item(i)).collect();
+    let today = chrono::Utc::now().date_naive();
+    let drop = gate
+        .generic(situation, when, &served_text(note, today), &asked, &proven)
+        .await;
+    let dropped = drop.iter().filter(|d| **d).count();
+    if dropped == 0 {
+        return Ok(note.to_string());
+    }
+    let at = std::cell::Cell::new(0);
+    let (text, _) = map_items(note, |_, item| {
+        let i = at.get();
+        at.set(i + 1);
+        (!drop.get(i).copied().unwrap_or(false)).then(|| item.to_string())
+    });
+    if !has_steps(&text) {
+        return Err(Generic(dropped).into());
+    }
+    Ok(text)
+}
+
+/// `edits` to team note `old` (of `situation`, whose When is `when`) without each that adds or rewrites an item of a
+/// [`KINDED`] section with what the gate finds generic practice ([`generic::Gate::generic`]): such an item isn't
+/// added, and one rewritten so stays as it was. A rewrite of an item that helped agents in [`HELPED_KEEP`] judged
+/// sessions is never asked.
+async fn ungeneric_edits(
+    (gate, tally): Checked<'_>,
+    key: &str,
+    situation: &str,
+    when: &str,
+    old: &str,
+    parsed: &curate::Note,
+    edits: Vec<curate::Edit>,
+) -> Vec<curate::Edit> {
+    let kinded = |s: &str| KINDED.iter().any(|k| curate::same_section(k, s));
+    let mut asked = vec![];
+    let mut proven = vec![];
+    let mut at = vec![];
+    for (i, e) in edits.iter().enumerate() {
+        let (curate::Edit::Add { text, .. } | curate::Edit::Modify { text, .. }) = e else {
+            continue;
+        };
+        if !parsed.lands_in(e).is_some_and(kinded) {
+            continue;
+        }
+        asked.push(asked_item(&format!("- {text}")));
+        proven.push(match e {
+            curate::Edit::Modify { id, .. } => tally
+                .get(&(key.to_string(), id.clone()))
+                .is_some_and(|t| t.helped >= HELPED_KEEP),
+            _ => false,
+        });
+        at.push(i);
+    }
+    if asked.is_empty() {
+        return edits;
+    }
+    let today = chrono::Utc::now().date_naive();
+    let drop = gate
+        .generic(situation, when, &served_text(old, today), &asked, &proven)
+        .await;
+    let dropped: BTreeSet<usize> = at
+        .into_iter()
+        .zip(drop)
+        .filter(|(_, d)| *d)
+        .map(|(i, _)| i)
+        .collect();
+    edits
+        .into_iter()
+        .enumerate()
+        .filter(|(i, _)| !dropped.contains(i))
+        .map(|(_, e)| e)
+        .collect()
+}
+
+/// Checks each item of `space`'s notes and rewrites on trial the curb would drop as redundant ([`spent_item`]),
+/// and not checked before, against the rules people set in their graded requests
+/// ([`generic::corrected_by`]), and records what it finds ([`Map::corrected`]): an item rules of
+/// [`generic::CORRECTED_PEOPLE`] people say the same as is spared. One the decisions model didn't answer is asked
+/// again at the next learn. Never an admin's or a held note.
+async fn check_corrected(
+    session: &crate::Session,
+    store: &Store,
+    who: &crate::Principal,
+    space: &Space,
+    map: &mut Map,
+    tally: &BTreeMap<(String, String), ItemTally>,
+    gate: &generic::Gate<'_>,
+) -> Result<()> {
+    let tag = space.tag();
+    let due: BTreeSet<String> = tally
+        .iter()
+        .filter(|(_, t)| spent_item(**t))
+        .filter_map(|((n, _), _)| n.strip_prefix(tag).map(String::from))
+        .collect();
+    let keys: Vec<String> = map
+        .notes
+        .keys()
+        .chain(map.trials.keys())
+        .filter(|k| due.contains(*k) && !map.admin.contains_key(*k) && !map.held.contains(*k))
+        .cloned()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let (mut spared, mut checked) = (0, 0);
+    for k in keys {
+        let served = format!("{tag}{k}");
+        for doc in [space.note(&k), space.trial_note(&k)] {
+            let Some((_, _, b)) = session.document(store, who, &doc, None).await? else {
+                continue;
+            };
+            let text = String::from_utf8_lossy(&b).into_owned();
+            let items = std::cell::RefCell::new(vec![]);
+            map_items_in(&text, &CURBED, |_, item| {
+                items.borrow_mut().push(item.to_string());
+                Some(item.to_string())
+            });
+            for item in items.into_inner() {
+                let Some(id) = curate::item_id(&item).map(String::from) else {
+                    continue;
+                };
+                let eligible = tally
+                    .get(&(served.clone(), id.clone()))
+                    .is_some_and(|t| spent_item(*t));
+                if !eligible || map.corrected.get(&k).is_some_and(|m| m.contains_key(&id)) {
+                    continue;
+                }
+                let Some(n) =
+                    generic::corrected_by(gate.d, gate.corrections, &asked_item(&item)).await
+                else {
+                    continue;
+                };
+                let corrected = n >= generic::CORRECTED_PEOPLE;
+                checked += 1;
+                if corrected {
+                    spared += 1;
+                    eprintln!(
+                        "advice {served}: item {id} is redundant by the judge's verdicts, kept: rules {n} people set say \
+                         the same"
+                    );
+                }
+                map.corrected
+                    .entry(k.clone())
+                    .or_default()
+                    .insert(id, corrected);
+            }
+        }
+    }
+    if checked > 0 {
+        eprintln!(
+            "advice: {checked} items the judge found redundant checked against the rules people set: {spared} spared"
+        );
+    }
+    Ok(())
+}
 
 impl std::fmt::Display for Malformed {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -6809,6 +7159,21 @@ async fn learn_space_with(
         Some(_) => personal_runs(store, scope).await,
         None => None,
     };
+    // A team's notes are checked for generic practice as they are written, and what the curb would drop for
+    // redundant against the rules people set, where there is a decisions model ([`crate::advice_generic`]).
+    let corrections = generic::Corrections::of(
+        runs.iter()
+            .filter_map(|r| r.rule.as_deref().map(|rule| (r.asker.as_str(), rule))),
+    );
+    let gate = match (&space.owner, deciding.as_ref()) {
+        (None, Some(d)) if generic::on() => Some(generic::Gate::new(&d.d, &corrections)),
+        _ => None,
+    };
+    if let Some(g) = &gate {
+        let session = store.pin(scope, crate::MAIN).await?;
+        check_corrected(&session, store, &who, space, &mut map, &tally, g).await?;
+    }
+    let checked: Option<Checked<'_>> = gate.as_ref().map(|g| (g, &tally));
     // Candidates whose trial they won ([`Trial`]): each replaces its note once the pass writes its documents.
     let mut kept_trials: Vec<(String, String)> = vec![];
     // Read through until the notes are asked of the model, and let go then.
@@ -6931,7 +7296,7 @@ async fn learn_space_with(
             if let Some((id, _, _)) = &candidate {
                 for r in rs.iter().filter(|r| r.at >= t.since && !judged(r)) {
                     match r.versions.get(&served) {
-                        Some(v) if v == id => {
+                        Some(v) if v == id || t.earlier.contains(v) => {
                             tried.0 += 1;
                             tried.1 += usize::from(r.right);
                         }
@@ -6953,6 +7318,23 @@ async fn learn_space_with(
             match candidate {
                 None => {
                     map.trials.remove(&k);
+                }
+                // The note was retired as redundant ([`Map::redundant`]): served to no one, its runs can't be
+                // compared with the rewrite's, which replaces it (curbed as every note is kept).
+                Some((_, _, b)) if map.redundant.contains(&k) => {
+                    eprintln!(
+                        "advice {served}: the note was retired as redundant; its rewrite on trial replaces it"
+                    );
+                    map.trials.remove(&k);
+                    map.notes.insert(k.clone(), t.hash.clone());
+                    map.written.insert(k.clone(), t.written.clone());
+                    map.wrote
+                        .insert(k.clone(), LastWrite::now("trial", t.written.runs));
+                    kept_trials.push((k.clone(), String::from_utf8_lossy(&b).into_owned()));
+                    done.trials_kept += 1;
+                    if !rewriting {
+                        continue;
+                    }
                 }
                 Some(_) if tried.0 < min || stayed.0 < min => {
                     let days = trial_days();
@@ -7113,7 +7495,15 @@ async fn learn_space_with(
                     // Curbed before it is edited, so the editor reads, and the shrink guard measures from, the note as
                     // learning keeps it.
                     (
-                        curb(&text, &format!("{}{k}", space.tag()), &tally, today, None).0,
+                        curb(
+                            &text,
+                            &format!("{}{k}", space.tag()),
+                            &tally,
+                            &map.spared(&k),
+                            today,
+                            None,
+                        )
+                        .0,
                         seen,
                     )
                 }),
@@ -7174,6 +7564,8 @@ async fn learn_space_with(
     map.written.retain(|k, _| keep(k));
     map.withheld.retain(|k, _| keep(k));
     map.trials.retain(|k, _| keep(k));
+    map.redundant.retain(|k| keep(k) && !admin.contains_key(k));
+    map.corrected.retain(|k, _| keep(k));
     map.refused_notes.retain(|k, _| keep(k));
     map.needs_backing = needs_backing;
     let notes = &map.notes;
@@ -7198,7 +7590,7 @@ async fn learn_space_with(
                     let n = match &old {
                         // Promoted from people's own notes: written whole each night, never edited.
                         _ if promoting => {
-                            promote(cx, scope, (&c, &s, &when), &rs, min_people, store)
+                            promote(cx, scope, (&c, &s, &when), &rs, min_people, store, checked)
                                 .await
                                 .map(|n| n.map(|(t, b)| (t, None, b)))
                         }
@@ -7216,6 +7608,7 @@ async fn learn_space_with(
                             (&served, judged),
                             reflector,
                             store,
+                            checked,
                         )
                         .await
                         .map(|n| n.map(|(t, e, b)| (t, Some(e), b))),
@@ -7231,6 +7624,7 @@ async fn learn_space_with(
                             &avoid,
                             reflector,
                             store,
+                            checked,
                         )
                         .await
                         .map(|n| n.map(|(t, b)| (t, None, b))),
@@ -7246,6 +7640,8 @@ async fn learn_space_with(
     // The notes written whole or edited here, their items' ids stamped as they were.
     let mut stamped = BTreeSet::new();
     for (k, text) in kept_trials {
+        // Kept as every note is: curbed by the verdicts its trial brought too.
+        let text = kept_note(text, &k, &mut map, space, &by_id, &tally, today, &mut done);
         docs.push(
             Episode::sourced(&space.source, text.as_bytes(), &entries).version_of(&space.note(&k)),
         );
@@ -7255,7 +7651,16 @@ async fn learn_space_with(
     // records the merge.
     for (k, m) in &merged_now {
         if map.notes.contains_key(k) {
-            let text = kept_note(m.clone(), k, &map, space, &by_id, &tally, today, &mut done);
+            let text = kept_note(
+                m.clone(),
+                k,
+                &mut map,
+                space,
+                &by_id,
+                &tally,
+                today,
+                &mut done,
+            );
             docs.push(
                 Episode::sourced(&space.source, text.as_bytes(), &entries)
                     .version_of(&space.note(k)),
@@ -7340,20 +7745,34 @@ async fn learn_space_with(
             }
             // A rewrite of a note there is goes on trial against it ([`trials`]): kept as a candidate, served to
             // part of the sessions, while the note stays as it was.
+            // A note retired as redundant ([`Map::redundant`]) is served to no one, so a trial could never compare its
+            // runs with the rewrite's: the rewrite replaces it, as a note written again whole does.
             Ok(Some((text, _, _)))
                 if trials()
                     && map.notes.contains_key(&k)
+                    && !map.redundant.contains(&k)
                     && !pass.rewrite.contains(&k)
                     && !pass.written_now.contains(&k) =>
             {
                 let text = tag_repos(&stamp_ids(&text, &k), &by_id);
-                let (text, _) = curb(
+                let (text, cut) = curb(
                     &text,
                     &format!("{}{k}", space.tag()),
                     &tally,
+                    &map.spared(&k),
                     today,
                     Some(map.budget(&k)),
                 );
+                if cut.spent {
+                    eprintln!(
+                        "advice {}{k}: written again, but every step of the rewrite is one agents took anyway: no trial, \
+                         the note stays",
+                        space.tag()
+                    );
+                    map.written.insert(k, w);
+                    progress.save(&mut map, docs).await?;
+                    continue;
+                }
                 docs.push(
                     Episode::sourced(&space.source, text.as_bytes(), &entries)
                         .version_of(&space.trial_note(&k)),
@@ -7369,6 +7788,7 @@ async fn learn_space_with(
                         hash: h,
                         written: w,
                         since: crate::now_micros(),
+                        earlier: vec![],
                     },
                 );
                 done.trials_begun += 1;
@@ -7382,9 +7802,11 @@ async fn learn_space_with(
                     &text,
                     &format!("{}{k}", space.tag()),
                     &tally,
+                    &map.spared(&k),
                     today,
                     Some(map.budget(&k)),
                 );
+                map.redundant_now(&k, cut.spent, space);
                 if cut.redundant + cut.over_budget > 0 {
                     eprintln!(
                         "advice {}{k}: written, curbed: {} redundant items and {} past the budget dropped ({} → {} characters served)",
@@ -7437,10 +7859,18 @@ async fn learn_space_with(
                 done.notes += 1;
             }
             Ok(None) => done.dropped += 1,
-            // A note refused for its form ([`malformed`]): the one before stays as it was, and none is asked for
-            // again until enough new runs come in ([`rewrite`]), as after the shrink guard.
-            Err(e) if e.downcast_ref::<Malformed>().is_some() => {
+            // A note refused for its form ([`malformed`]), or because every step written was generic practice
+            // ([`Generic`]): the one before stays as it was, and none is asked for again until enough new runs come
+            // in ([`rewrite`]), as after the shrink guard.
+            Err(e)
+                if e.downcast_ref::<Malformed>().is_some()
+                    || e.downcast_ref::<Generic>().is_some() =>
+            {
                 eprintln!("advice {k}: refused: {e}; the note stays as it was");
+                match e.downcast_ref::<Generic>().is_some() {
+                    true => done.generic_notes += 1,
+                    false => done.malformed += 1,
+                }
                 match map.notes.contains_key(&k) {
                     true => {
                         let shown = map
@@ -7455,7 +7885,6 @@ async fn learn_space_with(
                         map.written.insert(k, w);
                     }
                 }
-                done.malformed += 1;
             }
             // A note the model refused (a content filter) is set aside for this learn, and asked for again at the next;
             // refused [`NOTE_TRIES`] times for the same runs, it waits for them to change.
@@ -7498,12 +7927,22 @@ async fn learn_space_with(
         progress.save(&mut map, docs).await?;
     }
     drop(written);
+    if let Some(g) = &gate {
+        done.generic = g.dropped.load(std::sync::atomic::Ordering::Relaxed);
+        done.generic_corrected = g.corrected.load(std::sync::atomic::Ordering::Relaxed);
+    }
     // A note not written again here is kept as every note is written, with no model call: one written before items
     // had ids gets them, and one holding items agents kept doing anyway loses them ([`curb`]; the budget is the
     // writer's to keep). A note an admin held stays as they held it, and one an admin wrote as they wrote it.
     let mut tidied = vec![];
     let session = store.pin(scope, crate::MAIN).await?;
-    for k in map.notes.keys().filter(|k| !stamped.contains(*k)) {
+    let keys: Vec<String> = map
+        .notes
+        .keys()
+        .filter(|k| !stamped.contains(*k))
+        .cloned()
+        .collect();
+    for k in &keys {
         let Some((_, _, b)) = session.document(store, &who, &space.note(k), None).await? else {
             continue;
         };
@@ -7511,7 +7950,7 @@ async fn learn_space_with(
         let text = kept_note(
             was.clone(),
             k,
-            &map,
+            &mut map,
             space,
             &by_id,
             &tally,
@@ -7524,6 +7963,57 @@ async fn learn_space_with(
                     .version_of(&space.note(k)),
             );
             tidied.push(k.clone());
+        }
+    }
+    // A rewrite on trial is curbed as its note is, by the verdicts of the sessions served it: served to half the
+    // sessions, it would otherwise keep what agents take anyway for as long as its trial runs. One left with no step
+    // agents need is dropped, and the note stays.
+    let trials: Vec<String> = map
+        .trials
+        .keys()
+        .filter(|k| !map.admin.contains_key(*k) && !map.held.contains(*k))
+        .cloned()
+        .collect();
+    for k in trials {
+        let Some((id, _, b)) = session
+            .document(store, &who, &space.trial_note(&k), None)
+            .await?
+        else {
+            continue;
+        };
+        let was = String::from_utf8_lossy(&b).into_owned();
+        let (text, cut) = curb(
+            &was,
+            &format!("{}{k}", space.tag()),
+            &tally,
+            &map.spared(&k),
+            today,
+            None,
+        );
+        if cut.spent {
+            eprintln!(
+                "advice {}{k}: every step of its rewrite on trial is one agents took anyway: the rewrite is dropped, \
+                 the note stays",
+                space.tag()
+            );
+            map.trials.remove(&k);
+            done.trials_dropped += 1;
+        } else if text != was {
+            eprintln!(
+                "advice {}{k}: its rewrite on trial curbed: {} redundant items dropped ({} → {} characters served)",
+                space.tag(),
+                cut.redundant,
+                cut.before,
+                cut.after
+            );
+            docs.push(
+                Episode::sourced(&space.source, text.as_bytes(), &entries)
+                    .version_of(&space.trial_note(&k)),
+            );
+            if let Some(t) = map.trials.get_mut(&k) {
+                t.earlier.push(id);
+            }
+            done.curbed += 1;
         }
     }
     drop(session);
@@ -7575,12 +8065,12 @@ async fn learn_space_with(
 
 /// A note's text as learning keeps every note it doesn't ask the model for: items without ids given them, its
 /// repositories tagged, and (unless an admin held or wrote it) the items agents kept doing anyway, or past the budget,
-/// dropped ([`curb`]).
+/// dropped ([`curb`]), or the note retired where every step of it is such an item ([`Map::redundant`]).
 #[allow(clippy::too_many_arguments)]
 fn kept_note(
     mut text: String,
     k: &str,
-    map: &Map,
+    map: &mut Map,
     space: &Space,
     by_id: &HashMap<&str, &Run>,
     tally: &BTreeMap<(String, String), ItemTally>,
@@ -7593,7 +8083,15 @@ fn kept_note(
     }
     text = tag_repos(&text, by_id);
     if !map.held.contains(k) && !map.admin.contains_key(k) {
-        let (curbed, cut) = curb(&text, &format!("{}{k}", space.tag()), tally, today, None);
+        let (curbed, cut) = curb(
+            &text,
+            &format!("{}{k}", space.tag()),
+            tally,
+            &map.spared(k),
+            today,
+            None,
+        );
+        map.redundant_now(k, cut.spent, space);
         if cut.redundant + cut.over_budget > 0 {
             eprintln!(
                 "advice {}{k}: curbed: {} redundant items and {} past the budget dropped ({} → {} characters served)",
