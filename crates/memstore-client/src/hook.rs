@@ -2431,7 +2431,7 @@ async fn run_event(event: &str, harness: Harness) -> Result<()> {
                 }),
                 by(waits, deadline, async {
                     match &repo {
-                        Some(r) => recall(&client, r, &about, START_FACTS, false).await,
+                        Some(r) => recall(&client, r, &about, START_FACTS, (false, None)).await,
                         None => Ok(None),
                     }
                 }),
@@ -2522,7 +2522,7 @@ async fn run_event(event: &str, harness: Harness) -> Result<()> {
                                 &query_of(prompt),
                                 "that may bear on this",
                                 RECALL_CHARS,
-                                true,
+                                (true, session_id(&input)),
                             )
                             .await
                         }
@@ -6528,25 +6528,27 @@ fn query_of(prompt: &str) -> String {
 /// The results best matching `query`, as context, in at most `max` characters: each fact with what the server says
 /// beside it ([`beside`]); and the same without the claims of absence among them, for the repo's recall cache
 /// ([`absence_claim`]). `judge`: a prompt's recall, which the server judges for what the answer needs, not only what
-/// the prompt's words match (a server from before it searches as it did).
+/// the prompt's words match (a server from before it searches as it did). `session`: the memory session it is for,
+/// where one is open (`in_session`): the server leaves the team's shared notes out of a recall in a session that
+/// is held out of them, and a recall naming none while a holdout runs. A start names none: its session isn't open
+/// yet, and what it recalls is kept for the next session's start.
 async fn recall(
     client: &Client,
     query: &str,
     what: &str,
     max: usize,
-    judge: bool,
+    (judge, session): (bool, Option<String>),
 ) -> Result<Option<(String, Option<String>)>> {
     // Facts as JSON, never the compact text: that quotes what others wrote, and a hook's context goes into
     // every prompt unasked. The facts alone, or {hits, passages, note}; a server that answers something else
     // (an error) adds nothing.
     // On the hooks' route: the server counts it as recall, not as a search the agent made.
-    let text = client
-        .hook_tool(
-            "search_memory",
-            json!({"query": query, "k": RECALL, "max_chars": max.max(1_000), "format": "json",
-                   "judge": judge}),
-        )
-        .await?;
+    let mut args = json!({"query": query, "k": RECALL, "max_chars": max.max(1_000), "format": "json",
+                          "judge": judge});
+    if let Some(id) = session {
+        args["in_session"] = json!(id);
+    }
+    let text = client.hook_tool("search_memory", args).await?;
     let Ok(v) = serde_json::from_str::<Value>(&text) else {
         return Ok(None);
     };

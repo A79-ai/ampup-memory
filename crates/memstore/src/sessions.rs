@@ -165,6 +165,39 @@ async fn draw_arms(store: &Store, scope: &Scope) -> (&'static str, &'static str)
     (advice, handover)
 }
 
+/// Whether a holdout runs in `scope`: its share of new sessions in the holdout arm is above 0
+/// ([`advice_holdout_in`]; the server's `AMPUP_MEMORY_ADVICE_HOLDOUT` where the directory can't be read).
+pub async fn holdout_runs(store: &Store, scope: &Scope) -> bool {
+    match store.directory_behind().await {
+        Ok(d) => advice_holdout_in(&d.dir, scope) > 0.0,
+        Err(_) => holdout_share() > 0.0,
+    }
+}
+
+/// Whether session `id` of `who` is in the holdout arm ([`HOLDOUT`]), whose team notes are held back:
+/// None where its row couldn't be read (by `until`, a hook's wait, where given). No session named is in no arm, and
+/// with no holdout running in `scope` ([`holdout_runs`]) the log isn't read: no new session is drawn into it.
+pub async fn held_out(
+    store: &Store,
+    scope: &Scope,
+    who: &Principal,
+    id: Option<&str>,
+    until: Option<std::time::Instant>,
+) -> Option<bool> {
+    let Some(id) = id else { return Some(false) };
+    if !holdout_runs(store, scope).await {
+        return Some(false);
+    }
+    let find = find(store, scope, who, id);
+    let found = match until {
+        Some(u) => tokio::time::timeout_at(u.into(), find).await.ok()?,
+        None => find.await,
+    };
+    found
+        .ok()
+        .map(|l| l.session.is_some_and(|s| s.arm == HOLDOUT))
+}
+
 fn share(var: &str, default: f64) -> f64 {
     std::env::var(var)
         .ok()
@@ -2886,6 +2919,20 @@ pub async fn note_lookup(
     lookup: Option<crate::advice_lookups::Lookup>,
 ) {
     let Some(lookup) = lookup else { return };
+    note_with(store, scope, who, id, |ls| {
+        crate::advice_lookups::keep(ls, lookup)
+    })
+    .await;
+}
+
+/// Changes open session `id`'s lookups with `f`, as it stands now (its held step, else its row).
+async fn note_with(
+    store: &Store,
+    scope: &Scope,
+    who: &Principal,
+    id: &str,
+    f: impl FnOnce(&mut Vec<Arc<crate::advice_lookups::Lookup>>),
+) {
     match Box::pin(find(store, scope, who, id)).await {
         Ok(mut l) => {
             if let Some(h) = BUFFER.lock().unwrap().get(&key(store, scope, id)) {
@@ -2895,11 +2942,43 @@ pub async fn note_lookup(
             if s.ended_at.is_some() {
                 return;
             }
-            crate::advice_lookups::keep(Arc::make_mut(&mut s.lookups), lookup);
+            f(Arc::make_mut(&mut s.lookups));
             put(store, scope, who.user(), l);
         }
         Err(e) => eprintln!("advice: session {id}'s lookup wasn't recorded: {e:#}"),
     }
+}
+
+/// Records in open session `id` of `who`, at `moment`, the team's shared things `ids` a read there found
+/// (`crate::advice_lookups::outcome::TEAM_SHARED`): held back where the session is in the holdout arm (`held_out`
+/// true), handed where it isn't and a holdout runs in `scope` (`runs`, [`holdout_runs`]), and nothing where its arm
+/// isn't known or none were found: with no holdout running, a session's row is as it was. One lookup per moment and
+/// outcome, its ids gathered ([`crate::advice_lookups::keep_shared`]), so many searches don't crowd out the rest. On a
+/// task of its own: the read never waits for it.
+pub fn note_team(
+    store: &Store,
+    scope: &Scope,
+    who: &Principal,
+    id: &str,
+    moment: &'static str,
+    (held_out, runs): (Option<bool>, bool),
+    ids: Vec<String>,
+) {
+    use crate::advice_lookups::outcome::{TEAM_SHARED, TEAM_WITHHELD};
+    let outcome = match held_out {
+        _ if ids.is_empty() => return,
+        Some(true) => TEAM_WITHHELD,
+        Some(false) if runs => TEAM_SHARED,
+        _ => return,
+    };
+    let lookup = crate::advice_lookups::shared(moment, outcome, ids);
+    let (store, scope, who, id) = (store.clone(), scope.clone(), who.clone(), id.to_string());
+    crate::log_org::spawn(async move {
+        note_with(&store, &scope, &who, &id, |ls| {
+            crate::advice_lookups::keep_shared(ls, lookup)
+        })
+        .await;
+    });
 }
 
 /// Records an advice step of open session `l`: the routed note `found` (served, or withheld in the holdout

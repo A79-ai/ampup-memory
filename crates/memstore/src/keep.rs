@@ -1382,6 +1382,33 @@ impl SharedIds {
     }
 }
 
+/// The team's shared notes in `session`'s memory, by episode id: what [`share`] wrote (`crate::note_facts::is_shared`,
+/// under [`SHARER`], which no caller is), a standing rule people set among them once enough set it
+/// ([`from_rules`]). A session of the holdout arm (`crate::sessions::HOLDOUT`) is handed none of them, nor a fact
+/// that cites only them, nor their text: what search and recall leave out there. Read from the episodes' rows as
+/// [`with_about`] reads them, each row's source compared where it lies.
+pub async fn shared_notes(
+    session: &crate::Session,
+    store: &crate::Store,
+) -> Result<HashSet<String>> {
+    let snap = store
+        .rows(&session.scope().namespace(), crate::EPISODES)
+        .await?;
+    let mut out = HashSet::new();
+    for b in snap.rows.iter() {
+        let (Some(ids), Some(sources)) = (crate::text(b, "episode_id"), crate::text(b, "source"))
+        else {
+            continue;
+        };
+        for i in 0..b.num_rows() {
+            if crate::note_facts::is_shared(sources.value(i)) {
+                out.insert(ids.value(i).to_string());
+            }
+        }
+    }
+    Ok(out)
+}
+
 /// [`for_session`], and before it their About you (`crate::about`) as a session's start hands it first, whatever
 /// its task: what they wrote of themselves and their profile's lines, none where they turned it off. After it, the
 /// ids of the team's lines ([`SharedIds`]).

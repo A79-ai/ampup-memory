@@ -77,6 +77,8 @@ pub(super) struct Ask<'a> {
     /// The first page's results judged ([`crate::recall_judge`], `search_memory`'s `judge`): a result holding a fact
     /// the answer needs, though it shares no words with the query, moves up after search's best.
     pub judge: bool,
+    /// In a session where a holdout runs, what it does with the team's shared notes ([`super::TeamNotes`]).
+    pub team: Option<&'a super::TeamNotes>,
 }
 
 /// The query's words as results are judged by them: the entity types it names (`meetings`: results of that type
@@ -423,9 +425,16 @@ pub(super) async fn search(
     .await;
     let ranked_by_model = found.judged;
     let reads::Scoped {
-        items: pool,
+        items: mut pool,
         from: hit_scope,
     } = found.hits;
+    // In a session of the holdout arm, nothing that rests on the team's shared notes alone.
+    let mut by_name = by_name;
+    if let Some(t) = ask.team {
+        t.hits(&mut pool);
+        t.items(&mut items);
+        t.items(&mut by_name.items);
+    }
 
     // A name nothing mentions, said once, on the first page: checked while the claims of absence are (below).
     let as_json: Vec<Value> = match offset {

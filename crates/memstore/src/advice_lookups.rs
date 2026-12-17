@@ -63,7 +63,8 @@ pub struct Lookup {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
     /// The team-shared notes a [`outcome::TEAM_SHARED`] or [`outcome::TEAM_WITHHELD`] lookup names, by episode id
-    /// (the share pass's, `crate::keep::SHARED_KEY`). Boxed: no other lookup has any.
+    /// (the share pass's, `crate::keep::SHARED_KEY`); at moment `scripts`, the team's scripts, by script id
+    /// (`crate::advice_scripts`). Boxed: no other lookup has any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shared: Option<Box<Vec<String>>>,
     pub ms: u64,
@@ -126,11 +127,17 @@ pub mod outcome {
     /// counted as served, but never judged: the session's `served` doesn't list it ([`recalled`](super::recalled)).
     pub const RECALLED: &str = "recalled";
     /// Not routed: the team-shared notes (what enough people each said, `crate::keep::share`) handed with what the
-    /// person asked to be remembered, at a session's start or its first ask, their ids in `shared`. Recorded only
-    /// while a holdout runs (`AMPUP_MEMORY_ADVICE_HOLDOUT` above 0), so the holdout's comparison has them on both
-    /// sides. Not counted as served: never judged, and no note's.
+    /// person asked to be remembered, at a session's start or its first ask, their ids in `shared`. Also what else
+    /// of the team's a session read, each at its own moment: `recall` (a hook's recall) and `search`
+    /// (`search_memory` naming the session), the shared notes a fact it found cites alone, and the shared notes and
+    /// notes of the team's advice whose text it found;
+    /// `answer`, the shared notes an answer given for the person read (`crate::answer`); `scripts`, the team's
+    /// scripts served (`crate::advice_scripts`). Recorded only while a holdout runs (`AMPUP_MEMORY_ADVICE_HOLDOUT`
+    /// above 0, or the scope's `advice_holdout`), so the holdout's comparison has them on both sides. Not counted as
+    /// served: never judged, and no note's.
     pub const TEAM_SHARED: &str = "team_shared";
-    /// The same notes, in a session of the holdout arm: withheld, as the team's routed advice is there.
+    /// The same, in a session of the holdout arm: withheld, as the team's routed advice is there (at `recall` and
+    /// `search`, left out of what the search answered).
     pub const TEAM_WITHHELD: &str = "team_withheld";
 
     /// Whether `o` gave the agent advice.
@@ -405,6 +412,33 @@ pub fn shared(moment: &str, outcome: &str, ids: Vec<String>) -> Lookup {
         outcome: outcome.into(),
         shared: Some(Box::new(ids)),
         ..Default::default()
+    }
+}
+
+/// Keeps `l`, a lookup of the team's shared things ([`shared`]): into the session's lookup of the same moment and
+/// outcome where it has one, its ids added, so a session that searches often keeps one per moment, not [`MAX`]
+/// that push out its routed advice's.
+pub fn keep_shared(lookups: &mut Vec<std::sync::Arc<Lookup>>, l: Lookup) {
+    let same = lookups
+        .iter_mut()
+        .find(|x| x.moment == l.moment && x.outcome == l.outcome && x.shared.is_some());
+    let Some(x) = same else {
+        return keep(lookups, l);
+    };
+    let ids = l.shared.map(|b| *b).unwrap_or_default();
+    if ids
+        .iter()
+        .all(|i| x.shared.as_ref().is_some_and(|s| s.contains(i)))
+    {
+        return;
+    }
+    let had = std::sync::Arc::make_mut(x)
+        .shared
+        .get_or_insert_with(Default::default);
+    for i in ids {
+        if !had.contains(&i) {
+            had.push(i);
+        }
     }
 }
 

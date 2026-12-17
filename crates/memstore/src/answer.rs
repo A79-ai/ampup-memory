@@ -660,15 +660,18 @@ const SETTLES: &str = "This note of the user's is a standing answer to exactly t
 
 /// The decision for the hook's `answer` (`kind` `ask` or `offer`) in a session of `who`'s: their notes and their
 /// team's that bear on it, read as a session's start reads them, and only the decisions model on the route the
-/// server's extraction takes, as the person's notes go nowhere else ([`Decider::on_extraction_route`]).
+/// server's extraction takes, as the person's notes go nowhere else ([`Decider::on_extraction_route`]). In a session
+/// of the holdout arm (`held_out`, `crate::sessions::HOLDOUT`) their own alone, as its start hands them
+/// (`crate::keep::held_out`). After the decision, the team's shared notes it read, or in the holdout arm would have
+/// read, by episode id (`crate::keep::SharedIds`), for the session's record: none where no notes were read.
 pub async fn respond(
     session: &crate::Session,
     store: &crate::Store,
     who: &crate::Principal,
     one_caller: bool,
-    kind: &str,
+    (kind, held_out): (&str, bool),
     answer: &Value,
-) -> Result<Value> {
+) -> Result<(Value, Vec<String>)> {
     let asked = Asked::parse(kind, answer)?;
     // The cheap refusal first: no notes are read, no model is asked.
     if let Some(k) = asked
@@ -676,9 +679,10 @@ pub async fn respond(
         .then(|| never(&closing(&asked.message)))
         .flatten()
     {
-        return Ok(
+        return Ok((
             json!({"op": "none", "text": "", "why": format!("never:{k}"), "confidence": 0.0}),
-        );
+            vec![],
+        ));
     }
     let decider = Decider::on_extraction_route().unwrap_or_else(|e| {
         eprintln!("answer: no decisions model ({e:#})");
@@ -687,14 +691,26 @@ pub async fn respond(
     // Their newest notes, each judged in the one request for whether it settles the question ([`SETTLES`]): no
     // other pass picks them, so a note that shares no word with the question ("go ahead with next steps you
     // name") still counts.
-    let notes = match crate::keep::for_session(session, store, who, one_caller).await {
-        Ok((mine, team)) => mine.into_iter().chain(team).take(NOTES).collect(),
+    // The team's are the ones that fit after their own: what would have gone in.
+    let (notes, team) = match crate::keep::with_about(session, store, who, one_caller).await {
+        Ok((_, (mine, team), ids)) => {
+            let own = mine.len().min(NOTES);
+            let mut notes: Vec<String> = mine.into_iter().chain(team).take(NOTES).collect();
+            let team = ids.of(&notes[own..]);
+            if held_out {
+                notes.truncate(own);
+            }
+            (notes, team)
+        }
         Err(e) => {
             eprintln!("answer: the person's notes weren't read: {e:#}");
-            vec![]
+            (vec![], vec![])
         }
     };
-    Ok(decide(decider.as_ref(), &asked, &notes, answer_at()).await)
+    Ok((
+        decide(decider.as_ref(), &asked, &notes, answer_at()).await,
+        team,
+    ))
 }
 
 /// One answered question of a replay ([`replay`]): what was asked, as the hook sends it, and what the person chose.
