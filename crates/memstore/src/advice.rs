@@ -9257,16 +9257,23 @@ async fn offered(
     notes: Option<&BTreeSet<String>>,
     space: &Space,
 ) -> Result<(Option<Map>, Vec<Candidate>)> {
-    let map = read_map(session, store, who, space).await?;
-    // A note withheld by reward is offered to no one while the scope curates ([`crate::advice_curate`]).
-    let held = withheld(store, session.scope(), map.as_ref()).await;
-    crate::phases::mark("situations");
-    let catalog = if space.owner.is_some() {
-        vec![]
-    } else {
-        skills(session, store, who).await?
+    // Only withholding needs the map. Read the caller's visible skills alongside it,
+    // then link them in the original order once both reads have succeeded.
+    let situations = async {
+        let map = measure!("map_read", read_map(session, store, who, space).await)?;
+        let held = measure!(
+            "withheld",
+            withheld(store, session.scope(), map.as_ref()).await
+        );
+        Ok::<_, anyhow::Error>((map, held))
     };
-    crate::phases::mark("skills");
+    let catalog = async {
+        if space.owner.is_some() {
+            return Ok(vec![]);
+        }
+        measure!("skill_catalog", skills(session, store, who).await)
+    };
+    let ((map, held), catalog) = measure!("prepare", tokio::try_join!(situations, catalog))?;
     let known: BTreeSet<String> = catalog.iter().map(SkillRef::key).collect();
     let mut candidates = vec![];
     let mut linked = BTreeSet::new();
