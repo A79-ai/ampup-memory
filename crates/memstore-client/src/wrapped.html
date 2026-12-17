@@ -337,6 +337,7 @@ nav button:focus-visible,.go:focus-visible{outline:2px solid var(--sage);outline
       <div class="shb">
         <button type="button" id="pdf" aria-label="Download PDF" title="Download PDF"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4v11M7 10.5l5 5 5-5M5 20h14"/></svg></button>
         <button type="button" id="li" aria-label="Download the PDF and post on LinkedIn" title="Download the PDF and post on LinkedIn"><svg viewBox="0 0 24 24"><rect x="1" y="1" width="22" height="22" rx="3" fill="#0A66C2"/><text x="12" y="17.6" text-anchor="middle" font-family="Arial,Helvetica,sans-serif" font-weight="700" font-size="14" fill="#fff">in</text></svg></button>
+        <button type="button" id="x" aria-label="Post on X" title="Post on X"><svg viewBox="0 0 24 24"><rect x="1" y="1" width="22" height="22" rx="3" fill="#000"/><path fill="#fff" d="M15.6 5.5h2.1l-4.6 5.3 5.4 7.2h-4.2l-3.3-4.3-3.8 4.3H5.1l4.9-5.6-5.2-6.9h4.3l3 4z"/></svg></button>
         <button type="button" id="slack" aria-label="Copy for Slack" title="Copy for Slack"><svg viewBox="0 0 24 24"><g transform="rotate(0 12 12)" fill="#36C5F0"><rect x="1.5" y="8.6" width="9" height="3.4" rx="1.7"/><rect x="7.1" y="1.5" width="3.4" height="5.6" rx="1.7"/></g><g transform="rotate(90 12 12)" fill="#2EB67D"><rect x="1.5" y="8.6" width="9" height="3.4" rx="1.7"/><rect x="7.1" y="1.5" width="3.4" height="5.6" rx="1.7"/></g><g transform="rotate(180 12 12)" fill="#ECB22E"><rect x="1.5" y="8.6" width="9" height="3.4" rx="1.7"/><rect x="7.1" y="1.5" width="3.4" height="5.6" rx="1.7"/></g><g transform="rotate(270 12 12)" fill="#E01E5A"><rect x="1.5" y="8.6" width="9" height="3.4" rx="1.7"/><rect x="7.1" y="1.5" width="3.4" height="5.6" rx="1.7"/></g></svg></button>
       </div>
       <p class="shs" id="shs" aria-live="polite"></p>
@@ -565,14 +566,17 @@ addEventListener('keydown',e=>{if(e.key==='ArrowRight'||e.key===' '){e.preventDe
 show(0);
 
 // Sharing: a PDF of the slides, made here in the browser (html2canvas and jsPDF, fetched only when asked for), a
-// LinkedIn post to attach it to, and a line for Slack. Nothing of the page is uploaded.
+// LinkedIn post to attach it to, a post on X, and a line for Slack. Nothing of the page is uploaded.
 {
 const S=$('shs'),say=m=>{S.textContent=m};
 const SITE=`https://memory.ampup.ai/?utm_source=wrapped&utm_medium=share&utm_campaign=wrapped_${Y}`;
 const LINE=`My ${Y} with Claude Code, wrapped by AmpUp Memory. Make yours: npx ampup-memory wrapped`;
 const LI='https://www.linkedin.com/feed/?shareActive=true&text='+encodeURIComponent(LINE+' '+SITE);
+const XP='https://x.com/intent/post?text='+encodeURIComponent(LINE)+'&url='+encodeURIComponent(SITE);
 const FN=`AmpUp Memory Wrapped ${Y}.pdf`;
 const liLink=lead=>{S.textContent=lead;const a=document.createElement('a');a.href=LI;a.target='_blank';a.rel='noopener';a.textContent='Open LinkedIn →';a.className='go-li';S.append(a);return a};
+// X takes no PDF: the post carries the line and the link.
+$('x').onclick=()=>{const w=window.open(XP,'_blank');if(w){w.opener=null;say('Opened a post on X.')}else{S.textContent='';const a=document.createElement('a');a.href=XP;a.target='_blank';a.rel='noopener';a.textContent='Open X →';a.className='go-li';S.append(a)}};
 $('slack').onclick=async()=>{const txt=LINE+' '+SITE;try{await navigator.clipboard.writeText(txt);say('Copied. Paste it in Slack, and attach the PDF if you downloaded it.')}catch(e){say('Copy this: '+txt)}};
 const load=src=>new Promise((ok,no)=>{const s=document.createElement('script');s.src=src;s.onload=ok;s.onerror=no;document.head.appendChild(s)});
 let blob=null,busy=false;
