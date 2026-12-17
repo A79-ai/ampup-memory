@@ -72,29 +72,51 @@ pub async fn run(opts: Options) -> Result<()> {
         bail!("no Claude Code prompts from {year} on this machine: nothing to wrap yet");
     }
 
-    // Token totals from /stats where it has them (most of the year); else from the transcripts (their month).
-    let (tokens, models, usd) = match &stats.models {
-        Some(m) if !m.is_empty() => (
-            stats.totals(),
-            rows(m),
-            m.values().map(|r| r.usd).sum::<f64>(),
-        ),
-        _ => {
-            let m = priced(&detail.models);
-            let mut t = json!(null);
-            if !m.is_empty() {
-                let mut sum = [0u64; 4];
-                for r in m.values() {
-                    for (s, v) in sum.iter_mut().zip(r.tok) {
-                        *s += v;
-                    }
-                }
-                t = json!({"input": sum[0], "output": sum[1], "cache_read": sum[2], "cache_write": sum[3],
-                           "from": detail.coverage_from().map(date_of), "to": detail.last.map(date_of),
-                           "source": "transcripts"});
+    // Tokens and their value: measured in the transcripts (each reply once, automated runs left out), then scaled to
+    // the year by prompts: the sessions read hold `measured` of the year's prompts. `stats-cache.json` (`/stats`) is
+    // the fallback only where no transcript does: it counts a reply once per line it streamed over (often twice or
+    // more), takes in automated runs, and can miss whole months.
+    let prompts = history.minutes.len() as u64;
+    let measured: u64 = detail
+        .typed
+        .keys()
+        .filter_map(|id| history.per_session.get(id))
+        .sum();
+    let m = priced(&detail.models);
+    let (tokens, models, usd) = if !m.is_empty() && measured > 0 {
+        let scale = (prompts as f64 / measured as f64).max(1.0);
+        let m: HashMap<String, Priced> = m
+            .into_iter()
+            .map(|(k, r)| {
+                let tok = r.tok.map(|v| (v as f64 * scale).round() as u64);
+                (
+                    k,
+                    Priced {
+                        tok,
+                        usd: r.usd * scale,
+                    },
+                )
+            })
+            .collect();
+        let mut sum = [0u64; 4];
+        for r in m.values() {
+            for (s, v) in sum.iter_mut().zip(r.tok) {
+                *s += v;
             }
-            let usd = m.values().map(|r| r.usd).sum::<f64>();
-            (t, rows(&m), usd)
+        }
+        let t = json!({"input": sum[0], "output": sum[1], "cache_read": sum[2], "cache_write": sum[3],
+                       "measured_from": detail.coverage_from().map(date_of), "measured_to": detail.last.map(date_of),
+                       "measured_prompts": measured, "prompts": prompts, "source": "estimate"});
+        let usd = m.values().map(|r| r.usd).sum::<f64>();
+        (t, rows(&m), usd)
+    } else {
+        match &stats.models {
+            Some(m) if !m.is_empty() => (
+                stats.totals(),
+                rows(m),
+                m.values().map(|r| r.usd).sum::<f64>(),
+            ),
+            _ => (json!(null), vec![], 0.0),
         }
     };
 
@@ -117,7 +139,6 @@ pub async fn run(opts: Options) -> Result<()> {
     });
 
     let path = write_page(&data, year)?;
-    let prompts = history.minutes.len();
     println!(
         "Claude Code Wrapped {year}: {prompts} prompts in {} sessions; {} transcripts read, {} automated sessions left out.",
         history.sessions.len(),
@@ -185,6 +206,8 @@ struct History {
     /// When each prompt was typed, in Unix minutes, in order.
     minutes: Vec<i64>,
     sessions: HashSet<String>,
+    /// Prompts per session id.
+    per_session: HashMap<String, u64>,
     projects: HashMap<String, u64>,
     slash: HashMap<String, u64>,
     /// The year's first prompt (not a slash command): when, its text, its project.
@@ -201,6 +224,7 @@ impl History {
                 continue;
             }
             self.minutes.extend(&s.minutes);
+            self.per_session.insert(id.clone(), s.minutes.len() as u64);
             if !s.project.is_empty() {
                 *self.projects.entry(s.project.clone()).or_default() += s.minutes.len() as u64;
             }
@@ -244,6 +268,7 @@ fn read_history(path: &Path, lo: f64, hi: f64) -> History {
         h.minutes.push((t / 60.0) as i64);
         if let Some(s) = v["sessionId"].as_str() {
             h.sessions.insert(s.to_string());
+            *h.per_session.entry(s.to_string()).or_default() += 1;
         }
         let project = v["project"].as_str().map(project_name).unwrap_or_default();
         if !project.is_empty() {
@@ -317,6 +342,7 @@ fn read_stats(path: &Path, year: i64) -> Stats {
                 n("outputTokens"),
                 n("cacheReadInputTokens"),
                 n("cacheCreationInputTokens"),
+                n("cacheCreationEphemeral1hInputTokens"),
             ],
         );
     }
@@ -331,16 +357,21 @@ struct Priced {
 }
 
 /// Tokens by model id, as rows by model name with their list price.
-fn priced(by_id: &HashMap<String, [u64; 4]>) -> HashMap<String, Priced> {
+fn priced(by_id: &HashMap<String, [u64; 5]>) -> HashMap<String, Priced> {
     let mut out: HashMap<String, Priced> = HashMap::new();
     for (id, t) in by_id {
         let Some((name, family, ver)) = model_name(id) else {
             continue;
         };
         let (pi, po, pr) = price(&family, ver);
-        let usd =
-            (t[0] as f64 * pi + t[1] as f64 * po + t[2] as f64 * pr + t[3] as f64 * pi * 1.25)
-                / 1e6;
+        // A cache write costs 1.25 × input, or 2 × for one kept an hour (t[4], within t[3]).
+        let hour = t[4].min(t[3]);
+        let usd = (t[0] as f64 * pi
+            + t[1] as f64 * po
+            + t[2] as f64 * pr
+            + (t[3] - hour) as f64 * pi * 1.25
+            + hour as f64 * pi * 2.0)
+            / 1e6;
         let r = out.entry(name).or_insert(Priced {
             tok: [0; 4],
             usd: 0.0,
@@ -438,7 +469,7 @@ struct Detail {
     tools: HashMap<String, u64>,
     mcp: HashMap<String, u64>,
     skills: HashMap<String, u64>,
-    models: HashMap<String, [u64; 4]>,
+    models: HashMap<String, [u64; 5]>,
     subagents: u64,
     writes: u64,
     reads: u64,
@@ -718,6 +749,9 @@ fn assistant(m: &Value, d: &mut Detail, seen: &mut HashSet<String>) {
             n("output_tokens"),
             n("cache_read_input_tokens"),
             n("cache_creation_input_tokens"),
+            u["cache_creation"]["ephemeral_1h_input_tokens"]
+                .as_u64()
+                .unwrap_or(0),
         ]) {
             *a += b;
         }
