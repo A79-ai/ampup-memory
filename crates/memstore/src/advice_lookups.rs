@@ -120,6 +120,9 @@ pub mod outcome {
     /// A hook's step asked with a message that steers the work under way (sent mid-turn, or by the harness or a
     /// helper agent), in a session with no note to re-read: not routed afresh ([`crate::sessions::steers`]).
     pub const FOLLOW_UP: &str = "follow_up";
+    /// Asked with text no one asked ([`crate::sessions::an_ask`]): a compacted conversation's summary, a retry the
+    /// harness sent, or a summarizer's, grader's or judge's prompt. Nothing routed, and no note fitted to it.
+    pub const NOT_ASKED: &str = "not_asked";
     /// The lookup failed.
     pub const ERROR: &str = "error";
     /// Not routed: the person's own note's learned preferences, handed with what they asked to be remembered (at a
