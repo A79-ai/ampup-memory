@@ -8,7 +8,7 @@
 //!
 //! | file | what it gives | how far back |
 //! |---|---|---|
-//! | `history.jsonl` | every prompt typed: when, in which project, the slash commands | as long as Claude Code keeps it, usually the whole year |
+//! | `history.jsonl` | every prompt typed in the terminal: when, in which project, the slash commands (the desktop app's sessions aren't in it: their prompts are counted from their transcripts) | as long as Claude Code keeps it, usually the whole year |
 //! | `stats-cache.json` | token totals per model (`/stats`), the days with activity | from the first `/stats`, usually most of the year |
 //! | `projects/<dir>/<session>.jsonl` | the transcripts: tools, connectors, skills, sub-agents, the receipts, the longest session | 30 days by default (`cleanupPeriodDays`) |
 //!
@@ -63,36 +63,60 @@ pub async fn run(opts: Options) -> Result<()> {
         "Reading Claude Code history for {year} in {}",
         root.display()
     );
-    let history = read_history(&root.join("history.jsonl"), lo, hi);
     let stats = read_stats(&root.join("stats-cache.json"), year);
-    let detail = read_transcripts(&root.join("projects"), lo, hi);
+    let mut history = read_history(&root.join("history.jsonl"), lo, hi);
+    let mut detail = read_transcripts(&root.join("projects"), lo, hi);
+    detail.named_connectors();
+    history.add_typed(&detail.typed);
     if history.minutes.is_empty() && detail.sessions == 0 {
         bail!("no Claude Code prompts from {year} on this machine: nothing to wrap yet");
     }
 
-    // Token totals from /stats where it has them (most of the year); else from the transcripts (their month).
-    let (tokens, models, usd) = match &stats.models {
-        Some(m) if !m.is_empty() => (
-            stats.totals(),
-            rows(m),
-            m.values().map(|r| r.usd).sum::<f64>(),
-        ),
-        _ => {
-            let m = priced(&detail.models);
-            let mut t = json!(null);
-            if !m.is_empty() {
-                let mut sum = [0u64; 4];
-                for r in m.values() {
-                    for (s, v) in sum.iter_mut().zip(r.tok) {
-                        *s += v;
-                    }
-                }
-                t = json!({"input": sum[0], "output": sum[1], "cache_read": sum[2], "cache_write": sum[3],
-                           "from": detail.coverage_from().map(date_of), "to": detail.last.map(date_of),
-                           "source": "transcripts"});
+    // Tokens and their value: measured in the transcripts (each reply once, automated runs left out), then scaled to
+    // the year by prompts: the sessions read hold `measured` of the year's prompts. `stats-cache.json` (`/stats`) is
+    // the fallback only where no transcript does: it counts a reply once per line it streamed over (often twice or
+    // more), takes in automated runs, and can miss whole months.
+    let prompts = history.minutes.len() as u64;
+    let measured: u64 = detail
+        .typed
+        .keys()
+        .filter_map(|id| history.per_session.get(id))
+        .sum();
+    let m = priced(&detail.models);
+    let (tokens, models, usd) = if !m.is_empty() && measured > 0 {
+        let scale = (prompts as f64 / measured as f64).max(1.0);
+        let m: HashMap<String, Priced> = m
+            .into_iter()
+            .map(|(k, r)| {
+                let tok = r.tok.map(|v| (v as f64 * scale).round() as u64);
+                (
+                    k,
+                    Priced {
+                        tok,
+                        usd: r.usd * scale,
+                    },
+                )
+            })
+            .collect();
+        let mut sum = [0u64; 4];
+        for r in m.values() {
+            for (s, v) in sum.iter_mut().zip(r.tok) {
+                *s += v;
             }
-            let usd = m.values().map(|r| r.usd).sum::<f64>();
-            (t, rows(&m), usd)
+        }
+        let t = json!({"input": sum[0], "output": sum[1], "cache_read": sum[2], "cache_write": sum[3],
+                       "measured_from": detail.coverage_from().map(date_of), "measured_to": detail.last.map(date_of),
+                       "measured_prompts": measured, "prompts": prompts, "source": "estimate"});
+        let usd = m.values().map(|r| r.usd).sum::<f64>();
+        (t, rows(&m), usd)
+    } else {
+        match &stats.models {
+            Some(m) if !m.is_empty() => (
+                stats.totals(),
+                rows(m),
+                m.values().map(|r| r.usd).sum::<f64>(),
+            ),
+            _ => (json!(null), vec![], 0.0),
         }
     };
 
@@ -115,7 +139,6 @@ pub async fn run(opts: Options) -> Result<()> {
     });
 
     let path = write_page(&data, year)?;
-    let prompts = history.minutes.len();
     println!(
         "Claude Code Wrapped {year}: {prompts} prompts in {} sessions; {} transcripts read, {} automated sessions left out.",
         history.sessions.len(),
@@ -183,10 +206,46 @@ struct History {
     /// When each prompt was typed, in Unix minutes, in order.
     minutes: Vec<i64>,
     sessions: HashSet<String>,
+    /// Prompts per session id.
+    per_session: HashMap<String, u64>,
     projects: HashMap<String, u64>,
     slash: HashMap<String, u64>,
     /// The year's first prompt (not a slash command): when, its text, its project.
     first: Option<(f64, String, String)>,
+}
+
+impl History {
+    /// Adds the prompts of sessions `history.jsonl` doesn't have, from their transcripts: the desktop app's sessions
+    /// (its Code tab writes transcripts but not `history.jsonl`), and any the file lost. A session it has keeps its own
+    /// count, so nothing counts twice.
+    fn add_typed(&mut self, typed: &HashMap<String, Typed>) {
+        for (id, s) in typed {
+            if s.minutes.is_empty() || !self.sessions.insert(id.clone()) {
+                continue;
+            }
+            self.minutes.extend(&s.minutes);
+            self.per_session.insert(id.clone(), s.minutes.len() as u64);
+            if !s.project.is_empty() {
+                *self.projects.entry(s.project.clone()).or_default() += s.minutes.len() as u64;
+            }
+            if let Some((t, text)) = &s.first
+                && self.first.as_ref().is_none_or(|f| *t < f.0)
+            {
+                self.first = Some((*t, text.clone(), s.project.clone()));
+            }
+        }
+        self.minutes.sort_unstable();
+    }
+}
+
+/// One session's typed prompts, from its transcript.
+#[derive(Default)]
+struct Typed {
+    /// When each was typed, in Unix minutes.
+    minutes: Vec<i64>,
+    project: String,
+    /// The first (not a slash command): when, and its text.
+    first: Option<(f64, String)>,
 }
 
 fn read_history(path: &Path, lo: f64, hi: f64) -> History {
@@ -209,6 +268,7 @@ fn read_history(path: &Path, lo: f64, hi: f64) -> History {
         h.minutes.push((t / 60.0) as i64);
         if let Some(s) = v["sessionId"].as_str() {
             h.sessions.insert(s.to_string());
+            *h.per_session.entry(s.to_string()).or_default() += 1;
         }
         let project = v["project"].as_str().map(project_name).unwrap_or_default();
         if !project.is_empty() {
@@ -282,6 +342,7 @@ fn read_stats(path: &Path, year: i64) -> Stats {
                 n("outputTokens"),
                 n("cacheReadInputTokens"),
                 n("cacheCreationInputTokens"),
+                n("cacheCreationEphemeral1hInputTokens"),
             ],
         );
     }
@@ -296,16 +357,21 @@ struct Priced {
 }
 
 /// Tokens by model id, as rows by model name with their list price.
-fn priced(by_id: &HashMap<String, [u64; 4]>) -> HashMap<String, Priced> {
+fn priced(by_id: &HashMap<String, [u64; 5]>) -> HashMap<String, Priced> {
     let mut out: HashMap<String, Priced> = HashMap::new();
     for (id, t) in by_id {
         let Some((name, family, ver)) = model_name(id) else {
             continue;
         };
         let (pi, po, pr) = price(&family, ver);
-        let usd =
-            (t[0] as f64 * pi + t[1] as f64 * po + t[2] as f64 * pr + t[3] as f64 * pi * 1.25)
-                / 1e6;
+        // A cache write costs 1.25 × input, or 2 × for one kept an hour (t[4], within t[3]).
+        let hour = t[4].min(t[3]);
+        let usd = (t[0] as f64 * pi
+            + t[1] as f64 * po
+            + t[2] as f64 * pr
+            + (t[3] - hour) as f64 * pi * 1.25
+            + hour as f64 * pi * 2.0)
+            / 1e6;
         let r = out.entry(name).or_insert(Priced {
             tok: [0; 4],
             usd: 0.0,
@@ -403,7 +469,7 @@ struct Detail {
     tools: HashMap<String, u64>,
     mcp: HashMap<String, u64>,
     skills: HashMap<String, u64>,
-    models: HashMap<String, [u64; 4]>,
+    models: HashMap<String, [u64; 5]>,
     subagents: u64,
     writes: u64,
     reads: u64,
@@ -414,6 +480,8 @@ struct Detail {
     commits: u64,
     pushes: u64,
     absolutely_right: u64,
+    /// Each session's typed prompts, by session id: for the prompt count where `history.jsonl` lacks the session.
+    typed: HashMap<String, Typed>,
     /// The longest session by time spent: minutes, project, start, prompts.
     longest: Option<(f64, String, f64, u64)>,
 }
@@ -452,6 +520,7 @@ impl Detail {
         self.commits += o.commits;
         self.pushes += o.pushes;
         self.absolutely_right += o.absolutely_right;
+        self.typed.extend(o.typed);
         if o.longest.as_ref().map(|l| l.0) > self.longest.as_ref().map(|l| l.0) {
             self.longest = o.longest;
         }
@@ -564,6 +633,16 @@ fn read_session(path: &Path, lo: f64, hi: f64) -> Detail {
         d.sessions = 1;
         d.starts.push(s.start);
         d.longest = Some((s.active / 60.0, project_name(&s.cwd), s.start, s.prompts));
+        if let Some(id) = path.file_stem().and_then(|s| s.to_str()) {
+            d.typed.insert(
+                id.to_string(),
+                Typed {
+                    minutes: std::mem::take(&mut s.minutes),
+                    project: project_name(&s.cwd),
+                    first: s.first.take(),
+                },
+            );
+        }
     }
     d
 }
@@ -575,6 +654,8 @@ struct Session {
     last: f64,
     active: f64,
     prompts: u64,
+    minutes: Vec<i64>,
+    first: Option<(f64, String)>,
 }
 
 /// Reads one transcript into `d`, and `s` for the session's own (not a sub-agent's). False: a program ran it.
@@ -632,7 +713,7 @@ fn scan(path: &Path, lo: f64, hi: f64, d: &mut Detail, mut s: Option<&mut Sessio
                 if let Some(s) = s.as_deref_mut()
                     && let Some(text) = human(&v)
                 {
-                    prompt(&text, d, s);
+                    prompt(&text, t, d, s);
                 }
             }
             _ => {}
@@ -668,6 +749,9 @@ fn assistant(m: &Value, d: &mut Detail, seen: &mut HashSet<String>) {
             n("output_tokens"),
             n("cache_read_input_tokens"),
             n("cache_creation_input_tokens"),
+            u["cache_creation"]["ephemeral_1h_input_tokens"]
+                .as_u64()
+                .unwrap_or(0),
         ]) {
             *a += b;
         }
@@ -691,6 +775,10 @@ fn tool(b: &Value, d: &mut Detail) {
     let input = &b["input"];
     if let Some(rest) = name.strip_prefix("mcp__") {
         let server = rest.split("__").next().unwrap_or(rest);
+        // The desktop app's own tools (its plan, wrap-up and session tools), not a connector.
+        if server.starts_with("ccd_") {
+            return;
+        }
         *d.mcp.entry(connector_name(server)).or_default() += 1;
         *d.tools.entry("Connectors".into()).or_default() += 1;
         return;
@@ -728,6 +816,10 @@ fn git_does(cmd: &str, verb: &str) -> bool {
 
 /// A connector's MCP server as people know it.
 fn connector_name(server: &str) -> String {
+    // The desktop app names a claude.ai connector by its id: `named_connectors` swaps in its name.
+    if is_uuid(server) {
+        return server.to_string();
+    }
     let s = server.to_lowercase();
     if s.contains("ampup-memory") || s.contains("ampup_memory") {
         return "AmpUp Memory".into();
@@ -748,6 +840,86 @@ fn connector_name(server: &str) -> String {
         c.make_ascii_uppercase();
     }
     out
+}
+
+fn is_uuid(s: &str) -> bool {
+    s.len() == 36
+        && s.bytes().enumerate().all(|(i, b)| {
+            if [8, 13, 18, 23].contains(&i) {
+                b == b'-'
+            } else {
+                b.is_ascii_hexdigit()
+            }
+        })
+}
+
+/// The desktop app's names for the claude.ai connectors it gives its sessions by id
+/// (`claude-code-sessions/**/local_*.json`, `remoteMcpServersConfig`: `uuid` and `name`), in its data folder.
+fn desktop_connector_names() -> HashMap<String, String> {
+    let home = crate::naming::home_dir();
+    let dirs = [
+        home.as_ref()
+            .map(|h| h.join("Library/Application Support/Claude")),
+        std::env::var_os("APPDATA").map(|a| PathBuf::from(a).join("Claude")),
+        std::env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .or_else(|| home.as_ref().map(|h| h.join(".config")))
+            .map(|c| c.join("Claude")),
+    ];
+    let mut names = HashMap::new();
+    let mut stack: Vec<(PathBuf, u8)> = dirs
+        .into_iter()
+        .flatten()
+        .map(|d| (d.join("claude-code-sessions"), 0))
+        .collect();
+    while let Some((dir, depth)) = stack.pop() {
+        for e in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+            let p = e.path();
+            let file = p.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+            if p.is_dir() {
+                if depth < 3 {
+                    stack.push((p, depth + 1));
+                }
+            } else if file.starts_with("local_") && file.ends_with(".json") {
+                let Ok(v) = std::fs::read_to_string(&p)
+                    .map_err(|_| ())
+                    .and_then(|s| serde_json::from_str::<Value>(&s).map_err(|_| ()))
+                else {
+                    continue;
+                };
+                for s in v["remoteMcpServersConfig"].as_array().into_iter().flatten() {
+                    if let (Some(id), Some(name)) = (s["uuid"].as_str(), s["name"].as_str())
+                        && !name.trim().is_empty()
+                    {
+                        names.insert(id.to_string(), name.trim().to_string());
+                    }
+                }
+            }
+        }
+    }
+    names
+}
+
+impl Detail {
+    /// Puts the desktop app's names on connectors it called by id, and leaves out the ids it has no name for.
+    fn named_connectors(&mut self) {
+        if !self.mcp.keys().any(|k| is_uuid(k)) {
+            return;
+        }
+        let names = desktop_connector_names();
+        let mcp = std::mem::take(&mut self.mcp);
+        for (k, n) in mcp {
+            let k = if is_uuid(&k) {
+                match names.get(&k) {
+                    Some(name) => connector_name(name),
+                    None => continue,
+                }
+            } else {
+                k
+            };
+            *self.mcp.entry(k).or_default() += n;
+        }
+    }
 }
 
 /// What a person typed in a user line, or none for a tool's result, a command's output or other system text.
@@ -779,7 +951,7 @@ fn human(v: &Value) -> Option<String> {
     (!t.is_empty()).then(|| t.to_string())
 }
 
-fn prompt(text: &str, d: &mut Detail, s: &mut Session) {
+fn prompt(text: &str, t: f64, d: &mut Detail, s: &mut Session) {
     if text.starts_with("[Request interrupted by user") {
         d.esc += 1;
         return;
@@ -792,6 +964,13 @@ fn prompt(text: &str, d: &mut Detail, s: &mut Session) {
         return;
     }
     s.prompts += 1;
+    s.minutes.push((t / 60.0) as i64);
+    if !text.starts_with('/') && s.first.as_ref().is_none_or(|f| t < f.0) {
+        s.first = Some((
+            t,
+            clip(&text.split_whitespace().collect::<Vec<_>>().join(" "), 160),
+        ));
+    }
     let w = words(text);
     let has = |xs: &[&str]| w.iter().any(|x| xs.contains(&x.as_str()));
     if has(&["please", "pls", "plz"]) {
@@ -818,6 +997,16 @@ fn words(s: &str) -> Vec<String> {
 /// A project folder's name: a worktree counts as its repository, and a dated copy (`app-20261116-131325`) as the
 /// folder it copies.
 fn project_name(path: &str) -> String {
+    // Claude Code started in the home folder (or the root) worked in no project.
+    let bare = path.trim_end_matches(['/', '\\']);
+    if bare.is_empty()
+        || crate::naming::home_dir().is_some_and(|h| {
+            h.to_str()
+                .is_some_and(|h| h.trim_end_matches(['/', '\\']) == bare)
+        })
+    {
+        return String::new();
+    }
     let root = path
         .split("/.claude/worktrees/")
         .next()

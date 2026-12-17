@@ -249,17 +249,6 @@ nav button:focus-visible,.go:focus-visible{outline:2px solid var(--sage);outline
   </div>
 </section>
 
-<section class="s char" id="s-tools">
-  <div class="in">
-    <div class="top"><span>Claude's toolbox</span><span class="sn"></span></div>
-    <h2 id="tools-h"></h2>
-    <div class="rows" id="tools"></div>
-    <p class="lead" style="margin-top:6px" id="mcp-h">Your most-used connectors</p>
-    <div class="rows" id="mcp"></div>
-    <p class="src" id="tools-src"></p>
-  </div>
-</section>
-
 <section class="s sage" id="s-hours">
   <div class="in">
     <div class="top"><span>Time well spent</span><span class="sn"></span></div>
@@ -348,6 +337,7 @@ nav button:focus-visible,.go:focus-visible{outline:2px solid var(--sage);outline
       <div class="shb">
         <button type="button" id="pdf" aria-label="Download PDF" title="Download PDF"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4v11M7 10.5l5 5 5-5M5 20h14"/></svg></button>
         <button type="button" id="li" aria-label="Download the PDF and post on LinkedIn" title="Download the PDF and post on LinkedIn"><svg viewBox="0 0 24 24"><rect x="1" y="1" width="22" height="22" rx="3" fill="#0A66C2"/><text x="12" y="17.6" text-anchor="middle" font-family="Arial,Helvetica,sans-serif" font-weight="700" font-size="14" fill="#fff">in</text></svg></button>
+        <button type="button" id="x" aria-label="Post on X" title="Post on X"><svg viewBox="0 0 24 24"><rect x="1" y="1" width="22" height="22" rx="3" fill="#000"/><path fill="#fff" d="M15.6 5.5h2.1l-4.6 5.3 5.4 7.2h-4.2l-3.3-4.3-3.8 4.3H5.1l4.9-5.6-5.2-6.9h4.3l3 4z"/></svg></button>
         <button type="button" id="slack" aria-label="Copy for Slack" title="Copy for Slack"><svg viewBox="0 0 24 24"><g transform="rotate(0 12 12)" fill="#36C5F0"><rect x="1.5" y="8.6" width="9" height="3.4" rx="1.7"/><rect x="7.1" y="1.5" width="3.4" height="5.6" rx="1.7"/></g><g transform="rotate(90 12 12)" fill="#2EB67D"><rect x="1.5" y="8.6" width="9" height="3.4" rx="1.7"/><rect x="7.1" y="1.5" width="3.4" height="5.6" rx="1.7"/></g><g transform="rotate(180 12 12)" fill="#ECB22E"><rect x="1.5" y="8.6" width="9" height="3.4" rx="1.7"/><rect x="7.1" y="1.5" width="3.4" height="5.6" rx="1.7"/></g><g transform="rotate(270 12 12)" fill="#E01E5A"><rect x="1.5" y="8.6" width="9" height="3.4" rx="1.7"/><rect x="7.1" y="1.5" width="3.4" height="5.6" rx="1.7"/></g></svg></button>
       </div>
       <p class="shs" id="shs" aria-live="polite"></p>
@@ -446,24 +436,25 @@ if((D.projects||[]).length){
 // Tokens, value and models
 const T=D.tokens,tokFrom=T&&T.from?ofKey(T.from):null,tokTo=T&&T.to?ofKey(T.to):null;
 const tokPer=tokFrom&&tokTo?`${md(tokFrom)} – ${md(tokTo)}`:'';
-const tokSrc=T&&T.source==='transcripts'?'the transcripts':'stats-cache.json';
+const est=T&&T.source==='estimate';
+const tokSrc=est?`your sessions ${T.measured_from&&T.measured_to?`from ${md(ofKey(T.measured_from))} – ${md(ofKey(T.measured_to))} `:''}(${fmt(T.measured_prompts)} prompts, each reply counted once), scaled to the year's ${fmt(T.prompts)} prompts`:T&&T.source==='transcripts'?'the transcripts':'stats-cache.json';
 const TT=T?T.input+T.output+T.cache_read+T.cache_write:0;
 if(TT){
-  set('tok-big',big(TT));
+  set('tok-big',(est&&T.measured_prompts<T.prompts?'≈ ':'')+big(TT));
   set('tok-lead',`Claude wrote ${words(T.output)} of them. <em style="color:var(--gold)">${pct(T.cache_read/TT)}</em> was Claude re-reading your conversation every turn*.`);
   bars('tokens',[['Re-read',T.cache_read,big2(T.cache_read)],['Saved to cache',T.cache_write,big2(T.cache_write)],['Written',T.output,big2(T.output)],['New input',T.input,big2(T.input)]]);
   set('tok-src',`*A 100-turn session re-reads its first turn 100 times, mostly from cache. Token totals from ${tokSrc}${tokPer?`, ${tokPer}`:''}.`);
 } else drop('s-tokens');
 
 if(D.usd>0){
-  set('val-big',`$${fmt(D.usd)}`);
+  set('val-big',`${est&&T.measured_prompts<T.prompts?'≈ ':''}$${fmt(D.usd)}`);
   const active=days.filter(k=>(!T||!T.from||k>=T.from)&&(!T||!T.to||k<=T.to)).length||days.length||1;
   const perDay=D.usd/active;
   const phi=z=>{const t=1/(1+.2316419*Math.abs(z)),d=.3989423*Math.exp(-z*z/2),p=d*t*(.3193815+t*(-.3565638+t*(1.781478+t*(-1.821256+t*1.330274))));return z>0?1-p:p};
   const raw=(1-phi(Math.log(perDay)-Math.log(8.33)))*100;
   const b=[.01,.1,.5,1,2,3,5,10,15,20,25,30,40,50].find(x=>raw<=x);
   set('val-lead',`That's $${fmt(perDay)} for each active day. Across companies using Claude Code, Anthropic says developers average about $13 per active day, and 90% stay under $30`+(b?`, so that puts you around the top ${b}%.`:'.'));
-  set('val-src',`Token totals per model from ${tokSrc} × list price${tokPer?`, ${tokPer}`:''}. Not what you paid.`+(T&&T.source!=='transcripts'?' Includes any automated runs.':'')+' Top-percent is an estimate.');
+  set('val-src',`Token totals per model from ${tokSrc} × list price${tokPer?`, ${tokPer}`:''}. Not what you paid.`+(T&&T.source==='stats-cache'?' Includes any automated runs.':'')+' Top-percent is an estimate.');
 } else drop('s-value');
 
 const M=D.models||[],MT=M.reduce((a,m)=>a+m[1],0);
@@ -471,7 +462,7 @@ if(M.length&&MT){
   const [name]=M[0],sp=name.lastIndexOf(' ');
   set('model-big',sp>0?`${esc(name.slice(0,sp))}<br><em style="font:italic 400 1em/1 var(--serif);letter-spacing:-.03em;color:var(--sage-d)">${esc(name.slice(sp+1))}</em>`:esc(name));
   const rest=M.slice(1).filter(m=>m[1]/MT>=.03).slice(0,2).map(m=>m[0]);
-  set('model-lead',`${pct(M[0][1]/MT)} of the ${words(MT)} tokens Claude worked through for you this year ran on ${esc(name)}.`+(rest.length?` ${esc(rest.join(' and '))} carried most of the rest.`:''));
+  set('model-lead',(est?`${pct(M[0][1]/MT)} of the tokens in your sessions${T.measured_from?` since ${md(ofKey(T.measured_from))}`:''} ran on ${esc(name)}.`:`${pct(M[0][1]/MT)} of the ${words(MT)} tokens Claude worked through for you this year ran on ${esc(name)}.`)+(rest.length?` ${esc(rest.join(' and '))} carried most of the rest.`:''));
   bars('models',M.slice(0,6).map(m=>[m[0],m[1],pct(m[1]/MT)]));
   set('model-src',`Token totals per model from ${tokSrc}${tokPer?`, ${tokPer}`:''}.`);
 } else drop('s-model');
@@ -496,14 +487,6 @@ if(X&&X.tool_calls){
   set('persona-runner',`Runner-up: The ${esc(r[0])}. ${r[3]}`);
 } else drop('s-persona');
 
-// Toolbox
-if(X&&X.tools.length){
-  const [tn,tv]=X.tools[0];
-  set('tools-h',`${per?'In the last '+span+', ':''}${esc(tn)} did the heavy lifting: <em>${fmt(tv)}</em> ${tn==='Bash'?'commands':'calls'}.`);
-  bars('tools',X.tools);
-  if(X.mcp.length){bars('mcp',X.mcp);document.querySelectorAll('#mcp .row').forEach(r=>{if(r.firstChild.textContent==='AmpUp Memory'){r.querySelector('.bar b').style.setProperty('--bc','var(--gold)');r.firstChild.style.color='var(--gold)'}})}else{drop('mcp-h');drop('mcp')}
-  set('tools-src',`Tool calls in the transcripts, ${per}. Claude Code keeps about 30 days of them.`);
-} else drop('s-tools');
 
 // Hours and clock
 if(P.length>1){
@@ -583,14 +566,17 @@ addEventListener('keydown',e=>{if(e.key==='ArrowRight'||e.key===' '){e.preventDe
 show(0);
 
 // Sharing: a PDF of the slides, made here in the browser (html2canvas and jsPDF, fetched only when asked for), a
-// LinkedIn post to attach it to, and a line for Slack. Nothing of the page is uploaded.
+// LinkedIn post to attach it to, a post on X, and a line for Slack. Nothing of the page is uploaded.
 {
 const S=$('shs'),say=m=>{S.textContent=m};
 const SITE=`https://memory.ampup.ai/?utm_source=wrapped&utm_medium=share&utm_campaign=wrapped_${Y}`;
 const LINE=`My ${Y} with Claude Code, wrapped by AmpUp Memory. Make yours: npx ampup-memory wrapped`;
 const LI='https://www.linkedin.com/feed/?shareActive=true&text='+encodeURIComponent(LINE+' '+SITE);
+const XP='https://x.com/intent/post?text='+encodeURIComponent(LINE)+'&url='+encodeURIComponent(SITE);
 const FN=`AmpUp Memory Wrapped ${Y}.pdf`;
 const liLink=lead=>{S.textContent=lead;const a=document.createElement('a');a.href=LI;a.target='_blank';a.rel='noopener';a.textContent='Open LinkedIn →';a.className='go-li';S.append(a);return a};
+// X takes no PDF: the post carries the line and the link.
+$('x').onclick=()=>{const w=window.open(XP,'_blank');if(w){w.opener=null;say('Opened a post on X.')}else{S.textContent='';const a=document.createElement('a');a.href=XP;a.target='_blank';a.rel='noopener';a.textContent='Open X →';a.className='go-li';S.append(a)}};
 $('slack').onclick=async()=>{const txt=LINE+' '+SITE;try{await navigator.clipboard.writeText(txt);say('Copied. Paste it in Slack, and attach the PDF if you downloaded it.')}catch(e){say('Copy this: '+txt)}};
 const load=src=>new Promise((ok,no)=>{const s=document.createElement('script');s.src=src;s.onload=ok;s.onerror=no;document.head.appendChild(s)});
 let blob=null,busy=false;
