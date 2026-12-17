@@ -196,7 +196,10 @@ Rules that matter:
   the last one did and skipped (too few runs, too few people, waiting for more runs, idle), and the last error (a
   learn whose server stopped before it finished is said to be interrupted, once the next server doing the
   background writing looks). A queued request the writer gave up on (the model refused it, or it kept failing a few
-  tries apart) is under `failed_requests`, by its id, with why.
+  tries apart) is under `failed_requests`, by its id, with why. `timer.team` says when the timer learns the team's
+  advice: `every_round` once `learns_once_waiting` runs are new, or `nightly` where the team's notes are promoted from
+  people's own (`AMPUP_MEMORY_ADVICE_TEAM=promote`), with the maintenance window, whether it is open now and when it
+  next opens. Between two nights `runs.waiting` grows with no learn: that is the schedule, not a stalled timer.
 - **Audience.** Learning reads every rewarded run in the scope, so only an org's admins start it or turn it on,
   and the notes are written for the audience they name (`--acl`, default `*`).
 
