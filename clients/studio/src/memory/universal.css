@@ -307,10 +307,45 @@
   }
   .us .us-badge {
     flex: none;
-    width: 96px;
+    width: 120px;
     justify-content: center;
     overflow: hidden;
     text-overflow: ellipsis;
+  }
+  /* A row's kind in its colour (memory.css's k-* tones) with its icon. */
+  .us .us-badge[class*="k-"] {
+    color: var(--kc);
+    background: color-mix(in srgb, var(--kc) 12%, transparent);
+  }
+  .us-badge-text {
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  /* A pull request's state, as GitHub colours it. */
+  .us-pr-state {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    margin-right: var(--s2);
+    font-weight: 600;
+  }
+  .us-pr-open {
+    color: var(--ok);
+  }
+  .us-pr-merged {
+    color: var(--k-chat);
+  }
+  .us-pr-closed {
+    color: var(--error);
+  }
+  .us-named-icon.us-pr-open {
+    background: var(--ok-soft);
+  }
+  .us-named-icon.us-pr-merged {
+    background: color-mix(in srgb, var(--k-chat) 13%, transparent);
+  }
+  .us-named-icon.us-pr-closed {
+    background: var(--error-soft);
   }
   .us-row-main {
     flex: 1;

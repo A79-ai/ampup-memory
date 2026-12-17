@@ -53,6 +53,8 @@ pub(super) struct Item {
     /// The document it is a version of (`skills/<slug>`, `repo-skills/OWNER/REPO/<path>`, `advice/<situation>`), where
     /// it is one: what Studio's Skills and Advice pages key it by, so its row opens it there.
     pub document: Option<String>,
+    /// A pull request's state as its record's first line says it ([`pr_state`]): `open`, `merged` or `closed`.
+    pub state: Option<&'static str>,
 }
 
 impl Item {
@@ -81,6 +83,9 @@ impl Item {
         }
         if let Some(d) = &self.document {
             v["document"] = json!(d);
+        }
+        if let Some(s) = self.state {
+            v["state"] = json!(s);
         }
         v
     }
@@ -428,6 +433,7 @@ async fn records(
                 .fans_out()
                 .then(|| reads.session_at(*i).scope().to_string()),
             document: ep.document.clone(),
+            state: pr_state(&text),
         });
     }
     Ok(out)
@@ -668,6 +674,22 @@ fn title_of(text: &str) -> String {
     }
 }
 
+/// A pull request's state, from its record's first line: `# <title> (pr OWNER/REPO#N, merged 2026-12-10)` (or `open`,
+/// `closed`; `mr` for a GitLab merge request). None for any other record, or a first line that says none of them.
+fn pr_state(text: &str) -> Option<&'static str> {
+    let first = readable(text).lines().next()?.trim_end();
+    let (_, tail) = first.strip_suffix(')')?.rsplit_once(" (")?;
+    if !(tail.starts_with("pr ") || tail.starts_with("mr ")) {
+        return None;
+    }
+    match tail.rsplit_once(", ")?.1.split_whitespace().next()? {
+        "merged" => Some("merged"),
+        "open" | "opened" => Some("open"),
+        "closed" => Some("closed"),
+        _ => None,
+    }
+}
+
 /// The words an item must say one of to be found for `query` ([`source_text`]): the query's own, except that a link
 /// to a pull request or ticket (`https://github.com/owner/repo/pull/42`, a GitLab merge request, a Linear issue)
 /// counts only by what it names (`42`). Its scheme, host and path (`https`, `github`, `com`, `pull`, the repository)
@@ -788,6 +810,7 @@ pub(super) async fn source_text(
                 .fans_out()
                 .then(|| reads.scope_of(&from, &e).to_string()),
             document: document.map(str::to_string),
+            state: None,
         };
         out.push((item, p));
         if out.len() == ITEMS {
@@ -804,19 +827,59 @@ pub(super) async fn source_text(
         for (id, t) in crate::arrivals::titled(store, s, who, &ask).await? {
             titles
                 .entry(id)
-                .or_insert_with(|| title_of(&t.shown().unwrap_or(t.title)));
+                .or_insert_with(|| t.shown().unwrap_or(t.title));
         }
     }
     let mut items: Vec<Item> = out
         .into_iter()
         .map(|(mut i, p)| {
-            i.title = match titles.remove(&i.episode_id) {
+            let line = titles.remove(&i.episode_id);
+            i.state = match i.kind.as_str() {
+                "pr" => line
+                    .as_deref()
+                    .and_then(pr_state)
+                    .or_else(|| pr_state(&p.passage.text)),
+                _ => None,
+            };
+            i.title = match line.map(|l| title_of(&l)) {
                 Some(t) if !t.is_empty() && !t.starts_with("Session ") => t,
                 _ => title_of(&p.passage.text),
             };
             i
         })
         .collect();
+    // A pull request's state and title from its record's whole first line: the title held for it is cut at 120
+    // characters, which for a long title cuts off the `(pr …, merged …)` tail that says both.
+    let prs: Vec<String> = items
+        .iter()
+        .filter(|i| i.kind == "pr" && i.state.is_none())
+        .map(|i| i.episode_id.clone())
+        .collect();
+    if !prs.is_empty() {
+        let found = reads.episodes(store, who, &prs).await?;
+        for i in items
+            .iter_mut()
+            .filter(|i| i.kind == "pr" && i.state.is_none())
+        {
+            if let Some((_, ep)) = found.get(&i.episode_id) {
+                let body = String::from_utf8_lossy(&ep.body);
+                if let Some(state) = pr_state(&body) {
+                    i.state = Some(state);
+                    // Its first line less the tail, so a long title is cut at its own end, not mid-tail.
+                    let first = readable(&body)
+                        .lines()
+                        .next()
+                        .unwrap_or_default()
+                        .trim_end();
+                    let head = first
+                        .strip_suffix(')')
+                        .and_then(|f| f.rsplit_once(" ("))
+                        .map_or(first, |(h, _)| h);
+                    i.title = title_of(head);
+                }
+            }
+        }
+    }
     // A skill as a person reads it ([`readable`]): the passage that matched may be its compiler's record (the
     // sources it was compiled from, which name every repository and pull request it learned from), and its title and
     // excerpt were then that record. Each is read whole, kept only if the skill itself says one of the query's
@@ -846,4 +909,21 @@ pub(super) async fn source_text(
         });
     }
     Ok(items)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_pull_requests_state_is_its_first_lines() {
+        let pr = |l: &str| pr_state(&format!("{l}\nBy someone · https://github.com/a/b/pull/1"));
+        assert_eq!(pr("# fix: x (pr a/b#1, merged 2026-12-10)"), Some("merged"));
+        assert_eq!(pr("# fix: x (pr a/b#1, open)"), Some("open"));
+        assert_eq!(pr("# fix: x (pr a/b#1, closed)"), Some("closed"));
+        assert_eq!(pr("# fix: (a) x (mr g/h!2, opened)"), Some("open"));
+        assert_eq!(pr("# PDE-1 x (linear a79, Done)"), None);
+        assert_eq!(pr("# fix: x (pr a/b#1, draft)"), None);
+        assert_eq!(pr("just text"), None);
+    }
 }

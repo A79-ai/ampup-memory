@@ -171,7 +171,12 @@ pub(super) fn issue_episode(repo: &str, i: &Issue, acl: &[String]) -> Result<Val
     };
     let n = i.number;
     let body = [
-        format!("# {} ({kind} {repo}#{n}, {})", i.title, i.state),
+        // A merged pull request says so: the issues list names it `closed`, as it does one closed unmerged.
+        format!(
+            "# {} ({kind} {repo}#{n}, {})",
+            i.title,
+            if merged(i) { "merged" } else { &i.state }
+        ),
         format!(
             "By {} · {}",
             i.user.as_ref().map_or("unknown", |u| u.login.as_str()),

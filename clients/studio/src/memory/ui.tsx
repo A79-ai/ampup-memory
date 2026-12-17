@@ -6,12 +6,19 @@ import { useState } from "react";
 const PATHS: Record<string, string> = {
   folder:
     "M2.5 5A1.5 1.5 0 0 1 4 3.5h2.6l1.4 1.5h4A1.5 1.5 0 0 1 13.5 6.5v5A1.5 1.5 0 0 1 12 13H4a1.5 1.5 0 0 1-1.5-1.5z",
+  "pr-open":
+    "M2.5 3.5a1.5 1.5 0 1 0 3.0 0a1.5 1.5 0 1 0 -3.0 0 M2.5 12.5a1.5 1.5 0 1 0 3.0 0a1.5 1.5 0 1 0 -3.0 0 M10.5 12.5a1.5 1.5 0 1 0 3.0 0a1.5 1.5 0 1 0 -3.0 0 M4 5v6 M12 11V6.5a2 2 0 0 0-2-2H8 M9.5 3 8 4.5 9.5 6",
+  "pr-merged":
+    "M2.5 3.5a1.5 1.5 0 1 0 3.0 0a1.5 1.5 0 1 0 -3.0 0 M2.5 12.5a1.5 1.5 0 1 0 3.0 0a1.5 1.5 0 1 0 -3.0 0 M10.5 8a1.5 1.5 0 1 0 3.0 0a1.5 1.5 0 1 0 -3.0 0 M4 5v6 M4 5c0 2 2 3 6.5 3",
+  "pr-closed":
+    "M2.5 3.5a1.5 1.5 0 1 0 3.0 0a1.5 1.5 0 1 0 -3.0 0 M2.5 12.5a1.5 1.5 0 1 0 3.0 0a1.5 1.5 0 1 0 -3.0 0 M10.5 12.5a1.5 1.5 0 1 0 3.0 0a1.5 1.5 0 1 0 -3.0 0 M4 5v6 M12 8v3 M10.5 2.5l3 3 M13.5 2.5l-3 3",
   entity: "M8 2 13.5 5v6L8 14 2.5 11V5z M2.5 5 8 8l5.5-3 M8 8v6",
   skill: "M9 1.5 3.5 9H8l-1 5.5L12.5 7H8z",
   skill_index: "M3 4h10 M3 7h10 M3 10h10 M3 13h6",
   episode:
     "M4.5 2h4.5l3 3v8.5a.5.5 0 0 1-.5.5h-7a.5.5 0 0 1-.5-.5v-11a.5.5 0 0 1 .5-.5z M9 2v3h3 M6 8.5h4 M6 11h4",
-  upload: "M8 10V3 M5 6l3-3 3 3 M3 10v2.5a.5.5 0 0 0 .5.5h9a.5.5 0 0 0 .5-.5V10",
+  upload:
+    "M8 10V3 M5 6l3-3 3 3 M3 10v2.5a.5.5 0 0 0 .5.5h9a.5.5 0 0 0 .5-.5V10",
   doc: "M4.5 2h4.5l3 3v8.5a.5.5 0 0 1-.5.5h-7a.5.5 0 0 1-.5-.5v-11a.5.5 0 0 1 .5-.5z M9 2v3h3 M6 8.5h4 M6 11h4",
   chat: "M2.5 4A1.5 1.5 0 0 1 4 2.5h8A1.5 1.5 0 0 1 13.5 4v5.5A1.5 1.5 0 0 1 12 11H7l-3 2.5V11a1.5 1.5 0 0 1-1.5-1.5z",
   call: "M3 3.5c0 5.2 4.3 9.5 9.5 9.5l1-2.5-2.6-1.3-1.2 1.3A7 7 0 0 1 5.5 6.3l1.3-1.2L5.5 2.5z",
@@ -34,7 +41,8 @@ const PATHS: Record<string, string> = {
   copy: "M5.5 5.5h7v8h-7z M3.5 10.5v-8h7",
   check: "M3 8.5 6.5 12 13 4.5",
   clock: "M8 14A6 6 0 1 0 8 2a6 6 0 0 0 0 12z M8 4.5V8l2.5 1.5",
-  quote: "M3 9.5h3v3.5H3z M3 9.5C3 6.5 4 5 6 4.5 M10 9.5h3v3.5h-3z M10 9.5c0-3 1-4.5 3-5",
+  quote:
+    "M3 9.5h3v3.5H3z M3 9.5C3 6.5 4 5 6 4.5 M10 9.5h3v3.5h-3z M10 9.5c0-3 1-4.5 3-5",
   branch:
     "M4.5 2.5v11 M4.5 9.5c0-2 1.5-3 4-3h1 M11.5 8a1.5 1.5 0 1 0 0-3 1.5 1.5 0 0 0 0 3z M4.5 15a1.5 1.5 0 1 0 0-3",
   database:
@@ -89,7 +97,13 @@ export function Icon({
 /** The memstore mark: layered memory. */
 export function Logo({ size = 26 }: { size?: number }) {
   return (
-    <svg className="logo" viewBox="0 0 32 32" width={size} height={size} aria-hidden>
+    <svg
+      className="logo"
+      viewBox="0 0 32 32"
+      width={size}
+      height={size}
+      aria-hidden
+    >
       <rect width="32" height="32" rx="8" fill="var(--accent)" />
       <path d="M8 12.5 16 8l8 4.5-8 4.5z" fill="var(--accent-ink)" />
       <path
@@ -113,13 +127,23 @@ export function Logo({ size = 26 }: { size?: number }) {
 }
 
 /** Placeholder lines while a view loads, shaped like what is coming. */
-export function Skeleton({ rows = 4, title = true }: { rows?: number; title?: boolean }) {
+export function Skeleton({
+  rows = 4,
+  title = true,
+}: {
+  rows?: number;
+  title?: boolean;
+}) {
   return (
     <div className="skeleton" aria-busy="true" aria-label="Loading">
       {title && <div className="sk sk-title" />}
       {title && <div className="sk sk-sub" />}
       {Array.from({ length: rows }, (_, i) => (
-        <div key={i} className="sk sk-row" style={{ width: `${92 - ((i * 17) % 30)}%` }} />
+        <div
+          key={i}
+          className="sk sk-row"
+          style={{ width: `${92 - ((i * 17) % 30)}%` }}
+        />
       ))}
     </div>
   );
