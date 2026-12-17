@@ -461,16 +461,12 @@ async fn advice_titles(
         let Some(doc) = i.document.as_deref() else {
             continue;
         };
-        let (prefix, key) = match doc.strip_prefix(crate::advice::MINE) {
-            Some(rest) => match rest.split_once('/') {
-                Some((hash, key)) => (format!("{}{hash}/", crate::advice::MINE), key),
-                None => continue,
-            },
-            None => match doc.strip_prefix(crate::advice::PREFIX) {
-                Some(key) => (crate::advice::PREFIX.to_string(), key),
-                None => continue,
-            },
+        // A note's key is its last two parts (`<category>/<situation>`, slugs, which hold no `/`); its space's prefix
+        // is the rest.
+        let Some(cut) = doc.rfind('/').and_then(|i| doc[..i].rfind('/')) else {
+            continue;
         };
+        let (prefix, key) = (doc[..=cut].to_string(), &doc[cut + 1..]);
         if !names.contains_key(&prefix) {
             let mut found = HashMap::new();
             for s in reads.sessions() {
