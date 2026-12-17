@@ -340,6 +340,8 @@ async fn named(
     }
     // Skills by name, advice notes by situation: the query is the name, or holds it whole.
     let asked = slug(query);
+    // The document each was found as: its episode's record doesn't say it.
+    let mut kept_as: HashMap<String, String> = HashMap::new();
     if asked.contains('-') || asked.len() >= 6 {
         for s in reads.sessions() {
             let keys = s
@@ -356,6 +358,7 @@ async fn named(
                     && let Some((id, _, _)) = s.document(store, who, &key, None).await?
                     && !wanted.contains(&id)
                 {
+                    kept_as.insert(id.clone(), key.clone());
                     wanted.push(id);
                 }
             }
@@ -363,6 +366,10 @@ async fn named(
     }
     wanted.truncate(NAMED_MAX);
     out.items = records(reads, store, who, query, &wanted).await?;
+    for i in out.items.iter_mut().filter(|i| i.document.is_none()) {
+        i.document = kept_as.remove(&i.episode_id);
+    }
+    advice_titles(reads, store, who, &mut out.items).await?;
     // A named pull request's tickets: those the ticket tracker linked it to, as its record says (the Linear source
     // writes a ticket about each pull request attached to it, open, closed or merged: `pr:owner/repo#N`). A search
     // for the PR then lists the ticket it answers, however the PR is titled, not only tickets that happen to say
@@ -437,6 +444,48 @@ async fn records(
         });
     }
     Ok(out)
+}
+
+/// Each advice note titled by its situation's name, as Advice heads it ([`crate::advice::situation_names`]), not by
+/// its text's first line (the note's own `# Advice: …`, which Advice shows under it). The name of the document it is
+/// kept as (`advice/<key>`, `advice-mine/<hash>/<key>`), from its space's map, read once per space. A note no map
+/// names keeps its title.
+async fn advice_titles(
+    reads: &Reads,
+    store: &Store,
+    who: &Principal,
+    items: &mut [Item],
+) -> anyhow::Result<()> {
+    let mut names: HashMap<String, HashMap<String, String>> = HashMap::new();
+    for i in items.iter_mut().filter(|i| i.kind == "advice") {
+        let Some(doc) = i.document.as_deref() else {
+            continue;
+        };
+        let (prefix, key) = match doc.strip_prefix(crate::advice::MINE) {
+            Some(rest) => match rest.split_once('/') {
+                Some((hash, key)) => (format!("{}{hash}/", crate::advice::MINE), key),
+                None => continue,
+            },
+            None => match doc.strip_prefix(crate::advice::PREFIX) {
+                Some(key) => (crate::advice::PREFIX.to_string(), key),
+                None => continue,
+            },
+        };
+        if !names.contains_key(&prefix) {
+            let mut found = HashMap::new();
+            for s in reads.sessions() {
+                found = crate::advice::situation_names(s, store, who, &prefix).await?;
+                if !found.is_empty() {
+                    break;
+                }
+            }
+            names.insert(prefix.clone(), found);
+        }
+        if let Some(name) = names[&prefix].get(key) {
+            i.title = name.clone();
+        }
+    }
+    Ok(())
 }
 
 /// The pull requests and tickets `query` names by number (`ampup-memory#369`, `#413`, `PR 13786`, `PDE-6265`,
@@ -880,6 +929,7 @@ pub(super) async fn source_text(
             }
         }
     }
+    advice_titles(reads, store, who, &mut items).await?;
     // A skill as a person reads it ([`readable`]): the passage that matched may be its compiler's record (the
     // sources it was compiled from, which name every repository and pull request it learned from), and its title and
     // excerpt were then that record. Each is read whole, kept only if the skill itself says one of the query's
