@@ -128,6 +128,7 @@
 //! call: `AMPUP_MEMORY_ADVICE_ROUTE_MODEL`, else Claude Haiku 5.5, on extraction's backend
 //! ([`Extractor::route_from_env`]); learning reflects long runs with it too (`AMPUP_MEMORY_ADVICE_REFLECT=off` doesn't).
 
+use crate::advice_timing::measure;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
@@ -9086,15 +9087,18 @@ async fn route(
                     .as_ref()
                     .and_then(|m| m.trials.get(key))
                     .is_some_and(|t| trial_side(question, t.since));
-                let mut found = None;
-                if trial {
-                    found = session
-                        .document(store, who, &space.trial_note(key), None)
-                        .await?;
-                }
-                if found.is_none() {
-                    found = session.document(store, who, &space.note(key), None).await?;
-                }
+                let found = measure!("note_read", {
+                    let mut found = None;
+                    if trial {
+                        found = session
+                            .document(store, who, &space.trial_note(key), None)
+                            .await?;
+                    }
+                    if found.is_none() {
+                        found = session.document(store, who, &space.note(key), None).await?;
+                    }
+                    found
+                });
                 found.and_then(|(id, _, b)| {
                     let note = String::from_utf8_lossy(&b);
                     // Every lesson of it learned in another repository: not this session's note.
@@ -9134,7 +9138,10 @@ async fn route(
             more.push(format!("`{}`", crate::compile::skill_key(slug)));
             continue;
         }
-        if let Some(p) = procedure(session, store, who, slug, format).await? {
+        if let Some(p) = measure!(
+            "procedure_read",
+            procedure(session, store, who, slug, format).await
+        )? {
             procedures.push(p);
             if let Some((version, at)) =
                 session.version_number(who, &crate::compile::skill_key(slug), None)
@@ -9182,8 +9189,14 @@ async fn route(
         admin.as_deref(),
     );
     let fitted = match check_fit {
-        Some(d) => crate::advice_route::fits(d, question, when.as_ref(), &text).await,
-        None => crate::advice_route::fits_chat(router, question, when.as_ref(), &text).await,
+        Some(d) => measure!(
+            "fit",
+            crate::advice_route::fits(d, question, when.as_ref(), &text).await
+        ),
+        None => measure!(
+            "fit_chat",
+            crate::advice_route::fits_chat(router, question, when.as_ref(), &text).await
+        ),
     };
     let key = format!("{}{}", space.tag(), lines[i].0);
     if let Some(withheld) = fitted.withheld() {
@@ -9193,7 +9206,7 @@ async fn route(
     // A note fit whole is served its items that help with this very request: the decisions model weighs each.
     let (text, dropped) = match (check_fit, again) {
         (Some(d), (Some(note), procedures, more)) => {
-            match helpful_items(d, question, &note).await {
+            match measure!("items", helpful_items(d, question, &note).await) {
                 Some(kept) => fit(
                     Some(kept),
                     procedures,
@@ -9396,15 +9409,21 @@ async fn decide_logged(
     let picked = log
         .run(async {
             routing_trace(texts.len().min(shown));
-            let picked = crate::advice_route::decide(d, question, texts, shown).await;
+            let picked = measure!(
+                "rank_and_decide",
+                crate::advice_route::decide(d, question, texts, shown).await
+            );
             if let Ok(picked) = &picked {
                 routed_trace(picked.map(|i| keys[i]));
             }
             picked
         })
         .await?;
-    log.verdict(json!({"picked": picked.map(|i| keys[i])}))
-        .await;
+    measure!(
+        "verdict",
+        log.verdict(json!({"picked": picked.map(|i| keys[i])}))
+            .await
+    );
     Ok(picked)
 }
 
