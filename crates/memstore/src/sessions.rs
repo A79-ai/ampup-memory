@@ -551,6 +551,33 @@ const HARNESS_OWN_REQUESTS: [&str; 6] = [
 /// Whether `t`, a user turn, is a request the harness made for itself ([`HARNESS_OWN_REQUESTS`]), not the person.
 /// The task suggestions' request opens with a `# Overview` heading on a line of its own, which is all a transcript's
 /// `User: ` line or a cut task may hold of it.
+/// The request in a message its harness wrapped in what the person attached: Codex puts the files they mentioned
+/// or pasted, or their comments on a page, under a heading of its own (`# Files mentioned by the user:`, `# Browser
+/// comments:`, a line ending in a colon), then `## My request:` (`## My request for Codex:` in older ones) and the
+/// request. The text after the last such line; the whole message when it has none, or nothing follows it (a request
+/// pasted as a file).
+pub(crate) fn request_of(t: &str) -> &str {
+    let body = t.trim_start();
+    if !body
+        .lines()
+        .next()
+        .is_some_and(|l| l.starts_with("# ") && l.trim_end().ends_with(':'))
+    {
+        return t;
+    }
+    let (mut at, mut offset) = (None, 0);
+    for line in body.split_inclusive('\n') {
+        offset += line.len();
+        if matches!(line.trim(), "## My request:" | "## My request for Codex:") {
+            at = Some(offset);
+        }
+    }
+    match at.map(|i| body[i..].trim()) {
+        Some(r) if !r.is_empty() => r,
+        _ => t,
+    }
+}
+
 pub(crate) fn harness_own_request(t: &str) -> bool {
     let t = t.trim();
     match t.strip_prefix(TASK_SUGGESTIONS_HEADING) {
@@ -908,7 +935,9 @@ pub async fn start(
     // first ask later instead.
     let context = text(args, "context")
         .filter(|c| an_ask(c))
-        .map_or_else(String::new, |c| crate::hook::redact(&head(c, MAX_CONTEXT)));
+        .map_or_else(String::new, |c| {
+            crate::hook::redact(&head(request_of(c), MAX_CONTEXT))
+        });
     // Uniform draws from the server's random bits, never the id's: a caller naming its session can't pick its arms.
     let (arm, handover) = draw_arms(store, scope).await;
     let mut l = Logged {
@@ -1063,15 +1092,17 @@ pub async fn open_named(
     harness: Option<&str>,
     backfill: bool,
 ) -> Result<(String, Read)> {
-    let own = {
-        use sha2::Digest as _;
-        let h = sha2::Sha256::digest(crate::people::directory::user_id(who.user()).as_bytes());
-        let hash: String = h[..6].iter().map(|b| format!("{b:02x}")).collect();
-        format!("{id}.{hash}")
-    };
+    let own = named_copy(id, who.user());
     let ours = |l: &Logged| l.answer_id == id || l.answer_id == own;
     let (sessions, read) = read_where(store, scope, Some(&[id, &own]), ours, ours).await?;
-    if sessions.iter().any(|l| l.answer_id == id) {
+    if let Some(base) = sessions.iter().find(|l| l.answer_id == id) {
+        // The copy another server opened before it could see this session ([`fold`]) joins it now.
+        if let Some(copy) = sessions.iter().find(|l| l.answer_id == own)
+            && base.asker == who.user()
+        {
+            let mut buffer = BUFFER.lock().unwrap();
+            fold(&mut buffer, store, scope, who.user(), base, copy);
+        }
         return Ok((id.to_string(), read));
     }
     let named = (8..=MAX_ID).contains(&id.len())
@@ -1096,8 +1127,112 @@ pub async fn open_named(
     Ok((own, read))
 }
 
+/// Whether `user`'s Codex runs AmpUp Memory's hooks: a session its hooks opened (harness `codex`, with its
+/// conversation's id) in the last day. Then a Codex connection of theirs whose entry doesn't say so (`hooks=sessions`,
+/// which clients from before it was written leave out) is served as hooked: its agent works in the session the hooks
+/// opened, and opening one of its own would make the conversation two. Read at most every [`HOOKS_RAN_FOR`] per person.
+pub async fn codex_hooks_ran(store: &Store, scope: &Scope, user: &str) -> bool {
+    type Seen = std::collections::HashMap<(String, String), (std::time::Instant, bool)>;
+    static SEEN: std::sync::LazyLock<std::sync::Mutex<Seen>> =
+        std::sync::LazyLock::new(Default::default);
+    let k = (scope.namespace(), user.to_string());
+    if let Some((at, ran)) = SEEN.lock().unwrap().get(&k)
+        && at.elapsed() < HOOKS_RAN_FOR
+    {
+        return *ran;
+    }
+    let since = now_micros() - 86_400_000_000;
+    let mine =
+        |l: &Logged| l.kind.as_deref() == Some(KIND) && l.asker == user && l.asked_at >= since;
+    let ran = match crate::qa_log::list_where(store, scope, None, mine).await {
+        Ok(log) => log.iter().any(|l| {
+            l.session.as_ref().is_some_and(|s| {
+                s.harness.as_deref() == Some("codex")
+                    && s.thread.as_deref().is_some_and(|t| !t.is_empty())
+            })
+        }),
+        // Unknown now: as it was, else not hooked (the agent keeps its session tools).
+        Err(_) => return SEEN.lock().unwrap().get(&k).is_some_and(|(_, r)| *r),
+    };
+    let mut seen = SEEN.lock().unwrap();
+    seen.retain(|_, (at, _)| at.elapsed() < HOOKS_RAN_FOR);
+    seen.insert(k, (std::time::Instant::now(), ran));
+    ran
+}
+
+/// How long [`codex_hooks_ran`]'s answer for a person stands.
+const HOOKS_RAN_FOR: Duration = Duration::from_secs(600);
+
 /// Longest session id a caller may name.
 const MAX_ID: usize = 64;
+
+/// The id of the session `user` opens by naming `id` when no session has it ([`open_named`]): `id`, a dot and a hash
+/// of who named it.
+fn named_copy(id: &str, user: &str) -> String {
+    use sha2::Digest as _;
+    let h = sha2::Sha256::digest(crate::people::directory::user_id(user).as_bytes());
+    let hash: String = h[..6].iter().map(|b| format!("{b:02x}")).collect();
+    format!("{id}.{hash}")
+}
+
+/// The session `id` names, where `copy` is the one its owner opened by naming `id` ([`named_copy`]).
+fn copy_of(copy: &Logged) -> Option<&str> {
+    let (id, _) = copy.answer_id.rsplit_once('.')?;
+    (named_copy(id, &copy.asker) == copy.answer_id).then_some(id)
+}
+
+/// Folds `copy` into `base`, the session of the same person it was opened for. A server holds the rows of the sessions
+/// it opens until its next commit ([`flush_interval`]), so another server that a session's next call reaches before
+/// then finds no session by that id and opens one by the name ([`open_named`]): the agent's own calls, while its hooks'
+/// went to the first. One conversation is one session: what the copy looked up, was served and kept moves onto
+/// `base`, and the copy ends empty (out of the activity, the day's count, judging and advice). Each row as it stands
+/// newest (held here, else as read); nothing for a copy already folded or a `base` that isn't the copy's owner's.
+/// Whether it folded.
+fn fold(
+    buffer: &mut Buffer,
+    store: &Store,
+    scope: &Scope,
+    actor: &str,
+    base: &Logged,
+    copy: &Logged,
+) -> bool {
+    let newest = |buffer: &Buffer, l: &Logged| match buffer.get(&key(store, scope, &l.answer_id)) {
+        Some(h) if !ended_final(l) => h.l.clone(),
+        _ => l.clone(),
+    };
+    let mut c = newest(buffer, copy);
+    let mut b = newest(buffer, base);
+    if b.asker != c.asker || discarded(&c) || copy_of(&c) != Some(b.answer_id.as_str()) {
+        return false;
+    }
+    let (Some(bs), Some(cs)) = (b.session.as_mut(), c.session.as_mut()) else {
+        return false;
+    };
+    for l in cs.lookups.iter() {
+        if !bs.lookups.iter().any(|k| Arc::ptr_eq(k, l) || **k == **l) {
+            crate::advice_lookups::keep(Arc::make_mut(&mut bs.lookups), (**l).clone());
+        }
+    }
+    let union = |to: &mut Arc<Vec<String>>, from: &[String]| {
+        for x in from {
+            if !to.contains(x) {
+                Arc::make_mut(to).push(x.clone());
+            }
+        }
+    };
+    union(&mut bs.served, &cs.served);
+    union(&mut bs.skills, &cs.skills);
+    for (k, v) in cs.served_versions.iter() {
+        if !bs.served_versions.contains_key(k) {
+            Arc::make_mut(&mut bs.served_versions).insert(k.clone(), v.clone());
+        }
+    }
+    cs.end_as(Ended::Empty);
+    union(&mut b.episodes, &c.episodes);
+    hold(buffer, store, scope, actor, b);
+    hold(buffer, store, scope, actor, c);
+    true
+}
 
 /// A session row not committed yet: the session as it stands, the store and actor it is written with, and its
 /// version (a row changed during a flush stays for the next one).
@@ -1479,7 +1614,7 @@ pub fn name_task(store: &Store, scope: &Scope, who: &Principal, l: &mut Logged, 
     if an_ask(&l.question) || !an_ask(question) {
         return;
     }
-    l.question = crate::hook::redact(&head(question, MAX_CONTEXT)).into();
+    l.question = crate::hook::redact(&head(request_of(question), MAX_CONTEXT)).into();
     put(store, scope, who.user(), l.clone());
 }
 
@@ -1499,7 +1634,8 @@ fn opening_transcript(l: &Logged) -> Option<String> {
 
 /// Ends `empty` the sessions in `scope` that ended with nothing asked and nothing kept (before ending them so
 /// was what [`end`] did), or that the harness opened for a request of its own ([`harness_own_request`]), as they would
-/// end now: out of the activity, the day's count and advice. Any other session with a task or a transcript is never
+/// end now: out of the activity, the day's count and advice; and folds into its session each copy another server
+/// opened of it ([`fold`]), counted with them. Any other session with a task or a transcript is never
 /// touched. With `dry_run`, only counts them. The rows are written as `actor`'s (the
 /// admin who asked). Their count per person.
 pub async fn clear_empty(
@@ -1531,13 +1667,26 @@ pub async fn clear_empty(
     // that is the one checked and replaced, under the buffer's lock, so a newer row is never overwritten.
     let settling = SETTLING.read().await;
     let logged = crate::qa_log::list(store, scope, None).await?;
+    let by_id: std::collections::HashMap<&str, &Arc<Logged>> =
+        logged.iter().map(|l| (l.answer_id.as_str(), l)).collect();
     let mut counts = BTreeMap::new();
     let mut buffer = BUFFER.lock().unwrap();
-    for l in logged {
+    for l in &logged {
+        // A copy another server opened of its owner's session ([`fold`]) joins it.
+        if let Some(base) = copy_of(l).and_then(|id| by_id.get(id))
+            && base.asker == l.asker
+            && !discarded(l)
+        {
+            *counts.entry(l.asker.clone()).or_insert(0) += 1;
+            if !dry_run {
+                fold(&mut buffer, store, scope, actor, base, l);
+            }
+            continue;
+        }
         let mut l = match buffer.get(&key(store, scope, &l.answer_id)) {
             Some(h) => h.l.clone(),
             // Copied only when it is one this clears.
-            None if empty(&l) => Arc::unwrap_or_clone(l),
+            None if empty(l) => Logged::clone(l),
             None => continue,
         };
         if !empty(&l) {
@@ -1604,7 +1753,7 @@ pub async fn name_tasks(
         }
         *counts.entry(l.asker.clone()).or_insert(0) += 1;
         if !dry_run {
-            l.question = crate::hook::redact(&head(&ask, MAX_CONTEXT)).into();
+            l.question = crate::hook::redact(&head(request_of(&ask), MAX_CONTEXT)).into();
             hold(&mut buffer, store, scope, actor, l);
         }
     }
@@ -5428,7 +5577,7 @@ pub async fn end(
             .filter(|t| an_ask(t))
             .or_else(|| transcript.as_deref().and_then(first_said))
     {
-        l.question = crate::hook::redact(&head(t, MAX_CONTEXT)).into();
+        l.question = crate::hook::redact(&head(request_of(t), MAX_CONTEXT)).into();
     }
     // A session that kept no conversation (a client without hooks whose agent never ended it) keeps the message it
     // was opened with: its request, which the person's next message grades.
