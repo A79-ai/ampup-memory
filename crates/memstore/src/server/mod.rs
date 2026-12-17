@@ -20953,8 +20953,15 @@ async fn session_advice(
                     } else {
                         let text = format!("{}\n{}", a.situation_line(), a.whole_text());
                         let seen = seen.unwrap_or_default();
-                        match crate::sessions::useful(question, seen, &text, None, Some(&said))
-                            .await?
+                        match crate::sessions::useful(
+                            question,
+                            seen,
+                            &text,
+                            None,
+                            Some(&said),
+                            crate::sessions::useful_min(),
+                        )
+                        .await?
                         {
                             crate::sessions::Useful::Yes => None,
                             _ => Some(outcome::NOT_USEFUL),
@@ -21197,7 +21204,8 @@ async fn hand_on(
     {
         return Ok(NO_NEW_ADVICE.into());
     }
-    let useful = crate::sessions::useful(question, conversation, text, when, Some(asked))
+    let min = crate::sessions::hand_on_min(asked);
+    let useful = crate::sessions::useful(question, conversation, text, when, Some(asked), min)
         .await
         .map_err(runs_error)?;
     let lookup = finish(
