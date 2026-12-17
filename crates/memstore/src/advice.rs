@@ -2401,6 +2401,26 @@ async fn read_map(
         .and_then(|(_, _, b)| serde_json::from_slice(&b).ok()))
 }
 
+/// The situations' names of the advice space kept under `prefix` (`advice/`, `advice-mine/<hash>/`), by the key its
+/// notes are kept as under it (`<category>/<situation>` slugged): the name Advice heads a note with, which the note's
+/// own text doesn't hold. Empty when `who` may read no map there.
+pub async fn situation_names(
+    session: &Session,
+    store: &Store,
+    who: &Principal,
+    prefix: &str,
+) -> Result<HashMap<String, String>> {
+    let map: Option<Map> = session
+        .document(store, who, &format!("{prefix}map"), None)
+        .await?
+        .and_then(|(_, _, b)| serde_json::from_slice(&b).ok());
+    Ok(map
+        .iter()
+        .flat_map(|m| &m.categories)
+        .flat_map(|(c, cat)| cat.situations.keys().map(move |s| (key(c, s), s.clone())))
+        .collect())
+}
+
 /// The notes of `map` served to no one now: those an admin held ([`hold`]), those of situations whose task is the
 /// conversation itself ([`Situation::conversation`]), and those withheld by reward ([`crate::advice_curate`]), which
 /// only while `scope` curates advice, so turning curation off serves them again.
