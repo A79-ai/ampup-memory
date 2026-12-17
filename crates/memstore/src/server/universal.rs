@@ -211,6 +211,10 @@ pub(super) fn wants_items(kinds: &[String]) -> bool {
 
 /// Items a search keeps from source text at most, before the facts' episodes are left out: each is rated with the facts.
 const ITEMS: usize = 20;
+/// Advice notes and skills a search with no kinds asked reads apart from the rest, at most. Few: the search widens
+/// until it holds this many, and where a memory's notes are a small share of its source text each wider round reads
+/// thousands of rows for a few more of them (20 took a median 4.5 s on a deployment, where the first round held 5).
+const NOTES: usize = 5;
 
 /// Source text read per search for its items, best first, before those that say none of the query's words and repeats
 /// of one episode are left out.
@@ -731,7 +735,7 @@ pub(super) async fn source_text(
             match kinds.is_empty() {
                 true => Some(
                     reads
-                        .passages(store, who, Some(query), &notes, ITEMS, rank)
+                        .passages(store, who, Some(query), &notes, NOTES, rank)
                         .await,
                 ),
                 false => None,
