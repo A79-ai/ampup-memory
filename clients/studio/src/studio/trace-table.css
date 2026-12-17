@@ -1,15 +1,13 @@
-/* The Traces table (traceTable.tsx): a framed table with a tinted header in small capitals, rows a fixed height
-   apart, a tick box at each row's start, sortable headers, a Columns menu, and a pill of actions for what is ticked.
-   Only under .lv-cols-trace-table: the other lists keep learned.css's look. */
+/* The Traces table (traceTable.tsx): the lists' table (learned.css), edge to edge like the others, with a tick box
+   hanging in each row's margin, sortable headers, a Columns menu, and a pill of actions for what is ticked. */
 
 .lv-cols-trace-table {
-  --tt-gutter: 44px;
-  --tt-head-bg: color-mix(in srgb, var(--line) 30%, var(--bg, var(--surface)));
+  --tt-gutter: var(--lv-x, 44px);
 }
 
-/* The tick box: always shown, in a gutter of its own. */
+/* The tick box: always shown, in the margin left of the row's words, so the names line up with the page's title. */
 .lv-cols-trace-table .tt-tick {
-  left: 18px;
+  left: max(8px, calc(var(--lv-x, 44px) - 28px));
   width: 14px;
   height: 14px;
   opacity: 0.55;
@@ -39,14 +37,6 @@
 }
 
 @container lv-list (min-width: 820px) {
-  .lv-list.lv-cols-trace-table .lv-items {
-    padding: 0;
-    margin: 0 20px 20px;
-    border: 1px solid var(--line);
-    border-top: 0;
-    border-radius: 0 0 8px 8px;
-    overflow: hidden;
-  }
   .lv-list.lv-cols-trace-table .lv-thead.tt-head,
   .lv-list.lv-cols-trace-table .tt-row > .lv-item {
     column-gap: 14px;
@@ -55,17 +45,7 @@
     display: grid;
     position: sticky;
     align-items: center;
-    height: 34px;
-    margin: 12px 20px 0;
-    padding: 0 16px 0 var(--tt-gutter);
-    border: 1px solid var(--line);
-    border-radius: 8px 8px 0 0;
-    background: var(--tt-head-bg);
-    color: var(--muted);
-    font-size: 11.5px;
-    font-weight: 500;
-    letter-spacing: 0.06em;
-    text-transform: uppercase;
+    padding: 0 var(--lv-xr, 16px) 0 var(--tt-gutter);
   }
   .lv-cols-trace-table .tt-head > [role="columnheader"] {
     min-width: 0;
@@ -77,18 +57,7 @@
     text-align: right;
   }
   .lv-list.lv-cols-trace-table .tt-row > .lv-item {
-    min-height: 50px;
-    padding: 8px 16px 8px var(--tt-gutter);
-    border-bottom: 1px solid var(--line);
-  }
-  .lv-cols-trace-table .tt-row:last-child > .lv-item {
-    border-bottom: 0;
-  }
-  .lv-cols-trace-table .tt-row > .lv-item:hover {
-    background: color-mix(in srgb, var(--ink) 4%, transparent);
-  }
-  .lv-cols-trace-table .tt-row > .lv-item.on {
-    background: color-mix(in srgb, var(--ink) 8%, transparent);
+    padding: 8px var(--lv-xr, 16px) 8px var(--tt-gutter);
   }
   /* A name in one line, in the page's own type, its service and time under it. */
   /* A long name is cut, never its Running or Failed tag: the tag keeps its width, the name takes what is left. */
@@ -341,7 +310,7 @@
 /* The page the table is on: as wide as the pane allows (a host that draws the page wide already has no cap), and
    its tiles one short row, so more of the table shows. */
 .memory .pane-inner:has(> .studio.trc .lv-cols-trace-table) {
-  max-width: 1680px;
+  max-width: none;
 }
 .trc:has(.lv-cols-trace-table) .trs-tiles {
   padding: 8px 20px 4px;
@@ -360,16 +329,24 @@
   align-items: center;
 }
 
-/* Every column but the name centred under its header, numbers and dates too. */
+/* Words read from the left, figures from the right: names, status, who and model left-aligned; turns, tokens, time,
+   cost and when right-aligned in even-width digits, so a column of numbers lines up by place. */
 @container lv-list (min-width: 820px) {
-  .lv-list.lv-cols-trace-table .tt-head > [role="columnheader"]:not([data-col="name"]),
-  .lv-list.lv-cols-trace-table .tt-row .lv-item-meta > .lv-c,
-  .lv-list.lv-cols-trace-table .tt-row .lv-item-ago {
-    text-align: center;
+  .lv-list.lv-cols-trace-table .tt-head > [role="columnheader"],
+  .lv-list.lv-cols-trace-table .tt-row .lv-item-meta > .lv-c {
+    text-align: left;
   }
-  /* The arrow's room is kept on both sides, so a centred name sits over the centre of its column. */
-  .lv-cols-trace-table .tt-head > [role="columnheader"]:not([data-col="name"]) .tt-sort {
-    padding-left: 16px;
+  .lv-list.lv-cols-trace-table .tt-head > .lv-c-num,
+  .lv-list.lv-cols-trace-table .tt-row .lv-item-meta > .lv-c-num,
+  .lv-list.lv-cols-trace-table .tt-row .lv-item-ago {
+    text-align: right;
+  }
+  .lv-cols-trace-table .tt-head > .lv-c-num .tt-sort {
+    flex-direction: row-reverse;
+  }
+  /* The Status column says it, so the name carries no second Failed tag. */
+  .lv-cols-trace-table .lv-item-title > .tt-flag {
+    display: none;
   }
 }
 
@@ -418,4 +395,76 @@
 .lv-cols-trace-table .tt-unit,
 .lv-cols-trace-table .tt-more {
   font-size: 12px;
+}
+
+/* Send to agent leads what can be done with ticked rows. */
+.tt-bar-b.tt-bar-send {
+  font-weight: 600;
+}
+
+/* Beside an open trace, a row is its name and when, then one line of what a reader debugging picks the next trace by:
+   how it went (where the flag doesn't say it), the model, calls, tokens, time and cost. The table's own cells step
+   aside for it; wide, the line steps aside for them. */
+.tt-stack {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 2px 10px;
+  margin-top: 3px;
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: var(--muted);
+}
+.tt-stack .tt-status {
+  font-size: 12.5px;
+}
+.tt-stack .tt-dot {
+  margin-right: 5px;
+}
+.tt-s-figs {
+  display: inline-flex;
+  flex-wrap: wrap;
+  min-width: 0;
+  font-variant-numeric: tabular-nums;
+}
+.tt-s-figs > span {
+  white-space: nowrap;
+}
+.tt-s-figs > span + span::before {
+  content: "·";
+  margin: 0 6px;
+  color: var(--faint);
+}
+.tt-s-model {
+  color: var(--ink-2, var(--ink));
+}
+.tt-s-cost {
+  color: var(--ink-2, var(--ink));
+  font-weight: 500;
+}
+.lv-cols-trace-table .tt-row .lv-item-meta {
+  display: none;
+}
+@container lv-list (min-width: 820px) {
+  .lv-cols-trace-table .tt-row .lv-item-meta {
+    display: contents;
+  }
+  .lv-cols-trace-table .tt-stack {
+    display: none;
+  }
+}
+/* Stacked, a row reads tighter: its name a size down, the time beside it quiet. */
+@container lv-list (max-width: 819px) {
+  .lv-list.lv-cols-trace-table .tt-row > .lv-item {
+    padding-top: 10px;
+    padding-bottom: 10px;
+  }
+  .lv-list.lv-cols-trace-table .lv-item-title {
+    font-size: 13.5px;
+    line-height: 1.35;
+  }
+  .lv-cols-trace-table .lv-item-ago {
+    font-size: 11.5px;
+    font-variant-numeric: tabular-nums;
+  }
 }

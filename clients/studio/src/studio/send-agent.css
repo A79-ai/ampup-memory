@@ -1,0 +1,185 @@
+/* Send to agent (sendToAgent.tsx): the dialog with the prompt, and the banner over a trace that failed. */
+
+.sa {
+  width: min(680px, calc(100vw - 32px));
+  max-height: calc(100vh - 64px);
+  padding: 0;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--sheet, var(--bg));
+  color: var(--ink);
+  box-shadow: var(--shadow-lg);
+}
+.sa::backdrop {
+  background: rgb(20 20 20 / 0.32);
+}
+.sa[open] {
+  animation: sa-in 0.18s cubic-bezier(0.16, 1, 0.3, 1);
+}
+@keyframes sa-in {
+  from {
+    opacity: 0;
+    transform: translateY(6px) scale(0.985);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .sa[open] {
+    animation: none;
+  }
+}
+.sa-in {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding: 22px 24px 20px;
+}
+.sa-head h2 {
+  margin: 0 0 6px;
+  font-size: 18px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+}
+.sa-lede {
+  margin: 0;
+  max-width: 60ch;
+  color: var(--muted);
+  font-size: 13.5px;
+  line-height: 1.5;
+}
+.sa-agents {
+  display: inline-flex;
+  align-self: flex-start;
+  padding: 3px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--ink) 3%, transparent);
+}
+.sa-agent {
+  padding: 5px 12px;
+  border: 0;
+  border-radius: 6px;
+  background: none;
+  color: var(--muted);
+  font: inherit;
+  font-size: 13px;
+  cursor: pointer;
+}
+.sa-agent:hover {
+  color: var(--ink);
+}
+.sa-agent.on {
+  background: var(--sheet, var(--bg));
+  color: var(--ink);
+  box-shadow: 0 1px 2px color-mix(in srgb, var(--ink) 14%, transparent);
+}
+.sa-label {
+  margin-bottom: -8px;
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 500;
+}
+.sa-prompt {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--ink) 3%, transparent);
+  color: var(--ink);
+  font-family: var(--mono);
+  font-size: 12.5px;
+  line-height: 1.55;
+  resize: vertical;
+}
+.sa-prompt:focus-visible {
+  outline: 2px solid color-mix(in srgb, var(--ink) 40%, transparent);
+  outline-offset: 1px;
+}
+.sa-foot {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+}
+.sa-foot code {
+  font-family: var(--mono);
+  font-size: 12px;
+}
+.sa-said {
+  margin-right: auto;
+  color: var(--muted);
+  font-size: 12.5px;
+}
+
+/* The banner: what failed, in the trace's own words, and the two ways to fix it. Above the timeline, not dismissible. */
+.sa-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+  margin: 14px 0 4px;
+  padding: 12px 14px;
+  border: 1px solid color-mix(in srgb, var(--out) 30%, var(--line));
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--out) 7%, var(--bg, transparent));
+}
+.sa-banner-i {
+  align-self: start;
+  margin-top: 2px;
+  color: color-mix(in srgb, var(--out) 85%, var(--ink));
+}
+.sa-banner-t {
+  flex: 1 1 260px;
+  min-width: 0;
+}
+.sa-banner-h {
+  margin: 0;
+  font-size: 14px;
+  color: var(--ink);
+}
+.sa-banner-h strong {
+  font-weight: 600;
+}
+.sa-banner-more {
+  color: var(--muted);
+}
+.sa-banner-m {
+  margin: 3px 0 0;
+  overflow: hidden;
+  color: color-mix(in srgb, var(--out) 70%, var(--ink));
+  font-family: var(--mono);
+  font-size: 12.5px;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.sa-banner-acts {
+  display: flex;
+  gap: 8px;
+  white-space: nowrap;
+}
+
+/* The one primary action in each place: Fix with Claude, Copy prompt. Ink on the page's ground, in either theme. */
+.studio .sa-btn,
+.sa .sa-btn {
+  padding: 6px 12px;
+  border: 1px solid var(--ink);
+  border-radius: 7px;
+  background: var(--ink);
+  color: var(--bg, #fff);
+  font: inherit;
+  font-weight: 600;
+  cursor: pointer;
+  transition: opacity 0.12s;
+}
+.studio .sa-btn:hover {
+  opacity: 0.88;
+}
+.sa-btn:focus-visible,
+.sa-banner .ap-btn2:focus-visible,
+.sa-foot .ap-btn2:focus-visible {
+  outline: 2px solid color-mix(in srgb, var(--ink) 45%, transparent);
+  outline-offset: 2px;
+}
+.sa-banner .ap-btn2 {
+  background: var(--bg, transparent);
+}

@@ -59,6 +59,7 @@ export function TraceTimeline({
   given = new Map(),
   linked,
   compact = false,
+  aside,
   onPick,
 }: {
   all: Step[];
@@ -72,9 +73,12 @@ export function TraceTimeline({
   compact?: boolean;
   /** Opens step `i` (0-based) in the conversation. */
   onPick: (i: number) => void;
+  /** What goes in the left column under the strip and its key; the step pointed at reads in the right one, in room
+   * kept for it, so pointing moves nothing. Without it, the key and the step pointed at share one line. */
+  aside?: React.ReactNode;
 }) {
   const [at, setAt] = useState<number | null>(null);
-  if (all.length < 2) return null;
+  if (all.length < 2) return aside ? <>{aside}</> : null;
   const counts = new Map<string, number>();
   for (const s of all) {
     const k = drawn(s.kind).key;
@@ -104,6 +108,7 @@ export function TraceTimeline({
             >
               <button
                 className={`tl-mark tl-${drawn(s.kind).key} ${cut ? "tl-cut" : ""} ${linked === i + 1 ? "tl-on" : ""}`}
+                style={{ "--i": i } as React.CSSProperties}
                 aria-label={`Step ${i + 1}: ${readOf(i)}`}
                 onMouseEnter={() => setAt(i)}
                 onFocus={() => setAt(i)}
@@ -114,6 +119,34 @@ export function TraceTimeline({
           );
         })}
       </div>
+      {aside ? (
+        <>
+          <div className="tl-keys">
+            {DRAWN.filter((d) => counts.get(d.key)).map((d) => (
+              <span key={d.key} className="tl-key">
+                <span className={`tl-sw tl-${d.key}`} aria-hidden="true" />
+                {d.name} <span className="tl-key-n">{counts.get(d.key)}</span>
+              </span>
+            ))}
+          </div>
+          <div className="tl-below">
+            <div className="tl-aside">{aside}</div>
+            <div className="tl-step" aria-live="polite">
+              {shown != null && all[shown] ? (
+                <>
+                  <div className="tl-step-n">
+                    <span className={`tl-sw tl-${drawn(all[shown]!.kind).key}`} aria-hidden="true" />
+                    Step {shown + 1} of {all.length}
+                  </div>
+                  <p className="tl-step-t">{readOf(shown)}</p>
+                </>
+              ) : (
+                <p className="tl-step-none">Point at a step above to read it here; click it to open it in the conversation.</p>
+              )}
+            </div>
+          </div>
+        </>
+      ) : (
       <div className="tl-read" aria-live="polite">
         {shown != null && all[shown] ? (
           <>
@@ -132,6 +165,7 @@ export function TraceTimeline({
           ))
         )}
       </div>
+      )}
     </div>
   );
 }

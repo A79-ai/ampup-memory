@@ -714,7 +714,8 @@ button.tv-tw:hover {
   bottom: 0;
   z-index: 3;
   max-height: min(52vh, 560px);
-  box-shadow: 0 -12px 32px rgb(0 0 0 / 0.28);
+  /* Docked, not floating: a hairline and a short, soft lift off the rows it covers. */
+  box-shadow: 0 -1px 2px rgb(0 0 0 / 0.04), 0 -8px 16px -12px rgb(0 0 0 / 0.18);
 }
 /* Only its body scrolls: the header, tabs and footer keep their height. */
 .tv-spans-open > .tv-drawer > :not(.tv-dr-body) {

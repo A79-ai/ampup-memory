@@ -12,7 +12,7 @@ import { useChoice, useOption } from "../memory/hashOptions";
 import { useOrgLabel } from "../memory/orgLabel";
 import type { DocVersion, Selection } from "../memory/types";
 import { RangeSeg, useAdviceScope } from "./adviceScope";
-import { CloseButton, FilterSection, ListBar, SearchBox, Seg, SortFilter, splitClass, TileFilter, useFill } from "./listKit";
+import { CloseButton, FilterSection, ListBar, MetaList, MetaStyle, SearchBox, Seg, SortFilter, SplitResizer, splitClass, TileFilter, useCardMeta, useFill, type CardMeta, type MetaField } from "./listKit";
 import { Avatar, Person, personLabel, SessionTable, WentChip } from "./sessionTable";
 import { prHref, prNumber } from "./forge";
 
@@ -976,6 +976,7 @@ function AdviceFilter({
   setShow,
   range,
   setRange,
+  meta,
 }: {
   sort: SortBy;
   setSort: (s: SortBy) => void;
@@ -987,11 +988,13 @@ function AdviceFilter({
   setShow: (s: string | null) => void;
   range: Range;
   setRange: (r: Range) => void;
+  meta?: CardMeta;
 }) {
   // A person an admin picked is neither: All stays lit only for everyone's.
   const whose = show === "mine" || show === "team" ? show : null;
   return (
     <SortFilter
+      meta={meta && <MetaList meta={meta} />}
       sorts={SORTS}
       sort={sort}
       setSort={setSort}
@@ -1037,6 +1040,14 @@ function learnedFrom(l: Lesson, me: string): { lead: string; text: string } | nu
     text: `${same(first, me) ? "you" : first}${more > 0 ? ` and ${plural(more, "other")}` : ""}`,
   };
 }
+
+/** What an advice card can say under its title beside an open note (the Metadata tab). */
+const ADVICE_FIELDS: MetaField[] = [
+  { id: "belongs", label: "Belongs to" },
+  { id: "from", label: "Learned from" },
+  { id: "served", label: "Served" },
+  { id: "status", label: "Status" },
+];
 
 /** The list's column headings, shown when it is wide enough to be a table (learned.css). */
 function AdviceHead() {
@@ -1085,7 +1096,7 @@ function ListItem({
           </span>
         </span>
         <span className="lv-item-meta">
-          <span className="lv-c ap-muted">
+          <span className="lv-c ap-muted" data-meta="belongs">
             <span className="lv-k">belongs to </span>
             {owner ? (
               <span className="lv-tag" title={l.owner ?? undefined}>
@@ -1095,7 +1106,7 @@ function ListItem({
               <span className="lv-tag lv-tag-team">{team}</span>
             )}
           </span>
-          <span className="lv-c ap-muted" title={from?.text}>
+          <span className="lv-c ap-muted" title={from?.text} data-meta="from">
             {from && (
               <>
                 <span className="lv-k">· {from.lead}</span>
@@ -1103,7 +1114,7 @@ function ListItem({
               </>
             )}
           </span>
-          <span className="lv-c lv-c-num ap-muted">
+          <span className="lv-c lv-c-num ap-muted" data-meta="served">
             {served ? (
               <>
                 <span className="lv-k">· served </span>
@@ -1117,7 +1128,7 @@ function ListItem({
               </>
             )}
           </span>
-          <span className="lv-c lv-c-end">
+          <span className="lv-c lv-c-end" data-meta="status">
             {l.status === "held" ? (
               <span className="lv-chip lv-chip-held">Held</span>
             ) : needsReview(l) ? (
@@ -2884,6 +2895,8 @@ export function Learned({
       all.find((l) => l.key === lesson))
     : undefined;
   const open = !!picked && !listOnly;
+  // What each advice card says beside an open note (Metadata).
+  const adviceMeta = useCardMeta("advice", ADVICE_FIELDS, ADVICE_FIELDS.map((f) => f.id));
   // The lesson picked with its text: read on its own when the list came without it (an engine that reads lists light).
   const [whole, setWhole] = useState<{ id: string; at: Lesson; l: Lesson } | null>(null);
   useEffect(() => {
@@ -2942,6 +2955,26 @@ export function Learned({
       ? "This deployment's engine predates lessons: they show once the engine is updated."
       : null;
 
+  // The search and filter: over the tiles, and beside an open note over the list's column alone.
+  const bar = (
+          <ListBar open={open} title="Advice">
+            <SearchBox value={query} onChange={setQuery} label="Search advice" />
+            <AdviceFilter
+              sort={sort}
+              setSort={setSort}
+              desc={desc}
+              setDesc={setDesc}
+              filter={filter}
+              setFilter={setFilter}
+              show={show}
+              setShow={setShow}
+              range={range}
+              setRange={setRange}
+              meta={adviceMeta}
+            />
+          </ListBar>
+  );
+
   return (
     <div className="studio ap lr ad">
       <header className="lv-top">
@@ -2970,21 +3003,8 @@ export function Learned({
         </div>
       ) : (
         <>
-          <ListBar open={open}>
-            <SearchBox value={query} onChange={setQuery} label="Search advice" />
-            <AdviceFilter
-              sort={sort}
-              setSort={setSort}
-              desc={desc}
-              setDesc={setDesc}
-              filter={filter}
-              setFilter={setFilter}
-              show={show}
-              setShow={setShow}
-              range={range}
-              setRange={setRange}
-            />
-          </ListBar>
+          {!open && bar}
+          <MetaStyle page="advice" meta={adviceMeta} />
           <dl className="lv-tiles">
             <div>
               <dt>Served</dt>
@@ -3013,7 +3033,9 @@ export function Learned({
             ref={split}
             className={splitClass(!!picked, open)}
           >
-            <aside className="lv-list lv-cols-advice" aria-label="Advice">
+            <SplitResizer />
+            <aside className="lv-list lv-cols-advice" aria-label="Advice" data-meta-page="advice">
+              {open && bar}
               {list.length ? <AdviceHead /> : null}
               {list.length ? (
                 <ul className="lv-items">

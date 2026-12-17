@@ -35,6 +35,7 @@ import {
   type TraceModel,
 } from "./traceModel";
 import { ActionMenu, MdText, Spans, useSpanState, type SpanState } from "./traceSpans";
+import { briefOfModel, FixBanner, SendToAgent, type Agent } from "./sendToAgent";
 import { count, money } from "./traceStats";
 import { cutAt } from "./urls";
 
@@ -113,8 +114,12 @@ function Header({
     return () => clearTimeout(t);
   }, [said]);
   const lists = useCanAddToLists();
+  // Send to agent: the whole trace as a prompt for Claude Code or Codex (the banner's Fix with…, or the menu's).
+  const [sending, setSending] = useState<Agent | null>(null);
+  const brief = briefOfModel(m, cutAt(heading, 160));
   return (
     <>
+      {sending && <SendToAgent briefs={[brief]} agent={sending} onClose={() => setSending(null)} />}
       {p.embedded ? (
         <PanelBar {...p.embedded} />
       ) : (
@@ -132,11 +137,12 @@ function Header({
         <div className="tr-head-top">
           <h1 className="tr-title">{cutAt(heading, 160)}</h1>
           <div className="tr-head-pills">
-            <CopyId id={m.traceId} what="trace" />
             <span className="tv-tools">
               {p.fb && <FeedbackThumbs fb={p.fb} target={target} what="trace" onBad={() => setPanel("bad")} />}
               <ActionMenu
                 items={[
+                  ["Send to agent…", () => setSending("claude")],
+                  null,
                   ["Compare with…", () => setPanel("compare")],
                   ...(p.asGeneric
                     ? ([[`Open in the ${specOf(m.kind).label.toLowerCase()} view`, () => p.setGeneric(false)]] as [string, () => void][])
@@ -159,6 +165,8 @@ function Header({
         </div>
         <p className="tv-lede">{lede ?? spec.lede(m)}</p>
         <div className="tv-chips tv-flat">
+          {/* Its id first: the link a reader came in by, and what they paste back. */}
+          <CopyId id={m.traceId} what="trace" />
           <SessionChip session={a.session} onOpen={p.onOpen} />
           {chips.map((c) => (
             <span key={c} className="tv-c">
@@ -199,6 +207,7 @@ function Header({
             <span className="tv-c">no errors</span>
           )}
         </div>
+        {m.failed.length > 0 && <FixBanner brief={brief} onFix={setSending} />}
         {jumps.length > 0 && (
           <div className="tv-acts">
             {jumps.map(({ label, t }) => (

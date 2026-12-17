@@ -7,7 +7,7 @@ import { browse } from "../memory/api";
 import { displayName, humanize } from "../memory/format";
 import { Inspector } from "../memory/inspector";
 import { Icon } from "../memory/ui";
-import { CloseButton, FilterSection, ListBar, Pick, SearchBox, SortFilter, splitClass, useFill } from "./listKit";
+import { CloseButton, FilterSection, ListBar, Pick, SearchBox, SortFilter, SplitResizer, splitClass, useFill } from "./listKit";
 import type {
   Child,
   Focus,
@@ -320,35 +320,9 @@ export function FactsPage({
   const [shown, setShown] = useState<Record<string, number>>({});
   useEffect(() => setShown({}), [q, type, sort, desc]);
 
-  return (
-    <div className="studio ap lr ad">
-      <header className="lv-top">
-        <div>
-          <h1>Facts</h1>
-          <p className="ap-muted">
-            What the memory knows, rolled up by the person, deal, repo or thing
-            each fact is about.
-          </p>
-        </div>
-      </header>
-      {cur?.error ? (
-        <p className="ap-pad ap-error" role="alert">
-          {errorText(cur.error)}{" "}
-          <button className="ap-btn2" onClick={() => setN((x) => x + 1)}>
-            Try again
-          </button>
-        </p>
-      ) : !cur ? (
-        <p className="ap-pad ap-muted">Reading what it knows…</p>
-      ) : types.length === 0 ? (
-        <p className="ap-pad ap-muted">
-          No facts here yet, or none you may read. Facts are learned from what
-          the memory reads: connect a source or import a file, and what it says
-          about each entity shows here.
-        </p>
-      ) : (
-        <>
-          <ListBar open={!!picked && !listOnly}>
+  // The search and filter: over the tiles, and beside an open entity over the list's column alone.
+  const bar = (
+          <ListBar open={!!picked && !listOnly} title="Facts">
             <SearchBox value={query} onChange={setQuery} label="Search entities" />
             <SortFilter
               sorts={SORTS}
@@ -383,6 +357,37 @@ export function FactsPage({
               ) : null}
             </SortFilter>
           </ListBar>
+  );
+
+  return (
+    <div className="studio ap lr ad">
+      <header className="lv-top">
+        <div>
+          <h1>Facts</h1>
+          <p className="ap-muted">
+            What the memory knows, rolled up by the person, deal, repo or thing
+            each fact is about.
+          </p>
+        </div>
+      </header>
+      {cur?.error ? (
+        <p className="ap-pad ap-error" role="alert">
+          {errorText(cur.error)}{" "}
+          <button className="ap-btn2" onClick={() => setN((x) => x + 1)}>
+            Try again
+          </button>
+        </p>
+      ) : !cur ? (
+        <p className="ap-pad ap-muted">Reading what it knows…</p>
+      ) : types.length === 0 ? (
+        <p className="ap-pad ap-muted">
+          No facts here yet, or none you may read. Facts are learned from what
+          the memory reads: connect a source or import a file, and what it says
+          about each entity shows here.
+        </p>
+      ) : (
+        <>
+          {!(picked && !listOnly) && bar}
           <dl className="lv-tiles">
             <div>
               <dt>Facts</dt>
@@ -421,7 +426,9 @@ export function FactsPage({
             </div>
           </dl>
           <div ref={split} className={splitClass(!!picked, !!picked && !listOnly)}>
+            <SplitResizer />
             <aside className="lv-list lv-cols-facts fp-list" aria-label="Entities">
+              {picked && !listOnly && bar}
               {groups.length ? (
                 <div className="lv-thead" aria-hidden>
                   <span>Entity</span>

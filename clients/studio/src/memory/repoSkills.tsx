@@ -19,9 +19,14 @@ import {
   SearchBox,
   Seg,
   SortFilter,
+  SplitResizer,
   splitClass,
   TileFilter,
   useFill,
+  MetaList,
+  MetaStyle,
+  useCardMeta,
+  type MetaField,
 } from "../studio/listKit";
 
 // Skills (memstore's `/skills/review`): a connected repository's own SKILL.md files and the ones the memory compiled,
@@ -1707,6 +1712,8 @@ export function RepoSkills({
   const [listOnly, setListOnly] = useState(false);
   useEffect(() => setListOnly(false), [skill]);
   useFill(split, list !== null);
+  // What each skill card says beside an open skill (Metadata).
+  const skillMeta = useCardMeta("skills", SKILL_FIELDS, SKILL_FIELDS.map((f) => f.id));
   useEffect(() => {
     const el = end.current;
     if (!el || next === null || loading) return;
@@ -1773,40 +1780,12 @@ export function RepoSkills({
     byType ? (byType[o] ?? 0) : all.filter((s) => s.origin === o).length;
   const shut = () =>
     onOpen(proposed ? { kind: "skill-proposals" } : { kind: "repo-skills" });
-  return (
-    <div className="studio ap lr ad rs-list">
-      <header className="lv-top">
-        <div>
-          <h1>Skills</h1>
-          <p className="ap-muted">
-            Instructions your agents follow to do a task the same way every
-            time, graded by how their sessions went.
-          </p>
-        </div>
-        <button
-          type="button"
-          className="rs-add"
-          onClick={() => setImporting(true)}
-        >
-          <Icon name="plus" size={14} /> Add skill
-        </button>
-      </header>
-      {importing && (
-        <ImportSkills
-          sel={sel}
-          onClose={() => setImporting(false)}
-          onImported={() => void read(0)}
-        />
-      )}
-      {error && <p className="ap-pad ap-error">{error}</p>}
-      {!list && !error && (
-        <p className="ap-pad ap-muted">Reading the skills…</p>
-      )}
-      {list && (
-        <>
-          <ListBar open={!!skill && !listOnly}>
+  // The search and filter: over the tiles, and beside an open skill over the list's column alone.
+  const bar = list && (
+          <ListBar open={!!skill && !listOnly} title="Skills">
             <SearchBox value={q} onChange={setQ} label="Search skills" />
             <SortFilter
+              meta={<MetaList meta={skillMeta} />}
               narrowed={proposed || !!type || !!source}
               onClear={() => {
                 setType(null);
@@ -1871,6 +1850,41 @@ export function RepoSkills({
               )}
             </SortFilter>
           </ListBar>
+  );
+
+  return (
+    <div className="studio ap lr ad rs-list">
+      <header className="lv-top">
+        <div>
+          <h1>Skills</h1>
+          <p className="ap-muted">
+            Instructions your agents follow to do a task the same way every
+            time, graded by how their sessions went.
+          </p>
+        </div>
+        <button
+          type="button"
+          className="rs-add"
+          onClick={() => setImporting(true)}
+        >
+          <Icon name="plus" size={14} /> Add skill
+        </button>
+      </header>
+      {importing && (
+        <ImportSkills
+          sel={sel}
+          onClose={() => setImporting(false)}
+          onImported={() => void read(0)}
+        />
+      )}
+      {error && <p className="ap-pad ap-error">{error}</p>}
+      {!list && !error && (
+        <p className="ap-pad ap-muted">Reading the skills…</p>
+      )}
+      {list && (
+        <>
+          {!(skill && !listOnly) && bar}
+          <MetaStyle page="skills" meta={skillMeta} />
           <dl className="lv-tiles">
             <div>
               <dt>Used</dt>
@@ -1930,11 +1944,14 @@ export function RepoSkills({
             </TileFilter>
           </dl>
           <div ref={split} className={splitClass(!!skill, !!skill && !listOnly, "rs-split")}>
+            <SplitResizer />
             <aside
               className="lv-list lv-cols-skills rs-col-list"
               aria-label="Skills"
               ref={column}
+              data-meta-page="skills"
             >
+              {skill && !listOnly && bar}
               {!proposed && !words && !type && !source && allCount === 0 && (
                 <div className="lv-pad">
                   <NoRepos sel={sel} admin={mayReview} conn={conn} />
@@ -2009,6 +2026,15 @@ export function RepoSkills({
   );
 }
 
+/** What a skill card can say under its title beside an open skill (the Metadata tab). */
+const SKILL_FIELDS: MetaField[] = [
+  { id: "desc", label: "Description" },
+  { id: "source", label: "Source" },
+  { id: "used", label: "Used" },
+  { id: "ok", label: "Went well" },
+  { id: "status", label: "Status" },
+];
+
 /**
  * A row's description. The engine sends at most 200 characters of it, cut where they end (mid-word, often): a cut
  * one is shown to its last whole word, with "…".
@@ -2045,7 +2071,7 @@ function SkillItem({
           <span className="lv-item-main">
             <span className="lv-item-title">{s.title ?? s.name}</span>
             {s.description && (
-              <span className="lv-item-desc">
+              <span className="lv-item-desc" data-meta="desc">
                 {rowDescription(s.description)}
               </span>
             )}
@@ -2058,26 +2084,26 @@ function SkillItem({
           </span>
         </span>
         <span className="lv-item-meta">
-          <span className="lv-c">
+          <span className="lv-c" data-meta="source">
             <span className="lv-tag rs-item-src" title={s.path ?? undefined}>
               <SourceMark origin={s.origin} repo={s.repo} size={12} />
               {s.origin === "repo" && s.repo ? repoName(s.repo) : typeLabel(s.origin)}
             </span>
           </span>
-          <span className="lv-c lv-c-num ap-muted">
+          <span className="lv-c lv-c-num ap-muted" data-meta="used">
             <span className="lv-k">used </span>
             {g.uses.toLocaleString()}
             <span className="lv-k"> {g.uses === 1 ? "time" : "times"}</span>
           </span>
           {ok !== null ? (
-            <span className="lv-c lv-c-num ap-muted">
+            <span className="lv-c lv-c-num ap-muted" data-meta="ok">
               <span className="lv-k">· </span>
               {ok}%<span className="lv-k"> went well</span>
             </span>
           ) : (
-            <span className="lv-c lv-c-t lv-c-num ap-muted">—</span>
+            <span className="lv-c lv-c-t lv-c-num ap-muted" data-meta="ok">—</span>
           )}
-          <span className="lv-c lv-c-end">{badge(s.proposal)}</span>
+          <span className="lv-c lv-c-end" data-meta="status">{badge(s.proposal)}</span>
         </span>
       </button>
     </li>
