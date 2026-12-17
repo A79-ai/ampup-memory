@@ -361,6 +361,7 @@ pub(super) async fn search(
     // fact search's graph walk starts; then the facts and the items source text finds, searched at once.
     let by_name = universal::by_name(&reads, store, who, ask.query).await;
     crate::phases::mark("by name");
+    let about = universal::About::of(&by_name);
     let facts = search::naming(
         by_name.entities.clone(),
         fact_search::search(&reads, store, who, &plan, rank),
@@ -374,6 +375,7 @@ pub(super) async fn search(
                     store,
                     who,
                     ask.query,
+                    about.as_ref(),
                     (ask.since, ask.until),
                     &[],
                     ask.kinds,
@@ -419,8 +421,16 @@ pub(super) async fn search(
         true => crate::jev_rank::Budget::HOOK,
         false => crate::jev_rank::Budget::AGENT,
     };
+    let rated_against = about.as_ref().map(|a| a.query(ask.query));
     universal::rank(
-        &reads, ask.query, &mut found, &mut items, POOL, false, budget, searched,
+        &reads,
+        rated_against.as_deref().unwrap_or(ask.query),
+        &mut found,
+        &mut items,
+        POOL,
+        false,
+        budget,
+        searched,
     )
     .await;
     let ranked_by_model = found.judged;
