@@ -761,18 +761,83 @@ fn linked_number(word: &str) -> Option<&str> {
     })
 }
 
+/// What a query names, for source text to search by in its place ([`source_text`]): the first pull request or ticket
+/// [`by_name`] found, as its title and its number. `pr 14340` or `#14349` says nothing of what the pull request is
+/// about, so its words and its meaning find the same rows whatever the number; the title says it.
+#[derive(Clone, Debug)]
+pub(super) struct About {
+    /// The pull request's or ticket's title: what source text searches for.
+    pub title: String,
+    /// Its number (`14349`, `6192` of `PDE-6192`): a row that says it is about it whatever else it says.
+    number: String,
+}
+
+impl About {
+    /// The first pull request or ticket `named` holds, with a title and a number: None when it holds none.
+    pub fn of(named: &Named) -> Option<About> {
+        named
+            .items
+            .iter()
+            .filter(|i| i.kind == "pr" || i.kind == "ticket")
+            .find_map(|i| {
+                let number: String = i
+                    .source
+                    .chars()
+                    .rev()
+                    .take_while(char::is_ascii_digit)
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .rev()
+                    .collect();
+                (!number.is_empty() && !i.title.trim().is_empty()).then(|| About {
+                    title: i.title.clone(),
+                    number,
+                })
+            })
+    }
+
+    /// What the decisions model rates rows against: the query and what it names (`pr 14340 (Temporarily accept …)`).
+    pub fn query(&self, query: &str) -> String {
+        format!("{query} ({})", self.title)
+    }
+}
+
+/// The words of a title a row must share to be about it ([`says_about`]): less its prefix (`feat:`,
+/// `[PDE-6192] bug:`, `fix(search):`), numbers and `pr`, which nearly every pull request and ticket says.
+fn title_words(title: &str) -> HashSet<String> {
+    let title = match title.split_once(": ") {
+        Some((prefix, rest)) if prefix.chars().count() <= 24 => rest,
+        _ => title,
+    };
+    let mut words = search::stems(title);
+    words.retain(|t| t != "pr" && t.chars().count() > 1 && !t.bytes().all(|b| b.is_ascii_digit()));
+    words
+}
+
+/// Whether a row whose words are `text` is about what the query names: it says its number, or half its title's words
+/// ([`title_words`], two at least). A few words of a title (`slack`, `thread`, `one`) are in many rows that aren't.
+fn says_about(text: &HashSet<String>, number: &str, title: &HashSet<String>) -> bool {
+    let need = title.len().div_ceil(2).max(2);
+    text.contains(number) || title.iter().filter(|w| text.contains(*w)).count() >= need
+}
+
 /// The items source text finds for `query`: each episode whose text matches, as one row of its kind ([`kind_of`]), best
 /// first, at most [`ITEMS`]. Only what says one of the query's words ([`item_words`]: near in meaning alone isn't an
 /// answer, nor a link's host alone), of the
 /// `kinds` asked (every kind when none) and of the episode types asked (`episode_types`, none for any). Advice and
 /// skills are searched apart too, so a long thread doesn't crowd out the note that answers. Only what the reader may
 /// read, as every search. A search that fails finds none: the facts still answer.
+///
+/// Where the query names a pull request or ticket (`about`, [`About::of`]), its title is searched in the query's place,
+/// and a row must say its number or enough of its title's words ([`says_about`]): not `pr`, which nearly every row
+/// says, nor a link's host.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn source_text(
     reads: &Reads,
     store: &Store,
     who: &Principal,
     query: &str,
+    about: Option<&About>,
     when: (Option<i64>, Option<i64>),
     kinds: &[String],
     episode_types: &[&str],
@@ -780,6 +845,7 @@ pub(super) async fn source_text(
     if query.trim().is_empty() || !wants_items(kinds) {
         return Ok(vec![]);
     }
+    let query = about.map_or(query, |a| a.title.as_str());
     let rank = search::Rank {
         as_of: Some(when.1.unwrap_or_else(|| reads.now())),
         diverse: true,
@@ -818,12 +884,19 @@ pub(super) async fn source_text(
         from.extend(a.from);
     }
     let words = item_words(query);
+    let title: Option<(&str, HashSet<String>)> =
+        about.map(|a| (a.number.as_str(), title_words(&a.title)));
     let mut seen = HashSet::new();
     let mut out: Vec<(Item, search::passages::PassageHit)> = vec![];
     // The advice and skills searched apart come after the rest: kept in their own right, not ahead of it.
     for p in found {
         let e = p.passage.episode_id.clone();
-        if seen.contains(&e) || search::stems(&p.passage.text).is_disjoint(&words) {
+        let said = search::stems(&p.passage.text);
+        let matches = match &title {
+            Some((number, title)) => says_about(&said, number, title),
+            None => !said.is_disjoint(&words),
+        };
+        if seen.contains(&e) || !matches {
             continue;
         }
         if !episode_types.is_empty()
