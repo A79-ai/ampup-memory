@@ -65,7 +65,8 @@ pub async fn run(opts: Options) -> Result<()> {
     );
     let stats = read_stats(&root.join("stats-cache.json"), year);
     let mut history = read_history(&root.join("history.jsonl"), lo, hi);
-    let detail = read_transcripts(&root.join("projects"), lo, hi);
+    let mut detail = read_transcripts(&root.join("projects"), lo, hi);
+    detail.named_connectors();
     history.add_typed(&detail.typed);
     if history.minutes.is_empty() && detail.sessions == 0 {
         bail!("no Claude Code prompts from {year} on this machine: nothing to wrap yet");
@@ -740,6 +741,10 @@ fn tool(b: &Value, d: &mut Detail) {
     let input = &b["input"];
     if let Some(rest) = name.strip_prefix("mcp__") {
         let server = rest.split("__").next().unwrap_or(rest);
+        // The desktop app's own tools (its plan, wrap-up and session tools), not a connector.
+        if server.starts_with("ccd_") {
+            return;
+        }
         *d.mcp.entry(connector_name(server)).or_default() += 1;
         *d.tools.entry("Connectors".into()).or_default() += 1;
         return;
@@ -777,6 +782,10 @@ fn git_does(cmd: &str, verb: &str) -> bool {
 
 /// A connector's MCP server as people know it.
 fn connector_name(server: &str) -> String {
+    // The desktop app names a claude.ai connector by its id: `named_connectors` swaps in its name.
+    if is_uuid(server) {
+        return server.to_string();
+    }
     let s = server.to_lowercase();
     if s.contains("ampup-memory") || s.contains("ampup_memory") {
         return "AmpUp Memory".into();
@@ -797,6 +806,86 @@ fn connector_name(server: &str) -> String {
         c.make_ascii_uppercase();
     }
     out
+}
+
+fn is_uuid(s: &str) -> bool {
+    s.len() == 36
+        && s.bytes().enumerate().all(|(i, b)| {
+            if [8, 13, 18, 23].contains(&i) {
+                b == b'-'
+            } else {
+                b.is_ascii_hexdigit()
+            }
+        })
+}
+
+/// The desktop app's names for the claude.ai connectors it gives its sessions by id
+/// (`claude-code-sessions/**/local_*.json`, `remoteMcpServersConfig`: `uuid` and `name`), in its data folder.
+fn desktop_connector_names() -> HashMap<String, String> {
+    let home = crate::naming::home_dir();
+    let dirs = [
+        home.as_ref()
+            .map(|h| h.join("Library/Application Support/Claude")),
+        std::env::var_os("APPDATA").map(|a| PathBuf::from(a).join("Claude")),
+        std::env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .or_else(|| home.as_ref().map(|h| h.join(".config")))
+            .map(|c| c.join("Claude")),
+    ];
+    let mut names = HashMap::new();
+    let mut stack: Vec<(PathBuf, u8)> = dirs
+        .into_iter()
+        .flatten()
+        .map(|d| (d.join("claude-code-sessions"), 0))
+        .collect();
+    while let Some((dir, depth)) = stack.pop() {
+        for e in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+            let p = e.path();
+            let file = p.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+            if p.is_dir() {
+                if depth < 3 {
+                    stack.push((p, depth + 1));
+                }
+            } else if file.starts_with("local_") && file.ends_with(".json") {
+                let Ok(v) = std::fs::read_to_string(&p)
+                    .map_err(|_| ())
+                    .and_then(|s| serde_json::from_str::<Value>(&s).map_err(|_| ()))
+                else {
+                    continue;
+                };
+                for s in v["remoteMcpServersConfig"].as_array().into_iter().flatten() {
+                    if let (Some(id), Some(name)) = (s["uuid"].as_str(), s["name"].as_str())
+                        && !name.trim().is_empty()
+                    {
+                        names.insert(id.to_string(), name.trim().to_string());
+                    }
+                }
+            }
+        }
+    }
+    names
+}
+
+impl Detail {
+    /// Puts the desktop app's names on connectors it called by id, and leaves out the ids it has no name for.
+    fn named_connectors(&mut self) {
+        if !self.mcp.keys().any(|k| is_uuid(k)) {
+            return;
+        }
+        let names = desktop_connector_names();
+        let mcp = std::mem::take(&mut self.mcp);
+        for (k, n) in mcp {
+            let k = if is_uuid(&k) {
+                match names.get(&k) {
+                    Some(name) => connector_name(name),
+                    None => continue,
+                }
+            } else {
+                k
+            };
+            *self.mcp.entry(k).or_default() += n;
+        }
+    }
 }
 
 /// What a person typed in a user line, or none for a tool's result, a command's output or other system text.
@@ -874,6 +963,16 @@ fn words(s: &str) -> Vec<String> {
 /// A project folder's name: a worktree counts as its repository, and a dated copy (`app-20261116-131325`) as the
 /// folder it copies.
 fn project_name(path: &str) -> String {
+    // Claude Code started in the home folder (or the root) worked in no project.
+    let bare = path.trim_end_matches(['/', '\\']);
+    if bare.is_empty()
+        || crate::naming::home_dir().is_some_and(|h| {
+            h.to_str()
+                .is_some_and(|h| h.trim_end_matches(['/', '\\']) == bare)
+        })
+    {
+        return String::new();
+    }
     let root = path
         .split("/.claude/worktrees/")
         .next()
