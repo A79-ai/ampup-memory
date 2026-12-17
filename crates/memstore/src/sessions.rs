@@ -542,7 +542,13 @@ fn first_said(transcript: &str) -> Option<&str> {
 }
 
 /// Whether a user turn is something asked, not what the harness says in the user's place (a resumed session's
-/// summary, an interrupt, a deferred tool's `Tool loaded.`, a system reminder).
+/// summary, an interrupt, a deferred tool's `Tool loaded.`, a retry after a failed or cut-off reply, a system
+/// reminder) or a program's prompt to a summarizer, grader or judge ([`program_prompt`]).
+///
+/// Such text names a task only because it summarizes or quotes one, so advice routed to it was fit to that task as if
+/// someone had asked it. Of 5,000 advice fit checks replayed from one staging deployment, 177 were asked with it: 106
+/// a compaction summary, 63 a summarizer's prompt sent into the person's own session, 8 a retry. Staging's decisions
+/// model served a note on 28 of them (23 compaction summaries), and Opus, asked about 97 of them, on 19.
 pub(crate) fn an_ask(t: &str) -> bool {
     let t = t.trim();
     !t.is_empty()
@@ -550,7 +556,10 @@ pub(crate) fn an_ask(t: &str) -> bool {
         && !t.starts_with("This session is being continued")
         && !t.starts_with("[Request interrupted")
         && !t.starts_with("Tool loaded.")
+        && !t.starts_with("Your response above was cut off")
+        && !t.starts_with("Something went wrong while you were working")
         && !harness_own_request(t)
+        && !program_prompt(t)
         // The harness's own tags, not a prompt that starts with markup of the user's, and what a helper agent or
         // another session sent in the person's place.
         && ![
@@ -566,6 +575,28 @@ pub(crate) fn an_ask(t: &str) -> bool {
         .iter()
         .any(|p| t.starts_with(p))
 }
+
+/// Whether `t` is a program's prompt that casts the agent as a summarizer, grader or judge of work done elsewhere
+/// (`You are summarizing…`, [`PROGRAM_ROLES`]), not a person's request: a script that has the agent summarize a
+/// session for a log, grade an attempt or judge a run, run in the person's own session. Only the role in the
+/// progressive (`You are grading`), which a program's prompt opens with and a person's message hardly ever does: not
+/// `You grade…` or `You summarize…`, which a person may well write ("you summarize it and I'll post it"). Not a role
+/// that does the work itself either (a reviewer, a coding agent): the team's notes are for that work.
+fn program_prompt(t: &str) -> bool {
+    let head: String = t.chars().take(40).collect();
+    head.to_lowercase()
+        .strip_prefix("you are ")
+        .is_some_and(|r| PROGRAM_ROLES.iter().any(|p| r.starts_with(p)))
+}
+
+/// The roles a program's prompt casts the agent in after its opening `You are ` ([`program_prompt`]).
+const PROGRAM_ROLES: [&str; 5] = [
+    "summarizing ",
+    "summarising ",
+    "grading ",
+    "judging ",
+    "scoring ",
+];
 
 /// How the Codex app opens the requests it makes for itself, in threads of its own that run the hooks like the
 /// person's: after each turn it asks for the next message to suggest in its composer, for task suggestions and a

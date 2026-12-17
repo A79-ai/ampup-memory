@@ -19896,6 +19896,15 @@ async fn advice(
     also: &[Session],
     asked: Option<crate::advice_route::Asked>,
 ) -> Result<Option<crate::advice::Advised>> {
+    // Text no one asked (a compacted conversation's summary, a summarizer's or a grader's prompt) is routed to
+    // nothing: a note found for it fits only the task it summarizes or quotes ([`crate::sessions::an_ask`]).
+    if !crate::sessions::an_ask(question) {
+        eprintln!(
+            "advice: the request is no one's (harness text or a program's prompt): nothing routed"
+        );
+        crate::advice_lookups::step(false, crate::advice_lookups::outcome::NOT_ASKED, None);
+        return Ok(None);
+    }
     // Where in its session the question was asked, which the fit check reads with a note's When.
     if let Some(a) = asked {
         let routed = advice(
@@ -21061,8 +21070,14 @@ async fn session_moment(
     recorder_writes(via, &l)?;
     // A hook's step (`decide`): the lines of the served notes that fit the step, not the note again.
     if let Some(step) = step {
+        // A step whose last message is no one's ([`crate::sessions::an_ask`]: a compacted conversation's summary, a
+        // summarizer's prompt run in the person's session) hands nothing on and is no new message. Judged, it read as
+        // a new request from the person; and the engine keeps no message of theirs later than the session's first
+        // request to judge the note's lines against instead. Claude Code's hooks skip a summary at a step since
+        // plugin 0.4.9; this holds for any client that doesn't.
+        let asked = crate::sessions::an_ask(question);
         // Whether the user's last message came since the last step, noted before anything else reads it.
-        let new = crate::sessions::new_at_step(session.scope(), who, id, question);
+        let new = asked && crate::sessions::new_at_step(session.scope(), who, id, question);
         let end: String = {
             let n = step.chars().count();
             step.chars().skip(n.saturating_sub(700)).collect()
@@ -21082,6 +21097,14 @@ async fn session_moment(
                 crate::sessions::StepAdvice::Nothing => {
                     let lookup = crate::advice_lookups::finish(
                         crate::advice_lookups::outcome::STEP_NOTHING,
+                        None,
+                    );
+                    crate::sessions::note_lookup(store, session.scope(), who, id, lookup).await;
+                    Some(NO_NEW_ADVICE.into())
+                }
+                crate::sessions::StepAdvice::Lines(..) if !asked => {
+                    let lookup = crate::advice_lookups::finish(
+                        crate::advice_lookups::outcome::NOT_ASKED,
                         None,
                     );
                     crate::sessions::note_lookup(store, session.scope(), who, id, lookup).await;
