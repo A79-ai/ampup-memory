@@ -36,6 +36,7 @@ pub mod activity;
 pub mod advice;
 pub mod advice_curate;
 pub mod advice_files;
+pub(crate) mod advice_generic;
 pub mod advice_lookups;
 pub mod advice_loop;
 pub mod advice_merge;
