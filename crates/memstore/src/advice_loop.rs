@@ -48,7 +48,9 @@
 //! the last error and the queued requests given up on. The learning server keeps the last four in a document of the
 //! scope (`advice-status`), so any server answers it, the one an admin reaches included. A learn whose server stopped
 //! (or lost the writer lease) before it could say how it ended is said to have been interrupted, as the last error,
-//! once the next server to hold the lease looks ([`clear_interrupted`]); the server holding it says so at once.
+//! once the next server to hold the lease looks ([`clear_interrupted`]); the server holding it says so at once. Its
+//! `timer` also says when the team's advice is learned: every round, or once a night in the maintenance window where
+//! the team's notes are promoted ([`team_timer`]).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, LazyLock, Mutex, Weak};
@@ -695,8 +697,35 @@ pub async fn status(store: &Store, scope: &Scope, writer: bool) -> Result<Value>
             "on": enabled(),
             "every_secs": every().as_secs(),
             "learns_once_waiting": min_new(),
+            "team": team_timer(chrono::Utc::now()),
         },
     }))
+}
+
+/// When the timer learns the team's advice, for the status ([`tonight`]): every round once `learns_once_waiting` runs
+/// are new, or, where the team's notes are promoted from people's own, once a night in the maintenance window, which
+/// the status names with whether it is open now and when it next opens. Without it, a scope whose last learn was
+/// the night before reads as a timer that stopped: every 600 s, 10 runs to wait for, 30 runs waiting, nothing learned.
+fn team_timer(now: chrono::DateTime<chrono::Utc>) -> Value {
+    use crate::server::maintenance::Window;
+    if !crate::advice::promotes() {
+        return json!({"learns": "every_round"});
+    }
+    let window = Window::from_env().unwrap_or(Window::Off);
+    if window == Window::Off {
+        return json!({"learns": "every_round", "promoted": true});
+    }
+    let open = window.open_at(now, None);
+    json!({
+        "learns": "nightly",
+        "promoted": true,
+        "window": window.describe(),
+        "open_now": open.is_some(),
+        "closes_at": open.map(|n| n.closes.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)),
+        "next_opens_at": window
+            .next_open(now)
+            .map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)),
+    })
 }
 
 fn env_secs(var: &str, default: u64) -> u64 {

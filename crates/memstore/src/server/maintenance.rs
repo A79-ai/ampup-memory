@@ -217,7 +217,8 @@ impl Window {
         })
     }
 
-    fn describe(&self) -> String {
+    /// The window as it is set, for the log and the advice status (`crate::advice_loop::status`).
+    pub fn describe(&self) -> String {
         match self {
             Window::Daily { start, end, zone } => {
                 format!("{}-{} {zone}", start.format("%H:%M"), end.format("%H:%M"))
