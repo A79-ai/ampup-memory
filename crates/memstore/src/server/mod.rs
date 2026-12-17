@@ -3,6 +3,7 @@
 //! (`{"data": [[row, query, k?], ...]}` in, `{"data": [[row, hits], ...]}` out), which plain
 //! HTTP clients can use too.
 
+use crate::advice_timing::measure;
 use crate::browse::StoreBrowse as _;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, RwLock};
@@ -668,6 +669,7 @@ pub async fn serve_with(
             .unwrap_or_default(),
     );
     metrics.register(Box::new(routing::SLOW_ROUTES.clone()));
+    metrics.register(Box::new(crate::advice_timing::SECONDS.clone()));
     metrics.register(Box::new(crate::metrics::EXTRACTION_BACKLOG.clone()));
     metrics.register(Box::new(crate::metrics::CACHE_BYTES.clone()));
     metrics.register_memory();
@@ -19991,7 +19993,10 @@ async fn advice(
         notes.as_ref(),
         &others,
     );
-    let (own, team) = tokio::join!(own, team);
+    let (own, team) = tokio::join!(
+        crate::phases::carry("personal: ", async { measure!("personal", own.await) }),
+        crate::phases::carry("team: ", async { measure!("team", team.await) }),
+    );
     let mut team = team?;
     // The two past the cap together: the team's routed again, fitted to what the caller's own leaves of it.
     if let (Some(o), Some(t), Some(max)) = (&own, &team, max_chars) {
@@ -20001,16 +20006,22 @@ async fn advice(
                 max_chars: Some(left),
                 ..serving
             };
-            team = crate::advice::get_across(
-                session,
-                store,
-                who,
-                &router,
-                question,
-                fitted,
-                notes.as_ref(),
-                &others,
-            )
+            team = crate::phases::carry("refit: ", async {
+                measure!(
+                    "team_refit",
+                    crate::advice::get_across(
+                        session,
+                        store,
+                        who,
+                        &router,
+                        question,
+                        fitted,
+                        notes.as_ref(),
+                        &others,
+                    )
+                    .await
+                )
+            })
             .await?;
         }
     }
@@ -20064,8 +20075,19 @@ async fn addenda(
     also: &[Session],
 ) -> Addenda {
     let (leads, scripts) = tokio::join!(
-        error_leads(session, store, who, question, also),
-        crate::advice_scripts::served(session, store, who, question, conversation, id),
+        async {
+            measure!(
+                "error_leads",
+                error_leads(session, store, who, question, also).await
+            )
+        },
+        async {
+            measure!(
+                "scripts",
+                crate::advice_scripts::served(session, store, who, question, conversation, id)
+                    .await
+            )
+        },
     );
     Addenda { leads, scripts }
 }
@@ -20988,7 +21010,7 @@ async fn session_advice(
     // to this question, routed in what is left of the wait.
     let until = std::time::Instant::now() + routing::ask_wait();
     let key = (session.scope().namespace(), l.answer_id.clone());
-    if let Some(taken) = routing::take(&key, until).await {
+    if let Some(taken) = measure!("previous_route", routing::take(&key, until).await) {
         let taken = taken?;
         if !matches!(*taken, Served::None | Served::Withheld) {
             return Ok(taken);
@@ -21625,19 +21647,24 @@ async fn advise_tool(
     let question = args["question"].as_str().unwrap_or_default();
     // The notes that bear on the task, within what they may take, and which shared note each of the team's is.
     let read_notes = || async {
-        let (_, notes, ids) = crate::keep::with_about(session, store, who, state.fixed())
-            .await
-            .unwrap_or_else(|e| {
-                eprintln!(
-                    "get_advice: reading what {} asked to be remembered failed: {e:#}",
-                    who.user()
-                );
-                Default::default()
-            });
+        let (_, notes, ids) = measure!(
+            "remembered_read",
+            crate::keep::with_about(session, store, who, state.fixed()).await
+        )
+        .unwrap_or_else(|e| {
+            eprintln!(
+                "get_advice: reading what {} asked to be remembered failed: {e:#}",
+                who.user()
+            );
+            Default::default()
+        });
         let judge = crate::keep::judges(store, scope).await;
         let notes = crate::keep::within(
             crate::keep::NOTES,
-            crate::keep::bearing_on(question, notes, judge).await,
+            measure!(
+                "remembered_fit",
+                crate::keep::bearing_on(question, notes, judge).await
+            ),
         );
         (notes, ids)
     };
@@ -21846,14 +21873,17 @@ async fn advise_tool(
         _ => text,
     };
     crate::phases::mark("late checked");
-    let suggestions = public_suggestions(
-        store,
-        scope,
-        who,
-        resolved.as_deref().or_else(|| args["session_id"].as_str()),
-        args,
-    )
-    .await;
+    let suggestions = measure!(
+        "public_suggestions",
+        public_suggestions(
+            store,
+            scope,
+            who,
+            resolved.as_deref().or_else(|| args["session_id"].as_str()),
+            args,
+        )
+        .await
+    );
     crate::phases::mark("suggestions");
     let text = crate::public_capabilities::append_text(text, &suggestions, args);
     // A session this call opened (the agent skipped start_session) named its task: none are owed in it.
