@@ -10242,13 +10242,27 @@ async fn handle(
             let q = json!({"op": "advice", "space": r["params"]["arguments"]["space"]});
             home_readers::read(&state, &scope, &who, &via, superuser, &q, None);
         }
+        // Codex's own connection (its entry from before `hooks=sessions` was written) of someone whose Codex runs
+        // the hooks is hooked too ([`crate::sessions::codex_hooks_ran`]): read only where it changes the answer.
+        let hooked = view.hooked
+            || (!hook
+                && app.starts_with("codex-mcp-client")
+                && serde_json::from_slice::<Value>(&body).is_ok_and(|r| {
+                    matches!(r["method"].as_str(), Some("initialize" | "tools/list"))
+                        || r["method"] == "tools/call"
+                            && matches!(
+                                r["params"]["name"].as_str(),
+                                Some("start_session" | "end_session")
+                            )
+                })
+                && crate::sessions::codex_hooks_ran(&store, &scope, who.user()).await);
         let began = Instant::now();
         let answer = mcp(
             &state,
             &reads,
             &who,
             (writes, &via),
-            (view.as_of.as_deref(), view.browser, view.hooked),
+            (view.as_of.as_deref(), view.browser, hooked),
             (acting.is_some(), &app, hook),
             &body,
         )
@@ -20506,10 +20520,11 @@ async fn open_session(
         crate::sessions::start(store, session.scope(), who, &acl, args, None, false, today).await?;
     crate::phases::mark("session opened");
     let context = args["context"].as_str().unwrap_or_default().trim();
-    // Nothing for a request the harness made for itself ([`crate::sessions::harness_own_request`]).
+    // Nothing for a request the harness made for itself ([`crate::sessions::harness_own_request`]); the request
+    // alone of one it wrapped in what the person attached ([`crate::sessions::request_of`]).
     let context = match crate::sessions::harness_own_request(context) {
         true => "",
-        false => context,
+        false => crate::sessions::request_of(context),
     };
     // Nothing is routed for a program's session unless its scope asks ([`routes_for`]).
     let context = match context.is_empty() || routes_for(store, session.scope(), &l).await {
