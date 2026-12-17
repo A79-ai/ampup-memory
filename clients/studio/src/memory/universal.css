@@ -169,11 +169,18 @@
   .us-overview-head .muted {
     font-size: var(--t-sm);
   }
+  /* The host's mark is an svg with no size of its own: without one here it collapses to nothing. */
   .us-mark {
     flex: none;
     display: inline-flex;
     align-items: center;
+    width: 20px;
+    height: 20px;
     color: var(--ink);
+  }
+  .us-mark svg {
+    width: 100%;
+    height: 100%;
   }
   .us-prose {
     display: flex;
