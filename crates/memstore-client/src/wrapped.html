@@ -249,17 +249,6 @@ nav button:focus-visible,.go:focus-visible{outline:2px solid var(--sage);outline
   </div>
 </section>
 
-<section class="s char" id="s-tools">
-  <div class="in">
-    <div class="top"><span>Claude's toolbox</span><span class="sn"></span></div>
-    <h2 id="tools-h"></h2>
-    <div class="rows" id="tools"></div>
-    <p class="lead" style="margin-top:6px" id="mcp-h">Your most-used connectors</p>
-    <div class="rows" id="mcp"></div>
-    <p class="src" id="tools-src"></p>
-  </div>
-</section>
-
 <section class="s sage" id="s-hours">
   <div class="in">
     <div class="top"><span>Time well spent</span><span class="sn"></span></div>
@@ -497,14 +486,6 @@ if(X&&X.tool_calls){
   set('persona-runner',`Runner-up: The ${esc(r[0])}. ${r[3]}`);
 } else drop('s-persona');
 
-// Toolbox
-if(X&&X.tools.length){
-  const [tn,tv]=X.tools[0];
-  set('tools-h',`${per?'In the last '+span+', ':''}${esc(tn)} did the heavy lifting: <em>${fmt(tv)}</em> ${tn==='Bash'?'commands':'calls'}.`);
-  bars('tools',X.tools);
-  if(X.mcp.length){bars('mcp',X.mcp);document.querySelectorAll('#mcp .row').forEach(r=>{if(r.firstChild.textContent==='AmpUp Memory'){r.querySelector('.bar b').style.setProperty('--bc','var(--gold)');r.firstChild.style.color='var(--gold)'}})}else{drop('mcp-h');drop('mcp')}
-  set('tools-src',`Tool calls in the transcripts, ${per}. Claude Code keeps about 30 days of them.`);
-} else drop('s-tools');
 
 // Hours and clock
 if(P.length>1){
