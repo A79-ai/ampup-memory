@@ -4570,12 +4570,51 @@ pub enum Useful {
     WhenMismatch,
 }
 
+/// `AMPUP_MEMORY_ADVICE_USEFUL_MIN`: how useful the decisions model must find a note routed afresh at a hook's step
+/// for it to be served there ([`useful`], default 0.5). It was 0.4: on one production org from 11-04 to 11-19, 14 of
+/// the 25 hand-ons a judge read with the message they were handed at were for another task (a request to resolve
+/// review comments handed a note on investigating incidents), 8 of them scored 0.40 to 0.49, and every one judged
+/// to fit scored 0.5 or more.
+pub fn useful_min() -> f64 {
+    std::env::var("AMPUP_MEMORY_ADVICE_USEFUL_MIN")
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(0.5)
+}
+
+/// How useful the decisions model must find the lines of a note the session was served for a hook's step to hand
+/// them on ([`useful`]): `AMPUP_MEMORY_ADVICE_HAND_ON_MIN` (0.6) at a step a new message from the user came with,
+/// `AMPUP_MEMORY_ADVICE_HAND_ON_NO_MESSAGE_MIN` (0.7) at one where the agent only moves on to its next step.
+///
+/// At 0.5 a step handed far more than it should. Replaying 332 real hook steps with their live state rebuilt (task,
+/// conversation end, `asked`, the note's `When` and the lines picked), the small decisions model handed lines on at
+/// 73 where a stronger model asked the same questions would at 12: 15% of them right, agreement (kappa) 0.21. Its
+/// other answers were not the cause: on the `When` question it agreed with the stronger model at 85% of steps, on
+/// the arrival question at 99%, and the stronger model found none of the 62 extra hand-ons useful: lines for an
+/// earlier stage of the task, for a case that does not hold (a re-review at a first review), for another
+/// repository, or what the agent had already done. The small model scored those 0.50 to 0.72 and the hand-ons that
+/// should go out 0.61 to 0.83, the lowest of them at steps with a new message; at steps with none the lowest was
+/// 0.71 or more in each of three runs. At 0.6 and 0.7 it hands on at 26 steps, 11 of the 12 (the twelfth scored 0.41,
+/// missed at 0.5 too), 42% of them right, kappa 0.56: 0.13 to 0.37 and 0.30 to 0.77 on the two halves of the
+/// sessions, and on 38 steps set aside while the bars were chosen, 16 hand-ons to 4 and kappa 0.02 to 0.28. A
+/// question reworded to ask about the very next step, or about what the agent would otherwise miss, did no
+/// better than these bars at any setting tried. A note routed afresh at a step was not in the replay and keeps
+/// [`useful_min`].
+pub fn hand_on_min(asked: &crate::advice_route::Asked) -> f64 {
+    let (var, default) = match asked.no_user_message {
+        true => ("AMPUP_MEMORY_ADVICE_HAND_ON_NO_MESSAGE_MIN", 0.7),
+        false => ("AMPUP_MEMORY_ADVICE_HAND_ON_MIN", 0.6),
+    };
+    std::env::var(var)
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(default)
+}
+
 /// Whether `advice`, found for the agent's `task` and the end of its `conversation`, is relevant to what it is
-/// doing now and would help it next: a decisions model answers, and advice below `AMPUP_MEMORY_ADVICE_USEFUL_MIN`
-/// (0.5) is dropped. With no decisions model, or none that answers, nothing is served: advice no one checked
-/// stays out of the way. The bar was 0.4: on one production org from 11-04 to 11-19, 14 of the 25 hand-ons a judge
-/// read with the message they were handed at were for another task (a request to resolve review comments handed a
-/// note on investigating incidents), 8 of them scored 0.40 to 0.49, and every one judged to fit scored 0.5 or more.
+/// doing now and would help it next: a decisions model answers, and advice it scores below `min` is dropped
+/// ([`useful_min`] for a note routed afresh at a step, [`hand_on_min`] for the lines of one already served). With no decisions model, or none that answers, nothing is served: advice no one checked stays out of
+/// the way.
 ///
 /// With the `When` of the note the advice comes from, the same call also asks whether the agent's step is in that
 /// situation and the work asked for in none of its `Withhold when` cases, read with `asked`: what happened since the
@@ -4589,16 +4628,13 @@ pub async fn useful(
     advice: &str,
     when: Option<&crate::advice_route::When>,
     asked: Option<&crate::advice_route::Asked>,
+    min: f64,
 ) -> Result<Useful> {
     let Some(d) = crate::decide::Decider::from_env()? else {
         return Ok(Useful::No);
     };
     crate::advice_lookups::judged(task, asked.map(|a| a.place.as_str()));
     let no_user_message = asked.is_some_and(|a| a.no_user_message);
-    let min = std::env::var("AMPUP_MEMORY_ADVICE_USEFUL_MIN")
-        .ok()
-        .and_then(|v| v.trim().parse::<f64>().ok())
-        .unwrap_or(0.5);
     let recent: String = {
         let n = conversation.chars().count();
         conversation.chars().skip(n.saturating_sub(3_000)).collect()
