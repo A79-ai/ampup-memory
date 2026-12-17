@@ -8,12 +8,14 @@
 //! server releases, which this never installs. The newest is the highest `client-v` version among its releases,
 //! leaving out drafts and pre-releases.
 //!
-//! The install is the repository's `install.sh` at the release's tag (the plugin's own copy where a hook names
+//! On Windows the client installs the release itself (`windows`, below). Elsewhere the install is the repository's
+//! `install.sh` at the release's tag (the plugin's own copy where a hook names
 //! `CLAUDE_PLUGIN_ROOT`), with `AMPUP_MEMORY_INSTALL=client`, which checks the archive's checksum and moves the binary
 //! into place whole. A build that isn't a release (`cargo build`), a pinned `AMPUP_MEMORY_VERSION`,
 //! `AMPUP_MEMORY_CLIENT_UPDATE=off`, or personal mode ([`crate::local::personal`]: nothing on the machine calls out
 //! unasked) is left as it is.
 
+#[cfg(not(windows))]
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -100,6 +102,7 @@ async fn latest() -> Option<(String, (u64, u64, u64))> {
 }
 
 /// Installs release `tag` into `dir`; whether it did.
+#[cfg(not(windows))]
 fn install(tag: &str, dir: &Path) -> bool {
     let local = std::env::var_os("CLAUDE_PLUGIN_ROOT")
         .map(|r| PathBuf::from(r).join("bin").join("install.sh"))
@@ -139,7 +142,11 @@ fn installed(dir: &Path) -> PathBuf {
     let old = dir.join(crate::naming::OLD_CLIENT_BIN);
     match std::fs::symlink_metadata(&old) {
         Ok(m) if m.is_file() => old,
-        _ => dir.join(crate::naming::CLIENT_BIN),
+        _ => dir.join(format!(
+            "{}{}",
+            crate::naming::CLIENT_BIN,
+            std::env::consts::EXE_SUFFIX
+        )),
     }
 }
 
@@ -165,7 +172,122 @@ pub async fn now(current: &str) -> Option<PathBuf> {
     }
     let exe = std::env::current_exe().ok()?;
     let dir = exe.parent()?;
-    install(&tag, dir).then(|| installed(dir))
+    #[cfg(windows)]
+    let done = windows::install(&tag, dir).await;
+    #[cfg(not(windows))]
+    let done = install(&tag, dir);
+    done.then(|| installed(dir))
+}
+
+/// Windows has no `sh` an agent's hook can count on (Git for Windows puts only its `cmd` directory on PATH), and
+/// install.sh at the repository's root installs for macOS and Linux only: there the client installs a release itself,
+/// as the plugin's install.sh does under Git Bash. It downloads the release's archive and checksum, unpacks the
+/// archive with Windows' own `tar.exe`, and moves the program in: Windows won't replace a running program, but it
+/// will rename it, so the running one moves aside first (removed now where nothing runs it, else at the next update).
+#[cfg(windows)]
+mod windows {
+    use sha2::Digest;
+    use std::path::{Path, PathBuf};
+    use std::time::Duration;
+
+    /// The only Windows build: Windows on Arm runs it emulated.
+    const ASSET: &str = "ampup-memory-client-x86_64-pc-windows-msvc.tar.gz";
+
+    pub async fn install(tag: &str, dir: &Path) -> bool {
+        let staging = dir.join(format!(".ampup-memory-update-{}", std::process::id()));
+        let done = fetch_and_place(tag, dir, &staging).await.is_some();
+        let _ = std::fs::remove_dir_all(&staging);
+        done
+    }
+
+    async fn fetch_and_place(tag: &str, dir: &Path, staging: &Path) -> Option<()> {
+        let http = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(5))
+            .timeout(Duration::from_secs(300))
+            .user_agent(crate::naming::CLIENT_BIN)
+            .build()
+            .ok()?;
+        let base = format!(
+            "https://github.com/{}/releases/download/{tag}",
+            super::repo()
+        );
+        let get = |name: String| {
+            let http = http.clone();
+            async move {
+                http.get(name)
+                    .send()
+                    .await
+                    .ok()?
+                    .error_for_status()
+                    .ok()?
+                    .bytes()
+                    .await
+                    .ok()
+            }
+        };
+        let archive = get(format!("{base}/{ASSET}")).await?;
+        let sum = get(format!("{base}/{ASSET}.sha256")).await?;
+        // The checksum file names the archive as it was built: compare the hashes alone.
+        let want = String::from_utf8_lossy(&sum)
+            .split_whitespace()
+            .next()?
+            .to_ascii_lowercase();
+        let got: String = sha2::Sha256::digest(&archive)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        if want != got {
+            return None;
+        }
+        std::fs::create_dir_all(staging).ok()?;
+        let packed = staging.join(ASSET);
+        std::fs::write(&packed, &archive).ok()?;
+        let tar = std::env::var_os("SystemRoot")
+            .map(|r| PathBuf::from(r).join("System32").join("tar.exe"))
+            .filter(|t| t.is_file())
+            .unwrap_or_else(|| PathBuf::from("tar.exe"));
+        let unpacked = std::process::Command::new(tar)
+            .arg("-xzf")
+            .arg(&packed)
+            .arg("-C")
+            .arg(staging)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .ok()?;
+        let exe = format!("{}.exe", crate::naming::CLIENT_BIN);
+        let new = staging.join(&exe);
+        if !unpacked.success() || !new.is_file() {
+            return None;
+        }
+        let target = dir.join(&exe);
+        // A program moved aside by an earlier update: gone once nothing runs it.
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            for e in entries.flatten() {
+                let name = e.file_name().to_string_lossy().into_owned();
+                if name.starts_with(&format!("{}.old-", crate::naming::CLIENT_BIN)) {
+                    let _ = std::fs::remove_file(e.path());
+                }
+            }
+        }
+        let aside = dir.join(format!(
+            "{}.old-{}.exe",
+            crate::naming::CLIENT_BIN,
+            std::process::id()
+        ));
+        let moved = target.is_file() && std::fs::rename(&target, &aside).is_ok();
+        if std::fs::rename(&new, &target).is_err() {
+            if moved {
+                let _ = std::fs::rename(&aside, &target);
+            }
+            return None;
+        }
+        if moved {
+            let _ = std::fs::remove_file(&aside);
+        }
+        Some(())
+    }
 }
 
 /// At a session's start: at most hourly, a detached copy of this binary checks and installs (`update`), and the
