@@ -17316,7 +17316,7 @@ async fn unmentioned(
                 let any = search::passages::PassageFilter::default();
                 let (facts, passages) = tokio::join!(
                     reads.search(store, who, &name, 5, None, None, rank),
-                    reads.passages(store, who, Some(&name), &any, 5, rank,)
+                    reads.passages(store, who, Some(&name), &[], &any, 5, rank)
                 );
                 let in_facts = facts?.items.iter().any(|h| {
                     about(h.fact.entity.as_str(), &name)

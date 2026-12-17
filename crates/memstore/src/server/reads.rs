@@ -765,13 +765,14 @@ impl Reads {
     }
 
     /// The top `k` passages across the scopes read, as [`Reads::search`] merges facts: by score, a passage of an
-    /// episode (by id or source) another scope's kept passage is of left out.
+    /// episode (by id or source) another scope's kept passage is of left out. `extra`: keyword terms besides `text`'s.
     #[allow(clippy::too_many_arguments)]
     pub async fn passages(
         &self,
         store: &Store,
         who: &Principal,
         text: Option<&str>,
+        extra: &[String],
         filter: &PassageFilter,
         k: usize,
         rank: search::Rank,
@@ -786,7 +787,7 @@ impl Reads {
                     s.index_pin(),
                     who,
                     text,
-                    &[],
+                    extra,
                     filter,
                     k,
                     rank,

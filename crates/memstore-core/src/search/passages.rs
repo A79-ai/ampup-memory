@@ -1936,12 +1936,17 @@ async fn tail(
 }
 
 /// The keyword terms a search for `text` matches: its informative words and `extra` ones (other
-/// spellings of names it uses).
+/// spellings of names it uses, and the number of a pull request or ticket it names: a number of `text`'s own
+/// isn't informative, one its caller found it names is).
 pub fn query_terms(text: &str, extra: &[String]) -> HashSet<String> {
-    std::iter::once(text)
-        .chain(extra.iter().map(String::as_str))
-        .flat_map(terms)
+    let named = extra
+        .iter()
+        .flat_map(|e| terms(e))
+        .filter(|t| informative(t) || t.bytes().all(|b| b.is_ascii_digit()));
+    terms(text)
+        .into_iter()
         .filter(|t| informative(t))
+        .chain(named)
         .collect()
 }
 

@@ -751,13 +751,17 @@ pub(super) async fn source_text(
     };
     let wide = filter(source_kinds(kinds));
     let notes = filter(vec!["advice".into(), "compile".into()]);
+    // The pull request or ticket the query names, as fact search is told of it (`search::naming`): its number is a
+    // keyword of this search too. A search's own numbers aren't (`search::informative`: a date's parts match half a
+    // corpus), so `pr 369` searched only `pr`, and the records that say `369` were crowded out.
+    let named: Vec<String> = numbers(query).into_iter().map(|(n, _)| n).collect();
     let (all, advice) = tokio::join!(
-        reads.passages(store, who, Some(query), &wide, ITEM_POOL, rank),
+        reads.passages(store, who, Some(query), &named, &wide, ITEM_POOL, rank),
         async {
             match kinds.is_empty() {
                 true => Some(
                     reads
-                        .passages(store, who, Some(query), &notes, NOTES, rank)
+                        .passages(store, who, Some(query), &[], &notes, NOTES, rank)
                         .await,
                 ),
                 false => None,
