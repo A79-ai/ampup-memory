@@ -132,8 +132,11 @@ class Sandbox:
     # --- processes ---------------------------------------------------------------------------------------------
 
     def base_env(self):
+        # No model key of this machine's either: with OPENAI_API_KEY set the engine embeds through OpenAI instead of
+        # the local model, so the run would send the traces out and test another search than a runner's.
         env = {k: v for k, v in os.environ.items()
-               if not k.startswith(("AMPUP_MEMORY_", "MEMSTORE_", "CLAUDE", "CODEX_", "CURSOR_", "COPILOT_"))}
+               if not k.startswith(("AMPUP_MEMORY_", "MEMSTORE_", "CLAUDE", "CODEX_", "CURSOR_", "COPILOT_"))
+               and k not in ("OPENAI_API_KEY", "OPENROUTER_API_KEY")}
         env.update(HOME=str(self.home), TMPDIR=str(self.tmp) + "/", XDG_CONFIG_HOME=str(self.home / ".config"),
                    XDG_CACHE_HOME=str(self.home / ".cache"), GIT_CEILING_DIRECTORIES=str(self.root))
         return env
@@ -172,6 +175,12 @@ class Sandbox:
             # A day of one person's sessions replayed in seconds: past the hooks' per-person start rate (20, then 6 a
             # minute), which is there for scripts running dozens of agents.
             AMPUP_MEMORY_HOOK_START_RATE="off",
+            # The hooks' turns of a 4-CPU server (two a CPU: 8, 7 of them one person's), whatever this machine has.
+            # The default follows the CPUs: on the promotion gate's 2-CPU runner, every harness and mode's engine
+            # running at once, it is 4 (3 a person), and recall searches there take seconds each, so a person's
+            # fourth hook request is answered busy now and then. If that is a session's end, the client parks it in
+            # the outbox to go with a hook a minute or more later, and none comes before the sessions are counted.
+            AMPUP_MEMORY_MAX_HOOKS="8",
         )
 
     def start_personal(self):
@@ -406,6 +415,15 @@ STATS = ("memory: ", "catalog in the last minute", "background rounds")
 ENDED = re.compile(r"session (\S+) has ended")
 
 
+def waiting_in_outbox(sb):
+    """What the hooks' logs say they kept in the outbox (a write the engine was down or busy for): it goes again only
+    a minute or more later, with a later hook, so a session's end kept there is missing when the sessions are counted."""
+    d = sb.marks()
+    kept = [line.strip()[:200] for f in sorted(d.glob("log-*")) if d.is_dir()
+            for line in f.read_text(errors="replace").splitlines() if "outbox" in line]
+    return f"; kept in the outbox: {kept}" if kept else ""
+
+
 def late_on_ended(sb):
     """How many lookups a hook's copy made after the suite had ended their session (the engine refuses them: the
     session has ended). A person ends a session whenever they like, with a copy still at work, and the copy then
@@ -467,6 +485,7 @@ def run_harness(name, bindir, keep, settle_secs, personal=False):
         sb.settle(settle_secs)
 
         want = sorted(next(s[1] for s in t["steps"] if s[0] == "user") for t in TRACES + closing)
+        sb.last_error = ""  # not the engine's start, polled before it listened
         try:
             got = wait_for("the sessions on the engine", lambda: (lambda g: g if g == want else None)(
                 ad.sessions_held(sb, want)), 120, 2)
@@ -474,7 +493,8 @@ def run_harness(name, bindir, keep, settle_secs, personal=False):
             got = ad.sessions_held(sb, want)
         fails.check(got == want, f"{name}: the engine lists {len(got)} of {len(want)} sessions under "
                                  f"sessions/{name}: missing {sorted(set(want) - set(got))}, extra "
-                                 f"{sorted(set(got) - set(want))} ({getattr(sb, 'last_error', '')})")
+                                 f"{sorted(set(got) - set(want))} ({getattr(sb, 'last_error', '')})"
+                                 f"{waiting_in_outbox(sb) if got != want else ''}")
 
         print("  wait for advice to be learned", flush=True)
         try:
