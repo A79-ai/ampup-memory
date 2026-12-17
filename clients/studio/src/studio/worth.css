@@ -1,0 +1,134 @@
+/* "Worth a look", ruled (worthLook.tsx): each column reads its tone from --wl-c. */
+.wl {
+  --wl-ease: cubic-bezier(0.22, 1, 0.36, 1);
+  white-space: normal;
+  padding-top: 26px !important;
+  padding-bottom: 22px;
+}
+.wl .wl-t-bad {
+  --wl-c: var(--error);
+  --wl-soft: color-mix(in srgb, var(--error) 12%, transparent);
+}
+.wl .wl-t-warn {
+  --wl-c: var(--warn, #b07a2a);
+  --wl-soft: color-mix(in srgb, var(--warn, #b07a2a) 14%, transparent);
+}
+.wl .wl-t-plain {
+  --wl-c: var(--ink);
+  --wl-soft: color-mix(in srgb, var(--ink) 7%, transparent);
+}
+
+.wl-h {
+  margin: 0 0 10px;
+  font-size: 15px;
+  font-weight: 650;
+}
+
+/* ---------- Shared parts ---------- */
+.wl :is(button, .wl-goes) {
+  font: inherit;
+  color: inherit;
+}
+.wl .wl-goes {
+  cursor: pointer;
+  text-align: left;
+}
+.wl .wl-goes:focus-visible {
+  outline: 2px solid var(--ink);
+  outline-offset: 2px;
+}
+.wl-title {
+  color: var(--ink);
+  font-size: 14px;
+  font-weight: 600;
+  line-height: 1.35;
+  text-wrap: pretty;
+  overflow-wrap: anywhere;
+}
+.wl-line {
+  color: var(--muted);
+  font-size: 12.5px;
+  line-height: 1.45;
+  text-wrap: pretty;
+}
+.wl-go {
+  color: var(--ink);
+  font-size: 12px;
+  font-weight: 500;
+}
+.wl-go::after {
+  content: "→";
+  display: inline-block;
+  margin-left: 5px;
+  transition: translate 0.2s var(--wl-ease);
+}
+.wl-goes:hover .wl-go::after {
+  translate: 3px 0;
+}
+.wl-num {
+  color: var(--wl-c);
+  font-size: 30px;
+  font-weight: 650;
+  line-height: 1;
+  letter-spacing: -0.02em;
+  font-variant-numeric: tabular-nums;
+}
+.wl-say {
+  color: var(--muted);
+  font-size: 12px;
+}
+
+/* ---------- 1 Ruled ---------- */
+.wl-ruled {
+  display: grid;
+  grid-template-columns: repeat(var(--cols, 4), minmax(0, 1fr));
+  border-block: 1px solid var(--line);
+}
+.wl-ruled[data-n="1"] {
+  --cols: 1;
+}
+.wl-ruled[data-n="2"] {
+  --cols: 2;
+}
+.wl-ruled[data-n="3"] {
+  --cols: 3;
+}
+.wl-ruled-i {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+  padding: 18px 20px 18px 0;
+  border: 0;
+  background: none;
+  transition: background 0.15s;
+}
+.wl-ruled-i.wl-goes:hover {
+  background: color-mix(in srgb, var(--ink) 3%, transparent);
+}
+.wl-ruled-i + .wl-ruled-i {
+  padding-left: 20px;
+  border-left: 1px solid var(--line);
+}
+.wl-ruled[data-n="1"] .wl-ruled-i {
+  flex-direction: row;
+  align-items: flex-start;
+  gap: 24px;
+}
+.wl-ruled-text {
+  display: grid;
+  gap: 4px;
+  max-width: 62ch;
+}
+.wl-ruled-i.wl-goes:hover .wl-title {
+  text-decoration: underline;
+  text-decoration-color: var(--line);
+  text-underline-offset: 3px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .wl * {
+    animation: none !important;
+    transition: none !important;
+  }
+}

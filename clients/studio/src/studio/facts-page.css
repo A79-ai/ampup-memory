@@ -72,17 +72,21 @@
   margin: 0;
   padding: 0;
 }
-/* An entity sits under its type's name, past the caret. */
-.fp-type-items .lv-item-title {
-  padding-left: 22px;
+/* A type's caret hangs in the margin, so its name starts where the page's title does; its entities sit under the
+   name, a step in, the whole row (title and the line under it) indented. */
+.fp-type .fp-caret {
+  margin-left: -22px;
+}
+.fp-type-items .lv-item {
+  padding-left: calc(var(--lv-x, 16px) + 16px);
 }
 .fp-type-note {
-  padding: 8px 12px 10px 34px;
+  padding: 8px var(--lv-xr, 16px) 10px calc(var(--lv-x, 16px) + 16px);
 }
 /* No type to group by (only untyped entities): the entities are the list, with no type's name to sit under. */
-.fp-flat .lv-item-title {
-  padding-left: 0;
+.fp-flat .lv-item {
+  padding-left: var(--lv-x, 16px);
 }
 .fp-flat .fp-type-note {
-  padding-left: 12px;
+  padding-left: var(--lv-x, 16px);
 }

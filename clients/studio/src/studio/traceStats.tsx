@@ -2,6 +2,7 @@
 // "agent_sessions"}`): tiles over the window, each with its days as bars, then the sessions as a list, each opening
 // its trace beside it (Traces.tsx). A figure nothing has said yet reads "—" with why,
 // never 0: a new memory has sessions before it has outcomes, usage or a holdout to compare.
+import { WorthALook, type Tone, type Worth } from "./worthLook";
 import "./traces.css";
 
 export type Named = { key: string; category: string; situation: string };
@@ -355,6 +356,92 @@ function said(
   }
 }
 
+/** An insight as the section's looks draw it: its figure, and this kind against all sessions. */
+function worthOf(i: Insight, everyone: boolean, onTopic: (key: string) => void): Worth {
+  const s = said(i, everyone);
+  const base = { tone: s.tone as Tone, kind: s.tag, title: s.title, line: s.line };
+  const all = everyone ? "All sessions" : "All yours";
+  const cap = (n: number) => Math.min(n, 60);
+  switch (i.type) {
+    case "cost": {
+      const x = i.median_usd / i.overall_median_usd;
+      const top = Math.max(i.median_usd, i.overall_median_usd);
+      return {
+        ...base,
+        key: "cost",
+        topic: topicName(i.kind),
+        big: `${x >= 10 ? Math.round(x) : x.toFixed(1)}×`,
+        bigSay: "the median session's cost",
+        a: { label: "This kind", value: money(i.median_usd), share: i.median_usd / top },
+        b: { label: all, value: money(i.overall_median_usd), share: i.overall_median_usd / top },
+        units: {
+          n: cap(Math.max(1, Math.round(x))),
+          lit: cap(Math.max(1, Math.round(x))),
+          each: `Each dot ${money(i.overall_median_usd)}, the median session`,
+          more: Math.round(x) > 60 ? Math.round(x) - 60 : undefined,
+        },
+        go: () => onTopic(i.kind.key),
+      };
+    }
+    case "went_wrong": {
+      const r = i.with_outcome ? i.went_well / i.with_outcome : 0;
+      const ro = i.overall.with_outcome ? i.overall.went_well / i.overall.with_outcome : 0;
+      return {
+        ...base,
+        key: "went_wrong",
+        topic: topicName(i.kind),
+        big: `${Math.round(100 * r)}%`,
+        bigSay: "went well",
+        a: { label: "This kind", value: `${i.went_well} of ${i.with_outcome}`, share: r },
+        b: { label: all, value: pct(i.overall.went_well, i.overall.with_outcome), share: ro },
+        units: {
+          n: cap(i.with_outcome),
+          lit: cap(i.with_outcome - i.went_well),
+          each: "Each dot a session with an outcome; lit, it went wrong",
+          more: i.with_outcome > 60 ? i.with_outcome - 60 : undefined,
+        },
+        go: () => onTopic(i.kind.key),
+      };
+    }
+    case "tool": {
+      const r = i.calls ? i.errors / i.calls : 0;
+      const ro = i.overall.calls ? i.overall.errors / i.overall.calls : 0;
+      return {
+        ...base,
+        key: "tool",
+        topic: toolName(i.tool),
+        big: `1 in ${Math.max(1, Math.round(i.calls / Math.max(1, i.errors)))}`,
+        bigSay: "calls fail",
+        a: { label: "This tool", value: pct(i.errors, i.calls), share: r },
+        b: { label: "All tools", value: pct(i.overall.errors, i.overall.calls), share: ro },
+        units: {
+          n: cap(i.calls),
+          lit: cap(i.errors),
+          each: "Each dot a call; lit, it failed",
+          more: i.calls > 60 ? i.calls - 60 : undefined,
+        },
+      };
+    }
+    case "no_advice":
+      return {
+        ...base,
+        key: "no_advice",
+        topic: topicName(i.kind),
+        big: `${i.sessions}`,
+        bigSay: "sessions, none given advice",
+        a: { label: "Given advice", value: "0", share: 0 },
+        b: { label: "Its sessions", value: `${i.sessions}`, share: 1 },
+        units: {
+          n: cap(i.sessions),
+          lit: 0,
+          each: "Each dot a session; none was handed a note",
+          more: i.sessions > 60 ? i.sessions - 60 : undefined,
+        },
+        go: () => onTopic(i.kind.key),
+      };
+  }
+}
+
 /** The kinds of task worth a look, each opening its sessions in the table below. */
 export function Insights({
   list,
@@ -367,36 +454,5 @@ export function Insights({
   everyone?: boolean;
 }) {
   if (!list.length) return null;
-  return (
-    <section className="trs-ins" aria-label="Worth a look">
-      <h2>Worth a look</h2>
-      <div className="trs-ins-grid">
-        {list.map((i) => {
-          const s = said(i, everyone);
-          const body = (
-            <>
-              <span className={`trs-ins-tag trs-ins-${s.tone}`}>{s.tag}</span>
-              <span className="trs-ins-title">{s.title}</span>
-              <span className="ap-muted trs-ins-line">{s.line}</span>
-            </>
-          );
-          // A tool is no topic: its card says so and opens nothing.
-          return i.type === "tool" ? (
-            <div key={i.type} className="trs-ins-card trs-ins-still">
-              {body}
-            </div>
-          ) : (
-            <button
-              key={i.type}
-              className="trs-ins-card"
-              onClick={() => onTopic(i.kind.key)}
-            >
-              {body}
-              <span className="trs-ins-go">Show its sessions</span>
-            </button>
-          );
-        })}
-      </div>
-    </section>
-  );
+  return <WorthALook list={list.map((i) => worthOf(i, everyone, onTopic))} />;
 }

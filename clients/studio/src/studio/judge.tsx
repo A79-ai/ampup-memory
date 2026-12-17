@@ -11,6 +11,10 @@ export function Judge(props: {
   id: string;
   reward?: number | null;
   card?: boolean;
+  /** Whether a reviewer has already marked it: the button says so. */
+  reviewed?: boolean;
+  /** Told what was saved, so the page shows it at once. */
+  onSaved?: (reward: 1 | -1, why: string) => void;
 }) {
   const body = <JudgeBody {...props} heading={!!props.card} />;
   return props.card ? <JudgeCard>{body}</JudgeCard> : body;
@@ -26,11 +30,15 @@ function JudgeBody({
   id,
   reward,
   heading,
+  reviewed,
+  onSaved,
 }: {
   sel: Selection;
   id: string;
   reward?: number | null;
   heading?: boolean;
+  reviewed?: boolean;
+  onSaved?: (reward: 1 | -1, why: string) => void;
 }) {
   const [may, setMay] = useState(false);
   const [org, setOrg] = useState(sel.org);
@@ -74,7 +82,8 @@ function JudgeBody({
         reward: pick,
         ...(why.trim() ? { reason: why.trim() } : {}),
       });
-      setSaid(pick > 0 ? "Marked as went well." : "Marked as went wrong.");
+      if (onSaved) onSaved(pick, why.trim());
+      else setSaid(pick > 0 ? "Marked as went well." : "Marked as went wrong.");
       setOpen(false);
     } catch (e) {
       setError(errorText(e));
@@ -94,7 +103,7 @@ function JudgeBody({
             setOpen(true), setPick(reward != null && reward < 0 ? -1 : null)
           )}
         >
-          {reward != null || said ? "Change how it went" : "Mark how it went"}
+          {reviewed ? "Change again" : reward != null || said ? "Change how it went" : "Mark how it went"}
         </button>
       </div>
     );

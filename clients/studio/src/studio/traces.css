@@ -53,7 +53,7 @@
   grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
   gap: 12px;
   margin: 0;
-  padding: 14px 24px 18px;
+  padding: 14px var(--lv-in, 24px) 18px;
 }
 .trs-tiles > div {
   display: flex;
@@ -170,14 +170,14 @@
 .tr-panel-bar > .lv-back {
   margin-bottom: 0;
 }
-.tr-panel-acts {
+.lv-panel-acts {
   display: flex;
   align-items: center;
   gap: 2px;
   margin-left: auto;
 }
 /* Wide, a hairline sets the panel's own controls apart from the trace's. */
-.trc-detail .tr-panel-acts::before {
+.trc-detail .lv-panel-acts::before {
   content: "";
   width: 1px;
   height: 16px;
@@ -185,7 +185,7 @@
   background: var(--rule-soft);
 }
 .tr-panel-ic,
-.tr-panel-acts .lv-close {
+.lv-panel-acts .lv-close {
   display: grid;
   place-items: center;
   width: 28px;
@@ -199,7 +199,7 @@
   cursor: pointer;
 }
 .tr-panel-ic:hover,
-.tr-panel-acts .lv-close:hover {
+.lv-panel-acts .lv-close:hover {
   background: var(--hover, color-mix(in srgb, var(--ink) 9%, transparent));
   color: var(--ink);
 }
@@ -210,7 +210,7 @@
   .trc-detail .tr-head-top {
     padding-right: 0;
   }
-  .trc-detail .tr-panel-acts::before {
+  .trc-detail .lv-panel-acts::before {
     display: none;
   }
 }
@@ -222,7 +222,7 @@
 
 /* The kinds of task worth a look, between the tiles and the list. */
 .trs-ins {
-  padding: 0 24px 18px;
+  padding: 0 var(--lv-in, 24px) 18px;
 }
 .trs-ins h2 {
   margin: 0 0 10px;
@@ -319,14 +319,14 @@
 .trc-views {
   display: flex;
   gap: 26px;
-  margin: 12px 24px 0;
+  margin: 12px var(--lv-in, 24px) 0;
   border-bottom: 1px solid var(--line);
   overflow-x: auto;
 }
 
 /* Traces' Overview (TeamOverview.tsx): the tiles, then a section per table, each under its heading. */
 .tov-sec {
-  padding: 4px 24px 22px;
+  padding: 4px var(--lv-in, 24px) 22px;
 }
 .tov-sec h2 {
   margin: 0 0 4px;
@@ -650,3 +650,38 @@
     margin-right: 0;
   }
 }
+
+/* Memory › All: the team's figures, then the applications' runs under a heading of their own. */
+.trc-all-apps {
+  margin: 36px 0 0;
+  padding-top: 24px;
+  border-top: 1px solid var(--line);
+}
+.trc-all-apps > h2 {
+  margin: 0 37px 4px;
+  font-size: 17px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+}
+.trc-all-apps > p {
+  margin: 0 37px 8px;
+  max-width: 70ch;
+  font-size: 13.5px;
+}
+
+/* The trace's id leads the line under its title, a quiet chip at the line's height: the link a reader came in by. */
+.tv-flat > .tr-id {
+  height: 22px;
+  margin-right: 10px;
+  padding: 0 7px;
+  gap: 5px;
+  border-radius: 6px;
+  font-size: 11.5px;
+  color: var(--ink-2);
+}
+.tv-flat > .tr-id svg {
+  width: 11px;
+  height: 11px;
+  opacity: 0.7;
+}
+

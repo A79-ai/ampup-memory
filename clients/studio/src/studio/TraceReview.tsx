@@ -7,7 +7,7 @@
 import "./trace-views.css";
 import "./traces.css";
 import "./trace-lists.css";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useState } from "react";
 import { call } from "../memory/api";
 import { agoOf } from "./traceFeedbackUi";
 import { setOptions, useChoice, useOption } from "../memory/hashOptions";
@@ -34,7 +34,7 @@ import {
   type RuleForm,
 } from "./traceLists";
 import { canChangeLists, useQueue, useQueues } from "./traceListsUi";
-import { Seg, splitClass, useFill } from "./listKit";
+import { ListSplit, Seg, SidePanel, useSidePanel } from "./listKit";
 
 const PERIODS: [string, string][] = QUEUE_DAYS.map((d) => [String(d), `${d}d`]);
 
@@ -53,20 +53,18 @@ export function TraceReview({ sel, onTrace }: { sel: Selection; onTrace: (id: st
   const [skipped, setSkipped] = useState<ItemTarget[]>([]);
   const [said, setSaid] = useState<{ text: string; bad?: boolean; next?: boolean } | null>(null);
   const [busy, setBusy] = useState(false);
-  const [listOnly, setListOnly] = useState(false);
-  useEffect(() => setListOnly(false), [open]);
   useEffect(() => {
     setSkipped([]);
     setSaid(null);
   }, [queueId]);
-  const split = useRef<HTMLDivElement>(null);
-  useFill(split, true);
   const can = canChangeLists();
 
   const q: Queue | undefined = one.a?.queue ?? queues.a?.queues.find((x) => x.id === queueId);
   const items = one.a?.items ?? [];
   // The item under review, where it is one of the queue's over the window.
   const current = itemKey ? items.find((i) => keyOf(i) === itemKey) : undefined;
+  // Narrow, the item under review takes the page; its back link returns to the list until another is opened.
+  const panel = useSidePanel(open, !!(queueId && open));
 
   const show = (i: ItemTarget | null) => {
     const o = i ? openOf(i) : { open: null, span: null };
@@ -127,8 +125,9 @@ export function TraceReview({ sel, onTrace }: { sel: Selection; onTrace: (id: st
     }, fail);
   };
 
+  // The list column: the queues, or one queue's items.
   const list = !queueId ? (
-    <aside className="lv-list tl-list" aria-label="Review queues">
+    <>
       {can && !making && (
         <div className="tl-pad">
           <NewButton onClick={() => setMaking(true)}>
@@ -188,9 +187,9 @@ export function TraceReview({ sel, onTrace }: { sel: Selection; onTrace: (id: st
           ))}
         </ul>
       )}
-    </aside>
+    </>
   ) : (
-    <aside className="lv-list tl-list" aria-label={`Queue ${q?.name ?? ""}`}>
+    <>
       <div className="tl-pad tl-head">
         <button type="button" className="ap-link tl-back" onClick={() => setOptions({ queue: null, item: null, open: null, span: null })}>
           ← All queues
@@ -261,12 +260,12 @@ export function TraceReview({ sel, onTrace }: { sel: Selection; onTrace: (id: st
           })}
         </ul>
       )}
-    </aside>
+    </>
   );
 
   const detail =
     queueId && open ? (
-      <article className="lv-detail trc-detail tl-work" aria-label="Item under review">
+      <SidePanel label="Item under review" className="trc-detail tl-work">
         <div className="tl-bar" role="group" aria-label="This item">
           <span className="tr-small">
             {current ? (
@@ -307,26 +306,27 @@ export function TraceReview({ sel, onTrace }: { sel: Selection; onTrace: (id: st
           sel={sel}
           id={open}
           onFeedback={(_, say) => fed(say)}
-          embedded={{
-            onBack: () => setListOnly(true),
-            onFull: () => onTrace(open),
-            onClose: () => show(null),
-          }}
+          embedded={{ onBack: panel.back, onFull: () => onTrace(open), onClose: () => show(null) }}
         />
-      </article>
+      </SidePanel>
     ) : null;
 
   return (
-    <>
-      <div className="lv-tools lv-bar tl-tools">
-        <Seg label="Period" items={PERIODS} on={String(days)} set={(v) => setDays(Number(v) as (typeof QUEUE_DAYS)[number])} />
-        <span className="ap-muted ap-small">What the rules let in over the last {days === 1 ? "day" : `${days} days`}.</span>
-      </div>
-      <div ref={split} className={splitClass(!!detail, !!detail && !listOnly)} data-review={queueId ? "queue" : "queues"}>
-        {list}
-        {detail}
-      </div>
-    </>
+    <ListSplit
+      state={panel}
+      // The period stays over the list and the item alike.
+      above={
+        <div className="lv-tools lv-bar tl-tools">
+          <Seg label="Period" items={PERIODS} on={String(days)} set={(v) => setDays(Number(v) as (typeof QUEUE_DAYS)[number])} />
+          <span className="ap-muted ap-small">What the rules let in over the last {days === 1 ? "day" : `${days} days`}.</span>
+        </div>
+      }
+      list={{ label: queueId ? `Queue ${q?.name ?? ""}` : "Review queues", className: "tl-list" }}
+      panel={detail}
+      data={{ "data-review": queueId ? "queue" : "queues" }}
+    >
+      {list}
+    </ListSplit>
   );
 }
 

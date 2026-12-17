@@ -1,6 +1,6 @@
 import "./advice-page.css";
 import "./learned.css";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { ApiError, errorText } from "../transport";
 import { browse, call } from "../memory/api";
 import { ago, when } from "../memory/format";
@@ -12,7 +12,7 @@ import { useChoice, useOption } from "../memory/hashOptions";
 import { useOrgLabel } from "../memory/orgLabel";
 import type { DocVersion, Selection } from "../memory/types";
 import { RangeSeg, useAdviceScope } from "./adviceScope";
-import { CloseButton, FilterSection, ListBar, SearchBox, Seg, SortFilter, splitClass, TileFilter, useFill } from "./listKit";
+import { BackLink, FilterSection, ListBar, ListHead, ListSplit, MetaList, MetaStyle, SearchBox, Seg, SidePanel, SidePanelHead, SortFilter, TileFilter, useCardMeta, useSidePanel, type CardMeta, type HeadCol, type MetaField } from "./listKit";
 import { Avatar, Person, personLabel, SessionTable, WentChip } from "./sessionTable";
 import { prHref, prNumber } from "./forge";
 
@@ -976,6 +976,7 @@ function AdviceFilter({
   setShow,
   range,
   setRange,
+  meta,
 }: {
   sort: SortBy;
   setSort: (s: SortBy) => void;
@@ -987,11 +988,13 @@ function AdviceFilter({
   setShow: (s: string | null) => void;
   range: Range;
   setRange: (r: Range) => void;
+  meta?: CardMeta;
 }) {
   // A person an admin picked is neither: All stays lit only for everyone's.
   const whose = show === "mine" || show === "team" ? show : null;
   return (
     <SortFilter
+      meta={meta && <MetaList meta={meta} />}
       sorts={SORTS}
       sort={sort}
       setSort={setSort}
@@ -1038,19 +1041,23 @@ function learnedFrom(l: Lesson, me: string): { lead: string; text: string } | nu
   };
 }
 
-/** The list's column headings, shown when it is wide enough to be a table (learned.css). */
-function AdviceHead() {
-  return (
-    <div className="lv-thead" aria-hidden>
-      <span>Advice</span>
-      <span>Belongs to</span>
-      <span>Learned from</span>
-      <span className="lv-c-num">Served</span>
-      <span>Status</span>
-      <span>Learned</span>
-    </div>
-  );
-}
+/** What an advice card can say under its title beside an open note (the Metadata tab). */
+const ADVICE_FIELDS: MetaField[] = [
+  { id: "belongs", label: "Belongs to" },
+  { id: "from", label: "Learned from" },
+  { id: "served", label: "Served" },
+  { id: "status", label: "Status" },
+];
+
+/** The list's columns, as its rows lay them out. */
+const ADVICE_COLS: HeadCol[] = [
+  { label: "Advice" },
+  { label: "Belongs to" },
+  { label: "Learned from" },
+  { label: "Served", num: true },
+  { label: "Status" },
+  { label: "Learned" },
+];
 
 function ListItem({
   l,
@@ -1085,7 +1092,7 @@ function ListItem({
           </span>
         </span>
         <span className="lv-item-meta">
-          <span className="lv-c ap-muted">
+          <span className="lv-c ap-muted" data-meta="belongs">
             <span className="lv-k">belongs to </span>
             {owner ? (
               <span className="lv-tag" title={l.owner ?? undefined}>
@@ -1095,7 +1102,7 @@ function ListItem({
               <span className="lv-tag lv-tag-team">{team}</span>
             )}
           </span>
-          <span className="lv-c ap-muted" title={from?.text}>
+          <span className="lv-c ap-muted" title={from?.text} data-meta="from">
             {from && (
               <>
                 <span className="lv-k">· {from.lead}</span>
@@ -1103,7 +1110,7 @@ function ListItem({
               </>
             )}
           </span>
-          <span className="lv-c lv-c-num ap-muted">
+          <span className="lv-c lv-c-num ap-muted" data-meta="served">
             {served ? (
               <>
                 <span className="lv-k">· served </span>
@@ -1117,7 +1124,7 @@ function ListItem({
               </>
             )}
           </span>
-          <span className="lv-c lv-c-end">
+          <span className="lv-c lv-c-end" data-meta="status">
             {l.status === "held" ? (
               <span className="lv-chip lv-chip-held">Held</span>
             ) : needsReview(l) ? (
@@ -2606,11 +2613,9 @@ function Detail({
     ["history", "History", null],
   ];
   return (
-    <article className="lv-detail" aria-label={l.situation}>
-      <button className="ap-link lv-back" onClick={onBack}>
-        ← All advice
-      </button>
-      <div className="lv-head">
+    <SidePanel label={l.situation}>
+      <BackLink what="advice" onBack={onBack} />
+      <SidePanelHead onClose={onClose}>
         <h2>{l.situation || l.title}</h2>
         {!editing && !review && (
           <>
@@ -2633,8 +2638,7 @@ function Detail({
             ) : null}
           </>
         )}
-        <CloseButton onClose={onClose} />
-      </div>
+      </SidePanelHead>
       {l.title && l.title !== l.situation && (
         <p className="lv-sub">{inline(l.title)}</p>
       )}
@@ -2739,7 +2743,7 @@ function Detail({
           </div>
         </>
       )}
-    </article>
+    </SidePanel>
   );
 }
 
@@ -2780,9 +2784,6 @@ export function Learned({
   const [sort, setSort] = useState<SortBy>("helpful");
   const [desc, setDesc] = useState(true);
   const [filter, setFilter] = useChoice<Filter>("filter", FILTER_IDS, "all");
-  // Narrow, a picked lesson takes the page; its back button returns to the list until another is picked.
-  const [listOnly, setListOnly] = useState(false);
-  useEffect(() => setListOnly(false), [lesson]);
   // The view; `n` reads it again (after a change), the last read kept on screen until the new one comes.
   const view = JSON.stringify([
     sel.org,
@@ -2883,7 +2884,10 @@ export function Learned({
       all.find((l) => l.key === lesson && same(l.owner, me)) ??
       all.find((l) => l.key === lesson))
     : undefined;
-  const open = !!picked && !listOnly;
+  // Narrow, a picked lesson takes the page; its back button returns to the list until another is picked.
+  const panel = useSidePanel(lesson, !!picked);
+  // What each advice card says beside an open note (Metadata).
+  const adviceMeta = useCardMeta("advice", ADVICE_FIELDS, ADVICE_FIELDS.map((f) => f.id));
   // The lesson picked with its text: read on its own when the list came without it (an engine that reads lists light).
   const [whole, setWhole] = useState<{ id: string; at: Lesson; l: Lesson } | null>(null);
   useEffect(() => {
@@ -2929,11 +2933,6 @@ export function Learned({
   // Whose a team note is, as its row says it: the team picked, or the org.
   const orgName = useOrgLabel(sel.org);
   const teamName = sel.team || orgName;
-  const split = useRef<HTMLDivElement>(null);
-  useFill(
-    split,
-    !!v && !cur?.error && (groups.some((g) => g.lessons > 0) || all.length > 0),
-  );
   const span = days ? `in ${days} days` : "in all";
 
   const tooOld =
@@ -2941,6 +2940,26 @@ export function Learned({
     (cur.error.status === 404 || /unknown op/i.test(errorText(cur.error)))
       ? "This deployment's engine predates lessons: they show once the engine is updated."
       : null;
+
+  // The search and filter: over the tiles, and beside an open note over the list's column alone.
+  const bar = (
+          <ListBar title="Advice">
+            <SearchBox value={query} onChange={setQuery} label="Search advice" />
+            <AdviceFilter
+              sort={sort}
+              setSort={setSort}
+              desc={desc}
+              setDesc={setDesc}
+              filter={filter}
+              setFilter={setFilter}
+              show={show}
+              setShow={setShow}
+              range={range}
+              setRange={setRange}
+              meta={adviceMeta}
+            />
+          </ListBar>
+  );
 
   return (
     <div className="studio ap lr ad">
@@ -2970,101 +2989,91 @@ export function Learned({
         </div>
       ) : (
         <>
-          <ListBar open={open}>
-            <SearchBox value={query} onChange={setQuery} label="Search advice" />
-            <AdviceFilter
-              sort={sort}
-              setSort={setSort}
-              desc={desc}
-              setDesc={setDesc}
-              filter={filter}
-              setFilter={setFilter}
-              show={show}
-              setShow={setShow}
-              range={range}
-              setRange={setRange}
-            />
-          </ListBar>
-          <dl className="lv-tiles">
-            <div>
-              <dt>Served</dt>
-              <dd>
-                {totals.sessions.toLocaleString()}{" "}
-                <small>sessions {span}</small>
-              </dd>
-            </div>
-            <div>
-              <dt>Advice learned</dt>
-              <dd>
-                {totals.lessons.toLocaleString()}{" "}
-                <small>from {totals.runs.toLocaleString()} runs</small>
-              </dd>
-            </div>
-            <TileFilter
-              label="Needs review"
-              on={filter === "review"}
-              toggle={() => setFilter(filter === "review" ? "all" : "review")}
-            >
-              {cur?.done ? review.toLocaleString() : "…"}{" "}
-              <small>advice to ratify</small>
-            </TileFilter>
-          </dl>
-          <div
-            ref={split}
-            className={splitClass(!!picked, open)}
+          <ListSplit
+            state={panel}
+            bar={bar}
+            above={
+              <>
+                <MetaStyle page="advice" meta={adviceMeta} />
+                <dl className="lv-tiles">
+                  <div>
+                    <dt>Served</dt>
+                    <dd>
+                      {totals.sessions.toLocaleString()}{" "}
+                      <small>sessions {span}</small>
+                    </dd>
+                  </div>
+                  <div>
+                    <dt>Advice learned</dt>
+                    <dd>
+                      {totals.lessons.toLocaleString()}{" "}
+                      <small>from {totals.runs.toLocaleString()} runs</small>
+                    </dd>
+                  </div>
+                  <TileFilter
+                    label="Needs review"
+                    on={filter === "review"}
+                    toggle={() => setFilter(filter === "review" ? "all" : "review")}
+                  >
+                    {cur?.done ? review.toLocaleString() : "…"}{" "}
+                    <small>advice to ratify</small>
+                  </TileFilter>
+                </dl>
+              </>
+            }
+            list={{ label: "Advice", className: "lv-cols-advice", metaPage: "advice" }}
+            panel={
+              picked && !shownLesson ? (
+                <SidePanel label={picked.situation}>
+                  <p className="ap-pad ap-muted">Reading…</p>
+                </SidePanel>
+              ) : shownLesson ? (
+                <Detail
+                  key={lessonId(shownLesson)}
+                  sel={sel}
+                  l={shownLesson}
+                  me={me}
+                  admin={admin}
+                  days={v.days ?? days}
+                  person={person}
+                  onTrace={onTrace}
+                  onBack={panel.back}
+                  onClose={onClose}
+                  onChanged={() => setN((x) => x + 1)}
+                />
+              ) : null
+            }
           >
-            <aside className="lv-list lv-cols-advice" aria-label="Advice">
-              {list.length ? <AdviceHead /> : null}
-              {list.length ? (
-                <ul className="lv-items">
-                  {list.map((l) => (
-                    <ListItem
-                      key={lessonId(l)}
-                      l={l}
-                      me={me}
-                      team={teamName}
-                      on={picked === l}
-                      pick={() => {
-                        setListOnly(false);
-                        onLesson(lessonId(l));
-                      }}
-                    />
-                  ))}
-                </ul>
-              ) : (
-                <p className="ap-muted lv-pad">
-                  {query || filter !== "all"
-                    ? "Nothing matches."
-                    : "No advice in this view."}{" "}
-                  {show && (
-                    <button className="ap-link" onClick={() => setShow(null)}>
-                      Show all
-                    </button>
-                  )}
-                </p>
-              )}
-            </aside>
-            {picked && !shownLesson && (
-              <article className="lv-detail" aria-label={picked.situation}>
-                <p className="ap-pad ap-muted">Reading…</p>
-              </article>
+            {list.length ? <ListHead cols={ADVICE_COLS} /> : null}
+            {list.length ? (
+              <ul className="lv-items">
+                {list.map((l) => (
+                  <ListItem
+                    key={lessonId(l)}
+                    l={l}
+                    me={me}
+                    team={teamName}
+                    on={picked === l}
+                    pick={() => {
+                      panel.show();
+                      onLesson(lessonId(l));
+                    }}
+                  />
+                ))}
+              </ul>
+            ) : (
+              <p className="ap-muted lv-pad">
+                {query || filter !== "all"
+                  ? "Nothing matches."
+                  : "No advice in this view."}{" "}
+                {show && (
+                  <button className="ap-link" onClick={() => setShow(null)}>
+                    Show all
+                  </button>
+                )}
+              </p>
             )}
-            {shownLesson && (
-              <Detail
-                key={lessonId(shownLesson)}
-                sel={sel}
-                l={shownLesson}
-                me={me}
-                admin={admin}
-                days={v.days ?? days}
-                person={person}
-                onTrace={onTrace}
-                onBack={() => setListOnly(true)}
-                onClose={onClose}
-                onChanged={() => setN((x) => x + 1)}
-              />
-            )}
-          </div>
+          </ListSplit>
         </>
       )}
     </div>

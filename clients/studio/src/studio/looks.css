@@ -1,0 +1,1046 @@
+/* Traces' rows and the data pages' surfaces: the model mark, Fix with Claude on a row that went wrong, the segmented
+   choices drawn one way everywhere, the page's tones, the table, and an open trace: rows beside it, the trace as a
+   report that leads with how it went and how much work it was. */
+
+/* ---------- The model: its maker's mark and its version in words ---------- */
+.mm {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  white-space: nowrap;
+}
+.mm-icon {
+  flex: none;
+  width: 16px;
+  height: 16px;
+  border-radius: 4px;
+  object-fit: contain;
+}
+.mm-none {
+  display: inline-block;
+  background: color-mix(in srgb, var(--ink) 12%, transparent);
+}
+.mm-v {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--ink);
+  font-weight: 500;
+}
+.mm-more {
+  color: var(--muted);
+  font-size: 0.9em;
+  font-variant-numeric: tabular-nums;
+}
+.mm-compact {
+  gap: 4px;
+}
+.mm-compact .mm-icon {
+  width: 13px;
+  height: 13px;
+  border-radius: 3px;
+}
+.mm-compact .mm-v {
+  font-weight: 450;
+  color: var(--ink-2, var(--ink));
+}
+
+/* ---------- Fix with Claude: on a row that went wrong, shown while the row is hovered or in focus ---------- */
+.tt-row {
+  position: relative;
+}
+.tt-fix {
+  position: absolute;
+  top: 50%;
+  right: var(--lv-xr, 16px);
+  z-index: 2;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 10px 5px 8px;
+  border: 1px solid color-mix(in srgb, var(--ink) 18%, var(--line));
+  border-radius: 6px;
+  background: var(--surface);
+  color: var(--ink);
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+  box-shadow: 0 2px 6px -1px rgb(20 18 14 / 0.12);
+  opacity: 0;
+  transform: translate(4px, -50%);
+  pointer-events: none;
+  transition:
+    opacity 0.14s ease-out,
+    transform 0.18s cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+.tt-fix img {
+  border-radius: 3px;
+}
+.tt-row:hover > .tt-fix,
+.tt-row:focus-within > .tt-fix {
+  opacity: 1;
+  transform: translate(0, -50%);
+  pointer-events: auto;
+}
+.tt-fix:hover {
+  background: var(--ink);
+  border-color: var(--ink);
+  color: var(--bg);
+}
+.tt-fix:focus-visible {
+  outline: 2px solid var(--ink);
+  outline-offset: 2px;
+}
+@media (hover: none) {
+  .tt-fix {
+    opacity: 1;
+    pointer-events: auto;
+    transform: translate(0, -50%);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .tt-fix {
+    transition: none;
+  }
+}
+
+/* ---------- Segmented choices: one quiet drawing everywhere. The picked one is the surface, in ink, on a sunken
+   track: no glow ring, no floating pill shadow. ---------- */
+.lv-sf-seg,
+.tv-seg,
+.ap-seg {
+  gap: 2px;
+  padding: 2px;
+  border: 1px solid var(--line, var(--rule));
+  border-radius: 7px;
+  background: var(--sunken, color-mix(in srgb, var(--ink) 4%, transparent));
+}
+.lv-sf-seg button,
+.tv-seg button,
+.ap-seg button {
+  border-radius: 5px;
+  transition: background 0.12s, color 0.12s;
+}
+.lv-sf-seg button[aria-checked="true"],
+.tv-seg button.on,
+.ap-seg button.on {
+  background: var(--surface, var(--sheet));
+  color: var(--ink) !important;
+  font-weight: 550;
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--ink) 16%, transparent);
+}
+/* ---------- A page's summary figures, ruled (Advice, Skills, Facts, Traces): one band between two rules, its columns
+   split by hairlines, no boxes; each column leads with its figure, then what it counts, then the note on it. The
+   <dd> lets its figure and note be laid out as the column's own rows. ---------- */
+.lv-tiles {
+  display: grid;
+  grid-auto-flow: column;
+  grid-auto-columns: minmax(0, 1fr);
+  gap: 0;
+  margin: 14px var(--lv-in, 24px) 22px;
+  padding: 0;
+  border-block: 1px solid var(--line);
+}
+.lv-tiles > div {
+  position: relative;
+  display: grid;
+  align-content: start;
+  justify-items: start;
+  row-gap: 6px;
+  min-width: 0;
+  padding: 18px 20px 18px 0;
+  border: 0;
+  border-radius: 0;
+  background: none;
+  transition: background 0.15s;
+}
+.lv-tiles > div + div {
+  padding-left: 20px;
+  border-left: 1px solid var(--line);
+}
+.lv-tiles dd {
+  display: contents;
+  color: var(--ink);
+  font-size: 30px;
+  font-weight: 650;
+  line-height: 1.05;
+  letter-spacing: -0.02em;
+  font-variant-numeric: tabular-nums;
+}
+.lv-tiles dt {
+  order: 2;
+  color: var(--ink);
+  font-size: 13.5px;
+  font-weight: 600;
+  letter-spacing: 0;
+}
+.lv-tiles small {
+  order: 3;
+  margin-top: -2px;
+  color: var(--muted);
+  font-size: 12.5px;
+  font-weight: 400;
+  line-height: 1.4;
+  letter-spacing: 0;
+}
+/* A column that is a filter: the whole column its button; pointed at, a faint fill; lit while its filter is on, a
+   firmer fill and its label underlined. */
+.lv-tiles > .lv-tile-btn:hover {
+  border-color: var(--line);
+  background: color-mix(in srgb, var(--ink) 3%, transparent);
+}
+.lv-tiles > .lv-tile-btn.on {
+  border-color: var(--line);
+  box-shadow: none;
+  background: color-mix(in srgb, var(--ink) 6%, transparent);
+}
+.lv-tiles > .lv-tile-btn.on dt button {
+  text-decoration: underline;
+  text-decoration-thickness: 1px;
+  text-underline-offset: 3px;
+}
+.lv-tiles > .lv-tile-btn:first-child {
+  padding-left: 12px;
+  margin-left: -12px;
+}
+@media (max-width: 760px) {
+  .lv-tiles {
+    grid-auto-flow: row;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .lv-tiles > div:nth-child(odd) {
+    padding-left: 0;
+    border-left: 0;
+  }
+  .lv-tiles > div:nth-child(n + 3) {
+    border-top: 1px solid var(--line);
+  }
+}
+
+/* ---------- A row as it reads beside an open trace: drawn only then ----------
+   Scoped to the row: the compare view has a .tc of its own, and which sheet loads last must not decide this. */
+.tt-item > .tc {
+  display: none;
+}
+.tc-fig {
+  font-variant-numeric: tabular-nums;
+}
+.tc-sep {
+  margin: 0 2px;
+  color: var(--faint);
+  font-weight: 400;
+}
+
+/* ---------- The page's tones: frame, paper, raised.
+   The nav and the page's header are one warm frame (--side-bg). The data sits on paper (--bg) inside it.
+   An open trace is the one raised surface (--surface), lifted off the list by a soft shadow, not a darker fill.
+   The frame gives way to the paper at a single hairline. ---------- */
+.app-main > main:has(.lv-split),
+:is(.memory-studio, .studio, .pane, .pane-inner):has(.lv-split) {
+  --lk-head: var(--side-bg, var(--bg));
+  --lk-paper: var(--bg);
+  --lk-panel: var(--surface, var(--bg));
+  --lk-thead: color-mix(in srgb, var(--ink) 4%, var(--lk-paper));
+  --lk-hover: color-mix(in srgb, var(--ink) 3.5%, var(--lk-paper));
+  --lk-on: var(--accent-soft, color-mix(in srgb, var(--ink) 8%, var(--lk-paper)));
+  --lk-edge: color-mix(in srgb, var(--ink) 11%, var(--lk-head));
+  --lk-lift: -14px 0 28px -18px rgb(40 32 18 / 0.22), -1px 0 0 var(--lk-edge);
+  --lk-thumb: color-mix(in srgb, var(--ink) 26%, transparent);
+  background: var(--lk-head);
+}
+:root[data-theme="dark"] :is(.app-main > main:has(.lv-split), :is(.memory-studio, .studio, .pane, .pane-inner):has(.lv-split)) {
+  /* At night the list is the recessed well, darker than the frame; the open trace the one raised step above it. */
+  --lk-paper: color-mix(in srgb, #000 12%, var(--bg));
+  --lk-thead: color-mix(in srgb, var(--ink) 3%, var(--bg));
+  --lk-panel: color-mix(in srgb, var(--ink) 3%, var(--surface));
+  --lk-hover: color-mix(in srgb, var(--ink) 5%, var(--bg));
+  --lk-edge: color-mix(in srgb, var(--ink) 14%, var(--bg));
+  --lk-lift: -16px 0 32px -16px rgb(0 0 0 / 0.55), -1px 0 0 var(--lk-edge);
+  --lk-thumb: color-mix(in srgb, var(--ink) 30%, transparent);
+}
+.lv-split {
+  background: var(--lk-paper, var(--bg));
+  box-shadow: 0 -1px 0 var(--lk-edge, var(--line));
+}
+main:has(.lv-split) .lv-tools.lv-bar {
+  background: var(--lk-head);
+  box-shadow: none;
+  border-bottom: 0;
+}
+.lv-split .lv-thead {
+  background: var(--lk-thead);
+}
+.lv-split.picked > .lv-detail {
+  position: relative;
+  z-index: 1;
+  background: var(--lk-panel);
+  border-left: 0;
+  box-shadow: var(--lk-lift);
+}
+:is(.lv-list, .lv-detail, .lv-split, .app-main > main) {
+  scrollbar-color: var(--lk-thumb, color-mix(in srgb, currentColor 30%, transparent)) transparent;
+}
+:is(.lv-list, .lv-detail, .lv-split, .app-main > main)::-webkit-scrollbar {
+  width: 10px;
+  height: 10px;
+}
+:is(.lv-list, .lv-detail, .lv-split, .app-main > main)::-webkit-scrollbar-track {
+  background: transparent;
+}
+:is(.lv-list, .lv-detail, .lv-split, .app-main > main)::-webkit-scrollbar-thumb {
+  border: 2px solid transparent;
+  border-radius: 6px;
+  background: var(--lk-thumb, color-mix(in srgb, currentColor 30%, transparent)) padding-box;
+}
+
+/* ---------- Beside an open trace, the search and Filter sit over the list's column alone, on the frame's tone. ---------- */
+.lv-list > .lv-tools.lv-bar {
+  position: sticky;
+  top: 0;
+  z-index: 3;
+  display: flex;
+  gap: 8px;
+  margin: 0;
+  padding: 10px 12px 10px var(--lv-in, 16px);
+  background: var(--lk-head);
+  box-shadow: 0 1px 0 var(--lk-edge, var(--line));
+}
+.lv-list > .lv-tools.lv-bar .lv-search {
+  min-width: 0;
+}
+/* The page's title, kept over the list's column while an item is open: the same weight as the head it stands for,
+   a size that leaves the column its rows. */
+.lv-list > .lv-tools.lv-bar {
+  flex-wrap: wrap;
+  row-gap: 8px;
+}
+.lv-bar-title {
+  flex: 1 0 100%;
+  margin: 2px 0 0;
+  color: var(--ink);
+  font-size: 17px;
+  font-weight: 650;
+  line-height: 1.3;
+  letter-spacing: -0.012em;
+}
+.lv-list > .lv-tools.lv-bar .lv-sf-btn {
+  flex: none;
+}
+/* The bar's foot is ruled off from the rows under it; the list's scrollbar runs under the bar, not beside it. (WebKit
+   draws the track's margin only with the browser's own scrollbar colours set aside, so the thumb is drawn here.) */
+main:has(.lv-split) .lv-list > .lv-tools.lv-bar {
+  border-bottom: 1px solid var(--lk-edge, var(--line));
+}
+.lv-split.picked > .lv-list {
+  scrollbar-color: auto;
+}
+.lv-split.picked > .lv-list::-webkit-scrollbar-track {
+  margin-top: var(--lv-bar-h, 0px);
+}
+
+/* ---------- The Filter dialog's two tabs: Filters, Columns ---------- */
+.lv-sf-tabs {
+  display: flex;
+  gap: 20px;
+  padding: 0 20px;
+  border-bottom: 1px solid var(--line);
+}
+.lv-sf-tabs > button {
+  all: unset;
+  cursor: pointer;
+  padding: 10px 0 9px;
+  font-size: 13.5px;
+  font-weight: 500;
+  color: var(--muted);
+  border-bottom: 2px solid transparent;
+  margin-bottom: -1px;
+}
+.lv-sf-tabs > button:hover {
+  color: var(--ink);
+}
+.lv-sf-tabs > button[aria-selected="true"] {
+  color: var(--ink);
+  border-bottom-color: var(--ink);
+}
+.lv-sf-tabs > button:focus-visible {
+  outline: 2px solid var(--ink);
+  outline-offset: 2px;
+  border-radius: 2px;
+}
+.lv-sf-cols {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 2px 16px;
+  padding-top: 14px;
+  align-content: start;
+}
+.lv-sf-cols > .tt-cols-top {
+  padding: 0 8px;
+  grid-column: 1 / -1;
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 16px;
+  margin-bottom: 8px;
+  font-size: 13px;
+}
+.lv-sf-mbody.lv-sf-cols > label.tt-cols-item {
+  display: grid;
+  grid-template-columns: 16px minmax(0, 1fr);
+  justify-items: start;
+  align-items: center;
+  gap: 10px;
+  margin: 0;
+  padding: 7px 8px;
+  border-radius: 6px;
+  font-size: 14px;
+  text-align: left;
+  cursor: pointer;
+}
+.lv-sf-mbody.lv-sf-cols > label.tt-cols-item > input {
+  flex: none;
+  width: 16px;
+  height: 16px;
+  margin: 0;
+  accent-color: var(--ink);
+}
+.trs-ins {
+  padding-top: 18px;
+}
+
+/* ---------- The table: two lines of context under its name, how it went as a
+   tinted mark, its cost and tokens larger. Labels stay in the header, where they sort. ---------- */
+.trc-split:not(.picked) .tt-item {
+  min-height: 60px;
+}
+.trc-split:not(.picked) .tt-item:hover {
+  background: var(--lk-hover);
+}
+.trc-split:not(.picked) .tt-item .lv-item-title {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  column-gap: 8px;
+  row-gap: 2px;
+  min-width: 0;
+}
+.trc-split .tt-item .tt-name {
+  overflow: hidden;
+  max-width: 100%;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  font-weight: 600;
+}
+.tt-ctx {
+  flex-basis: 100%;
+  overflow: hidden;
+  color: var(--muted);
+  font-size: 12.5px;
+  font-weight: 400;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.trc-split .lv-item-meta > .tt-status {
+  display: inline-flex !important;
+  align-items: center;
+  justify-self: start;
+  max-width: 100%;
+  padding: 3px 9px 3px 8px;
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--ink) 5%, var(--bg));
+  font-size: 12.5px;
+  font-weight: 550;
+}
+.trc-split .lv-item-meta > .tt-status[data-tone="bad"] {
+  background: color-mix(in srgb, var(--out, var(--error)) 13%, var(--bg));
+}
+.trc-split .lv-item-meta > .tt-status[data-tone="warn"] {
+  background: color-mix(in srgb, var(--warn) 15%, var(--bg));
+}
+.trc-split .lv-item-meta > .tt-status[data-tone="run"] {
+  background: color-mix(in srgb, #3b6fb6 11%, var(--bg));
+}
+.trc-split .lv-item-meta > .tt-status[data-tone="ok"] {
+  background: color-mix(in srgb, var(--ok) 12%, var(--bg));
+}
+.tt-cost {
+  color: var(--ink);
+  font-size: 16px;
+  font-weight: 650;
+  letter-spacing: -0.01em;
+  font-variant-numeric: tabular-nums;
+}
+.trc-split .lv-item-meta > .tt-tokens {
+  display: flex !important;
+  flex-direction: column;
+  align-items: flex-end;
+  line-height: 1.25;
+}
+.tt-big {
+  color: var(--ink);
+  font-size: 14px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+.tt-small {
+  color: var(--faint);
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+}
+
+/* The tones that say how a run went, readable on both grounds. */
+:root {
+  --lk-run: #3b6fb6;
+}
+:root[data-theme="dark"] {
+  --lk-run: #8db3ea;
+}
+
+/* ---------- Beside an open trace: each trace stays a row (Glide), saying how it went and how much work it was ---------- */
+.trc-split.picked .tt-item > :is(.lv-item-top, .lv-item-meta, .tt-stack) {
+  display: none !important;
+}
+.trc-split.picked .lv-thead {
+  display: none !important;
+}
+.trc-split.picked .lv-items {
+  display: block;
+  padding: 0;
+}
+.trc-split.picked .tt-row {
+  list-style: none;
+}
+.trc-split.picked .tt-item {
+  display: block !important;
+  width: 100%;
+  min-height: 0 !important;
+  padding: 0 !important;
+  border: 0 !important;
+  border-bottom: 1px solid var(--line) !important;
+  border-radius: 0;
+  background: transparent;
+  text-align: left;
+  box-shadow: inset 3px 0 0 transparent;
+  transition:
+    background-color 0.12s,
+    box-shadow 0.12s;
+}
+.trc-split.picked .tt-item:hover {
+  background: var(--lk-hover);
+}
+/* The open one: the selection fill, its name at full ink. No side stripe. */
+.trc-split.picked .tt-item.on {
+  background: var(--lk-on);
+  box-shadow: none;
+}
+.trc-split.picked .tt-item.on .tc-name {
+  color: var(--ink);
+  font-weight: 650;
+}
+.trc-split.picked .tt-item > .tc {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+  padding: 11px 16px 12px var(--lv-x);
+}
+.tc-top {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+  min-width: 0;
+}
+.tc-name {
+  overflow: hidden;
+  color: var(--ink);
+  font-size: 14px;
+  font-weight: 600;
+  line-height: 1.35;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.tc-ago {
+  flex: none;
+  color: var(--faint, var(--muted));
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+.tc-sub {
+  overflow: hidden;
+  color: var(--muted);
+  font-size: 12.5px;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.tc-line {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  margin-top: 5px;
+  font-size: 12.5px;
+}
+/* How it went, as a mark of its tone: a dot and its word on a faint field of the same colour. */
+:is(.tc-status, .tr-signals li, .tr-work-read) {
+  --t: var(--muted);
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 8px;
+  border-radius: 5px;
+  background: color-mix(in srgb, var(--t) 13%, transparent);
+  color: color-mix(in srgb, var(--t) 72%, var(--ink));
+  font-weight: 550;
+  line-height: 1.5;
+}
+:is(.tc-status, .tr-signals li)[data-tone="bad"] {
+  --t: var(--out, var(--error));
+}
+:is(.tc-status, .tr-signals li)[data-tone="warn"],
+.tr-work-read[data-size="big"] {
+  --t: var(--warn, #c08a2e);
+}
+:is(.tc-status, .tr-signals li)[data-tone="ok"] {
+  --t: var(--ok);
+}
+.tc-status[data-tone="run"] {
+  --t: var(--lk-run);
+}
+.tc-status[data-tone="none"],
+.tr-signals li[data-tone="quiet"],
+.tr-work-read:not([data-size="big"]) {
+  --t: var(--muted);
+  color: var(--muted);
+  background: color-mix(in srgb, var(--ink) 6%, transparent);
+}
+.tc-status .tt-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+}
+.tc-status[data-tone="none"] .tt-dot {
+  display: none;
+}
+.tc-shape {
+  overflow: hidden;
+  color: var(--muted);
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  font-variant-numeric: tabular-nums;
+}
+.tc-err {
+  color: color-mix(in srgb, var(--out, var(--error)) 80%, var(--ink));
+  font-weight: 550;
+}
+.trc-split.picked .tt-fix {
+  top: 9px;
+  right: 14px;
+  transform: translate(4px, 0);
+  padding: 3px 8px 3px 6px;
+  font-size: 12px;
+}
+.trc-split.picked .tt-row:is(:hover, :focus-within) > .tt-fix {
+  transform: none;
+}
+
+/* ---------- The open trace as a report: each section's name in a gutter, its content beside it. The conversation
+   takes the whole width. Narrow, the names sit over their sections. ---------- */
+.trc-detail {
+  container: trc / inline-size;
+}
+.trc-detail .tr {
+  gap: 0;
+}
+.trc-detail .tr-head {
+  padding-bottom: 18px;
+}
+.trc-detail .tr-card,
+.trc-detail .tr-memline {
+  padding: 20px 0 22px;
+  border: 0;
+  border-top: 1px solid var(--line);
+  border-radius: 0;
+  background: none;
+  box-shadow: none;
+}
+.trc-detail :is(.tr-card-head h2, .tr-memline > h2) {
+  margin: 0;
+  color: var(--ink-2, var(--ink));
+  font-size: 13px;
+  font-weight: 600;
+  letter-spacing: 0;
+}
+@container trc (min-width: 720px) {
+  .trc-detail .tr-card:not([aria-labelledby="tr-conv-h"]),
+  .trc-detail .tr-memline {
+    display: grid;
+    grid-template-columns: 132px minmax(0, 1fr);
+    column-gap: 24px;
+    row-gap: 0;
+  }
+  .trc-detail .tr-card:not([aria-labelledby="tr-conv-h"]) > *,
+  .trc-detail .tr-memline > * {
+    grid-column: 2;
+    margin-bottom: 12px;
+  }
+  .trc-detail .tr-card:not([aria-labelledby="tr-conv-h"]) > .tr-card-head,
+  .trc-detail .tr-memline > h2 {
+    grid-column: 1;
+    grid-row: 1 / span 12;
+    align-self: start;
+    display: grid;
+    gap: 6px;
+    margin: 0;
+  }
+  .trc-detail .tr-card > .tr-fold,
+  .trc-detail .tr-card > .tr-fold ~ * {
+    grid-column: 1 / -1;
+  }
+  .trc-detail .tr-card:not([aria-labelledby="tr-conv-h"]) > :last-child {
+    margin-bottom: 0;
+  }
+}
+
+/* How it went: the verdict first, large, in its tone, on a faint field of it that reaches the panel's edges. */
+.trc-detail .tr-went-card {
+  --t: var(--muted);
+  margin: 0 -16px 14px;
+  padding: 18px 16px 18px;
+  border: 0;
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--t) 8%, transparent);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--t) 18%, transparent);
+}
+.trc-detail .tr-went-card + .tr-card {
+  border-top: 0;
+}
+.tr-went-card[data-tone="bad"] {
+  --t: var(--out, var(--error));
+}
+.tr-went-card[data-tone="ok"] {
+  --t: var(--ok);
+}
+.tr-went-card[data-tone="run"] {
+  --t: var(--lk-run);
+}
+.tr-verdict {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 12px;
+}
+.tr-verdict-word {
+  color: color-mix(in srgb, var(--t) 78%, var(--ink));
+  font-size: 26px;
+  font-weight: 650;
+  line-height: 1.1;
+  letter-spacing: -0.015em;
+}
+/* The judge's read alone is a guess until what happened settles it: drawn lighter, its field outlined dashed. */
+.tr-went-card[data-judge] {
+  background: color-mix(in srgb, var(--t) 4%, transparent);
+  box-shadow: none;
+  outline: 1px dashed color-mix(in srgb, var(--t) 40%, transparent);
+  outline-offset: -1px;
+}
+.tr-went-card[data-judge] .tr-verdict-word {
+  font-weight: 550;
+}
+.tr-went-card[data-tone="quiet"] .tr-verdict-word {
+  color: var(--ink-2, var(--ink));
+}
+.tr-signals {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  font-size: 12.5px;
+}
+.tr-went-card .sa-strip {
+  margin: 2px 0 0;
+}
+
+/* How much work: its figures large, each with a bar against the list's typical session where there is one. */
+.tr-work-read {
+  justify-self: start;
+  font-size: 12px;
+}
+.tr-work-figs {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(118px, 1fr));
+  gap: 16px 20px;
+}
+.tr-work-n {
+  color: var(--ink);
+  font-size: 26px;
+  font-weight: 600;
+  line-height: 1.15;
+  letter-spacing: -0.01em;
+  font-variant-numeric: tabular-nums;
+}
+.tr-work-bad {
+  color: color-mix(in srgb, var(--out, var(--error)) 80%, var(--ink));
+  font-size: 13px;
+  font-weight: 550;
+  letter-spacing: 0;
+}
+.tr-work-l {
+  color: var(--muted);
+  font-size: 12.5px;
+}
+.tr-work-vs {
+  position: relative;
+  height: 4px;
+  margin-top: 7px;
+  overflow: hidden;
+  border-radius: 2px;
+  background: color-mix(in srgb, var(--ink) 9%, transparent);
+}
+.tr-work-vs > span {
+  position: absolute;
+  inset: 0 auto 0 0;
+  background: color-mix(in srgb, var(--ink) 55%, transparent);
+}
+.tr-work-vs > .tr-work-over {
+  inset: 0 0 0 auto;
+  background: var(--warn, #c08a2e);
+}
+.tr-tools ol {
+  display: grid;
+  gap: 5px;
+  margin: 6px 0 0;
+  padding: 0;
+  list-style: none;
+}
+.tr-tools li {
+  display: grid;
+  grid-template-columns: minmax(0, 190px) minmax(40px, 1fr) auto;
+  align-items: center;
+  gap: 12px;
+  font-size: 12.5px;
+}
+.tr-tool-name {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.tr-tool-bar {
+  height: 6px;
+  overflow: hidden;
+  border-radius: 3px;
+  background: color-mix(in srgb, var(--ink) 7%, transparent);
+}
+.tr-tool-bar > span {
+  display: block;
+  height: 100%;
+  background: color-mix(in srgb, var(--ink) 40%, transparent);
+}
+.tr-tools > p {
+  margin: 6px 0 0;
+}
+.tr-tool-n {
+  min-width: 2ch;
+  color: var(--ink-2, var(--ink));
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+/* Cost, last: one line, opened for the breakdown. */
+.tr-spend-line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 14px;
+  width: 100%;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--ink);
+  font: inherit;
+  font-size: 13.5px;
+  text-align: left;
+  cursor: pointer;
+}
+.tr-spend-line b {
+  font-size: 17px;
+  font-variant-numeric: tabular-nums;
+}
+.tr-spend-more {
+  margin-left: auto;
+  color: var(--muted);
+  font-size: 12.5px;
+}
+.tr-spend-line:hover .tr-spend-more {
+  color: var(--ink);
+}
+.tr-spend-open .tr-tiles {
+  margin-top: 14px;
+}
+.tr-spend .tr-tile-n {
+  font-size: 22px;
+}
+
+.sa-strip .sa-banner-m {
+  font-family: inherit;
+  color: var(--ink-2, var(--muted));
+}
+/* The open trace is drawn on the panel's own tone, to its edges. */
+.trc-detail > .studio {
+  background: transparent;
+}
+
+/* ---------- An item open beside the list, on every list page (Advice, Skills, Facts, Traces) ---------- */
+/* The page's head goes: the list keeps its search, the open item gets the full height. The sidebar still says where
+   you are. Narrow, where the item takes the list's place, the head stays as a single line. */
+@media (min-width: 861px) {
+  .studio:has(> .lv-split.picked) > .lv-top {
+    display: none;
+  }
+}
+/* The page's head steps back to a single line: its title, smaller, its lede and tiles gone. */
+.studio:has(> .lv-split.picked) > .lv-top {
+  padding-top: 10px;
+  padding-bottom: 8px;
+}
+.studio:has(> .lv-split.picked) > .lv-top h1 {
+  margin: 0;
+  font-size: 17px;
+  line-height: 1.4;
+  letter-spacing: -0.01em;
+}
+.studio:has(> .lv-split.picked) > .lv-top p,
+.studio:has(> .lv-split.picked) > :is(.lv-tiles, .trc-insights, .lv-scope) {
+  display: none;
+}
+@media (min-width: 861px) {
+  /* Over the list's column alone, the bar's buttons are icons. */
+  .lv-sf-btn.lv-sf-icon {
+    justify-content: center;
+    width: 36px;
+    padding: 0;
+  }
+  .lv-list > .lv-tools.lv-bar .lv-sf {
+    display: flex;
+    gap: 6px;
+  }
+}
+.lv-sf {
+  display: flex;
+  gap: 8px;
+}
+.lv-sf-btn[aria-expanded="true"] {
+  background: var(--lk-on, var(--accent-soft));
+}
+
+/* Where a row near the top grew into its card: the space over it it can't fill, striped faintly until scrolled past. */
+.lv-list.lv-voiding .lv-items {
+  position: relative;
+}
+.lv-list.lv-voiding .lv-items::before {
+  content: "";
+  position: absolute;
+  inset: 0 0 auto 0;
+  height: var(--lv-void, 0px);
+  background:
+    repeating-linear-gradient(
+      to top,
+      color-mix(in srgb, var(--ink) 3.2%, transparent) 0 var(--lv-stripe, 56px),
+      transparent var(--lv-stripe, 56px) calc(2 * var(--lv-stripe, 56px))
+    ),
+    color-mix(in srgb, var(--ink) 1.6%, transparent);
+  pointer-events: none;
+}
+
+/* The Metadata tab: how many fit, and those that can't be picked until one is turned off. */
+.lv-meta-count {
+  grid-column: 1 / -1;
+  margin: 0 8px 6px;
+  color: var(--muted);
+  font-size: 12.5px;
+  font-variant-numeric: tabular-nums;
+}
+.lv-meta-count.full {
+  color: var(--ink);
+}
+.tt-cols-item.off {
+  color: var(--faint, var(--muted));
+  cursor: not-allowed;
+}
+.tt-cols-item.off:hover {
+  background: none;
+}
+.lv-sf-tabs-pop {
+  margin: -4px -4px 10px;
+  padding: 0 4px;
+}
+.lv-sf-cols-pop {
+  padding-top: 4px;
+}
+.lv-sf-cols-pop > label.tt-cols-item {
+  margin: 0;
+}
+
+/* A card's figures, as many as Metadata picks: dotted apart, wrapping to a second line rather than cut. */
+.trc-split.picked .tc-line {
+  flex-wrap: wrap;
+  row-gap: 4px;
+}
+.trc-split.picked .tc-shape {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  row-gap: 2px;
+  white-space: nowrap;
+}
+.tc-shape > .tc-fig {
+  display: inline-flex;
+  align-items: center;
+}
+.tc-shape > .tc-fig + .tc-fig::before {
+  content: "·";
+  margin: 0 6px;
+  color: var(--faint, var(--muted));
+}
+.lv-sf-cols-pop {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 0;
+}
+.lv-sf-cols-pop > .tt-cols-top {
+  align-items: baseline;
+  gap: 12px;
+  padding: 0 8px 6px;
+}
+.lv-meta-top {
+  font-weight: 400;
+  line-height: 1.45;
+}
+.lv-sf-cols-pop > label.tt-cols-item {
+  display: grid;
+  grid-template-columns: 16px minmax(0, 1fr);
+  justify-items: start;
+  align-items: center;
+  gap: 10px;
+  padding: 6px 8px;
+  font-size: 13.5px;
+}
+.lv-sf-cols-pop > label.tt-cols-item > input {
+  width: 16px;
+  height: 16px;
+}
+.lv-sf-foot:has(> .lv-sf-done:only-child) {
+  justify-content: flex-end;
+}
+/* With the page's head gone, nothing above the list and the open item: they start at the window's top edge. */
+@media (min-width: 861px) {
+  main:has(> .studio > .lv-split.picked),
+  main:has(.studio > .lv-split.picked) {
+    padding-top: 0;
+  }
+}

@@ -1,0 +1,705 @@
+/* The open trace beside the list (Traces.tsx, traceIndex.tsx). A jump bar of its sections stays at the top and holds
+   the trace's controls; a label column runs down the left, and each section's answer is said there once, large, under
+   its name. The right column carries the evidence only. */
+
+/* ---------- The trace on one grid ---------- */
+.lv-detail.trc-detail {
+  overflow-x: hidden;
+}
+.trc-detail {
+  --tcn-gutter: 184px;
+  --tcn-gap: 28px;
+  --tcn-pad: 32px;
+  --tcn-in: calc(var(--tcn-gutter) + var(--tcn-gap));
+  --tcn-ease: cubic-bezier(0.16, 1, 0.3, 1);
+}
+.trc-detail > .tr {
+  max-width: 1120px;
+  margin: 0;
+  padding: 14px var(--tcn-pad) 96px;
+}
+.trc-detail .tr-head {
+  gap: 6px;
+  padding-bottom: 16px;
+}
+.trc-detail .tr-title {
+  font-size: 21px;
+  line-height: 1.25;
+  letter-spacing: -0.012em;
+  -webkit-line-clamp: 2;
+  text-wrap: balance;
+}
+.trc-detail .tr-prompt {
+  margin: 0;
+  overflow: hidden;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  color: var(--ink-2, var(--muted));
+  font-size: 13.5px;
+  line-height: 1.45;
+}
+.trc-detail .tr-meta {
+  gap: 0;
+  color: var(--muted);
+  font-size: 12.5px;
+}
+.trc-detail .tr-meta > * + *::before {
+  content: "·";
+  margin: 0 8px;
+  color: var(--faint, var(--muted));
+}
+.trc-detail .tr-meta > * {
+  margin: 0;
+}
+.trc-detail :is(.tr-card-head h2, .tr-memline > h2) {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--ink-2, var(--ink));
+}
+.trc-detail .tr-work-n,
+.trc-detail .tr-verdict-word {
+  font-variant-numeric: tabular-nums;
+}
+/* The trace fades in over its skeleton rather than popping. */
+.trc-detail > .tr:not(.tr-loading) {
+  animation: tcn-in 0.24s ease-out both;
+}
+@keyframes tcn-in {
+  from {
+    opacity: 0;
+  }
+}
+/* The skeleton takes the trace's shape: a title, a line, the verdict's field, a row of figures. */
+.trc-detail .tr-loading .tr-sk-wf,
+.trc-detail .tr-loading .tr-sk-chips {
+  display: none;
+}
+.trc-detail .tr-loading .tr-load::after {
+  content: "";
+  display: block;
+  height: 132px;
+  margin-top: 22px;
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--ink) 5%, transparent);
+}
+@media (prefers-reduced-motion: reduce) {
+  .trc-detail > .tr:not(.tr-loading) {
+    animation: none;
+  }
+}
+@container trc (min-width: 720px) {
+  /* The head on the sections' grid: its title and lines start where their content does. */
+  .trc-detail .tr-head {
+    padding-left: var(--tcn-in);
+  }
+}
+
+/* ---------- How it went: no box, its tone fills the row from the panel's edge ---------- */
+.trc-detail.trc-margin .tr-went-card {
+  position: relative;
+  z-index: 0;
+  margin: 0;
+  padding: 18px 0 20px;
+  border: 0;
+  border-radius: 0;
+  background: none;
+  box-shadow: none;
+  outline: 0;
+}
+/* Its field runs from the panel's left edge to its right, past the trace's own width. */
+.trc-detail.trc-margin .tr-went-card::before {
+  content: "";
+  position: absolute;
+  z-index: -1;
+  inset: 0 -100vw 0 calc(-1 * var(--tcn-pad));
+  border-block: 1px solid color-mix(in srgb, var(--t) 24%, var(--line));
+  background: color-mix(in srgb, var(--t) 8%, var(--lk-panel, var(--surface)));
+}
+.trc-detail.trc-margin .tr-went-card[data-judge]::before {
+  border-style: dashed;
+  background: color-mix(in srgb, var(--t) 3%, var(--lk-panel, var(--surface)));
+}
+.trc-detail.trc-margin .tr-verdict-word {
+  font-size: 28px;
+}
+.trc-detail.trc-margin .tr-went-card .tr-card-head h2 {
+  color: color-mix(in srgb, var(--t) 70%, var(--ink));
+}
+
+/* ---------- The jump bar ---------- */
+.tcn-index {
+  position: sticky;
+  top: 0;
+  z-index: 5;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 8px 14px 8px calc(var(--tcn-pad) + var(--tcn-in) - 10px);
+  background: color-mix(in srgb, var(--lk-panel, var(--surface)) 92%, transparent);
+  backdrop-filter: blur(8px);
+  box-shadow: 0 1px 0 var(--line);
+}
+.tcn-index-links {
+  display: flex;
+  flex: 1 1 auto;
+  gap: 4px;
+  min-width: 0;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+.tcn-index-links > a {
+  flex: none;
+  padding: 4px 10px;
+  border-radius: 6px;
+  color: var(--muted);
+  font-size: 12.5px;
+  font-weight: 500;
+  text-decoration: none;
+  transition:
+    background-color 0.15s,
+    color 0.15s;
+}
+.tcn-index-links > a:hover {
+  color: var(--ink);
+}
+.tcn-index-links > a[aria-current="true"] {
+  background: var(--lk-on, var(--accent-soft));
+  color: var(--ink);
+}
+/* The trace's open-in-a-tab and close, at the bar's right, where they were in the title row. */
+.tcn-index-end {
+  flex: none;
+}
+.tcn-index-end .tr-panel-bar {
+  position: static;
+  display: flex;
+  align-items: center;
+  margin: 0;
+  padding: 0;
+  background: none;
+  border: 0;
+}
+.tcn-index-end .tr-panel-bar .lv-back {
+  display: none;
+}
+/* The trace's own copy of them goes: the bar has them. */
+.trc-detail.trc-margin .tr > .tr-panel-bar {
+  display: none;
+}
+@container trc (max-width: 719px) {
+  .tcn-index {
+    padding-left: var(--tcn-pad);
+  }
+}
+/* The session's id in the label gutter, level with the title; the title and what was asked get the full width. */
+@container trc (min-width: 720px) {
+  .trc-detail.trc-margin .tr-head {
+    position: relative;
+  }
+  .trc-detail.trc-margin .tr-head-pills {
+    position: absolute;
+    top: 1px;
+    left: 0;
+    max-width: calc(var(--tcn-gutter) + 8px);
+  }
+  .trc-detail.trc-margin .tr-head-top {
+    padding-right: 0;
+  }
+  .trc-detail.trc-margin .tr-title {
+    max-width: none;
+  }
+}
+.tcn-index-end .lv-panel-acts::before {
+  display: none;
+}
+
+/* ---------- One type scale; the conversation in the label column like every other section ---------- */
+.trc-detail.trc-margin {
+  --ix-label: 12px;
+  --ix-small: 12.5px;
+  --ix-body: 13.5px;
+  --ix-lead: 14.5px;
+  --ix-title: 22px;
+  --ix-verdict: 26px;
+  --ix-fig: 22px;
+  --ix-ok: var(--ok);
+  --ix-bad: var(--out, var(--error));
+  --ix-run: var(--lk-run);
+}
+.trc-detail.trc-margin ::selection {
+  background: color-mix(in srgb, var(--ink) 16%, transparent);
+}
+.trc-detail.trc-margin .tr {
+  font-size: var(--ix-body);
+  font-variant-numeric: tabular-nums;
+}
+.trc-detail.trc-margin .tr-title {
+  font-size: var(--ix-title);
+  font-weight: 600;
+  letter-spacing: -0.015em;
+}
+.trc-detail.trc-margin .tr-prompt {
+  font-size: 14px;
+  max-width: 78ch;
+}
+.trc-detail.trc-margin :is(.tr-card-head h2, .tr-memline > h2) {
+  font-size: var(--ix-label);
+  font-weight: 600;
+  letter-spacing: 0.005em;
+  color: var(--ink-2, var(--ink));
+}
+.trc-detail.trc-margin :is(.tr-why, .tr-text, .tr-situation) {
+  max-width: 76ch;
+}
+.trc-detail.trc-margin .tr-lead {
+  font-size: var(--ix-lead);
+}
+.trc-detail.trc-margin .tr-verdict-word {
+  font-size: var(--ix-verdict);
+}
+.trc-detail.trc-margin .tr-work-n {
+  font-size: var(--ix-fig);
+}
+/* The jump bar is opaque: a blur under a bar that sits over the scroll repaints every frame. */
+.trc-detail.trc-margin .tcn-index {
+  background: var(--lk-panel, var(--surface));
+  backdrop-filter: none;
+}
+/* A long conversation draws only the turns near the screen. */
+.trc-detail.trc-margin .tr-turn {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 46px;
+}
+/* The verdict of each piece of advice in a column, so the names line up whatever the verdict says. */
+.trc-detail.trc-margin .tr-notes > li {
+  display: grid;
+  grid-template-columns: 8.5rem minmax(0, 1fr);
+  gap: 4px 16px;
+}
+.trc-detail.trc-margin .tr-notes > li > .tr-pill {
+  justify-self: start;
+  margin-top: 2px;
+}
+/* The fix row: what failed and the two ways to hand it on, quieter than an alert. */
+.trc-detail.trc-margin .tr-went-card .sa-strip {
+  border-color: color-mix(in srgb, var(--ix-bad) 22%, var(--line));
+  background: color-mix(in srgb, var(--ix-bad) 4%, var(--lk-panel, var(--surface)));
+}
+.trc-detail.trc-margin .sa-banner-h {
+  font-size: var(--ix-body);
+  font-weight: 550;
+}
+.trc-detail.trc-margin .sa-banner-m {
+  font-size: var(--ix-small);
+}
+@container trc (min-width: 720px) {
+  .trc-detail.trc-margin .tr-card,
+  .trc-detail.trc-margin .tr-memline {
+    display: grid;
+    grid-template-columns: var(--tcn-gutter) minmax(0, 1fr);
+    column-gap: var(--tcn-gap);
+    row-gap: 0;
+  }
+  .trc-detail.trc-margin .tr-card[aria-labelledby="tr-conv-h"] > * {
+    grid-column: 2;
+    margin-bottom: 12px;
+  }
+  .trc-detail.trc-margin .tr-card[aria-labelledby="tr-conv-h"] > .tr-card-head {
+    grid-column: 1;
+    grid-row: 1 / span 12;
+    align-self: start;
+    display: grid;
+    justify-items: start;
+    gap: 6px;
+    margin: 0;
+  }
+  .trc-detail.trc-margin .tr-card[aria-labelledby="tr-conv-h"] > .tr-card-head .tr-link {
+    font-size: var(--ix-small);
+  }
+  .trc-detail.trc-margin .tr-card[aria-labelledby="tr-conv-h"] > :last-child {
+    margin-bottom: 0;
+  }
+}
+
+/* ---------- The label column: each section's name rides down beside it, with its answer under the name ---------- */
+@container trc (min-width: 720px) {
+  .trc-detail.trc-margin .tr-card,
+  .trc-detail.trc-margin .tr-went-card {
+    position: relative;
+  }
+  .trc-detail.trc-margin .tr-card > .tr-card-head {
+    position: sticky;
+    top: 58px;
+    z-index: 1;
+  }
+  .trc-detail.trc-margin .tr-card-head h2[data-sub]::after {
+    content: attr(data-sub);
+    display: block;
+    margin-top: 3px;
+    color: var(--ink);
+    font-size: 15px;
+    font-weight: 600;
+    letter-spacing: -0.008em;
+    line-height: 1.3;
+  }
+  .trc-detail.trc-margin .tr-went-card[data-tone="ok"] h2::after {
+    color: color-mix(in srgb, var(--ix-ok) 82%, var(--ink));
+  }
+  .trc-detail.trc-margin .tr-went-card[data-tone="bad"] h2::after {
+    color: color-mix(in srgb, var(--ix-bad) 82%, var(--ink));
+  }
+  .trc-detail.trc-margin .tr-card-head .tr-work-read,
+  .trc-detail.trc-margin .tr-card-head h2 .tr-h-n {
+    display: none;
+  }
+  /* The verdict is in the gutter now; the field keeps its word smaller. */
+  .trc-detail.trc-margin .tr-went-card .tr-verdict-word {
+    font-size: 20px;
+  }
+  .trc-detail.trc-margin .tr-went-card > .tr-card-head {
+    position: static;
+  }
+}
+
+/* ---------- Each answer said once: the right column drops the verdict word, the advice count, the work's read and
+   the cost figure ---------- */
+.trc-detail.trc-margin {
+  --ix-ans: 22px;
+  --ix-ans-w: 650;
+}
+@container trc (min-width: 720px) {
+  .trc-detail.trc-margin .tr-went-card .tr-verdict-word,
+  .trc-detail.trc-margin .tr-card:has(h2[data-sub]) .tr-lead,
+  .trc-detail.trc-margin .tr-cost-total {
+    display: none;
+  }
+  .trc-detail.trc-margin .tr-went-card .tr-verdict {
+    color: var(--muted);
+  }
+  .trc-detail.trc-margin .tr-went-card .tr-verdict .tr-small {
+    font-size: var(--ix-small);
+  }
+  .trc-detail.trc-margin :is(.tr-card-head h2, .tr-memline > h2) {
+    color: var(--muted);
+    font-weight: 500;
+  }
+  .trc-detail.trc-margin .tr-card-head h2[data-sub]::after {
+    margin-top: 4px;
+    font-size: var(--ix-ans);
+    font-weight: var(--ix-ans-w);
+    letter-spacing: -0.015em;
+    line-height: 1.2;
+    text-wrap: balance;
+  }
+  .trc-detail.trc-margin section[aria-labelledby="tr-memory-h"]:has(.tr-pill-helped) .tr-card-head h2[data-sub]::after {
+    color: color-mix(in srgb, var(--ix-ok) 78%, var(--ink));
+  }
+}
+
+/* ---------- Changed by a reviewer: the new verdict leads, what it read as before stays beside it, struck through;
+   the field is drawn firm in the new verdict's tone, and the reviewer's reason is quoted ---------- */
+.trc-detail .tr-was {
+  display: block;
+  margin-top: 4px;
+  color: var(--muted);
+  font-size: var(--ix-small, 12.5px);
+  line-height: 1.35;
+}
+.trc-detail .tr-was s {
+  text-decoration-thickness: 1px;
+  text-decoration-color: color-mix(in srgb, currentColor 70%, transparent);
+}
+.trc-detail.trc-margin .tr-went-card[data-changed]::before {
+  border-block: 1px solid color-mix(in srgb, var(--t) 45%, var(--line));
+  background: color-mix(in srgb, var(--t) 11%, var(--lk-panel, var(--surface)));
+}
+.trc-detail .tr-went-card[data-changed] .tr-verdict {
+  color: var(--ink-2, var(--ink));
+}
+.trc-detail .tr-went-card[data-changed] .tr-verdict .tr-small {
+  color: var(--ink-2, var(--ink));
+  font-weight: 550;
+}
+.trc-detail .tr-review-why {
+  max-width: 76ch;
+  margin: 8px 0 4px;
+  padding: 2px 0 2px 12px;
+  border-left: 1px solid color-mix(in srgb, var(--t) 60%, var(--line));
+  color: var(--ink);
+  font-size: var(--ix-lead, 14.5px);
+  line-height: 1.5;
+}
+
+/* ---------- How much work: under the strip of steps, its key from the left edge; then two columns, the tools it used
+   most and what typical means on the left, the step pointed at on the right, in room kept for it so nothing moves ---------- */
+.trc-detail .tl-keys {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 16px;
+  font-size: 12px;
+  color: var(--muted);
+}
+.trc-detail .tl-below {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: 28px;
+  margin-top: 6px;
+}
+.trc-detail .tl-aside .tr-tools {
+  margin: 0;
+}
+.trc-detail .tl-aside .tr-tools li {
+  grid-template-columns: minmax(0, 130px) minmax(30px, 1fr) auto;
+}
+.trc-detail .tr-typical {
+  margin: 12px 0 0;
+}
+.trc-detail .tl-step {
+  align-self: start;
+  /* The room a long step needs, kept whether one is pointed at or not. */
+  height: calc(5 * 1.45em + 28px);
+  padding: 10px 12px;
+  overflow: hidden;
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--ink) 3.5%, transparent);
+  font-size: 12.5px;
+  line-height: 1.45;
+}
+.trc-detail .tl-step-n {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+.trc-detail .tl-step-t {
+  display: -webkit-box;
+  margin: 4px 0 0;
+  overflow: hidden;
+  -webkit-line-clamp: 4;
+  -webkit-box-orient: vertical;
+  color: var(--ink);
+  overflow-wrap: anywhere;
+}
+.trc-detail .tl-step-none {
+  margin: 0;
+  color: var(--muted);
+}
+@container trc (max-width: 719px) {
+  .trc-detail .tl-below {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .trc-detail .tl-step {
+    order: -1;
+  }
+}
+
+/* ---------- A turn of the conversation: its number level with the first line of its name, close to it; the line of
+   advice given in it runs straight down under the number ---------- */
+.trc-detail .tr-row {
+  grid-template-columns: 22px minmax(0, 1fr) auto;
+  gap: 6px;
+  align-items: baseline;
+}
+.trc-detail .tr-turn-body {
+  padding: 0 0 16px 28px;
+}
+/* The line runs from 4px under the turn's number to the foot of its body; 16px under it, the rule to the next turn. */
+.trc-detail .tr-turn:has(> .tr-turn-advice) {
+  position: relative;
+}
+.trc-detail .tr-turn-advice {
+  margin-left: 0;
+  border-left: 0;
+}
+.trc-detail .tr-turn > .tr-turn-advice::before {
+  content: "";
+  position: absolute;
+  top: 32px;
+  bottom: 16px;
+  left: 3px;
+  width: 1px;
+  background: var(--within);
+}
+@container trc (max-width: 719px) {
+  .trc-detail .tr-row {
+    grid-template-columns: 22px minmax(0, 1fr);
+  }
+  .trc-detail .tr-turn-body {
+    padding-left: 0;
+  }
+}
+
+/* ---------- The trace's id in the jump bar, once the head's own has scrolled up under it: in the label column ---------- */
+.tcn-index-id {
+  flex: none;
+  animation: tcn-id-in 0.18s ease-out;
+}
+@container trc (min-width: 720px) {
+  .tcn-index-id {
+    position: absolute;
+    left: var(--tcn-pad);
+    top: 50%;
+    translate: 0 -50%;
+  }
+}
+@keyframes tcn-id-in {
+  from {
+    opacity: 0;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .tcn-index-id {
+    animation: none;
+  }
+}
+.trc-detail :is(.tl-keys, .tl-step-n) .tl-sw {
+  height: 9px;
+}
+
+/* ---------- Cost and Details: a line of what it came to, then (Cost) one bar split by kind with each kind keyed under it;
+   pointing at a part of the bar or its key lights both and dims the rest. Details keeps the same line and the same key,
+   folded until asked for. ---------- */
+.trc-detail .tr-cost {
+  display: grid;
+  gap: 12px;
+  min-width: 0;
+}
+.trc-detail .tr-cost-total {
+  color: var(--ink);
+  font-size: 22px;
+  font-weight: 650;
+  font-variant-numeric: tabular-nums;
+}
+.trc-detail .tr-cost-said {
+  margin: 0;
+  color: var(--ink);
+  font-size: 13px;
+  font-weight: 550;
+  font-variant-numeric: tabular-nums;
+}
+/* The kinds' inks (trace-page.css's four steps), on the bar and the key's swatches. */
+.trc-detail .tr-cost :is(.tr-swatch, .tr-cost-stack > span).tr-bar-cache_read {
+  background: var(--ink);
+}
+.trc-detail .tr-cost :is(.tr-swatch, .tr-cost-stack > span).tr-bar-cache_write {
+  background: color-mix(in srgb, var(--ink) 70%, var(--sheet));
+}
+.trc-detail .tr-cost :is(.tr-swatch, .tr-cost-stack > span).tr-bar-output {
+  background: color-mix(in srgb, var(--ink) 45%, var(--sheet));
+}
+.trc-detail .tr-cost :is(.tr-swatch, .tr-cost-stack > span).tr-bar-input {
+  background: color-mix(in srgb, var(--ink) 25%, var(--sheet));
+}
+.trc-detail .tr-cost .tr-swatch {
+  display: inline-block;
+  width: 9px;
+  height: 9px;
+  margin-right: 6px;
+  border-radius: 2px;
+}
+.trc-detail .tr-cost-stack {
+  display: flex;
+  gap: 2px;
+  height: 12px;
+  border-radius: 3px;
+}
+.trc-detail .tr-cost-stack > span {
+  min-width: 3px;
+  border-radius: 2px;
+  transition:
+    opacity 0.14s ease-out,
+    transform 0.14s ease-out;
+}
+.trc-detail .tr-keyed {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(124px, 1fr));
+  gap: 12px 20px;
+  margin: 0;
+}
+.trc-detail .tr-keyed-i {
+  min-width: 0;
+  transition: opacity 0.14s ease-out;
+}
+.trc-detail .tr-keyed dt {
+  display: flex;
+  align-items: center;
+  color: var(--muted);
+  font-size: 12.5px;
+}
+.trc-detail .tr-keyed dd {
+  display: grid;
+  margin: 2px 0 0;
+}
+.trc-detail .tr-keyed-n {
+  color: var(--ink);
+  font-size: 20px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+.trc-detail .tr-keyed-s {
+  color: var(--muted);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+.trc-detail .tr-cost[data-pointing] .off {
+  opacity: 0.3;
+}
+.trc-detail .tr-cost-stack > span.on {
+  transform: scaleY(1.35);
+}
+.trc-detail .tr-keyed-i.on dt {
+  color: var(--ink);
+}
+@media (prefers-reduced-motion: reduce) {
+  .trc-detail .tr-cost-stack > span,
+  .trc-detail .tr-keyed-i {
+    transition: none;
+  }
+  .trc-detail .tr-cost-stack > span.on {
+    transform: none;
+  }
+}
+
+/* Details: its line is the fold's button, Show/Hide at its right. */
+.trc-detail .tr-more-fold {
+  align-items: baseline;
+  gap: 16px;
+  min-height: 0;
+}
+.trc-detail .tr-more-show {
+  flex: none;
+  color: var(--muted);
+  font-size: 12.5px;
+}
+.trc-detail .tr-more-fold:hover .tr-more-show {
+  color: var(--ink);
+}
+.trc-detail .tr-more .tr-details {
+  display: grid;
+  gap: 18px;
+  margin: 4px 0 0;
+}
+.trc-detail .tr-more-rows {
+  display: grid;
+  gap: 14px;
+}
+.trc-detail .tr-more-rows h3 {
+  margin: 0 0 4px;
+  color: var(--muted);
+  font-size: 12.5px;
+  font-weight: 400;
+}
+.trc-detail .tr-more-rows p {
+  margin: 0;
+  font-size: 13px;
+}
+
+/* Room made under the trace when the jump bar sends a section near the foot to the top. */
+.lv-detail.trc-detail::after {
+  content: "";
+  display: block;
+  height: var(--tcn-room, 0px);
+}

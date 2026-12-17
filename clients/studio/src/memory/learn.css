@@ -2266,12 +2266,6 @@
 .rs-detail .rs-page {
   max-width: none;
 }
-/* With a skill open beside it, the list is narrower than Advice's, so the skill's page has room for its file. */
-@media (min-width: 861px) {
-  .lv-split.rs-split.picked {
-    grid-template-columns: minmax(220px, 260px) minmax(0, 1fr);
-  }
-}
 .rs-detail-bar {
   display: flex;
   justify-content: flex-end;
