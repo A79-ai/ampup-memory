@@ -572,7 +572,7 @@ show(0);
 // LinkedIn post to attach it to, a post on X, and a line for Slack. Nothing of the page is uploaded.
 {
 const S=$('shs'),say=m=>{S.textContent=m};
-const SITE=`https://memory.ampup.ai/?utm_source=wrapped&utm_medium=share&utm_campaign=wrapped_${Y}`;
+const SITE=`https://www.ampup.ai/wrapped?utm_source=wrapped&utm_medium=share&utm_campaign=wrapped_${Y}`;
 const LINE=`My ${Y} with Claude Code, wrapped by AmpUp Memory. Make yours: npx ampup-memory wrapped`;
 const LI='https://www.linkedin.com/feed/?shareActive=true&text='+encodeURIComponent(LINE+' '+SITE);
 const XP='https://x.com/intent/post?text='+encodeURIComponent(LINE)+'&url='+encodeURIComponent(SITE);
