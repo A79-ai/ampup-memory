@@ -18563,17 +18563,17 @@ async fn mcp(
                         // The items source text finds, searched while the facts are and ranked with them in one
                         // step (`universal`): a session, an advice note, a skill, a pull request with no facts yet.
                         // A search of source text that fails leaves the facts to answer.
-                        let (store, kinds) = (&store, &kinds);
+                        let (text_store, text_kinds) = (&store, &kinds);
                         let source_text = move |about: Option<universal::About>| async move {
                             universal::source_text(
                                 reads,
-                                store,
+                                text_store,
                                 who,
                                 query,
                                 about.as_ref(),
                                 when,
                                 &[],
-                                kinds,
+                                text_kinds,
                             )
                             .await
                             .unwrap_or_else(|e| {
