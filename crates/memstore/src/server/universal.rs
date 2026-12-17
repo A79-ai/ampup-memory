@@ -690,6 +690,61 @@ fn pr_state(text: &str) -> Option<&'static str> {
     }
 }
 
+/// How source text spells each pull request and ticket `named` holds (its entities, and its rows' sources), in lower
+/// case: a pull request or issue as `repo#N` (so `owner/repo#N` too) and as its link's path (`repo/pull/N`,
+/// `repo/issues/N`, `repo/-/merge_requests/N`), a ticket as its key (`pde-6265`).
+fn spellings(named: &Named) -> Vec<String> {
+    let ids = named
+        .entities
+        .iter()
+        .map(String::as_str)
+        .chain(named.items.iter().map(|i| i.source.as_str()));
+    let mut out: Vec<String> = vec![];
+    for id in ids {
+        let id = id.to_lowercase();
+        let Some((kind, rest)) = id.split_once(':') else {
+            continue;
+        };
+        if !matches!(kind, "pr" | "issue" | "github" | "gitlab" | "linear" | "jira") {
+            continue;
+        }
+        let spelled = match rest.rsplit_once(['#', '!']) {
+            Some((repo, n)) => {
+                let repo = repo.trim_end_matches('#');
+                let repo = repo.rsplit('/').next().unwrap_or(repo);
+                if repo.is_empty() || n.is_empty() || !n.chars().all(|c| c.is_ascii_digit()) {
+                    continue;
+                }
+                vec![
+                    format!("{repo}#{n}"),
+                    format!("{repo}/pull/{n}"),
+                    format!("{repo}/issues/{n}"),
+                    format!("{repo}/-/merge_requests/{n}"),
+                ]
+            }
+            None => match rest.rsplit_once('/') {
+                Some((_, key)) if key.contains('-') => vec![key.to_string()],
+                _ => continue,
+            },
+        };
+        for s in spelled {
+            if !out.contains(&s) {
+                out.push(s);
+            }
+        }
+    }
+    out
+}
+
+/// Whether `text` says one of `spellings` whole: not as the start of a longer number (`repo#3690`).
+fn says(text: &str, spellings: &[String]) -> bool {
+    let text = text.to_lowercase();
+    spellings.iter().any(|s| {
+        text.match_indices(s.as_str())
+            .any(|(i, _)| !text[i + s.len()..].starts_with(|c: char| c.is_ascii_digit()))
+    })
+}
+
 /// The words an item must say one of to be found for `query` ([`source_text`]): the query's own, except that a link
 /// to a pull request or ticket (`https://github.com/owner/repo/pull/42`, a GitLab merge request, a Linear issue)
 /// counts only by what it names (`42`). Its scheme, host and path (`https`, `github`, `com`, `pull`, the repository)
@@ -728,6 +783,7 @@ pub(super) async fn source_text(
     store: &Store,
     who: &Principal,
     query: &str,
+    named: &Named,
     when: (Option<i64>, Option<i64>),
     kinds: &[String],
     episode_types: &[&str],
@@ -751,12 +807,14 @@ pub(super) async fn source_text(
     };
     let wide = filter(source_kinds(kinds));
     let notes = filter(vec!["advice".into(), "compile".into()]);
-    // The pull request or ticket the query names, as fact search is told of it (`search::naming`): its number is a
-    // keyword of this search too. A search's own numbers aren't (`search::informative`: a date's parts match half a
-    // corpus), so `pr 369` searched only `pr`, and the records that say `369` were crowded out.
-    let named: Vec<String> = numbers(query).into_iter().map(|(n, _)| n).collect();
+    // What the query names ([`by_name`]), as fact search is told of it (`search::naming`). Its number is a keyword
+    // of this search too: a search's own numbers aren't (`search::informative`: a date's parts match half a corpus),
+    // so `pr 369` searched only `pr`, and the records that say `369` were crowded out. And what says the pull request
+    // or ticket itself ([`spellings`]: `ampup-memory#369`, its link) comes first, ahead of what only says the number.
+    let numbers: Vec<String> = numbers(query).into_iter().map(|(n, _)| n).collect();
+    let spelled = spellings(named);
     let (all, advice) = tokio::join!(
-        reads.passages(store, who, Some(query), &named, &wide, ITEM_POOL, rank),
+        reads.passages(store, who, Some(query), &numbers, &wide, ITEM_POOL, rank),
         async {
             match kinds.is_empty() {
                 true => Some(
@@ -775,6 +833,10 @@ pub(super) async fn source_text(
     if let Some(a) = advice.transpose()? {
         found.extend(a.items);
         from.extend(a.from);
+    }
+    if !spelled.is_empty() {
+        // A stable sort: among those that say it, and among the rest, the order found is kept.
+        found.sort_by_key(|p| !says(&p.passage.text, &spelled));
     }
     let words = item_words(query);
     let mut seen = HashSet::new();

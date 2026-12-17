@@ -372,6 +372,7 @@ pub(super) async fn search(
                     store,
                     who,
                     ask.query,
+                    &by_name,
                     (ask.since, ask.until),
                     &[],
                     ask.kinds,

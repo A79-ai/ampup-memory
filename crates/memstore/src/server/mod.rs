@@ -17104,10 +17104,12 @@ async fn search_with_source_text(
     let only = (!only.is_empty()).then(|| search::Filter::and(only));
     // The items source text finds, searched while the facts are, waited for at most PASSAGE_WAIT.
     let partial: std::sync::Mutex<Vec<Value>> = Default::default();
-    let source_text = async {
+    let (kinds, types, timed) = (&o.kinds, &o.types, &partial);
+    let source_text = move |named: universal::Named| async move {
+        let partial = timed;
         let found = tokio::time::timeout(
             PASSAGE_WAIT,
-            universal::source_text(reads, store, who, query, when, &o.kinds, &o.types),
+            universal::source_text(reads, store, who, query, &named, when, kinds, types),
         )
         .await;
         match found {
@@ -17143,7 +17145,8 @@ async fn search_with_source_text(
         &[],
         only.as_ref(),
         false,
-        universal::wants_items(&o.kinds).then(|| Box::pin(source_text) as _),
+        universal::wants_items(&o.kinds)
+            .then(|| -> SourceText<'_> { Box::new(move |n| Box::pin(source_text(n))) }),
     )
     .await?;
     let Searched {
@@ -17447,6 +17450,12 @@ struct Searched {
     judged: bool,
 }
 
+/// A search's source text search ([`universal::source_text`]), run once what the query names is known
+/// ([`universal::by_name`]): it is told of it, as fact search is.
+type SourceText<'a> = Box<
+    dyn FnOnce(universal::Named) -> futures::future::BoxFuture<'a, Vec<universal::Item>> + Send + 'a,
+>;
+
 /// The search every caller runs (`universal`): what the query names first, its facts (fact search's) and, given
 /// `source_text`, the items source text found, searched at once and ranked in one step at the end. A page of facts
 /// (`page`), each written as a JSON hit; the named rows and items on the first page.
@@ -17465,7 +17474,7 @@ async fn facts(
     tags: &[String],
     filter: Option<&search::Filter>,
     judge: bool,
-    source_text: Option<futures::future::BoxFuture<'_, Vec<universal::Item>>>,
+    source_text: Option<SourceText<'_>>,
 ) -> Result<Searched> {
     let started = std::time::Instant::now();
     // A scope whose search the decisions model orders (`Settings::judged_ranking`) is never judged the recall
@@ -17549,7 +17558,7 @@ async fn facts(
     let first = offset == 0;
     let source_text = async {
         match (source_text, first) {
-            (Some(f), true) => f.await,
+            (Some(f), true) => f(named.clone()).await,
             _ => vec![],
         }
     };
@@ -18490,9 +18499,12 @@ async fn mcp(
                         // The items source text finds, searched while the facts are and ranked with them in one
                         // step (`universal`): a session, an advice note, a skill, a pull request with no facts yet.
                         // A search of source text that fails leaves the facts to answer.
-                        let source_text = async {
-                            universal::source_text(reads, &store, who, query, when, &[], &kinds)
-                                .await
+                        let (in_store, of_kinds) = (&store, &kinds);
+                        let source_text = move |named: universal::Named| async move {
+                            universal::source_text(
+                                reads, in_store, who, query, &named, when, &[], of_kinds,
+                            )
+                            .await
                                 .unwrap_or_else(|e| {
                                     eprintln!(
                                         "search_memory: source text: {}",
@@ -18516,7 +18528,7 @@ async fn mcp(
                                 &tags,
                                 only.as_ref(),
                                 judge,
-                                Some(Box::pin(source_text)),
+                                Some(Box::new(move |n| Box::pin(source_text(n)) as _)),
                             ),
                             arrived
                         );
@@ -24176,8 +24188,9 @@ async fn ask(session: &Session, store: &Store, who: &Principal, args: &Value) ->
     // ask_memory answers from the caller's own scope, by the search every caller runs (`universal`): what the
     // question names, its facts and the items source text finds, ranked in one step.
     let reads = Reads::alone(session.clone());
-    let source_text = async {
-        universal::source_text(&reads, store, who, q, (None, None), &[], &[])
+    let read = &reads;
+    let source_text = move |named: universal::Named| async move {
+        universal::source_text(read, store, who, q, &named, (None, None), &[], &[])
             .await
             .unwrap_or_else(|e| {
                 eprintln!("ask_memory: source text: {}", writer::redacted(&e));
@@ -24200,7 +24213,7 @@ async fn ask(session: &Session, store: &Store, who: &Principal, args: &Value) ->
         &[],
         None,
         false,
-        Some(Box::pin(source_text)),
+        Some(Box::new(move |n| Box::pin(source_text(n)) as _)),
     )
     .await?;
     let mut sources = String::new();
