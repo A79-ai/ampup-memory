@@ -323,11 +323,6 @@
 }
 
 /* ---------- The label column: each section's name rides down beside it, with its answer under the name ---------- */
-   ================================================================================================================== */
-.trc-detail.trc-margin .tcn-index-links > a {
-  padding: 3px 8px;
-  font-size: 12px;
-}
 @container trc (min-width: 720px) {
   .trc-detail.trc-margin .tr-card,
   .trc-detail.trc-margin .tr-went-card {
