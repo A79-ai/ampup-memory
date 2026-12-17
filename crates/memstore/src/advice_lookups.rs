@@ -415,6 +415,33 @@ pub fn shared(moment: &str, outcome: &str, ids: Vec<String>) -> Lookup {
     }
 }
 
+/// Keeps `l`, a lookup of the team's shared things ([`shared`]): into the session's lookup of the same moment and
+/// outcome where it has one, its ids added, so a session that searches often keeps one per moment, not [`MAX`]
+/// that push out its routed advice's.
+pub fn keep_shared(lookups: &mut Vec<std::sync::Arc<Lookup>>, l: Lookup) {
+    let same = lookups
+        .iter_mut()
+        .find(|x| x.moment == l.moment && x.outcome == l.outcome && x.shared.is_some());
+    let Some(x) = same else {
+        return keep(lookups, l);
+    };
+    let ids = l.shared.map(|b| *b).unwrap_or_default();
+    if ids
+        .iter()
+        .all(|i| x.shared.as_ref().is_some_and(|s| s.contains(i)))
+    {
+        return;
+    }
+    let had = std::sync::Arc::make_mut(x)
+        .shared
+        .get_or_insert_with(Default::default);
+    for i in ids {
+        if !had.contains(&i) {
+            had.push(i);
+        }
+    }
+}
+
 pub fn keep(lookups: &mut Vec<std::sync::Arc<Lookup>>, l: Lookup) {
     lookups.push(std::sync::Arc::new(l));
     if lookups.len() > MAX {
