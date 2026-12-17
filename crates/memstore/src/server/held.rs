@@ -517,12 +517,15 @@ pub(super) async fn start(
         }
         _ => None,
     };
-    let (mut about_you, remembered) = crate::keep::with_about(session, store, who, state.fixed())
-        .await
-        .unwrap_or_else(|e| {
-            eprintln!("held start_session: reading the remembered notes failed: {e:#}");
-            Default::default()
-        });
+    // A held session is drawn into no arm (the memory doesn't know of it, and it is never graded): it is handed the
+    // team's notes as an advice session is, and nothing is recorded of them.
+    let (mut about_you, remembered, _) =
+        crate::keep::with_about(session, store, who, state.fixed())
+            .await
+            .unwrap_or_else(|e| {
+                eprintln!("held start_session: reading the remembered notes failed: {e:#}");
+                Default::default()
+            });
     let (notes, later) = match context {
         Some(c) => {
             let judge = crate::keep::judges(store, scope).await;

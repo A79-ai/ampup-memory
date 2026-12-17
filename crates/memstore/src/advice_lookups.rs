@@ -62,6 +62,10 @@ pub struct Lookup {
     /// router routed, a fit check wasn't answered).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// The team-shared notes a [`outcome::TEAM_SHARED`] or [`outcome::TEAM_WITHHELD`] lookup names, by episode id
+    /// (the share pass's, `crate::keep::SHARED_KEY`). Boxed: no other lookup has any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shared: Option<Box<Vec<String>>>,
     pub ms: u64,
 }
 
@@ -121,6 +125,13 @@ pub mod outcome {
     /// session's start, or a hook's first ask of it), its key the note's (`mine:`). Advice given all the same, so
     /// counted as served, but never judged: the session's `served` doesn't list it ([`recalled`](super::recalled)).
     pub const RECALLED: &str = "recalled";
+    /// Not routed: the team-shared notes (what enough people each said, `crate::keep::share`) handed with what the
+    /// person asked to be remembered, at a session's start or its first ask, their ids in `shared`. Recorded only
+    /// while a holdout runs (`AMPUP_MEMORY_ADVICE_HOLDOUT` above 0), so the holdout's comparison has them on both
+    /// sides. Not counted as served: never judged, and no note's.
+    pub const TEAM_SHARED: &str = "team_shared";
+    /// The same notes, in a session of the holdout arm: withheld, as the team's routed advice is there.
+    pub const TEAM_WITHHELD: &str = "team_withheld";
 
     /// Whether `o` gave the agent advice.
     pub fn served(o: &str) -> bool {
@@ -348,6 +359,7 @@ pub fn finish(outcome: &str, key: Option<&str>) -> Option<Lookup> {
                 own: own.filter(|o| o != ROUTED),
                 beside: None,
                 error: t.trouble.clone(),
+                shared: None,
                 ms: t.started.elapsed().as_millis() as u64,
             })
         })
@@ -380,6 +392,18 @@ pub fn recall(moment: &str, key: String) -> Lookup {
         moment: moment.into(),
         outcome: outcome::RECALLED.into(),
         key: Some(key),
+        ..Default::default()
+    }
+}
+
+/// The lookup that says a session was handed (`outcome` [`outcome::TEAM_SHARED`]) or held back
+/// ([`outcome::TEAM_WITHHELD`]) the team-shared notes `ids` at `moment`.
+pub fn shared(moment: &str, outcome: &str, ids: Vec<String>) -> Lookup {
+    Lookup {
+        at: crate::now_micros(),
+        moment: moment.into(),
+        outcome: outcome.into(),
+        shared: Some(Box::new(ids)),
         ..Default::default()
     }
 }
