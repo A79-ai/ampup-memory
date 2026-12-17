@@ -6,6 +6,25 @@ The earlier text of the plan (data, population, the exploratory retrospective an
 is kept with the data, not here. Rules the readout applies from it: A8, only sessions graded by request grader v5 or
 later count; A9, a holdout session handed a team-shared note anyway is dropped as contaminated, and counted.
 
+## Second amendment, 2026-12-17 (owner's decision; before the test window starts)
+
+Written at 21:45 UTC on 2026-12-17, before any session of the test window (which starts 2026-12-18) exists. It
+supersedes B1–B3 and B9 where they differ, and the line in B6 and B9 that leaves `share_people` as it is.
+
+- C1. **Headline: human interventions per session** (as B3 defines it: corrected requests, interrupts and mid-turn
+  messages, per person session, intention to treat by assigned arm, ratio of sums, 95% person-cluster bootstrap with
+  10,000 resamples, seed 0). Sessions the grader didn't grade stay in, with no corrected requests; the grader doesn't
+  see the arm, so they count the same way in both.
+- C2. **Kill criterion: B2's, on the new headline.** At the planned end, if the relative drop in interventions per
+  session is under 25%, or the 95% interval of the difference (served − withheld) includes 0, the result is not
+  headlined. The readout prints the verdict every week, INTERIM before the planned end.
+- C3. **The repeat-correction rate (B1) is reported as a secondary**, with its definition, threshold and
+  preventable-repeat count (B9) unchanged. It has no kill criterion of its own.
+- C4. **`share_people` for org ampup is 2** (set 2026-12-17 21:42 UTC; it was unset, so the server's 3 applied). 2 is
+  the lowest the engine allows: one person's memory never reaches the team. A standing rule two people set is now
+  shared, so a third person's repeat is preventable (B9's count, unchanged). A repeat by the second person is still
+  not preventable by any served note. `advice_learn_people` is unchanged at 2. Everything else in B6 stands.
+
 ## Amendment, 2026-12-17 (owner's decisions; before the 50% holdout starts)
 
 Written before any session of the test window exists and before any metric below was split by arm. It supersedes the earlier

@@ -2,9 +2,9 @@
 
     HOLDOUT_READOUT_DIR=<data folder> python3 readout.py [--since YYYY-MM-DD] [--until YYYY-MM-DD] [--offline]
 
-Headline (PLAN.md amendment of 2026-12-17): the repeat-correction rate (repeats.py), then human interventions per
-session; the verdict line applies the kill criterion at the planned end (TEST_DAYS after --since) and says INTERIM
-before it.
+Headline (PLAN.md amendment of 2026-12-17, second): human interventions per session, then the repeat-correction rate
+(repeats.py); the verdict line applies the kill criterion to the headline at the planned end (TEST_DAYS after
+--since) and says INTERIM before it.
 
 Downloads /admin activity and conversations incrementally (read-only ops only), rebuilds data/sessions_table.json,
 and writes out/readout-<date>.json and .md. Intention to treat by assigned arm; no LLM calls; the outputs hold
@@ -26,8 +26,8 @@ MARGIN_US = 3600 * 10**6
 MIN_HOLDOUT_GRADED = 20
 KNOWN_ARMS = {'advice', 'trial', 'holdout'}
 PRIMARY = 'correction_share_of_graded_requests'  # A1's primary; secondary since the 2026-12-17 amendment
-HEADLINE = 'repeat_corrections_per_100_sessions'
-HEADLINE_2 = 'interventions_per_session'
+HEADLINE = 'interventions_per_session'
+REPEATS = 'repeat_corrections_per_100_sessions'  # the headline until the second 2026-12-17 amendment
 KILL_REL_DROP = 0.25  # PLAN.md 2026-12-17: under a 25% relative drop, or a 95% interval that includes 0, no headline
 TEST_DAYS = 42        # planned duration: 6 weeks from --since
 MIN_GRADER = 5        # A8
@@ -155,7 +155,7 @@ def verdict(m, args, last_day):
     end = dt.date.fromisoformat(args.since) + dt.timedelta(days=TEST_DAYS - 1)
     seen = dt.date.fromisoformat(args.until or last_day) if (args.until or last_day) else dt.date.fromisoformat(args.since)
     if rel != rel or lo != lo or not m['n_holdout']:
-        state = 'NOT EVALUABLE: no repeat corrections in the withheld arm yet (or no data in one arm).'
+        state = 'NOT EVALUABLE: no interventions in the withheld arm yet (or no data in one arm).'
     elif rel >= KILL_REL_DROP and hi < 0:
         state = f'HEADLINE: relative drop {100 * rel:.0f}% >= {100 * KILL_REL_DROP:.0f}% and the 95% interval of the difference [{lo:+.2f}, {hi:+.2f}] excludes 0.'
     else:
@@ -185,7 +185,7 @@ HARNESS_WITH_TURNS = 'the share of sessions whose transcript carries the person\
 
 
 def headline(itt, rows, args, last_day):
-    """Headline 1, the repeat-correction rate (repeats.py), and headline 2, human interventions per session, by arm."""
+    """The headline, human interventions per session, and the repeat-correction rate (repeats.py), by arm."""
     per, totals = repeats.find(population(rows))  # all history, both arms: whether a teammate told it before
     for r in itt:
         x = per.get(r['id']) or {}
@@ -195,15 +195,15 @@ def headline(itt, rows, args, last_day):
         r['_interventions'] = r['corrected'] + r.get('interrupts', 0) + r.get('mid_turn', 0)
     g = lambda r: r['_rules_graded']
     H = dict(totals_all_history=totals)
-    H[HEADLINE] = ratio_rel(itt, g, lambda r: (100 * r['_rep'], 1))
+    H[REPEATS] = ratio_rel(itt, g, lambda r: (100 * r['_rep'], 1))
     H['repeat_corrections_told_as_corrections_per_100_sessions'] = ratio_rel(itt, g, lambda r: (100 * r['_crep'], 1))
     H['preventable_repeats_per_100_sessions'] = ratio_rel(itt, g, lambda r: (100 * r['_prep'], 1))
     H['rules_told_per_100_sessions'] = ratio_rel(itt, g, lambda r: (100 * r['_rules'], 1))
     H['share_of_rules_that_repeat'] = ratio_rel(itt, lambda r: r['_rules_graded'] and r['_rules'] > 0, lambda r: (r['_rep'], r['_rules']))
     H['sessions_graded_v5'] = arm_counts(itt, g); H['sessions'] = arm_counts(itt, lambda r: True)
     H['repeats_in_window'] = {a: sum(r['_rep'] for r in itt if r['_arm'] == a) for a in ('advice', 'holdout')}
+    H[HEADLINE] = ratio_rel(itt, lambda r: True, lambda r: (r['_interventions'], 1))
     H['verdict'] = verdict(H[HEADLINE], args, last_day)
-    H[HEADLINE_2] = ratio_rel(itt, lambda r: True, lambda r: (r['_interventions'], 1))
     H['interventions_components'] = {k: {a: sum(r.get(f, 0) for r in itt if r['_arm'] == a) for a in ('advice', 'holdout')}
                                      for k, f in (('corrected_requests', 'corrected'), ('interrupts', 'interrupts'), ('mid_turn_messages', 'mid_turn'))}
     by_h = collections.defaultdict(lambda: [0, 0])
@@ -397,20 +397,19 @@ def readout(rows, E, lab, args, fetch_log):
         pw['scenarios'][name] = dict(share=share, weeks_total=w, weeks_left=(max(0.0, w - elapsed_days / 7) if w else None),
                                      curve=curve, fixed=fixed)
     R['power'] = pw
-    # Power of the headline (repeat corrections per session) against the kill criterion, at the planned 50% holdout.
-    Gh = [r for r in itt if r['_rules_graded']]
-    per, _ = repeats.find(population(rows))
-    hist = [r for r in population(rows) if (per.get(r['id']) or {}).get('rules_graded')]
-    hdays = len({r['day'] for r in hist})
-    pool_h = Gh if len(Gh) >= 300 else hist
-    per_day_h = (len(Gh) / len({r['day'] for r in Gh})) if len(Gh) >= 300 else (len(hist) / hdays if hdays else 0.0)
-    G = [(r['user'], (per.get(r['id']) or {}).get('repeats', 0)) for r in pool_h]
+    # Power of the headline (interventions per session) against the kill criterion, at the planned 50% holdout.
+    interventions = lambda r: r['corrected'] + r.get('interrupts', 0) + r.get('mid_turn', 0)
+    hist = [r for r in population(rows) if analyze.arm(r, True) and not (r.get('grader_v') is not None and r['grader_v'] < MIN_GRADER)]
+    pool_h = itt if len(itt) >= 300 else hist
+    hdays = len({r['day'] for r in pool_h})
+    per_day_h = len(pool_h) / hdays if hdays else 0.0
+    G = [(r['user'], interventions(r)) for r in pool_h]
     print('  headline power', flush=True)
     R['headline_power'] = dict(
-        sessions_per_day=per_day_h, resample_pool=('window' if pool_h is Gh else 'all history graded by v5'), pool_sessions=len(G),
-        pool_repeats_per_100_sessions=(100 * sum(c for _, c in G) / len(G)) if G else None, share=0.5, sims=2000, bootstrap_per_sim=200,
+        sessions_per_day=per_day_h, resample_pool=('window' if pool_h is itt else 'all history'), pool_sessions=len(G),
+        pool_interventions_per_session=(sum(c for _, c in G) / len(G)) if G else None, share=0.5, sims=2000, bootstrap_per_sim=200,
         criterion=f'relative drop >= {int(100 * KILL_REL_DROP)}% and the 95% interval excludes 0',
-        power={f'true_drop_{int(100 * e)}pct_{w}w': power_headline(G, per_day_h, 0.5, e, 7 * w) for e in (0.25, 0.4, 0.5) for w in (4, 6)})
+        power={f'true_drop_{int(100 * e)}pct_{w}w': power_headline(G, per_day_h, 0.5, e, 7 * w) for e in (0.1, 0.25, 0.4) for w in (4, 6)})
     R['new_fields'] = new_fields_report(P, itt, E, args)
     R['reexplain_proxy'] = reexplain_report(itt)
     return R
@@ -543,16 +542,29 @@ def markdown(R):
              f'Arms other than advice/trial/holdout excluded: {R["population"]["other_arm_values_excluded"] or "none"}. Trial is pooled with advice.\n')
     if R.get('fetch'):
         L.append(f'Fetch: {json.dumps(R["fetch"])}\n')
-    hd = R['headline']; hm = hd[HEADLINE]; h2 = hd[HEADLINE_2]
+    hd = R['headline']; hm = hd[REPEATS]; h2 = hd[HEADLINE]
     pop = R['population']
     L.append(f'Dropped: {pop.get("dropped_grader_before_v5", 0)} sessions graded before grader v5 (A8); {pop.get("dropped_contaminated_holdout", 0)} holdout sessions handed a team-shared note (A9, contaminated); '
              f'{pop.get("excluded_accounts", 0)} accounts the org excludes from learning, plus bot/harness/eval accounts by name.\n')
-    L.append('## Headline: repeat-correction rate (ITT by assigned arm)\n')
+    L.append('## Headline: human interventions per session (ITT by assigned arm)\n')
+    ic = hd['interventions_components']
+    L.append(f'Corrected requests + interrupts + mid-turn messages, per person session: **served {num(h2["advice"])} vs withheld {num(h2["holdout"])}**, '
+             f'difference {num(h2["diff"], True)} [{num(h2["ci"][0], True)}, {num(h2["ci"][1], True)}], **relative drop {pct(h2["rel_drop"])}** [{pct(h2["rel_ci"][0])}, {pct(h2["rel_ci"][1])}] '
+             f'(95% person-cluster bootstrap, seed 0; sessions {h2["n_advice"]:g} vs {h2["n_holdout"]:g}). Components served / withheld: corrected {ic["corrected_requests"]["advice"]} / {ic["corrected_requests"]["holdout"]}, '
+             f'interrupts {ic["interrupts"]["advice"]} / {ic["interrupts"]["holdout"]}, mid-turn {ic["mid_turn_messages"]["advice"]} / {ic["mid_turn_messages"]["holdout"]}. '
+             f'Interrupts and mid-turn messages are read from transcripts, so only harnesses whose transcripts carry the person\'s messages count them: '
+             + ', '.join(f'{h} {v["with_person_messages"]}/{v["sessions"]}' for h, v in hd['interrupt_coverage_by_harness']['harnesses'].items()) + '.\n')
+    L.append(f'**Verdict: {hd["verdict"]}**\n')
+    hp = R.get('headline_power')
+    if hp:
+        L.append(f'Headline power at a 50% holdout ({hp["criterion"]}; {hp["sims"]} simulations, {hp["sessions_per_day"]:.1f} person sessions a day, '
+                 f'{hp["pool_interventions_per_session"] if hp["pool_interventions_per_session"] is None else round(hp["pool_interventions_per_session"], 2)} interventions per session in the {hp["resample_pool"]} pool of {hp["pool_sessions"]}): '
+                 + ', '.join(f'{k.replace("true_drop_", "true drop ").replace("pct_", "%, ")} {pct(v)}' for k, v in hp['power'].items()) + '.\n')
+    L.append('## Repeat-correction rate (the headline until the second 2026-12-17 amendment; ITT)\n')
     L.append(f'Repeat corrections per 100 person sessions graded by grader v5 (a standing rule a person told their agent that a different person told earlier): '
              f'**served {num(hm["advice"])} vs withheld {num(hm["holdout"])}**, difference {num(hm["diff"], True)} [{num(hm["ci"][0], True)}, {num(hm["ci"][1], True)}], '
-             f'**relative drop {pct(hm["rel_drop"])}** [{pct(hm["rel_ci"][0])}, {pct(hm["rel_ci"][1])}] over the {hm.get("rel_resamples", 0)} of 10,000 resamples with a withheld repeat (95% person-cluster bootstrap, seed 0; '
+             f'relative drop {pct(hm["rel_drop"])} [{pct(hm["rel_ci"][0])}, {pct(hm["rel_ci"][1])}] over the {hm.get("rel_resamples", 0)} of 10,000 resamples with a withheld repeat (95% person-cluster bootstrap, seed 0; '
              f'sessions {hm["n_advice"]:g} vs {hm["n_holdout"]:g}; repeats {hd["repeats_in_window"]["advice"]} vs {hd["repeats_in_window"]["holdout"]}).\n')
-    L.append(f'**Verdict: {hd["verdict"]}**\n')
     for k, lab in (('repeat_corrections_told_as_corrections_per_100_sessions', 'Repeats told as a correction, per 100 sessions'),
                    ('preventable_repeats_per_100_sessions', f'Repeats of a rule at least {repeats.PREVENTABLE} other people told earlier (what a shared note can prevent), per 100 sessions'),
                    ('rules_told_per_100_sessions', 'Rules told per 100 sessions (repeated or not)'), ('share_of_rules_that_repeat', 'Share of rules told that repeat a teammate\'s')):
@@ -561,19 +573,6 @@ def markdown(R):
     t = hd['totals_all_history']
     L.append(f'\nAll history, both arms: {t.get("rules", 0)} rules told, {t.get("repeats", 0)} repeats ({t.get("correction_repeats", 0)} told as corrections, {t.get("preventable_repeats", 0)} after {repeats.PREVENTABLE}+ other tellers), '
              f'{t.get("sessions_graded_v5", 0)} person sessions graded by v5; match threshold {t.get("threshold")}.\n')
-    L.append('## Headline 2: human interventions per session (ITT)\n')
-    ic = hd['interventions_components']
-    L.append(f'Corrected requests + interrupts + mid-turn messages, per person session: **served {num(h2["advice"])} vs withheld {num(h2["holdout"])}**, '
-             f'{num(h2["diff"], True)} [{num(h2["ci"][0], True)}, {num(h2["ci"][1], True)}], relative drop {pct(h2["rel_drop"])} [{pct(h2["rel_ci"][0])}, {pct(h2["rel_ci"][1])}] '
-             f'(sessions {h2["n_advice"]:g} vs {h2["n_holdout"]:g}). Components served / withheld: corrected {ic["corrected_requests"]["advice"]} / {ic["corrected_requests"]["holdout"]}, '
-             f'interrupts {ic["interrupts"]["advice"]} / {ic["interrupts"]["holdout"]}, mid-turn {ic["mid_turn_messages"]["advice"]} / {ic["mid_turn_messages"]["holdout"]}. '
-             f'Interrupts and mid-turn messages are read from transcripts, so only harnesses whose transcripts carry the person\'s messages count them: '
-             + ', '.join(f'{h} {v["with_person_messages"]}/{v["sessions"]}' for h, v in hd['interrupt_coverage_by_harness']['harnesses'].items()) + '.\n')
-    hp = R.get('headline_power')
-    if hp:
-        L.append(f'Headline power at a 50% holdout ({hp["criterion"]}; {hp["sims"]} simulations, {hp["sessions_per_day"]:.1f} v5-graded sessions a day, '
-                 f'{hp["pool_repeats_per_100_sessions"] if hp["pool_repeats_per_100_sessions"] is None else round(hp["pool_repeats_per_100_sessions"], 2)} repeats per 100 sessions in the {hp["resample_pool"]} pool of {hp["pool_sessions"]}): '
-                 + ', '.join(f'{k.replace("true_drop_", "true drop ").replace("pct_", "%, ")} {pct(v)}' for k, v in hp['power'].items()) + '.\n')
     L.append('## Correction share (A1 primary; secondary since the 2026-12-17 amendment)\n')
     L.append(f'Correction share of graded requests, corrected / (accepted + corrected), ratio of sums: **advice {pct(pm["advice"])} vs holdout {pct(pm["holdout"])}, '
              f'{ci(pm)} pts** (95% person-cluster bootstrap, 10,000 resamples, seed 0; graded requests {pm["n_advice"]} vs {pm["n_holdout"]}).\n')
