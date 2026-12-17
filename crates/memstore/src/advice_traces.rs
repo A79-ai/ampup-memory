@@ -18,7 +18,7 @@
 //! later. Forgetting them, a retention policy, offboarding their author and deleting the org remove them as any of
 //! their episodes. Only the org's admins (and the operator) read them all: `/admin {op: "advice_traces"}` answers one
 //! training example per call, the conversation up to and including the call (its `parentUuid` chain, each line with its
-//! `uuid` and time), the advice (an advisor's plaintext reply, or `get_advice`'s answer, when there is one) and the
+//! `uuid`, time and whether the harness wrote it, `isMeta`), the advice (an advisor's plaintext reply, or `get_advice`'s answer, when there is one) and the
 //! agent's next turn, with the call's ids (its own, its line's and its answer's), its hook's event and `get_advice`'s
 //! input: what joins it to the session's advice lookups (`crate::advice_lookups`), by the session's `thread` and time.
 //!
@@ -526,7 +526,7 @@ fn file_examples(
                     continue;
                 }
                 let line = json!({"type": l["type"], "uuid": l["uuid"], "timestamp": l["timestamp"],
-                                  "message": l["message"]});
+                                  "isMeta": l["isMeta"], "message": l["message"]});
                 size += line.to_string().len();
                 if size > MAX_EXAMPLE_BYTES && !prefix.is_empty() {
                     cut = true;
