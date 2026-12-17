@@ -34,6 +34,8 @@ type Item = {
   named?: boolean;
   /** The document it is a version of (`skills/<slug>`, `repo-skills/OWNER/REPO/<path>`), where it is one. */
   document?: string;
+  /** A pull request's state, as its record says it. */
+  state?: "open" | "merged" | "closed";
 };
 
 /** A fact as the search answers it: its kind, and its first episode's source. */
@@ -102,11 +104,35 @@ const ITEMS = 20;
 const PREVIEW = 5;
 /** Whether All is showing only some of each group. */
 const preview = (shown: unknown[], tab?: Tab) => !tab && shown.length > 1;
-const badge = (kind: string, label?: string) => (
-  <span className="badge us-badge">
-    {label ?? BADGE[kind]?.[0] ?? humanize(kind)}
-  </span>
-);
+/** Each kind's colour (the design system's `k-*`) and icon, so a list reads by kind at a glance. */
+const LOOK: Record<string, [string, string]> = {
+  fact: ["k-crm", "entity"],
+  advice: ["k-notes", "notes"],
+  pr: ["k-doc", "branch"],
+  ticket: ["k-call", "doc"],
+  thread: ["k-chat", "chat"],
+  session: ["k-skill", "history"],
+  skill: ["k-skill", "skill"],
+};
+const badge = (kind: string, label?: string) => {
+  const [tone, icon] = LOOK[kind] ?? ["", "doc"];
+  return (
+    <span className={`badge us-badge ${tone}`}>
+      <Icon name={icon} size={12} />
+      <span className="us-badge-text">
+        {label ?? BADGE[kind]?.[0] ?? humanize(kind)}
+      </span>
+    </span>
+  );
+};
+/** A pull request's state, GitHub's way: its icon and word, open green, merged purple, closed red. */
+const PrState = ({ state }: { state?: string }) =>
+  state === "open" || state === "merged" || state === "closed" ? (
+    <span className={`us-pr-state us-pr-${state}`}>
+      <Icon name={`pr-${state}`} size={12} />
+      {humanize(state)}
+    </span>
+  ) : null;
 
 /** What a search is narrowed to, kept in the link: the tab, the dates and the person. */
 type Narrow = { tab: string; from: string; to: string; person: string };
@@ -146,7 +172,8 @@ function targetOf(item: Item): Target {
     // The Skills page keys a skill by the document it is kept as: `skills/<slug>` for a compiled one,
     // `repo-skills/OWNER/REPO/<path>` for a repository's. A server before it named the document: a repository's from
     // its source, else the list.
-    if (item.document) return { focus: { kind: "repo-skills", skill: item.document } };
+    if (item.document)
+      return { focus: { kind: "repo-skills", skill: item.document } };
     const m = /^github:([^#\s]+)#skill\/(.+)$/.exec(item.source);
     return {
       focus: m
@@ -760,11 +787,7 @@ function Results({
       )}
       {shown.map((g) => {
         // All shows a few of each group; its "Show all" opens the group's tab, which shows every row and pages.
-        const rows = g.facts.length + g.items.length;
         const preview = !tab && shown.length > 1;
-        const hasMore =
-          (g.facts.length > 0 && Boolean(more.cursor)) ||
-          g.items.length >= ITEMS;
         const facts = preview ? g.facts.slice(0, PREVIEW) : g.facts;
         const items = preview
           ? g.items.slice(0, Math.max(0, PREVIEW - facts.length))
@@ -773,16 +796,14 @@ function Results({
           <section key={g.tab.id} className="us-group">
             <div className="us-group-head">
               <h3 className="h-section">{g.tab.title}</h3>
-              {preview &&
-                g.tab.id !== "other" &&
-                (rows > PREVIEW || hasMore) && (
-                  <button
-                    className="link us-show-all"
-                    onClick={() => onTab(g.tab.id)}
-                  >
-                    Show all <Icon name="arrow" size={12} />
-                  </button>
-                )}
+              {preview && g.tab.id !== "other" && (
+                <button
+                  className="link us-show-all"
+                  onClick={() => onTab(g.tab.id)}
+                >
+                  Show all <Icon name="arrow" size={12} />
+                </button>
+              )}
             </div>
             <div className="list">
               {facts.map((f) => (
@@ -830,9 +851,10 @@ function Results({
 /** A PR's or issue's state and author, as the GitHub reader writes them into its text:
  * `# <title> (pr owner/repo#N, closed)` then `By <login> · <url>`. Either is absent where the text doesn't say. */
 function ghOf(text: string): { state?: string; author?: string } {
-  const state = /^#\s.*\((?:pr|issue)\s[^,()]+,\s*([a-z]+)\)\s*$/im.exec(
-    text,
-  )?.[1];
+  const state =
+    /^#\s.*\((?:pr|issue)\s[^,()]+,\s*([a-z]+)(?:\s[^()]*)?\)\s*$/im.exec(
+      text,
+    )?.[1];
   const author = /^By\s+([^\s·]+)\s+·\s+https?:\/\//m.exec(text)?.[1];
   return { state, author };
 }
@@ -861,12 +883,23 @@ function NamedCard({
       live = false;
     };
   }, [item.episode_id, sel.org, sel.team]);
-  const { state, author } = ghOf(body);
+  const gh = ghOf(body);
+  const state = item.state ?? gh.state;
+  const author = gh.author;
   return (
     <div className="us-named">
-      <div className="us-named-icon">
+      <div className={`us-named-icon${isPr && state ? ` us-pr-${state}` : ""}`}>
         <Icon
-          name={isPr ? "code" : item.kind === "session" ? "chat" : "doc"}
+          name={
+            isPr &&
+            (state === "open" || state === "merged" || state === "closed")
+              ? `pr-${state}`
+              : isPr
+                ? "code"
+                : item.kind === "session"
+                  ? "chat"
+                  : "doc"
+          }
           size={20}
         />
       </div>
@@ -878,12 +911,10 @@ function NamedCard({
               : (BADGE[item.kind]?.[0] ?? humanize(item.kind))}
           </span>
           <code>{ref}</code>
-          {state && (
-            <span
-              className={`badge ${state === "open" ? "badge-ok" : "badge-past"}`}
-            >
-              {humanize(state)}
-            </span>
+          {isPr ? (
+            <PrState state={state} />
+          ) : (
+            state && <span className="badge badge-past">{humanize(state)}</span>
           )}
         </span>
         <h2 className="title">{titleOf(item)}</h2>
@@ -974,6 +1005,7 @@ function ItemRow({
         <span className="us-row-main">
           <span className="us-row-title">{titleOf(item)}</span>
           <span className="us-row-meta">
+            {item.kind === "pr" && <PrState state={item.state} />}
             {ref}
             {item.source_kind ? ` · ${item.source_kind}` : ""}
           </span>
