@@ -4633,7 +4633,7 @@ pub async fn useful(
     let Some(d) = crate::decide::Decider::from_env()? else {
         return Ok(Useful::No);
     };
-    crate::advice_lookups::judged(task, asked.map(|a| a.place.as_str()));
+    crate::advice_lookups::judged(task, asked.map(|a| a.kind));
     let no_user_message = asked.is_some_and(|a| a.no_user_message);
     let recent: String = {
         let n = conversation.chars().count();

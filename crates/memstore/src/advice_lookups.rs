@@ -74,12 +74,13 @@ pub struct Lookup {
     pub ms: u64,
 }
 
-/// What a lookup was asked, as the decisions model read it: the request (a hook's prompt, the agent's own words, a
-/// step's task) and its place in the session (`crate::advice_route::Asked`'s words: the first request, a later
-/// message, the agent's own call, a step with or without a new message). Redacted as the session's question is
-/// (`crate::sessions::name_task`) and cut to [`REQUEST_CHARS`]: a replay of the lookup reads what it judged instead
-/// of guessing which message it was. Kept on the session's row with the rest of its lookups, so read by whoever reads
-/// the session (its person, and the org's admins where its activity is shown), as its question and conversation are.
+/// What a lookup was asked, as the decisions model read it: where in the session it was asked
+/// (`crate::advice_route::Asked`'s kind: `first`, `later`, `agent_first`, `agent`, `step_new`, `step_first` or
+/// `step_later`; none where only the routing read it) and the request (a hook's prompt, the agent's own words, a step's
+/// task), redacted as the session's question is (`crate::sessions::name_task`) and cut to [`REQUEST_CHARS`], enough to
+/// tell which message it was. A replay of the lookup reads which message it judged, and where, instead of guessing.
+/// Kept on the session's row with the rest of its lookups (every row of a session repeats them, hence small), so read
+/// by whoever reads the session (its person, and the org's admins where its activity is shown), as its question is.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Judged {
     pub request: String,
@@ -88,7 +89,7 @@ pub struct Judged {
 }
 
 /// Most characters of a lookup's request kept ([`Judged`]).
-pub const REQUEST_CHARS: usize = 2_000;
+pub const REQUEST_CHARS: usize = 300;
 
 /// What a lookup can come to.
 pub mod outcome {
@@ -322,9 +323,9 @@ pub fn withheld_after(outcome: &'static str, key: &str) {
     });
 }
 
-/// The lookup under way routed or judged `request`, asked at `asked` (the fit check's place words, when it read
-/// them): kept with it ([`Judged`]). A later note (the fit check after the routing) replaces an earlier one, and
-/// keeps the place it had when it brings none.
+/// The lookup under way routed or judged `request`, asked at `asked` (the fit check's kind of place, when it read
+/// one): kept with it ([`Judged`]). A later note (the fit check after the routing) replaces an earlier one, and keeps
+/// the place it had when it brings none.
 pub fn judged(request: &str, asked: Option<&str>) {
     let _ = TRACE.try_with(|t| {
         let mut t = t.borrow_mut();
@@ -332,7 +333,7 @@ pub fn judged(request: &str, asked: Option<&str>) {
             crate::hook::redact(&s.trim().chars().take(REQUEST_CHARS).collect::<String>())
         };
         let asked = asked
-            .map(cut)
+            .map(String::from)
             .or_else(|| t.judged.as_mut().and_then(|j| j.asked.take()));
         t.judged = Some(Judged {
             request: cut(request),
