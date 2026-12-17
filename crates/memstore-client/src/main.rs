@@ -327,6 +327,9 @@ async fn run() -> Result<()> {
             if event == "session-start" && std::env::var_os("AMPUP_MEMORY_HOOK_DETACHED").is_none()
             {
                 update::in_background(VERSION);
+                // Another agent's hooks run where Codex's may not (Windows).
+                #[cfg(windows)]
+                let _ = hook_install::repair_codex_hooks();
             }
             let r = match hook::Harness::parse(&harness) {
                 Ok(_) if event == "outcome" => hook::outcome(session.as_deref(), &args).await,
@@ -352,7 +355,14 @@ async fn run() -> Result<()> {
             org.as_deref(),
             dry_run,
         ),
-        Cmd::Mcp { hooks } => hook::bridge(hooks.as_deref()).await,
+        Cmd::Mcp { hooks } => {
+            // Codex starts this at its own start, which runs where its hooks don't: the update they'd start, and
+            // (Windows) hooks an older install wrote that its shell won't run.
+            update::in_background(VERSION);
+            #[cfg(windows)]
+            let _ = hook_install::repair_codex_hooks();
+            hook::bridge(hooks.as_deref()).await
+        }
         Cmd::Aider { args } => std::process::exit(hook::aider::run(&args)?),
         Cmd::Index {
             days,

@@ -75,12 +75,135 @@ fn quoted(s: &str) -> String {
     shlex::try_quote(s).map_or_else(|_| crate::naming::BIN.into(), |q| q.into_owned())
 }
 
+/// The program word of `harness`'s hook command. Codex on Windows runs hooks in the session's shell, PowerShell
+/// (cmd before 0.178, and where there is no PowerShell), and a quoted path is a command in cmd but only a string in
+/// PowerShell. So Codex's goes in bare, each `\` doubled as shlex reads it, a path with a space by its short (8.3)
+/// name; one that can't be written bare keeps the quotes. Other harnesses run hooks in Git Bash there, which needs
+/// the quotes.
+fn program(harness: Harness, exe: &str) -> String {
+    #[cfg(windows)]
+    if harness == Harness::Codex
+        && let Some(bare) = windows_bare(exe)
+    {
+        return bare;
+    }
+    let _ = harness;
+    quoted(exe)
+}
+
+/// `exe` as a word cmd and PowerShell both run unquoted, if it can be one.
+#[cfg(windows)]
+fn windows_bare(exe: &str) -> Option<String> {
+    let plain = |p: &str| {
+        !p.is_empty()
+            && p.chars().all(|c| {
+                c.is_ascii_alphanumeric() || matches!(c, '\\' | ':' | '.' | '-' | '_' | '~')
+            })
+    };
+    let path = match plain(exe) {
+        true => exe.to_string(),
+        false => short_path(exe).filter(|p| plain(p))?,
+    };
+    Some(path.replace('\\', "\\\\"))
+}
+
+/// The short (8.3) name of an existing path, from cmd (`%~s`), where the volume keeps short names.
+#[cfg(windows)]
+fn short_path(path: &str) -> Option<String> {
+    use std::os::windows::process::CommandExt;
+    let out = std::process::Command::new("cmd")
+        .raw_arg(format!("/d /c for %I in (\"{path}\") do @echo %~sI"))
+        .output()
+        .ok()?;
+    let p = String::from_utf8(out.stdout).ok()?.trim().to_string();
+    (out.status.success() && !p.is_empty()).then_some(p)
+}
+
+/// Codex's hooks as an older install wrote them on Windows (a quoted path, which PowerShell, Codex's hook shell
+/// since 0.178, won't run) written again as an install writes them now, when a Codex session went by without any
+/// of them running. Hooks that run are left as they are, since Codex asks to trust a changed hook again. Run by the
+/// client where it starts (Codex's MCP server, any agent's session start), so no one reinstalls.
+#[cfg(windows)]
+pub fn repair_codex_hooks() -> Result<bool> {
+    let path = home()?.join(".codex/hooks.json");
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return Ok(false);
+    };
+    let Ok(mut doc) = serde_json::from_str::<Value>(&text) else {
+        return Ok(false);
+    };
+    fn ours(v: &Value, out: &mut Vec<String>) {
+        match v {
+            Value::Object(m) => {
+                if let Some(c) = m.get("command").and_then(Value::as_str)
+                    && ours_command(c)
+                {
+                    out.push(c.to_string());
+                }
+                m.values().for_each(|v| ours(v, out));
+            }
+            Value::Array(a) => a.iter().for_each(|v| ours(v, out)),
+            _ => {}
+        }
+    }
+    let mut found = vec![];
+    ours(&doc, &mut found);
+    // Only the plain quoted form, from this very binary: a server written in front is the person's choice to
+    // keep, and another copy of the client (a plugin's) isn't the one Codex was set up with.
+    let program = found
+        .first()
+        .and_then(|c| shlex::split(c))
+        .map(|w| w[0].clone());
+    let this = std::env::current_exe().and_then(std::fs::canonicalize).ok();
+    if found.is_empty()
+        || !found.iter().all(|c| c.starts_with('"'))
+        || program.and_then(|p| std::fs::canonicalize(p).ok()) != this
+        || !codex_session_without_hooks()
+    {
+        return Ok(false);
+    }
+    set_hooks(&mut doc, &hooks_for(Harness::Codex, None, None), &path)?;
+    write(&path, &format!("{doc:#}\n"), false, false)
+}
+
+/// Whether Codex started a session (its rollout, two minutes old at least, so its hooks had their chance) after
+/// the last time any of our Codex hooks ran.
+#[cfg(windows)]
+fn codex_session_without_hooks() -> bool {
+    let Ok(root) = home().map(|h| h.join(".codex/sessions")) else {
+        return false;
+    };
+    let before = std::time::SystemTime::now() - std::time::Duration::from_secs(120);
+    let newest_first = |p: &Path| {
+        let mut v: Vec<PathBuf> = std::fs::read_dir(p)
+            .map(|d| d.flatten().map(|e| e.path()).collect())
+            .unwrap_or_default();
+        v.sort();
+        v.reverse();
+        v
+    };
+    // sessions/YYYY/MM/DD/rollout-….jsonl: the newest day holding a session started before `before`.
+    let started = newest_first(&root)
+        .iter()
+        .flat_map(|y| newest_first(y))
+        .flat_map(|m| newest_first(&m))
+        .find_map(|d| {
+            newest_first(&d)
+                .iter()
+                .filter_map(|f| std::fs::metadata(f).and_then(|m| m.created()).ok())
+                .filter(|c| *c <= before)
+                .max()
+        });
+    let ran = std::fs::metadata(crate::hook::ran_marker(Harness::Codex)).and_then(|m| m.modified());
+    started.is_some_and(|s| ran.is_err() || ran.is_ok_and(|r| r < s))
+}
+
 /// The hook command for `event`: [`exe`], every part shell-quoted. With `url`, the server (and `org`, the org)
 /// written in front of it, so the hooks reach that memory whatever context the machine's CLI has.
 fn command(harness: Harness, event: &str, url: Option<&str>, org: Option<&str>) -> String {
     let mut c = format!(
         "{} hook {event} --harness {}",
-        quoted(&exe()),
+        program(harness, &exe()),
         harness.name()
     );
     if let Some(u) = url {
@@ -118,16 +241,31 @@ fn ours_command(cmd: &str) -> bool {
     }
     let events = ["session-start", "prompt", "stop", "session-end", "end"];
     words.len() == 5
-        && Path::new(&words[0]).file_name().is_some_and(|n| {
-            n == crate::naming::BIN
-                || n == crate::naming::OLD_BIN
-                || n == crate::naming::CLIENT_BIN
-                || n == crate::naming::OLD_CLIENT_BIN
-        })
+        && ours_program(Path::new(&words[0]))
         && words[1] == "hook"
         && events.contains(&words[2].as_str())
         && words[3] == "--harness"
         && Harness::parse(&words[4]).is_ok()
+}
+
+/// Whether `p` is this program under any of its names: on Windows with `.exe`, or by a short (8.3) name.
+fn ours_program(p: &Path) -> bool {
+    let named = |p: &Path| {
+        p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+            let n = n.strip_suffix(".exe").unwrap_or(n);
+            [
+                crate::naming::BIN,
+                crate::naming::OLD_BIN,
+                crate::naming::CLIENT_BIN,
+                crate::naming::OLD_CLIENT_BIN,
+            ]
+            .contains(&n)
+        })
+    };
+    named(p)
+        || (cfg!(windows)
+            && p.to_str().is_some_and(|s| s.contains('~'))
+            && std::fs::canonicalize(p).is_ok_and(|long| named(&long)))
 }
 
 /// A hook entry's command, in any harness's shape.
