@@ -34,15 +34,15 @@ curl -fsSL https://raw.githubusercontent.com/A79-ai/ampup-memory/main/install.sh
 </p>
 
 - **ORCA-bench**：根因定位准确率 6.3% → 35.2%（**+28.9** 个百分点，95% CI [+20.4, +37.5]），每个任务的成本降低
-  26.3%（Claude Haiku 5.5，建议学习自 454 次运行）。
+  26.3%（Claude Haiku 5.5，建议从 454 次运行中学得）。
 - **CRMArena-Pro**：CRM 问题答对率 57.6% → 76.7%（**+19.1** 个百分点，95% CI [+14.5, +23.9]），每个问题的成本降低
-  49.6%（Claude Haiku 5.5 搭配 SQL，建议学习自 660 次运行）。
+  49.6%（Claude Haiku 5.5 搭配 SQL，建议从 660 次运行中学得）。
 - **DolphinBench**：助手请求完成率 46.5% → 71.9%（**+25.4** 个百分点，95% CI [+19.7, +31.1]），在留出的测试请求上测得；
-  每个任务的成本更高，为 $0.0096，对照组为 $0.00722（Claude Haiku 5.5，建议学习自 180 次运行）。
+  每个任务的成本更高，为 $0.0096，对照组为 $0.00722（Claude Haiku 5.5，建议从 180 次运行中学得）。
 - **不是召回引擎**：它的目标是在多次运行中不断变好，而不是从一段对话里找回某个事实；在 LoCoMo 和 LongMemEval 上，Mem0
   的得分更高（[原因](../../README.md#how-it-compares)）。
 
-每项结果的方法、置信区间、逐任务得分和运行脚本，都在 [benchmarks](../../benchmarks/README.md)（英文）中。
+每项结果的方法、置信区间、逐任务得分和评测框架，都在 [benchmarks](../../benchmarks/README.md)（英文）中。
 
 ## 快速上手
 
@@ -60,7 +60,7 @@ Windows 在内的其他安装方式，见[英文 README](../../README.md#other-w
 
 ### 2. 索引你的 Claude Code 会话并打开界面
 
-如果你在用 Claude Code，最近 30 天的会话已经保存在你的电脑上了。三条命令就能把它们变成一个可以在浏览器里打开的记忆库：
+如果你在用 Claude Code，最近 30 天的会话已经保存在你的电脑上了。三条命令就能把它们变成一个可以在浏览器里打开的记忆：
 
 ```bash
 # 在本机启动记忆服务。AMPUP_MEMORY_LLM=claude 会通过你已登录的 Claude Code 调用模型，
@@ -93,7 +93,7 @@ ampup-memory studio                    # 打开 http://127.0.0.1:8080/studio/
 
 ### 3. 让它持续学习
 
-安装 Claude Code 插件后，每个新会话开始时都会请求建议，结束时会把经验教给记忆：
+安装 Claude Code 插件后，每个新会话开始时都会请求建议，结束时会把经验写入记忆：
 
 ```text
 /plugin marketplace add A79-ai/ampup-memory
