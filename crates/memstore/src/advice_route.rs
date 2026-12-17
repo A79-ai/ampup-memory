@@ -460,6 +460,11 @@ pub struct Asked {
     /// Its place, in words: the session's first request, a later message from the user, the agent's own call, or
     /// a step of the agent's with no new message (each with the session's first request).
     pub place: String,
+    /// Its place in a word, as a lookup keeps it (`crate::advice_lookups::Judged`): `first` (the session's first
+    /// request), `later` (a later message from the user), `agent_first` and `agent` (the agent's own call, about the
+    /// first request or not), `step_new`, `step_first` and `step_later` (a hook's step: a new message since the last
+    /// step, or none, on the first request or a later one).
+    pub kind: &'static str,
     /// The end of the conversation so far, when the caller sent it.
     pub conversation: Option<String>,
     /// No message from the user comes with the request: it is the agent's own call (its words for what it does
@@ -483,16 +488,20 @@ impl Asked {
     /// `question` asked in a session whose first request (its task, once named) is `first`, with the conversation
     /// so far, if any.
     pub fn in_session(first: &str, question: &str, conversation: Option<&str>) -> Self {
-        let place = if first_of(first, question) {
-            FIRST_REQUEST.to_string()
+        let (place, kind) = if first_of(first, question) {
+            (FIRST_REQUEST.to_string(), "first")
         } else {
-            format!(
-                "a later message from the user in this session, whose first request was: {}",
-                cut(first)
+            (
+                format!(
+                    "a later message from the user in this session, whose first request was: {}",
+                    cut(first)
+                ),
+                "later",
             )
         };
         Asked {
             place,
+            kind,
             conversation: conversation_end(conversation),
             no_user_message: false,
         }
@@ -501,18 +510,25 @@ impl Asked {
     /// `question` from the agent's own call (`get_advice` with no hook's cap): its words for what it is doing now or
     /// next, not a message from the user.
     pub fn agent(first: &str, question: &str) -> Self {
-        let place = if first_of(first, question) {
-            "the agent's own call, about the session's first request: its words, not a message from the user"
-                .to_string()
+        let (place, kind) = if first_of(first, question) {
+            (
+                "the agent's own call, about the session's first request: its words, not a message from the user"
+                    .to_string(),
+                "agent_first",
+            )
         } else {
-            format!(
-                "the agent's own call, its words for what it is doing now or next, not a message from the user; \
-                 the session's first request was: {}",
-                cut(first)
+            (
+                format!(
+                    "the agent's own call, its words for what it is doing now or next, not a message from the user; \
+                     the session's first request was: {}",
+                    cut(first)
+                ),
+                "agent",
             )
         };
         Asked {
             place,
+            kind,
             conversation: None,
             no_user_message: true,
         }
@@ -538,8 +554,14 @@ impl Asked {
                 cut(first)
             ),
         };
+        let kind = match (new, first_of(first, question)) {
+            (true, _) => "step_new",
+            (false, true) => "step_first",
+            (false, false) => "step_later",
+        };
         Asked {
             place,
+            kind,
             conversation: None,
             no_user_message: !new,
         }
@@ -549,6 +571,7 @@ impl Asked {
     pub fn opening() -> Self {
         Asked {
             place: FIRST_REQUEST.into(),
+            kind: "first",
             conversation: None,
             no_user_message: false,
         }
@@ -725,7 +748,7 @@ pub async fn fits(
     let head: String = advice.chars().take(3_000).collect();
     let mut state = serde_json::json!({"request": question});
     let asked = asked();
-    crate::advice_lookups::judged(question, asked.as_ref().map(|a| a.place.as_str()));
+    crate::advice_lookups::judged(question, asked.as_ref().map(|a| a.kind));
     let no_user_message = asked.as_ref().is_some_and(|a| a.no_user_message);
     if let Some(a) = asked {
         state["asked"] = serde_json::json!(a.place);
@@ -965,7 +988,7 @@ pub async fn fits_chat(
 ) -> Fit {
     let head: String = advice.chars().take(3_000).collect();
     let mut stated = String::new();
-    crate::advice_lookups::judged(question, asked().as_ref().map(|a| a.place.as_str()));
+    crate::advice_lookups::judged(question, asked().as_ref().map(|a| a.kind));
     if let Some(a) = asked() {
         stated += &format!("\n\nAsked: {}", a.place);
         if let Some(c) = &a.conversation {
