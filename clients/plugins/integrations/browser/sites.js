@@ -4,9 +4,8 @@
 // `anchor` lists selectors for the composer's frame (found with closest()), which the "Add memory" button sits on.
 // When no composer selector matches, the button hides and nothing else on the page changes.
 //
-// These were written against each site's public markup (ChatGPT and Gemini as served without signing in; Claude
-// from its known composer, since it shows none without signing in) and are not verified against the signed-in
-// sites: check them there before relying on them.
+// These were originally written against public markup; ChatGPT's signed-in composer was checked in December 2026.
+// Sites change frequently, so re-check selectors against live signed-in sessions when a button stops appearing.
 globalThis.AMPUP_MEMORY_SITES = [
   {
     name: "ChatGPT",
@@ -14,6 +13,9 @@ globalThis.AMPUP_MEMORY_SITES = [
     composer: [
       '#prompt-textarea[contenteditable="true"]',
       'div[contenteditable="true"]#prompt-textarea',
+      // Signed in, the composer is a ProseMirror editor inside the composer form with no id (as of December 2026).
+      'form[data-type="unified-composer"] div.ProseMirror[contenteditable="true"]',
+      'form div.ProseMirror[contenteditable="true"]',
       'textarea[name="prompt"]',
       "textarea#mobile-composer-prompt",
       'form textarea[aria-label*="ChatGPT" i]',
