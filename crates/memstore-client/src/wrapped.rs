@@ -8,7 +8,7 @@
 //!
 //! | file | what it gives | how far back |
 //! |---|---|---|
-//! | `history.jsonl` | every prompt typed: when, in which project, the slash commands | as long as Claude Code keeps it, usually the whole year |
+//! | `history.jsonl` | every prompt typed in the terminal: when, in which project, the slash commands (the desktop app's sessions aren't in it: their prompts are counted from their transcripts) | as long as Claude Code keeps it, usually the whole year |
 //! | `stats-cache.json` | token totals per model (`/stats`), the days with activity | from the first `/stats`, usually most of the year |
 //! | `projects/<dir>/<session>.jsonl` | the transcripts: tools, connectors, skills, sub-agents, the receipts, the longest session | 30 days by default (`cleanupPeriodDays`) |
 //!
@@ -63,9 +63,10 @@ pub async fn run(opts: Options) -> Result<()> {
         "Reading Claude Code history for {year} in {}",
         root.display()
     );
-    let history = read_history(&root.join("history.jsonl"), lo, hi);
     let stats = read_stats(&root.join("stats-cache.json"), year);
+    let mut history = read_history(&root.join("history.jsonl"), lo, hi);
     let detail = read_transcripts(&root.join("projects"), lo, hi);
+    history.add_typed(&detail.typed);
     if history.minutes.is_empty() && detail.sessions == 0 {
         bail!("no Claude Code prompts from {year} on this machine: nothing to wrap yet");
     }
@@ -187,6 +188,39 @@ struct History {
     slash: HashMap<String, u64>,
     /// The year's first prompt (not a slash command): when, its text, its project.
     first: Option<(f64, String, String)>,
+}
+
+impl History {
+    /// Adds the prompts of sessions `history.jsonl` doesn't have, from their transcripts: the desktop app's sessions
+    /// (its Code tab writes transcripts but not `history.jsonl`), and any the file lost. A session it has keeps its own
+    /// count, so nothing counts twice.
+    fn add_typed(&mut self, typed: &HashMap<String, Typed>) {
+        for (id, s) in typed {
+            if s.minutes.is_empty() || !self.sessions.insert(id.clone()) {
+                continue;
+            }
+            self.minutes.extend(&s.minutes);
+            if !s.project.is_empty() {
+                *self.projects.entry(s.project.clone()).or_default() += s.minutes.len() as u64;
+            }
+            if let Some((t, text)) = &s.first
+                && self.first.as_ref().is_none_or(|f| *t < f.0)
+            {
+                self.first = Some((*t, text.clone(), s.project.clone()));
+            }
+        }
+        self.minutes.sort_unstable();
+    }
+}
+
+/// One session's typed prompts, from its transcript.
+#[derive(Default)]
+struct Typed {
+    /// When each was typed, in Unix minutes.
+    minutes: Vec<i64>,
+    project: String,
+    /// The first (not a slash command): when, and its text.
+    first: Option<(f64, String)>,
 }
 
 fn read_history(path: &Path, lo: f64, hi: f64) -> History {
@@ -414,6 +448,8 @@ struct Detail {
     commits: u64,
     pushes: u64,
     absolutely_right: u64,
+    /// Each session's typed prompts, by session id: for the prompt count where `history.jsonl` lacks the session.
+    typed: HashMap<String, Typed>,
     /// The longest session by time spent: minutes, project, start, prompts.
     longest: Option<(f64, String, f64, u64)>,
 }
@@ -452,6 +488,7 @@ impl Detail {
         self.commits += o.commits;
         self.pushes += o.pushes;
         self.absolutely_right += o.absolutely_right;
+        self.typed.extend(o.typed);
         if o.longest.as_ref().map(|l| l.0) > self.longest.as_ref().map(|l| l.0) {
             self.longest = o.longest;
         }
@@ -564,6 +601,16 @@ fn read_session(path: &Path, lo: f64, hi: f64) -> Detail {
         d.sessions = 1;
         d.starts.push(s.start);
         d.longest = Some((s.active / 60.0, project_name(&s.cwd), s.start, s.prompts));
+        if let Some(id) = path.file_stem().and_then(|s| s.to_str()) {
+            d.typed.insert(
+                id.to_string(),
+                Typed {
+                    minutes: std::mem::take(&mut s.minutes),
+                    project: project_name(&s.cwd),
+                    first: s.first.take(),
+                },
+            );
+        }
     }
     d
 }
@@ -575,6 +622,8 @@ struct Session {
     last: f64,
     active: f64,
     prompts: u64,
+    minutes: Vec<i64>,
+    first: Option<(f64, String)>,
 }
 
 /// Reads one transcript into `d`, and `s` for the session's own (not a sub-agent's). False: a program ran it.
@@ -632,7 +681,7 @@ fn scan(path: &Path, lo: f64, hi: f64, d: &mut Detail, mut s: Option<&mut Sessio
                 if let Some(s) = s.as_deref_mut()
                     && let Some(text) = human(&v)
                 {
-                    prompt(&text, d, s);
+                    prompt(&text, t, d, s);
                 }
             }
             _ => {}
@@ -779,7 +828,7 @@ fn human(v: &Value) -> Option<String> {
     (!t.is_empty()).then(|| t.to_string())
 }
 
-fn prompt(text: &str, d: &mut Detail, s: &mut Session) {
+fn prompt(text: &str, t: f64, d: &mut Detail, s: &mut Session) {
     if text.starts_with("[Request interrupted by user") {
         d.esc += 1;
         return;
@@ -792,6 +841,13 @@ fn prompt(text: &str, d: &mut Detail, s: &mut Session) {
         return;
     }
     s.prompts += 1;
+    s.minutes.push((t / 60.0) as i64);
+    if !text.starts_with('/') && s.first.as_ref().is_none_or(|f| t < f.0) {
+        s.first = Some((
+            t,
+            clip(&text.split_whitespace().collect::<Vec<_>>().join(" "), 160),
+        ));
+    }
     let w = words(text);
     let has = |xs: &[&str]| w.iter().any(|x| xs.contains(&x.as_str()));
     if has(&["please", "pls", "plz"]) {
