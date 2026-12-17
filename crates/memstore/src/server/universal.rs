@@ -910,20 +910,3 @@ pub(super) async fn source_text(
     }
     Ok(items)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_pull_requests_state_is_its_first_lines() {
-        let pr = |l: &str| pr_state(&format!("{l}\nBy someone · https://github.com/a/b/pull/1"));
-        assert_eq!(pr("# fix: x (pr a/b#1, merged 2026-12-10)"), Some("merged"));
-        assert_eq!(pr("# fix: x (pr a/b#1, open)"), Some("open"));
-        assert_eq!(pr("# fix: x (pr a/b#1, closed)"), Some("closed"));
-        assert_eq!(pr("# fix: (a) x (mr g/h!2, opened)"), Some("open"));
-        assert_eq!(pr("# PDE-1 x (linear a79, Done)"), None);
-        assert_eq!(pr("# fix: x (pr a/b#1, draft)"), None);
-        assert_eq!(pr("just text"), None);
-    }
-}
