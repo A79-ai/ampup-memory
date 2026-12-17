@@ -274,12 +274,12 @@ async fn email_gate(opts: &Options) -> Result<bool> {
         (Some(e), _) => e.trim().to_string(),
         (None, true) => {
             println!(
-                "Your Claude Code Wrapped is ready. We'll email you a code to check your address."
+                "Your Claude Code Wrapped is ready. First, your email: we'll send it a 6-digit code."
             );
-            println!("We'll also send you AmpUp Memory updates; unsubscribe anytime.");
+            println!("(We'll also send you AmpUp Memory updates; unsubscribe anytime.)\n");
             let a = match &suggested {
-                Some(s) => ask(&format!("Email [{s}]: "))?,
-                None => ask("Email: ")?,
+                Some(s) => ask(&format!("Press Enter to use {s}, or type another email: "))?,
+                None => ask("Type your email and press Enter: ")?,
             };
             if a.is_empty() {
                 suggested
@@ -314,9 +314,9 @@ async fn email_gate(opts: &Options) -> Result<bool> {
         );
         return Ok(false);
     }
-    println!("We emailed a code to {email}.");
+    println!("We emailed a 6-digit code to {email}. Check your inbox (and spam).");
     for left in (0..3).rev() {
-        let code = ask("Code: ")?;
+        let code = ask("Type the code and press Enter: ")?;
         match verify(token.clone(), code).await {
             Ok(v) => {
                 keep(v["email"].as_str().unwrap_or(&email))?;
