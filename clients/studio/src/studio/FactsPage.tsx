@@ -7,7 +7,7 @@ import { browse } from "../memory/api";
 import { displayName, humanize } from "../memory/format";
 import { Inspector } from "../memory/inspector";
 import { Icon } from "../memory/ui";
-import { BackLink, CloseButton, FilterSection, ListBar, ListHead, ListSplit, Pick, SearchBox, SidePanel, SortFilter, useSidePanel, type HeadCol } from "./listKit";
+import { FilterSection, ListBar, ListHead, ListSplit, Pick, SearchBox, SidePanel, SidePanelBar, SortFilter, useSidePanel, type HeadCol } from "./listKit";
 import type {
   Child,
   Focus,
@@ -432,10 +432,7 @@ export function FactsPage({
             panel={
               picked ? (
                 <SidePanel label={pickedRow?.title ?? picked.join("/")} className="fp-detail">
-                  <div className="fp-detail-bar">
-                    <BackLink what="entities" onBack={panel.back} />
-                    <CloseButton onClose={onClose} />
-                  </div>
+                  <SidePanelBar className="fp-detail-bar" what="entities" onBack={panel.back} onClose={onClose} />
                   {/* The Explorer's entity page, in the memory browser's styles (scoped to `.memory`). */}
                   <div className="memory fp-entity">
                     <Inspector

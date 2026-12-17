@@ -210,7 +210,7 @@
     max-width: none;
   }
 }
-.tcn-index-end .tr-panel-acts::before {
+.tcn-index-end .lv-panel-acts::before {
   display: none;
 }
 

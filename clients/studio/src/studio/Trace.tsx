@@ -31,7 +31,7 @@ import { isSearch, searchArgs, Why } from "../memory/why";
 import { COMPARE_MIN, count, type Arm, type ModelUse } from "./traceStats";
 import { cutAt, headline, withShortUrls } from "./urls";
 import { UrlText } from "./UrlText";
-import { CloseButton } from "./listKit";
+import { SidePanelBar } from "./listKit";
 import { optionsOf } from "../memory/hashOptions";
 import { briefOfSession, FixStrip } from "./sendToAgent";
 
@@ -1095,12 +1095,13 @@ export function PanelBar({ onBack, onFull, onClose }: Embedded) {
     </svg>
   );
   return (
-    <div className="tr-panel-bar">
-      <button type="button" className="ap-link lv-back" onClick={onBack}>
-        ← All traces
-      </button>
-      <span className="tr-panel-acts">
-        {href ? (
+    <SidePanelBar
+      className="tr-panel-bar"
+      what="traces"
+      onBack={onBack}
+      onClose={onClose}
+      actions={
+        href ? (
           <a className="tr-panel-ic" href={href} target="_blank" rel="noopener noreferrer" title="Open in a new tab" aria-label="Open in a new tab">
             {icon}
           </a>
@@ -1108,10 +1109,9 @@ export function PanelBar({ onBack, onFull, onClose }: Embedded) {
           <button type="button" className="tr-panel-ic" onClick={onFull} title="Open as a page" aria-label="Open as a page">
             {icon}
           </button>
-        )}
-        <CloseButton onClose={onClose} />
-      </span>
-    </div>
+        )
+      }
+    />
   );
 }
 

@@ -19,11 +19,10 @@ const Beside = createContext(false);
 /**
  * The page's search and "Sort & filter", over its tiles: what they pick is what the tiles count. Narrow, with an item
  * open in the list's place, it hides, as the list does. Given to `ListSplit` as its `bar`, it knows from it whether an
- * item is open beside the list; `open` is only for a bar placed on its own.
+ * item is open beside the list: then it sits over the list's column, with the page's `title`.
  */
-export function ListBar({ open: given, title, children }: { open?: boolean; title?: string; children: React.ReactNode }) {
-  const beside = useContext(Beside);
-  const open = given ?? beside;
+export function ListBar({ title, children }: { title?: string; children: React.ReactNode }) {
+  const open = useContext(Beside);
   // Over the list's column, the bar's height goes on the list as `--lv-bar-h`: its scrollbar starts under the bar.
   const bar = useRef<HTMLDivElement>(null);
   useLayoutEffect(() => {
@@ -466,7 +465,7 @@ export function SortFilter<S extends string>({
 }
 
 /** The close in an open item's corner (wide; narrow, its "← All …" link does it). */
-export function CloseButton({ onClose }: { onClose: () => void }) {
+function CloseButton({ onClose }: { onClose: () => void }) {
   return (
     <button className="lv-close" aria-label="Close" title="Close" onClick={onClose}>
       <Icon name="close" size={16} />
@@ -483,7 +482,58 @@ export function BackLink({ what, onBack }: { what: string; onBack: () => void })
   );
 }
 
-/** The item open beside a list: the panel `ListSplit` slides in. Each page draws its own head inside it. */
+/**
+ * An open item's top bar: "← All …" on the left (narrow only), then the item's own controls (`actions`) and its close
+ * on the right. `className` is the page's bar, which places it (Facts' overlaps the entity under it; a trace's sits in
+ * the corner of its title row).
+ */
+export function SidePanelBar({
+  what,
+  onBack,
+  onClose,
+  actions,
+  className,
+}: {
+  what: string;
+  onBack: () => void;
+  onClose: () => void;
+  actions?: React.ReactNode;
+  className: string;
+}) {
+  return (
+    <div className={className}>
+      <BackLink what={what} onBack={onBack} />
+      {actions ? (
+        <span className="lv-panel-acts">
+          {actions}
+          <CloseButton onClose={onClose} />
+        </span>
+      ) : (
+        <CloseButton onClose={onClose} />
+      )}
+    </div>
+  );
+}
+
+/** An open item's title row: its title and buttons (`children`), its close at the end. */
+export function SidePanelHead({
+  onClose,
+  className = "lv-head",
+  children,
+}: {
+  onClose: () => void;
+  className?: string;
+  children: React.ReactNode;
+}) {
+  return (
+    <div className={className}>
+      {children}
+      <CloseButton onClose={onClose} />
+    </div>
+  );
+}
+
+/** The item open beside a list: the panel `ListSplit` slides in, its top a `SidePanelBar` or a `SidePanelHead`. */
 export function SidePanel({
   label,
   className,
@@ -687,6 +737,7 @@ export function ListSplit({
   list,
   panel,
   className,
+  data,
   children,
 }: {
   state: Pick<PanelState, "picked" | "beside">;
@@ -697,6 +748,8 @@ export function ListSplit({
   panel?: React.ReactNode;
   /** The split's own class, for a page's styles (`trc-split`). */
   className?: string;
+  /** The split's own `data-` attributes (`data-review`), for tests and styles. */
+  data?: Record<`data-${string}`, string>;
   /** The list column's content: its `ListHead`, its rows, its notes. */
   children: React.ReactNode;
 }) {
@@ -707,7 +760,7 @@ export function ListSplit({
     <Beside.Provider value={state.beside}>
       {!state.beside && bar}
       {above}
-      <div ref={split} className={splitClass(state.picked, state.beside, className)}>
+      <div ref={split} className={splitClass(state.picked, state.beside, className)} {...data}>
         <aside
           {...aside}
           className={listClass ? `lv-list ${listClass}` : "lv-list"}

@@ -12,7 +12,7 @@ import { useChoice, useOption } from "../memory/hashOptions";
 import { useOrgLabel } from "../memory/orgLabel";
 import type { DocVersion, Selection } from "../memory/types";
 import { RangeSeg, useAdviceScope } from "./adviceScope";
-import { BackLink, CloseButton, FilterSection, ListBar, ListHead, ListSplit, MetaList, MetaStyle, SearchBox, Seg, SidePanel, SortFilter, TileFilter, useCardMeta, useSidePanel, type CardMeta, type HeadCol, type MetaField } from "./listKit";
+import { BackLink, FilterSection, ListBar, ListHead, ListSplit, MetaList, MetaStyle, SearchBox, Seg, SidePanel, SidePanelHead, SortFilter, TileFilter, useCardMeta, useSidePanel, type CardMeta, type HeadCol, type MetaField } from "./listKit";
 import { Avatar, Person, personLabel, SessionTable, WentChip } from "./sessionTable";
 import { prHref, prNumber } from "./forge";
 
@@ -2615,7 +2615,7 @@ function Detail({
   return (
     <SidePanel label={l.situation}>
       <BackLink what="advice" onBack={onBack} />
-      <div className="lv-head">
+      <SidePanelHead onClose={onClose}>
         <h2>{l.situation || l.title}</h2>
         {!editing && !review && (
           <>
@@ -2638,8 +2638,7 @@ function Detail({
             ) : null}
           </>
         )}
-        <CloseButton onClose={onClose} />
-      </div>
+      </SidePanelHead>
       {l.title && l.title !== l.situation && (
         <p className="lv-sub">{inline(l.title)}</p>
       )}

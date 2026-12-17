@@ -13,7 +13,6 @@ import { useOption } from "./hashOptions";
 import { SessionTable, WentChip } from "../studio/sessionTable";
 import {
   BackLink,
-  CloseButton,
   FilterSection,
   ListBar,
   ListHead,
@@ -22,6 +21,8 @@ import {
   SearchBox,
   Seg,
   SidePanel,
+  SidePanelBar,
+  SidePanelHead,
   SortFilter,
   TileFilter,
   MetaList,
@@ -1400,10 +1401,7 @@ function SkillPage({
   if (!d)
     return (
       <div className="rs-page">
-        <div className="rs-detail-bar">
-          <BackLink what="skills" onBack={onBack} />
-          <CloseButton onClose={onClose} />
-        </div>
+        <SidePanelBar className="rs-detail-bar" what="skills" onBack={onBack} onClose={onClose} />
         {error ? (
           <p className="rs-error">{error}</p>
         ) : (
@@ -1416,7 +1414,7 @@ function SkillPage({
   return (
     <div className="rs-page">
       <BackLink what="skills" onBack={onBack} />
-      <div className="rs-head">
+      <SidePanelHead className="rs-head" onClose={onClose}>
         <div className="rs-head-main">
           <h2>{d.title ?? d.name}</h2>
           <div className="rs-where">
@@ -1456,8 +1454,7 @@ function SkillPage({
             {reviewing ? "Reviewing…" : p ? "Review again" : "Review now"}
           </button>
         )}
-        <CloseButton onClose={onClose} />
-      </div>
+      </SidePanelHead>
       {reviewing && (
         <p className="muted rs-note">
           The learning model is reading the skill against how its sessions went.

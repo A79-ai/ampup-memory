@@ -1015,6 +1015,136 @@ function TraceSessions({
           </ListBar>
   );
 
+  // No sessions of the reader's own: an admin's Whose stays, so everyone's sessions are a click away, and the
+  // OpenTelemetry traces the reader may read, with their own filters.
+  const noneBar = (onWhose || otelOffered) && (
+    <ListBar title={overview ? "All memory" : "Traces"}>
+      {otelOffered && <SearchBox value={typed} onChange={setTyped} label="Search traces" />}
+      <SortFilter
+        modal={FILTER_MODAL}
+        columns={otelOffered ? <ColumnsList view={view} /> : undefined}
+        meta={otelOffered ? <MetaList meta={cardMeta} /> : undefined}
+        narrowed={!!onWhose || !!via || !!service || days !== 30}
+        onClear={() => {
+          // Every filter back to its default, what is kept for the next visit too.
+          setOptions(CLEARED);
+          setSource(null);
+          setService(null);
+          setDays(30);
+          if (onWhose) onWhose("all");
+        }}
+      >
+        {sourceFilter}
+        {onWhose && (
+          <FilterSection title="Whose">
+            <Seg label="Whose" items={WHOSE} on={whose} set={(w) => w !== whose && onWhose(w)} />
+          </FilterSection>
+        )}
+        {otelOffered && (
+          <FilterSection title="Period">
+            <Seg label="Period" items={PERIODS} on={String(days)} set={(v) => setDays(Number(v) as Days)} />
+          </FilterSection>
+        )}
+      </SortFilter>
+    </ListBar>
+  );
+  const noneNote = (
+    <p className="ap-pad ap-muted">
+      No sessions of yours yet. They show here once an agent with AmpUp Memory's hooks ends one.
+      {onWhose && (
+        <>
+          {" "}
+          <button type="button" className="ap-link trc-all" onClick={() => onWhose("all")}>
+            See everyone&rsquo;s
+          </button>
+        </>
+      )}
+    </p>
+  );
+  // The list an engine without the table sends: its own filters, over its tiles.
+  const legacyBar = (
+    <ListBar title={overview ? "All memory" : "Traces"}>
+      <SearchBox value={typed} onChange={setTyped} label="Search sessions" />
+      <SortFilter
+        modal={FILTER_MODAL}
+        narrowed={
+          (!!onWhose && whose !== "all") ||
+          !!arm ||
+          !!outcome ||
+          (!mine && !!kind) ||
+          days !== 30 ||
+          !!user ||
+          (!!named && named !== names?.[0])
+        }
+        onClear={() => {
+          // Every filter back to its default, what is kept for the next visit too.
+          setOptions(CLEARED);
+          setArm(null);
+          setOutcome(null);
+          setKind(null);
+          setDays(30);
+          // Everyone's, as Advice's Clear: the person and the agent go with the view.
+          if (onWhose && whose !== "all") return onWhose("all");
+          if (user) onUser(undefined);
+          if (mine && names?.[0] && agent !== names[0]) onAgent(names[0]);
+        }}
+      >
+        {onWhose && (
+          <FilterSection title="Whose">
+            <Seg label="Whose" items={WHOSE} on={whose} set={(w) => w !== whose && onWhose(w)} />
+          </FilterSection>
+        )}
+        {!mine && (
+          <FilterSection title="Person">
+            <Pick
+              label="Person"
+              items={[["", "Everyone"], ...people.map((p): [string, string] => [p, p])]}
+              on={user}
+              set={(p) => onUser(p || undefined)}
+            />
+          </FilterSection>
+        )}
+        {mine && (names?.length ?? 0) > 1 && (
+          <FilterSection title="Agent">
+            <Pick
+              label="Agent"
+              items={names!.map((a): [string, string] => [a, humanize(a)])}
+              on={agent}
+              set={onAgent}
+            />
+          </FilterSection>
+        )}
+        {listedKinds.length > 0 && (
+          <FilterSection title="Topic">
+            <Pick
+              label="Topic"
+              items={[
+                ["", "Any"],
+                ...listedKinds.map((k): [string, string] => [k.key, `${k.name} (${k.sessions})`]),
+              ]}
+              on={kind}
+              set={(v) => setKind(v || null)}
+            />
+          </FilterSection>
+        )}
+        <FilterSection title="Outcome">
+          <Seg label="Outcome" items={OUTCOMES} on={outcome} set={(v) => setOutcome(v || null)} />
+        </FilterSection>
+        <FilterSection title="Advice">
+          <Seg label="Advice" items={ARMS} on={arm} set={(v) => setArm(v || null)} />
+        </FilterSection>
+        <FilterSection title="Period">
+          <Seg
+            label="Period"
+            items={PERIODS}
+            on={String(days)}
+            set={(v) => setDays(Number(v) as Days)}
+          />
+        </FilterSection>
+      </SortFilter>
+    </ListBar>
+  );
+
   return (
     <div className={`studio ap lr ad trc${overview ? " trc-all" : ""}`}>
       <header className="lv-top">
@@ -1061,69 +1191,30 @@ function TraceSessions({
           )}
         </>
       ) : mine && names && !names.length && !named ? (
-        <>
-          {/* An admin's Whose stays, so everyone's sessions are a click away when their own are none; and the
-              OpenTelemetry traces the reader may read, with their own filters. */}
-          {(onWhose || otelOffered) && (
-            <ListBar open={panel.beside} title={overview ? "All memory" : "Traces"}>
-              {otelOffered && <SearchBox value={typed} onChange={setTyped} label="Search traces" />}
-              <SortFilter
-                modal={FILTER_MODAL}
-                columns={otelOffered ? <ColumnsList view={view} /> : undefined}
-                meta={otelOffered ? <MetaList meta={cardMeta} /> : undefined}
-                narrowed={!!onWhose || !!via || !!service || days !== 30}
-                onClear={() => {
-                  // Every filter back to its default, what is kept for the next visit too.
-                  setOptions(CLEARED);
-                  setSource(null);
-                  setService(null);
-                  setDays(30);
-                  if (onWhose) onWhose("all");
-                }}
-              >
-                {sourceFilter}
-                {onWhose && (
-                  <FilterSection title="Whose">
-                    <Seg label="Whose" items={WHOSE} on={whose} set={(w) => w !== whose && onWhose(w)} />
-                  </FilterSection>
-                )}
-                {otelOffered && (
-                  <FilterSection title="Period">
-                    <Seg label="Period" items={PERIODS} on={String(days)} set={(v) => setDays(Number(v) as Days)} />
-                  </FilterSection>
-                )}
-              </SortFilter>
-            </ListBar>
-          )}
-          <p className="ap-pad ap-muted">
-            No sessions of yours yet. They show here once an agent with AmpUp Memory's hooks ends one.
-            {onWhose && (
-              <>
-                {" "}
-                <button type="button" className="ap-link trc-all" onClick={() => onWhose("all")}>
-                  See everyone&rsquo;s
-                </button>
-              </>
-            )}
-          </p>
-          {otelRows.length > 0 && (
-            <ListSplit
-              state={panel}
-              className="trc-split"
-              list={{
-                label: "Traces",
-                className: "lv-cols-trace-table",
-                style: gridOf(view.cols),
-                ref: column,
-                onKeyDown: flip,
-              }}
-              panel={detail}
-            >
-              {otelNote && <p className="ap-muted ap-small lv-pad trs-otel-note">{otelNote}</p>}
-              {tableOf(false, bySession ? groupBySession(otelRows) : otelRows.map((o) => ({ o })))}
-            </ListSplit>
-          )}
-        </>
+        otelRows.length > 0 ? (
+          <ListSplit
+            state={panel}
+            className="trc-split"
+            bar={noneBar}
+            above={noneNote}
+            list={{
+              label: "Traces",
+              className: "lv-cols-trace-table",
+              style: gridOf(view.cols),
+              ref: column,
+              onKeyDown: flip,
+            }}
+            panel={detail}
+          >
+            {otelNote && <p className="ap-muted ap-small lv-pad trs-otel-note">{otelNote}</p>}
+            {tableOf(false, bySession ? groupBySession(otelRows) : otelRows.map((o) => ({ o })))}
+          </ListSplit>
+        ) : (
+          <>
+            {noneBar}
+            {noneNote}
+          </>
+        )
       ) : src.blocked ? (
         <p className="ap-pad ap-muted">{src.blocked}</p>
       ) : src.error ? (
@@ -1191,99 +1282,22 @@ function TraceSessions({
           </ListSplit>
       ) : (
         <>
-          <ListBar open={panel.beside} title={overview ? "All memory" : "Traces"}>
-            <SearchBox value={typed} onChange={setTyped} label="Search sessions" />
-            <SortFilter
-              modal={FILTER_MODAL}
-              narrowed={
-                (!!onWhose && whose !== "all") ||
-                !!arm ||
-                !!outcome ||
-                (!mine && !!kind) ||
-                days !== 30 ||
-                !!user ||
-                (!!named && named !== names?.[0])
-              }
-              onClear={() => {
-                // Every filter back to its default, what is kept for the next visit too.
-                setOptions(CLEARED);
-                setArm(null);
-                setOutcome(null);
-                setKind(null);
-                setDays(30);
-                // Everyone's, as Advice's Clear: the person and the agent go with the view.
-                if (onWhose && whose !== "all") return onWhose("all");
-                if (user) onUser(undefined);
-                if (mine && names?.[0] && agent !== names[0]) onAgent(names[0]);
-              }}
-            >
-              {onWhose && (
-                <FilterSection title="Whose">
-                  <Seg label="Whose" items={WHOSE} on={whose} set={(w) => w !== whose && onWhose(w)} />
-                </FilterSection>
-              )}
-              {!mine && (
-                <FilterSection title="Person">
-                  <Pick
-                    label="Person"
-                    items={[["", "Everyone"], ...people.map((p): [string, string] => [p, p])]}
-                    on={user}
-                    set={(p) => onUser(p || undefined)}
-                  />
-                </FilterSection>
-              )}
-              {mine && (names?.length ?? 0) > 1 && (
-                <FilterSection title="Agent">
-                  <Pick
-                    label="Agent"
-                    items={names!.map((a): [string, string] => [a, humanize(a)])}
-                    on={agent}
-                    set={onAgent}
-                  />
-                </FilterSection>
-              )}
-              {listedKinds.length > 0 && (
-                <FilterSection title="Topic">
-                  <Pick
-                    label="Topic"
-                    items={[
-                      ["", "Any"],
-                      ...listedKinds.map((k): [string, string] => [k.key, `${k.name} (${k.sessions})`]),
-                    ]}
-                    on={kind}
-                    set={(v) => setKind(v || null)}
-                  />
-                </FilterSection>
-              )}
-              <FilterSection title="Outcome">
-                <Seg label="Outcome" items={OUTCOMES} on={outcome} set={(v) => setOutcome(v || null)} />
-              </FilterSection>
-              <FilterSection title="Advice">
-                <Seg label="Advice" items={ARMS} on={arm} set={(v) => setArm(v || null)} />
-              </FilterSection>
-              <FilterSection title="Period">
-                <Seg
-                  label="Period"
-                  items={PERIODS}
-                  on={String(days)}
-                  set={(v) => setDays(Number(v) as Days)}
-                />
-              </FilterSection>
-            </SortFilter>
-          </ListBar>
-          <dl className="lv-tiles">
-            {src.tiles.map(([label, value, small]) => (
-              <div key={label}>
-                <dt>{label}</dt>
-                <dd>
-                  {value === null ? "—" : value.toLocaleString()} <small>{small}</small>
-                </dd>
-              </div>
-            ))}
-          </dl>
           <ListSplit
             state={panel}
             className="trc-split"
+            bar={legacyBar}
+            above={
+              <dl className="lv-tiles">
+                {src.tiles.map(([label, value, small]) => (
+                  <div key={label}>
+                    <dt>{label}</dt>
+                    <dd>
+                      {value === null ? "—" : value.toLocaleString()} <small>{small}</small>
+                    </dd>
+                  </div>
+                ))}
+              </dl>
+            }
             list={{
               label: "Sessions",
               className: `lv-cols-traces${who ? " lv-cols-who" : ""}`,
