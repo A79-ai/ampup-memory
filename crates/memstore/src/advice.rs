@@ -8837,6 +8837,7 @@ async fn route(
     // Whether this is the person's own advice: what each step of the lookup came to is noted under it
     // (`crate::advice_lookups`).
     let mine = space.owner.is_some();
+    crate::advice_lookups::judged(question, None);
     // Each candidate with the scope it is from: 0 the caller's own, `i` `also[i - 1]`.
     let (map, own) = offered(session, store, who, notes, space).await?;
     let mut maps = vec![map];

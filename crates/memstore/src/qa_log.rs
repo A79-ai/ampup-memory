@@ -1662,6 +1662,11 @@ fn session_bytes(p: &SessionPart) -> usize {
             + opt_bytes(&k.own)
             + opt_bytes(&k.beside)
             + opt_bytes(&k.error)
+            + k.judged.as_ref().map_or(0, |j| {
+                alloc(std::mem::size_of::<crate::advice_lookups::Judged>())
+                    + string_bytes(&j.request)
+                    + opt_bytes(&j.asked)
+            })
             + k.shared.as_ref().map_or(0, |v| {
                 alloc(std::mem::size_of::<Vec<String>>())
                     + alloc(v.capacity() * std::mem::size_of::<String>())
