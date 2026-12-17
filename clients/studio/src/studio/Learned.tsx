@@ -2877,7 +2877,12 @@ export function Learned({
     );
   }, [all, query, filter, sort, desc]);
 
-  const picked = lesson ? all.find((l) => lessonId(l) === lesson) : undefined;
+  // A link names a person's own note by its key and owner; the search knows only its key (`mine:<key>`): the reader's.
+  const picked = lesson
+    ? (all.find((l) => lessonId(l) === lesson) ??
+      all.find((l) => l.key === lesson && same(l.owner, me)) ??
+      all.find((l) => l.key === lesson))
+    : undefined;
   const open = !!picked && !listOnly;
   // The lesson picked with its text: read on its own when the list came without it (an engine that reads lists light).
   const [whole, setWhole] = useState<{ id: string; at: Lesson; l: Lesson } | null>(null);

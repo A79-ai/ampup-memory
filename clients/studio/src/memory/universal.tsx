@@ -181,8 +181,16 @@ function targetOf(item: Item): Target {
         : { kind: "repo-skills" },
     };
   }
-  // The search names an advice note's episode, not its lesson: the Advice page, every note.
-  if (item.kind === "advice") return { focus: { kind: "advice" } };
+  // An advice note opens on Advice by its lesson key, from the document it is kept as: `advice/<key>` is the team's
+  // `<key>`, `advice-mine/<hash>/<key>` a person's own `mine:<key>`. One the server names no document for: the list.
+  if (item.kind === "advice") {
+    const doc = item.document ?? "";
+    const mine = /^advice-mine\/[^/]+\/(.+)$/.exec(doc)?.[1];
+    const lesson = doc.startsWith("advice/")
+      ? doc.slice("advice/".length)
+      : mine && `mine:${mine}`;
+    return { focus: lesson ? { kind: "learned", lesson } : { kind: "advice" } };
+  }
   const { url } = refOf(item.source);
   if (url) return { url };
   return { focus: { kind: "episode", id: item.episode_id } };
