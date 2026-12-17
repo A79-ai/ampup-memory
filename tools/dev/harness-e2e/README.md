@@ -7,7 +7,7 @@ Checks, for each agent harness the plugin supports, that a team's basic flow sti
 3. Advice is learned from them.
 4. The advice reaches the agent in a later session, with no hook or engine error along the way.
 
-It is the regression gate for ingestion and advice retrieval.
+It is the regression gate for ingestion and advice retrieval. It runs when production promotes an engine build, not on pull requests or pushes; run it here before a change to the hooks or the advice path.
 
 ```bash
 tools/dev/harness-e2e/check.sh                 # claude-code, codex, cursor, copilot; team and personal

@@ -4373,9 +4373,20 @@ async fn open_session(
         if let Err(e) = client.tool("end_session", end).await {
             warn(format!("the session opened twice wasn't ended: {e:#}"));
         }
-        return Ok(Some(format!(
+        let mut context = format!(
             "AmpUp Memory session: {theirs} (pass it as session_id to get_advice when you need help and when a step is finished and you move to the next (moment next); the hooks end it)"
-        )));
+        );
+        // The advice this opening was served is still this prompt's (the other opening, a start's, had no prompt to
+        // ask with): dropped with the session, the task's advice never reached the agent.
+        if let Some(a) = v["advice"].as_str() {
+            let situation = v["situation"].as_str().unwrap_or_default();
+            context.push_str(&format!(
+                "\n{ADVICE_LEAD} (situation `{situation}`):\n{}",
+                capped(a)
+            ));
+            mark_advised(input);
+        }
+        return Ok(Some(context));
     }
     // What the user asked to be remembered, and what the team shares: the agent never calls start_session under
     // the hooks, so this is the only way it reads them.
