@@ -1,7 +1,9 @@
 //! `wrapped` (`/ampup-memory:wrapped`): a person's year with Claude Code, as a story page of full-screen slides.
-//! It asks the person to sign in to AmpUp Memory first, where nobody is (the sign-in alone: no org is joined or made,
-//! no hooks installed). Then everything is read on this machine and nothing is sent anywhere: the page is written
-//! under the client's config directory, readable by its owner alone, and opened in the browser.
+//! It asks for the person's email first, checked with a code the memory's server mails (`/wrapped/email`,
+//! `/wrapped/verify`): no account is made and no one signs in. In a terminal it asks for both; where it can't ask
+//! (a Claude app runs it), `--email` mails the code and `--code` checks it. A checked email is kept, so it asks once.
+//! The email is all that leaves this machine: everything else is read here, and the page is written under the
+//! client's config directory, readable by its owner alone, and opened in the browser.
 //!
 //! Claude Code keeps three things this reads (under `CLAUDE_CONFIG_DIR`, else `~/.claude`), each reaching a
 //! different way back:
@@ -19,8 +21,9 @@
 use std::collections::{HashMap, HashSet};
 use std::io::BufRead as _;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 
 use super::index::{civil_from_days, days_from_civil, parse_time, unix_now};
@@ -39,12 +42,16 @@ pub struct Options {
     /// The name the cover greets (default: the first word of git's `user.name`).
     pub name: Option<String>,
     pub open: bool,
-    /// Print the sign-in URL instead of opening a browser.
-    pub no_browser: bool,
+    /// The email to mail a code to (where the client can't ask for one).
+    pub email: Option<String>,
+    /// The code that was mailed.
+    pub code: Option<String>,
 }
 
 pub async fn run(opts: Options) -> Result<()> {
-    sign_in(opts.no_browser).await?;
+    if !email_gate(&opts).await? {
+        return Ok(());
+    }
     let now = unix_now();
     let year = opts
         .year
@@ -155,26 +162,173 @@ pub async fn run(opts: Options) -> Result<()> {
     Ok(())
 }
 
-/// Signs in to the memory's server where nobody is signed in to it: the sign-in alone, which `join` would follow
-/// with choosing, joining or making an org. A server on this machine needs none.
-async fn sign_in(no_browser: bool) -> Result<()> {
-    let c = super::Client::from_env(std::time::Duration::from_secs(30));
-    if !c.unsigned_remote() {
-        return Ok(());
-    }
+/// The memory's server, where nobody need be signed in: the one this client uses, else the default.
+async fn server() -> Result<String> {
+    let c = super::Client::from_env(Duration::from_secs(30));
     let server = match c.url.is_empty() {
         true => crate::client::join_target(None, None)?.0,
         false => c.url.clone(),
     };
-    let server = crate::client::served_by(&server, None).await;
-    println!("Sign in to AmpUp Memory to see your Wrapped ({server}).");
-    let opts = crate::client::LoginOptions {
-        no_browser,
-        ..Default::default()
+    Ok(crate::client::served_by(&server, None)
+        .await
+        .trim_end_matches('/')
+        .to_string())
+}
+
+/// POSTs `body` to the server's `path`: its JSON answer, or its error message.
+async fn call(server: &str, path: &str, body: Value) -> Result<Value> {
+    let r = reqwest::Client::builder()
+        .timeout(Duration::from_secs(30))
+        .build()?
+        .post(format!("{server}{path}"))
+        .json(&body)
+        .send()
+        .await
+        .with_context(|| format!("couldn't reach {server}"))?;
+    let ok = r.status().is_success();
+    let status = r.status();
+    let v: Value = r.json().await.unwrap_or(Value::Null);
+    if !ok {
+        match v["error"].as_str() {
+            Some(e) => bail!("{e}"),
+            None => bail!("{server}{path} answered {status}"),
+        }
+    }
+    Ok(v)
+}
+
+/// The email the Claude account on this machine uses (`oauthAccount.emailAddress` in `.claude.json`), to suggest.
+fn claude_email() -> Option<String> {
+    let root = claude_dir()?;
+    let beside = root.join(".claude.json");
+    let home = root.parent().map(|h| h.join(".claude.json"));
+    let text = std::fs::read_to_string(&beside)
+        .ok()
+        .or_else(|| home.and_then(|h| std::fs::read_to_string(h).ok()))?;
+    let v: Value = serde_json::from_str(&text).ok()?;
+    v["oauthAccount"]["emailAddress"]
+        .as_str()
+        .map(|s| s.trim().to_string())
+        .filter(|s| s.contains('@'))
+}
+
+fn ask(prompt: &str) -> Result<String> {
+    use std::io::Write as _;
+    print!("{prompt}");
+    std::io::stdout().flush()?;
+    let mut s = String::new();
+    std::io::stdin().read_line(&mut s)?;
+    Ok(s.trim().to_string())
+}
+
+/// Checks the person's email before the page is made: true to go on. A checked email is kept
+/// (`wrapped/email`); a code mailed but not yet given, with its token, waits in `wrapped/pending.json`.
+async fn email_gate(opts: &Options) -> Result<bool> {
+    use std::io::IsTerminal as _;
+    let dir = crate::client::config_dir().join("wrapped");
+    let kept = dir.join("email");
+    let pending = dir.join("pending.json");
+    let me = crate::client::command_name();
+    let have = std::fs::read_to_string(&kept)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| s.contains('@'));
+    if opts.email.is_none() && opts.code.is_none() && have.is_some() {
+        return Ok(true);
+    }
+    let server = server().await?;
+    let verify = |token: String, code: String| {
+        let server = server.clone();
+        async move {
+            call(
+                &server,
+                "/wrapped/verify",
+                json!({"token": token, "code": code}),
+            )
+            .await
+        }
     };
-    let creds = crate::client::login(Some(&server), &opts).await?;
-    println!("Signed in as {}", creds.user);
-    Ok(())
+    let keep = |email: &str| -> Result<()> {
+        super::write_private(&dir, &kept, email)?;
+        let _ = std::fs::remove_file(&pending);
+        println!("Thanks: {email} is checked.");
+        Ok(())
+    };
+    if let Some(code) = &opts.code {
+        let p: Value = std::fs::read_to_string(&pending)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .with_context(|| {
+                format!(
+                    "no code is waiting: ask for one with `{me} wrapped --email you@example.com`"
+                )
+            })?;
+        let token = p["token"].as_str().unwrap_or_default().to_string();
+        let v = verify(token, code.clone()).await?;
+        keep(v["email"].as_str().unwrap_or_default())?;
+        return Ok(true);
+    }
+    let tty = std::io::stdin().is_terminal();
+    let suggested = claude_email();
+    let email = match (&opts.email, tty) {
+        (Some(e), _) => e.trim().to_string(),
+        (None, true) => {
+            println!(
+                "Your Claude Code Wrapped is ready. We'll email you a code to check your address."
+            );
+            println!("We'll also send you AmpUp Memory updates; unsubscribe anytime.");
+            let a = match &suggested {
+                Some(s) => ask(&format!("Email [{s}]: "))?,
+                None => ask("Email: ")?,
+            };
+            if a.is_empty() {
+                suggested
+                    .clone()
+                    .context("type your email to see your Wrapped")?
+            } else {
+                a
+            }
+        }
+        (None, false) => {
+            let hint = suggested
+                .map(|s| format!(" (this machine's Claude account uses {s})"))
+                .unwrap_or_default();
+            bail!(
+                "Wrapped asks for your email first, checked with a code{hint}. Run `{me} wrapped --email you@example.com`, then `{me} wrapped --code <the code>`."
+            );
+        }
+    };
+    let v = call(&server, "/wrapped/email", json!({"email": email})).await?;
+    let token = v["token"]
+        .as_str()
+        .context("the server sent no token")?
+        .to_string();
+    super::write_private(
+        &dir,
+        &pending,
+        &json!({"email": email, "token": token}).to_string(),
+    )?;
+    if !tty {
+        println!(
+            "We emailed a code to {email}. Run `{me} wrapped --code <the code>` to see your Wrapped."
+        );
+        return Ok(false);
+    }
+    println!("We emailed a code to {email}.");
+    for left in (0..3).rev() {
+        let code = ask("Code: ")?;
+        match verify(token.clone(), code).await {
+            Ok(v) => {
+                keep(v["email"].as_str().unwrap_or(&email))?;
+                return Ok(true);
+            }
+            Err(e) if left > 0 => println!("{e:#}"),
+            Err(e) => {
+                return Err(e.context(format!("run `{me} wrapped` again for a new code")));
+            }
+        }
+    }
+    Ok(false)
 }
 
 /// Where Claude Code keeps its files.

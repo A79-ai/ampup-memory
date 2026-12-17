@@ -1521,6 +1521,11 @@ pub fn sign_in_hint() -> String {
     }
 }
 
+/// The command this person runs the client by: the launcher's (`npx ampup-memory`), else `ampup-memory-client`.
+pub fn command_name() -> String {
+    launcher().unwrap_or_else(|| crate::naming::CLIENT_BIN.to_string())
+}
+
 /// The command a launcher ran this client as (AMPUP_MEMORY_LAUNCHER, such as `npx ampup-memory`), for the commands
 /// a message tells the person to run; a plain short command only.
 fn launcher() -> Option<String> {
