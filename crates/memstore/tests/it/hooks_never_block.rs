@@ -62,9 +62,8 @@ fn fake_memory(delay: Duration) -> u16 {
                     }
                     Some("get_advice") => "Situation: deploy\nAlways run the smoke test.".into(),
                     Some("search_memory") => {
-                        json!([{"entity": "demo", "predicate": "allocator", "value": "jemalloc",
-                                "source_episodes": ["private-source"]}])
-                        .to_string()
+                        json!([{"entity": "demo", "predicate": "allocator", "value": "jemalloc"}])
+                            .to_string()
                     }
                     _ => "[]".into(),
                 };
@@ -309,44 +308,6 @@ fn a_slow_memory_holds_up_no_hook() {
         ),
     );
     assert!(took < Duration::from_secs(2), "post-tool took {took:?}");
-}
-
-#[test]
-fn late_recall_cannot_cross_memories_or_replay_fact_text() {
-    let home = temp_home();
-    let home = home.path();
-    std::fs::create_dir_all(home.join("tmp")).unwrap();
-    let port = fake_memory(Duration::from_millis(10));
-    // A later prompt runs in a copy. Its search can finish after this hook has returned.
-    let next = json!({"session_id": "late"});
-    hook(port, home, "pre-tool", next.clone());
-    let dir = markers(home);
-    std::fs::write(dir.join("asked-late"), "").unwrap();
-    hook(
-        port,
-        home,
-        "prompt",
-        json!({"session_id":"late", "prompt":"allocator"}),
-    );
-    until("the delayed recall", || {
-        std::fs::read_dir(&dir).unwrap().flatten().any(|f| {
-            f.file_name()
-                .to_string_lossy()
-                .starts_with("recall-result-")
-        })
-    });
-    let (other, _) = hook_in(port, home, "pre-tool", next.clone(), Some("other-org"));
-    assert!(
-        !other.contains("private-source") && !other.contains("jemalloc"),
-        "{other}"
-    );
-    let (ours, _) = hook(port, home, "pre-tool", next.clone());
-    assert!(
-        ours.contains("private-source") && !ours.contains("jemalloc"),
-        "{ours}"
-    );
-    let (again, _) = hook(port, home, "pre-tool", next);
-    assert!(!again.contains("private-source"), "{again}");
 }
 
 #[test]

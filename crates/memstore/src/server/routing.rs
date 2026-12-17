@@ -95,8 +95,6 @@ pub async fn within(
     // Run on its own task as part of the lookup it was started in (`crate::advice_lookups`), for the repository its
     // session runs in (`crate::advice_route::session_repo`): a task-local doesn't cross a spawn.
     let job = crate::advice_route::carry_repo(crate::advice_lookups::carry(job));
-    // Capture before spawning. Marks through the response belong to the original caller.
-    let job = crate::phases::carry("route: ", job);
     // Its model calls a step of the request's trace ([`memstore_core::genai_trace`]), every one of them, though the
     // request answers before they are made: the request's span waits for the step's.
     let job = memstore_core::genai_trace::within_kind(

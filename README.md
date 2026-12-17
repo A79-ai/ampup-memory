@@ -8,8 +8,6 @@
 [![PyPI](https://img.shields.io/pypi/v/ampup-memory?label=PyPI%20ampup-memory&color=brightgreen)](https://pypi.org/project/ampup-memory/)
 [![npm](https://img.shields.io/npm/v/ampup-memory?label=npm%20ampup-memory&color=brightgreen)](https://www.npmjs.com/package/ampup-memory)
 
-English · [简体中文](docs/readme/README.zh-CN.md) · [日本語](docs/readme/README.ja.md) · [한국어](docs/readme/README.ko.md)
-
 Your coding agent re-reads the same files and repeats the same mistakes, session after session. AmpUp Memory
 learns what worked in past runs and hands that advice to the next one. It runs on your laptop, it's written in
 Rust, and with Claude Code there's no API key to set.

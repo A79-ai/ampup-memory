@@ -9,7 +9,7 @@
 # - notices (Third-party notices): what tools/packaging/licenses/THIRD-PARTY-NOTICES.txt is made from.
 # - studio (Studio build): clients/studio/.
 # - iam (IAM templates): the terraform modules.
-# - numbers (Benchmark numbers): benchmarks/ and the READMEs that quote its results (README.md, docs/readme/,
+# - numbers (Benchmark numbers): benchmarks/ and the READMEs that quote its results (README.md,
 #   clients/plugins/*/README.md).
 # A change to CI itself (.github/workflows/ci.yml, this script, .github/actions/) runs every job, and so does an
 # empty list.
@@ -29,4 +29,4 @@ echo "rust=$(grep -vE "$docs" <<<"$files" | grep -vE "$own" | grep -q . && echo 
 echo "notices=$(has "$notices")"
 echo "studio=$(has '^clients/studio/')"
 echo "iam=$(has '^tools/deploy/(iam|gcp/terraform)/')"
-echo "numbers=$(has '^(benchmarks/|README\.md$|docs/readme/|clients/plugins/[^/]+/README\.md$)')"
+echo "numbers=$(has '^(benchmarks/|README\.md$|clients/plugins/[^/]+/README\.md$)')"
