@@ -1492,7 +1492,8 @@ a.lr-pr:hover {
     height: min(var(--ad-fill), calc(100vh - var(--lv-stick, 0px)));
     min-height: 0;
     overflow-y: auto;
-    overscroll-behavior: contain;
+    /* No overscroll containment: once the page has scrolled and a column sticks to the window's top, a wheel past
+       the column's top must carry on to the page, or the page's head above it can never be scrolled back to. */
   }
 }
 @media (max-width: 860px) {
