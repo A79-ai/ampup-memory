@@ -2016,6 +2016,68 @@ pub fn held_out(
     }
 }
 
+/// The team's notes each session has had so far, handed or (in the holdout arm) held back, by scope, caller and
+/// session, each with when it was last added to: a session gets each of the team's notes once ([`not_had`]). A hook
+/// asks at every prompt, and each ask handed again whatever of the team's still bore on it: replayed on 60 of the
+/// team's own sessions with 17 standing rules, that was 9.8 lines of the team's a session for 3.9 notes. Held in this
+/// process alone, so a session served by two of a deployment's processes may get one note twice.
+static TEAM_HAD: LazyLock<Mutex<HashMap<String, Had>>> = LazyLock::new(Default::default);
+/// When a session last had one of the team's notes, and the notes it had.
+type Had = (std::time::Instant, HashSet<String>);
+/// The most sessions [`TEAM_HAD`] tracks at once: past it, those idle longest go.
+const TEAM_HAD_MAX: usize = 10_000;
+
+fn had_key(scope: &crate::Scope, user: &str, session: &str) -> String {
+    format!("{scope}\0{user}\0{session}")
+}
+
+/// `notes` (the user's own and the team's, as read) without the team's that session `session` of `user` in `scope`
+/// has had ([`had`]). Their own are handed at every ask, as before. With no session named, as they are.
+pub fn not_had(
+    scope: &crate::Scope,
+    user: &str,
+    session: Option<&str>,
+    (mine, team): (Vec<String>, Vec<String>),
+) -> (Vec<String>, Vec<String>) {
+    let Some(s) = session else {
+        return (mine, team);
+    };
+    let all = TEAM_HAD.lock().unwrap();
+    let Some((_, had)) = all.get(&had_key(scope, user, s)) else {
+        return (mine, team);
+    };
+    (
+        mine,
+        team.into_iter().filter(|n| !had.contains(n)).collect(),
+    )
+}
+
+/// Notes that session `session` of `user` in `scope` had the team's notes `team` (handed, or held back in the
+/// holdout arm, which counts the same: each arm's record names a note once), so later asks in it don't hand them
+/// again ([`not_had`]).
+pub fn had(scope: &crate::Scope, user: &str, session: Option<&str>, team: &[String]) {
+    let Some(s) = session.filter(|_| !team.is_empty()) else {
+        return;
+    };
+    let mut all = TEAM_HAD.lock().unwrap();
+    if all.len() >= TEAM_HAD_MAX {
+        let idle = crate::sessions::idle();
+        all.retain(|_, (at, _)| at.elapsed() < idle);
+        if all.len() >= TEAM_HAD_MAX {
+            let mut by_age: Vec<_> = all.iter().map(|(k, (at, _))| (*at, k.clone())).collect();
+            by_age.sort();
+            for (_, k) in by_age.into_iter().take(TEAM_HAD_MAX / 10) {
+                all.remove(&k);
+            }
+        }
+    }
+    let e = all
+        .entry(had_key(scope, user, s))
+        .or_insert_with(|| (std::time::Instant::now(), HashSet::new()));
+    e.0 = std::time::Instant::now();
+    e.1.extend(team.iter().cloned());
+}
+
 /// `out` (`start_session`'s answer) with what the user and their team asked to be remembered, within [`NOTES`].
 /// `later`: none were handed (the session opened with no context), and these many of each are kept, which the
 /// answer says, and that the session's first get_advice hands the ones that bear on its task.

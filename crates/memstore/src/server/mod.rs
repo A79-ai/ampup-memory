@@ -19144,11 +19144,14 @@ async fn mcp(
                                 .is_some_and(|s| s.arm == crate::sessions::HOLDOUT);
                             let team = match remembered.1.is_empty() {
                                 true => vec![],
-                                false => ids.of(&crate::keep::within(
-                                    crate::keep::NOTES,
-                                    remembered.clone(),
-                                )
-                                .1),
+                                false => {
+                                    let fit =
+                                        crate::keep::within(crate::keep::NOTES, remembered.clone())
+                                            .1;
+                                    // Had now, in either arm: its later asks don't hand them again.
+                                    crate::keep::had(scope, who.user(), Some(&l.answer_id), &fit);
+                                    ids.of(&fit)
+                                }
                             };
                             let (remembered, _) = crate::keep::held_out(holdout, remembered);
                             let (team, withheld) = match holdout {
@@ -21863,6 +21866,8 @@ async fn advise_tool(
                 Default::default()
             });
         let judge = crate::keep::judges(store, scope).await;
+        // The team's this session had already are not handed again: the room goes to their own and to any new one.
+        let notes = crate::keep::not_had(scope, who.user(), id, notes);
         let notes = crate::keep::within(
             crate::keep::NOTES,
             crate::keep::bearing_on(question, notes, judge).await,
@@ -22102,6 +22107,12 @@ async fn advise_tool(
             _ => crate::sessions::held_out(store, scope, who, sid, until).await,
         };
         let ((mine, team), withheld) = crate::keep::held_out(arm != Some(false), notes);
+        // Had in either arm, under the id the call named, as `not_had` reads it. Not where the arm isn't known: that
+        // hand is recorded nowhere, so a later ask that knows it hands (or holds back) them and records it.
+        if arm.is_some() {
+            crate::keep::had(scope, who.user(), id, &team);
+            crate::keep::had(scope, who.user(), id, &withheld);
+        }
         if let Some(sid) = sid {
             let (shared, withheld) = match arm {
                 Some(_)
