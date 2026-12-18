@@ -136,7 +136,7 @@ pub async fn run(opts: Options) -> Result<()> {
         "prompts": history.minutes,
         "days_extra": stats.days,
         "sessions": history.sessions.len(),
-        "first": history.first.as_ref().map(|(t, text, project)| json!({"t": *t as i64, "text": text, "project": project})),
+        "firsts": history.firsts(),
         "projects": top(&history.projects, 3),
         "slash": top(&history.slash, 5),
         "tokens": tokens,
@@ -364,11 +364,38 @@ struct History {
     per_session: HashMap<String, u64>,
     projects: HashMap<String, u64>,
     slash: HashMap<String, u64>,
-    /// The year's first prompt (not a slash command): when, its text, its project.
+    /// Where the year surely starts in any time zone (a day after the widened window opens): prompts before it may
+    /// fall on either side of the reader's New Year.
+    edge: f64,
+    /// The prompts (not slash commands) before `edge`, when, text and project: the page keeps the first in its year.
+    near: Vec<(f64, String, String)>,
+    /// The first prompt (not a slash command) at or after `edge`.
     first: Option<(f64, String, String)>,
 }
 
 impl History {
+    /// A prompt that may be the year's first.
+    fn offer(&mut self, t: f64, text: &str, project: &str) {
+        let p = (t, text.to_string(), project.to_string());
+        if t < self.edge {
+            self.near.push(p);
+        } else if self.first.as_ref().is_none_or(|f| t < f.0) {
+            self.first = Some(p);
+        }
+    }
+
+    /// The year's first prompt as the page picks it, in the reader's own time zone: the ones near New Year, then the
+    /// first surely after it.
+    fn firsts(&self) -> Vec<Value> {
+        let mut v: Vec<&(f64, String, String)> = self.near.iter().collect();
+        v.sort_by(|a, b| a.0.total_cmp(&b.0));
+        v.truncate(400);
+        v.extend(self.first.as_ref());
+        v.into_iter()
+            .map(|(t, text, project)| json!({"t": *t as i64, "text": text, "project": project}))
+            .collect()
+    }
+
     /// Adds the prompts of sessions `history.jsonl` doesn't have, from their transcripts: the desktop app's sessions
     /// (its Code tab writes transcripts but not `history.jsonl`), and any the file lost. A session it has keeps its own
     /// count, so nothing counts twice.
@@ -382,10 +409,8 @@ impl History {
             if !s.project.is_empty() {
                 *self.projects.entry(s.project.clone()).or_default() += s.minutes.len() as u64;
             }
-            if let Some((t, text)) = &s.first
-                && self.first.as_ref().is_none_or(|f| *t < f.0)
-            {
-                self.first = Some((*t, text.clone(), s.project.clone()));
+            if let Some((t, text)) = &s.first {
+                self.offer(*t, text, &s.project);
             }
         }
         self.minutes.sort_unstable();
@@ -403,7 +428,10 @@ struct Typed {
 }
 
 fn read_history(path: &Path, lo: f64, hi: f64) -> History {
-    let mut h = History::default();
+    let mut h = History {
+        edge: lo + 2.0 * 86_400.0,
+        ..History::default()
+    };
     for line in lines(path) {
         let Ok(v) = serde_json::from_str::<Value>(&line) else {
             continue;
@@ -431,12 +459,9 @@ fn read_history(path: &Path, lo: f64, hi: f64) -> History {
         if text.starts_with('/') {
             let cmd = text.split_whitespace().next().unwrap_or(text);
             *h.slash.entry(cmd.to_string()).or_default() += 1;
-        } else if h.first.as_ref().is_none_or(|f| t < f.0) {
-            h.first = Some((
-                t,
-                clip(&text.split_whitespace().collect::<Vec<_>>().join(" "), 160),
-                project,
-            ));
+        } else {
+            let text = clip(&text.split_whitespace().collect::<Vec<_>>().join(" "), 160);
+            h.offer(t, &text, &project);
         }
     }
     h.minutes.sort_unstable();

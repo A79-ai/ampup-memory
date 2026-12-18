@@ -417,7 +417,9 @@ set('cover-lead',`${fmt(days.length)} days. ${plural(P.length,'prompt','prompts'
 set('cover-src','Made from the Claude Code files on this computer.'+(D.automated?` Automated SDK runs (${fmt(D.automated)} of them) are left out.`:''));
 
 // First prompt
-if(D.first){const d=new Date(D.first.t*1000);set('first-h',`${MONTH[d.getMonth()]} ${d.getDate()}.<br>Your <em>first</em> prompt of the year:`);$('first').textContent=D.first.text;set('first-lead',(D.first.project?`In ${esc(D.first.project)}. `:'')+'Everything after this started with that one line.')} else drop('s-first');
+// The year's first prompt in the reader's own time: candidates near New Year come from both years.
+const FIRST=(D.firsts||[]).find(f=>new Date(f.t*1000).getFullYear()===Y);
+if(FIRST){const d=new Date(FIRST.t*1000);set('first-h',`${MONTH[d.getMonth()]} ${d.getDate()}.<br>Your <em>first</em> prompt of the year:`);$('first').textContent=FIRST.text;set('first-lead',(FIRST.project?`In ${esc(FIRST.project)}. `:'')+'Everything after this started with that one line.')} else drop('s-first');
 
 // Days active
 if(days.length){
