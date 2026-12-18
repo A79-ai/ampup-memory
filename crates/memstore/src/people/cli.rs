@@ -413,9 +413,14 @@ pub enum OrgCmd {
         #[arg(long)]
         profile: Option<bool>,
         /// Have the plugin's hooks keep each session's whole transcript, tool calls and results included, as its
-        /// author's own episode, readable by them alone (default: the server's AMPUP_MEMORY_TRANSCRIPTS, off)
+        /// author's own episode, which the org's admins also read (default: the server's AMPUP_MEMORY_TRANSCRIPTS,
+        /// on)
         #[arg(long)]
         transcripts: Option<bool>,
+        /// Whether the org's admins may read its members' session transcripts through /admin, each read audited
+        /// (default true)
+        #[arg(long)]
+        transcripts_admins: Option<bool>,
         /// How the MCP instructions and the session tools' descriptions read: default (the session's call order)
         /// or purpose (what memory is for and when it helps, no fixed procedure) ("" unsets it; default: the
         /// server's AMPUP_MEMORY_INSTRUCTIONS)
@@ -1362,6 +1367,7 @@ pub async fn run(cmd: &PeopleCmd, store: Option<&Store>) -> Result<()> {
             advice_eval,
             profile,
             transcripts,
+            transcripts_admins,
             instructions,
             context,
             prune,
@@ -1433,6 +1439,7 @@ pub async fn run(cmd: &PeopleCmd, store: Option<&Store>) -> Result<()> {
                 advice_eval: *advice_eval,
                 profile: *profile,
                 transcripts: *transcripts,
+                transcripts_admins: *transcripts_admins,
                 instructions: instructions.clone(),
                 prune: *prune,
                 notes_decide: *notes_decide,

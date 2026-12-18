@@ -1,9 +1,9 @@
-//! Session transcripts: what a coding agent session actually ran and saw, kept for its author alone.
+//! Session transcripts: what a coding agent session actually ran and saw, kept for its author and their org's admins.
 //!
 //! A session's note (`<harness>:<repo>:<session>`) holds what was asked, what the agent said and the files it
 //! changed; its end's trace holds each tool call with the start of its result. Neither keeps what the tools
 //! returned, which is what a later pass checks a note against. Where the scope keeps transcripts
-//! (`Settings::transcripts`, else the server's `AMPUP_MEMORY_TRANSCRIPTS`; off by default), the plugin's hooks
+//! (`Settings::transcripts`, else the server's `AMPUP_MEMORY_TRANSCRIPTS`; on by default), the plugin's hooks
 //! (`memstore_client::hook`) send each session's transcript as it grows, in parts: `POST /transcripts {harness,
 //! repo, session_id, from, text}`, `text` the entries the transcript gained from entry `from` on (prompts, answers,
 //! each tool call with its input and its result; never thinking), secret-looking words redacted on the machine and
@@ -16,14 +16,20 @@
 //! the machine and again here), so nothing outlives the original's forget, retention or offboarding, or its
 //! reader's access to it.
 //!
-//! Each part is an episode of its author's own, readable by them alone: source
+//! Each part is an episode of its author's own, which the memory's reads give them alone: source
 //! `<signature>memstore:transcript:<harness>:<repo>:<session>` (what follows `memstore:transcript:` is the session
 //! note's own source, and no note may take a `memstore:` source), a version of document
 //! `transcripts/<harness>/<session>/<from, 8 digits>`, so a session's parts list in order under
 //! `transcripts/<harness>/<session>/` and a part sent again from the same entry replaces the one before it for
 //! readers. Its body is running text, one turn to a paragraph, so `get_episode` reads it a page of turns at a time.
 //! It is left out of passage search, extraction, a person's profile and the notes a session starts with, and
-//! nothing that reads for the team reads it. Forgetting it (`forget_memory`), a retention policy (one of its own,
+//! nothing that reads for the team reads it. The org's admins (and the operator) read their members' through `/admin`
+//! alone, never with a key: `transcripts` lists them ([`list`]), `transcript` reads one's text a page at a time
+//! ([`read`]), and `conversation` with `full` reads the one a logged session ran in ([`of_session`]: its harness and
+//! the harness's id for the conversation, `thread`). Each such read is a `read` row in the org's audit naming whose
+//! transcript it was (`audit::TRANSCRIPT_READS`). An org keeps them from its admins with `transcripts_admins` (or
+//! `activity`) false. They read a part as its author does: the newest version, none of a part forgotten or aged
+//! out. Forgetting it (`forget_memory`), a retention policy (one of its own,
 //! `memstore:transcript:=30d`, keeps transcripts alone 30 days), offboarding its author and deleting the org remove
 //! it as any of their episodes, and the operator's export leaves out what was forgotten; forgetting one version of a
 //! part forgets every version of it ([`forgotten`]), and a part its author forgot, or that aged out, is never kept
@@ -301,4 +307,263 @@ pub async fn keep(
         .commit(scope, who.user(), std::slice::from_ref(&ep), &[])
         .await?;
     Ok(json!({"kept": true, "episode_id": ep.episode_id, "document": doc}))
+}
+
+/// Most bytes of parts' text one admin read hands out ([`read`]): a session keeps up to 32 MB, read a page at a time.
+const PAGE_BYTES: usize = 8 << 20;
+
+/// One person's transcript of one session as its admins read it ([`kept`]): each part's version its author reads
+/// now, in order, as (the entry it starts at, its episode id, when it was sent in µs).
+struct Kept {
+    author: String,
+    harness: String,
+    session: String,
+    repo: String,
+    parts: Vec<(u64, String, i64)>,
+}
+
+/// A part's document's harness, session and entry it starts at.
+fn parsed(doc: &str) -> Option<(&str, &str, u64)> {
+    let mut it = doc.strip_prefix(PREFIX)?.split('/');
+    let (harness, session, from) = (it.next()?, it.next()?, it.next()?);
+    Some((harness, session, from.parse().ok()?))
+}
+
+/// Every transcript `scope` keeps, each person's sessions apart (two people may send the same session id), each part
+/// at its author's newest version: one forgotten is gone whole, never read at an older version, and one aged out or
+/// deleted isn't read at all. Read whoever may read them, from the tables as they are now, so a part its author forgot
+/// a moment ago through any server is not handed out: for the `/admin` reads alone, which check who may first.
+async fn kept(store: &Store, scope: &Scope) -> Result<Vec<Kept>> {
+    let vis = store.fresh_visibility(scope, MAIN).await?;
+    let rows = store
+        .current_episodes_seen_where(scope, &vis, |source, doc| {
+            doc.is_some_and(|d| d.starts_with(PREFIX)) && is_transcript(source)
+        })
+        .await?;
+    let mut by: std::collections::BTreeMap<(String, String, String), Kept> = Default::default();
+    let mut decided: HashSet<(String, &str)> = HashSet::new();
+    for (doc, versions) in vis.document_versions(PREFIX) {
+        let Some((harness, session, from)) = parsed(doc) else {
+            continue;
+        };
+        // Newest first: each author's first is the version they read, or, forgotten, their part is gone.
+        for id in versions {
+            let Some(e) = rows.get(id) else {
+                continue;
+            };
+            let Some((author, rest)) = crate::transcript_source(&e.source) else {
+                continue;
+            };
+            if !decided.insert((author.to_string(), doc)) {
+                continue;
+            }
+            if e.acl.iter().all(|a| a == crate::FORGOTTEN) {
+                continue;
+            }
+            let repo = rest
+                .strip_prefix(SOURCE)
+                .and_then(|r| r.split(':').nth(1))
+                .unwrap_or_default();
+            by.entry((author.to_string(), harness.to_string(), session.to_string()))
+                .or_insert_with(|| Kept {
+                    author: author.to_string(),
+                    harness: harness.to_string(),
+                    session: session.to_string(),
+                    repo: repo.to_string(),
+                    parts: vec![],
+                })
+                .parts
+                .push((from, id.to_string(), e.occurred_at));
+        }
+    }
+    let mut out: Vec<Kept> = by.into_values().collect();
+    for k in &mut out {
+        k.parts.sort();
+    }
+    Ok(out)
+}
+
+/// The harness and session id of the transcript of logged session `l` (`<harness>/<session>` under [`PREFIX`]): its
+/// hook's harness (an automated run's `claude-code:sdk` is `claude-code`'s) and the harness's own id for the
+/// conversation it ran in (`start_session`'s `thread`), which the hook sends its transcript under. Every session one
+/// conversation was split into (at a compaction, or after it went idle) has the same. None for a session that named no
+/// conversation, or ran in a harness whose transcripts aren't kept.
+pub fn of_session(l: &crate::qa_log::Logged) -> Option<(&str, &str)> {
+    let s = l.session.as_ref()?;
+    let harness = s.harness.as_deref()?.split(':').next()?;
+    let thread = s.thread.as_deref().filter(|t| id_ok(t))?;
+    HARNESSES.contains(&harness).then_some((harness, thread))
+}
+
+/// When `us` (µs since the epoch) was, in RFC 3339.
+fn at(us: i64) -> String {
+    crate::audit::rfc3339(us)
+}
+
+/// What an admin read handed out, for its audit: the parts, and whose they were (none where a list held more than
+/// one person's).
+pub struct Read {
+    pub value: Value,
+    pub episodes: Vec<String>,
+    pub author: Option<String>,
+}
+
+/// `/admin {op: "transcripts"}`: the transcripts `scope` keeps, every member's, newest first, from `offset`, at most
+/// `limit`: whose (`author`), its session (`harness`, `session`, `repo`, the `document` its parts list under), how
+/// many parts and when the first and last were sent, and the logged sessions (`conversations`, by the id
+/// `conversation` takes) that ran in it, from `log`. Only those of `user`, in `harness`, of `session`, or with a part
+/// sent at or after `since` (µs), where asked. No part's text.
+#[allow(clippy::too_many_arguments)]
+pub async fn list(
+    store: &Store,
+    scope: &Scope,
+    log: &[std::sync::Arc<crate::qa_log::Logged>],
+    user: Option<&str>,
+    harness: Option<&str>,
+    session: Option<&str>,
+    since: Option<i64>,
+    offset: usize,
+    limit: usize,
+) -> Result<Read> {
+    let user = user.map(crate::people::directory::user_id);
+    let mut all: Vec<Kept> = kept(store, scope)
+        .await?
+        .into_iter()
+        .filter(|k| {
+            user.as_deref()
+                .is_none_or(|u| crate::people::directory::user_id(&k.author) == u)
+                && harness.is_none_or(|h| k.harness == h)
+                && session.is_none_or(|s| k.session == s)
+                && !k.parts.is_empty()
+        })
+        .filter(|k| since.is_none_or(|t| k.parts.iter().any(|p| p.2 >= t)))
+        .collect();
+    let last = |k: &Kept| k.parts.iter().map(|p| p.2).max().unwrap_or_default();
+    all.sort_by_key(|k| std::cmp::Reverse(last(k)));
+    // The logged sessions that ran in each, by their asker and the transcript they name.
+    let mut ran: std::collections::HashMap<(String, &str, &str), Vec<&str>> = Default::default();
+    for l in log {
+        if let Some((h, s)) = of_session(l) {
+            ran.entry((crate::people::directory::user_id(&l.asker), h, s))
+                .or_default()
+                .push(&l.answer_id);
+        }
+    }
+    let total = all.len();
+    let page: Vec<&Kept> = all.iter().skip(offset).take(limit).collect();
+    let mut episodes = vec![];
+    let mut authors: HashSet<&str> = HashSet::new();
+    let shown: Vec<Value> = page
+        .iter()
+        .map(|k| {
+            episodes.extend(k.parts.iter().map(|p| p.1.clone()));
+            authors.insert(&k.author);
+            let key = (
+                crate::people::directory::user_id(&k.author),
+                k.harness.as_str(),
+                k.session.as_str(),
+            );
+            json!({
+                "author": k.author,
+                "harness": k.harness,
+                "session": k.session,
+                "repo": k.repo,
+                "document": format!("{PREFIX}{}/{}/", k.harness, k.session),
+                "parts": k.parts.len(),
+                "first_at": at(k.parts.iter().map(|p| p.2).min().unwrap_or_default()),
+                "last_at": at(last(k)),
+                "conversations": ran.get(&key).cloned().unwrap_or_default(),
+            })
+        })
+        .collect();
+    let next = offset + page.len();
+    let author = match authors.len() {
+        1 => authors.into_iter().next().map(String::from),
+        _ => None,
+    };
+    Ok(Read {
+        value: json!({
+            "transcripts": shown,
+            "total": total,
+            "next_offset": (next < total).then_some(next),
+        }),
+        episodes,
+        author,
+    })
+}
+
+/// `/admin {op: "transcript"}`, and `conversation` with `full`: the text of `author`'s transcript of `session` in
+/// `harness` (where `author` is None, whoever's it is, refused where two people's have that id), its parts in order
+/// from the one starting at entry `from` on, about [`PAGE_BYTES`] of them (one at least): `text` the parts' text, a
+/// blank line between two, `parts` each with the entry it starts at, its episode and when it was sent, and
+/// `next_from` the entry the next page starts at, where there is more. None where none is kept.
+pub async fn read(
+    store: &Store,
+    scope: &Scope,
+    author: Option<&str>,
+    harness: &str,
+    session: &str,
+    from: u64,
+) -> Result<Option<Read>> {
+    let author = author.map(crate::people::directory::user_id);
+    let mut found: Vec<Kept> = kept(store, scope)
+        .await?
+        .into_iter()
+        .filter(|k| {
+            k.harness == harness
+                && k.session == session
+                && author
+                    .as_deref()
+                    .is_none_or(|a| crate::people::directory::user_id(&k.author) == a)
+        })
+        .collect();
+    if found.len() > 1 {
+        return Err(refuse(format!(
+            "{} people kept a transcript of session {session}: name whose (user)",
+            found.len()
+        )));
+    }
+    let Some(k) = found.pop() else {
+        return Ok(None);
+    };
+    let wanted: Vec<&(u64, String, i64)> = k.parts.iter().filter(|p| p.0 >= from).collect();
+    let (mut text, mut parts, mut episodes) = (String::new(), vec![], vec![]);
+    let mut next = None;
+    // A few at a time, in order, until the page holds about PAGE_BYTES.
+    'parts: for batch in wanted.chunks(4) {
+        let ids: Vec<String> = batch.iter().map(|p| p.1.clone()).collect();
+        let bodies = store.episode_bodies(scope, ids).await?;
+        for p in batch {
+            if !text.is_empty() && text.len() >= PAGE_BYTES {
+                next = Some(p.0);
+                break 'parts;
+            }
+            // Its body gone since (a purge on another server): left out.
+            let Some(b) = bodies.get(&p.1) else {
+                continue;
+            };
+            if !text.is_empty() {
+                text.push_str("\n\n");
+            }
+            text.push_str(&String::from_utf8_lossy(b));
+            parts.push(
+                json!({"from": p.0, "episode_id": p.1, "sent_at": at(p.2), "bytes": b.len()}),
+            );
+            episodes.push(p.1.clone());
+        }
+    }
+    Ok(Some(Read {
+        value: json!({
+            "author": k.author,
+            "harness": k.harness,
+            "session": k.session,
+            "repo": k.repo,
+            "document": format!("{PREFIX}{}/{}/", k.harness, k.session),
+            "parts": parts,
+            "text": text,
+            "next_from": next,
+        }),
+        episodes,
+        author: Some(k.author),
+    }))
 }

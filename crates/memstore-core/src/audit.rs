@@ -20,7 +20,8 @@
 //! - `read`: one request that read memory: who, which memory, through which route or tool, how many items
 //!   came back and (up to [`MAX_READ_IDS`]) which episodes they were from, and a personal key's owner. Ids are the
 //!   store's own, never anything the caller typed. A request whose read doesn't go through the shared read path (a query, a
-//!   brief) is a row with no episodes.
+//!   brief) is a row with no episodes. An admin's read of members' session transcripts ([`TRANSCRIPT_READS`]) is one
+//!   too, naming whose transcript it was (`of`) instead of a key's owner.
 //! - `maintenance`: a run of the server's own storage maintenance that rewrites a system table (the ledger's
 //!   compaction, [`maintenance`]): what it did, in counts only, and how it ended. Under no org, by the
 //!   server (`server`): the operator's view.
@@ -395,10 +396,16 @@ pub fn mcp_path(tool: &str) -> &'static str {
         .map_or("/mcp other", |(_, p)| p)
 }
 
+/// The paths an admin's read of the org's members' session transcripts is recorded under (`/admin {op:
+/// "transcripts"}`, which lists them, and `transcript`, or `conversation` with `full`, which read one's text): a
+/// `read` row whose `of` names whose transcript it was ([`Recorder::transcript_read`]).
+pub const TRANSCRIPT_READS: [&str; 2] = ["/admin transcripts", "/admin transcript"];
+
 fn known_path(p: &str) -> bool {
     p == "other"
         || p == "/mcp other"
         || ROUTES.contains(&p)
+        || TRANSCRIPT_READS.contains(&p)
         || MCP_TOOLS.iter().any(|(_, q)| *q == p)
 }
 
@@ -450,6 +457,8 @@ pub struct Entry {
     pub detail: Option<String>,
     /// `refusal`: the HTTP status.
     pub status: Option<i64>,
+    /// `read` of members' session transcripts ([`TRANSCRIPT_READS`]): whose transcript it was, as the directory
+    /// holds them.
     /// `key`, `read`: a personal key's owner (the member it was made for, as the directory holds them: a verified
     /// email, lower case). None for a key no one owns (a connector's, an automation's) and for every other row.
     pub owner: Option<String>,
@@ -546,8 +555,12 @@ impl Entry {
                     .filter(|i| !i.is_empty())
                     .collect();
                 o.insert("episodes".into(), json!(ids));
+                let of = self
+                    .path
+                    .as_deref()
+                    .is_some_and(|p| TRANSCRIPT_READS.contains(&p));
                 if let Some(owner) = &self.owner {
-                    o.insert("owner".into(), json!(owner));
+                    o.insert(if of { "of" } else { "owner" }.into(), json!(owner));
                 }
             }
             // Made by the server from counts and a fixed outcome ([`maintenance`]): shown as it is.
@@ -967,6 +980,22 @@ impl Recorder {
             return;
         }
         p.reads.push(e);
+    }
+
+    /// An admin or the operator (`actor`) read the org's members' session transcripts in `scope` through `route`
+    /// (one of [`TRANSCRIPT_READS`]): the parts `episodes`, of `author`'s transcript (none where a list held more than
+    /// one person's). A `read` row of its own per request, as [`Recorder::read`] keeps one, so who read whose
+    /// transcript, and when, can be told.
+    pub fn transcript_read(
+        &self,
+        org: OrgOf,
+        actor: &str,
+        author: Option<&str>,
+        scope: &str,
+        route: &'static str,
+        episodes: &[String],
+    ) {
+        self.read(org, actor, author, scope, route, episodes.len(), episodes);
     }
 
     /// Also send each event to `sink` as it is flushed.

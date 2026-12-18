@@ -1502,13 +1502,20 @@ pub struct Settings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile: Option<bool>,
     /// Whether the plugin's hooks keep each coding agent session's whole transcript (prompts, answers, every tool
-    /// call with its input and result; never thinking) as its author's own episode, readable by them alone, so a
-    /// later pass can check what was noted against what actually ran (`memstore::transcripts`). Never extracted,
-    /// searched or read for the team; forgetting, retention and offboarding remove it as any of their episodes.
-    /// Tool output can hold anything the session read, customers' data too, so off unless set true. Unset, the
-    /// server's `AMPUP_MEMORY_TRANSCRIPTS` decides (off by default).
+    /// call with its input and result; never thinking) as its author's own episode, so a later pass can check what
+    /// was noted against what actually ran (`memstore::transcripts`). Its author reads it, and so do the org's admins
+    /// through `/admin` (`transcripts_admins`); no other member does. Never extracted, searched or read for the
+    /// team; forgetting, retention and offboarding remove it as any of their episodes. Tool output can hold anything
+    /// the session read, customers' data too. Unset, the server's `AMPUP_MEMORY_TRANSCRIPTS` decides: on unless it
+    /// is set to `0`, `false`, `off` or `no`. Set false, the scope keeps none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transcripts: Option<bool>,
+    /// Whether the org's admins may read its members' session transcripts (`transcripts`) through `/admin`
+    /// (`transcripts`, `transcript`, and `conversation` with `full`), each read audited with whose it was. Never
+    /// through search, extraction, a profile, advice or anything a member reads. An org setting (a team's is
+    /// refused); on unless set false, and off wherever the org's `activity` is off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transcripts_admins: Option<bool>,
     /// How the MCP `initialize` instructions and the descriptions of `start_session`, `get_advice`, `end_session`
     /// and `remember_memory` read: `default`, the session's call order (start_session first, get_advice when a
     /// task starts, remember_memory in the turn a preference is stated, end_session last); `purpose`, what memory
@@ -1748,6 +1755,7 @@ impl Settings {
             && self.advice_eval.is_none()
             && self.profile.is_none()
             && self.transcripts.is_none()
+            && self.transcripts_admins.is_none()
             && self.instructions.is_none()
             && self.prune.is_none()
             && self.fact_checks.is_none()
@@ -1913,6 +1921,9 @@ impl Settings {
         }
         if other.transcripts.is_some() {
             self.transcripts = other.transcripts;
+        }
+        if other.transcripts_admins.is_some() {
+            self.transcripts_admins = other.transcripts_admins;
         }
         if other.prune.is_some() {
             self.prune = other.prune;
@@ -2149,7 +2160,7 @@ fn chain(prev: &str, e: &Event) -> String {
 
 /// What a snapshot's state means changes when the fold does: a snapshot of another format is never
 /// loaded (the log is replayed instead). Bump it with any change to what [`Directory::apply_events`] does.
-pub const SNAPSHOT_FORMAT: i64 = 19;
+pub const SNAPSHOT_FORMAT: i64 = 20;
 
 /// A folded snapshot of the directory log (`memory_system.directory_snapshot`): the state after the log's
 /// first `events` changes, the last of them at `at`.
@@ -3597,16 +3608,25 @@ impl Directory {
     }
 
     /// Whether the hooks keep `scope`'s sessions' whole transcripts (`Settings::transcripts`): its team's setting,
-    /// else its org's, else the server's `AMPUP_MEMORY_TRANSCRIPTS` (off unless set), which a scope the directory
-    /// doesn't hold also gets.
+    /// else its org's, else the server's `AMPUP_MEMORY_TRANSCRIPTS` (on unless set to `0`, `false`, `off` or `no`),
+    /// which a scope the directory doesn't hold also gets.
     pub fn keeps_transcripts(&self, scope: &crate::Scope) -> bool {
-        let env = std::env::var("AMPUP_MEMORY_TRANSCRIPTS").is_ok_and(|v| {
-            matches!(
+        let env = std::env::var("AMPUP_MEMORY_TRANSCRIPTS").map_or(true, |v| {
+            !matches!(
                 v.trim().to_ascii_lowercase().as_str(),
-                "1" | "true" | "on" | "yes"
+                "0" | "false" | "off" | "no"
             )
         });
         self.setting(scope, |s| s.transcripts, env)
+    }
+
+    /// Whether `org`'s admins may read its members' session transcripts (`Settings::transcripts_admins`): on unless
+    /// the org set it false, or keeps each person's activity to themselves (`activity` off). False for an org the
+    /// directory doesn't hold.
+    pub fn admins_read_transcripts(&self, org: &str) -> bool {
+        self.orgs.get(org).is_some_and(|o| {
+            o.settings.transcripts_admins != Some(false) && o.settings.activity != Some(false)
+        })
     }
 
     /// Whether `scope`'s agents are told what memory is for rather than when to call each tool
@@ -5447,6 +5467,11 @@ fn plan_change(dir: &Directory, actor: &Actor, change: &Change) -> Result<Vec<Ev
             if team.is_some() && settings.skill_review.is_some() {
                 invalid!("skill_review is the org's setting, not a team's: set it without a team");
             }
+            if team.is_some() && settings.transcripts_admins.is_some() {
+                invalid!(
+                    "transcripts_admins is the org's setting, not a team's: set it without a team"
+                );
+            }
             if team.is_some() && settings.digest.is_some() {
                 invalid!("digest is the org's setting, not a team's: set it without a team");
             }
@@ -5473,7 +5498,7 @@ fn plan_change(dir: &Directory, actor: &Actor, change: &Change) -> Result<Vec<Ev
             }
             if settings.is_empty() {
                 invalid!(
-                    "settings names nothing to set (settings: {{\"compile\": true|false, \"compile_sources\": [\"<source prefix>\" | \"*\"], \"compile_batch\": <sources>, \"compile_kind\": \"errors\"|\"changes\"|\"conversations\", \"compile_kind_sources\": [\"<source prefix>\"], \"compile_kinds\": {{\"<kind>\": [\"<source prefix>\"]}}, \"advice\": true|false, \"advice_procedures\": true|false, \"advice_scripts\": true|false, \"advice_evidence\": <people>, \"advice_learn_people\": <people>, \"advice_personal_runs\": <runs>|\"off\", \"advice_learn_exclude\": [\"<user id>\"], \"share_people\": <people>, \"advice_holdout\": <0 to 1>, \"handover_holdout\": <0 to 1>, \"share_facts\": true|false, \"advice_skills\": \"fallback\"|\"together\"|\"off\", \"error_leads\": true|false, \"extract\": true|false, \"train_log\": true|false, \"advice_traces\": true|false, \"classic_ranking\": true|false, \"graph_ranking\": true|false, \"judged_ranking\": true|false, \"purge\": true|false, \"activity\": true|false, \"session_branches\": true|false, \"auto_review\": true|false, \"skill_review\": true|false, \"schema_growth\": true|false, \"pii\": true|false, \"digest\": true|false, \"require_mfa\": true|false, \"require_sso\": true|false, \"freshness\": true|false, \"conflicts\": true|false, \"advice_curation\": true|false, \"advice_merge\": \"conservative\"|\"aggressive\", \"advice_automated\": true|false, \"advice_eval\": true|false, \"profile\": true|false, \"instructions\": \"default\"|\"purpose\", \"transcripts\": true|false, \"prune\": true|false, \"fact_checks\": true|false, \"notes_decide\": true|false, \"reads\": [\"team:<org>/<team>\"], \"lenses\": {{\"schema\": \"<built-in>\", \"version\": <n>, \"lenses\": [{{\"id\", \"name\", \"connector\", \"goals\", \"factTypes\", \"filter\"}}]}}, \"extract_model\" | \"compile_model\" | \"aip_model\" | \"advice_model\" | \"advice_route_model\" | \"judge_model\": \"<model>\", \"context\": \"<markdown>\"}})"
+                    "settings names nothing to set (settings: {{\"compile\": true|false, \"compile_sources\": [\"<source prefix>\" | \"*\"], \"compile_batch\": <sources>, \"compile_kind\": \"errors\"|\"changes\"|\"conversations\", \"compile_kind_sources\": [\"<source prefix>\"], \"compile_kinds\": {{\"<kind>\": [\"<source prefix>\"]}}, \"advice\": true|false, \"advice_procedures\": true|false, \"advice_scripts\": true|false, \"advice_evidence\": <people>, \"advice_learn_people\": <people>, \"advice_personal_runs\": <runs>|\"off\", \"advice_learn_exclude\": [\"<user id>\"], \"share_people\": <people>, \"advice_holdout\": <0 to 1>, \"handover_holdout\": <0 to 1>, \"share_facts\": true|false, \"advice_skills\": \"fallback\"|\"together\"|\"off\", \"error_leads\": true|false, \"extract\": true|false, \"train_log\": true|false, \"advice_traces\": true|false, \"classic_ranking\": true|false, \"graph_ranking\": true|false, \"judged_ranking\": true|false, \"purge\": true|false, \"activity\": true|false, \"session_branches\": true|false, \"auto_review\": true|false, \"skill_review\": true|false, \"schema_growth\": true|false, \"pii\": true|false, \"digest\": true|false, \"require_mfa\": true|false, \"require_sso\": true|false, \"freshness\": true|false, \"conflicts\": true|false, \"advice_curation\": true|false, \"advice_merge\": \"conservative\"|\"aggressive\", \"advice_automated\": true|false, \"advice_eval\": true|false, \"profile\": true|false, \"instructions\": \"default\"|\"purpose\", \"transcripts\": true|false, \"transcripts_admins\": true|false, \"prune\": true|false, \"fact_checks\": true|false, \"notes_decide\": true|false, \"reads\": [\"team:<org>/<team>\"], \"lenses\": {{\"schema\": \"<built-in>\", \"version\": <n>, \"lenses\": [{{\"id\", \"name\", \"connector\", \"goals\", \"factTypes\", \"filter\"}}]}}, \"extract_model\" | \"compile_model\" | \"aip_model\" | \"advice_model\" | \"advice_route_model\" | \"judge_model\": \"<model>\", \"context\": \"<markdown>\"}})"
                 );
             }
             check_values(settings)?;

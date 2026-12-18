@@ -13210,6 +13210,8 @@ const LOCAL_ADMIN_OPS: &[&str] = &[
     "review_conversation",
     "advice_trail",
     "advice_traces",
+    "transcripts",
+    "transcript",
     "contributors",
     "branch_diff",
     "merge_branch",
@@ -14299,6 +14301,96 @@ async fn directory_change(
         v["scope"] = json!(scope.to_string());
         return Ok(v);
     }
+    if req["op"] == "transcripts" || req["op"] == "transcript" {
+        // Members' session transcripts (`crate::transcripts`), every tool call and result of them: the org's admins
+        // (and the operator), never a key, unless the org keeps them from its admins (`transcripts_admins` or
+        // `activity` off). Never searched, extracted or read for the team: only here. `transcripts` lists them,
+        // `transcript` reads one's text a page at a time; each read is audited with whose it was.
+        let org = req["org"].as_str().unwrap_or_default();
+        crate::check_name("org", org).map_err(|e| Invalid(e.to_string()))?;
+        let dir = Directory::load(&store).await?;
+        if via.key.is_some() || (!superuser && !dir.is_admin(who.user(), via, org)) {
+            return Err(Refused(format!(
+                "{} may not read org {org}'s session transcripts (only its admins may)",
+                who.user()
+            ))
+            .into());
+        }
+        if !dir.admins_read_transcripts(org) {
+            return Err(Refused(format!(
+                "org {org} keeps its members' session transcripts from its admins (its transcripts_admins or activity setting is off)"
+            ))
+            .into());
+        }
+        // A team is isolated from the rest of its org, its admins included: only its own readers.
+        let scope = match req["team"].as_str().filter(|t| !t.is_empty()) {
+            Some(t) if superuser => Scope::team(org, t).map_err(|e| Invalid(e.to_string()))?,
+            Some(t) => dir
+                .resolve(who.user(), via, Some(org), Some(t))
+                .map_err(|e| Refused(format!("{e:#}")))?,
+            None => Scope::org(org).map_err(|e| Invalid(e.to_string()))?,
+        };
+        let text = |k: &str| req[k].as_str().map(str::trim).filter(|v| !v.is_empty());
+        let (read, route) = if req["op"] == "transcripts" {
+            let since = match text("since") {
+                None => None,
+                Some(t) => Some(
+                    chrono::DateTime::parse_from_rfc3339(t)
+                        .map_err(|_| Invalid("since is an RFC 3339 time".into()))?
+                        .timestamp_micros(),
+                ),
+            };
+            let offset = req["offset"].as_u64().unwrap_or(0) as usize;
+            let limit = req["limit"].as_u64().unwrap_or(50).clamp(1, 200) as usize;
+            let log = crate::sessions::list(&store, &scope).await?;
+            let read = crate::transcripts::list(
+                &store,
+                &scope,
+                &log,
+                text("user"),
+                text("harness"),
+                text("session"),
+                since,
+                offset,
+                limit,
+            )
+            .await?;
+            (read, crate::audit::TRANSCRIPT_READS[0])
+        } else {
+            let (Some(harness), Some(session)) = (text("harness"), text("session")) else {
+                return Err(Invalid(
+                    "transcript reads one session's: name its harness and session".into(),
+                )
+                .into());
+            };
+            let from = req["from"].as_u64().unwrap_or(0);
+            let read =
+                crate::transcripts::read(&store, &scope, text("user"), harness, session, from)
+                    .await
+                    .map_err(|e| match e.downcast_ref::<crate::transcripts::Refused>() {
+                        Some(r) => Invalid(r.0.clone()).into(),
+                        None => e,
+                    })?;
+            let Some(read) = read else {
+                return Err(Refused(format!(
+                    "no transcript of session {session} ({harness}) is kept in {scope}"
+                ))
+                .into());
+            };
+            (read, crate::audit::TRANSCRIPT_READS[1])
+        };
+        audit_transcripts(state, &dir, who, via, org, &scope, route, &read);
+        eprintln!(
+            "{}: {} read {} parts in {scope}",
+            route.trim_start_matches("/admin "),
+            who.user(),
+            read.episodes.len()
+        );
+        let mut v = read.value;
+        v["org"] = json!(org);
+        v["scope"] = json!(scope.to_string());
+        return Ok(v);
+    }
     if req["op"] == "conversation" && !superuser && via.key.is_none() {
         // A person reads the transcript of a session of their own (the advice page links each one), as its admins
         // read anyone's: signed in, never a service key, whatever the org's activity setting.
@@ -14336,6 +14428,13 @@ async fn directory_change(
                 "conversation: {} read their own {id} in {scope}",
                 who.user()
             );
+            if req["full"] == true {
+                let from = req["from"].as_u64().unwrap_or(0);
+                full_transcript(
+                    state, &store, &dir, who, via, org, &scope, &log, id, from, &mut v,
+                )
+                .await?;
+            }
             v["org"] = json!(org);
             v["scope"] = json!(scope.to_string());
             return Ok(v);
@@ -14397,10 +14496,19 @@ async fn directory_change(
         let log = crate::sessions::list(&store, &scope).await?;
         let mut v = if req["op"] == "conversation" {
             let id = req["id"].as_str().unwrap_or_default();
-            let Some(v) = crate::activity::transcript(&store, &scope, &log, id, true).await? else {
+            let Some(mut v) = crate::activity::transcript(&store, &scope, &log, id, true).await?
+            else {
                 return Err(Refused(format!("no entry {id:?} in {scope}'s answer log")).into());
             };
             eprintln!("conversation: {} read {id} in {scope}", who.user());
+            if req["full"] == true {
+                let from = req["from"].as_u64().unwrap_or(0);
+                let dir = Directory::load(&store).await?;
+                full_transcript(
+                    state, &store, &dir, who, via, org, &scope, &log, id, from, &mut v,
+                )
+                .await?;
+            }
             v
         } else {
             // `user_facts`.
@@ -16784,6 +16892,95 @@ async fn audit_read(
         route,
         items,
         &episodes,
+    );
+}
+
+/// `conversation` with `full`: beside logged session `id`'s own record, the whole transcript of the conversation it
+/// ran in (`full_transcript`, as `/admin {op: "transcript"}` answers it, from entry `from` on), its asker's, joined by
+/// its harness and the harness's id for the conversation ([`crate::transcripts::of_session`]). Every session that
+/// conversation was split into has the same one. Read by its asker, or, as `transcript` is, by the org's admins where
+/// the org lets them (audited the same way); else, or where none is kept, `full_transcript` is null and
+/// `full_transcript_why` says why.
+#[allow(clippy::too_many_arguments)]
+async fn full_transcript(
+    state: &State,
+    store: &Store,
+    dir: &crate::people::directory::Directory,
+    who: &Principal,
+    via: &SignIn,
+    org: &str,
+    scope: &Scope,
+    log: &[Arc<crate::qa_log::Logged>],
+    id: &str,
+    from: u64,
+    v: &mut Value,
+) -> Result<()> {
+    use crate::people::directory::user_id;
+    v["full_transcript"] = Value::Null;
+    let Some(l) = log.iter().find(|l| l.answer_id == id) else {
+        return Ok(());
+    };
+    let own = via.key.is_none() && user_id(&l.asker) == user_id(who.user());
+    if !own && !dir.admins_read_transcripts(org) {
+        v["full_transcript_why"] = json!(format!(
+            "org {org} keeps its members' session transcripts from its admins (its transcripts_admins or activity setting is off)"
+        ));
+        return Ok(());
+    }
+    let Some((harness, session)) = crate::transcripts::of_session(l) else {
+        v["full_transcript_why"] =
+            json!("the session names no conversation of a harness whose transcripts are kept");
+        return Ok(());
+    };
+    match crate::transcripts::read(store, scope, Some(&l.asker), harness, session, from).await? {
+        Some(read) => {
+            audit_transcripts(
+                state,
+                dir,
+                who,
+                via,
+                org,
+                scope,
+                crate::audit::TRANSCRIPT_READS[1],
+                &read,
+            );
+            v["full_transcript"] = read.value;
+        }
+        None => {
+            v["full_transcript_why"] = json!(format!(
+                "no transcript of its conversation ({harness} session {session}) is kept"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Audit a read of `org`'s members' session transcripts (`/admin` `transcripts`, `transcript`, or `conversation` with
+/// `full`) under `route` ([`audit::TRANSCRIPT_READS`]): who read whose, which parts. Always a row: in the org's audit
+/// where the reader belongs to it, else (the operator) in the operator's view.
+#[allow(clippy::too_many_arguments)]
+fn audit_transcripts(
+    state: &State,
+    dir: &crate::people::directory::Directory,
+    who: &Principal,
+    via: &SignIn,
+    org: &str,
+    scope: &Scope,
+    route: &'static str,
+    read: &crate::transcripts::Read,
+) {
+    let theirs = dir
+        .orgs
+        .get(org)
+        .filter(|_| !operator_reads(via) && dir.access(who.user(), via).contains_key(org))
+        .map(|o| (org, o.created_at));
+    state.audit.transcript_read(
+        theirs,
+        who.user(),
+        read.author.as_deref(),
+        &scope.to_string(),
+        route,
+        &read.episodes,
     );
 }
 
