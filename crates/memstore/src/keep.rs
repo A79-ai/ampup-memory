@@ -1139,7 +1139,15 @@ pub async fn share(store: &crate::Store, scope: &crate::Scope, model: &Extractor
                      {text}\n\nReturn the sentence alone, or nothing if these words can't say it.",
                     listed.join(", ")
                 );
-                let t = with_prompt(template, model.complete_with(&again, 120)).await?;
+                // "Nothing" (it can't be said in those words) comes back from some APIs as no text at all: that
+                // group isn't backed, and the pass goes on with the rest.
+                let t = match with_prompt(template, model.complete_with(&again, 120)).await {
+                    Ok(t) => t,
+                    Err(e) if e.downcast_ref::<crate::extract::Refused>().is_some() => {
+                        String::new()
+                    }
+                    Err(e) => return Err(e),
+                };
                 let t = t.trim().trim_matches('"').trim().to_string();
                 if !backed(&t) || t.len() > 1000 {
                     // Not its text: it holds words fewer than n people used.
