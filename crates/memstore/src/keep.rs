@@ -124,7 +124,7 @@ const SLUG_MAX: usize = 40;
 
 /// The most of a message, or of the reply before it, the model reads.
 const SAID_CHARS: usize = 1_500;
-/// The most messages one call reads: the newest.
+/// The most messages one call reads.
 const SAID_MAX: usize = 12;
 /// The most of a person's own notes the model is shown as already kept, newest first.
 const ALREADY_MAX: usize = 150;
@@ -576,29 +576,33 @@ pub async fn from_user_but(
     let Some(model) = Extractor::route_from_env()? else {
         return Ok(vec![]);
     };
-    let n = typed.len();
-    let typed = &typed[n.saturating_sub(SAID_MAX)..];
     let mut so_far = SoFar::read(store, scope, asker, signed, going, !going.is_empty()).await?;
-    let found = find(&model, typed, &so_far.map, &so_far.already).await?;
-    let found_n = found.len();
-    let eps = write(
-        store,
-        scope,
-        asker,
-        signed,
-        found,
-        &mut so_far,
-        still_theirs,
-        preview,
-    )
-    .await?;
-    // Counts only, never what was said or who said it.
-    if preview.is_none() {
-        eprintln!(
-            "keep: {scope}: kept {} of {found_n} found in {} messages",
-            eps.len(),
-            typed.len()
-        );
+    let mut eps = vec![];
+    // A whole conversation (a transcript sent at a session's end) in calls of at most SAID_MAX messages, oldest
+    // first, each told what the ones before kept.
+    for said in typed.chunks(SAID_MAX) {
+        let found = find(&model, said, &so_far.map, &so_far.already).await?;
+        let found_n = found.len();
+        let kept = write(
+            store,
+            scope,
+            asker,
+            signed,
+            found,
+            &mut so_far,
+            &still_theirs,
+            preview,
+        )
+        .await?;
+        // Counts only, never what was said or who said it.
+        if preview.is_none() {
+            eprintln!(
+                "keep: {scope}: kept {} of {found_n} found in {} messages",
+                kept.len(),
+                said.len()
+            );
+        }
+        eps.extend(kept);
     }
     Ok(eps)
 }
@@ -714,6 +718,13 @@ async fn write(
         };
         let source = format!("{signed}{SOURCE}:{category}:{topic}");
         so_far.already.push(k.text);
+        if !so_far
+            .map
+            .iter()
+            .any(|(c, t)| *c == category && *t == topic)
+        {
+            so_far.map.push((category.clone(), topic.clone()));
+        }
         eps.push(crate::Episode::sourced(
             &source,
             body.as_bytes(),
