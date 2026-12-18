@@ -4717,16 +4717,28 @@ fn transcript_entries(input: &Value, harness: Harness) -> Vec<Value> {
 /// where), as a run.
 fn trace_since(input: &Value, harness: Harness) -> Segment {
     let entries = transcript_entries(input, harness);
-    trace_within(&entries, session_from(input), entries.len(), harness)
+    trace_within(
+        &entries,
+        session_from(input),
+        entries.len(),
+        harness,
+        transcript_of(input).map(Path::new),
+    )
 }
 
 /// The stretch of the transcript `entries` from `from` up to `to` (not included), as a run: one task's, where a
 /// conversation was cut into one session per task ([`cut_task`]).
-fn trace_within(entries: &[Value], from: usize, to: usize, harness: Harness) -> Segment {
+fn trace_within(
+    entries: &[Value],
+    from: usize,
+    to: usize,
+    harness: Harness,
+    main: Option<&Path>,
+) -> Segment {
     let to = to.min(entries.len());
     let mut seg = segment(entries.get(from.min(to)..to).unwrap_or_default(), harness);
     // What its model calls used, read with what came before it: where the total stood and which model ran.
-    seg.usage = usage_for(&entries[..to], from.min(to), harness);
+    seg.usage = usage_for(&entries[..to], from.min(to), harness, main);
     // The names come where the servers connect, at the transcript's start, before this session may have begun.
     let marked = |id: &String| seg.trace.contains(&format!(" mcp__{id}__"));
     seg.connectors = index::named_servers(entries)
@@ -4882,7 +4894,12 @@ async fn keep_session(client: &Client, input: &Value, harness: Harness) -> Resul
     }
     // What its model calls used so far, over the session's whole stretch as `end_session` sends it at the end: the
     // server keeps the latest, so a session ended idle (one its harness never ended) still has its usage.
-    if let Some(u) = usage_for(&entries[..to], start, harness) {
+    if let Some(u) = usage_for(
+        &entries[..to],
+        start,
+        harness,
+        transcript_of(input).map(Path::new),
+    ) {
         args["usage"] = u;
     }
     // The name the harness gave the conversation so far, so an open session shows by it.
@@ -5028,7 +5045,13 @@ async fn cut_task(
 ) -> Result<Option<String>> {
     let entries = transcript_entries(input, harness);
     let cut = cut.min(entries.len());
-    let seg = trace_within(&entries, session_from(input), cut, harness);
+    let seg = trace_within(
+        &entries,
+        session_from(input),
+        cut,
+        harness,
+        transcript_of(input).map(Path::new),
+    );
     let mut args = end_args(input, harness, id, Some(seg));
     args["cut"] = json!(true);
     args["to"] = json!(cut);
@@ -5668,20 +5691,22 @@ const USAGE_TOOLS_MAX: usize = 64;
 /// came back an error, and each tool's calls and errors (by name, at most [`USAGE_TOOLS_MAX`]). Counts alone, never
 /// text.
 /// Claude Code writes one entry per content block of a reply, each with the reply's whole usage, so a reply is
-/// counted once, by its message id. A sub-agent's own calls (`isSidechain`, or its own transcript) and the
-/// harness's `<synthetic>` replies are left out. None where no entry carries usage.
-fn usage_of(entries: &[Value]) -> Option<Value> {
+/// counted once, by its message id. The sub-agents' calls count from their own transcripts (`subs`, as
+/// [`subagent_entries`] reads them), not from the main one's copies of them (`isSidechain`), so each is counted
+/// once; the harness's `<synthetic>` replies are left out. Of the tokens written to the cache, those written for an
+/// hour (`cache_write_1h`), which cost more. None where no entry carries usage.
+fn usage_of(entries: &[Value], subs: &[Value]) -> Option<Value> {
     let mut seen = std::collections::HashSet::new();
-    let mut models: std::collections::BTreeMap<String, [u64; 5]> = Default::default();
+    let mut models: std::collections::BTreeMap<String, [u64; 6]> = Default::default();
     let mut tools = 0u64;
     let mut errors = 0u64;
     // Each tool's calls and errors, and which tool each call was (its id), so its result finds it.
     let mut by_tool: std::collections::BTreeMap<String, [u64; 2]> = Default::default();
     let mut call_tool: std::collections::HashMap<String, String> = Default::default();
-    for v in entries {
-        if v["isSidechain"].as_bool() == Some(true) {
-            continue;
-        }
+    let main = entries
+        .iter()
+        .filter(|v| v["isSidechain"].as_bool() != Some(true));
+    for v in main.chain(subs) {
         if v["type"] == "user" {
             for b in v["message"]["content"].as_array().into_iter().flatten() {
                 if b["type"] == "tool_result" && b["is_error"].as_bool() == Some(true) {
@@ -5733,19 +5758,25 @@ fn usage_of(entries: &[Value]) -> Option<Value> {
         e[2] += n("cache_read_input_tokens");
         e[3] += n("output_tokens");
         e[4] += 1;
+        e[5] += u["cache_creation"]["ephemeral_1h_input_tokens"]
+            .as_u64()
+            .unwrap_or(0)
+            .min(n("cache_creation_input_tokens"));
     }
     if models.is_empty() {
         return None;
     }
     let models: serde_json::Map<String, Value> = models
         .into_iter()
-        .map(|(m, [input, cache_write, cache_read, output, calls])| {
-            (
-                m,
-                json!({"input": input, "cache_write": cache_write, "cache_read": cache_read,
-                       "output": output, "calls": calls}),
-            )
-        })
+        .map(
+            |(m, [input, cache_write, cache_read, output, calls, hour])| {
+                (
+                    m,
+                    json!({"input": input, "cache_write": cache_write, "cache_write_1h": hour,
+                       "cache_read": cache_read, "output": output, "calls": calls}),
+                )
+            },
+        )
         .collect();
     let by_tool: serde_json::Map<String, Value> = by_tool
         .into_iter()
@@ -5756,13 +5787,55 @@ fn usage_of(entries: &[Value]) -> Option<Value> {
     )
 }
 
+/// The entries of the sub-agents a Claude Code session ran (`<session>/subagents/*.jsonl` beside its transcript
+/// `main`) within the stretch `entries` of its transcript: from its first entry's time on, where the stretch starts
+/// partway (a resumed conversation's later session, the next task's), so an earlier session's sub-agents aren't
+/// counted again; up to its last entry's time. None without a transcript.
+fn subagent_entries(main: Option<&Path>, entries: &[Value], partway: bool) -> Vec<Value> {
+    let Some(main) = main else {
+        return vec![];
+    };
+    let at = |v: &Value| v["timestamp"].as_str().map(str::to_string);
+    let from = partway.then(|| entries.iter().find_map(at)).flatten();
+    let to = entries.iter().rev().find_map(at);
+    let (Some(dir), Some(stem)) = (main.parent(), main.file_stem()) else {
+        return vec![];
+    };
+    let Ok(files) = std::fs::read_dir(dir.join(stem).join("subagents")) else {
+        return vec![];
+    };
+    let mut files: Vec<_> = files
+        .filter_map(|f| f.ok().map(|f| f.path()))
+        .filter(|p| p.extension().is_some_and(|e| e == "jsonl"))
+        .collect();
+    files.sort();
+    files
+        .iter()
+        .filter_map(|f| std::fs::read_to_string(f).ok())
+        .flat_map(|t| entries_of(&t, Harness::ClaudeCode))
+        .filter(|v| {
+            at(v).is_some_and(|t| {
+                from.as_ref().is_none_or(|f| &t >= f) && to.as_ref().is_none_or(|e| &t <= e)
+            })
+        })
+        .collect()
+}
+
 /// What `entries`' model calls from entry `from` on used, from the harness's transcript, shaped as [`usage_of`]'s:
 /// Claude Code's (and the harnesses that write its lines) and Codex's ([`codex_usage_of`]). None for any other
-/// harness, and where no entry carries usage.
-fn usage_for(entries: &[Value], from: usize, harness: Harness) -> Option<Value> {
+/// harness, and where no entry carries usage. Claude Code's with its sub-agents', from beside its transcript `main`.
+fn usage_for(
+    entries: &[Value],
+    from: usize,
+    harness: Harness,
+    main: Option<&Path>,
+) -> Option<Value> {
     match harness {
         Harness::Codex => codex_usage_of(entries, from),
-        h if h.claude_lines() => usage_of(entries.get(from..).unwrap_or_default()),
+        h if h.claude_lines() => {
+            let stretch = entries.get(from..).unwrap_or_default();
+            usage_of(stretch, &subagent_entries(main, stretch, from > 0))
+        }
         _ => None,
     }
 }
@@ -6183,7 +6256,7 @@ fn segment(entries: &[Value], harness: Harness) -> Segment {
         outcome: None,
         calls: 0,
         said: 0,
-        usage: usage_for(entries, 0, harness),
+        usage: usage_for(entries, 0, harness, None),
         connectors: Default::default(),
         name: title_of(entries),
     };

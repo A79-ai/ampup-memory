@@ -167,6 +167,7 @@ impl<'a> Row<'a> {
                 let e = all.models.entry(m.clone()).or_default();
                 e.input = e.input.saturating_add(x.input);
                 e.cache_write = e.cache_write.saturating_add(x.cache_write);
+                e.cache_write_1h = e.cache_write_1h.saturating_add(x.cache_write_1h);
                 e.cache_read = e.cache_read.saturating_add(x.cache_read);
                 e.output = e.output.saturating_add(x.output);
                 e.calls = e.calls.saturating_add(x.calls);

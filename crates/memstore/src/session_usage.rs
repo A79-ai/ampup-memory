@@ -41,6 +41,10 @@ pub struct ModelUsage {
     pub input: u64,
     /// Input tokens written to the prompt cache.
     pub cache_write: u64,
+    /// Of `cache_write`, those written for an hour rather than five minutes, at a higher rate; absent from older
+    /// clients and stored usage, which priced every write at the five-minute rate.
+    #[serde(default)]
+    pub cache_write_1h: u64,
     /// Input tokens read from the prompt cache.
     pub cache_read: u64,
     pub output: u64,
@@ -86,7 +90,7 @@ fn refuse(m: &str) -> anyhow::Error {
 }
 
 /// `end_session`'s `usage`: none when absent or null; refused when it isn't `{models: {<model>: {input, cache_write,
-/// cache_read, output, calls}}, tool_calls, tool_errors?, tools?: {<tool>: {calls, errors}}}` with whole numbers, at
+/// cache_write_1h?, cache_read, output, calls}}, tool_calls, tool_errors?, tools?: {<tool>: {calls, errors}}}` with whole numbers, at
 /// most [`MODELS_MAX`] models and [`TOOLS_MAX`] tools, and no more failures than calls.
 pub fn parse(v: &Value) -> Result<Option<Usage>> {
     if v.is_null() {
@@ -148,11 +152,17 @@ pub fn parse(v: &Value) -> Result<Option<Usage>> {
         if name.is_empty() || name.chars().count() > MODEL_MAX || !m.is_object() {
             return Err(refuse("each model is a name and its counts"));
         }
+        let cache_write = count(m, "cache_write")?;
+        let cache_write_1h = count(m, "cache_write_1h")?;
+        if cache_write_1h > cache_write {
+            return Err(refuse("cache_write_1h is at most cache_write"));
+        }
         out.models.insert(
             name.to_string(),
             ModelUsage {
                 input: count(m, "input")?,
-                cache_write: count(m, "cache_write")?,
+                cache_write,
+                cache_write_1h,
                 cache_read: count(m, "cache_read")?,
                 output: count(m, "output")?,
                 calls: count(m, "calls")?,

@@ -13,7 +13,8 @@ use crate::session_usage::{ModelUsage, Usage};
 /// When the table's prices were current.
 pub const PRICED_AS: &str = "2026-11-03";
 
-/// Dollars per million tokens: input, cache write (5-minute), cache read, output.
+/// Dollars per million tokens: input, cache write (5-minute), cache read, output. A write kept for an hour costs
+/// twice the input rate ([`HOUR_WRITE`]).
 #[derive(Clone, Copy, Debug)]
 pub struct Price {
     pub input: f64,
@@ -21,6 +22,9 @@ pub struct Price {
     pub cache_read: f64,
     pub output: f64,
 }
+
+/// A cache write kept for an hour, as a multiple of the input rate (five minutes' is the table's `cache_write`).
+const HOUR_WRITE: f64 = 2.0;
 
 const fn p(input: f64, cache_write: f64, cache_read: f64, output: f64) -> Price {
     Price {
@@ -90,9 +94,11 @@ pub fn model_cost_by(model: &str, u: &ModelUsage) -> Option<Price> {
     // To the billionth of a dollar, where every price in the table lands (its finest step is a tenth of a cent a
     // million tokens): 34,344,934 tokens at $0.20 read 6.8689868, not 6.868986800000001.
     let dollars = |tokens: u64, per_m: f64| (tokens as f64 * per_m * 1e3).round() / 1e9;
+    let hour = u.cache_write_1h.min(u.cache_write);
     Some(Price {
         input: dollars(u.input, p.input),
-        cache_write: dollars(u.cache_write, p.cache_write),
+        cache_write: dollars(u.cache_write - hour, p.cache_write)
+            + dollars(hour, p.input * HOUR_WRITE),
         cache_read: dollars(u.cache_read, p.cache_read),
         output: dollars(u.output, p.output),
     })
