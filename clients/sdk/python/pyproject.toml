@@ -24,7 +24,7 @@ google-adk = ["google-adk>=2.15"]
 crewai = ["crewai>=1.15"]
 pydantic-ai = ["pydantic-ai-slim>=2.77"]
 litellm = ["litellm[proxy]>=1.111"]
-llamaindex = ["llama-index-core>=0.14.26"]
+llamaindex = ["llama-index-core>=0.12.35"]  # Memory and BaseMemoryBlock first ship in 0.12.35
 agent-framework = ["agent-framework-core>=1.26"]
 strands = ["strands-agents>=1.68"]
 agno = ["agno>=3.2"]

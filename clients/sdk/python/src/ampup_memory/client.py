@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import math
 from datetime import datetime, timedelta, timezone
-from typing import Any, Literal, TypedDict, cast
+from email.utils import parsedate_to_datetime
+from typing import Any, Literal, TypedDict, cast, overload
 from urllib.parse import quote
 
 import httpx
@@ -39,6 +41,16 @@ class Hit(TypedDict, total=False):
     written_by: str | None
 
 
+class SearchResult(TypedDict, total=False):
+    """`search(..., passages=True)`: the facts, and the source text no fact shown cites (notes, documents, threads,
+    sessions), on the first page."""
+
+    hits: list[Hit]
+    passages: list[dict[str, Any]]  # each with its `episode_id`, `kind`, `title`, `text`, `source` and `score`
+    cursor: Any  # the next page's cursor, or None
+    partial: list[dict[str, Any]]  # what was left out, when the source text failed or took too long
+
+
 class Advice(TypedDict, total=False):
     """What the server served: the situation it matched and its advice, both None when it has none yet."""
 
@@ -55,8 +67,11 @@ Moment = Literal["next", "fork", "stuck", "done"]
 
 
 class AmpUpMemoryError(Exception):
+    """A failed call: `status` is the HTTP status, or 0 when the server couldn't be reached or didn't answer in time
+    (the underlying error is the exception's `__cause__`). `retry_after` is in seconds, on a 429 or 503."""
+
     def __init__(self, status: int, message: str, retry_after: float | None = None) -> None:
-        super().__init__(f"HTTP {status}: {message}")
+        super().__init__(f"HTTP {status}: {message}" if status else message)
         self.status = status
         self.message = message
         self.retry_after = retry_after
@@ -149,7 +164,10 @@ class AmpUpMemory:
         self, method: str, path: str, body: Any = None, *, params: dict[str, Any] | None = None, scoped: bool = True
     ) -> Any:
         """One request. `scoped=False` leaves out the org, team, tenant and user headers."""
-        r = self._http.request(method, path, json=body, params=params, headers=self._headers if scoped else None)
+        try:
+            r = self._http.request(method, path, json=body, params=params, headers=self._headers if scoped else None)
+        except httpx.HTTPError as e:  # not reached, timed out, cut off: no HTTP status
+            raise AmpUpMemoryError(0, f"{method} {self._http.base_url}{path}: {type(e).__name__}: {e}") from e
         try:
             data = r.json()
         except ValueError:
@@ -157,7 +175,7 @@ class AmpUpMemory:
         if r.is_error:
             msg = data.get("error") if isinstance(data, dict) else None
             retry = (data.get("retry_after_secs") if isinstance(data, dict) else None) or r.headers.get("retry-after")
-            raise AmpUpMemoryError(r.status_code, msg or r.text or r.reason_phrase, float(retry) if retry else None)
+            raise AmpUpMemoryError(r.status_code, msg or r.text or r.reason_phrase, _retry_after(retry))
         return data
 
     def _row(self, path: str, *args: Any) -> Any:
@@ -193,8 +211,17 @@ class AmpUpMemory:
         """Forget an episode you wrote; its id."""
         return cast(str, self._call("POST", "/forget", {"episode_id": episode_id})["forgotten"])
 
-    def search(self, query: str, k: int = 10) -> list[Hit]:
-        """The facts that best match `query`, with the episodes they came from."""
+    @overload
+    def search(self, query: str, k: int = 10, *, passages: Literal[False] = False) -> list[Hit]: ...
+    @overload
+    def search(self, query: str, k: int = 10, *, passages: Literal[True]) -> SearchResult: ...
+    def search(self, query: str, k: int = 10, *, passages: bool = False) -> list[Hit] | SearchResult:
+        """The facts that best match `query`, with the episodes they came from. Facts are extracted by the server's
+        model: without one (`serve --local` with no model key), or before extraction catches up, there may be none.
+        `passages=True` also searches the source text itself and returns a `SearchResult`: `{hits, passages,
+        cursor}`, where `passages` are the notes, documents and threads that match."""
+        if passages:
+            return cast(SearchResult, self._row("/search", query, k, None, 0, None, True))
         return cast(list[Hit], self._row("/search", query, k))
 
     def query(self, q: dict[str, Any]) -> dict[str, Any]:
@@ -237,6 +264,31 @@ class AmpUpMemory:
         opening = cast(Advice, self._call("POST", "/sessions", req))
         return Session(self, opening["session_id"], task, opening)
 
+    def end_session(
+        self,
+        session_id: str,
+        outcome: str | None = None,
+        reward: float | None = None,
+        *,
+        transcript: str | None = None,
+        reason: str | None = None,
+        task: str | None = None,
+    ) -> dict[str, Any]:
+        """End a session by its id (from `Session.id`, or one a hook or another process opened): what came of it,
+        and a reward from -1 (failed) to 1 (succeeded) if you know it now. `transcript` is what happened; `task`
+        names it if it was opened without one. `Session.end` is the same for a session you hold."""
+        req: dict[str, Any] = {"session_id": session_id}
+        for k, v in (
+            ("task", task),
+            ("outcome", outcome),
+            ("reward", reward),
+            ("transcript", transcript),
+            ("reason", reason),
+        ):
+            if v is not None:
+                req[k] = v
+        return cast(dict[str, Any], self._call("POST", "/sessions/end", req))
+
     def advice(self, question: str) -> Advice:
         """Advice for `question` outside any session. Needs a server with a routing model (503 without one)."""
         return cast(Advice, self._call("POST", "/advice", {"question": question}))
@@ -250,6 +302,25 @@ class AmpUpMemory:
         if reason is not None:
             req["reason"] = reason
         return cast(str, self._call("POST", "/runs/reward", req)["run_id"])
+
+
+def _retry_after(v: Any) -> float | None:
+    """Seconds to wait: a number, or a Retry-After header's HTTP date (RFC 9110). None when it is neither."""
+    if v is None or v == "":
+        return None
+    try:
+        secs = float(v)
+    except (TypeError, ValueError):
+        pass
+    else:
+        return max(secs, 0.0) if math.isfinite(secs) else None
+    try:
+        when = parsedate_to_datetime(str(v))
+    except (TypeError, ValueError, IndexError):
+        return None
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=timezone.utc)
+    return max((when - datetime.now(timezone.utc)).total_seconds(), 0.0)
 
 
 def _version() -> str:
@@ -376,8 +447,4 @@ class Session:
     ) -> dict[str, Any]:
         """End the session: what came of it, and a reward from -1 (failed) to 1 (succeeded) if you know it now
         (else reward it later with `AmpUpMemory.reward(session.id, ...)`). `transcript` is what happened."""
-        req: dict[str, Any] = {"session_id": self.id, "task": self.task}
-        for k, v in (("outcome", outcome), ("reward", reward), ("transcript", transcript), ("reason", reason)):
-            if v is not None:
-                req[k] = v
-        return cast(dict[str, Any], self._memory._call("POST", "/sessions/end", req))
+        return self._memory.end_session(self.id, outcome, reward, transcript=transcript, reason=reason, task=self.task)
