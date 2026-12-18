@@ -100,6 +100,11 @@ If you need to find a fact from a long chat again, fact memory does that better:
 
 ## Quickstart
 
+In a Python app, with no server to run, model or account (macOS, and Linux with glibc 2.39+; keyword search, and
+nothing leaves the machine once the server is downloaded on first use): `pip install "ampup-memory[local]"`, then
+`from ampup_memory import Memory; m = Memory(); m.add("..."); m.search("...")`
+([more](clients/sdk/python/README.md#run-it-in-process)). For coding agents and the full engine:
+
 ### 1. Install
 
 ```bash
