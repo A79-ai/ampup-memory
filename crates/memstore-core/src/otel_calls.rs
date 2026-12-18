@@ -76,9 +76,40 @@ pub struct CallRow {
     /// The id its answer came with, empty where it says none.
     pub response_id: String,
     /// An answer an earlier call already returned (the same `response_id`), served again from a cache: no model ran,
-    /// so its tokens read 0 here and count once, at the call that made the answer. What it cost is as its sender
-    /// said. Worked out as the rows are read, never stored.
+    /// so its tokens read 0 and count once, at the call that made the answer. What it cost is as its sender said.
+    /// Never stored: [`mark_cached`] works it out among the rows one reader may read.
     pub cached: bool,
+}
+
+/// Marks the model calls of `rows` given an answer an earlier one of them made ([`CallRow::cached`]): the first call
+/// (in time) of a service with an answer's id made it, a later call of that service with the same id (another call,
+/// not the same one rendered in another episode) was given it from a cache, and its tokens read 0.
+///
+/// Only ever over the rows one reader may read, filtered first: a call they may not read never marks one they may
+/// (it would say that call exists, and let one sender change what another's calls count).
+pub fn mark_cached(rows: &mut [CallRow]) {
+    let mut order: Vec<usize> = (0..rows.len()).collect();
+    order.sort_by(|&a, &b| {
+        (rows[a].started_at, &rows[a].call_id).cmp(&(rows[b].started_at, &rows[b].call_id))
+    });
+    let mut made: HashMap<(String, String), String> = HashMap::new();
+    for i in order {
+        let c = &rows[i];
+        if c.kind != "model" || c.response_id.is_empty() {
+            continue;
+        }
+        let key = (c.service.clone(), c.response_id.clone());
+        match made.get(&key) {
+            Some(first) if *first != c.call_id => {
+                let c = &mut rows[i];
+                (c.cached, c.input_tokens, c.output_tokens) = (true, 0, 0);
+            }
+            Some(_) => {}
+            None => {
+                made.insert(key, c.call_id.clone());
+            }
+        }
+    }
 }
 
 fn doubles(b: &RecordBatch, col: &str) -> Vec<f64> {
@@ -166,26 +197,6 @@ impl Store {
         }
         let mut all: Vec<CallRow> = newest.into_values().map(|(_, r)| r).collect();
         all.sort_by(|a, b| (a.started_at, &a.call_id).cmp(&(b.started_at, &b.call_id)));
-        // A model's answer served again: the first call (in time) with an answer's id made it, a later call with the
-        // same id (another call, not the same one rendered in another episode) was given it from a cache.
-        let mut made: HashMap<&str, String> = HashMap::new();
-        let mut cached = vec![false; all.len()];
-        for (i, c) in all.iter().enumerate() {
-            if c.kind != "model" || c.response_id.is_empty() {
-                continue;
-            }
-            match made.get(c.response_id.as_str()) {
-                Some(first) => cached[i] = *first != c.call_id,
-                None => {
-                    made.insert(&c.response_id, c.call_id.clone());
-                }
-            }
-        }
-        for (c, cached) in all.iter_mut().zip(cached) {
-            if cached {
-                (c.cached, c.input_tokens, c.output_tokens) = (true, 0, 0);
-            }
-        }
         Ok(all)
     }
 

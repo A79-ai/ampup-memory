@@ -1812,13 +1812,14 @@ pub async fn insights(
     };
     let since = crate::now_micros() - days as i64 * 86_400_000_000;
     let vis = store.visibility(scope, crate::MAIN).await?;
-    let calls: Vec<crate::otel_calls::CallRow> = store
+    let mut calls: Vec<crate::otel_calls::CallRow> = store
         .otel_calls(scope)
         .await?
         .into_iter()
         .filter(|c| c.started_at >= since && service.is_none_or(|s| c.service == s))
         .filter(|c| vis.can_see_episode(&c.episode, who))
         .collect();
+    crate::otel_calls::mark_cached(&mut calls);
     Ok(summarize(&calls, days))
 }
 
@@ -2231,11 +2232,15 @@ async fn list_traces(
     let heads = store.otel_span_heads(scope, since).await?;
     crate::phases::mark("otel span heads read");
     // The heads carry no attributes: usage is read from the rows kept of each call.
-    let usage: Usage = store
+    let mut readable: Vec<crate::otel_calls::CallRow> = store
         .otel_calls(scope)
         .await?
         .into_iter()
         .filter(|c| c.started_at >= since && vis.can_see_episode(&c.episode, who))
+        .collect();
+    crate::otel_calls::mark_cached(&mut readable);
+    let usage: Usage = readable
+        .into_iter()
         .map(|c| {
             let model = (c.kind == "model").then_some((
                 c.input_tokens,
@@ -2418,13 +2423,20 @@ pub async fn trace(
     let prefix = format!("{id}:");
     let cached: HashSet<String> = match with_spans {
         false => HashSet::new(),
-        true => store
-            .otel_calls(scope)
-            .await?
-            .into_iter()
-            .filter(|c| c.cached && vis.can_see_episode(&c.episode, who))
-            .filter_map(|c| c.call_id.strip_prefix(&prefix).map(str::to_string))
-            .collect(),
+        true => {
+            let mut readable: Vec<crate::otel_calls::CallRow> = store
+                .otel_calls(scope)
+                .await?
+                .into_iter()
+                .filter(|c| vis.can_see_episode(&c.episode, who))
+                .collect();
+            crate::otel_calls::mark_cached(&mut readable);
+            readable
+                .into_iter()
+                .filter(|c| c.cached)
+                .filter_map(|c| c.call_id.strip_prefix(&prefix).map(str::to_string))
+                .collect()
+        }
     };
     for s in &mine {
         bytes += s.span.len() + s.resource.len() + s.scope.len();
