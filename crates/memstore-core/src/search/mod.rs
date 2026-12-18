@@ -5379,19 +5379,43 @@ pub async fn search(
 /// (the visibility state), the embedding model, and the fact and passage indexes with their index files: one
 /// query of each, for row ids only, so no row is read for anyone.
 pub async fn warm(store: &Store, scope: &Scope) -> Result<()> {
-    warming(store, scope, true).await
+    warming(store, scope, Warm::Probe).await
+}
+
+/// Startup for a serving replica. A keyword-only fallback would leave the vector
+/// indexes cold and defer the first embedding to an agent's request.
+pub async fn warm_for_serving(store: &Store, scope: &Scope) -> Result<()> {
+    warming(store, scope, Warm::Serving).await
 }
 
 /// [`warm`] without the index probes and the passages' warm-up: main's state is pinned, newer index versions are
 /// opened and the tail is embedded, but no index file is read into the index cache. For a keep-warm round against a
 /// full cache, where what the probes load evicts what searches hold.
 pub async fn warm_unprobed(store: &Store, scope: &Scope) -> Result<()> {
-    warming(store, scope, false).await
+    warming(store, scope, Warm::Refresh).await
 }
 
-async fn warming(store: &Store, scope: &Scope, probes: bool) -> Result<()> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Warm {
+    Serving,
+    Probe,
+    Refresh,
+}
+
+impl Warm {
+    async fn tail(self, scope: &Scope, texts: &[String]) -> Result<()> {
+        if self == Self::Serving {
+            crate::log_org::with(scope.org_name(), embed_tail(texts)).await?;
+        } else {
+            crate::log_org::with(scope.org_name(), embed_tail_or_none(texts)).await;
+        }
+        Ok(())
+    }
+}
+
+async fn warming(store: &Store, scope: &Scope, mode: Warm) -> Result<()> {
     let before = index_cache_churn();
-    let warmed = warm_inner(store, scope, probes).await;
+    let warmed = warm_inner(store, scope, mode).await;
     // A warm against a full index cache evicts what other reads hold to load what it reads: said, at most once a
     // minute, so the memory log shows the churn.
     if let (Some((_, _, n0, b0)), Some((weight, capacity, n1, b1))) = (before, index_cache_churn())
@@ -5425,31 +5449,33 @@ pub fn index_cache_full() -> bool {
     index_cache_churn().is_some_and(|(weight, capacity, _, _)| weight >= capacity - capacity / 20)
 }
 
-async fn warm_inner(store: &Store, scope: &Scope, probes: bool) -> Result<()> {
-    match warm_once(store, scope, probes).await {
+async fn warm_inner(store: &Store, scope: &Scope, mode: Warm) -> Result<()> {
+    match warm_once(store, scope, mode).await {
         // Handles to versions since dropped are opened again, and the touch tried once more.
         Err(e)
             if reload_if_missing(store, scope, &e)
                 | passages::reload_if_missing(store, scope, &e) =>
         {
-            warm_once(store, scope, probes).await
+            warm_once(store, scope, mode).await
         }
         r => r,
     }
 }
 
-async fn warm_once(store: &Store, scope: &Scope, probes: bool) -> Result<()> {
+async fn warm_once(store: &Store, scope: &Scope, mode: Warm) -> Result<()> {
     let running = crate::running::running(format!("warm {scope}: main's state"));
     store.pin(scope, crate::MAIN).await?;
     // A loop's touch steps aside between its parts while an interactive read is under way (`crate::priority`).
     crate::priority::pause_for_reads().await;
     running.step(format!("warm {scope}: fact index and tail"));
     let query = "warm up";
-    // Without the embedding model (not fetched, and offline), the rest still warms: searches rank by keyword.
-    // A remote embedding is the scope's org's to count.
-    let q = crate::log_org::with(scope.org_name(), embed_query(query))
-        .await
-        .map(Float32Array::from);
+    // Refreshes and standalone installs can still warm keywords when offline.
+    let q = if mode == Warm::Serving {
+        Some(crate::log_org::with(scope.org_name(), embed_text(query)).await?)
+    } else {
+        crate::log_org::with(scope.org_name(), embed_query(query)).await
+    }
+    .map(Float32Array::from);
     let index = open_cached(store, scope).await?;
     let (_, tail) = store.fact_files(scope, &index.held).await?;
     // And the unindexed tail's embeddings, which a search otherwise computes while its caller waits: 81 tail facts
@@ -5462,10 +5488,10 @@ async fn warm_once(store: &Store, scope: &Scope, probes: bool) -> Result<()> {
             .map(|(_, f)| fact_text(&f.entity, &f.predicate, &f.value))
             .collect();
         if !texts.is_empty() && texts.len() <= TAIL_EMBED_MAX {
-            crate::log_org::with(scope.org_name(), embed_tail_or_none(&texts)).await;
+            mode.tail(scope, &texts).await?;
         }
     }
-    if !probes {
+    if mode == Warm::Refresh {
         return Ok(());
     }
     let keyword = keyword_queries(&fact_terms(query), false, None)?;
@@ -5486,7 +5512,7 @@ async fn warm_once(store: &Store, scope: &Scope, probes: bool) -> Result<()> {
     }
     crate::priority::pause_for_reads().await;
     running.step(format!("warm {scope}: passages"));
-    passages::warm(store, scope, query, q.as_ref()).await?;
+    passages::warm_with(store, scope, query, q.as_ref(), mode).await?;
     // The parts' rows, held in memory in the background once the index files the first searches need are in, so
     // reading them doesn't hold those up.
     for ds in [&index.open, &index.closed].into_iter().flatten() {

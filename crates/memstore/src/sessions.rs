@@ -28,6 +28,7 @@
 //! note by those ([`Tally::proven`]). Both are reported only (the advice listing, the server's status, the line an
 //! agent is shown): neither changes what is served.
 
+use crate::advice_timing::measure;
 use crate::qa_log::StoreQaLog as _;
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -1122,7 +1123,7 @@ pub async fn opened(
     found: Option<crate::advice::Advised>,
 ) -> Result<Served> {
     let s = l.session.as_mut().expect("a session");
-    let served = match serve(store, scope, s, found).await {
+    let served = match measure!("serve", serve(store, scope, s, found).await) {
         Ok((served, _)) => served,
         Err(e) => {
             abandon(store, scope, &l);
@@ -1135,7 +1136,7 @@ pub async fn opened(
         crate::advice_lookups::keep(Arc::make_mut(&mut s.lookups), lookup);
     }
     let asker = l.asker.clone();
-    put(store, scope, &asker, l);
+    measure!("session_buffer", put(store, scope, &asker, l));
     Ok(served)
 }
 
@@ -3184,19 +3185,21 @@ pub async fn advise(
     // Past the person's day's ceiling on mid-session keeps (a client stuck sending steps), the step's conversation
     // waits for the session's end: its advice still goes out.
     let conversation = conversation.filter(|_| within_day(scope, who.user(), Ceiling::Keeps));
-    let kept = match keep_conversation(
-        store,
-        scope,
-        who,
-        signed,
-        &id,
-        s,
-        asked_at,
-        conversation,
-        None,
-    )
-    .await
-    {
+    let kept = match measure!(
+        "conversation",
+        keep_conversation(
+            store,
+            scope,
+            who,
+            signed,
+            &id,
+            s,
+            asked_at,
+            conversation,
+            None,
+        )
+        .await
+    ) {
         Ok(kept) => kept,
         Err(e) => {
             eprintln!(
@@ -3205,7 +3208,7 @@ pub async fn advise(
             false
         }
     };
-    let (served, changed) = serve(store, scope, s, found).await?;
+    let (served, changed) = measure!("serve", serve(store, scope, s, found).await)?;
     let changed = handed(s, &served) || changed;
     let lookup = looked_up(&served);
     if let Served::Procedures {
@@ -3225,7 +3228,10 @@ pub async fn advise(
     // Written onto the row as it stands now, not the one this step read before routing (seconds): a harness's Stop
     // keeps the conversation while its step routes (the hook sends both at once), and the row read before would
     // undo that, leaving a session that then ends idle with no transcript to judge. This step's changes go on top.
-    let mut fresh = Box::pin(find(store, scope, who, &id)).await?;
+    let mut fresh = measure!(
+        "session_refresh",
+        Box::pin(find(store, scope, who, &id)).await
+    )?;
     if let Some(h) = BUFFER.lock().unwrap().get(&key(store, scope, &id)) {
         fresh = h.l.clone();
     }
@@ -3266,7 +3272,7 @@ pub async fn advise(
     if !an_ask(&fresh.question) && an_ask(&l.question) {
         fresh.question = l.question.clone();
     }
-    put(store, scope, who.user(), fresh);
+    measure!("session_buffer", put(store, scope, who.user(), fresh));
     Ok(served)
 }
 

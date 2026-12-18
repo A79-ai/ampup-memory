@@ -81,7 +81,7 @@ async fn wait_turn() {
 
 /// The background loops whose work steps aside for interactive reads ([`crate::priority`]): what no one waits for,
 /// and that holds nothing a read waits on between its steps.
-const LOOPS: [&str; 7] = [
+const LOOPS: &[&str] = &[
     "keep_warm",
     "dream",
     "maintenance",
@@ -91,6 +91,11 @@ const LOOPS: [&str; 7] = [
     // again ahead of their readers' next visit (the server's kept answers).
     "kept_refresh",
     "reads_ahead",
+    // The startup job runs after readiness. Its loads and the refreshes it starts share the loop pool.
+    "studio_warm",
+    "home_prime",
+    "home_ahead",
+    "home_keep_warm",
 ];
 
 /// Whether this task is one of the background [`LOOPS`] (its name kept by what it spawned through [`later`]).

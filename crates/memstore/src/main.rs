@@ -1047,7 +1047,7 @@ struct AgentArgs {
     poll_seconds: u64,
     /// Seconds a rollout may take before it is rolled back. Longer than a rollout Kubernetes still counts as
     /// progressing (`progressDeadlineSeconds`, e.g. 900): an engine is ready only once the ledger has
-    /// loaded (minutes cold) and the rest has warmed or `AMPUP_MEMORY_READY_TIMEOUT_SECS` (300) has passed, and
+    /// loaded (minutes cold) and the required serving data has warmed, and
     /// a stall is caught as `rollout_stalled` anyway
     #[arg(
         long,

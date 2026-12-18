@@ -3,6 +3,7 @@
 //! (`{"data": [[row, query, k?], ...]}` in, `{"data": [[row, hits], ...]}` out), which plain
 //! HTTP clients can use too.
 
+use crate::advice_timing::measure;
 use crate::browse::StoreBrowse as _;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, RwLock};
@@ -99,6 +100,8 @@ struct State {
     public_url: String,
     /// See [`Options::loopback_only`].
     loopback_only: bool,
+    /// The all-in-one engine on loopback has no load balancer and can run offline.
+    standalone: bool,
     /// See [`Options::writes_here`].
     writes_here: bool,
     /// Where a held key's writes wait for the local caller's approval (`held`): `serve --local`'s alone.
@@ -199,8 +202,8 @@ struct State {
     limits: RwLock<crate::telemetry::Limits>,
     /// `AMPUP_MEMORY_BYOK=on`: `ask_memory` answers on the customer's own model key, counted as `asks_byok`.
     byok: bool,
-    /// Whether the start's warm-up is done (or gave up at its bound): `/ready` says 200 from then on.
-    ready: std::sync::atomic::AtomicBool,
+    /// Set only after all required startup reads have succeeded.
+    ready: tokio::sync::watch::Sender<bool>,
     /// Whether this server does the background writing (`writer`): one server per catalog at a time.
     writer: Arc<writer::Lease>,
     /// What this server says of its non-admin file keys (`file_keys`).
@@ -222,8 +225,7 @@ struct State {
     /// Past the drain (true): each open connection answers the request it is on and closes, an idle one at
     /// once. Every open connection holds a receiver, so the last one closing is seen here.
     closing: tokio::sync::watch::Sender<bool>,
-    /// Why the start's warm-up hasn't succeeded yet (the directory or the served scope failed to load), if
-    /// it failed: `/ready` says so.
+    /// A required read failed. Only a generic error reaches the unauthenticated probe.
     warm_error: std::sync::Mutex<Option<String>>,
     /// This server has its own team csv (`AMPUP_MEMORY_TEAM_CSV`).
     team_file: bool,
@@ -668,6 +670,7 @@ pub async fn serve_with(
             .unwrap_or_default(),
     );
     metrics.register(Box::new(routing::SLOW_ROUTES.clone()));
+    metrics.register(Box::new(crate::advice_timing::SECONDS.clone()));
     metrics.register(Box::new(crate::metrics::EXTRACTION_BACKLOG.clone()));
     metrics.register(Box::new(crate::metrics::CACHE_BYTES.clone()));
     metrics.register_memory();
@@ -715,6 +718,9 @@ pub async fn serve_with(
     let state = Arc::new(State {
         public_url,
         loopback_only: options.loopback_only,
+        standalone: role == Role::All
+            && matches!(bind.as_str(), "127.0.0.1" | "::1" | "localhost")
+            && std::env::var_os("KUBERNETES_SERVICE_HOST").is_none(),
         writes_here: options.writes_here,
         held: options
             .sources_dir
@@ -758,7 +764,7 @@ pub async fn serve_with(
         per_org: Default::default(),
         limits: Default::default(),
         byok: byok_from_env()?,
-        ready: Default::default(),
+        ready: tokio::sync::watch::channel(false).0,
         writer: writer_lease(role),
         file_keys: Default::default(),
         role,
@@ -2253,7 +2259,7 @@ pub async fn serve_with(
             // The first round once the warm-up is done (it reads the same tables), and then after a random part
             // of a round's interval, at most five minutes: servers restarted together don't all read every table
             // in the same minute.
-            while !st.ready.load(std::sync::atomic::Ordering::Acquire) {
+            while !*st.ready.borrow() {
                 tokio::time::sleep(Duration::from_secs(5)).await;
             }
             let spread = every.min(300);
@@ -2322,16 +2328,8 @@ pub async fn serve_with(
         compaction::watch_directory(&state, compaction::Config::directory_from_env()?)?;
         compaction::watch_scopes(&state, compaction::Config::day_from_env()?, day_window)?;
     }
-    // What the first reads after a start need, loaded now rather than in a caller's request: the ledger every
-    // scope's visibility reads (minutes to read cold where it holds thousands of files), the directory, and
-    // the served scopes' tables and indexes. A reader arriving meanwhile waits for the same loads, not for
-    // loads of its own. `/ready` answers 503 until it is done, so a rolling deploy keeps sending callers to
-    // the server before this one meanwhile. What a sign-in needs must have loaded, however long it takes: the
-    // directory (who is disabled, read and synced) and the served scope; a failure there is retried and keeps
-    // the server unready. The rest (every other scope's tables and indexes) is bounded by
-    // `AMPUP_MEMORY_READY_TIMEOUT_SECS`, which counts only slowness: past it the server says it is ready anyway
-    // (once the first part has loaded) and the warm-up goes on, since a scope that won't warm (an index being
-    // rebuilt, an org with a broken table) must not keep a deploy, or a lone server's restart, from serving.
+    // A slow or failed startup must leave the previous replica serving traffic. Only the
+    // successful serving pass opens admission. Optional Studio work follows it.
     // Every index search scores on Lance's one CPU pool: its size is the ceiling on searches scoring at once.
     eprintln!(
         "lance cpu pool: {} threads (LANCE_CPU_THREADS={:?}, LANCE_IO_CORE_RESERVATION={:?})",
@@ -2343,22 +2341,30 @@ pub async fn serve_with(
         let st = state.clone();
         tokio::spawn(async move {
             let started = Instant::now();
+            let mut closing = st.closing.subscribe();
+            if *closing.borrow() {
+                return;
+            }
+            let warming = crate::loads::by("warm_up", warm_up(&st));
+            tokio::pin!(warming);
             let bound = ready_timeout();
-            let (needed_tx, needed) = tokio::sync::oneshot::channel();
-            let warming = tokio::spawn(crate::loads::by("warm_up", warm_up(st.clone(), needed_tx)));
-            // What a sign-in needs, unbounded: a server that can't read who is disabled isn't ready.
-            if needed.await.is_err() {
-                return; // warm-up stopped (the server is stopping)
+            let plan = tokio::select! {
+                _ = closing.changed() => return,
+                plan = async {
+                    match tokio::time::timeout(bound, &mut warming).await {
+                        Ok(plan) => plan,
+                        Err(_) => {
+                            eprintln!("warm-up: still not ready after {}s (AMPUP_MEMORY_READY_TIMEOUT_SECS), waiting for serving data", bound.as_secs());
+                            warming.await
+                        }
+                    }
+                } => plan,
+            };
+            if st.stopping.load(std::sync::atomic::Ordering::Acquire) {
+                return;
             }
-            match tokio::time::timeout(bound.saturating_sub(started.elapsed()), warming).await {
-                Ok(_) => eprintln!("ready: warmed up in {} ms", started.elapsed().as_millis()),
-                Err(_) => eprintln!(
-                    "ready WITHOUT a full warm-up: still warming after {}s (AMPUP_MEMORY_READY_TIMEOUT_SECS); \
-                     it goes on, and reads load what isn't warm yet",
-                    bound.as_secs()
-                ),
-            }
-            st.ready.store(true, std::sync::atomic::Ordering::Release);
+            eprintln!("ready: warmed up in {} ms", started.elapsed().as_millis());
+            st.ready.send_replace(true);
             tokio::spawn(crate::loads::by(
                 "keep_directory",
                 keep_directory_fresh(st.clone()),
@@ -2375,7 +2381,10 @@ pub async fn serve_with(
                     lessons_st.store.read().unwrap().clone()
                 }),
             ));
-            tokio::spawn(crate::loads::by("keep_warm", keep_warm(st)));
+            tokio::spawn(crate::loads::by("keep_warm", keep_warm(st.clone())));
+            if st.role != Role::Worker {
+                st.background("studio_warm", warm_studio(st.clone(), plan));
+            }
         });
     }
     // What holds memory, every AMPUP_MEMORY_MEMORY_LOG_SECS (default 30, 0 for never): the process (resident,
@@ -2811,6 +2820,9 @@ async fn listen(
             Port::Public => "",
         }
     );
+    // A standalone local client starts its own engine and has no load balancer to retry
+    // against. It may wait for startup, but must never dispatch a request to a cold engine.
+    let standalone = state.standalone && listener.local_addr()?.ip().is_loopback();
     let slow = slow_after();
     // How much this port takes on at once (`ratelimit::Caps`): connections, and requests being answered.
     let caps = state.limiter.caps();
@@ -2850,13 +2862,27 @@ async fn listen(
                 let state = state.clone();
                 let answering = answering.clone();
                 let answered = async move {
+                    // A direct connection can beat the load balancer. Gate it before authentication,
+                    // forwarding or body reads. Existing requests still get their shutdown drain.
+                    let probe = matches!(req.uri().path(), "/ready" | "/health" | "/healthz");
+                    if !probe && !*state.ready.borrow() {
+                        if !standalone {
+                            return Ok(busy(StatusCode::SERVICE_UNAVAILABLE));
+                        }
+                        let mut ready = state.ready.subscribe();
+                        if !matches!(
+                            tokio::time::timeout(ready_timeout(), ready.wait_for(|r| *r)).await,
+                            Ok(Ok(_))
+                        ) {
+                            return Ok(busy(StatusCode::SERVICE_UNAVAILABLE));
+                        }
+                    }
                     // The keyed port: a key of the served org, on a memory route, before anything else is read.
                     if keyed && let Some(refused) = keyed_gate(&state, &mut req).await {
                         return Ok(refused);
                     }
                     // Past the cap a request is answered at once, unread; the probes always are, so a busy
                     // server isn't restarted as a dead one.
-                    let probe = matches!(req.uri().path(), "/ready" | "/health" | "/healthz");
                     let _answering = match answering.map(|a| a.try_acquire_owned()) {
                         Some(Err(_)) if !probe => return Ok(busy(StatusCode::SERVICE_UNAVAILABLE)),
                         a => a,
@@ -2864,7 +2890,7 @@ async fn listen(
                     // Counted and timed by route template and status: never the caller's own path. The hooks'
                     // `/mcp/hook` apart from `/mcp`, and each console page's route apart from `other`.
                     let route = audit::metric_route(req.uri().path());
-                    // A read someone is looking at the page for: background loops step aside while it runs.
+                    // Step aside for the entire request, including MCP admission, sign-in and pinning.
                     let _interactive = INTERACTIVE_ROUTES
                         .contains(&req.uri().path())
                         .then(crate::priority::Interactive::begin);
@@ -5528,8 +5554,7 @@ fn background_parallel() -> Result<usize> {
     }
 }
 
-/// How long the start's warm-up may hold `/ready` at 503: `AMPUP_MEMORY_READY_TIMEOUT_SECS`, default 300 (the
-/// ledger alone took two minutes cold on one deployment).
+/// Log a slow start after this long. Expiry never opens the traffic gate.
 fn ready_timeout() -> Duration {
     Duration::from_secs(
         std::env::var("AMPUP_MEMORY_READY_TIMEOUT_SECS")
@@ -5629,28 +5654,24 @@ async fn warm_needed(st: &State) -> Result<()> {
     Ok(())
 }
 
-/// Load what the first reads after a start would otherwise load in a caller's request: what a sign-in needs
-/// ([`warm_needed`], tried until it loads; `needed` hears when it has), then the served scope's indexes and
-/// every scope in the directory whose memory was written in the last [`warm_days`] (on an org's own cell, its org
-/// and teams also when someone read them in Studio lately) and not named in [`warm_skip`],
-/// [`warm_concurrency`] at a time (an
-/// idle one is loaded by its first read instead). A scope that fails to warm is logged and left to the
-/// reads, as before.
-async fn warm_up(st: Arc<State>, needed: tokio::sync::oneshot::Sender<()>) {
-    let began = Instant::now();
-    // The scopes this server is for (its served scope, and on an org's own cell that org and its teams) are warmed
-    // first, and their recent Home readers primed before `/ready`, up to its bound: their first visits after a deploy
-    // are why priming is done at all. Every other scope's priming shares one shorter deadline, and goes on in the
-    // background past it.
-    let served_until = tokio::time::Instant::from_std(began + ready_timeout());
-    let prime_until = home_readers::prime_deadline(began, ready_timeout());
+/// Only scope names cross the readiness boundary. Studio resolves readers and their rights when it runs.
+#[derive(Default)]
+struct StudioWarmup {
+    warmed: Vec<Scope>,
+    quiet: Vec<Scope>,
+}
+
+/// Retry the whole pass so a directory change during backoff is picked up. Successful
+/// loads are cached. A panic or cancellation cannot publish a partial pass as ready.
+async fn warm_up(st: &State) -> StudioWarmup {
     let mut wait = Duration::from_secs(1);
     loop {
-        // Not held to the background read rate: the server takes no sign-ins until it has this.
-        match crate::loads::by("start", warm_needed(&st)).await {
-            Ok(()) => break,
+        match warm_serving(st).await {
+            Ok(plan) => {
+                *st.warm_error.lock().unwrap() = None;
+                return plan;
+            }
             Err(e) => {
-                // Catalog and storage errors may name a signed URL: its query string stays out of the log.
                 let e = writer::redacted(&e);
                 eprintln!(
                     "warm-up: not ready, trying again in {}s: {e}",
@@ -5662,53 +5683,26 @@ async fn warm_up(st: Arc<State>, needed: tokio::sync::oneshot::Sender<()>) {
             }
         }
     }
-    *st.warm_error.lock().unwrap() = None;
-    let _ = needed.send(());
-    // A worker answers no reads: its search indexes would only hold memory.
+}
+
+async fn warm_serving(st: &State) -> Result<StudioWarmup> {
+    crate::loads::by("start", warm_needed(st)).await?;
+    let mut studio = StudioWarmup::default();
+    // Workers take no query traffic and never need the serving indexes.
     if st.role == Role::Worker {
-        return;
+        return Ok(studio);
     }
     let store = st.store.read().unwrap().clone();
-    // What `/admin` `show` (a plan's page) and a held installations list read beside the directory: two small
-    // tables, read here rather than by the first of them.
-    if !st.fixed() {
-        if let Err(e) = store.key_usage().await {
-            eprintln!("warm-up: the key usage not read (its first reader reads it): {e:#}");
-        }
-        if let Err(e) = store.installation_events_held().await {
-            eprintln!("warm-up: the installations not read (their first reader reads them): {e:#}");
-        }
-    }
-    let t = Instant::now();
     if cell::mine(&st.scope) {
-        match search::warm(&store, &st.scope).await {
-            Ok(()) => eprintln!("warmed {} in {} ms", st.scope, t.elapsed().as_millis()),
-            Err(e) => eprintln!(
-                "warming {} failed (reads load it): {}",
-                st.scope,
-                writer::redacted(&e)
-            ),
-        }
-        warm_advice(&store, &st.scope).await;
-        warm_home(&st, &store, &st.scope, false).await;
-        // Its QA log decoded once before its readers' Homes read it (as every other scope's, below).
-        warm_qa_log(&store, &st.scope).await;
-        // Its readers primed as soon as its Home and its log are, beside the rest of its warming.
-        tokio::join!(
-            home_readers::prime_readers(&st, &store, &st.scope, served_until),
-            warm_extractions(&store, &st.scope),
-        );
+        warm_selected(st, &store, st.scope.clone()).await?;
+        studio.warmed.push(st.scope.clone());
     }
     if st.fixed() && !st.workspaces {
-        return;
+        return Ok(studio);
     }
-    let dir = match crate::people::directory::Directory::load(&store).await {
-        Ok(d) => d,
-        Err(e) => {
-            eprintln!("warm-up: directory unreadable, its scopes are left to reads: {e:#}");
-            return;
-        }
-    };
+    let dir = crate::people::directory::Directory::load(&store)
+        .await
+        .context("load warm-up scopes")?;
     let now = crate::now_micros();
     let mut scopes = vec![];
     for (name, org) in &dir.orgs {
@@ -5726,130 +5720,184 @@ async fn warm_up(st: Arc<State>, needed: tokio::sync::oneshot::Sender<()>) {
     scopes.retain(|s| {
         *s != st.scope && cell::mine(s) && !s.org_name().is_some_and(|o| skipped(&skip, o))
     });
-    use futures::StreamExt;
-    let store = &store;
-    let read_at = &st.read_at;
-    let state = &*st;
-    let shared_state = &st;
-    // Only a scope that holds memory written lately: warming never makes tables, and an idle org's indexes would
+    use futures::{StreamExt, TryStreamExt};
+    // Warm a dedicated cell's org and scopes written lately. An idle org's indexes would
     // hold memory no one reads (its first read loads them). Which those are, from the ledger every server reads
     // anyway, not a catalog call per org and team in the directory (a deploy restarting every server made those
     // all at once).
     let since = crate::now_micros() - warm_days() * 86_400_000_000;
-    let written = match store.committed_by("", since).await {
-        Ok((written, _)) => written,
-        Err(e) => {
-            eprintln!("warm-up: the ledger can't be read, other scopes are left to reads: {e:#}");
-            return;
+    let (written, _) = store
+        .committed_by("", since)
+        .await
+        .context("read the warm-up ledger")?;
+    scopes.retain(|scope| {
+        let recent = written.contains(&scope.namespace())
+            || (matches!(scope, Scope::NamedOrg(_)) && scope.org_name().is_some_and(own_org));
+        if !recent && scope.org_name().is_some_and(own_org) {
+            studio.quiet.push(scope.clone());
         }
-    };
-    // An org's own cell also warms its org and teams that people read in Studio lately though nothing was written
-    // to them since (a team's page, its counts on the Overview): their first visits after a deploy are why their
-    // readers are primed. Which those are, from each one's file of recent readers, read [`warm_concurrency`] at a
-    // time: a catalog read each, only for the cell's own org and teams.
-    let written = &written;
-    let listed = scopes.clone();
-    let scopes: Vec<Scope> = futures::stream::iter(scopes)
-        .map(|s| async move {
-            let warm = written.contains(&s.namespace())
-                || (s.org_name().is_some_and(own_org)
-                    && store
-                        .recent_readers_held(&s)
-                        .await
-                        .is_ok_and(|r| !r.is_empty()));
-            warm.then_some(s)
-        })
+        recent
+    });
+    // The cell's own org and teams first. Preserve that order for Studio, even when several warm together.
+    scopes.sort_by_key(|s| !s.org_name().is_some_and(own_org));
+    let warmed = futures::stream::iter(scopes)
+        .map(|scope| warm_selected(st, &store, scope))
         .buffered(warm_concurrency())
-        .filter_map(futures::future::ready)
-        .collect()
-        .await;
-    // The own org's teams warmed below for none of those reasons: served only, at the end ([`LIGHT_MOST`]).
-    let light: Vec<Scope> = listed
-        .into_iter()
-        .filter(|s| matches!(s, Scope::Team(_)) && s.org_name().is_some_and(own_org))
-        .filter(|s| !scopes.contains(s))
-        .take(LIGHT_MOST)
-        .collect();
-    // Kept warm for a while after (`keep_warm`), as if read `warm_grace` before `keep_warm_idle` runs out.
+        .try_collect::<Vec<_>>()
+        .await?;
+    studio.warmed.extend(warmed);
+    Ok(studio)
+}
+
+/// Exercise the local reads a new agent session needs. An empty index or a scope with
+/// no advice is valid. A failed read must propagate all the way to the readiness gate.
+async fn warm_selected(st: &State, store: &Store, scope: Scope) -> Result<Scope> {
+    let t = Instant::now();
+    if scope != st.scope {
+        st.serve(store, &scope)
+            .await
+            .with_context(|| format!("check {scope}'s tables"))?;
+    }
+    if st.standalone {
+        search::warm(store, &scope).await
+    } else {
+        search::warm_for_serving(store, &scope).await
+    }
+    .with_context(|| format!("warm search for {scope}"))?;
+    warm_advice(store, &scope)
+        .await
+        .with_context(|| format!("warm advice for {scope}"))?;
+    warm_qa_log(store, &scope)
+        .await
+        .with_context(|| format!("warm sessions for {scope}"))?;
+    warm_extractions(store, &scope)
+        .await
+        .with_context(|| format!("warm extractions for {scope}"))?;
+    eprintln!(
+        "warmed {scope} in {} ms ({})",
+        t.elapsed().as_millis(),
+        crate::metrics::process_memory()
+    );
+    if scope == st.scope {
+        return Ok(scope);
+    }
+    // A request's read since keeps its own, later time.
     let kept_until = Instant::now()
         .checked_sub(keep_warm_idle().saturating_sub(warm_grace()))
         .unwrap_or_else(Instant::now);
-    // An org's own cell's org and its teams first, each primed before `/ready` as the served scope is.
-    let (own, others): (Vec<Scope>, Vec<Scope>) = scopes
-        .into_iter()
-        .partition(|s| s.org_name().is_some_and(own_org));
-    let deadline = |s: &Scope| match s.org_name().is_some_and(own_org) {
-        true => served_until,
-        false => prime_until,
-    };
-    futures::stream::iter(own.into_iter().chain(others))
-        .for_each_concurrent(warm_concurrency(), |scope| async move {
-            let t = Instant::now();
-            match search::warm(store, &scope).await {
-                Ok(()) => {
-                    eprintln!(
-                        "warmed {scope} in {} ms ({})",
-                        t.elapsed().as_millis(),
-                        crate::metrics::process_memory()
-                    );
-                    warm_advice(store, &scope).await;
-                    warm_home(state, store, &scope, true).await;
-                    // The QA log loaded and decoded once before its readers are primed: their Homes' parts each read
-                    // it, and four readers' parts at once waiting on its load all decoded it as it came.
-                    warm_qa_log(store, &scope).await;
-                    // Its readers primed as soon as its Home and its log are, beside the rest of its warming.
-                    tokio::join!(
-                        home_readers::prime_readers(shared_state, store, &scope, deadline(&scope)),
-                        warm_extractions(store, &scope),
-                    );
-                    // An org's episodes, as `show` counts them for a plan's page.
-                    if matches!(scope, Scope::NamedOrg(_))
-                        && let Some(org) = scope.org_name()
-                        && let Err(e) = count_org_episodes(store, org, false).await
-                    {
-                        eprintln!("warm-up: {org}'s episodes not counted (its first show counts them): {e:#}");
-                    }
-                    // A request's read since keeps its own, later time.
-                    read_at
-                        .lock()
-                        .unwrap()
-                        .entry(scope.clone())
-                        .or_insert(kept_until);
-                }
-                Err(e) => eprintln!(
-                    "warming {scope} failed (reads load it): {}",
-                    writer::redacted(&e)
-                ),
-            }
-        })
-        .await;
-    // The cell's own org's other teams (nothing written lately, no one read them in Studio lately) are served and
-    // their main pinned, with its facts plan, but nothing more is loaded: a page of the org reads every team's
-    // counts at once, and each team's first read after a start waited about 2 s for its tables' checks, its
-    // visibility and its plan, though most such teams hold little or nothing.
-    futures::stream::iter(light)
-        .for_each_concurrent(warm_concurrency(), |scope| async move {
-            let t = Instant::now();
-            let warmed = async {
-                state.serve(store, &scope).await?;
-                store.pin(&scope, crate::MAIN).await?;
-                store.fact_files_at(&scope).await
-            };
-            match warmed.await {
-                Ok(_) => eprintln!(
-                    "served {scope} (its main and facts plan only) in {} ms",
-                    t.elapsed().as_millis()
-                ),
-                Err(e) => eprintln!(
-                    "serving {scope} failed (reads load it): {}",
-                    writer::redacted(&e)
-                ),
-            }
-        })
-        .await;
+    st.read_at
+        .lock()
+        .unwrap()
+        .entry(scope.clone())
+        .or_insert(kept_until);
+    Ok(scope)
 }
 
-/// The most of the own org's teams the start serves without warming them ([`warm_up`]).
+/// Studio's one startup job. It never holds a turn across scopes or while waiting for reader jobs.
+/// A visit before it finishes loads what it needs normally.
+async fn warm_studio(st: Arc<State>, plan: StudioWarmup) {
+    let began = Instant::now();
+    eprintln!("Studio warm-up: starting after readiness");
+    if !st.fixed() {
+        crate::priority::pause_for_reads().await;
+        let store = st.store.read().unwrap().clone();
+        if let Err(e) = store.key_usage().await {
+            eprintln!("warm-up: the key usage not read (its first reader reads it): {e:#}");
+        }
+        crate::priority::pause_for_reads().await;
+        if let Err(e) = store.installation_events_held().await {
+            eprintln!("warm-up: the installations not read (their first reader reads them): {e:#}");
+        }
+    }
+    let mut light = 0;
+    let until = home_readers::prime_deadline();
+    let scopes = plan
+        .warmed
+        .into_iter()
+        .map(|s| (s, false))
+        .chain(plan.quiet.into_iter().map(|s| (s, true)));
+    for (scope, quiet) in scopes {
+        if *st.closing.borrow() {
+            return;
+        }
+        // A heavy job may have held the turn for a while. Check the current store and directory
+        // after waiting, before touching a selected scope's tables.
+        let turn = crate::priority::heavy_turn().await;
+        crate::priority::pause_for_reads().await;
+        if crate::running::shed("studio_warm") {
+            continue;
+        }
+        let store = st.store.read().unwrap().clone();
+        if scope != st.scope {
+            let Ok(folded) = store.directory_behind().await else {
+                continue;
+            };
+            if gone(&folded.dir, &scope)
+                || scope.org_name().is_some_and(|o| {
+                    crate::workspace::spec_of(&folded.dir, o)
+                        .is_some_and(|w| w.expired(crate::now_micros()))
+                })
+            {
+                continue;
+            }
+        }
+        if quiet {
+            // On the cell's own org only, keep recently visited scopes warm even without writes.
+            if !store
+                .recent_readers_held(&scope)
+                .await
+                .is_ok_and(|r| !r.is_empty())
+            {
+                // The org overview also reads its quiet teams' counts.
+                if matches!(scope, Scope::Team(_)) && light < LIGHT_MOST {
+                    light += 1;
+                    let checked = async {
+                        st.serve(&store, &scope).await?;
+                        store.pin(&scope, crate::MAIN).await?;
+                        store.fact_files_at(&scope).await
+                    };
+                    if let Err(e) = checked.await {
+                        eprintln!(
+                            "serving {scope} failed (reads load it): {}",
+                            writer::redacted(&e)
+                        );
+                    }
+                }
+                continue;
+            }
+            if let Err(e) = warm_selected(&st, &store, scope.clone()).await {
+                eprintln!("Studio warm-up: skipping {scope}: {}", writer::redacted(&e));
+                continue;
+            }
+        }
+        crate::priority::pause_for_reads().await;
+        warm_home(&store, &scope).await;
+        if scope != st.scope
+            && matches!(scope, Scope::NamedOrg(_))
+            && let Some(org) = scope.org_name()
+        {
+            crate::priority::pause_for_reads().await;
+            if let Err(e) = count_org_episodes(&store, org, false).await {
+                eprintln!(
+                    "warm-up: {org}'s episodes not counted (its first show counts them): {e:#}"
+                );
+            }
+        }
+        drop(turn);
+        let local = scope == st.scope || scope.org_name().is_some_and(own_org);
+        crate::loads::by(
+            "home_prime",
+            home_readers::prime_readers(&st, &store, &scope, (!local).then_some(until)),
+        )
+        .await;
+    }
+    eprintln!(
+        "Studio warm-up: finished in {} ms",
+        began.elapsed().as_millis()
+    );
+}
+
+/// The most quiet teams whose tables and facts plan Studio loads for the org overview.
 const LIGHT_MOST: usize = 32;
 
 /// Whether `org` is one an org's own cell is for: mapped to this cell, which isn't the default one (which serves every
@@ -6130,7 +6178,12 @@ async fn keep_warm(st: Arc<State>) {
             {
                 advice_at.insert(scope.clone(), Instant::now());
                 crate::priority::pause_for_reads().await;
-                warm_advice(&store, &scope).await;
+                if let Err(e) = warm_advice(&store, &scope).await {
+                    eprintln!(
+                        "keep-warm of {scope}'s advice failed: {}",
+                        writer::redacted(&e)
+                    );
+                }
             }
         }
     }
@@ -6164,33 +6217,23 @@ async fn keep_directory_fresh(st: Arc<State>) {
 
 /// Embeds the lines advice routing ranks in `scope` ([`crate::advice::warm_lines`]): logged when it took a while (it
 /// embedded lines) or failed. A scope with no advice has no lines.
-async fn warm_advice(store: &Store, scope: &Scope) {
+async fn warm_advice(store: &Store, scope: &Scope) -> Result<()> {
     let t = Instant::now();
     // A remote embedding of the lines is the scope's org's to count.
-    match crate::log_org::with(scope.org_name(), crate::advice::warm_lines(store, scope)).await {
-        Ok(n) if t.elapsed() > Duration::from_millis(500) => eprintln!(
+    let n = crate::log_org::with(scope.org_name(), crate::advice::warm_lines(store, scope)).await?;
+    if t.elapsed() > Duration::from_millis(500) {
+        eprintln!(
             "warmed {scope}'s {n} advice lines in {} ms",
             t.elapsed().as_millis()
-        ),
-        Ok(_) => {}
-        Err(e) => eprintln!("warming {scope}'s advice lines failed (routing embeds them): {e:#}"),
-    }
-}
-
-/// Loads what Studio's Home reads of `scope` beyond what a search reads, so a server's first Home after it starts
-/// reads none of it from storage: every row of the facts table (the root's counts, the dream's decisions and the
-/// proposals main moved past each read it whole: its first read took 9.6 s on one deployment, with three of Home's
-/// parts waiting for it), the aggregates (read with the proposals) and the bodies of the dream's records. With
-/// `selected`, the scope's tables are also checked as the first request selecting it would check them
-/// ([`State::serve`]). Logged when it took a while or failed; what fails is left to the reads, as before.
-async fn warm_home(st: &State, store: &Store, scope: &Scope, selected: bool) {
-    let t = Instant::now();
-    if selected && let Err(e) = st.serve(store, scope).await {
-        eprintln!(
-            "warm-up: {scope}'s tables not checked (its first request checks them): {}",
-            writer::redacted(&e)
         );
     }
+    Ok(())
+}
+
+/// Preload what Studio's Home needs beyond a search, including all fact rows for counts, aggregates
+/// and dream records. A concurrent visit can load any missing data itself.
+async fn warm_home(store: &Store, scope: &Scope) {
+    let t = Instant::now();
     let ns = scope.namespace();
     let (facts, aggregates) = tokio::join!(
         store.rows(&ns, crate::FACTS),
@@ -6209,6 +6252,7 @@ async fn warm_home(st: &State, store: &Store, scope: &Scope, selected: bool) {
     // Loaded for the first reader to read only what was appended since, never served to it as they are.
     store.held_for_reuse(&ns, crate::FACTS);
     store.held_for_reuse(&ns, crate::AGGREGATES);
+    crate::priority::pause_for_reads().await;
     let records = dream_review::warm(store, scope).await.unwrap_or_else(|e| {
         eprintln!(
             "warm-up: {scope}'s dream records not read (Home's first read reads them): {e:#}"
@@ -6224,37 +6268,30 @@ async fn warm_home(st: &State, store: &Store, scope: &Scope, selected: bool) {
 }
 
 /// Loads `scope`'s QA log ([`crate::qa_log::warm`]): logged when it took a while or failed.
-async fn warm_qa_log(store: &Store, scope: &Scope) {
+async fn warm_qa_log(store: &Store, scope: &Scope) -> Result<()> {
     let t = Instant::now();
-    match crate::qa_log::warm(store, scope).await {
-        Ok(()) if t.elapsed() > Duration::from_millis(500) => {
-            eprintln!("warmed {scope}'s QA log in {} ms", t.elapsed().as_millis())
-        }
-        Ok(()) => {}
-        Err(e) => eprintln!("warming {scope}'s QA log failed (its first read loads it): {e:#}"),
+    crate::qa_log::warm(store, scope).await?;
+    if t.elapsed() > Duration::from_millis(500) {
+        eprintln!("warmed {scope}'s QA log in {} ms", t.elapsed().as_millis());
     }
+    Ok(())
 }
 
 /// Loads `scope`'s extractions table (which episodes each extractor read), which a dated search's arrivals (which
 /// episodes in its window no extraction read yet, [`crate::arrivals`]) and the extractor's first round would otherwise
 /// load from the catalog while they wait (4 s on a fresh server).
-async fn warm_extractions(store: &Store, scope: &Scope) {
+async fn warm_extractions(store: &Store, scope: &Scope) -> Result<()> {
     let t = Instant::now();
-    match store
+    store
         .side_rows(&scope.namespace(), crate::EXTRACTIONS)
-        .await
-    {
-        Ok(_) if t.elapsed() > Duration::from_millis(500) => {
-            eprintln!(
-                "warmed {scope}'s extractions in {} ms",
-                t.elapsed().as_millis()
-            )
-        }
-        Ok(_) => {}
-        Err(e) => {
-            eprintln!("warming {scope}'s extractions failed (their first read loads them): {e:#}")
-        }
+        .await?;
+    if t.elapsed() > Duration::from_millis(500) {
+        eprintln!(
+            "warmed {scope}'s extractions in {} ms",
+            t.elapsed().as_millis()
+        );
     }
+    Ok(())
 }
 
 /// How recently a scope must have had a commit on main for the start to warm it: `AMPUP_MEMORY_WARM_DAYS`,
@@ -7581,11 +7618,11 @@ async fn handle(
     let hook = path == "/mcp/hook";
     let path = if hook { "/mcp".to_string() } else { path };
     // The readiness probe, without credentials and saying nothing about anyone's memory: the start's warm-up
-    // is done (or gave up at its bound), so a caller sent here doesn't pay for it. A rolling deploy waits
+    // has succeeded, so a caller sent here doesn't pay for it. A rolling deploy waits
     // for it before moving traffic. (Liveness is any other unknown GET, `/health` or `/healthz`: `{"ok": true}`
     // as soon as the port is bound.)
     if !internal && path == "/ready" {
-        let ready = state.ready.load(std::sync::atomic::Ordering::Acquire);
+        let ready = *state.ready.borrow();
         let stopping = state.stopping.load(std::sync::atomic::Ordering::Acquire);
         let unplaceable = state.writer.unplaceable();
         let mut v = state.writer.status();
@@ -7609,9 +7646,8 @@ async fn handle(
             v["warming_secs"] = json!(state.started.elapsed().as_secs());
             // The details are in the log: this probe answers without credentials.
             if state.warm_error.lock().unwrap().is_some() {
-                v["error"] = json!(
-                    "the directory or the served scope failed to load: retrying (the log says why)"
-                );
+                v["error"] =
+                    json!("required serving data failed to load: retrying (the log says why)");
             }
         }
         let code = if v["ready"] == true {
@@ -10233,7 +10269,7 @@ async fn handle(
             _ => Reads::alone(session),
         };
         // Studio's advice list (`list_advice`) on main, noted beside its reader as the advice list it shares its kept
-        // answer with (`/advice/list`), so a new server works it out for them before it is ready.
+        // answer with (`/advice/list`), so a new server works it out for them in the background after readiness.
         if view.is_main()
             && let Ok(r) = serde_json::from_slice::<Value>(&body)
             && r["method"] == "tools/call"
@@ -11237,7 +11273,7 @@ async fn handle(
                 || Box::pin(crate::people::directory::Directory::load(&store))
                     .await
                     .is_ok_and(|d| d.learns_advice(&scope)));
-        // The Skills list on main, noted beside its reader so a new server works it out for them before it is ready.
+        // The Skills list on main, noted beside its reader so a new server works it out for them in the background after readiness.
         if view.is_main() && args["op"].as_str().unwrap_or("list") == "list" {
             let q = json!({"op": "skills_list", "origin": args["origin"], "proposed": args["proposed"]});
             home_readers::read(&state, &scope, &who, &via, superuser, &q, None);
@@ -11541,7 +11577,7 @@ async fn handle(
                 },
             );
         }
-        // A Studio read on main, noted beside its reader so a new server works it out for them before it is ready.
+        // A Studio read on main, noted beside its reader so a new server works it out for them in the background after readiness.
         if view.is_main() {
             let schema = session.schema();
             home_readers::read(
@@ -18571,9 +18607,6 @@ async fn mcp(
                 return ok(text(l.message, true));
             }
             let started = Instant::now();
-            let _interactive = INTERACTIVE_TOOLS
-                .contains(&name)
-                .then(crate::priority::Interactive::begin);
             // Which tool: the slow-request line is the route's, and every tool is `/mcp`.
             crate::phases::mark(
                 MCP_TOOL_MARKS
@@ -19501,9 +19534,11 @@ const DEFAULT_TOOLS: [&str; 8] = [
     "feedback_memory",
 ];
 
-/// The routes a Studio page reads, and advice and search over HTTP: interactive reads, which background loops step
-/// aside for while they run ([`crate::priority`]). An MCP call is one when its tool is in [`INTERACTIVE_TOOLS`].
-const INTERACTIVE_ROUTES: [&str; 12] = [
+/// The routes that background loops step aside for ([`crate::priority`]), including all agent tools.
+const INTERACTIVE_ROUTES: [&str; 15] = [
+    "/mcp",
+    "/mcp/hook",
+    "/sessions",
     "/browse",
     "/admin",
     "/me",
@@ -19517,9 +19552,6 @@ const INTERACTIVE_ROUTES: [&str; 12] = [
     "/search",
     "/episode",
 ];
-
-/// The MCP tools whose calls are interactive reads (a hook's `get_advice` among them): an agent waits for each.
-const INTERACTIVE_TOOLS: [&str; 2] = ["get_advice", "search_memory"];
 
 /// The mark each tool's call sets in a slow request's steps (`crate::phases`, which takes static names).
 const MCP_TOOL_MARKS: [(&str, &str); 18] = [
@@ -20201,7 +20233,10 @@ async fn advice(
         notes.as_ref(),
         &others,
     );
-    let (own, team) = tokio::join!(own, team);
+    let (own, team) = tokio::join!(
+        crate::phases::carry("personal: ", async { measure!("personal", own.await) }),
+        crate::phases::carry("team: ", async { measure!("team", team.await) }),
+    );
     let mut team = team?;
     // The two past the cap together: the team's routed again, fitted to what the caller's own leaves of it.
     if let (Some(o), Some(t), Some(max)) = (&own, &team, max_chars) {
@@ -20211,16 +20246,22 @@ async fn advice(
                 max_chars: Some(left),
                 ..serving
             };
-            team = crate::advice::get_across(
-                session,
-                store,
-                who,
-                &router,
-                question,
-                fitted,
-                notes.as_ref(),
-                &others,
-            )
+            team = crate::phases::carry("refit: ", async {
+                measure!(
+                    "team_refit",
+                    crate::advice::get_across(
+                        session,
+                        store,
+                        who,
+                        &router,
+                        question,
+                        fitted,
+                        notes.as_ref(),
+                        &others,
+                    )
+                    .await
+                )
+            })
             .await?;
         }
     }
@@ -20274,8 +20315,19 @@ async fn addenda(
     also: &[Session],
 ) -> Addenda {
     let (leads, scripts) = tokio::join!(
-        error_leads(session, store, who, question, also),
-        crate::advice_scripts::served(session, store, who, question, conversation, id),
+        async {
+            measure!(
+                "error_leads",
+                error_leads(session, store, who, question, also).await
+            )
+        },
+        async {
+            measure!(
+                "scripts",
+                crate::advice_scripts::served(session, store, who, question, conversation, id)
+                    .await
+            )
+        },
     );
     Addenda { leads, scripts }
 }
@@ -21205,7 +21257,7 @@ async fn session_advice(
     // to this question, routed in what is left of the wait.
     let until = std::time::Instant::now() + routing::ask_wait();
     let key = (session.scope().namespace(), l.answer_id.clone());
-    if let Some(taken) = routing::take(&key, until).await {
+    if let Some(taken) = measure!("previous_route", routing::take(&key, until).await) {
         let taken = taken?;
         if !matches!(*taken, Served::None | Served::Withheld) {
             return Ok(taken);
@@ -21857,21 +21909,26 @@ async fn advise_tool(
     let question = args["question"].as_str().unwrap_or_default();
     // The notes that bear on the task, within what they may take, and which shared note each of the team's is.
     let read_notes = || async {
-        let (_, notes, ids) = crate::keep::with_about(session, store, who, state.fixed())
-            .await
-            .unwrap_or_else(|e| {
-                eprintln!(
-                    "get_advice: reading what {} asked to be remembered failed: {e:#}",
-                    who.user()
-                );
-                Default::default()
-            });
+        let (_, notes, ids) = measure!(
+            "remembered_read",
+            crate::keep::with_about(session, store, who, state.fixed()).await
+        )
+        .unwrap_or_else(|e| {
+            eprintln!(
+                "get_advice: reading what {} asked to be remembered failed: {e:#}",
+                who.user()
+            );
+            Default::default()
+        });
         let judge = crate::keep::judges(store, scope).await;
         // The team's this session had already are not handed again: the room goes to their own and to any new one.
         let notes = crate::keep::not_had(scope, who.user(), id, notes);
         let notes = crate::keep::within(
             crate::keep::NOTES,
-            crate::keep::bearing_on(question, notes, judge).await,
+            measure!(
+                "remembered_fit",
+                crate::keep::bearing_on(question, notes, judge).await
+            ),
         );
         (notes, ids)
     };
@@ -22080,14 +22137,31 @@ async fn advise_tool(
         _ => text,
     };
     crate::phases::mark("late checked");
-    let suggestions = public_suggestions(
+    // The public catalog is optional. Its holdout check can read the session log again, and its
+    // judge has its own model call. Neither should extend a hook's wait or delay learned advice past it.
+    let suggest = public_suggestions(
         store,
         scope,
         who,
         resolved.as_deref().or_else(|| args["session_id"].as_str()),
         args,
-    )
-    .await;
+    );
+    let suggestions = measure!(
+        "public_suggestions",
+        match until {
+            None => suggest.await,
+            Some(u) if Instant::now() >= u => {
+                crate::phases::mark("suggestions skipped");
+                vec![]
+            }
+            Some(u) => tokio::time::timeout_at(u.into(), suggest)
+                .await
+                .unwrap_or_else(|_| {
+                    crate::phases::mark("suggestions timed out");
+                    vec![]
+                }),
+        }
+    );
     crate::phases::mark("suggestions");
     let text = crate::public_capabilities::append_text(text, &suggestions, args);
     // A session this call opened (the agent skipped start_session) named its task: none are owed in it.

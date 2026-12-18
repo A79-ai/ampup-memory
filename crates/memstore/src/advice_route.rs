@@ -356,13 +356,16 @@ pub async fn decide(
     // An agent waits on this: a slow decisions model gives way to the chat router rather than stall the turn.
     let wait = decide_wait(d.model());
     // Each question is `ask` and a line: its fixed text is `ask`.
+    let mut progress = crate::decide::Progress::new();
     let deciding = with_prompt(
         Prompt::of("decide.advice_route", &[ask]),
-        d.decide(&state, questions),
+        d.decide_tracking(&state, questions, &|_| vec![], &mut progress),
     );
-    let answers = tokio::time::timeout(wait, deciding).await.map_err(|_| {
+    let answered =
+        crate::advice_timing::measure!("decision", tokio::time::timeout(wait, deciding).await);
+    let answers = answered.map_err(|_| {
         heard(d.model(), wait);
-        anyhow::anyhow!("no answer within {wait:?}")
+        anyhow::anyhow!("no answer within {wait:?} ({progress})")
     })??;
     // The likeliest, the better ranked on a tie.
     let best = top

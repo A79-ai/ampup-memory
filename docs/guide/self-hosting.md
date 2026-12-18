@@ -263,9 +263,20 @@ AMPUP_MEMORY_EXTRACT=openai AMPUP_MEMORY_EXTRACT_URL=http://localhost:11434/v1 A
 
 Any number of servers may share a catalog.
 
-- **Readiness.** `GET /ready` answers 503 until warm-up is done (the directory, the ledger, every scope with its
-  indexes), then 200. Past `AMPUP_MEMORY_READY_TIMEOUT_SECS` (300) of slowness it answers 200 anyway and keeps warming.
-  Any other unknown path (`/health`, `/healthz`) answers as soon as the port is bound.
+- **Liveness.** Use `GET /health` or `/healthz` to check the HTTP listener. A live server may still be starting.
+- **Readiness.** Route traffic only after `GET /ready` returns 200. The server must load the sign-in directory
+  and disabled users where configured, the ledger and the served scope. A serving replica must also check
+  the embedding provider, fact and passage indexes, advice maps and skill lines, session log and extraction data.
+  This covers the served scope, a dedicated cell's org, and scopes with recent commits (seven days by default,
+  set by `AMPUP_MEMORY_WARM_DAYS`). Idle or explicitly
+  skipped scopes can still load on demand. Workers skip read-side warm-up. Studio page caches are filled in the
+  background after readiness. A live chat model call isn't required.
+- **Slow startup.** Required reads retry with backoff up to 30 seconds. `AMPUP_MEMORY_READY_TIMEOUT_SECS`
+  (300 by default) logs a warning and keeps the pod out of rotation. During startup, pods return 503 with
+  `Retry-After: 1` for direct traffic. An all-in-one engine on loopback outside Kubernetes can wait up to this
+  interval before returning 503. Check the server log if startup stalls. For rolling deployments use `maxUnavailable: 0` and
+  room for a surge replica so the previous server stays available. A failed cold start without an older
+  replica leaves traffic unavailable until the dependency recovers.
 - **One writer.** Background writing (extraction, compiling, advice learning, session sweeps, index updates) runs
   on one server per catalog at a time: the holder of a lease kept beside the system tables. A commit is refused
   once the lease is lost. `AMPUP_MEMORY_WRITER_LEASE=off` skips it, for a catalog no other server shares. Alert on

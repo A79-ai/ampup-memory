@@ -1815,7 +1815,7 @@ async fn a_forgotten_or_aged_out_episode_leaves_no_shared_home_answer() {
 /// A Home worked out at start for who read it lately (`memstore::recent_readers`) is answered only to its own reader.
 /// Bob (a member, who alone reads one episode), Alice (the org's admin), Dan, Fay and Gina (in a group the closures
 /// give her) open Home through server A, which writes them down. Before server B starts, Dan leaves the org, Fay is
-/// disabled and Gina is taken out of her group. B works out Bob's, Alice's and Gina's Home before it is ready, as each
+/// disabled and Gina is taken out of her group. B works out Bob's, Alice's and Gina's Home after it is ready, as each
 /// reads now, and neither Dan's nor Fay's, who leave the file: Bob's first Home is answered at once and holds his
 /// episode; Gina's is answered at once without her old group's episode; Dan and Fay are refused. Alice, demoted after
 /// B worked hers out as an admin, and Bob, made an admin after it worked his out as a member, are each answered their
@@ -2133,16 +2133,22 @@ async fn a_home_worked_out_at_start_is_answered_only_to_its_own_reader() {
         assert!(t.elapsed() < Duration::from_secs(120), "B never ready");
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
-    // B worked Bob's, Alice's, Gina's, Hank's, Sam's and Sue's Home out before it was ready, and neither Dan's nor Fay's (a positive control:
-    // without it, the checks below could pass with nothing worked out at start). Dan and Fay, still written down, are
-    // left out and taken out of the file: by B, or first by another test's server warming every org in the catalog.
-    // The warm-up's own line (`recent readers of org:<org>, 2 at a time (...)`), not the one priming goes on in the
-    // background with (`recent readers of org:<org> in the background`).
-    let log = std::fs::read_to_string(&sb.log).unwrap_or_default();
-    let line = log
-        .lines()
-        .find(|l| l.contains(&format!("recent readers of org:{org}, ")))
-        .unwrap_or_default();
+    // Readiness no longer waits for Studio. Wait for the positive control before checking whose answers
+    // were kept. Dan and Fay may have been pruned by B or by another test's server on the same catalog.
+    let marker = format!("recent readers of org:{org}, ");
+    let t = Instant::now();
+    let log = loop {
+        let log = std::fs::read_to_string(&sb.log).unwrap_or_default();
+        if log.contains(&marker) {
+            break log;
+        }
+        assert!(
+            t.elapsed() < Duration::from_secs(120),
+            "B never primed {org}: {log}"
+        );
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    };
+    let line = log.lines().find(|l| l.contains(&marker)).unwrap();
     let (gone, found) = line
         .split(" written down no longer read it so")
         .next()

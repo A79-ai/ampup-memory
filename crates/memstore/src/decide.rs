@@ -18,7 +18,7 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
@@ -90,6 +90,47 @@ pub struct Decider {
 
 /// What a caller makes of a request's answers, as attributes for its span ([`Decider::decide_noting`]).
 pub type Noting<'a> = dyn Fn(&HashMap<String, Answer>) -> Vec<(&'static str, Value)> + Sync + 'a;
+
+/// The caller owns this so a cancelled decision can still say what it was waiting for.
+/// Keep only timing and transport metadata, never the request or response.
+pub(crate) struct Progress {
+    stage: &'static str,
+    since: Instant,
+    attempt: u8,
+    last_status: Option<u16>,
+}
+
+impl Progress {
+    pub(crate) fn new() -> Self {
+        Self {
+            stage: "prepare",
+            since: Instant::now(),
+            attempt: 0,
+            last_status: None,
+        }
+    }
+
+    fn enter(&mut self, stage: &'static str) {
+        self.stage = stage;
+        self.since = Instant::now();
+    }
+}
+
+impl std::fmt::Display for Progress {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "stage={} stage_ms={} attempt={}",
+            self.stage,
+            self.since.elapsed().as_millis(),
+            self.attempt
+        )?;
+        if let Some(status) = self.last_status {
+            write!(f, " last_http_status={status}")?;
+        }
+        Ok(())
+    }
+}
 
 impl Decider {
     /// The decisions model the environment configures, if any.
@@ -290,6 +331,17 @@ impl Decider {
         questions: Vec<(String, Question)>,
         note: &Noting<'_>,
     ) -> Result<HashMap<String, Answer>> {
+        self.decide_tracking(state, questions, note, &mut Progress::new())
+            .await
+    }
+
+    pub(crate) async fn decide_tracking(
+        &self,
+        state: &Value,
+        questions: Vec<(String, Question)>,
+        note: &Noting<'_>,
+        progress: &mut Progress,
+    ) -> Result<HashMap<String, Answer>> {
         let mut out = HashMap::new();
         let mut questions = questions.into_iter().peekable();
         while questions.peek().is_some() {
@@ -319,7 +371,7 @@ impl Decider {
                 span.system(asked.as_deref().unwrap_or_default());
                 span.prompt(&readable(state));
             }
-            let v = match self.send(&body).await {
+            let v = match self.send(&body, progress).await {
                 Ok(v) => v,
                 Err(e) => {
                     span.fail(&e);
@@ -358,6 +410,7 @@ impl Decider {
             let answered = answers.len();
             // Kept whole when made for work that is logged (`crate::extract::train_log`): the request as sent
             // and the reply as it came, the way a chat call is.
+            progress.enter("train_log");
             crate::extract::train_log::record(crate::extract::train_log::Call {
                 backend: "decisions",
                 model: &self.model,
@@ -465,27 +518,32 @@ impl Decider {
     }
 
     /// One request, tried again once on a rate limit or a server error.
-    async fn send(&self, body: &Value) -> Result<Value> {
+    async fn send(&self, body: &Value, progress: &mut Progress) -> Result<Value> {
         static HTTP: std::sync::LazyLock<reqwest::Client> = std::sync::LazyLock::new(|| {
             reqwest::Client::builder()
                 .timeout(Duration::from_secs(60))
                 .build()
                 .expect("an HTTP client")
         });
-        let mut tries = 0;
+        progress.attempt = 0;
+        progress.last_status = None;
         loop {
-            tries += 1;
+            progress.attempt += 1;
             let mut req = HTTP.post(&self.url).json(body);
             if let Some(k) = &self.key {
                 req = req.bearer_auth(k);
             }
+            progress.enter("response_headers");
             let res = req.send().await.context("decisions request")?;
             let status = res.status();
+            progress.last_status = Some(status.as_u16());
+            progress.enter("response_body");
             let text = res.text().await.unwrap_or_default();
             if status.is_success() {
                 return serde_json::from_str(&text).context("decisions reply is not JSON");
             }
-            if tries < 2 && (status.as_u16() == 429 || status.is_server_error()) {
+            if progress.attempt < 2 && (status.as_u16() == 429 || status.is_server_error()) {
+                progress.enter("retry_backoff");
                 tokio::time::sleep(Duration::from_secs(2)).await;
                 continue;
             }

@@ -1631,6 +1631,16 @@ pub async fn warm(
     text: &str,
     q: Option<&arrow_array::Float32Array>,
 ) -> Result<()> {
+    warm_with(store, scope, text, q, search::Warm::Probe).await
+}
+
+pub(super) async fn warm_with(
+    store: &Store,
+    scope: &Scope,
+    text: &str,
+    q: Option<&arrow_array::Float32Array>,
+    mode: search::Warm,
+) -> Result<()> {
     let running = crate::running::running(format!("warm {scope}: passage index"));
     let index = open_cached(store, scope).await?;
     running.step(format!("warm {scope}: episode files"));
@@ -1659,7 +1669,7 @@ pub async fn warm(
             .map(|p| p.text)
             .collect();
         if !texts.is_empty() && texts.len() <= 4 * search::TAIL_EMBED_MAX {
-            crate::log_org::with(scope.org_name(), search::embed_tail_or_none(&texts)).await;
+            mode.tail(scope, &texts).await?;
         }
     }
     crate::priority::pause_for_reads().await;

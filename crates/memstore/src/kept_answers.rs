@@ -751,6 +751,13 @@ impl<T: Send + Sync + 'static> Kept<T> {
                     // ([`ahead_if`], the spawned task) would hold another copy, built on the stack before the task
                     // moves it to the heap; unboxed, priming Home ahead overflowed a worker's stack.
                     let job = Box::pin(past_endings(work()));
+                    // Tokio tasks don't inherit the caller. Keep the background load limit on Studio's
+                    // page builds, including parts that start another kept answer. Leave live reads alone.
+                    let job = if crate::loads::is_loop() {
+                        futures::future::Either::Left(crate::loads::later(job))
+                    } else {
+                        futures::future::Either::Right(job)
+                    };
                     let (job, ns) = (ahead_if(ahead, job), ns.to_string());
                     let why = if ahead { "ahead" } else { "read" };
                     let stop_unwatched = self.stop_unwatched && !ahead;
