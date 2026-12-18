@@ -1728,7 +1728,11 @@ fn main() -> Result<()> {
     // Debug builds poll deep futures (nested query sub-queries over Lance scans, the MCP handler's tool calls) with
     // large frames; tokio's default 2 MiB worker stacks are too small for them, and in a debug build 8 MiB is too:
     // a session tool's first call overflowed it. Reserved, not committed, so the debug size costs nothing idle.
-    let rt = tokio::runtime::Builder::new_multi_thread()
+    let mut builder = tokio::runtime::Builder::new_multi_thread();
+    if matches!(cli.command, Cmd::Serve { .. }) {
+        memstore::server::configure_runtime(&mut builder)?;
+    }
+    let rt = builder
         .enable_all()
         .worker_threads(worker_threads())
         .thread_stack_size(if cfg!(debug_assertions) {

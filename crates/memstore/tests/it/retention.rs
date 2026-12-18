@@ -1826,6 +1826,21 @@ async fn a_logged_answer_citing_a_deleted_episode_leaves_the_carried_listing() {
         .await
         .unwrap();
     assert_eq!(ids(&one), vec![deleted.clone()]);
+    // Index a second version of the answer before the deletion. The new rating
+    // must be picked, and a lookup must not return a row twice for duplicate IDs.
+    memstore::qa_log::log(
+        &store,
+        &acme,
+        &carol,
+        &json!({"answer_id": deleted, "rating": "helpful"}),
+    )
+    .await
+    .unwrap();
+    let rated = memstore::qa_log::list_ids(&store, &acme, &[&deleted, &deleted, "missing"])
+        .await
+        .unwrap();
+    assert_eq!(ids(&rated), vec![deleted.clone()]);
+    assert_eq!(rated[0].rating.as_deref(), Some("helpful"));
     // Its episode deleted: neither read lists it, nor does one after the log grows again.
     store
         .retract_episodes(
@@ -1846,6 +1861,11 @@ async fn a_logged_answer_citing_a_deleted_episode_leaves_the_carried_listing() {
         .unwrap();
     assert!(one.is_empty(), "{:?}", ids(&one));
     let last = log("xqpicks anything else?", vec![]).await;
+    // Check the indexed read first, without relying on a full listing to evict anything.
+    let selected = memstore::qa_log::list_ids(&store, &acme, &[&kept, &deleted, &last])
+        .await
+        .unwrap();
+    assert_eq!(ids(&selected), vec![last.clone(), kept.clone()]);
     let listed = memstore::qa_log::list(&store, &acme, None).await.unwrap();
     assert!(
         !ids(&listed).contains(&deleted) && ids(&listed).contains(&last),

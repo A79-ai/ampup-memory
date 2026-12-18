@@ -13,6 +13,7 @@
 //! The log is read by whoever owns the catalog (`memstore qa-log`): questions are the askers' own words.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::hash::{BuildHasher, RandomState};
 use std::sync::Arc;
 
 use anyhow::Result;
@@ -1241,42 +1242,43 @@ pub async fn list_where(
 /// [`list`]'s entries of answers `ids` only (each answer's entry as `list` gives it, newest first), without making
 /// the listing of every answer: a session's steps read their own session by its id, many times a minute each.
 pub async fn list_ids(store: &Store, scope: &Scope, ids: &[&str]) -> Result<Vec<Arc<Logged>>> {
-    let (decoded, pass) = pass_now(store, scope).await?;
-    let mut out: Vec<Arc<Logged>> = ids
-        .iter()
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .filter_map(|id| pass.pass.newest.get_key_value(*id))
-        .map(|(id, (_, at))| {
-            let p = pass.pass.pick(&decoded, id, *at);
-            p.merged
-                .unwrap_or_else(|| decoded[at.0][at.1].logged.clone())
-        })
-        .collect();
-    out.sort_by(|a, b| {
-        b.asked_at
-            .cmp(&a.asked_at)
-            .then_with(|| a.answer_id.cmp(&b.answer_id))
-    });
-    Ok(out)
+    let (view, chunks) = snapshot(store, scope).await?;
+    let mut pass = Pass::default();
+    // Answers are independent. Read *every* version of each requested ID in write order:
+    // an erasure can hide earlier rows, and PRs and reviews can survive a later update.
+    for id in ids.iter().copied().collect::<BTreeSet<_>>() {
+        let hash = ANSWER_HASH.hash_one(id);
+        for (b, chunk) in chunks.iter().enumerate() {
+            for i in chunk.positions(id, hash) {
+                let _ = pass.read(&view, &chunk[i], (b, i), false);
+            }
+        }
+    }
+    crate::phases::mark("qa_log by id");
+    Ok(listed(&chunks, &pass.picks(&chunks), None, |_| true))
 }
 
-/// `scope`'s decoded log and its pass as main's view lets it be read now ([`passed`]).
-async fn pass_now(store: &Store, scope: &Scope) -> Result<(Chunks, Arc<Passed>)> {
-    // Main's last state may serve while the next is built: what was recorded since comes with it, so an entry
-    // logged a moment ago is listed, and nothing taken away is.
+/// Load the same snapshot for a single answer and a full listing. The index only
+/// locates rows. Visibility always comes from the view acquired for this read.
+async fn snapshot(store: &Store, scope: &Scope) -> Result<(View, Chunks)> {
     let view = store.lagging_view(scope, MAIN).await?;
     crate::phases::mark("qa_log view");
-    // One decode and one pass of a scope's log at a time ([`turn`]); a listing only shares what they hold.
     let (_turn, rows) = rows_in_turn(store, scope).await?;
-    let decoded = decoded(store, scope, rows).await?;
-    // A pass over every row of the log, 0.8 s on staging ampup's 83k: off the async workers
-    // ([`crate::running::cpu`]).
-    let pass = passed(scope, &view, &decoded);
-    Ok((decoded, pass))
+    let chunks = decoded(store, scope, rows).await?;
+    Ok((view, chunks))
 }
 
-/// `scope`'s log rows and its turn ([`turn`]), the rows loaded before it, so the reads that wait for the turn share one
+/// Only full listings update the shared pass. Keep those serialized without
+/// holding the decode lock through a potentially expensive rebuild.
+async fn pass_now(store: &Store, scope: &Scope) -> Result<(Chunks, Arc<Passed>)> {
+    let turns = turns(scope);
+    let _listing = turns.listing.lock().await;
+    let (view, chunks) = snapshot(store, scope).await?;
+    let pass = passed(scope, &view, &chunks);
+    Ok((chunks, pass))
+}
+
+/// `scope`'s log rows and its turn ([`turns`]), the rows loaded before it, so the reads that wait for the turn share one
 /// load, but held only weakly while they wait: the decode ahead lets each batch go of the columns read from its
 /// decoded rows as it goes ([`decoded`]), and a read waiting with the rows as loaded kept every column of every batch
 /// alive until it got its turn. Read again from the table cache when it moved past them (decoded by then, as a rule).
@@ -1291,7 +1293,7 @@ async fn rows_in_turn(
     let ns = scope.namespace();
     let loaded = Arc::downgrade(&store.side_rows(&ns, QA_LOG).await?);
     crate::phases::mark("qa_log rows");
-    let turn = turn(scope).await;
+    let turn = turns(scope).decode.clone().lock_owned().await;
     crate::phases::mark("qa_log turn held");
     let rows = match loaded.upgrade() {
         Some(rows) => rows,
@@ -1300,31 +1302,30 @@ async fn rows_in_turn(
     Ok((turn, rows))
 }
 
-/// Each scope's turn to decode its log and pass over it ([`turn`]).
-static TURNS: std::sync::LazyLock<std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> =
-    std::sync::LazyLock::new(Default::default);
+/// Coalesce concurrent decodes of a cold log and serialize full passes separately.
+/// A listing takes the listing lock before the decode lock, never the reverse.
+#[derive(Default)]
+struct Turns {
+    listing: tokio::sync::Mutex<()>,
+    decode: Arc<tokio::sync::Mutex<()>>,
+}
 
-/// Waits for `scope`'s turn to decode its log ([`decoded`]) and pass over it ([`passed`]), held until dropped. The
-/// table's load is shared by the reads that wait for it, and all of them got its rows at the same moment: each found
-/// nothing decoded yet and decoded the whole log itself (six at once on a server's start, 83k rows each, a GB and
-/// more beside what the decode keeps). In turn, the first decodes and passes, and each after finds what it kept, as
-/// [`decoded`] and [`passed`] check it (the same rows, the same view or one only grown from it), and reads it from
-/// there. Only the decode and the pass are held: not the table's load, nor a caller's listing of what they hold.
-async fn turn(scope: &Scope) -> tokio::sync::OwnedMutexGuard<()> {
-    let turn = TURNS
+fn turns(scope: &Scope) -> Arc<Turns> {
+    static TURNS: std::sync::LazyLock<std::sync::Mutex<HashMap<String, Arc<Turns>>>> =
+        std::sync::LazyLock::new(Default::default);
+    TURNS
         .lock()
         .unwrap()
         .entry(scope.to_string())
         .or_default()
-        .clone();
-    turn.lock_owned().await
+        .clone()
 }
 
 /// A scope's last pass over its log ([`Pass`]), with the view and the decoded batches it read (held without keeping
 /// either's state alive) and its picks.
 struct Passed {
     view: crate::ViewId,
-    batches: Vec<std::sync::Weak<Vec<Row>>>,
+    batches: Vec<std::sync::Weak<Chunk>>,
     pass: Arc<Pass>,
     /// Made of the pass by the first read that lists it, after it let the turn go ([`Passed::picks`]).
     picks: std::sync::OnceLock<Arc<Vec<Pick>>>,
@@ -1357,7 +1358,7 @@ impl Passed {
     ///
     /// From the last pass's picks where this pass grew from it ([`Base`]): only the answers its new rows changed are
     /// picked again (none at all where it only knows more of main's state). Else every answer is.
-    fn picks(&self, chunks: &[Arc<Vec<Row>>]) -> Arc<Vec<Pick>> {
+    fn picks(&self, chunks: &[Arc<Chunk>]) -> Arc<Vec<Pick>> {
         if let Some(p) = self.picks.get() {
             return p.clone();
         }
@@ -1569,8 +1570,55 @@ struct Row {
     logged: Arc<Logged>,
 }
 
+/// Store offsets alongside the decoded batch. Nothing here outlives its rows
+/// or caches a visibility decision. Rows themselves stay in snapshot order.
+struct Chunk {
+    rows: Vec<Row>,
+    by_id: Box<[(u64, usize)]>,
+}
+
+static ANSWER_HASH: std::sync::LazyLock<RandomState> = std::sync::LazyLock::new(RandomState::new);
+
+impl Chunk {
+    fn new(rows: Vec<Row>) -> Self {
+        // A compact key avoids chasing pointers to strings in every batch during lookup.
+        // Sorting by offset within a hash preserves the original order of versions.
+        let mut by_id: Vec<_> = rows
+            .iter()
+            .enumerate()
+            .map(|(i, r)| (ANSWER_HASH.hash_one(r.logged.answer_id.as_str()), i))
+            .collect();
+        by_id.sort_unstable();
+        Self {
+            rows,
+            by_id: by_id.into_boxed_slice(),
+        }
+    }
+
+    fn positions<'a>(&'a self, id: &'a str, hash: u64) -> impl Iterator<Item = usize> + 'a {
+        let start = self.by_id.partition_point(|&(key, _)| key < hash);
+        self.by_id[start..]
+            .iter()
+            .copied()
+            .take_while(move |&(key, _)| key == hash)
+            .filter_map(move |(_, i)| (self[i].logged.answer_id == id).then_some(i))
+    }
+
+    fn bytes(&self) -> usize {
+        rows_bytes(&self.rows) + std::mem::size_of_val(&*self.by_id)
+    }
+}
+
+impl std::ops::Deref for Chunk {
+    type Target = [Row];
+
+    fn deref(&self) -> &[Row] {
+        &self.rows
+    }
+}
+
 /// Each batch's decoded rows, in the snapshot's order.
-type Chunks = Arc<Vec<Arc<Vec<Row>>>>;
+type Chunks = Arc<Vec<Arc<Chunk>>>;
 
 /// The columns of the log's batches its readers other than the decode read from them (the per-day caps, the
 /// session ends, the episodes a pruning checks are cited): once a batch is decoded ([`decoded`]), the table cache
@@ -1591,7 +1639,7 @@ const KEEP: &[&str] = &[
 /// A scope's decoded log as last read, for the memory log: each batch's rows, held weakly (the table cache keeps
 /// them, with the batches they came from: [`crate::resident`]).
 struct Decoded {
-    chunks: Vec<std::sync::Weak<Vec<Row>>>,
+    chunks: Vec<std::sync::Weak<Chunk>>,
 }
 
 /// The decoded log per scope as last read ([`decoded`]), for [`memory_report`].
@@ -1746,7 +1794,7 @@ fn rows_bytes(rows: &[Row]) -> usize {
 /// table cache's batches, [`crate::resident`]) and the entries the passes built of their own ([`Pick`]).
 pub fn memory_report() -> String {
     // The live chunks taken out under the lock, then sized without it.
-    let all: Vec<(String, Vec<Arc<Vec<Row>>>)> = {
+    let all: Vec<(String, Vec<Arc<Chunk>>)> = {
         let mut held = DECODED.lock().unwrap();
         // A scope the table cache let go of: its pass goes with it.
         let gone: Vec<String> = held
@@ -1776,7 +1824,7 @@ pub fn memory_report() -> String {
     let (mut rows, mut decoded, mut largest) = (0, 0, (0, String::new()));
     for (name, chunks) in &all {
         rows += chunks.iter().map(|c| c.len()).sum::<usize>();
-        let bytes: usize = chunks.iter().map(|c| rows_bytes(c)).sum();
+        let bytes: usize = chunks.iter().map(|c| c.bytes()).sum();
         decoded += bytes;
         if bytes > largest.0 {
             largest = (bytes, name.clone());
@@ -1834,8 +1882,9 @@ async fn decoded(
             store.decoded(&ns, QA_LOG, given, KEEP, |b| {
                 fresh.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let rows = decode(std::slice::from_ref(b), &mut pool.lock().unwrap());
-                let bytes = rows_bytes(&rows);
-                (rows, bytes)
+                let chunk = Chunk::new(rows);
+                let bytes = chunk.bytes();
+                (chunk, bytes)
             })
         });
         match got {
@@ -2173,7 +2222,7 @@ struct Pick {
 /// The answers of `picks` ([`Pass::picks`]) only `goal`'s with one, and only those `keep` keeps (reading each entry
 /// as listed, its PRs and review in it), newest first: each shared, never copied.
 fn listed(
-    chunks: &[Arc<Vec<Row>>],
+    chunks: &[Arc<Chunk>],
     picks: &[Pick],
     goal: Option<&str>,
     keep: impl Fn(&Logged) -> bool,
@@ -2238,7 +2287,7 @@ impl Pass {
     fn grow(
         &mut self,
         view: &View,
-        chunks: &[Arc<Vec<Row>>],
+        chunks: &[Arc<Chunk>],
         from: usize,
         mut changed: Option<&mut Vec<At>>,
     ) -> bool {
@@ -2333,7 +2382,7 @@ impl Pass {
 
     /// Whether growing this pass to `view` over the same batches would change no answer: none of the rows it couldn't
     /// read before is read now, nor takes its answer away. Then it serves `view` as it is, not copied to grow.
-    fn same_under(&self, view: &View, chunks: &[Arc<Vec<Row>>]) -> bool {
+    fn same_under(&self, view: &View, chunks: &[Arc<Chunk>]) -> bool {
         self.unread.iter().all(|at| {
             matches!(
                 self.as_read(view, &chunks[at.0][at.1]),
@@ -2343,7 +2392,7 @@ impl Pass {
     }
 
     /// Each answer as chosen, newest asked first (by answer id between two asked at once).
-    fn picks(&self, chunks: &[Arc<Vec<Row>>]) -> Vec<Pick> {
+    fn picks(&self, chunks: &[Arc<Chunk>]) -> Vec<Pick> {
         let mut ids: Vec<(&String, At)> =
             self.newest.iter().map(|(id, (_, at))| (id, *at)).collect();
         ids.sort_unstable_by(|a, b| a.0.cmp(b.0));
@@ -2364,7 +2413,7 @@ impl Pass {
     /// rows added since), and `changed`, where the rows read since that may have changed an answer are: only those
     /// answers are picked again and put in place, the rest kept as they were, each where it was. Never re-sorts the
     /// log: each read after a write made every answer's pick again and sorted them all, the busy hooks' every step.
-    fn picks_from(&self, chunks: &[Arc<Vec<Row>>], before: &[Pick], changed: &[At]) -> Vec<Pick> {
+    fn picks_from(&self, chunks: &[Arc<Chunk>], before: &[Pick], changed: &[At]) -> Vec<Pick> {
         let logged = |at: At| &chunks[at.0][at.1].logged;
         let ids: HashSet<&str> = changed
             .iter()
@@ -2401,7 +2450,7 @@ impl Pass {
     }
 
     /// Answer `id` as chosen, its newest row at `at`.
-    fn pick(&self, chunks: &[Arc<Vec<Row>>], id: &str, at: At) -> Pick {
+    fn pick(&self, chunks: &[Arc<Chunk>], id: &str, at: At) -> Pick {
         let l = &chunks[at.0][at.1].logged;
         // The PRs every row holds, merged into the newest row's ([`crate::session_prs::merge`]), and the newest
         // review over its reward: an entry of its own only where either changes the row.

@@ -527,6 +527,35 @@ pub struct Options {
     pub keyed_port: Option<u16>,
 }
 
+// Count the serving runtime separately from search, the allocator and other pools.
+// Tokio starts both its async workers and blocking threads through these callbacks.
+static RUNTIME_THREADS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static RUNTIME_PEAK: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Apply the optional ceiling only to the serving binary. With no override, leave
+/// Tokio's default in place. A smaller pool queues excess work, including file I/O.
+pub fn configure_runtime(builder: &mut tokio::runtime::Builder) -> Result<()> {
+    use std::sync::atomic::Ordering::Relaxed;
+
+    if let Ok(value) = std::env::var("AMPUP_MEMORY_MAX_BLOCKING_THREADS") {
+        let limit = value
+            .trim()
+            .parse::<std::num::NonZeroUsize>()
+            .context("AMPUP_MEMORY_MAX_BLOCKING_THREADS must be a positive integer")?;
+        builder.max_blocking_threads(limit.get());
+        eprintln!("serving runtime: blocking thread limit {limit}");
+    }
+    builder
+        .on_thread_start(|| {
+            let live = RUNTIME_THREADS.fetch_add(1, Relaxed) + 1;
+            RUNTIME_PEAK.fetch_max(live, Relaxed);
+        })
+        .on_thread_stop(|| {
+            RUNTIME_THREADS.fetch_sub(1, Relaxed);
+        });
+    Ok(())
+}
+
 pub async fn serve(port: u16, scope: Scope, groups: Vec<String>) -> Result<()> {
     serve_with(port, scope, groups, Options::default()).await
 }
@@ -2449,10 +2478,15 @@ pub async fn serve_with(
             loop {
                 let store = st.store.read().unwrap().clone();
                 // A walk of every buffer held: seconds on a large org, on a thread of its own, never an async worker's.
+                let queued = Instant::now();
                 let line = tokio::task::spawn_blocking(move || {
+                    use std::sync::atomic::Ordering::Relaxed;
+                    let wait_ms = queued.elapsed().as_millis();
                     let line = format!(
-                        "memory: {} | store: {} | search: {} | {} | {} | {} | {} | {}, {} | {}",
+                        "memory: {} | runtime threads {} peak {}, blocking sample wait {wait_ms} ms | store: {} | search: {} | {} | {} | {} | {} | {}, {} | {}",
                         crate::metrics::process_memory(),
+                        RUNTIME_THREADS.load(Relaxed),
+                        RUNTIME_PEAK.load(Relaxed),
                         store.memory_report(),
                         search::memory_report(),
                         crate::qa_log::memory_report(),
