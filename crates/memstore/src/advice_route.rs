@@ -725,11 +725,195 @@ a task that may also be asked for mid-conversation is still for a task.";
 pub const STEP_WITHHOLD_ASK: &str = "Does one of the cases the advice's `withhold_when` lists describe the work the \
 user asked for (`task`, read with `asked`), as the agent is now doing it?";
 
+/// The orders the fit check sends its state's fields in, one request each, on the OpenRouter decisions route
+/// ([`fits`]); a field the request lacks is left out. The decisions model's answers depend on the order: on 2,245
+/// judged fit checks, the order alone moved its `fits` across 0.5 for 234. The mean of each question's answer over
+/// these four agreed best with a stronger model's verdicts (Cohen's kappa 0.56 on 755 held-out checks, against 0.49
+/// for the one request in sorted order sent before, paired +0.07 [+0.01, +0.13]), and served about as often
+/// (98 against 99, where the one sorted request served 146). The second is that sorted order.
+pub const FIT_ORDERS: [[&str; 6]; 4] = [
+    [
+        "request",
+        "asked",
+        "conversation_end",
+        "when",
+        "withhold_when",
+        "advice",
+    ],
+    [
+        "advice",
+        "asked",
+        "conversation_end",
+        "request",
+        "when",
+        "withhold_when",
+    ],
+    [
+        "when",
+        "withhold_when",
+        "advice",
+        "conversation_end",
+        "asked",
+        "request",
+    ],
+    [
+        "conversation_end",
+        "asked",
+        "request",
+        "advice",
+        "when",
+        "withhold_when",
+    ],
+];
+
+/// `AMPUP_MEMORY_ADVICE_FIT_ORDERS`: how many of [`FIT_ORDERS`] the fit check asks in, at once (default all 4).
+/// `1` sends the one request it sent before: the state as an object, its fields in sorted order.
+pub fn fit_orders() -> usize {
+    std::env::var("AMPUP_MEMORY_ADVICE_FIT_ORDERS")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|n| (1..=FIT_ORDERS.len()).contains(n))
+        .unwrap_or(FIT_ORDERS.len())
+}
+
+/// The fit check's state (`fields`, each a name and its text) as the text it is sent as, its fields in `order`: one
+/// field a line, indented one space, as the orders were measured in ([`FIT_ORDERS`]).
+pub fn fit_state(fields: &[(&str, String)], order: &[&str]) -> String {
+    let lines: Vec<String> = order
+        .iter()
+        .filter_map(|k| fields.iter().find(|(name, _)| name == k))
+        .map(|(k, v)| {
+            format!(
+                " {}: {}",
+                serde_json::Value::from(*k),
+                serde_json::Value::from(v.as_str())
+            )
+        })
+        .collect();
+    format!("{{\n{}\n}}", lines.join(",\n"))
+}
+
+/// What the decisions model answered of routed advice ([`fit_likely`]).
+#[derive(Clone, Debug, Default)]
+pub struct FitLikely {
+    /// Each question's likelihood, the mean over the requests that answered it; none when no request was answered.
+    pub likely: Option<HashMap<String, f64>>,
+    /// Requests sent, and how many were answered within the wait.
+    pub sent: usize,
+    pub answered: usize,
+    /// Why the requests that weren't answered weren't: a failure's error, or none for one given up on at the wait.
+    pub failed: Vec<Option<String>>,
+    /// The wait, and how long the check took.
+    pub wait: Duration,
+    pub took: Duration,
+}
+
+/// The fit check's questions of routed `advice` for `question`, asked where `asked` says, and the decisions model's
+/// answers ([`fits`], which applies the bars). On the OpenRouter route, one request for each of [`fit_orders`] of
+/// [`FIT_ORDERS`], all at once, each question's answer the mean over the requests answered within [`decide_wait`];
+/// elsewhere, or with `AMPUP_MEMORY_ADVICE_FIT_ORDERS=1`, one request with the state as an object.
+pub async fn fit_likely(
+    d: &crate::decide::Decider,
+    question: &str,
+    when: Option<&When>,
+    advice: &str,
+    asked: Option<Asked>,
+) -> FitLikely {
+    let head: String = advice.chars().take(3_000).collect();
+    let no_user_message = asked.as_ref().is_some_and(|a| a.no_user_message);
+    let mut fields: Vec<(&str, String)> = vec![("request", question.to_string())];
+    if let Some(a) = asked {
+        fields.push(("asked", a.place));
+        if let Some(c) = a.conversation {
+            fields.push(("conversation_end", c));
+        }
+    }
+    let mut asks = vec![("fits", FIT_ASK)];
+    if let Some(w) = when {
+        fields.push(("when", w.when.clone()));
+        asks.push(("when", WHEN_ASK));
+        if let Some(h) = &w.withhold {
+            fields.push(("withhold_when", h.clone()));
+            asks.push(("withhold", WITHHOLD_ASK));
+        }
+        if no_user_message {
+            asks.push(("arrival", ARRIVAL_ASK));
+        }
+    }
+    fields.push(("advice", head));
+    let orders = if d.on_openrouter() { fit_orders() } else { 1 };
+    let states: Vec<serde_json::Value> = if orders == 1 {
+        let object: serde_json::Map<String, serde_json::Value> = fields
+            .iter()
+            .map(|(k, v)| (k.to_string(), serde_json::Value::from(v.as_str())))
+            .collect();
+        vec![serde_json::Value::Object(object)]
+    } else {
+        FIT_ORDERS[..orders]
+            .iter()
+            .map(|o| serde_json::Value::String(fit_state(&fields, o)))
+            .collect()
+    };
+    let wait = decide_wait(d.model());
+    let started = Instant::now();
+    let deadline = tokio::time::Instant::now() + wait;
+    let replies = with_prompt(
+        Prompt::of("decide.advice_fits", &[]),
+        futures::future::join_all(states.iter().map(|state| {
+            let questions = asks
+                .iter()
+                .map(|(name, ask)| {
+                    (
+                        name.to_string(),
+                        crate::decide::Question::Likely(ask.to_string()),
+                    )
+                })
+                .collect();
+            tokio::time::timeout_at(deadline, d.decide(state, questions))
+        })),
+    )
+    .await;
+    let took = started.elapsed();
+    let mut sums: HashMap<String, (f64, usize)> = HashMap::new();
+    let (mut answered, mut failed) = (0, vec![]);
+    for reply in replies {
+        match reply {
+            Ok(Ok(a)) => {
+                answered += 1;
+                for (name, a) in a {
+                    let s = sums.entry(name).or_default();
+                    s.0 += a.likely();
+                    s.1 += 1;
+                }
+            }
+            Ok(Err(e)) => failed.push(Some(format!("{e:#}"))),
+            Err(_) => failed.push(None),
+        }
+    }
+    // A request given up on counts as one that took the whole wait, so the next check waits longer.
+    if failed.iter().any(Option::is_none) {
+        heard(d.model(), wait);
+    }
+    FitLikely {
+        likely: (answered > 0).then(|| {
+            sums.into_iter()
+                .map(|(k, (sum, n))| (k, sum / n as f64))
+                .collect()
+        }),
+        sent: states.len(),
+        answered,
+        failed,
+        wait,
+        took,
+    }
+}
+
 /// Whether `advice`, which [`decide`] routed `question` to, is for that very task, as the decisions model judges it
 /// reading the advice whole, and, for a note, whether the request is in the situation its `When` describes and in
 /// none of its `Withhold when` cases, read with where in the session it was asked ([`asking`]), and, where no
-/// message from the user comes with it, whether the note is for the moment one arrives ([`ARRIVAL_ASK`]). One
-/// request: the model reads the state once for all the questions.
+/// message from the user comes with it, whether the note is for the moment one arrives ([`ARRIVAL_ASK`]). Each
+/// request asks all the questions of one state; on the OpenRouter route the state is sent in four orders at once and
+/// each answer is the mean of the four ([`fit_likely`], [`FIT_ORDERS`]).
 ///
 /// [`decide`] asks of each line's one-line description whether the question is that kind of task, and a skill for
 /// another change in the same area, on the same files or about the same feature passes that as readily as the right
@@ -740,79 +924,45 @@ user asked for (`task`, read with `asked`), as the agent is now doing it?";
 /// on 12 such messages from one production org, none served; 9 served with `asked` and the conversation's end).
 /// Notes whose `When` reads wider than the work they were learned from still pass: on that org's misroutes the
 /// judge named, the `When` question answered 0.60 to 0.86 where the note's `When` names the ask (a logo, removing a
-/// worktree), so those are the note's to narrow. A model that fails or is slower than [`decide_wait`] serves nothing,
-/// said as its own outcome ([`Fit::Unchecked`]).
+/// worktree), so those are the note's to narrow. A model that fails or is slower than [`decide_wait`] on every
+/// request serves nothing, said as its own outcome ([`Fit::Unchecked`]); where some requests are answered, their
+/// answers are averaged.
 pub async fn fits(
     d: &crate::decide::Decider,
     question: &str,
     when: Option<&When>,
     advice: &str,
 ) -> Fit {
-    let head: String = advice.chars().take(3_000).collect();
-    let mut state = serde_json::json!({"request": question});
     let asked = asked();
     crate::advice_lookups::judged(question, asked.as_ref().map(|a| a.kind));
     let no_user_message = asked.as_ref().is_some_and(|a| a.no_user_message);
-    if let Some(a) = asked {
-        state["asked"] = serde_json::json!(a.place);
-        if let Some(c) = a.conversation {
-            state["conversation_end"] = serde_json::json!(c);
-        }
-    }
-    let mut questions = vec![(
-        "fits".to_string(),
-        crate::decide::Question::Likely(FIT_ASK.into()),
-    )];
-    if let Some(w) = when {
-        state["when"] = serde_json::json!(w.when);
-        questions.push((
-            "when".into(),
-            crate::decide::Question::Likely(WHEN_ASK.into()),
-        ));
-        if let Some(h) = &w.withhold {
-            state["withhold_when"] = serde_json::json!(h);
-            questions.push((
-                "withhold".into(),
-                crate::decide::Question::Likely(WITHHOLD_ASK.into()),
-            ));
-        }
-        if no_user_message {
-            questions.push((
-                "arrival".into(),
-                crate::decide::Question::Likely(ARRIVAL_ASK.into()),
-            ));
-        }
-    }
-    state["advice"] = serde_json::json!(head);
-    let wait = decide_wait(d.model());
-    let deciding = with_prompt(
-        Prompt::of("decide.advice_fits", &[]),
-        d.decide(&state, questions),
-    );
-    let answered = tokio::time::timeout(wait, deciding).await;
-    let a = match answered {
-        Ok(Ok(a)) => a,
-        Ok(Err(e)) => {
-            eprintln!(
-                "advice: whether the routed advice fits wasn't answered, none served (unchecked): {e:#}"
-            );
-            crate::advice_lookups::trouble(&format!("the fit check wasn't answered: {e:#}"));
-            return Fit::Unchecked;
-        }
-        Err(_) => {
-            heard(d.model(), wait);
-            eprintln!(
-                "advice: whether the routed advice fits wasn't answered by {} within {wait:?}, none served \
-                 (unchecked; the next check waits longer)",
-                d.model()
-            );
-            crate::advice_lookups::trouble(&format!(
-                "the fit check wasn't answered within {wait:?}"
-            ));
-            return Fit::Unchecked;
-        }
+    let l = fit_likely(d, question, when, advice, asked).await;
+    let (wait, sent, answered) = (l.wait, l.sent, l.answered);
+    let why = |failed: &Option<String>| match failed {
+        Some(e) => e.clone(),
+        None => format!("not answered within {wait:?}"),
     };
-    let likely = |k: &str| a.get(k).map_or(0.0, |a| a.likely());
+    let Some(a) = l.likely else {
+        let e = l.failed.first().map(why).unwrap_or_default();
+        eprintln!(
+            "advice: whether the routed advice fits wasn't answered ({sent} requests: {e}), none served \
+             (unchecked)"
+        );
+        crate::advice_lookups::trouble(&format!("the fit check wasn't answered: {e}"));
+        return Fit::Unchecked;
+    };
+    if answered < sent {
+        eprintln!(
+            "advice: {} of the fit check's {sent} requests weren't answered ({}); the other {answered} are averaged",
+            sent - answered,
+            l.failed.first().map(why).unwrap_or_default()
+        );
+    }
+    let asked_of = format!(
+        " ({answered} of {sent} requests answered, in {} ms)",
+        l.took.as_millis()
+    );
+    let likely = |k: &str| a.get(k).copied().unwrap_or(0.0);
     let p = likely("fits");
     crate::advice_lookups::fitted(p);
     let (min, when_min, withhold_min) = (fit_min(), when_min(), withhold_min());
@@ -826,7 +976,7 @@ pub async fn fits(
             crate::advice_lookups::when_fitted(pw, ph);
             let arrival_min = arrival_min();
             eprintln!(
-                "advice: the routed advice fits the request {p:.2} (bar {min}), its When {pw:.2} (bar {when_min}){}{}",
+                "advice: the routed advice fits the request {p:.2} (bar {min}), its When {pw:.2} (bar {when_min}){}{}{asked_of}",
                 ph.map(|h| format!(", its Withhold when {h:.2} (bar {withhold_min})"))
                     .unwrap_or_default(),
                 pa.map(|a| format!(
@@ -843,7 +993,7 @@ pub async fn fits(
             p >= min
         }
         None => {
-            eprintln!("advice: the routed advice fits the request {p:.2} (bar {min})");
+            eprintln!("advice: the routed advice fits the request {p:.2} (bar {min}){asked_of}");
             p >= min
         }
     };
