@@ -3621,10 +3621,10 @@ impl Directory {
     }
 
     /// Whether `org`'s admins may read its members' session transcripts (`Settings::transcripts_admins`): on unless
-    /// the org set it false, or keeps each person's activity to themselves (`activity` off). False for an org the
-    /// directory doesn't hold.
+    /// the org set it false, or keeps each person's activity to themselves (`activity` off). On for an org the
+    /// directory doesn't hold (`serve --local`'s, whose one caller is its admin), as [`Self::shows_activity`] is.
     pub fn admins_read_transcripts(&self, org: &str) -> bool {
-        self.orgs.get(org).is_some_and(|o| {
+        self.orgs.get(org).is_none_or(|o| {
             o.settings.transcripts_admins != Some(false) && o.settings.activity != Some(false)
         })
     }
