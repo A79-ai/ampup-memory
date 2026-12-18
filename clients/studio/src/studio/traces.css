@@ -353,6 +353,8 @@
 .tov-table th .tov-sort {
   white-space: normal;
   vertical-align: bottom;
+}
+.tov-table th .tov-sort {
   text-align: inherit;
 }
 .tov-row {
