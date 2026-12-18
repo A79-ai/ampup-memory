@@ -20,6 +20,7 @@ fn main() {
         "cargo:rustc-env=AMPUP_MEMORY_TARGET={}",
         std::env::var("TARGET").expect("TARGET")
     );
+    release_link_args();
     // The `dylib` feature (dev builds) links the dependencies, and with them Rust's std, dynamically. Cargo puts
     // std's directory on the library path for `cargo run` and `cargo test`; this rpath lets the binaries run outside
     // cargo too.
@@ -33,6 +34,18 @@ fn main() {
         .expect("rustc --print target-libdir");
     let dir = String::from_utf8(out.stdout).expect("target-libdir is UTF-8");
     println!("cargo:rustc-link-arg=-Wl,-rpath,{}", dir.trim());
+}
+
+/// A release build for macOS exports no symbols. ld64 exports every global symbol of an executable, about 140,000
+/// Rust symbols here: a 16.5 MB export trie, 9% of the stripped binary, which `strip` empties but doesn't remove.
+/// Nothing loads this binary as a library or looks its symbols up (ONNX Runtime is loaded *by* it), and backtraces
+/// read the symbol table, not the trie. Release builds only, and only this crate's binaries.
+fn release_link_args() {
+    if std::env::var("PROFILE").as_deref() == Ok("release")
+        && std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos")
+    {
+        println!("cargo:rustc-link-arg-bins=-Wl,-no_exported_symbols");
+    }
 }
 
 /// `AMPUP_MEMORY_BUILD_ID`: a hash of the sources this binary is built from (every crate under `crates`, the
