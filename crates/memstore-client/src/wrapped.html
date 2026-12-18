@@ -25,9 +25,9 @@ body::after{content:"";position:fixed;inset:0;z-index:5;pointer-events:none;opac
 .s{flex:0 0 100%;scroll-snap-align:start;overflow-y:auto;overflow-x:hidden;display:flex;justify-content:center;position:relative}
 .in{width:100%;max-width:560px;padding:26px max(20px,env(safe-area-inset-left,0px)) 28px;display:flex;flex-direction:column;gap:16px;position:relative;z-index:1}
 .top{display:flex;justify-content:space-between;align-items:center;gap:12px;font:500 11.5px/1 var(--mono);letter-spacing:.1em;text-transform:uppercase}
-.top span:first-child{display:inline-flex;align-items:center;gap:9px;height:27px;padding:0 10px;border-radius:4px;box-shadow:inset 0 0 0 1px currentColor;opacity:.9}
-.top span:first-child::before{content:"";width:5px;height:5px;border-radius:50%;background:var(--gold);box-shadow:0 0 10px var(--gold)}
-.gold .top span:first-child::before{background:var(--ink);box-shadow:none}
+.top>span:first-of-type{display:inline-flex;align-items:center;gap:9px;height:27px;padding:0 10px;border-radius:4px;box-shadow:inset 0 0 0 1px currentColor;opacity:.9}
+.top>span:first-of-type::before{content:"";width:5px;height:5px;border-radius:50%;background:var(--gold);box-shadow:0 0 10px var(--gold)}
+.gold .top>span:first-of-type::before{background:var(--ink);box-shadow:none}
 .top span:last-child{opacity:.6}
 h1,h2{font-weight:500;margin:0;text-wrap:balance}
 h1{font-size:clamp(42px,11vw,66px);line-height:1;letter-spacing:-.045em}
@@ -48,6 +48,10 @@ p{margin:0}
 .sdeep{background:var(--sage-d);color:var(--cream)}
 .glow{position:absolute;border-radius:50%;z-index:0;pointer-events:none;filter:blur(40px)}
 .logo{height:30px;width:auto;display:block}
+.top>.logo.sm{height:16px;width:auto;flex:none}
+.top>.logo.sm+span{margin-right:auto}
+.gold .top>.logo.sm path[fill="#FFB712"]{fill:var(--ink)}
+.sage .top>.logo.sm path[fill="#FFB712"]{fill:var(--gold-ink)}
 .brand{display:flex;align-items:center;gap:12px}
 .brand b{font:500 11.5px/1 var(--mono);letter-spacing:.12em;text-transform:uppercase;opacity:.7;padding-left:12px;border-left:1px solid currentColor}
 .term{background:var(--bg);color:var(--cream);border-radius:6px;padding:16px 18px;font:15px/1.5 var(--mono);box-shadow:inset 0 0 0 1px rgba(253,252,247,.14),0 24px 48px -24px rgba(0,0,0,.6)}
@@ -128,7 +132,7 @@ nav button:focus-visible,.go:focus-visible{outline:2px solid var(--sage);outline
 .shs{font-size:14px;color:var(--sage-b);min-height:1.4em}
 .go-li{color:var(--gold);font-weight:600;text-decoration:underline;text-underline-offset:3px}
 .pdf *{animation:none!important;transition:none!important}
-.pdf .top span:first-child{box-shadow:none;border:1px solid currentColor}
+.pdf .top>span:first-of-type{box-shadow:none;border:1px solid currentColor}
 .pdf .stats div,.pdf .tile.dark,.pdf .term,.pdf .long div{box-shadow:none;border:1px solid rgba(127,127,127,.35)}
 #skills .row{grid-template-columns:minmax(0,9.5em) minmax(0,1fr) auto}
 .todo div{grid-template-columns:2em minmax(0,1fr);padding:11px 0}
@@ -340,6 +344,7 @@ nav button:focus-visible,.go:focus-visible{outline:2px solid var(--sage);outline
         <button type="button" id="li" aria-label="Download the PDF and post on LinkedIn" title="Download the PDF and post on LinkedIn"><svg viewBox="0 0 24 24"><rect x="1" y="1" width="22" height="22" rx="3" fill="#0A66C2"/><text x="12" y="17.6" text-anchor="middle" font-family="Arial,Helvetica,sans-serif" font-weight="700" font-size="14" fill="#fff">in</text></svg></button>
         <button type="button" id="x" aria-label="Post on X" title="Post on X"><svg viewBox="0 0 24 24"><rect x="1" y="1" width="22" height="22" rx="3" fill="#000"/><path fill="#fff" d="M15.6 5.5h2.1l-4.6 5.3 5.4 7.2h-4.2l-3.3-4.3-3.8 4.3H5.1l4.9-5.6-5.2-6.9h4.3l3 4z"/></svg></button>
         <button type="button" id="slack" aria-label="Copy for Slack" title="Copy for Slack"><svg viewBox="0 0 24 24"><g transform="rotate(0 12 12)" fill="#36C5F0"><rect x="1.5" y="8.6" width="9" height="3.4" rx="1.7"/><rect x="7.1" y="1.5" width="3.4" height="5.6" rx="1.7"/></g><g transform="rotate(90 12 12)" fill="#2EB67D"><rect x="1.5" y="8.6" width="9" height="3.4" rx="1.7"/><rect x="7.1" y="1.5" width="3.4" height="5.6" rx="1.7"/></g><g transform="rotate(180 12 12)" fill="#ECB22E"><rect x="1.5" y="8.6" width="9" height="3.4" rx="1.7"/><rect x="7.1" y="1.5" width="3.4" height="5.6" rx="1.7"/></g><g transform="rotate(270 12 12)" fill="#E01E5A"><rect x="1.5" y="8.6" width="9" height="3.4" rx="1.7"/><rect x="7.1" y="1.5" width="3.4" height="5.6" rx="1.7"/></g></svg></button>
+        <button type="button" id="disc" aria-label="Copy for Discord" title="Copy for Discord"><svg viewBox="0 0 24 24"><rect x="1" y="1" width="22" height="22" rx="5" fill="#5865F2"/><path fill="#fff" d="M16.9 7.4a12 12 0 0 0-3-.9l-.4.8a11 11 0 0 0-3.1 0l-.4-.8a12 12 0 0 0-3 .9C5.1 10.3 4.6 13 4.8 15.7a12 12 0 0 0 3.7 1.9l.8-1.3a8 8 0 0 1-1.2-.6l.3-.2a8.6 8.6 0 0 0 7.3 0l.3.2-1.2.6.8 1.3a12 12 0 0 0 3.7-1.9c.3-3.1-.5-5.8-2.2-8.3ZM9.7 14.1c-.7 0-1.3-.7-1.3-1.5s.6-1.5 1.3-1.5 1.3.7 1.3 1.5-.6 1.5-1.3 1.5Zm4.6 0c-.7 0-1.3-.7-1.3-1.5s.6-1.5 1.3-1.5 1.3.7 1.3 1.5-.6 1.5-1.3 1.5Z"/></svg></button>
       </div>
       <p class="shs" id="shs" aria-live="polite"></p>
     </div>
@@ -360,6 +365,9 @@ nav button:focus-visible,.go:focus-visible{outline:2px solid var(--sage);outline
 const D=/*WRAPPED_DATA*/null;
 const LOGO='<svg class="logo" role="img" aria-label="AmpUp" viewBox="0 0 132 45" fill="none" xmlns="http://www.w3.org/2000/svg"><path d="M18.4251 31.6608C20.8363 29.2496 20.3311 23.825 21.1782 23.825C22.0253 23.825 21.5201 29.1437 23.9313 31.5549C26.3426 33.9661 31.7671 33.5668 31.7671 34.4139C31.7671 35.261 26.3426 34.7558 23.9313 37.167C21.5201 39.5783 22.0253 45.0028 21.1782 45.0028C20.3311 45.0028 20.8363 39.5783 18.4251 37.167C16.0139 34.7558 10.5893 35.261 10.5893 34.4139C10.5893 33.5668 16.0139 34.072 18.4251 31.6608Z" fill="#FFB712"/><path d="M42.0673 32.9749C42.334 33.6685 41.8221 34.4139 41.079 34.4139H36.1336C35.2573 34.4139 34.4715 33.8743 34.1569 33.0564L21.9964 1.43901C21.7297 0.745438 22.2416 -6.49645e-08 22.9847 0L27.9301 4.32341e-07C28.8064 5.08948e-07 29.5922 0.539672 29.9068 1.35754L42.0673 32.9749Z" fill="currentColor"/><path d="M0.553901 32.9749C0.287142 33.6685 0.799103 34.4139 1.54221 34.4139H6.48762C7.3639 34.4139 8.14967 33.8743 8.46424 33.0564L20.6248 1.43901C20.8915 0.745438 20.3796 -6.49645e-08 19.6365 0L14.691 4.32341e-07C13.8148 5.08948e-07 13.029 0.539672 12.7144 1.35754L0.553901 32.9749Z" fill="currentColor"/><path d="M64.7565 16.994C68.1376 16.994 70.1399 19.1276 70.1399 22.9682V33.267C70.1399 33.8518 69.6659 34.3259 69.081 34.3259H65.8811C65.2963 34.3259 64.8222 33.8518 64.8222 33.267V24.6423C64.8222 22.1148 64.297 21.2613 62.4259 21.2613C60.7518 21.2613 59.7014 22.2789 59.7014 24.6095V33.267C59.7014 33.8518 59.2273 34.3259 58.6425 34.3259H55.5082C54.9234 34.3259 54.4493 33.8518 54.4493 33.267V24.6423C54.4493 22.1148 53.9241 21.2613 52.053 21.2613C50.4118 21.2613 49.3285 22.2789 49.3285 24.6095V33.267C49.3285 33.8518 48.8544 34.3259 48.2696 34.3259H45.1353C44.5505 34.3259 44.0764 33.8518 44.0764 33.267V18.5781C44.0764 17.9933 44.5505 17.5192 45.1353 17.5192H48.2696C48.8544 17.5192 49.3285 17.9933 49.3285 18.5781V19.9067C49.3285 19.9297 49.3471 19.9483 49.3701 19.9483C49.385 19.9483 49.3987 19.9404 49.4061 19.9275C50.2969 18.3929 52.13 16.994 54.6463 16.994C56.83 16.994 58.3664 18.1913 59.0308 19.9113C59.0393 19.9335 59.0606 19.9483 59.0844 19.9483C59.101 19.9483 59.1168 19.941 59.1277 19.9284C60.5666 18.2641 62.0428 16.994 64.7565 16.994Z" fill="currentColor"/><path d="M82.7503 16.994C87.2146 16.994 90.0705 20.4078 90.0705 25.9225C90.0705 31.4372 87.2146 34.8511 82.7503 34.8511C80.3369 34.8511 78.5716 33.555 77.905 32.669C77.8967 32.658 77.884 32.6518 77.8702 32.6518C77.846 32.6518 77.8265 32.6713 77.8265 32.6954V39.0771C77.8265 39.6619 77.3524 40.136 76.7676 40.136H73.6333C73.0485 40.136 72.5744 39.6619 72.5744 39.0771V18.5781C72.5744 17.9933 73.0485 17.5192 73.6333 17.5192H76.9895C77.4517 17.5192 77.8265 17.8939 77.8265 18.3562V19.1496C77.8265 19.1737 77.846 19.1933 77.8702 19.1933C77.884 19.1933 77.8967 19.1871 77.905 19.176C78.5716 18.2901 80.3369 16.994 82.7503 16.994ZM81.3717 30.912C83.5053 30.912 84.8183 29.2051 84.8183 25.9225C84.8183 22.64 83.5053 20.933 81.3717 20.933C79.238 20.933 77.925 22.64 77.925 25.9225C77.925 29.2051 79.238 30.912 81.3717 30.912Z" fill="currentColor"/><path d="M111.794 25.8569C111.794 31.6998 109.07 34.8511 101.979 34.8511C94.8891 34.8511 92.1646 31.6998 92.1646 25.8569V11.9145C92.1646 11.3297 92.6387 10.8556 93.2235 10.8556H97.0143C97.5991 10.8556 98.0732 11.3297 98.0732 11.9145V25.8569C98.0732 28.9097 99.3862 30.0257 101.979 30.0257C104.573 30.0257 105.886 28.9097 105.886 25.8569V11.9145C105.886 11.3297 106.36 10.8556 106.945 10.8556H110.735C111.32 10.8556 111.794 11.3297 111.794 11.9145V25.8569Z" fill="#FFB712"/><path d="M124.68 16.994C129.144 16.994 132 20.4078 132 25.9225C132 31.4372 129.144 34.8511 124.68 34.8511C122.267 34.8511 120.501 33.555 119.835 32.669C119.826 32.658 119.814 32.6518 119.8 32.6518C119.776 32.6518 119.756 32.6713 119.756 32.6954V39.0771C119.756 39.6619 119.282 40.136 118.697 40.136H115.563C114.978 40.136 114.504 39.6619 114.504 39.0771V18.5781C114.504 17.9933 114.978 17.5192 115.563 17.5192H118.919C119.381 17.5192 119.756 17.8939 119.756 18.3562V19.1496C119.756 19.1737 119.776 19.1933 119.8 19.1933C119.814 19.1933 119.826 19.1871 119.835 19.176C120.501 18.2901 122.267 16.994 124.68 16.994ZM123.301 30.912C125.435 30.912 126.748 29.2051 126.748 25.9225C126.748 22.64 125.435 20.933 123.301 20.933C121.168 20.933 119.855 22.64 119.855 25.9225C119.855 29.2051 121.168 30.912 123.301 30.912Z" fill="#FFB712"/></svg>';
 document.querySelectorAll('[data-logo]').forEach(e=>e.outerHTML=LOGO);
+// The small logo on each slide's top bar, but the cover and the end, which carry the big one.
+const LOGO_SM=LOGO.replace('class="logo" role="img" aria-label="AmpUp"','class="logo sm" aria-hidden="true"');
+document.querySelectorAll('.s .top').forEach(t=>{if(!t.parentElement.querySelector('.brand'))t.insertAdjacentHTML('afterbegin',LOGO_SM)});
 const esc=s=>String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const fmt=n=>Math.round(n).toLocaleString('en-US');
 const $=id=>document.getElementById(id);
@@ -407,6 +415,7 @@ const spanDays=X?Math.max(1,Math.round((X.to-X.from)/86400)):0;
 const span=spanDays>=14?`${Math.round(spanDays/7)} weeks`:`${spanDays} days`;
 const slashMap=Object.fromEntries(D.slash||[]);
 const restarts=(slashMap['/clear']||0)+(slashMap['/resume']||0);
+const SH={};
 
 // Cover
 const first=P[0],last=P[P.length-1];
@@ -453,12 +462,13 @@ if(TT){
 
 if(D.usd>0){
   if(est&&T.measured_prompts<T.prompts)set('val-k','At API list prices, your year of Claude Code was worth about');
-  set('val-big',`$${fmt(D.usd)}`);
+  set('val-big',`$${fmt(D.usd)}`);SH.usd=D.usd;
   const active=days.filter(k=>(!T||!T.from||k>=T.from)&&(!T||!T.to||k<=T.to)).length||days.length||1;
   const perDay=D.usd/active;
   const phi=z=>{const t=1/(1+.2316419*Math.abs(z)),d=.3989423*Math.exp(-z*z/2),p=d*t*(.3193815+t*(-.3565638+t*(1.781478+t*(-1.821256+t*1.330274))));return z>0?1-p:p};
   const raw=(1-phi(Math.log(perDay)-Math.log(8.33)))*100;
   const b=[.01,.1,.5,1,2,3,5,10,15,20,25,30,40,50].find(x=>raw<=x);
+  SH.top=b;
   set('val-lead',`That's $${fmt(perDay)} for each active day. Across companies using Claude Code, Anthropic says developers average about $13 per active day, and 90% stay under $30`+(b?`, so that puts you around the top ${b}%.`:'.'));
   set('val-src',`Token totals per model from ${tokSrc} × list price${tokPer?`, ${tokPer}`:''}. Not what you paid.`+(T&&T.source==='stats-cache'?' Includes any automated runs.':'')+' Top-percent is an estimate.');
 } else drop('s-value');
@@ -469,6 +479,7 @@ if(M.length&&MT){
   set('model-big',sp>0?`${esc(name.slice(0,sp))}<br><em style="font:italic 400 1em/1 var(--serif);letter-spacing:-.03em;color:var(--sage-d)">${esc(name.slice(sp+1))}</em>`:esc(name));
   const rest=M.slice(1).filter(m=>m[1]/MT>=.03).slice(0,2).map(m=>m[0]);
   set('model-lead',(est?`${pct(M[0][1]/MT)} of the tokens in your sessions${T.measured_from?` since ${md(ofKey(T.measured_from))}`:''} ran on ${esc(name)}.`:`${pct(M[0][1]/MT)} of the ${words(MT)} tokens Claude worked through for you this year ran on ${esc(name)}.`)+(rest.length?` ${esc(rest.join(' and '))} carried most of the rest.`:''));
+  SH.tokens=TT;SH.model=[name,M[0][1]/MT];
   bars('models',M.slice(0,6).map(m=>[m[0],m[1],pct(m[1]/MT)]));
   set('model-src',`Token totals per model from ${tokSrc}${tokPer?`, ${tokPer}`:''}.`);
 } else drop('s-model');
@@ -487,6 +498,7 @@ if(X&&X.tool_calls){
     ['Reader',X.reads/tc/.3,'You read before you touch anything. Claude explores, you decide.',`${fmt(X.reads)} files read.`],
   ].sort((a,b)=>b[1]-a[1]);
   const [w,r]=types;
+  SH.persona=w[0];
   set('persona-h',`The <em>${esc(w[0])}</em>`);
   set('persona-lead',w[2]);
   set('traits',types.slice(0,4).map(t=>{const v=Math.round(t[1]/w[1]*100);return `<div class="trait"><span>${esc(t[0])}</span><div class="bar"><b style="width:${v}%"></b></div><span>${v}%</span></div>`}).join(''));
@@ -496,7 +508,7 @@ if(X&&X.tool_calls){
 
 // Hours and clock
 if(P.length>1){
-  set('hours-big',fmt(hoursShown));
+  set('hours-big',fmt(hoursShown));SH.hours=[hoursShown,hourLabel(peak)];
   set('hours-h',`<em>hours</em> with Claude. You peak at ${hourLabel(peak)}.`);
   const hm=Math.max(...clock,1);
   set('clock',clock.map((v,i)=>`<b class="${i===peak?'pk':''}" style="height:${Math.max(1,v/hm*100)}%;animation-delay:${i*25}ms" title="${hourLabel(i)}: ${fmt(v)}"></b>`).join(''));
@@ -508,6 +520,7 @@ if(P.length>1){
 const L=X&&X.longest;
 if(L&&L.minutes>=120){
   const h=Math.max(1,Math.round(L.minutes/60)),n=Math.min(h,48),start=new Date(L.start*1000);
+  SH.long=h;
   set('long-h',`One session. <em>${plural(h,'hour','hours')}.</em>`);
   $('hrs').style.gridTemplateColumns=`repeat(${n},minmax(0,1fr))`;
   $('hrs').setAttribute('aria-label',`${h} hours, one block per hour`);
@@ -521,7 +534,7 @@ if(L&&L.minutes>=120){
 
 // Slash commands
 if((D.slash||[]).length){
-  const [c,n]=D.slash[0];
+  const [c,n]=D.slash[0];SH.slash=[c,n];
   set('slash-h',`You typed ${esc(c)} <em>${plural(n,'time','times')}.</em>`);
   set('slash-lead',restarts?'Fresh starts are a strategy, when something remembers for you. Here\'s what you reached for most:':'Here\'s what you reached for most:');
   rank('slash',D.slash.map(([c,n])=>[c,plural(n,'time','times')]));
@@ -532,7 +545,7 @@ if(X&&X.skills.length){
   set('skills-h',`Claude ran your skills <em>${plural(X.skill_runs,'time','times')}</em> in ${span}.`);
   set('skills-stats',`<div><strong>${fmt(X.skills_used)}</strong><span>Skills Claude used</span></div><div><strong>${fmt(X.skill_runs)}</strong><span>Skill runs</span></div>`);
   bars('skills',X.skills,' runs');
-  const [sn,sc]=X.skills[0];
+  const [sn,sc]=X.skills[0];SH.skill=[sn,sc];
   set('skills-note','In AmpUp Memory every skill gets its own page: where it ran, how those runs went, and the edits that follow. After 3 runs, Memory reviews a skill and suggests a fix'+(sc>=3?`, so ${esc(sn)} would have been reviewed ${plural(Math.floor(sc/3),'time','times')} by now.`:'.'));
   set('skills-src',`Skill runs from the transcripts, ${per}. The review-after-3-runs rule is how Memory's skill review works today.`);
 } else drop('s-skills');
@@ -577,14 +590,24 @@ show(0);
 {
 const S=$('shs'),say=m=>{S.textContent=m};
 const SITE=`https://www.ampup.ai/wrapped?utm_source=wrapped&utm_medium=share&utm_campaign=wrapped_${Y}`;
-const LINE=`My ${Y} with Claude Code, wrapped by AmpUp Memory. Make yours: npx ampup-memory wrapped`;
-const LI='https://www.linkedin.com/feed/?shareActive=true&text='+encodeURIComponent(LINE+' '+SITE);
+const MAKE='Make yours: npx ampup-memory wrapped';
+const TXT=[`My ${Y} with Claude Code, wrapped:`,'',
+  `• ${plural(P.length,'prompt','prompts')} across ${plural(days.length,'day','days')}`+(best>1?`, with a ${best}-day streak${still?' still going':''}`:''),
+  SH.usd&&`• ${est?'About ':''}$${fmt(SH.usd)} of Claude at API list prices`+(SH.top?`, around the top ${SH.top}% of developers`:''),
+  SH.tokens&&(est?`• About ${big(SH.tokens)} tokens`+(SH.model[1]>=.5?`, mostly on ${SH.model[0]}`:''):`• ${big(SH.tokens)} tokens, ${pct(SH.model[1])} of them on ${SH.model[0]}`),
+  SH.hours&&`• ${fmt(SH.hours[0])} hours together, peaking at ${SH.hours[1]}`,
+  SH.long&&`• Longest session: ${SH.long} hours straight`,
+  SH.skill&&`• Favorite skill: ${SH.skill[0]} (${plural(SH.skill[1],'run','runs')})`,
+  SH.slash&&`• Typed ${SH.slash[0]} ${plural(SH.slash[1],'time','times')}`,
+  SH.persona&&`• My Claude personality: The ${SH.persona}`,
+  '',`Wrapped by AmpUp Memory. ${MAKE}`].filter(x=>typeof x==='string').join('\n');
+const LINE=`My ${Y} with Claude Code: ${plural(P.length,'prompt','prompts')} over ${plural(days.length,'day','days')}`+(SH.usd?`, ${est?'about ':''}$${fmt(SH.usd)} at API list prices`:'')+(SH.long?`, one ${SH.long}-hour session`:'')+(SH.persona?`. I'm The ${SH.persona}.`:'.')+`\n\n${MAKE}`;
+const LI='https://www.linkedin.com/feed/?shareActive=true&text='+encodeURIComponent(TXT+'\n'+SITE);
 const XP='https://x.com/intent/post?text='+encodeURIComponent(LINE)+'&url='+encodeURIComponent(SITE);
 const FN=`AmpUp Memory Wrapped ${Y}.pdf`;
 const liLink=lead=>{S.textContent=lead;const a=document.createElement('a');a.href=LI;a.target='_blank';a.rel='noopener';a.textContent='Open LinkedIn →';a.className='go-li';S.append(a);return a};
 // X takes no PDF: the post carries the line and the link.
 $('x').onclick=()=>{const w=window.open(XP,'_blank');if(w){w.opener=null;say('Opened a post on X.')}else{S.textContent='';const a=document.createElement('a');a.href=XP;a.target='_blank';a.rel='noopener';a.textContent='Open X →';a.className='go-li';S.append(a)}};
-$('slack').onclick=async()=>{const txt=LINE+' '+SITE;try{await navigator.clipboard.writeText(txt);say('Copied. Paste it in Slack, and attach the PDF if you downloaded it.')}catch(e){say('Copy this: '+txt)}};
 const load=src=>new Promise((ok,no)=>{const s=document.createElement('script');s.src=src;s.onload=ok;s.onerror=no;document.head.appendChild(s)});
 let blob=null,busy=false;
 async function makePdf(){
@@ -619,6 +642,11 @@ const run=async(btn,after)=>{
   catch(e){say('Couldn\'t make the PDF (it needs the internet once, for its two scripts). Try again in a moment.')}
   finally{busy=false;btn.classList.remove('wk')}
 };
+// Slack and Discord: the post is copied first, then the PDF to attach is saved.
+const chat=(id,name)=>{$(id).onclick=async()=>{const txt=TXT+'\n'+SITE;let ok=false;try{await navigator.clipboard.writeText(txt);ok=true}catch(e){}
+  if(!ok){say('Copy this: '+txt);return}
+  run($(id),()=>say(`Saved, and your post is copied. Paste it in ${name} and attach the PDF.`))}};
+chat('slack','Slack');chat('disc','Discord');
 $('pdf').onclick=()=>run($('pdf'),()=>say('Saved. Attach it to a LinkedIn post or a Slack message.'));
 // The LinkedIn tab opens from the click itself, before the PDF is made, so no pop-up blocker stops it.
 $('li').onclick=()=>{const w=window.open(LI,'_blank');if(w)w.opener=null;run($('li'),()=>{if(w)say('Saved. Attach the downloaded PDF to your LinkedIn post.');else liLink('Saved. Attach the downloaded PDF to your post: ')})};
