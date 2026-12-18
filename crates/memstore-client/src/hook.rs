@@ -198,7 +198,9 @@ pub async fn bridge(hooks: Option<&str>) -> Result<()> {
         let id = msg.get("id").filter(|id| !id.is_null()).cloned();
         let tool_call = msg["method"] == "tools/call";
         let now = config_at();
-        if now != seen {
+        // Nobody signed in to the server it would call: every call would be refused, so it looks again (a sign-in,
+        // or a local server started since: [`crate::local::found`]).
+        if now != seen || client.unsigned_remote() {
             seen = now;
             client = std::sync::Arc::new(
                 Client::from_env(Duration::from_secs(120)).bridged(hooks.as_deref()),
@@ -315,10 +317,15 @@ impl Client {
         };
         let ctx_get = |k: &str| ctx.as_ref().and_then(|c| c.get(k)).map(str::to_string);
         let ctx_server = ctx_get("server").map(|s| s.trim_end_matches('/').to_string());
-        // Nothing named and nobody signed in: the plugin's own server (in personal mode, the local one); with none,
-        // no server, and every call says to sign in.
-        let url = var("AMPUP_MEMORY_URL")
-            .or_else(|| ctx_server.clone())
+        // Nothing named and nobody signed in: a local server answering on this machine, else the plugin's own
+        // server (in personal mode, the local one); with none, no server, and every call says to sign in.
+        let named = var("AMPUP_MEMORY_URL").or_else(|| ctx_server.clone());
+        let found = match named.is_none() && !personal {
+            true => crate::local::found(),
+            false => None,
+        };
+        let url = named
+            .or_else(|| found.clone())
             .or_else(crate::local::default_server)
             .unwrap_or_default()
             .trim_end_matches('/')
@@ -336,10 +343,11 @@ impl Client {
         // Personal mode's memory, where nothing named a server or `AMPUP_MEMORY_URL` names one on this machine, is
         // the person's local server: it serves its one org, so an org, team or scope inherited from the environment
         // (a team's setup) is dropped. It refuses an org or team it doesn't serve, and `scope=mine` would keep what
-        // this machine sends in a memory of its own beside the org's, which nothing else here reads. A server
-        // elsewhere keeps all three.
+        // this machine sends in a memory of its own beside the org's, which nothing else here reads. So is a local
+        // server found answering where nothing named one: what the environment names was meant for a team's server.
+        // A server elsewhere keeps all three.
         let own_server = var("AMPUP_MEMORY_URL").is_none_or(|u| crate::local::loopback(&u));
-        let (org, team, scope) = match personal && own_server {
+        let (org, team, scope) = match (personal && own_server) || found.is_some() {
             true => (None, None, None),
             false => (org, team, var("AMPUP_MEMORY_SCOPE")),
         };
@@ -359,6 +367,10 @@ impl Client {
                 crate::client::config_dir().display()
             ),
             None if personal => "personal mode (no AMPUP_MEMORY_URL)".into(),
+            None if found.is_some() => {
+                "the local server answering on this machine (no AMPUP_MEMORY_URL, no sign-in)"
+                    .into()
+            }
             None if url.is_empty() => "nothing (no AMPUP_MEMORY_URL, no sign-in)".into(),
             None => "the plugin's own server (no AMPUP_MEMORY_URL, no sign-in)".into(),
         };
@@ -3071,6 +3083,13 @@ pub async fn status_report() -> Result<()> {
             let _ = e;
             return Ok(());
         }
+        // A server on this machine that nobody signed in to: what refused is its own to say (a keyed port, say, which
+        // takes only the org's keys), not a sign-in.
+        (_, Some(why)) if client.on_this_machine() && matches!(client.auth, Auth::Fixed(_)) => {
+            println!("AmpUp Memory · refused");
+            row("Server", &format!("{server} refused: {why}"));
+            return Ok(());
+        }
         (_, Some(why)) => {
             println!("AmpUp Memory · sign-in needed");
             if let Some(o) = &client.org {
@@ -3215,6 +3234,12 @@ async fn report(client: &Client) -> Result<()> {
             println!("calling as {}", client.caller().await);
             if client.unsigned_remote() {
                 println!("sign in: {}", crate::client::sign_in_hint());
+            } else if how != "down"
+                && client.on_this_machine()
+                && matches!(client.auth, Auth::Fixed(_))
+            {
+                // A server on this machine that nobody signed in to: why it refused is its own to say.
+                println!("it said: {e:#}");
             } else if how != "down" {
                 println!("sign in again: {}", crate::client::sign_in_hint());
             } else if client.on_this_machine() {

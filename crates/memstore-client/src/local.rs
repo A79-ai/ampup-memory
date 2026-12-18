@@ -1,6 +1,6 @@
-//! The local server (`ampup-memory serve --local` on 127.0.0.1:[`port`]): the memory in personal mode ([`personal`])
-//! alone. Elsewhere the memory is the server named or signed in to, else the plugin's own ([`default_server`]); a
-//! local server is used only where a URL names it. A session's start (or the MCP bridge, which an agent may start first) starts it when
+//! The local server (`ampup-memory serve --local` on 127.0.0.1:[`port`]): the memory in personal mode ([`personal`]).
+//! Elsewhere the memory is the server named or signed in to, else a local server found answering ([`found`]), else
+//! the plugin's own ([`default_server`]); only personal mode starts one. A session's start (or the MCP bridge, which an agent may start first) starts it when
 //! nothing answers there ([`autostart`]), so nobody keeps a terminal open for it. Started as
 //! `serve --local --background`, it serves the same directory (`~/.ampup-memory`) with the same model (`llm.json`
 //! there) and the same settings ([`carried_env`]) as `ampup-memory service install`'s service, so either one
@@ -82,6 +82,91 @@ pub fn default_server() -> Option<String> {
         .filter(|v| !v.is_empty())
 }
 
+/// How long [`found`] gives 127.0.0.1:[`port`] to say it is an AmpUp Memory server, all told. A refused
+/// connection (nothing there, the common case) answers at once, and a server here answers `/ready` in a
+/// millisecond or two: only another program holding the port and saying nothing costs this, on each hook.
+const FIND_WITHIN: Duration = Duration::from_millis(250);
+
+/// Outside personal mode, where neither `AMPUP_MEMORY_URL` nor a sign-in names a server, the hooks, the MCP bridge
+/// and the MCP entries `hooks install` writes use a local server this finds before [`default_server`], so a person
+/// running `serve --local` reaches it without setting anything (`join` keeps [`default_server`]: a local server
+/// needs no sign-in).
+///
+/// The local server's URL where an AmpUp Memory server answers on 127.0.0.1:[`port`] and isn't stopping: its
+/// `/ready`, which needs no credentials, is JSON naming its writer's `lease` (as `ampup-memory service` checks the
+/// port). Another program holding the port, a server going away (`stopping`), or nothing within [`FIND_WITHIN`]:
+/// None. Plain `std::net`, so a hook that sends nothing never builds an HTTP client. An answer is kept a few
+/// seconds: a hook builds its client more than once, and the MCP bridge asks again while it has no server to use.
+pub fn found() -> Option<String> {
+    static FOUND: std::sync::Mutex<Option<(std::time::Instant, Option<String>)>> =
+        std::sync::Mutex::new(None);
+    let mut kept = FOUND.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((at, url)) = kept.as_ref()
+        && at.elapsed() < Duration::from_secs(5)
+    {
+        return url.clone();
+    }
+    let port = port();
+    let url = (holder(port) == Holder::Ours { stopping: false })
+        .then(|| format!("http://127.0.0.1:{port}"));
+    *kept = Some((std::time::Instant::now(), url.clone()));
+    url
+}
+
+/// What holds 127.0.0.1:`port`, by its `/ready` ([`found`], [`answers`]).
+#[derive(Debug, PartialEq)]
+enum Holder {
+    /// Nothing accepts a connection there.
+    Nothing,
+    /// An AmpUp Memory server, ready or warming up; `stopping` where it is going away.
+    Ours { stopping: bool },
+    /// Another program, or one that said nothing within [`FIND_WITHIN`].
+    Other,
+}
+
+/// [`found`]'s and [`answers`]'s check of 127.0.0.1:`port`.
+fn holder(port: u16) -> Holder {
+    use std::io::{Read, Write};
+    let started = std::time::Instant::now();
+    let left = || {
+        FIND_WITHIN
+            .checked_sub(started.elapsed())
+            .filter(|d| !d.is_zero())
+    };
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    let Ok(mut s) = std::net::TcpStream::connect_timeout(&addr, FIND_WITHIN) else {
+        return Holder::Nothing;
+    };
+    let ask = b"GET /ready HTTP/1.0\r\nHost: 127.0.0.1\r\nAccept: application/json\r\n\r\n";
+    if s.set_write_timeout(left()).is_err() || s.write_all(ask).is_err() {
+        return Holder::Other;
+    }
+    // HTTP/1.0: the server closes the connection after its answer, which is small; a few KB is plenty.
+    let mut got = Vec::new();
+    let mut buf = [0u8; 2048];
+    while got.len() < 16 * 1024 {
+        let Some(t) = left() else {
+            return Holder::Other;
+        };
+        if s.set_read_timeout(Some(t)).is_err() {
+            return Holder::Other;
+        }
+        match s.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => got.extend_from_slice(&buf[..n]),
+            Err(_) => return Holder::Other,
+        }
+    }
+    let text = String::from_utf8_lossy(&got);
+    let body = text.split_once("\r\n\r\n").map_or("", |(_, b)| b.trim());
+    match serde_json::from_str::<serde_json::Value>(body) {
+        Ok(v) if v.get("ready").is_some() && v.get("lease").is_some() => Holder::Ours {
+            stopping: v["stopping"] == true,
+        },
+        _ => Holder::Other,
+    }
+}
+
 /// Personal mode: one person's memory, on this machine alone. On where [`PERSONAL_VAR`] says so, else where the
 /// data directory holds [`PERSONAL_FILE`]. In it the memory is the local server whatever sign-in is saved (an
 /// `AMPUP_MEMORY_URL` set still wins), the client never updates itself, and a session's start starts the server.
@@ -134,9 +219,6 @@ pub const AUTOSTART_VAR: &str = "AMPUP_MEMORY_AUTOSTART";
 /// Held while a start is under way, by the starter `serve --local --background` until its server is ready (or it
 /// gives up), so sessions starting at once start one server between them.
 const LOCK: &str = "autostart.lock";
-/// How long a session's start looks for something answering on the port: a refused connection on this machine
-/// answers at once.
-const PROBE: Duration = Duration::from_millis(300);
 
 /// The tokens a source a local server reads takes from its environment (`ampup-memory sources`), by their vendors'
 /// own names, that the service can get from the login session instead of its unit file (`service install` says
@@ -251,11 +333,14 @@ fn wanted() -> bool {
     )
 }
 
-/// Whether anything accepts a connection on 127.0.0.1:`port`: an AmpUp Memory server, or another program
-/// holding the port (which a start would fail on, so it isn't tried).
+/// Whether anything holds 127.0.0.1:`port`: an AmpUp Memory server, or another program (which a start would fail
+/// on, so it isn't tried). An AmpUp Memory server that is stopping doesn't count: the start waits for it to go
+/// (`serve --local --background` waits on a server whose `/ready` says it is stopping), then serves.
 fn answers(port: u16) -> bool {
-    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
-    std::net::TcpStream::connect_timeout(&addr, PROBE).is_ok()
+    !matches!(
+        holder(port),
+        Holder::Nothing | Holder::Ours { stopping: true }
+    )
 }
 
 /// The server binary: this one where it is the full CLI (a harness's hooks installed by `ampup-memory hooks
