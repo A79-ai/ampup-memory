@@ -7232,18 +7232,43 @@ fn redact_with(text: &str, shapes: bool) -> String {
     let mut out = String::with_capacity(text.len());
     let mut word = String::new();
     let mut named = Named::No;
-    for c in text.chars().chain(std::iter::once(' ')) {
-        if c.is_whitespace() {
-            if !word.is_empty() {
-                out.push_str(&redact_word(&word, &mut named, shapes));
-                word.clear();
-            }
-            out.push(c);
-        } else {
-            word.push(c);
+    let mut flush = |word: &mut String, out: &mut String| {
+        if !word.is_empty() {
+            out.push_str(&redact_word(word, &mut named, shapes));
+            word.clear();
         }
+    };
+    let mut rest = text.as_str();
+    while let Some(c) = rest.chars().next() {
+        // Text quoted inside JSON writes its line ends and tabs as `\n` and `\t` (`\\n` when quoted twice): they
+        // end a word as the whitespace they stand for does, or a key on the next line would hide in this one's.
+        let slashes = rest.len() - rest.trim_start_matches('\\').len();
+        if slashes > 0 {
+            // Not where the letter starts a key's own form (`\npm_…` may be a path's `npm_…` token): the word
+            // ends at the backslashes and the letter stays with what follows.
+            let letter = rest[slashes..].starts_with(['n', 't', 'r'])
+                && !KEY_PREFIXES.iter().any(|p| rest[slashes..].starts_with(p));
+            let escape = slashes + usize::from(letter);
+            match rest[slashes..].starts_with(['n', 't', 'r']) {
+                true => {
+                    flush(&mut word, &mut out);
+                    out.push_str(&rest[..escape]);
+                }
+                false => word.push_str(&rest[..slashes]),
+            }
+            rest = &rest[escape..];
+            continue;
+        }
+        match c.is_whitespace() {
+            true => {
+                flush(&mut word, &mut out);
+                out.push(c);
+            }
+            false => word.push(c),
+        }
+        rest = &rest[c.len_utf8()..];
     }
-    out.pop();
+    flush(&mut word, &mut out);
     out
 }
 
@@ -7285,9 +7310,10 @@ enum Named {
     Scheme,
 }
 
-const SECRET_KEYS: [&str; 11] = [
+const SECRET_KEYS: [&str; 12] = [
     "password",
     "passwd",
+    "passphrase",
     "secret",
     "token",
     "apikey",
@@ -7364,13 +7390,35 @@ fn redact_word(w: &str, named: &mut Named, shapes: bool) -> String {
     const SPLIT: &[char] = &[
         '"', '\'', '`', ',', ';', '(', ')', '[', ']', '{', '}', '<', '>',
     ];
+    // What stands between pieces at the start of `s`, and how long it is: one of SPLIT, or the backslashes that
+    // quote a quote where JSON holds JSON (`{\"token\": \"…\"}`).
+    let between = |s: &str| -> usize {
+        let slashes = s.len() - s.trim_start_matches('\\').len();
+        match s[slashes..].chars().next() {
+            Some(c) if slashes > 0 && ['"', '\'', '`'].contains(&c) => slashes + 1,
+            Some(c) if slashes == 0 && SPLIT.contains(&c) => c.len_utf8(),
+            _ => 0,
+        }
+    };
     let mut out = String::with_capacity(w.len());
     let mut rest = w;
     while !rest.is_empty() {
-        let split = rest.starts_with(SPLIT);
-        let end = rest
-            .find(|c: char| SPLIT.contains(&c) != split)
-            .unwrap_or(rest.len());
+        let split = between(rest) > 0;
+        let mut end = 0;
+        while end < rest.len() {
+            let n = between(&rest[end..]);
+            if (n > 0) != split {
+                break;
+            }
+            end += match n {
+                // Backslashes that quote nothing are passed in one step: none of them is looked at again.
+                0 if rest[end..].starts_with('\\') => {
+                    rest.len() - end - rest[end..].trim_start_matches('\\').len()
+                }
+                0 => rest[end..].chars().next().map_or(1, char::len_utf8),
+                n => n,
+            };
+        }
         let (p, r) = rest.split_at(end);
         rest = r;
         if split {
@@ -7457,46 +7505,34 @@ fn redact_piece(w: &str, shapes: bool) -> (String, Named) {
         return (w.to_string(), Named::Key);
     }
     let core = w.trim_matches(|c: char| !c.is_ascii_alphanumeric() && !"-_+/=.".contains(c));
-    let prefixes = [
-        crate::KEY_PREFIX,
-        "sk-",
-        "sk_",
-        "pk_live_",
-        "rk_live_",
-        "pk_test_",
-        "rk_test_",
-        "npm_",
-        "pypi-",
-        "hf_",
-        "shpat_",
-        "shpss_",
-        "dop_v1_",
-        "ya29.",
-        "xoxs-",
-        "xoxr-",
-        "xapp-",
-        "ghp_",
-        "gho_",
-        "ghu_",
-        "ghs_",
-        "github_pat_",
-        "xoxb-",
-        "xoxp-",
-        "xoxa-",
-        "AKIA",
-        "ASIA",
-        "AIza",
-        "glpat-",
-        "eyJ",
-        "SG.",
-        "xai-",
-        "dapi",
-        "1//0",
-    ];
-    let keyish = core.len() >= 20 && prefixes.iter().any(|p| core.starts_with(p));
+    // A key assigned to a name that says nothing (`GH_PAT=ghp_…`, `export AWS_ID=AKIA…`, `?k=sk-…`) is still known
+    // by its own form: the value is masked, the name kept.
+    for (i, _) in w.match_indices(['=', ':']) {
+        let value = &w[i + 1..];
+        let v = value.trim_matches(|c: char| !c.is_ascii_alphanumeric() && !"-_+/=.".contains(c));
+        if v.len() >= 20 && KEY_PREFIXES.iter().any(|p| v.starts_with(p)) {
+            return (
+                format!("{}{}", &w[..=i], value.replace(v, "[redacted]")),
+                Named::No,
+            );
+        }
+        // `pwd=…`, as a connection string and a query write a password: never the shell's `PWD=/a/path`.
+        let name = w[..i].trim_start_matches(|c: char| !c.is_ascii_alphanumeric());
+        if name.eq_ignore_ascii_case("pwd")
+            && w[i..].starts_with('=')
+            && value.len() >= 4
+            && !value.starts_with(['/', '~', '$', '.', '%', '\\'])
+            && !value.get(1..3).is_some_and(|d| d == ":\\" || d == ":/")
+        {
+            return (format!("{}[redacted]", &w[..=i]), Named::No);
+        }
+    }
+    let keyish = core.len() >= 20 && KEY_PREFIXES.iter().any(|p| core.starts_with(p));
     let random = shapes
         && core.len() >= 32
         && !core.starts_with(['/', '~', '.'])
+        // A path assigned to a name (`ROOT=/srv/app/Build2`) is a path still.
+        && core.split_once('=').is_none_or(|(_, v)| !path_like(v))
         && core
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || "-_+/=".contains(c))
@@ -7509,6 +7545,52 @@ fn redact_piece(w: &str, shapes: bool) -> (String, Named) {
         false => (w.to_string(), Named::No),
     }
 }
+
+/// Whether an assigned value reads as a path and not as base64 that happens to start with `/`: it starts as one,
+/// has two separators or more, and no part of it is long enough to be a key itself.
+fn path_like(v: &str) -> bool {
+    v.starts_with(['/', '~', '.'])
+        && v.matches('/').count() >= 2
+        && v.split('/').all(|part| part.len() < 32)
+}
+
+/// How a known kind of key starts: one of these and 20 characters or more is a credential.
+const KEY_PREFIXES: &[&str] = &[
+    crate::KEY_PREFIX,
+    "sk-",
+    "sk_",
+    "pk_live_",
+    "rk_live_",
+    "pk_test_",
+    "rk_test_",
+    "npm_",
+    "pypi-",
+    "hf_",
+    "shpat_",
+    "shpss_",
+    "dop_v1_",
+    "ya29.",
+    "xoxs-",
+    "xoxr-",
+    "xapp-",
+    "ghp_",
+    "gho_",
+    "ghu_",
+    "ghs_",
+    "github_pat_",
+    "xoxb-",
+    "xoxp-",
+    "xoxa-",
+    "AKIA",
+    "ASIA",
+    "AIza",
+    "glpat-",
+    "eyJ",
+    "SG.",
+    "xai-",
+    "dapi",
+    "1//0",
+];
 
 /// What a refusal's body says, for an error line (`: …`, or nothing): its JSON `error`, or its first 300 characters;
 /// never a page of HTML a proxy in front of the memory put in its place, which says nothing the status doesn't.

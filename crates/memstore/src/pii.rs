@@ -95,9 +95,11 @@ pub fn ingested(text: &str, pii: bool) -> (String, Found) {
 
 /// A span's text as `otel_spans` keeps it, masked as tracing platforms mask a trace's values (LangSmith's secret
 /// preset): credentials known by their form or by what names them, the value of a credential header or of an
-/// attribute named for a secret (`api_key`, `db.password`), and personal identifiers where `pii`. Nothing is masked
-/// for looking random, so ids (`gen_ai.response.id`, a user's id) stay as sent. The episode a conversation's spans
-/// make for memory is masked in full on its own way in ([`ingested`]).
+/// attribute named for a secret (`api_key`, `db.password`), and personal identifiers where `pii`. A value that is
+/// one word is never masked for looking random, so ids (`gen_ai.response.id`, a user's id) stay as sent; a
+/// random-looking word among others (a prompt, a command, a tool's output) is, as the plugin masks it in the same
+/// session's transcript. The episode a conversation's spans make for memory is masked in full on its own way in
+/// ([`ingested`]).
 pub fn span_text(key: Option<&str>, text: &str, pii: bool) -> String {
     let mut found = Found::default();
     let out = if key.is_some_and(credential_header)
@@ -108,11 +110,11 @@ pub fn span_text(key: Option<&str>, text: &str, pii: bool) -> String {
     } else {
         let masked = match serde_json::from_str::<serde_json::Value>(text) {
             Ok(mut v @ (serde_json::Value::Object(_) | serde_json::Value::Array(_))) => {
-                let n = mask_strings_with(&mut v, false);
+                let n = mask_strings_as(&mut v, Guess::Prose);
                 (n > 0).then(|| (v.to_string(), n))
             }
             _ => {
-                let (t, n) = credentials_with(text, false);
+                let (t, n) = credentials_with(text, Guess::Prose.at(text));
                 (n > 0).then_some((t, n))
             }
         };
@@ -238,22 +240,38 @@ fn names_secret(words: &[String]) -> bool {
 
 /// The credentials masked in each string of `v`, by key (`"password": "…"`) as well as by what the string holds.
 fn mask_strings(v: &mut serde_json::Value) -> usize {
-    mask_strings_with(v, true)
+    mask_strings_as(v, Guess::All)
 }
 
-/// [`mask_strings`], guessing at random-looking words where `shapes`; where not, a key names a secret only as
-/// [`secret_attribute`] says.
-fn mask_strings_with(v: &mut serde_json::Value, shapes: bool) -> usize {
+/// Where a word is masked for looking random, with no form or name to know it by.
+#[derive(Clone, Copy, PartialEq)]
+enum Guess {
+    /// Anywhere: an episode's text.
+    All,
+    /// Among other words only: a span's value that is one word is an id (`gen_ai.response.id`), kept as sent.
+    Prose,
+}
+
+impl Guess {
+    /// Whether to guess in `text`.
+    fn at(self, text: &str) -> bool {
+        self == Guess::All || text.trim().contains(char::is_whitespace)
+    }
+}
+
+/// [`mask_strings`], guessing at random-looking words as `guess` says. In a span ([`Guess::Prose`]) a key names a
+/// secret only as [`secret_attribute`] says.
+fn mask_strings_as(v: &mut serde_json::Value, guess: Guess) -> usize {
     use serde_json::Value;
     match v {
         Value::String(s) => {
-            let (t, n) = credentials_with(s, shapes);
+            let (t, n) = credentials_with(s, guess.at(s));
             if n > 0 {
                 *s = t;
             }
             n
         }
-        Value::Array(a) => a.iter_mut().map(|v| mask_strings_with(v, shapes)).sum(),
+        Value::Array(a) => a.iter_mut().map(|v| mask_strings_as(v, guess)).sum(),
         Value::Object(o) => o
             .iter_mut()
             .map(|(k, v)| match v {
@@ -262,16 +280,15 @@ fn mask_strings_with(v: &mut serde_json::Value, shapes: bool) -> usize {
                     if s.len() >= 4
                         && !s.contains(char::is_whitespace)
                         && !never_secret(s)
-                        && if shapes {
-                            credentials(&format!("{k}: Zq8xVb3kLm9P")).1 > 0
-                        } else {
-                            secret_attribute(k)
+                        && match guess {
+                            Guess::All => credentials(&format!("{k}: Zq8xVb3kLm9P")).1 > 0,
+                            Guess::Prose => secret_attribute(k),
                         } =>
                 {
                     *s = "[redacted]".into();
                     1
                 }
-                _ => mask_strings_with(v, shapes),
+                _ => mask_strings_as(v, guess),
             })
             .sum(),
         _ => 0,
