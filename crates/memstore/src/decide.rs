@@ -309,6 +309,11 @@ impl Decider {
         &self.model
     }
 
+    /// Whether this asks OpenRouter's decisions API (the route [`crate::advice_route::FIT_ORDERS`] was measured on).
+    pub fn on_openrouter(&self) -> bool {
+        self.api == Api::OpenRouter
+    }
+
     /// Requests made so far, and what they cost.
     pub fn spent(&self) -> (usize, f64) {
         *self.spent.lock().unwrap()
@@ -555,8 +560,8 @@ impl Decider {
     }
 }
 
-/// The text a decision is asked about, as a person reads it: a string as it is, an object as one `key: value` line
-/// per field it fills (a list one item a line), so a trace's title is the first thing said, never a JSON brace.
+/// The text a decision is asked about, as a person reads it: a string as it is (unless it is an object's JSON), an
+/// object as one `key: value` line per field it fills (a list one item a line), so a trace's title is the first thing said, never a JSON brace.
 fn readable(state: &Value) -> String {
     fn put(out: &mut String, key: Option<&str>, v: &Value, depth: usize) {
         let pad = "  ".repeat(depth);
@@ -598,7 +603,15 @@ fn readable(state: &Value) -> String {
         }
     }
     match state {
-        Value::String(t) => t.clone(),
+        // A state sent as JSON text (the fit check's, its fields in an order of its own) reads as the object it is.
+        Value::String(t) => match serde_json::from_str::<Value>(t) {
+            Ok(v @ Value::Object(_)) => {
+                let mut out = String::new();
+                put(&mut out, None, &v, 0);
+                out.trim_end().to_string()
+            }
+            _ => t.clone(),
+        },
         v => {
             let mut out = String::new();
             put(&mut out, None, v, 0);
