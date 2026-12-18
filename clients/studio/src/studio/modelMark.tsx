@@ -1,9 +1,13 @@
-// A model as a list shows it: its maker's mark (the favicon from the maker's own site) and its version as words,
-// "Opus 5.5" for claude-opus-5-5. The raw name stays in the title, for whoever needs the exact id.
-import anthropic from "./providers/anthropic.png";
-import openai from "./providers/openai.svg";
-import gemini from "./providers/gemini.png";
-import deepseek from "./providers/deepseek.png";
+// A model as a list shows it: its maker's mark and its version as words, "Opus 5.5" for claude-opus-5-5. The raw
+// name stays in the title, for whoever needs the exact id.
+
+/** The makers' marks, from the shared app-assets bucket the welcome mail also draws its agents' marks from. */
+const ICONS = "https://storage.googleapis.com/app-assets-a79";
+export const CLAUDE_ICON = `${ICONS}/memory-agent-claude.png`;
+const anthropic = CLAUDE_ICON;
+const openai = `${ICONS}/memory-agent-chatgpt.png`;
+const gemini = `${ICONS}/memory-agent-gemini.png`;
+const deepseek = `${ICONS}/memory-agent-deepseek.png`;
 
 type Maker = { id: string; name: string; icon: string };
 

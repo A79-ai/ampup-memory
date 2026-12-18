@@ -21,9 +21,10 @@ const NOT_BUILT: &[u8] = include_bytes!(concat!(
     "/../../clients/studio/not-built.html"
 ));
 
-/// The page loads only this server's own scripts, styles, fonts and images, calls only this server, and is never
-/// framed (`frame-ancestors`).
-const CSP: &str = "default-src 'self'; connect-src 'self'; img-src 'self' data:; style-src 'self'; \
+/// The page loads only this server's own scripts, styles and fonts, and images from it or the shared app-assets
+/// bucket (the model makers' marks), calls only this server, and is never framed (`frame-ancestors`).
+const CSP: &str = "default-src 'self'; connect-src 'self'; \
+                   img-src 'self' data: https://storage.googleapis.com/app-assets-a79/; style-src 'self'; \
                    font-src 'self'; frame-ancestors 'none'; base-uri 'none'";
 
 /// Whether this binary carries a build of the Studio.

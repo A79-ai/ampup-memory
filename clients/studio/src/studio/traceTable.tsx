@@ -11,9 +11,8 @@ import { badgeOf, type FeedbackCounts } from "./traceFeedback";
 import { briefOfRow, SendToAgent } from "./sendToAgent";
 import { factsOfListed, specOf } from "./traceKinds";
 import { failuresSaid } from "./traceModel";
-import { ModelMark } from "./modelMark";
+import { CLAUDE_ICON, ModelMark } from "./modelMark";
 import { ListHead, type MetaField } from "./listKit";
-import anthropicIcon from "./providers/anthropic.png";
 import { count, money, since, type AgentRow, type Named } from "./traceStats";
 
 type Tone = "ok" | "bad" | "warn" | "run" | "none";
@@ -590,7 +589,7 @@ export function TableRow({
           title="Hand this trace to Claude Code to find the cause and fix it"
           onClick={() => setSending(true)}
         >
-          <img src={anthropicIcon} alt="" width={14} height={14} />
+          <img src={CLAUDE_ICON} alt="" width={14} height={14} />
           Fix with Claude
         </button>
       )}
