@@ -1814,6 +1814,13 @@ async fn no_read_path_returns_memory_from_outside_the_callers_scope() {
     }
 
     let all_ids: Vec<Value> = tags.episodes.iter().map(|(id, _, _)| json!([id])).collect();
+    // The same episodes by the passage ids a search shows (`<episode start>#<chunk>`), each resolved only among
+    // what the caller may read.
+    let passage_ids: Vec<Value> = tags
+        .episodes
+        .iter()
+        .map(|(id, _, _)| json!([format!("{}#0", &id[..16])]))
+        .collect();
     // Searches that name every episode by its id, a few to a search (`/search` names at most five things a query
     // names): Carol's own first.
     let named_ids: Vec<Value> = [&session_episode, &imported_episode, &trace_episode]
@@ -1829,7 +1836,8 @@ async fn no_read_path_returns_memory_from_outside_the_callers_scope() {
     let runs = callers
         .iter()
         .flat_map(|c| selections.iter().map(move |&sel| (c, sel)));
-    let (tags, entity_ids, all_ids, named_ids) = (&tags, &entity_ids, &all_ids, &named_ids);
+    let (tags, entity_ids, all_ids, passage_ids, named_ids) =
+        (&tags, &entity_ids, &all_ids, &passage_ids, &named_ids);
     let session_episode = session_episode.as_str();
     let imported_episode = imported_episode.as_str();
     let trace_episode = trace_episode.as_str();
@@ -1940,6 +1948,7 @@ async fn no_read_path_returns_memory_from_outside_the_callers_scope() {
                     Want::Memory,
                 ),
                 ("/episode", json!({"calls": all_ids}), Want::Memory),
+                ("/episode", json!({"calls": passage_ids}), Want::Memory),
                 // The browse tree: every scope's facts are on entities `deal:<tag>`. The types first, each with
                 // what its entities hold added up (checked against this listing below).
                 (

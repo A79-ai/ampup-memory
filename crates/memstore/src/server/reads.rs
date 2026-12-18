@@ -921,6 +921,27 @@ impl Reads {
         Ok(None)
     }
 
+    /// [`Reads::episode_body`] of the episode an id a search showed names: a whole episode id, or a passage id
+    /// (`<episode start>#<chunk>`) or an episode id's start, resolved in each scope read against what the caller
+    /// may see there ([`search::passages::resolve_episode`]). An id that names no one episode is None.
+    pub async fn episode_body_by_any_id(
+        &self,
+        store: &Store,
+        who: &Principal,
+        id: &str,
+    ) -> Result<Option<(usize, Vec<u8>)>> {
+        for (i, s) in self.sessions().enumerate() {
+            let Ok(Some(episode_id)) = search::passages::resolve_episode(s.vis(), who, id) else {
+                continue;
+            };
+            if let Some(b) = s.episode_body(store, who, &episode_id).await? {
+                self.note(1, std::iter::once(episode_id.as_str()));
+                return Ok(Some((i, b)));
+            }
+        }
+        Ok(None)
+    }
+
     /// These episodes as the caller may read them ([`Session::episodes`]), each from the first scope read that
     /// holds it, with that scope's index.
     pub async fn episodes(
