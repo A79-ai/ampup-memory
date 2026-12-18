@@ -147,7 +147,8 @@ The prompt hook records a rating command before it expands, so none of them cost
 | `AMPUP_MEMORY_ORG` | the CLI context's org | The org, with `AMPUP_MEMORY_URL`. |
 | `AMPUP_MEMORY_TOKEN` | the CLI's sign-in | A bearer to send instead (an API key, for CI). |
 | `AMPUP_MEMORY_SCOPE` | the team's | `mine` keeps sessions, notes and recall in your own memory. |
-| `AMPUP_MEMORY_CAPTURE` | on | `off`: no notes, no session trace, no transcript. Advice and recall still work. |
+| `AMPUP_MEMORY_CAPTURE` | on | `off`: no notes, no session trace, no transcript. Advice and recall still work (the session is still opened, and advised). |
+| `AMPUP_MEMORY_HOOKS` | on | `off`: the hooks do nothing: no session, no advice, no call to any server. For `claude -p` run as a tool, where managed settings turn the plugin on. |
 | `AMPUP_MEMORY_RECALL` | first prompt | `every` recalls facts on every prompt. |
 | `AMPUP_MEMORY_QUICK_RATE` | on | `quiet`: `+` and `-` still rate the session, but Stop never says so. `off`: neither; a bare `+` or `-` goes to Claude. |
 | `AMPUP_MEMORY_INSTALL_DIR` | `~/.local/bin` | Where the plugin looks for `ampup-memory-client`, and a session's start for `ampup-memory`. |

@@ -120,9 +120,10 @@ CACHE_VARS = ("DISABLE_PROMPT_CACHING", "FORCE_PROMPT_CACHING", "ENABLE_PROMPT_C
 
 
 # What every `claude` is given: the AmpUp Memory Claude Code plugin, if installed or turned on by managed settings,
-# records nothing. `--setting-sources ""` doesn't reach managed settings, so without this each benchmark call could be
-# saved to a memory as a session of whoever ran it.
-QUIET = {"AMPUP_MEMORY_CAPTURE": "off"}
+# does nothing (HOOKS=off: no session, no advice wait; CAPTURE=off for clients older than that). `--setting-sources ""`
+# doesn't reach managed settings, so without this each benchmark call could be saved to a memory as a session of
+# whoever ran it.
+QUIET = {"AMPUP_MEMORY_HOOKS": "off", "AMPUP_MEMORY_CAPTURE": "off"}
 # Kept: a subscription's OAuth token (`claude setup-token`) picks the account `claude -p` bills, as signing in would.
 KEEP = {"CLAUDE_CODE_OAUTH_TOKEN"}
 

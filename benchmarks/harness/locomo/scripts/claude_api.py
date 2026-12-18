@@ -25,8 +25,8 @@ LIMIT = ("usage limit", "rate limit", "rate_limit", "overloaded", "529", "too ma
 KEEP_ENV = {"PATH", "HOME", "USER", "LANG", "TMPDIR", "CLAUDE_CODE_OAUTH_TOKEN"}
 # `--setting-sources ""` keeps user and project settings out, but not managed (organization) settings: a managed
 # setting that turns on the AmpUp Memory Claude Code plugin would record every benchmark call as a session. This
-# turns its capture off in each `claude -p` (public harness addition; the published runs did not set it).
-QUIET = {"AMPUP_MEMORY_CAPTURE": "off"}
+# turns its hooks off in each `claude -p` (public harness addition; the published runs did not set it).
+QUIET = {"AMPUP_MEMORY_HOOKS": "off", "AMPUP_MEMORY_CAPTURE": "off"}
 
 
 def text_of(content):

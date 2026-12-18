@@ -62,7 +62,8 @@
 //! `AMPUP_MEMORY_LOCAL_PORT` or personal mode names: [`crate::local::port`]). `AMPUP_MEMORY_SCOPE=mine` keeps sessions in the caller's own memory rather than their
 //! team's (not on personal mode's local server, nor on a server on this machine `AMPUP_MEMORY_URL` names in
 //! personal mode, which take no org, team or scope from the environment);
-//! `AMPUP_MEMORY_CAPTURE=off` stops sessions being remembered.
+//! `AMPUP_MEMORY_CAPTURE=off` stops sessions being remembered; `AMPUP_MEMORY_HOOKS=off` turns the hooks off
+//! altogether ([`hooks_off`]).
 
 use std::io::Read;
 use std::path::Path;
@@ -2098,10 +2099,20 @@ fn hooks_ran_for(client: &str) -> bool {
         })
 }
 
+/// `AMPUP_MEMORY_HOOKS=off`: every hook returns at once, before it reads its input, opens a session, asks for advice,
+/// checks for an update or calls anything. For a harness run as a tool (a benchmark's `claude -p`, the engine's own
+/// model calls), where `AMPUP_MEMORY_CAPTURE=off` still opens a session and waits on its advice. `status` still answers.
+pub fn hooks_off() -> bool {
+    std::env::var("AMPUP_MEMORY_HOOKS").is_ok_and(|v| v.trim().eq_ignore_ascii_case("off"))
+}
+
 /// Run one hook for `harness`.
 pub async fn run_in(event: &str, harness: Harness) -> Result<()> {
     if event == "status" {
         return status_report().await;
+    }
+    if hooks_off() {
+        return Ok(());
     }
     IN_HOOK.store(true, std::sync::atomic::Ordering::Relaxed);
     let r = run_event(event, harness).await;
@@ -3142,6 +3153,7 @@ pub async fn status_report() -> Result<()> {
     row(
         "Sessions",
         match (capture, tools.contains(&"remember_memory")) {
+            _ if hooks_off() => "not opened: the hooks are off (AMPUP_MEMORY_HOOKS=off)",
             (false, _) => "not remembered on this machine",
             (true, true) => "remembered when they end",
             (true, false) => "not remembered: you can only read here",
@@ -3367,6 +3379,7 @@ async fn report(client: &Client) -> Result<()> {
     println!(
         "sessions are {}",
         match (capture, tools.contains(&"remember_memory")) {
+            _ if hooks_off() => "not opened: the hooks are off (AMPUP_MEMORY_HOOKS=off)",
             (false, _) => "not remembered (AMPUP_MEMORY_CAPTURE=off)",
             (true, true) => "remembered when they end or compact",
             (true, false) => "not remembered: this server takes no writes from you",

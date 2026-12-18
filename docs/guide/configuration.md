@@ -241,6 +241,7 @@ Opting out:
 |---|---|
 | `AMPUP_MEMORY_URL`, `AMPUP_MEMORY_ORG`, `AMPUP_MEMORY_TOKEN`, `AMPUP_MEMORY_SCOPE` | Where the hooks and `ampup-memory mcp` send, and as whom. |
 | `AMPUP_MEMORY_CAPTURE=off`, `AMPUP_MEMORY_RECALL=every`, `AMPUP_MEMORY_STARTER=off`, `AMPUP_MEMORY_TASK_CUTS=off` | What the hooks send. |
+| `AMPUP_MEMORY_HOOKS=off` | The hooks do nothing at all (no session, advice, update check or call to any server); `status` still answers. For a harness run as a tool, such as a benchmark's `claude -p`. |
 | `AMPUP_MEMORY_QUICK_RATE` (on) | A bare `+` or `-` typed as a prompt in Claude Code or Codex rates the session (never reaching the agent), and Stop tells the person so once a session, after a turn of five tool calls or more. `quiet`: no telling. `off`: neither; `+` and `-` go to the agent. The rating commands work either way. |
 | `AMPUP_MEMORY_AUTOSTART=0` | Never start the local server. Otherwise, where nothing names a server (no `AMPUP_MEMORY_URL`, no sign-in), a session's start and `ampup-memory-client mcp` start `ampup-memory serve --local --background` when nothing answers on 127.0.0.1:8080. Where `~/.ampup-memory/llm.json` doesn't exist, the first start saves the model the agent's environment names there first (as `service save-model`); the server never gets the key in its environment. |
 | `AMPUP_MEMORY_CONFIG_DIR` | Where contexts and sign-ins are kept (`~/.ampup-memory`). |

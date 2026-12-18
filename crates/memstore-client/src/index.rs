@@ -2379,8 +2379,9 @@ fn claude_json(prompt: &str, schema: &Value, model: &str) -> Result<(Value, Valu
             "--json-schema",
         ])
         .arg(schema.to_string())
-        // AmpUp Memory's hooks, should a version of Claude Code run them anyway, neither capture nor start a server,
+        // AmpUp Memory's hooks, which Claude Code runs anyway where managed settings turn the plugin on, do nothing,
         // and the run keeps no memory of its own.
+        .env("AMPUP_MEMORY_HOOKS", "off")
         .env("AMPUP_MEMORY_CAPTURE", "off")
         .env("AMPUP_MEMORY_STARTER", "off")
         .env("AMPUP_MEMORY_AUTOSTART", "0")

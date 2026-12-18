@@ -324,6 +324,10 @@ async fn run() -> Result<()> {
             harness,
             session,
         } => {
+            // Hooks off: nothing at all, not even the update check a session's start runs.
+            if event != "status" && hook::hooks_off() {
+                return Ok(());
+            }
             if event == "session-start" && std::env::var_os("AMPUP_MEMORY_HOOK_DETACHED").is_none()
             {
                 update::in_background(VERSION);
