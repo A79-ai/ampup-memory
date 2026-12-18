@@ -8,7 +8,8 @@
 Hooks do what the plugin's do: `UserPromptSubmit` starts the session on the first prompt and hands the model what
 memory has for each prompt (`additionalContext`); `Stop` keeps the answer for the transcript. `search_memory` and
 `remember_memory` come as an in-process MCP server. The Python SDK has no `SessionEnd` hook, so the session ends with
-`end()` or on leaving `async with`.
+`end()` or on leaving `async with`. Unless given a `thread`, the session takes the SDK's own session id as its thread,
+so the run's traces (`ampup_memory.tracing`, named by that id) read as the same conversation.
 """
 
 from __future__ import annotations
@@ -97,6 +98,9 @@ class ClaudeAgentMemory:
     async def _on_prompt(self, data: HookInput, _tool_use_id: str | None, _ctx: HookContext) -> HookJSONOutput:
         if data["hook_event_name"] != "UserPromptSubmit":
             return {}
+        # The SDK's session id, as its traces name the run: before the first recall, which opens the session.
+        if self.conversation.thread is None and data.get("session_id"):
+            self.conversation.thread = data["session_id"]
         block = await self.conversation.arecall(data["prompt"])
         context = "\n\n".join(p for p in (GUIDE, block) if p)
         return {"hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": context}}
