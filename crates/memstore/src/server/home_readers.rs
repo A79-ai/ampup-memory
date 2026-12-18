@@ -1,6 +1,5 @@
-//! Who opened Studio's Home lately, written down ([`crate::recent_readers`]) so a server that just started works
-//! their Home out before it says it is ready ([`prime_readers`], from the warm-up): their first visit after a deploy
-//! is answered from it at once, as a return visit is.
+//! Recent Studio readers ([`crate::recent_readers`]) whose pages the server prepares in the background
+//! after readiness. A visit that gets there first works out its answer on demand.
 //!
 //! - **Written down.** Each Home ask on main notes its reader ([`seen`]): who they are and how they signed in, as the
 //!   ask had them ([`ReadsAs`]): not their groups, worked out again when they are read. Only a person's own sign-in (or
@@ -25,13 +24,10 @@
 //!   them, [`prime_at_once`] readers at a time: every reader's Home first, then their other reads, and their listings
 //!   of one type's entities (the costliest) last. After all of it, in the background (`/ready` never waits for them),
 //!   one at a time, their reads of the whole answer log (Traces' Overview, [`prime_whole_log`]), at most
-//!   [`WHOLE_LOG_PRIMES`] on a server. A scope with readers has its skills' summaries read beside them.
-//!   The scopes the server is for (its served scope, and on an org's own cell that org and its teams, one with
-//!   readers written down even when nothing was written to it lately) are warmed first and primed as soon as their
-//!   Home is, before `/ready`, up to its bound. Every other scope's priming shares
-//!   one deadline ([`prime_deadline`]): at most [`prime_budget`] after the warm-up began, and never past half the
-//!   warm-up's bound on `/ready`; what is left goes on in the background. Those not written down any more (they
-//!   left, or are disabled) are taken out of the file then.
+//!   [`WHOLE_LOG_PRIMES`] on a server. The same job reads the skills summaries. The served scope and the
+//!   cell's own org and teams always qualify. Other scopes share a budget for starting new batches of readers
+//!   ([`prime_deadline`]). Readers who left or are disabled are taken out of the file.
+//!   Between batches and individual reads the job yields to interactive requests.
 //! - **Made again ahead.** While a reader's Home is worked out ahead (they asked for it, or were primed, in the last
 //!   half hour: [`home::watched_users`]), their reads beside it (but those of the whole answer log, kept however old
 //!   and worked out again as they are read), and their Home's week, are made again every few
@@ -73,34 +69,22 @@ fn flush_every() -> Duration {
     )
 }
 
-/// How many readers' Homes the warm-up works out at once (`AMPUP_MEMORY_PRIME_AT_ONCE`, default 2; 0: none). Each
-/// one's parts hold what they work out while they are worked out: four at once on a large org's server took a GB or
-/// more each over what the warm-up holds after (each then had its own copy of the answer log's sessions, for its
-/// lessons, its advice and its activity, which it now shares: [`crate::qa_log::list`]), and a 12 GiB server past its
-/// limit before it was ready. However many readers there are, only this many are worked out at a time: the rest wait
-/// their turn.
+/// Readers per heavy turn in the background job (`AMPUP_MEMORY_PRIME_AT_ONCE`, default 1, 0 disables priming).
 fn prime_at_once() -> usize {
     std::env::var("AMPUP_MEMORY_PRIME_AT_ONCE")
         .ok()
         .and_then(|v| v.trim().parse::<usize>().ok())
-        .unwrap_or(2)
+        .unwrap_or(1)
 }
 
-/// How long the warm-up works readers' Homes out, every scope's together (`AMPUP_MEMORY_PRIME_SECS`, default 60).
-/// Those not done by then go on in the background, and later scopes' readers aren't primed.
-fn prime_budget() -> Duration {
-    Duration::from_secs(
-        std::env::var("AMPUP_MEMORY_PRIME_SECS")
-            .ok()
-            .and_then(|v| v.trim().parse::<u64>().ok())
-            .unwrap_or(60),
-    )
-}
-
-/// When the warm-up that began at `began` stops priming: [`prime_budget`] after it, and no later than half of
-/// `ready_within` (the warm-up's bound on `/ready`), so the scopes warmed after priming still have their time.
-pub(super) fn prime_deadline(began: Instant, ready_within: Duration) -> tokio::time::Instant {
-    tokio::time::Instant::from_std(began + prime_budget().min(ready_within / 2))
+/// The budget to start priming other scopes (`AMPUP_MEMORY_PRIME_SECS`, default 60). Finish the current
+/// scope in this same job, without spawning concurrent work when the budget runs out.
+pub(super) fn prime_deadline() -> tokio::time::Instant {
+    let seconds = std::env::var("AMPUP_MEMORY_PRIME_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(60);
+    tokio::time::Instant::now() + Duration::from_secs(seconds)
 }
 
 /// How a reader read, as written down: their sign-in alone, never a credential. Not the groups they read as, nor
@@ -414,12 +398,7 @@ type Split = (Principal, SignIn, Vec<Value>, Vec<Value>, Vec<Value>);
 /// `readers`), made again as each of them once every other read of theirs was: in the background (`/ready` never waits
 /// for them), one at a time, each after the reads someone waits on and not while memory is short, until
 /// [`WHOLE_LOG_PRIMES`] were made on this server. Logs how many and how long, never who.
-async fn prime_whole_log(
-    state: Arc<State>,
-    scope: Scope,
-    readers: Arc<Vec<Split>>,
-    primed: Vec<usize>,
-) {
+async fn prime_whole_log(state: &Arc<State>, scope: &Scope, readers: &[Split], primed: Vec<usize>) {
     let t = Instant::now();
     let (mut made, mut asked) = (0, 0);
     for i in primed {
@@ -433,15 +412,14 @@ async fn prime_whole_log(
             }
             // One heavy background job at a time (`crate::priority::heavy_turn`).
             let _turn = crate::priority::heavy_turn().await;
+            crate::priority::pause_for_reads().await;
             let _running = crate::running::running(format!("prime {scope}: a reader's Overview"));
             let store = state.store.read().unwrap().clone();
-            let every_session = every_session(&store, &scope, who, via, false).await;
+            let every_session = every_session(&store, scope, who, via, false).await;
             let reader = crate::browse::Reader { who, every_session };
             let reads = std::slice::from_ref(q);
-            match crate::kept_answers::ahead(replay_reads(
-                &state, &store, &scope, reader, via, reads,
-            ))
-            .await
+            match crate::kept_answers::ahead(replay_reads(state, &store, scope, reader, via, reads))
+                .await
             {
                 // Counted only when made: a read refused now (an admin since demoted) takes no one's turn.
                 Ok(n) => {
@@ -1217,6 +1195,7 @@ async fn keep_warm(state: Arc<State>, scope: Scope) {
     // A loss told before the loop began is the warm-up's: it primes past it.
     let mut told = crate::losses_told(&ns);
     loop {
+        crate::priority::pause_for_reads().await;
         match list_readers(&state, &scope).await {
             Ok(n) => {
                 if said != Some(n) {
@@ -1591,21 +1570,19 @@ async fn make_ahead(state: &Arc<State>, scope: &Scope) -> Result<(usize, usize, 
     Ok((readers, made, asked))
 }
 
-/// Works out the Home and the list of proposals of `scope`'s recent readers ([`crate::recent_readers`]) who still
-/// read it as they did, so their first asks on this server are answered at once: [`prime_at_once`] at a time, until
-/// `until` ([`prime_deadline`]; the rest go on in the background), and beside them the summaries of its skills
-/// ([`crate::skill_review::warm`]). Those who don't read it as written any more are taken out of the file. Logs how
-/// many and how long, never who.
+/// Prime recent readers who still have access. Skip new batches for other cells' scopes once their shared
+/// budget runs out, but still prune readers and keep the file watched. Never wait for this in `/ready`.
 pub(super) async fn prime_readers(
     state: &Arc<State>,
     store: &Store,
     scope: &Scope,
-    until: tokio::time::Instant,
+    until: Option<tokio::time::Instant>,
 ) {
     let at_once = prime_at_once();
     if at_once == 0 {
         return;
     }
+    crate::priority::pause_for_reads().await;
     let t = Instant::now();
     let written = match store.recent_readers_held(scope).await {
         Ok(r) if r.is_empty() => {
@@ -1681,233 +1658,117 @@ pub(super) async fn prime_readers(
     {
         eprintln!("warm-up: {scope}'s recent Home readers not pruned: {e:#}");
     }
-    if tokio::time::Instant::now() >= until {
+    if until.is_some_and(|u| tokio::time::Instant::now() >= u) {
         eprintln!(
             "warm-up: {still} recent Home readers of {scope} not primed: the warm-up's time for priming is spent"
         );
         return;
     }
-    // Someone reads this scope in Studio: its Skills list's summaries are read beside their Home.
-    let skills = {
-        let (store, scope) = (store.clone(), scope.clone());
-        tokio::spawn(crate::loads::by("skills_warm", async move {
-            let t = Instant::now();
-            // Not while memory is short (`crate::running::shed`): a visit works them out.
-            if crate::running::shed("skills_warm") {
-                return (Ok(0), t.elapsed());
-            }
-            (crate::skill_review::warm(&store, &scope).await, t.elapsed())
+    // Keep all passes in this job. A heavy turn covers at most one batch, never the whole scope.
+    if !crate::running::shed("skills_warm") {
+        let _turn = crate::priority::heavy_turn().await;
+        crate::priority::pause_for_reads().await;
+        let started = Instant::now();
+        match crate::skill_review::warm(store, scope).await {
+            Ok(n) => eprintln!(
+                "warm-up: read the summaries of {n} skills of {scope} in {} ms",
+                started.elapsed().as_millis()
+            ),
+            Err(e) => eprintln!(
+                "warm-up: {scope}'s skills not summarised (their first list reads them): {e:#}"
+            ),
+        }
+    }
+    let readers: Vec<Split> = readers
+        .into_iter()
+        .map(|(who, via, reads)| {
+            let (whole, reads): (Vec<_>, Vec<_>) = reads.into_iter().partition(whole_log);
+            let (last, first) = reads.into_iter().partition(type_listing);
+            (who, via, first, last, whole)
+        })
+        .collect();
+    let mut primed = Vec::new();
+    let mut settled = 0;
+    // Everyone's Home first. A reader's other pages are made only if their Home was primed.
+    for (batch, chunk) in readers.chunks(at_once).enumerate() {
+        let _turn = crate::priority::heavy_turn().await;
+        crate::priority::pause_for_reads().await;
+        if *state.closing.borrow() || crate::running::shed("home_prime") {
+            break;
+        }
+        let homes = futures::future::join_all(chunk.iter().map(|(who, via, ..)| async move {
+            let _running = crate::running::running(format!("prime {scope}: a reader's Home"));
+            let store = state.store.read().unwrap().clone();
+            let every_session = every_session(&store, scope, who, via, false).await;
+            let reader = crate::browse::Reader { who, every_session };
+            home::prime(state, scope, reader, via, false).await
         }))
-    };
-    let done = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let settled = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let reads_done = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let dreams_done = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let work = {
-        let (done, settled, reads_done, dreams_done) = (
-            done.clone(),
-            settled.clone(),
-            reads_done.clone(),
-            dreams_done.clone(),
-        );
-        let (state, scope) = (state.clone(), scope.clone());
-        async move {
-            use futures::StreamExt;
-            // Three passes over the readers, each [`prime_at_once`] at a time: every reader's Home first (what each
-            // opens first), then their other reads, and the listings of a type's entities last (each a pass over
-            // every fact, they were most of a large memory's priming, and a reader's Home waited behind another's
-            // dozen of them). Past the deadline each pass goes on in the background, as before.
-            // The reads of the whole answer log ([`whole_log`]) apart: made after all of it, without holding `/ready`.
-            let readers: Arc<Vec<Split>> = Arc::new(
-                readers
-                    .into_iter()
-                    .map(|(who, via, reads)| {
-                        let (whole, reads): (Vec<Value>, Vec<Value>) =
-                            reads.into_iter().partition(whole_log);
-                        let (last, first) = reads.into_iter().partition(type_listing);
-                        (who, via, first, last, whole)
-                    })
-                    .collect(),
-            );
-            // Whether each reader's Home was primed: their other reads are made only then, as before.
-            let homes: Vec<bool> = futures::stream::iter(0..readers.len())
-                .map(|i| {
-                    let (state, scope, done, settled, readers) = (
-                        state.clone(),
-                        scope.clone(),
-                        done.clone(),
-                        settled.clone(),
-                        readers.clone(),
-                    );
-                    async move {
-                        let (who, via, _, _, _) = &readers[i];
-                        // Not while memory is short (`crate::running::shed`): their first ask works it out.
-                        if crate::running::shed("home_prime") {
-                            return false;
-                        }
-                        // Named in a memory jump's line while it runs; never who.
-                        let _running =
-                            crate::running::running(format!("prime {scope}: a reader's Home"));
-                        let store = state.store.read().unwrap().clone();
-                        // No one written down reads as a superuser.
-                        let every_session = every_session(&store, &scope, who, via, false).await;
-                        let reader = crate::browse::Reader { who, every_session };
-                        match home::prime(&state, &scope, reader, via, false).await {
-                            Ok(whole) => {
-                                done.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                                if whole {
-                                    settled.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                                }
-                                true
-                            }
-                            Err(e) => {
-                                eprintln!("warm-up: a Home of {scope} not primed: {e:#}");
-                                false
-                            }
-                        }
-                    }
-                })
-                .buffered(at_once)
-                .collect()
-                .await;
-            // Those whose Home was primed. Each pass works out again what each reads as (`every_session`), as their
-            // ask would then: a reader whose standing changed meanwhile is primed as they stand now.
-            let primed: Vec<usize> = (0..readers.len()).filter(|i| homes[*i]).collect();
-            // Worked out ahead, as the loop makes them again ([`reads_ahead`]): a visit before its first round is
-            // answered from them without working any out again.
-            futures::stream::iter(primed.clone())
-                .for_each_concurrent(at_once, |i| {
-                    let (state, scope, reads_done, dreams_done, readers) = (
-                        state.clone(),
-                        scope.clone(),
-                        reads_done.clone(),
-                        dreams_done.clone(),
-                        readers.clone(),
-                    );
-                    async move {
-                        let (who, via, first, _, _) = &readers[i];
-                        if crate::running::shed("home_prime") {
-                            return;
-                        }
-                        let _running =
-                            crate::running::running(format!("prime {scope}: a reader's reads"));
-                        let store = state.store.read().unwrap().clone();
-                        let every_session = every_session(&store, &scope, who, via, false).await;
-                        let reader = crate::browse::Reader { who, every_session };
-                        match crate::kept_answers::ahead(beside_home(
-                            &state, &store, &scope, reader, via, first, false,
-                        ))
-                        .await
-                        {
-                            Ok((dreams, made)) => {
-                                if dreams {
-                                    dreams_done.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                                }
-                                reads_done.fetch_add(made, std::sync::atomic::Ordering::Relaxed);
-                            }
-                            Err(e) => {
-                                eprintln!("warm-up: a reader's reads of {scope} not primed: {e:#}")
-                            }
-                        }
-                    }
-                })
-                .await;
-            futures::stream::iter(primed.clone())
-                .for_each_concurrent(at_once, |i| {
-                    let (state, scope, reads_done, readers) = (
-                        state.clone(),
-                        scope.clone(),
-                        reads_done.clone(),
-                        readers.clone(),
-                    );
-                    async move {
-                        let (who, via, _, last, _) = &readers[i];
-                        if last.is_empty() || crate::running::shed("home_prime") {
-                            return;
-                        }
-                        let _running =
-                            crate::running::running(format!("prime {scope}: a reader's listings"));
-                        let store = state.store.read().unwrap().clone();
-                        let every_session = every_session(&store, &scope, who, via, false).await;
-                        let reader = crate::browse::Reader { who, every_session };
-                        match crate::kept_answers::ahead(replay_reads(
-                            &state, &store, &scope, reader, via, last,
-                        ))
-                        .await
-                        {
-                            Ok(made) => {
-                                reads_done.fetch_add(made, std::sync::atomic::Ordering::Relaxed);
-                            }
-                            Err(e) => eprintln!(
-                                "warm-up: a reader's listings of {scope} not primed: {e:#}"
-                            ),
-                        }
-                    }
-                })
-                .await;
-            if primed.iter().any(|i| !readers[*i].4.is_empty()) {
-                tokio::spawn(crate::loads::by(
-                    "home_prime",
-                    prime_whole_log(state, scope, readers.clone(), primed),
-                ));
+        .await;
+        for (i, home) in homes.into_iter().enumerate() {
+            match home {
+                Ok(whole) => {
+                    primed.push(batch * at_once + i);
+                    settled += usize::from(whole);
+                }
+                Err(e) => eprintln!("warm-up: a Home of {scope} not primed: {e:#}"),
             }
         }
-    };
-    // Past the budget the rest go on in the background, and the warm-up goes on to the next scope.
-    // Boxed: every reader's Home is in it, and a spawned future is built on the stack before it is moved to the heap.
-    let mut work = tokio::spawn(crate::loads::by("home_prime", Box::pin(work)));
-    let in_time = tokio::time::timeout_at(until, &mut work).await.is_ok();
-    let n = |a: &Arc<std::sync::atomic::AtomicUsize>| a.load(std::sync::atomic::Ordering::Relaxed);
-    // Those past the budget say when they are done too, so the log shows whether they were primed at all.
-    if !in_time {
-        let scope = scope.clone();
-        let (done, settled, reads_done, dreams_done) = (
-            done.clone(),
-            settled.clone(),
-            reads_done.clone(),
-            dreams_done.clone(),
-        );
-        let asked_ops = asked_ops.clone();
-        tokio::spawn(async move {
-            let _ = work.await;
-            let n = |a: &Arc<std::sync::atomic::AtomicUsize>| {
-                a.load(std::sync::atomic::Ordering::Relaxed)
-            };
-            eprintln!(
-                "warm-up: primed the Home of {} of {still} recent readers of {scope} in the background ({} with every part, {} admins' dream decisions, {} of their {asked} other Studio reads: {asked_ops}) in {} ms",
-                n(&done),
-                n(&settled),
-                n(&dreams_done),
-                n(&reads_done),
-                t.elapsed().as_millis(),
-            );
-        });
+    }
+    // The listings of a type's entities scan all facts, so leave them until after the other reads.
+    let (mut dreams_done, mut reads_done) = (0, 0);
+    for listings in [false, true] {
+        for chunk in primed.chunks(at_once) {
+            if listings && chunk.iter().all(|&i| readers[i].3.is_empty()) {
+                continue;
+            }
+            let _turn = crate::priority::heavy_turn().await;
+            crate::priority::pause_for_reads().await;
+            if *state.closing.borrow() || crate::running::shed("home_prime") {
+                break;
+            }
+            let made = futures::future::join_all(chunk.iter().filter_map(|&i| {
+                let (who, via, first, last, _) = &readers[i];
+                if listings && last.is_empty() {
+                    return None;
+                }
+                Some(async move {
+                    let _running =
+                        crate::running::running(format!("prime {scope}: a reader's reads"));
+                    let store = state.store.read().unwrap().clone();
+                    let every_session = every_session(&store, scope, who, via, false).await;
+                    let reader = crate::browse::Reader { who, every_session };
+                    if listings {
+                        crate::kept_answers::ahead(replay_reads(
+                            state, &store, scope, reader, via, last,
+                        ))
+                        .await
+                        .map(|n| (false, n))
+                    } else {
+                        crate::kept_answers::ahead(beside_home(
+                            state, &store, scope, reader, via, first, false,
+                        ))
+                        .await
+                    }
+                })
+            }))
+            .await;
+            for result in made {
+                match result {
+                    Ok((dreams, n)) => {
+                        dreams_done += usize::from(dreams);
+                        reads_done += n;
+                    }
+                    Err(e) => eprintln!("warm-up: a reader's reads of {scope} not primed: {e:#}"),
+                }
+            }
+        }
     }
     eprintln!(
-        "warm-up: primed the Home of {} of {still} recent readers of {scope}, {at_once} at a time ({} with every part, {} admins' dream decisions, {} of their {asked} other Studio reads ({asked_ops}), {gone} of {found} written down no longer read it so) in {} ms{}",
-        n(&done),
-        n(&settled),
-        n(&dreams_done),
-        n(&reads_done),
+        "warm-up: primed the Home of {} of {still} recent readers of {scope}, {at_once} at a time ({settled} with every part, {dreams_done} admins' dream decisions, {reads_done} of their {asked} other Studio reads ({asked_ops}), {gone} of {found} written down no longer read it so) in {} ms",
+        primed.len(),
         t.elapsed().as_millis(),
-        match in_time {
-            true => "",
-            false => "; the rest go on in the background",
-        }
     );
-    match tokio::time::timeout_at(until, skills).await {
-        Ok(Ok((Ok(n), took))) => eprintln!(
-            "warm-up: read the summaries of {n} skills of {scope} in {} ms",
-            took.as_millis()
-        ),
-        Ok(Ok((Err(e), _))) => {
-            eprintln!(
-                "warm-up: {scope}'s skills not summarised (their first list reads them): {e:#}"
-            )
-        }
-        Ok(Err(e)) => eprintln!("warm-up: {scope}'s skills not summarised: {e}"),
-        Err(_) => {
-            eprintln!("warm-up: {scope}'s skills are still being summarised in the background")
-        }
+    if primed.iter().any(|i| !readers[*i].4.is_empty()) {
+        Box::pin(prime_whole_log(state, scope, &readers, primed)).await;
     }
 }

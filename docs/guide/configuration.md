@@ -18,7 +18,10 @@ over the server's variables where both exist; a team's setting wins over its org
 | `AMPUP_MEMORY_MAX_STALENESS_MS` (1000), `AMPUP_MEMORY_HARD_STALENESS_MS` (60000) | How stale a cached read may be before a background refresh, and before a read blocks. |
 | `AMPUP_MEMORY_CATALOG_REFRESH_SECS` (300) | How often the catalog connection is rebuilt for fresh tokens. |
 | `AMPUP_MEMORY_STORAGE_REQUESTS` (64) | Object-store requests in flight per process. |
-| `AMPUP_MEMORY_READY_TIMEOUT_SECS` (300) | How long `/ready` waits for warm-up before answering 200 anyway. |
+| `AMPUP_MEMORY_READY_TIMEOUT_SECS` (300) | Maximum wait for serving indexes and session data. Sign-in prerequisites must always load. Studio preloading starts after readiness and after the serving warm-up finishes. An earlier Studio visit loads its page on demand. |
+| `AMPUP_MEMORY_PRIME_AT_ONCE` (1), `AMPUP_MEMORY_PRIME_SECS` (60) | Number of Studio readers per background batch (0 disables reader priming) and the shared time budget to start priming additional scopes. The served scope and the cell's own org and teams are exempt from the time budget. |
+| `AMPUP_MEMORY_BACKGROUND_YIELD_MS` (1500) | How long background jobs pause at each checkpoint for active requests, including MCP calls. An operation already running can finish. Set to 0 to disable pauses. |
+| `AMPUP_MEMORY_BACKGROUND_HEAVY` (1), `AMPUP_MEMORY_BACKGROUND_LOADS` (4) | Limits on concurrent heavy background jobs and background table loads, shared with Studio. Each limit accepts 0 for unlimited. |
 | `AMPUP_MEMORY_WRITER_LEASE` | `off` skips the writer lease (one server per catalog only). |
 | `AMPUP_MEMORY_SHUTDOWN_DRAIN_SECS` (5), `AMPUP_MEMORY_SHUTDOWN_WAIT_SECS` (60) | Drain and wait on SIGTERM. |
 | `AMPUP_MEMORY_SLOW_REQUEST_MS` (1000) | Log requests at least this slow. |
@@ -138,7 +141,7 @@ Requests carry `X-Title: ampup-memory`, so their spend shows apart on a shared k
 | `AMPUP_MEMORY_ADVICE_ROUTE_SHORTLIST` (60) | Lines above which routing shortlists first; 0 never. |
 | `AMPUP_MEMORY_ADVICE_CURATION=off`, `AMPUP_MEMORY_ADVICE_RETIRE_MIN` (8), `AMPUP_MEMORY_ADVICE_RETIRE_MARGIN` (0.2), `AMPUP_MEMORY_ADVICE_RETIRE_JUDGED` | Curation. |
 | `AMPUP_MEMORY_ADVICE_ASK_WAIT_MS` | How long an agent's `get_advice` waits before "still being looked up". |
-| `AMPUP_MEMORY_HOOK_ADVICE_WAIT_MS` (2000), `AMPUP_MEMORY_EVENT_ROUTE_WAIT_MS` (800), `AMPUP_MEMORY_FINAL_ROUTE_WAIT_MS` (6000) | How long a hook's `get_advice` waits in all, and for the router at a tool event (before a final answer); what comes later goes with the session's next hook call. |
+| `AMPUP_MEMORY_HOOK_ADVICE_WAIT_MS` (2000), `AMPUP_MEMORY_EVENT_ROUTE_WAIT_MS` (800), `AMPUP_MEMORY_FINAL_ROUTE_WAIT_MS` (6000) | How long a hook waits for its advice step, and how long an event waits for the router (including the separate final-answer wait). Late advice can reach the session's next hook. Optional public suggestions use only the time left in the hook's budget. |
 | `AMPUP_MEMORY_PUBLIC_CAPABILITIES=off` | No public skill or MCP server suggestions. |
 | `AMPUP_MEMORY_SESSION_IDLE_SECS` (1800), `AMPUP_MEMORY_SESSION_SWEEP_SECS` (60) | Ending idle sessions; judging ended ones. |
 | `AMPUP_MEMORY_SESSION_JUDGE_RETRY_SECS` (3600) | How long after a judge that failed a session is judged again, doubled after each further failure (five tries in all). |

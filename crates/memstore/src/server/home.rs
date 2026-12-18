@@ -1616,6 +1616,7 @@ fn refresh(ns: &str, key: &str) {
         let (ns, key) = &id;
         let worked = async {
             let _turn = REFRESH_TURNS.acquire().await?;
+            crate::priority::pause_for_reads().await;
             work_out(ns, key, &w, REFRESH_WAIT, true).await
         }
         .await;
@@ -1750,9 +1751,13 @@ async fn ahead_loop(ns: String) {
         let Some(before) = run_due(&org, gap) else {
             continue;
         };
+        // The list of recently primed readers can also trigger this loop. Share the same heavy
+        // turn so it doesn't build a second batch of cold pages alongside the startup job.
+        let _heavy = crate::priority::heavy_turn().await;
         let Ok(_turn) = TURNS.acquire().await else {
             return;
         };
+        crate::priority::pause_for_reads().await;
         // A run of readers with none kept takes only those.
         let mut next = readers
             .into_iter()
