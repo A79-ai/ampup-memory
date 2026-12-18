@@ -345,9 +345,15 @@
 .tov-scroll {
   overflow-x: auto;
 }
-.tov-table th,
 .tov-table td {
   white-space: nowrap;
+}
+/* A metric's full name may wrap onto two lines, so the table keeps to the page's width. */
+.lv-table.tov-table th,
+.tov-table th .tov-sort {
+  white-space: normal;
+  vertical-align: bottom;
+  text-align: inherit;
 }
 .tov-row {
   cursor: pointer;

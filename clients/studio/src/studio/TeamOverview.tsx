@@ -194,7 +194,7 @@ function Arms({ t }: { t: Totals }) {
   const rows: ArmRow[] = [
     {
       id: "interventions",
-      label: "Interventions a session",
+      label: "Human interventions per session",
       title: "Corrected requests, interrupts and mid-turn messages; fewer is better",
       cell: (a) => {
         const v = perSession(a.stepped_in, RATE_MIN);
@@ -203,7 +203,7 @@ function Arms({ t }: { t: Totals }) {
     },
     {
       id: "repeats",
-      label: "Repeat corrections per 100 sessions",
+      label: "Repeat-correction rate (per 100 sessions)",
       title: `A standing rule told again after a teammate told it (${REPEAT_RULE}); fewer is better`,
       cell: (a) => {
         const v = repeatsPer100(a.rules, RATE_MIN);
@@ -218,19 +218,19 @@ function Arms({ t }: { t: Totals }) {
     },
     {
       id: "spend",
-      label: "Spend a session",
+      label: "Cost per session",
       title: "Average spend at list price, over the sessions whose usage was sent and priced",
       cell: (a) => (a.priced && a.priced >= RATE_MIN ? money((a.cost_usd ?? 0) / a.priced) : <Dash />),
     },
     {
       id: "turns",
-      label: "Turns a session",
+      label: "Turns to completion",
       title: "Average model calls, over the sessions whose usage was sent",
       cell: (a) => (a.with_usage && a.with_usage >= RATE_MIN ? ((a.turns ?? 0) / a.with_usage).toFixed(1) : <Dash />),
     },
     {
       id: "lookups",
-      label: "Repeated lookups",
+      label: "Repeated file reads and lookups",
       title: LOOKUP_RULE,
       cell: (a) => (a.stepped_in?.lookups ? rate(a.stepped_in.lookups_again ?? 0, a.stepped_in.lookups) : <Dash />),
     },
@@ -262,7 +262,7 @@ function Arms({ t }: { t: Totals }) {
       />
       {applied && (
         <p className="ap-small ap-muted">
-          Served notes applied:{" "}
+          Share of served notes applied:{" "}
           {applied.judged
             ? `${applied.judged >= RATE_MIN ? pct(applied.applied, applied.judged) : `${applied.applied} of ${applied.judged}`} of the team notes served that the session's judge read: those it saw the agent use.`
             : "no served note judged yet."}
@@ -501,9 +501,9 @@ export function TeamOverview({
   const each = perSession(st, RATE_MIN);
   if (st) {
     tiles.splice(4, 0, [
-      "Interventions",
+      "Human interventions per session",
       each != null ? each.toFixed(2) : "—",
-      each != null ? `a session, over ${st.sessions.toLocaleString()} counted` : "too few sessions counted yet",
+      each != null ? `over ${st.sessions.toLocaleString()} sessions` : "too few sessions counted yet",
       "Corrected requests, interrupts and messages sent mid-turn, a session, as the holdout readout counts them: each part of a session counted on its own, ungraded ones with no corrected requests." +
         (each != null ? ` Every message after the first: ${(st.followups / st.sessions).toFixed(2)} a session.` : ""),
     ]);
@@ -512,7 +512,7 @@ export function TeamOverview({
   if (ru) {
     const r100 = repeatsPer100(ru, RATE_MIN);
     tiles.splice(5, 0, [
-      "Repeat corrections",
+      "Repeat-correction rate",
       r100 != null ? r100.toFixed(1) : "—",
       r100 != null ? `per 100 sessions, over ${ru.sessions.toLocaleString()} graded` : "too few sessions graded yet",
       `A standing rule a person told their agent that a teammate had already told theirs (${REPEAT_RULE}). ` +
@@ -521,7 +521,7 @@ export function TeamOverview({
   }
   if (st?.lookups) {
     tiles.splice(ru ? 6 : 5, 0, [
-      "Repeated lookups",
+      "Repeated file reads and lookups",
       st.lookups >= RATE_MIN ? pct(st.lookups_again ?? 0, st.lookups) : "—",
       st.lookups >= RATE_MIN ? `of ${count(st.lookups)} lookups were made before` : "too few lookups yet",
       LOOKUP_RULE,
@@ -532,7 +532,7 @@ export function TeamOverview({
   const adv = t.advice;
   if (adv && adv.routed != null) {
     tiles.splice(tiles.findIndex((x) => x[0] === "Sessions helped"), 0, [
-      "Sessions served a note",
+      "Share of sessions served a note",
       adv.sessions >= RATE_MIN ? pct(adv.routed, adv.sessions) : adv.sessions ? `${adv.routed} of ${adv.sessions}` : "—",
       adv.sessions >= RATE_MIN ? `of ${count(adv.sessions)} given team notes` : "too few sessions yet",
       "Of people's ended sessions not held out, the share a team note matched and was served in.",
@@ -679,7 +679,7 @@ export function TeamOverview({
               { id: "turns", head: "Turns", num: true, title: "Model replies", by: (r) => r.turns, cell: (r) => (r.turns ? count(r.turns) : <Dash />) },
               {
                 id: "interventions",
-                head: "Interventions",
+                head: "Interventions per session",
                 num: true,
                 title: "Corrected requests, interrupts and mid-turn messages a session, as the holdout readout counts them",
                 by: (r) => perSession(r.stepped_in, RATE_MIN) ?? -1,
@@ -925,7 +925,7 @@ export function TeamOverview({
               },
               {
                 id: "rounds",
-                head: "Rounds",
+                head: "Review rounds",
                 num: true,
                 title: "Reviews by people that asked for changes, a merged PR: over the merged PRs whose merge said",
                 by: (r) => (r.prs.reviewed?.prs ? r.prs.reviewed.rounds / r.prs.reviewed.prs : -1),
@@ -940,7 +940,7 @@ export function TeamOverview({
               },
               {
                 id: "ci",
-                head: "CI green",
+                head: "CI green on first push",
                 num: true,
                 title: `Merged PRs whose CI passed on the first commit pushed (a share past ${RATE_MIN})`,
                 by: (r) => (r.prs.ci_first_push?.prs ? r.prs.ci_first_push.green / r.prs.ci_first_push.prs : -1),
