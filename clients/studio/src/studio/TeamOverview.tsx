@@ -707,24 +707,6 @@ export function TeamOverview({
               },
               { id: "tokens", head: "Tokens", num: true, by: (r) => r.tokens, cell: (r) => (r.tokens ? count(r.tokens) : <Dash />) },
               { id: "turns", head: "Turns", num: true, title: "Model replies", by: (r) => r.turns, cell: (r) => (r.turns ? count(r.turns) : <Dash />) },
-              {
-                id: "interventions",
-                head: "Interventions per session",
-                num: true,
-                title: "Corrected requests, interrupts and mid-turn messages a session, as the holdout readout counts them",
-                by: (r) => perSession(r.stepped_in, RATE_MIN) ?? -1,
-                cell: (r) => {
-                  const v = perSession(r.stepped_in, RATE_MIN);
-                  const s = r.stepped_in;
-                  return v != null && s ? (
-                    <span title={`Over ${s.sessions} sessions: ${s.corrected} corrected, ${s.interrupts} interrupts, ${s.mid_turn} mid-turn; ${(s.followups / s.sessions).toFixed(2)} messages after the first a session`}>
-                      {v.toFixed(2)}
-                    </span>
-                  ) : (
-                    <Dash />
-                  );
-                },
-              },
               { id: "tools", head: "Tool calls", num: true, by: (r) => r.tool_calls, cell: (r) => (r.tool_calls ? count(r.tool_calls) : <Dash />) },
               {
                 id: "errors",
@@ -952,29 +934,6 @@ export function TeamOverview({
                 title: "From their first session on a PR to its merge",
                 by: (r) => r.prs.median_hours_to_merge ?? Infinity,
                 cell: (r) => (r.prs.median_hours_to_merge != null ? hours(r.prs.median_hours_to_merge) : <Dash />),
-              },
-              {
-                id: "rounds",
-                head: "Review rounds",
-                num: true,
-                title: "Reviews by people that asked for changes, a merged PR: over the merged PRs whose merge said",
-                by: (r) => (r.prs.reviewed?.prs ? r.prs.reviewed.rounds / r.prs.reviewed.prs : -1),
-                cell: (r) =>
-                  r.prs.reviewed?.prs ? (
-                    <span title={`Over ${r.prs.reviewed.prs} merged PRs`}>
-                      {(r.prs.reviewed.rounds / r.prs.reviewed.prs).toFixed(1)}
-                    </span>
-                  ) : (
-                    <Dash />
-                  ),
-              },
-              {
-                id: "ci",
-                head: "CI green on first push",
-                num: true,
-                title: `Merged PRs whose CI passed on the first commit pushed (a share past ${RATE_MIN})`,
-                by: (r) => (r.prs.ci_first_push?.prs ? r.prs.ci_first_push.green / r.prs.ci_first_push.prs : -1),
-                cell: (r) => (r.prs.ci_first_push ? rate(r.prs.ci_first_push.green, r.prs.ci_first_push.prs) : <Dash />),
               },
               {
                 id: "spm",
