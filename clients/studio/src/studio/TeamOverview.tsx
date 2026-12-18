@@ -203,7 +203,7 @@ function Arms({ t }: { t: Totals }) {
     },
     {
       id: "repeats",
-      label: "Repeat-correction rate (per 100 sessions)",
+      label: "Repeat-correction rate",
       title: `A standing rule told again after a teammate told it (${REPEAT_RULE}); fewer is better`,
       cell: (a) => {
         const v = repeatsPer100(a.rules, RATE_MIN);
@@ -223,10 +223,40 @@ function Arms({ t }: { t: Totals }) {
       cell: (a) => (a.priced && a.priced >= RATE_MIN ? money((a.cost_usd ?? 0) / a.priced) : <Dash />),
     },
     {
+      id: "tokens",
+      label: "Tokens per session",
+      title: "Average tokens (input, cache and output), over the sessions whose usage was sent",
+      cell: (a) => (a.with_usage && a.with_usage >= RATE_MIN ? count(Math.round((a.tokens ?? 0) / a.with_usage)) : <Dash />),
+    },
+    {
       id: "turns",
       label: "Turns to completion",
       title: "Average model calls, over the sessions whose usage was sent",
       cell: (a) => (a.with_usage && a.with_usage >= RATE_MIN ? ((a.turns ?? 0) / a.with_usage).toFixed(1) : <Dash />),
+    },
+    {
+      id: "pr-merged",
+      label: "Pull request outcome: merged",
+      title: "Of the sessions that opened or pushed to a pull request, those whose pull request merged",
+      cell: (a) => (a.prs ? rate(a.prs.merged, a.prs.sessions) : <Dash />),
+    },
+    {
+      id: "pr-kept",
+      label: "Pull request outcome: merged without revert",
+      title: "Of the sessions whose pull request merged, those never reverted nor found to cause a regression",
+      cell: (a) => (a.prs ? rate(a.prs.kept, a.prs.merged) : <Dash />),
+    },
+    {
+      id: "pr-rounds",
+      label: "Pull request outcome: review rounds",
+      title: "Reviews by people that asked for changes, averaged over the merged pull requests that reported them",
+      cell: (a) => (a.prs && a.prs.reviewed >= RATE_MIN ? (a.prs.rounds / a.prs.reviewed).toFixed(1) : <Dash />),
+    },
+    {
+      id: "pr-ci",
+      label: "Pull request outcome: CI green on first push",
+      title: "Of the merged pull requests that reported it, those whose CI passed on the first push",
+      cell: (a) => (a.prs ? rate(a.prs.green, a.prs.ci) : <Dash />),
     },
     {
       id: "lookups",

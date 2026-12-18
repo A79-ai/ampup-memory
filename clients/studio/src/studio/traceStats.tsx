@@ -44,6 +44,11 @@ export type Arm = {
   turns?: number;
   /** Held out, yet served a team note anyway: left out of the comparison. */
   leaked?: number;
+  /** Every token of the sessions with usage. */
+  tokens?: number;
+  /** What came of the PRs of its session parts: those with a PR, merged, merged and never reverted; review rounds and
+   * first-push CI over the merged PRs that said. */
+  prs?: { sessions: number; merged: number; kept: number; reviewed: number; rounds: number; ci: number; green: number };
 };
 export type ModelUse = {
   input: number;

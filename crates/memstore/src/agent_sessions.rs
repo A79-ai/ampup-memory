@@ -564,6 +564,57 @@ impl PrTally {
     }
 }
 
+/// What came of the PRs of session parts, for the comparison of matched sessions: of the parts that opened or
+/// pushed to a PR, those whose PR merged, and of those, the ones never reverted nor found to cause a regression; and
+/// of their merged PRs that said, the review rounds and whether CI passed on the first push.
+#[derive(Default, Clone, Copy)]
+struct PrOutcome {
+    sessions: u64,
+    merged: u64,
+    kept: u64,
+    reviewed: u64,
+    rounds: u64,
+    ci: u64,
+    green: u64,
+}
+
+impl PrOutcome {
+    fn add(&mut self, prs: &[crate::session_prs::Pr]) {
+        if prs.is_empty() {
+            return;
+        }
+        self.sessions += 1;
+        let has = |p: &crate::session_prs::Pr, k: &[&str]| {
+            p.events.iter().any(|e| k.contains(&e.kind.as_str()))
+        };
+        let merged: Vec<_> = prs.iter().filter(|p| has(p, &["merged"])).collect();
+        if merged.is_empty() {
+            return;
+        }
+        self.merged += 1;
+        self.kept += merged.iter().all(|p| !has(p, &["reverted", "regression"])) as u64;
+        for e in merged
+            .iter()
+            .flat_map(|p| &p.events)
+            .filter(|e| e.kind == "merged")
+        {
+            if let Some(r) = e.review_rounds {
+                self.reviewed += 1;
+                self.rounds += u64::from(r);
+            }
+            if let Some(g) = e.ci_first_push {
+                self.ci += 1;
+                self.green += g as u64;
+            }
+        }
+    }
+
+    fn json(&self) -> Value {
+        json!({"sessions": self.sessions, "merged": self.merged, "kept": self.kept,
+               "reviewed": self.reviewed, "rounds": self.rounds, "ci": self.ci, "green": self.green})
+    }
+}
+
 /// The first request grader whose sessions count toward interventions, as the holdout readout keeps them.
 const STEPPED_GRADER: u64 = 5;
 
@@ -1210,6 +1261,9 @@ async fn whole(
     // Per arm over its matched sessions: priced sessions and their spend, sessions with usage and their model calls.
     let mut routed_spend = [(0u64, 0f64); 2];
     let mut routed_turns = [(0u64, 0u64); 2];
+    let mut routed_tokens = [0u64; 2];
+    // Per arm over its matched session parts, what came of their PRs ([`PrOutcome`]).
+    let mut routed_prs = [PrOutcome::default(); 2];
     // Held-out sessions served a team note anyway, left out of the comparison.
     let mut routed_leaked = 0u64;
     let mut rules = Rules::default();
@@ -1307,6 +1361,9 @@ async fn whole(
             if r.routed() && r.leaked() {
                 routed_leaked += 1;
             } else if r.routed() {
+                for p in r.parts.iter().filter_map(|p| p.session.as_ref()) {
+                    routed_prs[arm].add(&p.prs);
+                }
                 // Each part a session of its own, as its interventions are counted.
                 for u in r
                     .parts
@@ -1315,6 +1372,7 @@ async fn whole(
                 {
                     routed_turns[arm].0 += 1;
                     routed_turns[arm].1 += u.calls();
+                    routed_tokens[arm] = routed_tokens[arm].saturating_add(u.tokens());
                     if let (c, true) = crate::pricing::cost(u) {
                         routed_spend[arm].0 += 1;
                         routed_spend[arm].1 += c;
@@ -1367,7 +1425,9 @@ async fn whole(
                                 "rules": routed_rules[i].json(),
                                 "priced": routed_spend[i].0, "cost_usd": routed_spend[i].1,
                                 "with_usage": routed_turns[i].0, "turns": routed_turns[i].1,
-                                "leaked": if i == 1 { routed_leaked } else { 0 }}})
+                                "tokens": routed_tokens[i],
+                                "leaked": if i == 1 { routed_leaked } else { 0 },
+                                "prs": routed_prs[i].json()}})
     };
     // Everyone's: each person, most sessions first; and the PRs over everyone, with the merges by day.
     let (by_person, prs) = match everyone {
