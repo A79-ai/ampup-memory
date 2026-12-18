@@ -1292,7 +1292,10 @@ fn fold(
             Arc::make_mut(&mut bs.served_versions).insert(k.clone(), v.clone());
         }
     }
+    // Ended now, as well as marked so: a session with no end time is still open to every read, and the idle sweep
+    // would end it again as one that counts.
     cs.end_as(Ended::Empty);
+    cs.ended_at.get_or_insert_with(now_micros);
     union(&mut b.episodes, &c.episodes);
     hold(buffer, store, scope, actor, b);
     hold(buffer, store, scope, actor, c);
@@ -7501,6 +7504,8 @@ fn json_object(reply: &str) -> Option<Value> {
 #[derive(Default, Serialize)]
 pub struct Swept {
     pub ended: usize,
+    /// Copies another server opened by a session's id, folded into it once idle ([`fold`]).
+    pub folded: usize,
     pub judged: usize,
     /// Sessions graded request by request ([`grade_tasks`]).
     pub graded: usize,
@@ -7777,6 +7782,15 @@ pub async fn sweep(
                 }
                 _ => continue,
             };
+            // A copy another server opened by the session's id ([`fold`]) whose session had no call after it could be
+            // seen: it joins that session now, not ending as one of its own.
+            if let Some(base) = copy_of(&l).map(str::to_string)
+                && let Ok(b) = Box::pin(find(store, scope, &who, &base)).await
+                && fold(&mut BUFFER.lock().unwrap(), store, scope, &l.asker, &b, &l)
+            {
+                done.folded += 1;
+                continue;
+            }
             let asker = l.asker.clone();
             // One session failing doesn't hold up the rest: it is tried again at the next sweep.
             match end(store, scope, &asker, &signed(&asker), l, &Value::Null, None).await {

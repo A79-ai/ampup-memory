@@ -1030,16 +1030,17 @@ pub async fn serve_with(
                     {
                         // Served facts waiting to be checked keep the scope gone over.
                         Ok(d) if d.facts_waiting + d.facts_checked > 0
-                            && d.ended + d.judged + d.graded + d.unrewarded + d.topics == 0 =>
+                            && d.ended + d.folded + d.judged + d.graded + d.unrewarded + d.topics == 0 =>
                         {
                             settled = false
                         }
-                        Ok(d) if d.ended + d.judged + d.graded + d.unrewarded + d.topics > 0 => {
+                        Ok(d) if d.ended + d.folded + d.judged + d.graded + d.unrewarded + d.topics > 0 => {
                             settled = false;
                             eprintln!(
-                                "sessions {scope}: {} ended idle, {} judged, {} graded by request, \
-                                 {} judge's rewards dropped that their verdicts no longer gave, {} given a topic",
-                                d.ended, d.judged, d.graded, d.unrewarded, d.topics
+                                "sessions {scope}: {} ended idle, {} folded into their session, {} judged, \
+                                 {} graded by request, {} judge's rewards dropped that their verdicts no longer gave, \
+                                 {} given a topic",
+                                d.ended, d.folded, d.judged, d.graded, d.unrewarded, d.topics
                             )
                         }
                         Ok(_) => {}
