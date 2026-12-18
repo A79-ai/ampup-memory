@@ -136,7 +136,11 @@ async fn entry(
     let mut first: Option<&audit::Entry> = None;
     let mut served = 0;
     let mut scopes: BTreeMap<String, i64> = BTreeMap::new();
-    for r in reads.iter().filter(|r| r.at >= a.at) {
+    // An ask for advice as a member keeps its question where other reads keep episode ids: no episodes to match.
+    for r in reads
+        .iter()
+        .filter(|r| r.at >= a.at && r.path.as_deref() != Some(audit::ADVICE_AS))
+    {
         let hit = r
             .detail
             .as_deref()

@@ -421,6 +421,10 @@ pub enum OrgCmd {
         /// (default true)
         #[arg(long)]
         transcripts_admins: Option<bool>,
+        /// Whether the org's admins may ask for advice as one of its members through /admin (advice_as), their
+        /// own notes included, each ask audited (default true)
+        #[arg(long)]
+        notes_admins: Option<bool>,
         /// How the MCP instructions and the session tools' descriptions read: default (the session's call order)
         /// or purpose (what memory is for and when it helps, no fixed procedure) ("" unsets it; default: the
         /// server's AMPUP_MEMORY_INSTRUCTIONS)
@@ -1368,6 +1372,7 @@ pub async fn run(cmd: &PeopleCmd, store: Option<&Store>) -> Result<()> {
             profile,
             transcripts,
             transcripts_admins,
+            notes_admins,
             instructions,
             context,
             prune,
@@ -1440,6 +1445,7 @@ pub async fn run(cmd: &PeopleCmd, store: Option<&Store>) -> Result<()> {
                 profile: *profile,
                 transcripts: *transcripts,
                 transcripts_admins: *transcripts_admins,
+                notes_admins: *notes_admins,
                 instructions: instructions.clone(),
                 prune: *prune,
                 notes_decide: *notes_decide,

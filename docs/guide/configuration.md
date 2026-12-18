@@ -192,6 +192,11 @@ Opting out:
 | `AMPUP_MEMORY_AGGREGATE_SECS` (3600) | The hourly pass for summaries and team sharing. |
 | `AMPUP_MEMORY_MCP_TOOLS` | `all`, or a comma-separated list of tools to list over MCP. |
 
+Admins asking as a member: an org's admins (and the operator) can ask `/admin {"op": "advice_as"}` for the advice
+one of its members would be served, their own notes included, each ask in the org's audit. On by default; an org
+turns it off with `ampup-memory org settings <org> --notes-admins false` (or `set_settings {"notes_admins": false}`),
+and `activity: false` turns it off too. An org-wide setting only: a team can't set it.
+
 ## Maintenance
 
 | Variable | What it does |

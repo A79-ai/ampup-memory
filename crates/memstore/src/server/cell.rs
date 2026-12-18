@@ -210,6 +210,7 @@ pub(super) const ADMIN_READS: &[&str] = &[
     "advice_traces",
     "transcripts",
     "transcript",
+    "advice_as",
     "contributors",
     "advice_status",
     "advice_scripts",
