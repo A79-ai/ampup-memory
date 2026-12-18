@@ -1396,8 +1396,8 @@ impl SharedIds {
 /// The team's shared notes in `session`'s memory, by episode id: what [`share`] wrote (`crate::note_facts::is_shared`,
 /// under [`SHARER`], which no caller is), a standing rule people set among them once enough set it
 /// ([`from_rules`]). A session of the holdout arm (`crate::sessions::HOLDOUT`) is handed none of them, nor a fact
-/// that cites only them, nor their text: what search and recall leave out there. Read from the episodes' rows as
-/// [`with_about`] reads them, each row's source compared where it lies.
+/// that cites only them, nor their text: what its own searches leave out there (its hook's recall hands it nothing).
+/// Read from the episodes' rows as [`with_about`] reads them, each row's source compared where it lies.
 pub async fn shared_notes(
     session: &crate::Session,
     store: &crate::Store,
@@ -2014,15 +2014,16 @@ pub fn about_first(about: Vec<String>, mine: Vec<String>) -> Vec<String> {
     out
 }
 
-/// `notes` (the user's own and the team's, as handed) as a session `held_out` (in the holdout arm,
-/// `crate::sessions::HOLDOUT`) is handed them, and the team's it holds back: none of the team's there, as the team's
-/// routed advice isn't, and their own all the same. Else as they are, holding back none.
+/// `notes` (the user's own, their About you among them, and the team's, as handed) as a session `held_out` (in the
+/// holdout arm, `crate::sessions::HOLDOUT`) is handed them, and the team's it holds back: none at all there, as it is
+/// handed nothing memory holds (`crate::sessions::ARM_VERSION`). The team's held back are returned, for the session's
+/// record; their own are dropped unrecorded. Else as they are, holding back none.
 pub fn held_out(
     held_out: bool,
     (mine, team): (Vec<String>, Vec<String>),
 ) -> ((Vec<String>, Vec<String>), Vec<String>) {
     match held_out {
-        true => ((mine, vec![]), team),
+        true => ((vec![], vec![]), team),
         false => ((mine, team), vec![]),
     }
 }

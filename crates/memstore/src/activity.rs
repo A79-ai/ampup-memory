@@ -527,6 +527,10 @@ pub(crate) fn entry(l: &Logged) -> Value {
         if let Some(n) = &s.name {
             v["session"]["name"] = json!(n);
         }
+        // What its arm withholds, where a holdout ran when it started (`crate::sessions::ARM_VERSION`).
+        if let Some(a) = s.arm_version {
+            v["session"]["arm_version"] = json!(a);
+        }
         if let Some(t) = &s.thread {
             v["session"]["thread"] = json!(t);
         }

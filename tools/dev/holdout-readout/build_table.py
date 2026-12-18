@@ -14,6 +14,8 @@ PEOPLE_H = {'claude-code', 'codex', 'claude-ai', 'cursor', 'chatgpt', 'claude-co
 PROGRAM = re.compile(r"^\s*(Grade |You judge how advice|You answer questions about a company|A team-memory service gave|latency check|Advice for this kind of question \(learned|You write advice for|You grade one moment|You are a senior on-call engineer writing|Review this change for security|<scheduled-task|Running text: a note|Use your tool search \(if you have one\) to find every tool|Score |You are grading|Judge )", re.I)
 # Programs, not people: a bot's or a harness's account (by its name), and the accounts the org's `advice_learn_exclude`
 # setting names (a shared login), which the online readout saves to data/excluded_accounts.json.
+# Lookup outcomes (engine `advice_lookups::outcome`) that mean something memory holds went into the session.
+PUSHED_OUTCOMES = {'served', 'served_own', 'served_procedures', 'revisited', 'step_handed', 'recalled', 'team_shared'}
 PROGRAM_ACCOUNT = re.compile(r'(^|[-_.+])(bot|harness|eval|e2e)([-_.+@]|$)', re.I)
 
 
@@ -97,6 +99,12 @@ def build_rows(E):
         asked = dt.datetime.fromtimestamp(e['asked_at'] / 1e6, dt.timezone.utc)
         row = dict(
             id=e['id'], user=e['user'], harness=s['harness'], arm=s['arm'],
+            # What its arm withholds, as drawn at its start (engine ARM_VERSION): 2, the holdout arm is handed nothing
+            # memory holds; None, from before (the holdout withheld the team's notes alone) or no holdout ran.
+            arm_version=cs.get('arm_version', s.get('arm_version')),
+            # What memory pushed into it: notes served (the team's or its own) and lookups that handed something.
+            pushed=len(cs.get('served') or []) + sum(1 for l in (cs.get('lookups') or [])
+                                                     if (l or {}).get('outcome') in PUSHED_OUTCOMES),
             asked=e['asked_at'], ended=cs.get('ended_at'), week=asked.strftime('%G-W%V'),
             day=asked.strftime('%Y-%m-%d'), updated=e.get('updated_at'),
             thread=cs.get('thread'), split=cs.get('split'), ended_by=cs.get('ended_by'),

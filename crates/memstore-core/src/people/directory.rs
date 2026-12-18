@@ -1369,10 +1369,10 @@ pub struct Settings {
     /// At least 2: one person's memory never crosses. 0 unsets it, back to the org's (or the server's).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub share_people: Option<usize>,
-    /// The share of the scope's new sessions in the advice holdout arm (`crate::sessions`): routed, but served none
-    /// of the team's notes, so a note's effect is measured against them. Over the server's
-    /// `AMPUP_MEMORY_ADVICE_HOLDOUT` (0). 0 to 1; 0 unsets it, back to the org's (or the server's). Never applies in an
-    /// org of one person.
+    /// The share of the scope's new sessions in the advice holdout arm (`crate::sessions`): routed, but handed nothing
+    /// memory holds (advice, kept notes, recall, leads, scripts), so what memory does is measured against them. Over
+    /// the server's `AMPUP_MEMORY_ADVICE_HOLDOUT` (0). 0 to 1; 0 unsets it, back to the org's (or the server's).
+    /// Never applies in an org of one person.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub advice_holdout: Option<f64>,
     /// The share of the scope's new sessions handed none of their person's recent sessions at their start

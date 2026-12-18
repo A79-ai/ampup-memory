@@ -6756,9 +6756,9 @@ struct Recall {
 /// beside it ([`beside`]); and the same without the claims of absence among them, for the repo's recall cache
 /// ([`absence_claim`]). `judge`: a prompt's recall, which the server judges for what the answer needs, not only what
 /// the prompt's words match (a server from before it searches as it did). `session`: the memory session it is for,
-/// where one is open (`in_session`): the server leaves the team's shared notes out of a recall in a session that
-/// is held out of them, and a recall naming none while a holdout runs. A start names none: its session isn't open
-/// yet, and what it recalls is kept for the next session's start.
+/// where one is open (`in_session`): the server answers nothing to a recall in a session of the holdout arm, nor to
+/// one naming none while a holdout runs. A start names none: its session isn't open yet, and what it recalls is
+/// kept for the next session's start (an empty answer clears what was kept, so a holdout empties that too).
 async fn recall(
     client: &Client,
     query: &str,

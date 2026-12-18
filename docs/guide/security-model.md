@@ -167,6 +167,9 @@ ampup-memory apikey revoke laptop
   teammates.
 - Advice learning reads every rewarded run in a scope, so only an org's admins start it. Anyone who may record runs
   can steer what a note says ([advice.md](advice.md#trust)).
+- A session in an org's advice holdout (`advice_holdout`) is handed nothing from memory, the person's own notes
+  included ([advice.md](advice.md#holdout-arm)). It is an experiment's control, not an access rule: what the agent
+  asks for itself (`search_memory`, `get_episode`) still reads what that person may read.
 
 ## Audit log
 

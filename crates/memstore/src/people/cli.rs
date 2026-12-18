@@ -325,8 +325,8 @@ pub enum OrgCmd {
         /// else 3; 2 to 50, 0 unsets it)
         #[arg(long)]
         share_people: Option<usize>,
-        /// The share of new sessions in the advice holdout arm, routed but served none of the team's notes (default:
-        /// the server's AMPUP_MEMORY_ADVICE_HOLDOUT, else 0; 0 to 1, 0 unsets it; never in an org of one person)
+        /// The share of new sessions in the advice holdout arm, handed nothing memory holds (default: the server's
+        /// AMPUP_MEMORY_ADVICE_HOLDOUT, else 0; 0 to 1, 0 unsets it; never in an org of one person)
         #[arg(long)]
         advice_holdout: Option<f64>,
         /// The share of new sessions handed none of their person's recent sessions at their start, drawn apart from

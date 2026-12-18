@@ -16618,6 +16618,10 @@ fn qa_log_schema() -> Result<Schema> {
         // What its start handed it of its person's recent sessions (JSON: `handed` and, in the holdout, `withheld`,
         // each a session's id and harness, and `chars`, the length of the list sent): ids alone, never their text.
         ("handover", false, PrimitiveType::String),
+        // What its advice arm withholds, as drawn at its start while a holdout ran in its scope: `2`, its holdout arm
+        // is handed nothing memory holds (none: no holdout ran, or a row from before, whose holdout withheld the
+        // team's notes alone).
+        ("arm_version", false, PrimitiveType::String),
     ])
 }
 

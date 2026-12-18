@@ -8,18 +8,24 @@
 //! the session as it stands: its opening context as the question, the harness, its arm, the situations whose
 //! advice it was served (each once) and, in the holdout arm, the team's notes routed but withheld for comparison
 //! (the share of sessions in it: its team's or org's `advice_holdout` setting, else the server's
-//! `AMPUP_MEMORY_ADVICE_HOLDOUT`, default 0; never in an org of one person, and a person's own `mine:` note is served
-//! in it all the same), its handover arm, drawn apart ([`hand_over`]: the recent sessions of its person's it was
-//! handed at its start, or in the handover's holdout those withheld), the conversation so far, and once
-//! ended its outcome, its transcript (an episode of the caller's own, readable by them alone, like a run's
-//! trace) and an explicit reward, if given, which advice learns from as it does a run's.
+//! `AMPUP_MEMORY_ADVICE_HOLDOUT`, default 0; never in an org of one person). The holdout arm is handed nothing memory
+//! holds ([`ARM_VERSION`]): no advice (the team's or the person's own), no notes kept for the person or shared by the
+//! team, no recall, error leads, scripts, answers given for the person or recent sessions; what it asks for itself
+//! (`search_memory`, `get_episode`) still answers, and it is judged and learned from as any session is. Its handover
+//! arm is drawn apart ([`hand_over`]: the recent sessions of its person's it was handed at its start, or in the
+//! handover's holdout those withheld). Then the conversation so far, and once ended its outcome, its transcript (an
+//! episode of the caller's own, readable by them alone, like a run's trace) and an explicit reward, if given, which
+//! advice learns from as it does a run's.
 //!
 //! Once ended, the judge (the advice model) reads the transcript and the notes served and says, for each,
 //! whether the agent applied it and whether it helped, and how the session turned out. Helped is counterfactual:
 //! an item helped only where it gave the agent what it wouldn't have known or done by itself, and an item the
 //! agent followed but would have anyway is `redundant` ([`verdicts`]). Its verdicts are kept on the entry, as
 //! evidence: [`evidence`] tallies them per situation, with the outcomes of the sessions in each arm. Every note
-//! learning writes is served (outside the holdout arm): there is no trial arm and no bar a note waits behind. Its
+//! learning writes is served outside the holdout arm, with no evidence bar it waits behind. The one exception is a
+//! rewrite of a note already served: while it is on trial against that note (`crate::advice::trials`,
+//! `AMPUP_MEMORY_ADVICE_TRIALS`, on by default), it is served to about half the questions routed to the note and
+//! replaces it only once its rewarded runs do better. A trial splits questions, not sessions: it is no arm. Its
 //! tally says whether it is ratified ([`Tally::ratified`]) against the scope's evidence bar ([`min_evidence`]: its
 //! org's or team's `advice_evidence`, else the server's), which is reported only.
 //!
@@ -115,9 +121,16 @@ pub fn handover_holdout_in(dir: &Directory, scope: &Scope) -> f64 {
         .map_or_else(handover_holdout_share, |h| h.clamp(0.0, 1.0))
 }
 
-/// The arm a session withholds the team's advice in ([`holdout_share`]), and the handover arm a session is handed
-/// none of its person's recent sessions in ([`hand_over`]).
+/// The arm a session is handed nothing memory holds in ([`holdout_share`], [`ARM_VERSION`]), and the handover arm a
+/// session is handed none of its person's recent sessions in ([`hand_over`]).
 pub const HOLDOUT: &str = "holdout";
+
+/// What the holdout arm withholds, kept on each session drawn while a holdout runs in its scope (its row's
+/// `arm_version`, in both arms, so a readout compares sessions drawn under the same rule): 2, everything memory pushes
+/// into a session (its advice and the person's own, the notes kept for them and their team's, recall, error leads,
+/// scripts, answers given for the person, recent sessions). A row without it is from before, when the holdout
+/// withheld the team's notes alone, or from a scope where no holdout ran.
+pub const ARM_VERSION: u8 = 2;
 /// The handover arm a session is handed its person's recent sessions in at its start ([`hand_over`]).
 pub const HANDOVER: &str = "handover";
 
@@ -149,13 +162,15 @@ fn draw() -> f64 {
 
 /// The arms a new session in `scope` is drawn into, each by a draw of its own: the advice arm (`advice`, or
 /// [`HOLDOUT`] at [`advice_holdout_in`]'s share, and never in an org of one person) and the handover arm
-/// ([`HANDOVER`], or [`HOLDOUT`] at [`handover_holdout_in`]'s share). A directory that can't be read now holds out
-/// neither: what was learned is served, and the recent sessions handed, rather than held back.
-async fn draw_arms(store: &Store, scope: &Scope) -> (&'static str, &'static str) {
+/// ([`HANDOVER`], or [`HOLDOUT`] at [`handover_holdout_in`]'s share); and [`ARM_VERSION`] where an advice holdout runs
+/// in `scope`, else none. A directory that can't be read now holds out neither: what was learned is served, and the
+/// recent sessions handed, rather than held back.
+async fn draw_arms(store: &Store, scope: &Scope) -> (&'static str, &'static str, Option<u8>) {
     let Ok(d) = store.directory_behind().await else {
-        return ("advice", HANDOVER);
+        return ("advice", HANDOVER, None);
     };
-    let advice = match draw() < advice_holdout_in(&d.dir, scope) && several_people(&d.dir, scope) {
+    let share = advice_holdout_in(&d.dir, scope);
+    let advice = match draw() < share && several_people(&d.dir, scope) {
         true => HOLDOUT,
         false => "advice",
     };
@@ -163,7 +178,7 @@ async fn draw_arms(store: &Store, scope: &Scope) -> (&'static str, &'static str)
         true => HOLDOUT,
         false => HANDOVER,
     };
-    (advice, handover)
+    (advice, handover, (share > 0.0).then_some(ARM_VERSION))
 }
 
 /// Whether a holdout runs in `scope`: its share of new sessions in the holdout arm is above 0
@@ -175,7 +190,16 @@ pub async fn holdout_runs(store: &Store, scope: &Scope) -> bool {
     }
 }
 
-/// Whether session `id` of `who` is in the holdout arm ([`HOLDOUT`]), whose team notes are held back:
+/// Whether a new session in `scope` may be drawn into the holdout arm: a holdout runs there ([`holdout_runs`]) and
+/// it holds more than one person, as [`draw_arms`] asks. Where the directory can't be read, whether one runs.
+pub async fn holdout_draws(store: &Store, scope: &Scope) -> bool {
+    match store.directory_behind().await {
+        Ok(d) => advice_holdout_in(&d.dir, scope) > 0.0 && several_people(&d.dir, scope),
+        Err(_) => holdout_share() > 0.0,
+    }
+}
+
+/// Whether session `id` of `who` is in the holdout arm ([`HOLDOUT`]), which is handed nothing memory holds:
 /// None where its row couldn't be read (by `until`, a hook's wait, where given). No session named is in no arm, and
 /// with no holdout running in `scope` ([`holdout_runs`]) the log isn't read: no new session is drawn into it.
 pub async fn held_out(
@@ -409,13 +433,13 @@ impl Handover {
 /// What session `id`, which `who` just started in `scope`, is handed of their recent sessions ([`recent`]), to send
 /// as its `your_recent_sessions`, recorded on its row as it stands now: the sessions handed, their harnesses and the
 /// characters sent. In its handover holdout arm ([`Handover::arm`]) it is handed none, and those it would have been
-/// are recorded as withheld. Only `who`'s own sessions, as [`recent`] reads them.
+/// are recorded as withheld; so are they in its advice holdout arm, which is handed nothing memory holds
+/// ([`ARM_VERSION`]), its handover arm left as drawn. Only `who`'s own sessions, as [`recent`] reads them.
 pub async fn hand_over(store: &Store, scope: &Scope, who: &Principal, id: &str) -> Vec<Value> {
     let held_out = |l: &Logged| {
-        l.session
-            .as_ref()
-            .and_then(|s| s.handover.as_ref())
-            .is_some_and(|h| h.arm == HOLDOUT)
+        l.session.as_ref().is_some_and(|s| {
+            s.arm == HOLDOUT || s.handover.as_ref().is_some_and(|h| h.arm == HOLDOUT)
+        })
     };
     let held = BUFFER
         .lock()
@@ -1004,7 +1028,7 @@ pub async fn start(
             crate::hook::redact(&head(request_of(c), MAX_CONTEXT))
         });
     // Uniform draws from the server's random bits, never the id's: a caller naming its session can't pick its arms.
-    let (arm, handover) = draw_arms(store, scope).await;
+    let (arm, handover, arm_version) = draw_arms(store, scope).await;
     let mut l = Logged {
         answer_id: named.map_or_else(|| uuid::Uuid::new_v4().to_string(), String::from),
         asker: who.user().to_string(),
@@ -1025,6 +1049,7 @@ pub async fn start(
                 arm: handover.into(),
                 ..Default::default()
             })),
+            arm_version,
             ..Default::default()
         }),
         ..Default::default()
@@ -1094,6 +1119,9 @@ pub async fn start(
         crate::task_turns::check_followed(who, thread.as_deref(), a, followed.as_ref())?;
         if let (Some(f), Some(s)) = (followed.and_then(|f| f.session), l.session.as_mut()) {
             s.arm = f.arm;
+            // And the rule it was drawn under: a task that follows one from before all was withheld is not one
+            // that had nothing handed (the earlier task's notes are in the agent's context).
+            s.arm_version = f.arm_version;
             // Its handover arm too: what the task before it was handed (or not) is still in the agent's context.
             if let Some(h) = f.handover {
                 s.handover = Some(Arc::new(Handover {
@@ -3312,23 +3340,28 @@ async fn serve(
         None => (None, None),
     };
     let mut changed = false;
-    // The holdout arm is not served the team's answer, which is recorded as withheld. A person's own note is served
-    // there all the same: it is theirs, its effect is not measured against a holdout, and one held back just after
-    // it was learned looks to them like memory that didn't learn.
+    // The holdout arm is handed nothing memory holds ([`ARM_VERSION`]): not the team's answer, which is recorded as
+    // withheld, nor the person's own note, routed beside it or alone, which is dropped unrecorded (`withheld` names
+    // the team's notes, which the holdout's comparisons count).
     // Only a note is recorded as withheld, as only a note is recorded as served ([`serve_team`]): a situation with
     // procedures alone is held back here all the same, but a session of the other arm routed to it records nothing,
     // so recording it here would put sessions in the holdout's side of a comparison that the other side has none of.
     let mut withheld = false;
-    let found = match found {
-        Some(a) if s.arm == HOLDOUT && !a.key.starts_with(crate::advice::MINE_KEY) => {
-            if a.note && !s.withheld.contains(&a.key) {
+    let (found, own) = match found {
+        _ if s.arm != HOLDOUT => (found, own),
+        Some(a) => {
+            if a.note && !a.key.starts_with(crate::advice::MINE_KEY) && !s.withheld.contains(&a.key)
+            {
                 Arc::make_mut(&mut s.withheld).push(a.key);
                 changed = true;
             }
             withheld = true;
-            None
+            (None, None)
         }
-        found => found,
+        None => {
+            withheld = own.is_some();
+            (None, None)
+        }
     };
     // Theirs first, unless this session was served it already.
     let own = match own {
