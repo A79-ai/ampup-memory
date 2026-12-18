@@ -185,10 +185,15 @@ pub(crate) async fn points_keys(
     let mut seen = HashSet::new();
     let mut calls: HashMap<String, Vec<memstore_core::otel_calls::CallRow>> = HashMap::new();
     let mut tools: HashSet<String> = HashSet::new();
-    for c in store.otel_calls(scope).await? {
-        if c.started_at < since || c.started_at >= until || !reads(&c.episode) {
-            continue;
-        }
+    // An answer served again from a cache counts its tokens once, among the calls this reader reads.
+    let mut readable: Vec<memstore_core::otel_calls::CallRow> = store
+        .otel_calls(scope)
+        .await?
+        .into_iter()
+        .filter(|c| c.started_at >= since && c.started_at < until && reads(&c.episode))
+        .collect();
+    memstore_core::otel_calls::mark_cached(&mut readable);
+    for c in readable {
         let trace = c.call_id.split(':').next().unwrap_or_default().to_string();
         if c.kind != "model" {
             tools.insert(trace);

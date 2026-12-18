@@ -36,6 +36,8 @@ export type TRow = {
   auto?: { hits: number; rules: Record<string, number> };
   /** Its model calls: an agent's turns. */
   calls: number | null;
+  /** Of its model calls, those answered from a cache (an answer an earlier call made): no model ran for them. */
+  cached?: number;
   tools: number | null;
   /** Tool calls that failed, where it says. */
   errors?: number | null;
@@ -158,6 +160,7 @@ export function rowOfOtel(
     fb,
     auto,
     calls: t.calls ?? null,
+    cached: t.cached || undefined,
     tools: t.tools ?? null,
     tokens,
     input: t.input_tokens ?? null,
@@ -188,6 +191,7 @@ export function rowOfGroup(session: string, traces: OtelListed[], fb: FeedbackCo
     status: statusOf(false, traces.reduce((a, t) => a + t.errors, 0), traces.some((t) => t.failed)),
     fb,
     calls: sum((t) => t.calls),
+    cached: sum((t) => t.cached) || undefined,
     tools: sum((t) => t.tools),
     tokens,
     input: sum((t) => t.input_tokens),
@@ -389,7 +393,17 @@ function Cell({ c, r }: { c: Col; r: TRow }) {
     case "duration":
       return <span className={cls}>{n(r.ms, ms)}</span>;
     case "calls":
-      return <span className={cls}>{n(r.calls)}</span>;
+      return r.cached ? (
+        <span
+          className={`${cls} tt-tokens`}
+          title={`${plural(r.cached, "call")} answered from a cache: an answer an earlier call made, served again. No model ran, so their tokens aren't counted.`}
+        >
+          <span className="tt-big">{n(r.calls)}</span>
+          <span className="tt-small">{r.cached.toLocaleString()} cached</span>
+        </span>
+      ) : (
+        <span className={cls}>{n(r.calls)}</span>
+      );
     case "tools":
       return <span className={cls}>{n(r.tools)}</span>;
     case "tokens":

@@ -53,6 +53,9 @@ export interface OtelRow {
     scope?: { name?: string; version?: string; attributes?: KeyValue[] };
     schemaUrl?: string;
   } | null;
+  /** A model call given an answer an earlier call made (the same `gen_ai.response.id`): served from a cache, no
+   * model ran, so its tokens aren't counted. Absent where it isn't, and from older servers. */
+  cached?: boolean;
 }
 
 /** A trace linked to another, as `otel_trace` says it: what the link is (`caused_by` on a background job's root;
@@ -109,6 +112,9 @@ export interface OtelListed {
   /** Its model calls and tool runs, by their spans' names (`chat …`, `execute_tool …`); null where no span is named
    * so (an OpenInference agent's trace, counted on its own page), absent from older servers. */
   calls?: number | null;
+  /** Of its model calls, those given an answer an earlier call made (the same `gen_ai.response.id`): served from a
+   * cache, no model ran, so their tokens aren't counted. Absent from older servers. */
+  cached?: number;
   tools?: number | null;
   /** What its model calls used and reported costing, as its page sums them; null where none said, absent from older
    * servers. */
@@ -376,12 +382,17 @@ function number(s: Span, keys: string[]): number {
   return 0;
 }
 
-/** Its tokens in and out: where only a total is said, it counts as in. */
-export function tokensOf(s: Span): [number, number] {
+/** Its tokens in and out as it says them: where only a total is said, it counts as in. */
+export function saidTokensOf(s: Span): [number, number] {
   const i = number(s, INPUT_TOKENS);
   const o = number(s, OUTPUT_TOKENS);
   return i + o === 0 ? [number(s, TOTAL_TOKENS), 0] : [i, o];
 }
+/** Whether its answer came from a cache: an answer an earlier call made, served again ([`OtelRow.cached`]). */
+export const cachedAnswer = (s: Span) => s.row?.cached === true;
+/** Its tokens in and out, as counted: none for a call answered from a cache (the call that made the answer counts
+ * them), as the server counts them. */
+export const tokensOf = (s: Span): [number, number] => (cachedAnswer(s) ? [0, 0] : saidTokensOf(s));
 export const costOf = (s: Span) => number(s, COST);
 
 export const toolOf = (s: Span) =>

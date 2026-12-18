@@ -37,12 +37,15 @@ pub(crate) fn readable_calls(
     since: i64,
 ) -> Vec<CallRow> {
     let mut seen = HashSet::new();
-    calls
+    let mut calls: Vec<CallRow> = calls
         .into_iter()
         .filter(|c| c.kind == "model" && c.started_at >= since)
         .filter(|c| vis.can_see_episode(&c.episode, who))
         .filter(|c| seen.insert(c.call_id.clone()))
-        .collect()
+        .collect();
+    // An answer served again from a cache counts its tokens once, among the calls this reader reads.
+    crate::otel_calls::mark_cached(&mut calls);
+    calls
 }
 
 fn days(req: &Value, default: u64) -> Result<u64> {

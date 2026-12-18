@@ -22,15 +22,17 @@ export const makerOf = (model: string): Maker | undefined => MAKERS.find(([re]) 
 
 const cap = (s: string) => (s ? s[0]!.toUpperCase() + s.slice(1) : s);
 
-/** A model's version in words: claude-opus-5-5 → Opus 5.5, claude-3-5-sonnet-20241022 → Sonnet 3.5,
+/** A model's version in words: claude-opus-5-5 (or claude-opus-5.5) → Opus 5.5, claude-3-5-sonnet-20241022 → Sonnet 3.5,
  * gpt-4o-mini → GPT-4o mini, gemini-2.5-pro → 2.5 Pro. A name it can't read is returned as it is. */
 export function versionOf(model: string): string {
   const m = model.replace(/^(anthropic|openai|google|deepseek)[/.]/i, "").replace(/^models\//, "");
-  const bare = m.replace(/[-@](\d{8}|\d{4}-\d{2}-\d{2}|latest|preview(-\d+)?)$/i, "");
+  // A router's variant (OpenRouter's `:online`, `:free`) is the same model.
+  const bare = m.replace(/:[a-z-]+$/i, "").replace(/[-@](\d{8}|\d{4}-\d{2}-\d{2}|latest|preview(-\d+)?)$/i, "");
   if (/^claude/i.test(bare)) {
     const parts = bare.split("-").slice(1);
     const family = parts.find((p) => /^[a-z]+$/i.test(p));
-    const nums = parts.filter((p) => /^\d+$/.test(p));
+    // claude-haiku-5-5 and claude-haiku-5.5 (as OpenRouter spells it) alike: Haiku 5.5.
+    const nums = parts.filter((p) => /^\d+(\.\d+)?$/.test(p));
     return [family && cap(family), nums.join(".")].filter(Boolean).join(" ") || bare;
   }
   if (/^gpt/i.test(bare)) {
