@@ -6,7 +6,45 @@ import { WorthALook, type Tone, type Worth } from "./worthLook";
 import "./traces.css";
 
 export type Named = { key: string; category: string; situation: string };
-export type Arm = { sessions: number; with_outcome: number; went_well: number };
+/** The person stepping in on the agent, each session part counted as the holdout readout counts it: interventions are corrected
+ * requests, interrupts and mid-turn messages; `followups`, every message after the first. Servers before it send none. */
+export type Stepped = {
+  sessions: number;
+  corrected: number;
+  interrupts: number;
+  mid_turn: number;
+  followups: number;
+  /** Lookups (files read, code and web searched), and those repeating one made earlier in the same session. */
+  lookups?: number;
+  lookups_again?: number;
+};
+/** Standing rules people told their agents, over the sessions a rule-giving grader graded: repeats are rules a
+ * different person told earlier; preventable ones, rules at least two others had. */
+export type Rules = { sessions: number; rules: number; repeats: number; preventable: number };
+/** Repeat corrections per 100 sessions, once `sessions` reaches `min`. */
+export const repeatsPer100 = (r: Rules | undefined, min: number): number | null =>
+  r && r.sessions >= min ? (100 * r.repeats) / r.sessions : null;
+/** Interventions a session, once `sessions` reaches `min`. */
+export const perSession = (s: Stepped | undefined, min: number): number | null =>
+  s && s.sessions >= min ? (s.corrected + s.interrupts + s.mid_turn) / s.sessions : null;
+export type Arm = {
+  sessions: number;
+  with_outcome: number;
+  went_well: number;
+  stepped_in?: Stepped;
+  /** Sessions a team note was routed to: served, or (held out) withheld. */
+  routed?: number;
+  rules?: Rules;
+  /** The same figures over its routed sessions only: those a team note matched. */
+  among_routed?: Arm;
+  /** Of them, priced sessions and their spend at list price; sessions with usage and their model calls. */
+  priced?: number;
+  cost_usd?: number;
+  with_usage?: number;
+  turns?: number;
+  /** Held out, yet served a team note anyway: left out of the comparison. */
+  leaked?: number;
+};
 export type ModelUse = {
   input: number;
   cache_write: number;
@@ -62,6 +100,10 @@ export type Totals = {
   tool_errors?: number;
   advice: Arm;
   holdout: Arm;
+  stepped_in?: Stepped;
+  rules?: Rules;
+  /** Team notes served in sessions given them that the judge read, and those it says the agent applied. */
+  notes_applied?: { judged: number; applied: number };
 };
 export type Day = {
   day: string | null;
@@ -274,7 +316,7 @@ export function StatTiles({
 
 /** Sessions given advice against those held out: how many of each went well, once each arm has enough. Until then, no
  * tile: a dash would say only that there is nothing to compare yet. */
-function compare(a: Arm, h: Arm): Tile | null {
+export function compare(a: Arm, h: Arm): Tile | null {
   const label = "Advice vs held out";
   if (a.with_outcome < COMPARE_MIN || h.with_outcome < COMPARE_MIN) return null;
   const ra = a.went_well / a.with_outcome;

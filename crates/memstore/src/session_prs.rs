@@ -61,6 +61,13 @@ pub struct Event {
     /// The PR that reverted it, or that fixed a regression it caused.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub by: Option<u64>,
+    /// On `merged`, as the GitHub App's webhook read the PR: the reviews by people that asked for changes before it
+    /// merged (each a round the author had to answer).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_rounds: Option<u32>,
+    /// On `merged`: whether CI passed on the PR's first pushed commit, as its check runs there ended.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ci_first_push: Option<bool>,
 }
 
 /// The event kinds [`crate::sessions::pr_event`] takes.
@@ -915,9 +922,21 @@ pub fn dedupe(prs: &mut Vec<Pr>) {
     *prs = out;
 }
 
-/// Adds `e` to `pr`'s events, once; whether it was new.
+/// Adds `e` to `pr`'s events, once; whether it was new. The same event again fills in what the first didn't say
+/// (a merge git saw first, then the webhook's with its review rounds and CI).
 pub fn note(pr: &mut Pr, e: Event) -> bool {
-    if pr.events.iter().any(|x| x.kind == e.kind && x.by == e.by) || pr.events.len() >= MAX_EVENTS {
+    if let Some(x) = pr
+        .events
+        .iter_mut()
+        .find(|x| x.kind == e.kind && x.by == e.by)
+    {
+        let more = (x.review_rounds.is_none() && e.review_rounds.is_some())
+            || (x.ci_first_push.is_none() && e.ci_first_push.is_some());
+        x.review_rounds = x.review_rounds.or(e.review_rounds);
+        x.ci_first_push = x.ci_first_push.or(e.ci_first_push);
+        return more;
+    }
+    if pr.events.len() >= MAX_EVENTS {
         return false;
     }
     pr.events.push(e);

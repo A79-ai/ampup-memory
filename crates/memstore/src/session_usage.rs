@@ -71,6 +71,13 @@ pub struct Usage {
     /// By tool, as the harness names it; empty where the client didn't say.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub tools: BTreeMap<String, ToolUse>,
+    /// Of `tool_calls`, those that looked something up (a file read, a code or web search), counted by the client
+    /// from the full calls before its transcript was shortened; none where the client didn't say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lookups: Option<u64>,
+    /// Of `lookups`, those the same tool made earlier in the session with the same input: work done twice.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lookups_again: Option<u64>,
 }
 
 impl Usage {
@@ -90,7 +97,8 @@ fn refuse(m: &str) -> anyhow::Error {
 }
 
 /// `end_session`'s `usage`: none when absent or null; refused when it isn't `{models: {<model>: {input, cache_write,
-/// cache_write_1h?, cache_read, output, calls}}, tool_calls, tool_errors?, tools?: {<tool>: {calls, errors}}}` with whole numbers, at
+/// cache_write_1h?, cache_read, output, calls}}, tool_calls, tool_errors?, tools?: {<tool>: {calls, errors}}, lookups?,
+/// lookups_again?}` with whole numbers, at
 /// most [`MODELS_MAX`] models and [`TOOLS_MAX`] tools, and no more failures than calls.
 pub fn parse(v: &Value) -> Result<Option<Usage>> {
     if v.is_null() {
@@ -121,6 +129,16 @@ pub fn parse(v: &Value) -> Result<Option<Usage>> {
     };
     if out.tool_errors.is_some_and(|e| e > out.tool_calls) {
         return Err(refuse("tool_errors is at most tool_calls"));
+    }
+    // Lookups, and of them those made before, said together or not at all.
+    if !v["lookups"].is_null() {
+        let (all, again) = (count(v, "lookups")?, count(v, "lookups_again")?);
+        if all > out.tool_calls || again > all {
+            return Err(refuse(
+                "lookups is at most tool_calls, lookups_again at most lookups",
+            ));
+        }
+        (out.lookups, out.lookups_again) = (Some(all), Some(again));
     }
     match &v["tools"] {
         Value::Null => {}

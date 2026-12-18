@@ -5710,6 +5710,9 @@ const USAGE_TOOLS_MAX: usize = 64;
 /// hour (`cache_write_1h`), which cost more. None where no entry carries usage.
 fn usage_of(entries: &[Value], subs: &[Value]) -> Option<Value> {
     let mut seen = std::collections::HashSet::new();
+    // Each lookup call as made (its tool and full input), and how many repeated one made before it.
+    let mut lookups_seen: std::collections::HashSet<String> = Default::default();
+    let (mut lookups, mut lookups_again) = (0u64, 0u64);
     let mut models: std::collections::BTreeMap<String, [u64; 6]> = Default::default();
     let mut tools = 0u64;
     let mut errors = 0u64;
@@ -5742,6 +5745,10 @@ fn usage_of(entries: &[Value], subs: &[Value]) -> Option<Value> {
                 continue;
             }
             tools += 1;
+            if let Some(call) = lookup_call(b) {
+                lookups += 1;
+                lookups_again += u64::from(!lookups_seen.insert(call));
+            }
             let name = clip(b["name"].as_str().unwrap_or("unknown"), 100);
             if by_tool.contains_key(&name) || by_tool.len() < USAGE_TOOLS_MAX {
                 by_tool.entry(name.clone()).or_default()[0] += 1;
@@ -5796,7 +5803,8 @@ fn usage_of(entries: &[Value], subs: &[Value]) -> Option<Value> {
         .map(|(t, [calls, errors])| (t, json!({"calls": calls, "errors": errors.min(calls)})))
         .collect();
     Some(
-        json!({"models": models, "tool_calls": tools, "tool_errors": errors.min(tools), "tools": by_tool}),
+        json!({"models": models, "tool_calls": tools, "tool_errors": errors.min(tools), "tools": by_tool,
+                "lookups": lookups.min(tools), "lookups_again": lookups_again.min(lookups)}),
     )
 }
 
@@ -5832,6 +5840,36 @@ fn subagent_entries(main: Option<&Path>, entries: &[Value], partway: bool) -> Ve
             })
         })
         .collect()
+}
+
+/// The tools that look something up (a file read, a code or web search) rather than do work.
+const LOOKUP_TOOLS: [&str; 7] = [
+    "Read",
+    "NotebookRead",
+    "Grep",
+    "Glob",
+    "LS",
+    "WebFetch",
+    "WebSearch",
+];
+/// Shell commands that only read or find: a lookup run as `Bash`.
+const LOOKUP_COMMANDS: [&str; 12] = [
+    "cat", "sed", "head", "tail", "less", "bat", "nl", "grep", "rg", "find", "ls", "tree",
+];
+
+/// A Claude Code `tool_use` block's call as made, when it looks something up ([`LOOKUP_TOOLS`], or a `Bash` command
+/// whose first word is one of [`LOOKUP_COMMANDS`]): its tool and its whole input, unshortened, so two calls are the
+/// same only when every argument is. None for any other call. Kept in memory while counting, never sent.
+fn lookup_call(b: &Value) -> Option<String> {
+    let name = b["name"].as_str()?;
+    let input = &b["input"];
+    let lookup = LOOKUP_TOOLS.contains(&name)
+        || (name == "Bash"
+            && input["command"]
+                .as_str()
+                .and_then(|c| c.split_whitespace().next())
+                .is_some_and(|w| LOOKUP_COMMANDS.contains(&w)));
+    lookup.then(|| format!("{name} {input}"))
 }
 
 /// What `entries`' model calls from entry `from` on used, from the harness's transcript, shaped as [`usage_of`]'s:

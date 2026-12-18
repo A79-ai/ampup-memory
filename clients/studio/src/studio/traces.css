@@ -375,7 +375,7 @@
 }
 .tov-kinds {
   display: inline-block;
-  max-width: 34ch;
+  max-width: 22ch;
   overflow: hidden;
   text-overflow: ellipsis;
   vertical-align: bottom;
