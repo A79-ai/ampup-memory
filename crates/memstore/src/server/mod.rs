@@ -14431,6 +14431,73 @@ async fn directory_change(
         v["scope"] = json!(scope.to_string());
         return Ok(v);
     }
+    if req["op"] == "advice_as" {
+        // The advice one of the org's members would be served for `question`, now or as memory stood at `at`
+        // ([`advice_as`]): their own notes and own advice included, which no one else reads. The org's admins (and
+        // the operator), never a key, unless the org keeps its members' notes from its admins (`notes_admins` or
+        // `activity` off). Read only, and each ask audited with whose advice it was and the question.
+        let org = req["org"].as_str().unwrap_or_default();
+        crate::check_name("org", org).map_err(|e| Invalid(e.to_string()))?;
+        let dir = Directory::load(&store).await?;
+        if via.key.is_some() || (!superuser && !dir.is_admin(who.user(), via, org)) {
+            return Err(Refused(format!(
+                "{} may not ask for advice as org {org}'s members (only its admins may)",
+                who.user()
+            ))
+            .into());
+        }
+        if !dir.admins_read_notes(org) {
+            return Err(Refused(format!(
+                "org {org} keeps its members' notes from its admins (its notes_admins or activity setting is off)"
+            ))
+            .into());
+        }
+        let member = auth::norm_id(req["user"].as_str().unwrap_or_default().trim());
+        if member.is_empty() {
+            return Err(
+                Invalid("advice_as needs the member's id (user: their email)".into()).into(),
+            );
+        }
+        let team = req["team"].as_str().filter(|t| !t.is_empty());
+        // Someone the directory holds in the org (and the team, where one is named): invited, synced or added, never
+        // one only an email domain or a provider group admits, and not disabled.
+        if !dir.holds_member(&member, org, team)
+            || state.closures.any_disabled(std::slice::from_ref(&member))
+        {
+            return Err(Refused(format!(
+                "{member} is not a member of {} the directory holds",
+                match team {
+                    Some(t) => format!("org {org}'s team {t}"),
+                    None => format!("org {org}"),
+                }
+            ))
+            .into());
+        }
+        // A team is isolated from the rest of its org, its admins included: only its own readers.
+        let scope = match team {
+            Some(t) if superuser => Scope::team(org, t).map_err(|e| Invalid(e.to_string()))?,
+            Some(t) => dir
+                .resolve(who.user(), via, Some(org), Some(t))
+                .map_err(|e| Refused(format!("{e:#}")))?,
+            None => Scope::org(org).map_err(|e| Invalid(e.to_string()))?,
+        };
+        // Its model calls count against the org and are held to its limits, as the member's own `/advice` would be.
+        let asked = advice_as(state, &store, &scope, org, &member, &req);
+        let v = Box::pin(crate::log_org::with(Some(org), asked)).await?;
+        // Who asked what in whose name: in the org's audit where the asker belongs to it, else (the operator) in the
+        // operator's view. The question as it was asked, redacted.
+        let theirs = dir
+            .orgs
+            .get(org)
+            .filter(|_| !operator_reads(via) && dir.access(who.user(), via).contains_key(org))
+            .map(|o| (org, o.created_at));
+        let question = crate::hook::redact(req["question"].as_str().unwrap_or_default());
+        state
+            .audit
+            .advice_as(theirs, who.user(), &member, &scope.to_string(), &question);
+        eprintln!("advice_as: {} asked as {member} in {scope}", who.user());
+        return Ok(v);
+    }
     if req["op"] == "conversation" && !superuser && via.key.is_none() {
         // A person reads the transcript of a session of their own (the advice page links each one), as its admins
         // read anyone's: signed in, never a service key, whatever the org's activity setting.
@@ -20112,6 +20179,123 @@ fn advice_procedures(args: &Value) -> Result<Option<bool>, ()> {
         Value::Bool(b) => Ok(Some(*b)),
         _ => Err(()),
     }
+}
+
+/// `/admin {op: "advice_as", org, user, question, at?, team?, max_chars?, format?, procedures?}`: what `POST /advice`
+/// with no session answers `member` for `question` in `scope` (`situation`, `advice`, `skills`, their own note's
+/// `own_situation`, `shortlist`, `leads`, `scripts`, and as `advice_scope` what `/advice` calls `scope`, the other
+/// scope a line came from), as memory stood at `at` (an RFC 3339 time or a pin, as
+/// `x-memstore-at` takes them) or now; and the notes they kept that bear on it, as their session's first ask hands
+/// them (`remembered_for_you`, theirs; `team_shared`, the team's, which a session of the holdout arm is not handed).
+/// Read as they read it: their id, the closure pushed for them and what is shared with the whole org.
+///
+/// Strictly a read, through the same steps as `POST /advice` outside a session: no session is opened or found, no
+/// session id is passed on (so no holdout arm is drawn, nothing is recorded as served, handed or held back, and no
+/// script is marked seen), no lookup is traced into a session's row, and no advice call is logged for the member.
+async fn advice_as(
+    state: &State,
+    store: &Store,
+    scope: &Scope,
+    org: &str,
+    member: &str,
+    req: &Value,
+) -> Result<Value> {
+    use crate::people::directory::Invalid;
+    let req = said_redacted(req.clone());
+    let Some(question) = req["question"]
+        .as_str()
+        .map(str::trim)
+        .filter(|q| !q.is_empty())
+    else {
+        return Err(
+            Invalid("advice_as needs the question to ask as them (question)".into()).into(),
+        );
+    };
+    let max_chars = req["max_chars"].as_u64().map(|n| n.max(500) as usize);
+    let format = match req["format"].as_str() {
+        None => crate::advice::Format::from_env(),
+        Some(f) => crate::advice::Format::parse(f)
+            .ok_or_else(|| Invalid("format is notes or checklist".into()))?,
+    };
+    let procedures =
+        advice_procedures(&req).map_err(|()| Invalid("procedures is true or false".into()))?;
+    // A time that isn't one would read memory as it is now: refused, never taken as now.
+    let at = match &req["at"] {
+        Value::Null => None,
+        Value::String(a) if !a.trim().is_empty() => Some(a.trim()),
+        _ => {
+            return Err(Invalid(
+                "at is an RFC 3339 time or a pin, as x-memstore-at takes them (leave it out for now)".into(),
+            )
+            .into());
+        }
+    };
+    // Main's last state past what was written since, as `POST /advice` on main reads it.
+    if at.is_none() {
+        crate::lag_past_endings_here();
+    }
+    let session = crate::workspace::read_session(store, scope, None, at)
+        .await
+        .map_err(|e| Invalid(format!("memory as of {}: {e:#}", at.unwrap_or("now"))))?;
+    // As they read it signed in: their own id, the closure pushed for them, and what is shared with the whole org.
+    let mut groups = state.closures.apply(member, vec![]);
+    let all = auth::acl::org_wide(org);
+    if !groups.contains(&all) {
+        groups.push(all);
+    }
+    let who = Principal::from_parts(member.to_string(), groups);
+    let also = advice_reads(state, store, &session).await;
+    let notes = async {
+        let (_, notes, _) = crate::keep::with_about(&session, store, &who, state.fixed()).await?;
+        let judge = crate::keep::judges(store, scope).await;
+        let notes = crate::keep::bearing_on(question, notes, judge).await;
+        anyhow::Ok(crate::keep::within(crate::keep::NOTES, notes))
+    };
+    let (found, leads, notes) = tokio::join!(
+        advice(
+            &session,
+            store,
+            &who,
+            question,
+            (format, max_chars, procedures),
+            true,
+            &also,
+            None,
+        ),
+        addenda(&session, store, &who, question, (None, None), &also),
+        notes,
+    );
+    // Said as `/advice` says it: no model to route with by name, any other failure in the log alone.
+    let found = found.map_err(|e| -> anyhow::Error {
+        match e.downcast_ref::<ToolError>() {
+            Some(m) => Invalid(m.0.clone()).into(),
+            None => {
+                eprintln!("advice_as: advice for {member} in {scope} failed: {e:#}");
+                crate::report::failure("advice_as", &e);
+                Invalid(format!(
+                    "advice for {member} failed (the server's log says why)"
+                ))
+                .into()
+            }
+        }
+    })?;
+    let (mine, team) = notes?;
+    let mut v = with_leads(
+        crate::advice::served(found),
+        &leads,
+        req["max_chars"].as_u64(),
+    );
+    // The other scope a line came from, where one did (`/advice`'s `scope`): `scope` is the one asked in.
+    if let Some(from) = v.as_object_mut().and_then(|o| o.remove("scope")) {
+        v["advice_scope"] = from;
+    }
+    v["remembered_for_you"] = json!(mine);
+    v["team_shared"] = json!(team);
+    v["org"] = json!(org);
+    v["user"] = json!(member);
+    v["scope"] = json!(scope.to_string());
+    v["at"] = json!(at);
+    Ok(v)
 }
 
 /// The advice for `question` (`crate::advice::get_across`), routed by the extraction model, with every note

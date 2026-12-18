@@ -1516,6 +1516,13 @@ pub struct Settings {
     /// refused); on unless set false, and off wherever the org's `activity` is off.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transcripts_admins: Option<bool>,
+    /// Whether the org's admins may ask for advice as one of its members (`/admin {op: "advice_as"}`): what that
+    /// member would be served for a question, now or as memory stood at a time, their own notes and own advice
+    /// included, which no other member reads. Read only: no session is opened and nothing is recorded as served;
+    /// each ask is in the org's audit, naming whose advice it was and the question. An org setting (a team's is
+    /// refused); on unless set false, and off wherever the org's `activity` is off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notes_admins: Option<bool>,
     /// How the MCP `initialize` instructions and the descriptions of `start_session`, `get_advice`, `end_session`
     /// and `remember_memory` read: `default`, the session's call order (start_session first, get_advice when a
     /// task starts, remember_memory in the turn a preference is stated, end_session last); `purpose`, what memory
@@ -1756,6 +1763,7 @@ impl Settings {
             && self.profile.is_none()
             && self.transcripts.is_none()
             && self.transcripts_admins.is_none()
+            && self.notes_admins.is_none()
             && self.instructions.is_none()
             && self.prune.is_none()
             && self.fact_checks.is_none()
@@ -1924,6 +1932,9 @@ impl Settings {
         }
         if other.transcripts_admins.is_some() {
             self.transcripts_admins = other.transcripts_admins;
+        }
+        if other.notes_admins.is_some() {
+            self.notes_admins = other.notes_admins;
         }
         if other.prune.is_some() {
             self.prune = other.prune;
@@ -2160,7 +2171,7 @@ fn chain(prev: &str, e: &Event) -> String {
 
 /// What a snapshot's state means changes when the fold does: a snapshot of another format is never
 /// loaded (the log is replayed instead). Bump it with any change to what [`Directory::apply_events`] does.
-pub const SNAPSHOT_FORMAT: i64 = 20;
+pub const SNAPSHOT_FORMAT: i64 = 21;
 
 /// A folded snapshot of the directory log (`memory_system.directory_snapshot`): the state after the log's
 /// first `events` changes, the last of them at `at`.
@@ -3626,6 +3637,15 @@ impl Directory {
     pub fn admins_read_transcripts(&self, org: &str) -> bool {
         self.orgs.get(org).is_none_or(|o| {
             o.settings.transcripts_admins != Some(false) && o.settings.activity != Some(false)
+        })
+    }
+
+    /// Whether `org`'s admins may ask for advice as one of its members (`Settings::notes_admins`, `/admin {op:
+    /// "advice_as"}`): on unless the org set it false, or keeps each person's activity to themselves (`activity`
+    /// off), as [`Self::admins_read_transcripts`] is. On for an org the directory doesn't hold.
+    pub fn admins_read_notes(&self, org: &str) -> bool {
+        self.orgs.get(org).is_none_or(|o| {
+            o.settings.notes_admins != Some(false) && o.settings.activity != Some(false)
         })
     }
 
@@ -5472,6 +5492,9 @@ fn plan_change(dir: &Directory, actor: &Actor, change: &Change) -> Result<Vec<Ev
                     "transcripts_admins is the org's setting, not a team's: set it without a team"
                 );
             }
+            if team.is_some() && settings.notes_admins.is_some() {
+                invalid!("notes_admins is the org's setting, not a team's: set it without a team");
+            }
             if team.is_some() && settings.digest.is_some() {
                 invalid!("digest is the org's setting, not a team's: set it without a team");
             }
@@ -5498,7 +5521,7 @@ fn plan_change(dir: &Directory, actor: &Actor, change: &Change) -> Result<Vec<Ev
             }
             if settings.is_empty() {
                 invalid!(
-                    "settings names nothing to set (settings: {{\"compile\": true|false, \"compile_sources\": [\"<source prefix>\" | \"*\"], \"compile_batch\": <sources>, \"compile_kind\": \"errors\"|\"changes\"|\"conversations\", \"compile_kind_sources\": [\"<source prefix>\"], \"compile_kinds\": {{\"<kind>\": [\"<source prefix>\"]}}, \"advice\": true|false, \"advice_procedures\": true|false, \"advice_scripts\": true|false, \"advice_evidence\": <people>, \"advice_learn_people\": <people>, \"advice_personal_runs\": <runs>|\"off\", \"advice_learn_exclude\": [\"<user id>\"], \"share_people\": <people>, \"advice_holdout\": <0 to 1>, \"handover_holdout\": <0 to 1>, \"share_facts\": true|false, \"advice_skills\": \"fallback\"|\"together\"|\"off\", \"error_leads\": true|false, \"extract\": true|false, \"train_log\": true|false, \"advice_traces\": true|false, \"classic_ranking\": true|false, \"graph_ranking\": true|false, \"judged_ranking\": true|false, \"purge\": true|false, \"activity\": true|false, \"session_branches\": true|false, \"auto_review\": true|false, \"skill_review\": true|false, \"schema_growth\": true|false, \"pii\": true|false, \"digest\": true|false, \"require_mfa\": true|false, \"require_sso\": true|false, \"freshness\": true|false, \"conflicts\": true|false, \"advice_curation\": true|false, \"advice_merge\": \"conservative\"|\"aggressive\", \"advice_automated\": true|false, \"advice_eval\": true|false, \"profile\": true|false, \"instructions\": \"default\"|\"purpose\", \"transcripts\": true|false, \"transcripts_admins\": true|false, \"prune\": true|false, \"fact_checks\": true|false, \"notes_decide\": true|false, \"reads\": [\"team:<org>/<team>\"], \"lenses\": {{\"schema\": \"<built-in>\", \"version\": <n>, \"lenses\": [{{\"id\", \"name\", \"connector\", \"goals\", \"factTypes\", \"filter\"}}]}}, \"extract_model\" | \"compile_model\" | \"aip_model\" | \"advice_model\" | \"advice_route_model\" | \"judge_model\": \"<model>\", \"context\": \"<markdown>\"}})"
+                    "settings names nothing to set (settings: {{\"compile\": true|false, \"compile_sources\": [\"<source prefix>\" | \"*\"], \"compile_batch\": <sources>, \"compile_kind\": \"errors\"|\"changes\"|\"conversations\", \"compile_kind_sources\": [\"<source prefix>\"], \"compile_kinds\": {{\"<kind>\": [\"<source prefix>\"]}}, \"advice\": true|false, \"advice_procedures\": true|false, \"advice_scripts\": true|false, \"advice_evidence\": <people>, \"advice_learn_people\": <people>, \"advice_personal_runs\": <runs>|\"off\", \"advice_learn_exclude\": [\"<user id>\"], \"share_people\": <people>, \"advice_holdout\": <0 to 1>, \"handover_holdout\": <0 to 1>, \"share_facts\": true|false, \"advice_skills\": \"fallback\"|\"together\"|\"off\", \"error_leads\": true|false, \"extract\": true|false, \"train_log\": true|false, \"advice_traces\": true|false, \"classic_ranking\": true|false, \"graph_ranking\": true|false, \"judged_ranking\": true|false, \"purge\": true|false, \"activity\": true|false, \"session_branches\": true|false, \"auto_review\": true|false, \"skill_review\": true|false, \"schema_growth\": true|false, \"pii\": true|false, \"digest\": true|false, \"require_mfa\": true|false, \"require_sso\": true|false, \"freshness\": true|false, \"conflicts\": true|false, \"advice_curation\": true|false, \"advice_merge\": \"conservative\"|\"aggressive\", \"advice_automated\": true|false, \"advice_eval\": true|false, \"profile\": true|false, \"instructions\": \"default\"|\"purpose\", \"transcripts\": true|false, \"transcripts_admins\": true|false, \"notes_admins\": true|false, \"prune\": true|false, \"fact_checks\": true|false, \"notes_decide\": true|false, \"reads\": [\"team:<org>/<team>\"], \"lenses\": {{\"schema\": \"<built-in>\", \"version\": <n>, \"lenses\": [{{\"id\", \"name\", \"connector\", \"goals\", \"factTypes\", \"filter\"}}]}}, \"extract_model\" | \"compile_model\" | \"aip_model\" | \"advice_model\" | \"advice_route_model\" | \"judge_model\": \"<model>\", \"context\": \"<markdown>\"}})"
                 );
             }
             check_values(settings)?;

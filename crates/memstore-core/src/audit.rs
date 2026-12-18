@@ -21,7 +21,9 @@
 //!   came back and (up to [`MAX_READ_IDS`]) which episodes they were from, and a personal key's owner. Ids are the
 //!   store's own, never anything the caller typed. A request whose read doesn't go through the shared read path (a query, a
 //!   brief) is a row with no episodes. An admin's read of members' session transcripts ([`TRANSCRIPT_READS`]) is one
-//!   too, naming whose transcript it was (`of`) instead of a key's owner.
+//!   too, naming whose transcript it was (`of`) instead of a key's owner. So is an admin's ask for advice as a member
+//!   ([`ADVICE_AS`]), naming whose advice it was (`of`) and the question they asked for them: the one row that keeps
+//!   text a caller typed, redacted and cut short ([`Recorder::advice_as`]).
 //! - `maintenance`: a run of the server's own storage maintenance that rewrites a system table (the ledger's
 //!   compaction, [`maintenance`]): what it did, in counts only, and how it ended. Under no org, by the
 //!   server (`server`): the operator's view.
@@ -32,7 +34,8 @@
 //! view of the table only. So nobody can write into another org's audit, and an org's admins never see
 //! rows made by callers outside their org.
 //!
-//! Nothing a caller types is stored. A row holds values from fixed sets only: a reason code
+//! Nothing a caller types is stored, but for the question of an admin's ask for advice as a member ([`ADVICE_AS`]),
+//! which the org's audit keeps so its people can see what was asked in their name. A row holds values from fixed sets only: a reason code
 //! ([`Reason`]), a route template ([`route`], never the query string), an MCP tool from the server's own
 //! list ([`mcp_path`]), a provider code, and org and scope names the directory resolved. The caller column
 //! holds the identity the server verified (a provider-verified email, `key:<org>/<name>`, a file key's id,
@@ -401,11 +404,20 @@ pub fn mcp_path(tool: &str) -> &'static str {
 /// `read` row whose `of` names whose transcript it was ([`Recorder::transcript_read`]).
 pub const TRANSCRIPT_READS: [&str; 2] = ["/admin transcripts", "/admin transcript"];
 
+/// The path an admin's (or the operator's) ask for advice as one of the org's members is recorded under (`/admin
+/// {op: "advice_as"}`): a `read` row whose `of` names the member and whose `question` is what was asked
+/// ([`Recorder::advice_as`]).
+pub const ADVICE_AS: &str = "/admin advice_as";
+
+/// The longest question an [`ADVICE_AS`] row keeps, in characters.
+const MAX_QUESTION: usize = 1_000;
+
 fn known_path(p: &str) -> bool {
     p == "other"
         || p == "/mcp other"
         || ROUTES.contains(&p)
         || TRANSCRIPT_READS.contains(&p)
+        || p == ADVICE_AS
         || MCP_TOOLS.iter().any(|(_, q)| *q == p)
 }
 
@@ -458,7 +470,7 @@ pub struct Entry {
     /// `refusal`: the HTTP status.
     pub status: Option<i64>,
     /// `read` of members' session transcripts ([`TRANSCRIPT_READS`]): whose transcript it was, as the directory
-    /// holds them.
+    /// holds them. `read` of advice as a member ([`ADVICE_AS`]): the member.
     /// `key`, `read`: a personal key's owner (the member it was made for, as the directory holds them: a verified
     /// email, lower case). None for a key no one owns (a connector's, an automation's) and for every other row.
     pub owner: Option<String>,
@@ -547,18 +559,26 @@ impl Entry {
             }
             Kind::Read => {
                 o.insert("items".into(), json!(self.reads));
-                let ids: Vec<&str> = self
-                    .detail
-                    .as_deref()
-                    .unwrap_or_default()
-                    .split(',')
-                    .filter(|i| !i.is_empty())
-                    .collect();
-                o.insert("episodes".into(), json!(ids));
-                let of = self
-                    .path
-                    .as_deref()
-                    .is_some_and(|p| TRANSCRIPT_READS.contains(&p));
+                let advice_as = self.path.as_deref() == Some(ADVICE_AS);
+                if advice_as {
+                    // The question asked in the member's name, as it was kept (redacted, cut short).
+                    o.insert("question".into(), json!(self.detail));
+                    o.insert("episodes".into(), json!([]));
+                } else {
+                    let ids: Vec<&str> = self
+                        .detail
+                        .as_deref()
+                        .unwrap_or_default()
+                        .split(',')
+                        .filter(|i| !i.is_empty())
+                        .collect();
+                    o.insert("episodes".into(), json!(ids));
+                }
+                let of = advice_as
+                    || self
+                        .path
+                        .as_deref()
+                        .is_some_and(|p| TRANSCRIPT_READS.contains(&p));
                 if let Some(owner) = &self.owner {
                     o.insert(if of { "of" } else { "owner" }.into(), json!(owner));
                 }
@@ -619,6 +639,11 @@ fn owner_id(owner: &str) -> String {
 
 /// A caller id as it may be stored: no control characters, nothing shaped like a key or a token, bounded.
 pub fn clean(s: &str) -> String {
+    clean_to(s, MAX_TEXT)
+}
+
+/// [`clean`], kept to `max` characters.
+fn clean_to(s: &str, max: usize) -> String {
     let s: String = s
         .chars()
         .map(|c| if c.is_control() { ' ' } else { c })
@@ -646,7 +671,7 @@ pub fn clean(s: &str) -> String {
             }
         }
     }
-    out.chars().take(MAX_TEXT).collect()
+    out.chars().take(max).collect()
 }
 
 /// Text for a terminal: control characters (tabs, newlines, escapes) shown as escapes, never acted on.
@@ -996,6 +1021,25 @@ impl Recorder {
         episodes: &[String],
     ) {
         self.read(org, actor, author, scope, route, episodes.len(), episodes);
+    }
+
+    /// An admin or the operator (`actor`) asked for advice in `scope` as `member` would be served it ([`ADVICE_AS`]):
+    /// a `read` row of its own per ask, naming the member (`of`) and keeping `question` (already redacted by the
+    /// caller; control characters and anything that looks like a key or a token taken out here too, at most
+    /// [`MAX_QUESTION`] characters), so the org can tell who asked what in whose name, and when.
+    pub fn advice_as(&self, org: OrgOf, actor: &str, member: &str, scope: &str, question: &str) {
+        let mut e = Entry::new(now_us(), Kind::Read, org_name(org), clean(actor));
+        e.owner = Some(owner_id(member));
+        e.scope = Some(clean(scope));
+        e.path = Some(ADVICE_AS.to_string());
+        e.reads = 1;
+        e.detail = Some(clean_to(question, MAX_QUESTION));
+        let mut p = self.pending.lock().unwrap();
+        if p.reads.len() >= MAX_READS {
+            p.dropped += 1;
+            return;
+        }
+        p.reads.push(e);
     }
 
     /// Also send each event to `sink` as it is flushed.

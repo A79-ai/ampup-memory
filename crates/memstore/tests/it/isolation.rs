@@ -7393,6 +7393,88 @@ async fn a_persons_profile_reaches_no_one_else() {
             "carol {path}: {answer}"
         );
     }
+
+    // Advice asked as Carol (`/admin {op: "advice_as"}`) hands what her own first ask would: her notes, which only
+    // acme's admins (and the operator) read that way, each ask in the audit naming her and the question. Not a plain
+    // member, another org's admin or acme's reader key; not for someone the org doesn't hold; and not once acme sets
+    // `notes_admins` false (an org setting, refused for a team).
+    let ask_as =
+        |user: &str| json!({"op": "advice_as", "org": "acme", "user": user, "question": task});
+    let alice = person("alice@acme.com");
+    let (status, body) = post(&format!("{s}/admin"), &alice, &ask_as("carol@acme.com")).await;
+    assert_eq!(status, 200, "acme's admin asking as carol: {body}");
+    assert_sees("advice as carol", &body, &["xprofcarol".to_string()]);
+    assert_clean("advice as carol", &body, &["xprofbob".to_string()], &[]);
+    let (status, body) = post(&format!("{s}/admin"), ADMIN_KEY, &ask_as("carol@acme.com")).await;
+    assert_eq!(status, 200, "the operator asking as carol: {body}");
+    assert_sees(
+        "the operator's advice as carol",
+        &body,
+        &["xprofcarol".to_string()],
+    );
+    for (bearer, what, user) in [
+        (&bob, "a plain member", "carol@acme.com"),
+        (
+            &person("gary@globex.com"),
+            "another org's admin",
+            "carol@acme.com",
+        ),
+        (&reader, "acme's reader key", "carol@acme.com"),
+        (
+            &alice,
+            "acme's admin, for globex's member",
+            "erin@globex.com",
+        ),
+    ] {
+        let (status, body) = post(&format!("{s}/admin"), bearer, &ask_as(user)).await;
+        assert_eq!(status, 403, "{what}: {body}");
+        assert!(!body.contains("xprofcarol"), "{what}: {body}");
+        checked += 1;
+    }
+    let (status, body) = post(
+        &format!("{s}/admin"),
+        &alice,
+        &json!({"op": "audit", "org": "acme", "kind": "read", "since_secs": 3600}),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    let v: Value = serde_json::from_str(&body).unwrap();
+    let rows: Vec<&Value> = v["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|r| r["path"] == "/admin advice_as")
+        .collect();
+    assert!(
+        rows.iter().any(|r| r["actor"] == "alice@acme.com"
+            && r["of"] == "carol@acme.com"
+            && r["question"] == task),
+        "acme's audit lacks its admin's ask as carol: {body}"
+    );
+    assert!(
+        rows.iter().all(|r| r["actor"] == "alice@acme.com"),
+        "acme's audit holds another's ask as carol: {body}"
+    );
+    let (status, body) = post(
+        &format!("{s}/admin"),
+        ADMIN_KEY,
+        &json!({"op": "audit", "operator": true, "kind": "read", "since_secs": 3600}),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert!(
+        body.contains("/admin advice_as") && body.contains("carol@acme.com"),
+        "the operator's view lacks its ask as carol: {body}"
+    );
+    let off = |team: Option<&str>| json!({"op": "set_settings", "org": "acme", "team": team, "settings": {"notes_admins": false}});
+    let (status, body) = post(&format!("{s}/admin"), &alice, &off(Some("a1"))).await;
+    assert_eq!(status, 400, "notes_admins set for a team: {body}");
+    let (status, body) = post(&format!("{s}/admin"), &alice, &off(None)).await;
+    assert_eq!(status, 200, "{body}");
+    let (status, body) = post(&format!("{s}/admin"), &alice, &ask_as("carol@acme.com")).await;
+    assert_eq!(status, 403, "notes_admins off: {body}");
+    assert!(!body.contains("xprofcarol"), "notes_admins off: {body}");
+    checked += 4;
     eprintln!("checked {checked} responses");
 }
 
