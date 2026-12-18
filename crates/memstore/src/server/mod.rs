@@ -12935,7 +12935,7 @@ fn keyed_gate<'a>(state: &'a State, req: &'a mut Request<Incoming>) -> Boxed<'a,
         let unauthorized = || {
             Some(json_reply(
                 StatusCode::UNAUTHORIZED,
-                json!({"error": "unauthorized: this port takes the org's reader and writer keys (Authorization: Bearer msk_...)"}),
+                json!({"error": "unauthorized: this is the server's keyed port (--keyed-port), which takes only the org's reader and writer keys (Authorization: Bearer msk_...). On this machine the server's own port (`serve --local`, 8080 by default) needs no token"}),
             ))
         };
         let Some(token) = bearer else {

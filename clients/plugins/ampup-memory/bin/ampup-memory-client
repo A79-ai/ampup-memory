@@ -38,7 +38,9 @@ if [ "${1:-}" = hook ] && [ "${2:-}" != status ]; then
   case ${AMPUP_MEMORY_HOOKS:-${MEMSTORE_HOOKS:-}} in [Oo][Ff][Ff]) exit 0 ;; esac
 fi
 default_server=https://memory-api.ampup.ai
-# The client takes the plugin's own server where nothing else names one (crate::local::default_server).
+# The client takes the plugin's own server where nothing else names one (crate::local::default_server), and no local
+# server answers on 127.0.0.1 at the port below (crate::local::found): the client checks, not this script, which
+# forks nothing on the common path.
 if [ -n "$default_server" ] && [ -z "${AMPUP_MEMORY_DEFAULT_SERVER:-}" ]; then
   export AMPUP_MEMORY_DEFAULT_SERVER=$default_server
 fi
