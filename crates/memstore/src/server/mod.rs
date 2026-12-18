@@ -2384,7 +2384,11 @@ pub async fn serve_with(
             ));
             tokio::spawn(crate::loads::by("keep_warm", keep_warm(st.clone())));
             if st.role != Role::Worker {
-                st.background("studio_warm", warm_studio(st.clone(), plan));
+                if std::env::var("AMPUP_MEMORY_STUDIO_PRELOAD").is_ok_and(|v| v == "off") {
+                    eprintln!("Studio warm-up: disabled by AMPUP_MEMORY_STUDIO_PRELOAD");
+                } else {
+                    st.background("studio_warm", warm_studio(st.clone(), plan));
+                }
             }
         });
     }
