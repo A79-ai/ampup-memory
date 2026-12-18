@@ -108,6 +108,7 @@ nav button:focus-visible,.go:focus-visible{outline:2px solid var(--sage);outline
 .ptr small{font-size:14px;line-height:1.4;color:var(--sage-b)}
 .cta{display:inline-flex;align-items:center;gap:10px;align-self:flex-start;font:600 16px var(--sans);background:var(--gold);color:var(--ink);text-decoration:none;border-radius:3px;padding:14px 24px;min-height:48px;box-shadow:0 14px 30px -12px rgba(255,183,18,.7)}
 .cta:hover{background:#e0a20f}
+.note a{color:var(--gold);text-decoration:underline;text-underline-offset:3px;white-space:nowrap}
 .cta:focus-visible{outline:2px solid var(--sage);outline-offset:3px}
 .ctas{display:flex;flex-wrap:wrap;align-items:center;gap:12px;margin-top:6vh}
 .star{display:inline-flex;align-items:center;gap:10px;font:600 16px var(--sans);color:var(--cream);text-decoration:none;border-radius:3px;padding:14px 22px;min-height:48px;box-shadow:inset 0 0 0 1px rgba(253,252,247,.28)}
@@ -211,7 +212,7 @@ nav button:focus-visible,.go:focus-visible{outline:2px solid var(--sage);outline
     <h2>tokens for you.</h2>
     <p class="lead" id="tok-lead"></p>
     <div class="rows" id="tokens"></div>
-    <p class="note" style="border-color:var(--gold)">Long sessions cost more because Claude re-reads them every turn. With AmpUp Memory you can start fresh more often, and lose nothing.</p>
+    <p class="note" style="border-color:var(--gold)">Long sessions cost more because Claude re-reads them every turn. With AmpUp Memory you can start fresh more often, and lose nothing. <a id="trace-link" target="_blank" rel="noopener">See where your tokens go &rarr;</a></p>
     <p class="src" id="tok-src"></p>
   </div>
 </section>
@@ -553,6 +554,7 @@ if(fits.length) set('fits',fits.map(([n,t,s])=>`<div><strong>${fmt(n)}</strong><
 // The end
 set('end-tag',`See you in ${Y+1}`);
 set('end-h',`What are you changing <em>in ${Y+1}?</em>`);
+$('trace-link').href=`https://www.ampup.ai/trace-analytics?utm_source=wrapped&utm_medium=cli&utm_campaign=wrapped_${Y}`;
 $('end-cta').href=`https://memory.ampup.ai/?utm_source=wrapped&utm_medium=cli&utm_campaign=wrapped_${Y}`;
 const made=new Date(D.made*1000);
 set('end-src',`Wrapped by AmpUp Memory · ${md(made)}, ${made.getFullYear()}. Made from three Claude Code files on this computer; only counts were kept, nothing uploaded.`);
