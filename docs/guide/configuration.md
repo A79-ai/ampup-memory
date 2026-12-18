@@ -18,6 +18,7 @@ over the server's variables where both exist; a team's setting wins over its org
 | `AMPUP_MEMORY_MAX_STALENESS_MS` (1000), `AMPUP_MEMORY_HARD_STALENESS_MS` (60000) | How stale a cached read may be before a background refresh, and before a read blocks. |
 | `AMPUP_MEMORY_CATALOG_REFRESH_SECS` (300) | How often the catalog connection is rebuilt for fresh tokens. |
 | `AMPUP_MEMORY_STORAGE_REQUESTS` (64) | Object-store requests in flight per process. |
+| `AMPUP_MEMORY_MAX_BLOCKING_THREADS` (Tokio default, 512) | Optional positive limit on blocking threads for `serve`, in addition to async workers. Excess work queues. Very low limits can stall file I/O. The memory log reports total serving runtime threads, their peak, and how long its sample waited to start. |
 | `AMPUP_MEMORY_READY_TIMEOUT_SECS` (300) | Log a warning if startup takes this long. The server stays unready until required reads succeed. This also bounds how long a standalone loopback request can wait for startup. |
 | `AMPUP_MEMORY_STUDIO_PRELOAD` (on) | Preload Studio in the background after readiness. Set to `off` to skip the entire startup job, including reader priming. Studio then loads data on demand. Serving readiness checks are unchanged. |
 | `AMPUP_MEMORY_PRIME_AT_ONCE` (1), `AMPUP_MEMORY_PRIME_SECS` (60) | Number of Studio readers per background batch (0 disables reader priming) and the shared time budget to start priming additional scopes. The served scope and the cell's own org and teams are exempt from the time budget. |
