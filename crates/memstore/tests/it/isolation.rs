@@ -9869,3 +9869,151 @@ async fn a_replay_reaches_only_the_traces_readers() {
     );
     assert!(checked >= 29, "{checked}");
 }
+
+/// `/remember` reads `for` as `remember_memory` does: "me" keeps the note to its writer, "team" gives it to everyone
+/// who reads the memory, and anything else is refused. Carol's "me" note is read by her alone: Dave, in the same org,
+/// gets none of it by its episode id or by search, while her "team" note reaches him. A key, which no ACL entry names
+/// alone, is refused "me" rather than written for everyone. Before, the route read no `for`, and a "me" note was
+/// everyone's in the org.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_note_remembered_over_http_for_me_reaches_no_one_else() {
+    let dir = tempfile::tempdir().unwrap();
+    let catalog = platform::local_dir(dir.path()).await.unwrap();
+    let store =
+        Store::new(catalog.clone()).with_index_base(dir.path().join("index").display().to_string());
+    store.ensure_scope(&Scope::Org).await.unwrap();
+    let issuer = start_idp().await;
+    let keys = json!([{"id":"platform","sha256":auth::hex(&sha2::Sha256::digest(ADMIN_KEY.as_bytes())),"user":"svc:platform","admin":true}]);
+    let tauth = TokenAuth::new(Some(&keys.to_string()), None)
+        .unwrap()
+        .allow_local_issuers()
+        .with_oidc(
+            OidcConfig::discover(&issuer, vec![CLIENT_ID.into()])
+                .await
+                .unwrap(),
+        );
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(serve_with(
+        port,
+        Scope::Org,
+        vec![],
+        Options {
+            listener: Some(listener),
+            catalog: Some(catalog),
+            index_base: Some(store.index_base().to_string()),
+            token_auth: Some(tauth),
+            ..Default::default()
+        },
+    ));
+    let url = format!("http://127.0.0.1:{port}");
+    let bot = format!("msk_{}httpbot", uuid::Uuid::new_v4().simple());
+    for change in [
+        json!({"op":"create_org","org":"acme","admin":"alice@acme.com"}),
+        json!({"op":"invite","org":"acme","members":[{"user":"carol@acme.com"},{"user":"dave@acme.com"}]}),
+        json!({"op":"create_key","org":"acme","name":"bot","role":"writer","key":bot}),
+    ] {
+        admin(&url, change).await;
+    }
+    let (carol, dave) = (
+        id_token(&issuer, "carol@acme.com"),
+        id_token(&issuer, "dave@acme.com"),
+    );
+    let remember = async |bearer: &str, body: Value| -> (u16, Value) {
+        let (status, raw) = post(&format!("{url}/remember?org=acme"), bearer, &body).await;
+        (status, serde_json::from_str(&raw).unwrap_or(Value::Null))
+    };
+    let (status, mine) = remember(
+        &carol,
+        json!({"source": "notes", "body": "xhttpmine carol keeps her deploy checklist", "for": "me"}),
+    )
+    .await;
+    assert_eq!(status, 200, "{mine}");
+    let (status, team) = remember(
+        &carol,
+        json!({"source": "notes", "body": "xhttpteam the deploy window is Tuesday", "for": "team"}),
+    )
+    .await;
+    assert_eq!(status, 200, "{team}");
+    assert_eq!(team["readers"], "everyone who reads org:acme", "{team}");
+    let read = async |bearer: &str, id: &Value| -> String {
+        let (_, raw) = mcp_call(
+            &url,
+            "?org=acme",
+            bearer,
+            "get_episode",
+            json!({"episode_id": id}),
+        )
+        .await;
+        tool_text(&raw).0
+    };
+    // Written beside the server's cache of the org's tables (up to a second behind): wait until Dave reads the team
+    // note, written after Carol's own.
+    let start = Instant::now();
+    while !read(&dave, &team["episode_id"]).await.contains("xhttpteam") {
+        assert!(
+            start.elapsed() < Duration::from_secs(30),
+            "dave never read carol's team note"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    assert!(
+        read(&carol, &mine["episode_id"])
+            .await
+            .contains("xhttpmine")
+    );
+    // Carol's search finds her note (its fact, written with it), so a search that misses it misses it by its ACL.
+    let start = Instant::now();
+    loop {
+        let (_, raw) = post(
+            &format!("{url}/search?org=acme"),
+            &carol,
+            &json!({"data": [[0, "xhttpmine deploy checklist", 10]]}),
+        )
+        .await;
+        if raw.contains("xhttpmine") {
+            break;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(30),
+            "carol's search never found her own note: {raw}"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    let text = read(&dave, &mine["episode_id"]).await;
+    assert!(
+        !text.contains("xhttpmine"),
+        "dave read carol's own note: {text}"
+    );
+    for (who, bearer) in [("dave", &dave), ("the bot", &bot)] {
+        let (_, raw) = post(
+            &format!("{url}/search?org=acme"),
+            bearer,
+            &json!({"data": [[0, "xhttpmine deploy checklist", 10]]}),
+        )
+        .await;
+        assert!(
+            !raw.contains("xhttpmine"),
+            "{who} found carol's own note: {raw}"
+        );
+    }
+    assert_eq!(mine["readers"], "user:carol@acme.com", "{mine}");
+    // What was stored, beside what was sent.
+    assert_eq!(
+        mine["source"], "mcp:remember_memory:carol@acme.com:notes",
+        "{mine}"
+    );
+    assert_eq!(mine["source_sent"], "notes", "{mine}");
+    let (status, v) = remember(
+        &carol,
+        json!({"source": "notes", "body": "xhttpodd", "for": "everyone"}),
+    )
+    .await;
+    assert_eq!(status, 400, "{v}");
+    let (status, v) = remember(
+        &bot,
+        json!({"source": "notes", "body": "xhttpbotmine the bot's own", "for": "me"}),
+    )
+    .await;
+    assert_eq!(status, 400, "a key's note for itself alone: {v}");
+}

@@ -125,7 +125,7 @@ the server says how to turn learning on.
 ```bash
 curl -s localhost:8080/remember -d '{"source": "note:deploy",
   "body": "Deploy billing with ./deploy.sh billing. Never deploy from a laptop on Fridays."}'
-# {"episode_id":"9b26c2…","readers":"everyone who reads org","scope":"org"}
+# {"episode_id":"9b26c2…","readers":"only this server's one caller (the person who runs it on this machine) and the keys made on it, which read as them","redacted":0,"scope":"org","source":"mcp:remember_memory:service caller:note:deploy","source_sent":"note:deploy"}
 ```
 
 ## 4. A first search

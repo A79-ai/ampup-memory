@@ -12,7 +12,7 @@ Examples below run against `ampup-memory serve --local` on `localhost:8080`.
 
 | Route | Body | Answer |
 |---|---|---|
-| `POST /remember` | `{source, body, acl?, mine?, document?}` | `{episode_id, scope, readers}` |
+| `POST /remember` | `{source, body, for?, acl?, mine?, document?}` | `{episode_id, scope, readers, source, source_sent, redacted}` |
 | `POST /sessions` | `{context?, harness?, max_chars?}` | `{session_id, situation, advice, evidence, skills}` |
 | `POST /advice` | `{question, session_id?, moment?, conversation_so_far?, format?, max_chars?, procedures?, notes?}` | `{situation, advice, skills}`; 503 with no routing model |
 | `POST /sessions/end` | `{session_id, transcript?, outcome?, reward?, reason?}` | `{ended, served, session_id}` |
@@ -23,7 +23,7 @@ Examples below run against `ampup-memory serve --local` on `localhost:8080`.
 
 ```bash
 curl -s localhost:8080/remember -d '{"source": "note:deploy", "body": "Deploy billing with ./deploy.sh billing. Never from a laptop on Fridays."}'
-# {"episode_id":"9b26…","readers":"everyone who reads org","scope":"org"}
+# {"episode_id":"9b26…","readers":"only this server's one caller (the person who runs it on this machine) and the keys made on it, which read as them","redacted":0,"scope":"org","source":"mcp:remember_memory:service caller:note:deploy","source_sent":"note:deploy"}
 
 curl -s localhost:8080/sessions -d '{"context": "deploy the billing service", "harness": "curl"}'
 # {"advice":null,"session_id":"6512edd0-…","situation":null}
@@ -32,10 +32,14 @@ curl -s localhost:8080/sessions/end -d '{"session_id": "6512edd0-…", "transcri
 # {"ended":true,"served":[],"session_id":"6512edd0-…"}
 ```
 
-- `/remember`: `acl` entries must be ones the caller holds. Unset, the note is readable by everyone who reads the
-  scope; `"mine": true` makes it the caller's alone (refused for a caller with no `user:` entry). The episode's
-  source records its author as `mcp:remember_memory:<caller>:<source>`. `document` (a key under `starter/`)
-  writes a new version of that document.
+- `/remember`: `for` is `"me"` (the caller's alone, as `"mine": true`) or `"team"` (everyone who reads the scope); a
+  caller no `user:` entry names (a service key) is refused `"me"` with a 400 rather than written for everyone. `acl`
+  entries must be ones the caller holds. With neither, the note is readable by everyone who reads the scope. On
+  `serve --local`, which has one caller, every note is that caller's (and its keys', which read as it), and `readers`
+  says so. The episode's source records its author: `source` is what was stored
+  (`mcp:remember_memory:<caller>:<source>`), `source_sent` what was sent, and `redacted` how many credentials or
+  personal identifiers were masked in the body before it was stored. `document` (a key under `starter/`) writes a new
+  version of that document.
 - `/sessions/end` and `/advice` in a session: only the person who started the session may use it; anyone else
   gets 404.
 - `/sessions/prs` reports what became of a pull request a session opened or pushed to (`merged`, `closed`,

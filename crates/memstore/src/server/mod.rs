@@ -10062,19 +10062,35 @@ async fn handle(
             _ => {
                 return Ok(reply(
                     StatusCode::BAD_REQUEST,
-                    json!({"error": "body is a JSON object: {source, body, acl?}"}),
+                    json!({"error": "body is a JSON object: {source, body, for?, acl?}"}),
                 ));
             }
         };
+        let args = match remember_route_for(&state, &who, args) {
+            Ok(a) => a,
+            Err(e) => {
+                return Ok(reply(
+                    StatusCode::BAD_REQUEST,
+                    json!({"error": e.to_string()}),
+                ));
+            }
+        };
+        // What the caller sent as its source, and what it is stored as ([`provenance`]): the reply names both.
+        let sent = args["source"]
+            .as_str()
+            .unwrap_or_default()
+            .trim()
+            .to_string();
         let store = state.store.read().unwrap().clone();
         let done = match writes {
             Writes::Inbox => remember(&state, &who, &args)
                 .await
                 .map(|m| json!({"queued": true, "message": m})),
-            _ => commit_remembered(&state, &store, &scope, &who, &args)
+            _ => commit_note_counted(&state, &store, &scope, &who, &args, false, None, vec![])
                 .await
-                .map(|(id, readers)| {
-                    json!({"episode_id": id, "scope": scope.to_string(), "readers": readers})
+                .map(|(id, readers, redacted)| {
+                    json!({"episode_id": id, "scope": scope.to_string(), "readers": readers,
+                           "source": provenance(&who, &sent), "source_sent": sent, "redacted": redacted})
                 }),
         };
         return Ok(match done {
@@ -23459,9 +23475,10 @@ fn remember_tool(writes: Writes, scope: &Scope, shared_at: usize) -> Value {
             "Add text to this memory ({scope}) as a source episode: get_episode reads it, and start_session \
              hands the user's own back in later conversations. Call it without being asked when the user states \
              a preference, corrects you, or settles a decision or procedure, in that turn, and when they ask you \
-             to remember something. It is theirs alone (`for` \"me\", the default): AmpUp Memory shares it with \
-             everyone in {scope} once at least {shared_at} people have said the same. `for` \"team\" is for a \
-             document or note that isn't anyone's feedback. Never small talk, secrets or raw tool output.",
+             to remember something. It is theirs alone (`for` \"me\", the default for a person): AmpUp Memory \
+             shares it with everyone in {scope} once at least {shared_at} people have said the same. `for` \
+             \"team\" is for a document or note that isn't anyone's feedback. Never small talk, secrets or raw \
+             tool output.",
         ),
         _ => "Queue text (a decision, a meeting note, a thread) for the team memory; facts are \
               extracted from it at the next scheduled ingest (about 15 minutes). By default it's visible to \
@@ -23473,7 +23490,7 @@ fn remember_tool(writes: Writes, scope: &Scope, shared_at: usize) -> Value {
     // ACL the agent spells out (`acl` still works by name). A queued write keeps its ACL.
     let whose = match writes {
         Writes::Scope => json!({"type": "string", "enum": ["me", "team"],
-            "description": "Whose it is: \"me\" (default), the user alone; \"team\", everyone who reads this memory"}),
+            "description": "Whose it is: \"me\", the user alone (the default for a person); \"team\", everyone who reads this memory (the default for a service key, which no one person is and which is refused \"me\")"}),
         _ => json!({"type": "array", "items": {"type": "string"}, "description": "Who may see it"}),
     };
     let key = if writes == Writes::Scope {
@@ -23512,6 +23529,57 @@ fn remember_for(state: &State, who: &Principal, args: &Value) -> Result<Value> {
         }
     }
     Ok(args)
+}
+
+/// `/remember`'s `for`, read as `remember_memory` reads it ([`remember_for`]): "me" the caller's alone, "team"
+/// everyone who reads the scope, anything else refused. Unset, the route keeps its own documented default (`acl`, else
+/// everyone who reads the scope), which its callers (the SDKs, the hooks with `mine`) rely on.
+fn remember_route_for(state: &State, who: &Principal, args: Value) -> Result<Value> {
+    match &args["for"] {
+        Value::Null => Ok(args),
+        Value::String(_) => remember_for(state, who, &args),
+        other => Err(ToolError(format!("for is \"me\" or \"team\", not {other}")).into()),
+    }
+}
+
+/// The ACL that keeps a note to its writer alone (`for` "me", `mine`): their own `user:` entry. A server that
+/// identifies no one has one caller, whom every key made there reads as, so no entry keeps a note from anyone `*`
+/// doesn't: `*` there, its readers named as that caller ([`note_readers`]). Anyone else no entry names alone (a
+/// service key) is refused, never written for everyone.
+fn own_note_acl(state: &State, who: &Principal) -> Result<Vec<String>> {
+    match own_entry(who) {
+        own if !own.contains('<') => Ok(vec![own]),
+        _ if state.fixed() => Ok(vec!["*".to_string()]),
+        _ => Err(no_one_alone(who)),
+    }
+}
+
+/// Why `who`, whom no ACL entry names alone (a service key), can't keep a note to itself.
+fn no_one_alone(who: &Principal) -> anyhow::Error {
+    ToolError(format!(
+        "{} is no one person, so no ACL entry keeps a note to it alone: remember it for \"team\" (everyone who \
+         reads this memory), or with an acl of entries it holds",
+        who.user()
+    ))
+    .into()
+}
+
+/// Who reads a note kept to `acl` in `scope`, in the words its writer is told. `*` on a server that identifies no one
+/// is that server's one caller: on `serve --local`, the person at this machine and the keys they made there, which
+/// read as them; on any other such server (the dev loop's), whoever reaches it.
+fn note_readers(state: &State, scope: &Scope, acl: &[String]) -> String {
+    match acl {
+        [all] if all == "*" && state.fixed() && state.loopback_only => {
+            "only this server's one caller (the person who runs it on this machine) and the keys made on it, \
+             which read as them"
+                .into()
+        }
+        [all] if all == "*" && state.fixed() => {
+            "whoever reaches this server: it identifies no one, so nothing in it is one person's alone".into()
+        }
+        [all] if all == "*" => format!("everyone who reads {scope}"),
+        _ => acl.join(", "),
+    }
 }
 
 /// The source an agent's write is recorded under: the tool, its author (an email, or `key:<org>/<name>`
@@ -24248,9 +24316,18 @@ async fn remember_here(
     who: &Principal,
     args: &Value,
 ) -> Result<String> {
-    let (id, readers) = commit_remembered(state, store, scope, who, args).await?;
+    let (id, readers, redacted) =
+        commit_note_counted(state, store, scope, who, args, false, None, vec![]).await?;
+    let sent = args["source"].as_str().unwrap_or_default().trim();
+    let masked = match redacted {
+        0 => String::new(),
+        n => format!(
+            "; {n} credential(s) or personal identifier(s) in it were masked before it was stored"
+        ),
+    };
     Ok(format!(
-        "remembered in {scope} as episode {id}, visible to {readers}"
+        "remembered in {scope} as episode {id}, visible to {readers}; stored under source {}{masked}",
+        provenance(who, sent)
     ))
 }
 
@@ -24357,8 +24434,27 @@ async fn commit_note(
     at: Option<i64>,
     about: Vec<String>,
 ) -> Result<(String, String)> {
+    let (id, readers, _) =
+        commit_note_counted(state, store, scope, who, args, learned, at, about).await?;
+    Ok((id, readers))
+}
+
+/// [`commit_note`], and how many credentials or personal identifiers were replaced in the body before it was
+/// stored ([`redacted_for`]), so a writer can be told the stored text isn't what they sent.
+#[allow(clippy::too_many_arguments)]
+async fn commit_note_counted(
+    state: &State,
+    store: &Store,
+    scope: &Scope,
+    who: &Principal,
+    args: &Value,
+    learned: bool,
+    at: Option<i64>,
+    about: Vec<String>,
+) -> Result<(String, String, usize)> {
     let (source, body) = remember_args_as(args, learned)?;
-    let (body, _) = redacted_for(store, scope, body).await?;
+    let (body, found) = redacted_for(store, scope, body).await?;
+    let redacted = found.total();
     crate::phases::mark("note: redacted");
     let body = body.as_str();
     // What the share pass writes is filed under its own author: no caller writes as it.
@@ -24384,18 +24480,8 @@ async fn commit_note(
             .into());
         }
         // `mine`: the caller's alone (a coding agent's session note, which holds what they said), named by the
-        // server since the hook doesn't know who it signs in as. A server with one caller has no one else.
-        _ if args["mine"].as_bool() == Some(true) => match own_entry(who) {
-            own if !own.contains('<') => vec![own],
-            _ if state.fixed() => vec!["*".to_string()],
-            _ => {
-                return Err(ToolError(format!(
-                    "{} can't be named in an ACL, so nothing can be theirs alone",
-                    who.user()
-                ))
-                .into());
-            }
-        },
+        // server since the hook doesn't know who it signs in as.
+        _ if args["mine"].as_bool() == Some(true) => own_note_acl(state, who)?,
         (_, Some(a)) => remember_acl(&state.groups, who, Some(a))?,
         (_, None) => vec!["*".to_string()],
     };
@@ -24409,10 +24495,7 @@ async fn commit_note(
     }
     ep.about = about;
     crate::episode_types::check(&ep).map_err(|e| ToolError(format!("{e:#}")))?;
-    let readers = match entries.as_slice() {
-        ["*"] => format!("everyone who reads {scope}"),
-        _ => acl.join(", "),
-    };
+    let readers = note_readers(state, scope, &acl);
     // `document`: the text is a new version of that document. The same text as the version the caller
     // sees now is no new version (teammates importing the same CLAUDE.md add it once).
     match &args["document"] {
@@ -24438,7 +24521,7 @@ async fn commit_note(
             if let Some((id, _, current)) = store.document(scope, who, d, None).await?
                 && current == body.as_bytes()
             {
-                return Ok((id, readers));
+                return Ok((id, readers, redacted));
             }
             ep.document = Some(d.clone());
             crate::phases::mark("note: document read");
@@ -24482,7 +24565,7 @@ async fn commit_note(
         crate::phases::mark("note: held checked");
         if held.contains(&id) {
             eprintln!("remember into {scope}: {id} held on main already, not written again");
-            return Ok((id, readers));
+            return Ok((id, readers, redacted));
         }
         eps.retain(|e| !held.contains(&e.episode_id));
     }
@@ -24524,7 +24607,7 @@ async fn commit_note(
             state.fixed(),
         );
     }
-    Ok((id, readers))
+    Ok((id, readers, redacted))
 }
 
 /// Why `who` may not write here: a viewer of the org they read ([`SignIn::read_only`]), or a reader key (which a
@@ -24588,7 +24671,14 @@ fn writes_for(
 /// A caller may only name entries they hold, so nobody can plant memories in someone else's view.
 async fn remember(state: &State, who: &Principal, args: &Value) -> Result<String> {
     let (source, body) = remember_args(args)?;
-    let acl = remember_acl(&state.groups, who, args["acl"].as_array())?;
+    let acl = match args["acl"].as_array().filter(|a| !a.is_empty()) {
+        // `mine` (`/remember`'s `for` "me"): the caller's own entry, never the deployment's audience or `*`.
+        None if args["mine"].as_bool() == Some(true) => match own_entry(who) {
+            own if !own.contains('<') => vec![own],
+            _ => return Err(no_one_alone(who)),
+        },
+        requested => remember_acl(&state.groups, who, requested)?,
+    };
     // Queued only if the load would take it: of an episode type, its body read as that type.
     crate::episode_types::check(&crate::Episode::sourced(
         &provenance(who, source),
@@ -24608,8 +24698,9 @@ async fn remember(state: &State, who: &Principal, args: &Value) -> Result<String
     )
     .await?;
     Ok(format!(
-        "queued for the next ingest, visible to {}",
-        acl.join(", ")
+        "queued for the next ingest, visible to {}; stored under source {}",
+        acl.join(", "),
+        provenance(who, source)
     ))
 }
 

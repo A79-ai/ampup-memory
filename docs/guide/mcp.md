@@ -23,7 +23,7 @@ The default listing is the loop of a conversation:
 | `end_session {session_id, transcript?, outcome?, reward?, reason?}` | Closes the session with a transcript of at most 300 words and the outcome. |
 | `search_memory {query, k?, start_date?, end_date?, cursor?}` | Facts and source text about a question, as compact cited text. With dates, also what arrived in the period by kind of source, whatever the query's words, and the newest items no fact has been extracted from yet ([concepts.md](concepts.md#search)). A claim that something didn't happen that what arrived since contradicts is left out, and said how many. |
 | `get_episode {episode_id \| document, offset?, limit?, around?, window?, whole?}` | The source text a fact cites. Episodes over 12 KB come back in pages of their units (turns, messages, paragraphs). |
-| `remember_memory {source, body, for?}` | Keeps a note. `for: "me"` (default) is the caller's alone; `for: "team"` is everyone who reads the scope. |
+| `remember_memory {source, body, for?}` | Keeps a note. `for: "me"` (the default for a person; a service key is refused it) is the caller's alone; `for: "team"` is everyone who reads the scope. |
 | `forget_memory {episode_id \| matching}` | Forgets one of the caller's own notes. `matching` lists candidates and forgets nothing until confirmed. |
 | `feedback_memory {fact_id, signal, reason?}` | Whether a fact, or a skill (`skill:<name>`) the agent loaded or advice handed it, helped: `positive`, `negative` or `very_negative`, one vote per person. A skill's votes grade it beside how its sessions went, and its next review reads their reasons. Listed where the memory is written. |
 
