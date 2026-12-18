@@ -34,6 +34,11 @@
 //!   requests) weighted the same way. Only sessions something was routed in count, and routing differs by arm, so
 //!   this is not the randomized comparison (`routing` says how much each arm was routed). Their range is the 95%
 //!   interval over [`RESAMPLES`] resamples of the people, the kinds compared again in each.
+//! - **Routed sessions' other figures (`matched`).** Over the same routed sessions, per arm and summed (no kinds,
+//!   no interval): the person stepping in as the holdout readout counts it, rules told again after a teammate told
+//!   them, what came of their pull requests (merged, kept, review rounds, CI green on the first push), and their
+//!   repeated lookups. What the Overview's comparison of team notes against held out shows beside `saved`'s
+//!   per-session cost, tokens and turns.
 //!
 //! No minimum: a figure counts from its first session in each arm, and the answer says how many there were. Under
 //! [`EARLY_BELOW`] holdout sessions its state is `early`.
@@ -143,6 +148,10 @@ pub async fn run(store: &Store, scope: &Scope, days: u64) -> Result<Value> {
     // The routed sessions by person, for the diagnostic's range: (kind, arm, figures).
     let mut routed_by: Vec<Vec<(String, usize, Sess)>> = Vec::new();
     let mut routed = [0usize; 2];
+    // Rules told and repeated, by session (an earlier teller may be before the window), and the routed sessions'
+    // figures beyond cost and turns, per arm ([`Matched`]).
+    let told = crate::repeat_rules::of(&all);
+    let mut matched = [Matched::default(); 2];
     for l in &all {
         let (arm, kind, s) = match read(l, since, &apart) {
             Read::Out => continue,
@@ -193,6 +202,7 @@ pub async fn run(store: &Store, scope: &Scope, days: u64) -> Result<Value> {
             handover_rows.push(Row { arm, ..row });
         }
         if let Some(k) = kind {
+            matched[arm].add(l, &session.prs, told.get(&l.answer_id));
             routed[arm] += 1;
             routed_by[person].push((k.clone(), arm, s));
             kinds.entry(k).or_default()[arm].push(s);
@@ -222,6 +232,7 @@ pub async fn run(store: &Store, scope: &Scope, days: u64) -> Result<Value> {
                 "turns": figure(&|s| s.turns.map(|t| t as f64)),
                 "per_session": {
                     "cost_usd": per(&|s| s.cost),
+                    "tokens": per(&|s| s.tokens.map(|t| t as f64)),
                     "turns": per(&|s| s.turns.map(|t| t as f64)),
                 },
                 "kinds": counted(&kinds, &cost),
@@ -310,6 +321,7 @@ pub async fn run(store: &Store, scope: &Scope, days: u64) -> Result<Value> {
             _ => state(share, holdout_counted),
         },
         "coverage": {"sessions": sessions, "with_usage": with_usage, "unpriced": unpriced},
+        "matched": {"compares": "routed_only", "advice": matched[0].json(), "holdout": matched[1].json()},
         "population": {"ended": ended, "counted": sessions, "left_out": left},
         "holdout": {
             "share": share,
@@ -340,6 +352,91 @@ pub(crate) fn kind_of(s: &crate::qa_log::SessionPart) -> Option<&String> {
     match s.arm.as_str() {
         crate::sessions::HOLDOUT => s.withheld.iter().find(team),
         _ => s.served.iter().find(team),
+    }
+}
+
+/// A routed session's figures beyond cost and turns, summed per arm: the person stepping in
+/// ([`crate::agent_sessions::stepped_of`]), the rules told and repeated ([`crate::repeat_rules`]) and what came of
+/// its pull requests ([`PrOutcome`]).
+#[derive(Default, Clone, Copy)]
+struct Matched {
+    sessions: u64,
+    stepped: crate::agent_sessions::Stepped,
+    rules: crate::agent_sessions::Rules,
+    prs: PrOutcome,
+}
+
+impl Matched {
+    fn add(
+        &mut self,
+        l: &Logged,
+        prs: &[crate::session_prs::Pr],
+        told: Option<&crate::repeat_rules::Told>,
+    ) {
+        self.sessions += 1;
+        if let Some(x) = crate::agent_sessions::stepped_of(l) {
+            self.stepped.add(&x);
+        }
+        if let Some(t) = told {
+            self.rules.told(t);
+        }
+        self.prs.add(prs);
+    }
+
+    fn json(&self) -> Value {
+        json!({"sessions": self.sessions, "stepped_in": self.stepped.json(), "rules": self.rules.json(),
+               "prs": self.prs.json()})
+    }
+}
+
+/// What came of sessions' pull requests: of the sessions that opened or pushed to one, those whose pull request
+/// merged, and of those, the ones never reverted nor found to cause a regression; and of their merged pull requests
+/// whose merge said so, the review rounds and whether CI passed on the first push.
+#[derive(Default, Clone, Copy)]
+struct PrOutcome {
+    sessions: u64,
+    merged: u64,
+    kept: u64,
+    reviewed: u64,
+    rounds: u64,
+    ci: u64,
+    green: u64,
+}
+
+impl PrOutcome {
+    fn add(&mut self, prs: &[crate::session_prs::Pr]) {
+        if prs.is_empty() {
+            return;
+        }
+        self.sessions += 1;
+        let has = |p: &crate::session_prs::Pr, k: &[&str]| {
+            p.events.iter().any(|e| k.contains(&e.kind.as_str()))
+        };
+        let merged: Vec<_> = prs.iter().filter(|p| has(p, &["merged"])).collect();
+        if merged.is_empty() {
+            return;
+        }
+        self.merged += 1;
+        self.kept += merged.iter().all(|p| !has(p, &["reverted", "regression"])) as u64;
+        for e in merged
+            .iter()
+            .flat_map(|p| &p.events)
+            .filter(|e| e.kind == "merged")
+        {
+            if let Some(r) = e.review_rounds {
+                self.reviewed += 1;
+                self.rounds += u64::from(r);
+            }
+            if let Some(g) = e.ci_first_push {
+                self.ci += 1;
+                self.green += g as u64;
+            }
+        }
+    }
+
+    fn json(&self) -> Value {
+        json!({"sessions": self.sessions, "merged": self.merged, "kept": self.kept,
+               "reviewed": self.reviewed, "rounds": self.rounds, "ci": self.ci, "green": self.green})
     }
 }
 

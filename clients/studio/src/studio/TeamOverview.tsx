@@ -8,7 +8,16 @@ import { ApiError, errorText } from "../transport";
 import { browse, call } from "../memory/api";
 import { when } from "../memory/format";
 import type { Selection } from "../memory/types";
-import { count, money, type Named, type Totals } from "./traceStats";
+import {
+  count,
+  money,
+  perSession,
+  repeatsPer100,
+  type Named,
+  type Rules,
+  type Stepped,
+  type Totals,
+} from "./traceStats";
 
 /** The fewest sessions (or PRs) behind a rate before it is shown: under it, the raw counts alone. */
 const RATE_MIN = 5;
@@ -48,6 +57,26 @@ type Revert = {
   user: string;
   session: string;
 };
+/** One group's figures in `/browse {op: "savings"}`'s comparison of routed sessions (`matched`): those a team note
+ * matched, served it or (held out) withheld it. */
+type MatchedArm = {
+  sessions: number;
+  stepped_in: Stepped;
+  rules: Rules;
+  /** Sessions with a pull request, merged, merged and never reverted; review rounds and first-push CI over the merged
+   * pull requests whose merge said. */
+  prs: { sessions: number; merged: number; kept: number; reviewed: number; rounds: number; ci: number; green: number };
+};
+type Medians = { advice: number | null; holdout: number | null };
+/** What the Overview reads of `/browse {op: "savings"}`: the routed sessions' typical cost, tokens and turns, and their
+ * other figures. Servers before `matched` send none. */
+type Savings = {
+  matched?: { advice: MatchedArm; holdout: MatchedArm };
+  saved: { per_session: { cost_usd: Medians; tokens?: Medians; turns: Medians } } | null;
+};
+/** What the Overview reads of the admin `activity` op: people's sessions, and those served a note. */
+type Activity = { serving?: { sessions: number; sessions_served: number } };
+
 type Sessions = {
   days: number;
   totals: Totals;
@@ -165,6 +194,126 @@ function Dash() {
   return <span className="ap-muted">—</span>;
 }
 
+const REPEAT_RULE =
+  "two rules match when their content words overlap closely: a TF-IDF cosine of 0.4 or more, as the holdout readout counts them";
+const LOOKUP_RULE =
+  "A file read, code search, web page or web search the agent made with the same input earlier in the same session: work done twice. Counted by the plugin from the full calls; sessions from older plugins are left out.";
+
+/** One row of the arms' comparison: a figure for sessions given team notes, and for those held out. */
+type ArmRow = { id: string; label: string; title: string; cell: (a: MatchedArm, arm: "advice" | "holdout") => React.ReactNode };
+
+/** Sessions given team notes against those the holdout withheld them from, figure by figure, as the savings report
+ * compares its routed sessions. */
+function Arms({ sv, applied }: { sv: Savings; applied: Totals["notes_applied"] }) {
+  const m = sv.matched!;
+  const per = sv.saved?.per_session;
+  const median = (x: Medians | undefined, arm: "advice" | "holdout", show: (v: number) => React.ReactNode) =>
+    x?.[arm] != null ? show(x[arm]!) : <Dash />;
+  const rows: ArmRow[] = [
+    {
+      id: "interventions",
+      label: "Human interventions per session",
+      title: "Corrected requests, interrupts and mid-turn messages; fewer is better",
+      cell: (a) => {
+        const v = perSession(a.stepped_in, RATE_MIN);
+        return v != null ? v.toFixed(2) : <Dash />;
+      },
+    },
+    {
+      id: "repeats",
+      label: "Repeat-correction rate",
+      title: `A standing rule told again after a teammate told it (${REPEAT_RULE}), per 100 graded sessions; fewer is better`,
+      cell: (a) => {
+        const v = repeatsPer100(a.rules, RATE_MIN);
+        return v != null ? (
+          <span title={`${a.rules.repeats} repeats over ${a.rules.sessions} graded sessions, ${a.rules.preventable} preventable`}>
+            {v.toFixed(1)}
+          </span>
+        ) : (
+          <Dash />
+        );
+      },
+    },
+    {
+      id: "spend",
+      label: "Cost per session",
+      title: "The typical (median) session's spend at list price, over the kinds of task both groups had priced sessions in",
+      cell: (_, arm) => median(per?.cost_usd, arm, money),
+    },
+    {
+      id: "tokens",
+      label: "Tokens per session",
+      title: "The typical (median) session's tokens (input, cache and output), over the same sessions",
+      cell: (_, arm) => median(per?.tokens, arm, (v) => count(Math.round(v))),
+    },
+    {
+      id: "turns",
+      label: "Turns to completion",
+      title: "The typical (median) session's model calls, over the same sessions",
+      cell: (_, arm) => median(per?.turns, arm, (v) => v.toFixed(1)),
+    },
+    {
+      id: "pr-merged",
+      label: "Pull request outcome: merged",
+      title: "Of the sessions that opened or pushed to a pull request, those whose pull request merged",
+      cell: (a) => rate(a.prs.merged, a.prs.sessions),
+    },
+    {
+      id: "pr-kept",
+      label: "Pull request outcome: merged without revert",
+      title: "Of the sessions whose pull request merged, those never reverted nor found to cause a regression",
+      cell: (a) => rate(a.prs.kept, a.prs.merged),
+    },
+    {
+      id: "pr-rounds",
+      label: "Pull request outcome: review rounds",
+      title: "Reviews by people that asked for changes, averaged over the merged pull requests that reported them",
+      cell: (a) => (a.prs.reviewed >= RATE_MIN ? (a.prs.rounds / a.prs.reviewed).toFixed(1) : <Dash />),
+    },
+    {
+      id: "pr-ci",
+      label: "Pull request outcome: CI green on first push",
+      title: "Of the merged pull requests that reported it, those whose CI passed on the first push",
+      cell: (a) => rate(a.prs.green, a.prs.ci),
+    },
+    {
+      id: "lookups",
+      label: "Repeated file reads and lookups",
+      title: LOOKUP_RULE,
+      cell: (a) => (a.stepped_in.lookups ? rate(a.stepped_in.lookups_again ?? 0, a.stepped_in.lookups) : <Dash />),
+    },
+  ];
+  return (
+    <Section
+      id="arms"
+      title="Team notes vs held out"
+      lede={`Only sessions a team note matched: served it when given notes, withheld from it when held out, counted as the Home page's comparison counts them (people's ended sessions; programs, evals, backfilled sessions and accounts set apart are left out). Cost, tokens and turns are the typical (median) session; a rate shows once ${RATE_MIN} sessions are behind it. The weekly holdout readout compares every session by its group instead, so its numbers differ from these.${
+        m.holdout.sessions ? "" : " No matched session has been held out yet."
+      }`}
+    >
+      <Table<ArmRow>
+        label="Team notes vs held out"
+        rows={rows}
+        sort="label"
+        rowKey={(r) => r.id}
+        cols={[
+          { id: "label", head: "", cell: (r) => <span title={r.title}>{r.label}</span> },
+          { id: "advice", head: `Given team notes (${count(m.advice.sessions)})`, num: true, cell: (r) => r.cell(m.advice, "advice") },
+          { id: "holdout", head: `Held out (${count(m.holdout.sessions)})`, num: true, cell: (r) => r.cell(m.holdout, "holdout") },
+        ]}
+      />
+      {applied && (
+        <p className="ap-small ap-muted">
+          Share of served notes applied:{" "}
+          {applied.judged
+            ? `${applied.judged >= RATE_MIN ? pct(applied.applied, applied.judged) : `${applied.applied} of ${applied.judged}`} of the team notes served that the session's judge read: those it saw the agent use.`
+            : "no served note judged yet."}
+        </p>
+      )}
+    </Section>
+  );
+}
+
 /** A table's columns, each sorting by its own figure; the first click on one sorts most first. */
 type Col<T> = {
   id: string;
@@ -222,7 +371,7 @@ function Table<T>({
                     onClick={() => setSort((s) => ({ id: c.id, desc: s.id === c.id ? !s.desc : true }))}
                   >
                     {c.head}
-                    {sort.id === c.id ? (sort.desc ? " ↓" : " ↑") : ""}
+                    {sort.id === c.id ? (sort.desc ? "\u00a0↓" : "\u00a0↑") : ""}
                   </button>
                 ) : (
                   c.head
@@ -311,6 +460,11 @@ export function TeamOverview({
       sel,
     ),
   );
+  // The comparison of team notes against held out, as the savings report makes it, and the sessions served a note.
+  const savings = useRead<Savings>(`savings:${scope}:${days}`, () => browse<Savings>({ op: "savings", days }, sel));
+  const activity = useRead<Activity>(`activity:${scope}:${days}`, () =>
+    call<Activity>({ org: sel.org, team: sel.team }, "admin", { op: "activity", sinceDays: days, limit: 1 }),
+  );
   // Not waited on: a first read the server hasn't kept takes many seconds, so it answers `working` and is asked again.
   const contrib = useWorkedOut<Contributors>(`${scope}:${days}`, () =>
     call<Contributors | { working: true }>({ org: sel.org, team: sel.team }, "admin", {
@@ -389,6 +543,48 @@ export function TeamOverview({
       "or caused a regression",
     ],
   ];
+  // The person stepping in, the rules they told again, and the lookups their agents made twice.
+  const st = t.stepped_in;
+  const each = perSession(st, RATE_MIN);
+  if (st) {
+    tiles.splice(4, 0, [
+      "Human interventions per session",
+      each != null ? each.toFixed(2) : "—",
+      each != null ? `over ${st.sessions.toLocaleString()} sessions` : "too few sessions counted yet",
+      "Corrected requests, interrupts and messages sent mid-turn, a session, as the holdout readout counts them: each part of a session counted on its own, ungraded ones with no corrected requests." +
+        (each != null ? ` Every message after the first: ${(st.followups / st.sessions).toFixed(2)} a session.` : ""),
+    ]);
+  }
+  const ru = t.rules;
+  if (ru) {
+    const r100 = repeatsPer100(ru, RATE_MIN);
+    tiles.splice(5, 0, [
+      "Repeat-correction rate",
+      r100 != null ? r100.toFixed(1) : "—",
+      r100 != null ? `per 100 sessions, over ${ru.sessions.toLocaleString()} graded` : "too few sessions graded yet",
+      `A standing rule a person told their agent that a teammate had already told theirs (${REPEAT_RULE}). ` +
+        `${ru.rules} rules told, ${ru.repeats} repeats, ${ru.preventable} of them told earlier by at least two others.`,
+    ]);
+  }
+  if (st?.lookups) {
+    tiles.splice(ru ? 6 : 5, 0, [
+      "Repeated file reads and lookups",
+      st.lookups >= RATE_MIN ? pct(st.lookups_again ?? 0, st.lookups) : "—",
+      st.lookups >= RATE_MIN ? `of ${count(st.lookups)} lookups were made before` : "too few lookups yet",
+      LOOKUP_RULE,
+    ]);
+  }
+
+  // Reach, as the Home page counts it: the sessions served a note (or a compiled skill, or a note's learned preferences).
+  const reach = activity.data?.serving;
+  if (reach) {
+    tiles.splice(tiles.findIndex((x) => x[0] === "Sessions helped"), 0, [
+      "Share of sessions served a note",
+      reach.sessions >= RATE_MIN ? pct(reach.sessions_served, reach.sessions) : reach.sessions ? `${reach.sessions_served} of ${reach.sessions}` : "—",
+      reach.sessions >= RATE_MIN ? `of ${count(reach.sessions)} sessions` : "too few sessions yet",
+      "Sessions served at least one note, a compiled skill or a note's learned preferences, of all sessions, as the Home page counts them.",
+    ]);
+  }
 
   const noAdvice = contrib.data && contrib.data.notes_from_people === 0;
   const maxDay = Math.max(0, ...(prs?.merged_by_day ?? []));
@@ -408,6 +604,8 @@ export function TeamOverview({
           </div>
         ))}
       </dl>
+
+      {savings.data?.matched && <Arms sv={savings.data} applied={t.notes_applied} />}
 
       <Section
         id="contrib"
@@ -756,7 +954,7 @@ export function TeamOverview({
               },
               {
                 id: "spm",
-                head: "Spend per merged PR",
+                head: "Spend per merge",
                 num: true,
                 title: "Their spend ÷ their merged PRs",
                 by: (r) => (r.prs.merged && r.cost_usd != null ? r.cost_usd / r.prs.merged : -1),

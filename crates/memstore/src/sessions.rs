@@ -5870,7 +5870,7 @@ pub async fn end(
     let event = |kind: &str| crate::session_prs::Event {
         kind: kind.into(),
         at,
-        by: None,
+        ..Default::default()
     };
     // A branch landed with git: this session's PRs on it, and through their numbers the asker's others'.
     for (repo, branch) in &landed {
@@ -6096,8 +6096,9 @@ fn owner_name(r: &str) -> Option<String> {
 }
 
 /// What became of a PR, for `who`'s sessions that opened it or pushed to its branch (`POST /sessions/prs`,
-/// [`crate::session_prs`]): `{repo, number, branch?, event, at?, by?}`, `event` one of merged, closed, reverted or
-/// regression (`by`: the PR that reverted it or fixed the regression). A CI job sends it for the PR's author with a
+/// [`crate::session_prs`]): `{repo, number, branch?, event, at?, by?, review_rounds?, ci_first_push?}`, `event` one
+/// of merged, closed, reverted or regression (`by`: the PR that reverted it or fixed the regression; on merged, the
+/// review rounds people asked for changes in and whether CI passed on its first push, where the sender read them). A CI job sends it for the PR's author with a
 /// recorder key's `x-memstore-as`; only that person's sessions are touched. With `everyone` (the org's connector,
 /// its own ingest key in the org's memory, as the GitHub App's webhook sends it: the server checks that), every
 /// session of the scope that links the PR is, whoever's it is: who opened a PR isn't known from GitHub's side.
@@ -6140,6 +6141,10 @@ pub async fn pr_event(
         kind: kind.into(),
         at,
         by: args["by"].as_u64(),
+        review_rounds: args["review_rounds"]
+            .as_u64()
+            .map(|n| n.min(u32::MAX as u64) as u32),
+        ci_first_push: args["ci_first_push"].as_bool(),
     };
     let rows = list(store, scope).await?;
     let reached = match everyone {
@@ -6436,6 +6441,15 @@ pub async fn judge(
         .and_then(|v| v.get("tasks").cloned())
     {
         verdicts["tasks"] = t;
+    }
+    // So do its person turns, counted from its transcript ([`count_turns`]).
+    if let Some(t) = fs
+        .verdicts
+        .as_deref()
+        .and_then(|v| serde_json::from_str::<Value>(v).ok())
+        .and_then(|v| v.get("turns").cloned())
+    {
+        verdicts["turns"] = t;
     }
     fs.verdicts = Some(verdicts.to_string().into());
     // Its reward follows the settled outcome, as every sweep keeps it ([`sync_outcome`]).
@@ -7309,6 +7323,72 @@ async fn grades_decided(
         .collect())
 }
 
+/// How often the person stepped in on the agent in a transcript, as the holdout readout counts it from the same
+/// lines: their turns that interrupt it (`[Request interrupted`), those the harness wrapped as sent while it worked
+/// ([`MIDTURN`]), and all their turns after the first. Kept on its verdicts as `turns` ([`count_turns`]), for every
+/// ended session with a transcript, graded or not.
+pub(crate) fn stepped_in(body: &str) -> (u64, u64, u64) {
+    let (mut cut, mut mid, mut turns) = (0, 0, 0u64);
+    for t in body.lines().filter_map(|l| l.strip_prefix("User: ")) {
+        turns += 1;
+        if t.starts_with("[Request interrupted") {
+            cut += 1;
+        } else if t.starts_with(MIDTURN) {
+            mid += 1;
+        }
+    }
+    (cut, mid, turns.saturating_sub(1))
+}
+
+/// The most sessions a sweep counts the turns of ([`count_turns`]): a first sweep after this shipped goes over the
+/// sessions kept before it a batch at a time.
+const MAX_COUNTED: usize = 500;
+
+/// Whether ended session `l`'s person turns are still to be counted ([`count_turns`]): it kept a transcript and its
+/// verdicts have no `turns` yet.
+fn turns_uncounted(l: &Logged) -> bool {
+    l.session.as_ref().is_some_and(|s| {
+        s.ended_at.is_some()
+            && !l.episodes.is_empty()
+            && s.verdicts
+                .as_deref()
+                .and_then(|v| serde_json::from_str::<Value>(v).ok())
+                .is_none_or(|v| v.get("turns").is_none())
+    })
+}
+
+/// Counts ended session `l`'s person turns from its transcript ([`stepped_in`]) and keeps them on its verdicts as
+/// `turns: {interrupts, mid_turn, followups}`, read by no model: what the holdout readout counts from every session's
+/// transcript, graded or not. Only on the row as it stands now, while it is still the session read. Whether it kept them.
+pub(crate) async fn count_turns(store: &Store, scope: &Scope, l: &Logged) -> Result<bool> {
+    let Some(e) = l.episodes.last() else {
+        return Ok(false);
+    };
+    let body = bodies(store, scope, vec![e.clone()])
+        .await?
+        .remove(e)
+        .map(|b| String::from_utf8_lossy(&b).into_owned())
+        .unwrap_or_default();
+    let (interrupts, mid_turn, followups) = stepped_in(&body);
+    let who = Principal::from_parts(l.asker.clone(), vec![]);
+    let mut fresh = Box::pin(find(store, scope, &who, &l.answer_id)).await?;
+    if fresh.episodes != l.episodes || !turns_uncounted(&fresh) {
+        return Ok(false);
+    }
+    let fs = fresh.session.as_mut().expect("a session");
+    let mut v = match fs.verdicts.as_deref() {
+        None => json!({}),
+        Some(v) => match serde_json::from_str::<Value>(v) {
+            Ok(v) => v,
+            Err(_) => return Ok(false),
+        },
+    };
+    v["turns"] = json!({"interrupts": interrupts, "mid_turn": mid_turn, "followups": followups});
+    fs.verdicts = Some(v.to_string().into());
+    put(store, scope, &fresh.asker.clone(), fresh);
+    Ok(true)
+}
+
 /// A session's graded requests: its transcript's episode, and each graded request's `(at, to, accepted)` in it.
 pub(crate) type Graded = (String, Vec<(usize, usize, bool)>);
 
@@ -7651,7 +7731,7 @@ pub async fn sweep(
         (None, Some(d)) => Some(Grader::Decided(d)),
         (None, None) => None,
     };
-    let (mut tried, mut rejudged, mut regraded, mut synced) = (0, 0, 0, 0);
+    let (mut tried, mut rejudged, mut regraded, mut synced, mut counted) = (0, 0, 0, 0, 0);
     let before = now_micros() - idle.as_micros() as i64;
     let settled = now_micros() - judge_wait().as_micros() as i64;
     // What the served-fact checks do here (`crate::served_checks::Mode`): read once a sweep.
@@ -7758,6 +7838,33 @@ pub async fn sweep(
         // A program's session goes to no model ([`automated`]): the judge's reading is unchecked, and a program's runs
         // teach by the rewards outcomes and their callers give. Nor does an eval's ([`split`]): a training session's
         // caller rewards it, and a test session teaches nothing.
+        // Its person turns, counted from its transcript with no model ([`count_turns`]): every person's session,
+        // whether or not advice learns, so interventions are counted as the readout counts them.
+        let l = if counted < MAX_COUNTED
+            && !discarded(&l)
+            && !automated(&l)
+            && split(&l).is_none()
+            && turns_uncounted(&l)
+        {
+            counted += 1;
+            match count_turns(store, scope, &l).await {
+                Ok(true) => {
+                    let who = Principal::from_parts(l.asker.clone(), vec![]);
+                    match Box::pin(find(store, scope, &who, &l.answer_id)).await {
+                        Ok(f) => f,
+                        Err(_) => continue,
+                    }
+                }
+                Ok(false) => l,
+                Err(e) => {
+                    eprintln!("sessions {scope}: counting turns of {}: {e:#}", l.answer_id);
+                    l
+                }
+            }
+        } else {
+            l
+        };
+        let s = l.session.as_ref().expect("a session");
         if discarded(&l)
             || automated(&l)
             || split(&l).is_some()

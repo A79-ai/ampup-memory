@@ -43,7 +43,7 @@
 //! - **A row's PRs** (`pull_requests`): each PR its parts opened or pushed to, once, and where it stands
 //!   ([`pr_state`]); `prs` is how many.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use anyhow::Result;
 use serde_json::{Value, json};
@@ -174,6 +174,48 @@ impl<'a> Row<'a> {
             }
         }
         Some(all)
+    }
+
+    /// Its parts' person stepping in ([`stepped_of`]), each part a session of its own. None where no part counts.
+    fn stepped(&self) -> Option<Stepped> {
+        self.parts
+            .iter()
+            .filter_map(|p| stepped_of(p))
+            .fold(None, |out, x| {
+                let mut o: Stepped = out.unwrap_or_default();
+                o.add(&x);
+                Some(o)
+            })
+    }
+
+    /// Of the team notes served to it that the judge read, how many it says the agent applied.
+    fn applied(&self) -> (u64, u64) {
+        let (mut judged, mut applied) = (0, 0);
+        for s in self.parts.iter().filter_map(|p| p.session.as_ref()) {
+            let Some(v) = s
+                .verdicts
+                .as_deref()
+                .and_then(|v| serde_json::from_str::<Value>(v).ok())
+            else {
+                continue;
+            };
+            for k in s.served.iter().filter(|k| !k.starts_with("mine:")) {
+                if let Some(n) = v["notes"].get(k).filter(|n| n.is_object()) {
+                    judged += 1;
+                    applied += (n["applied"].as_bool() == Some(true)) as u64;
+                }
+            }
+        }
+        (judged, applied)
+    }
+
+    /// Its parts' rules told ([`crate::repeat_rules`]), the session counted once however many parts were graded.
+    fn rules(&self, told: &HashMap<String, crate::repeat_rules::Told>) -> Option<Rules> {
+        let mut out: Option<Rules> = None;
+        for t in self.parts.iter().filter_map(|p| told.get(&p.answer_id)) {
+            out.get_or_insert_with(Rules::default).told(t);
+        }
+        out
     }
 
     fn holdout(&self) -> bool {
@@ -447,6 +489,115 @@ impl PrTally {
                        "at": at, "by": by, "user": p.user, "session": p.session})
             })
             .collect()
+    }
+}
+
+/// The first request grader whose sessions count toward interventions, as the holdout readout keeps them.
+const STEPPED_GRADER: u64 = 5;
+
+/// The person stepping in on the agent ([`Row::stepped`]), each session part counted on its own as the holdout readout
+/// counts them: interventions are corrected requests, interrupts and mid-turn messages, its headline; `followups` is
+/// every message after the first, for comparison. Lookups are counted apart, over the parts whose client counted them.
+#[derive(Default, Clone, Copy)]
+pub(crate) struct Stepped {
+    pub sessions: u64,
+    pub corrected: u64,
+    pub interrupts: u64,
+    pub mid_turn: u64,
+    pub followups: u64,
+    /// Lookups (files read, code and web searched) and those repeating one made earlier in the same session.
+    pub lookups: u64,
+    pub lookups_again: u64,
+}
+
+/// Session part `p`'s person stepping in, as the holdout readout counts it (PLAN.md C1): corrected requests from its
+/// grades (none where it wasn't graded), interrupts and mid-turn messages from its transcript (`turns`, counted for
+/// every ended session: [`crate::sessions::count_turns`]; none where it kept no transcript). A part graded by a grader
+/// before [`STEPPED_GRADER`] is left out, as the readout drops it, and so is one still running or whose transcript
+/// isn't counted yet. Its lookups are what its client counted from the full calls
+/// ([`crate::session_usage::Usage::lookups`]). None where nothing counts.
+pub(crate) fn stepped_of(p: &Logged) -> Option<Stepped> {
+    let s = p.session.as_ref()?;
+    let mut out: Option<Stepped> = None;
+    if let Some((all, again)) = s
+        .usage
+        .as_ref()
+        .and_then(|u| Some((u.lookups?, u.lookups_again?)))
+    {
+        let o = out.get_or_insert_with(Stepped::default);
+        o.lookups += all;
+        o.lookups_again += again;
+    }
+    let v = s
+        .verdicts
+        .as_deref()
+        .and_then(|v| serde_json::from_str::<Value>(v).ok())
+        .unwrap_or(Value::Null);
+    let t = &v["tasks"];
+    if s.ended_at.is_none()
+        || (t.is_object() && t["v"].as_u64().unwrap_or(1) < STEPPED_GRADER)
+        || (!p.episodes.is_empty() && v["turns"].is_null())
+    {
+        return out;
+    }
+    let corrected = t["graded"].as_array().map_or(0, |g| {
+        g.iter().filter(|g| g["grade"] == "corrected").count() as u64
+    });
+    let turns = &v["turns"];
+    let o = out.get_or_insert_with(Stepped::default);
+    o.sessions += 1;
+    o.corrected += corrected;
+    o.interrupts += turns["interrupts"].as_u64().unwrap_or(0);
+    o.mid_turn += turns["mid_turn"].as_u64().unwrap_or(0);
+    o.followups += turns["followups"].as_u64().unwrap_or(0);
+    out
+}
+
+impl Stepped {
+    pub(crate) fn add(&mut self, o: &Stepped) {
+        self.sessions += o.sessions;
+        self.corrected += o.corrected;
+        self.interrupts += o.interrupts;
+        self.mid_turn += o.mid_turn;
+        self.followups += o.followups;
+        self.lookups += o.lookups;
+        self.lookups_again += o.lookups_again;
+    }
+
+    pub(crate) fn json(&self) -> Value {
+        json!({"sessions": self.sessions, "corrected": self.corrected, "interrupts": self.interrupts,
+               "mid_turn": self.mid_turn, "followups": self.followups, "lookups": self.lookups,
+               "lookups_again": self.lookups_again})
+    }
+}
+
+/// Standing rules told over sessions a rule-giving grader graded ([`crate::repeat_rules`]).
+#[derive(Default, Clone, Copy)]
+pub(crate) struct Rules {
+    pub graded: u64,
+    pub rules: u64,
+    pub repeats: u64,
+    pub preventable: u64,
+}
+
+impl Rules {
+    /// A part's rules told ([`crate::repeat_rules::Told`]), each graded part a session of its own.
+    pub(crate) fn told(&mut self, t: &crate::repeat_rules::Told) {
+        self.graded += t.graded as u64;
+        self.rules += t.rules;
+        self.repeats += t.repeats;
+        self.preventable += t.preventable;
+    }
+
+    fn add(&mut self, o: &Rules) {
+        self.graded += o.graded;
+        self.rules += o.rules;
+        self.repeats += o.repeats;
+        self.preventable += o.preventable;
+    }
+
+    pub(crate) fn json(&self) -> Value {
+        json!({"sessions": self.graded, "rules": self.rules, "repeats": self.repeats, "preventable": self.preventable})
     }
 }
 
@@ -970,6 +1121,12 @@ async fn whole(
 
     let topics = crate::advice::topics(session, store, who).await?;
     let named = |k: &str| crate::session_topics::named(&topics, k);
+    // Rules told and repeated, over every session kept (an earlier teller may be before the window): everyone's only,
+    // where every teller is the reader's to count.
+    let told = match everyone {
+        true => crate::repeat_rules::of(&log),
+        false => HashMap::new(),
+    };
 
     // The kinds over the whole window (a filter's options stay put as the rows narrow).
     let mut kinds: BTreeMap<&str, usize> = BTreeMap::new();
@@ -1017,6 +1174,10 @@ async fn whole(
     let (mut tokens, mut turns) = (0u64, 0u64);
     // Per arm: sessions, with an outcome, went well.
     let mut arms = [[0u64; 3]; 2];
+    // The person stepping in, and the rules told and repeated, over everything.
+    let mut stepped = Stepped::default();
+    let mut rules = Rules::default();
+    let (mut notes_judged, mut notes_applied) = (0u64, 0u64);
     // Everyone's: by person, and their PRs over everyone.
     let mut people_sums: BTreeMap<String, PersonSum> = BTreeMap::new();
     let mut team_prs = PrTally::default();
@@ -1025,6 +1186,14 @@ async fn whole(
         let i = ((r.at - first_day).div_euclid(DAY_MICROS)).clamp(0, n_days as i64 - 1) as usize;
         let ok = r.outcome().0;
         let usage = r.usage();
+        let st = r.stepped();
+        if let Some(x) = &st {
+            stepped.add(x);
+        }
+        let ru = r.rules(&told);
+        if let Some(x) = &ru {
+            rules.add(x);
+        }
         let cost = usage.as_ref().map(crate::pricing::cost);
         for d in [&mut each[i], &mut total] {
             d.sessions += 1;
@@ -1085,6 +1254,12 @@ async fn whole(
             && !crate::sessions::backfilled(r.first())
             && !r.running()
         {
+            let arm = r.holdout() as usize;
+            if arm == 0 {
+                let (j, a) = r.applied();
+                notes_judged += j;
+                notes_applied += a;
+            }
             let a = &mut arms[r.holdout() as usize];
             a[0] += 1;
             if let Some(ok) = ok {
@@ -1224,6 +1399,9 @@ async fn whole(
             "tool_errors": total.tool_errors,
             "advice": arm(arms[0]),
             "holdout": arm(arms[1]),
+            "stepped_in": stepped.json(),
+            "rules": rules.json(),
+            "notes_applied": {"judged": notes_judged, "applied": notes_applied},
         },
         "by_day": by_day,
         "kinds": kinds,

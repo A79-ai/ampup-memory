@@ -116,6 +116,7 @@ pub mod prune;
 pub mod public_capabilities;
 pub mod qa_log;
 pub mod recall_judge;
+pub mod repeat_rules;
 pub mod report;
 pub mod retract_cli;
 pub mod runs;
