@@ -671,6 +671,7 @@ pub async fn serve_with(
     );
     metrics.register(Box::new(routing::SLOW_ROUTES.clone()));
     metrics.register(Box::new(crate::advice_timing::SECONDS.clone()));
+    metrics.register(Box::new(crate::extract::train_log::queue::WRITES.clone()));
     metrics.register(Box::new(crate::metrics::EXTRACTION_BACKLOG.clone()));
     metrics.register(Box::new(crate::metrics::CACHE_BYTES.clone()));
     metrics.register_memory();
@@ -2681,7 +2682,10 @@ pub async fn serve_with(
     }
     flush_buffers(&state).await;
     // The model calls' spans not sent yet ([`memstore_core::genai_trace`]).
-    memstore_core::genai_trace::flush(Duration::from_secs(5)).await;
+    tokio::join!(
+        memstore_core::genai_trace::flush(Duration::from_secs(5)),
+        crate::extract::train_log::queue::drain(),
+    );
     Ok(())
 }
 

@@ -31,10 +31,12 @@
 //! - **Per org.** An org's records sit under its own prefix, so one tenant's data is one prefix to read, hand over or
 //!   delete ([`purge_org`]). A call that names no scope, or an org whose name isn't a plain one (lower-case letters,
 //!   digits and `_`, as every org's is), isn't kept: it has no tenant's prefix to go under.
-//! - **Never in the way.** A write is one small object put, as the model-call cache's is, and a failure is logged once
-//!   and costs the call nothing.
+//! - **Advice routing.** A server queues routing records and their verdicts together. Offline tools, learning and
+//!   extraction still finish their writes inline so replay and deletion see the records immediately.
 //!
 //! The location is a directory or an object-store URI, as `AMPUP_MEMORY_MODEL_CACHE`'s is.
+
+pub(crate) mod queue;
 
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -156,6 +158,7 @@ struct Inner {
     refs: Value,
     /// The ids of the calls made inside it, for the outcome to name.
     calls: Mutex<Vec<String>>,
+    queued: Option<queue::Ticket>,
     /// Episodes the work found out it reads beyond `refs` (what a prompt shows of other episodes).
     also: Mutex<Vec<String>>,
     /// The lines a routing call asks about, by key ([`Ctx::routing`]).
@@ -201,6 +204,7 @@ impl Ctx {
             org: org_of(scope).filter(|_| keeps(scope)),
             refs,
             calls: Mutex::new(vec![]),
+            queued: queue::ticket(role, scope),
             also: Mutex::new(vec![]),
             lines: None,
             replay: false,
@@ -233,6 +237,7 @@ impl Ctx {
             org: org_of(scope).filter(|_| keeps(scope)),
             refs,
             calls: Mutex::new(vec![]),
+            queued: queue::ticket(role, scope),
             also: Mutex::new(vec![]),
             lines: Some(Lines {
                 ask: ask.to_string(),
@@ -279,15 +284,21 @@ impl Ctx {
         let (Some(sink), Some(org)) = (SINK.as_ref(), self.0.org.as_deref()) else {
             return;
         };
-        let ids = self.0.calls.lock().unwrap().clone();
         let ms = chrono::Utc::now().timestamp_millis();
+        if let Some(queue) = &self.0.queued {
+            queue.verdict(ms, &verdict);
+        }
+        let ids = self.0.calls.lock().unwrap().clone();
         for id in ids {
-            let record = json!({"v": 1, "id": id, "ts": chrono::Utc::now().to_rfc3339(), "role": self.0.role,
-                                "verdict": verdict});
             let at = key(org, self.0.role, &id, &format!("verdict.{ms}.json"));
-            sink.put(&at, record.to_string().into_bytes()).await;
+            sink.put(&at, outcome(&id, self.0.role, &verdict)).await;
         }
     }
+}
+
+fn outcome(id: &str, role: &str, verdict: &Value) -> Vec<u8> {
+    json!({"v": 1, "id": id, "ts": chrono::Utc::now().to_rfc3339(), "role": role, "verdict": verdict})
+        .to_string().into_bytes()
 }
 
 /// Says the work in progress also reads these episodes (a prompt that shows facts other episodes gave): they are
@@ -436,7 +447,6 @@ pub(crate) async fn record(call: Call<'_>) {
     if !also.is_empty() {
         refs["also_read"] = json!(also);
     }
-    ctx.0.calls.lock().unwrap().push(id.clone());
     // The body without its prompt (its messages, and a system part sent apart for the prompt cache, which
     // `prompt` holds whole): what else was asked of the API (thinking, temperature).
     // A request that is its own prompt (a decisions model's: its state and questions) has nothing else to keep.
@@ -500,8 +510,23 @@ pub(crate) async fn record(call: Call<'_>) {
     // while only: it is marked with the day it was made, and the sweep removes it once that day is old enough.
     if reads.is_empty() {
         let day = chrono::Utc::now().format("%Y-%m-%d").to_string();
-        reads.push(("untracked", day, json!({"scope": scope})));
+        let body = json!({"scope": scope});
+        // Only the untracked case can be queued. Calls tied to a forgettable
+        // episode or run must be discoverable by purge_ref immediately.
+        if let Some(queue) = &ctx.0.queued {
+            let at = marker(org, scope, "untracked", &day, role, &id);
+            queue.submit(
+                org,
+                role,
+                id,
+                (at, body.to_string().into_bytes()),
+                record.to_string().into_bytes(),
+            );
+            return;
+        }
+        reads.push(("untracked", day, body));
     }
+    ctx.0.calls.lock().unwrap().push(id.clone());
     // The record only once every marker is there: a record that couldn't be found to be forgotten isn't kept.
     for (kind, rid, body) in reads {
         if !plain(&rid)
@@ -745,6 +770,7 @@ pub async fn purge_scope(scope: &Scope) -> Result<usize> {
         return Ok(0);
     };
     let sink = sink()?;
+    queue::retire(|s| s == scope).await;
     let prefix = format!("{RECIPE}/{org}/{BY}/{}/", scope_dir(&scope.to_string()));
     let mut n = 0;
     for path in list(sink, &prefix).await? {
@@ -777,6 +803,7 @@ pub async fn purge_org(org: &str) -> Result<()> {
         return Ok(());
     }
     crate::check_name("org", org)?;
+    queue::retire(|s| s.org_name() == Some(org)).await;
     sink()?
         .op
         .delete_with(&format!("{RECIPE}/{org}/"))
