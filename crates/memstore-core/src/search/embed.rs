@@ -18,11 +18,12 @@
 //!   carries no vendor adapters of its own.
 //!
 //! Environment:
-//! - `AMPUP_MEMORY_EMBED`: `local`, `openai` or `openrouter`. Unset: `openai` when an embeddings key
-//!   of its own is set (`AMPUP_MEMORY_EMBED_KEY` or `AMPUP_MEMORY_EMBED_KEY_FILE`), else `openrouter` when
-//!   `OPENROUTER_API_KEY` is (the default, as for extraction: the local model is slow to index
-//!   with on a few CPUs), else `openai` with `OPENAI_API_KEY`, else `local`. A deployment's
-//!   control plane can name it (`crate::agent`'s `embedding`). `cargo test` and `cargo run` pin
+//! - `AMPUP_MEMORY_EMBED`: `local`, `openai`, `openrouter` or `off`. `off`: nothing is embedded and searches rank by
+//!   keyword alone, with no model loaded or fetched and no API called, whatever keys are set ([`off`]). Unset:
+//!   `openai` when an embeddings key of its own is set (`AMPUP_MEMORY_EMBED_KEY` or
+//!   `AMPUP_MEMORY_EMBED_KEY_FILE`), else `openrouter` when `OPENROUTER_API_KEY` is (the default, as for
+//!   extraction: the local model is slow to index with on a few CPUs), else `openai` with `OPENAI_API_KEY`, else
+//!   `local`. A deployment's control plane can name it (`crate::agent`'s `embedding`). `cargo test` and `cargo run` pin
 //!   `local` (`.cargo/config.toml`), so the test suite never calls an API, whatever keys the
 //!   machine carries.
 //! - `AMPUP_MEMORY_EMBED_MODEL`: the model name (a fastembed model code, an OpenAI model id, or an
@@ -99,6 +100,9 @@ impl Provider {
         let own_key =
             var("AMPUP_MEMORY_EMBED_KEY").is_some() || var("AMPUP_MEMORY_EMBED_KEY_FILE").is_some();
         let choice = match var("AMPUP_MEMORY_EMBED").map(|c| c.to_ascii_lowercase()) {
+            // Nothing embedded ([`off`]); the default local model's width and layout, never an API's, whatever
+            // keys are set.
+            Some(c) if c == "off" => "local".into(),
             Some(c) => c,
             None if own_key => "openai".into(),
             None if var("OPENROUTER_API_KEY").is_some() => "openrouter".into(),
@@ -166,7 +170,7 @@ impl Provider {
             }
             other => {
                 anyhow::bail!(
-                    "AMPUP_MEMORY_EMBED must be local, openai or openrouter, not {other:?}"
+                    "AMPUP_MEMORY_EMBED must be local, openai, openrouter or off, not {other:?}"
                 )
             }
         }
@@ -283,6 +287,19 @@ static PROVIDER: LazyLock<Provider> = LazyLock::new(|| {
     })
 });
 
+/// `AMPUP_MEMORY_EMBED=off`: nothing is embedded, so searches rank by keyword alone. No model is loaded or fetched
+/// (nor ONNX Runtime), and no embeddings API is called, whatever keys are set: a memory that never leaves the
+/// machine and needs nothing past its own binary.
+pub fn off() -> bool {
+    static OFF: LazyLock<bool> = LazyLock::new(|| {
+        std::env::var("AMPUP_MEMORY_EMBED").is_ok_and(|v| v.trim().eq_ignore_ascii_case("off"))
+    });
+    *OFF
+}
+
+/// Why nothing is embedded where [`off`] says so.
+pub const OFF_WHY: &str = "off by AMPUP_MEMORY_EMBED";
+
 /// The process's embedding provider, read from the environment on first use.
 pub fn provider() -> &'static Provider {
     &PROVIDER
@@ -297,6 +314,9 @@ pub fn dims() -> i32 {
 pub async fn embed(texts: Vec<String>) -> Result<Vec<Vec<f32>>> {
     if texts.is_empty() {
         return Ok(vec![]);
+    }
+    if off() {
+        anyhow::bail!("{OFF_WHY}");
     }
     match provider() {
         p @ Provider::Local { .. } => embed_local(p, texts).await,
@@ -425,6 +445,9 @@ pub fn model_cached() -> Option<bool> {
 /// What the local model's files are, where they are, and whether they're there yet, for a server's first lines.
 /// None where embeddings come from an API.
 pub fn model_status() -> Option<String> {
+    if off() {
+        return Some(format!("{OFF_WHY}: searches rank by keyword alone"));
+    }
     let dir = model_dir();
     Some(match model_cached()? {
         true => format!("{}, loaded from {}", provider().describe(), dir.display()),
@@ -460,6 +483,54 @@ pub const LOAD_REST: std::time::Duration = std::time::Duration::from_secs(60);
 /// When loading the local model last failed, and why.
 static LOAD_FAILED: LazyLock<parking_lot::Mutex<Option<(std::time::Instant, String)>>> =
     LazyLock::new(Default::default);
+
+/// Why the local model last failed to load, and how long ago: None before it was tried and once it loads.
+pub fn last_failure() -> Option<(std::time::Duration, String)> {
+    LOAD_FAILED
+        .lock()
+        .as_ref()
+        .map(|(at, why)| (at.elapsed(), why.clone()))
+}
+
+/// Whether the process's embedder is ready, for `/doctor`: `ok` once searches can rank by meaning, `keyword_only`
+/// while they can't (the local model failed to load, or isn't there and `HF_HUB_OFFLINE` says not to fetch it),
+/// and `why` where it isn't ready.
+pub struct Readiness {
+    pub ok: bool,
+    pub keyword_only: bool,
+    pub why: Option<String>,
+}
+
+/// The local model's [`Readiness`]; ready for an API, whose failures the searches see ([`super::embeddings`]).
+pub fn readiness() -> Readiness {
+    if off() {
+        return Readiness {
+            ok: false,
+            keyword_only: true,
+            why: Some(OFF_WHY.into()),
+        };
+    }
+    if let Some((ago, why)) = last_failure() {
+        return Readiness {
+            ok: false,
+            keyword_only: true,
+            why: Some(format!("{why} ({} s ago)", ago.as_secs())),
+        };
+    }
+    match model_cached() {
+        // Not fetched yet: offline it never will be; online the first search fetches it.
+        Some(false) => Readiness {
+            ok: false,
+            keyword_only: offline(),
+            why: model_status(),
+        },
+        _ => Readiness {
+            ok: true,
+            keyword_only: false,
+            why: None,
+        },
+    }
+}
 
 /// The local model, from [`model_dir`], fetched there first if it isn't (unless `HF_HUB_OFFLINE` says not to).
 fn load_local(model: &fastembed::EmbeddingModel) -> Result<fastembed::TextEmbedding> {

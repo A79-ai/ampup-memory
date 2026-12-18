@@ -3303,6 +3303,17 @@ async fn report(client: &Client) -> Result<()> {
             },
             compiling
         );
+        // Searches ranking by keyword alone for want of embeddings; a server older than the check says nothing.
+        if d["embeddings"]["ok"] == false {
+            println!(
+                "embeddings: {} ({})",
+                match d["embeddings"]["keyword_only"] == true {
+                    true => "not loaded, searches rank by keyword alone",
+                    false => "not loaded yet",
+                },
+                d["embeddings"]["why"].as_str().unwrap_or("?")
+            );
+        }
         // What the schema's `extract` section reads; a server older than it says nothing of it.
         if let Some(x) = d.get("schema_extract").filter(|x| x.is_object()) {
             let prefixes: Vec<&str> = x["sources"]["prefixes"]

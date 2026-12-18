@@ -17167,7 +17167,7 @@ async fn search_rows(
             let page = &r[arg + 4];
             // optional: `true`, or an object of options ([`search_options`]). The answer is then
             // {"hits", "passages", "cursor"} ([`search_with_source_text`]).
-            match search_options(&r[arg + 5]) {
+            let mut v = match search_options(&r[arg + 5]) {
                 Err(e) => json!({"error": e}),
                 Ok(Some(o)) => {
                     search_with_source_text(
@@ -17209,7 +17209,15 @@ async fn search_rows(
                         _ => json!({"hits": hits, "cursor": next}),
                     }
                 }
+            };
+            // Ranked without the query's embedding (the model not loaded): an answer that is an object says so. The
+            // bare list of facts can't, its shape being what callers parse.
+            if let Some(o) = v.as_object_mut().filter(|o| !o.contains_key("error"))
+                && crate::search::ranked_by_keyword(query)
+            {
+                o.insert("ranking".into(), json!("keyword"));
             }
+            v
         };
         if result.get("error").is_none() {
             let op = match path {
@@ -18843,13 +18851,16 @@ async fn mcp(
                                         v
                                     })
                                     .collect();
+                                // Ranked without the query's embedding (the model not loaded): the answer says so.
+                                let keyword = crate::search::ranked_by_keyword(query);
                                 missing.map(|missing| {
                             let plain = missing.is_empty()
                                 && passages.is_empty()
                                 && arrived.is_none()
                                 && contradicted == 0
-                                && !explain;
-                            let v = match (first, plain) {
+                                && !explain
+                                && !keyword;
+                            let mut v = match (first, plain) {
                                 (true, true) => json!(hits),
                                 (true, false) => {
                                     let mut v = json!({"hits": hits});
@@ -18884,6 +18895,9 @@ async fn mcp(
                                     v
                                 }
                             };
+                            if keyword {
+                                v["ranking"] = json!("keyword");
+                            }
                             serde_json::to_string_pretty(&v).unwrap_or_default()
                             })
                             }
@@ -20063,6 +20077,7 @@ async fn doctor_report(
             *last = None;
         }
     }
+    let embeddings = crate::search::embeddings();
     Ok(json!({
         "user": who.user(),
         "scope": scope.to_string(),
@@ -20070,6 +20085,12 @@ async fn doctor_report(
         // Where the org's console is, for the client's links to its pages (`<console>/o/<org>/studio#/advice`).
         "console": console_url(),
         "extraction": set(Extractor::from_env()),
+        // Whether searches rank by meaning, or by keyword alone for want of the embedding model, and why.
+        "embeddings": {
+            "ok": embeddings.ok,
+            "why": embeddings.why,
+            "keyword_only": embeddings.keyword_only,
+        },
         // Whether what's remembered with no goal reading it (a Claude Code session, a note) becomes facts.
         "extract_unclaimed": crate::extract::goal_blind_in(&store, scope).await,
         // What extraction here refused since the server started: facts dropped, and the last episode whose

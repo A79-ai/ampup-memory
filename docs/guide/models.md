@@ -11,7 +11,9 @@ directory, readable by you alone. `ampup-memory service install` and `ampup-memo
 choice your shell's variables name there. The variables override `llm.json`. Delete the file to be asked again.
 
 Embeddings are separate: they stay on the local model unless `AMPUP_MEMORY_EMBED` says otherwise. Choosing
-Gemini, Claude Code or Codex here doesn't change them.
+Gemini, Claude Code or Codex here doesn't change them. `AMPUP_MEMORY_EMBED=off` embeds nothing: searches rank by
+keyword alone, no model is fetched from Hugging Face and no embeddings API is called, whatever keys are set
+(`/doctor`'s `embeddings` and each search's `"ranking": "keyword"` say so).
 
 ## The options
 
