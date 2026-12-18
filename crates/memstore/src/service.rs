@@ -38,6 +38,10 @@ const LOG_ROTATED: u32 = 3;
 const LOG_CHECK: Duration = Duration::from_secs(30);
 /// How long a start waits for the server to be ready (a first start fetches the embedding model).
 const READY_WITHIN: Duration = Duration::from_secs(120);
+/// How long a server that is stopping is waited for to free its port: it hands its writing over (up to 30 s, one
+/// held a few seconds on a busy store) after its drain (none on a loopback port unless
+/// `AMPUP_MEMORY_SHUTDOWN_DRAIN_SECS` asks for one).
+const STOPPED_WITHIN: Duration = Duration::from_secs(45);
 
 /// `serve --local`'s directory as given, absolute: `~/...` under HOME, the default the state directory (still
 /// `~/.memstore` where moving it failed).
@@ -65,16 +69,40 @@ pub enum Answer {
     Other,
 }
 
-/// Who holds 127.0.0.1:`port`: an AmpUp Memory server answers `/ready` with its writer's state.
+/// Who holds 127.0.0.1:`port`: an AmpUp Memory server answers `/ready` with its writer's state. One that is
+/// stopping (`"stopping": true`: Ctrl-C, `kill`, a service restart) is waited out, up to [`STOPPED_WITHIN`], and
+/// what holds the port after it is the answer: a start right after a stop isn't refused for a server on its way out.
 pub async fn probe(port: u16) -> Answer {
+    let (start, mut stopping, mut again) = (Instant::now(), false, true);
+    loop {
+        match probe_once(port).await {
+            // Stopping, or once seen stopping, the connections it is closing as it goes.
+            (answer, now)
+                if (now || stopping && answer == Answer::Other)
+                    && start.elapsed() < STOPPED_WITHIN =>
+            {
+                stopping = true;
+                tokio::time::sleep(Duration::from_millis(200)).await
+            }
+            // Another program, or a server that closed the connection as it began to stop: looked at once more.
+            (Answer::Other, _) if std::mem::take(&mut again) => {
+                tokio::time::sleep(Duration::from_millis(300)).await
+            }
+            (answer, _) => return answer,
+        }
+    }
+}
+
+/// [`probe`] once: who holds the port, and whether it is an AmpUp Memory server stopping.
+async fn probe_once(port: u16) -> (Answer, bool) {
     let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
     let connected =
         tokio::time::timeout(Duration::from_secs(1), tokio::net::TcpStream::connect(addr)).await;
     if !matches!(connected, Ok(Ok(_))) {
         // Nothing accepts here; a port held some other way still refuses a bind.
         return match std::net::TcpListener::bind(addr) {
-            Ok(_) => Answer::Free,
-            Err(_) => Answer::Other,
+            Ok(_) => (Answer::Free, false),
+            Err(_) => (Answer::Other, false),
         };
     }
     let Ok(client) = reqwest::Client::builder()
@@ -82,7 +110,7 @@ pub async fn probe(port: u16) -> Answer {
         .no_proxy()
         .build()
     else {
-        return Answer::Other;
+        return (Answer::Other, false);
     };
     let answer = client
         .get(format!("http://127.0.0.1:{port}/ready"))
@@ -90,12 +118,15 @@ pub async fn probe(port: u16) -> Answer {
         .await;
     match answer {
         Ok(r) => match r.json::<serde_json::Value>().await {
-            Ok(v) if v.get("ready").is_some() && v.get("lease").is_some() => Answer::Ours {
-                ready: v["ready"] == true,
-            },
-            _ => Answer::Other,
+            Ok(v) if v.get("ready").is_some() && v.get("lease").is_some() => (
+                Answer::Ours {
+                    ready: v["ready"] == true,
+                },
+                v["stopping"] == true,
+            ),
+            _ => (Answer::Other, false),
         },
-        Err(_) => Answer::Other,
+        Err(_) => (Answer::Other, false),
     }
 }
 

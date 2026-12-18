@@ -1,7 +1,7 @@
 //! A person's conversation with an AI assistant, from the history its app exports (ChatGPT, claude.ai, Gemini):
 //! one conversation per episode, its source the app's and the conversation's id (`chatgpt:<id>`, `claude:<uuid>`,
-//! `gemini:<id>`). The body is its title, a few lines about it, then its turns, each opening a paragraph with who
-//! said it, bold or not, and when if known:
+//! `gemini:<id>`), or any other app's name and id (`chat:<app>:<id>`). The body is its title, a few lines about it,
+//! then its turns, each opening a paragraph with who said it, bold or not, and when if known:
 //!
 //! ```text
 //! # Marathon plan
@@ -34,6 +34,9 @@ const APPS: [(&str, &str); 3] = [
     ("gemini:", "Gemini"),
 ];
 
+/// The prefix of any other app's conversations, `chat:<app>:<id>`: its turns go under the app's name or `Assistant`.
+const ANY_APP: &str = "chat:";
+
 /// The names the person's own turns go under.
 const PERSON: [&str; 2] = ["User", "You"];
 
@@ -45,7 +48,7 @@ impl EpisodeType for ChatHistory {
         Format::Messages
     }
     fn source_prefixes(&self) -> &'static [&'static str] {
-        &["chatgpt:", "claude:", "gemini:"]
+        &["chatgpt:", "claude:", "gemini:", ANY_APP]
     }
     fn catalog_json(&self) -> &'static str {
         include_str!("../../../../memstore/schemas/engineering.json")
@@ -116,11 +119,15 @@ struct Turn {
     text: String,
 }
 
-/// The app whose history a source is from (`ChatGPT`), as its turns are named.
-fn app(source: &str) -> Option<&'static str> {
+/// The app whose history a source is from (`ChatGPT`; `myapp` for `chat:myapp:<id>`), as its turns are named.
+fn app(source: &str) -> Option<&str> {
     APPS.iter()
         .find(|(p, _)| source.starts_with(p))
         .map(|(_, a)| *a)
+        .or_else(|| {
+            let (app, _) = source.strip_prefix(ANY_APP)?.split_once(':')?;
+            (!app.is_empty()).then_some(app)
+        })
 }
 
 /// Who opens `line`, if it opens a turn: `**Who** (time): text` or `Who: text`, where Who is the person or the

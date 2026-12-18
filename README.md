@@ -118,6 +118,8 @@ a memory you can open in your browser:
 ```bash
 # Start the memory on this machine. AMPUP_MEMORY_LLM=claude runs its model calls through the
 # Claude Code you're signed in to, so there's no API key to set.
+# With no AMPUP_MEMORY_LLM, provider key or saved choice, the model is off and nothing is extracted;
+# a first run at a terminal asks which to use.
 AMPUP_MEMORY_LLM=claude ampup-memory serve --local --background   # data in ~/.ampup-memory
 
 # Index your Claude Code sessions (~/.claude/projects, the last 30 days)
@@ -236,6 +238,8 @@ AMPUP_MEMORY_LLM=claude ampup-memory serve --local    # http://127.0.0.1:8080; t
 # or with a key: OPENROUTER_API_KEY=... ampup-memory serve --local
 claude mcp add --transport http ampup-memory http://localhost:8080/mcp
 ```
+
+`curl -s localhost:8080/ready` returns `{"ready":true,...}` once the server is ready for requests.
 
 `--local` needs no Docker, catalog service or sign-in, and listens only on 127.0.0.1. Anthropic, OpenAI, Gemini,
 Codex, Bedrock, Vertex AI, any OpenAI-compatible endpoint and Ollama also work

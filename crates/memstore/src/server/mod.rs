@@ -2592,6 +2592,19 @@ pub async fn serve_with(
             None => shutdown_signal().await,
         }
     };
+    // Nothing but this machine reaches a loopback port: no load balancer to drain, so a restart isn't kept waiting.
+    let loopback = public
+        .as_ref()
+        .and_then(|l| l.local_addr().ok())
+        .map_or_else(
+            || {
+                bind == "localhost"
+                    || bind
+                        .parse::<std::net::IpAddr>()
+                        .is_ok_and(|ip| ip.is_loopback())
+            },
+            |a| a.ip().is_loopback(),
+        );
     // Boxed, not pinned in place: dropped once the drain is over, which stops taking connections.
     let mut serving = Box::pin(listen(state.clone(), &bind, port, Port::Public, public));
     tokio::select! {
@@ -2609,7 +2622,7 @@ pub async fn serve_with(
     state
         .stopping
         .store(true, std::sync::atomic::Ordering::Release);
-    let drain = shutdown_drain();
+    let drain = shutdown_drain(loopback);
     let handover = async {
         // Held before the work stops (dropping its stores): their group commits are what may be in flight.
         let writing: Vec<Arc<Store>> = state
@@ -2753,14 +2766,21 @@ fn shutdown_wait() -> Duration {
 
 /// How long a stopping server goes on answering while out of rotation (`/ready` 503):
 /// `AMPUP_MEMORY_SHUTDOWN_DRAIN_SECS`, default 5 (endpoint removal reaches kube-proxy and ingresses in a
-/// few seconds). A pod spec's `preStop` sleep gives the same, before SIGTERM.
-fn shutdown_drain() -> Duration {
+/// few seconds), 0 on a loopback port (`serve --local`: no load balancer, and a restart waits for the port). A pod
+/// spec's `preStop` sleep gives the same, before SIGTERM.
+fn shutdown_drain(loopback: bool) -> Duration {
     Duration::from_secs(
         std::env::var("AMPUP_MEMORY_SHUTDOWN_DRAIN_SECS")
             .ok()
             .and_then(|v| v.parse().ok())
-            .unwrap_or(5),
+            .unwrap_or(if loopback { 0 } else { 5 }),
     )
+}
+
+/// The version MCP's `initialize` reports: the release, as `--version` says it, without its `v` (semver).
+fn mcp_version() -> &'static str {
+    let v = crate::naming::SERVER_VERSION;
+    v.strip_prefix('v').unwrap_or(v)
 }
 
 /// SIGTERM (how Cloud Run and Kubernetes stop a container) or Ctrl-C.
@@ -18319,7 +18339,7 @@ async fn mcp(
         "initialize" if !may_read => ok(json!({
             "protocolVersion": req["params"]["protocolVersion"].as_str().unwrap_or("2025-06-18"),
             "capabilities": {"tools": {}},
-            "serverInfo": {"name": crate::naming::MCP_SERVER, "version": env!("CARGO_PKG_VERSION")},
+            "serverInfo": {"name": crate::naming::MCP_SERVER, "version": mcp_version()},
             "instructions": "Memory, write only: remember_memory adds text to it. This key reads nothing.",
         })),
         "initialize" => {
@@ -18362,7 +18382,7 @@ async fn mcp(
             ok(json!({
                 "protocolVersion": req["params"]["protocolVersion"].as_str().unwrap_or("2025-06-18"),
                 "capabilities": {"tools": {}},
-                "serverInfo": {"name": crate::naming::MCP_SERVER, "version": env!("CARGO_PKG_VERSION")},
+                "serverInfo": {"name": crate::naming::MCP_SERVER, "version": mcp_version()},
                 "instructions": instructions,
             }))
         }
