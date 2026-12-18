@@ -16,6 +16,8 @@ classifiers = [
 ]
 
 [project.optional-dependencies]
+# Memory(): the AmpUp Memory server, run in a folder of the project (its launcher downloads the server once).
+local = ["ampup-memory-cli>=0.2.0"]  # 0.2 on: the server's launcher (0.1.x is the client alone)
 claude-agent-sdk = ["claude-agent-sdk>=0.2"]
 openai-agents = ["openai-agents>=0.26"]
 langchain = ["langchain-core>=1.0"]

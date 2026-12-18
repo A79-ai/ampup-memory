@@ -2,11 +2,49 @@
 
 A thin Python client for an [AmpUp Memory](https://github.com/A79-ai/ampup-memory) server: write what your team
 knows, search it, and get advice that improves as sessions are rewarded. One class, no codegen, and its only
-dependency is `httpx`.
+dependency is `httpx`. Or [run it in-process](#run-it-in-process), with no server to start.
 
 ```sh
 pip install ampup-memory
 ```
+
+## Run it in-process
+
+No server to start, no model, no account:
+
+```sh
+pip install "ampup-memory[local]"
+```
+
+```python
+from ampup_memory import Memory
+
+m = Memory()  # data in ./.ampup-memory/ (or Memory("path/to/folder"), or AMPUP_MEMORY_DIR)
+m.add("The Acme renewal is owned by Priya.")
+print(m.search("Acme renewal"))  # [{"text": "The Acme renewal is owned by Priya.", "id": ..., "score": ..., ...}]
+```
+
+`Memory()` runs the engine for you, `ampup-memory serve --local <folder>`, as a child process on 127.0.0.1. The
+`[local]` extra brings the `ampup-memory-cli` package, which downloads the server for this machine once, the first
+time it is needed (70 to 90 MB, checked against the sha256 the package was built with; `ampup-memory install`
+downloads it beforehand, for a Dockerfile or an offline machine). After that nothing goes over the network:
+
+- The server gets none of your app's environment but `HOME`, `PATH`, `TMPDIR` and the locale, and runs with no model
+  (`AMPUP_MEMORY_LLM=off`) and no embeddings (`AMPUP_MEMORY_EMBED=off`), so an `OPENAI_API_KEY` or proxy setting of
+  your app's never sends it anywhere. Search ranks by keyword: "Acme renewal" finds the note, a paraphrase with none
+  of its words doesn't. To give it a model, say so: `Memory(env={"AMPUP_MEMORY_LLM": "ollama"})`.
+- `search(query, k=10)` returns facts first, then the kept text no fact cites (with no model that is everything you
+  added). Each result has `text`, `id`, `score` and `type` (`"fact"` or `"passage"`). `get(id)` and `forget(id)`
+  take the `id` that `add` returns.
+- One server per folder: another `Memory()` on the same folder, in this process or another (several workers), uses
+  the one running, after checking it serves that folder. The last one to `close()` (or exit) stops it. `with
+  Memory() as m:` closes it for you.
+- `m.client` is the full client (`AmpUpMemory`) for the rest of the API: sessions, advice, `query`.
+- The folder is kept apart from `~/.ampup-memory`, where personal mode keeps your coding agents' memory, and holds a
+  `.gitignore` so it isn't committed. The server's output goes to `<folder>/.sdk/serve.log`.
+
+macOS (Apple Silicon, or Intel on 13.4+) and Linux with glibc 2.39 or newer; not Windows yet. `AMPUP_MEMORY_BIN`
+points it at a server binary of your own instead.
 
 ## Quickstart
 
