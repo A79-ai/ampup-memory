@@ -3856,14 +3856,21 @@ async fn acl_role_rows(state: &State, body: &[u8]) -> Result<Value> {
 /// The principal an internal-port row names: its last three values are (secret, user, roles).
 fn row_principal(state: &State, row: &[Value]) -> Result<Principal> {
     let n = row.len();
-    anyhow::ensure!(n >= 4, "row carries no caller identity");
+    let bad = |m: &str| anyhow::Error::from(BadRequest(m.into()));
+    if n < 4 {
+        return Err(bad("row carries no caller identity"));
+    }
     let secret = row[n - 3].as_str().unwrap_or_default();
     let ok = state.fn_secret.as_deref().is_some_and(|s| {
         s.len() == secret.len() && s.bytes().zip(secret.bytes()).all(|(a, b)| a == b)
     });
-    anyhow::ensure!(ok, "internal call without the app's secret");
+    if !ok {
+        return Err(bad("internal call without the app's secret"));
+    }
     let user = row[n - 2].as_str().unwrap_or_default();
-    anyhow::ensure!(!user.is_empty(), "row carries no caller");
+    if user.is_empty() {
+        return Err(bad("row carries no caller"));
+    }
     let roles: Vec<String> = row[n - 1]
         .as_array()
         .map(|a| {
@@ -11692,6 +11699,10 @@ async fn handle(
                 );
                 r
             }
+            // A mistake in the request goes back to the caller.
+            Err(e) if e.is::<BadRequest>() => {
+                reply(StatusCode::BAD_REQUEST, json!({"error": e.to_string()}))
+            }
             Err(e) => {
                 // Details stay in the service log; callers get a generic message.
                 eprintln!("search failed for {user}: {e:#}");
@@ -17163,18 +17174,28 @@ async fn search_rows(
 ) -> Result<Value> {
     // `/query` and `/document` read the caller's own scope; `/search` and `/episode` every scope read.
     let session: &Session = reads;
-    let req: Value = serde_json::from_slice(body)?;
+    let req: Value =
+        serde_json::from_slice(body).map_err(|e| BadRequest(format!("not JSON: {e}")))?;
     // Snowflake service functions send {"data": [[row, args...], ...]} and want rows back;
     // BigQuery remote functions send {"calls": [[args...], ...]} and want {"replies": [...]}.
     let (bigquery, rows) = match (req["data"].as_array(), req["calls"].as_array()) {
         (Some(rows), _) => (false, rows),
         (None, Some(calls)) => (true, calls),
-        _ => anyhow::bail!(
-            "expected {{\"data\": [[row, query, k?]]}} or {{\"calls\": [[query, k?]]}}"
-        ),
+        _ => {
+            return Err(BadRequest(
+                "expected {\"data\": [[row, query, k?]]} or {\"calls\": [[query, k?]]}".into(),
+            )
+            .into());
+        }
     };
     let arg = usize::from(!bigquery); // query's position in each row
-    anyhow::ensure!(rows.len() <= MAX_ROWS, "too many rows ({})", rows.len());
+    if rows.len() > MAX_ROWS {
+        return Err(BadRequest(format!("too many rows ({})", rows.len())).into());
+    }
+    // A caller's own request of one row (the SDK's, curl's) gets a mistake in it as a 400. A batch (and every
+    // service-function call: Snowflake's internal port, BigQuery's `calls`) gets it in that row's result, as those
+    // protocols want: an HTTP error there fails every row.
+    let one = who.is_some() && !bigquery && rows.len() == 1;
     if who.is_none() {
         // Rows' callers are checked against who is disabled now, across servers.
         sync_closures(state).await?;
@@ -17201,6 +17222,7 @@ async fn search_rows(
                 Ok(v) => v,
                 // A mistake in the query goes back to the caller; anything else is logged.
                 Err(e) => match e.downcast_ref::<query::QueryError>() {
+                    Some(q) if one => return Err(BadRequest(q.0.clone()).into()),
                     Some(q) => json!({"error": q.0}),
                     None => return Err(e),
                 },
@@ -17227,8 +17249,9 @@ async fn search_rows(
         } else if path == "/episode" {
             let eid = r[arg].as_str().unwrap_or_default();
             let max = r[arg + 2].as_u64().unwrap_or(4000).clamp(200, 20_000) as usize;
+            // An episode id, or the passage id a search showed (`/query` `find: passages`).
             reads
-                .episode_body(&store, who, eid)
+                .episode_body_by_any_id(&store, who, eid)
                 .await?
                 .map(|(_, b)| {
                     json!(excerpt(
@@ -17255,6 +17278,7 @@ async fn search_rows(
             // optional: `true`, or an object of options ([`search_options`]). The answer is then
             // {"hits", "passages", "cursor"} ([`search_with_source_text`]).
             let mut v = match search_options(&r[arg + 5]) {
+                Err(e) if one => return Err(BadRequest(e).into()),
                 Err(e) => json!({"error": e}),
                 Ok(Some(o)) => {
                     search_with_source_text(
@@ -24202,15 +24226,24 @@ async fn forget(
     // A part of a session's transcript goes in every version, so no earlier send of it is read again; and the record
     // of what they were served just before writing a note (`crate::echo`) goes with the note. All in the note's own
     // commit: each forget is an owner check and a ledger append, and a state of the scope built again before the next.
-    let (parts, records) = {
+    // The id may be the passage id a search showed, or an episode id's start: it names an episode the caller may
+    // see (or none), and only one they remembered is forgotten below.
+    let asked = episode_id;
+    let (parts, records, episode_id) = {
         store.invalidate(crate::SYSTEM_NS, crate::LEDGER);
         store.invalidate(&scope.namespace(), crate::EPISODES);
         let session = store.pin(scope, MAIN).await?;
+        let episode_id = crate::search::passages::resolve_episode(session.vis(), who, asked)
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| asked.to_string());
         (
-            crate::transcripts::other_versions(session.vis(), episode_id),
-            crate::echo::versions(session.vis(), episode_id),
+            crate::transcripts::other_versions(session.vis(), &episode_id),
+            crate::echo::versions(session.vis(), &episode_id),
+            episode_id,
         )
     };
+    let episode_id = episode_id.as_str();
     crate::phases::mark("forget: versions");
     let (part, record) = (
         |s: &str| crate::transcripts::is_theirs(s, me),
@@ -24249,7 +24282,7 @@ async fn forget(
         Ok(format!("forgot episode {episode_id}"))
     } else {
         Err(ToolError(format!(
-            "no episode {episode_id} remembered by {} in {scope}",
+            "no episode {asked} remembered by {} in {scope}",
             who.user()
         ))
         .into())

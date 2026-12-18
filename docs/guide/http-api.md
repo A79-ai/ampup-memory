@@ -50,7 +50,7 @@ Details of advice, runs and sessions: [advice.md](advice.md).
 |---|---|---|
 | `POST /search` | `{"data": [[row, query, k?, valid_at_µs?, snippet_chars?, page?, options?]]}` | Facts, ranked by keyword and meaning (`k` default 10; a negative `valid_at` searches all history). With `options` (`true`, or an object of `start_date`, `end_date`, `episode_type`, `kinds`, as `search_memory` names them), every kind of thing at once ([below](#one-search-for-everything)). When the source text can't be searched in time, the facts still answer and `partial` names what was left out |
 | `POST /query` | `{"data": [[row, <query JSON>]]}` | Typed queries, passages, metrics ([schemas-and-queries.md](schemas-and-queries.md)) |
-| `POST /episode` | `{"data": [[row, episode_id, near_text?, max_chars?]]}` | An episode's text |
+| `POST /episode` | `{"data": [[row, episode_id, near_text?, max_chars?]]}` | An episode's text; `episode_id` may be a passage id a search showed (`9b26c2aadfb65ce3#0`) |
 | `POST /document` | `{"data": [[row, key, at_µs?, max?]]}` | A document's version at a time; a key ending in `/` lists |
 | `POST /browse` | `{op, path?, …}` | Memory as file trees: `sources/`, `entities/`, `skills/` |
 | `POST /facts/list` | `{entity?, entity_type?, predicate?, source?, tags?, status?, text?, limit?, cursor?}` | Facts the caller may read, newest first |
@@ -200,7 +200,8 @@ as if it didn't exist.
   the batch. `replaces_source: true` retires the source's other versions once the batch commits.
 - `/facts`: each fact's quote (at least 12 characters) must occur in a cited episode, and every word of its entity
   and value (common words aside) must occur in the cited text.
-- `/forget` re-ACLs the episode to an entry nobody holds; the ledger keeps the change.
+- `/forget` re-ACLs the episode to an entry nobody holds; the ledger keeps the change. `episode_id` may be a passage id a
+  search showed.
 - `/traces/feedback` is feedback on an application's traces (`/v1/traces`): `value` is `good`, `bad`, or a short
   label (the verdict a judge should have given, say), and `note` is masked as a span's text is. Each author has one
   say per span, trace or session: a later one replaces it, and `withdraw: true` takes it back. A trace the caller
@@ -319,7 +320,8 @@ operator's and dream ops are refused. See [security-model.md](security-model.md#
 
 ## Errors
 
-- 400 for a malformed body, with a reason.
+- 400 for a malformed body, with a reason. On the row routes (`/search`, `/query`, `/episode`, `/document`), a mistake
+  in a request of one `data` row is a 400 too; in a batch, or in `calls`, it is that row's `{"error": …}`.
 - 401 without a credential the server accepts, answered before the body is read; 403 when the caller may not do this here, with a reason code
   (`not_member`, `as_denied`, …).
 - 404 for anything the caller may not see.

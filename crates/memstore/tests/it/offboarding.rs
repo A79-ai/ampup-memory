@@ -328,7 +328,11 @@ async fn reads(s: &str, sel: &str, bearer: &str, ids: &[&str]) -> Option<String>
         if status == 401 || status == 403 {
             return None;
         }
-        assert_eq!(status, 200, "{path}{sel}: {text}");
+        // A query this memory can't answer (named metrics without a schema) is the caller's mistake: a 400.
+        assert!(
+            status == 200 || (path == "/query" && status == 400 && text.contains("no schema")),
+            "{path}{sel}: {status} {text}"
+        );
         out.push_str(&text);
     }
     // The Explorer's deals, kept per reader by memory state (twice: the second from what was kept): a deal whose
@@ -1876,6 +1880,48 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
         !body.contains("xqalicepasted"),
         "what she forgot is read: {body}"
     );
+    // A note of Alice's the team reads, by the passage id a search shows (`/query` `find: passages`): Carol reads it
+    // by that id, but may not forget it by it, and it is still read; Alice may, and then no one reads it.
+    let shared = remember(
+        s,
+        "?org=acme",
+        &alice,
+        "xqaliceshared the pilot starts Monday",
+    )
+    .await;
+    let short = format!("{}#0", &shared[..16]);
+    let by_short = |who: &str| {
+        let who = who.to_string();
+        let short = short.clone();
+        async move {
+            let row = json!({"data": [[0, short]]});
+            let (status, body) = post(&format!("{s}/episode?org=acme"), &who, &row).await;
+            assert_eq!(status, 200, "{body}");
+            body
+        }
+    };
+    let body = by_short(&carol).await;
+    assert!(body.contains("xqaliceshared"), "{body}");
+    let forget_short = |who: &str| {
+        let who = who.to_string();
+        let args = json!({"episode_id": short});
+        async move { post(&format!("{s}/forget?org=acme"), &who, &args).await }
+    };
+    let (status, body) = forget_short(&carol).await;
+    assert_eq!(
+        status, 404,
+        "Carol may forget Alice's note by its passage id: {body}"
+    );
+    assert!(by_short(&carol).await.contains("xqaliceshared"));
+    let (status, body) = forget_short(&alice).await;
+    assert_eq!(status, 200, "{body}");
+    for who in [&alice, &carol] {
+        let body = by_short(who).await;
+        assert!(
+            !body.contains("xqaliceshared"),
+            "what she forgot is read: {body}"
+        );
+    }
     // Only part of a note goes: Carol forgets the fact drawn from one sentence of it, by its id. No one reads that
     // fact, a copy drawn again from another record of her words (a second record of the same conversation), or a
     // passage of hers holding the sentence. The note's other fact stays, the same sentence in Bob's words stays,

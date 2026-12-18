@@ -3098,6 +3098,25 @@ pub fn resolve(vis: &Vis, who: &Principal, id: &str) -> Result<Option<String>, S
     }
 }
 
+/// The episode an id names where an episode id is asked for (reading or forgetting one): the id itself when it is a
+/// whole episode id the principal may see; else a passage id a search showed (`<episode start>#<chunk>`, the chunk
+/// left out) or an episode id's start, as [`resolve`] finds it. Only names the episode: the caller still checks
+/// whether the principal may read or forget it. None for an id too short to resolve.
+pub fn resolve_episode(vis: &Vis, who: &Principal, id: &str) -> Result<Option<String>, String> {
+    let id = id.trim();
+    if vis.can_see_episode(id, who) {
+        return Ok(Some(id.to_string()));
+    }
+    let start = match id.rsplit_once('#') {
+        Some((e, c)) if c.trim().parse::<i32>().is_ok() => e,
+        _ => id,
+    };
+    if start.trim().len() < 8 {
+        return Ok(None);
+    }
+    resolve(vis, who, start)
+}
+
 /// One episode's text as reading by id returns it.
 pub struct Read {
     pub episode_id: String,
