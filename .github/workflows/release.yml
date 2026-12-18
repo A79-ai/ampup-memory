@@ -336,6 +336,7 @@ jobs:
             installed=$RUNNER_TEMP/wheel/bin
             export PYTHONPATH=$RUNNER_TEMP/wheel
           fi
+          "$installed/ampup-memory" install # the server first: without it, --version is the launcher's own answer
           for b in ampup-memory ampup-memory-client memstore-client; do
             test "$("$installed/$b" --version 2>/dev/null | cut -d' ' -f2)" = "$VERSION"
           done
