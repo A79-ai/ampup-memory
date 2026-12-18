@@ -381,7 +381,7 @@ fn first_round(every: u64) -> Result<Duration> {
 /// Until the server's warm-up is done: the same gate as the maintenance rounds' first one, so a round doesn't
 /// read the tables the warm-up is reading.
 async fn warmed_up(st: &State) {
-    while !st.ready.load(std::sync::atomic::Ordering::Acquire) {
+    while !*st.ready.borrow() {
         tokio::time::sleep(Duration::from_secs(5)).await;
     }
 }

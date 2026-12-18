@@ -88,7 +88,7 @@ pids=()
 cleanup() { for p in "${pids[@]}"; do kill "$p" 2>/dev/null || true; done; }
 trap cleanup EXIT
 up() {
-  for _ in $(seq 1 90); do curl -sf "http://127.0.0.1:$1/health" >/dev/null && return 0; sleep 2; done
+  for _ in $(seq 1 90); do curl -sf "http://127.0.0.1:$1/ready" >/dev/null && return 0; sleep 2; done
   echo "port $1 never came up; the end of its log:"; tail -30 "$2"; exit 1
 }
 

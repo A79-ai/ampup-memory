@@ -191,7 +191,7 @@ class Sandbox:
         self.procs.append(subprocess.Popen(
             [str(self.bindir / "ampup-memory"), "serve", "org", str(self.port), "--local", str(self.root / "local")],
             env=env, stdout=open(self.serve_log, "w"), stderr=subprocess.STDOUT))
-        wait_for("the engine", lambda: self.get("/health") is not None, 120)
+        wait_for("the engine to be ready", lambda: self.get("/ready") is not None, 120)
         self.tokens = {"me": None}
         self.person = "me"
 
@@ -234,7 +234,7 @@ class Sandbox:
         self.procs.append(subprocess.Popen(
             [str(self.bindir / "ampup-memory"), "serve", "org", str(self.port)],
             env=env, stdout=open(self.serve_log, "w"), stderr=subprocess.STDOUT))
-        wait_for("the engine", lambda: self.get("/health") is not None, 120)
+        wait_for("the engine to be ready", lambda: self.get("/ready") is not None, 120)
         wait_for("the sign-in provider", lambda: http_ok(self.idp + "/.well-known/openid-configuration"), 120)
 
         op = [str(self.bindir / "ampup-memory")]

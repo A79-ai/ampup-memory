@@ -60,7 +60,7 @@ Details of advice, runs and sessions: [advice.md](advice.md).
 | `POST /pin` | `{ttl_secs?}`, `{renew}`, `{release}` | A leased pin; read through it with `x-memstore-at: pin_…` or `?at=` |
 | `GET /me` | | The caller, their groups, selected scope and its `org`, memberships, the org's memory profile, and `capabilities`: for each org they belong to, `{admin, activity, review, lessons, advice_everyone}`, what the `/admin` reads of its admins, owner review, `/lessons` and `advice_usage` with `"person": "*"` would answer them (from the directory, so an org whose cell is down still says) |
 | `GET /doctor` | | What the memory runs for this caller: extraction, compiling, advice and its evidence bar |
-| `GET /ready` | | 503 until warm-up is done, then 200 |
+| `GET /ready` | | 503 during startup, shutdown, or blocked directory or writer state. 200 when ready to receive traffic |
 
 The read routes use a row protocol so the same endpoints serve as Snowflake service functions
 (`{"data": [[row, args…]]}`, answered as `{"data": [[row, result]]}`) and BigQuery remote functions
