@@ -243,6 +243,7 @@ export class AmpUpMemory {
    */
   search(query: string, k?: number, opts?: { passages?: false }): Promise<Hit[]>;
   search(query: string, k: number | undefined, opts: { passages: true }): Promise<SearchResult>;
+  search(query: string, k?: number, opts?: { passages?: boolean }): Promise<Hit[] | SearchResult>;
   search(query: string, k = 10, opts: { passages?: boolean } = {}): Promise<Hit[] | SearchResult> {
     return opts.passages ? this.row("/search", query, k, null, 0, null, true) : this.row("/search", query, k);
   }
