@@ -176,60 +176,16 @@ impl<'a> Row<'a> {
         Some(all)
     }
 
-    /// Its parts' person stepping in, as the holdout readout counts it (PLAN.md C1), each part a session of its own:
-    /// corrected requests from its grades (none where it wasn't graded), interrupts and mid-turn messages from its
-    /// transcript (`turns`, counted for every ended session: [`crate::sessions::count_turns`]; none where it kept no
-    /// transcript). A part graded by a grader before [`STEPPED_GRADER`] is left out, as the readout drops it, and so
-    /// is one still running or whose transcript isn't counted yet. Its lookups are what its client counted from the
-    /// full calls ([`crate::session_usage::Usage::lookups`]). None where no part counts.
+    /// Its parts' person stepping in ([`stepped_of`]), each part a session of its own. None where no part counts.
     fn stepped(&self) -> Option<Stepped> {
-        let mut out: Option<Stepped> = None;
-        for p in &self.parts {
-            let Some(s) = p.session.as_ref() else {
-                continue;
-            };
-            if let Some((all, again)) = s
-                .usage
-                .as_ref()
-                .and_then(|u| Some((u.lookups?, u.lookups_again?)))
-            {
-                let o = out.get_or_insert_with(Stepped::default);
-                o.lookups += all;
-                o.lookups_again += again;
-            }
-            let v = s
-                .verdicts
-                .as_deref()
-                .and_then(|v| serde_json::from_str::<Value>(v).ok())
-                .unwrap_or(Value::Null);
-            let t = &v["tasks"];
-            if s.ended_at.is_none()
-                || (t.is_object() && t["v"].as_u64().unwrap_or(1) < STEPPED_GRADER)
-                || (!p.episodes.is_empty() && v["turns"].is_null())
-            {
-                continue;
-            }
-            let corrected = t["graded"].as_array().map_or(0, |g| {
-                g.iter().filter(|g| g["grade"] == "corrected").count() as u64
-            });
-            let turns = &v["turns"];
-            let o = out.get_or_insert_with(Stepped::default);
-            o.sessions += 1;
-            o.corrected += corrected;
-            o.interrupts += turns["interrupts"].as_u64().unwrap_or(0);
-            o.mid_turn += turns["mid_turn"].as_u64().unwrap_or(0);
-            o.followups += turns["followups"].as_u64().unwrap_or(0);
-        }
-        out
-    }
-
-    /// Whether a team note was routed to it: served, or withheld by the holdout. A person's own (`mine:`) aren't.
-    fn routed(&self) -> bool {
-        let team = |k: &String| !k.starts_with("mine:");
         self.parts
             .iter()
-            .filter_map(|p| p.session.as_ref())
-            .any(|s| s.served.iter().any(team) || s.withheld.iter().any(team))
+            .filter_map(|p| stepped_of(p))
+            .fold(None, |out, x| {
+                let mut o: Stepped = out.unwrap_or_default();
+                o.add(&x);
+                Some(o)
+            })
     }
 
     /// Of the team notes served to it that the judge read, how many it says the agent applied.
@@ -257,25 +213,9 @@ impl<'a> Row<'a> {
     fn rules(&self, told: &HashMap<String, crate::repeat_rules::Told>) -> Option<Rules> {
         let mut out: Option<Rules> = None;
         for t in self.parts.iter().filter_map(|p| told.get(&p.answer_id)) {
-            let o = out.get_or_insert_with(Rules::default);
-            // Each graded part a session of its own, as the readout counts person sessions.
-            o.graded += t.graded as u64;
-            o.rules += t.rules;
-            o.repeats += t.repeats;
-            o.preventable += t.preventable;
+            out.get_or_insert_with(Rules::default).told(t);
         }
         out
-    }
-
-    /// Whether it is held out yet was served a team note anyway (a leak): the holdout readout drops it as
-    /// contaminated (PLAN.md A9), and so does the comparison of matched sessions.
-    fn leaked(&self) -> bool {
-        self.holdout()
-            && self
-                .parts
-                .iter()
-                .filter_map(|p| p.session.as_ref())
-                .any(|s| s.served.iter().any(|k| !k.starts_with("mine:")))
     }
 
     fn holdout(&self) -> bool {
@@ -463,9 +403,6 @@ struct PrSeen {
     closed: bool,
     /// `reverted` or `regression`, when, and by which PR.
     undone: Option<(&'static str, i64, Option<u64>)>,
-    /// What its merge said, where its sender read them: review rounds, and CI green on the first push.
-    review_rounds: Option<u32>,
-    ci_first_push: Option<bool>,
 }
 
 /// PRs, each once, as one person's sessions (or everyone's) touched them.
@@ -495,11 +432,7 @@ impl PrTally {
             }
             for ev in &p.events {
                 match ev.kind.as_str() {
-                    "merged" => {
-                        e.merged = Some(e.merged.map_or(ev.at, |m| m.min(ev.at)));
-                        e.review_rounds = e.review_rounds.or(ev.review_rounds);
-                        e.ci_first_push = e.ci_first_push.or(ev.ci_first_push);
-                    }
+                    "merged" => e.merged = Some(e.merged.map_or(ev.at, |m| m.min(ev.at))),
                     "closed" => e.closed = true,
                     k @ ("reverted" | "regression") if e.undone.is_none() => {
                         let k = if k == "reverted" {
@@ -538,15 +471,10 @@ impl PrTally {
                     .map(|m| (m - p.first_session).max(0) as f64 / 3.6e9)
             })
             .collect();
-        // Of the merged PRs whose merge said so: review rounds, and CI green on the first push.
-        let rounds: Vec<u32> = all.clone().filter_map(|p| p.review_rounds).collect();
-        let ci: Vec<bool> = all.clone().filter_map(|p| p.ci_first_push).collect();
         let repos: std::collections::BTreeSet<String> =
             all.map(|p| p.repo.to_ascii_lowercase()).collect();
         json!({"opened": self.0.len(), "merged": merged, "closed": closed, "reverted": undone,
-               "standing": standing, "median_hours_to_merge": median(&mut hours), "repos": repos,
-               "reviewed": {"prs": rounds.len(), "rounds": rounds.iter().map(|&r| r as u64).sum::<u64>()},
-               "ci_first_push": {"prs": ci.len(), "green": ci.iter().filter(|&&g| g).count()}})
+               "standing": standing, "median_hours_to_merge": median(&mut hours), "repos": repos})
     }
 
     /// The newest reverts and regressions, each with the PR that undid it and the session that first touched it.
@@ -564,57 +492,6 @@ impl PrTally {
     }
 }
 
-/// What came of the PRs of session parts, for the comparison of matched sessions: of the parts that opened or
-/// pushed to a PR, those whose PR merged, and of those, the ones never reverted nor found to cause a regression; and
-/// of their merged PRs that said, the review rounds and whether CI passed on the first push.
-#[derive(Default, Clone, Copy)]
-struct PrOutcome {
-    sessions: u64,
-    merged: u64,
-    kept: u64,
-    reviewed: u64,
-    rounds: u64,
-    ci: u64,
-    green: u64,
-}
-
-impl PrOutcome {
-    fn add(&mut self, prs: &[crate::session_prs::Pr]) {
-        if prs.is_empty() {
-            return;
-        }
-        self.sessions += 1;
-        let has = |p: &crate::session_prs::Pr, k: &[&str]| {
-            p.events.iter().any(|e| k.contains(&e.kind.as_str()))
-        };
-        let merged: Vec<_> = prs.iter().filter(|p| has(p, &["merged"])).collect();
-        if merged.is_empty() {
-            return;
-        }
-        self.merged += 1;
-        self.kept += merged.iter().all(|p| !has(p, &["reverted", "regression"])) as u64;
-        for e in merged
-            .iter()
-            .flat_map(|p| &p.events)
-            .filter(|e| e.kind == "merged")
-        {
-            if let Some(r) = e.review_rounds {
-                self.reviewed += 1;
-                self.rounds += u64::from(r);
-            }
-            if let Some(g) = e.ci_first_push {
-                self.ci += 1;
-                self.green += g as u64;
-            }
-        }
-    }
-
-    fn json(&self) -> Value {
-        json!({"sessions": self.sessions, "merged": self.merged, "kept": self.kept,
-               "reviewed": self.reviewed, "rounds": self.rounds, "ci": self.ci, "green": self.green})
-    }
-}
-
 /// The first request grader whose sessions count toward interventions, as the holdout readout keeps them.
 const STEPPED_GRADER: u64 = 5;
 
@@ -622,19 +499,62 @@ const STEPPED_GRADER: u64 = 5;
 /// counts them: interventions are corrected requests, interrupts and mid-turn messages, its headline; `followups` is
 /// every message after the first, for comparison. Lookups are counted apart, over the parts whose client counted them.
 #[derive(Default, Clone, Copy)]
-struct Stepped {
-    sessions: u64,
-    corrected: u64,
-    interrupts: u64,
-    mid_turn: u64,
-    followups: u64,
+pub(crate) struct Stepped {
+    pub sessions: u64,
+    pub corrected: u64,
+    pub interrupts: u64,
+    pub mid_turn: u64,
+    pub followups: u64,
     /// Lookups (files read, code and web searched) and those repeating one made earlier in the same session.
-    lookups: u64,
-    lookups_again: u64,
+    pub lookups: u64,
+    pub lookups_again: u64,
+}
+
+/// Session part `p`'s person stepping in, as the holdout readout counts it (PLAN.md C1): corrected requests from its
+/// grades (none where it wasn't graded), interrupts and mid-turn messages from its transcript (`turns`, counted for
+/// every ended session: [`crate::sessions::count_turns`]; none where it kept no transcript). A part graded by a grader
+/// before [`STEPPED_GRADER`] is left out, as the readout drops it, and so is one still running or whose transcript
+/// isn't counted yet. Its lookups are what its client counted from the full calls
+/// ([`crate::session_usage::Usage::lookups`]). None where nothing counts.
+pub(crate) fn stepped_of(p: &Logged) -> Option<Stepped> {
+    let s = p.session.as_ref()?;
+    let mut out: Option<Stepped> = None;
+    if let Some((all, again)) = s
+        .usage
+        .as_ref()
+        .and_then(|u| Some((u.lookups?, u.lookups_again?)))
+    {
+        let o = out.get_or_insert_with(Stepped::default);
+        o.lookups += all;
+        o.lookups_again += again;
+    }
+    let v = s
+        .verdicts
+        .as_deref()
+        .and_then(|v| serde_json::from_str::<Value>(v).ok())
+        .unwrap_or(Value::Null);
+    let t = &v["tasks"];
+    if s.ended_at.is_none()
+        || (t.is_object() && t["v"].as_u64().unwrap_or(1) < STEPPED_GRADER)
+        || (!p.episodes.is_empty() && v["turns"].is_null())
+    {
+        return out;
+    }
+    let corrected = t["graded"].as_array().map_or(0, |g| {
+        g.iter().filter(|g| g["grade"] == "corrected").count() as u64
+    });
+    let turns = &v["turns"];
+    let o = out.get_or_insert_with(Stepped::default);
+    o.sessions += 1;
+    o.corrected += corrected;
+    o.interrupts += turns["interrupts"].as_u64().unwrap_or(0);
+    o.mid_turn += turns["mid_turn"].as_u64().unwrap_or(0);
+    o.followups += turns["followups"].as_u64().unwrap_or(0);
+    out
 }
 
 impl Stepped {
-    fn add(&mut self, o: &Stepped) {
+    pub(crate) fn add(&mut self, o: &Stepped) {
         self.sessions += o.sessions;
         self.corrected += o.corrected;
         self.interrupts += o.interrupts;
@@ -644,7 +564,7 @@ impl Stepped {
         self.lookups_again += o.lookups_again;
     }
 
-    fn json(&self) -> Value {
+    pub(crate) fn json(&self) -> Value {
         json!({"sessions": self.sessions, "corrected": self.corrected, "interrupts": self.interrupts,
                "mid_turn": self.mid_turn, "followups": self.followups, "lookups": self.lookups,
                "lookups_again": self.lookups_again})
@@ -653,14 +573,22 @@ impl Stepped {
 
 /// Standing rules told over sessions a rule-giving grader graded ([`crate::repeat_rules`]).
 #[derive(Default, Clone, Copy)]
-struct Rules {
-    graded: u64,
-    rules: u64,
-    repeats: u64,
-    preventable: u64,
+pub(crate) struct Rules {
+    pub graded: u64,
+    pub rules: u64,
+    pub repeats: u64,
+    pub preventable: u64,
 }
 
 impl Rules {
+    /// A part's rules told ([`crate::repeat_rules::Told`]), each graded part a session of its own.
+    pub(crate) fn told(&mut self, t: &crate::repeat_rules::Told) {
+        self.graded += t.graded as u64;
+        self.rules += t.rules;
+        self.repeats += t.repeats;
+        self.preventable += t.preventable;
+    }
+
     fn add(&mut self, o: &Rules) {
         self.graded += o.graded;
         self.rules += o.rules;
@@ -668,7 +596,7 @@ impl Rules {
         self.preventable += o.preventable;
     }
 
-    fn json(&self) -> Value {
+    pub(crate) fn json(&self) -> Value {
         json!({"sessions": self.graded, "rules": self.rules, "repeats": self.repeats, "preventable": self.preventable})
     }
 }
@@ -690,8 +618,6 @@ struct PersonSum {
     kinds: BTreeMap<String, usize>,
     last: i64,
     prs: PrTally,
-    stepped: Stepped,
-    rules: Rules,
 }
 
 /// What a kind of task's sessions came to, for [`insights`].
@@ -1248,24 +1174,8 @@ async fn whole(
     let (mut tokens, mut turns) = (0u64, 0u64);
     // Per arm: sessions, with an outcome, went well.
     let mut arms = [[0u64; 3]; 2];
-    // The person stepping in: over everything, and per arm as the arms above count sessions.
+    // The person stepping in, and the rules told and repeated, over everything.
     let mut stepped = Stepped::default();
-    let mut arms_stepped = [Stepped::default(); 2];
-    // Routed a team note, the rules told and repeated, and the served notes the judge read: per arm, and over all.
-    let mut arms_routed = [0u64; 2];
-    let mut arms_rules = [Rules::default(); 2];
-    // The same per arm over its routed sessions only, as the test compares them: served against withheld.
-    let mut routed_arms = [[0u64; 3]; 2];
-    let mut routed_stepped = [Stepped::default(); 2];
-    let mut routed_rules = [Rules::default(); 2];
-    // Per arm over its matched sessions: priced sessions and their spend, sessions with usage and their model calls.
-    let mut routed_spend = [(0u64, 0f64); 2];
-    let mut routed_turns = [(0u64, 0u64); 2];
-    let mut routed_tokens = [0u64; 2];
-    // Per arm over its matched session parts, what came of their PRs ([`PrOutcome`]).
-    let mut routed_prs = [PrOutcome::default(); 2];
-    // Held-out sessions served a team note anyway, left out of the comparison.
-    let mut routed_leaked = 0u64;
     let mut rules = Rules::default();
     let (mut notes_judged, mut notes_applied) = (0u64, 0u64);
     // Everyone's: by person, and their PRs over everyone.
@@ -1338,12 +1248,6 @@ async fn whole(
                 *p.kinds.entry(k.to_string()).or_default() += 1;
             }
             p.prs.add(&prs, r.at, &f.answer_id, &user);
-            if let Some(x) = &st {
-                p.stepped.add(x);
-            }
-            if let Some(x) = &ru {
-                p.rules.add(x);
-            }
         }
         // The arms as the savings report counts them: a person's ended sessions only.
         if !crate::sessions::automated(r.first())
@@ -1351,46 +1255,6 @@ async fn whole(
             && !r.running()
         {
             let arm = r.holdout() as usize;
-            if let Some(x) = &st {
-                arms_stepped[arm].add(x);
-            }
-            if let Some(x) = &ru {
-                arms_rules[arm].add(x);
-            }
-            arms_routed[arm] += r.routed() as u64;
-            if r.routed() && r.leaked() {
-                routed_leaked += 1;
-            } else if r.routed() {
-                for p in r.parts.iter().filter_map(|p| p.session.as_ref()) {
-                    routed_prs[arm].add(&p.prs);
-                }
-                // Each part a session of its own, as its interventions are counted.
-                for u in r
-                    .parts
-                    .iter()
-                    .filter_map(|p| p.session.as_ref()?.usage.as_deref())
-                {
-                    routed_turns[arm].0 += 1;
-                    routed_turns[arm].1 += u.calls();
-                    routed_tokens[arm] = routed_tokens[arm].saturating_add(u.tokens());
-                    if let (c, true) = crate::pricing::cost(u) {
-                        routed_spend[arm].0 += 1;
-                        routed_spend[arm].1 += c;
-                    }
-                }
-                let a = &mut routed_arms[arm];
-                a[0] += 1;
-                if let Some(ok) = ok {
-                    a[1] += 1;
-                    a[2] += ok as u64;
-                }
-                if let Some(x) = &st {
-                    routed_stepped[arm].add(x);
-                }
-                if let Some(x) = &ru {
-                    routed_rules[arm].add(x);
-                }
-            }
             if arm == 0 {
                 let (j, a) = r.applied();
                 notes_judged += j;
@@ -1416,19 +1280,7 @@ async fn whole(
                    "tool_calls_checked": d.checked, "tool_errors": d.tool_errors})
         })
         .collect();
-    let arm = |i: usize| {
-        let a = arms[i];
-        json!({"sessions": a[0], "with_outcome": a[1], "went_well": a[2], "stepped_in": arms_stepped[i].json(),
-               "routed": arms_routed[i], "rules": arms_rules[i].json(),
-               "among_routed": {"sessions": routed_arms[i][0], "with_outcome": routed_arms[i][1],
-                                "went_well": routed_arms[i][2], "stepped_in": routed_stepped[i].json(),
-                                "rules": routed_rules[i].json(),
-                                "priced": routed_spend[i].0, "cost_usd": routed_spend[i].1,
-                                "with_usage": routed_turns[i].0, "turns": routed_turns[i].1,
-                                "tokens": routed_tokens[i],
-                                "leaked": if i == 1 { routed_leaked } else { 0 },
-                                "prs": routed_prs[i].json()}})
-    };
+    let arm = |a: [u64; 3]| json!({"sessions": a[0], "with_outcome": a[1], "went_well": a[2]});
     // Everyone's: each person, most sessions first; and the PRs over everyone, with the merges by day.
     let (by_person, prs) = match everyone {
         false => (Value::Null, Value::Null),
@@ -1454,8 +1306,7 @@ async fn whole(
                            "tokens": p.tokens, "turns": p.turns, "tool_calls": p.tool_calls,
                            "tool_calls_checked": p.checked, "tool_errors": p.tool_errors,
                            "with_outcome": p.with_outcome, "went_well": p.went_well,
-                           "kinds": kinds, "last_at": p.last, "prs": p.prs.summary(now),
-                           "stepped_in": p.stepped.json(), "rules": p.rules.json()})
+                           "kinds": kinds, "last_at": p.last, "prs": p.prs.summary(now)})
                 })
                 .collect();
             for p in team_prs.0.values() {
@@ -1546,8 +1397,8 @@ async fn whole(
             "tool_calls": total.tool_calls,
             "tool_calls_checked": total.checked,
             "tool_errors": total.tool_errors,
-            "advice": arm(0),
-            "holdout": arm(1),
+            "advice": arm(arms[0]),
+            "holdout": arm(arms[1]),
             "stepped_in": stepped.json(),
             "rules": rules.json(),
             "notes_applied": {"judged": notes_judged, "applied": notes_applied},

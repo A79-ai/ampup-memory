@@ -27,29 +27,7 @@ export const repeatsPer100 = (r: Rules | undefined, min: number): number | null 
 /** Interventions a session, once `sessions` reaches `min`. */
 export const perSession = (s: Stepped | undefined, min: number): number | null =>
   s && s.sessions >= min ? (s.corrected + s.interrupts + s.mid_turn) / s.sessions : null;
-export type Arm = {
-  sessions: number;
-  with_outcome: number;
-  went_well: number;
-  stepped_in?: Stepped;
-  /** Sessions a team note was routed to: served, or (held out) withheld. */
-  routed?: number;
-  rules?: Rules;
-  /** The same figures over its routed sessions only: those a team note matched. */
-  among_routed?: Arm;
-  /** Of them, priced sessions and their spend at list price; sessions with usage and their model calls. */
-  priced?: number;
-  cost_usd?: number;
-  with_usage?: number;
-  turns?: number;
-  /** Held out, yet served a team note anyway: left out of the comparison. */
-  leaked?: number;
-  /** Every token of the sessions with usage. */
-  tokens?: number;
-  /** What came of the PRs of its session parts: those with a PR, merged, merged and never reverted; review rounds and
-   * first-push CI over the merged PRs that said. */
-  prs?: { sessions: number; merged: number; kept: number; reviewed: number; rounds: number; ci: number; green: number };
-};
+export type Arm = { sessions: number; with_outcome: number; went_well: number };
 export type ModelUse = {
   input: number;
   cache_write: number;
@@ -321,7 +299,7 @@ export function StatTiles({
 
 /** Sessions given advice against those held out: how many of each went well, once each arm has enough. Until then, no
  * tile: a dash would say only that there is nothing to compare yet. */
-export function compare(a: Arm, h: Arm): Tile | null {
+function compare(a: Arm, h: Arm): Tile | null {
   const label = "Advice vs held out";
   if (a.with_outcome < COMPARE_MIN || h.with_outcome < COMPARE_MIN) return null;
   const ra = a.went_well / a.with_outcome;
