@@ -5,6 +5,14 @@ the checksum tools/packaging/pypi/wheel.py baked into the wheel (release.json be
 match, keeps the binary in `~/.ampup-memory/bin/<tag>/`, and runs it with the same arguments; later runs run that
 binary straight away. Standard library only, and Python 3.8's.
 
+    ampup-memory install       downloads and checks the server now (or finds it there already), prints its path on
+                               stdout and exits 0: for a Dockerfile or a setup script, before the first real run
+    ampup-memory --help        before the server is there, `--help` and `--version` (alone) are answered here,
+                               without downloading it: this release's tag, and how the server gets installed
+
+Runs at once share one download: the first takes a lock (~/.ampup-memory/bin/.<tag>.lock), the others wait for it
+and then run the binary it installed.
+
     AMPUP_MEMORY_INSTALL_FROM  a directory holding the release's files, read instead of downloading them (the release
                                workflow checks a wheel this way before its release is published; checked the same)
 """
@@ -168,13 +176,79 @@ def install(release: dict, home: str) -> None:
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def install_once(release: dict, home: str) -> None:
+    """install(), one run at a time: the rest wait on the lock beside `home` and find the binary the first put
+    there. Where the lock can't be taken (no fcntl, a file system without locks) each run installs on its own, as the
+    rename in install() keeps safe."""
+    binary = os.path.join(home, BIN)
+    parent = os.path.dirname(home)
+    try:
+        import fcntl
+    except ImportError:
+        fcntl = None
+    if fcntl is None:
+        install(release, home)
+        return
+    os.makedirs(parent, exist_ok=True)
+    # Kept, never removed: a run that removed it could leave the next locking a file the waiting ones no longer see.
+    with open(os.path.join(parent, f".{release['tag']}.lock"), "a") as lock:
+        try:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                say(f"another {BIN} is installing the {release['tag']} server; waiting for it")
+                fcntl.flock(lock, fcntl.LOCK_EX)
+        except OSError:
+            install(release, home)
+            return
+        try:
+            if not os.path.isfile(binary):
+                install(release, home)
+        finally:
+            fcntl.flock(lock, fcntl.LOCK_UN)
+
+
+def usage(release: dict, home: str) -> None:
+    """--help before the server is there: what this is and how the server gets installed, nothing downloaded."""
+    print(
+        f"{BIN} {release['tag']}: the AmpUp Memory server and CLI, from the ampup-memory-cli package\n"
+        "\n"
+        "The server isn't installed yet. The first run that does something (anything but --help and --version)\n"
+        f"downloads it from the {release['tag']} GitHub release, checks it against the sha256 this package was\n"
+        f"built with, and keeps it in {tilde(home)}; later runs start it straight away.\n"
+        "\n"
+        "Usage:\n"
+        f"  {BIN} install          download and check the server now, print its path, and exit\n"
+        f"  {BIN} serve --local    a memory on this machine, MCP at http://127.0.0.1:8080/mcp\n"
+        f"  {BIN} --help           every command, once the server is installed\n"
+        "\n"
+        "Docs: https://docs.ampup.ai/ampup-memory/quickstart"
+    )
+
+
 def main() -> None:
     with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "release.json"), encoding="utf-8") as f:
         release = json.load(f)
     home = os.path.join(state_dir(), "bin", release["tag"])
     binary = os.path.join(home, BIN)
+    args = sys.argv[1:]
+    if args == ["install"]:
+        # The launcher's own command: the server has none by that name (`service install` is another thing).
+        if os.path.isfile(binary):
+            say(f"the {release['tag']} server is installed already")
+        else:
+            install_once(release, home)
+        print(binary)
+        return
+    if not os.path.isfile(binary) and args and set(args) <= {"-h", "--help", "-V", "--version"}:
+        # Answered here, as the server would, without downloading ~70-90 MB to say it.
+        if set(args) & {"-h", "--help"}:
+            usage(release, home)
+        else:
+            print(f"{BIN} {release['tag']}")
+        return
     if not os.path.isfile(binary):
-        install(release, home)
+        install_once(release, home)
     argv0 = sys.argv[0] if sys.argv and sys.argv[0] else BIN
     try:
         os.execv(binary, [argv0, *sys.argv[1:]])
