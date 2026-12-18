@@ -4947,6 +4947,9 @@ pub enum Cut {
     Duplicate(FactId),
     /// A claim of absence that what arrived since contradicts ([`crate::absence`]).
     Contradicted,
+    /// The decisions model, asked how directly it answers the query, said it doesn't (below the search's relevance
+    /// floor), or wasn't asked about it while it rated the rows ahead of it: a search shows only what it vouched for.
+    NotRelevant,
 }
 
 impl Cut {
@@ -4957,6 +4960,7 @@ impl Cut {
             Cut::OlderRecord => "older_record",
             Cut::Duplicate(_) => "duplicate",
             Cut::Contradicted => "contradicted",
+            Cut::NotRelevant => "not_relevant",
         }
     }
 

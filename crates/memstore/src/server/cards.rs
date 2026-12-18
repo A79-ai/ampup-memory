@@ -417,8 +417,16 @@ pub(super) async fn search(
         true => crate::jev_rank::Budget::HOOK,
         false => crate::jev_rank::Budget::AGENT,
     };
-    universal::rank(
-        &reads, ask.query, &mut found, &mut items, POOL, false, budget, searched,
+    let rated = universal::rank(
+        &reads,
+        ask.query,
+        &by_name.entities,
+        &mut found,
+        &mut items,
+        POOL,
+        false,
+        budget,
+        searched,
     )
     .await;
     let ranked_by_model = found.judged;
@@ -459,8 +467,9 @@ pub(super) async fn search(
     let words = Words::of(ask.query, &pool);
     let total = pool.len();
     let shared = pool.iter().any(|h| words.in_fact(&h.fact));
-    // Not for a search the decisions model ordered: it ranks up what answers the query without sharing its words.
-    let pool: Vec<search::Hit> = match shared && !ranked_by_model {
+    // Not for a search the decisions model rated: it kept only what answers the query, with its words or without.
+    // A search it was to order but couldn't rate in time is filtered here, as any other: its pool is uncut.
+    let pool: Vec<search::Hit> = match shared && !rated {
         true => pool
             .into_iter()
             .filter(|h| words.in_fact(&h.fact) || moved.contains(&h.fact.fact_id))
@@ -568,18 +577,23 @@ pub(super) async fn search(
     let window: Vec<&Card> = cards.iter().skip(offset).take(ask.k).collect();
 
     // Each shown result whole: the other current facts about its entity and the items it shows. A one-valued
-    // attribute the search found keeps the version it found; one it didn't find, its newest.
-    let ids: Vec<String> = {
-        let mut seen = HashSet::new();
-        window
-            .iter()
-            .flat_map(|c| {
-                std::iter::once(c.entity.as_str())
-                    .chain(c.hits.iter().map(|h| h.fact.entity.as_str()))
-            })
-            .filter(|id| seen.insert(*id))
-            .map(String::from)
-            .collect()
+    // attribute the search found keeps the version it found; one it didn't find, its newest. Not where the decisions
+    // model rated the search: a result then shows only the facts it kept as answering the query, its entity's others
+    // being ones it left out, or never asked about.
+    let ids: Vec<String> = match rated {
+        true => vec![],
+        false => {
+            let mut seen = HashSet::new();
+            window
+                .iter()
+                .flat_map(|c| {
+                    std::iter::once(c.entity.as_str())
+                        .chain(c.hits.iter().map(|h| h.fact.entity.as_str()))
+                })
+                .filter(|id| seen.insert(*id))
+                .map(String::from)
+                .collect()
+        }
     };
     // Source text that matches where no fact does: the first page shows the best of it.
     let cited: HashSet<&str> = cards
@@ -636,6 +650,9 @@ pub(super) async fn search(
     // Each marks its own end, so a slow search's line says which of them it waited for.
     let (read_facts, more, early_names) = tokio::join!(
         async {
+            if ids.is_empty() {
+                return Ok(vec![]);
+            }
             let r = reads
                 .read_in(store, who, search::Col::Entity, &ids, record_at)
                 .await;
