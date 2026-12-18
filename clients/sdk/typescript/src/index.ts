@@ -32,6 +32,18 @@ export interface Hit {
 
 export type Json = Record<string, any>;
 
+/**
+ * `search(query, k, { passages: true })`: the facts, and the source text no fact shown cites (notes, documents,
+ * threads, sessions), on the first page.
+ */
+export interface SearchResult {
+  hits: Hit[];
+  passages?: Json[]; // each with its `episode_id`, `kind`, `title`, `text`, `source` and `score`
+  cursor: unknown; // the next page's cursor, or null
+  partial?: Json[]; // what was left out, when the source text failed or took too long
+  [k: string]: unknown;
+}
+
 /** What the server served: the situation it matched and its advice, both null when it has none yet. */
 export interface Advice {
   situation: string | null;
@@ -47,15 +59,29 @@ export interface Advice {
 /** Where a session is when it asks: moving to the next step, choosing an approach, stuck, or done. */
 export type Moment = "next" | "fork" | "stuck" | "done";
 
+/**
+ * A failed call: `status` is the HTTP status, or 0 when the server couldn't be reached or didn't answer in time (the
+ * underlying error is its `cause`). `retryAfter` is in seconds, on a 429 or 503.
+ */
 export class AmpUpMemoryError extends Error {
   constructor(
     readonly status: number,
     message: string,
     readonly retryAfter?: number,
+    options?: { cause?: unknown },
   ) {
-    super(`HTTP ${status}: ${message}`);
+    super(status ? `HTTP ${status}: ${message}` : message, options);
     this.name = "AmpUpMemoryError";
   }
+}
+
+/** Seconds to wait: a number, or a Retry-After header's HTTP date (RFC 9110). undefined when it is neither. */
+function retryAfter(v: unknown): number | undefined {
+  if (v === null || v === undefined || v === "") return undefined;
+  const n = Number(v);
+  if (Number.isFinite(n)) return Math.max(n, 0);
+  const at = Date.parse(String(v));
+  return Number.isNaN(at) ? undefined : Math.max((at - Date.now()) / 1000, 0);
 }
 
 /** `occurred_at` for an episode: microseconds since the epoch. */
@@ -147,13 +173,22 @@ export class AmpUpMemory {
     };
     if (this.token) headers.authorization = `Bearer ${this.token}`;
     if (scoped) Object.assign(headers, this.headers);
-    const r = await fetch(this.server + path, {
-      method,
-      headers,
-      body: body === undefined ? undefined : JSON.stringify(body),
-      signal: AbortSignal.timeout(this.timeoutMs),
-    });
-    const text = await r.text();
+    let r: Response;
+    let text: string;
+    try {
+      r = await fetch(this.server + path, {
+        method,
+        headers,
+        body: body === undefined ? undefined : JSON.stringify(body),
+        signal: AbortSignal.timeout(this.timeoutMs),
+      });
+      text = await r.text();
+    } catch (e) {
+      // Not reached, timed out, cut off: no HTTP status. Node says only "fetch failed"; the reason is its cause.
+      const err = e as Error & { cause?: { code?: string; message?: string } };
+      const why = [err.name, err.message, err.cause?.code ?? err.cause?.message].filter(Boolean).join(": ");
+      throw new AmpUpMemoryError(0, `${method} ${this.server}${path}: ${why}`, undefined, { cause: e });
+    }
     let data: any;
     try {
       data = JSON.parse(text);
@@ -162,7 +197,7 @@ export class AmpUpMemory {
     }
     if (!r.ok) {
       const retry = data?.retry_after_secs ?? r.headers.get("retry-after");
-      throw new AmpUpMemoryError(r.status, data?.error ?? (text || r.statusText), retry ? Number(retry) : undefined);
+      throw new AmpUpMemoryError(r.status, data?.error ?? (text || r.statusText), retryAfter(retry));
     }
     return data;
   }
@@ -200,9 +235,16 @@ export class AmpUpMemory {
     return (await this.call("POST", "/forget", { episode_id: episodeId })).forgotten;
   }
 
-  /** The facts that best match `query`, with the episodes they came from. */
-  search(query: string, k = 10): Promise<Hit[]> {
-    return this.row("/search", query, k);
+  /**
+   * The facts that best match `query`, with the episodes they came from. Facts are extracted by the server's model:
+   * without one (`serve --local` with no model key), or before extraction catches up, there may be none.
+   * `{ passages: true }` also searches the source text itself and returns a `SearchResult`: `{hits, passages,
+   * cursor}`, where `passages` are the notes, documents and threads that match.
+   */
+  search(query: string, k?: number, opts?: { passages?: false }): Promise<Hit[]>;
+  search(query: string, k: number | undefined, opts: { passages: true }): Promise<SearchResult>;
+  search(query: string, k = 10, opts: { passages?: boolean } = {}): Promise<Hit[] | SearchResult> {
+    return opts.passages ? this.row("/search", query, k, null, 0, null, true) : this.row("/search", query, k);
   }
 
   /** A query-language request, e.g. {find: "passages", text: "renewal"}. */
@@ -250,6 +292,18 @@ export class AmpUpMemory {
   async session(opts: { task: string; harness?: string }): Promise<Session> {
     const opening: Advice = await this.call("POST", "/sessions", { context: opts.task, harness: opts.harness });
     return new Session(this, opening.session_id as string, opts.task, opening);
+  }
+
+  /**
+   * End a session by its id (from `session.id`, or one a hook or another process opened): what came of it, and a
+   * reward from -1 (failed) to 1 (succeeded) if you know it now. `transcript` is what happened; `task` names it if it
+   * was opened without one. `session.end` is the same for a session you hold.
+   */
+  endSession(
+    sessionId: string,
+    opts: { outcome?: string; reward?: number; transcript?: string; reason?: string; task?: string } = {},
+  ): Promise<Json> {
+    return this.call("POST", "/sessions/end", { session_id: sessionId, ...opts });
   }
 
   /** Advice for `question` outside any session. Needs a server with a routing model (503 without one). */
@@ -373,6 +427,6 @@ export class Session {
    * reward it later with `memory.reward(session.id, ...)`). `transcript` is what happened.
    */
   end(opts: { outcome?: string; reward?: number; transcript?: string; reason?: string } = {}): Promise<Json> {
-    return this.memory["call"]("POST", "/sessions/end", { session_id: this.id, task: this.task, ...opts });
+    return this.memory.endSession(this.id, { task: this.task, ...opts });
   }
 }

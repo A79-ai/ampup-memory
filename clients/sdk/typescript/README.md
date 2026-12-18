@@ -19,7 +19,8 @@ const mem = await AmpUpMemory.fromProfile(); // the CLI's current context; or Am
 
 const ep = await mem.remember("note:acme", "The Acme renewal is owned by Priya.");
 console.log(await mem.episode(ep.episode_id));
-console.log(await mem.search("who owns the Acme renewal", 5));
+console.log(await mem.search("who owns the Acme renewal", 5)); // facts: extracted by the server's model
+console.log((await mem.search("Acme renewal", 10, { passages: true })).passages); // the source text itself, with or without a model
 console.log((await mem.query({ find: "passages", text: "Acme renewal" })).results);
 await mem.ingest([{ source: "email:1", body: "...", occurred_at: micros(new Date()), acl: ["group:sales"] }]);
 ```
@@ -34,6 +35,7 @@ const run = await mem.session({ task: "Handle a refund request for order 8841", 
 console.log(run.opening.advice); // what the memory has learned for this kind of task, or null
 console.log((await run.advice({ question: "Issue the $620 refund", moment: "next" })).advice); // next, fork, stuck, done
 await run.end({ outcome: "refund issued after sign-off", reward: 1 }); // -1 (failed) to 1 (succeeded)
+// await mem.endSession(sessionId, { outcome: "done" }); // or end one by its id, from another process or a fresh client
 
 await mem.reward(run.id, -1, "the customer disputed it"); // or reward it later, once you know
 ```
@@ -179,12 +181,13 @@ those.
 | `ingest(episodes)` | `POST /ingest` | every episode id; sent in batches of 500; needs an ingest or admin key |
 | `remember(source, body, {acl, document})` | `POST /remember` | `{episode_id, scope, readers}`, or `{queued, message}` |
 | `forget(episodeId)` | `POST /forget` | the forgotten id |
-| `search(query, k = 10)` | `POST /search` | a list of fact hits |
+| `search(query, k = 10, {passages})` | `POST /search` | a list of fact hits; with `{passages: true}`, `{hits, passages, cursor}`: the source text that matches too |
 | `query(q)` | `POST /query` | a query-language result (`find`: entities, facts, count, changes, passages, schema, metrics) |
 | `episode(episodeId)` | `POST /episode` | the episode's text, or `null` |
 | `session({task, harness})` | `POST /sessions` | a `Session`: `id`, `task`, `opening` (the advice served at its start) |
 | `session.advice({question, moment, conversation})` | `POST /advice` | advice for the task or the step at hand, recorded in the session |
 | `session.end({outcome, reward, transcript, reason})` | `POST /sessions/end` | `{ended, served, session_id}` |
+| `endSession(sessionId, {outcome, reward, transcript, reason, task})` | `POST /sessions/end` | the same, for a session by its id |
 | `advice(question)` | `POST /advice` | advice outside any session |
 | `callTool(name, args)` | `POST /mcp` | one of the server's MCP tools (`start_session`, `get_advice`, `search_memory`, ...): its text |
 | `reward(runId, reward, reason?)` | `POST /runs/reward` | the id; rewards an ended session (written within a minute of its end) or a run |
@@ -195,8 +198,9 @@ those.
 | `tenants.forgetUser(tenant, user)` | `POST /tenants/{tenant}/users/{user}/forget` | forgets the user and what they wrote |
 | `micros(date)` | | `occurred_at` in microseconds since the epoch |
 
-Every failure throws `AmpUpMemoryError` with `status`, `message` and, on a 429, `retryAfter`. An error the server
-reports inside a row (a bad query, say) throws it too, with status 200.
+Every failure throws `AmpUpMemoryError` with `status`, `message` and, on a 429, `retryAfter` (seconds). An error the
+server reports inside a row (a bad query, say) throws it too, with status 200; a server that can't be reached or
+doesn't answer in time throws it with status 0, the underlying error as its `cause`.
 
 The Python client with the same methods is [`ampup-memory`](https://github.com/A79-ai/ampup-memory/tree/main/clients/sdk/python) on PyPI.
 
