@@ -2434,6 +2434,7 @@ async fn no_read_path_returns_memory_from_outside_the_callers_scope() {
     checked += trace_lists_reach_only_readers(s, &carol, &person, keys).await;
     checked += trace_sessions_and_links_reach_only_readers(s, &carol, &person, &a_ingest).await;
     checked += trace_monitors_reach_only_admins(s, &carol, &person, keys).await;
+    checked += transcripts_reach_only_admins(s, &carol, &person, keys).await;
 
     // Taken out of the org, carol's personal key goes with her: refused on every read, at once.
     admin(
@@ -2464,6 +2465,208 @@ async fn no_read_path_returns_memory_from_outside_the_callers_scope() {
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
     eprintln!("checked {checked} responses");
+}
+
+/// A session's whole transcript (`POST /transcripts`, kept unless the org turns it off) is its author's and their
+/// org's admins' alone. Acme's admin lists Carol's, reads its text and reads it with the session it ran in
+/// (`conversation` with `full`), and each read is in acme's audit naming whose it was. No one else reads it on any
+/// path: not a plain member (the admin ops refused, and neither `get_episode`, by id or by document, nor search
+/// returns it), not another org's admin, not a key. A part she forgot is read by no one, her admins included. Once
+/// acme sets `transcripts_admins` false, its admin is refused too.
+async fn transcripts_reach_only_admins(
+    s: &str,
+    carol: &str,
+    person: &impl Fn(&str) -> String,
+    [_, a_reader, _]: [&str; 3],
+) -> usize {
+    let mut checked = 0;
+    let (alice, bob, gary) = (
+        person("alice@acme.com"),
+        person("bob@acme.com"),
+        person("gary@globex.com"),
+    );
+    let (kept_tag, forgot_tag) = ("xtranscriptkept", "xtranscriptforgot");
+    let session = "s-xtranscriptiso";
+    let part = |from: u64, said: &str| {
+        json!({"harness": "claude-code", "repo": "launch", "session_id": session, "from": from,
+               "text": format!("Claude Code session {session} in launch: its transcript from entry {from}.\n\n\
+                                Result of Bash (call 1):\n  {said} launch plan")})
+    };
+    let mut ids = vec![];
+    for (from, said) in [(0, kept_tag), (5, forgot_tag)] {
+        let (status, body) = post(
+            &format!("{s}/transcripts?org=acme"),
+            carol,
+            &part(from, said),
+        )
+        .await;
+        assert_eq!(status, 200, "{body}");
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(
+            v["kept"], true,
+            "transcripts are kept unless the org turns them off: {body}"
+        );
+        ids.push(v["episode_id"].as_str().unwrap().to_string());
+    }
+    // The engine session that ran in it names the harness's id for the conversation (`thread`).
+    let (_, raw) = mcp_call(
+        s,
+        "?org=acme",
+        carol,
+        "start_session",
+        json!({"context": "xtranscriptiso plan the launch", "harness": "claude-code", "thread": session}),
+    )
+    .await;
+    let (text, failed) = tool_text(&raw);
+    assert!(!failed, "{raw}");
+    let sid = serde_json::from_str::<Value>(&text).unwrap()["session_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    // She forgets the second part: no one reads it from here on.
+    let (_, raw) = mcp_call(
+        s,
+        "?org=acme",
+        carol,
+        "forget_memory",
+        json!({"episode_id": ids[1]}),
+    )
+    .await;
+    assert!(!tool_text(&raw).1, "{raw}");
+    let list = json!({"op": "transcripts", "org": "acme", "user": "carol@acme.com"});
+    let one =
+        json!({"op": "transcript", "org": "acme", "harness": "claude-code", "session": session});
+    let full = json!({"op": "conversation", "org": "acme", "id": sid, "full": true});
+    let as_ = |bearer: &str, req: &Value| {
+        let (url, bearer, req) = (format!("{s}/admin"), bearer.to_string(), req.clone());
+        async move { post(&url, &bearer, &req).await }
+    };
+    // Acme's admin reads it through each admin read, the forgotten part in none.
+    let (status, body) = as_(&alice, &list).await;
+    assert_eq!(status, 200, "{body}");
+    let v: Value = serde_json::from_str(&body).unwrap();
+    let t = &v["transcripts"][0];
+    assert!(
+        t["author"] == "carol@acme.com" && t["session"] == session && t["parts"] == 1,
+        "{body}"
+    );
+    assert!(
+        t["conversations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c == sid.as_str()),
+        "the listing names the session that ran in it: {body}"
+    );
+    let (status, body) = as_(&alice, &one).await;
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains(kept_tag), "{body}");
+    assert!(
+        !body.contains(forgot_tag),
+        "a part she forgot is read: {body}"
+    );
+    let (status, body) = as_(&alice, &full).await;
+    assert_eq!(status, 200, "{body}");
+    let v: Value = serde_json::from_str(&body).unwrap();
+    let text = v["full_transcript"]["text"].as_str().unwrap_or_default();
+    assert!(text.contains(kept_tag), "{body}");
+    assert!(
+        !body.contains(forgot_tag),
+        "a part she forgot is read: {body}"
+    );
+    checked += 3;
+    // Each read is in acme's audit: who read whose.
+    let (status, body) = as_(
+        &alice,
+        &json!({"op": "audit", "org": "acme", "kind": "read", "since_secs": 3600}),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    let v: Value = serde_json::from_str(&body).unwrap();
+    let audited = v["events"].as_array().unwrap().iter().filter(|r| {
+        r["actor"] == "alice@acme.com"
+            && r["path"] == "/admin transcript"
+            && r["of"] == "carol@acme.com"
+    });
+    assert!(
+        audited.count() >= 2,
+        "acme's audit lacks its admin's reads of Carol's transcript: {body}"
+    );
+    // No one else reads it, by any admin op, nor through the memory's reads.
+    for (who, what) in [
+        (bob.as_str(), "a plain member"),
+        (gary.as_str(), "another org's admin"),
+        (a_reader, "acme's reader key"),
+    ] {
+        for req in [&list, &one, &full] {
+            let (status, body) = as_(who, req).await;
+            assert_eq!(status, 403, "{what}: {req}: {body}");
+            assert!(!body.contains(kept_tag), "{what}: {req}: {body}");
+            checked += 1;
+        }
+    }
+    // By id, by its part's document, or listed under its session's: neither its text nor a part's name.
+    for (args, lists) in [
+        (json!({"episode_id": ids[0]}), false),
+        (
+            json!({"document": format!("transcripts/claude-code/{session}/00000000")}),
+            false,
+        ),
+        (
+            json!({"document": format!("transcripts/claude-code/{session}/")}),
+            true,
+        ),
+    ] {
+        for who in [&bob, &alice] {
+            let (_, raw) = mcp_call(s, "?org=acme", who, "get_episode", args.clone()).await;
+            assert!(!raw.contains(kept_tag), "{args}: {raw}");
+            assert!(
+                !lists || !raw.contains(&format!("{session}/0")),
+                "{args}: {raw}"
+            );
+            checked += 1;
+        }
+    }
+    // Searched by what it says (the search names what it was asked, so not by the tag itself).
+    let (_, raw) = mcp_call(
+        s,
+        "?org=acme",
+        &bob,
+        "search_memory",
+        json!({"query": "launch plan Bash"}),
+    )
+    .await;
+    assert!(!raw.contains(kept_tag) && !raw.contains(&ids[0]), "{raw}");
+    checked += 1;
+    // Its admins' access is the org's to turn off (an org setting, not a team's): then its admin is refused too.
+    let off = |team: Option<&str>| {
+        json!({"op": "set_settings", "org": "acme", "team": team,
+                                          "settings": {"transcripts_admins": false}})
+    };
+    let (status, body) = as_(&alice, &off(Some("a1"))).await;
+    assert_eq!(status, 400, "{body}");
+    let (status, body) = as_(&alice, &off(None)).await;
+    assert_eq!(status, 200, "{body}");
+    for req in [&list, &one] {
+        let (status, body) = as_(&alice, req).await;
+        assert_eq!(status, 403, "transcripts_admins off: {req}: {body}");
+        assert!(!body.contains(kept_tag), "{body}");
+        checked += 1;
+    }
+    let (status, body) = as_(&alice, &full).await;
+    assert_eq!(status, 200, "{body}");
+    assert!(!body.contains(kept_tag), "transcripts_admins off: {body}");
+    // Its author still reads her own.
+    let (_, raw) = mcp_call(
+        s,
+        "?org=acme",
+        carol,
+        "get_episode",
+        json!({"episode_id": ids[0]}),
+    )
+    .await;
+    assert!(raw.contains(kept_tag), "{raw}");
+    checked + 1
 }
 
 /// Trace monitoring (`POST /traces/monitors`: scoring rules, alert rules, the webhook, firings) is the org's

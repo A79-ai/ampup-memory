@@ -1654,11 +1654,19 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
         assert_eq!(status, 403, "{what} reads acme's advice traces: {body}");
         assert!(!body.contains("xqcarolprefix"), "{body}");
     }
-    // Session transcripts ahead of the forget. Off until acme's admins turn them on: Carol's hook is told so and
-    // nothing is kept, and so is the hook of acme's reader key, which may keep none, rather than refused at every
-    // turn; on, the key is refused. On, each part of her session's transcript is her own episode: she reads it, by
-    // its id or its document, and neither Bob nor acme's admin does; a part sent again is no new version. The forget
+    // Session transcripts ahead of the forget. Kept unless the org turns them off; acme's admins turn them off:
+    // Carol's hook is told so and nothing is kept, and so is the hook of acme's reader key, which may keep none,
+    // rather than refused at every turn; on again, the key is refused. On, each part of her session's transcript is
+    // her own episode: she reads it, by its id or its document, and neither Bob nor acme's admin does through the
+    // memory's reads (its admins read it through `/admin` alone); a part sent again is no new version. The forget
     // below takes every part out of every file.
+    let (status, body) = admin_as(
+        s,
+        &alice,
+        json!({"op": "set_settings", "org": "acme", "settings": {"transcripts": false}}),
+    )
+    .await;
+    assert_eq!(status, 200, "an org admin turns transcripts off: {body}");
     let part = |from: u64, said: &str| {
         json!({"harness": "claude-code", "repo": "launch", "session_id": "s-xqscript", "from": from,
                "text": format!("Claude Code session s-xqscript in launch: its transcript from entry {from}.\n\n\
@@ -1687,7 +1695,10 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
         json!({"op": "set_settings", "org": "acme", "settings": {"transcripts": true}}),
     )
     .await;
-    assert_eq!(status, 200, "an org admin turns transcripts on: {body}");
+    assert_eq!(
+        status, 200,
+        "an org admin turns transcripts on again: {body}"
+    );
     let (status, body) = post(&format!("{s}/transcripts"), &a_key, &key_check).await;
     assert_eq!(status, 403, "a reader key keeps transcripts: {body}");
     let mut parts = vec![];

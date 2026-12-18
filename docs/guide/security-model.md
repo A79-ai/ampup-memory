@@ -141,7 +141,10 @@ ampup-memory apikey revoke laptop
 
 ## Notes, sessions and sharing
 
-- A person's notes, run traces and session transcripts are readable by them alone.
+- A person's notes and run traces are readable by them alone. Their coding sessions' whole transcripts (kept unless
+  the org sets `transcripts: false`) are theirs too, and their org's admins read them through `/admin` alone
+  (`transcripts`, `transcript`, `conversation` with `full`), each read audited with whose it was; an org turns that off
+  with `transcripts_admins: false` (or `activity: false`). No search, extraction, profile or advice reads them.
 - What a user tells an agent reaches teammates only once at least three distinct people have said the same thing,
   as one sentence built from words all their notes share, naming no one ([mcp.md](mcp.md)).
 - Starter memory (a repo's agent instructions) goes into the person's own memory, so a hostile checkout can't reach

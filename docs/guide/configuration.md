@@ -185,7 +185,7 @@ Opting out:
 |---|---|
 | `AMPUP_MEMORY_KEEP=off` | Don't keep preferences and decisions from session text, and don't share them. |
 | `AMPUP_MEMORY_PROFILE=1` | Fold each person's notes into a profile. |
-| `AMPUP_MEMORY_TRANSCRIPTS=1` | Keep each coding-agent session's whole transcript, for its person alone. |
+| `AMPUP_MEMORY_TRANSCRIPTS=0` | Keep no coding-agent session's whole transcript where a scope doesn't set `transcripts` (kept by default, for its person and their org's admins). |
 | `AMPUP_MEMORY_AGGREGATE_SECS` (3600) | The hourly pass for summaries and team sharing. |
 | `AMPUP_MEMORY_MCP_TOOLS` | `all`, or a comma-separated list of tools to list over MCP. |
 

@@ -104,13 +104,16 @@ none is installed, and checks once a day for a newer one. With a client built fr
   Claude as a prompt.
 - **Notes.** The session is also remembered as a condensed note every five prompts, before compaction and at the
   end.
-- **Transcripts (opt-in).** Where the org's or team's admins turn `transcripts` on (else the server's
-  `AMPUP_MEMORY_TRANSCRIPTS=1`), the hooks also keep each Claude Code, Codex and Gemini CLI session's whole transcript,
-  for its person alone: each prompt, each answer and each tool call with its input and result (whole up to 64 KB,
-  else its first and last 32 KB), never thinking. It goes in parts as the session grows, at most 32 MB a session,
-  and is never searched, extracted or read for the team. Forgetting a part forgets every version of it, and a part
-  you forgot is never sent again. `get_episode {"document": "transcripts/claude-code/<session>/"}` lists a session's
-  parts.
+- **Transcripts (on by default).** The hooks also keep each Claude Code, Codex and Gemini CLI session's whole
+  transcript: each prompt, each answer and each tool call with its input and result (whole up to 64 KB, else its
+  first and last 32 KB), never thinking. It goes in parts as the session grows, at most 32 MB a session, and is never
+  searched, extracted or read for the team. You read your own, and so do your org's admins, through `/admin`
+  (`transcripts`, `transcript`, and `conversation` with `full`), each of their reads in the org's audit naming whose
+  it was; no other member does. An org stops its admins reading them with `transcripts_admins: false` (or `activity:
+  false`), and stops keeping them with `transcripts: false` (a team can set that for itself); a server keeps none
+  with `AMPUP_MEMORY_TRANSCRIPTS=0`, unless a scope sets `transcripts: true`. Forgetting a part forgets every version
+  of it, for your admins too, and a part you forgot is never sent again. `get_episode {"document":
+  "transcripts/claude-code/<session>/"}` lists a session's parts.
 - **Starter memory.** At session start the repo's `CLAUDE.md`, `.claude/CLAUDE.md`, `AGENTS.md`, `GEMINI.md`,
   `.claude/rules` and `.cursor/rules`, and your Claude Code memory files for the repo, are imported into your own
   memory (`?scope=mine`), which no teammate reads. At most 40 files of up to 64 KB; a file is sent again only when
