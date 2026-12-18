@@ -426,9 +426,43 @@ fn query_embed_try() -> std::time::Duration {
 /// When a search last ranked by keyword alone for want of vectors, to say so once a [`embed::LOAD_REST`].
 static KEYWORD_ONLY: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
 
+/// When and why the embedder last failed a search ([`keyword_only`]); cleared when a search's query embeds again.
+#[allow(clippy::type_complexity)]
+static UNEMBEDDED_WHY: std::sync::Mutex<Option<(std::time::Instant, String)>> =
+    std::sync::Mutex::new(None);
+
+/// The embedder's [`embed::Readiness`] for `/doctor`: the local model's, or for an API, whether the last search's
+/// embedding failed (an API that doesn't answer, refuses the key, or is rate limited) and why.
+pub fn embeddings() -> embed::Readiness {
+    let r = embed::readiness();
+    if !r.ok {
+        return r;
+    }
+    match &*UNEMBEDDED_WHY.lock().unwrap() {
+        Some((at, why)) => embed::Readiness {
+            ok: false,
+            keyword_only: true,
+            why: Some(format!("{why} ({} s ago)", at.elapsed().as_secs())),
+        },
+        None => r,
+    }
+}
+
+/// Whether a search for `query` just ranked by keyword alone: the embedder is failing ([`keyword_only`]) and the
+/// query has no embedding ([`embed_query`] keeps every one it makes in the query cache). Said beside the answer, so
+/// its reader knows the ranking missed what means the same in other words.
+pub fn ranked_by_keyword(query: &str) -> bool {
+    let (_, query) = when::request_date(query);
+    let key = query_key(query);
+    !key.is_empty()
+        && UNEMBEDDED_WHY.lock().unwrap().is_some()
+        && !QUERY_CACHE.lock().unwrap().contains_key(&key)
+}
+
 /// A search's embedder failed (the local model not fetched yet, and no network to fetch it): it ranks by keyword
 /// alone instead of failing, and the first in a while says why.
 pub fn keyword_only(e: &anyhow::Error) {
+    *UNEMBEDDED_WHY.lock().unwrap() = Some((std::time::Instant::now(), format!("{e:#}")));
     let mut at = KEYWORD_ONLY.lock().unwrap();
     if at.is_none_or(|t| t.elapsed() >= embed::LOAD_REST) {
         *at = Some(std::time::Instant::now());
@@ -471,13 +505,19 @@ pub async fn embed_query(text: &str) -> Option<Vec<f32>> {
             }
         }
     };
-    r.map_err(|e| {
-        if e.is::<embed::Unavailable>() {
-            unavailable();
+    match r {
+        Ok(v) => {
+            *UNEMBEDDED_WHY.lock().unwrap() = None;
+            Some(v)
         }
-        keyword_only(&e)
-    })
-    .ok()
+        Err(e) => {
+            if e.is::<embed::Unavailable>() {
+                unavailable();
+            }
+            keyword_only(&e);
+            None
+        }
+    }
 }
 
 /// Starts embedding a search's query (as the fact and passage searches will: without a leading request date) on a

@@ -301,6 +301,7 @@ A change of embedding model or chunking builds a new index beside the old one; s
 | `local` | fastembed in-process; files fetched once into `AMPUP_MEMORY_MODEL_DIR` (`~/.cache/memstore/models`) | `bge-small-en-v1.5`, 384 dims |
 | `openai` | OpenAI's embeddings API or any server with the same `/embeddings` shape (`AMPUP_MEMORY_EMBED_URL`) | `text-embedding-3-small`, 1,536 dims |
 | `openrouter` | OpenRouter's embeddings API with `OPENROUTER_API_KEY` | `openai/text-embedding-3-small`, 1,536 dims |
+| `off` | none: searches rank by keyword alone; nothing fetched or called, whatever keys are set | none |
 
 Unset: `openai` with `AMPUP_MEMORY_EMBED_KEY`/`_KEY_FILE`, else `openrouter` with `OPENROUTER_API_KEY`, else `openai`
 with `OPENAI_API_KEY`, else `local`. `cargo run` and `cargo test` pin `local` (`.cargo/config.toml`).

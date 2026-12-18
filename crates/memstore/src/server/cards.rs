@@ -949,6 +949,8 @@ pub(super) async fn search(
         first.push_str(&out.passage(p));
     }
     let mut also = String::new();
+    // The source text shown: what the query names, and what matches that no result cites.
+    let mut texts = named_rows.len();
     for p in &passages {
         let (refs, named) = (out.refs.clone(), out.named.clone());
         let text = out.passage(p);
@@ -957,12 +959,27 @@ pub(super) async fn search(
             break;
         }
         also.push_str(&text);
+        texts += 1;
     }
 
     let mut lines = vec![];
-    let mut summary = match cards.len() {
-        0 => format!("No fact you can see matches \"{}\".", ask.query),
-        n => format!(
+    let mut summary = match (cards.len(), texts) {
+        (0, 0) => format!("No fact you can see matches \"{}\".", ask.query),
+        // Source text matches where no fact does: said first, as an agent reading "no fact" stops there.
+        (0, n) => format!(
+            "{n} passage{} of source text match{} \"{}\" (below); no fact does.{}",
+            if n == 1 { "" } else { "s" },
+            if n == 1 { "es" } else { "" },
+            ask.query,
+            match crate::extract::Extractor::from_env() {
+                Ok(Some(_)) => "",
+                _ => {
+                    " Facts are taken from what is remembered only with an extraction model, and this server \
+                     has none: the passages are the answer."
+                }
+            }
+        ),
+        (n, _) => format!(
             "{n} result{} for \"{}\"",
             if n == 1 { "" } else { "s" },
             ask.query
@@ -989,6 +1006,14 @@ pub(super) async fn search(
         ));
     }
     lines.push(summary);
+    // Ranked without the query's embedding: what says the same in other words may be missing.
+    if crate::search::ranked_by_keyword(ask.query) {
+        lines.push(
+            "Ranked by keyword alone: the query couldn't be embedded (the server's /doctor says why), so what \
+             says the same in other words may be missing."
+                .into(),
+        );
+    }
     // Read across scopes, the answer says which.
     if reads.fans_out() {
         lines.push(format!(
