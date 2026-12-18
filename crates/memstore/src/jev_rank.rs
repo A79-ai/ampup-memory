@@ -3,8 +3,9 @@
 //!
 //! Keyword, meaning and the graph walk only choose the candidates: fact search gathers them (`server::fact_search`) and
 //! source text finds the items. The model reads each candidate's line (a fact's, or an item's title and best line) and
-//! says how directly it answers the query ([`RELEVANT`], [`RELEVANT_ITEM`]); the caller sorts by that alone. Nothing is
-//! pinned by score: what the query names comes back as its own row, ahead of the rest (`server::universal::by_name`).
+//! says how directly it answers the query ([`RELEVANT`], [`RELEVANT_ITEM`]); the caller sorts by that alone, and leaves
+//! out what it rates below [`min_score`]. Nothing is pinned by score: what the query names comes back as its own row,
+//! ahead of the rest (`server::universal::by_name`).
 //!
 //! The question is written for work memory (code, pull requests, tickets, decisions, customers), not the recall
 //! judge's personal-chat ones (`crate::recall_judge`). On by default where the server has a decisions model
@@ -52,6 +53,17 @@ const RELEVANT_ITEM: &str = "The user is searching their team's work memory: cod
 /// (20 when unset; at least 1).
 pub fn per_list() -> usize {
     search::knob("JUDGED_PER_LIST", 20.0).max(1.0) as usize
+}
+
+/// How directly the model must say a row answers the query for a search to show it: a fact or item it rates below
+/// this is left out, not ranked last, since a search answers with what is relevant, not with everything that shares
+/// the query's words. Strict on purpose: a row the model is unsure of is left out, since a wrong row costs the reader
+/// more than a missing one. Its answers mostly sit near 0 or near 1 (as `crate::keep`'s do), so the floor keeps only
+/// the rows it is near sure of: surer than the recall judge must be to move a fact up (`crate::recall_judge`'s
+/// `PROMOTE_AT`). What links to an entity the query names passes whatever the score (`server::universal::rank`). Set
+/// by `AMPUP_MEMORY_RANK_JUDGED_MIN` (0.9 when unset; 0 keeps every row rated, as before the floor).
+pub fn min_score() -> f64 {
+    search::knob("JUDGED_MIN", 0.9).clamp(0.0, 1.0) as f64
 }
 
 /// Rows per request, at most: a search's requests are all sent at once, so smaller ones answer sooner. Set by

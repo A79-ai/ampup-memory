@@ -17791,6 +17791,7 @@ async fn facts(
     let rated = universal::rank(
         &reads,
         query,
+        &named.entities,
         &mut gathered,
         &mut items,
         plan.depth,

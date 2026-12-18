@@ -93,15 +93,23 @@ impl Item {
 
 /// Orders a search's rows once, at its end: the first `found.rate` facts fact search gathered for the model, and every
 /// item, rated in one batch (`crate::jev_rank::scores`). Each is then sorted by its score, equal scores keeping the
-/// order found; facts past `found.rate` keep theirs after them. Then the facts are cut to `depth` ([`fact_search::cut`]).
-/// Where the model can't rate them in time, or the scope isn't ordered by it, each path's own order is kept: the graph
-/// ranking's for facts, source text's for items. Named items are never rated: they come first.
+/// order found, and what the model rated below the relevance floor (`crate::jev_rank::min_score`) is left out, as are
+/// the facts past `found.rate`, which it wasn't asked about: rated, a search shows only what the model says answers
+/// the query, and may show nothing. Then the facts are cut to `depth` ([`fact_search::cut`]). Where the model can't
+/// rate them in time, or the scope isn't ordered by it, each path's own order is kept, nothing left out: the graph
+/// ranking's for facts, source text's for items. Named items are never rated: they come first, always kept. So is a
+/// fact that links what the query names (`named`) to another entity, either way ([`attached`]), rated or not, after
+/// what the model kept: a search for a pull request still lists the ticket and the decision that name it, and one for
+/// a person who they're linked with. Whether the model
+/// rated the rows is returned: a caller that filters its rows another way where it didn't (by the query's words) asks
+/// this, not whether the scope is ordered by the model.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn rank(
     reads: &Reads,
     query: &str,
+    named: &[String],
     found: &mut fact_search::Found,
-    items: &mut [Item],
+    items: &mut Vec<Item>,
     depth: usize,
     explain: bool,
     budget: crate::jev_rank::Budget,
@@ -119,30 +127,77 @@ pub(super) async fn rank(
         }));
         if let Some(scores) = crate::jev_rank::scores(query, &rated, budget, searched).await {
             rated_ok = true;
+            let floor = crate::jev_rank::min_score();
             let (facts, item_scores) = scores.split_at(rate);
             let mut order: Vec<usize> = (0..rate).collect();
             // A stable sort: equal scores keep the graph ranking's order.
             order.sort_by(|&a, &b| facts[b].total_cmp(&facts[a]));
+            // The entities the search found facts of: a named entity's fact whose value is one links to it.
+            let known: HashSet<String> = found
+                .hits
+                .items
+                .iter()
+                .map(|h| h.fact.entity.to_string())
+                .collect();
+            let attached = |f: &crate::Fact| attached(f, named, &known);
             let mut taken: Vec<Option<search::Hit>> =
                 found.hits.items.drain(..rate).map(Some).collect();
-            let mut sorted: Vec<search::Hit> = order
-                .into_iter()
-                .filter_map(|i| {
-                    let mut h = taken[i].take()?;
-                    h.parts.judged = Some(facts[i] as f32);
-                    Some(h)
-                })
-                .collect();
-            sorted.append(&mut found.hits.items);
-            found.hits.items = sorted;
+            // Kept: what the model says answers the query, then what is attached to what the query names.
+            let (mut kept, mut pointing, mut left_out) = (vec![], vec![], vec![]);
+            for i in order {
+                let Some(mut h) = taken[i].take() else {
+                    continue;
+                };
+                h.parts.judged = Some(facts[i] as f32);
+                match (facts[i] >= floor, attached(&h.fact)) {
+                    (true, _) => kept.push(h),
+                    (false, true) => pointing.push(h),
+                    (false, false) => left_out.push(h),
+                }
+            }
+            // The facts past those rated: below the first of every list the model was asked about, and never rated
+            // themselves. Shown only where the floor is off (0), as before it, or where they're attached to what the
+            // query names.
+            for h in std::mem::take(&mut found.hits.items) {
+                match floor <= 0.0 || attached(&h.fact) {
+                    true => pointing.push(h),
+                    false => left_out.push(h),
+                }
+            }
+            kept.append(&mut pointing);
+            // A kept fact's group (its entity's other facts from the same sources, as `/search` shows them) keeps
+            // only what is attached to what the query names: the rest the model didn't keep, or wasn't asked about.
+            if floor > 0.0 {
+                for h in &mut kept {
+                    h.group.retain(|f| attached(f));
+                }
+            }
+            found.hits.items = kept;
+            found.rate = found.rate.min(found.hits.items.len());
+            let dropped = left_out.len();
+            for h in left_out {
+                let i = found.hits.from.remove(&h.fact.fact_id).unwrap_or(0);
+                if explain {
+                    let cut = search::Cut::NotRelevant;
+                    found.missed.push((i, search::Miss { hit: h, cut }));
+                }
+            }
             for (i, s) in items.iter_mut().zip(item_scores) {
                 i.judged = Some(*s as f32);
             }
+            let before = items.len();
+            items.retain(|i| i.judged.is_some_and(|j| f64::from(j) >= floor));
             items.sort_by(|a, b| {
                 b.judged
                     .unwrap_or_default()
                     .total_cmp(&a.judged.unwrap_or_default())
             });
+            eprintln!(
+                "jev rank: kept {} facts and {} items at {floor:.2}, left out {dropped} facts and {} items",
+                found.hits.items.len(),
+                items.len(),
+                before - items.len(),
+            );
         }
         crate::phases::mark("jev ranked");
     }
@@ -228,8 +283,24 @@ const ITEM_POOL: usize = 40;
 /// Things a query names that a search looks up at most: past it, the rest of the query is only searched.
 const NAMED_MAX: usize = 5;
 
-/// What a query names exactly ([`by_name`]): each as its own row, and the pull requests and tickets among them as the
-/// entities fact search's graph walk starts from (`search::naming`).
+/// Whether `fact` links an entity the query names by its id (`named`, as [`by_name`] found them) to another: another
+/// entity's fact that points at it (a ticket that links a named pull request, a decision made in it, an account
+/// someone owns), or its own that points at another (who it's linked with). A link is the graph walk's: a
+/// `value_ref`, or a value that is an entity's id, as far as `known` (the entities the search found facts of) holds
+/// them. What is attached to the exact thing searched for is about it, so a search the model rated keeps it, whatever
+/// the model said. The named entity's other facts (its team, its title) aren't: a search for one thing about it shows
+/// that thing, not all it holds.
+fn attached(fact: &crate::Fact, named: &[String], known: &HashSet<String>) -> bool {
+    let value = fact.value.trim();
+    let is_named = |e: &str| named.iter().any(|n| n == e);
+    match is_named(&fact.entity) {
+        true => fact.value_ref.is_some() || (known.contains(value) && value != &*fact.entity),
+        false => is_named(value) || fact.value_ref.as_deref().is_some_and(is_named),
+    }
+}
+
+/// What a query names exactly ([`by_name`]): each as its own row, and the pull requests, tickets and other entities
+/// it names by id as the entities fact search's graph walk starts from (`search::naming`).
 #[derive(Clone, Debug, Default)]
 pub(super) struct Named {
     pub items: Vec<Item>,
@@ -294,6 +365,28 @@ async fn named(
         {
             let e = f.entity.to_string();
             if is_named(&e, &numbers) && !entities.contains(&e) {
+                entities.push(e);
+            }
+        }
+    }
+    // Any entity the query names by its id (`p000007`, `customer:acme`): a word with a digit or a colon in it that is
+    // an entity the reader may read. The graph walk then starts from it, and what is attached to it is kept
+    // ([`attached`]).
+    let ids: Vec<String> = query
+        .split_whitespace()
+        .map(|w| w.trim_matches(|c: char| "<>()[]{}\"'`,.;!?".contains(c)))
+        .filter(|w| w.len() >= 3 && w.contains(|c: char| c.is_ascii_digit() || c == ':'))
+        .filter(|w| !w.contains("://") && !entities.iter().any(|e| e == w))
+        .take(NAMED_MAX)
+        .map(String::from)
+        .collect();
+    if !ids.is_empty() {
+        for f in reads
+            .read_in(store, who, search::Col::Entity, &ids, Some(i64::MAX))
+            .await?
+        {
+            let e = f.entity.to_string();
+            if !entities.contains(&e) {
                 entities.push(e);
             }
         }
