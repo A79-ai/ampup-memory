@@ -49,6 +49,10 @@ class SearchResult(TypedDict, total=False):
     passages: list[dict[str, Any]]  # each with its `episode_id`, `kind`, `title`, `text`, `source` and `score`
     cursor: Any  # the next page's cursor, or None
     partial: list[dict[str, Any]]  # what was left out, when the source text failed or took too long
+    named: list[dict[str, Any]]  # what the query names, first
+    groups: list[str]  # the kinds of row, in order of their best
+    counts: dict[str, int]  # how many rows of each kind
+    judged: bool  # whether the decisions model ordered them
 
 
 class Advice(TypedDict, total=False):
@@ -215,6 +219,8 @@ class AmpUpMemory:
     def search(self, query: str, k: int = 10, *, passages: Literal[False] = False) -> list[Hit]: ...
     @overload
     def search(self, query: str, k: int = 10, *, passages: Literal[True]) -> SearchResult: ...
+    @overload
+    def search(self, query: str, k: int = 10, *, passages: bool) -> list[Hit] | SearchResult: ...
     def search(self, query: str, k: int = 10, *, passages: bool = False) -> list[Hit] | SearchResult:
         """The facts that best match `query`, with the episodes they came from. Facts are extracted by the server's
         model: without one (`serve --local` with no model key), or before extraction catches up, there may be none.
