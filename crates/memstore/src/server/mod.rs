@@ -17298,14 +17298,17 @@ async fn search_rows(
     let store = state.store.read().unwrap().clone();
     let mut out = Vec::with_capacity(rows.len());
     for r in rows {
-        // Internal port (app service functions): the identity the app's wrapper put in the row.
-        let row_who = match who {
-            Some(_) => None,
-            None => Some(row_principal(
-                state,
-                r.as_array().map_or(&[][..], Vec::as_slice),
-            )?),
+        // Internal port (app service functions): the identity the app's wrapper put at the row's end, which the
+        // arguments read below (page, options, ...) must not take for theirs: the row they read stops before it.
+        let (row_who, args) = match who {
+            Some(_) => (None, None),
+            None => {
+                let row = r.as_array().map_or(&[][..], Vec::as_slice);
+                let p = row_principal(state, row)?;
+                (Some(p), Some(Value::from(&row[..row.len() - 3])))
+            }
         };
+        let r = args.as_ref().unwrap_or(r);
         let who = who.or(row_who.as_ref()).expect("a principal");
         let result = if path == "/query" {
             // The query is a JSON object, or a JSON string holding one (a SQL VARIANT / STRING).
