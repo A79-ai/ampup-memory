@@ -53,6 +53,46 @@ target=$arch-$os
 asset=ampup-memory-client-$target.tar.gz
 old_asset=memstore-client-$target.tar.gz
 
+# The public half of the key client releases are signed with (CLIENT_SIGNING_KEY, in the `release` environment:
+# .github/workflows/release.yml): ECDSA P-256 over the archive, the signature beside it as <archive>.sig. The same key
+# is in the repository's install.sh and in crates/memstore-client/src/update.rs, which check it too. A release's
+# sha256 comes from the release itself, so it shows only that the download arrived whole; the signature shows the
+# archive is one this repository's release workflow built, which a file swapped into a release afterwards isn't.
+release_key='-----BEGIN PUBLIC KEY-----
+MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEJIIdjoDBHSmktXmEPWUzHEwYsBaD
+/5unmh/e8S2Z0z4lOmOl1lEArYIu6RrkrRYiGJgSyik0q3mYRToEe/3uJA==
+-----END PUBLIC KEY-----'
+# The newest client release from before releases were signed: one after it without a valid signature is refused.
+last_unsigned=0.1.60
+
+# Whether client release $1 (client-v1.2.3, or v1.2.3) is from after last_unsigned, when every release is signed.
+signed_release() {
+  v=${1#client-}
+  v=${v#v}
+  [ -n "$v" ] && [ "$v" != "$last_unsigned" ] &&
+    [ "$(printf '%s\n%s\n' "$v" "$last_unsigned" | sort -t. -k1,1n -k2,2n -k3,3n | tail -n1)" = "$v" ]
+}
+
+# Checks archive $tmp/$1 of release $2 (empty where unknown) against its signature, $tmp/$1.sig: refused where the
+# signature doesn't verify, or where a release that is signed has none. Without openssl (some bare Linux machines)
+# it can't check, and says so; the checksum is still checked.
+check_signature() {
+  if [ -s "$tmp/$1.sig" ]; then
+    if command -v openssl >/dev/null; then
+      printf '%s\n' "$release_key" >"$tmp/release-key.pem"
+      openssl dgst -sha256 -verify "$tmp/release-key.pem" -signature "$tmp/$1.sig" "$tmp/$1" >/dev/null 2>&1 || {
+        echo "$1 isn't signed by AmpUp Memory's release key: refusing to install it" >&2
+        exit 1
+      }
+    else
+      echo "warning: there is no openssl here, so $1's signature can't be checked (its checksum is)" >&2
+    fi
+  elif signed_release "$2"; then
+    echo "$1 has no signature ($1.sig), which every client release after client-v$last_unsigned has: refusing to install it" >&2
+    exit 1
+  fi
+}
+
 # A GitHub API response (the path after https://api.github.com/) on stdout, with GITHUB_TOKEN when it is set.
 api() {
   url=https://api.github.com/$1
@@ -127,6 +167,8 @@ trap 'rm -rf "$tmp"' EXIT
 if [ -n "$from" ]; then
   [ -f "$from/$asset" ] || asset=$old_asset
   cp "$from/$asset" "$from/$asset.sha256" "$tmp/"
+  [ ! -f "$from/$asset.sig" ] || cp "$from/$asset.sig" "$tmp/"
+  version=$want_version
 else
   version=$want_version
   case "$version" in
@@ -142,6 +184,8 @@ else
   fetch "$base" "$asset" 2>/dev/null || { asset=$old_asset; fetch "$base" "$asset"; } ||
     { echo "couldn't download $base/$asset" >&2; exit 1; }
   fetch "$base" "$asset.sha256" || { echo "couldn't download $base/$asset.sha256" >&2; exit 1; }
+  # Missing from a release from before signing; a signed release without one is refused below.
+  fetch "$base" "$asset.sig" 2>/dev/null || rm -f "$tmp/$asset.sig"
 fi
 
 # The checksum file names the archive as it was built: compare the hashes alone.
@@ -152,6 +196,7 @@ else
   got=$(shasum -a 256 "$tmp/$asset" | cut -d' ' -f1)
 fi
 [ "$want" = "$got" ] || { echo "$asset doesn't match its checksum ($got, not $want)" >&2; exit 1; }
+check_signature "$asset" "$version"
 
 mkdir -p "$tmp/out" "$dir"
 tar -xzf "$tmp/$asset" -C "$tmp/out"

@@ -10,8 +10,8 @@
 //!
 //! On Windows the client installs the release itself (`windows`, below). Elsewhere the install is the repository's
 //! `install.sh` at the release's tag (the plugin's own copy where a hook names
-//! `CLAUDE_PLUGIN_ROOT`), with `AMPUP_MEMORY_INSTALL=client`, which checks the archive's checksum and moves the binary
-//! into place whole. A build that isn't a release (`cargo build`), a pinned `AMPUP_MEMORY_VERSION`,
+//! `CLAUDE_PLUGIN_ROOT`), with `AMPUP_MEMORY_INSTALL=client`, which checks the archive's checksum and signature and moves
+//! the binary into place whole. A build that isn't a release (`cargo build`), a pinned `AMPUP_MEMORY_VERSION`,
 //! `AMPUP_MEMORY_CLIENT_UPDATE=off`, or personal mode ([`crate::local::personal`]: nothing on the machine calls out
 //! unasked) is left as it is.
 
@@ -31,6 +31,41 @@ fn repo() -> String {
 
 /// The tag prefix of a client release.
 const CLIENT_TAG: &str = "client-";
+
+/// The public half of the key client releases are signed with (`CLIENT_SIGNING_KEY`, in the `release` environment:
+/// .github/workflows/release.yml), as the uncompressed P-256 point `ring` takes: ECDSA P-256 with SHA-256 over the
+/// archive, the ASN.1 signature beside it as `<archive>.sig`. The same key, as PEM, is in both install.sh files.
+#[cfg_attr(not(windows), allow(dead_code))]
+const RELEASE_KEY: [u8; 65] = [
+    0x04, 0x24, 0x82, 0x1d, 0x8e, 0x80, 0xc1, 0x1d, 0x29, 0xa4, 0xb5, 0x79, 0x84, 0x3d, 0x65, 0x33,
+    0x1c, 0x4c, 0x18, 0xb0, 0x16, 0x83, 0xff, 0x9b, 0xa7, 0x9a, 0x1f, 0xde, 0xf1, 0x2d, 0x99, 0xd3,
+    0x3e, 0x25, 0x3a, 0x63, 0xa5, 0xd6, 0x51, 0x00, 0xad, 0x82, 0x2e, 0xe9, 0x1a, 0xe4, 0xad, 0x16,
+    0x22, 0x18, 0x98, 0x12, 0xca, 0x29, 0x34, 0xab, 0x79, 0x98, 0x45, 0x3a, 0x04, 0x7b, 0xfd, 0xee,
+    0x24,
+];
+
+/// The newest client release from before releases were signed: one after it is installed only with a signature that
+/// verifies.
+#[cfg_attr(not(windows), allow(dead_code))]
+const LAST_UNSIGNED: (u64, u64, u64) = (0, 1, 60);
+
+/// Whether client release `tag` may be installed given its archive and signature (`None` where the release has
+/// none): a signature that is there must verify, and a release after [`LAST_UNSIGNED`] must have one.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn signed_ok(tag: &str, archive: &[u8], sig: Option<&[u8]>) -> bool {
+    match sig {
+        Some(sig) => ring::signature::UnparsedPublicKey::new(
+            &ring::signature::ECDSA_P256_SHA256_ASN1,
+            &RELEASE_KEY,
+        )
+        .verify(archive, sig)
+        .is_ok(),
+        None => tag
+            .strip_prefix(CLIENT_TAG)
+            .and_then(version)
+            .is_some_and(|v| v <= LAST_UNSIGNED),
+    }
+}
 
 /// `v1.2.3` (or `1.2.3`) as numbers; None for anything else, a pre-release (`v1.2.3-rc.1`) too.
 fn version(v: &str) -> Option<(u64, u64, u64)> {
@@ -237,6 +272,11 @@ mod windows {
             .map(|b| format!("{b:02x}"))
             .collect();
         if want != got {
+            return None;
+        }
+        // Missing from a release from before signing: `signed_ok` takes that only from one.
+        let sig = get(format!("{base}/{ASSET}.sig")).await;
+        if !super::signed_ok(tag, &archive, sig.as_deref()) {
             return None;
         }
         std::fs::create_dir_all(staging).ok()?;
