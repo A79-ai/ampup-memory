@@ -47,6 +47,17 @@ exactly `http://` + `Host`), whatever `AMPUP_MEMORY_ALLOWED_ORIGINS` lists. A pa
 the machine included, can't drive it. The origins that variable lists (a browser extension's) reach the keyed port
 (`--keyed-port`) only, where every request carries one of the org's reader or writer keys.
 
+An app on the machine that serves several people from one local server names the person on each request in
+`x-memstore-user` (their email, and no other tenant header), on the local port only (the keyed port refuses it). The
+request is then that person's: they read as `user:<email>` alone, so what is theirs and what is stored for everyone
+who reads the memory (`*`), never another person's notes, profile or About you, nor what is kept to the local caller's
+groups (its sessions). What they remember is theirs alone unless they say `for` "team" or give an ACL. The local
+caller's own notes are stored as `*` there (it is one caller), so they reach every named person: serve an app's people
+from a server of their own, not the one your coding agent remembers with. They reach `/search`, `/query`, `/episode`, `/document`, `/remember`, `/forget`, `/mcp`,
+`/sessions*`, `/advice`, `/runs*` and `/me`, never `/admin`, `/ingest` or the Studio's data, and name no team or scope.
+The header is the app's word, as any request on that port is the owner's: it keeps the app's people apart, and is no
+boundary against another program on the machine.
+
 `ampup-memory identity check` reports what `serve` makes of the environment and exits non-zero when a part fails. Run
 it in a deploy's smoke step.
 

@@ -457,6 +457,18 @@ async fn the_keyed_port_answers_the_orgs_keys_alone_and_never_as_its_admin() {
             .await
             .unwrap();
         assert_eq!(res.status().as_u16(), 403);
+        // Nor for a person it names in x-memstore-user: that is the local port's, never a key's.
+        let res = http
+            .post(format!("http://127.0.0.1:{keyed}/search"))
+            .bearer_auth(key)
+            .header("x-memstore-user", "ada@example.com")
+            .json(&json!({"calls": [["billing export owner", 10]]}))
+            .send()
+            .await
+            .unwrap();
+        let status = res.status().as_u16();
+        let text = res.text().await.unwrap();
+        assert!(status == 400 && !text.contains("priya"), "{status} {text}");
     }
     // A client set up with the served org names it, and is answered; another org is refused.
     for (org, want) in [("default", 200), ("acme", 400)] {
