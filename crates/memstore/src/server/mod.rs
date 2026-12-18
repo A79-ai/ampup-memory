@@ -7652,6 +7652,11 @@ async fn handle(
     // never reaches it: only there does get_advice take the arguments that keep or record what it carries.
     let hook = path == "/mcp/hook";
     let path = if hook { "/mcp".to_string() } else { path };
+    // An exporter given the path with a slash at its end posts there: the same route.
+    let path = match path.as_str() {
+        "/v1/traces/" | "/v1/logs/" => path.trim_end_matches('/').to_string(),
+        _ => path,
+    };
     // The readiness probe, without credentials and saying nothing about anyone's memory: the start's warm-up
     // has succeeded, so a caller sent here doesn't pay for it. A rolling deploy waits
     // for it before moving traffic. (Liveness is any other unknown GET, `/health` or `/healthz`: `{"ok": true}`
@@ -8184,6 +8189,26 @@ async fn handle(
         && !digest_route
         && !tenants_route
     {
+        // An OTLP export sent to a path that takes none (the base URL as the traces endpoint, a misspelt path, OTLP
+        // over gRPC) is refused out loud: answered "ok", its sender would count as delivered what was never stored.
+        // Metrics are the exception: none are kept, and an exporter told so on every export would log it for ever.
+        let content = req
+            .headers()
+            .get(hyper::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default();
+        let export = req.method() == hyper::Method::POST
+            && path != "/v1/metrics"
+            && (path.starts_with("/v1/")
+                || path.starts_with("/opentelemetry.proto.")
+                || content.starts_with("application/x-protobuf")
+                || content.starts_with("application/grpc"));
+        if export {
+            return Ok(reply(
+                StatusCode::NOT_FOUND,
+                json!({"error": "nothing is stored from this path: POST OTLP over HTTP (http/protobuf or http/json, not gRPC) to /v1/traces or /v1/logs"}),
+            ));
+        }
         return Ok(reply(StatusCode::OK, json!({"ok": true})));
     }
     // Logged only: Snowflake sets it on ingress, but the token below is what proves the caller.

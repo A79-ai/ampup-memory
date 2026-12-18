@@ -190,10 +190,14 @@ pub(crate) async fn points_keys(
         .otel_calls(scope)
         .await?
         .into_iter()
-        .filter(|c| c.started_at >= since && c.started_at < until && reads(&c.episode))
+        .filter(|c| reads(&c.episode))
         .collect();
+    // Before the window narrows them: a call is cached or not whatever window it is read in.
     memstore_core::otel_calls::mark_cached(&mut readable);
     for c in readable {
+        if c.started_at < since || c.started_at >= until {
+            continue;
+        }
         let trace = c.call_id.split(':').next().unwrap_or_default().to_string();
         if c.kind != "model" {
             tools.insert(trace);
