@@ -3217,6 +3217,10 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
             harness,
             session,
         } => {
+            // Hooks off (AMPUP_MEMORY_HOOKS=off): nothing at all, as the client's own `hook`.
+            if event != "status" && memstore::hook::hooks_off() {
+                return Ok(());
+            }
             let r = match memstore::hook::Harness::parse(harness) {
                 Ok(_) if event == "outcome" => {
                     memstore::hook::outcome(session.as_deref(), args).await
