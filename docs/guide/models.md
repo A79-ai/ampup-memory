@@ -27,7 +27,7 @@ keyword alone, no model is fetched from Hugging Face and no embeddings API is ca
 | OpenRouter key | `OPENROUTER_API_KEY` | `anthropic/claude-haiku-5.5`; `anthropic/claude-opus-5.5` to learn | Prompts, to OpenRouter |
 | OpenAI key | `AMPUP_MEMORY_LLM=openai`, `OPENAI_API_KEY` | `gpt-5-mini` | Prompts, to OpenAI |
 | Anthropic key | `AMPUP_MEMORY_LLM=anthropic`, `ANTHROPIC_API_KEY` | `claude-haiku-5-5`; `claude-opus-5-5` to learn | Prompts, to Anthropic |
-| None | `AMPUP_MEMORY_LLM=off` | | Nothing; nothing is learned |
+| None (default) | `AMPUP_MEMORY_LLM=off`, or no `AMPUP_MEMORY_LLM`, provider key or saved choice | | Nothing; nothing is learned |
 
 `AMPUP_MEMORY_LLM_MODEL` names one model for every role, the learning ones too.
 

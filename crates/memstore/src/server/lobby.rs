@@ -119,7 +119,7 @@ pub(super) async fn answer(
         "initialize" => ok(json!({
             "protocolVersion": req["params"]["protocolVersion"].as_str().unwrap_or("2025-06-18"),
             "capabilities": {"tools": {}},
-            "serverInfo": {"name": crate::naming::MCP_SERVER, "version": env!("CARGO_PKG_VERSION")},
+            "serverInfo": {"name": crate::naming::MCP_SERVER, "version": super::mcp_version()},
             "instructions": instructions(lobby, who.user()),
         })),
         "ping" => ok(json!({})),

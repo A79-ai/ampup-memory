@@ -51,7 +51,7 @@ An episode is one source record: a note, a call transcript, a Slack thread, an e
 | `email` | `gmail:`, `outlook:`, `email:` |
 | `crm_update` | `hubspot:`, `salesforce:`, `dynamicsCRM:`, `crm:` |
 | `incident` | `sentry:` |
-| `chat_history` | `chatgpt:`, `claude:`, `gemini:` (a conversation from an AI assistant's exported history: the person's turns are theirs, the assistant's an agent's, and only the person's are read for facts) |
+| `chat_history` | `chatgpt:`, `claude:`, `gemini:`, `chat:<app>:` (a conversation from an AI assistant's exported history: the person's turns are theirs, the assistant's an agent's, and only the person's are read for facts; a turn opens with `User:` or `You:`, or `Assistant:` or the app's name) |
 | `doc` | `mcp:remember_memory:` (notes), `github:`, `git:`, `linear:`, `doc:`, `note:`, `file:` (a file from a folder of notes) |
 
 A write whose source no type claims is refused. A corpus loaded with `ampup-memory load` may use any source; unclaimed
