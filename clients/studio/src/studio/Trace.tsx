@@ -675,18 +675,19 @@ const cents = (usd: number) =>
     ? "<$0.01"
     : `$${usd.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
 
-/** A model's id as people say it: `claude-opus-5-5` as "Opus 5.5", `claude-3-5-sonnet-20241022` as "Sonnet 3.5".
+/** A model's id as people say it: `claude-opus-5-5` (or `claude-opus-5.5`) as "Opus 5.5", `claude-3-5-sonnet-20241022` as "Sonnet 3.5".
  * Any other model keeps its id. */
 export function modelName(id: string): string {
   const s = id
     .toLowerCase()
     .replace(/^(?:[a-z]+\.)?anthropic\./, "")
     .replace(/\[1m\]$/, "")
+    .replace(/:[a-z-]+$/, "")
     .replace(/@.*$/, "")
     .replace(/-v\d+(?::\d+)?$/, "")
     .replace(/-\d{8}$/, "");
   const cap = (f: string) => f.charAt(0).toUpperCase() + f.slice(1);
-  const a = /^claude-(opus|sonnet|haiku|fable)-(\d+)(?:-(\d{1,2}))?$/.exec(s);
+  const a = /^claude-(opus|sonnet|haiku|fable)-(\d+)(?:[-.](\d{1,2}))?$/.exec(s);
   if (a) return `${cap(a[1]!)} ${a[2]}${a[3] ? `.${a[3]}` : ""}`;
   const b = /^claude-(\d+)(?:-(\d{1,2}))?-(opus|sonnet|haiku)$/.exec(s);
   if (b) return `${cap(b[3]!)} ${b[1]}${b[2] ? `.${b[2]}` : ""}`;

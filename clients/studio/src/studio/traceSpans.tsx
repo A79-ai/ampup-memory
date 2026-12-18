@@ -6,7 +6,7 @@ import "./trace-views.css";
 import { Fragment, useEffect, useMemo, useRef, useState, useLayoutEffect } from "react";
 import { useOption } from "../memory/hashOptions";
 import { Markdown } from "../memory/markdown";
-import { SPAN_KIND, attrsOf, costOf, first, modelOf, tokensOf, type KeyValue, type Span } from "./otelSteps";
+import { SPAN_KIND, attrsOf, cachedAnswer, costOf, first, modelOf, saidTokensOf, tokensOf, type KeyValue, type Span } from "./otelSteps";
 import {
   brief,
   callMessages,
@@ -1184,7 +1184,8 @@ export function SpanDrawer({ m, n, st, order, fb }: { m: TraceModel; n: Node; st
   const next = at >= 0 ? order[at + 1] : undefined;
   const crumb: string[] = [];
   for (let p = n.parent; p; p = p.parent) crumb.unshift(nameOf(p).name);
-  const [tin, tout] = s ? tokensOf(s) : [0, 0];
+  const [tin, tout] = s ? saidTokensOf(s) : [0, 0];
+  const fromCache = !!s && cachedAnswer(s);
   const cost = s ? costOf(s) : 0;
   const cached = s && n.role === "model" ? useOf(m).by.get(n.id) : undefined;
   const chips: [string, string][] = [];
@@ -1193,6 +1194,7 @@ export function SpanDrawer({ m, n, st, order, fb }: { m: TraceModel; n: Node; st
     chips.push([`at ${took(n.start - m.t0)}`, ""]);
     chips.push([n.noEnd ? "no end" : took(n.end - n.start), n.noEnd ? "bad" : ""]);
     if (n.wait) chips.push([`first token ${took(n.wait)}`, ""]);
+    if (fromCache) chips.push(["answer from cache", ""]);
     if (tin + tout > 0) chips.push([`${count(tin)} in · ${count(tout)} out`, ""]);
     if (cached && cached.cacheRead > 0) chips.push([`${count(cached.cacheRead)} cached`, ""]);
     if (cached && cached.cacheWrite > 0) chips.push([`${count(cached.cacheWrite)} written to cache`, ""]);

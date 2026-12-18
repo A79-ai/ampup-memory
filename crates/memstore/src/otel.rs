@@ -1188,6 +1188,14 @@ impl Span {
             error: self.error.is_some(),
             prompt_name: first(&self.attr_of(&PROMPT_NAME).unwrap_or_default(), MAX_NAME),
             prompt_version: first(&self.attr_of(&PROMPT_VERSION).unwrap_or_default(), MAX_NAME),
+            response_id: match tool {
+                true => String::new(),
+                false => first(
+                    &self.attr("gen_ai.response.id").unwrap_or_default(),
+                    MAX_NAME,
+                ),
+            },
+            cached: false,
         }
     }
     /// The first of `keys` it says, as text (a number as its digits: Langfuse's prompt versions are numbers).
@@ -2093,9 +2101,10 @@ fn row_says(row: &Value, q: &str) -> bool {
             .is_some_and(|a| a.values().any(said))
 }
 
-/// Each model call's tokens, reported cost and model by `trace:span`, as stored for it at ingest ([`Span::call`]);
-/// a tool run's row says only that it is one (`None`).
-type Usage = HashMap<String, Option<(i64, i64, f64, String)>>;
+/// Each model call's tokens, reported cost, model and whether its answer came from a cache
+/// ([`crate::otel_calls::CallRow::cached`]) by `trace:span`, as stored for it at ingest ([`Span::call`]); a tool
+/// run's row says only that it is one (`None`).
+type Usage = HashMap<String, Option<(i64, i64, f64, String, bool)>>;
 
 /// One trace as a list says it, from the `spans` of it a reader may read (at least one), their heads alone.
 fn listed_row(trace: &str, spans: &[crate::otel_spans::SpanRow], usage: &Usage) -> Value {
@@ -2127,7 +2136,7 @@ fn listed_row(trace: &str, spans: &[crate::otel_spans::SpanRow], usage: &Usage) 
         named(|n| n.starts_with("execute_tool")),
     );
     let (mut input, mut output, mut cost) = (0, 0, 0.0);
-    let (mut call_rows, mut tool_rows) = (0, 0);
+    let (mut call_rows, mut tool_rows, mut cached) = (0, 0, 0);
     // The models its calls were made with, by how many calls each made.
     let mut models: HashMap<&str, usize> = HashMap::new();
     for row in unique
@@ -2135,9 +2144,10 @@ fn listed_row(trace: &str, spans: &[crate::otel_spans::SpanRow], usage: &Usage) 
         .filter_map(|id| usage.get(&format!("{trace}:{id}")))
     {
         match row {
-            Some((i, o, c, m)) => {
+            Some((i, o, c, m, from_cache)) => {
                 (input, output, cost) = (input + i, output + o, cost + c);
                 call_rows += 1;
+                cached += *from_cache as usize;
                 if !m.is_empty() {
                     *models.entry(m.as_str()).or_default() += 1;
                 }
@@ -2186,6 +2196,8 @@ fn listed_row(trace: &str, spans: &[crate::otel_spans::SpanRow], usage: &Usage) 
         // Whether the trace itself failed (its root did): one whose root ended well recovered from its errors.
         "failed": root.status_code == 2,
         "calls": known.then_some(calls),
+        // Of its model calls, those given an answer an earlier call made (no model ran: their tokens aren't counted).
+        "cached": cached,
         "tools": known.then_some(tools),
         // None where no call said its usage (a trace with no words to keep has no call rows).
         "input_tokens": (input + output > 0).then_some(input),
@@ -2225,8 +2237,13 @@ async fn list_traces(
         .into_iter()
         .filter(|c| c.started_at >= since && vis.can_see_episode(&c.episode, who))
         .map(|c| {
-            let model =
-                (c.kind == "model").then_some((c.input_tokens, c.output_tokens, c.cost, c.name));
+            let model = (c.kind == "model").then_some((
+                c.input_tokens,
+                c.output_tokens,
+                c.cost,
+                c.name,
+                c.cached,
+            ));
             (c.call_id, model)
         })
         .collect();
@@ -2397,6 +2414,18 @@ pub async fn trace(
     };
     let kind = root.map(|root| trace_kind(root, &mine, acts).0);
     let session = root.and_then(|root| session_of(root, &mine));
+    // Its model calls given an answer an earlier call made (`cached` on the span): no model ran for them.
+    let prefix = format!("{id}:");
+    let cached: HashSet<String> = match with_spans {
+        false => HashSet::new(),
+        true => store
+            .otel_calls(scope)
+            .await?
+            .into_iter()
+            .filter(|c| c.cached && vis.can_see_episode(&c.episode, who))
+            .filter_map(|c| c.call_id.strip_prefix(&prefix).map(str::to_string))
+            .collect(),
+    };
     for s in &mine {
         bytes += s.span.len() + s.resource.len() + s.scope.len();
         if spans.len() == MAX_TRACE_SPANS || bytes > MAX_TRACE_BYTES {
@@ -2410,6 +2439,9 @@ pub async fn trace(
             "resource": parse(&s.resource),
             "scope": parse(&s.scope),
         }));
+        if cached.contains(&s.span_id) {
+            spans.last_mut().expect("pushed")["cached"] = json!(true);
+        }
     }
     // The traces its spans link to, as the spans themselves say (so a span stored before links were kept beside
     // it says its links too): each read as any trace is, and one no span of which is the reader's dropped from

@@ -47,6 +47,9 @@ pub(crate) fn otel_calls_schema() -> Result<iceberg::spec::Schema> {
         // where it says none. Columns added after the first calls were stored: a row from before has neither.
         ("prompt_name", false, PrimitiveType::String),
         ("prompt_version", false, PrimitiveType::String),
+        // The id the model's answer came with (`gen_ai.response.id`), empty where it says none: a second call with
+        // an id an earlier call already had is that answer served again ([`CallRow::cached`]).
+        ("response_id", false, PrimitiveType::String),
     ])
 }
 
@@ -70,6 +73,12 @@ pub struct CallRow {
     /// The prompt it was made from, and that prompt's version: empty where it says none.
     pub prompt_name: String,
     pub prompt_version: String,
+    /// The id its answer came with, empty where it says none.
+    pub response_id: String,
+    /// An answer an earlier call already returned (the same `response_id`), served again from a cache: no model ran,
+    /// so its tokens read 0 here and count once, at the call that made the answer. What it cost is as its sender
+    /// said. Worked out as the rows are read, never stored.
+    pub cached: bool,
 }
 
 fn doubles(b: &RecordBatch, col: &str) -> Vec<f64> {
@@ -127,6 +136,7 @@ impl Store {
                 crate::optional_strings(b, "prompt_name"),
                 crate::optional_strings(b, "prompt_version"),
             );
+            let response = crate::optional_strings(b, "response_id");
             for i in 0..b.num_rows() {
                 let at = recorded[i].unwrap_or_default();
                 let key = (id[i].clone(), eps[i].clone());
@@ -148,12 +158,34 @@ impl Store {
                     error: error[i],
                     prompt_name: prompt[i].clone().unwrap_or_default(),
                     prompt_version: version[i].clone().unwrap_or_default(),
+                    response_id: response[i].clone().unwrap_or_default(),
+                    cached: false,
                 };
                 newest.insert(key, (at, row));
             }
         }
         let mut all: Vec<CallRow> = newest.into_values().map(|(_, r)| r).collect();
         all.sort_by(|a, b| (a.started_at, &a.call_id).cmp(&(b.started_at, &b.call_id)));
+        // A model's answer served again: the first call (in time) with an answer's id made it, a later call with the
+        // same id (another call, not the same one rendered in another episode) was given it from a cache.
+        let mut made: HashMap<&str, String> = HashMap::new();
+        let mut cached = vec![false; all.len()];
+        for (i, c) in all.iter().enumerate() {
+            if c.kind != "model" || c.response_id.is_empty() {
+                continue;
+            }
+            match made.get(c.response_id.as_str()) {
+                Some(first) => cached[i] = *first != c.call_id,
+                None => {
+                    made.insert(&c.response_id, c.call_id.clone());
+                }
+            }
+        }
+        for (c, cached) in all.iter_mut().zip(cached) {
+            if cached {
+                (c.cached, c.input_tokens, c.output_tokens) = (true, 0, 0);
+            }
+        }
         Ok(all)
     }
 
@@ -205,6 +237,7 @@ impl Store {
                 ("recorded_at", crate::ts(rows.iter().map(|_| Some(now)))),
                 ("prompt_name", text(&|r| &r.prompt_name)),
                 ("prompt_version", text(&|r| &r.prompt_version)),
+                ("response_id", text(&|r| &r.response_id)),
             ],
             crate::OnConflict::Recommit,
         )
