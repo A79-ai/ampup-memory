@@ -43,6 +43,8 @@ export class ClaudeAgentMemory {
           hooks: [
             async (input) => {
               if (input.hook_event_name !== "UserPromptSubmit") return {};
+              // The SDK's session id, as its traces name the run: before the first recall, which opens the session.
+              c.thread ??= input.session_id || undefined;
               const context = memoryContext(await c.recall(input.prompt));
               return { hookSpecificOutput: { hookEventName: "UserPromptSubmit", additionalContext: context } };
             },

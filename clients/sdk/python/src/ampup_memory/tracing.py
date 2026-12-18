@@ -38,6 +38,16 @@ class _WholeRuns(SpanProcessor):
         self._held: dict[int, list[ReadableSpan]] = {}  # ponytail: a top span never ended holds its run's spans
         self._lock = threading.Lock()
 
+    @staticmethod
+    def _housekeeping(span: ReadableSpan) -> bool:
+        """A trace of its own for an MCP connection's setup (`initialize`, `notifications/initialized`, `tools/list`,
+        `ping`), as the MCP SDK traces the in-process server an adapter's tools run on: no run's work, and no session
+        to read it with, so not sent."""
+        attrs = span.attributes or {}
+        method = str(attrs.get("mcp.method.name", ""))
+        top = span.parent is None or span.parent.is_remote
+        return top and (method in ("initialize", "tools/list", "ping") or method.startswith("notifications/"))
+
     def on_start(self, span: Span, parent_context: Context | None = None) -> None:
         if span.parent is None or span.parent.is_remote:
             with self._lock:
@@ -45,6 +55,10 @@ class _WholeRuns(SpanProcessor):
 
     def on_end(self, span: ReadableSpan) -> None:
         top = span.parent is None or span.parent.is_remote
+        if self._housekeeping(span):
+            with self._lock:
+                self._held.pop(span.context.trace_id, None)
+            return
         with self._lock:
             held = self._held.pop(span.context.trace_id, None) if top else self._held.get(span.context.trace_id)
             if held is not None and not top:

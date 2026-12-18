@@ -70,7 +70,7 @@ function words(text: string, n: number): string {
 /** One conversation's memory session. Make one per conversation (a chat thread, a task run). */
 export class Conversation {
   readonly harness: string;
-  readonly thread?: string;
+  thread?: string;
   readonly keep: boolean;
   sessionId: string | null = null;
   readonly turns: Turn[] = [];
