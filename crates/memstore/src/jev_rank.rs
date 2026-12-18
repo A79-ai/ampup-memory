@@ -57,13 +57,14 @@ pub fn per_list() -> usize {
 
 /// How directly the model must say a row answers the query for a search to show it: a fact or item it rates below
 /// this is left out, not ranked last, since a search answers with what is relevant, not with everything that shares
-/// the query's words. Strict on purpose: a row the model is unsure of is left out, since a wrong row costs the reader
-/// more than a missing one. Its answers mostly sit near 0 or near 1 (as `crate::keep`'s do), so the floor keeps only
-/// the rows it is near sure of: surer than the recall judge must be to move a fact up (`crate::recall_judge`'s
-/// `PROMOTE_AT`). What links to an entity the query names passes whatever the score (`server::universal::rank`). Set
-/// by `AMPUP_MEMORY_RANK_JUDGED_MIN` (0.9 when unset; 0 keeps every row rated, as before the floor).
+/// the query's words. Its answers mostly sit near 0 or near 1 (as `crate::keep`'s do), so the floor leaves out what it
+/// says no to and keeps what it leans yes on, even short of sure: below the recall judge's bar to move a fact up
+/// (`crate::recall_judge`'s `PROMOTE_AT`). What links to an entity the query names passes whatever the score
+/// (`server::universal::rank`). Set by `AMPUP_MEMORY_RANK_JUDGED_MIN` (0.6 when unset; 0 keeps every row rated, as
+/// before the floor), read to six places so a floor of 0.6 keeps a row rated 0.6 (as `f32`, 0.6 is 0.6000000238).
 pub fn min_score() -> f64 {
-    search::knob("JUDGED_MIN", 0.9).clamp(0.0, 1.0) as f64
+    let floor = f64::from(search::knob("JUDGED_MIN", 0.6).clamp(0.0, 1.0));
+    (floor * 1e6).round() / 1e6
 }
 
 /// Rows per request, at most: a search's requests are all sent at once, so smaller ones answer sooner. Set by
