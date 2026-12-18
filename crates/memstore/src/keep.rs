@@ -1350,6 +1350,9 @@ pub(crate) fn stems(text: &str) -> HashSet<String> {
 
 /// How many of each a session is handed: the newest.
 pub(crate) const HANDED: usize = 20;
+/// The most of the team's shared rules read for a session, newest first: each is checked against its task
+/// ([`bearing_on`]), not only the newest [`HANDED`]. A rule older than the newest 20 was never handed.
+pub(crate) const TEAM_READ: usize = 100;
 /// The longest note of their own a session is handed: a session's own note (a hook's) is longer, and isn't one.
 pub(crate) const HANDED_CHARS: usize = 600;
 
@@ -1367,8 +1370,8 @@ pub(crate) struct Handed {
 /// What `who` asked to be remembered and what their team shares, newest first, to hand them at a session's start:
 /// their own notes (by them, readable by them alone, or on a server with one caller by everyone), sessions' notes
 /// and traces aside, and what [`share`] shared. Read from the episode rows the store keeps in memory, then the
-/// bodies of the newest [`HANDED`] of each. Where the scope folds profiles (`crate::profile`) and `who` has one,
-/// their own are its lines and the newest few notes it doesn't cite instead. After their notes, the preferences their own advice learned ([`crate::advice::own_preferences`]) that no note says.
+/// bodies of the newest [`HANDED`] of their own and [`TEAM_READ`] of the team's. Where the scope folds profiles
+/// (`crate::profile`) and `who` has one, their own are its lines and the newest few notes it doesn't cite instead. After their notes, the preferences their own advice learned ([`crate::advice::own_preferences`]) that no note says.
 pub async fn for_session(
     session: &crate::Session,
     store: &crate::Store,
@@ -1548,18 +1551,18 @@ pub async fn with_about(
     };
     crate::phases::mark("notes: profile");
     // A few more than are handed, so the ones a newer note repeats leave room for others.
-    let newest = |m: HashMap<String, i64>| {
+    let newest = |m: HashMap<String, i64>, most: usize| {
         let mut v: Vec<(String, i64)> = m.into_iter().collect();
         v.sort_by_key(|(_, t)| std::cmp::Reverse(*t));
-        v.truncate(HANDED * 2);
+        v.truncate(most * 2);
         v
     };
     // With a profile handed, their notes' bodies are read there.
     let raw = match folded {
         Some(_) => vec![],
-        None => newest(mine),
+        None => newest(mine, HANDED),
     };
-    let team = newest(team);
+    let team = newest(team, TEAM_READ);
     let bodies = store
         .episode_bodies(
             session.scope(),
@@ -1600,7 +1603,7 @@ pub async fn with_about(
                 line: false,
             });
             kept.push(read);
-            if out.len() == HANDED {
+            if out.len() == if team { TEAM_READ } else { HANDED } {
                 break;
             }
         }
@@ -1644,7 +1647,7 @@ pub async fn with_about(
     // stalled" note was handed to every later session's start as is, and each said so again.
     let memo = &crate::absence::Checked::default();
     let now = crate::now_micros();
-    let checked = |hs: Vec<Handed>| async move {
+    let checked = |hs: Vec<Handed>, most: usize| async move {
         let notes: Vec<crate::absence::Note> = hs
             .iter()
             .map(|h| crate::absence::Note {
@@ -1660,10 +1663,10 @@ pub async fn with_about(
                 let line = format!("({}) {}", day(h.at), t?);
                 Some((Said::of(&h.text), line, h.line, h.notes.first().cloned()))
             })
-            .take(HANDED)
+            .take(most)
             .collect::<Vec<_>>()
     };
-    let entries = checked(entries).await;
+    let entries = checked(entries, HANDED).await;
     // About you, handed first at a session's start whatever its task: what they wrote of themselves, then their
     // profile's lines. Off, neither is.
     let about_you: Vec<String> = match about.at_start {
@@ -1701,7 +1704,7 @@ pub async fn with_about(
         })
         .collect();
     let mut ids = SharedIds::default();
-    let team = checked(team)
+    let team = checked(team, TEAM_READ)
         .await
         .into_iter()
         .map(|(_, t, _, id)| {
@@ -1856,8 +1859,9 @@ pub async fn judges(store: &crate::Store, scope: &crate::Scope) -> bool {
 }
 
 /// Of `notes` (what [`for_session`] read: the user's own and the team's, newest first, each `(day) text`), the
-/// ones that bear on `task`, newest first, at most [`BEARING`] of each: the ones a decisions model finds would
-/// change how the task is done (one request for all of them, [`judged`]; only where `judge`, the scope's
+/// ones that bear on `task`, newest first, at most [`BEARING`] of each: their own a decisions model finds would
+/// change how the task is done, and the team's rules it finds the task will touch (their requests sent at once,
+/// [`judged`]; only where `judge`, the scope's
 /// `notes_decide`), or, with no decisions model or when it fails, the ones that share a word of their topic with the
 /// task ([`shares_words`]). Handed whole, the newest twenty were mostly about other work: replaying 8 real Claude Code
 /// sessions on a production deployment, each began with the same 13, from competitor positioning to a blog's tone,
@@ -1867,22 +1871,23 @@ pub async fn bearing_on(
     (mine, team): (Vec<String>, Vec<String>),
     judge: bool,
 ) -> (Vec<String>, Vec<String>) {
-    let all: Vec<&String> = mine.iter().chain(&team).collect();
-    if all.is_empty() || task.trim().is_empty() {
+    if (mine.is_empty() && team.is_empty()) || task.trim().is_empty() {
         return (mine, team);
     }
     let judgement = match judge {
-        true => judged(task, &all).await,
+        true => judged(task, &mine, &team).await,
         false => None,
     };
-    let keep: Vec<bool> = match judgement {
+    let (kept_mine, kept_team) = match judgement {
         Some(k) => k,
         None => {
             let words = task_words(task);
-            all.iter().map(|n| shares_words(&words, n)).collect()
+            let by_words = |notes: &[String]| -> Vec<bool> {
+                notes.iter().map(|n| shares_words(&words, n)).collect()
+            };
+            (by_words(&mine), by_words(&team))
         }
     };
-    let (kept_mine, kept_team) = keep.split_at(mine.len());
     let pick = |notes: Vec<String>, keep: &[bool]| -> Vec<String> {
         notes
             .into_iter()
@@ -1892,7 +1897,7 @@ pub async fn bearing_on(
             .take(BEARING)
             .collect()
     };
-    (pick(mine, kept_mine), pick(team, kept_team))
+    (pick(mine, &kept_mine), pick(team, &kept_team))
 }
 
 /// What the decisions model is asked of each note ([`judged`]), the note after it. Asked whether the agent "should
@@ -1905,6 +1910,19 @@ const BEARS_ON: &str = "Doing the task in the state, an agent would act differen
     takes. A note about unrelated work, another project, an event or an errand changes nothing in this task. The \
     note:";
 
+/// What the decisions model is asked of each of the team's shared rules ([`judged`]), the rule after it: whether the
+/// work will touch what the rule is about. Asked [`BEARS_ON`], it passed over rules about a step the task was about
+/// to take, and handed rules about coding in general to every task.
+const APPLIES: &str = "A standing rule the team gave its agents. Carrying on with the request in the state, the \
+    agent is likely in its next steps to do what this rule is about: use the tool, system, environment, account or \
+    step it names, or face the choice it settles. A rule about something this work does not touch does not apply. \
+    The rule:";
+
+/// How likely the decisions model must find a team rule to apply ([`APPLIES`]) for it to be handed. Its answers to
+/// that question sit between 0.2 and 0.6 rather than near 0 or 1: replayed on a team's repeated corrections, 0.45
+/// handed the rule before the correction about as often as a separate picker did, and fewer that didn't apply.
+const APPLIES_AT: f64 = 0.45;
+
 /// How likely the decisions model must find a note to bear on the task ([`BEARS_ON`]) for it to be handed. Its
 /// answers to that question sit near 0 or near 1; the one between them (0.55, a person's own preference for PR
 /// descriptions, on a task that opens one) bore on its task.
@@ -1914,11 +1932,11 @@ const BEARS_AT: f64 = 0.5;
 /// that share a word with the task instead. It answered a dozen notes in 0.2 to 0.7 s.
 const JUDGE_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 
-/// Whether each of `notes` bears on `task`, as a decisions model judges it ([`BEARS_ON`]); none with no model, or when
-/// it fails or is slow. Only the decisions model on the route extraction takes reads them
-/// ([`crate::decide::Decider::on_extraction_route`]): a person's own notes go where the organization's other data
-/// goes, never to another provider because its key is set.
-async fn judged(task: &str, notes: &[&String]) -> Option<Vec<bool>> {
+/// Whether each of `mine` bears on `task` ([`BEARS_ON`]) and each of the team's rules `team` applies to it
+/// ([`APPLIES`]), as a decisions model judges them; none with no model, or when it fails or is slow. Only the
+/// decisions model on the route extraction takes reads them ([`crate::decide::Decider::on_extraction_route`]): a
+/// person's own notes go where the organization's other data goes, never to another provider because its key is set.
+async fn judged(task: &str, mine: &[String], team: &[String]) -> Option<(Vec<bool>, Vec<bool>)> {
     let d = match crate::decide::Decider::on_extraction_route() {
         Ok(d) => d?,
         Err(e) => {
@@ -1926,31 +1944,54 @@ async fn judged(task: &str, notes: &[&String]) -> Option<Vec<bool>> {
             return None;
         }
     };
-    let questions = notes
-        .iter()
-        .enumerate()
-        .map(|(i, n)| {
-            (
-                format!("note{i}"),
-                crate::decide::Question::Likely(format!("{BEARS_ON} {}", n.replace('\n', " "))),
-            )
-        })
-        .collect();
+    let ask = |name: &str, wording: &str, notes: &[String]| {
+        notes
+            .iter()
+            .enumerate()
+            .map(|(i, n)| {
+                (
+                    format!("{name}{i}"),
+                    crate::decide::Question::Likely(format!("{wording} {}", n.replace('\n', " "))),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    let mut questions = ask("note", BEARS_ON, mine);
+    questions.extend(ask("rule", APPLIES, team));
+    // A request takes at most so many questions, and `decide` sends a longer list's one after another: these go at
+    // once.
+    let mut requests = vec![];
+    let mut questions = questions.into_iter().peekable();
+    while questions.peek().is_some() {
+        requests.push(
+            questions
+                .by_ref()
+                .take(crate::decide::QUESTIONS_PER_REQUEST)
+                .collect::<Vec<_>>(),
+        );
+    }
     let state = serde_json::json!(task.chars().take(3_000).collect::<String>());
-    // Each question is BEARS_ON and a note: its fixed text is BEARS_ON.
+    // Each question is BEARS_ON and a note, or APPLIES and a rule: its fixed texts are those.
     let asked = with_prompt(
-        Prompt::of("decide.keep_bears_on", &[BEARS_ON]),
-        d.decide(&state, questions),
+        Prompt::of("decide.keep_bears_on", &[BEARS_ON, APPLIES]),
+        futures::future::try_join_all(requests.into_iter().map(|q| d.decide(&state, q))),
     );
     match tokio::time::timeout(JUDGE_WAIT, asked).await {
-        Ok(Ok(a)) => Some(
-            (0..notes.len())
-                .map(|i| {
-                    a.get(&format!("note{i}"))
-                        .is_some_and(|a| a.likely() >= BEARS_AT)
-                })
-                .collect(),
-        ),
+        Ok(Ok(parts)) => {
+            let a: HashMap<_, _> = parts.into_iter().flatten().collect();
+            let passed = |name: &str, n: usize, at: f64| -> Vec<bool> {
+                (0..n)
+                    .map(|i| {
+                        a.get(&format!("{name}{i}"))
+                            .is_some_and(|a| a.likely() >= at)
+                    })
+                    .collect()
+            };
+            Some((
+                passed("note", mine.len(), BEARS_AT),
+                passed("rule", team.len(), APPLIES_AT),
+            ))
+        }
         Ok(Err(e)) => {
             eprintln!("remembered notes: the decisions model failed, kept by shared words: {e:#}");
             None

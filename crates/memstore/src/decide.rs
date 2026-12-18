@@ -31,7 +31,7 @@ enum Api {
     OpenRouter,
 }
 /// Questions per request: a request's state is read once for all of them.
-const QUESTIONS_PER_REQUEST: usize = 40;
+pub(crate) const QUESTIONS_PER_REQUEST: usize = 40;
 
 /// One question about the state.
 pub enum Question {
