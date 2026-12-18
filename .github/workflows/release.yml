@@ -568,6 +568,7 @@ jobs:
     name: Publish the release
     needs: [build, cloud, cloud-check, windows-client]
     runs-on: ubuntu-24.04
+    environment: release # CLIENT_SIGNING_KEY (below)
     permissions:
       contents: write
     steps:
@@ -577,6 +578,28 @@ jobs:
           path: dist
           pattern: ampup-memory-*
           merge-multiple: true
+      # Each archive signed with the release key, the signature beside it as <archive>.sig: ECDSA P-256 over the
+      # archive. Both install.sh files and the client's own updater (crates/memstore-client/src/update.rs) carry the
+      # public half and refuse a release from after signing began whose archive has no signature that verifies. A
+      # release's sha256 comes from the release itself, so only the signature tells a file this job built from one
+      # swapped in afterwards. Each signature is checked here against the public key install.sh carries, so a secret
+      # that doesn't match it fails the release, not every install.
+      - name: Sign the archives
+        env:
+          CLIENT_SIGNING_KEY: ${{ secrets.CLIENT_SIGNING_KEY }}
+        run: |
+          [ -n "$CLIENT_SIGNING_KEY" ] || { echo "::error::CLIENT_SIGNING_KEY isn't set in the release environment"; exit 1; }
+          key=$RUNNER_TEMP/release-key.pem
+          trap 'rm -f "$key"' EXIT
+          (umask 077 && printf '%s\n' "$CLIENT_SIGNING_KEY" > "$key")
+          pub() { sed -n "/^release_key='/,/-----END PUBLIC KEY-----'/p" "$1" | sed "s/^release_key='//; s/'\$//"; }
+          pub install.sh > "$RUNNER_TEMP/release-key.pub.pem"
+          pub clients/plugins/ampup-memory/bin/install.sh | cmp - "$RUNNER_TEMP/release-key.pub.pem" ||
+            { echo "::error::install.sh and the plugin's install.sh carry different release keys"; exit 1; }
+          for f in dist/*.tar.gz; do
+            openssl dgst -sha256 -sign "$key" -out "$f.sig" "$f"
+            openssl dgst -sha256 -verify "$RUNNER_TEMP/release-key.pub.pem" -signature "$f.sig" "$f"
+          done
       - name: Create the release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -602,6 +625,7 @@ jobs:
               new=()
               for f in "${files[@]}"; do
                 archive=$(basename "$f" .sha256)
+                archive=${archive%.sig}
                 if [[ $archive == ampup-memory-*.tar.gz ]] && grep -qxF "$archive" <<<"$have"; then
                   echo "keeping the release's $(basename "$f"): ampup-memory-cli ${GITHUB_REF_NAME#v} on PyPI holds its sha256"
                 else
