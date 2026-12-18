@@ -1750,10 +1750,11 @@ const SESSIONS_KEPT: usize = 20_000;
 
 /// The scripts of `who`'s spaces in `session`'s scope that fit `question` (and `conversation`, what the agent ran
 /// lately), where the scope serves scripts: at most [`SERVED`], best first, none served before in session `id`.
-/// Session `id` in the holdout arm (`crate::sessions::HOLDOUT`) is served none of the team's space, as it is none
-/// of the team's notes, and those it would have been are recorded on it as held back; while a holdout runs, the
-/// team's served in the other arm are recorded as handed (`crate::sessions::note_team`, moment `scripts`). Where
-/// its arm can't be read, the team's are held back and nothing is recorded. A call naming no session is in no arm.
+/// Session `id` in the holdout arm (`crate::sessions::HOLDOUT`) is served none, as it is handed nothing memory holds
+/// (`crate::sessions::ARM_VERSION`), and the team's space's it would have been are recorded on it as held back; while
+/// a holdout runs, the team's served in the other arm are recorded as handed (`crate::sessions::note_team`, moment
+/// `scripts`). Where its arm can't be read, none are served and nothing is recorded. A call naming no session is in
+/// no arm.
 pub async fn served(
     session: &Session,
     store: &Store,
@@ -1805,11 +1806,7 @@ pub async fn served(
         Some(c) => format!("{question}\n{}", tail(c, 8_000)),
         None => question.to_string(),
     };
-    // All of them are read again only where the team's would be held back.
-    let mut picked = match team.is_empty() {
-        true => pick(std::mem::take(&mut all), &text),
-        false => pick(all.clone(), &text),
-    };
+    let mut picked = pick(all, &text);
     let seen = |picked: &mut Vec<Script>, keep: bool| {
         let Some(id) = id else { return };
         let k = format!("{scope}#{id}");
@@ -1823,8 +1820,8 @@ pub async fn served(
             false => picked.retain(|s| !seen.contains(&s.id)),
         }
     };
-    // The team's it would serve: in the holdout arm, served none of them, nor any other of the team's.
-    let (Some(sid), true) = (id, picked.iter().any(|s| team.contains(&s.id))) else {
+    // In the holdout arm, served none: the team's it would have been are recorded as held back.
+    let Some(sid) = id.filter(|_| !picked.is_empty()) else {
         seen(&mut picked, true);
         return picked;
     };
@@ -1840,20 +1837,15 @@ pub async fn served(
             .filter(|s| team.contains(&s.id))
             .map(|s| s.id.clone())
             .collect();
-        let mut own = pick(
-            all.into_iter().filter(|s| !team.contains(&s.id)).collect(),
-            &text,
-        );
-        seen(&mut own, true);
         // Recorded once each: a held-back one isn't served again in this session.
         if arm == Some(true) {
             let mut m = SERVED_IN.lock().unwrap();
             m.entry(format!("{scope}#{sid}"))
                 .or_default()
-                .extend(withheld.iter().cloned());
+                .extend(picked.iter().map(|s| s.id.clone()));
         }
         crate::sessions::note_team(store, scope, who, sid, "scripts", (arm, runs), withheld);
-        return own;
+        return vec![];
     }
     seen(&mut picked, true);
     let handed = picked

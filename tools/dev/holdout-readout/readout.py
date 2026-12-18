@@ -1,6 +1,6 @@
 """Weekly readout of the forward holdout test of AmpUp Memory on one org (PLAN.md; org ampup).
 
-    HOLDOUT_READOUT_DIR=<data folder> python3 readout.py [--since YYYY-MM-DD] [--until YYYY-MM-DD] [--offline]
+    HOLDOUT_READOUT_DIR=<data folder> python3 readout.py [--since YYYY-MM-DD] [--until YYYY-MM-DD] [--offline] [--all-withheld]
 
 Headline (PLAN.md amendment of 2026-12-17, second): human interventions per session, then the repeat-correction rate
 (repeats.py); the verdict line applies the kill criterion to the headline at the planned end (TEST_DAYS after
@@ -9,6 +9,13 @@ Headline (PLAN.md amendment of 2026-12-17, second): human interventions per sess
 Downloads /admin activity and conversations incrementally (read-only ops only), rebuilds data/sessions_table.json,
 and writes out/readout-<date>.json and .md. Intention to treat by assigned arm; no LLM calls; the outputs hold
 counts and rates only, people as P1, P2... (labels kept in data/people_labels.json).
+
+--all-withheld (PLAN.md third amendment): only sessions whose arm record says the holdout withholds all memory
+(`arm_version` >= 2, in both arms), and the window starts on the day of the first such holdout session, later than
+--since where both are given: the test window (TEST_DAYS, the verdict, A8) restarts there. A session without the field
+after that day was drawn by a server from before the change (old and new servers overlap while it rolls out): dropped
+and counted. A marked holdout session that memory pushed something into anyway (a note served, a recall, a team-shared
+note) is dropped as contaminated (A9, extended).
 """
 import argparse, collections, concurrent.futures as cf, datetime as dt, glob, json, os, random, re, statistics as st, sys, time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -31,6 +38,7 @@ REPEATS = 'repeat_corrections_per_100_sessions'  # the headline until the second
 KILL_REL_DROP = 0.25  # PLAN.md 2026-12-17: under a 25% relative drop, or a 95% interval that includes 0, no headline
 TEST_DAYS = 42        # planned duration: 6 weeks from --since
 MIN_GRADER = 5        # A8
+ALL_WITHHELD = 2      # PLAN.md third amendment: the engine's ARM_VERSION from which the holdout withholds all memory
 SECONDARY = ['failed_by_requests', 'sessions_with_any_correction', 'pr_merged_given_pr_created', 'sessions_opening_a_pr']
 LABELS = {PRIMARY: 'Correction share of graded requests (A1 primary; secondary since 2026-12-17)', 'failed_by_requests': 'Sessions failed by requests',
           'sessions_with_any_correction': 'Sessions with any correction', 'pr_merged_given_pr_created': 'PRs merged, given opened',
@@ -321,8 +329,23 @@ def in_window(r, since, until):
     return (not since or r['day'] >= since) and (not until or r['day'] <= until)
 
 
+def all_withheld_start(rows):
+    """The day of the first person session in the holdout arm whose arm record says all memory is withheld."""
+    return min((r['day'] for r in population(rows) if r['arm'] == 'holdout' and (r.get('arm_version') or 0) >= ALL_WITHHELD),
+               default=None)
+
+
 def readout(rows, E, lab, args, fetch_log):
-    P = [dict(r, _arm=analyze.arm(r, True)) for r in population(rows) if in_window(r, args.since, args.until)]
+    marked = lambda r: (r.get('arm_version') or 0) >= ALL_WITHHELD
+    unmarked_after = 0
+    if args.all_withheld:
+        start = all_withheld_start(rows)
+        if start is None:
+            sys.exit('--all-withheld: no holdout session yet records that all memory is withheld (arm_version 2)')
+        args.since_given, args.since = args.since, max(start, args.since or start)
+        unmarked_after = sum(1 for r in population(rows) if in_window(r, args.since, args.until) and not marked(r))
+    P = [dict(r, _arm=analyze.arm(r, True)) for r in population(rows) if in_window(r, args.since, args.until)
+         and (marked(r) or not args.all_withheld)]
     other_arms = collections.Counter(r['arm'] for r in P if r['arm'] not in KNOWN_ARMS)
     R = dict(generated=dt.datetime.now().isoformat(timespec='seconds'), offline=args.offline,
              window=dict(since=args.since, until=args.until, first_day=min((r['day'] for r in P), default=None),
@@ -337,10 +360,16 @@ def readout(rows, E, lab, args, fetch_log):
     P = [r for r in P if r['id'] not in old_grader]
     # A9: a holdout session that was handed a team-shared note anyway is contaminated and dropped (counted here). It
     # sees only leaks the engine records (lookup outcome team_shared); unrecorded paths are listed in PLAN.md.
-    contaminated = {r['id'] for r in P if r['_arm'] == 'holdout' and (r['ts_served'] or 0) > 0}
+    # Extended for --all-withheld: a marked holdout session memory pushed anything into (a note served, its own too, a
+    # recall, a team-shared note), as the engine records it.
+    contaminated = {r['id'] for r in P if r['_arm'] == 'holdout' and ((r['ts_served'] or 0) > 0
+                                                                       or (args.all_withheld and r.get('pushed', 0) > 0))}
     itt = [r for r in P if r['_arm'] and r['id'] not in contaminated]
     R['population']['dropped_grader_before_v5'] = len(old_grader)
     R['population']['dropped_contaminated_holdout'] = len(contaminated)
+    R['population']['all_withheld'] = dict(on=bool(args.all_withheld), since_given=getattr(args, 'since_given', args.since),
+                                           window_start=args.since if args.all_withheld else None,
+                                           dropped_unmarked=unmarked_after)
     R['population']['excluded_accounts'] = len(excluded_accounts())
     print('  headline', flush=True)
     R['headline'] = headline(itt, rows, args, R['window']['last_day'])
@@ -538,13 +567,19 @@ def markdown(R):
     L.append(f'# AmpUp Memory holdout readout: org ampup, {R["generated"][:10]}{" (offline)" if R["offline"] else ""}\n')
     L.append(f'Window: {w["since"] or "start of data"} to {w["until"] or "latest"} (sessions {w["first_day"]} to {w["last_day"]}). '
              + ('Forward test window.' if w['since'] else 'No --since given: this is all data, including the pre-test period (exploratory, not the confirmatory test).'))
+    aw = R['population'].get('all_withheld') or {}
+    if aw.get('on'):
+        L.append(f'All memory withheld (third amendment): only sessions whose arm record says the holdout withholds all memory; '
+                 f'the window starts {aw["window_start"]}, the day of the first such holdout session (--since given: {aw["since_given"] or "none"}). '
+                 f'Dropped: {aw["dropped_unmarked"]} sessions in the window without that record (drawn by a server from before the change).')
     L.append(f'Population: {R["population"]["person_sessions"]} person sessions from {R["population"]["people"]} people; by arm {R["population"]["by_arm"]}. '
              f'Arms other than advice/trial/holdout excluded: {R["population"]["other_arm_values_excluded"] or "none"}. Trial is pooled with advice.\n')
     if R.get('fetch'):
         L.append(f'Fetch: {json.dumps(R["fetch"])}\n')
     hd = R['headline']; hm = hd[REPEATS]; h2 = hd[HEADLINE]
     pop = R['population']
-    L.append(f'Dropped: {pop.get("dropped_grader_before_v5", 0)} sessions graded before grader v5 (A8); {pop.get("dropped_contaminated_holdout", 0)} holdout sessions handed a team-shared note (A9, contaminated); '
+    L.append(f'Dropped: {pop.get("dropped_grader_before_v5", 0)} sessions graded before grader v5 (A8); {pop.get("dropped_contaminated_holdout", 0)} holdout sessions handed a team-shared note'
+             + (' or, with all withheld, anything memory holds' if (pop.get('all_withheld') or {}).get('on') else '') + f' (A9, contaminated); '
              f'{pop.get("excluded_accounts", 0)} accounts the org excludes from learning, plus bot/harness/eval accounts by name.\n')
     L.append('## Headline: human interventions per session (ITT by assigned arm)\n')
     ic = hd['interventions_components']
@@ -657,6 +692,8 @@ def markdown(R):
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split('\n')[0])
     ap.add_argument('--since'); ap.add_argument('--until'); ap.add_argument('--offline', action='store_true')
+    ap.add_argument('--all-withheld', action='store_true',
+                    help='only sessions drawn after the holdout withholds all memory; the window starts at the first such holdout session')
     args = ap.parse_args()
     for d in (args.since, args.until):
         if d: dt.date.fromisoformat(d)

@@ -69,10 +69,23 @@ replaces it. `by` is taken on the route alone: the `reward_run` MCP tool, whose 
 
 ### Holdout arm
 
-- `AMPUP_MEMORY_ADVICE_HOLDOUT` (0 to 1, default 0): that share of new sessions is routed but served nothing.
-  Comparing served against withheld outcomes measures lift. An org or team sets its own share with the
-  `advice_holdout` setting (`set_settings {"settings": {"advice_holdout": 0.5}}`; 0 unsets it), so one org can run a
-  holdout without changing it for the others on the server. Never in an org of one person.
+- `AMPUP_MEMORY_ADVICE_HOLDOUT` (0 to 1, default 0): that share of new sessions, drawn once at each session's
+  start, is handed nothing memory holds. Comparing the two arms measures what memory does for a session. An org or
+  team sets its own share with the `advice_holdout` setting (`set_settings {"settings": {"advice_holdout": 0.5}}`; 0
+  unsets it), so one org can run a holdout without changing it for the others on the server. Never in an org of one
+  person.
+- What a holdout session is not handed: advice at any moment (the team's and the person's own, and the skills it
+  names), the notes kept for the person and their team (preferences, decisions, standing rules, their About you),
+  the hooks' recall, error leads, scripts, answers given for the person, and their recent sessions. Its advice is
+  still routed, and the team's notes it would have been handed are recorded as withheld for comparison. What the
+  agent asks for itself still answers: `search_memory` (without the team's notes, as before), `get_episode` and
+  `remember_memory`. Both arms are judged and learned from the same way.
+- While a holdout runs (in an org of more than one person), a hook's recall that names no session (a session's
+  start, before its session is open) hands nothing in either arm, since its arm isn't known yet. So the repository
+  recall a hook client keeps for its next session start stays empty.
+- Each session drawn while a holdout runs records `arm_version: 2` beside its `arm`, in both arms (shown by `/admin`
+  `activity` and `conversation`). A session without it is from before the holdout withheld everything: then it
+  withheld the team's material alone.
 - `AMPUP_MEMORY_HANDOVER_HOLDOUT` (0 to 1, default 0), or the `handover_holdout` setting: that share of new sessions,
   drawn apart from the advice holdout, is handed none of its person's recent sessions at its start. Each session
   keeps its handover arm (`handover_arm`: `handover` or `holdout`) and what its start handed it (`handover`: the
@@ -87,9 +100,9 @@ round reads the later messages (every request after the first) of the newest end
 withheld from, and the decisions model says, lesson by lesson, whether the person had to tell the agent that lesson
 again. The advice trail and lessons show the counts as `recurrence`: sessions and how many had a lesson said again,
 on each side, per note and per item. `value` (withheld rate less served rate) appears once each side has
-`AMPUP_MEMORY_ADVICE_PROOF_SESSIONS` sessions. Personal notes are never withheld, so they have the served side
-only: an item said again in two sessions it was served in is one to rewrite. A person's own sessions are read only
-on the extraction's route. Reported only: serving doesn't follow it.
+`AMPUP_MEMORY_ADVICE_PROOF_SESSIONS` sessions. A personal note withheld in the holdout is not recorded as withheld,
+so personal notes have the served side only: an item said again in two sessions it was served in is one to rewrite.
+A person's own sessions are read only on the extraction's route. Reported only: serving doesn't follow it.
 
 - `AMPUP_MEMORY_ADVICE_RECUR_SESSIONS` (default 40, 0 turns it off): sessions checked per round, each once.
 - `AMPUP_MEMORY_ADVICE_RECUR_MIN` (default 0.7): how sure the model must be that a lesson was said again.

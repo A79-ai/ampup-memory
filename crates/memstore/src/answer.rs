@@ -660,10 +660,11 @@ const SETTLES: &str = "This note of the user's is a standing answer to exactly t
 
 /// The decision for the hook's `answer` (`kind` `ask` or `offer`) in a session of `who`'s: their notes and their
 /// team's that bear on it, read as a session's start reads them, and only the decisions model on the route the
-/// server's extraction takes, as the person's notes go nowhere else ([`Decider::on_extraction_route`]). In a session
-/// of the holdout arm (`held_out`, `crate::sessions::HOLDOUT`) their own alone, as its start hands them
-/// (`crate::keep::held_out`). After the decision, the team's shared notes it read, or in the holdout arm would have
-/// read, by episode id (`crate::keep::SharedIds`), for the session's record: none where no notes were read.
+/// server's extraction takes, as the person's notes go nowhere else ([`Decider::on_extraction_route`]). A session of
+/// the holdout arm (`held_out`, `crate::sessions::HOLDOUT`) is answered nothing (`why`: `holdout`), as it is handed
+/// nothing memory holds (`crate::sessions::ARM_VERSION`): the person answers. After the decision, the team's shared
+/// notes it read, or in the holdout arm would have read, by episode id (`crate::keep::SharedIds`), for the session's
+/// record: none where no notes were read.
 pub async fn respond(
     session: &crate::Session,
     store: &crate::Store,
@@ -695,11 +696,8 @@ pub async fn respond(
     let (notes, team) = match crate::keep::with_about(session, store, who, one_caller).await {
         Ok((_, (mine, team), ids)) => {
             let own = mine.len().min(NOTES);
-            let mut notes: Vec<String> = mine.into_iter().chain(team).take(NOTES).collect();
+            let notes: Vec<String> = mine.into_iter().chain(team).take(NOTES).collect();
             let team = ids.of(&notes[own..]);
-            if held_out {
-                notes.truncate(own);
-            }
             (notes, team)
         }
         Err(e) => {
@@ -707,6 +705,12 @@ pub async fn respond(
             (vec![], vec![])
         }
     };
+    if held_out {
+        return Ok((
+            json!({"op": "none", "text": "", "why": "holdout", "confidence": 0.0}),
+            team,
+        ));
+    }
     Ok((
         decide(decider.as_ref(), &asked, &notes, answer_at()).await,
         team,

@@ -199,6 +199,11 @@ pub struct SessionPart {
     /// it was kept. Shared with the session's other rows decoded at once (`Pool`), as it rarely changes after its start.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub handover: Option<Arc<crate::sessions::Handover>>,
+    /// What its advice arm withholds, as drawn at its start while a holdout ran in its scope
+    /// ([`crate::sessions::ARM_VERSION`]): 2, the holdout arm is handed nothing memory holds. None where no holdout
+    /// ran, and on a row from before (whose holdout arm withheld the team's notes alone).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arm_version: Option<u8>,
 }
 
 /// A session's place in its conversation, as one task of several ([`crate::task_turns`]).
@@ -2058,6 +2063,7 @@ fn decode(rows: &[arrow_array::RecordBatch], pool: &mut Pool) -> Vec<Row> {
         let (repo, usage, answers) = (oo("repo"), oo("usage"), oo("answers"));
         let (topic, span, name, reuse) = (oo("topic"), oo("span"), oo("name"), oo("reuse"));
         let (handover_arm, handover) = (oo("handover_arm"), oo("handover"));
+        let arm_version = oo("arm_version");
         let ended = if has("ended_at") {
             timestamps(b, "ended_at")
         } else {
@@ -2147,6 +2153,7 @@ fn decode(rows: &[arrow_array::RecordBatch], pool: &mut Pool) -> Vec<Row> {
                             .and_then(|v| serde_json::from_str(v).ok())
                             .map(Box::new),
                         handover: pool.handover(handover_arm[i].as_deref(), handover[i].as_deref()),
+                        arm_version: arm_version[i].as_deref().and_then(|v| v.parse().ok()),
                     }),
                 }),
             });
@@ -2698,6 +2705,10 @@ impl StoreQaLog for Store {
                 (
                     "handover",
                     opt(&|l| sp(l, &|s| s.handover.as_ref().and_then(|h| h.record()))),
+                ),
+                (
+                    "arm_version",
+                    opt(&|l| sp(l, &|s| s.arm_version.map(|v| v.to_string()))),
                 ),
             ],
             OnConflict::Recommit,

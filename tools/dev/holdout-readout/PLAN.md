@@ -6,6 +6,35 @@ The earlier text of the plan (data, population, the exploratory retrospective an
 is kept with the data, not here. Rules the readout applies from it: A8, only sessions graded by request grader v5 or
 later count; A9, a holdout session handed a team-shared note anyway is dropped as contaminated, and counted.
 
+## Third amendment, 2026-12-18: holdout withholds all memory; window restarts at deploy
+
+Owner's decision, written before any session drawn under the new rule exists. It supersedes B6's start and planned
+end, and A9 where they differ. Everything else in the second amendment stands (headline, kill criterion, secondaries).
+
+- D1. **What the holdout arm withholds.** Until this change the holdout arm withheld only the team's material (its
+  routed note, kept notes, notes found by search, scripts), so the test measured team notes alone. From the engine
+  release that records `arm_version` 2, a holdout session is handed nothing memory holds: no advice (the team's or
+  the person's own, with the skills it hands), no kept notes or standing rules (the person's, their About you, or the
+  team's), no hook recall, error leads, scripts, answers given for the person, or recent sessions. What the agent
+  asks for itself (`search_memory`, `get_episode`, `remember_memory`) still answers; an explicit search in the
+  holdout still leaves out the team's notes, as since #444. Both arms are judged and learned from as before; the arm
+  draw (0.5, once a session) is unchanged.
+- D2. **Which sessions count.** Every session drawn while the org's holdout runs records `arm_version` 2 on its arm
+  record, in both arms. The readout's `--all-withheld` keeps only those, so both arms come from the same rule. A
+  session without it after the window starts was drawn by a server from before the release (old and new servers
+  overlap while it rolls out): dropped and counted.
+- D3. **Window.** It restarts at deploy: it starts on the UTC day of the first holdout session that records
+  `arm_version` 2, and runs TEST_DAYS (42) from there; the verdict, A8 and the power figures use that start. Every
+  readout from now: `python3 readout.py --since 2026-12-18 --all-withheld` (the later of the two starts applies).
+- D4. **A9, extended.** With `--all-withheld`, a holdout session the engine records anything handed to (a note served,
+  its own too; a recall; a team-shared note; lines handed on at a step) is dropped as contaminated, and counted.
+- D5. **Still not withheld, known before the window starts.** The team's skills the Claude Code plugin copies to the
+  machine at a session's start (one copy per machine, not per session: an agent loads one only by choosing it); the
+  repository recall a plugin cached on the machine before the release, handed once at the next session start in that
+  repository and gone after it (the engine now returns nothing for a recall naming no session while a holdout runs, so
+  the cache stays empty); and while the person is away, the plugin's wake to go on, which reads no memory. While a
+  holdout runs, a hook recall that names no session (a session's start) hands nothing in either arm.
+
 ## Second amendment, 2026-12-17 (owner's decision; before the test window starts)
 
 Written at 21:45 UTC on 2026-12-17, before any session of the test window (which starts 2026-12-18) exists. It
