@@ -289,13 +289,23 @@ async fn email_gate(opts: &Options) -> Result<bool> {
                 a
             }
         }
+        // No keyboard (an agent ran it, as in the Claude Code app): not an error, the next step. It says what to
+        // ask the person and what to run, and exits cleanly so the run doesn't show as failed.
         (None, false) => {
-            let hint = suggested
-                .map(|s| format!(" (this machine's Claude account uses {s})"))
-                .unwrap_or_default();
-            bail!(
-                "Wrapped asks for your email first, checked with a code{hint}. Run `{me} wrapped --email you@example.com`, then `{me} wrapped --code <the code>`."
+            let ask_for = match &suggested {
+                Some(s) => format!("Ask them which email to use (their Claude account uses {s})."),
+                None => "Ask them for their email.".to_string(),
+            };
+            println!(
+                "Your Claude Code Wrapped is ready to make. One step first: it needs the person's email."
             );
+            println!(
+                "{ask_for} Then run `{me} wrapped --email <their email>`: we'll email them a 6-digit code."
+            );
+            println!(
+                "When they give you the code, run `{me} wrapped --code <the code>` and their Wrapped opens."
+            );
+            return Ok(false);
         }
     };
     let v = call(&server, "/wrapped/email", json!({"email": email})).await?;
