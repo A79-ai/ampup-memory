@@ -31,6 +31,12 @@
 # default_server (an AMPUP_MEMORY_URL set still wins), nothing signs in, and the client isn't updated from here.
 #
 # Each AMPUP_MEMORY_* variable is also read under its old name (MEMSTORE_*) when the new one isn't set.
+#
+# AMPUP_MEMORY_HOOKS=off: every hook (but status) does nothing here, before any install, update or client runs; the
+# client does the same where something runs it without this launcher.
+if [ "${1:-}" = hook ] && [ "${2:-}" != status ]; then
+  case ${AMPUP_MEMORY_HOOKS:-${MEMSTORE_HOOKS:-}} in [Oo][Ff][Ff]) exit 0 ;; esac
+fi
 default_server=https://memory-api.ampup.ai
 # The client takes the plugin's own server where nothing else names one (crate::local::default_server).
 if [ -n "$default_server" ] && [ -z "${AMPUP_MEMORY_DEFAULT_SERVER:-}" ]; then

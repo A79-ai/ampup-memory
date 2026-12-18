@@ -251,7 +251,8 @@ pub async fn ask(cli: &Cli, model: &str, prompt: &str, quick: bool) -> Result<Va
         }
     }
     cmd.current_dir(workdir()?)
-        // AmpUp Memory's own hooks, where the CLI would run them, neither capture nor start a server.
+        // AmpUp Memory's own hooks, which the CLI runs even under --safe-mode where managed settings turn the plugin
+        // on, do nothing (HOOKS=off; the rest for clients older than that).
         .env("AMPUP_MEMORY_CAPTURE", "off")
         .env("AMPUP_MEMORY_STARTER", "off")
         .env("AMPUP_MEMORY_HOOKS", "off")

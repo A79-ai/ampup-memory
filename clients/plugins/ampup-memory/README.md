@@ -149,7 +149,8 @@ OPENROUTER_API_KEY=... ampup-memory service install   # ampup-memory service sta
 | `AMPUP_MEMORY_ORG` | the CLI context's org | The org, with `AMPUP_MEMORY_URL`. |
 | `AMPUP_MEMORY_TOKEN` | the CLI's sign-in to that server | A bearer token to send to `AMPUP_MEMORY_URL` instead (an API key, for CI); ignored without `AMPUP_MEMORY_URL`. |
 | `AMPUP_MEMORY_SCOPE` | the team's | `mine` keeps sessions, notes and recall in your own memory, which only you can read. |
-| `AMPUP_MEMORY_CAPTURE` | on | Set it to `off` to stop sessions being remembered: no trace when they end, and the server keeps nothing you say in them as your memory (from 0.4.6). Advice and recall still work. |
+| `AMPUP_MEMORY_CAPTURE` | on | Set it to `off` to stop sessions being remembered: no trace when they end, and the server keeps nothing you say in them as your memory (from 0.4.6). Advice and recall still work, so each session is still opened and, for `claude -p`, waits up to 10 s on its first prompt's advice. |
+| `AMPUP_MEMORY_HOOKS` | on | `off`: the hooks do nothing at all: no session, no advice, no update check, no call to any server. For `claude -p` run as a tool (a benchmark, a script), where managed settings turn the plugin on and `--settings '{"disableAllHooks":true}'`, `--safe-mode` and `--bare` don't turn its hooks off. |
 | `AMPUP_MEMORY_SPLIT` | unset | For an eval harness running its agent through the plugin: `train` sessions teach advice by their reward, `test` sessions read advice and teach nothing. |
 | `AMPUP_MEMORY_RECALL` | first prompt | `every` recalls facts on every prompt. Advice comes on the first prompt only. |
 | `AMPUP_MEMORY_QUICK_RATE` | on | `quiet`: `+` and `-` still rate the session, but Stop never says so. `off`: neither; a bare `+` or `-` goes to Claude. The rating commands work either way. |
