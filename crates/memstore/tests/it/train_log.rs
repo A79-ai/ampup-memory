@@ -46,6 +46,16 @@ async fn model() -> String {
                 }
                 let req: serde_json::Value =
                     serde_json::from_slice(&buf[start..start + len]).unwrap();
+                if req["questions"].is_array() {
+                    let body =
+                        r#"{"answers":[{"name":"line0","type":"predicate","probability":0.98}]}"#;
+                    let reply = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    conn.write_all(reply.as_bytes()).await.unwrap();
+                    return;
+                }
                 let prompt = req["messages"][0]["content"].as_str().unwrap();
                 let reply = if prompt.contains("Known facts:") {
                     "{}".to_string()
@@ -630,6 +640,9 @@ async fn only_an_org_the_operator_turned_on_is_logged() {
     let url = model().await;
     unsafe {
         std::env::set_var("AMPUP_MEMORY_TRAIN_LOG", dir.path().join("log"));
+        std::env::set_var("AMPUP_MEMORY_DECIDE", "openai");
+        std::env::set_var("AMPUP_MEMORY_DECIDE_KEY", "local");
+        std::env::set_var("AMPUP_MEMORY_DECIDE_URL", &url);
         std::env::set_var("AMPUP_MEMORY_MODEL_CACHE", "off");
         std::env::set_var("AMPUP_MEMORY_EXTRACT", "openai");
         std::env::set_var("AMPUP_MEMORY_EXTRACT_URL", &url);
@@ -695,6 +708,62 @@ async fn only_an_org_the_operator_turned_on_is_logged() {
         logged(&Scope::parse("org:other").unwrap()).await.is_empty(),
         "no setting, no log"
     );
+
+    // An advice decision that finishes logging after a purge must not recreate
+    // what the purge removed. Hold its verdict while the org is purged.
+    use memstore::decide::{Decider, Question};
+    use serde_json::json;
+    let d = Decider::from_env().unwrap().unwrap();
+    let route = async |scope: &Scope, question: &str| {
+        let log = train_log::Ctx::routing(
+            "advice_decide",
+            scope,
+            json!({}),
+            "fits ",
+            vec!["billing".into()],
+        );
+        let answers = log
+            .run(d.decide(
+                &json!(question),
+                vec![("line0".into(), Question::Likely("fits billing".into()))],
+            ))
+            .await
+            .unwrap();
+        assert!(answers["line0"].likely() > 0.9);
+        log
+    };
+    let acme = Scope::parse("org:acme").unwrap();
+    let other = Scope::parse("org:other").unwrap();
+    let pending = route(&acme, "before purge").await;
+    train_log::purge_org("acme").await.unwrap();
+    pending.verdict(json!({"picked":"old"})).await;
+    route(&other, "not enabled")
+        .await
+        .verdict(json!({"picked":"other"}))
+        .await;
+    route(&acme, "after purge")
+        .await
+        .verdict(json!({"picked":"new"}))
+        .await;
+    // The positive control must have written both the call and its verdict.
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            let calls = train_log::calls(&acme).await.unwrap();
+            if calls
+                .iter()
+                .any(|c| c.verdicts.iter().any(|v| v["picked"] == "new"))
+            {
+                assert_eq!(calls.len(), 1);
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(train_log::calls(&other).await.unwrap().is_empty());
+    assert_eq!(train_log::purge_scope(&acme).await.unwrap(), 1);
+    assert!(train_log::calls(&acme).await.unwrap().is_empty());
 }
 
 /// A call whose markers can't be written isn't logged: a record that could never be found to be forgotten isn't
