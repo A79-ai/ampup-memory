@@ -200,7 +200,8 @@ pub async fn write(
     one_caller: bool,
     about: &About,
 ) -> Result<String> {
-    let acl = match one_caller {
+    // A server's one caller, whom no ACL entry names; a person it was told the name of (`x-memstore-user`) is theirs.
+    let acl = match one_caller && !crate::auth::is_user_id(author) {
         true => "*".to_string(),
         false => format!("user:{author}"),
     };

@@ -10108,3 +10108,207 @@ async fn a_note_remembered_over_http_for_me_reaches_no_one_else() {
     .await;
     assert_eq!(status, 400, "a key's note for itself alone: {v}");
 }
+
+/// An app on this machine gives each of its users their own memory on `serve --local`'s port, naming the person in
+/// `x-memstore-user`. Ada's notes, remembered over HTTP (with no `for`, and `for` "me") and over MCP, are hers: she reads
+/// them, and Bob gets none of them by episode id or by search, over HTTP or MCP. A fact cited by an episode kept to
+/// Ada reaches her alone, and one kept to the local caller's group reaches it alone. What the local caller remembers
+/// for the team reaches both. A named person is no admin of the local server and ingests nothing, names no scope, and a name that is no
+/// email is refused. Before, the header was refused (a platform key's) and a named member read as the local caller.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_local_server_keeps_each_named_users_notes_from_the_others() {
+    let dir = tempfile::tempdir().unwrap();
+    // Facts too, as an import would write them: one of Ada's alone, one kept to the local caller's group.
+    {
+        let store = crate::local_store(dir.path()).await;
+        store.ensure_scope(&Scope::Org).await.unwrap();
+        for (entity, value, acl) in [
+            ("vault ledger", "xfactada", "user:ada@example.com"),
+            ("boiler room", "xfactlocal", "group:local"),
+        ] {
+            let ep = Episode::new(
+                "note:owner",
+                format!("{entity} is owned by {value}").as_bytes(),
+                &[acl],
+            );
+            let fact = Fact::new(entity, "owner", value).from_episodes(&[&ep]);
+            store
+                .commit(&Scope::Org, "test", &[ep], &[fact])
+                .await
+                .unwrap();
+        }
+    }
+    let port = crate::local_serve::free_port();
+    let _server =
+        crate::local_serve::serve_local(dir.path(), port, &[("AMPUP_MEMORY_LLM", "off")]).await;
+    let http = reqwest::Client::new();
+    let post = async |path: &str, user: Option<&str>, body: Value| -> (u16, String) {
+        let mut req = http
+            .post(format!("http://127.0.0.1:{port}{path}"))
+            .header("accept", "application/json, text/event-stream")
+            .json(&body);
+        if let Some(u) = user {
+            req = req.header("x-memstore-user", u);
+        }
+        let res = req.send().await.unwrap();
+        (res.status().as_u16(), res.text().await.unwrap())
+    };
+    let mcp = async |user: &str, name: &str, args: Value| -> String {
+        let call = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                          "params": {"name": name, "arguments": args}});
+        let (status, raw) = post("/mcp", Some(user), call).await;
+        assert_eq!(status, 200, "{name} as {user}: {raw}");
+        let v: Value = serde_json::from_str(&raw).unwrap();
+        v["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string()
+    };
+    let (ada, bob) = ("ada@example.com", "bob@example.com");
+    let (status, raw) = post(
+        "/remember",
+        Some(ada),
+        json!({"source": "note:locker", "body": "xlocalhttp ada's locker code is 7319"}),
+    )
+    .await;
+    assert_eq!(status, 200, "{raw}");
+    let http_note: Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(http_note["readers"], "user:ada@example.com", "{raw}");
+    let said = mcp(
+        ada,
+        "remember_memory",
+        json!({"source": "note:budget", "body": "xlocalmcp ada's narwhal budget is 42 thousand"}),
+    )
+    .await;
+    assert!(said.contains("user:ada@example.com"), "{said}");
+    let (status, raw) = post(
+        "/remember",
+        Some(ada),
+        json!({"source": "note:door", "body": "xlocalforme ada's door code is 2468", "for": "me"}),
+    )
+    .await;
+    assert_eq!(status, 200, "{raw}");
+    let for_me: Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(for_me["readers"], "user:ada@example.com", "{raw}");
+    let call = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "remember_memory",
+        "arguments": {"source": "note:office", "body": "xlocalshared the heron fountain is in the lobby", "for": "team"}}});
+    let (status, raw) = post("/mcp", None, call).await;
+    assert!(status == 200 && raw.contains("remembered in"), "{raw}");
+    let episode = async |user: &str, id: &Value| -> String {
+        let (status, raw) = post("/episode", Some(user), json!({"calls": [[id]]})).await;
+        assert_eq!(status, 200, "{raw}");
+        raw
+    };
+    // Ada reads her own note (written beside the server's cache of its tables, so up to a moment later).
+    let up = Instant::now();
+    while !episode(ada, &http_note["episode_id"])
+        .await
+        .contains("xlocalhttp")
+    {
+        assert!(
+            up.elapsed() < Duration::from_secs(60),
+            "ada never read her note"
+        );
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+    // Search shows each the episodes it matches (with no model, there are no facts to show). Its answer repeats the
+    // query, so the query names none of the markers.
+    let both = "locker code narwhal budget heron fountain";
+    let up = Instant::now();
+    loop {
+        let text = mcp(ada, "search_memory", json!({"query": both})).await;
+        if ["xlocalhttp", "xlocalmcp", "xlocalshared"]
+            .iter()
+            .all(|w| text.contains(w))
+        {
+            break;
+        }
+        assert!(up.elapsed() < Duration::from_secs(60), "ada: {text}");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    // Bob reads what is shared, and nothing of Ada's: by search and by id, over MCP and HTTP.
+    let up = Instant::now();
+    loop {
+        let text = mcp(bob, "search_memory", json!({"query": both})).await;
+        assert!(
+            !text.contains("xlocalhttp") && !text.contains("xlocalmcp"),
+            "bob: {text}"
+        );
+        if text.contains("xlocalshared") {
+            break;
+        }
+        assert!(up.elapsed() < Duration::from_secs(60), "bob: {text}");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    let text = mcp(
+        bob,
+        "get_episode",
+        json!({"episode_id": http_note["episode_id"]}),
+    )
+    .await;
+    assert!(!text.contains("xlocalhttp"), "{text}");
+    for note in [&http_note, &for_me] {
+        let text = episode(bob, &note["episode_id"]).await;
+        assert!(
+            !text.contains("xlocalhttp") && !text.contains("xlocalforme"),
+            "bob read ada's note: {text}"
+        );
+    }
+    // The facts: Ada's reach her alone, the local caller's group's reach it alone.
+    let facts = async |user: Option<&str>| -> String {
+        let mut all = String::new();
+        for q in ["vault ledger owner", "boiler room owner"] {
+            let (status, raw) = post("/search", user, json!({"calls": [[q, 10]]})).await;
+            assert_eq!(status, 200, "{raw}");
+            all += &raw;
+            if let Some(u) = user {
+                all += &mcp(u, "search_memory", json!({"query": q})).await;
+            }
+        }
+        all
+    };
+    let text = facts(Some(ada)).await;
+    assert!(
+        text.contains("xfactada") && !text.contains("xfactlocal"),
+        "ada: {text}"
+    );
+    let text = facts(Some(bob)).await;
+    assert!(
+        !text.contains("xfactada") && !text.contains("xfactlocal"),
+        "bob: {text}"
+    );
+    let text = facts(None).await;
+    assert!(
+        text.contains("xfactlocal") && !text.contains("xfactada"),
+        "the local caller: {text}"
+    );
+    let (status, raw) = post("/search", Some(bob), json!({"calls": [[both, 20]]})).await;
+    assert!(
+        status == 200 && !raw.contains("xlocalhttp") && !raw.contains("xlocalmcp"),
+        "{status} {raw}"
+    );
+    // Bob is no admin here, ingests nothing, and names no scope; a name that is no email is refused.
+    for (path, user, body, want) in [
+        (
+            "/admin",
+            bob,
+            json!({"op": "create_key", "name": "k", "role": "writer"}),
+            403,
+        ),
+        ("/ingest", bob, json!({"episodes": []}), 403),
+        (
+            "/search?scope=user:ada@example.com",
+            bob,
+            json!({"calls": [[both, 20]]}),
+            400,
+        ),
+        ("/search", "ada", json!({"calls": [[both, 20]]}), 400),
+    ] {
+        let (status, raw) = post(path, Some(user), body).await;
+        assert_eq!(status, want, "{path} as {user}: {raw}");
+        assert!(
+            !raw.contains("xlocalhttp") && !raw.contains("xlocalmcp"),
+            "{raw}"
+        );
+    }
+}

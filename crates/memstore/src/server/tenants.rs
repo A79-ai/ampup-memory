@@ -114,6 +114,15 @@ impl Headers {
             || self.display.is_some()
     }
 
+    /// The user named in `x-memstore-user`, when no other of these headers is sent.
+    pub(super) fn user_alone(&self) -> Option<&str> {
+        let others = self.tenant.is_some()
+            || self.name.is_some()
+            || self.email.is_some()
+            || self.display.is_some();
+        self.user.as_deref().filter(|_| !others)
+    }
+
     fn user(&self) -> Option<User> {
         Some(User {
             id: self.user.clone()?,

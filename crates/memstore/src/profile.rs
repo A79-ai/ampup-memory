@@ -680,7 +680,8 @@ async fn write(
     p: &mut Profile,
 ) -> Result<String> {
     p.folded_at = crate::now_micros();
-    let acl = match one_caller {
+    // A server's one caller, whom no ACL entry names; a person it was told the name of (`x-memstore-user`) is theirs.
+    let acl = match one_caller && !crate::auth::is_user_id(author) {
         true => "*".to_string(),
         false => format!("user:{author}"),
     };

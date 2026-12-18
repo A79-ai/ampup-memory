@@ -8619,13 +8619,30 @@ async fn handle(
         },
         false => via,
     };
-    // The tenant headers are a platform key's: from anyone else they are refused, never ignored.
-    if tenant_headers.any() && via.platform.is_none() {
-        return Ok(reply(
-            StatusCode::BAD_REQUEST,
-            json!({"error": "x-memstore-tenant and x-memstore-user are a platform key's headers"}),
-        ));
-    }
+    // On `serve --local`'s own port, `x-memstore-user` alone names the person an app on this machine serves, and from
+    // here on the request is theirs ([`local_user`]). Anywhere else the tenant headers are a platform key's: from
+    // anyone else they are refused, never ignored.
+    let (who, via) = match tenant_headers.user_alone() {
+        Some(named) if !internal && via.local_admin.is_some() && via.platform.is_none() => {
+            let selects = acting_as.is_some()
+                || sel_team.is_some()
+                || named_scope(&req_query).is_some()
+                || sel_org
+                    .as_deref()
+                    .is_some_and(|o| Some(o) != state.scope.org_name());
+            match local_user(named, &path, selects) {
+                Ok((w, v)) => (Some(w), v),
+                Err(r) => return Ok(*r),
+            }
+        }
+        _ if tenant_headers.any() && via.platform.is_none() => {
+            return Ok(reply(
+                StatusCode::BAD_REQUEST,
+                json!({"error": "x-memstore-tenant and x-memstore-user are a platform key's headers (on serve --local's own port, x-memstore-user alone names the person it serves)"}),
+            ));
+        }
+        _ => (who, via),
+    };
     crate::phases::mark("signed in");
     // Each key and each person has a bucket, keyed by what authenticated them (a key's hash, the
     // verified identity), never by anything the request merely says.
@@ -13159,6 +13176,64 @@ fn acting_for<'a>(
             }
         }
     })
+}
+
+/// The routes `x-memstore-user` reaches on `serve --local`'s own port ([`local_user`]): a person's memory, read and
+/// written as theirs. Not the Studio, `/admin` or `/ingest`, which are the local caller's own.
+const LOCAL_USER_ROUTES: &[&str] = &[
+    "/search",
+    "/query",
+    "/episode",
+    "/document",
+    "/remember",
+    "/forget",
+    "/mcp",
+    "/sessions",
+    "/sessions/end",
+    "/advice",
+    "/runs",
+    "/runs/reward",
+    "/me",
+];
+
+/// The person `named` in `x-memstore-user` on `serve --local`'s own port, in place of its one caller, and how they
+/// count as signed in: an app on this machine giving each of its users their own memory. That port takes anyone on
+/// this machine as the local caller already, so the header is the app's word, as `x-memstore-as` is there.
+/// The person reads as `user:<email>` alone: what is theirs, and what is shared with everyone who reads the memory
+/// (`*`), never the local caller's groups (its sessions are kept to them) nor what another person keeps. They are
+/// not the local caller's admin (`local_admin`): no `/admin`, no `/ingest`. What they remember is theirs alone unless
+/// they say otherwise ([`remember_route_for`]). They name no team, scope, other org or other person.
+fn local_user(
+    named: &str,
+    path: &str,
+    selects: bool,
+) -> std::result::Result<(Principal, SignIn), Box<Reply>> {
+    let refuse = |status, why: String| Box::new(json_reply(status, json!({"error": why})));
+    let person = auth::norm_id(named.trim());
+    if !person.contains('@') || !auth::is_user_id(&person) {
+        return Err(refuse(
+            StatusCode::BAD_REQUEST,
+            format!(
+                "x-memstore-user names a person by their email (letters, digits and . _ - @ $ +), not {named:?}"
+            ),
+        ));
+    }
+    if selects {
+        return Err(refuse(
+            StatusCode::BAD_REQUEST,
+            "x-memstore-user reads the person's memory as it is: no x-memstore-as, team or scope with it".into(),
+        ));
+    }
+    if !LOCAL_USER_ROUTES.contains(&path) {
+        return Err(refuse(
+            StatusCode::FORBIDDEN,
+            format!(
+                "x-memstore-user reaches {} only: the rest is the local caller's",
+                LOCAL_USER_ROUTES.join(", ")
+            ),
+        ));
+    }
+    Ok((Principal::from_parts(person, vec![]), SignIn::default()))
 }
 
 /// The member a request acts for (`x-memstore-as`, which named `named`), and how they count as signed in, in place
@@ -23786,9 +23861,14 @@ fn remember_for(state: &State, who: &Principal, args: &Value) -> Result<Value> {
 
 /// `/remember`'s `for`, read as `remember_memory` reads it ([`remember_for`]): "me" the caller's alone, "team"
 /// everyone who reads the scope, anything else refused. Unset, the route keeps its own documented default (`acl`, else
-/// everyone who reads the scope), which its callers (the SDKs, the hooks with `mine`) rely on.
+/// everyone who reads the scope), which its callers (the SDKs, the hooks with `mine`) rely on; but for a person a
+/// server that identifies no one was told the name of (`x-memstore-user` on `serve --local`, [`local_user`]), whose
+/// note is theirs alone unless they say otherwise, as `remember_memory` keeps one.
 fn remember_route_for(state: &State, who: &Principal, args: Value) -> Result<Value> {
     match &args["for"] {
+        Value::Null if state.fixed() && auth::is_user_id(who.user()) => {
+            remember_for(state, who, &args)
+        }
         Value::Null => Ok(args),
         Value::String(_) => remember_for(state, who, &args),
         other => Err(ToolError(format!("for is \"me\" or \"team\", not {other}")).into()),
@@ -23823,8 +23903,8 @@ fn no_one_alone(who: &Principal) -> anyhow::Error {
 fn note_readers(state: &State, scope: &Scope, acl: &[String]) -> String {
     match acl {
         [all] if all == "*" && state.fixed() && state.loopback_only => {
-            "only this server's one caller (the person who runs it on this machine) and the keys made on it, \
-             which read as them"
+            "this server's one caller (the person who runs it on this machine), the keys made on it, which read as \
+             them, and every person an app on this machine names in x-memstore-user"
                 .into()
         }
         [all] if all == "*" && state.fixed() => {
