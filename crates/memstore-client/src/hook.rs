@@ -54,8 +54,9 @@
 //! A hook never gets in the session's way: whatever fails is said on stderr and the hook exits 0 with no
 //! output. Nor does it wait on the memory: `session-start`, `prompt`, `pre-tool` and `post-tool` answer at once
 //! from what is on the machine and hand their calls to a copy of themselves, whose answer (the recall, the
-//! advice) reaches the agent with the session's next hook. Where the memory is and who calls it come from the
-//! CLI's context and sign-in (`memstore join`),
+//! advice) reaches the agent with the session's next hook. A step's advice that waited there longer than
+//! `AMPUP_MEMORY_STEP_ADVICE_MAX_AGE_SECS` (1,800; `0` or `off`, no limit) is dropped, not handed on ([`take_inbox`]).
+//! Where the memory is and who calls it come from the CLI's context and sign-in (`memstore join`),
 //! renewed as needed; `AMPUP_MEMORY_URL` and `AMPUP_MEMORY_TOKEN` (a bearer token, such as a CI key) override them
 //! (`AMPUP_MEMORY_ORG` and `AMPUP_MEMORY_TEAM` name the org and team there), and with neither, or in personal mode
 //! whatever sign-in is saved, the memory is the local server (`http://127.0.0.1:8080`, or the port
@@ -2405,7 +2406,7 @@ async fn run_event(event: &str, harness: Harness) -> Result<()> {
                 warn(format!("the session's conversation wasn't kept: {e:#}"));
             }
             match advised {
-                Ok(a) => say(harness, &input, "Stop", &[a])?,
+                Ok(a) => say_step(harness, &input, "Stop", a)?,
                 Err(e) => warn(format!("no advice: {e:#}")),
             }
             if !keep && let Err(e) = keep_trailing(&client, &input, harness).await {
@@ -2608,7 +2609,7 @@ async fn run_event(event: &str, harness: Harness) -> Result<()> {
             // A step's end: the decisions model says whether advice is needed, and for which moment.
             if !pre && ends_step(&input) {
                 let advised = decide_advice(&client, &input, harness).await?;
-                return say(harness, &input, "PostToolUse", &[advised]);
+                return say_step(harness, &input, "PostToolUse", advised);
             }
             let response = &input["tool_response"];
             // Cut and redacted here, before they leave the machine (the server redacts again), as the
@@ -3832,10 +3833,19 @@ fn say(harness: Harness, input: &Value, event: &str, parts: &[Option<String>]) -
     }
     let text = parts.join("\n");
     if std::env::var_os(DETACHED).is_some() {
-        return post_inbox(session_of(input), &text);
+        return post_inbox(session_of(input), &text, "");
     }
     println!("{}", harness.context(event, &text));
     Ok(())
+}
+
+/// [`say`] for a step's advice ([`decide_advice`]): from a copy it goes to the inbox marked as a step's, so the hook
+/// that would hand it on drops it once it is older than [`step_advice_max_age`].
+fn say_step(harness: Harness, input: &Value, event: &str, advice: Option<String>) -> Result<()> {
+    match (advice, std::env::var_os(DETACHED).is_some()) {
+        (Some(text), true) => post_inbox(session_of(input), &text, STEP_SUFFIX),
+        (advice, _) => say(harness, input, event, &[advice]),
+    }
 }
 
 /// The hook event a hook's output answers to.
@@ -4248,21 +4258,56 @@ fn opened_line(input: &Value) -> Option<String> {
     ))
 }
 
-/// Keeps `text` for the session's next hook to hand on: one file per answer, oldest first by name.
-fn post_inbox(session: &str, text: &str) -> Result<()> {
+/// Keeps `text` for the session's next hook to hand on: one file per answer, oldest first by name, which holds when
+/// it was kept (nanoseconds since the epoch) and ends with `suffix` ([`STEP_SUFFIX`] for a step's advice).
+fn post_inbox(session: &str, text: &str, suffix: &str) -> Result<()> {
     let n = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
-    let name = format!("{session}.{n:024}.{}", std::process::id());
+    let name = format!("{session}.{n:024}.{}{suffix}", std::process::id());
     let Some(to) = marker("inbox", &name) else {
         bail!("no inbox for session {session:?}");
     };
     write_whole(&to, text)
 }
 
+/// How an inbox entry holding a step's advice ([`say_step`]) ends its name.
+const STEP_SUFFIX: &str = ".step";
+
+/// How old a step's advice may be when a hook would hand it on: `AMPUP_MEMORY_STEP_ADVICE_MAX_AGE_SECS` (default
+/// 1,800; `0` or `off`, no limit). A turn's last step is checked at its Stop, so its advice reaches the agent with
+/// the person's next message, however much later that comes. Past half an hour, that message had moved on to
+/// something else more often than not, and the advice is about a step the agent finished long ago.
+fn step_advice_max_age() -> Option<Duration> {
+    let v = std::env::var("AMPUP_MEMORY_STEP_ADVICE_MAX_AGE_SECS").unwrap_or_default();
+    let v = v.trim();
+    if v.eq_ignore_ascii_case("off") {
+        return None;
+    }
+    match v.parse::<u64>() {
+        Ok(0) => None,
+        Ok(secs) => Some(Duration::from_secs(secs)),
+        Err(_) => Some(Duration::from_secs(1_800)),
+    }
+}
+
+/// How long ago inbox entry `rest` (its name past the session's prefix: `<nanos>.<pid>.step`) was kept, if it holds
+/// a step's advice; None for any other answer, which is handed on whatever its age.
+fn step_entry_age(rest: &str) -> Option<Duration> {
+    let at: u64 = rest
+        .strip_suffix(STEP_SUFFIX)?
+        .split('.')
+        .next()?
+        .parse()
+        .ok()?;
+    let at = std::time::UNIX_EPOCH + Duration::from_nanos(at);
+    Some(at.elapsed().unwrap_or_default())
+}
+
 /// What the session's inbox holds, oldest first, taken out of it, up to `budget` characters (an answer larger
 /// than the whole context goes alone): the rest waits for the next hook. Each answer is taken by one hook alone
-/// (the harness runs the hooks of parallel tool calls at once).
+/// (the harness runs the hooks of parallel tool calls at once). A step's advice older than [`step_advice_max_age`]
+/// is taken out and dropped, and said so on stderr and in the hook's run as `memstore doctor` shows it.
 fn take_inbox(session: &str, budget: usize) -> Option<String> {
     let first = marker("inbox", &format!("{session}."))?;
     let (dir, prefix) = (first.parent()?, first.file_name()?.to_str()?.to_string());
@@ -4273,8 +4318,24 @@ fn take_inbox(session: &str, budget: usize) -> Option<String> {
         .filter(|n| n.starts_with(&prefix))
         .collect();
     names.sort();
+    let max_age = step_advice_max_age();
     let (mut texts, mut used) = (vec![], 0);
     for name in names {
+        let age = step_entry_age(&name[prefix.len()..]);
+        if let (Some(age), Some(max)) = (age, max_age)
+            && age > max
+        {
+            let key = name.strip_prefix("inbox-").unwrap_or(&name);
+            if claim_or_read("inbox", key, true).is_some() {
+                warn(format!(
+                    "a step's advice was dropped, not handed on: it is {} s old, past \
+                     AMPUP_MEMORY_STEP_ADVICE_MAX_AGE_SECS ({} s)",
+                    age.as_secs(),
+                    max.as_secs()
+                ));
+            }
+            continue;
+        }
         let size = std::fs::metadata(dir.join(&name)).map_or(0, |m| m.len() as usize);
         if used + size > budget && !(texts.is_empty() && budget == CONTEXT_CHARS) {
             break;
