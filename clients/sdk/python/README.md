@@ -30,9 +30,11 @@ time it is needed (70 to 90 MB, checked against the sha256 the package was built
 downloads it beforehand, for a Dockerfile or an offline machine). After that nothing goes over the network:
 
 - The server gets none of your app's environment but `HOME`, `PATH`, `TMPDIR` and the locale, and runs with no model
-  (`AMPUP_MEMORY_LLM=off`) and no embeddings (`AMPUP_MEMORY_EMBED=off`), so an `OPENAI_API_KEY` or proxy setting of
-  your app's never sends it anywhere. Search ranks by keyword: "Acme renewal" finds the note, a paraphrase with none
-  of its words doesn't. To give it a model, say so: `Memory(env={"AMPUP_MEMORY_LLM": "ollama"})`.
+  (`AMPUP_MEMORY_LLM=off`) and no embeddings (`AMPUP_MEMORY_EMBED=off`, and `HF_HUB_OFFLINE=1` so nothing is
+  downloaded), so an `OPENAI_API_KEY` or proxy setting of your app's never sends it anywhere. Search ranks by keyword:
+  "Acme renewal" finds the note, a paraphrase with none of its words doesn't. (A server from before
+  `AMPUP_MEMORY_EMBED=off` uses a local embedding model already on the machine, from personal mode, if there is one.)
+  To give it a model, say so: `Memory(env={"AMPUP_MEMORY_LLM": "ollama"})`.
 - `search(query, k=10)` returns facts first, then the kept text no fact cites (with no model that is everything you
   added). Each result has `text`, `id`, `score` and `type` (`"fact"` or `"passage"`). `get(id)` and `forget(id)`
   take the `id` that `add` returns.

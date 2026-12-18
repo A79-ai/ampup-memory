@@ -14,7 +14,8 @@ package was built with. After that nothing is downloaded.
 The child gets none of the app's environment but HOME, PATH, TMPDIR and the locale, and is pinned to keep everything
 on the machine: no model (AMPUP_MEMORY_LLM=off), no embeddings (AMPUP_MEMORY_EMBED=off; HF_HUB_OFFLINE=1 for engines
 that don't know it yet), so an OPENAI_API_KEY, OPENROUTER_API_KEY or proxy setting of the app's never reaches it.
-Search ranks by keyword. To give it a model, pass its settings: `Memory(env={"AMPUP_MEMORY_LLM": "ollama"})`.
+Search ranks by keyword (an engine from before AMPUP_MEMORY_EMBED=off uses a local embedding model already on the
+machine, if there is one, and downloads none). To give it a model: `Memory(env={"AMPUP_MEMORY_LLM": "ollama"})`.
 
 One server per folder: a second `Memory()` on the same folder, in this process or another, uses the one already
 running. Which server serves the folder is checked, not assumed: the pid recorded in `<folder>/.sdk/server.json` must
@@ -303,16 +304,6 @@ def _alive(pid: int) -> bool:
     return True
 
 
-def _zombie(pid: int) -> bool:
-    try:
-        out = subprocess.run(
-            ["ps", "-o", "stat=", "-p", str(pid)], check=False, capture_output=True, text=True, timeout=10
-        ).stdout
-    except (OSError, subprocess.SubprocessError):
-        return False
-    return out.strip().startswith("Z")
-
-
 def _serves(pid: int, path: str) -> bool:
     """Whether process `pid` is an ampup-memory `serve --local` of `path`, by its command line."""
     args = _argv(pid)
@@ -412,7 +403,7 @@ def _start(path: str, env: dict[str, str], port: int | None) -> int:
             _stop(proc.pid)
             raise AmpUpMemoryError(0, f"the AmpUp Memory server didn't get ready in {_START_TIMEOUT:.0f}s: {log_path}")
         last = _tail(log_path)
-        if "in use" not in last or "port" not in last:
+        if "port" not in last or ("in use" not in last and "already serving" not in last):
             break  # not a port someone took between our check and its bind: no use trying another
     raise AmpUpMemoryError(0, f"the AmpUp Memory server for {path} didn't start:\n{last}\n(its output: {log_path})")
 
@@ -429,7 +420,8 @@ def _stop(pid: int) -> None:
             if done:
                 return
         except ChildProcessError:
-            if not _alive(pid) or _zombie(pid):  # another process's child, gone (or waiting for it to reap it)
+            # Another process's child: gone, or a zombie waiting for it (whose arguments the kernel no longer has).
+            if not _alive(pid) or not (_argv(pid) or [""])[0]:
                 return
         time.sleep(0.05)
     try:
