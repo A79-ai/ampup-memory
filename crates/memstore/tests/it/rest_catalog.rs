@@ -1091,15 +1091,43 @@ async fn forget_and_org_delete_remove_the_bytes_from_object_storage() {
             let (status, body) = admin_as(&stops.url, ADMIN_KEY, &delete).await;
             assert_ne!(status, 200, "the first try was to stop halfway: {body}");
             drop(stops);
+            // The rerun's caller hangs up long before the paced purge is done (the CLI's wait, a proxy's): the
+            // purge goes on without it. Asked again while it runs, the server says so; once it's done, acme is
+            // no org to delete.
             let again = serve(&rest, &limited, dir.path(), &issuer).await;
-            admin(&again.url, delete).await;
-            let (status, body) = admin_as(
-                &again.url,
-                ADMIN_KEY,
-                &json!({"op": "delete_org", "org": acme, "confirm": acme}),
-            )
-            .await;
-            assert_eq!(status, 403, "acme still pending after the rerun: {body}");
+            let hangs_up = reqwest::Client::builder()
+                .timeout(Duration::from_secs(2))
+                .build()
+                .unwrap();
+            let r = hangs_up
+                .post(format!("{}/admin", again.url))
+                .bearer_auth(ADMIN_KEY)
+                .body(delete.to_string())
+                .send()
+                .await;
+            assert!(
+                r.as_ref().is_err_and(|e| e.is_timeout()),
+                "the purge was to outlast the caller's wait: {r:?}"
+            );
+            // Acme's own admin may not delete it, and isn't told a delete is under way.
+            let (status, body) = admin_as(&again.url, &alice, &delete).await;
+            assert_eq!(status, 403, "alice's delete during the purge: {body}");
+            let t = std::time::Instant::now();
+            loop {
+                let (status, body) = admin_as(&again.url, ADMIN_KEY, &delete).await;
+                if status == 403 {
+                    break;
+                }
+                assert!(
+                    status == 200 && body["purging"] == true,
+                    "a delete asked again while one runs: {status} {body}"
+                );
+                assert!(
+                    t.elapsed() < Duration::from_secs(300),
+                    "acme's purge never finished once its caller hung up"
+                );
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            }
         }
     }
     // Its key and people are refused by both processes.

@@ -2264,6 +2264,12 @@ impl Target<'_> {
                 body["dry_run"] = json!(dry_run);
                 let v = match &self.local {
                     Some(url) => self.local_admin(url, body).await?,
+                    // An org's purge is paced to the catalog's update rate: minutes, past the usual wait. The
+                    // server finishes it even if this stops waiting.
+                    None if matches!(change, Change::DeleteOrg { .. }) && !dry_run => {
+                        let wait = std::time::Duration::from_secs(30 * 60);
+                        client::call_waiting("POST", "/admin", Some(body), wait).await?
+                    }
                     None => client::call("POST", "/admin", Some(body)).await?,
                 };
                 strings(&v["changes"])
