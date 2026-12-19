@@ -686,6 +686,8 @@ Resources:
       RegistryAuth: !GetAtt ImageRef.RegistryAuth
       BedrockModel: !Ref BedrockModel
       ModelProvider: !Ref ModelProvider
+      # Without a token (and no credential from an earlier one) the engine runs unenrolled.
+      EnrollmentGiven: !If [NoEnrollment, "false", "true"]
       ModelGatewayUrl: !Ref ModelGatewayUrl
       Model: !Ref Model
       ModelKeySecret: !If [HasModelKey, !Ref ModelKeySecret, ""]

@@ -410,7 +410,7 @@ def delete_base(kube, deadline):
 # --- KubeEngine ------------------------------------------------------------------------------------------------------
 
 
-def engine_env(props, glue_prefix):
+def engine_env(props, glue_prefix, enrolled=True):
     url = props["PublicUrl"].rstrip("/")
     env = {
         "AMPUP_MEMORY_PLATFORM": "aws",
@@ -422,10 +422,13 @@ def engine_env(props, glue_prefix):
         "AMPUP_MEMORY_CALLER_IDENTITY": "token",
         "AMPUP_MEMORY_API_KEYS": "/secrets/keys/keys.json",
         "AMPUP_MEMORY_PUBLIC_URL": url,
-        "AMPUP_MEMORY_DEPLOYMENT_CREDENTIAL": "/etc/memstore/deployment.json",
         "AMPUP_MEMORY_TELEMETRY_MIRROR": "/var/lib/memstore/telemetry.jsonl",
         "HOME": "/tmp",
     }
+    if enrolled:
+        # Not enrolled (no token, no credential): the engine runs as `unenrolled`, sending nothing. Pointed at a
+        # credential that isn't there, it would refuse to start.
+        env["AMPUP_MEMORY_DEPLOYMENT_CREDENTIAL"] = "/etc/memstore/deployment.json"
     env.update(model_env(props))
     if glue_prefix:
         # Glue's databases are the account's and region's: this install's own names, so it never reads a catalog an
@@ -504,7 +507,7 @@ def gateway_host_aliases(props, deadline=None):
     return [{"ip": ip, "hostnames": [host]} for ip in ips]
 
 
-def engine_deployment(props, image, glue_prefix, key_hash="", host_aliases=()):
+def engine_deployment(props, image, glue_prefix, key_hash="", host_aliases=(), enrolled=True):
     return obj("apps/v1", "Deployment", "memstore", spec={
         "replicas": 1,
         "revisionHistoryLimit": 3,
@@ -527,7 +530,7 @@ def engine_deployment(props, image, glue_prefix, key_hash="", host_aliases=()):
                 "image": image,
                 "args": ["serve", "org", "8080"],
                 "ports": [{"name": "http", "containerPort": 8080}],
-                "env": engine_env(props, glue_prefix),
+                "env": engine_env(props, glue_prefix, enrolled),
                 "readinessProbe": {"httpGet": {"path": "/ready", "port": "http"}, "periodSeconds": 5,
                                    "timeoutSeconds": 5, "failureThreshold": 6},
                 "livenessProbe": {"httpGet": {"path": "/health", "port": "http"}, "initialDelaySeconds": 60,
@@ -736,7 +739,11 @@ def kube_engine(request, props, deadline):
         # The catalog's names are fixed at install: an install made before prefixes keeps its unprefixed databases.
         glue_prefix = next((v.get("value", "") for v in engine.get("env", [])
                             if v["name"] == "AMPUP_MEMORY_GLUE_DATABASE_PREFIX"), "")
-    kube.apply(engine_deployment(props, image, glue_prefix, model_key(kube, props), gateway_host_aliases(props)))
+    # Enrolled, or about to be: the token's Job (KubeBase) writes the credential's Secret, which the engine reads
+    # once it is there (until then it restarts). Neither: the engine runs unenrolled.
+    enrolled = props.get("EnrollmentGiven") != "false" or kube.get("Secret", "memstore-deployment") is not None
+    kube.apply(engine_deployment(props, image, glue_prefix, model_key(kube, props), gateway_host_aliases(props),
+                                 enrolled))
     for o in agent_objects(props, props["EngineImage"]):
         kube.apply(o)
     access = launcher_access(props)
