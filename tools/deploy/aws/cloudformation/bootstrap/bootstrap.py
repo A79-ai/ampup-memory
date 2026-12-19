@@ -25,6 +25,7 @@ import hashlib
 import json
 import re
 import secrets
+import socket
 import ssl
 import time
 import traceback
@@ -480,7 +481,30 @@ def model_key(kube, props):
     return hashlib.sha256(value.encode()).hexdigest()[:16]
 
 
-def engine_deployment(props, image, glue_prefix, key_hash=""):
+def gateway_host_aliases(props, deadline=None):
+    """With the model gateway reached through PrivateLink: its URL's host name, pointed at the stack's endpoint.
+
+    The engine keeps calling the gateway by its own name (so TLS checks its own certificate), but the name
+    resolves to the endpoint's addresses in this VPC. The endpoint's regional name resolves in public DNS, to
+    private addresses; it may take a minute to after the endpoint is made.
+    """
+    dns = (props.get("ModelGatewayEndpointDns") or "").strip()
+    if not dns:
+        return []
+    host = urllib.parse.urlsplit(props["ModelGatewayUrl"]).hostname
+    deadline = deadline or time.time() + 120
+    while True:
+        try:
+            ips = sorted({a[4][0] for a in socket.getaddrinfo(dns, 443, socket.AF_INET, socket.SOCK_STREAM)})
+            break
+        except socket.gaierror:
+            if time.time() > deadline:
+                raise
+            time.sleep(5)
+    return [{"ip": ip, "hostnames": [host]} for ip in ips]
+
+
+def engine_deployment(props, image, glue_prefix, key_hash="", host_aliases=()):
     return obj("apps/v1", "Deployment", "memstore", spec={
         "replicas": 1,
         "revisionHistoryLimit": 3,
@@ -495,6 +519,7 @@ def engine_deployment(props, image, glue_prefix, key_hash=""):
             "nodeSelector": {"kubernetes.io/arch": "amd64"},
             # The Service is named memstore: its link variables (MEMSTORE_PORT, ...) would read as old settings.
             "enableServiceLinks": False,
+            **({"hostAliases": list(host_aliases)} if host_aliases else {}),
             "securityContext": {"runAsNonRoot": True, "runAsUser": 65532, "runAsGroup": 65532, "fsGroup": 65532,
                                 "seccompProfile": {"type": "RuntimeDefault"}},
             "containers": [{
@@ -711,7 +736,7 @@ def kube_engine(request, props, deadline):
         # The catalog's names are fixed at install: an install made before prefixes keeps its unprefixed databases.
         glue_prefix = next((v.get("value", "") for v in engine.get("env", [])
                             if v["name"] == "AMPUP_MEMORY_GLUE_DATABASE_PREFIX"), "")
-    kube.apply(engine_deployment(props, image, glue_prefix, model_key(kube, props)))
+    kube.apply(engine_deployment(props, image, glue_prefix, model_key(kube, props), gateway_host_aliases(props)))
     for o in agent_objects(props, props["EngineImage"]):
         kube.apply(o)
     access = launcher_access(props)

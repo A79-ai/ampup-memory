@@ -10,7 +10,7 @@ Metadata:
       - Label: {default: Your org}
         Parameters: [Org, AdminEmail, Auth0Org]
       - Label: {default: Models}
-        Parameters: [ModelProvider, BedrockModel, ModelGatewayUrl, Model, ModelApiKey]
+        Parameters: [ModelProvider, BedrockModel, ModelGatewayUrl, ModelGatewayEndpointService, Model, ModelApiKey]
       - Label: {default: Control plane}
         Parameters: [ControlPlaneUrl, EnrollmentToken]
       - Label: {default: Sign-in}
@@ -83,7 +83,18 @@ Parameters:
     Type: String
     Default: ""
     AllowedPattern: "^$|^https?://[^\\s]+$"
-    Description: For gateway - the gateway's OpenAI-compatible base URL, e.g. https://litellm.example.com/v1.
+    Description: >-
+      For gateway - the gateway's OpenAI-compatible base URL, e.g. https://litellm.internal.example.com/v1. Reached
+      over the internet, or privately through ModelGatewayEndpointService.
+  ModelGatewayEndpointService:
+    Type: String
+    Default: ""
+    AllowedPattern: "^$|^com\\.amazonaws\\.vpce\\.[a-z0-9-]+\\.vpce-svc-[0-9a-f]+$"
+    Description: >-
+      For a gateway that is not on the internet - the AWS PrivateLink endpoint service it is published as
+      (com.amazonaws.vpce.<region>.vpce-svc-...), in this region, which must accept this account. The stack makes an
+      endpoint to it in its own VPC, and the engine sends ModelGatewayUrl's host name there, so its TLS certificate
+      still matches.
   Model:
     Type: String
     Default: ""
@@ -118,6 +129,11 @@ Rules:
     Assertions:
       - Assert: !Not [!Equals [!Ref ModelApiKey, ""]]
         AssertDescription: OpenRouter needs ModelApiKey.
+  EndpointServiceIsForAGateway:
+    RuleCondition: !Not [!Equals [!Ref ModelGatewayEndpointService, ""]]
+    Assertions:
+      - Assert: !Equals [!Ref ModelProvider, gateway]
+        AssertDescription: ModelGatewayEndpointService is only for ModelProvider gateway.
   GatewayHasAUrlAndModel:
     RuleCondition: !Equals [!Ref ModelProvider, gateway]
     Assertions:
@@ -129,6 +145,7 @@ Rules:
 Conditions:
   NoEnrollment: !Equals [!Ref EnrollmentToken, ""]
   UseBedrock: !Equals [!Ref ModelProvider, bedrock]
+  UseGatewayEndpoint: !Not [!Equals [!Ref ModelGatewayEndpointService, ""]]
   HasModelKey: !And [!Not [!Condition UseBedrock], !Not [!Equals [!Ref ModelApiKey, ""]]]
 
 Resources:
@@ -226,6 +243,31 @@ Resources:
 
   # The ALB's own group: no inbound rule until the bootstrap function admits CloudFront's VPC origin service group,
   # which CloudFront makes in this VPC with the VPC origin. Nothing else reaches the ALB.
+  # --- a private path to the buyer's own model gateway (AWS PrivateLink), when it isn't on the internet ----------
+
+  GatewayEndpointSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Condition: UseGatewayEndpoint
+    Properties:
+      GroupDescription: memstore - the model gateway PrivateLink endpoint, reached from inside this VPC only
+      VpcId: !Ref Vpc
+      SecurityGroupIngress:
+        - {IpProtocol: tcp, FromPort: 0, ToPort: 65535, CidrIp: !GetAtt Vpc.CidrBlock}
+      Tags: [{Key: Name, Value: !Sub "${AWS::StackName}-model-gateway"}]
+
+  GatewayEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Condition: UseGatewayEndpoint
+    Properties:
+      VpcEndpointType: Interface
+      ServiceName: !Ref ModelGatewayEndpointService
+      VpcId: !Ref Vpc
+      SubnetIds: [!Ref PrivateSubnetA, !Ref PrivateSubnetB]
+      SecurityGroupIds: [!Ref GatewayEndpointSecurityGroup]
+      # The service's own private DNS name would need its domain verified: the engine maps the URL's host to the
+      # endpoint instead (KubeEngine's ModelGatewayEndpointDns).
+      PrivateDnsEnabled: false
+
   AlbSecurityGroup:
     Type: AWS::EC2::SecurityGroup
     Properties:
@@ -647,6 +689,11 @@ Resources:
       ModelGatewayUrl: !Ref ModelGatewayUrl
       Model: !Ref Model
       ModelKeySecret: !If [HasModelKey, !Ref ModelKeySecret, ""]
+      # The endpoint's regional DNS name (`<id>.vpce-svc-....<region>.vpce.amazonaws.com`, after its zone id).
+      ModelGatewayEndpointDns: !If
+        - UseGatewayEndpoint
+        - !Select [1, !Split [":", !Select [0, !GetAtt GatewayEndpoint.DnsEntries]]]
+        - 
       Org: !Ref Org
       Auth0Org: !Ref Auth0Org
       AdminEmail: !Ref AdminEmail

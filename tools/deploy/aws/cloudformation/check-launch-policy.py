@@ -22,6 +22,7 @@ COVERED = {
     "AWS::EC2::Subnet": ("NetworkSecretAndHttpsThroughCloudFormation", "ec2:*Subnet"),
     "AWS::EC2::SubnetRouteTableAssociation": ("NetworkSecretAndHttpsThroughCloudFormation", "ec2:*RouteTable*"),
     "AWS::EC2::SecurityGroup": ("NetworkSecretAndHttpsThroughCloudFormation", "ec2:*SecurityGroup"),
+    "AWS::EC2::VPCEndpoint": ("NetworkSecretAndHttpsThroughCloudFormation", "ec2:CreateVpcEndpoint"),
     "AWS::IAM::Role": ("StackRolesOnly", "iam:CreateRole"),
     "AWS::EKS::Cluster": ("ClusterThroughCloudFormation", "eks:CreateCluster"),
     "AWS::EKS::AccessEntry": ("ClusterThroughCloudFormation", "eks:*AccessEntry"),

@@ -57,7 +57,8 @@ These have no default in this repository. A published copy of the template sets 
 | `Auth0Issuer`, `Auth0ClientIds`, `Auth0CliClientId`, `Auth0CliCallbackPort` | The Auth0 tenant people sign in through: its issuer, the client ids it accepts, the CLI's client, and that client's loopback port. With no issuer, the engine has no sign-in and only the admin key works. |
 | `BootstrapCodeBucket`, `BootstrapCodeKey` | Where the function's zip is. |
 | `ModelProvider` | `bedrock`, `openrouter` or `gateway`, with no default. Bedrock grants the engine's role one inference profile (`BedrockModel`); with the others the role can invoke no Bedrock model. |
-| `ModelGatewayUrl`, `Model`, `ModelApiKey` | For a gateway: its OpenAI-compatible base URL (it must be reachable from the cluster's public subnets) and the model every role uses. For OpenRouter: the key, and optionally a model (else the engine's defaults per role). The key goes to a Secrets Manager secret in your account that only the bootstrap function reads; it is never sent to AmpUp. A new key given in a stack update reaches the engine only when that update also re-applies the engine (another parameter changes with it): rotating the key on its own is not handled yet. |
+| `ModelGatewayEndpointService` | For a gateway that isn't on the internet: the AWS PrivateLink endpoint service it is published as (`com.amazonaws.vpce.<region>.vpce-svc-…`), in the stack's region. The stack makes an interface endpoint to it in its own VPC, reachable from that VPC only, and the engine's pod maps the URL's host name to the endpoint's addresses, so TLS still checks the gateway's own certificate. The service must accept this account (allowlist it as a principal, and accept the connection if acceptance is required). Without it, the gateway must be reachable over the internet. |
+| `ModelGatewayUrl`, `Model`, `ModelApiKey` | For a gateway: its OpenAI-compatible base URL and the model every role uses. For OpenRouter: the key, and optionally a model (else the engine's defaults per role). The key goes to a Secrets Manager secret in your account that only the bootstrap function reads; it is never sent to AmpUp. A new key given in a stack update reaches the engine only when that update also re-applies the engine (another parameter changes with it): rotating the key on its own is not handled yet. |
 
 Defaults you can change: `BedrockModel` (`us.anthropic.claude-haiku-4-5-20251001-v1:0`, which must be a
 cross-region inference profile) and `KubectlImage` (the enrollment Job's).
@@ -67,6 +68,9 @@ cross-region inference profile) and `KubectlImage` (the enrollment Job's).
 - With Bedrock: Anthropic models need a one-time use-case form per account (Bedrock console, Model access). Without
   it, extraction fails with `AccessDenied` from Bedrock.
 - With OpenRouter or a gateway: its key (and the gateway's URL and model name), typed into the stack's form.
+- A gateway the stack can't reach over the internet: publish it as a PrivateLink endpoint service (a Network Load
+  Balancer in front of it) that allows this account, and give the service's name. A gateway outside AWS needs the
+  stack in your own network instead (bring your own VPC, not yet offered).
 - The stack needs `CAPABILITY_IAM` (it makes unnamed roles).
 - The region needs room for one more VPC (5 per region by default).
 
