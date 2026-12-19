@@ -103,21 +103,51 @@ impl Meta {
                 .unwrap_or_default()
                 .to_ascii_lowercase()
         };
-        let readers = headers
-            .get(READERS)
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or_default()
-            .split(',')
-            .map(str::trim)
-            .filter(|r| !r.is_empty())
-            .map(String::from)
-            .collect();
+        // Percent-decoded first: OpenTelemetry's `OTEL_EXPORTER_OTLP_HEADERS` separates headers with commas, so
+        // readers are joined there with `%2C`, and an exporter (Claude Code's) may send that as written.
+        let readers = percent_decoded(
+            headers
+                .get(READERS)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or_default(),
+        )
+        .split(',')
+        .map(str::trim)
+        .filter(|r| !r.is_empty())
+        .map(String::from)
+        .collect();
         Meta {
             protobuf: get("content-type").contains("protobuf"),
             gzip: get("content-encoding").contains("gzip"),
             readers,
         }
     }
+}
+
+/// `s` with each `%XX` (two hex digits) made the byte it stands for, as OpenTelemetry's header settings are
+/// encoded; `s` as it is where that is no UTF-8.
+fn percent_decoded(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        let hex = |c: u8| (c as char).to_digit(16);
+        match (
+            b[i],
+            b.get(i + 1).and_then(|c| hex(*c)),
+            b.get(i + 2).and_then(|c| hex(*c)),
+        ) {
+            (b'%', Some(h), Some(l)) => {
+                out.push((h * 16 + l) as u8);
+                i += 3;
+            }
+            (c, _, _) => {
+                out.push(c);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8(out).unwrap_or_else(|_| s.to_string())
 }
 
 /// What an export came to: the `/ingest` body of its conversations (None when there is nothing to keep), and counts.
