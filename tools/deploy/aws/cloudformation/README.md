@@ -3,12 +3,13 @@
 [`memstore.yaml`](memstore.yaml) installs AmpUp Memory in your own AWS account. One stack makes the cluster, the
 memory's bucket, the HTTPS URL, and the org with its first admin. It takes about 20 minutes. You then sign Claude Code
 in with `/ampup-memory:login <Url>`. Everything runs in your account: the memory stays in your bucket and Glue
-databases, and model calls go to Amazon Bedrock in your account. The vendor gets no role in the account. Updates
+databases, and model calls go where you choose (`ModelProvider`, no default): Amazon Bedrock in your account,
+OpenRouter with your key, or your own LiteLLM or other OpenAI-compatible gateway. The vendor gets no role in the account. Updates
 come from the deployment agent in the cluster, which pulls signed desired state from the control plane. Support is
 the control plane's break-glass support sessions, which a person in your org approves.
 
-us-east-1 is the first region. The stack works in any region with EKS Auto Mode, CloudFront and the Bedrock profile
-you pick, as long as the bootstrap code is published to a bucket in that region.
+us-east-1 is the first region. The stack works in any region with EKS Auto Mode, CloudFront (and, with Bedrock, the
+profile you pick), as long as the bootstrap code is published to a bucket in that region.
 
 ## What it creates
 
@@ -55,15 +56,60 @@ These have no default in this repository. A published copy of the template sets 
 | `EngineImage` | `<repository>[:<tag>]@sha256:<digest>`. The agent upgrades only from this repository. |
 | `Auth0Issuer`, `Auth0ClientIds`, `Auth0CliClientId`, `Auth0CliCallbackPort` | The Auth0 tenant people sign in through: its issuer, the client ids it accepts, the CLI's client, and that client's loopback port. With no issuer, the engine has no sign-in and only the admin key works. |
 | `BootstrapCodeBucket`, `BootstrapCodeKey` | Where the function's zip is. |
+| `ModelProvider` | `bedrock`, `openrouter` or `gateway`, with no default. Bedrock grants the engine's role one inference profile (`BedrockModel`); with the others the role can invoke no Bedrock model. |
+| `ModelGatewayEndpointService` | For a gateway that isn't on the internet: the AWS PrivateLink endpoint service it is published as (`com.amazonaws.vpce.<region>.vpce-svc-…`), in the stack's region. The stack makes an interface endpoint to it in its own VPC, reachable from that VPC only, and the engine's pod maps the URL's host name to the endpoint's addresses, so TLS still checks the gateway's own certificate. The service must accept this account (allowlist it as a principal, and accept the connection if acceptance is required). Without it, the gateway must be reachable over the internet. |
+| `ModelGatewayUrl`, `Model`, `ModelApiKey` | For a gateway: its OpenAI-compatible base URL and the model every role uses. For OpenRouter: the key, and optionally a model (else the engine's defaults per role). The key goes to a Secrets Manager secret in your account that only the bootstrap function reads; it is never sent to AmpUp. A new key given in a stack update reaches the engine only when that update also re-applies the engine (another parameter changes with it): rotating the key on its own is not handled yet. |
 
 Defaults you can change: `BedrockModel` (`us.anthropic.claude-haiku-4-5-20251001-v1:0`, which must be a
 cross-region inference profile) and `KubectlImage` (the enrollment Job's).
 
 ## Before you create it
 
-- Anthropic models on Bedrock need a one-time use-case form per account (Bedrock console, Model access). Without it,
-  extraction fails with `AccessDenied` from Bedrock.
+- With Bedrock: Anthropic models need a one-time use-case form per account (Bedrock console, Model access). Without
+  it, extraction fails with `AccessDenied` from Bedrock.
+- With OpenRouter or a gateway: its key (and the gateway's URL and model name), typed into the stack's form.
+- A gateway the stack can't reach over the internet: publish it as a PrivateLink endpoint service (a Network Load
+  Balancer in front of it) that allows this account, and give the service's name. A gateway outside AWS needs the
+  stack in your own network instead (bring your own VPC, not yet offered).
 - The stack needs `CAPABILITY_IAM` (it makes unnamed roles).
+- The region needs room for one more VPC (5 per region by default).
+
+## Who can launch it
+
+Whoever creates the stack needs the permissions in [`launch-policy.json`](launch-policy.json), published beside the
+template (`.../launch-policy.json`). Administrator access is not needed. The policy:
+
+- **Launches only this template:** `cloudformation:CreateStack` and `UpdateStack` only for stacks named
+  `ampup-memory-*`, and only from A79's template buckets, each named exactly (`cloudformation:TemplateUrl`). A
+  wildcard in the bucket's name would admit a look-alike bucket anyone can create. Publishing to a new region means
+  adding its bucket's URL here.
+- **Creates resources only through CloudFormation:** every EC2, EKS, IAM, S3, Lambda, Secrets Manager and CloudFront
+  action carries `aws:CalledVia: cloudformation.amazonaws.com`, so it can't be used from the console or the CLI
+  directly.
+- **Scopes IAM to the stack's own roles:** roles named `ampup-memory-*` only (CloudFormation names them
+  `<stack>-<resource>-<suffix>`), attaching only the eight AWS managed policies the template names, and passing them
+  only to EKS, EKS Pod Identity, EC2 and Lambda. Service-linked roles only for EKS, Elastic Load Balancing and
+  CloudFront VPC origins, which AWS makes once per account.
+- **Names its resources by the stack** where AWS lets a policy say so: the cluster, the bucket, the function and the
+  roles are `ampup-memory-*`. The VPC's parts, the secret and the CloudFront distribution have ids AWS picks, so
+  those statements are bound by `aws:CalledVia` and the template instead.
+
+What it still allows, by design:
+
+- The template's parameters are the launcher's to set, as on any quick-create link: `EngineImage`, `KubectlImage`
+  and `BootstrapCodeBucket`/`Key` choose the code the stack runs. That code runs only as the stack's own roles
+  below, whose policies the pinned template fixes, so it reaches nothing those roles don't.
+- Anyone holding the policy can update or delete any `ampup-memory-*` stack in the account, so a colleague can
+  manage an install someone else launched. Deleting the stack keeps the memory's bucket.
+- The resource statements are bound to `aws:CalledVia: cloudformation.amazonaws.com`, not to this stack. A
+  principal that can also create other stacks (from another policy) could use them to make `ampup-memory-*` roles of
+  its own: give this policy to people who can't.
+
+The stack's own roles (what memstore runs as) are separate and narrower still: see the `EngineRole`, `AgentRole` and
+`BootstrapRole` policies in the template and [docs/design/privileges.md](../../../../docs/design/privileges.md).
+
+Check a change with `python3 tools/deploy/aws/cloudformation/check-launch-policy.py` (CI runs it): it fails when the
+template creates a resource type, or attaches a managed policy, the launch policy doesn't cover.
 
 ## Publishing
 

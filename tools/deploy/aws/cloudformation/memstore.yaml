@@ -1,7 +1,7 @@
 AWSTemplateFormatVersion: "2010-09-09"
 Description: >-
   AmpUp Memory (memstore) in your AWS account: an EKS Auto Mode cluster in its own VPC, the memory in an S3 bucket
-  and Glue databases you own, extraction on Amazon Bedrock, an HTTPS URL through CloudFront, enrolled with the
+  and Glue databases you own, its models on Amazon Bedrock, OpenRouter or your own LiteLLM gateway, an HTTPS URL through CloudFront, enrolled with the
   control plane that keeps it updated through the in-cluster deployment agent. See README.md beside this file.
 
 Metadata:
@@ -9,12 +9,14 @@ Metadata:
     ParameterGroups:
       - Label: {default: Your org}
         Parameters: [Org, AdminEmail, Auth0Org]
+      - Label: {default: Models}
+        Parameters: [ModelProvider, BedrockModel, ModelGatewayUrl, ModelGatewayEndpointService, Model, ModelApiKey]
       - Label: {default: Control plane}
         Parameters: [ControlPlaneUrl, EnrollmentToken]
       - Label: {default: Sign-in}
         Parameters: [Auth0Issuer, Auth0ClientIds, Auth0CliClientId, Auth0CliCallbackPort]
       - Label: {default: Software}
-        Parameters: [EngineImage, KubectlImage, BedrockModel, BootstrapCodeBucket, BootstrapCodeKey]
+        Parameters: [EngineImage, KubectlImage, BootstrapCodeBucket, BootstrapCodeKey]
 
 Parameters:
   EnrollmentToken:
@@ -70,13 +72,50 @@ Parameters:
     Type: String
     Default: registry.k8s.io/kubectl:v1.33.4
     Description: The kubectl image the enrollment Job stores the credential with.
+  ModelProvider:
+    Type: String
+    AllowedValues: [bedrock, openrouter, gateway]
+    Description: >-
+      Where the engine's models run, with no default: bedrock (Amazon Bedrock in this account, BedrockModel),
+      openrouter (an OpenRouter key, ModelApiKey), or gateway (your own LiteLLM or other OpenAI-compatible gateway,
+      ModelGatewayUrl). The stack's nodes reach OpenRouter or the gateway over the internet.
+  ModelGatewayUrl:
+    Type: String
+    Default: ""
+    AllowedPattern: "^$|^https?://[^\\s]+$"
+    Description: >-
+      For gateway - the gateway's OpenAI-compatible base URL, e.g. https://litellm.internal.example.com/v1. Reached
+      over the internet, or privately through ModelGatewayEndpointService.
+  ModelGatewayEndpointService:
+    Type: String
+    Default: ""
+    AllowedPattern: "^$|^com\\.amazonaws\\.vpce\\.[a-z0-9-]+\\.vpce-svc-[0-9a-f]+$"
+    Description: >-
+      For a gateway that is not on the internet - the AWS PrivateLink endpoint service it is published as
+      (com.amazonaws.vpce.<region>.vpce-svc-...), in this region, which must accept this account. The stack makes an
+      endpoint to it in its own VPC, and the engine sends ModelGatewayUrl's host name there, so its TLS certificate
+      still matches.
+  Model:
+    Type: String
+    Default: ""
+    AllowedPattern: "^[A-Za-z0-9._:/@-]*$"
+    Description: >-
+      For openrouter and gateway - the model every role uses, as the provider names it (e.g.
+      anthropic/claude-haiku-4.5). Required for gateway; empty on OpenRouter takes the engine's defaults per role.
+  ModelApiKey:
+    Type: String
+    NoEcho: true
+    Default: ""
+    Description: >-
+      For openrouter (required) and gateway (if it asks for one) - the API key. Kept in a Secrets Manager secret in
+      this account, which only the stack's bootstrap function reads; never sent to AmpUp.
   BedrockModel:
     Type: String
     Default: us.anthropic.claude-haiku-4-5-20251001-v1:0
     AllowedPattern: "^(us|us-gov|eu|apac|ca|jp|au|global)\\.[a-z0-9-]+\\.[A-Za-z0-9.:-]+$"
     Description: >-
-      The Bedrock cross-region inference profile extraction and every other model role use. The engine's role may
-      invoke this profile and, through it alone, its model.
+      For bedrock - the cross-region inference profile extraction and every other model role use. The engine's
+      role may invoke this profile and, through it alone, its model; with another provider it may invoke none.
   BootstrapCodeBucket:
     Type: String
     Description: The S3 bucket (in this region) holding the bootstrap function's code.
@@ -84,8 +123,30 @@ Parameters:
     Type: String
     Description: The key of the bootstrap function's zip in BootstrapCodeBucket.
 
+Rules:
+  OpenRouterHasAKey:
+    RuleCondition: !Equals [!Ref ModelProvider, openrouter]
+    Assertions:
+      - Assert: !Not [!Equals [!Ref ModelApiKey, ""]]
+        AssertDescription: OpenRouter needs ModelApiKey.
+  EndpointServiceIsForAGateway:
+    RuleCondition: !Not [!Equals [!Ref ModelGatewayEndpointService, ""]]
+    Assertions:
+      - Assert: !Equals [!Ref ModelProvider, gateway]
+        AssertDescription: ModelGatewayEndpointService is only for ModelProvider gateway.
+  GatewayHasAUrlAndModel:
+    RuleCondition: !Equals [!Ref ModelProvider, gateway]
+    Assertions:
+      - Assert: !Not [!Equals [!Ref ModelGatewayUrl, ""]]
+        AssertDescription: A gateway needs ModelGatewayUrl.
+      - Assert: !Not [!Equals [!Ref Model, ""]]
+        AssertDescription: A gateway needs Model.
+
 Conditions:
   NoEnrollment: !Equals [!Ref EnrollmentToken, ""]
+  UseBedrock: !Equals [!Ref ModelProvider, bedrock]
+  UseGatewayEndpoint: !Not [!Equals [!Ref ModelGatewayEndpointService, ""]]
+  HasModelKey: !And [!Not [!Condition UseBedrock], !Not [!Equals [!Ref ModelApiKey, ""]]]
 
 Resources:
   # --- network: two public subnets for the nodes, no NAT gateway (they reach out through their public addresses);
@@ -182,6 +243,31 @@ Resources:
 
   # The ALB's own group: no inbound rule until the bootstrap function admits CloudFront's VPC origin service group,
   # which CloudFront makes in this VPC with the VPC origin. Nothing else reaches the ALB.
+  # --- a private path to the buyer's own model gateway (AWS PrivateLink), when it isn't on the internet ----------
+
+  GatewayEndpointSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Condition: UseGatewayEndpoint
+    Properties:
+      GroupDescription: memstore - the model gateway PrivateLink endpoint, reached from inside this VPC only
+      VpcId: !Ref Vpc
+      SecurityGroupIngress:
+        - {IpProtocol: tcp, FromPort: 0, ToPort: 65535, CidrIp: !GetAtt Vpc.CidrBlock}
+      Tags: [{Key: Name, Value: !Sub "${AWS::StackName}-model-gateway"}]
+
+  GatewayEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Condition: UseGatewayEndpoint
+    Properties:
+      VpcEndpointType: Interface
+      ServiceName: !Ref ModelGatewayEndpointService
+      VpcId: !Ref Vpc
+      SubnetIds: [!Ref PrivateSubnetA, !Ref PrivateSubnetB]
+      SecurityGroupIds: [!Ref GatewayEndpointSecurityGroup]
+      # The service's own private DNS name would need its domain verified: the engine maps the URL's host to the
+      # endpoint instead (KubeEngine's ModelGatewayEndpointDns).
+      PrivateDnsEnabled: false
+
   AlbSecurityGroup:
     Type: AWS::EC2::SecurityGroup
     Properties:
@@ -297,7 +383,7 @@ Resources:
   EngineRole:
     Type: AWS::IAM::Role
     Properties:
-      Description: memstore engine - the memory bucket, its Glue databases (memory_*), one Bedrock inference profile.
+      Description: memstore engine - the memory bucket, its Glue databases (memory_*), and with Bedrock one inference profile.
       MaxSessionDuration: 3600
       AssumeRolePolicyDocument:
         Version: "2012-10-17"
@@ -354,18 +440,24 @@ Resources:
                   - !Sub
                     - arn:${AWS::Partition}:glue:${AWS::Region}:${AWS::AccountId}:table/ms${Tag}_memory_*/*
                     - Tag: !Select [0, !Split ["-", !Select [2, !Split ["/", !Ref AWS::StackId]]]]
-              - Sid: Bedrock
-                Effect: Allow
-                Action: [bedrock:InvokeModel, bedrock:InvokeModelWithResponseStream]
-                Resource: !Sub arn:${AWS::Partition}:bedrock:${AWS::Region}:${AWS::AccountId}:inference-profile/${BedrockModel}
+              - !If
+                - UseBedrock
+                - Sid: Bedrock
+                  Effect: Allow
+                  Action: [bedrock:InvokeModel, bedrock:InvokeModelWithResponseStream]
+                  Resource: !Sub arn:${AWS::Partition}:bedrock:${AWS::Region}:${AWS::AccountId}:inference-profile/${BedrockModel}
+                - !Ref AWS::NoValue
               # The profile routes to its foundation model in any of its regions: granted only through the profile.
-              - Sid: BedrockThroughProfile
-                Effect: Allow
-                Action: [bedrock:InvokeModel, bedrock:InvokeModelWithResponseStream]
-                Resource: !Sub arn:${AWS::Partition}:bedrock:*::foundation-model/*
-                Condition:
-                  StringEquals:
-                    bedrock:InferenceProfileArn: !Sub arn:${AWS::Partition}:bedrock:${AWS::Region}:${AWS::AccountId}:inference-profile/${BedrockModel}
+              - !If
+                - UseBedrock
+                - Sid: BedrockThroughProfile
+                  Effect: Allow
+                  Action: [bedrock:InvokeModel, bedrock:InvokeModelWithResponseStream]
+                  Resource: !Sub arn:${AWS::Partition}:bedrock:*::foundation-model/*
+                  Condition:
+                    StringEquals:
+                      bedrock:InferenceProfileArn: !Sub arn:${AWS::Partition}:bedrock:${AWS::Region}:${AWS::AccountId}:inference-profile/${BedrockModel}
+                - !Ref AWS::NoValue
 
   AgentRole:
     Type: AWS::IAM::Role
@@ -427,6 +519,13 @@ Resources:
       Description: !Sub "AmpUp Memory (${AWS::StackName}) - the engine's operator admin key"
       GenerateSecretString: {PasswordLength: 48, ExcludePunctuation: true}
 
+  ModelKeySecret:
+    Type: AWS::SecretsManager::Secret
+    Condition: HasModelKey
+    Properties:
+      Description: !Sub "AmpUp Memory (${AWS::StackName}) - the key the engine sends its model provider"
+      SecretString: !Ref ModelApiKey
+
   # --- the bootstrap function: applies memstore inside the cluster, and removes it on delete ----------------------
 
   BootstrapRole:
@@ -452,6 +551,12 @@ Resources:
               - Effect: Allow
                 Action: [secretsmanager:GetSecretValue, secretsmanager:PutSecretValue]
                 Resource: !Ref AdminKeySecret
+              - !If
+                - HasModelKey
+                - Effect: Allow
+                  Action: secretsmanager:GetSecretValue
+                  Resource: !Ref ModelKeySecret
+                - !Ref AWS::NoValue
               - Effect: Allow
                 Action: [ec2:AuthorizeSecurityGroupIngress, ec2:RevokeSecurityGroupIngress]
                 Resource: !Sub arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:security-group/${AlbSecurityGroup.GroupId}
@@ -580,6 +685,17 @@ Resources:
       Repository: !GetAtt ImageRef.Repository
       RegistryAuth: !GetAtt ImageRef.RegistryAuth
       BedrockModel: !Ref BedrockModel
+      ModelProvider: !Ref ModelProvider
+      # Without a token (and no credential from an earlier one) the engine runs unenrolled.
+      EnrollmentGiven: !If [NoEnrollment, "false", "true"]
+      ModelGatewayUrl: !Ref ModelGatewayUrl
+      Model: !Ref Model
+      ModelKeySecret: !If [HasModelKey, !Ref ModelKeySecret, ""]
+      # The endpoint's regional DNS name (`<id>.vpce-svc-....<region>.vpce.amazonaws.com`, after its zone id).
+      ModelGatewayEndpointDns: !If
+        - UseGatewayEndpoint
+        - !Select [1, !Split [":", !Select [0, !GetAtt GatewayEndpoint.DnsEntries]]]
+        - ""
       Org: !Ref Org
       Auth0Org: !Ref Auth0Org
       AdminEmail: !Ref AdminEmail

@@ -1,0 +1,233 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "LaunchOnlyAmpUpTemplate",
+      "Effect": "Allow",
+      "Action": [
+        "cloudformation:CreateStack",
+        "cloudformation:UpdateStack",
+        "cloudformation:CreateChangeSet"
+      ],
+      "Resource": "arn:aws:cloudformation:*:*:stack/ampup-memory-*/*",
+      "Condition": {
+        "StringLike": {
+          "cloudformation:TemplateUrl": [
+            "https://ampup-memstore-cloudformation-529589819751.s3.us-east-1.amazonaws.com/memstore/*",
+            "https://ampup-memstore-cloudformation-529589819751-us-east-2.s3.us-east-2.amazonaws.com/memstore/*"
+          ]
+        }
+      }
+    },
+    {
+      "Sid": "ManageOwnStack",
+      "Effect": "Allow",
+      "Action": [
+        "cloudformation:DeleteStack",
+        "cloudformation:ExecuteChangeSet",
+        "cloudformation:DescribeChangeSet",
+        "cloudformation:DeleteChangeSet",
+        "cloudformation:DescribeStacks",
+        "cloudformation:DescribeStackEvents",
+        "cloudformation:DescribeStackResources",
+        "cloudformation:GetTemplate"
+      ],
+      "Resource": "arn:aws:cloudformation:*:*:stack/ampup-memory-*/*"
+    },
+    {
+      "Sid": "ConsoleReads",
+      "Effect": "Allow",
+      "Action": [
+        "cloudformation:GetTemplateSummary",
+        "cloudformation:ValidateTemplate",
+        "cloudformation:ListStacks",
+        "ec2:DescribeAvailabilityZones"
+      ],
+      "Resource": "*"
+    },
+    {
+      "Sid": "StackRolesOnly",
+      "Effect": "Allow",
+      "Action": [
+        "iam:CreateRole",
+        "iam:DeleteRole",
+        "iam:GetRole",
+        "iam:TagRole",
+        "iam:UntagRole",
+        "iam:UpdateRoleDescription",
+        "iam:UpdateAssumeRolePolicy",
+        "iam:PutRolePolicy",
+        "iam:GetRolePolicy",
+        "iam:DeleteRolePolicy",
+        "iam:ListRolePolicies",
+        "iam:ListAttachedRolePolicies",
+        "iam:DetachRolePolicy"
+      ],
+      "Resource": "arn:aws:iam::*:role/ampup-memory-*",
+      "Condition": {
+        "ForAnyValue:StringEquals": {
+          "aws:CalledVia": "cloudformation.amazonaws.com"
+        }
+      }
+    },
+    {
+      "Sid": "OnlyTheManagedPoliciesTheTemplateNames",
+      "Effect": "Allow",
+      "Action": "iam:AttachRolePolicy",
+      "Resource": "arn:aws:iam::*:role/ampup-memory-*",
+      "Condition": {
+        "ForAnyValue:StringEquals": {
+          "aws:CalledVia": "cloudformation.amazonaws.com"
+        },
+        "ArnEquals": {
+          "iam:PolicyARN": [
+            "arn:aws:iam::aws:policy/AmazonEKSClusterPolicy",
+            "arn:aws:iam::aws:policy/AmazonEKSComputePolicy",
+            "arn:aws:iam::aws:policy/AmazonEKSBlockStoragePolicy",
+            "arn:aws:iam::aws:policy/AmazonEKSLoadBalancingPolicy",
+            "arn:aws:iam::aws:policy/AmazonEKSNetworkingPolicy",
+            "arn:aws:iam::aws:policy/AmazonEKSWorkerNodeMinimalPolicy",
+            "arn:aws:iam::aws:policy/AmazonEC2ContainerRegistryPullOnly",
+            "arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole"
+          ]
+        }
+      }
+    },
+    {
+      "Sid": "PassStackRolesToTheirServices",
+      "Effect": "Allow",
+      "Action": "iam:PassRole",
+      "Resource": "arn:aws:iam::*:role/ampup-memory-*",
+      "Condition": {
+        "StringEquals": {
+          "iam:PassedToService": [
+            "eks.amazonaws.com",
+            "pods.eks.amazonaws.com",
+            "lambda.amazonaws.com",
+            "ec2.amazonaws.com"
+          ]
+        },
+        "ForAnyValue:StringEquals": {
+          "aws:CalledVia": "cloudformation.amazonaws.com"
+        }
+      }
+    },
+    {
+      "Sid": "ServiceLinkedRolesEksAndCloudFrontNeed",
+      "Effect": "Allow",
+      "Action": "iam:CreateServiceLinkedRole",
+      "Resource": "*",
+      "Condition": {
+        "StringEquals": {
+          "iam:AWSServiceName": [
+            "eks.amazonaws.com",
+            "elasticloadbalancing.amazonaws.com",
+            "vpcorigin.cloudfront.amazonaws.com"
+          ]
+        }
+      }
+    },
+    {
+      "Sid": "ClusterThroughCloudFormation",
+      "Effect": "Allow",
+      "Action": [
+        "eks:CreateCluster",
+        "eks:DeleteCluster",
+        "eks:DescribeCluster",
+        "eks:DescribeUpdate",
+        "eks:UpdateCluster*",
+        "eks:TagResource",
+        "eks:UntagResource",
+        "eks:*AccessEntry",
+        "eks:*AccessPolic*",
+        "eks:*PodIdentityAssociation"
+      ],
+      "Resource": [
+        "arn:aws:eks:*:*:cluster/ampup-memory-*",
+        "arn:aws:eks:*:*:access-entry/ampup-memory-*/*",
+        "arn:aws:eks:*:*:podidentityassociation/ampup-memory-*/*"
+      ],
+      "Condition": {
+        "ForAnyValue:StringEquals": {
+          "aws:CalledVia": "cloudformation.amazonaws.com"
+        }
+      }
+    },
+    {
+      "Sid": "MemoryBucketThroughCloudFormation",
+      "Effect": "Allow",
+      "Action": [
+        "s3:CreateBucket",
+        "s3:DeleteBucket",
+        "s3:ListBucket",
+        "s3:GetBucket*",
+        "s3:PutBucket*",
+        "s3:DeleteBucketPolicy",
+        "s3:GetEncryptionConfiguration",
+        "s3:PutEncryptionConfiguration"
+      ],
+      "Resource": "arn:aws:s3:::ampup-memory-*",
+      "Condition": {
+        "ForAnyValue:StringEquals": {
+          "aws:CalledVia": "cloudformation.amazonaws.com"
+        }
+      }
+    },
+    {
+      "Sid": "BootstrapFunctionThroughCloudFormation",
+      "Effect": "Allow",
+      "Action": [
+        "lambda:*Function",
+        "lambda:GetFunctionCodeSigningConfig",
+        "lambda:GetRuntimeManagementConfig",
+        "lambda:UpdateFunction*",
+        "lambda:TagResource",
+        "lambda:UntagResource"
+      ],
+      "Resource": "arn:aws:lambda:*:*:function:ampup-memory-*",
+      "Condition": {
+        "ForAnyValue:StringEquals": {
+          "aws:CalledVia": "cloudformation.amazonaws.com"
+        }
+      }
+    },
+    {
+      "Sid": "NetworkSecretAndHttpsThroughCloudFormation",
+      "Effect": "Allow",
+      "Action": [
+        "ec2:*Vpc",
+        "ec2:*VpcAttribute",
+        "ec2:*InternetGateway",
+        "ec2:*RouteTable*",
+        "ec2:*Route",
+        "ec2:*Subnet",
+        "ec2:ModifySubnetAttribute",
+        "ec2:*SecurityGroup",
+        "ec2:*SecurityGroupEgress",
+        "ec2:*SecurityGroupIngress",
+        "ec2:CreateVpcEndpoint",
+        "ec2:ModifyVpcEndpoint",
+        "ec2:DeleteVpcEndpoints",
+        "ec2:*Tags",
+        "ec2:Describe*",
+        "secretsmanager:*Secret",
+        "secretsmanager:TagResource",
+        "secretsmanager:UntagResource",
+        "secretsmanager:GetRandomPassword",
+        "cloudfront:*VpcOrigin",
+        "cloudfront:*Distribution",
+        "cloudfront:GetDistributionConfig",
+        "cloudfront:TagResource",
+        "cloudfront:UntagResource",
+        "cloudfront:ListTagsForResource",
+        "elasticloadbalancing:DescribeLoadBalancers"
+      ],
+      "Resource": "*",
+      "Condition": {
+        "ForAnyValue:StringEquals": {
+          "aws:CalledVia": "cloudformation.amazonaws.com"
+        }
+      }
+    }
+  ]
+}
