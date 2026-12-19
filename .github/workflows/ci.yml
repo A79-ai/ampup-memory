@@ -257,6 +257,8 @@ jobs:
       - name: AWS actions exist in AWS's service reference
         if: hashFiles('tools/deploy/iam/check_permissions.py') != ''
         run: python3 tools/deploy/iam/check_permissions.py
+      - name: The CloudFormation launch policy covers everything the template creates
+        run: python3 tools/deploy/aws/cloudformation/check-launch-policy.py
 
   # Every benchmark figure the READMEs print comes from benchmarks/numbers.json: the tables, the chart and its alt
   # text are what benchmarks/tools/render.py makes of it, and check_numbers.py fails on a percentage, difference,

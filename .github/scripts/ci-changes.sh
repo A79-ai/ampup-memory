@@ -8,7 +8,7 @@
 #   named anywhere here runs it, so a new directory is covered before anyone lists it.
 # - notices (Third-party notices): what tools/packaging/licenses/THIRD-PARTY-NOTICES.txt is made from.
 # - studio (Studio build): clients/studio/.
-# - iam (IAM templates): the terraform modules.
+# - iam (IAM templates): the terraform modules, and the CloudFormation template's launch policy.
 # - numbers (Benchmark numbers): benchmarks/ and the READMEs that quote its results (README.md,
 #   clients/plugins/*/README.md).
 # A change to CI itself (.github/workflows/ci.yml, this script, .github/actions/) runs every job, and so does an
@@ -28,5 +28,5 @@ has() { grep -qE "$1" <<<"$files" && echo true || echo false; }
 echo "rust=$(grep -vE "$docs" <<<"$files" | grep -vE "$own" | grep -q . && echo true || echo false)"
 echo "notices=$(has "$notices")"
 echo "studio=$(has '^clients/studio/')"
-echo "iam=$(has '^tools/deploy/(iam|gcp/terraform)/')"
+echo "iam=$(has '^tools/deploy/(iam|gcp/terraform|aws/cloudformation)/')"
 echo "numbers=$(has '^(benchmarks/|README\.md$|clients/plugins/[^/]+/README\.md$)')"

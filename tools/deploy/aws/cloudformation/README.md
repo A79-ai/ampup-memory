@@ -64,6 +64,44 @@ cross-region inference profile) and `KubectlImage` (the enrollment Job's).
 - Anthropic models on Bedrock need a one-time use-case form per account (Bedrock console, Model access). Without it,
   extraction fails with `AccessDenied` from Bedrock.
 - The stack needs `CAPABILITY_IAM` (it makes unnamed roles).
+- The region needs room for one more VPC (5 per region by default).
+
+## Who can launch it
+
+Whoever creates the stack needs the permissions in [`launch-policy.json`](launch-policy.json), published beside the
+template (`.../launch-policy.json`). Administrator access is not needed. The policy:
+
+- **Launches only this template:** `cloudformation:CreateStack` and `UpdateStack` only for stacks named
+  `ampup-memory-*`, and only from A79's template buckets, each named exactly (`cloudformation:TemplateUrl`). A
+  wildcard in the bucket's name would admit a look-alike bucket anyone can create. Publishing to a new region means
+  adding its bucket's URL here.
+- **Creates resources only through CloudFormation:** every EC2, EKS, IAM, S3, Lambda, Secrets Manager and CloudFront
+  action carries `aws:CalledVia: cloudformation.amazonaws.com`, so it can't be used from the console or the CLI
+  directly.
+- **Scopes IAM to the stack's own roles:** roles named `ampup-memory-*` only (CloudFormation names them
+  `<stack>-<resource>-<suffix>`), attaching only the eight AWS managed policies the template names, and passing them
+  only to EKS, EKS Pod Identity, EC2 and Lambda. Service-linked roles only for EKS, Elastic Load Balancing and
+  CloudFront VPC origins, which AWS makes once per account.
+- **Names its resources by the stack** where AWS lets a policy say so: the cluster, the bucket, the function and the
+  roles are `ampup-memory-*`. The VPC's parts, the secret and the CloudFront distribution have ids AWS picks, so
+  those statements are bound by `aws:CalledVia` and the template instead.
+
+What it still allows, by design:
+
+- The template's parameters are the launcher's to set, as on any quick-create link: `EngineImage`, `KubectlImage`
+  and `BootstrapCodeBucket`/`Key` choose the code the stack runs. That code runs only as the stack's own roles
+  below, whose policies the pinned template fixes, so it reaches nothing those roles don't.
+- Anyone holding the policy can update or delete any `ampup-memory-*` stack in the account, so a colleague can
+  manage an install someone else launched. Deleting the stack keeps the memory's bucket.
+- The resource statements are bound to `aws:CalledVia: cloudformation.amazonaws.com`, not to this stack. A
+  principal that can also create other stacks (from another policy) could use them to make `ampup-memory-*` roles of
+  its own: give this policy to people who can't.
+
+The stack's own roles (what memstore runs as) are separate and narrower still: see the `EngineRole`, `AgentRole` and
+`BootstrapRole` policies in the template and [docs/design/privileges.md](../../../../docs/design/privileges.md).
+
+Check a change with `python3 tools/deploy/aws/cloudformation/check-launch-policy.py` (CI runs it): it fails when the
+template creates a resource type, or attaches a managed policy, the launch policy doesn't cover.
 
 ## Publishing
 

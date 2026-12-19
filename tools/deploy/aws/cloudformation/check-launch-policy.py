@@ -1,0 +1,89 @@
+#!/usr/bin/env python3
+"""Fails when memstore.yaml creates a resource type launch-policy.json doesn't cover.
+
+Every resource type the template uses is mapped to the policy statement that lets the person launching the stack
+create it. A new type in the template fails this check until the policy (and this map) are updated, so the policy
+can't fall behind what the stack makes. Run: python3 tools/deploy/aws/cloudformation/check-launch-policy.py
+"""
+import json
+import pathlib
+import re
+import sys
+
+HERE = pathlib.Path(__file__).parent
+
+# Resource type -> the policy statement (Sid) that covers it, and an action that statement must allow.
+COVERED = {
+    "AWS::EC2::VPC": ("NetworkThroughCloudFormation", "ec2:CreateVpc"),
+    "AWS::EC2::InternetGateway": ("NetworkThroughCloudFormation", "ec2:CreateInternetGateway"),
+    "AWS::EC2::VPCGatewayAttachment": ("NetworkThroughCloudFormation", "ec2:AttachInternetGateway"),
+    "AWS::EC2::RouteTable": ("NetworkThroughCloudFormation", "ec2:CreateRouteTable"),
+    "AWS::EC2::Route": ("NetworkThroughCloudFormation", "ec2:CreateRoute"),
+    "AWS::EC2::Subnet": ("NetworkThroughCloudFormation", "ec2:CreateSubnet"),
+    "AWS::EC2::SubnetRouteTableAssociation": ("NetworkThroughCloudFormation", "ec2:AssociateRouteTable"),
+    "AWS::EC2::SecurityGroup": ("NetworkThroughCloudFormation", "ec2:CreateSecurityGroup"),
+    "AWS::IAM::Role": ("StackRolesOnly", "iam:CreateRole"),
+    "AWS::EKS::Cluster": ("ClusterThroughCloudFormation", "eks:CreateCluster"),
+    "AWS::EKS::AccessEntry": ("ClusterThroughCloudFormation", "eks:CreateAccessEntry"),
+    "AWS::EKS::PodIdentityAssociation": ("ClusterThroughCloudFormation", "eks:CreatePodIdentityAssociation"),
+    "AWS::S3::Bucket": ("MemoryBucketThroughCloudFormation", "s3:CreateBucket"),
+    "AWS::S3::BucketPolicy": ("MemoryBucketThroughCloudFormation", "s3:PutBucketPolicy"),
+    "AWS::SecretsManager::Secret": ("AdminKeySecretThroughCloudFormation", "secretsmanager:CreateSecret"),
+    "AWS::Lambda::Function": ("BootstrapFunctionThroughCloudFormation", "lambda:CreateFunction"),
+    "AWS::CloudFront::VpcOrigin": ("HttpsThroughCloudFormation", "cloudfront:CreateVpcOrigin"),
+    "AWS::CloudFront::Distribution": ("HttpsThroughCloudFormation", "cloudfront:CreateDistribution"),
+}
+# Custom resources run in the bootstrap function, as its own role: the launcher only invokes it.
+CUSTOM = ("BootstrapFunctionThroughCloudFormation", "lambda:InvokeFunction")
+
+
+def main() -> int:
+    template = (HERE / "memstore.yaml").read_text()
+    policy = json.loads((HERE / "launch-policy.json").read_text())
+    statements = {s["Sid"]: s for s in policy["Statement"]}
+    types = sorted(set(re.findall(r"(?m)^    Type: ((?:AWS|Custom)::[A-Za-z0-9:]+)", template)))
+    problems = []
+    for t in types:
+        need = CUSTOM if t.startswith("Custom::") else COVERED.get(t)
+        if not need:
+            problems.append(f"{t}: not in launch-policy.json (add its create, read and delete actions, then map it here)")
+            continue
+        sid, action = need
+        actions = statements.get(sid, {}).get("Action", [])
+        actions = [actions] if isinstance(actions, str) else actions
+        if action not in actions:
+            problems.append(f"{t}: statement {sid} doesn't allow {action}")
+    managed = set(re.findall(r"arn:\$\{AWS::Partition\}:iam::aws:policy/([A-Za-z0-9/_-]+)", template))
+    allowed = {
+        a.split(":policy/", 1)[1]
+        for a in statements["OnlyTheManagedPoliciesTheTemplateNames"]["Condition"]["ArnEquals"]["iam:PolicyARN"]
+    }
+    for m in sorted(managed - allowed):
+        problems.append(f"managed policy {m}: the template attaches it, the launch policy doesn't allow attaching it")
+    for m in sorted(allowed - managed):
+        problems.append(f"managed policy {m}: the launch policy allows attaching it, the template never does")
+    # The template's URL may vary only in its key: a wildcard in the host would admit a bucket anyone can create
+    # (`<our bucket>evil`), whose template could make any role it likes as `ampup-memory-*`.
+    urls = statements["LaunchOnlyAmpUpTemplate"]["Condition"]["StringLike"]["cloudformation:TemplateUrl"]
+    for u in [urls] if isinstance(urls, str) else urls:
+        m = re.fullmatch(r"https://([a-z0-9.-]+)\.s3\.([a-z0-9-]+)\.amazonaws\.com/[^*]+/\*", u)
+        if not m or "*" in m.group(1):
+            problems.append(f"template URL {u}: name an exact bucket and region, with a wildcard only at the end of the key")
+    # Everything that creates or changes a resource works only when CloudFormation makes the call. The exceptions:
+    # the stack itself, reads, and service-linked roles (AWS makes those for the service, once per account).
+    not_via_cfn = {"LaunchOnlyAmpUpTemplate", "ManageOwnStack", "ConsoleReads", "ServiceLinkedRolesEksAndCloudFrontNeed"}
+    for sid, st in statements.items():
+        if sid in not_via_cfn or st.get("Effect") != "Allow":
+            continue
+        via = st.get("Condition", {}).get("ForAnyValue:StringEquals", {}).get("aws:CalledVia")
+        if via != "cloudformation.amazonaws.com":
+            problems.append(f"statement {sid}: allows changes without aws:CalledVia cloudformation.amazonaws.com")
+    for p in problems:
+        print(p, file=sys.stderr)
+    if not problems:
+        print(f"launch-policy.json covers all {len(types)} resource types in memstore.yaml")
+    return 1 if problems else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
