@@ -78,10 +78,14 @@ export function redact(text: string): string {
   return text.replace(SECRET, (m) => `${m.slice(0, 4)}\u2022\u2022\u2022\u2022`);
 }
 
-function statusOf(running: boolean, errors: number, failed: boolean): TRow["status"] {
+/** How a trace went. One whose top span never came or never said its end, and that is no longer running
+ * (traceLive's cap: it was killed, or its sender never sends that span), is `Incomplete`: not `OK`, as nothing
+ * says it ended well. */
+function statusOf(running: boolean, errors: number, failed: boolean, unfinished = false): TRow["status"] {
   if (running) return { tone: "run", text: "Running" };
   if (failed) return { tone: "bad", text: errors ? cap(failuresSaid(errors, true)) : "Failed" };
   if (errors) return { tone: "warn", text: cap(failuresSaid(errors, false)) };
+  if (unfinished) return { tone: "none", text: "Incomplete" };
   return { tone: "ok", text: "OK" };
 }
 
@@ -156,7 +160,7 @@ export function rowOfOtel(
     type: spec.label,
     chip: true,
     dataKind: spec.kind,
-    status: statusOf(running, t.errors, !!t.failed),
+    status: statusOf(running, t.errors, !!t.failed, t.unfinished === true),
     fb,
     auto,
     calls: t.calls ?? null,
@@ -174,7 +178,13 @@ export function rowOfOtel(
   };
 }
 
-export function rowOfGroup(session: string, traces: OtelListed[], fb: FeedbackCounts | undefined): TRow {
+export function rowOfGroup(
+  session: string,
+  traces: OtelListed[],
+  fb: FeedbackCounts | undefined,
+  running: ReadonlySet<string> = new Set(),
+): TRow {
+  const live = traces.some((t) => running.has(t.trace_id));
   const sum = (of: (t: OtelListed) => number | null | undefined) => {
     const said = traces.map(of).filter((x): x is number => x != null);
     return said.length ? said.reduce((a, b) => a + b, 0) : null;
@@ -188,7 +198,12 @@ export function rowOfGroup(session: string, traces: OtelListed[], fb: FeedbackCo
     sub: plural(traces.length, "trace"),
     type: "Session",
     chip: true,
-    status: statusOf(false, traces.reduce((a, t) => a + t.errors, 0), traces.some((t) => t.failed)),
+    status: statusOf(
+      live,
+      traces.reduce((a, t) => a + t.errors, 0),
+      traces.some((t) => t.failed),
+      traces.some((t) => t.unfinished === true),
+    ),
     fb,
     calls: sum((t) => t.calls),
     cached: sum((t) => t.cached) || undefined,

@@ -29,7 +29,8 @@
 //! - **A program's sessions** (`claude -p`, an SDK run: [`crate::sessions::automated`]) are listed with a person's
 //!   unless the request says `automated`: `false` keeps a person's alone, `true` a program's alone. It narrows the
 //!   window itself, before the kinds, the insights and the totals, so all of them count what the list shows.
-//!   `automated_sessions` is how many of the window's are a program's, whichever the request keeps.
+//!   `automated_sessions` is how many of the window's are a program's, whichever the request keeps, and
+//!   `hidden_threads` the conversations of those it left out.
 //! - **Worth a look** (`insights`) are the window's kinds of task that stand out, over every row it holds (not the
 //!   narrowed ones, as `kinds`): the costliest at the median, the one that goes wrong most, and one whose sessions
 //!   were handed no advice. A situation first, else its kind; none for a kind with fewer than [`INSIGHT_MIN`]
@@ -1114,8 +1115,19 @@ async fn whole(
         .iter()
         .filter(|r| crate::sessions::automated(r.first()))
         .count();
+    // The conversations of the sessions the narrowing leaves out: a page listing OpenTelemetry traces by the session
+    // they name leaves theirs out as well, rather than list a trace of a session it says it hides.
+    let mut hidden_threads: Vec<String> = Vec::new();
     if let Some(a) = automated {
-        rows.retain(|r| crate::sessions::automated(r.first()) == a);
+        rows.retain(|r| {
+            let keep = crate::sessions::automated(r.first()) == a;
+            if !keep && let Some(t) = r.first().session.as_ref().and_then(|s| s.thread.as_deref()) {
+                hidden_threads.push(t.to_string());
+            }
+            keep
+        });
+        hidden_threads.sort();
+        hidden_threads.dedup();
     }
     rows.sort_by(|a, b| (b.at, &b.first().answer_id).cmp(&(a.at, &a.first().answer_id)));
 
@@ -1384,6 +1396,7 @@ async fn whole(
         "of": if everyone { "everyone" } else { "you" },
         "people": people,
         "automated_sessions": automated_sessions,
+        "hidden_threads": hidden_threads,
         "priced_as": crate::pricing::PRICED_AS,
         "totals": {
             "sessions": total.sessions,
