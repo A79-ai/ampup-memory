@@ -4709,7 +4709,13 @@ async fn advise(
     // opening kept go instead.
     // A later message is asked too whether it starts a new task: one that does is answered so, with no advice, and
     // the session is cut where it starts, the next task's opened with it ([`cut_task`]).
-    let turn = (!opening_ask)
+    // A message the person typed while the agent worked (Codex: steering, the turn's `turn_id` again) is said within
+    // the task under way, never the start of another.
+    let steered = input["turn_id"]
+        .as_str()
+        .filter(|t| !t.is_empty())
+        .is_some_and(|t| !first("turn", &format!("{}-{t}", session_of(input))));
+    let turn = (!opening_ask && !steered)
         .then(|| task_turn(input, harness, prompt))
         .flatten();
     let mut ask = json!({"session_id": id, "harness": harness.session_name(), "question": prompt, "max_chars": MAX_ADVICE, "remembered": true});

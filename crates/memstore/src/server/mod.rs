@@ -18656,6 +18656,15 @@ async fn mcp(
                         o.remove(k);
                     }
                 }
+                // The conversation the call is made in, as the harness names it (never as the caller's arguments do).
+                if name == "get_advice"
+                    && let Some(o) = a.as_object_mut()
+                {
+                    o.remove(CODEX_THREAD);
+                    if let Some(t) = codex_thread(&req["params"]) {
+                        o.insert(CODEX_THREAD.into(), json!(t));
+                    }
+                }
                 // When a session happened (a backfill of past sessions), what it used and its name are the hook
                 // client's to say: an agent's own end is dated when it ends, and says nothing of its cost or name.
                 if name == "end_session"
@@ -22512,6 +22521,22 @@ async fn get_advice_step(
         }
         conversation = None;
     }
+    // An agent's call in a conversation its harness names (Codex, on every call: [`CODEX_THREAD`]) is made in that
+    // conversation's live session: the one it gave while that is open, else the one the hooks opened for the task it
+    // is on now (they cut the one it remembers), else, with the hooks not running, the conversation's own, opened by
+    // its name ([`crate::sessions::in_thread`]).
+    let thread = args[CODEX_THREAD].as_str().filter(|t| !t.is_empty());
+    let live = match thread {
+        Some(t)
+            if writes == Writes::Scope && event.is_ok() && moment.is_ok() && via.may_write() =>
+        {
+            crate::sessions::in_thread(store, scope, who, id, t)
+                .await
+                .map_err(runs_error)?
+        }
+        _ => None,
+    };
+    let id = live.as_deref().or(id);
     // The session the id stands for: a name the caller gave is its own, opened on first use.
     // With what it read of the log: the session's first read of its row (`crate::sessions::active_in`) reads from it.
     let (resolved, mut read) = match id {
@@ -22525,6 +22550,7 @@ async fn get_advice_step(
                 i,
                 question,
                 args["harness"].as_str(),
+                thread,
                 false,
             )
             .await
@@ -22902,6 +22928,7 @@ async fn end_session(
         id,
         task,
         args["harness"].as_str(),
+        None,
         backfill,
     )
     .await?;
@@ -22951,6 +22978,7 @@ async fn open_named(
     id: &str,
     context: &str,
     harness: Option<&str>,
+    thread: Option<&str>,
     backfill: bool,
 ) -> Result<(String, Option<crate::sessions::Read>)> {
     if !via.may_write() {
@@ -22968,9 +22996,11 @@ async fn open_named(
         .recorded
         .then(|| crate::sessions::recorded_harness(harness));
     let harness = marked.as_deref().or(harness);
-    crate::sessions::open_named(store, scope, who, &acl, id, context, harness, backfill)
-        .await
-        .map(|(id, read)| (id, Some(read)))
+    crate::sessions::open_named(
+        store, scope, who, &acl, id, context, harness, thread, backfill,
+    )
+    .await
+    .map(|(id, read)| (id, Some(read)))
 }
 
 /// `start_session`'s answer: the session id, and the advice for the opening context.
@@ -23061,6 +23091,18 @@ const ADVICE_PENDING: &str = "The advice for this task is still being looked up.
 
 /// Why a server with no model to route advice with has none.
 const NO_ROUTER: &str = "advice is routed by a model: this server has none";
+
+/// The argument a get_advice call carries, set here alone, naming the conversation it was made in ([`codex_thread`]).
+const CODEX_THREAD: &str = "_codex_thread";
+
+/// The conversation an MCP call was made in, where its harness names it: Codex sends its thread's id on every tool
+/// call, in `_meta`'s `x-codex-turn-metadata` (the `session_id` its hooks are given).
+fn codex_thread(params: &Value) -> Option<String> {
+    let t = params["_meta"]["x-codex-turn-metadata"]["thread_id"]
+        .as_str()?
+        .trim();
+    (!t.is_empty() && t.len() <= 128).then(|| t.to_string())
+}
 
 /// A session's advice step with nothing new to serve.
 const NO_NEW_ADVICE: &str =

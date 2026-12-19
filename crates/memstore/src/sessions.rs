@@ -1137,7 +1137,27 @@ pub async fn opened(
     }
     let asker = l.asker.clone();
     measure!("session_buffer", put(store, scope, &asker, l));
+    // Every server reads a new session within seconds, not at the next flush: the harness's next call (its end, its
+    // agent's step) may reach another server, which would otherwise take it for a name and open a copy of it
+    // ([`open_named`]).
+    flush_soon();
     Ok(served)
+}
+
+/// How soon after a session opens its row is committed ([`flush_soon`]).
+const OPEN_FLUSH: Duration = Duration::from_secs(2);
+
+/// Has the held rows flushed [`OPEN_FLUSH`] from now, once however many sessions open meanwhile.
+fn flush_soon() {
+    static PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if PENDING.swap(true, std::sync::atomic::Ordering::AcqRel) {
+        return;
+    }
+    tokio::spawn(async {
+        tokio::time::sleep(OPEN_FLUSH).await;
+        PENDING.store(false, std::sync::atomic::Ordering::Release);
+        FLUSH_NOW.notify_one();
+    });
 }
 
 /// The session `id` stands for, for `who`: itself if a session has that id (one start_session opened), else the
@@ -1155,6 +1175,7 @@ pub async fn open_named(
     id: &str,
     context: &str,
     harness: Option<&str>,
+    thread: Option<&str>,
     backfill: bool,
 ) -> Result<(String, Read)> {
     let own = named_copy(id, who.user());
@@ -1170,11 +1191,7 @@ pub async fn open_named(
         }
         return Ok((id.to_string(), read));
     }
-    let named = (8..=MAX_ID).contains(&id.len())
-        && id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'));
-    if !named {
+    if !nameable(id) {
         return Err(refuse(format!("no session {id} that you started")));
     }
     if sessions.iter().any(|l| l.answer_id == own) {
@@ -1186,7 +1203,11 @@ pub async fn open_named(
         .map(str::trim)
         .filter(|h| !h.is_empty())
         .map_or("named".to_string(), |h| head(h, 40));
-    let opening = json!({"harness": harness, "context": context});
+    let mut opening = json!({"harness": harness, "context": context});
+    // The conversation it was opened in, where the harness names it ([`in_thread`]): its later calls find it there.
+    if let Some(t) = thread {
+        opening["thread"] = json!(t);
+    }
     let l = start(store, scope, who, acl, &opening, Some(&own), backfill, None).await?;
     opened(store, scope, l, None).await?;
     Ok((own, read))
@@ -1230,6 +1251,14 @@ const HOOKS_RAN_FOR: Duration = Duration::from_secs(600);
 
 /// Longest session id a caller may name.
 const MAX_ID: usize = 64;
+
+/// Whether a caller may open a session by naming `id` ([`open_named`]): 8 to [`MAX_ID`] letters, digits, `-` or `_`.
+fn nameable(id: &str) -> bool {
+    (8..=MAX_ID).contains(&id.len())
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
 
 /// The id of the session `user` opens by naming `id` when no session has it ([`open_named`]): `id`, a dot and a hash
 /// of who named it.
@@ -2830,6 +2859,10 @@ pub async fn open_in_thread(
     // The log's entries of all of them ([`start`] counts them next); the rows held for the next flush only of the
     // thread's, as before: nothing else is listed here.
     let (all, read) = read_where(store, scope, None, today, ours).await?;
+    // The next task's start (`after`, the session its hook just cut) is never that session, nor one from before it:
+    // on a server that hasn't seen the cut yet, the session it ended still looks open.
+    let after = text(args, "after");
+    let cut_at = after.and_then(|a| all.iter().find(|l| l.answer_id == a).map(|l| l.asked_at));
     let open = all
         .into_iter()
         .filter(|l| {
@@ -2837,10 +2870,48 @@ pub async fn open_in_thread(
                 && !discarded(l)
                 && !backfilled(l)
                 && l.session.as_ref().is_some_and(|s| s.ended_at.is_none())
+                && after != Some(l.answer_id.as_str())
+                && cut_at.is_none_or(|c| l.asked_at > c)
         })
         .max_by_key(|l| l.asked_at)
         .map(Arc::unwrap_or_clone);
     Ok((open, Some(read)))
+}
+
+/// The session an agent's call in conversation `thread` (Codex names it on every call: `_meta`'s turn metadata) is
+/// made in, where that isn't the one the call gave: None while `id`, the one it gave, is still open (or isn't the
+/// caller's: the step says so). Once `id` has ended for good (the hook cut it at a new task, or the conversation
+/// ended and was resumed), the newest session `who` has open in that conversation. Where it gave none, that one, or
+/// the conversation's own id, opened by that name ([`open_named`]): two calls at once on two servers open one session
+/// (the same copy id), not one each.
+pub async fn in_thread(
+    store: &Store,
+    scope: &Scope,
+    who: &Principal,
+    id: Option<&str>,
+    thread: &str,
+) -> Result<Option<String>> {
+    let thread = head(thread, MAX_THREAD);
+    if let Some(given) = id {
+        let Ok(mut l) = Box::pin(find(store, scope, who, given)).await else {
+            return Ok(None);
+        };
+        // This server's newer row (a cut held for the next flush) says more than the catalog's open one.
+        if !ended_final(&l)
+            && let Some(h) = BUFFER.lock().unwrap().get(&key(store, scope, given))
+        {
+            l = h.l.clone();
+        }
+        if !ended_final(&l) {
+            return Ok(None);
+        }
+    }
+    let (open, _) = open_in_thread(store, scope, who, &json!({"thread": &thread})).await?;
+    Ok(match (open, id) {
+        (Some(l), _) => Some(l.answer_id),
+        (None, None) if nameable(&thread) => Some(thread),
+        (None, _) => None,
+    })
 }
 
 /// Session `id`, as it stands, if `who` started it.
