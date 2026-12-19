@@ -5143,6 +5143,7 @@ async fn ingest_episodes(
     };
     let mut episodes = Vec::with_capacity(items.len());
     let mut sizes = Vec::with_capacity(items.len());
+    let mut sources = Vec::with_capacity(items.len());
     let mut replaces = std::collections::BTreeSet::new();
     let mut redacted = crate::pii::Found::default();
     let pii_store = state.store.read().unwrap().clone();
@@ -5151,6 +5152,7 @@ async fn ingest_episodes(
         let source = e["source"].as_str().unwrap_or_default();
         let text = e["body"].as_str().unwrap_or_default();
         sizes.push(text.len());
+        sources.push(source.to_string());
         if source.is_empty() || text.is_empty() {
             return Err(bad(format!("episodes[{i}] needs a source and a body")));
         }
@@ -5317,6 +5319,25 @@ async fn ingest_episodes(
         episodes.len(),
         same.len()
     );
+    // A plugin session's exported copy that landed costs no credits, as the org's cap doesn't count it. What was
+    // held already, or waits for its owners, is charged as before: only what landed was counted in.
+    let sizes = match scope.org_name() {
+        Some(org) if order.len() == sizes.len() => {
+            let landed: std::collections::HashSet<&str> =
+                episodes.iter().map(|e| e.episode_id.as_str()).collect();
+            let (mut new, mut rest) = (Vec::new(), Vec::new());
+            for ((id, source), size) in order.iter().zip(&sources).zip(sizes) {
+                match landed.contains(id.as_str()) {
+                    true => new.push((source.as_str(), size)),
+                    false => rest.push(size),
+                }
+            }
+            let (sources, sizes): (Vec<&str>, Vec<usize>) = new.into_iter().unzip();
+            rest.extend(crate::workspace::billed(&store, org, &sources, sizes).await);
+            rest
+        }
+        _ => sizes,
+    };
     crate::usage::METER.ingested(scope.org_name(), sizes);
     let mut out = json!({
         "committed": episodes.len() + same.len(),

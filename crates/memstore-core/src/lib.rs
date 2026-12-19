@@ -9394,8 +9394,10 @@ impl Store {
                 if let (Ok(()), Some(r)) = (&result, p.capped.take()) {
                     r.landed();
                 }
-                if let (Ok(()), Some(w)) = (&result, p._workspace.as_mut()) {
-                    w.landed();
+                if result.is_ok()
+                    && let Some(org) = p.scope.org_name()
+                {
+                    workspace::landed(org, p.episodes.iter().map(|e| e.source.as_str()));
                 }
                 // Given back before the caller hears, so its next write isn't counted against the cap twice
                 // (once in the catalog, once still held).
