@@ -910,35 +910,29 @@ impl CopyNote {
         }
     }
 
-    /// The write settled: its copies are no longer in flight, and, where it landed, they hold from now on.
+    /// The write settled: its copies are no longer in flight, and, where it landed, they hold from now on. Both
+    /// under both locks, taken in [`note_copies`]'s order, so no check sees them in neither.
     fn settle(self, org: &str, landed: bool) {
-        {
-            let mut all = PENDING_COPIES.lock().unwrap();
-            if let Some(p) = all.get_mut(org) {
-                for (s, n) in &self.copies {
-                    if let Some(m) = p.get_mut(s) {
-                        *m = m.saturating_sub(*n);
-                        if *m == 0 {
-                            p.remove(s);
-                        }
+        let mut copies = COPIES.lock().unwrap();
+        let mut all = PENDING_COPIES.lock().unwrap();
+        if let Some(p) = all.get_mut(org) {
+            for (s, n) in &self.copies {
+                if let Some(m) = p.get_mut(s) {
+                    *m = m.saturating_sub(*n);
+                    if *m == 0 {
+                        p.remove(s);
                     }
                 }
-                if p.is_empty() {
-                    all.remove(org);
-                }
+            }
+            if p.is_empty() {
+                all.remove(org);
             }
         }
-        if landed {
-            self.apply(org);
-        }
-    }
-
-    fn apply(self, org: &str) {
-        let mut all = COPIES.lock().unwrap();
-        let Some(c) = all.get_mut(org) else { return };
-        c.plugin.extend(self.plugin);
-        for (s, n) in self.copies {
-            *c.copies.entry(s).or_default() += n;
+        if landed && let Some(c) = copies.get_mut(org) {
+            c.plugin.extend(self.plugin);
+            for (s, n) in self.copies {
+                *c.copies.entry(s).or_default() += n;
+            }
         }
     }
 }
