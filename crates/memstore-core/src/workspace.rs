@@ -665,10 +665,8 @@ impl WsReservation {
 
 impl Drop for WsReservation {
     fn drop(&mut self) {
-        if self.landed
-            && let Some(note) = self.copies.take()
-        {
-            note.apply(&self.ws);
+        if let Some(note) = self.copies.take() {
+            note.settle(&self.ws, self.landed);
         }
         if let Some(p) = WS_PENDING.lock().unwrap().get_mut(&self.ws) {
             p.episodes -= self.episodes;
@@ -775,6 +773,9 @@ pub async fn check_write(
             return Err(crate::limits::episode_cap(ws, cap, have, episodes as u64).into());
         }
     }
+    if let Some(note) = &copies {
+        note.hold(ws);
+    }
     let mut p = WS_PENDING.lock().unwrap();
     let p = p.get_mut(ws).expect("entered above");
     p.episodes += counted as u64;
@@ -838,6 +839,11 @@ impl Copies {
 static COPIES: std::sync::LazyLock<Mutex<HashMap<String, Copies>>> =
     std::sync::LazyLock::new(Default::default);
 
+/// Per org, per session, the copies of writes let through whose commits haven't settled: counted toward a session's
+/// [`UNCOUNTED_PER_SESSION`] with those read, so writes racing each other can't each find room under it.
+static PENDING_COPIES: std::sync::LazyLock<Mutex<HashMap<String, HashMap<String, u64>>>> =
+    std::sync::LazyLock::new(Default::default);
+
 /// The OpenTelemetry copies of `org`'s sessions that the plugin records too: a team that sends both has each such
 /// session kept twice, and its plan counts the session once. The `source` column of every scope's episodes is
 /// read, every [`COPIES_RECOUNT`] at most; an OpenTelemetry-only session's copies count, as its only record.
@@ -895,6 +901,38 @@ pub struct CopyNote {
 }
 
 impl CopyNote {
+    /// Holds the note's copies as in flight (under the org's check lock), until [`CopyNote::settle`].
+    fn hold(&self, org: &str) {
+        let mut all = PENDING_COPIES.lock().unwrap();
+        let p = all.entry(org.to_string()).or_default();
+        for (s, n) in &self.copies {
+            *p.entry(s.clone()).or_default() += n;
+        }
+    }
+
+    /// The write settled: its copies are no longer in flight, and, where it landed, they hold from now on.
+    fn settle(self, org: &str, landed: bool) {
+        {
+            let mut all = PENDING_COPIES.lock().unwrap();
+            if let Some(p) = all.get_mut(org) {
+                for (s, n) in &self.copies {
+                    if let Some(m) = p.get_mut(s) {
+                        *m = m.saturating_sub(*n);
+                        if *m == 0 {
+                            p.remove(s);
+                        }
+                    }
+                }
+                if p.is_empty() {
+                    all.remove(org);
+                }
+            }
+        }
+        if landed {
+            self.apply(org);
+        }
+    }
+
     fn apply(self, org: &str) {
         let mut all = COPIES.lock().unwrap();
         let Some(c) = all.get_mut(org) else { return };
@@ -921,8 +959,12 @@ async fn note_copies(store: &Store, org: &str, sources: &[&str]) -> Result<CopyN
         .iter()
         .filter_map(|s| plugin_session_of(s))
         .collect();
+    let pending = PENDING_COPIES.lock().unwrap();
+    let pending = pending.get(org);
     for s in sources.iter().filter_map(|s| session_copy_of(s)) {
-        let had = c.copies.get(s).copied().unwrap_or(0) + note.copies.get(s).copied().unwrap_or(0);
+        let had = c.copies.get(s).copied().unwrap_or(0)
+            + pending.and_then(|p| p.get(s)).copied().unwrap_or(0)
+            + note.copies.get(s).copied().unwrap_or(0);
         if (c.plugin.contains(s) || plugin.contains(s)) && had < UNCOUNTED_PER_SESSION {
             note.uncounted += 1;
         }
