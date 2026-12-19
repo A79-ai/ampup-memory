@@ -5429,7 +5429,8 @@ pub async fn warm_for_serving(store: &Store, scope: &Scope) -> Result<()> {
 }
 
 /// [`warm`] without the index probes and the passages' warm-up: main's state is pinned, newer index versions are
-/// opened and the tail is embedded, but no index file is read into the index cache. For a keep-warm round against a
+/// opened (the passage index's with one probe, [`passages::keep_current`]) and the tail is embedded, but no other
+/// index file is read into the index cache. For a keep-warm round against a
 /// full cache, where what the probes load evicts what searches hold.
 pub async fn warm_unprobed(store: &Store, scope: &Scope) -> Result<()> {
     warming(store, scope, Warm::Refresh).await
@@ -5532,7 +5533,10 @@ async fn warm_once(store: &Store, scope: &Scope, mode: Warm) -> Result<()> {
         }
     }
     if mode == Warm::Refresh {
-        return Ok(());
+        // The passage index too is kept current, as `open_cached` keeps the facts' above.
+        crate::priority::pause_for_reads().await;
+        running.step(format!("warm {scope}: passage index"));
+        return passages::keep_current(store, scope, q.as_ref()).await;
     }
     let keyword = keyword_queries(&fact_terms(query), false, None)?;
     for ds in [&index.open, &index.closed].into_iter().flatten() {
