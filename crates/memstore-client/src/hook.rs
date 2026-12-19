@@ -5,9 +5,10 @@
 //!   said and the files it changed, with secret-looking words redacted, is remembered with `POST /remember`
 //!   under the source `claude-code:<repo>:<session id>`, for its author. Facts aren't extracted from it: the
 //!   memstore session's own record (`end`, below) is, once the session ends, so a session is read for facts once.
-//! - `session-start` (SessionStart): what the memory holds about the repo is added to Claude's context, and a
-//!   memstore session is opened for it (`start_session`, memstore's `sessions`). In Claude Code, the skills the
-//!   team imported are brought to `~/.claude/skills` in the background ([`team_skills`]).
+//! - `session-start` (SessionStart): a memstore session is opened for it (`start_session`, memstore's `sessions`),
+//!   then what the memory holds about the repo is asked for in that session and added to Claude's context with the
+//!   next hook. In Claude Code, the skills the team imported are brought to `~/.claude/skills` in the background
+//!   ([`team_skills`]).
 //! - `prompt` (UserPromptSubmit): on a session's first prompt, search runs independently of `get_advice`
 //!   and the notes the user and their team asked to be remembered. Facts ready with the advice come along.
 //!   A later hook can hand on source IDs for a fresh read when the search takes longer. The start and
@@ -2305,20 +2306,13 @@ async fn run_event(event: &str, harness: Harness) -> Result<()> {
         if !(has_work(event, &input) && due(event, &input))
             || (!waits && detach(&raw, event, harness).is_ok())
         {
-            // What is on this machine already: a continued session's line and what the memory held about the repo
-            // when last asked (a harness with no later hook gets nothing else), the open session's line and what its
-            // user asked to be remembered, then the inbox, as much as the context takes.
+            // What is on this machine already: a continued session's line, the open session's line and what its
+            // user asked to be remembered, then the inbox, as much as the context takes. The repo's recall comes
+            // from the copy once its session is open ([`started_session`]), through the inbox. (A repo recall an
+            // older client kept on the machine for the next start is no longer read; `prune_markers` takes it.)
             let mut parts = vec![local_note];
             if event == "session-start" {
                 parts.push(continued(&input));
-                let kept = match git_repo(&input) {
-                    Some(r) => {
-                        let client = Client::from_env(Duration::from_secs(1));
-                        claim_or_read("recall", &recall_key(&client, &r).await, false)
-                    }
-                    None => None,
-                };
-                parts.push(kept.and_then(|t| within(&t, START_FACTS)));
             }
             if event == "prompt" {
                 parts.push(opened_line(&input));
@@ -2460,9 +2454,10 @@ async fn run_event(event: &str, harness: Harness) -> Result<()> {
             }
             // A waiting start (Cursor) has no later hook to run a slow search in.
             // Give the repo lookup and import their own lifetime. A retry opens only.
+            // The repo lookup names the session, so it waits for the opening: within the start's own time, or
+            // not at all (a recall naming no session is never asked: [`started_session`]).
             if !detached {
                 let deadline = tokio::time::Instant::now() + START_WAIT;
-                let job = hook_recall::launch(&client, &input, harness, None).await;
                 let opened = match tokio::time::timeout_at(
                     deadline,
                     continue_or_open(&client, &input, harness),
@@ -2477,8 +2472,13 @@ async fn run_event(event: &str, harness: Harness) -> Result<()> {
                         None
                     }
                 };
+                let session = started_session(&input, opened.is_some());
+                let job = hook_recall::launch(&client, &input, harness, None, session).await;
                 let recalled = match job {
-                    Some(j) => hook_recall::take(&client, &input, Some(&j), START_FACTS).await,
+                    Some(j) => {
+                        hook_recall::wait(&j, deadline).await;
+                        hook_recall::take(&client, &input, Some(&j), START_FACTS).await
+                    }
                     None => None,
                 };
                 return say(
@@ -2490,42 +2490,33 @@ async fn run_event(event: &str, harness: Harness) -> Result<()> {
             }
             // This copy publishes the session marker inside open_session, independently
             // of the other work. No foreground hook waits for the copy to exit.
+            // What the memory holds about the repo is asked once the session is open, naming it: in an org running a
+            // holdout, the server answers a recall naming no session with nothing, as that session's arm isn't drawn
+            // yet. Its answer is this session's alone, handed on by the next hook (the inbox), never kept for another
+            // session's start, which may be in the other arm.
             let repo = git_repo(&input);
-            let about = format!("about {}", repo.as_deref().unwrap_or_default());
-            let (opened, recalled, imported) = tokio::join!(
+            let ((opened, recalled), imported) = tokio::join!(
                 async {
-                    let result = continue_or_open(&client, &input, harness).await;
+                    let opened = continue_or_open(&client, &input, harness).await;
                     if let Some(o) = &opening {
                         o.abort();
                     }
-                    result
-                },
-                async {
-                    match &repo {
-                        Some(r) => recall(&client, r, &about, START_FACTS, (false, None)).await,
-                        None => Ok(None),
-                    }
+                    let session = started_session(&input, matches!(opened, Ok(Some(_))));
+                    let recalled = match (&repo, session) {
+                        (Some(r), Some(id)) => {
+                            let about = format!("about {r}");
+                            recall(&client, r, &about, START_FACTS, (false, Some(id))).await
+                        }
+                        _ => Ok(None),
+                    };
+                    (opened, recalled)
                 },
                 import_starter(&client, &input)
             );
             if let Err(e) = imported {
                 warn(format!("starter memory wasn't imported: {e:#}"));
             }
-            // Kept for the repo's next session's start, which hands it on at once. This session's start had the
-            // last one, if there was one: then this one is the next session's alone.
-            let cache = match repo.as_deref() {
-                Some(r) => marker("recall", &recall_key(&client, r).await),
-                None => None,
-            };
-            let served = cache.as_ref().is_some_and(|c| c.exists());
-            // Without the claims of absence: the server checks one as of each read, so a copy handed later can't.
-            if let (Some(c), Ok(found)) = (&cache, &recalled) {
-                let _ = match found.as_ref().and_then(|r| r.kept.as_ref()) {
-                    Some(text) => write_whole(c, text),
-                    None => std::fs::remove_file(c).map_err(Into::into),
-                };
-            }
-            let recalled = recalled.map(|r| r.map(|r| r.now).filter(|_| !served));
+            let recalled = recalled.map(|r| r.map(|r| r.now));
             if let Err(e) = opened {
                 warn(format!("no session: {e:#}"));
             }
@@ -2561,7 +2552,7 @@ async fn run_event(event: &str, harness: Harness) -> Result<()> {
             let tries = tries && first("tried", session);
             let deadline = tokio::time::Instant::now() + first_prompt_try(harness);
             let job = if !retry && (every || first("recalled", session)) {
-                hook_recall::launch(&client, &input, harness, Some(query_of(prompt))).await
+                hook_recall::launch(&client, &input, harness, Some(query_of(prompt)), None).await
             } else {
                 None
             };
@@ -4238,13 +4229,10 @@ fn write_whole(path: &Path, text: &str) -> Result<()> {
     Ok(())
 }
 
-/// Marker `kind` of `key`'s text: read, or with `claim` taken out (renamed first, so one hook alone takes it when
-/// several run at once). None when there is none.
-/// Where the repo `repo`'s last recall is kept for its next session's start: per memory and reader as well as per
-/// repo (the server, org, team and scope `client` reads, and who it reads as), so a session is never handed what
-/// another memory, or another person in the same one, holds about the same repo, nor writes it into its own
-/// memory with its transcript. The signed-in user stands for the reader, not their token, which is refreshed.
-async fn recall_key(client: &Client, repo: &str) -> String {
+/// Who reads the memory, as the start of a hook's search job's name ([`hook_recall`]): the server, org, team and scope
+/// `client` reads, and who it reads as, so a hook never takes a search another memory, or another person in the same
+/// one, ran. The signed-in user stands for the reader, not their token, which is refreshed.
+async fn reader_key(client: &Client) -> String {
     use sha2::{Digest, Sha256};
     let reader = match &client.auth {
         Auth::Fixed(token) => format!("token:{}", token.as_deref().unwrap_or("")),
@@ -4265,9 +4253,11 @@ async fn recall_key(client: &Client, repo: &str) -> String {
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect();
-    format!("{repo}-{hex}")
+    format!("reader-{hex}")
 }
 
+/// Marker `kind` of `key`'s text: read, or with `claim` taken out (renamed first, so one hook alone takes it when
+/// several run at once). None when there is none.
 fn claim_or_read(kind: &str, key: &str, claim: bool) -> Option<String> {
     let m = marker(kind, key)?;
     if !claim {
@@ -4877,6 +4867,14 @@ async fn continue_or_open(
         Some(line) => Ok(Some(line)),
         None => open_session(client, input, harness, "", None).await,
     }
+}
+
+/// The memory session a start's repo recall names: the one it opened or continues (`opened`: the opening answered
+/// with one), read back from its marker, as another opening of this conversation may have won ([`open_session`]).
+/// None when the start has none, or its conversation ended: then nothing is recalled, since a recall naming no session
+/// can't be told which arm of a holdout it is in.
+fn started_session(input: &Value, opened: bool) -> Option<String> {
+    session_id(input).filter(|_| opened && !ended(input))
 }
 
 /// The open session a resumed or compacted conversation continues, as context; none for any other start.
@@ -6748,17 +6746,15 @@ fn query_of(prompt: &str) -> String {
 
 struct Recall {
     now: String,
-    kept: Option<String>,
     late: Option<String>,
 }
 
 /// The results best matching `query`, as context, in at most `max` characters: each fact with what the server says
-/// beside it ([`beside`]); and the same without the claims of absence among them, for the repo's recall cache
-/// ([`absence_claim`]). `judge`: a prompt's recall, which the server judges for what the answer needs, not only what
-/// the prompt's words match (a server from before it searches as it did). `session`: the memory session it is for,
-/// where one is open (`in_session`): the server answers nothing to a recall in a session of the holdout arm, nor to
-/// one naming none while a holdout runs. A start names none: its session isn't open yet, and what it recalls is
-/// kept for the next session's start (an empty answer clears what was kept, so a holdout empties that too).
+/// beside it ([`beside`]). `judge`: a prompt's recall, which the server judges for what the answer needs, not only
+/// what the prompt's words match (a server from before it searches as it did). `session`: the memory session it is
+/// for (`in_session`): the server answers nothing to a recall in a session of the holdout arm, nor to one naming none
+/// while a holdout runs, so the hooks ask only once the session is open ([`started_session`]). What it finds is that
+/// session's alone, never kept for another's start, which may be in the other arm.
 async fn recall(
     client: &Client,
     query: &str,
@@ -6787,13 +6783,13 @@ async fn recall(
     if facts.is_empty() && passages.is_empty() {
         return Ok(None);
     }
-    // The facts, with the claims of absence among them or without.
-    let render = |claims: bool| {
+    // The facts, then the episodes whose text matches though no fact cites them.
+    let now = {
         let mut context = format!(
             "{RECALL_LEAD}, facts {what}. Each cites its source episodes; \
              read one with the AmpUp Memory get_episode tool, search more with search_memory.\n"
         );
-        for f in facts.iter().filter(|f| claims || !absence_claim(f)) {
+        for f in &facts {
             let s = |k: &str| f[k].as_str().unwrap_or_default().to_string();
             context.push_str(&format!(
                 "- {} · {}: {}{}\n",
@@ -6804,9 +6800,6 @@ async fn recall(
             ));
             // The facts a hit brings with it (its entity's others from the same source), under it.
             for m in f["facts"].as_array().into_iter().flatten() {
-                if !claims && absence_claim(m) {
-                    continue;
-                }
                 let s = |k: &str| m[k].as_str().unwrap_or_default().to_string();
                 context.push_str(&format!(
                     "  - {}: {}{}\n",
@@ -6833,9 +6826,8 @@ async fn recall(
         }
         within(&context, max)
     };
-    Ok(render(true).map(|now| Recall {
+    Ok(now.map(|now| Recall {
         now,
-        kept: render(false),
         late: hook_recall::pointers(&facts, &passages),
     }))
 }
@@ -6851,16 +6843,6 @@ fn beside(f: &Value) -> String {
         .filter(|n| !n.is_empty())
         .map(|n| format!(" — {n}"))
         .collect()
-}
-
-/// Whether a fact the server answered with is a claim that something didn't happen (nothing arrived, a feed
-/// stopped), which it checks against what arrived as of each read: a copy of it handed later (the repo's recall
-/// cache, handed at the next session's start) could no longer say whether it holds.
-fn absence_claim(f: &Value) -> bool {
-    f["freshness"]["mark"] == "contradicted"
-        || f["freshness"]
-            .as_object()
-            .is_some_and(|o| o.contains_key("checked"))
 }
 
 /// `text` (recalled facts: a lead line, then one line a fact, the facts it brings indented under it) in at most

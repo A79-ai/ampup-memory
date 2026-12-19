@@ -87,8 +87,8 @@ none is installed, and checks once a day for a newer one. With a client built fr
   passed on only if a decisions model finds it useful now: 0.6 at a step a new message from the user came with
   (`AMPUP_MEMORY_ADVICE_HAND_ON_MIN`), 0.7 at one where Claude only moves on to its next step
   (`AMPUP_MEMORY_ADVICE_HAND_ON_NO_MESSAGE_MIN`). At most one ask per 30 seconds and 12 pieces of advice per session.
-- **Recall.** Facts the memory held about the repo are added at session start; the first prompt's best-matching
-  facts come with the advice.
+- **Recall.** Facts the memory holds about the repo are asked for once the session is open, in it, and reach Claude
+  with the next hook (the first prompt); the first prompt's best-matching facts come with the advice.
 - **Ended with its trace.** SessionEnd ends the session with a trace (each prompt, each answer shortened, each tool
   call with shortened arguments and the first 200 characters of its result, under 20,000 characters) and Claude's
   last answer as the outcome. Only its person can read the trace.
