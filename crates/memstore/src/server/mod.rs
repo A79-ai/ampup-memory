@@ -5143,6 +5143,7 @@ async fn ingest_episodes(
     };
     let mut episodes = Vec::with_capacity(items.len());
     let mut sizes = Vec::with_capacity(items.len());
+    let mut sources = Vec::with_capacity(items.len());
     let mut replaces = std::collections::BTreeSet::new();
     let mut redacted = crate::pii::Found::default();
     let pii_store = state.store.read().unwrap().clone();
@@ -5151,6 +5152,7 @@ async fn ingest_episodes(
         let source = e["source"].as_str().unwrap_or_default();
         let text = e["body"].as_str().unwrap_or_default();
         sizes.push(text.len());
+        sources.push(source.to_string());
         if source.is_empty() || text.is_empty() {
             return Err(bad(format!("episodes[{i}] needs a source and a body")));
         }
@@ -5317,6 +5319,14 @@ async fn ingest_episodes(
         episodes.len(),
         same.len()
     );
+    // A plugin session's exported copy costs no credits, as the org's cap doesn't count it.
+    let sizes = match scope.org_name() {
+        Some(org) => {
+            let sources: Vec<&str> = sources.iter().map(String::as_str).collect();
+            crate::workspace::billed(&store, org, &sources, sizes).await
+        }
+        None => sizes,
+    };
     crate::usage::METER.ingested(scope.org_name(), sizes);
     let mut out = json!({
         "committed": episodes.len() + same.len(),

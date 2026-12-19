@@ -651,22 +651,14 @@ pub struct WsReservation {
     ws: String,
     episodes: u64,
     facts: u64,
-    /// What the write adds to its org's [`Copies`], held until it lands.
+    /// The copies the write adds per session, held as in flight until it settles.
     copies: Option<CopyNote>,
-    landed: bool,
-}
-
-impl WsReservation {
-    /// The write's commit landed: what it adds to its org's [`Copies`] holds from now on.
-    pub fn landed(&mut self) {
-        self.landed = true;
-    }
 }
 
 impl Drop for WsReservation {
     fn drop(&mut self) {
         if let Some(note) = self.copies.take() {
-            note.settle(&self.ws, self.landed);
+            note.settle(&self.ws);
         }
         if let Some(p) = WS_PENDING.lock().unwrap().get_mut(&self.ws) {
             p.episodes -= self.episodes;
@@ -785,7 +777,6 @@ pub async fn check_write(
         episodes: counted as u64,
         facts: facts as u64,
         copies,
-        landed: false,
     }))
 }
 
@@ -895,7 +886,6 @@ async fn copies_now(store: &Store, org: &str) -> Result<()> {
 /// and how many of its episodes the plan cap leaves uncounted. Worked out before the write and held by its
 /// reservation, so a write refused or failed changes nothing.
 pub struct CopyNote {
-    plugin: Vec<String>,
     copies: HashMap<String, u64>,
     uncounted: usize,
 }
@@ -910,10 +900,9 @@ impl CopyNote {
         }
     }
 
-    /// The write settled: its copies are no longer in flight, and, where it landed, they hold from now on. Both
-    /// under both locks, taken in [`note_copies`]'s order, so no check sees them in neither.
-    fn settle(self, org: &str, landed: bool) {
-        let mut copies = COPIES.lock().unwrap();
+    /// The write settled: its copies are no longer in flight. One that landed was added to its org's [`Copies`]
+    /// first ([`landed`]), so for a moment they count twice, never not at all.
+    fn settle(self, org: &str) {
         let mut all = PENDING_COPIES.lock().unwrap();
         if let Some(p) = all.get_mut(org) {
             for (s, n) in &self.copies {
@@ -928,12 +917,6 @@ impl CopyNote {
                 all.remove(org);
             }
         }
-        if landed && let Some(c) = copies.get_mut(org) {
-            c.plugin.extend(self.plugin);
-            for (s, n) in self.copies {
-                *c.copies.entry(s).or_default() += n;
-            }
-        }
     }
 }
 
@@ -942,7 +925,6 @@ async fn note_copies(store: &Store, org: &str, sources: &[&str]) -> Result<CopyN
     copies_now(store, org).await?;
     let all = COPIES.lock().unwrap();
     let mut note = CopyNote {
-        plugin: Vec::new(),
         copies: HashMap::new(),
         uncounted: 0,
     };
@@ -964,8 +946,63 @@ async fn note_copies(store: &Store, org: &str, sources: &[&str]) -> Result<CopyN
         }
         *note.copies.entry(s.to_string()).or_default() += 1;
     }
-    note.plugin = plugin.into_iter().map(String::from).collect();
     Ok(note)
+}
+
+/// A commit to `org` of episodes from `sources` landed: the plugin's sessions among them and the OpenTelemetry
+/// copies they add are noted in the org's [`Copies`], if it has been read, whether or not its plan has a cap (its
+/// credits skip the same copies, [`billed`]). In memory only: an org that never exported is never read for it.
+pub fn landed<'a>(org: &str, sources: impl IntoIterator<Item = &'a str>) {
+    let mut all = COPIES.lock().unwrap();
+    let Some(c) = all.get_mut(org) else { return };
+    for source in sources {
+        if let Some(s) = session_copy_of(source) {
+            *c.copies.entry(s.to_string()).or_default() += 1;
+        } else if let Some(s) = plugin_session_of(source) {
+            c.plugin.insert(s.to_string());
+        }
+    }
+}
+
+/// Of a landed ingest to `org` of episodes with these sources and body sizes, the sizes its credits are charged
+/// for: an OpenTelemetry copy of a session the plugin records is free, as its plan's cap leaves it uncounted, up to
+/// [`UNCOUNTED_PER_SESSION`] copies of a session. A copy that arrives before its session's first transcript part is
+/// charged; the cap counts it until its next recount. Called after [`landed`], so this write's copies are counted.
+pub async fn billed(store: &Store, org: &str, sources: &[&str], sizes: Vec<usize>) -> Vec<usize> {
+    if !sources.iter().any(|s| session_copy_of(s).is_some()) {
+        return sizes;
+    }
+    if let Err(e) = copies_now(store, org).await {
+        eprintln!("memstore: {org}'s exported copies not read, all are charged: {e:#}");
+        return sizes;
+    }
+    let all = COPIES.lock().unwrap();
+    let Some(c) = all.get(org) else { return sizes };
+    // This write's copies of each session, to number them after those the org held before it.
+    let mut here: HashMap<&str, u64> = HashMap::new();
+    for s in sources.iter().filter_map(|s| session_copy_of(s)) {
+        *here.entry(s).or_default() += 1;
+    }
+    let mut seen: HashMap<&str, u64> = HashMap::new();
+    sources
+        .iter()
+        .zip(sizes)
+        .filter_map(|(source, size)| {
+            let Some(s) = session_copy_of(source) else {
+                return Some(size);
+            };
+            let n = seen.entry(s).or_default();
+            *n += 1;
+            let before = c
+                .copies
+                .get(s)
+                .copied()
+                .unwrap_or(0)
+                .saturating_sub(here[s]);
+            let free = c.plugin.contains(s) && before + *n <= UNCOUNTED_PER_SESSION;
+            (!free).then_some(size)
+        })
+        .collect()
 }
 
 /// The episodes `org`'s plan counts: those it holds ([`org_episodes`]) but the [`uncounted_copies`].
