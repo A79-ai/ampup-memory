@@ -192,7 +192,9 @@ async fn catalog_replay_respects_visibility_and_retractions() -> anyhow::Result<
 
 #[tokio::test]
 async fn uncached_catalog_replay_respects_visibility_and_retractions() -> anyhow::Result<()> {
-    if !crate::own_process("advice_fit::uncached_catalog_replay_respects_visibility_and_retractions") {
+    if !crate::own_process(
+        "advice_fit::uncached_catalog_replay_respects_visibility_and_retractions",
+    ) {
         return Ok(());
     }
     catalog_replay(false).await
@@ -315,7 +317,11 @@ async fn catalog_replay(cached: bool) -> anyhow::Result<()> {
                 "work/do-it"
             }
         });
-        assert_eq!(got.as_ref().map(|a| a.key.as_str()), expected_key, "{label}");
+        assert_eq!(
+            got.as_ref().map(|a| a.key.as_str()),
+            expected_key,
+            "{label}"
+        );
         if let Some(tag) = answer {
             let served = got.unwrap();
             let intro = if tag == "MINE" {
@@ -452,5 +458,25 @@ async fn catalog_replay(cached: bool) -> anyhow::Result<()> {
         .retract_episodes(&scope, "admin", &AclTarget::Episode(old.episode_id))
         .await?;
     run("no map", &alice, &team, ask, &[&[audit, check]], None).await?;
+
+    // Simulate an external purge after the local reader warmed the shared index.
+    // The snapshot still lists this version, but its backing object has disappeared.
+    fn remove_body(dir: &std::path::Path, id: &str) -> std::io::Result<bool> {
+        for entry in std::fs::read_dir(dir)? {
+            let entry = entry?;
+            if entry.file_type()?.is_dir() {
+                if remove_body(&entry.path(), id)? {
+                    return Ok(true);
+                }
+            } else if dir.ends_with("bodies") && entry.file_name() == id {
+                std::fs::remove_file(entry.path())?;
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+    let shared = docs.last().unwrap();
+    assert!(remove_body(dir.path(), &shared.episode_id)?);
+    run("purged body", &alice, &team, ask, &[&[audit]], None).await?;
     Ok(())
 }

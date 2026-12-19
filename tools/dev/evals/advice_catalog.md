@@ -1,6 +1,8 @@
 # Advice catalog regression check
 
-The reference is the behavior of engine `f6fab3fe` before catalog caching. The expectations live in [advice_fit.rs](../../../crates/memstore/tests/it/advice_fit.rs). The cases use synthetic documents, two readers and a deterministic local routing and fit model. They test what the model is allowed to see and what the caller receives. The test never contacts a model provider.
+The first 16 cases were baselined on engine `f6fab3fe` before catalog caching. The final case guards the missing-body behavior of `Session::document`. The expectations live in [advice_fit.rs](../../../crates/memstore/tests/it/advice_fit.rs). The cases use synthetic documents, two readers and a deterministic local routing and fit model. They test what the model is allowed to see and what the caller receives. The test never contacts a model provider.
+
+Both paths read the visible document body before using it. The opt-in path overlaps up to four independent skill index reads, consumes them in order and reuses parsed data. A hit saves parsing, not storage I/O.
 
 Run from the repository root with `python3 tools/dev/evals/advice_catalog.py --runs 5`. Each pair uses fresh stores and alternates which mode runs first. Both modes also run in the regular Rust integration suite.
 
@@ -17,8 +19,9 @@ Run from the repository root with `python3 tools/dev/evals/advice_catalog.py --r
 | Held | The held note is absent even when the router selects the situation. |
 | Skill edit, skill restored | The new description replaces the old one, and retraction restores it. Duplicate slugs retain first-visible order. |
 | No map | Only authorized skill lines remain. No deleted note reaches the caller. |
+| Purged body | A physically deleted skill index disappears even if the pinned snapshot still lists it. |
 
-All 16 expected outcomes must pass. A reordered list, extra fallback stage, unexpected answer or missing case fails the run. Preserve the expected answers independently of the implementation. A behavior change needs a reviewed expectation change explaining the intended improvement. Add a reproducer for any new miss or leak before changing the read path.
+All 17 expected outcomes must pass. A reordered list, extra fallback stage, unexpected answer or missing case fails the run. Preserve the expected answers independently of the implementation. A behavior change needs a reviewed expectation change explaining the intended improvement. Add a reproducer for any new miss or leak before changing the read path.
 
 ## Before enabling the cache for a deployment
 

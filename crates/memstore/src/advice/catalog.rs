@@ -74,23 +74,20 @@ impl<T> Cache<T> {
         key: &str,
         parse: impl FnOnce(&[u8]) -> Option<T>,
     ) -> Result<Option<Arc<T>>> {
-        // Resolve visibility exactly as Session::document does, even on a warm hit.
-        let Some((_, id)) = session.vis().version_at(key, who, None) else {
+        // An external purge can remove a body even while this snapshot still lists it.
+        // Preserve missing-body and I/O error handling before reusing any parsed data.
+        let Some((id, _, body)) = session.document(store, who, key, None).await? else {
             return Ok(None);
         };
-        if let Some(hit) = self.get(session, id) {
+        if let Some(hit) = self.get(session, &id) {
             crate::phases::mark("advice catalog hit");
             return Ok(Some(hit));
         }
         crate::phases::mark("advice catalog miss");
-        // No lock across I/O or parsing. Missing bodies and parse failures are never cached.
-        let Some(body) = session.episode_body(store, who, id).await? else {
-            return Ok(None);
-        };
         let Some(value) = parse(&body).map(Arc::new) else {
             return Ok(None);
         };
-        self.put(session, id, body.len(), value.clone());
+        self.put(session, &id, body.len(), value.clone());
         Ok(Some(value))
     }
 }

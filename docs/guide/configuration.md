@@ -128,7 +128,7 @@ Requests carry `X-Title: ampup-memory`, so their spend shows apart on a shared k
 
 | Variable | What it does |
 |---|---|
-| `AMPUP_MEMORY_ADVICE_CATALOG_CACHE` (off) | Set to `on` to reuse parsed routing maps and skill indexes within the same visibility snapshot. Each read still selects the caller’s visible document version. The cache holds up to 64 versions and 8 MiB of input per kind per process. Parsed memory may be larger. Restart with the variable unset to disable it. |
+| `AMPUP_MEMORY_ADVICE_CATALOG_CACHE` (off) | Set to `on` to reuse parsed routing maps and skill indexes within the same visibility snapshot. Each access still reads the caller’s visible document body. Up to four skill indexes load concurrently in document order. The cache holds up to 64 versions and 8 MiB of input per kind per process. Parsed memory may be larger. Restart with the variable unset to disable it. |
 | `AMPUP_MEMORY_ADVICE_SECS` (600) | How often `serve` learns. |
 | `AMPUP_MEMORY_ADVICE_MIN_NEW` (10) | New rewarded runs before a learn; also the runs a person needs for personal notes. |
 | `AMPUP_MEMORY_ADVICE_NOTE_MIN_NEW` (5) | New runs before a note is rewritten. |

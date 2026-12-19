@@ -12,7 +12,7 @@ CASES = (
     "cold", "repeat", "other reader", "known without note", "wrong task",
     "personal", "private denied", "revoked", "granted", "new version",
     "old visible version", "retracted version", "held", "skill edit",
-    "skill restored", "no map",
+    "skill restored", "no map", "purged body",
 )
 ROW = re.compile(r"catalog cached=(true|false) (.+?): (\d+) us hits=(\d+) misses=(\d+)")
 
