@@ -128,6 +128,8 @@
 //! call: `AMPUP_MEMORY_ADVICE_ROUTE_MODEL`, else Claude Haiku 5.5, on extraction's backend
 //! ([`Extractor::route_from_env`]); learning reflects long runs with it too (`AMPUP_MEMORY_ADVICE_REFLECT=off` doesn't).
 
+mod catalog;
+
 use crate::advice_timing::measure;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
@@ -3645,27 +3647,51 @@ pub(crate) async fn skills(
     store: &Store,
     who: &Principal,
 ) -> Result<Vec<SkillRef>> {
+    visible_skills(session, store, who, false).await
+}
+
+fn parse_skills(body: &[u8]) -> Vec<SkillRef> {
+    String::from_utf8_lossy(body)
+        .lines()
+        .filter_map(|line| {
+            let (slug, rest) = line.strip_prefix("- `")?.split_once("`: ")?;
+            let when = rest.rsplit_once(" (`").map_or(rest, |(w, _)| w).trim();
+            Some(SkillRef {
+                slug: slug.into(),
+                when: when.into(),
+            })
+        })
+        .collect()
+}
+
+async fn visible_skills(
+    session: &Session,
+    store: &Store,
+    who: &Principal,
+    cached: bool,
+) -> Result<Vec<SkillRef>> {
     let mut out = vec![];
     let mut seen = BTreeSet::new();
     for k in session.documents(who, crate::compile::SKILLS, None) {
         if !crate::compile::is_index(&k) {
             continue;
         }
-        let Some((_, _, body)) = session.document(store, who, &k, None).await? else {
-            continue;
-        };
-        for line in String::from_utf8_lossy(&body).lines() {
-            let Some((slug, rest)) = line.strip_prefix("- `").and_then(|l| l.split_once("`: "))
-            else {
-                continue;
-            };
-            let when = rest.rsplit_once(" (`").map_or(rest, |(w, _)| w).trim();
-            if seen.insert(slug.to_string()) {
-                out.push(SkillRef {
-                    slug: slug.into(),
-                    when: when.into(),
-                });
+        // Resolve duplicate slugs in the original order across this reader's visible indexes.
+        if cached {
+            if let Some(entries) = catalog::index(session, store, who, &k).await? {
+                out.extend(
+                    entries
+                        .iter()
+                        .filter(|s| seen.insert(s.slug.clone()))
+                        .cloned(),
+                );
             }
+        } else if let Some((_, _, body)) = session.document(store, who, &k, None).await? {
+            out.extend(
+                parse_skills(&body)
+                    .into_iter()
+                    .filter(|s| seen.insert(s.slug.clone())),
+            );
         }
     }
     Ok(out)
@@ -9256,14 +9282,14 @@ async fn offered(
     who: &Principal,
     notes: Option<&BTreeSet<String>>,
     space: &Space,
-) -> Result<(Option<Map>, Vec<Candidate>)> {
+) -> Result<(Option<Arc<Map>>, Vec<Candidate>)> {
     // Only withholding needs the map. Read the caller's visible skills alongside it,
     // then link them in the original order once both reads have succeeded.
     let situations = async {
-        let map = measure!("map_read", read_map(session, store, who, space).await)?;
+        let map = measure!("map_read", catalog::map(session, store, who, space).await)?;
         let held = measure!(
             "withheld",
-            withheld(store, session.scope(), map.as_ref()).await
+            withheld(store, session.scope(), map.as_deref()).await
         );
         Ok::<_, anyhow::Error>((map, held))
     };
@@ -9271,7 +9297,10 @@ async fn offered(
         if space.owner.is_some() {
             return Ok(vec![]);
         }
-        measure!("skill_catalog", skills(session, store, who).await)
+        measure!(
+            "skill_catalog",
+            visible_skills(session, store, who, catalog::enabled()).await
+        )
     };
     let ((map, held), catalog) = measure!("prepare", tokio::try_join!(situations, catalog))?;
     let known: BTreeSet<String> = catalog.iter().map(SkillRef::key).collect();

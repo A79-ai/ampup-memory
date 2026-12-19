@@ -187,7 +187,18 @@ async fn catalog_replay_respects_visibility_and_retractions() -> anyhow::Result<
     if !crate::own_process("advice_fit::catalog_replay_respects_visibility_and_retractions") {
         return Ok(());
     }
-    let cached = false;
+    catalog_replay(true).await
+}
+
+#[tokio::test]
+async fn uncached_catalog_replay_respects_visibility_and_retractions() -> anyhow::Result<()> {
+    if !crate::own_process("advice_fit::uncached_catalog_replay_respects_visibility_and_retractions") {
+        return Ok(());
+    }
+    catalog_replay(false).await
+}
+
+async fn catalog_replay(cached: bool) -> anyhow::Result<()> {
     use memstore::{
         AclTarget, Episode, Principal,
         advice::{self, Serving, Skills, Space},
@@ -279,7 +290,17 @@ async fn catalog_replay_respects_visibility_and_retractions() -> anyhow::Result<
         let elapsed = start.elapsed();
         let hits = phases.marks.matches("advice catalog hit").count();
         let misses = phases.marks.matches("advice catalog miss").count();
-        assert_eq!((hits, misses), (0, 0));
+        if cached {
+            match label {
+                "cold" => assert_eq!((hits, misses), (0, 4)),
+                "repeat" => assert_eq!((hits, misses), (4, 0)),
+                "other reader" => assert_eq!((hits, misses), (3, 0)),
+                "private denied" => assert_eq!((hits, misses), (0, 0)),
+                _ => {}
+            }
+        } else {
+            assert_eq!((hits, misses), (0, 0));
+        }
         let prompts = seen.lock().unwrap();
         let lines: Vec<Vec<_>> = prompts
             .iter()
