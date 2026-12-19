@@ -159,6 +159,65 @@ The prompt hook records a rating command before it expands, so none of them cost
 An organization can set the plugin, `AMPUP_MEMORY_URL` and `AMPUP_MEMORY_ORG` for everyone in Claude Code's managed
 settings (`enabledPlugins`, `env`).
 
+### Claude Code's own telemetry, as well
+
+The plugin's hooks are the record of a session, and nothing more is needed. An org that also wants Claude Code's
+OpenTelemetry export (its spans of each model call and tool call, with timings, tokens and cost) can send it to the
+same server. Both are kept, and the session reads as one in Studio's Traces: the hooks' transcript stays the record,
+and the export fills in what the hooks don't see, sub-agents' calls among them.
+
+Make an ingest key for the org (`ampup-memory apikey create --name claude_code --role ingest --org <org>`), then
+set these in the environment Claude Code starts in (an org sets them for everyone in managed settings' `env`):
+
+```json
+{
+  "env": {
+    "CLAUDE_CODE_ENABLE_TELEMETRY": "1",
+    "CLAUDE_CODE_ENHANCED_TELEMETRY_BETA": "1",
+    "OTEL_TRACES_EXPORTER": "otlp",
+    "OTEL_LOGS_EXPORTER": "otlp",
+    "OTEL_METRICS_EXPORTER": "none",
+    "OTEL_EXPORTER_OTLP_PROTOCOL": "http/protobuf",
+    "OTEL_EXPORTER_OTLP_ENDPOINT": "https://memory.example.com",
+    "OTEL_EXPORTER_OTLP_HEADERS": "Authorization=Bearer msk_...,x-memstore-readers=user:lead@example.com%2Cuser:sre@example.com",
+    "OTEL_LOG_USER_PROMPTS": "1",
+    "OTEL_LOG_TOOL_DETAILS": "1",
+    "OTEL_LOG_TOOL_CONTENT": "1",
+    "OTEL_LOG_ASSISTANT_RESPONSES": "1"
+  }
+}
+```
+
+- **The protocol.** `http/protobuf` or `http/json`, never `grpc`: the server takes OTLP over HTTP only. An export
+  sent over gRPC, or to a path other than `/v1/traces` and `/v1/logs`, is answered 404 with what to change, so the
+  exporter logs it instead of counting it as delivered.
+- **The endpoint is the server's base URL.** The exporter adds `/v1/traces` and `/v1/logs`. Setting
+  `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` instead takes the whole URL, `.../v1/traces`.
+- **Logs carry most of the words.** Claude Code's spans carry your prompts and the commands and files its tools
+  were given; tool output and its answers come only in log events (`tool_result`, `assistant_response`). With
+  `OTEL_LOGS_EXPORTER=none` the traces keep timings, tokens and costs, and little text. Each `OTEL_LOG_*` setting
+  above turns one kind of text on; leave one out to keep that text off the server.
+- **Metrics are not kept.** `/v1/metrics` answers 200 and stores nothing; `OTEL_METRICS_EXPORTER=none` saves the
+  traffic.
+- **Readers.** OTLP says nothing about who may read what it carries, so `x-memstore-readers` says it for every
+  export the setting sends: `group:<id>`, `user:<email>` or `role:<name>`, at least one, joined with `%2C` (in
+  `OTEL_EXPORTER_OTLP_HEADERS` a bare comma starts the next header). Every
+  reader it names reads every exported session in full: each prompt, each tool's input and output. Name the fewest
+  people who need the traces (`group:<org>.all` lets every member read every session). An ingest key made with
+  readers sends to those alone, and the header may then only narrow them. The hooks' transcript of a session is read
+  by the person and their org's admins, whatever this header says.
+- **Masking.** Credentials are masked in what is stored, as in what the hooks send: known key prefixes, JWTs,
+  `Bearer ...`, a URL's password, and the values of `password=`, `token:`, `passphrase` and similar, in prompts,
+  tool inputs and outputs. Ids (trace, span, session, model, response) are kept as sent. Personal identifiers are
+  masked where the org asks for it.
+- **Forgetting.** When you forget a part of your session's transcript, or its note, the session's exported traces go
+  too, where every span of them names you (`user.email`, which Claude Code sets on each). A trace with spans naming
+  someone else stays, and the forget says so; an org admin can remove it.
+- **Caps.** A session the plugin records too counts toward the org's plan cap once: its exported copy isn't
+  counted (a copy that arrives before the session's transcript counts for up to five minutes). A session only
+  exported counts. At the cap an export is answered 403 with the cap's message, and an exporter does not send it
+  again.
+
 ## Other coding agents
 
 ```bash
