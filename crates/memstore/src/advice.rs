@@ -128,6 +128,8 @@
 //! call: `AMPUP_MEMORY_ADVICE_ROUTE_MODEL`, else Claude Haiku 5.5, on extraction's backend
 //! ([`Extractor::route_from_env`]); learning reflects long runs with it too (`AMPUP_MEMORY_ADVICE_REFLECT=off` doesn't).
 
+mod catalog;
+
 use crate::advice_timing::measure;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
@@ -3654,18 +3656,65 @@ pub(crate) async fn skills(
         let Some((_, _, body)) = session.document(store, who, &k, None).await? else {
             continue;
         };
-        for line in String::from_utf8_lossy(&body).lines() {
-            let Some((slug, rest)) = line.strip_prefix("- `").and_then(|l| l.split_once("`: "))
-            else {
-                continue;
-            };
-            let when = rest.rsplit_once(" (`").map_or(rest, |(w, _)| w).trim();
+        for (slug, when) in String::from_utf8_lossy(&body)
+            .lines()
+            .filter_map(skill_line)
+        {
             if seen.insert(slug.to_string()) {
                 out.push(SkillRef {
                     slug: slug.into(),
                     when: when.into(),
                 });
             }
+        }
+    }
+    Ok(out)
+}
+
+fn skill_line(line: &str) -> Option<(&str, &str)> {
+    let (slug, rest) = line.strip_prefix("- `")?.split_once("`: ")?;
+    let when = rest.rsplit_once(" (`").map_or(rest, |(w, _)| w).trim();
+    Some((slug, when))
+}
+
+fn parse_skills(body: &[u8]) -> Vec<SkillRef> {
+    String::from_utf8_lossy(body)
+        .lines()
+        .filter_map(skill_line)
+        .map(|(slug, when)| SkillRef {
+            slug: slug.into(),
+            when: when.into(),
+        })
+        .collect()
+}
+
+async fn visible_skills(
+    session: &Session,
+    store: &Store,
+    who: &Principal,
+) -> Result<Vec<SkillRef>> {
+    if !catalog::enabled() {
+        return skills(session, store, who).await;
+    }
+    // Keep document order even when a later read finishes first. The first visible
+    // occurrence of a slug wins, and the first read error must still reach the caller.
+    let mut reads = vec![];
+    for key in session.documents(who, crate::compile::SKILLS, None) {
+        if crate::compile::is_index(&key) {
+            reads.push(async move { catalog::index(session, store, who, &key).await });
+        }
+    }
+    let mut indexes = futures::stream::iter(reads).buffered(4);
+    let mut out = vec![];
+    let mut seen = BTreeSet::new();
+    while let Some(result) = indexes.next().await {
+        if let Some(entries) = result? {
+            out.extend(
+                entries
+                    .iter()
+                    .filter(|s| seen.insert(s.slug.clone()))
+                    .cloned(),
+            );
         }
     }
     Ok(out)
@@ -9256,14 +9305,14 @@ async fn offered(
     who: &Principal,
     notes: Option<&BTreeSet<String>>,
     space: &Space,
-) -> Result<(Option<Map>, Vec<Candidate>)> {
+) -> Result<(Option<Arc<Map>>, Vec<Candidate>)> {
     // Only withholding needs the map. Read the caller's visible skills alongside it,
     // then link them in the original order once both reads have succeeded.
     let situations = async {
-        let map = measure!("map_read", read_map(session, store, who, space).await)?;
+        let map = measure!("map_read", catalog::map(session, store, who, space).await)?;
         let held = measure!(
             "withheld",
-            withheld(store, session.scope(), map.as_ref()).await
+            withheld(store, session.scope(), map.as_deref()).await
         );
         Ok::<_, anyhow::Error>((map, held))
     };
@@ -9271,7 +9320,7 @@ async fn offered(
         if space.owner.is_some() {
             return Ok(vec![]);
         }
-        measure!("skill_catalog", skills(session, store, who).await)
+        measure!("skill_catalog", visible_skills(session, store, who).await)
     };
     let ((map, held), catalog) = measure!("prepare", tokio::try_join!(situations, catalog))?;
     let known: BTreeSet<String> = catalog.iter().map(SkillRef::key).collect();
