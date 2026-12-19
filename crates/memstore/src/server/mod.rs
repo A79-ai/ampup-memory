@@ -10786,6 +10786,13 @@ async fn handle(
             ) {
                 (Some(r), _) => reply(StatusCode::BAD_REQUEST, json!({"error": r.to_string()})),
                 (_, Some(r)) => reply(StatusCode::FORBIDDEN, json!({"error": r.to_string()})),
+                // At a cap (the org's, a workspace's or the deployment's), as every other write says it.
+                _ if crate::limits::LimitReached::of(&e).is_some()
+                    || e.downcast_ref::<crate::workspace::CapReached>().is_some() =>
+                {
+                    let (status, v) = ingest_reply(Err(e));
+                    reply(status, v)
+                }
                 _ => {
                     eprintln!("transcripts failed: {e:#}");
                     crate::report::failure("transcripts", &e);
