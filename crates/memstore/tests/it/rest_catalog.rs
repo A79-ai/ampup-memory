@@ -405,32 +405,80 @@ async fn start_idp() -> String {
 /// as BigLake answers a spent quota (429 RESOURCE_EXHAUSTED, `Retry-After: 7`) and passes the rest through: a
 /// catalog that can rewrite tables but is throttled while a forget or a delete checks that it can.
 async fn throttling(upstream: &str) -> String {
+    stand_in(upstream, |_, path| {
+        path.contains("rewrite_probe_").then(|| {
+            let quota = json!({"error": {"code": 429, "status": "RESOURCE_EXHAUSTED",
+                "message": "Quota exceeded for quota metric 'Iceberg REST catalog read requests'"}});
+            (quota, Some("7"))
+        })
+    })
+    .await
+}
+
+/// A stand-in in front of the REST catalog at `upstream` that holds each table to 5 updates (commits, drops) per
+/// 10 s, as BigLake does, answering the next with its 429 "Too many requests updating the table": a forget or an
+/// org delete commits to one table several times in a row.
+async fn rate_limited(upstream: &str) -> String {
+    let sent: Arc<std::sync::Mutex<HashMap<String, Vec<Instant>>>> = Arc::default();
+    stand_in(upstream, move |method, path| {
+        let path = path.split('?').next().unwrap_or_default();
+        if !(method == hyper::Method::POST || method == hyper::Method::DELETE)
+            || !path.contains("/tables/")
+        {
+            return None;
+        }
+        let now = Instant::now();
+        let mut sent = sent.lock().unwrap();
+        let times = sent.entry(path.to_string()).or_default();
+        times.retain(|t| now - *t < Duration::from_secs(10));
+        if times.len() >= 5 {
+            let refused = json!({"error": {"code": 429, "type": "TooManyRequestsException",
+                "message": "Too many requests updating the table. Please retry."}});
+            return Some((refused, None));
+        }
+        times.push(now);
+        None
+    })
+    .await
+}
+
+/// A stand-in in front of the REST catalog at `upstream`: a request `refuse` answers (with its body and
+/// `Retry-After`) gets a 429, the rest pass through.
+async fn stand_in(
+    upstream: &str,
+    refuse: impl Fn(&hyper::Method, &str) -> Option<(Value, Option<&'static str>)>
+    + Send
+    + Sync
+    + 'static,
+) -> String {
     let port = free_port();
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
         .await
         .unwrap();
     let upstream = upstream.trim_end_matches('/').to_string();
+    let refuse = Arc::new(refuse);
     tokio::spawn(async move {
         loop {
             let (conn, _) = listener.accept().await.unwrap();
             let upstream = upstream.clone();
+            let refuse = refuse.clone();
             tokio::spawn(async move {
                 let svc = hyper::service::service_fn(
                     move |req: hyper::Request<hyper::body::Incoming>| {
                         let upstream = upstream.clone();
+                        let refuse = refuse.clone();
                         async move {
                             use http_body_util::BodyExt;
                             let path = req.uri().path_and_query().unwrap().to_string();
-                            if path.contains("rewrite_probe_") {
-                                let quota = json!({"error": {"code": 429, "status": "RESOURCE_EXHAUSTED",
-                                    "message": "Quota exceeded for quota metric 'Iceberg REST catalog read requests'"}});
+                            if let Some((body, wait)) = refuse(req.method(), &path) {
+                                let mut r = hyper::Response::builder()
+                                    .status(429)
+                                    .header("content-type", "application/json");
+                                if let Some(w) = wait {
+                                    r = r.header("retry-after", w);
+                                }
                                 return Ok::<_, hyper::Error>(
-                                    hyper::Response::builder()
-                                        .status(429)
-                                        .header("content-type", "application/json")
-                                        .header("retry-after", "7")
-                                        .body(Full::new(Bytes::from(quota.to_string())))
-                                        .unwrap(),
+                                    r.body(Full::new(Bytes::from(body.to_string()))).unwrap(),
                                 );
                             }
                             let (parts, body) = req.into_parts();
@@ -1021,8 +1069,39 @@ async fn forget_and_org_delete_remove_the_bytes_from_object_storage() {
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
 
-    // The operator deletes acme through the other process.
-    admin(b, json!({"op": "delete_org", "org": acme, "confirm": acme})).await;
+    // The operator deletes acme through the other process. On a REST catalog, through one that holds each table to
+    // BigLake's 5 updates per 10 s, as staging's does: a first try stops after the directory change (the org gone,
+    // its purge under way), and the delete run again resumes the purge and finishes it, where each try was refused
+    // as busy (its probe's commits to one table past the rate) and the purge never moved.
+    match rest.glue {
+        true => {
+            admin(b, json!({"op": "delete_org", "org": acme, "confirm": acme})).await;
+        }
+        false => {
+            let limited = rate_limited(&rest.uri).await;
+            let delete = json!({"op": "delete_org", "org": acme, "confirm": acme});
+            let stops = serve_env(
+                &rest,
+                &limited,
+                dir.path(),
+                &issuer,
+                &[("AMPUP_MEMORY_STOP_AFTER_REWRITE", "ledger")],
+            )
+            .await;
+            let (status, body) = admin_as(&stops.url, ADMIN_KEY, &delete).await;
+            assert_ne!(status, 200, "the first try was to stop halfway: {body}");
+            drop(stops);
+            let again = serve(&rest, &limited, dir.path(), &issuer).await;
+            admin(&again.url, delete).await;
+            let (status, body) = admin_as(
+                &again.url,
+                ADMIN_KEY,
+                &json!({"op": "delete_org", "org": acme, "confirm": acme}),
+            )
+            .await;
+            assert_eq!(status, 403, "acme still pending after the rerun: {body}");
+        }
+    }
     // Its key and people are refused by both processes.
     for s in [a, b] {
         for (who, sel) in [
