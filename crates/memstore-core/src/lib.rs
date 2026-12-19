@@ -8783,7 +8783,8 @@ impl Store {
         crate::phases::mark("commit: reserving");
         let capped = workspace::reserve(self, episodes.len()).await?;
         crate::phases::mark("commit: workspace limits");
-        let _workspace = workspace::check_write(self, scope, episodes.len(), facts.len()).await?;
+        let sources: Vec<&str> = episodes.iter().map(|e| e.source.as_str()).collect();
+        let _workspace = workspace::check_write(self, scope, &sources, facts.len()).await?;
         crate::phases::mark("commit: closures");
         let ends: Vec<(&FactId, i64)> = closures.iter().map(|c| (&c.fact_id, c.valid_to)).collect();
         let cited: Vec<(&str, &[Episode])> = closures
