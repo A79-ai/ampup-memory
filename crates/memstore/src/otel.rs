@@ -1816,10 +1816,11 @@ pub async fn insights(
         .otel_calls(scope)
         .await?
         .into_iter()
-        .filter(|c| c.started_at >= since && service.is_none_or(|s| c.service == s))
         .filter(|c| vis.can_see_episode(&c.episode, who))
         .collect();
+    // Before the window narrows them: a call is cached or not whatever window it is read in.
     crate::otel_calls::mark_cached(&mut calls);
+    calls.retain(|c| c.started_at >= since && service.is_none_or(|s| c.service == s));
     Ok(summarize(&calls, days))
 }
 
@@ -2236,11 +2237,13 @@ async fn list_traces(
         .otel_calls(scope)
         .await?
         .into_iter()
-        .filter(|c| c.started_at >= since && vis.can_see_episode(&c.episode, who))
+        .filter(|c| vis.can_see_episode(&c.episode, who))
         .collect();
+    // Before the window narrows them: a call is cached or not whatever window it is read in, as its own page says.
     crate::otel_calls::mark_cached(&mut readable);
     let usage: Usage = readable
         .into_iter()
+        .filter(|c| c.started_at >= since)
         .map(|c| {
             let model = (c.kind == "model").then_some((
                 c.input_tokens,
