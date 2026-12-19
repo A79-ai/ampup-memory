@@ -44,6 +44,11 @@ def main() -> int:
     statements = {s["Sid"]: s for s in policy["Statement"]}
     types = sorted(set(re.findall(r"(?m)^    Type: ((?:AWS|Custom)::[A-Za-z0-9:]+)", template)))
     problems = []
+    # A list item with nothing after its dash is null, which CloudFormation refuses only at CreateStack (cfn-lint
+    # passes it): an empty value is "".
+    for n, line in enumerate(template.splitlines(), 1):
+        if re.fullmatch(r"\s*-\s*(#.*)?", line):
+            problems.append(f"memstore.yaml line {n}: a list item with no value is null; write \"\" for an empty one")
     for t in types:
         need = CUSTOM if t.startswith("Custom::") else COVERED.get(t)
         if not need:
