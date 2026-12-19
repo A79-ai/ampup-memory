@@ -1,5 +1,9 @@
 //! Independent search for a hook. The original process can exit as soon as advice
 //! is ready. A worker owns just the search, never the session or advice request.
+//!
+//! Every search names the memory session it is for, so the server knows its arm: in an org running a holdout, a
+//! recall naming no session is answered with nothing in both arms. A prompt's search waits for its session to open;
+//! a start's is launched once its session is open, and names it.
 
 use super::*;
 
@@ -36,23 +40,25 @@ fn finish(job: &str) {
 }
 
 /// A prompt supplies a redacted query. A waiting start delegates the repo lookup
-/// and starter import. Only pass the fields needed by the worker over stdin.
+/// and starter import, with the memory session it opened (`opened`; none: the import alone).
+/// Only pass the fields needed by the worker over stdin.
 pub(super) async fn launch(
     client: &Client,
     input: &Value,
     harness: Harness,
     query: Option<String>,
+    opened: Option<String>,
 ) -> Option<String> {
     let session = session_of(input);
     let slot = marker(SLOT, session)?;
-    let reader = recall_key(client, "reader").await;
+    let reader = reader_key(client).await;
     let nonce = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .ok()?
         .as_nanos();
     let job = format!("{reader}-{}-{nonce}", std::process::id());
     let req = json!({
-        "session_id": session, "cwd": cwd_of(input), "query": query,
+        "session_id": session, "cwd": cwd_of(input), "query": query, "opened": opened,
         "job": job, "reader": reader, "at": now_secs()
     });
     if ended(input) {
@@ -79,7 +85,7 @@ pub(super) async fn worker(input: &Value) -> Result<()> {
     let client = Client::from_env(Duration::from_secs(30));
     let job = input["job"].as_str().context("missing recall job")?;
     if !current(input, job)
-        || input["reader"].as_str() != Some(recall_key(&client, "reader").await.as_str())
+        || input["reader"].as_str() != Some(reader_key(&client).await.as_str())
         || now_secs().abs_diff(input["at"].as_u64().unwrap_or_default()) > TTL
     {
         return Ok(());
@@ -87,53 +93,48 @@ pub(super) async fn worker(input: &Value) -> Result<()> {
     let query = input["query"].as_str();
     let search = async {
         let found = match query {
-            Some(q) => {
-                recall(
-                    &client,
-                    q,
-                    "that may bear on this",
-                    RECALL_CHARS,
-                    (true, session_id(input)),
-                )
-                .await?
-            }
-            None => {
-                let Some(repo) = git_repo(input) else {
-                    return Ok(());
-                };
-                let result = recall(
-                    &client,
-                    &repo,
-                    &format!("about {repo}"),
-                    START_FACTS,
-                    (false, None),
-                )
-                .await?;
-                if let Some(path) = marker("recall", &recall_key(&client, &repo).await) {
-                    match result.as_ref().and_then(|r| r.kept.as_ref()) {
-                        Some(text) => write_whole(&path, text)?,
-                        None => {
-                            let _ = std::fs::remove_file(path);
-                        }
-                    }
+            Some(q) => match session_for(input, job).await {
+                Some(id) => {
+                    recall(
+                        &client,
+                        q,
+                        "that may bear on this",
+                        RECALL_CHARS,
+                        (true, Some(id)),
+                    )
+                    .await?
                 }
-                result
-            }
+                None => None,
+            },
+            None => match (git_repo(input), input["opened"].as_str()) {
+                (Some(repo), Some(id)) => {
+                    let about = format!("about {repo}");
+                    let id = Some(id.to_string());
+                    recall(&client, &repo, &about, START_FACTS, (false, id)).await?
+                }
+                _ => None,
+            },
         };
-        if let Some(Recall { now, late, .. }) = found
-            && current(input, job)
+        // Done, found or not: a start waiting on it ([`wait`]) stops waiting.
+        if current(input, job)
             && let Some(path) = marker("recall-result", job)
         {
-            // The completion marker contains only pointers. Make fact text
-            // available separately while this specific foreground hook waits.
-            if waiting(job)
-                && let Some(to) = marker("recall-now", job)
-            {
-                write_whole(&to, &now)?;
-                if !waiting(job) {
-                    remove("recall-now", job);
+            let late = match found {
+                Some(Recall { now, late }) => {
+                    // The completion marker contains only pointers. Make fact text
+                    // available separately while this specific foreground hook waits.
+                    if waiting(job)
+                        && let Some(to) = marker("recall-now", job)
+                    {
+                        write_whole(&to, &now)?;
+                        if !waiting(job) {
+                            remove("recall-now", job);
+                        }
+                    }
+                    late
                 }
-            }
+                None => None,
+            };
             let data = json!({"late": late, "at": input["at"]});
             write_whole(&path, &data.to_string())?;
             if !current(input, job) {
@@ -153,6 +154,32 @@ pub(super) async fn worker(input: &Value) -> Result<()> {
     found.and(imported)
 }
 
+/// The memory session a prompt's search is for: the open one, else the one its start is still opening, waited for
+/// as long as an opening takes ([`opening_wait`]) while the search is still wanted. None after that: then nothing is
+/// asked, as a recall naming no session can't be told which arm of a holdout it is in.
+async fn session_for(input: &Value, job: &str) -> Option<String> {
+    let waited = std::time::Instant::now();
+    loop {
+        if let Some(id) = session_id(input) {
+            return Some(id);
+        }
+        if !current(input, job) || waited.elapsed() >= opening_wait() {
+            return None;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// Waits, until `until` at the latest, for search `job` to be done: a start that waits ([`Harness::start_waits`])
+/// asks for the repo once its session is open, inside its own time.
+pub(super) async fn wait(job: &str, until: tokio::time::Instant) {
+    while tokio::time::Instant::now() < until
+        && !marker("recall-result", job).is_some_and(|p| p.exists())
+    {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
 /// No network wait here. Only the requesting hook gets fact text. A later hook
 /// gets source pointers for a new permission-checked read, never delayed facts.
 pub(super) async fn take(
@@ -167,7 +194,7 @@ pub(super) async fn take(
         }
         return None;
     }
-    let reader = recall_key(client, "reader").await;
+    let reader = reader_key(client).await;
     let claim = || {
         let job = claim_or_read(SLOT, session_of(input), false)?;
         if ended(input)

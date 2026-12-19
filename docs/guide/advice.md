@@ -80,9 +80,11 @@ replaces it. `by` is taken on the route alone: the `reward_run` MCP tool, whose 
   still routed, and the team's notes it would have been handed are recorded as withheld for comparison. What the
   agent asks for itself still answers: `search_memory` (without the team's notes, as before), `get_episode` and
   `remember_memory`. Both arms are judged and learned from the same way.
-- While a holdout runs (in an org of more than one person), a hook's recall that names no session (a session's
-  start, before its session is open) hands nothing in either arm, since its arm isn't known yet. So the repository
-  recall a hook client keeps for its next session start stays empty.
+- While a holdout runs (in an org of more than one person), a hook's recall that names no session hands nothing in
+  either arm, since its arm isn't known yet. The hook clients name it: a session's start asks for what the memory
+  holds about the repository once its session is open, and a prompt's recall waits for its session to open. A start
+  that can't open its session in time recalls nothing rather than ask unnamed. What a recall finds is that session's
+  alone: no client keeps it on the machine for the next session's start, which may be in the other arm.
 - Each session drawn while a holdout runs records `arm_version: 2` beside its `arm`, in both arms (shown by `/admin`
   `activity` and `conversation`). A session without it is from before the holdout withheld everything: then it
   withheld the team's material alone.
