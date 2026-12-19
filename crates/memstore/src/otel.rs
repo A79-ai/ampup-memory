@@ -602,14 +602,15 @@ pub fn session_documents(namespace: &str, writer: &str, session: &str) -> String
 /// a person's, and a session's id is anyone's to write in a transcript of their own: what says whose a copy is is
 /// what its spans say, of every one of them. A copy whose spans name someone else, no one, or more than one person
 /// is not in the answer, and nothing says it exists. With no `person` (a server whose every request is one fixed
-/// caller: there is no one else's), every copy with a span is.
+/// caller: there is no one else's), every copy with a span is. Beside them, how many of the session's copies hold
+/// spans naming `person` and spans that don't: those stay, and the caller is told so (they are theirs in part).
 pub async fn session_copies(
     store: &memstore_core::Store,
     scope: &memstore_core::Scope,
     vis: &memstore_core::Vis,
     person: Option<&str>,
     session: &str,
-) -> Result<Vec<String>> {
+) -> Result<(Vec<String>, usize)> {
     // `otel/<key>/claude-code/<session>/<copy>/…`: the session's conversations and its listings, under any key.
     let under = format!("/{CLAUDE_CODE}/{}/", name(session));
     let candidates: Vec<String> = vis
@@ -624,7 +625,8 @@ pub async fn session_copies(
         .filter(|id| !vis.is_gone(id))
         .map(str::to_string)
         .collect();
-    let mut theirs: HashMap<String, bool> = HashMap::new();
+    // Per copy: whether every span names them, and whether one does.
+    let mut theirs: HashMap<String, (bool, bool)> = HashMap::new();
     for (episode, span) in store.otel_spans_citing(scope, &candidates).await? {
         let named = serde_json::from_str::<Value>(&span).ok().and_then(|v| {
             v["attributes"].as_array()?.iter().find_map(|a| {
@@ -633,12 +635,16 @@ pub async fn session_copies(
             })
         });
         let is = person.is_none_or(|p| named.is_some_and(|n| n.eq_ignore_ascii_case(p)));
-        *theirs.entry(episode).or_insert(true) &= is;
+        let e = theirs.entry(episode).or_insert((true, false));
+        e.0 &= is;
+        e.1 |= is;
     }
-    Ok(candidates
+    let mixed = theirs.values().filter(|(all, one)| !all && *one).count();
+    let copies = candidates
         .into_iter()
-        .filter(|id| theirs.get(id) == Some(&true))
-        .collect())
+        .filter(|id| theirs.get(id).is_some_and(|(all, _)| *all))
+        .collect();
+    Ok((copies, mixed))
 }
 
 /// The Claude Code session a person's own record is of, from its source: a part of its transcript

@@ -1902,9 +1902,14 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
         "the traces of her session went with a part Bob wrote under its id"
     );
     // A session whose spans name both of them is neither's alone to forget.
+    // She is told it stays.
     let shared_part = keep_part(&carol, "s-xqshared", "xqcarolshared").await;
     let body = forget_as(&carol, &shared_part).await;
-    assert!(!body.contains("OpenTelemetry"), "{body}");
+    assert!(
+        !body.contains("and the session's OpenTelemetry traces")
+            && body.contains("spans that don't name you"),
+        "{body}"
+    );
     assert!(trace_of(&bob, both).await.contains("xqsharedotel"));
     let body = tool("forget_memory", json!({"episode_id": newest})).await;
     assert!(body.contains("and 1 other version"), "{body}");

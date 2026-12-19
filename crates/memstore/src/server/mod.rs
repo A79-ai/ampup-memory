@@ -24464,7 +24464,7 @@ async fn forget(
     // span of theirs names the caller: the same words, kept a second way, or what they forgot would still be read in
     // a trace. Only once the episode itself is theirs and forgotten, as the rest.
     let asked = episode_id;
-    let (parts, records, copies, episode_id) = {
+    let (parts, records, (copies, mixed), episode_id) = {
         store.invalidate(crate::SYSTEM_NS, crate::LEDGER);
         store.invalidate(&scope.namespace(), crate::EPISODES);
         let session = store.pin(scope, MAIN).await?;
@@ -24481,17 +24481,24 @@ async fn forget(
                 false
             })
             .await?;
-        let copies = match of.into_inner().unwrap() {
+        // Their own record goes whatever becomes of the traces: a failed look at them is said, not a failed forget.
+        let (copies, mixed) = match of.into_inner().unwrap() {
             Some(of) => {
                 let named = (!state.fixed()).then_some(me);
-                crate::otel::session_copies(store, scope, session.vis(), named, &of).await?
+                match crate::otel::session_copies(store, scope, session.vis(), named, &of).await {
+                    Ok(found) => (found.0, Some(found.1)),
+                    Err(e) => {
+                        eprintln!("forget: the OpenTelemetry traces of session {of} unread: {e:#}");
+                        (vec![], None)
+                    }
+                }
             }
-            None => vec![],
+            None => (vec![], Some(0)),
         };
         (
             crate::transcripts::other_versions(session.vis(), &episode_id),
             crate::echo::versions(session.vis(), &episode_id),
-            copies,
+            (copies, mixed),
             episode_id,
         )
     };
@@ -24547,6 +24554,21 @@ async fn forget(
                 ", and the session's OpenTelemetry traces ({traces} record{})",
                 if traces == 1 { "" } else { "s" }
             );
+        }
+        match mixed {
+            Some(0) => {}
+            Some(n) => {
+                said += &format!(
+                    ". {n} record{} of the session's OpenTelemetry traces also hold{} spans that don't name you, and stay{}: an org admin can remove {}",
+                    if n == 1 { "" } else { "s" },
+                    if n == 1 { "s" } else { "" },
+                    if n == 1 { "s" } else { "" },
+                    if n == 1 { "it" } else { "them" },
+                )
+            }
+            None => {
+                said += ". The session's OpenTelemetry traces could not be read just now: forget it again shortly to take them too"
+            }
         }
         Ok(said)
     } else {
