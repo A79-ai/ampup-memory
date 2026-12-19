@@ -342,7 +342,10 @@ impl Catalog for Counted {
 
 /// `update`, an update of `table`, in its turn ([`pace_update`]) and noted if refused for the rate. Once per
 /// update: a store made from another's catalog wraps it again, and the inner wrapper passes it on as it is.
-async fn paced<T>(table: &TableIdent, update: impl Future<Output = iceberg::Result<T>>) -> iceberg::Result<T> {
+async fn paced<T>(
+    table: &TableIdent,
+    update: impl Future<Output = iceberg::Result<T>>,
+) -> iceberg::Result<T> {
     if PACED.try_with(|_| ()).is_ok() {
         return update.await;
     }
@@ -365,12 +368,12 @@ static UPDATES_PER_WINDOW: LazyLock<usize> = LazyLock::new(|| {
     std::env::var("AMPUP_MEMORY_TABLE_UPDATES_PER_10S")
         .ok()
         .and_then(|v| v.parse().ok())
-        .unwrap_or_else(|| {
-            match std::env::var("AMPUP_MEMORY_PLATFORM").is_ok_and(|p| p == "gcp") {
+        .unwrap_or_else(
+            || match std::env::var("AMPUP_MEMORY_PLATFORM").is_ok_and(|p| p == "gcp") {
                 true => 4,
                 false => 0,
-            }
-        })
+            },
+        )
 });
 
 /// Per table (`ns.name`): when this process last sent its updates, and until when the next waits because the
