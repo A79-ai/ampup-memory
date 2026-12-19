@@ -1744,7 +1744,10 @@ impl Store {
                 Err(e)
                     if attempt < 50
                         && (e.kind() == iceberg::ErrorKind::CatalogCommitConflicts
-                            || e.retryable()) => {}
+                            || e.retryable()
+                            // Refused for the table's update rate: the next try waits the window out
+                            // (`loads::pace_update`), so a few of them span a minute.
+                            || (attempt < 6 && crate::loads::commit_throttled(&e))) => {}
                 Err(e) => {
                     return Err(e).with_context(|| format!("update the properties of {ident}"));
                 }
@@ -1774,7 +1777,10 @@ impl Store {
                 Err(e)
                     if attempt < 50
                         && (e.kind() == iceberg::ErrorKind::CatalogCommitConflicts
-                            || e.retryable()) => {}
+                            || e.retryable()
+                            // Refused for the table's update rate: the next try waits the window out
+                            // (`loads::pace_update`), so a few of them span a minute.
+                            || (attempt < 6 && crate::loads::commit_throttled(&e))) => {}
                 Err(e) => {
                     return Err(e).with_context(|| format!("refresh the rewrite pass on {ident}"));
                 }
@@ -1811,7 +1817,10 @@ impl Store {
                 Err(e)
                     if attempt < 50
                         && (e.kind() == iceberg::ErrorKind::CatalogCommitConflicts
-                            || e.retryable()) => {}
+                            || e.retryable()
+                            // Refused for the table's update rate: the next try waits the window out
+                            // (`loads::pace_update`), so a few of them span a minute.
+                            || (attempt < 6 && crate::loads::commit_throttled(&e))) => {}
                 Err(e) => {
                     return Err(e).with_context(|| format!("update the properties of {ident}"));
                 }
@@ -1979,7 +1988,10 @@ impl Store {
                 Err(e)
                     if attempt < 50
                         && (e.kind() == iceberg::ErrorKind::CatalogCommitConflicts
-                            || e.retryable()) => {}
+                            || e.retryable()
+                            // Refused for the table's update rate: the next try waits the window out
+                            // (`loads::pace_update`), so a few of them span a minute.
+                            || (attempt < 6 && crate::loads::commit_throttled(&e))) => {}
                 Err(e) => {
                     return Err(e)
                         .with_context(|| format!("expire the replaced snapshots of {ident}"));

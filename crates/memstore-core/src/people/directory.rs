@@ -6208,9 +6208,15 @@ pub async fn apply(store: &Store, actor: &Actor, change: &Change) -> Result<Vec<
     }
     // Deleting an org rewrites the audit and key usage tables after the directory change: a catalog that
     // can't is refused before anything changes (once the change is known to be allowed), not halfway.
-    if let Change::DeleteOrg { .. } = change {
-        plan(&Directory::load(store).await?, actor, change)?;
-        store.check_rewrites().await?;
+    // Run again after the directory change landed (the org gone, its purge pending), there is nothing left to stop
+    // halfway: no probe, only the purge of what is left, so a catalog that throttled the last try isn't asked for a
+    // probe table's dozen commits and loads before each resumption.
+    if let Change::DeleteOrg { org, .. } = change {
+        let dir = Directory::load(store).await?;
+        plan(&dir, actor, change)?;
+        if dir.orgs.contains_key(org) {
+            store.check_rewrites().await?;
+        }
     }
     // Planned against the directory as it is when the change commits: if another writer commits first,
     // the change is re-read and re-planned (and refused, if it no longer holds), never committed stale.
