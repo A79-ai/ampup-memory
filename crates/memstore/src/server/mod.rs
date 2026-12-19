@@ -16281,6 +16281,34 @@ async fn directory_change(
     }
     let events = if dry_run {
         plan(&Directory::load(&store).await?, &actor, &change)?
+    } else if let Some(org) = &deleting {
+        // In a task of its own, as `DELETE /tenants/{id}`'s: an org's purge paced to the catalog's update rate
+        // takes minutes, and a caller that hangs up first (the CLI's wait, a proxy's) would stop it halfway,
+        // each retry stopping in its turn. This server's caches of the org go even when the purge stops.
+        // One at a time: a caller asking again while it runs here is told so, not given a second purge. Only a
+        // caller who may delete the org hears it is under way (`apply` checks again, inside its CAS).
+        plan(&Directory::load(&store).await?, &actor, &change)?;
+        if !ORGS_DELETING.lock().unwrap().insert(org.clone()) {
+            let msg =
+                format!("org {org} is being deleted here already: its purge finishes on its own");
+            return Ok(json!({"changes": [msg], "dry_run": false, "purging": true}));
+        }
+        let held = OrgDeleting(org.clone());
+        let (st, store, actor, change, org) = (
+            Arc::clone(state),
+            Arc::clone(&store),
+            actor.clone(),
+            change.clone(),
+            org.clone(),
+        );
+        tokio::spawn(async move {
+            let _held = held;
+            let done = apply(&store, &actor, &change).await;
+            after_org_delete(&st, &org).await;
+            done
+        })
+        .await
+        .unwrap_or_else(|e| Err(anyhow::anyhow!("the delete stopped: {e}")))?
     } else {
         apply(&store, &actor, &change).await?
     };
@@ -16327,11 +16355,22 @@ async fn directory_change(
                 .retain(|_, (_, p)| !gone.contains(&crate::people::directory::user_id(p.user())));
         }
     }
-    if let (Some(org), false) = (&deleting, dry_run) {
-        after_org_delete(state, org).await;
-    }
     let changes: Vec<String> = events.iter().map(|e| e.describe()).collect();
     Ok(json!({"changes": changes, "dry_run": dry_run}))
+}
+
+/// The orgs whose `delete_org` is running on this server, in a task a caller's hang-up doesn't stop.
+static ORGS_DELETING: std::sync::LazyLock<std::sync::Mutex<std::collections::BTreeSet<String>>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// An org in [`ORGS_DELETING`], taken out when this is dropped: a delete that ends any way (done, failed, its
+/// task gone) frees it.
+struct OrgDeleting(String);
+
+impl Drop for OrgDeleting {
+    fn drop(&mut self) {
+        ORGS_DELETING.lock().unwrap().remove(&self.0);
+    }
 }
 
 /// What a delete of an org does on this server before the directory change: its buffered audit rows land, so the
