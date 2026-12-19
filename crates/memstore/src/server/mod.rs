@@ -24481,19 +24481,14 @@ async fn forget(
                 false
             })
             .await?;
-        // Their own record goes whatever becomes of the traces: a failed look at them is said, not a failed forget.
+        // A failed look at the traces fails the forget, before anything is: once their record is gone, nothing
+        // would lead a second forget to the traces.
         let (copies, mixed) = match of.into_inner().unwrap() {
             Some(of) => {
                 let named = (!state.fixed()).then_some(me);
-                match crate::otel::session_copies(store, scope, session.vis(), named, &of).await {
-                    Ok(found) => (found.0, Some(found.1)),
-                    Err(e) => {
-                        eprintln!("forget: the OpenTelemetry traces of session {of} unread: {e:#}");
-                        (vec![], None)
-                    }
-                }
+                crate::otel::session_copies(store, scope, session.vis(), named, &of).await?
             }
-            None => (vec![], Some(0)),
+            None => (vec![], 0),
         };
         (
             crate::transcripts::other_versions(session.vis(), &episode_id),
@@ -24555,20 +24550,15 @@ async fn forget(
                 if traces == 1 { "" } else { "s" }
             );
         }
-        match mixed {
-            Some(0) => {}
-            Some(n) => {
-                said += &format!(
-                    ". {n} record{} of the session's OpenTelemetry traces also hold{} spans that don't name you, and stay{}: an org admin can remove {}",
-                    if n == 1 { "" } else { "s" },
-                    if n == 1 { "s" } else { "" },
-                    if n == 1 { "s" } else { "" },
-                    if n == 1 { "it" } else { "them" },
-                )
-            }
-            None => {
-                said += ". The session's OpenTelemetry traces could not be read just now: forget it again shortly to take them too"
-            }
+        if mixed > 0 {
+            let n = mixed;
+            said += &format!(
+                ". {n} record{} of the session's OpenTelemetry traces also hold{} spans that don't name you, and stay{}: an org admin can remove {}",
+                if n == 1 { "" } else { "s" },
+                if n == 1 { "s" } else { "" },
+                if n == 1 { "s" } else { "" },
+                if n == 1 { "it" } else { "them" },
+            );
         }
         Ok(said)
     } else {
