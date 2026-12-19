@@ -129,6 +129,8 @@ type Answer = {
   /** How many of the window's sessions a script started, whichever the request kept (a server before it sent
    * none, and listed them with a person's). */
   automated_sessions?: number;
+  /** The conversations of the sessions the request left out (a script's, by default): their traces are left out too. */
+  hidden_threads?: string[];
   /** Whose sessions it counts: the reader's own (`you`) or, an admin's asking, everyone's. */
   of?: "you" | "everyone";
   /** Everyone's (`whose: "all"`): the window's people, whichever is picked. */
@@ -681,13 +683,16 @@ function TraceSessions({
   // would otherwise sit above sessions not read yet.
   const items = useMemo(() => {
     // A type is an OpenTelemetry trace's: picking one leaves the sessions out, as Source does.
-    const sess = via === "otel" || type || fed || scored ? [] : (own.raw ?? []);
+    const listsSessions = !(via === "otel" || type || fed || scored);
+    const sess = listsSessions ? (own.raw ?? []) : [];
     const floor =
       via === "" && own.more.next && sess.length ? Math.min(...sess.map((r) => r.asked_at)) : -Infinity;
     // A session its hooks recorded is one row with its OpenTelemetry traces: they open from it, not as a row more.
     const threads = new Set(sess.map((r) => r.thread).filter((t): t is string => !!t));
+    // A session the Filter leaves out (a script's) leaves its traces out with it.
+    const hidden = new Set(listsSessions ? (own.answer?.hidden_threads ?? []) : []);
     // A trace shared by sessions is listed as each session's part: one a hook recorded reads its own part.
-    const folded = (t: OtelListed) => !!t.session && threads.has(t.session);
+    const folded = (t: OtelListed) => !!t.session && (threads.has(t.session) || hidden.has(t.session));
     const listed = otelRows.filter((t) => otelAt(t) >= floor && !bySessionPart(t).every(folded));
     // Grouped by session, a session's traces are one row, where its newest sits; a trace of no session is its own.
     const ot: Grouped[] = bySession
@@ -702,7 +707,7 @@ function TraceSessions({
     }
     while (j < ot.length) out.push(ot[j++]!);
     return out;
-  }, [own.raw, own.more.next, otelRows, via, type, fed, scored, group]);
+  }, [own.raw, own.answer, own.more.next, otelRows, via, type, fed, scored, group]);
   // What the list says of the OpenTelemetry traces in it: a window cut to their 30 days, the newest 200 alone.
   const otelNote =
     via !== "sessions" && otel.ok && otelRows.length > 0
@@ -777,12 +782,32 @@ function TraceSessions({
       )}
     </>
   );
-  // Each session's OpenTelemetry traces, by the session they name: a session its hooks recorded reads them.
+  // Each session's OpenTelemetry traces, by the session they name: a session its hooks recorded reads them. Where the
+  // hooks cut one conversation into a session per task, its rows share the conversation's id: each reads the traces
+  // that started from its own start to the next one's (the first, any before), not the whole conversation's.
   const tracesOf = useMemo(() => {
     const by = new Map<string, OtelListed[]>();
     for (const t of otelRows.flatMap(bySessionPart)) if (t.session) by.set(t.session, [...(by.get(t.session) ?? []), t]);
-    return by;
-  }, [otelRows]);
+    const rows = new Map<string, AgentRow[]>();
+    for (const r of own.raw ?? []) if (r.thread) rows.set(r.thread, [...(rows.get(r.thread) ?? []), r]);
+    // A trace may start a moment before its hook says the session's request began: it is that session's still.
+    // Until the last page of sessions is read, a trace older than the oldest read may be an unread session's: none
+    // takes it yet.
+    const SLACK_US = 5_000_000;
+    const floor = own.more.next && own.raw?.length ? Math.min(...own.raw.map((r) => r.asked_at)) : -Infinity;
+    const of = new Map<string, OtelListed[]>();
+    for (const [thread, rs] of rows) {
+      const traces = by.get(thread) ?? [];
+      const desc = [...rs].sort((a, b) => b.asked_at - a.asked_at);
+      for (const t of traces) {
+        const at = otelAt(t) + SLACK_US;
+        if (at < floor) continue;
+        const r = desc.find((r) => r.asked_at <= at) ?? desc[desc.length - 1]!;
+        of.set(r.id, [...(of.get(r.id) ?? []), t]);
+      }
+    }
+    return of;
+  }, [otelRows, own.raw, own.more.next]);
   // A session's feedback as its grouped row counts it: what was said of the session, and of each of its traces.
   const sessionFeedback = (session: string, traces: OtelListed[]): FeedbackCounts | undefined => {
     const all = [given.sessions.get(session), ...traces.map((t) => given.traces.get(t.trace_id))].filter((c): c is FeedbackCounts => !!c);
@@ -796,9 +821,9 @@ function TraceSessions({
   const cardMeta = useCardMeta("traces", CARD_FIELDS, CARD_DEFAULTS);
   const rowOf = (x: { s: AgentRow } | Grouped): TRow =>
     "s" in x
-      ? rowOfSession(x.s, x.s.thread ? tracesOf.get(x.s.thread) : undefined)
+      ? rowOfSession(x.s, tracesOf.get(x.s.id))
       : "g" in x
-        ? rowOfGroup(x.g.session, x.g.traces, sessionFeedback(x.g.session, x.g.traces))
+        ? rowOfGroup(x.g.session, x.g.traces, sessionFeedback(x.g.session, x.g.traces), otel.running)
         : rowOfOtel(x.o, given.traces.get(x.o.trace_id), auto.get(x.o.trace_id), otel.running.has(x.o.trace_id));
   // Opening a trace from the table: the row keeps its place and grows into its card (listKit's useFill).
   const openRow = (key: string) => {
@@ -865,7 +890,7 @@ function TraceSessions({
   const embedded = open ? { onBack: panel.back, onFull: () => onTrace(open), onClose: () => setOpen(null) } : null;
   // The session picked, where its hooks recorded it: the OpenTelemetry traces of the same session open from it.
   const openThread = (own.raw ?? []).find((r) => r.id === open)?.thread ?? null;
-  const openTraces = (openThread && tracesOf.get(openThread)) || [];
+  const openTraces = (open && tracesOf.get(open)) || [];
   const openCost = openTraces.some((t) => t.cost != null) ? openTraces.reduce((a, t) => a + (t.cost ?? 0), 0) : null;
   const detail =
     open && embedded ? (
