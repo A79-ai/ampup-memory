@@ -3656,7 +3656,10 @@ pub(crate) async fn skills(
         let Some((_, _, body)) = session.document(store, who, &k, None).await? else {
             continue;
         };
-        for (slug, when) in String::from_utf8_lossy(&body).lines().filter_map(skill_line) {
+        for (slug, when) in String::from_utf8_lossy(&body)
+            .lines()
+            .filter_map(skill_line)
+        {
             if seen.insert(slug.to_string()) {
                 out.push(SkillRef {
                     slug: slug.into(),
