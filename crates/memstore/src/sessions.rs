@@ -1144,11 +1144,11 @@ pub async fn opened(
     Ok(served)
 }
 
-/// How soon after a session opens its row is committed ([`flush_soon`]).
+/// How soon after a session opens or ends its row is committed ([`flush_soon`]).
 const OPEN_FLUSH: Duration = Duration::from_secs(2);
 
-/// Has the held rows flushed [`OPEN_FLUSH`] from now, once however many sessions open meanwhile.
-fn flush_soon() {
+/// Has the held rows flushed [`OPEN_FLUSH`] from now, once however many sessions open or end meanwhile.
+pub(crate) fn flush_soon() {
     static PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     if PENDING.swap(true, std::sync::atomic::Ordering::AcqRel) {
         return;
