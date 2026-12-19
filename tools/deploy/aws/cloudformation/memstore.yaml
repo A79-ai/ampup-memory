@@ -695,7 +695,7 @@ Resources:
       ModelGatewayEndpointDns: !If
         - UseGatewayEndpoint
         - !Select [1, !Split [":", !Select [0, !GetAtt GatewayEndpoint.DnsEntries]]]
-        - 
+        - ""
       Org: !Ref Org
       Auth0Org: !Ref Auth0Org
       AdminEmail: !Ref AdminEmail
