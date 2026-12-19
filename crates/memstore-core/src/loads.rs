@@ -10,6 +10,12 @@
 //! asks ([`throttled`]): a request's loads go on, so what someone is waiting for gets the quota that is left,
 //! rather than every loop asking again at once and spending the next minute's.
 //!
+//! A catalog may also limit how often one table's metadata changes (BigLake: 5 updates per table per 10 s, a 429
+//! "Too many requests updating the table" past it). Commits, drops and purges of a table are held to
+//! `AMPUP_MEMORY_TABLE_UPDATES_PER_10S` per 10 s per process (default 4 on `gcp`, else no limit), and once the catalog
+//! has refused one for that, the table's next update waits the window out ([`pace_update`]), so a forget or an org
+//! delete, which commits to one table several times in a row, is spaced out rather than refused.
+//!
 //! Loops' table reads can also be held to a rate, `AMPUP_MEMORY_BACKGROUND_CATALOG_READS_PER_MIN` a minute per
 //! process (default 0, no limit): where several servers share one quota, a rolling deploy's new servers warming
 //! every recent scope at once, beside the old ones, otherwise spend it before anything says 429. A loop takes its
@@ -29,6 +35,7 @@ tokio::task_local! {
     static CALLER: &'static str;
     static LATER: bool;
     static COMMITTING: ();
+    static PACED: ();
 }
 
 /// `fut`, its catalog loads counted as `caller`'s.
@@ -309,10 +316,10 @@ impl Catalog for Counted {
         r
     }
     async fn drop_table(&self, table: &TableIdent) -> iceberg::Result<()> {
-        self.inner.drop_table(table).await
+        paced(table, self.inner.drop_table(table)).await
     }
     async fn purge_table(&self, table: &TableIdent) -> iceberg::Result<()> {
-        self.inner.purge_table(table).await
+        paced(table, self.inner.purge_table(table)).await
     }
     async fn table_exists(&self, table: &TableIdent) -> iceberg::Result<bool> {
         wait_turn().await;
@@ -328,6 +335,122 @@ impl Catalog for Counted {
         self.inner.register_table(table, location).await
     }
     async fn update_table(&self, commit: TableCommit) -> iceberg::Result<Table> {
-        self.inner.update_table(commit).await
+        let table = commit.identifier().clone();
+        paced(&table, self.inner.update_table(commit)).await
     }
+}
+
+/// `update`, an update of `table`, in its turn ([`pace_update`]) and noted if refused for the rate. Once per
+/// update: a store made from another's catalog wraps it again, and the inner wrapper passes it on as it is.
+async fn paced<T>(
+    table: &TableIdent,
+    update: impl Future<Output = iceberg::Result<T>>,
+) -> iceberg::Result<T> {
+    if PACED.try_with(|_| ()).is_ok() {
+        return update.await;
+    }
+    PACED
+        .scope((), async {
+            pace_update(table).await;
+            let r = update.await;
+            update_throttled(table, &r);
+            r
+        })
+        .await
+}
+
+/// The window a catalog limits one table's updates in (BigLake: 5 per 10 s).
+const UPDATE_WINDOW: Duration = Duration::from_secs(10);
+
+/// Updates of one table this process may send per [`UPDATE_WINDOW`]: `AMPUP_MEMORY_TABLE_UPDATES_PER_10S`, else 4
+/// on `gcp` (BigLake allows 5 a table, one left for other servers), else none counted (0).
+static UPDATES_PER_WINDOW: LazyLock<usize> = LazyLock::new(|| {
+    std::env::var("AMPUP_MEMORY_TABLE_UPDATES_PER_10S")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or_else(
+            || match std::env::var("AMPUP_MEMORY_PLATFORM").is_ok_and(|p| p == "gcp") {
+                true => 4,
+                false => 0,
+            },
+        )
+});
+
+/// Per table (`ns.name`): when this process last sent its updates, and until when the next waits because the
+/// catalog refused one for the table's update rate.
+#[derive(Default)]
+struct Updates {
+    sent: std::collections::VecDeque<Instant>,
+    held_until: Option<Instant>,
+}
+
+static UPDATES: LazyLock<Mutex<HashMap<String, Updates>>> = LazyLock::new(Default::default);
+
+/// Wait until `table` may take another update: past any hold a refusal set, and within the rate. The turn is taken
+/// (the update counted) when this returns.
+pub async fn pace_update(table: &TableIdent) {
+    let key = format!("{}.{}", table.namespace().to_url_string(), table.name());
+    let limit = *UPDATES_PER_WINDOW;
+    loop {
+        let wait = {
+            let now = Instant::now();
+            let mut all = UPDATES.lock().unwrap();
+            // Tables nobody updated for a window are forgotten, so the map holds only the ones in use.
+            if all.len() > 1024 {
+                all.retain(|_, u| {
+                    u.held_until.is_some_and(|h| h > now)
+                        || u.sent.back().is_some_and(|t| now - *t < UPDATE_WINDOW)
+                });
+            }
+            let u = all.entry(key.clone()).or_default();
+            while u
+                .sent
+                .front()
+                .is_some_and(|t| now.saturating_duration_since(*t) >= UPDATE_WINDOW)
+            {
+                u.sent.pop_front();
+            }
+            let held = u.held_until.filter(|h| *h > now);
+            let full = (limit > 0 && u.sent.len() >= limit)
+                .then(|| u.sent.front().map(|t| *t + UPDATE_WINDOW))
+                .flatten();
+            match held.max(full) {
+                Some(until) => until - now,
+                None => {
+                    u.sent.push_back(now);
+                    break;
+                }
+            }
+        };
+        tokio::time::sleep(wait).await;
+    }
+}
+
+/// The catalog refused an update of `table` for load (a 429): its next update waits a window out, whoever asks.
+fn update_throttled<T>(table: &TableIdent, r: &iceberg::Result<T>) {
+    let Err(e) = r else {
+        return;
+    };
+    if !crate::retry::is_throttled(&anyhow::anyhow!("{e:?}")) {
+        return;
+    }
+    let key = format!("{}.{}", table.namespace().to_url_string(), table.name());
+    let until = Instant::now() + UPDATE_WINDOW;
+    let mut all = UPDATES.lock().unwrap();
+    let u = all.entry(key).or_default();
+    if u.held_until.is_none_or(|h| h < until) {
+        eprintln!(
+            "memstore: the catalog refused an update of {}.{} for its rate: its updates wait {} s",
+            table.namespace().to_url_string(),
+            table.name(),
+            UPDATE_WINDOW.as_secs()
+        );
+        u.held_until = Some(until);
+    }
+}
+
+/// Whether a commit was refused for load (a table's update rate or a quota): tried again, it waits its turn
+/// ([`pace_update`]).
+pub fn commit_throttled(e: &iceberg::Error) -> bool {
+    crate::retry::is_throttled(&anyhow::anyhow!("{e:?}"))
 }
