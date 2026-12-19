@@ -37,6 +37,12 @@ use serde::Serialize;
 /// Routing lines above which the router is shown only the ones that rank best for the question, and how many it is
 /// then shown.
 pub const SHORTLIST: usize = 60;
+/// Decisions requests one routing call has in flight at once: the 150 kinds of task [`kinds_cap`] allows are four.
+const ROUTING_REQUESTS_AT_ONCE: usize = 4;
+/// A routing call notes nothing of its answers on the decisions request's span.
+fn no_notes(_: &HashMap<String, crate::decide::Answer>) -> Vec<(&'static str, serde_json::Value)> {
+    vec![]
+}
 /// How long a routing call waits for the lines' vectors before ranking by keyword alone. The embedding goes on
 /// without it, so the next call finds them in the cache: a library's first call after a start (about 4 s for 400
 /// lines) costs its ranking, not the agent's wait.
@@ -345,7 +351,7 @@ pub async fn decide(
     // Read with where in its session it was asked, when its caller said: a later message is routed by the work it
     // asks for next, not by its own few words.
     let (state, ask) = routed_request(question);
-    let questions = top
+    let questions: Vec<_> = top
         .iter()
         .map(|&i| {
             (
@@ -356,18 +362,40 @@ pub async fn decide(
         .collect();
     // An agent waits on this: a slow decisions model gives way to the chat router rather than stall the turn.
     let wait = decide_wait(d.model());
+    // A request holds QUESTIONS_PER_REQUEST lines, so a scope's 150 kinds of task are four requests: asked at once,
+    // the agent waits for the slowest of them, not for all four back to back (1.5 s in production, Dec 19).
+    // At most ROUTING_REQUESTS_AT_ONCE groups, each whole requests: a larger cap's group asks its requests in turn.
+    let per = crate::decide::QUESTIONS_PER_REQUEST;
+    let group = questions
+        .len()
+        .div_ceil(ROUTING_REQUESTS_AT_ONCE)
+        .div_ceil(per)
+        .max(1)
+        * per;
+    let mut groups = vec![];
+    let mut questions = questions.into_iter().peekable();
+    while questions.peek().is_some() {
+        groups.push(questions.by_ref().take(group).collect::<Vec<_>>());
+    }
+    let mut progress: Vec<_> = groups
+        .iter()
+        .map(|_| crate::decide::Progress::new())
+        .collect();
     // Each question is `ask` and a line: its fixed text is `ask`.
-    let mut progress = crate::decide::Progress::new();
     let deciding = with_prompt(
         Prompt::of("decide.advice_route", &[ask]),
-        d.decide_tracking(&state, questions, &|_| vec![], &mut progress),
+        futures::future::try_join_all(groups.into_iter().zip(progress.iter_mut()).map(
+            |(questions, progress)| d.decide_tracking(&state, questions, &no_notes, progress),
+        )),
     );
     let answered =
         crate::advice_timing::measure!("decision", tokio::time::timeout(wait, deciding).await);
     let answers = answered.map_err(|_| {
         heard(d.model(), wait);
-        anyhow::anyhow!("no answer within {wait:?} ({progress})")
+        let progress: Vec<String> = progress.iter().map(ToString::to_string).collect();
+        anyhow::anyhow!("no answer within {wait:?} ({})", progress.join("; "))
     })??;
+    let answers: HashMap<_, _> = answers.into_iter().flatten().collect();
     // The likeliest first, the better ranked on a tie (the sort is stable over `top`'s order).
     let mut scored: Vec<(usize, f64)> = top
         .iter()
