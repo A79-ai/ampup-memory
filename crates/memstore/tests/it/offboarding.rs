@@ -1881,10 +1881,13 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
         }
     };
     let forget_as = |who: &str, id: &str| {
-        let (who, args) = (who.to_string(), json!({"episode_id": id}));
+        let call = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                          "params": {"name": "forget_memory", "arguments": {"episode_id": id}}});
+        let who = who.to_string();
         async move {
-            let (status, body) = post(&format!("{s}/forget?org=acme"), &who, &args).await;
+            let (status, body) = post(&format!("{s}/mcp?org=acme"), &who, &call).await;
             assert_eq!(status, 200, "{body}");
+            assert!(body.contains("forgot episode"), "{body}");
             body
         }
     };
@@ -1922,6 +1925,38 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
         trace_of(&bob, his).await.contains("xqbobotel"),
         "Bob's own session's traces went with hers"
     );
+    // What her session sends after is kept anew, without what she forgot: not in its trace, nor in the episode
+    // made of it.
+    send_spans(spans_of(
+        "s-xqscript",
+        hers,
+        &[("a1b2c3d4e5f60002", "carol@acme.com", "xqcarollater")],
+    ))
+    .await;
+    let body = trace_of(&carol, hers).await;
+    assert!(
+        body.contains("xqcarollater") && !body.contains("xqcarolotel"),
+        "{body}"
+    );
+    let v: Value = serde_json::from_str(&body).unwrap();
+    let later = v["spans"][0]["episode"].as_str().unwrap();
+    let body = episode(&carol, json!({"episode_id": later})).await;
+    assert!(
+        body.contains("xqcarollater") && !body.contains("xqcarolotel"),
+        "{body}"
+    );
+    // Bob forgets his own session's conversation as the hooks kept it, and its traces go the same way.
+    let (status, body) = post(
+        &format!("{s}/remember?org=acme"),
+        &bob,
+        &json!({"source": "claude-code:launch:s-xqbobs", "body": "xqbobsaid in his session", "mine": true}),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    let v: Value = serde_json::from_str(&body).unwrap();
+    let body = forget_as(&bob, v["episode_id"].as_str().unwrap()).await;
+    assert!(body.contains("OpenTelemetry"), "{body}");
+    assert!(!trace_of(&bob, his).await.contains("xqbobotel"));
     for args in [
         json!({"episode_id": parts[2]}),
         json!({"episode_id": newest}),

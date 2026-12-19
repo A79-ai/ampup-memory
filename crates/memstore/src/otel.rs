@@ -641,6 +641,20 @@ pub async fn session_copies(
         .collect())
 }
 
+/// The Claude Code session a person's own record is of, from its source: a part of its transcript
+/// (`…:memstore:transcript:claude-code:<repo>:<session>`, [`crate::transcripts`]) or its conversation as the plugin's
+/// hooks keep it (`…:claude-code:<repo>:<session>`). None for any other source.
+pub fn plugin_session(source: &str) -> Option<&str> {
+    let (_, own) = memstore_core::own_source(source)?;
+    let own = own.strip_prefix(crate::TRANSCRIPT_SOURCE).unwrap_or(own);
+    let session = own
+        .strip_prefix(CLAUDE_CODE)?
+        .strip_prefix(':')?
+        .rsplit(':')
+        .next()?;
+    (name(session) == session).then_some(session)
+}
+
 /// Whether `source` is that of an episode made of a Claude Code session's exports ([`session_copies`]).
 pub fn is_session_copy(source: &str) -> bool {
     source

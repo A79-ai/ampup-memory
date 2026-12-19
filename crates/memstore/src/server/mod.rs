@@ -24459,9 +24459,10 @@ async fn forget(
     // commit: each forget is an owner check and a ledger append, and a state of the scope built again before the next.
     // The id may be the passage id a search showed, or an episode id's start: it names an episode the caller may
     // see (or none), and only one they remembered is forgotten below.
-    // And where the part is of a Claude Code session whose exports were kept too (OpenTelemetry), the episodes made
-    // of them go with it, where every span of theirs names the caller: the same words, kept a second way, or what
-    // they forgot would still be read in a trace. Only once the part itself is theirs and forgotten, as the rest.
+    // And where it is a part of a Claude Code session's transcript, or the session's conversation as the hooks keep
+    // it, and the session's exports were kept too (OpenTelemetry), the episodes made of them go with it, where every
+    // span of theirs names the caller: the same words, kept a second way, or what they forgot would still be read in
+    // a trace. Only once the episode itself is theirs and forgotten, as the rest.
     let asked = episode_id;
     let (parts, records, copies, episode_id) = {
         store.invalidate(crate::SYSTEM_NS, crate::LEDGER);
@@ -24471,12 +24472,21 @@ async fn forget(
             .ok()
             .flatten()
             .unwrap_or_else(|| asked.to_string());
-        let copies = match crate::transcripts::session_of(session.vis(), &episode_id) {
-            Some(("claude-code", of)) => {
+        let of = std::sync::Mutex::new(None);
+        session
+            .sourced_by(store, &[episode_id.as_str()], |source| {
+                if let Some(s) = crate::otel::plugin_session(source) {
+                    *of.lock().unwrap() = Some(s.to_string());
+                }
+                false
+            })
+            .await?;
+        let copies = match of.into_inner().unwrap() {
+            Some(of) => {
                 let named = (!state.fixed()).then_some(me);
-                crate::otel::session_copies(store, scope, session.vis(), named, of).await?
+                crate::otel::session_copies(store, scope, session.vis(), named, &of).await?
             }
-            _ => vec![],
+            None => vec![],
         };
         (
             crate::transcripts::other_versions(session.vis(), &episode_id),
