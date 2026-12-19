@@ -1775,8 +1775,153 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
         let who = carol.clone();
         async move { post(&format!("{s}/mcp?org=acme"), &who, &call).await.1 }
     };
+    // The session's OpenTelemetry exports are the same words kept a second way: the org's ingest key sends them, to
+    // the readers it names, and each span says whose session it is (`user.email`). Forgetting a part of her
+    // transcript takes the episodes made of her session's exports with it, and no one reads its trace any more. It
+    // takes nothing of a session whose spans name someone else, though anyone may write a transcript part under that
+    // session's id, and nothing of one whose spans name two people.
+    let traces_key = "msk_offboarding_otel_copy_ingest_key";
+    admin(
+        s,
+        json!({"op": "create_key", "org": "acme", "name": "otel_copy", "role": "ingest", "key": traces_key}),
+    )
+    .await;
+    let spans_of = |session: &str, trace: &str, spans: &[(&str, &str, &str)]| {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos() as u64;
+        let a = |k: &str, v: &str| json!({"key": k, "value": {"stringValue": v}});
+        let spans: Vec<Value> = spans
+            .iter()
+            .map(|(id, email, said)| {
+                json!({"traceId": trace, "spanId": id, "name": "claude_code.tool",
+                       "startTimeUnixNano": now.to_string(), "endTimeUnixNano": (now + 1_000_000).to_string(),
+                       "attributes": [a("session.id", session), a("user.email", email), a("span.type", "tool"),
+                                      a("gen_ai.operation.name", "execute_tool"), a("gen_ai.tool.name", "Bash"),
+                                      a("tool_name", "Bash"), a("full_command", &format!("echo {said}")),
+                                      a("gen_ai.tool.call.result", &format!("{said} launch plan"))]})
+            })
+            .collect();
+        json!({"resourceSpans": [{"resource": {"attributes": [a("service.name", "claude-code")]},
+                                  "scopeSpans": [{"spans": spans}]}]})
+    };
+    let send_spans = |export: Value| async move {
+        let r = CLIENT
+            .post(format!("{s}/v1/traces?org=acme"))
+            .bearer_auth(traces_key)
+            .header("content-type", "application/json")
+            .header(
+                "x-memstore-readers",
+                "user:carol@acme.com,user:bob@acme.com",
+            )
+            .body(export.to_string())
+            .send()
+            .await
+            .unwrap();
+        let (status, body) = (r.status().as_u16(), r.text().await.unwrap());
+        assert_eq!(status, 200, "{body}");
+    };
+    let (hers, his, both) = (
+        "a1b2c3d4e5f60718293a4b5c6d7e8f90",
+        "b1b2c3d4e5f60718293a4b5c6d7e8f91",
+        "c1b2c3d4e5f60718293a4b5c6d7e8f92",
+    );
+    let carols = spans_of(
+        "s-xqscript",
+        hers,
+        &[("a1b2c3d4e5f60001", "carol@acme.com", "xqcarolotel")],
+    );
+    send_spans(carols.clone()).await;
+    send_spans(spans_of(
+        "s-xqbobs",
+        his,
+        &[("b1b2c3d4e5f60001", "bob@acme.com", "xqbobotel")],
+    ))
+    .await;
+    send_spans(spans_of(
+        "s-xqshared",
+        both,
+        &[
+            ("c1b2c3d4e5f60001", "carol@acme.com", "xqsharedotel"),
+            ("c1b2c3d4e5f60002", "bob@acme.com", "xqsharedotel"),
+        ],
+    ))
+    .await;
+    let trace_of = |who: &str, id: &str| {
+        let (who, op) = (who.to_string(), json!({"op": "otel_trace", "trace_id": id}));
+        async move { post(&format!("{s}/browse?org=acme"), &who, &op).await.1 }
+    };
+    for (who, id, said) in [
+        (&carol, hers, "xqcarolotel"),
+        (&bob, hers, "xqcarolotel"),
+        (&bob, his, "xqbobotel"),
+        (&carol, both, "xqsharedotel"),
+    ] {
+        let body = trace_of(who, id).await;
+        assert!(
+            body.contains(said),
+            "a reader of the trace reads it: {body}"
+        );
+    }
+    // Bob writes a part of a transcript under her session's id, and one under his own, and forgets the first: her
+    // session's traces stay, and nothing tells him there are any.
+    let part_of = |session: &str, said: &str| {
+        json!({"harness": "claude-code", "repo": "launch", "session_id": session, "from": 0,
+               "text": format!("Claude Code session {session} in launch: its transcript from entry 0.\n\n{said}")})
+    };
+    let keep_part = |who: &str, session: &str, said: &str| {
+        let (who, part) = (who.to_string(), part_of(session, said));
+        async move {
+            let (status, body) = post(&format!("{s}/transcripts?org=acme"), &who, &part).await;
+            assert_eq!(status, 200, "{body}");
+            let v: Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(v["kept"], true, "{body}");
+            v["episode_id"].as_str().unwrap().to_string()
+        }
+    };
+    let forget_as = |who: &str, id: &str| {
+        let (who, args) = (who.to_string(), json!({"episode_id": id}));
+        async move {
+            let (status, body) = post(&format!("{s}/forget?org=acme"), &who, &args).await;
+            assert_eq!(status, 200, "{body}");
+            body
+        }
+    };
+    let planted = keep_part(&bob, "s-xqscript", "xqbobplanted").await;
+    let body = forget_as(&bob, &planted).await;
+    assert!(
+        !body.contains("OpenTelemetry"),
+        "Bob forgot the traces of Carol's session: {body}"
+    );
+    assert!(
+        trace_of(&carol, hers).await.contains("xqcarolotel"),
+        "the traces of her session went with a part Bob wrote under its id"
+    );
+    // A session whose spans name both of them is neither's alone to forget.
+    let shared_part = keep_part(&carol, "s-xqshared", "xqcarolshared").await;
+    let body = forget_as(&carol, &shared_part).await;
+    assert!(!body.contains("OpenTelemetry"), "{body}");
+    assert!(trace_of(&bob, both).await.contains("xqsharedotel"));
     let body = tool("forget_memory", json!({"episode_id": newest})).await;
     assert!(body.contains("and 1 other version"), "{body}");
+    assert!(
+        body.contains("the session's OpenTelemetry traces"),
+        "the exports of the session she forgot a part of stay: {body}"
+    );
+    // Sent again by an exporter's retry, they are not kept again.
+    send_spans(carols).await;
+    for who in [&carol, &bob, &alice] {
+        let body = trace_of(who, hers).await;
+        assert!(
+            !body.contains("xqcarolotel"),
+            "the trace of a session she forgot is read: {body}"
+        );
+    }
+    assert!(
+        trace_of(&bob, his).await.contains("xqbobotel"),
+        "Bob's own session's traces went with hers"
+    );
     for args in [
         json!({"episode_id": parts[2]}),
         json!({"episode_id": newest}),
@@ -2761,9 +2906,9 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
     }
     let done: Value = serde_json::from_str(&body).unwrap();
     // Her eight notes with the records of what she was served before the last four, both parts of her advice trace,
-    // her session transcript's three versions of two parts (the two she forgot too) and her session's conversation
-    // so far.
-    assert_eq!(done["forgotten"]["acme"]["episodes"], 18, "{body}");
+    // her session transcript's three versions of two parts (the two she forgot too), the part she wrote and forgot
+    // of the session whose spans name Bob too, and her session's conversation so far.
+    assert_eq!(done["forgotten"]["acme"]["episodes"], 19, "{body}");
     // Her facts: nine extracted (the one she forgot and one Bob's words support too among them), a1's lens fact drawn
     // from her note, and her eight notes' own (each note is a fact citing it alone). The sentences she forgot go with
     // them: the fact's, and the one she forgot before any fact was drawn from it.

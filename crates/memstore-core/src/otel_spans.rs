@@ -349,6 +349,35 @@ impl Store {
         .await
     }
 
+    /// Every span row that cites one of `episodes`, as (episode, the span as it was stored): what an episode's
+    /// spans say of whose they are. Rows of superseded sends too: each was stored under that episode.
+    pub async fn otel_spans_citing(
+        &self,
+        scope: &Scope,
+        episodes: &[String],
+    ) -> Result<Vec<(String, String)>> {
+        if episodes.is_empty() {
+            return Ok(vec![]);
+        }
+        let wanted: std::collections::HashSet<&str> = episodes.iter().map(String::as_str).collect();
+        let wanted = &wanted;
+        self.spans_read(scope, |table| async move {
+            let is = iceberg::expr::Reference::new("episodes")
+                .is_in(episodes.iter().map(iceberg::spec::Datum::string));
+            let mut found = vec![];
+            for b in crate::scan_rows(&table, Some(&["episodes", "span"]), Some(is)).await? {
+                let (eps, span) = (strings(&b, "episodes"), strings(&b, "span"));
+                for i in 0..b.num_rows() {
+                    if wanted.contains(eps[i].as_str()) {
+                        found.push((eps[i].clone(), span[i].clone()));
+                    }
+                }
+            }
+            Ok(found)
+        })
+        .await
+    }
+
     /// Which of `spans` (trace id, span id) `writer` stored before, in any export: a span is one span however
     /// many times, and in however many batches, its exporter sends it.
     pub async fn otel_spans_stored(

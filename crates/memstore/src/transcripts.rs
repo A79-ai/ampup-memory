@@ -135,6 +135,12 @@ pub fn other_versions(vis: &crate::Vis, id: &str) -> Vec<String> {
         .collect()
 }
 
+/// The harness and the session episode `id` is a part of the transcript of, where it is one.
+pub fn session_of<'a>(vis: &'a crate::Vis, id: &str) -> Option<(&'a str, &'a str)> {
+    let mut parts = vis.document_of(id)?.strip_prefix(PREFIX)?.split('/');
+    Some((parts.next()?, parts.next()?))
+}
+
 /// Whether `source` is that of a part of one of `author`'s transcripts ([`other_versions`]).
 pub fn is_theirs(source: &str, author: &str) -> bool {
     author_of(source) == Some(author)
