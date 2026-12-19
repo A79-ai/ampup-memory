@@ -3,12 +3,13 @@
 [`memstore.yaml`](memstore.yaml) installs AmpUp Memory in your own AWS account. One stack makes the cluster, the
 memory's bucket, the HTTPS URL, and the org with its first admin. It takes about 20 minutes. You then sign Claude Code
 in with `/ampup-memory:login <Url>`. Everything runs in your account: the memory stays in your bucket and Glue
-databases, and model calls go to Amazon Bedrock in your account. The vendor gets no role in the account. Updates
+databases, and model calls go where you choose (`ModelProvider`, no default): Amazon Bedrock in your account,
+OpenRouter with your key, or your own LiteLLM or other OpenAI-compatible gateway. The vendor gets no role in the account. Updates
 come from the deployment agent in the cluster, which pulls signed desired state from the control plane. Support is
 the control plane's break-glass support sessions, which a person in your org approves.
 
-us-east-1 is the first region. The stack works in any region with EKS Auto Mode, CloudFront and the Bedrock profile
-you pick, as long as the bootstrap code is published to a bucket in that region.
+us-east-1 is the first region. The stack works in any region with EKS Auto Mode, CloudFront (and, with Bedrock, the
+profile you pick), as long as the bootstrap code is published to a bucket in that region.
 
 ## What it creates
 
@@ -55,14 +56,17 @@ These have no default in this repository. A published copy of the template sets 
 | `EngineImage` | `<repository>[:<tag>]@sha256:<digest>`. The agent upgrades only from this repository. |
 | `Auth0Issuer`, `Auth0ClientIds`, `Auth0CliClientId`, `Auth0CliCallbackPort` | The Auth0 tenant people sign in through: its issuer, the client ids it accepts, the CLI's client, and that client's loopback port. With no issuer, the engine has no sign-in and only the admin key works. |
 | `BootstrapCodeBucket`, `BootstrapCodeKey` | Where the function's zip is. |
+| `ModelProvider` | `bedrock`, `openrouter` or `gateway`, with no default. Bedrock grants the engine's role one inference profile (`BedrockModel`); with the others the role can invoke no Bedrock model. |
+| `ModelGatewayUrl`, `Model`, `ModelApiKey` | For a gateway: its OpenAI-compatible base URL (it must be reachable from the cluster's public subnets) and the model every role uses. For OpenRouter: the key, and optionally a model (else the engine's defaults per role). The key goes to a Secrets Manager secret in your account that only the bootstrap function reads; it is never sent to AmpUp. A new key given in a stack update reaches the engine only when that update also re-applies the engine (another parameter changes with it): rotating the key on its own is not handled yet. |
 
 Defaults you can change: `BedrockModel` (`us.anthropic.claude-haiku-4-5-20251001-v1:0`, which must be a
 cross-region inference profile) and `KubectlImage` (the enrollment Job's).
 
 ## Before you create it
 
-- Anthropic models on Bedrock need a one-time use-case form per account (Bedrock console, Model access). Without it,
-  extraction fails with `AccessDenied` from Bedrock.
+- With Bedrock: Anthropic models need a one-time use-case form per account (Bedrock console, Model access). Without
+  it, extraction fails with `AccessDenied` from Bedrock.
+- With OpenRouter or a gateway: its key (and the gateway's URL and model name), typed into the stack's form.
 - The stack needs `CAPABILITY_IAM` (it makes unnamed roles).
 - The region needs room for one more VPC (5 per region by default).
 

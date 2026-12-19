@@ -421,12 +421,11 @@ def engine_env(props, glue_prefix):
         "AMPUP_MEMORY_CALLER_IDENTITY": "token",
         "AMPUP_MEMORY_API_KEYS": "/secrets/keys/keys.json",
         "AMPUP_MEMORY_PUBLIC_URL": url,
-        "AMPUP_MEMORY_EXTRACT": "bedrock",
-        "AMPUP_MEMORY_EXTRACT_MODEL": props["BedrockModel"],
         "AMPUP_MEMORY_DEPLOYMENT_CREDENTIAL": "/etc/memstore/deployment.json",
         "AMPUP_MEMORY_TELEMETRY_MIRROR": "/var/lib/memstore/telemetry.jsonl",
         "HOME": "/tmp",
     }
+    env.update(model_env(props))
     if glue_prefix:
         # Glue's databases are the account's and region's: this install's own names, so it never reads a catalog an
         # earlier install left (which names that install's bucket, and the engine can't read it).
@@ -441,17 +440,56 @@ def engine_env(props, glue_prefix):
     rows = [{"name": k, "value": v} for k, v in env.items()]
     rows.append({"name": "AMPUP_MEMORY_SECRET_KEY", "valueFrom": {
         "secretKeyRef": {"name": "memstore-secret-key", "key": "AMPUP_MEMORY_SECRET_KEY"}}})
+    key_var = MODEL_KEY_VAR.get(props.get("ModelProvider") or "bedrock")
+    if key_var and props.get("ModelKeySecret"):
+        rows.append({"name": key_var, "valueFrom": {"secretKeyRef": {"name": "memstore-model-key", "key": "key"}}})
     return rows
 
 
-def engine_deployment(props, image, glue_prefix):
+# Where the key goes, per provider: OpenRouter's own variable, or the one switch's for an OpenAI-compatible gateway.
+MODEL_KEY_VAR = {"openrouter": "OPENROUTER_API_KEY", "gateway": "AMPUP_MEMORY_LLM_KEY"}
+
+
+def model_env(props):
+    """Where the engine's models run (the template's ModelProvider). A stack from before the choice is Bedrock's."""
+    provider = props.get("ModelProvider") or "bedrock"
+    model = (props.get("Model") or "").strip()
+    if provider == "bedrock":
+        return {"AMPUP_MEMORY_EXTRACT": "bedrock", "AMPUP_MEMORY_EXTRACT_MODEL": props["BedrockModel"]}
+    if provider == "openrouter":
+        env = {"AMPUP_MEMORY_LLM": "openrouter"}
+    elif provider == "gateway":
+        # LiteLLM, or any gateway with OpenAI's chat API: one URL and one model for every role.
+        env = {"AMPUP_MEMORY_LLM": "openai", "AMPUP_MEMORY_LLM_URL": props["ModelGatewayUrl"].rstrip("/")}
+    else:
+        raise ValueError(f"ModelProvider {provider!r}: bedrock, openrouter or gateway")
+    if model:
+        env["AMPUP_MEMORY_LLM_MODEL"] = model
+    return env
+
+
+def model_key(kube, props):
+    """Copies the provider's key from the stack's secret into the cluster; its hash, so a new key rolls the engine."""
+    arn = props.get("ModelKeySecret")
+    if not arn:
+        kube.delete("Secret", "memstore-model-key")
+        return ""
+    sm = boto3.client("secretsmanager", region_name=props["Region"])
+    value = sm.get_secret_value(SecretId=arn)["SecretString"]
+    kube.apply(secret("memstore-model-key", {"key": value}))
+    return hashlib.sha256(value.encode()).hexdigest()[:16]
+
+
+def engine_deployment(props, image, glue_prefix, key_hash=""):
     return obj("apps/v1", "Deployment", "memstore", spec={
         "replicas": 1,
         "revisionHistoryLimit": 3,
         "strategy": {"type": "RollingUpdate", "rollingUpdate": {"maxSurge": 1, "maxUnavailable": 0}},
         "progressDeadlineSeconds": 900,
         "selector": {"matchLabels": {"app": "memstore"}},
-        "template": {"metadata": {"labels": {"app": "memstore"}}, "spec": {
+        "template": {"metadata": {"labels": {"app": "memstore"},
+                                  **({"annotations": {"memstore.ampup.ai/model-key": key_hash}} if key_hash else {})},
+                     "spec": {
             "serviceAccountName": "memstore",
             "terminationGracePeriodSeconds": 130,
             "nodeSelector": {"kubernetes.io/arch": "amd64"},
@@ -673,7 +711,7 @@ def kube_engine(request, props, deadline):
         # The catalog's names are fixed at install: an install made before prefixes keeps its unprefixed databases.
         glue_prefix = next((v.get("value", "") for v in engine.get("env", [])
                             if v["name"] == "AMPUP_MEMORY_GLUE_DATABASE_PREFIX"), "")
-    kube.apply(engine_deployment(props, image, glue_prefix))
+    kube.apply(engine_deployment(props, image, glue_prefix, model_key(kube, props)))
     for o in agent_objects(props, props["EngineImage"]):
         kube.apply(o)
     access = launcher_access(props)

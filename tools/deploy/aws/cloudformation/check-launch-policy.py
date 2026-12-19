@@ -14,27 +14,27 @@ HERE = pathlib.Path(__file__).parent
 
 # Resource type -> the policy statement (Sid) that covers it, and an action that statement must allow.
 COVERED = {
-    "AWS::EC2::VPC": ("NetworkThroughCloudFormation", "ec2:CreateVpc"),
-    "AWS::EC2::InternetGateway": ("NetworkThroughCloudFormation", "ec2:CreateInternetGateway"),
-    "AWS::EC2::VPCGatewayAttachment": ("NetworkThroughCloudFormation", "ec2:AttachInternetGateway"),
-    "AWS::EC2::RouteTable": ("NetworkThroughCloudFormation", "ec2:CreateRouteTable"),
-    "AWS::EC2::Route": ("NetworkThroughCloudFormation", "ec2:CreateRoute"),
-    "AWS::EC2::Subnet": ("NetworkThroughCloudFormation", "ec2:CreateSubnet"),
-    "AWS::EC2::SubnetRouteTableAssociation": ("NetworkThroughCloudFormation", "ec2:AssociateRouteTable"),
-    "AWS::EC2::SecurityGroup": ("NetworkThroughCloudFormation", "ec2:CreateSecurityGroup"),
+    "AWS::EC2::VPC": ("NetworkSecretAndHttpsThroughCloudFormation", "ec2:*Vpc"),
+    "AWS::EC2::InternetGateway": ("NetworkSecretAndHttpsThroughCloudFormation", "ec2:*InternetGateway"),
+    "AWS::EC2::VPCGatewayAttachment": ("NetworkSecretAndHttpsThroughCloudFormation", "ec2:*InternetGateway"),
+    "AWS::EC2::RouteTable": ("NetworkSecretAndHttpsThroughCloudFormation", "ec2:*RouteTable*"),
+    "AWS::EC2::Route": ("NetworkSecretAndHttpsThroughCloudFormation", "ec2:*Route"),
+    "AWS::EC2::Subnet": ("NetworkSecretAndHttpsThroughCloudFormation", "ec2:*Subnet"),
+    "AWS::EC2::SubnetRouteTableAssociation": ("NetworkSecretAndHttpsThroughCloudFormation", "ec2:*RouteTable*"),
+    "AWS::EC2::SecurityGroup": ("NetworkSecretAndHttpsThroughCloudFormation", "ec2:*SecurityGroup"),
     "AWS::IAM::Role": ("StackRolesOnly", "iam:CreateRole"),
     "AWS::EKS::Cluster": ("ClusterThroughCloudFormation", "eks:CreateCluster"),
-    "AWS::EKS::AccessEntry": ("ClusterThroughCloudFormation", "eks:CreateAccessEntry"),
-    "AWS::EKS::PodIdentityAssociation": ("ClusterThroughCloudFormation", "eks:CreatePodIdentityAssociation"),
+    "AWS::EKS::AccessEntry": ("ClusterThroughCloudFormation", "eks:*AccessEntry"),
+    "AWS::EKS::PodIdentityAssociation": ("ClusterThroughCloudFormation", "eks:*PodIdentityAssociation"),
     "AWS::S3::Bucket": ("MemoryBucketThroughCloudFormation", "s3:CreateBucket"),
-    "AWS::S3::BucketPolicy": ("MemoryBucketThroughCloudFormation", "s3:PutBucketPolicy"),
-    "AWS::SecretsManager::Secret": ("AdminKeySecretThroughCloudFormation", "secretsmanager:CreateSecret"),
-    "AWS::Lambda::Function": ("BootstrapFunctionThroughCloudFormation", "lambda:CreateFunction"),
-    "AWS::CloudFront::VpcOrigin": ("HttpsThroughCloudFormation", "cloudfront:CreateVpcOrigin"),
-    "AWS::CloudFront::Distribution": ("HttpsThroughCloudFormation", "cloudfront:CreateDistribution"),
+    "AWS::S3::BucketPolicy": ("MemoryBucketThroughCloudFormation", "s3:PutBucket*"),
+    "AWS::SecretsManager::Secret": ("NetworkSecretAndHttpsThroughCloudFormation", "secretsmanager:*Secret"),
+    "AWS::Lambda::Function": ("BootstrapFunctionThroughCloudFormation", "lambda:*Function"),
+    "AWS::CloudFront::VpcOrigin": ("NetworkSecretAndHttpsThroughCloudFormation", "cloudfront:*VpcOrigin"),
+    "AWS::CloudFront::Distribution": ("NetworkSecretAndHttpsThroughCloudFormation", "cloudfront:*Distribution"),
 }
 # Custom resources run in the bootstrap function, as its own role: the launcher only invokes it.
-CUSTOM = ("BootstrapFunctionThroughCloudFormation", "lambda:InvokeFunction")
+CUSTOM = ("BootstrapFunctionThroughCloudFormation", "lambda:*Function")
 
 
 def main() -> int:
@@ -78,6 +78,10 @@ def main() -> int:
         via = st.get("Condition", {}).get("ForAnyValue:StringEquals", {}).get("aws:CalledVia")
         if via != "cloudformation.amazonaws.com":
             problems.append(f"statement {sid}: allows changes without aws:CalledVia cloudformation.amazonaws.com")
+    # AWS's limit for a customer managed policy (whitespace not counted): the policy must fit in one.
+    size = len(re.sub(r"\s", "", json.dumps(policy, separators=(",", ":"))))
+    if size > 6144:
+        problems.append(f"launch-policy.json is {size} characters: a managed policy holds 6144 at most")
     for p in problems:
         print(p, file=sys.stderr)
     if not problems:
