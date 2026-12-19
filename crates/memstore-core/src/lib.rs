@@ -148,6 +148,12 @@ fn own_record<'a>(source: &'a str, tails: &[&str]) -> Option<(&'a str, &'a str)>
         .then_some((&rest[..end], own))
 }
 
+/// A person's or a service key's own record's author and what follows them, from its source
+/// (`mcp:remember_memory:<them>:<what follows>`). None for a source that is no such record.
+pub fn own_source(source: &str) -> Option<(&str, &str)> {
+    own_record(source, &[""])
+}
+
 /// A session transcript's part's author and what follows them (`memstore:transcript:…`), from its source. None for
 /// any other source.
 pub fn transcript_source(source: &str) -> Option<(&str, &str)> {

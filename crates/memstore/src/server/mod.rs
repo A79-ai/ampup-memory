@@ -24484,8 +24484,12 @@ async fn forget(
     // commit: each forget is an owner check and a ledger append, and a state of the scope built again before the next.
     // The id may be the passage id a search showed, or an episode id's start: it names an episode the caller may
     // see (or none), and only one they remembered is forgotten below.
+    // And where it is a part of a Claude Code session's transcript, or the session's conversation as the hooks keep
+    // it, and the session's exports were kept too (OpenTelemetry), the episodes made of them go with it, where every
+    // span of theirs names the caller: the same words, kept a second way, or what they forgot would still be read in
+    // a trace. Only once the episode itself is theirs and forgotten, as the rest.
     let asked = episode_id;
-    let (parts, records, episode_id) = {
+    let (parts, records, (copies, mixed), episode_id) = {
         store.invalidate(crate::SYSTEM_NS, crate::LEDGER);
         store.invalidate(&scope.namespace(), crate::EPISODES);
         let session = store.pin(scope, MAIN).await?;
@@ -24493,17 +24497,37 @@ async fn forget(
             .ok()
             .flatten()
             .unwrap_or_else(|| asked.to_string());
+        let of = std::sync::Mutex::new(None);
+        session
+            .sourced_by(store, &[episode_id.as_str()], |source| {
+                if let Some(s) = crate::otel::plugin_session(source) {
+                    *of.lock().unwrap() = Some(s.to_string());
+                }
+                false
+            })
+            .await?;
+        // A failed look at the traces fails the forget, before anything is: once their record is gone, nothing
+        // would lead a second forget to the traces.
+        let (copies, mixed) = match of.into_inner().unwrap() {
+            Some(of) => {
+                let named = (!state.fixed()).then_some(me);
+                crate::otel::session_copies(store, scope, session.vis(), named, &of).await?
+            }
+            None => (vec![], 0),
+        };
         (
             crate::transcripts::other_versions(session.vis(), &episode_id),
             crate::echo::versions(session.vis(), &episode_id),
+            (copies, mixed),
             episode_id,
         )
     };
     let episode_id = episode_id.as_str();
     crate::phases::mark("forget: versions");
-    let (part, record) = (
+    let (part, record, copy) = (
         |s: &str| crate::transcripts::is_theirs(s, me),
         |s: &str| crate::echo::is_theirs(s, me),
+        |s: &str| crate::otel::is_session_copy(s),
     );
     let also: Vec<(String, &crate::IsAuthor<'_>)> = parts
         .iter()
@@ -24512,6 +24536,11 @@ async fn forget(
             records
                 .iter()
                 .map(|v| (v.clone(), &record as &crate::IsAuthor<'_>)),
+        )
+        .chain(
+            copies
+                .iter()
+                .map(|v| (v.clone(), &copy as &crate::IsAuthor<'_>)),
         )
         .collect();
     let mine = |source: &str| remembered_by(source) == Some(me);
@@ -24529,13 +24558,34 @@ async fn forget(
         // And what it gave their profile: no version of it keeps what the note said.
         crate::profile::forgotten(store, scope, me, state.fixed(), episode_id).await?;
         crate::phases::mark("forget: profile");
+        let traces = forgot[parts.len() + records.len()..]
+            .iter()
+            .filter(|f| **f)
+            .count();
+        let mut said = format!("forgot episode {episode_id}");
         if more > 0 {
-            return Ok(format!(
-                "forgot episode {episode_id}, and {more} other version{} of the same transcript part",
+            said += &format!(
+                ", and {more} other version{} of the same transcript part",
                 if more == 1 { "" } else { "s" }
-            ));
+            );
         }
-        Ok(format!("forgot episode {episode_id}"))
+        if traces > 0 {
+            said += &format!(
+                ", and the session's OpenTelemetry traces ({traces} record{})",
+                if traces == 1 { "" } else { "s" }
+            );
+        }
+        if mixed > 0 {
+            let n = mixed;
+            said += &format!(
+                ". {n} record{} of the session's OpenTelemetry traces also hold{} spans that don't name you, and stay{}: an org admin can remove {}",
+                if n == 1 { "" } else { "s" },
+                if n == 1 { "s" } else { "" },
+                if n == 1 { "s" } else { "" },
+                if n == 1 { "it" } else { "them" },
+            );
+        }
+        Ok(said)
     } else {
         Err(ToolError(format!(
             "no episode {asked} remembered by {} in {scope}",
