@@ -13727,7 +13727,7 @@ fn count_episodes_later(store: &Store, org: &str) {
 
 /// Counts `org`'s episodes now, and holds the count for [`org_episodes_held`] (`shown`: for a `show` now).
 async fn count_org_episodes(store: &Store, org: &str, shown: bool) -> Result<u64> {
-    let n = crate::workspace::org_episodes(store, org).await?;
+    let n = crate::workspace::org_episodes_counted(store, org).await?;
     let mut all = ORG_EPISODES.lock().unwrap();
     let was = all.get(org).and_then(|h| h.shown);
     all.insert(

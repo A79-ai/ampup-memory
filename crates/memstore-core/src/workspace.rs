@@ -651,10 +651,23 @@ pub struct WsReservation {
     ws: String,
     episodes: u64,
     facts: u64,
+    /// What the write adds to its org's [`Copies`], held until it lands.
+    copies: Option<CopyNote>,
+    landed: bool,
+}
+
+impl WsReservation {
+    /// The write's commit landed: what it adds to its org's [`Copies`] holds from now on.
+    pub fn landed(&mut self) {
+        self.landed = true;
+    }
 }
 
 impl Drop for WsReservation {
     fn drop(&mut self) {
+        if let Some(note) = self.copies.take() {
+            note.settle(&self.ws, self.landed);
+        }
         if let Some(p) = WS_PENDING.lock().unwrap().get_mut(&self.ws) {
             p.episodes -= self.episodes;
             p.facts -= self.facts;
@@ -669,9 +682,10 @@ impl Drop for WsReservation {
 pub async fn check_write(
     store: &Store,
     scope: &Scope,
-    episodes: usize,
+    sources: &[&str],
     facts: usize,
 ) -> Result<Option<WsReservation>> {
+    let episodes = sources.len();
     let Some(ws) = scope.org_name().filter(|o| *o != DEFAULT_ORG) else {
         return Ok(None);
     };
@@ -726,7 +740,17 @@ pub async fn check_write(
             }
         }
     }
-    if let Some(cap) = org_cap {
+    // What the org's cap counts of this write: an OpenTelemetry copy of a session the plugin records is not counted
+    // ([`uncounted_copies`]).
+    let mut counted = episodes;
+    let mut copies = None;
+    if org_cap.is_some() {
+        let note = note_copies(store, ws, sources).await?;
+        counted -= note.uncounted;
+        copies = Some(note);
+    }
+    if let Some(cap) = org_cap.filter(|_| counted > 0) {
+        let episodes = counted;
         // Counted from the catalog every [`ORG_RECOUNT`]; in between, the writes that landed since are added (and
         // those that failed, until the next count), and those in flight. Another server's writes show at its next
         // count, so with several servers an org may go past its cap by what the others let through since theirs:
@@ -736,7 +760,7 @@ pub async fn check_write(
             match counted {
                 Some((n, since, at)) if at.elapsed() < ORG_RECOUNT => n + since + pending_eps,
                 _ => {
-                    let n = org_episodes(store, ws).await?;
+                    let n = org_episodes_counted(store, ws).await?;
                     ORG_COUNT
                         .lock()
                         .unwrap()
@@ -749,15 +773,205 @@ pub async fn check_write(
             return Err(crate::limits::episode_cap(ws, cap, have, episodes as u64).into());
         }
     }
+    if let Some(note) = &copies {
+        note.hold(ws);
+    }
     let mut p = WS_PENDING.lock().unwrap();
     let p = p.get_mut(ws).expect("entered above");
-    p.episodes += episodes as u64;
+    p.episodes += counted as u64;
     p.facts += facts as u64;
     Ok(Some(WsReservation {
         ws: ws.to_string(),
-        episodes: episodes as u64,
+        episodes: counted as u64,
         facts: facts as u64,
+        copies,
+        landed: false,
     }))
+}
+
+/// The Claude Code session an episode is an OpenTelemetry copy of (`otel:claude-code:<session>:<copy>`, as the
+/// server keeps a session's exports). None for any other source.
+pub fn session_copy_of(source: &str) -> Option<&str> {
+    let rest = source.strip_prefix("otel:claude-code:")?;
+    let (session, _copy) = rest.split_once(':')?;
+    (!session.is_empty()).then_some(session)
+}
+
+/// The Claude Code session a person's own record is of, as the plugin keeps it: a part of its transcript
+/// (`…:memstore:transcript:claude-code:<repo>:<session>`) or its conversation (`…:claude-code:<repo>:<session>`).
+/// None for any other source.
+pub fn plugin_session_of(source: &str) -> Option<&str> {
+    let (_, own) = crate::own_source(source)?;
+    let own = own.strip_prefix(crate::TRANSCRIPT_SOURCE).unwrap_or(own);
+    let session = own.strip_prefix("claude-code:")?.rsplit(':').next()?;
+    (!session.is_empty() && own.len() > "claude-code:".len() + session.len()).then_some(session)
+}
+
+/// How often an org's [`Copies`] are read again from its episodes. Between reads, a copy of a session the plugin
+/// recorded after the last read is counted, erring toward the cap.
+const COPIES_RECOUNT: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// The most of one session's OpenTelemetry copies its org's plan cap leaves uncounted. A session's exports make a
+/// copy per exporting process and a part per stretch of the session, a handful; past this, the session's copies
+/// count, so a sender that claims a plugin session's id can't fill the org with uncounted ones.
+const UNCOUNTED_PER_SESSION: u64 = 16;
+
+/// Of an org's episodes, the sessions the plugin records and how many OpenTelemetry copies each session has: as
+/// last read, and since then, by this server's writes that landed.
+struct Copies {
+    plugin: std::collections::HashSet<String>,
+    copies: HashMap<String, u64>,
+    at: std::time::Instant,
+}
+
+impl Copies {
+    /// The copies the plan cap leaves uncounted: those of the sessions the plugin records, up to
+    /// [`UNCOUNTED_PER_SESSION`] each.
+    fn uncounted(&self) -> u64 {
+        self.copies
+            .iter()
+            .filter(|(s, _)| self.plugin.contains(*s))
+            .map(|(_, n)| (*n).min(UNCOUNTED_PER_SESSION))
+            .sum()
+    }
+}
+
+static COPIES: std::sync::LazyLock<Mutex<HashMap<String, Copies>>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// Per org, per session, the copies of writes let through whose commits haven't settled: counted toward a session's
+/// [`UNCOUNTED_PER_SESSION`] with those read, so writes racing each other can't each find room under it.
+static PENDING_COPIES: std::sync::LazyLock<Mutex<HashMap<String, HashMap<String, u64>>>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// The OpenTelemetry copies of `org`'s sessions that the plugin records too: a team that sends both has each such
+/// session kept twice, and its plan counts the session once. The `source` column of every scope's episodes is
+/// read, every [`COPIES_RECOUNT`] at most; an OpenTelemetry-only session's copies count, as its only record.
+pub async fn uncounted_copies(store: &Store, org: &str) -> Result<u64> {
+    copies_now(store, org).await?;
+    Ok(COPIES.lock().unwrap().get(org).map_or(0, Copies::uncounted))
+}
+
+/// Reads `org`'s [`Copies`] again where they are older than [`COPIES_RECOUNT`].
+async fn copies_now(store: &Store, org: &str) -> Result<()> {
+    let fresh = COPIES
+        .lock()
+        .unwrap()
+        .get(org)
+        .is_some_and(|c| c.at.elapsed() < COPIES_RECOUNT);
+    if fresh {
+        return Ok(());
+    }
+    let mut plugin = std::collections::HashSet::new();
+    let mut copies: HashMap<String, u64> = HashMap::new();
+    for ns in store.org_namespaces(org).await? {
+        let ident = TableIdent::new(NamespaceIdent::new(ns.clone()), EPISODES.into());
+        if !store.catalog().table_exists(&ident).await? {
+            continue;
+        }
+        // The one column alone, never the rows.
+        let rows =
+            crate::scan_rows(&store.table(&ns, EPISODES).await?, Some(&["source"]), None).await?;
+        for source in rows.iter().flat_map(|b| crate::strings(b, "source")) {
+            if let Some(s) = session_copy_of(&source) {
+                *copies.entry(s.to_string()).or_default() += 1;
+            } else if let Some(s) = plugin_session_of(&source) {
+                plugin.insert(s.to_string());
+            }
+        }
+    }
+    COPIES.lock().unwrap().insert(
+        org.to_string(),
+        Copies {
+            plugin,
+            copies,
+            at: std::time::Instant::now(),
+        },
+    );
+    Ok(())
+}
+
+/// What a write adds to its org's [`Copies`]: the plugin's sessions it records and the copies it adds per session,
+/// and how many of its episodes the plan cap leaves uncounted. Worked out before the write and held by its
+/// reservation, so a write refused or failed changes nothing.
+pub struct CopyNote {
+    plugin: Vec<String>,
+    copies: HashMap<String, u64>,
+    uncounted: usize,
+}
+
+impl CopyNote {
+    /// Holds the note's copies as in flight (under the org's check lock), until [`CopyNote::settle`].
+    fn hold(&self, org: &str) {
+        let mut all = PENDING_COPIES.lock().unwrap();
+        let p = all.entry(org.to_string()).or_default();
+        for (s, n) in &self.copies {
+            *p.entry(s.clone()).or_default() += n;
+        }
+    }
+
+    /// The write settled: its copies are no longer in flight, and, where it landed, they hold from now on. Both
+    /// under both locks, taken in [`note_copies`]'s order, so no check sees them in neither.
+    fn settle(self, org: &str, landed: bool) {
+        let mut copies = COPIES.lock().unwrap();
+        let mut all = PENDING_COPIES.lock().unwrap();
+        if let Some(p) = all.get_mut(org) {
+            for (s, n) in &self.copies {
+                if let Some(m) = p.get_mut(s) {
+                    *m = m.saturating_sub(*n);
+                    if *m == 0 {
+                        p.remove(s);
+                    }
+                }
+            }
+            if p.is_empty() {
+                all.remove(org);
+            }
+        }
+        if landed && let Some(c) = copies.get_mut(org) {
+            c.plugin.extend(self.plugin);
+            for (s, n) in self.copies {
+                *c.copies.entry(s).or_default() += n;
+            }
+        }
+    }
+}
+
+/// What a write of `sources` to `org` adds to its [`Copies`] ([`CopyNote`]), the cache left as it is.
+async fn note_copies(store: &Store, org: &str, sources: &[&str]) -> Result<CopyNote> {
+    copies_now(store, org).await?;
+    let all = COPIES.lock().unwrap();
+    let mut note = CopyNote {
+        plugin: Vec::new(),
+        copies: HashMap::new(),
+        uncounted: 0,
+    };
+    let Some(c) = all.get(org) else {
+        return Ok(note);
+    };
+    let plugin: std::collections::HashSet<&str> = sources
+        .iter()
+        .filter_map(|s| plugin_session_of(s))
+        .collect();
+    let pending = PENDING_COPIES.lock().unwrap();
+    let pending = pending.get(org);
+    for s in sources.iter().filter_map(|s| session_copy_of(s)) {
+        let had = c.copies.get(s).copied().unwrap_or(0)
+            + pending.and_then(|p| p.get(s)).copied().unwrap_or(0)
+            + note.copies.get(s).copied().unwrap_or(0);
+        if (c.plugin.contains(s) || plugin.contains(s)) && had < UNCOUNTED_PER_SESSION {
+            note.uncounted += 1;
+        }
+        *note.copies.entry(s.to_string()).or_default() += 1;
+    }
+    note.plugin = plugin.into_iter().map(String::from).collect();
+    Ok(note)
+}
+
+/// The episodes `org`'s plan counts: those it holds ([`org_episodes`]) but the [`uncounted_copies`].
+pub async fn org_episodes_counted(store: &Store, org: &str) -> Result<u64> {
+    let n = org_episodes(store, org).await?;
+    Ok(n.saturating_sub(uncounted_copies(store, org).await?))
 }
 
 /// How often an org's episodes are counted again from the catalog for its cap.

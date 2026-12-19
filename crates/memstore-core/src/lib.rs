@@ -8783,7 +8783,8 @@ impl Store {
         crate::phases::mark("commit: reserving");
         let capped = workspace::reserve(self, episodes.len()).await?;
         crate::phases::mark("commit: workspace limits");
-        let _workspace = workspace::check_write(self, scope, episodes.len(), facts.len()).await?;
+        let sources: Vec<&str> = episodes.iter().map(|e| e.source.as_str()).collect();
+        let _workspace = workspace::check_write(self, scope, &sources, facts.len()).await?;
         crate::phases::mark("commit: closures");
         let ends: Vec<(&FactId, i64)> = closures.iter().map(|c| (&c.fact_id, c.valid_to)).collect();
         let cited: Vec<(&str, &[Episode])> = closures
@@ -9392,6 +9393,9 @@ impl Store {
             for ((mut p, id), result) in batch.into_iter().zip(ids).zip(results) {
                 if let (Ok(()), Some(r)) = (&result, p.capped.take()) {
                     r.landed();
+                }
+                if let (Ok(()), Some(w)) = (&result, p._workspace.as_mut()) {
+                    w.landed();
                 }
                 // Given back before the caller hears, so its next write isn't counted against the cap twice
                 // (once in the catalog, once still held).
