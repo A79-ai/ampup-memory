@@ -10966,6 +10966,10 @@ async fn handle(
         let who = who.expect("public port");
         let store = state.store.read().unwrap().clone();
         let mut args = said_redacted(serde_json::from_slice::<Value>(&body).unwrap_or(Value::Null));
+        // The conversation a call is made in is the harness's to say over MCP alone ([`codex_thread`]).
+        if let Some(o) = args.as_object_mut() {
+            o.remove(CODEX_THREAD);
+        }
         // A held key's advice is a reader's, outside any session (`held`): nothing is routed into or kept of one.
         if via.held.is_some()
             && let Some(o) = args.as_object_mut()
@@ -19099,6 +19103,7 @@ async fn mcp(
                     let mut a = args.clone();
                     if let Some(o) = a.as_object_mut() {
                         o.remove("session_id");
+                        o.remove(CODEX_THREAD);
                         for k in advice_calls::HOOK_ONLY {
                             o.remove(k);
                         }
@@ -22550,7 +22555,9 @@ async fn get_advice_step(
                 i,
                 question,
                 args["harness"].as_str(),
-                thread,
+                // A session opened by the conversation's own id is that conversation's; a copy of another session
+                // (one this server can't see yet) isn't, or a start after a cut could hand it back.
+                thread.filter(|t| *t == i),
                 false,
             )
             .await

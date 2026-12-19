@@ -1331,6 +1331,58 @@ fn fold(
     true
 }
 
+/// [`fold`] the other way, for a `copy` its harness ended on another server (its end is the session's): `base`'s
+/// lookups, what it served and its episodes join the copy, and `base` ends empty. False where they aren't one
+/// person's session and its copy.
+fn fold_into_copy(
+    buffer: &mut Buffer,
+    store: &Store,
+    scope: &Scope,
+    actor: &str,
+    base: &Logged,
+    copy: &Logged,
+) -> bool {
+    let mut c = copy.clone();
+    let mut b = match buffer.get(&key(store, scope, &base.answer_id)) {
+        Some(h) if !ended_final(base) => h.l.clone(),
+        _ => base.clone(),
+    };
+    if b.asker != c.asker || discarded(&c) || copy_of(&c) != Some(b.answer_id.as_str()) {
+        return false;
+    }
+    let (Some(bs), Some(cs)) = (b.session.as_mut(), c.session.as_mut()) else {
+        return false;
+    };
+    for l in bs.lookups.iter() {
+        if !cs.lookups.iter().any(|k| Arc::ptr_eq(k, l) || **k == **l) {
+            crate::advice_lookups::keep(Arc::make_mut(&mut cs.lookups), (**l).clone());
+        }
+    }
+    let union = |to: &mut Arc<Vec<String>>, from: &[String]| {
+        for x in from {
+            if !to.contains(x) {
+                Arc::make_mut(to).push(x.clone());
+            }
+        }
+    };
+    union(&mut cs.served, &bs.served);
+    union(&mut cs.skills, &bs.skills);
+    for (k, v) in bs.served_versions.iter() {
+        if !cs.served_versions.contains_key(k) {
+            Arc::make_mut(&mut cs.served_versions).insert(k.clone(), v.clone());
+        }
+    }
+    if cs.thread.is_none() {
+        cs.thread = bs.thread.clone();
+    }
+    bs.end_as(Ended::Empty);
+    bs.ended_at.get_or_insert_with(now_micros);
+    union(&mut c.episodes, &b.episodes);
+    hold(buffer, store, scope, actor, c);
+    hold(buffer, store, scope, actor, b);
+    true
+}
+
 /// A session row not committed yet: the session as it stands, the store and actor it is written with, and its
 /// version (a row changed during a flush stays for the next one).
 #[derive(Clone)]
@@ -1658,7 +1710,7 @@ fn put(store: &Store, scope: &Scope, actor: &str, l: Logged) {
     if let Some(h) = buffer.get(&key(store, scope, &l.answer_id)) {
         // A routing job or idle sweep can finish after its snapshot's owner returned or ended the session.
         // Neither completion may undo an explicit end, and an idle sweep must not undo newer activity.
-        if (ended_final(&h.l) && !ended_final(&l))
+        if end_rank(&h.l) > end_rank(&l)
             || (l
                 .session
                 .as_ref()
@@ -2629,6 +2681,15 @@ pub async fn flush_every() {
     }
 }
 
+/// How the end session row `l` holds ranks against another row of it ([`Ended::rank`]): 0 while it is open.
+fn end_rank(l: &Logged) -> u8 {
+    l.session
+        .as_ref()
+        .filter(|s| s.ended_at.is_some())
+        .and_then(|s| s.ended())
+        .map_or(0, Ended::rank)
+}
+
 /// An explicit or empty end is final; only an idle end can be resumed by its owner.
 fn ended_final(l: &Logged) -> bool {
     l.session
@@ -2814,7 +2875,7 @@ async fn over(
         let Some(mut h) = at.get(&l.answer_id).and_then(|i| held[*i].take()) else {
             continue;
         };
-        if ended_final(l) && !ended_final(&h) {
+        if end_rank(l) > end_rank(&h) {
             continue;
         }
         // The PRs another pod's rows added since this one was read stay ([`crate::session_prs::merge`]).
@@ -7858,6 +7919,20 @@ pub async fn sweep(
             if let Some(base) = copy_of(&l).map(str::to_string)
                 && let Ok(b) = Box::pin(find(store, scope, &who, &base)).await
                 && fold(&mut BUFFER.lock().unwrap(), store, scope, &l.asker, &b, &l)
+            {
+                done.folded += 1;
+                continue;
+            }
+            // A session whose end reached another server before this one's row did: that server ended a copy of it
+            // ([`open_named`]) with the end its harness sent (the transcript, the outcome). That copy is the session
+            // now; this one's steps join it, and this one ends empty, not idle beside it.
+            let own = named_copy(&l.answer_id, &l.asker);
+            if copy_of(&l).is_none()
+                && let Ok(c) = Box::pin(find(store, scope, &who, &own)).await
+                && c.session.as_ref().is_some_and(|s| {
+                    s.ended_at.is_some() && s.ended().is_some_and(|e| e.is_final() && e.counts())
+                })
+                && fold_into_copy(&mut BUFFER.lock().unwrap(), store, scope, &l.asker, &l, &c)
             {
                 done.folded += 1;
                 continue;
