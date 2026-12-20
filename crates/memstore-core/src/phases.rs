@@ -112,6 +112,8 @@ pub fn carry<F: std::future::Future>(
     prefix: &'static str,
     f: F,
 ) -> impl std::future::Future<Output = F::Output> {
+    // Boxed, as [`crate::running::carry`]'s is.
+    let f = Box::pin(f);
     let marks = MARKS.try_with(|(m, _)| m.clone()).ok();
     async move {
         match marks {

@@ -720,7 +720,10 @@ pub fn next_round() {
 }
 
 /// `fut`, run in the unit this task's calls go to now: what a task spawned for this one's work carries along.
+///
+/// `fut` is boxed, as [`crate::running::carry`]'s is.
 pub fn carry<F: std::future::Future>(fut: F) -> impl std::future::Future<Output = F::Output> {
+    let fut = Box::pin(fut);
     let unit = if enabled() {
         WORK.try_with(Arc::clone)
             .ok()

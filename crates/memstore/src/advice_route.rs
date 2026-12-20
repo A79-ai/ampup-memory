@@ -643,10 +643,18 @@ pub fn repo_arg(args: &serde_json::Value) -> Option<String> {
 
 /// Runs a lookup `f` from a session in `repo` ([`repo_arg`]): routing then serves that repository's note for a kind
 /// of task, not another repository's note for the same kind ([`session_repo`]).
-pub async fn in_repo<F: std::future::Future>(repo: Option<String>, f: F) -> F::Output {
-    match repo {
-        Some(r) => REPO.scope(r, f).await,
-        None => f.await,
+///
+/// `f` is boxed, as [`crate::advice_lookups::carry`]'s is.
+pub fn in_repo<F: std::future::Future>(
+    repo: Option<String>,
+    f: F,
+) -> impl std::future::Future<Output = F::Output> {
+    let f = Box::pin(f);
+    async move {
+        match repo {
+            Some(r) => REPO.scope(r, f).await,
+            None => f.await,
+        }
     }
 }
 

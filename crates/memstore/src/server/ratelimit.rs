@@ -362,8 +362,12 @@ pub struct Held {
 
 /// `f`, a request's answer, in which a hook's turn is held ([`hold`]) until the answer and the work it hands on
 /// ([`held`]) are done.
-pub async fn holding<F: std::future::Future>(f: F) -> F::Output {
-    HELD.scope(Mutex::new(None), f).await
+///
+/// `f` is boxed now: unboxed, this kept the request's whole handler and also moved it into the turn's scope, so a
+/// request's first poll laid copies of the handler on a worker's stack, 2.2 MB of a release build's 8 MiB
+/// ([`crate::log_org::spawn`] says what that does).
+pub fn holding<F: std::future::Future>(f: F) -> impl std::future::Future<Output = F::Output> {
+    HELD.scope(Mutex::new(None), Box::pin(f))
 }
 
 /// Holds hook turn `t` for the request this task answers ([`holding`]): kept by what this returns, and by the work

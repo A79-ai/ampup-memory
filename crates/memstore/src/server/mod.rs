@@ -21342,7 +21342,8 @@ async fn open_session(
     } else {
         let max_chars = args["max_chars"].as_u64().map(|n| n.max(500) as usize);
         let procedures = advice_procedures(args).unwrap_or_default();
-        match advice(
+        // Boxed, as the other routes to `advice` here are: inline, it is a third of a megabyte of this frame.
+        match Box::pin(advice(
             session,
             store,
             who,
@@ -21351,7 +21352,7 @@ async fn open_session(
             true,
             &also,
             Some(crate::advice_route::Asked::opening()),
-        )
+        ))
         .await
         {
             Err(e) if e.downcast_ref::<ToolError>().is_some() => None,
