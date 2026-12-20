@@ -1299,6 +1299,15 @@ fn fold(
     if b.asker != c.asker || discarded(&c) || copy_of(&c) != Some(b.answer_id.as_str()) {
         return false;
     }
+    // A copy its harness ended (the end reached this server before the session's row did): its end is the session's,
+    // so `base` joins it, not the other way, which would leave the session open with its end dropped.
+    if !ended_final(&b)
+        && c.session.as_ref().is_some_and(|s| {
+            s.ended_at.is_some() && s.ended().is_some_and(|e| e.is_final() && e.counts())
+        })
+    {
+        return fold_into_copy(buffer, store, scope, actor, &b, &c);
+    }
     let (Some(bs), Some(cs)) = (b.session.as_mut(), c.session.as_mut()) else {
         return false;
     };
