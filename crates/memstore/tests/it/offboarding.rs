@@ -1043,6 +1043,15 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
     // the files it replaced to them (written again from no body), in place: its indexes still cover every row, so
     // none is built again. The retracted messages stay hidden from every read.
     index(&store, std::slice::from_ref(&acme)).await;
+    // Their segments merged first, as the server's window merges them (it may at any moment): a merge after the
+    // segments below are read would be taken for a build.
+    while memstore::search::tidy_night(&store, &acme).await.unwrap().0
+        + memstore::search::passages::tidy_night(&store, &acme)
+            .await
+            .unwrap()
+            .0
+        > 0
+    {}
     let segments = memstore::search::passages::index_segments(&store, &acme)
         .await
         .unwrap();
@@ -1097,6 +1106,66 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
             .unwrap(),
         fact_segments,
         "the fact index's indexes were built again after a compaction"
+    );
+    // A fact carry stopped after it moved the rows (marking the new files failed), then another rewrite of the facts
+    // before the next update: the rows carried to files no update marked or will write leave the index with the rest,
+    // rather than stay there unread for good, and every row is indexed once.
+    let fact_dir = PathBuf::from(memstore::search::index_uri(&store, &acme));
+    let surplus = || async {
+        let mut indexed = 0;
+        for part in ["open", "closed"] {
+            if let Ok(d) =
+                lance::Dataset::open(fact_dir.join(format!("{part}.lance")).to_str().unwrap()).await
+            {
+                indexed += d.count_rows(None).await.unwrap() as i64;
+            }
+        }
+        let rows = store
+            .fact_file_rows(&acme)
+            .await
+            .unwrap()
+            .expect("file counts");
+        indexed - rows.values().sum::<u64>() as i64
+    };
+    seed(&store, &acme, "xqcarryone").await;
+    index(&store, std::slice::from_ref(&acme)).await;
+    let before = surplus().await;
+    let compact_facts = || async {
+        store
+            .rewrite_in(
+                Some(&acme),
+                memstore::FACTS,
+                true,
+                None,
+                &memstore::offboard::quiet,
+            )
+            .await
+            .unwrap()
+            .expect("acme's facts compacted")
+    };
+    compact_facts().await;
+    let marks = fact_dir.join("files.lance/data");
+    let set_mode = |mode: u32| {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&marks, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    set_mode(0o555);
+    let stopped = memstore::search::update(&store, &acme).await;
+    set_mode(0o755);
+    stopped.expect_err("marking the new files was to fail");
+    seed(&store, &acme, "xqcarrytwo").await;
+    compact_facts().await;
+    memstore::search::update(&store, &acme).await.unwrap();
+    assert_eq!(
+        surplus().await,
+        before,
+        "rows carried to files no update marked stayed in the fact index"
+    );
+    assert!(
+        !memstore::search::build_waiting(&store, &acme)
+            .await
+            .unwrap(),
+        "the fact index still has a build to finish"
     );
     until(
         s,

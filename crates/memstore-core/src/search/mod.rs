@@ -3000,8 +3000,9 @@ fn progress_schema() -> Arc<Schema> {
     ]))
 }
 
-/// What a passage update records in its progress once it has carried the index's rows of the files a table rewrite
-/// replaced to the files that hold those rows now (`passages::carry`); never a data file's key.
+/// What an update records in its progress, with the keys of both sides at 0 rows, once it has carried the index's
+/// rows of the files a table rewrite replaced to the files that hold those rows now (`passages::carry`,
+/// [`carry_facts`]); never a data file's key.
 pub(crate) const CARRIED: &str = "carried";
 
 /// Rows a chunk of an update writes: `AMPUP_MEMORY_INDEX_CHUNK_ROWS`, default 5,000.
@@ -3698,11 +3699,11 @@ pub async fn update(store: &Store, scope: &Scope) -> Result<(usize, usize)> {
         if let Some(e) = failed {
             return Err(e);
         }
-        if !carried.is_empty() {
-            progress
-                .record(&[(CARRIED.to_string(), carried.len())], &parts)
-                .await?;
-        }
+        // Both sides recorded, as a passage carry does: a later chunk's rollback can bring the replaced files' rows back
+        // after their marks are gone, and another rewrite can replace the new files before this update marks them.
+        // Either way the next update clears what this one carried (files it records and the table no longer holds).
+        let sides: Vec<String> = replaced.iter().chain(fresh.iter()).cloned().collect();
+        passages::record_carry(&mut progress, &parts, &sides, carried.len()).await?;
         eprintln!(
             "memstore: index of {}: carried {} of {} rows from {} replaced files to {} new ones in {} ms",
             scope.namespace(),

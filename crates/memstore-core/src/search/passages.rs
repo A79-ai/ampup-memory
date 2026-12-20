@@ -616,7 +616,7 @@ async fn clear_files(rows: &str, marks: &str, files: &[String]) -> Result<()> {
 /// restore the old rows after their marks are gone, and another rewrite can replace the new
 /// files before they are marked. Either way the next update must know which rows to clear.
 /// Zero advances no file's offset: only individual episodes have been carried.
-async fn record_carry(
+pub(super) async fn record_carry(
     progress: &mut search::Progress,
     parts: &[(&str, String)],
     files: &[String],
