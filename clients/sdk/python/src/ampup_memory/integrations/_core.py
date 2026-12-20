@@ -5,7 +5,8 @@ on the first, and advice for the message comes back as context), the agent's ans
 gets `search_memory` and `remember_memory` as tools, and `end` closes the session with a transcript of at most 300
 words. It calls the server's own MCP tools (`AmpUpMemory.call_tool`), so a session from an adapter is the one the
 plugin's hooks and an MCP client get: the same notes handed back, the same advice, and notes kept as that tool keeps
-them.
+them. The end goes over REST (`AmpUpMemory.end_session`): it is the program's, never the model's, so a reward given
+there is the program's grade and what the run used is taken.
 
 Memory never stops the agent: a server that is down or refuses is logged and the turn goes on without it.
 """
@@ -53,6 +54,112 @@ REMEMBER_DESCRIPTION = (
 )
 
 
+def usage_of_transcript(path: str | None, since: str | None = None) -> dict[str, Any] | None:
+    """`_usage_of_transcript`, never raising: memory never stops the agent."""
+    try:
+        return _usage_of_transcript(path, since)
+    except Exception as e:  # noqa: BLE001
+        log.warning("AmpUp Memory: no usage from %s: %s", path, e)
+        return None
+
+
+def _lines(text: str) -> list[dict[str, Any]]:
+    """A transcript's entries; a line that isn't one (the last, half written) left out."""
+    out = []
+    for line in text.splitlines():
+        try:
+            v = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(v, dict):
+            out.append(v)
+    return out
+
+
+def _usage_of_transcript(path: str | None, since: str | None) -> dict[str, Any] | None:
+    """What a Claude Code run's model calls used, read from its transcript (`transcript_path`, a JSON line per entry)
+    as the plugin's hook client reads it: each reply once by its message id (one entry per content block repeats the
+    reply's usage), its sub-agents' from their own transcripts (`<session>/subagents/*.jsonl`) rather than the main
+    one's copies, without the harness's `<synthetic>` replies; tool calls and those whose result was an error. Only
+    entries from `since` (an ISO time, as the transcript dates them) on, where given: a resumed run's transcript holds
+    the earlier runs too. None where it can't be read or says no usage."""
+    if not path:
+        return None
+    from pathlib import Path
+
+    main = Path(path)
+    try:
+        entries = [e for e in _lines(main.read_text()) if e.get("isSidechain") is not True]
+    except OSError:
+        return None
+    for sub in sorted((main.parent / main.stem / "subagents").glob("*.jsonl")):
+        try:
+            entries += _lines(sub.read_text())
+        except OSError:
+            continue
+    if since:
+        entries = [e for e in entries if str(e.get("timestamp") or since) >= since]
+    seen: set[str] = set()
+    models: dict[str, dict[str, int]] = {}
+    tools: dict[str, dict[str, int]] = {}
+    tool_of: dict[str, str] = {}
+    calls = errors = 0
+    for e in entries:
+        m = e.get("message") if isinstance(e, dict) else None
+        if not isinstance(m, dict):
+            continue
+        raw = m.get("content")
+        content: list[Any] = raw if isinstance(raw, list) else []
+        if e.get("type") == "user":
+            for b in content:
+                if isinstance(b, dict) and b.get("type") == "tool_result" and b.get("is_error") is True:
+                    errors += 1
+                    name = tool_of.get(str(b.get("tool_use_id")))
+                    if name in tools:
+                        tools[name]["errors"] += 1
+            continue
+        if e.get("type") != "assistant":
+            continue
+        for b in content:
+            if isinstance(b, dict) and b.get("type") == "tool_use":
+                calls += 1
+                name = str(b.get("name") or "unknown")[:100]
+                if name in tools or len(tools) < 64:
+                    tools.setdefault(name, {"calls": 0, "errors": 0})["calls"] += 1
+                    tool_of[str(b.get("id"))] = name
+        u, model = m.get("usage"), str(m.get("model") or "unknown")[:100]
+        if not isinstance(u, dict) or model == "<synthetic>":
+            continue
+        if m.get("id"):
+            if m["id"] in seen:
+                continue
+            seen.add(m["id"])
+        if model not in models and len(models) >= 16:
+            continue
+
+        def n(k: str, u: dict[str, Any] = u) -> int:
+            v = u.get(k)
+            return v if isinstance(v, int) and v >= 0 else 0
+
+        c = models.setdefault(
+            model, {"input": 0, "cache_write": 0, "cache_write_1h": 0, "cache_read": 0, "output": 0, "calls": 0}
+        )
+        c["input"] += n("input_tokens")
+        c["cache_write"] += n("cache_creation_input_tokens")
+        c["cache_read"] += n("cache_read_input_tokens")
+        c["output"] += n("output_tokens")
+        c["calls"] += 1
+        creation = u.get("cache_creation")
+        hour = creation.get("ephemeral_1h_input_tokens") if isinstance(creation, dict) else None
+        if isinstance(hour, int) and hour > 0:
+            c["cache_write_1h"] += min(hour, n("cache_creation_input_tokens"))
+    if not models:
+        return None
+    for t in tools.values():
+        t["errors"] = min(t["errors"], t["calls"])
+    return {"models": models, "tool_calls": calls, "tool_errors": min(errors, calls), "tools": tools}
+
+
 def transcript(turns: list[tuple[str, str]], limit: int = TRANSCRIPT_WORDS) -> str:
     """`User: ` and `Assistant: ` lines of at most `limit` words: each line is cut to its share, and the oldest go
     first when that isn't enough."""
@@ -94,6 +201,8 @@ class Conversation:
         self.keep = keep
         self.session_id: str | None = None
         self.turns: list[tuple[str, str]] = []
+        # What the run's model calls used, where the adapter can read it (`usage_of_transcript`): sent at the end.
+        self.usage: dict[str, Any] | None = None
         self.ended = False
         self._prompt: str | None = None
         self._block = ""
@@ -197,14 +306,20 @@ class Conversation:
             if self.session_id is None or self.ended:
                 return None
             self.ended = True
-            args: dict[str, Any] = {"session_id": self.session_id, "transcript": transcript(self.turns)}
-            for k, v in (("outcome", outcome), ("reward", reward), ("reason", reason)):
-                if v is not None:
-                    args[k] = v
-            if not self.keep:
-                args["keep"] = False
+            # Over REST, not the agent's `end_session` tool: `end()` is the program's to call (the model has no tool
+            # for it), so its reward is the program's grade of the run and its usage is taken (the server takes
+            # neither from an agent's call).
             try:
-                out = json.loads(self.memory.call_tool("end_session", args))
+                out = self.memory.end_session(
+                    self.session_id,
+                    outcome,
+                    reward,
+                    transcript=transcript(self.turns),
+                    reason=reason,
+                    usage=self.usage,
+                    keep=None if self.keep else False,
+                    graded=True,
+                )
                 return out if isinstance(out, dict) else {"ended": True}
             except Exception as e:  # noqa: BLE001 (memory never stops the agent)
                 log.warning("AmpUp Memory: ending session %s failed: %s", self.session_id, e)

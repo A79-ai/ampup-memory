@@ -853,6 +853,20 @@ const COST: [&str; 4] = [
     "cost_usd",
 ];
 
+/// Where a call says the input tokens it read from the prompt cache, and wrote to it: OpenTelemetry's GenAI names,
+/// OpenInference's and Claude Code's.
+const CACHE_READ_TOKENS: [&str; 3] = [
+    "gen_ai.usage.cache_read.input_tokens",
+    "llm.token_count.prompt_details.cache_read",
+    "cache_read_tokens",
+];
+const CACHE_WRITE_TOKENS: [&str; 4] = [
+    "gen_ai.usage.cache_creation.input_tokens",
+    "gen_ai.usage.cache_write.input_tokens",
+    "llm.token_count.prompt_details.cache_write",
+    "cache_creation_tokens",
+];
+
 /// Where a model call says the prompt it was made from, and that prompt's version: OpenTelemetry's GenAI names
 /// (as [`memstore_core::genai_trace`] sends them) and Langfuse's.
 const PROMPT_NAME: [&str; 3] = [
@@ -1284,7 +1298,7 @@ impl Span {
             ),
             input_tokens: input as i64,
             output_tokens: output as i64,
-            cost: self.number(&COST),
+            cost: self.cost(),
             started_at: (self.start / 1000) as i64,
             duration_ms: (self.end.saturating_sub(self.start) / 1_000_000) as i64,
             error: self.error.is_some(),
@@ -1329,6 +1343,37 @@ impl Span {
         ]
         .iter()
         .find_map(|k| self.attr(k))
+    }
+    /// What it cost in dollars: as its sender said, else priced by [`crate::pricing`] from its model and tokens (the
+    /// OpenInference instrumentors say tokens but no cost). Its input counts the cached tokens where it is at least
+    /// their sum (OpenInference's prompt count, OpenTelemetry's GenAI), else only those read at the full rate
+    /// (Anthropic's own). 0 where neither is known.
+    fn cost(&self) -> f64 {
+        let said = self.number(&COST);
+        if said > 0.0 {
+            return said;
+        }
+        let Some(model) = self.model() else {
+            return 0.0;
+        };
+        let (input, output) = self.tokens_in_out();
+        let (read, write) = (
+            self.number(&CACHE_READ_TOKENS),
+            self.number(&CACHE_WRITE_TOKENS),
+        );
+        let full = match input >= read + write {
+            true => input - read - write,
+            false => input,
+        };
+        let u = crate::session_usage::ModelUsage {
+            input: full as u64,
+            cache_write: write as u64,
+            cache_write_1h: 0,
+            cache_read: read as u64,
+            output: output as u64,
+            calls: 1,
+        };
+        crate::pricing::model_cost(&model, &u).unwrap_or(0.0)
     }
     fn number(&self, keys: &[&str]) -> f64 {
         keys.iter()
@@ -1381,7 +1426,7 @@ fn render(service: &str, spans: &[Span]) -> Option<String> {
         if s.is_counted(has_calls) {
             calls += 1;
             tokens += s.tokens();
-            cost += s.number(&COST);
+            cost += s.cost();
         }
         if let Some(m) = s.model()
             && !models.contains(&m)

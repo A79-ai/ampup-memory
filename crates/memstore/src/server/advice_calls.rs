@@ -54,6 +54,12 @@ pub(super) const HOOK_ONLY: [&str; 8] = [
 /// when it ends and says nothing of its cost or name.
 pub(super) const END_HOOK_ONLY: [&str; 3] = ["occurred_at", "usage", "name"];
 
+/// Of [`END_HOOK_ONLY`], what a program may also say when it ends its session over REST (`/sessions/end`): what its
+/// model calls used. No MCP host posts there, and a tool that posts there for a model (Dify's) doesn't declare it, so
+/// it is never an agent's own word about its cost: an SDK integration reads it from the run's transcript, as the hook
+/// client does.
+pub(super) const END_PROGRAM_MAY: [&str; 1] = ["usage"];
+
 /// Whether a request came from memstore's hook client by its `User-Agent` (`memstore-hook/<version>`; every release
 /// says `0.1.0` there, so the version tells nothing). Not proof on its own: the client's stdio MCP bridge
 /// (`ampup-memory-client mcp`, which Cursor, Codex and the others run) sent an agent's own calls with the same
