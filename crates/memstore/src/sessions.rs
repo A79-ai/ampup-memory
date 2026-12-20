@@ -1136,7 +1136,12 @@ pub async fn opened(
         crate::advice_lookups::keep(Arc::make_mut(&mut s.lookups), lookup);
     }
     let asker = l.asker.clone();
+    let k = key(store, scope, &l.answer_id);
     measure!("session_buffer", put(store, scope, &asker, l));
+    // Every server reads a new session within seconds, not at the next flush: the harness's next call (its end, its
+    // agent's step) may reach another server, which would otherwise take it for a name and open a copy of it
+    // ([`open_named`]).
+    commit_soon(k);
     Ok(served)
 }
 
@@ -2069,17 +2074,64 @@ type Groups = BTreeMap<(usize, String, String), (Store, Scope, Vec<Logged>, Vec<
 /// its session ended after they were read) stays for the next flush: a committed row never names a transcript that
 /// isn't committed.
 pub async fn flush() -> Result<usize> {
+    flush_where(None).await
+}
+
+/// How soon a session's row is committed once it opens or ends ([`commit_soon`]).
+const SOON: Duration = Duration::from_secs(2);
+
+/// The rows [`commit_soon`] has waiting.
+static SOON_ROWS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<Key>>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// Has session row `k` committed [`SOON`] from now, alone with the others asked for meanwhile: one commit of those
+/// rows, not a flush of everything held (the transcripts, every other session's steps), so a burst of openings is
+/// one small commit and the next flush still writes the rest.
+pub(crate) fn commit_soon(k: Key) {
+    let first = {
+        let mut rows = SOON_ROWS.lock().unwrap();
+        let first = rows.is_empty();
+        rows.insert(k);
+        first
+    };
+    if !first {
+        return;
+    }
+    tokio::spawn(async {
+        tokio::time::sleep(SOON).await;
+        let rows = std::mem::take(&mut *SOON_ROWS.lock().unwrap());
+        if let Err(e) = flush_where(Some(&rows)).await {
+            eprintln!(
+                "memstore: {} session rows not committed early (the next flush writes them): {e:#}",
+                rows.len()
+            );
+        }
+    });
+}
+
+/// [`commit_soon`] for session `id`'s row, once its end is held.
+pub fn commit_end_soon(store: &Store, scope: &Scope, id: &str) {
+    commit_soon(key(store, scope, id));
+}
+
+/// [`flush`], of the held rows `only` names alone, when given, and no transcripts: a row naming a transcript still
+/// held waits for the next flush.
+async fn flush_where(only: Option<&std::collections::HashSet<Key>>) -> Result<usize> {
     let _one = FLUSHING.lock().await;
     recheck().await;
     let mut catalogs = Catalogs::new();
     let mut failed = None;
-    let transcripts = flush_transcripts(&mut catalogs, &mut failed).await;
+    let transcripts = match only {
+        None => flush_transcripts(&mut catalogs, &mut failed).await,
+        Some(_) => 0,
+    };
     // The rows, then the transcripts still held: a row read here whose session's end held its transcript was held
     // after it, so that transcript is among these.
     let held: Vec<(Key, Held)> = BUFFER
         .lock()
         .unwrap()
         .iter()
+        .filter(|(k, _)| only.is_none_or(|o| o.contains(*k)))
         .map(|(k, h)| (k.clone(), h.clone()))
         .collect();
     let pending: std::collections::HashSet<Key> =
