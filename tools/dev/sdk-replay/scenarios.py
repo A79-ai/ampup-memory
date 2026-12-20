@@ -11,6 +11,8 @@ import asyncio
 from collections.abc import AsyncIterator, Awaitable, Callable
 from typing import Any
 
+from ampup_memory import AmpUpMemory
+from ampup_memory.integrations.claude_agent_sdk import ClaudeAgentMemory
 from claude_agent_sdk import (
     AgentDefinition,
     ClaudeAgentOptions,
@@ -20,9 +22,6 @@ from claude_agent_sdk import (
     query,
     tool,
 )
-
-from ampup_memory import AmpUpMemory
-from ampup_memory.integrations.claude_agent_sdk import ClaudeAgentMemory
 
 PRICES = {"A-1": 1250, "B-2": 399}
 NO_BUILTINS = ["Bash", "Read", "Write", "Edit", "Glob", "Grep", "WebFetch", "WebSearch", "NotebookEdit"]

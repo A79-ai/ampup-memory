@@ -13,8 +13,13 @@ names the service (else the framework traced: `claude-agent-sdk`, `agno`). Set `
 from __future__ import annotations
 
 import importlib.util
+import logging
 import os
+import sys
 import threading
+from datetime import datetime
+from pathlib import Path
+from typing import Any
 
 from opentelemetry import trace
 from opentelemetry.context import Context
@@ -22,6 +27,8 @@ from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExport
 from opentelemetry.sdk.resources import Resource
 from opentelemetry.sdk.trace import ReadableSpan, Span, SpanProcessor, TracerProvider
 from opentelemetry.sdk.trace.export import BatchSpanProcessor
+
+log = logging.getLogger(__name__)
 
 # The framework's module, then the OpenInference instrumentor that traces it.
 FRAMEWORKS = {
@@ -43,17 +50,16 @@ class _WholeRuns(SpanProcessor):
     @staticmethod
     def _housekeeping(span: ReadableSpan) -> bool:
         """A trace of its own for an MCP connection's setup (`initialize`, `notifications/initialized`, `tools/list`,
-        `ping`), as the MCP SDK traces the in-process server an adapter's tools run on: no run's work, and no session
-        to read it with, so not sent. Nor is a tool call that server traces with no parent at all (`tools/call`):
+        `ping`), as the MCP SDK traces the in-process server an adapter's tools run on, in a run's trace or one of its
+        own: no run's work, so not sent. Nor is a tool call that server traces with no parent at all (`tools/call`):
         Claude Code sends an in-process tool's call without the run's trace context, so the MCP SDK starts a trace
         of its own for it, a second copy of a call the run's trace already has (its tool span, with the arguments
         and the result), with no session. One whose caller sent its context (a remote parent) is a run's, and kept."""
         attrs = span.attributes or {}
         method = str(attrs.get("mcp.method.name", ""))
-        top = span.parent is None or span.parent.is_remote
         if method == "tools/call":
             return span.parent is None
-        return top and (method in ("initialize", "tools/list", "ping") or method.startswith("notifications/"))
+        return method in ("initialize", "tools/list", "ping") or method.startswith("notifications/")
 
     def on_start(self, span: Span, parent_context: Context | None = None) -> None:
         if span.parent is None or span.parent.is_remote:
@@ -63,15 +69,16 @@ class _WholeRuns(SpanProcessor):
     def on_end(self, span: ReadableSpan) -> None:
         top = span.parent is None or span.parent.is_remote
         if self._housekeeping(span):
-            with self._lock:
-                self._held.pop(span.context.trace_id, None)
+            if top:  # a trace of its own: nothing of it is sent
+                with self._lock:
+                    self._held.pop(span.context.trace_id, None)
             return
         with self._lock:
             held = self._held.pop(span.context.trace_id, None) if top else self._held.get(span.context.trace_id)
             if held is not None and not top:
                 held.append(span)
                 return
-        for s in [*(held or []), span]:
+        for s in _run(held or [], span) if top else [*(held or []), span]:
             self._export.on_end(s)
 
     def shutdown(self) -> None:
@@ -85,6 +92,129 @@ class _WholeRuns(SpanProcessor):
             for s in spans:
                 self._export.on_end(s)
         return self._export.force_flush(timeout_millis)
+
+
+def _run(spans: list[ReadableSpan], top: ReadableSpan) -> list[ReadableSpan]:
+    """A run's spans as they are sent: without the MCP SDK's `tools/call` copy of a tool call the run already has as
+    a tool span (an in-process tool's call is traced by both), and with each Claude Code sub-agent's tokens on its
+    span (`_sub_agent_tokens`)."""
+    tools = {str((s.attributes or {}).get("tool.name", "")) for s in spans if _kind(s) == "TOOL"}
+
+    def copy(s: ReadableSpan) -> bool:
+        a = s.attributes or {}
+        name = str(a.get("gen_ai.tool.name", ""))
+        return a.get("mcp.method.name") == "tools/call" and any(t == name or t.endswith(f"__{name}") for t in tools)
+
+    kept = [s for s in spans if not copy(s)]
+    try:
+        kept = _sub_agent_tokens(kept, top)
+    except Exception as e:  # noqa: BLE001 (a trace is sent without them rather than not at all)
+        log.warning("AmpUp Memory: no sub-agent tokens for this trace: %s", e)
+    return [*kept, top]
+
+
+def _kind(span: ReadableSpan) -> str:
+    return str((span.attributes or {}).get("openinference.span.kind", ""))
+
+
+def _sub_agent_tokens(spans: list[ReadableSpan], top: ReadableSpan) -> list[ReadableSpan]:
+    """The run's spans with what each Claude Code sub-agent's model calls used on its agent span. The Claude Agent
+    SDK's run span says only what the main agent used (its result's); each sub-agent's calls are in its own
+    transcript (`<session>/subagents/agent-*.jsonl` under the Claude config's projects), whole and its alone. The
+    run's sub-agents are those whose transcript began during it, matched to its sub-agent spans in the order they
+    began (all of them on the first, where the counts differ), with their calls up to the run's end."""
+    agents = sorted((s for s in spans if _kind(s) == "AGENT"), key=lambda s: s.start_time or 0)
+    session = (top.attributes or {}).get("session.id")
+    if not agents or not session or top.start_time is None or top.end_time is None:
+        return spans
+    from ampup_memory.integrations._core import _lines, tally
+
+    home = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude")
+    runs: list[tuple[float, dict[str, Any]]] = []
+    for f in home.glob(f"projects/*/{session}/subagents/*.jsonl"):
+        # Its calls up to the run's end: a background sub-agent may go on after it, in the session but not the run.
+        end = top.end_time / 1e9
+        entries = [e for e in _lines(f.read_text(errors="replace")) if (_when(e) or 0) <= end]
+        times = [t for t in map(_when, entries) if t is not None]
+        began = min(times) if times else None
+        usage = tally(entries)
+        if began is not None and usage and top.start_time / 1e9 - 1 <= began:
+            runs.append((began, usage))
+    if not runs:
+        return spans
+    runs.sort(key=lambda r: r[0])
+    usages = [u for _, u in runs]
+    if len(usages) != len(agents):
+        usages = [_sum(usages)]
+    with_tokens = {id(a): _with_usage(a, u) for a, u in zip(agents, usages)}
+    return [with_tokens.get(id(s), s) for s in spans]
+
+
+def _when(entry: dict[str, Any]) -> float | None:
+    try:
+        return datetime.fromisoformat(str(entry["timestamp"]).replace("Z", "+00:00")).timestamp()
+    except (KeyError, ValueError):
+        return None
+
+
+def _sum(usages: list[dict[str, Any]]) -> dict[str, Any]:
+    models: dict[str, dict[str, int]] = {}
+    for u in usages:
+        for m, c in u["models"].items():
+            t = models.setdefault(m, dict.fromkeys(c, 0))
+            for k, v in c.items():
+                t[k] = t.get(k, 0) + v
+    return {"models": models}
+
+
+def _with_usage(span: ReadableSpan, usage: dict[str, Any]) -> ReadableSpan:
+    """A copy of `span` saying `usage`'s tokens as OpenInference does (prompt counts cache reads and writes), and its
+    model where it says none."""
+    models = usage["models"]
+    c = {k: sum(m.get(k, 0) for m in models.values()) for k in ("input", "cache_write", "cache_read", "output")}
+    prompt = c["input"] + c["cache_write"] + c["cache_read"]
+    attrs = dict(span.attributes or {})
+    attrs.update(
+        {
+            "llm.token_count.prompt": prompt,
+            "llm.token_count.completion": c["output"],
+            "llm.token_count.total": prompt + c["output"],
+            "llm.token_count.prompt_details.cache_read": c["cache_read"],
+            "llm.token_count.prompt_details.cache_write": c["cache_write"],
+        }
+    )
+    if "llm.model_name" not in attrs and models:
+        attrs["llm.model_name"] = max(models, key=lambda m: models[m].get("calls", 0))
+    return ReadableSpan(
+        name=span.name,
+        context=span.context,
+        parent=span.parent,
+        resource=span.resource,
+        attributes=attrs,
+        events=span.events,
+        links=span.links,
+        kind=span.kind,
+        status=span.status,
+        start_time=span.start_time,
+        end_time=span.end_time,
+        instrumentation_scope=span.instrumentation_scope,
+    )
+
+
+def _rebind(original: Any, wrapped: Any) -> None:
+    """Point every loaded module's name for `original` at `wrapped`: an app that imported `query` from the Claude
+    Agent SDK before `instrument()` (`from claude_agent_sdk import query` at its top) holds the function the
+    instrumentor replaced, and its runs would go untraced."""
+    for module in list(sys.modules.values()):
+        names = getattr(module, "__dict__", None)
+        if not isinstance(names, dict) or module is None:
+            continue
+        for name, value in list(names.items()):
+            if value is original:
+                try:
+                    setattr(module, name, wrapped)
+                except (AttributeError, TypeError):
+                    continue
 
 
 def instrument(
@@ -121,6 +251,11 @@ def instrument(
             continue
         instrumentor = getattr(importlib.import_module(module), name)()
         if not instrumentor.is_instrumented_by_opentelemetry:
+            sdk = importlib.import_module(framework)
+            original = getattr(sdk, "query", None)
             instrumentor.instrument(tracer_provider=provider)
+            wrapped = getattr(sdk, "query", None)
+            if original is not None and wrapped is not original:
+                _rebind(original, wrapped)
         traced.append(framework)
     return traced

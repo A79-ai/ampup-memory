@@ -19,6 +19,8 @@ import logging
 import threading
 import time
 from collections import OrderedDict
+from collections.abc import Mapping
+from pathlib import Path
 from typing import Any
 
 from ampup_memory.client import AmpUpMemory
@@ -54,13 +56,38 @@ REMEMBER_DESCRIPTION = (
 )
 
 
-def usage_of_transcript(path: str | None, since: str | None = None) -> dict[str, Any] | None:
+def usage_of_transcript(path: str | None, start: Mapping[str, int] | None = None) -> dict[str, Any] | None:
     """`_usage_of_transcript`, never raising: memory never stops the agent."""
     try:
-        return _usage_of_transcript(path, since)
+        return _usage_of_transcript(path, start)
     except Exception as e:  # noqa: BLE001
         log.warning("AmpUp Memory: no usage from %s: %s", path, e)
         return None
+
+
+def transcript_ends(path: str | None) -> dict[str, int]:
+    """Where a session's transcripts end now, by file: the main one (`transcript_path`) and each of its sub-agents'
+    (`<session>/subagents/*.jsonl`), each at its last whole line. Taken when a run starts, so `usage_of_transcript`
+    counts that run alone: a resumed session's transcript holds the earlier runs too. Never raises."""
+    out: dict[str, int] = {}
+    if not path:
+        return out
+    main = Path(path)
+    for f in [main, *_subagent_files(main)]:
+        try:
+            with f.open("rb") as fh:
+                data = fh.read()
+        except OSError:
+            continue
+        out[str(f)] = data.rfind(b"\n") + 1
+    return out
+
+
+def _subagent_files(main: Path) -> list[Path]:
+    try:
+        return sorted((main.parent / main.stem / "subagents").glob("*.jsonl"))
+    except OSError:
+        return []
 
 
 def _lines(text: str) -> list[dict[str, Any]]:
@@ -76,29 +103,37 @@ def _lines(text: str) -> list[dict[str, Any]]:
     return out
 
 
-def _usage_of_transcript(path: str | None, since: str | None) -> dict[str, Any] | None:
+def _read_from(f: Path, start: Mapping[str, int] | None) -> list[dict[str, Any]]:
+    """A transcript file's entries from where `start` says it ended (`transcript_ends`), all of it where it says
+    nothing of the file (one made since); none where it can't be read."""
+    try:
+        with f.open("rb") as fh:
+            fh.seek((start or {}).get(str(f), 0))
+            return _lines(fh.read().decode("utf-8", "replace"))
+    except OSError:
+        return []
+
+
+def _usage_of_transcript(path: str | None, start: Mapping[str, int] | None) -> dict[str, Any] | None:
     """What a Claude Code run's model calls used, read from its transcript (`transcript_path`, a JSON line per entry)
     as the plugin's hook client reads it: each reply once by its message id (one entry per content block repeats the
     reply's usage), its sub-agents' from their own transcripts (`<session>/subagents/*.jsonl`) rather than the main
     one's copies, without the harness's `<synthetic>` replies; tool calls and those whose result was an error. Only
-    entries from `since` (an ISO time, as the transcript dates them) on, where given: a resumed run's transcript holds
-    the earlier runs too. None where it can't be read or says no usage."""
+    what was written after `start` (`transcript_ends` when the run began), where given. None where it can't be read
+    or says no usage."""
     if not path:
         return None
-    from pathlib import Path
-
     main = Path(path)
-    try:
-        entries = [e for e in _lines(main.read_text()) if e.get("isSidechain") is not True]
-    except OSError:
+    if not main.exists():
         return None
-    for sub in sorted((main.parent / main.stem / "subagents").glob("*.jsonl")):
-        try:
-            entries += _lines(sub.read_text())
-        except OSError:
-            continue
-    if since:
-        entries = [e for e in entries if str(e.get("timestamp") or since) >= since]
+    entries = [e for e in _read_from(main, start) if e.get("isSidechain") is not True]
+    for sub in _subagent_files(main):
+        entries += _read_from(sub, start)
+    return tally(entries)
+
+
+def tally(entries: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """What transcript entries say their model calls used (see `_usage_of_transcript`); None where they say none."""
     seen: set[str] = set()
     models: dict[str, dict[str, int]] = {}
     tools: dict[str, dict[str, int]] = {}

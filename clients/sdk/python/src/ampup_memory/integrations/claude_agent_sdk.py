@@ -16,7 +16,6 @@ so the run's traces (`ampup_memory.tracing`, named by that id) read as the same 
 from __future__ import annotations
 
 import asyncio
-from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from claude_agent_sdk import (
@@ -37,6 +36,7 @@ from ampup_memory.integrations._core import (
     REMEMBER_DESCRIPTION,
     SEARCH_DESCRIPTION,
     Conversation,
+    transcript_ends,
     usage_of_transcript,
 )
 
@@ -57,7 +57,9 @@ class ClaudeAgentMemory:
     ) -> None:
         self.conversation = Conversation(memory, harness=harness, thread=thread, keep=keep)
         self._transcript: str | None = None  # the run's transcript, as its hooks name it
-        self._since: str | None = None  # when this session's first prompt came, as the transcript dates entries
+        # Where the session's transcripts ended when its first prompt came (`transcript_ends`): what it used is what
+        # was written after, as a resumed session's transcript holds the earlier runs too.
+        self._start: dict[str, int] | None = None
 
     @property
     def hooks(self) -> dict[HookEvent, list[HookMatcher]]:
@@ -100,7 +102,7 @@ class ClaudeAgentMemory:
         """End the session (once): its transcript, what came of it and, if known, a reward from -1 to 1 (your
         program's grade of the run), with what its model calls used."""
         # Read again now: at `Stop` the run's last reply may not be in its transcript yet.
-        usage = await asyncio.to_thread(usage_of_transcript, self._transcript, self._since)
+        usage = await asyncio.to_thread(usage_of_transcript, self._transcript, self._start)
         if usage is not None:
             self.conversation.usage = usage
         return await self.conversation.aend(outcome, reward, reason)
@@ -116,10 +118,8 @@ class ClaudeAgentMemory:
             return {}
         # The SDK's session id, as its traces name the run: before the first recall, which opens the session.
         self._transcript = data.get("transcript_path") or self._transcript
-        if self._since is None:
-            # A second earlier: the transcript's own clock dates the prompt's entry a moment before this hook runs.
-            at = datetime.now(timezone.utc) - timedelta(seconds=1)
-            self._since = at.strftime("%Y-%m-%dT%H:%M:%S.") + f"{at.microsecond // 1000:03d}Z"
+        if self._start is None:
+            self._start = await asyncio.to_thread(transcript_ends, self._transcript)
         if self.conversation.thread is None and data.get("session_id"):
             self.conversation.thread = data["session_id"]
         block = await self.conversation.arecall(data["prompt"])
@@ -132,7 +132,7 @@ class ClaudeAgentMemory:
             # What the run's model calls used so far, for an end that comes without `end()` (the adapter's
             # `Conversations`): `end()` reads it again, whole.
             self._transcript = data.get("transcript_path") or self._transcript
-            usage = await asyncio.to_thread(usage_of_transcript, self._transcript, self._since)
+            usage = await asyncio.to_thread(usage_of_transcript, self._transcript, self._start)
             if usage is not None:
                 self.conversation.usage = usage
         return {}

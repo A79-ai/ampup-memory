@@ -19,7 +19,7 @@ import os
 import pwd
 import time
 from collections.abc import AsyncIterator, Iterator
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -180,24 +180,27 @@ class ReplayTransport(Transport):
         async def gen() -> AsyncIterator[dict[str, Any]]:
             for ev in self._events:
                 msg = ev["msg"]
-                self._mark(float(ev["at"]))
                 if ev["dir"] == "w":
                     if not await self._await_write(msg):
                         if not self._closed:
                             self._problems.append(f"the SDK never wrote its {_kind(msg)} (recorded at {ev['at']} s)")
+                        self._mark(None)
                         return
+                    self._mark(float(ev["at"]))
                     continue
-                # No sooner than recorded: hooks and readers keep time (a run's start allows a second's slack),
-                # so a replay faster than its recording would be a different run.
+                # No sooner than recorded: hooks and readers keep time, so a replay faster than its recording would
+                # be a different run.
                 wait = self._due(float(ev["at"])) - time.time()
                 if wait > 0:
                     await asyncio.sleep(wait)
+                self._mark(float(ev["at"]))
                 out = self._remap(msg)
                 if out.get("type") == "control_response":
                     r = out.get("response") or {}
                     if r.get("request_id") in self._ids:
                         r["request_id"] = self._ids[r["request_id"]]
                 yield out
+            self._mark(None)
             for left in self._written:
                 self._problems.append(f"the SDK wrote a {_kind(left)} the recording has no counterpart for")
 
@@ -257,7 +260,7 @@ def _shifted(line: str, marks: list[tuple[float, float]]) -> str:
     else:
         (r0, p0), (r1, p1) = before[-1], after[0]
         when_s = p0 + (at - r0) * max(p1 - p0, 0.0) / (r1 - r0)
-    when = datetime.fromtimestamp(when_s, timezone.utc)
+    when = datetime.fromtimestamp(when_s, UTC)
     e["timestamp"] = when.strftime("%Y-%m-%dT%H:%M:%S.") + f"{when.microsecond // 1000:03d}Z"
     return json.dumps(e)
 
@@ -289,23 +292,39 @@ def replaying(path: Path, home: Path) -> Iterator[list[str]]:
     # start, and the second run would count them again.
     marks: list[tuple[float, float]] = []
 
-    def mark(at: float) -> None:
+    def mark(at: float | None) -> None:
+        """A recorded message replayed now (`at`, recorded seconds), or its connection done (None): the transcripts
+        then hold what Claude Code had written by then, as hooks and readers read them as the run goes."""
+        if at is None:
+            write(next_open[0])
+            return
         marks.append((started + at, time.time()))
+        write(started + at)
 
     clock: list[float] = []  # the replay's start, matched to the first connection's recorded open
 
     def due(at: float) -> float:
-        return clock[0] + (at - first_at) if clock else 0.0
+        # FAST=1 replays as fast as the SDK takes it: a run that follows another closer than it did when recorded.
+        return clock[0] + (at - first_at) if clock and not os.environ.get("FAST") else 0.0
 
-    def restore(until: float) -> None:
-        """The transcripts as they stood until `until` (recorded time): a later connection's entries aren't
-        written yet, as a run that ends before the next starts never saw them."""
-        for rel, text in texts.items():
-            lines = [_shifted(line, marks) for line in text.splitlines() if _dated(line) < until]
-            if lines:
+    lines = {rel: text.splitlines() for rel, text in texts.items()}
+    written = dict.fromkeys(lines, 0)
+    next_open = [float("inf")]  # recorded time the next connection opens: a connection's end writes up to it
+
+    def write(until: float) -> None:
+        """Append to each transcript, in order, its lines dated up to `until` (recorded time) not yet written."""
+        for rel, all_lines in lines.items():
+            n = written[rel]
+            new = []
+            while n < len(all_lines) and _dated(all_lines[n]) <= until:
+                new.append(_shifted(all_lines[n], marks))
+                n += 1
+            if new:
                 f = home / rel
                 f.parent.mkdir(parents=True, exist_ok=True)
-                f.write_text("\n".join(lines) + "\n")
+                with f.open("a") as fh:
+                    fh.write("\n".join(new) + "\n")
+                written[rel] = n
 
     def remap(msg: dict[str, Any]) -> dict[str, Any]:
         return json.loads(json.dumps(msg).replace(old, str(home)))
@@ -323,7 +342,8 @@ def replaying(path: Path, home: Path) -> Iterator[list[str]]:
         if not clock:
             clock.append(time.time())
         marks.append((started + float(conn[0]["at"]), time.time()))
-        restore(started + float(conns[0][0]["at"]) if conns else float("inf"))
+        write(started + float(conn[0]["at"]))
+        next_open[0] = started + float(conns[0][0]["at"]) if conns else float("inf")
         return ReplayTransport(conn, remap, problems, mark, due)
 
     _subprocess.SubprocessCLITransport = factory  # type: ignore[assignment, misc]

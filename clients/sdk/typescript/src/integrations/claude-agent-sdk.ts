@@ -25,6 +25,8 @@ import {
   memoryContext,
   type ConversationOptions,
   type EndOptions,
+  transcriptEnds,
+  type TranscriptEnds,
   usageOfTranscript,
 } from "./core.js";
 
@@ -33,7 +35,9 @@ export const SERVER = "ampup-memory";
 export class ClaudeAgentMemory {
   readonly conversation: Conversation;
   private transcript?: string; // the run's transcript, as its hooks name it
-  private since?: string; // when this session's first prompt came, as the transcript dates entries
+  // Where the session's transcripts ended when its first prompt came (`transcriptEnds`): what it used is what was
+  // written after, as a resumed session's transcript holds the earlier runs too.
+  private start?: TranscriptEnds;
 
   constructor(opts: ConversationOptions = {}) {
     this.conversation = new Conversation({ ...opts, harness: opts.harness ?? "claude-agent-sdk" });
@@ -50,8 +54,7 @@ export class ClaudeAgentMemory {
               // The SDK's session id, as its traces name the run: before the first recall, which opens the session.
               c.thread ??= input.session_id || undefined;
               this.transcript = input.transcript_path || this.transcript;
-              // A second earlier: the transcript's own clock dates the prompt's entry a moment before this hook runs.
-              this.since ??= new Date(Date.now() - 1000).toISOString();
+              this.start ??= await transcriptEnds(this.transcript);
               const context = memoryContext(await c.recall(input.prompt));
               return { hookSpecificOutput: { hookEventName: "UserPromptSubmit", additionalContext: context } };
             },
@@ -67,7 +70,7 @@ export class ClaudeAgentMemory {
               // What the run's model calls used so far, for an end that comes without `end()`: `end()` reads it
               // again, whole.
               this.transcript = input.transcript_path || this.transcript;
-              c.usage = (await usageOfTranscript(this.transcript, this.since)) ?? c.usage;
+              c.usage = (await usageOfTranscript(this.transcript, this.start)) ?? c.usage;
               return {};
             },
           ],
@@ -116,7 +119,7 @@ export class ClaudeAgentMemory {
   async end(opts: EndOptions = {}) {
     // Read again now: at Stop the run's last reply may not be in its transcript yet.
     const c = this.conversation;
-    if (!c.ended) c.usage = (await usageOfTranscript(this.transcript, this.since)) ?? c.usage;
+    if (!c.ended) c.usage = (await usageOfTranscript(this.transcript, this.start)) ?? c.usage;
     return c.end(opts);
   }
 }

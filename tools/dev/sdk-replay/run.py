@@ -8,8 +8,7 @@ import os
 import sys
 from pathlib import Path
 
-import ampup_memory.tracing as tracing
-
+from ampup_memory import tracing
 from cassette import recording, replaying
 
 
