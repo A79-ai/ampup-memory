@@ -73,6 +73,7 @@ pub mod digest;
 pub mod doc_text;
 pub mod dream;
 pub mod dream_jobs;
+pub mod dream_rules;
 pub mod echo;
 pub mod entity_page;
 pub mod error_leads;
