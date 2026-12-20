@@ -11,6 +11,8 @@ from pathlib import Path
 import ampup_memory.tracing as tracing
 
 from cassette import recording, replaying
+# Imported before instrument() on purpose, as an app does (`from claude_agent_sdk import query` at the top): the
+# tracer must trace runs however the app imported the SDK.
 from scenarios import SCENARIOS
 
 
