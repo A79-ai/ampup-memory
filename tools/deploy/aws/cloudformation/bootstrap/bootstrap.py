@@ -95,49 +95,38 @@ def respond(event, status, physical, data, reason):
             time.sleep(2 * (attempt + 1))
 
 
-# Zones where EKS can't place a cluster's control plane (its docs, "subnet requirements"): never chosen for the stack.
-EKS_UNSUPPORTED_ZONE_IDS = {"use1-az3", "usw1-az2", "cac1-az3"}
+def zone_cidr(zones, zone, slot):
+    """The address range of the endpoint subnet in `slot` (0 or 1) of `zone`: one /24 per zone and slot above the
+    cluster's subnets (10.42.0.0-10.42.159.255), so a subnet in another zone never needs one an older subnet holds."""
+    return f"10.42.{160 + 2 * zones.index(zone) + slot}.0/24"
 
 
 def zones(request, props, physical):
-    """With a model gateway over PrivateLink, the two zones the stack's subnets go in: the first two EKS supports that
-    its endpoint service is in (an endpoint can only go in a zone the service's load balancer covers, and zone names
-    map to different zones in each account). Fixed at install: an update keeps the zones the subnets have, and is
-    refused, never a replacement, when a new endpoint service doesn't cover them."""
+    """With a model gateway over PrivateLink, the two zones its endpoint's subnets go in: ones the endpoint service
+    covers (an endpoint can only go in a zone its service's load balancer is in, and zone names map to different zones
+    in each account). An update keeps each zone the service still covers, in the same slot, so its subnet stays."""
     if request == "Delete":
         return {}
     ec2 = boto3.client("ec2", region_name=props["Region"])
-    service = (props.get("EndpointService") or "").strip()
-    covered = None
-    if service:
-        try:
-            found = ec2.describe_vpc_endpoint_services(ServiceNames=[service])["ServiceDetails"]
-        except Exception as e:
-            raise ValueError(
-                f"ModelGatewayEndpointService {service}: not found in {props['Region']}, or it doesn't allow this "
-                f"account yet (allow arn:aws:iam::{props['AccountId']}:root on the endpoint service) - {e}") from None
-        covered = set(found[0]["AvailabilityZones"]) if found else set()
-    kept = physical[len("zones/"):].split(",") if physical.startswith("zones/") else []
-    if not kept:
-        subnets = ec2.describe_subnets(Filters=[{"Name": "vpc-id", "Values": [props["VpcId"]]}])["Subnets"]
-        kept = sorted({s["AvailabilityZone"] for s in subnets})
-    if kept:
-        if covered is not None and not set(kept) <= covered:
-            raise ValueError(
-                f"the stack's subnets are in {', '.join(kept)}, and the endpoint service {service} is in "
-                f"{', '.join(sorted(covered)) or 'no zone'}: add those zones to its load balancer")
-        return {"A": kept[0], "B": kept[-1]}
-    names = props["Zones"]
-    ids = {z["ZoneName"]: z["ZoneId"] for z in ec2.describe_availability_zones(ZoneNames=names)["AvailabilityZones"]}
-    usable = [z for z in names if ids.get(z) not in EKS_UNSUPPORTED_ZONE_IDS]
-    if covered is not None:
-        usable = [z for z in usable if z in covered]
-    if len(usable) < 2:
+    service = props["EndpointService"].strip()
+    try:
+        found = ec2.describe_vpc_endpoint_services(ServiceNames=[service])["ServiceDetails"]
+    except Exception as e:
         raise ValueError(
-            f"the endpoint service {service} is in {', '.join(sorted(covered or [])) or 'no zone'} of this "
-            f"account's zones; the stack needs two it can use: add zones to the service's load balancer"
-            if covered is not None else f"fewer than two zones EKS supports in {props['Region']}")
-    return {"A": usable[0], "B": usable[1]}
+            f"ModelGatewayEndpointService {service}: not found in {props['Region']}, or it doesn't allow this "
+            f"account yet (allow arn:aws:iam::{props['AccountId']}:root on the endpoint service) - {e}") from None
+    covered = set(found[0]["AvailabilityZones"]) if found else set()
+    names = [z for z in props["Zones"] if z in covered]
+    if len(names) < 2:
+        raise ValueError(
+            f"the endpoint service {service} is in {', '.join(sorted(covered)) or 'no zone'} of this account's "
+            f"zones; its endpoint needs two: add zones to the service's load balancer")
+    kept = physical[len("zones/"):].split(",") if physical.startswith("zones/") else []
+    slots = [z if z in names else None for z in (kept + [None, None])[:2]]
+    spare = [z for z in names if z not in slots]
+    slots = [z or spare.pop(0) for z in slots]
+    return {"A": slots[0], "B": slots[1],
+            "ACidr": zone_cidr(props["Zones"], slots[0], 0), "BCidr": zone_cidr(props["Zones"], slots[1], 1)}
 
 
 def image_ref(props):
