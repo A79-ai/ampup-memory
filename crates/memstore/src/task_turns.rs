@@ -131,7 +131,8 @@ pub async fn starts_new_task(
     let task = l.question.trim();
     // Read as the session's own request was kept ([`crate::sessions::mentions_plain`]), so its first message is never
     // taken for another.
-    let message = crate::sessions::mentions_plain(message.trim());
+    let message = head(message.trim(), crate::sessions::MAX_CONTEXT);
+    let message = crate::sessions::mentions_plain(&message);
     let message = message.trim();
     if !crate::sessions::an_ask(task) || !crate::sessions::an_ask(message) || task == message {
         return Ok(None);

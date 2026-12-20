@@ -50,7 +50,7 @@ use sha2::Digest as _;
 /// The answer log's kind for a session.
 pub const KIND: &str = "session";
 /// Longest opening context kept, in characters.
-const MAX_CONTEXT: usize = 4_000;
+pub(crate) const MAX_CONTEXT: usize = 4_000;
 /// The most of a harness's conversation id a session keeps (`start_session`'s `thread`).
 const MAX_THREAD: usize = 128;
 /// The end of a conversation or transcript kept, in characters.
@@ -650,18 +650,21 @@ pub(crate) fn mentions_plain(t: &str) -> std::borrow::Cow<'_, str> {
         return t.into();
     }
     let (mut out, mut rest) = (String::with_capacity(t.len()), t);
-    while let Some(i) = rest.find("[@").into_iter().chain(rest.find("[$")).min() {
+    // Linear: a label ends at its first `[`, `]` or line end, and a link at its first `)`, `[` or space, so no
+    // character is read by more than two passes.
+    while let Some(i) = rest.find(['[']) {
         let tail = &rest[i + 1..];
-        let link = tail.find("](").and_then(|j| {
-            let (label, after) = (&tail[..j], &tail[j + 2..]);
-            let k = after.find(')')?;
-            let target = &after[..k];
-            (!label.contains(['[', ']', '\n'])
-                && target.contains("://")
-                && !target.contains(char::is_whitespace))
-            .then_some((label, j + 2 + k + 1))
-        });
-        match link {
+        let label_end = tail.find(['[', ']', '\n']).unwrap_or(tail.len());
+        let link =
+            (tail.starts_with(['@', '$']) && tail[label_end..].starts_with("](")).then(|| {
+                let after = &tail[label_end + 2..];
+                let end = after
+                    .find([')', '[', ' ', '\t', '\n'])
+                    .unwrap_or(after.len());
+                (after[end..].starts_with(')') && after[..end].contains("://"))
+                    .then_some((&tail[..label_end], label_end + 2 + end + 1))
+            });
+        match link.flatten() {
             Some((label, len)) => {
                 out.push_str(&rest[..i]);
                 out.push_str(label);
@@ -1035,7 +1038,7 @@ pub async fn start(
     let context = text(args, "context")
         .filter(|c| an_ask(c))
         .map_or_else(String::new, |c| {
-            crate::hook::redact(&head(&mentions_plain(request_of(c)), MAX_CONTEXT))
+            crate::hook::redact(&mentions_plain(&head(request_of(c), MAX_CONTEXT)))
         });
     // Uniform draws from the server's random bits, never the id's: a caller naming its session can't pick its arms.
     let (arm, handover) = draw_arms(store, scope).await;
@@ -1788,7 +1791,7 @@ pub fn name_task(store: &Store, scope: &Scope, who: &Principal, l: &mut Logged, 
         return;
     }
     l.question =
-        crate::hook::redact(&head(&mentions_plain(request_of(question)), MAX_CONTEXT)).into();
+        crate::hook::redact(&mentions_plain(&head(request_of(question), MAX_CONTEXT))).into();
     put(store, scope, who.user(), l.clone());
 }
 
@@ -1928,7 +1931,7 @@ pub async fn name_tasks(
         *counts.entry(l.asker.clone()).or_insert(0) += 1;
         if !dry_run {
             l.question =
-                crate::hook::redact(&head(&mentions_plain(request_of(&ask)), MAX_CONTEXT)).into();
+                crate::hook::redact(&mentions_plain(&head(request_of(&ask), MAX_CONTEXT))).into();
             hold(&mut buffer, store, scope, actor, l);
         }
     }
@@ -5939,7 +5942,7 @@ pub async fn end(
             .filter(|t| an_ask(t))
             .or_else(|| transcript.as_deref().and_then(first_said))
     {
-        l.question = crate::hook::redact(&head(&mentions_plain(request_of(t)), MAX_CONTEXT)).into();
+        l.question = crate::hook::redact(&mentions_plain(&head(request_of(t), MAX_CONTEXT))).into();
     }
     // A session that kept no conversation (a client without hooks whose agent never ended it) keeps the message it
     // was opened with: its request, which the person's next message grades.
