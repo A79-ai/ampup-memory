@@ -99,6 +99,9 @@ What it still allows, by design:
 - The template's parameters are the launcher's to set, as on any quick-create link: `EngineImage`, `KubectlImage`
   and `BootstrapCodeBucket`/`Key` choose the code the stack runs. That code runs only as the stack's own roles
   below, whose policies the pinned template fixes, so it reaches nothing those roles don't.
+- A few reads on any resource, for the console and kubectl: the quick-create page lists SNS topics and IAM roles
+  (`sns:ListTopics`, `iam:ListRoles`, which show names and trust policies, not permissions), and `aws eks
+  update-kubeconfig` reads the cluster's endpoint (`eks:DescribeCluster`).
 - Anyone holding the policy can update or delete any `ampup-memory-*` stack in the account, so a colleague can
   manage an install someone else launched. Deleting the stack keeps the memory's bucket.
 - The resource statements are bound to `aws:CalledVia: cloudformation.amazonaws.com`, not to this stack. A

@@ -78,7 +78,8 @@ Parameters:
     Description: >-
       Where the engine's models run, with no default: bedrock (Amazon Bedrock in this account, BedrockModel),
       openrouter (an OpenRouter key, ModelApiKey), or gateway (your own LiteLLM or other OpenAI-compatible gateway,
-      ModelGatewayUrl). The stack's nodes reach OpenRouter or the gateway over the internet.
+      ModelGatewayUrl). The stack's nodes reach OpenRouter over the internet, and the gateway over the internet or
+      privately through ModelGatewayEndpointService.
   ModelGatewayUrl:
     Type: String
     Default: ""
