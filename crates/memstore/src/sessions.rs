@@ -8031,6 +8031,9 @@ pub async fn sweep(
                 && c.session.as_ref().is_some_and(ended_by_harness)
                 && fold_into_copy(&mut BUFFER.lock().unwrap(), store, scope, &l.asker, &l, &c)
             {
+                // Both rows go out now ([`commit_soon`]): until they do, every other server lists the two.
+                commit_soon(key(store, scope, &l.answer_id));
+                commit_soon(key(store, scope, &own));
                 done.folded += 1;
                 continue;
             }
