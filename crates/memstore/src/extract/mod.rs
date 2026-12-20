@@ -247,6 +247,14 @@ async fn google_token() -> Result<String> {
 #[derive(Debug)]
 pub(crate) struct Refused(pub(crate) String);
 
+/// A gateway's refusal because a key, team or user spent its budget: LiteLLM answers 400 with `ExceededBudget` or
+/// "Budget has been exceeded". Out of credit like a 402, so the API is down for us until someone raises it, not the
+/// episode's fault.
+pub(crate) fn over_budget(text: &str) -> bool {
+    let t = text.to_ascii_lowercase();
+    t.contains("exceededbudget") || t.contains("budget_exceeded") || t.contains("budget has been exceeded")
+}
+
 /// Refused when the org this task works for ([`crate::log_org`]) may not have a model called for it now
 /// ([`crate::limits::model_gate`]).
 pub(crate) fn model_gate() -> Result<()> {
@@ -2118,7 +2126,8 @@ impl Extractor {
             text.chars().take(300).collect::<String>()
         );
         let down = status.is_server_error()
-            || matches!(status.as_u16(), 401 | 402 | 403 | 404 | 408 | 429);
+            || matches!(status.as_u16(), 401 | 402 | 403 | 404 | 408 | 429)
+            || over_budget(text);
         if down {
             anyhow::anyhow!(msg)
         } else {
@@ -4677,4 +4686,28 @@ fn claude_version(model: &str) -> Option<(String, (u32, u32))> {
     let mut version = parts.map_while(|p| (p.len() <= 2).then(|| p.parse::<u32>().ok()).flatten());
     let (major, minor) = (version.next().unwrap_or(0), version.next().unwrap_or(0));
     Some((family, (major, minor)))
+}
+
+#[cfg(test)]
+mod failed_tests {
+    use super::*;
+
+    fn refused(status: u16, text: &str) -> bool {
+        let e = Extractor::failed("https://gw/v1/chat/completions", reqwest::StatusCode::from_u16(status).unwrap(), text);
+        e.downcast_ref::<Refused>().is_some()
+    }
+
+    #[test]
+    fn a_gateways_spent_budget_is_down_not_the_episodes_fault() {
+        let litellm = r#"{"error":{"message":"Budget has been exceeded! Current cost: 10.2, Max budget: 10.0","type":"budget_exceeded","param":null,"code":"400"}}"#;
+        assert!(!refused(400, litellm));
+        assert!(!refused(400, r#"{"error":{"message":"ExceededBudget: User=u over budget"}}"#));
+    }
+
+    #[test]
+    fn rate_limits_and_key_refusals_are_down_and_a_bad_request_is_refused() {
+        assert!(!refused(429, "rate limited"));
+        assert!(!refused(401, "invalid key"));
+        assert!(refused(400, r#"{"error":{"message":"context length exceeded"}}"#));
+    }
 }
