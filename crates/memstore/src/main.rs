@@ -954,6 +954,12 @@ enum DeploymentCmd {
         #[arg(long)]
         credential: Option<PathBuf>,
     },
+    /// Tell the control plane this install is being removed: it revokes the deployment, whose
+    /// credential then stops working (a CloudFormation stack's delete runs this)
+    Retire {
+        #[arg(long)]
+        credential: Option<PathBuf>,
+    },
 }
 
 #[derive(clap::Args)]
@@ -3430,6 +3436,16 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
                         c.call("GET", "/v1/whoami", &serde_json::json!({})).await?;
                     anyhow::ensure!(status == 200, "refused ({status}): {}", body["error"]);
                     println!("{}", body["deployment"].as_str().unwrap_or_default());
+                }
+                DeploymentCmd::Retire { credential } => {
+                    let c = Credential::load(&path(credential))?;
+                    let (status, body) =
+                        c.call("POST", "/v1/retire", &serde_json::json!({})).await?;
+                    anyhow::ensure!(status == 200, "refused ({status}): {}", body["error"]);
+                    println!(
+                        "retired {}",
+                        body["deployment"].as_str().unwrap_or_default()
+                    );
                 }
             }
             return Ok(());
