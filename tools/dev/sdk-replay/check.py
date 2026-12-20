@@ -52,6 +52,7 @@ def truth(cassette: dict[str, Any]) -> dict[str, Any]:
     ended = max((float(cassette.get("started") or 0) + ev["at"] for ev in cassette["events"]
                  if ev["dir"] == "r" and ev["msg"].get("type") == "result"), default=0.0)
     transcript: dict[str, dict[str, Any]] = {}
+    subs: set[str] = set()  # replies a sub-agent made
     in_run: set[str] = set()  # replies and tool calls by the run's end
     calls: set[str] = set()
     failed: set[str] = set()
@@ -79,6 +80,8 @@ def truth(cassette: dict[str, Any]) -> dict[str, Any]:
             if (e.get("type") == "assistant" and msg.get("id") and isinstance(msg.get("usage"), dict)
                     and msg.get("model") != "<synthetic>"):
                 transcript[msg["id"]] = msg["usage"]
+                if sub:
+                    subs.add(msg["id"])
                 if sub and early:
                     in_run.add(msg["id"])
     # A trace's replies as the transcripts say them, whole: a streamed reply's usage is taken before it ends.
@@ -89,10 +92,61 @@ def truth(cassette: dict[str, Any]) -> dict[str, Any]:
         "transcript_replies": len(transcript),
         "transcript_tokens": sum(tokens(u) for u in transcript.values()),
         "seen_tokens": sum(tokens(u) for u in seen.values()),
+        "seen": {i: tokens(u) for i, u in seen.items()},
+        "subs": subs,
         "tool_calls": len(calls),
         "tool_errors": len(failed & calls),
         "seen_tool_calls": len(calls & in_run),
     }
+
+
+def model_calls(mem: str, traces: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Each trace's model-call spans (OpenInference kind LLM): its reply id, tokens, and whether it sits under the
+    run's span or under a sub-agent's."""
+    out = []
+    for tr in traces:
+        spans = [x["span"] for x in browse(mem, "otel_trace", trace_id=tr["trace_id"]).get("spans", [])]
+        attrs = {s.get("spanId"): _attrs(s) for s in spans}
+        by_id = {s.get("spanId"): s for s in spans}
+        for s in spans:
+            a = attrs[s.get("spanId")]
+            if str(a.get("openinference.span.kind", "")).upper() != "LLM":
+                continue
+            parent = by_id.get(s.get("parentSpanId")) or {}
+            under_run = not parent.get("parentSpanId")
+            out.append({"id": a.get("llm.response.id"), "tokens": int(a.get("llm.token_count.total") or 0),
+                        "under": "run" if under_run else str(_attrs(parent).get("openinference.span.kind", "")).upper()})
+    return out
+
+
+def model_call_diffs(calls: list[dict[str, Any]], t: dict[str, Any]) -> list[str]:
+    """A span per model call the run held, each with that reply's tokens as its transcript says, a sub-agent's under
+    its agent span and the main agent's under the run."""
+    diffs = []
+    got = {c["id"]: c for c in calls}
+    if len(got) != len(calls):
+        diffs.append(f"{len(calls)} model-call spans for {len(got)} replies")
+    if set(got) != set(t["seen"]):
+        diffs.append(f"model-call spans for {len(set(got) & set(t['seen']))} of the run's {len(t['seen'])} replies"
+                     f" (and {len(set(got) - set(t['seen']))} others)")
+    wrong = [i for i, c in got.items() if i in t["seen"] and c["tokens"] != t["seen"][i]]
+    if wrong:
+        diffs.append(f"{len(wrong)} model-call spans whose tokens aren't their reply's")
+    misplaced = [i for i, c in got.items() if c["under"] != ("AGENT" if i in t["subs"] else "run")]
+    if misplaced:
+        diffs.append(f"{len(misplaced)} model-call spans under the wrong span")
+    return diffs
+
+
+def _attrs(span: dict[str, Any]) -> dict[str, Any]:
+    at = span.get("attributes")
+    if isinstance(at, dict):
+        return at
+    out = {}
+    for i in at or []:
+        v = i.get("value") if isinstance(i, dict) else None
+        out[i.get("key")] = next(iter(v.values())) if isinstance(v, dict) and v else None
+    return out
 
 
 def main() -> int:
@@ -113,7 +167,9 @@ def main() -> int:
         "trace_tokens": sum(int(x.get("input_tokens") or 0) + int(x.get("output_tokens") or 0) for x in traces),
         "trace_tools": sum(int(x.get("tools") or 0) for x in traces),
     }
-    print(json.dumps({"truth": t, "ampup": got}, indent=1))
+    calls = model_calls(mem, traces)
+    print(json.dumps({"truth": {k: v for k, v in t.items() if k not in ("seen", "subs")}, "ampup": got,
+                      "model_call_spans": len(calls)}, indent=1))
     diffs = []
     if got["sessions"] != want_sessions:
         diffs.append(f"{got['sessions']} memory sessions, the scenario opens {want_sessions}")
@@ -129,6 +185,7 @@ def main() -> int:
         diffs.append(f"trace tool spans {got['trace_tools']} vs the run's {t['seen_tool_calls']} tool calls")
     if got["trace_tokens"] != t["seen_tokens"]:
         diffs.append(f"trace tokens {got['trace_tokens']} vs the {t['seen_tokens']} of the replies the program read")
+    diffs += model_call_diffs(calls, t)
     for d in diffs:
         print(f"DIFF: {d}")
     return 1 if diffs else 0

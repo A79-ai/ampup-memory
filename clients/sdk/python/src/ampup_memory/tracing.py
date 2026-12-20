@@ -13,6 +13,7 @@ names the service (else the framework traced: `claude-agent-sdk`, `agno`). Set `
 from __future__ import annotations
 
 import importlib.util
+import json
 import logging
 import os
 import sys
@@ -27,6 +28,8 @@ from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExport
 from opentelemetry.sdk.resources import Resource
 from opentelemetry.sdk.trace import ReadableSpan, Span, SpanProcessor, TracerProvider
 from opentelemetry.sdk.trace.export import BatchSpanProcessor
+from opentelemetry.sdk.trace.id_generator import RandomIdGenerator
+from opentelemetry.trace import SpanContext, SpanKind
 
 log = logging.getLogger(__name__)
 
@@ -95,6 +98,9 @@ class _WholeRuns(SpanProcessor):
         return self._export.force_flush(timeout_millis)
 
 
+_ids = RandomIdGenerator()
+
+
 def _setup(method: str) -> bool:
     return method in ("initialize", "tools/list", "ping") or method.startswith("notifications/")
 
@@ -119,7 +125,7 @@ def _run(spans: list[ReadableSpan], top: ReadableSpan) -> list[ReadableSpan]:
     try:
         kept = _sub_agent_tokens(kept, top)
     except Exception as e:  # noqa: BLE001 (a trace is sent without them rather than not at all)
-        log.warning("AmpUp Memory: no sub-agent tokens for this trace: %s", e)
+        log.warning("AmpUp Memory: no model calls for this trace: %s", e)
     return [*kept, top]
 
 
@@ -128,36 +134,158 @@ def _kind(span: ReadableSpan) -> str:
 
 
 def _sub_agent_tokens(spans: list[ReadableSpan], top: ReadableSpan) -> list[ReadableSpan]:
-    """The run's spans with what each Claude Code sub-agent's model calls used on its agent span. The Claude Agent
-    SDK's run span says only what the main agent used (its result's); each sub-agent's calls are in its own
-    transcript (`<session>/subagents/agent-*.jsonl` under the Claude config's projects), whole and its alone. The
-    run's sub-agents are those whose transcript began during it, matched to its sub-agent spans in the order they
-    began (all of them on the first, where the counts differ), with their calls up to the run's end."""
-    agents = sorted((s for s in spans if _kind(s) == "AGENT"), key=lambda s: s.start_time or 0)
+    """The run's spans with what each Claude Code sub-agent's model calls used on its agent span, and a span per model
+    call, each under its agent's span (`_model_calls`). The Claude Agent SDK traces neither: its run span says only
+    what the main agent used (its result's), and no call is a span of its own. Each call is in a transcript under the
+    Claude config's projects, whole: the main agent's in `<session>.jsonl`, each sub-agent's in
+    `<session>/subagents/agent-*.jsonl`. The run's sub-agents are those whose transcript began during it, matched to
+    its sub-agent spans in the order they began (all of them on the first, where the counts differ), with their calls
+    up to the run's end."""
     session = (top.attributes or {}).get("session.id")
-    if not agents or not session or top.start_time is None or top.end_time is None:
+    if not session or top.start_time is None or top.end_time is None:
         return spans
     from ampup_memory.integrations._core import _lines, tally
 
     home = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude")
-    runs: list[tuple[float, dict[str, Any]]] = []
+    start, end = top.start_time / 1e9, top.end_time / 1e9
+    # What a background sub-agent does after the run's end is in the session, not the run.
+    calls: list[ReadableSpan] = []
+    for f in home.glob(f"projects/*/{session}.jsonl"):
+        main = [
+            e
+            for e in _lines(f.read_text(errors="replace"))
+            if e.get("isSidechain") is not True and start <= (_when(e) or 0) <= end
+        ]
+        calls += _model_calls(main, top, top)
+    agents = sorted((s for s in spans if _kind(s) == "AGENT"), key=lambda s: s.start_time or 0)
+    runs: list[tuple[float, list[dict[str, Any]]]] = []
     for f in home.glob(f"projects/*/{session}/subagents/*.jsonl"):
-        # Its calls up to the run's end: a background sub-agent may go on after it, in the session but not the run.
-        end = top.end_time / 1e9
         entries = [e for e in _lines(f.read_text(errors="replace")) if (_when(e) or 0) <= end]
         times = [t for t in map(_when, entries) if t is not None]
-        began = min(times) if times else None
-        usage = tally(entries)
-        if began is not None and usage and top.start_time / 1e9 - 1 <= began:
-            runs.append((began, usage))
-    if not runs:
-        return spans
+        if times and start - 1 <= min(times) and tally(entries):
+            runs.append((min(times), entries))
     runs.sort(key=lambda r: r[0])
-    usages = [u for _, u in runs]
-    if len(usages) != len(agents):
-        usages = [_sum(usages)]
-    with_tokens = {id(a): _with_usage(a, u) for a, u in zip(agents, usages)}
-    return [with_tokens.get(id(s), s) for s in spans]
+    if not agents or not runs:
+        return [*spans, *calls]
+    groups = [entries for _, entries in runs]
+    if len(groups) != len(agents):
+        groups = [[e for g in groups for e in g]]
+    with_tokens: dict[int, ReadableSpan] = {}
+    for agent, entries in zip(agents, groups):
+        with_tokens[id(agent)] = _with_usage(agent, tally(entries) or {"models": {}})
+        calls += _model_calls(entries, with_tokens[id(agent)], top)
+    return [*(with_tokens.get(id(s), s) for s in spans), *calls]
+
+
+# A model call's text, each part at most this long: what a call read is mostly the earlier calls' (each its own span).
+_TEXT = 4000
+
+
+def _model_calls(entries: list[dict[str, Any]], parent: ReadableSpan, top: ReadableSpan) -> list[ReadableSpan]:
+    """A span (OpenInference kind LLM) per model call in a transcript's `entries`, under `parent`: its model, reply
+    id, tokens and stop reason, what it said (text and tool calls), and what came to it since the call before (the
+    prompt, tool results), from when that came to its reply's last part. Claude Code writes a reply part by part,
+    each line with the call's usage; a `<synthetic>` one is the harness's, not a call."""
+    out: list[ReadableSpan] = []
+    replies: dict[str, list[dict[str, Any]]] = {}
+    before: dict[str, list[dict[str, Any]]] = {}
+    pending: list[dict[str, Any]] = []
+    for e in entries:
+        m = e.get("message")
+        if not isinstance(m, dict):
+            continue
+        if e.get("type") == "assistant" and m.get("id") and isinstance(m.get("usage"), dict):
+            if m.get("model") == "<synthetic>":
+                continue
+            if m["id"] not in replies:
+                replies[m["id"]] = []
+                before[m["id"]], pending = pending, []
+            replies[m["id"]].append(e)
+        elif e.get("type") == "user":
+            pending.append(e)
+    for rid, lines in replies.items():
+        m = lines[-1]["message"]
+        came = before[rid]
+        times = [t for t in (_when(x) for x in [*came[-1:], *lines]) if t is not None]
+        if not times:
+            continue
+        attrs: dict[str, Any] = {
+            "openinference.span.kind": "LLM",
+            "llm.provider": "anthropic",
+            "llm.system": "anthropic",
+            "llm.model_name": str(m.get("model") or ""),
+            "llm.response.id": rid,
+        }
+        if m.get("stop_reason"):
+            attrs["llm.finish_reason"] = str(m["stop_reason"])
+        for i, x in enumerate(came):
+            role, text = _said(x["message"])
+            attrs[f"llm.input_messages.{i}.message.role"] = role
+            attrs[f"llm.input_messages.{i}.message.content"] = text
+        parts = [b for x in lines for b in (x["message"].get("content") or []) if isinstance(b, dict)]
+        attrs["llm.output_messages.0.message.role"] = "assistant"
+        attrs["llm.output_messages.0.message.content"] = _said({"content": parts})[1]
+        for j, b in enumerate(p for p in parts if p.get("type") == "tool_use"):
+            attrs[f"llm.output_messages.0.message.tool_calls.{j}.tool_call.id"] = str(b.get("id"))
+            attrs[f"llm.output_messages.0.message.tool_calls.{j}.tool_call.function.name"] = str(b.get("name"))
+            attrs[f"llm.output_messages.0.message.tool_calls.{j}.tool_call.function.arguments"] = json.dumps(
+                b.get("input"), default=str
+            )[:_TEXT]
+        u = m["usage"]
+        usage = {
+            "models": {
+                attrs["llm.model_name"]: {
+                    "input": int(u.get("input_tokens") or 0),
+                    "cache_write": int(u.get("cache_creation_input_tokens") or 0),
+                    "cache_read": int(u.get("cache_read_input_tokens") or 0),
+                    "output": int(u.get("output_tokens") or 0),
+                }
+            }
+        }
+        span = ReadableSpan(
+            name="anthropic.messages.create",
+            context=SpanContext(
+                trace_id=top.context.trace_id,
+                span_id=_ids.generate_span_id(),
+                is_remote=False,
+                trace_flags=top.context.trace_flags,
+            ),
+            parent=parent.context,
+            resource=top.resource,
+            attributes=attrs,
+            kind=SpanKind.CLIENT,
+            start_time=int(min(times) * 1e9),
+            end_time=int(max(times) * 1e9),
+            instrumentation_scope=top.instrumentation_scope,
+        )
+        out.append(_with_usage(span, usage))
+    return out
+
+
+def _said(message: dict[str, Any]) -> tuple[str, str]:
+    """A transcript message's role and its text: text parts as they are, a tool's result as its text, a tool call
+    and a thought by name only (a tool call's arguments are its own attributes), each part cut at `_TEXT`."""
+    content = message.get("content")
+    if isinstance(content, str):
+        return str(message.get("role") or "user"), content[:_TEXT]
+    said = []
+    for b in content if isinstance(content, list) else []:
+        if not isinstance(b, dict):
+            continue
+        kind = b.get("type")
+        if kind == "text":
+            said.append(str(b.get("text", ""))[:_TEXT])
+        elif kind == "tool_result":
+            r = b.get("content")
+            text = r if isinstance(r, str) else " ".join(str(x.get("text", "")) for x in r or [] if isinstance(x, dict))
+            said.append(f"[{'error' if b.get('is_error') else 'result'} of {b.get('tool_use_id')}] {text[:_TEXT]}")
+        elif kind == "tool_use":
+            said.append(f"[calls {b.get('name')}]")
+        elif kind == "thinking":
+            said.append("[thinks]")
+    # A user turn that only brings tool results is the tools' turn, as OpenInference has it.
+    tools_only = bool(said) and all(x.startswith(("[result", "[error")) for x in said)
+    return ("tool" if tools_only else str(message.get("role") or "user")), "\n".join(said)
 
 
 def _when(entry: dict[str, Any]) -> float | None:
