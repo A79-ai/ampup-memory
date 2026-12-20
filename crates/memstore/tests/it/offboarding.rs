@@ -1053,7 +1053,15 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
         .unwrap();
     assert_eq!(written, 0, "passages written again after a compaction");
     // And of its facts: the fact index carries its rows of the files it replaced too (written again from no table
-    // row), and the facts of the retracted messages stay hidden with them.
+    // row) in place: its indexes still cover every row, so none is built again. The facts of the retracted messages
+    // stay hidden with them.
+    let fact_segments = memstore::search::index_segments(&store, &acme)
+        .await
+        .unwrap();
+    assert!(
+        !fact_segments.is_empty(),
+        "acme's fact index has no indexes"
+    );
     let compacted = store
         .rewrite_in(
             Some(&acme),
@@ -1067,6 +1075,13 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
     assert!(compacted.is_some(), "acme's facts weren't rewritten");
     let (written, _) = memstore::search::update(&store, &acme).await.unwrap();
     assert_eq!(written, 0, "facts written again after a compaction");
+    assert_eq!(
+        memstore::search::index_segments(&store, &acme)
+            .await
+            .unwrap(),
+        fact_segments,
+        "the fact index's indexes were built again after a compaction"
+    );
     until(
         s,
         "?org=acme",
