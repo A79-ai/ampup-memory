@@ -557,6 +557,10 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
     unsafe { std::env::set_var("AMPUP_MEMORY_HOME_READERS_SECS", "1") };
     // Each note without its fact is looked for every second (`memstore::note_facts::backfill`), not every six hours.
     unsafe { std::env::set_var("AMPUP_MEMORY_NOTE_FACTS_SECS", "1") };
+    // Held session rows are committed only where the test flushes them (`sessions::flush`): a later step's
+    // conversation is still held as she is forgotten below, and the server's own flush (every minute) would commit it
+    // first on a slow run.
+    unsafe { std::env::set_var("AMPUP_MEMORY_SESSION_FLUSH_SECS", "3600") };
     let roots = [warehouse.as_path(), index_dir.as_path()];
     let in_files =
         |tag: &str| -> Vec<PathBuf> { roots.iter().flat_map(|r| files_with(r, tag)).collect() };
