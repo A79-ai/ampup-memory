@@ -18,6 +18,7 @@ import logging
 import os
 import sys
 import threading
+from concurrent.futures import Future, ThreadPoolExecutor, wait
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -49,6 +50,9 @@ class _WholeRuns(SpanProcessor):
         self._export = export
         self._held: dict[int, list[ReadableSpan]] = {}  # ponytail: a top span never ended holds its run's spans
         self._lock = threading.Lock()
+        # A run's end reads its session's transcripts (`_run`): off the app's thread, which ends the run's span.
+        self._ends = ThreadPoolExecutor(max_workers=1, thread_name_prefix="ampup-memory-trace")
+        self._pending: set[Future[None]] = set()
 
     @staticmethod
     def _housekeeping(span: ReadableSpan) -> bool:
@@ -82,14 +86,37 @@ class _WholeRuns(SpanProcessor):
             if held is not None and not top:
                 held.append(span)
                 return
-        for s in _run(held or [], span) if top else [*(held or []), span]:
+        if not top:
+            for s in [*(held or []), span]:
+                self._export.on_end(s)
+            return
+        done = self._ends.submit(self._send, held or [], span)
+        with self._lock:
+            self._pending.add(done)
+        done.add_done_callback(self._settled)
+
+    def _send(self, held: list[ReadableSpan], top: ReadableSpan) -> None:
+        try:
+            spans = _run(held, top)
+        except Exception as e:  # noqa: BLE001 (sent as they are rather than not at all)
+            log.warning("AmpUp Memory: trace sent as traced: %s", e)
+            spans = [*held, top]
+        for s in spans:
             self._export.on_end(s)
+
+    def _settled(self, done: Future[None]) -> None:
+        with self._lock:
+            self._pending.discard(done)
 
     def shutdown(self) -> None:
         self.force_flush()
+        self._ends.shutdown(wait=True)
         self._export.shutdown()
 
     def force_flush(self, timeout_millis: int = 30000) -> bool:
+        with self._lock:
+            pending = list(self._pending)
+        wait(pending, timeout=timeout_millis / 1000)
         with self._lock:
             held, self._held = self._held, {}
         for spans in held.values():
@@ -157,6 +184,15 @@ def _sub_agent_tokens(spans: list[ReadableSpan], top: ReadableSpan) -> list[Read
             if e.get("isSidechain") is not True and start <= (_when(e) or 0) <= end
         ]
         calls += _model_calls(main, top, top)
+    # A call span makes the server count call spans alone, the run span's tokens no more. The main agent's calls must
+    # say what the run's result did (a reply written after the run's end, or one that came after the result, would
+    # make them disagree): else the trace goes without call spans, as it did before them.
+    said = (top.attributes or {}).get("llm.token_count.total")
+    found = sum(int(str((c.attributes or {}).get("llm.token_count.total") or 0)) for c in calls)
+    if calls and (said is None or found != int(str(said))):
+        log.warning("AmpUp Memory: no model-call spans: the run's calls say %s tokens, its result %s", found, said)
+        calls = []
+    main_ok = bool(calls)
     agents = sorted((s for s in spans if _kind(s) == "AGENT"), key=lambda s: s.start_time or 0)
     runs: list[tuple[float, list[dict[str, Any]]]] = []
     for f in home.glob(f"projects/*/{session}/subagents/*.jsonl"):
@@ -173,7 +209,8 @@ def _sub_agent_tokens(spans: list[ReadableSpan], top: ReadableSpan) -> list[Read
     with_tokens: dict[int, ReadableSpan] = {}
     for agent, entries in zip(agents, groups):
         with_tokens[id(agent)] = _with_usage(agent, tally(entries) or {"models": {}})
-        calls += _model_calls(entries, with_tokens[id(agent)], top)
+        if main_ok:
+            calls += _model_calls(entries, with_tokens[id(agent)], top)
     return [*(with_tokens.get(id(s), s) for s in spans), *calls]
 
 
@@ -252,13 +289,32 @@ def _model_calls(entries: list[dict[str, Any]], parent: ReadableSpan, top: Reada
             ),
             parent=parent.context,
             resource=top.resource,
-            attributes=attrs,
+            attributes=_masked(attrs),
             kind=SpanKind.CLIENT,
             start_time=int(min(times) * 1e9),
             end_time=int(max(times) * 1e9),
             instrumentation_scope=top.instrumentation_scope,
         )
         out.append(_with_usage(span, usage))
+    return out
+
+
+def _masked(attrs: dict[str, Any]) -> dict[str, Any]:
+    """`attrs` as OpenInference's settings (`OPENINFERENCE_HIDE_INPUTS`, `..._OUTPUTS`, `..._INPUT_MESSAGES`,
+    `..._OUTPUT_TEXT`, ...) let a span say them: a call's messages are hidden as its framework's spans' are."""
+    try:
+        from openinference.instrumentation import TraceConfig  # type: ignore[import-not-found]
+        from openinference.instrumentation.config import (  # type: ignore[import-not-found]
+            mask_without_externalization,
+        )
+    except ImportError:
+        return attrs
+    config = TraceConfig()
+    out = {}
+    for k, v in attrs.items():
+        m = mask_without_externalization(config, k, v)
+        if m is not None:
+            out[k] = m
     return out
 
 
