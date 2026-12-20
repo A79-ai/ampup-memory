@@ -30,6 +30,9 @@ tools/dev/sdk-replay/drive.sh replay oneshot          # resume: drive.sh replay 
 and the trace to export, then runs `check.py`, which prints the counts on both sides and a `DIFF:` line for each that
 disagrees (exit 1). A dylib build also needs `DYLD_LIBRARY_PATH` (or `LD_LIBRARY_PATH`) set as for `cargo run`.
 
+Scenarios import the SDK before `tracing.instrument()`, as an app does; `INSTRUMENT_FIRST=1` imports them after it,
+to see the trace a `query()` run gets once it is traced at all.
+
 `check.py` compares:
 
 - the session's tokens with the transcripts' (every reply, sub-agents' included, once per message id);
