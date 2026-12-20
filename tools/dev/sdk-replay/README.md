@@ -18,12 +18,13 @@ exactly as they did live.
 | `subagent_background` | a background sub-agent that replies after the result |
 | `tool_raises` | a tool handler that raises |
 | `resume` | a second `query(resume=…)` on the first one's session |
+| `resume_fork` | the same with `fork_session`: a new session whose transcript starts with a copy of the first's |
 
 ## Run
 
 ```bash
 export BIN=target/debug/ampup-memory PY=/path/to/venv/bin/python  # ampup-memory[tracing] + claude-agent-sdk
-tools/dev/sdk-replay/drive.sh replay oneshot          # resume: drive.sh replay resume 2
+tools/dev/sdk-replay/drive.sh replay oneshot          # resume, resume_fork: drive.sh replay resume 2
 ```
 
 `drive.sh` starts a fresh `serve --local` on its own home and store, runs the scenario, waits for the session to end
@@ -35,10 +36,15 @@ to see the trace a `query()` run gets once it is traced at all.
 
 `check.py` compares:
 
-- the session's tokens with the transcripts' (every reply, sub-agents' included, once per message id);
-- its tool calls and failed tool calls with Claude Code's;
+- the session's tokens with the transcripts' (every reply, sub-agents' included, once per message id), and its tool
+  calls and failed tool calls with the transcripts';
 - that each session was settled by the program's grade;
-- the trace's tool spans and tokens with the same counts.
+- the trace's tokens and tool spans with what the run held: the replies the program read and its sub-agents' work up
+  to the run's last result. What came after the program stopped reading (a background sub-agent still at work, Claude
+  Code's reply to its report) is in the session only.
+
+`FAST=1` replays as fast as the SDK takes it instead of at the recorded pace, as a run that follows another sooner
+than it did live (a resumed run must still count only its own replies).
 
 ## Record
 

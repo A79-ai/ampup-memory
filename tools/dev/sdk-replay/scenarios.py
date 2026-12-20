@@ -11,6 +11,8 @@ import asyncio
 from collections.abc import AsyncIterator, Awaitable, Callable
 from typing import Any
 
+from ampup_memory import AmpUpMemory
+from ampup_memory.integrations.claude_agent_sdk import ClaudeAgentMemory
 from claude_agent_sdk import (
     AgentDefinition,
     ClaudeAgentOptions,
@@ -20,9 +22,6 @@ from claude_agent_sdk import (
     query,
     tool,
 )
-
-from ampup_memory import AmpUpMemory
-from ampup_memory.integrations.claude_agent_sdk import ClaudeAgentMemory
 
 PRICES = {"A-1": 1250, "B-2": 399}
 NO_BUILTINS = ["Bash", "Read", "Write", "Edit", "Glob", "Grep", "WebFetch", "WebSearch", "NotebookEdit"]
@@ -147,6 +146,18 @@ async def resume(mem: str) -> None:
     await second.end("correct", 1.0, "second answer right")
 
 
+async def resume_fork(mem: str) -> None:
+    """`resume`, the second run forking the first's session (`fork_session`): a new session whose transcript starts
+    with a copy of the first's."""
+    first = ClaudeAgentMemory(AmpUpMemory(mem, None))
+    ids = await _drain(query(prompt="What does A-1 cost? Use lookup_price.", options=_options(first)))
+    await first.end("correct", 1.0, "first answer right")
+    second = ClaudeAgentMemory(AmpUpMemory(mem, None))
+    opts = _options(second, resume=ids[-1], fork_session=True)
+    await _drain(query(prompt="And B-2? Use lookup_price.", options=opts))
+    await second.end("correct", 1.0, "second answer right")
+
+
 SCENARIOS: dict[str, Callable[[str], Awaitable[None]]] = {
     "oneshot": oneshot,
     "client_two_queries": client_two_queries,
@@ -155,4 +166,5 @@ SCENARIOS: dict[str, Callable[[str], Awaitable[None]]] = {
     "subagent_background": subagent_background,
     "tool_raises": tool_raises,
     "resume": resume,
+    "resume_fork": resume_fork,
 }

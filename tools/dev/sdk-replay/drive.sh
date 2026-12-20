@@ -17,15 +17,18 @@ PORT=$((7900 + RANDOM % 90))
 env -i PATH="$PATH" HOME="$D/home" DYLD_LIBRARY_PATH="${DYLD_LIBRARY_PATH:-}" \
   "$BIN" serve --local "$D/store" org "$PORT" > "$D/serve.log" 2>&1 &
 SERVE=$!
-trap 'kill $SERVE 2>/dev/null' EXIT
+trap 'kill $SERVE 2>/dev/null; wait $SERVE 2>/dev/null' EXIT
 for _ in $(seq 1 120); do curl -s -o /dev/null "http://127.0.0.1:$PORT/health" && break; sleep 1; done
+curl -s -o /dev/null "http://127.0.0.1:$PORT/health" || { echo "the server did not start: see $D/serve.log"; tail -3 "$D/serve.log"; exit 2; }
 mkdir -p "$D/work"
 (cd "$D/work" && env -i PATH="$PATH" HOME="$D/home" CLAUDE_CONFIG_DIR="$D/home/.claude" TMPDIR="$D/home/tmp" \
-  PYTHONPATH="$HERE" INSTRUMENT_FIRST="${INSTRUMENT_FIRST:-}" CLAUDE_CODE_OAUTH_TOKEN="${CLAUDE_CODE_OAUTH_TOKEN:-}" \
+  PYTHONPATH="$HERE" INSTRUMENT_FIRST="${INSTRUMENT_FIRST:-}" FAST="${FAST:-}" CLAUDE_CODE_OAUTH_TOKEN="${CLAUDE_CODE_OAUTH_TOKEN:-}" \
   "$PY" "$HERE/run.py" "$MODE" "$S" "$HERE/cassettes/$S.json" "http://127.0.0.1:$PORT" "$D/home") > "$D/run.log" 2>&1
 RUN=$?
 sleep 8  # the server writes an ended session within seconds; traces export in a batch
 "$PY" "$HERE/check.py" "$HERE/cassettes/$S.json" "http://127.0.0.1:$PORT" "$SESSIONS"
 CHECK=$?
+# A live run that disagrees keeps its recording beside its logs, as the next record of it overwrites the cassette.
+[ "$MODE" = record ] && [ $CHECK -ne 0 ] && cp "$HERE/cassettes/$S.json" "$D/cassette.json"
 [ $RUN -ne 0 ] && { echo "run failed ($RUN): see $D/run.log"; tail -5 "$D/run.log"; }
 exit $((RUN || CHECK))
