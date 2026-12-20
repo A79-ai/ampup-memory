@@ -5,7 +5,8 @@
 //   await memory.end(); // the session's transcript; once the conversation is over
 //
 // Hooks do what the plugin's do: UserPromptSubmit starts the session on the first prompt and hands the model what
-// memory has for each prompt (additionalContext), and Stop keeps the answer for the transcript. search_memory and
+// memory has for each prompt (additionalContext), and Stop keeps the answer for the transcript, and what the run's
+// model calls used (read from its transcript) for the session's end. search_memory and
 // remember_memory come as an in-process MCP server. A query() run sends no SessionEnd to a program's hook
 // callbacks, so `end()` closes the session.
 import {
@@ -24,12 +25,15 @@ import {
   memoryContext,
   type ConversationOptions,
   type EndOptions,
+  usageOfTranscript,
 } from "./core.js";
 
 export const SERVER = "ampup-memory";
 
 export class ClaudeAgentMemory {
   readonly conversation: Conversation;
+  private transcript?: string; // the run's transcript, as its hooks name it
+  private since?: string; // when this session's first prompt came, as the transcript dates entries
 
   constructor(opts: ConversationOptions = {}) {
     this.conversation = new Conversation({ ...opts, harness: opts.harness ?? "claude-agent-sdk" });
@@ -45,6 +49,9 @@ export class ClaudeAgentMemory {
               if (input.hook_event_name !== "UserPromptSubmit") return {};
               // The SDK's session id, as its traces name the run: before the first recall, which opens the session.
               c.thread ??= input.session_id || undefined;
+              this.transcript = input.transcript_path || this.transcript;
+              // A second earlier: the transcript's own clock dates the prompt's entry a moment before this hook runs.
+              this.since ??= new Date(Date.now() - 1000).toISOString();
               const context = memoryContext(await c.recall(input.prompt));
               return { hookSpecificOutput: { hookEventName: "UserPromptSubmit", additionalContext: context } };
             },
@@ -55,7 +62,12 @@ export class ClaudeAgentMemory {
         {
           hooks: [
             async (input) => {
-              if (input.hook_event_name === "Stop") c.did(input.last_assistant_message ?? "");
+              if (input.hook_event_name !== "Stop") return {};
+              c.did(input.last_assistant_message ?? "");
+              // What the run's model calls used so far, for an end that comes without `end()`: `end()` reads it
+              // again, whole.
+              this.transcript = input.transcript_path || this.transcript;
+              c.usage = (await usageOfTranscript(this.transcript, this.since)) ?? c.usage;
               return {};
             },
           ],
@@ -97,8 +109,14 @@ export class ClaudeAgentMemory {
     };
   }
 
-  /** End the session (once): its transcript, what came of it and, if known, a reward from -1 to 1. */
-  end(opts: EndOptions = {}) {
-    return this.conversation.end(opts);
+  /**
+   * End the session (once): its transcript, what came of it and, if known, a reward from -1 to 1 (your program's
+   * grade of the run), with what its model calls used.
+   */
+  async end(opts: EndOptions = {}) {
+    // Read again now: at Stop the run's last reply may not be in its transcript yet.
+    const c = this.conversation;
+    if (!c.ended) c.usage = (await usageOfTranscript(this.transcript, this.since)) ?? c.usage;
+    return c.end(opts);
   }
 }

@@ -5,10 +5,13 @@
 // gets search_memory and remember_memory as tools, and `end` closes the session with a transcript of at most 300
 // words. It calls the server's own MCP tools (`AmpUpMemory.callTool`), so a session from an adapter is the one the
 // plugin's hooks and an MCP client get: the same notes handed back, the same advice, and notes kept as that tool
-// keeps them.
+// keeps them. The end goes over REST (`AmpUpMemory.endSession`): it is the program's, never the model's, so a reward
+// given there is the program's grade and what the run used is taken.
 //
 // Memory never stops the agent: a server that is down or refuses is logged and the turn goes on without it.
-import { AmpUpMemory, type Json } from "../index.js";
+import { readFile, readdir } from "node:fs/promises";
+import { basename, dirname, extname, join } from "node:path";
+import { AmpUpMemory, type Json, type Usage } from "../index.js";
 
 export const TRANSCRIPT_WORDS = 300;
 
@@ -49,6 +52,111 @@ export interface EndOptions {
   reason?: string;
 }
 
+/** `usageOfTranscriptOrThrow`, never throwing: memory never stops the agent. */
+export async function usageOfTranscript(path?: string | null, since?: string | null): Promise<Usage | null> {
+  try {
+    return await usageOfTranscriptOrThrow(path, since);
+  } catch (e) {
+    console.warn(`AmpUp Memory: no usage from ${path}: ${(e as Error).message}`);
+    return null;
+  }
+}
+
+/** A transcript's entries; a line that isn't one (the last, half written) left out. */
+function lines(text: string): Json[] {
+  const out: Json[] = [];
+  for (const line of text.split("\n")) {
+    try {
+      const v = JSON.parse(line);
+      if (v && typeof v === "object" && !Array.isArray(v)) out.push(v);
+    } catch {
+      // not an entry
+    }
+  }
+  return out;
+}
+
+/**
+ * What a Claude Code run's model calls used, read from its transcript (`transcript_path`, a JSON line per entry) as
+ * the plugin's hook client reads it: each reply once by its message id (one entry per content block repeats the
+ * reply's usage), its sub-agents' from their own transcripts (`<session>/subagents/*.jsonl`) rather than the main
+ * one's copies, without the harness's `<synthetic>` replies; tool calls and those whose result was an error. Only
+ * entries from `since` (an ISO time, as the transcript dates them) on, where given: a resumed run's transcript holds
+ * the earlier runs too. null where it can't be read or says no usage.
+ */
+async function usageOfTranscriptOrThrow(path?: string | null, since?: string | null): Promise<Usage | null> {
+  if (!path) return null;
+  let entries: Json[];
+  try {
+    entries = lines(await readFile(path, "utf8")).filter((e) => e.isSidechain !== true);
+  } catch {
+    return null;
+  }
+  const subs = join(dirname(path), basename(path, extname(path)), "subagents");
+  const names = (await readdir(subs).catch(() => [] as string[])).filter((n) => n.endsWith(".jsonl")).sort();
+  for (const n of names) {
+    try {
+      entries.push(...lines(await readFile(join(subs, n), "utf8")));
+    } catch {
+      // gone, or unreadable
+    }
+  }
+  if (since) entries = entries.filter((e) => String(e.timestamp || since) >= since);
+  const seen = new Set<string>();
+  const models: Usage["models"] = {};
+  const tools: NonNullable<Usage["tools"]> = {};
+  const toolOf = new Map<string, string>();
+  let calls = 0;
+  let errors = 0;
+  const num = (u: Json, k: string) => (Number.isInteger(u[k]) && u[k] >= 0 ? (u[k] as number) : 0);
+  for (const e of entries) {
+    const m = e.message;
+    if (!m || typeof m !== "object" || Array.isArray(m)) continue;
+    const content: unknown[] = Array.isArray(m.content) ? m.content : [];
+    if (e.type === "user") {
+      for (const b of content as Json[]) {
+        if (b && typeof b === "object" && b.type === "tool_result" && b.is_error === true) {
+          errors += 1;
+          const name = toolOf.get(String(b.tool_use_id));
+          if (name !== undefined && tools[name]) tools[name].errors += 1;
+        }
+      }
+      continue;
+    }
+    if (e.type !== "assistant") continue;
+    for (const b of content as Json[]) {
+      if (b && typeof b === "object" && b.type === "tool_use") {
+        calls += 1;
+        const name = String(b.name || "unknown").slice(0, 100);
+        if (name in tools || Object.keys(tools).length < 64) {
+          (tools[name] ??= { calls: 0, errors: 0 }).calls += 1;
+          toolOf.set(String(b.id), name);
+        }
+      }
+    }
+    const u = m.usage;
+    const model = String(m.model || "unknown").slice(0, 100);
+    if (!u || typeof u !== "object" || Array.isArray(u) || model === "<synthetic>") continue;
+    if (m.id) {
+      if (seen.has(m.id)) continue;
+      seen.add(m.id);
+    }
+    if (!(model in models) && Object.keys(models).length >= 16) continue;
+    const c = (models[model] ??= { input: 0, cache_write: 0, cache_write_1h: 0, cache_read: 0, output: 0, calls: 0 });
+    c.input += num(u, "input_tokens");
+    c.cache_write += num(u, "cache_creation_input_tokens");
+    c.cache_read += num(u, "cache_read_input_tokens");
+    c.output += num(u, "output_tokens");
+    c.calls += 1;
+    const creation = u.cache_creation;
+    const hour = creation && typeof creation === "object" ? creation.ephemeral_1h_input_tokens : undefined;
+    if (Number.isInteger(hour) && hour > 0) c.cache_write_1h! += Math.min(hour, num(u, "cache_creation_input_tokens"));
+  }
+  if (!Object.keys(models).length) return null;
+  for (const t of Object.values(tools)) t.errors = Math.min(t.errors, t.calls);
+  return { models, tool_calls: calls, tool_errors: Math.min(errors, calls), tools };
+}
+
 /** `User: ` and `Assistant: ` lines of at most `limit` words; each line is cut to its share, the oldest go first. */
 export function transcript(turns: Turn[], limit = TRANSCRIPT_WORDS): string {
   const lines = turns
@@ -74,6 +182,8 @@ export class Conversation {
   readonly keep: boolean;
   sessionId: string | null = null;
   readonly turns: Turn[] = [];
+  /** What the run's model calls used, where the adapter can read it (`usageOfTranscript`): sent at the end. */
+  usage: Usage | null = null;
   ended = false;
   private memoryP?: Promise<AmpUpMemory>;
   private prompt: string | null = null;
@@ -173,11 +283,17 @@ export class Conversation {
     await this.pending?.catch(() => undefined);
     if (this.sessionId === null || this.ended) return null;
     this.ended = true;
-    const args: Json = { session_id: this.sessionId, transcript: transcript(this.turns) };
-    for (const [k, v] of Object.entries(opts)) if (v !== undefined) args[k] = v;
-    if (!this.keep) args.keep = false;
+    // Over REST, not the agent's `end_session` tool: `end()` is the program's to call (the model has no tool for
+    // it), so its reward is the program's grade of the run and its usage is taken (the server takes neither from an
+    // agent's call).
     try {
-      const out = JSON.parse(await (await this.memory()).callTool("end_session", args));
+      const out = await (await this.memory()).endSession(this.sessionId, {
+        ...opts,
+        transcript: transcript(this.turns),
+        usage: this.usage ?? undefined,
+        keep: this.keep ? undefined : false,
+        graded: true,
+      });
       return out && typeof out === "object" ? out : { ended: true };
     } catch (e) {
       console.warn(`AmpUp Memory: ending session ${this.sessionId} failed: ${(e as Error).message}`);

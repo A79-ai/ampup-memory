@@ -32,6 +32,26 @@ export interface Hit {
 
 export type Json = Record<string, any>;
 
+/** What a run's model calls used, as a session's end takes it. */
+export interface Usage {
+  models: Record<string, { input: number; cache_write: number; cache_write_1h?: number; cache_read: number; output: number; calls: number }>;
+  tool_calls?: number;
+  tool_errors?: number;
+  tools?: Record<string, { calls: number; errors: number }>;
+}
+
+/** How a session ended: see `AmpUpMemory.endSession`. */
+export interface EndSessionOptions {
+  outcome?: string;
+  reward?: number;
+  transcript?: string;
+  reason?: string;
+  usage?: Usage;
+  keep?: boolean;
+  /** The reward is your program's grade of the run, not the agent's word. Sent only with a reward. */
+  graded?: boolean;
+}
+
 /**
  * `search(query, k, { passages: true })`: the facts, and the source text no fact shown cites (notes, documents,
  * threads, sessions), on the first page.
@@ -297,14 +317,18 @@ export class AmpUpMemory {
 
   /**
    * End a session by its id (from `session.id`, or one a hook or another process opened): what came of it, and a
-   * reward from -1 (failed) to 1 (succeeded) if you know it now. `transcript` is what happened; `task` names it if it
-   * was opened without one. `session.end` is the same for a session you hold.
+   * reward from -1 (failed) to 1 (succeeded) if you know it now: with `graded: true`, your program's own grade of the
+   * run (a task's check, a test's result), which settles how it went; else the agent's word about its work.
+   * `transcript` is what happened; `task` names it if it was opened without one; `usage` what its model calls used
+   * (`models`, each model's `input`, `cache_write`, `cache_read`, `output` and `calls`; `tool_calls`, `tool_errors`,
+   * `tools`). `keep: false` keeps nothing of it as the user's memory. `session.end` is the same for a session you hold.
    */
-  endSession(
-    sessionId: string,
-    opts: { outcome?: string; reward?: number; transcript?: string; reason?: string; task?: string } = {},
-  ): Promise<Json> {
-    return this.call("POST", "/sessions/end", { session_id: sessionId, ...opts });
+  endSession(sessionId: string, opts: EndSessionOptions & { task?: string } = {}): Promise<Json> {
+    const { graded, ...rest } = opts;
+    const body: Json = { session_id: sessionId };
+    for (const [k, v] of Object.entries(rest)) if (v !== undefined && v !== null) body[k] = v;
+    if (graded && opts.reward !== undefined && opts.reward !== null) body.graded = true;
+    return this.call("POST", "/sessions/end", body);
   }
 
   /** Advice for `question` outside any session. Needs a server with a routing model (503 without one). */
@@ -427,7 +451,7 @@ export class Session {
    * End the session: what came of it, and a reward from -1 (failed) to 1 (succeeded) if you know it now (else
    * reward it later with `memory.reward(session.id, ...)`). `transcript` is what happened.
    */
-  end(opts: { outcome?: string; reward?: number; transcript?: string; reason?: string } = {}): Promise<Json> {
+  end(opts: EndSessionOptions = {}): Promise<Json> {
     return this.memory.endSession(this.id, { task: this.task, ...opts });
   }
 }
