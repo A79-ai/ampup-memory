@@ -7255,6 +7255,170 @@ async fn ingest_traces(
     Ok(built)
 }
 
+/// How long an export to `/v1/traces` (or `/v1/logs`) is waited on before it is answered as taken
+/// (`AMPUP_MEMORY_TRACE_ANSWER_MS`, 4000 by default). An OTLP sender gives up on an export after 10 s and drops it,
+/// spans and all, and storing one takes seconds while the store is busy (a deployment's took 4 to 9): past this wait,
+/// the sender is answered and the export goes on being stored ([`store_traces`]).
+fn trace_answer_wait() -> Duration {
+    static WAIT: std::sync::LazyLock<Duration> = std::sync::LazyLock::new(|| {
+        Duration::from_millis(
+            std::env::var("AMPUP_MEMORY_TRACE_ANSWER_MS")
+                .ok()
+                .and_then(|v| v.trim().parse().ok())
+                .unwrap_or(4000),
+        )
+    });
+    *WAIT
+}
+
+/// [`ingest_traces`] on a task of its own, which holds the export's `turn` ([`trace_ingest_turn`]) until it is
+/// stored: a sender that hangs up, or one answered before its spans are stored, never stops them being stored. Its
+/// outcome when it comes within [`trace_answer_wait`]; else None, the export taken, and how it went in the log.
+/// While more than `AMPUP_MEMORY_TRACE_BEHIND` exports (32 by default) are being stored at once, an export is waited
+/// on to the end, as every export was before: senders are held back rather than their exports piling up here.
+#[allow(clippy::too_many_arguments)]
+async fn store_traces(
+    state: Arc<State>,
+    scope: Scope,
+    who: String,
+    raw: Bytes,
+    meta: crate::otel::Meta,
+    key: Option<auth::OrgKey>,
+    platform: bool,
+    local: bool,
+    turn: Vec<tokio::sync::OwnedSemaphorePermit>,
+) -> Option<Result<crate::otel::Built>> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static STORING: AtomicUsize = AtomicUsize::new(0);
+    static BEHIND: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| {
+        std::env::var("AMPUP_MEMORY_TRACE_BEHIND")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(32)
+    });
+    /// One export being stored, counted until its task ends.
+    struct Storing;
+    impl Drop for Storing {
+        fn drop(&mut self) {
+            STORING.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+    STORING.fetch_add(1, Ordering::Relaxed);
+    let storing = Storing;
+    let (tx, mut rx) = tokio::sync::oneshot::channel();
+    let what = format!("traces by {who} into {scope}");
+    // The same export sent again (its sender gave up waiting and retried) while this one is being stored: stored
+    // after it, so it finds these spans stored and stores none twice.
+    let same = {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (
+            scope.to_string(),
+            &who,
+            &meta.readers,
+            key.as_ref().map(|k| &k.name),
+        )
+            .hash(&mut h);
+        raw.hash(&mut h);
+        h.finish()
+    };
+    static SENDING: std::sync::LazyLock<
+        std::sync::Mutex<HashMap<u64, Arc<tokio::sync::Mutex<()>>>>,
+    > = std::sync::LazyLock::new(Default::default);
+    let one = SENDING.lock().unwrap().entry(same).or_default().clone();
+    memstore_core::log_org::spawn(memstore_core::phases::carry("", async move {
+        let (_turn, _storing) = (turn, storing);
+        let done = {
+            let _alone = one.lock().await;
+            let mut tries = 0u32;
+            loop {
+                let done = ingest_traces(
+                    &state,
+                    &scope,
+                    &who,
+                    &raw,
+                    &meta,
+                    key.as_ref(),
+                    platform,
+                    local,
+                )
+                .await;
+                // A failure its sender would have sent again for (a busy catalog, a 5xx), once no one waits for
+                // the answer: tried again here, as the sender no longer will. Spans stored before are left out.
+                let again = match &done {
+                    Err(e) if tries < 3 && tx.is_closed() => {
+                        let (status, _) = ingest_reply(Err(anyhow::anyhow!("{e:#}")));
+                        status.is_server_error().then(|| {
+                            memstore_core::wait_hint(e).max(Duration::from_secs(2 << tries))
+                        })
+                    }
+                    _ => None,
+                };
+                let Some(wait) = again else { break done };
+                if let Err(e) = &done {
+                    eprintln!(
+                        "traces by {who} into {scope} failed after their sender was answered, trying again in {} s: {e:#}",
+                        wait.as_secs()
+                    );
+                }
+                tokio::time::sleep(wait).await;
+                tries += 1;
+            }
+        };
+        {
+            let mut sending = SENDING.lock().unwrap();
+            // Forgotten once no other export of the same body holds it (this task's and the map's are the two).
+            if sending
+                .get(&same)
+                .is_some_and(|o| Arc::strong_count(o) <= 2)
+            {
+                sending.remove(&same);
+            }
+        }
+        drop(one);
+        // No one waits for it: its sender was answered first, or hung up.
+        if let Err(done) = tx.send(done) {
+            match done {
+                Ok(b) => eprintln!(
+                    "traces by {who} into {scope} stored after their sender was answered or gone: {} of {} spans",
+                    b.spans - b.rejected,
+                    b.spans
+                ),
+                Err(e) => {
+                    let why = format!("{e:#}");
+                    // A refusal (a cap, a limit, a bad span) is logged as one; a failure is also reported.
+                    let (status, _) = ingest_reply(Err(e));
+                    eprintln!(
+                        "traces by {who} into {scope}, their sender answered or gone, were not stored ({status}): {why}"
+                    );
+                }
+            }
+        }
+    }));
+    let stopped = |_| {
+        Err(anyhow::anyhow!(
+            "storing the traces stopped before it ended"
+        ))
+    };
+    match tokio::time::timeout(trace_answer_wait(), &mut rx).await {
+        Ok(done) => Some(done.unwrap_or_else(stopped)),
+        Err(_) if STORING.load(Ordering::Relaxed) > *BEHIND => {
+            eprintln!(
+                "{what}: waited on to the end, {} exports being stored at once",
+                STORING.load(Ordering::Relaxed)
+            );
+            Some(rx.await.unwrap_or_else(stopped))
+        }
+        Err(_) => {
+            eprintln!(
+                "{what}: answered as taken after {} ms, still being stored",
+                trace_answer_wait().as_millis()
+            );
+            None
+        }
+    }
+}
+
 /// The scopes whose trace alerts a round checks: the served one on a server that identifies no one, else every
 /// org's and team's the directory holds whose memory is this cell's.
 async fn trace_alert_scopes(state: &Arc<State>, store: &Store) -> Vec<Scope> {
@@ -8438,13 +8602,25 @@ async fn handle(
             match operator_ingest_scope(&state, sel_org.as_deref(), sel_team.as_deref()).await {
                 Ok(scope) => match &otel_meta {
                     Some(meta) => {
-                        let Some(_turn) = trace_ingest_turn(&scope) else {
+                        let Some(turn) = trace_ingest_turn(&scope) else {
                             return Ok(busy(StatusCode::SERVICE_UNAVAILABLE));
                         };
-                        let done =
-                            ingest_traces(&state, &scope, &actor, &body, meta, None, false, false)
-                                .await;
-                        return Ok(traces_reply(done, meta));
+                        let done = store_traces(
+                            state.clone(),
+                            scope.clone(),
+                            actor.to_string(),
+                            body.clone(),
+                            meta.clone(),
+                            None,
+                            false,
+                            false,
+                            turn,
+                        )
+                        .await;
+                        return Ok(match done {
+                            Some(done) => traces_reply(done, meta),
+                            None => crate::otel::Built::default().reply(meta),
+                        });
                     }
                     None => {
                         ingest_episodes(&state, &scope, &actor, &body, None, false, false).await
@@ -9587,7 +9763,7 @@ async fn handle(
             return Ok(reply(limit_status(&l), l.body()));
         }
         if let Some(meta) = &otel_meta {
-            let Some(_turn) = trace_ingest_turn(&scope) else {
+            let Some(turn) = trace_ingest_turn(&scope) else {
                 return Ok(busy(StatusCode::SERVICE_UNAVAILABLE));
             };
             if otlp_logs {
@@ -9605,38 +9781,44 @@ async fn handle(
                     gzip: false,
                     readers: meta.readers.clone(),
                 };
-                let done = ingest_traces(
-                    &state,
-                    &scope,
-                    &who,
-                    &logs.traces,
-                    &as_json,
-                    via.key.as_ref(),
-                    tenant_ingest,
-                    local_ingest,
-                )
-                .await;
                 eprintln!(
                     "logs by {who} into {scope}: {} records, {} with words read as spans",
                     logs.records, logs.kept
                 );
+                let done = store_traces(
+                    state.clone(),
+                    scope.clone(),
+                    who.clone(),
+                    Bytes::from(logs.traces),
+                    as_json,
+                    via.key.clone(),
+                    tenant_ingest,
+                    local_ingest,
+                    turn,
+                )
+                .await;
                 return Ok(match done {
-                    Ok(b) => crate::otel_logs::reply(&b, meta),
-                    Err(e) => traces_reply(Err(e), meta),
+                    Some(Ok(b)) => crate::otel_logs::reply(&b, meta),
+                    Some(Err(e)) => traces_reply(Err(e), meta),
+                    None => crate::otel_logs::reply(&crate::otel::Built::default(), meta),
                 });
             }
-            let done = ingest_traces(
-                &state,
-                &scope,
-                &who,
-                &body,
-                meta,
-                via.key.as_ref(),
+            let done = store_traces(
+                state.clone(),
+                scope.clone(),
+                who.clone(),
+                body.clone(),
+                meta.clone(),
+                via.key.clone(),
                 tenant_ingest,
                 local_ingest,
+                turn,
             )
             .await;
-            return Ok(traces_reply(done, meta));
+            return Ok(match done {
+                Some(done) => traces_reply(done, meta),
+                None => crate::otel::Built::default().reply(meta),
+            });
         }
         let (status, v) = ingest_reply(
             ingest_episodes(
