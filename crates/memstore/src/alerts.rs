@@ -15,6 +15,9 @@
 //! | `extraction_backlog` | episodes the extraction round finds waiting, above 100 for 15 min | while it holds | |
 //! | `store_commit_failures` | store commits that failed over the last 10 min | 1 or more | more than 5 |
 //! | `advice_slow` | advice routes that took longer than an agent's `get_advice` waits (`AMPUP_MEMORY_ADVICE_ASK_WAIT_MS`, 30 s) over the last 10 min | 1 or more | more than 5 |
+//! | `model_rate_limited` | model calls answered 429 over the last 10 min, at least 5 and half of all calls | while it holds | |
+//! | `model_budget_exceeded` | model calls refused for a spent budget (402, or a gateway's budget error) over the last 10 min, at least 5 and half of all calls | | while it holds |
+//! | `model_key_refused` | model calls refused the key (401, 403) over the last 10 min, at least 5 and half of all calls | | while it holds |
 //! | `key_expiry` | an API key used in the last 7 days expires within 3 days (one issued for 3 days or less is left out: it lapses as it was made to); requests refused for an expired API key over the last 10 min | a key expiring | a key refused |
 //!
 //! An alert fires once its condition held on [`FIRE_AFTER`] evaluations in a row, and resolves once it was
@@ -87,6 +90,57 @@ pub const SLOW_ADVICE_CRITICAL: u64 = 5;
 pub const KEY_USED_WITHIN: TimeDelta = TimeDelta::days(7);
 pub const KEY_EXPIRES_WITHIN: TimeDelta = TimeDelta::days(3);
 pub const KEY_REFUSAL_WINDOW: TimeDelta = TimeDelta::minutes(10);
+/// The `model_*` alerts look back this far, and need this many calls refused that way, and that share of all calls.
+pub const MODEL_WINDOW: TimeDelta = TimeDelta::minutes(10);
+pub const MODEL_MIN_REFUSED: u64 = 5;
+pub const MODEL_REFUSED_SHARE: f64 = 0.5;
+
+/// Model calls answered since the server started, by outcome (`crate::extract::MODEL_CALLS`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct ModelCalls {
+    pub ok: u64,
+    pub rate_limited: u64,
+    pub over_budget: u64,
+    pub key_refused: u64,
+    pub failed: u64,
+}
+
+impl ModelCalls {
+    pub fn read() -> Self {
+        let n = |o: &str| crate::extract::MODEL_CALLS.with_label_values(&[o]).get();
+        Self {
+            ok: n("ok"),
+            rate_limited: n("rate_limited"),
+            over_budget: n("over_budget"),
+            key_refused: n("key_refused"),
+            failed: n("failed"),
+        }
+    }
+
+    fn total(&self) -> u64 {
+        self.ok + self.rate_limited + self.over_budget + self.key_refused + self.failed
+    }
+
+    /// What `self` gained over `was`.
+    fn since(&self, was: &Self) -> Self {
+        Self {
+            ok: self.ok.saturating_sub(was.ok),
+            rate_limited: self.rate_limited.saturating_sub(was.rate_limited),
+            over_budget: self.over_budget.saturating_sub(was.over_budget),
+            key_refused: self.key_refused.saturating_sub(was.key_refused),
+            failed: self.failed.saturating_sub(was.failed),
+        }
+    }
+
+    fn add(&mut self, d: &Self) {
+        self.ok += d.ok;
+        self.rate_limited += d.rate_limited;
+        self.over_budget += d.over_budget;
+        self.key_refused += d.key_refused;
+        self.failed += d.failed;
+    }
+}
 
 /// What the rules read, at one evaluation. Counters are totals since the server started; the rules take
 /// what they gained over their window.
@@ -117,6 +171,8 @@ pub struct Readings {
     pub slow_advice_routes: u64,
     /// API keys used within [`KEY_USED_WITHIN`] that expire within [`KEY_EXPIRES_WITHIN`] ([`keys_expiring`]).
     pub keys_expiring: u64,
+    /// Model calls answered, by outcome.
+    pub model_calls: ModelCalls,
 }
 
 /// A histogram as JSON holds it: JSON has no infinity, so the last bound is written as `f64::MAX`.
@@ -168,6 +224,7 @@ impl Combined {
                     .expired_key_refusals
                     .saturating_sub(was.expired_key_refusals);
                 t.slow_advice_routes += r.slow_advice_routes.saturating_sub(was.slow_advice_routes);
+                t.model_calls.add(&r.model_calls.since(&was.model_calls));
                 if t.latency.is_empty() {
                     t.latency = r.latency.iter().map(|&(le, _)| (le, 0)).collect();
                 }
@@ -421,6 +478,12 @@ impl Evaluator {
         let slow = r
             .slow_advice_routes
             .saturating_sub(advice.slow_advice_routes);
+        let model = self.before(now, MODEL_WINDOW).unwrap_or(&zero);
+        let calls = r.model_calls.since(&model.model_calls);
+        let refused = |n: u64, severity: Severity| {
+            (n >= MODEL_MIN_REFUSED && n as f64 >= MODEL_REFUSED_SHARE * calls.total() as f64)
+                .then_some(severity)
+        };
         if r.extraction_backlog > EXTRACTION_BACKLOG_MAX {
             self.backlog_since.get_or_insert(now);
         } else {
@@ -471,6 +534,18 @@ impl Evaluator {
                 },
             ),
             (
+                AlertName::ModelRateLimited,
+                refused(calls.rate_limited, Severity::Warning),
+            ),
+            (
+                AlertName::ModelBudgetExceeded,
+                refused(calls.over_budget, Severity::Critical),
+            ),
+            (
+                AlertName::ModelKeyRefused,
+                refused(calls.key_refused, Severity::Critical),
+            ),
+            (
                 AlertName::KeyExpiry,
                 if expired > 0 {
                     Some(Severity::Critical)
@@ -488,7 +563,8 @@ impl Evaluator {
         let longest = HTTP_WINDOW
             .max(COMMIT_WINDOW)
             .max(KEY_REFUSAL_WINDOW)
-            .max(SLOW_ADVICE_WINDOW);
+            .max(SLOW_ADVICE_WINDOW)
+            .max(MODEL_WINDOW);
         while self.history.len() > 1 && self.history[1].0 <= now - longest {
             self.history.pop_front();
         }
@@ -589,4 +665,71 @@ pub fn firing_gauge() -> prometheus::IntGaugeVec {
         &["name", "severity"],
     )
     .unwrap()
+}
+
+#[cfg(test)]
+mod model_tests {
+    use super::*;
+
+    fn at(min: i64) -> DateTime<Utc> {
+        DateTime::from_timestamp(1_800_000_000, 0).unwrap() + TimeDelta::minutes(min)
+    }
+
+    fn calls(ok: u64, over_budget: u64, rate_limited: u64) -> Readings {
+        Readings {
+            model_calls: ModelCalls {
+                ok,
+                over_budget,
+                rate_limited,
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    fn names(events: &[AlertEvent]) -> Vec<(AlertName, AlertState)> {
+        events.iter().map(|e| (e.name, e.state)).collect()
+    }
+
+    #[test]
+    fn a_spent_budget_fires_once_it_holds_and_resolves_once_calls_succeed() {
+        let mut e = Evaluator::new();
+        assert!(e.step(at(0), &calls(0, 0, 0)).is_empty());
+        // Every call refused for the budget, two evaluations in a row: it fires, critical.
+        assert!(e.step(at(1), &calls(0, 6, 0)).is_empty());
+        let fired = e.step(at(2), &calls(0, 12, 0));
+        assert_eq!(
+            names(&fired),
+            [(AlertName::ModelBudgetExceeded, AlertState::Firing)]
+        );
+        assert_eq!(fired[0].severity, Severity::Critical);
+        // The budget raised: calls succeed, and past the window the refusals are a small share, then none.
+        assert!(e.step(at(13), &calls(40, 12, 0)).is_empty());
+        let resolved = e.step(at(14), &calls(80, 12, 0));
+        assert_eq!(
+            names(&resolved),
+            [(AlertName::ModelBudgetExceeded, AlertState::Resolved)]
+        );
+    }
+
+    #[test]
+    fn a_few_rate_limits_among_many_calls_dont_fire() {
+        let mut e = Evaluator::new();
+        e.step(at(0), &calls(0, 0, 0));
+        assert!(e.step(at(1), &calls(100, 0, 10)).is_empty());
+        assert!(e.step(at(2), &calls(200, 0, 20)).is_empty());
+    }
+
+    #[test]
+    fn mostly_rate_limited_is_a_warning() {
+        let mut e = Evaluator::new();
+        e.step(at(0), &calls(0, 0, 0));
+        e.step(at(1), &calls(2, 0, 8));
+        let fired = e.step(at(2), &calls(4, 0, 16));
+        assert_eq!(
+            names(&fired),
+            [(AlertName::ModelRateLimited, AlertState::Firing)]
+        );
+        assert_eq!(fired[0].severity, Severity::Warning);
+    }
 }

@@ -252,7 +252,9 @@ pub(crate) struct Refused(pub(crate) String);
 /// episode's fault.
 pub(crate) fn over_budget(text: &str) -> bool {
     let t = text.to_ascii_lowercase();
-    t.contains("exceededbudget") || t.contains("budget_exceeded") || t.contains("budget has been exceeded")
+    t.contains("exceededbudget")
+        || t.contains("budget_exceeded")
+        || t.contains("budget has been exceeded")
 }
 
 /// Refused when the org this task works for ([`crate::log_org`]) may not have a model called for it now
@@ -296,6 +298,35 @@ pub static REFUSED_FACTS: std::sync::LazyLock<prometheus::IntCounterVec> = std::
         .unwrap()
     },
 );
+
+/// Model calls answered, by outcome: `ok`, or why not: `rate_limited` (429), `over_budget` (402, or a gateway's spent
+/// budget), `key_refused` (401, 403), `failed` (any other). The `model_*` alerts read it (`crate::alerts`). Served on
+/// `/metrics` as `memstore_model_calls_total`.
+pub static MODEL_CALLS: LazyLock<prometheus::IntCounterVec> = LazyLock::new(|| {
+    prometheus::IntCounterVec::new(
+        prometheus::Opts::new(
+            "memstore_model_calls_total",
+            "Model calls answered, by outcome",
+        ),
+        &["outcome"],
+    )
+    .unwrap()
+});
+
+/// Longest a 429's `Retry-After` is waited out before asking again once; past it the call is down for now.
+pub(crate) const RETRY_AFTER_MAX: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// A 429's `Retry-After`, in seconds (the HTTP-date form is not waited for), capped at [`RETRY_AFTER_MAX`].
+pub(crate) fn retry_after(headers: &reqwest::header::HeaderMap) -> Option<std::time::Duration> {
+    let secs: u64 = headers
+        .get(reqwest::header::RETRY_AFTER)?
+        .to_str()
+        .ok()?
+        .trim()
+        .parse()
+        .ok()?;
+    Some(std::time::Duration::from_secs(secs).min(RETRY_AFTER_MAX))
+}
 
 /// Facts extraction committed, by org (as [`REFUSED_FACTS`] names it): with it, what share of what extraction found
 /// was dropped. Served on `/metrics` as `memstore_extraction_facts_total`.
@@ -1296,6 +1327,7 @@ impl Extractor {
             let text = res.text().await.unwrap_or_default();
             return Err(Self::failed(url, status, &text));
         }
+        MODEL_CALLS.with_label_values(&["ok"]).inc();
         // Server-sent events: `data: {chunk}` lines (and comments, which keep the connection alive), `[DONE]` last.
         let (mut buf, mut text) = (Vec::<u8>::new(), String::new());
         let (mut calls, mut usage) = (Vec::<Value>::new(), Value::Null);
@@ -2125,9 +2157,17 @@ impl Extractor {
             "{url}: {status}: {}",
             text.chars().take(300).collect::<String>()
         );
+        let budget = status.as_u16() == 402 || over_budget(text);
+        let outcome = match status.as_u16() {
+            _ if budget => "over_budget",
+            429 => "rate_limited",
+            401 | 403 => "key_refused",
+            _ => "failed",
+        };
+        MODEL_CALLS.with_label_values(&[outcome]).inc();
         let down = status.is_server_error()
             || matches!(status.as_u16(), 401 | 402 | 403 | 404 | 408 | 429)
-            || over_budget(text);
+            || budget;
         if down {
             anyhow::anyhow!(msg)
         } else {
@@ -2199,7 +2239,20 @@ impl Extractor {
                 }
             }
         };
+        // Rate-limited with a short `Retry-After`: waited out, and asked once more.
+        let res = match (res.status().as_u16(), retry_after(res.headers())) {
+            (429, Some(wait)) => {
+                MODEL_CALLS.with_label_values(&["rate_limited"]).inc();
+                tokio::time::sleep(wait).await;
+                let again = self.signed(self.post(url, body, key)).await?;
+                HTTP.execute(again).await.map_err(down)?
+            }
+            _ => res,
+        };
         let status = res.status();
+        if status.is_success() {
+            MODEL_CALLS.with_label_values(&["ok"]).inc();
+        }
         let text = res.text().await?;
         Ok((status, text))
     }
@@ -4693,7 +4746,11 @@ mod failed_tests {
     use super::*;
 
     fn refused(status: u16, text: &str) -> bool {
-        let e = Extractor::failed("https://gw/v1/chat/completions", reqwest::StatusCode::from_u16(status).unwrap(), text);
+        let e = Extractor::failed(
+            "https://gw/v1/chat/completions",
+            reqwest::StatusCode::from_u16(status).unwrap(),
+            text,
+        );
         e.downcast_ref::<Refused>().is_some()
     }
 
@@ -4701,13 +4758,135 @@ mod failed_tests {
     fn a_gateways_spent_budget_is_down_not_the_episodes_fault() {
         let litellm = r#"{"error":{"message":"Budget has been exceeded! Current cost: 10.2, Max budget: 10.0","type":"budget_exceeded","param":null,"code":"400"}}"#;
         assert!(!refused(400, litellm));
-        assert!(!refused(400, r#"{"error":{"message":"ExceededBudget: User=u over budget"}}"#));
+        assert!(!refused(
+            400,
+            r#"{"error":{"message":"ExceededBudget: User=u over budget"}}"#
+        ));
+    }
+
+    /// A stand-in LiteLLM: answers each request with the next of `replies` (status, extra headers, body), and
+    /// gives the URL to post to.
+    async fn gateway(replies: Vec<(u16, &'static str, &'static str)>) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            for (status, headers, body) in replies {
+                let (mut c, _) = l.accept().await.unwrap();
+                let mut got = Vec::new();
+                let mut buf = [0u8; 4096];
+                loop {
+                    let n = c.read(&mut buf).await.unwrap();
+                    got.extend_from_slice(&buf[..n]);
+                    let text = String::from_utf8_lossy(&got).to_string();
+                    if let Some(end) = text.find("\r\n\r\n") {
+                        let len = text[..end]
+                            .lines()
+                            .find_map(|l| {
+                                l.to_ascii_lowercase()
+                                    .strip_prefix("content-length:")
+                                    .map(|v| v.trim().parse::<usize>().unwrap())
+                            })
+                            .unwrap_or(0);
+                        if got.len() >= end + 4 + len {
+                            break;
+                        }
+                    }
+                    if n == 0 {
+                        break;
+                    }
+                }
+                let reply = format!(
+                    "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\n{headers}content-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                c.write_all(reply.as_bytes()).await.unwrap();
+                c.shutdown().await.ok();
+            }
+        });
+        format!("http://127.0.0.1:{port}/v1/chat/completions")
+    }
+
+    fn client() -> Extractor {
+        Extractor::from_vars(
+            "T",
+            |k| match k {
+                "T" => Some("openai".into()),
+                "T_URL" => Some("http://127.0.0.1:1/v1".into()),
+                "T_KEY" => Some("sk-test".into()),
+                "T_MODEL" => Some("m".into()),
+                _ => None,
+            },
+            Tier::Small,
+        )
+        .unwrap()
+        .unwrap()
+    }
+
+    const OK: &str = r#"{"choices":[{"message":{"role":"assistant","content":"hi"}}],"usage":{"prompt_tokens":1,"completion_tokens":1}}"#;
+    const BUDGET: &str = r#"{"error":{"message":"Budget has been exceeded! Current cost: 10.2, Max budget: 10.0","type":"budget_exceeded","code":"400"}}"#;
+
+    #[tokio::test]
+    async fn a_rate_limited_call_waits_out_retry_after_and_succeeds() {
+        let limited = MODEL_CALLS.with_label_values(&["rate_limited"]).get();
+        let url = gateway(vec![
+            (429, "retry-after: 1\r\n", r#"{"error":"slow down"}"#),
+            (200, "", OK),
+        ])
+        .await;
+        let started = std::time::Instant::now();
+        let (v, _) = client()
+            .send(
+                &url,
+                &json!({"model": "m", "messages": []}),
+                Some("sk-test"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(v["choices"][0]["message"]["content"], "hi");
+        assert!(started.elapsed() >= std::time::Duration::from_secs(1));
+        assert!(MODEL_CALLS.with_label_values(&["rate_limited"]).get() > limited);
+    }
+
+    #[tokio::test]
+    async fn a_spent_budget_is_down_and_counted() {
+        let spent = MODEL_CALLS.with_label_values(&["over_budget"]).get();
+        let url = gateway(vec![(400, "", BUDGET)]).await;
+        let e = client()
+            .send(
+                &url,
+                &json!({"model": "m", "messages": []}),
+                Some("sk-test"),
+            )
+            .await
+            .unwrap_err();
+        assert!(e.downcast_ref::<Refused>().is_none(), "{e}");
+        assert!(MODEL_CALLS.with_label_values(&["over_budget"]).get() > spent);
+    }
+
+    #[test]
+    fn a_429s_retry_after_is_waited_out_up_to_a_cap() {
+        let h = |v: &str| {
+            let mut m = reqwest::header::HeaderMap::new();
+            m.insert(reqwest::header::RETRY_AFTER, v.parse().unwrap());
+            m
+        };
+        assert_eq!(
+            retry_after(&h("3")),
+            Some(std::time::Duration::from_secs(3))
+        );
+        assert_eq!(retry_after(&h("600")), Some(RETRY_AFTER_MAX));
+        assert_eq!(retry_after(&h("Wed, 21 Oct 2015 07:28:00 GMT")), None);
+        assert_eq!(retry_after(&reqwest::header::HeaderMap::new()), None);
     }
 
     #[test]
     fn rate_limits_and_key_refusals_are_down_and_a_bad_request_is_refused() {
         assert!(!refused(429, "rate limited"));
         assert!(!refused(401, "invalid key"));
-        assert!(refused(400, r#"{"error":{"message":"context length exceeded"}}"#));
+        assert!(refused(
+            400,
+            r#"{"error":{"message":"context length exceeded"}}"#
+        ));
     }
 }

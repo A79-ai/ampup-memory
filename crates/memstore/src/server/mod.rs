@@ -684,6 +684,7 @@ pub async fn serve_with(
     metrics.register(Box::new(crate::limits::SPEND.clone()));
     metrics.register(Box::new(crate::extract::REFUSED_FACTS.clone()));
     metrics.register(Box::new(crate::extract::EXTRACTED_FACTS.clone()));
+    metrics.register(Box::new(crate::extract::MODEL_CALLS.clone()));
     metrics.register(Box::new(crate::search::embed_cache::LOOKUPS.clone()));
     metrics.register(Box::new(crate::extract::cache::CALLS.clone()));
     metrics.register(Box::new(crate::metrics::STORE_COMMIT_FAILURES.clone()));
@@ -17261,6 +17262,7 @@ fn alert_readings(state: &State, dirs: &[std::path::PathBuf]) -> crate::alerts::
         commit_failures: crate::metrics::STORE_COMMIT_FAILURES.get(),
         expired_key_refusals: crate::metrics::EXPIRED_KEY_REFUSALS.get(),
         slow_advice_routes: routing::SLOW_ROUTES.get(),
+        model_calls: crate::alerts::ModelCalls::read(),
         ..Default::default()
     };
     r.from_metrics(&state.metrics);
