@@ -2084,7 +2084,7 @@ impl Agent {
     /// Finish a rotation into the credential's Secret that stopped part way, at the start of each round: an agent
     /// that stopped after the control plane took the new key must not go on signing with the old one.
     async fn resume_rotation(&mut self) -> Result<()> {
-        let Some(secret) = self.cfg.credential_secret.clone() else {
+        let Some(secret_name) = self.cfg.credential_secret.clone() else {
             return Ok(());
         };
         let (rotating, accepted, lock) = rotation_paths(&self.cfg);
@@ -2092,13 +2092,13 @@ impl Agent {
             return Ok(());
         }
         let _held = rotation_lock(&lock)?;
-        self.settle_rotation(&secret).await
+        self.settle_rotation(&secret_name).await
     }
 
     /// A `.rotating` key: kept as `.accepted` if the control plane took it, removed if it never did, both kept if
     /// it can't be told ([`deployment::settle_with`]). An `.accepted` key: written to the Secret until the mounted
     /// credential carries it, then removed.
-    async fn settle_rotation(&mut self, secret: &str) -> Result<()> {
+    async fn settle_rotation(&mut self, secret_name: &str) -> Result<()> {
         let (rotating, accepted, _) = rotation_paths(&self.cfg);
         let action = rotation_action(&self.cfg);
         if rotating.exists() {
@@ -2115,7 +2115,7 @@ impl Agent {
                 deployment::Pending::Taken => {
                     std::fs::rename(&rotating, &accepted)?;
                     eprintln!(
-                        "agent: the control plane took the new key an earlier rotation left: writing it to the Secret {secret}"
+                        "agent: the control plane took the new key an earlier rotation left: writing it to the Secret {secret_name}"
                     );
                     // Its action failed (or stopped) not knowing it had worked: it is reported as done instead.
                     if let Ok(id) = std::fs::read_to_string(&action)
@@ -2147,7 +2147,7 @@ impl Agent {
                 Ok(mounted) if mounted.deployment != new.deployment => {
                     std::fs::remove_file(&accepted)?;
                 }
-                _ => self.write_secret(secret, &new).await?,
+                _ => self.write_secret(secret_name, &new).await?,
             }
         }
         Ok(())
@@ -2157,7 +2157,7 @@ impl Agent {
     /// one thing of the credential the agent may change (the stack's admission policy holds every other key of the
     /// Secret as it is). Refused unless the engine reads that file: an engine that doesn't would go on with the old
     /// key, which the control plane refuses once it has the new one.
-    async fn write_secret(&self, secret: &str, c: &Credential) -> Result<()> {
+    async fn write_secret(&self, secret_name: &str, c: &Credential) -> Result<()> {
         anyhow::ensure!(
             self.engine_reads_key_file().await,
             "the engine doesn't read a rotated key from the Secret yet (an older image): upgrade it first"
@@ -2169,7 +2169,7 @@ impl Agent {
             .to_string();
         self.target
             .patch_secret(
-                secret,
+                secret_name,
                 &BTreeMap::from([(name, c.secret_key_base64().to_string())]),
             )
             .await
@@ -2194,21 +2194,21 @@ impl Agent {
     /// left part way is finished by the next round ([`Agent::resume_rotation`]); the Secret is written only with a
     /// key the control plane took, so the engine is never handed one it would refuse.
     async fn rotate_in_secret(&mut self, action: &str) -> std::result::Result<(), Rotation> {
-        let secret = self
+        let secret_name = self
             .cfg
             .credential_secret
             .clone()
             .context("no credential Secret")?;
         let (rotating, accepted, lock) = rotation_paths(&self.cfg);
         let _held = rotation_lock(&lock)?;
-        self.settle_rotation(&secret).await?;
+        self.settle_rotation(&secret_name).await?;
         let current = self.credential()?;
         // Before the control plane hears of a new key, the Secret is written with the key it holds now: a Secret this
         // agent may not write (its Role, or the admission policy that lets it change the key alone), or an engine
         // that wouldn't read it, would otherwise be left behind the control plane.
-        self.write_secret(&secret, &current)
+        self.write_secret(&secret_name, &current)
             .await
-            .with_context(|| format!("the Secret {secret} can't be written"))?;
+            .with_context(|| format!("the Secret {secret_name} can't be written"))?;
         let (next, body) = deployment::rotation(&current)?;
         std::fs::write(rotation_action(&self.cfg), action).map_err(anyhow::Error::from)?;
         next.save(&rotating)?;
@@ -2222,11 +2222,11 @@ impl Agent {
         }
         std::fs::rename(&rotating, &accepted).map_err(anyhow::Error::from)?;
         let _ = std::fs::remove_file(rotation_action(&self.cfg));
-        self.write_secret(&secret, &next)
+        self.write_secret(&secret_name, &next)
             .await
             .map_err(Rotation::SecretNotWritten)?;
         eprintln!(
-            "agent: rotated the deployment key: the Secret {secret} holds the new one, which the engine reads once its mount catches up"
+            "agent: rotated the deployment key: the Secret {secret_name} holds the new one, which the engine reads once its mount catches up"
         );
         Ok(())
     }
