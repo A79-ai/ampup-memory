@@ -1036,8 +1036,13 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
     }
 
     // A compaction of acme's episodes before the purge: every file is new, and the passage index carries its rows of
-    // the files it replaced to them (written again from no body). The retracted messages stay hidden from every read.
+    // the files it replaced to them (written again from no body), in place: its indexes still cover every row, so
+    // none is built again. The retracted messages stay hidden from every read.
     index(&store, std::slice::from_ref(&acme)).await;
+    let segments = memstore::search::passages::index_segments(&store, &acme)
+        .await
+        .unwrap();
+    assert!(!segments.is_empty(), "acme's passages have no index");
     store
         .rewrite_in(
             Some(&acme),
@@ -1052,6 +1057,13 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
         .await
         .unwrap();
     assert_eq!(written, 0, "passages written again after a compaction");
+    assert_eq!(
+        memstore::search::passages::index_segments(&store, &acme)
+            .await
+            .unwrap(),
+        segments,
+        "the passage index's indexes were built again after a compaction"
+    );
     // And of its facts: the fact index carries its rows of the files it replaced too (written again from no table
     // row), and the facts of the retracted messages stay hidden with them.
     let compacted = store
