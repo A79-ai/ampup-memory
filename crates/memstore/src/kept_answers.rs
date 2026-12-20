@@ -91,17 +91,6 @@ async fn timed_work<T>(ns: &str, why: &str, job: impl Future<Output = Result<T>>
     got
 }
 
-/// Resolves once no read waits on `tx`'s outcome: only the running entry's receiver is left ([`Running::done`]). Looked
-/// at a few times a second; the work stops at its next await (a search's, after the batch of rows under way).
-async fn unwatched<T>(tx: &watch::Sender<Option<T>>) {
-    loop {
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        if tx.receiver_count() <= 1 {
-            return;
-        }
-    }
-}
-
 /// How many kept answers are worked out again in the background at once across the server, while an older one is
 /// answered ([`Kept::get`]): a visit a while after the last finds every answer its pages read behind main, and
 /// their refreshes, all started at once, held the workers that visit's own reads were waiting for (six at once, 1-6 s
@@ -497,6 +486,8 @@ type Worked<T> = Result<Arc<T>, (String, bool)>;
 
 /// An answer being worked out, for the reads that want the same.
 struct Running<T> {
+    /// Which run this is: a newer one for the same key (memory moved on) takes its place in the map.
+    id: u64,
     at: At,
     generation: u64,
     /// Its outcome once worked out (a failure, said, and whether it was work not started while memory was short:
@@ -739,9 +730,13 @@ impl<T: Send + Sync + 'static> Kept<T> {
                 }
                 _ => {
                     let (tx, rx) = watch::channel(None);
+                    static RUNS: std::sync::atomic::AtomicU64 =
+                        std::sync::atomic::AtomicU64::new(0);
+                    let id = RUNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     running.insert(
                         key.clone(),
                         Running {
+                            id,
                             at: at.clone(),
                             generation,
                             done: rx.clone(),
@@ -766,13 +761,28 @@ impl<T: Send + Sync + 'static> Kept<T> {
                         let work = PART_SHED.scope(shed.clone(), timed_work(&ns, why, job));
                         let got = match stop_unwatched {
                             false => work.await,
-                            true => tokio::select! {
-                                got = work => got,
-                                () = unwatched(&tx) => {
-                                    eprintln!("kept answer in {ns}: no read waits for it any more: stopped");
-                                    Err(anyhow!("every read that asked for it went away"))
+                            true => {
+                                tokio::pin!(work);
+                                loop {
+                                    tokio::select! {
+                                        got = &mut work => break got,
+                                        () = tokio::time::sleep(Duration::from_millis(200)) => {}
+                                    }
+                                    // Counted under the map's lock, where a read joins: the map holds a receiver
+                                    // of its own only while this run is still its entry for `key`. A newer run
+                                    // (memory moved on) takes the entry, and this one's reads still wait on it.
+                                    let mut running = self.running.lock().unwrap();
+                                    let mapped = running.get(&key).is_some_and(|r| r.id == id);
+                                    if tx.receiver_count() <= mapped as usize {
+                                        if mapped {
+                                            running.remove(&key);
+                                        }
+                                        drop(running);
+                                        eprintln!("kept answer in {ns}: no read waits for it any more: stopped");
+                                        break Err(anyhow!("every read that asked for it went away"));
+                                    }
                                 }
-                            },
+                            }
                         }
                         .map(Arc::new);
                         // Not kept when a part was left out for memory ([`part_shed`]).
@@ -789,10 +799,7 @@ impl<T: Send + Sync + 'static> Kept<T> {
                             );
                         }
                         let mut running = self.running.lock().unwrap();
-                        if running
-                            .get(&key)
-                            .is_some_and(|r| r.at == at && r.generation == generation)
-                        {
+                        if running.get(&key).is_some_and(|r| r.id == id) {
                             running.remove(&key);
                         }
                         drop(running);
