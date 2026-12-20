@@ -2077,14 +2077,15 @@ pub async fn flush() -> Result<usize> {
     flush_where(None).await
 }
 
-/// How soon a session's row is committed once it opens or ends ([`commit_soon`]).
+/// How soon a session's row is committed once it opens ([`commit_soon`]).
 const SOON: Duration = Duration::from_secs(2);
 
 /// The rows [`commit_soon`] has waiting.
 static SOON_ROWS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<Key>>> =
     std::sync::LazyLock::new(Default::default);
 
-/// Has session row `k` committed [`SOON`] from now, alone with the others asked for meanwhile: one commit of those
+/// Has session row `k` committed [`SOON`] from now (an opening's: an end's row names its held transcript, so it waits
+/// for the flush that commits that), alone with the others asked for meanwhile: one commit of those
 /// rows, not a flush of everything held (the transcripts, every other session's steps), so a burst of openings is
 /// one small commit and the next flush still writes the rest.
 pub(crate) fn commit_soon(k: Key) {
@@ -2107,11 +2108,6 @@ pub(crate) fn commit_soon(k: Key) {
             );
         }
     });
-}
-
-/// [`commit_soon`] for session `id`'s row, once its end is held.
-pub fn commit_end_soon(store: &Store, scope: &Scope, id: &str) {
-    commit_soon(key(store, scope, id));
 }
 
 /// [`flush`], of the held rows `only` names alone, when given, and no transcripts: a row naming a transcript still

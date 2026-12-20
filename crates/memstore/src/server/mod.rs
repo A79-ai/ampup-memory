@@ -22947,9 +22947,6 @@ async fn end_session(
     recorder_writes(via, &l)?;
     let signed = provenance(who, "");
     let l = crate::sessions::end(store, scope, who.user(), &signed, l, args, Some(claim)).await?;
-    // Every server reads the end within seconds, as it does an opening: a call of the session's that reaches another
-    // server finds it ended there too.
-    crate::sessions::commit_end_soon(store, scope, &l.answer_id);
     // The person's messages in its transcript the session hasn't read yet: the preferences in them are kept.
     if args["keep"].as_bool() != Some(false) {
         let t = args["transcript"].as_str().unwrap_or_default();

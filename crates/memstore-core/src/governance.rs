@@ -3674,6 +3674,28 @@ impl Store {
         model: &str,
         confidence: f64,
     ) -> Result<&'static str> {
+        let mut tries = 0;
+        loop {
+            match self
+                .auto_review_once(scope, id, digest, approve, model, confidence)
+                .await
+            {
+                Err(e) if moved_meanwhile(&e) && tries < MOVED_TRIES => tries += 1,
+                r => return r,
+            }
+        }
+    }
+
+    /// [`Store::auto_review`], decided once against main as it is read.
+    async fn auto_review_once(
+        &self,
+        scope: &Scope,
+        id: &str,
+        digest: &str,
+        approve: bool,
+        model: &str,
+        confidence: f64,
+    ) -> Result<&'static str> {
         let org = scope
             .org_name()
             .ok_or_else(|| anyhow::anyhow!("only an org's reviews are decided by a model"))?;
