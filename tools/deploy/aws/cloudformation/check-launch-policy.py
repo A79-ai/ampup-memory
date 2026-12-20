@@ -84,6 +84,12 @@ def main() -> int:
         via = st.get("Condition", {}).get("ForAnyValue:StringEquals", {}).get("aws:CalledVia")
         if via != "cloudformation.amazonaws.com":
             problems.append(f"statement {sid}: allows changes without aws:CalledVia cloudformation.amazonaws.com")
+    # ConsoleReads holds only reads: what the quick-create page lists (SNS topics, IAM roles) and what kubectl
+    # access needs (eks:DescribeCluster for `aws eks update-kubeconfig`), for any resource, so nothing in it may write.
+    for a in statements.get("ConsoleReads", {}).get("Action", []):
+        verb = a.split(":", 1)[1]
+        if not verb.startswith(("Describe", "List", "Get", "Validate")):
+            problems.append(f"statement ConsoleReads: {a} is not a read")
     # AWS's limit for a customer managed policy (whitespace not counted): the policy must fit in one.
     size = len(re.sub(r"\s", "", json.dumps(policy, separators=(",", ":"))))
     if size > 6144:

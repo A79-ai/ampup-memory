@@ -41,7 +41,10 @@
         "cloudformation:GetTemplateSummary",
         "cloudformation:ValidateTemplate",
         "cloudformation:ListStacks",
-        "ec2:DescribeAvailabilityZones"
+        "ec2:DescribeAvailabilityZones",
+        "sns:ListTopics",
+        "iam:ListRoles",
+        "eks:DescribeCluster"
       ],
       "Resource": "*"
     },
