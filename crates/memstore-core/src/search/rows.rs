@@ -936,9 +936,8 @@ pub async fn nearest_flat_among(
     let Some(flat) = flat else {
         return Ok(None);
     };
-    let (all, vecs) = (&flat.0, &flat.1);
-    let allowed: Option<std::collections::HashSet<u64>> = match (among, filter) {
-        (Some(_), _) => None,
+    let allowed = match (among, filter) {
+        (Some(ids), _) => Some(ids.clone()),
         (None, Some(f)) => {
             let mut scan = ds.scan();
             scan.filter(f)?;
@@ -946,11 +945,17 @@ pub async fn nearest_flat_among(
         }
         (None, None) => None,
     };
-    let mut near = flat_candidates(all, vecs, q, among.or(allowed.as_ref()))?;
-    truncate_nearest(&mut near, k);
-    Ok(Some(
-        near.into_iter().map(|(d, id)| (id, Some(d))).collect(),
-    ))
+    // Keep distance calculation and selection off the async workers that poll
+    // concurrent advice requests. Share the scan budget with unindexed facts.
+    let q = q.clone();
+    crate::cpu::run(move || {
+        let mut near = flat_candidates(&flat.0, &flat.1, &q, allowed.as_ref())?;
+        truncate_nearest(&mut near, k);
+        Ok(Some(
+            near.into_iter().map(|(d, id)| (id, Some(d))).collect(),
+        ))
+    })
+    .await
 }
 
 /// Parts and the distinct bytes of their embeddings held in [`FLAT`] (for the memory log).
