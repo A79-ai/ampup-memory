@@ -10,7 +10,7 @@ Checks, for each agent harness the plugin supports, that a team's basic flow sti
 It is the regression gate for ingestion and advice retrieval. It runs when production promotes an engine build, not on pull requests or pushes; run it here before a change to the hooks or the advice path.
 
 ```bash
-tools/dev/harness-e2e/check.sh                 # claude-code, codex, cursor, copilot; team and personal
+tools/dev/harness-e2e/check.sh                 # claude-code, codex, cursor, copilot; team and personal; codex-pods
 tools/dev/harness-e2e/check.sh codex --keep    # one harness, its sandbox kept
 tools/dev/harness-e2e/check.sh --jobs 1        # one run at a time (by default every harness and mode runs at once)
 ```
@@ -63,6 +63,29 @@ Claude Code's and Codex's transcript formats follow real transcripts. Cursor's a
 parser (`hook.rs`: `message_of`, `typed_in`, `copilot_transcript`, `normalized`); no real Cursor or Copilot
 transcript was at hand to check them against. Copilot's start hook opens its session in the background, so its
 replay waits for the session to open before the next hook, as a person's first message would.
+
+## Codex on two engines (`codex-pods`)
+
+A production deployment runs two or more engine pods on one catalog, and a conversation's calls land on any of them.
+Each pod holds its session rows for up to a minute before it commits them, so the call after a session's start or
+end often reaches a pod that can't read it yet. The single-engine runs above can't show what goes wrong then.
+`codex-pods` runs the deployment with two engines behind a round-robin proxy, on a REST catalog of its own
+(`catalog.yml`: the Iceberg REST fixture and MinIO, started empty with docker compose and removed after the run), and
+checks the flows Codex users go through (`pods.py` lists them):
+
+- an end that reaches the other engine before the start was committed;
+- an end, then a resume and a discard;
+- a resume after an end on the other engine, and the agent naming the ended session;
+- a first message that mentions a plugin;
+- hooks untrusted (only the agent's MCP calls, carrying Codex's thread metadata);
+- a task and three `resume`s through the installed hooks.
+
+It needs docker. It takes about four minutes: it waits for one engine's commit before it starts, and for each
+session's rows to settle into one afterwards.
+
+```bash
+tools/dev/harness-e2e/check.sh codex-pods --keep
+```
 
 ## Adding a harness
 
