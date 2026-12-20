@@ -5531,6 +5531,16 @@ pub fn recorded(l: &Logged) -> bool {
 /// split: the agent's own reading of its work, which backs no note alone ([`crate::advice::given`]).
 pub const SAID: &str = "said at its end: ";
 
+/// What a program says, ending its session over REST (`/sessions/end`), to give its reward as its grade of the run (a
+/// task's own check, a test's result), kept with [`GRADED`], not as the agent's reading of its own work ([`SAID`]).
+/// Asked for, never implied by the route: a tool that posts there for a model (Dify's) doesn't send it. Stripped
+/// from any end over MCP, which an agent calls.
+pub const BY_PROGRAM: &str = "graded";
+
+/// How the reason of a program's grade starts ([`BY_PROGRAM`]): a reward that settles how its session went where
+/// nothing the person did says ([`settled`]).
+pub const GRADED: &str = "graded by its program: ";
+
 /// An eval's training session (`start_session`'s `split`, where the scope runs evals): it teaches advice by the
 /// reward its caller gives at its end, a program's session too.
 pub const TRAIN: &str = "train";
@@ -5842,8 +5852,12 @@ pub async fn end(
     if reward.is_some() {
         l.reward = reward;
         // What an agent says of its own session is its word, not an outcome ([`SAID`]): an eval's training session's
-        // reward is its grader's.
-        let said = if split(&l) == Some(TRAIN) { "" } else { SAID };
+        // reward is its grader's, and one a program posts its own grade ([`BY_PROGRAM`]).
+        let said = match () {
+            _ if split(&l) == Some(TRAIN) => "",
+            _ if args[BY_PROGRAM].as_bool() == Some(true) => GRADED,
+            _ => SAID,
+        };
         l.reward_reason = Some(
             format!(
                 "{said}{}",
@@ -6628,9 +6642,19 @@ pub(crate) fn settled(l: &Logged) -> (Option<bool>, Option<&'static str>) {
         Some("not_helpful") => return (Some(false), Some("the person's rating")),
         _ => {}
     }
-    match graded_tasks(l).and_then(|(_, g)| by_requests(&g)) {
-        Some(ok) => (Some(ok), Some("how the person answered its requests")),
-        None => (None, None),
+    if let Some(ok) = graded_tasks(l).and_then(|(_, g)| by_requests(&g)) {
+        return (Some(ok), Some("how the person answered its requests"));
+    }
+    // The grade its program gave at its end ([`GRADED`]): a task's own check, never the agent's word or the judge's.
+    match l.reward.filter(|r| *r != 0.0) {
+        Some(r)
+            if l.reward_reason
+                .as_deref()
+                .is_some_and(|w| w.starts_with(GRADED)) =>
+        {
+            (Some(r > 0.0), Some("its program's grade at its end"))
+        }
+        _ => (None, None),
     }
 }
 

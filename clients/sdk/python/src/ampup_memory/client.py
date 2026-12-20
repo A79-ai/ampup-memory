@@ -279,10 +279,17 @@ class AmpUpMemory:
         transcript: str | None = None,
         reason: str | None = None,
         task: str | None = None,
+        usage: dict[str, Any] | None = None,
+        keep: bool | None = None,
+        graded: bool = False,
     ) -> dict[str, Any]:
         """End a session by its id (from `Session.id`, or one a hook or another process opened): what came of it,
-        and a reward from -1 (failed) to 1 (succeeded) if you know it now. `transcript` is what happened; `task`
-        names it if it was opened without one. `Session.end` is the same for a session you hold."""
+        and a reward from -1 (failed) to 1 (succeeded) if you know it now: with `graded=True`, your program's own
+        grade of the run (a task's check, a test's result), which settles how it went; else the agent's word about
+        its work. `transcript` is what
+        happened; `task` names it if it was opened without one; `usage` what its model calls used (`models`, each
+        model's `input`, `cache_write`, `cache_read`, `output` and `calls`; `tool_calls`, `tool_errors`, `tools`).
+        `keep=False` keeps nothing of it as the user's memory. `Session.end` is the same for a session you hold."""
         req: dict[str, Any] = {"session_id": session_id}
         for k, v in (
             ("task", task),
@@ -290,6 +297,9 @@ class AmpUpMemory:
             ("reward", reward),
             ("transcript", transcript),
             ("reason", reason),
+            ("usage", usage),
+            ("keep", keep),
+            ("graded", True if graded and reward is not None else None),
         ):
             if v is not None:
                 req[k] = v

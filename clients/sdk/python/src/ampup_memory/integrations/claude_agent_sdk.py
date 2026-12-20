@@ -6,14 +6,17 @@
             ...
 
 Hooks do what the plugin's do: `UserPromptSubmit` starts the session on the first prompt and hands the model what
-memory has for each prompt (`additionalContext`); `Stop` keeps the answer for the transcript. `search_memory` and
-`remember_memory` come as an in-process MCP server. The Python SDK has no `SessionEnd` hook, so the session ends with
+memory has for each prompt (`additionalContext`); `Stop` keeps the answer for the transcript, and what the run's
+model calls used (read from its transcript) for the session's end. `search_memory` and `remember_memory` come as an
+in-process MCP server. The Python SDK has no `SessionEnd` hook, so the session ends with
 `end()` or on leaving `async with`. Unless given a `thread`, the session takes the SDK's own session id as its thread,
 so the run's traces (`ampup_memory.tracing`, named by that id) read as the same conversation.
 """
 
 from __future__ import annotations
 
+import asyncio
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from claude_agent_sdk import (
@@ -29,7 +32,13 @@ from claude_agent_sdk import (
 from claude_agent_sdk.types import HookEvent
 
 from ampup_memory.client import AmpUpMemory
-from ampup_memory.integrations._core import GUIDE, REMEMBER_DESCRIPTION, SEARCH_DESCRIPTION, Conversation
+from ampup_memory.integrations._core import (
+    GUIDE,
+    REMEMBER_DESCRIPTION,
+    SEARCH_DESCRIPTION,
+    Conversation,
+    usage_of_transcript,
+)
 
 SERVER = "ampup-memory"
 
@@ -47,6 +56,8 @@ class ClaudeAgentMemory:
         keep: bool = True,
     ) -> None:
         self.conversation = Conversation(memory, harness=harness, thread=thread, keep=keep)
+        self._transcript: str | None = None  # the run's transcript, as its hooks name it
+        self._since: str | None = None  # when this session's first prompt came, as the transcript dates entries
 
     @property
     def hooks(self) -> dict[HookEvent, list[HookMatcher]]:
@@ -86,7 +97,12 @@ class ClaudeAgentMemory:
     async def end(
         self, outcome: str | None = None, reward: float | None = None, reason: str | None = None
     ) -> dict[str, Any] | None:
-        """End the session (once): its transcript, what came of it and, if known, a reward from -1 to 1."""
+        """End the session (once): its transcript, what came of it and, if known, a reward from -1 to 1 (your
+        program's grade of the run), with what its model calls used."""
+        # Read again now: at `Stop` the run's last reply may not be in its transcript yet.
+        usage = await asyncio.to_thread(usage_of_transcript, self._transcript, self._since)
+        if usage is not None:
+            self.conversation.usage = usage
         return await self.conversation.aend(outcome, reward, reason)
 
     async def __aenter__(self) -> ClaudeAgentMemory:  # noqa: PYI034 (typing.Self needs 3.11)
@@ -99,6 +115,11 @@ class ClaudeAgentMemory:
         if data["hook_event_name"] != "UserPromptSubmit":
             return {}
         # The SDK's session id, as its traces name the run: before the first recall, which opens the session.
+        self._transcript = data.get("transcript_path") or self._transcript
+        if self._since is None:
+            # A second earlier: the transcript's own clock dates the prompt's entry a moment before this hook runs.
+            at = datetime.now(timezone.utc) - timedelta(seconds=1)
+            self._since = at.strftime("%Y-%m-%dT%H:%M:%S.") + f"{at.microsecond // 1000:03d}Z"
         if self.conversation.thread is None and data.get("session_id"):
             self.conversation.thread = data["session_id"]
         block = await self.conversation.arecall(data["prompt"])
@@ -108,4 +129,10 @@ class ClaudeAgentMemory:
     async def _on_stop(self, data: HookInput, _tool_use_id: str | None, _ctx: HookContext) -> HookJSONOutput:
         if data["hook_event_name"] == "Stop":
             self.conversation.did(data.get("last_assistant_message") or "")
+            # What the run's model calls used so far, for an end that comes without `end()` (the adapter's
+            # `Conversations`): `end()` reads it again, whole.
+            self._transcript = data.get("transcript_path") or self._transcript
+            usage = await asyncio.to_thread(usage_of_transcript, self._transcript, self._since)
+            if usage is not None:
+                self.conversation.usage = usage
         return {}

@@ -1,6 +1,6 @@
 //! The numbers of applications' agent traces (`/v1/traces`): one row per model call and per tool call, with its
-//! model or tool, tokens, the cost its sender reported, when it ran, how long it took and whether it failed, stored
-//! per scope in `<namespace>.otel_calls`.
+//! model or tool, tokens, its cost (as its sender reported, else priced from its model and tokens), when it ran, how
+//! long it took and whether it failed, stored per scope in `<namespace>.otel_calls`.
 //!
 //! A row holds numbers and names only, never words of the conversation, and cites the `agent_trace` episode its
 //! call is rendered in (`episodes`): a reader reads a row only where they read that episode, and an erasure of the
@@ -37,7 +37,7 @@ pub(crate) fn otel_calls_schema() -> Result<iceberg::spec::Schema> {
         ("name", true, PrimitiveType::String),
         ("input_tokens", true, PrimitiveType::Long),
         ("output_tokens", true, PrimitiveType::Long),
-        // What the sender reported it cost, in dollars: 0 where it said nothing.
+        // What it cost in dollars: as the sender reported, else priced from its model and tokens; 0 where neither.
         ("cost", true, PrimitiveType::Double),
         ("started_at", true, PrimitiveType::Timestamptz),
         ("duration_ms", true, PrimitiveType::Long),

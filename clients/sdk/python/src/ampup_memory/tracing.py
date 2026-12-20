@@ -7,17 +7,19 @@ call (Agno) and each tool call, with their messages, arguments, results and toke
 an AmpUp Memory server (`<server>/v1/traces` with an ingest key) groups each session's traces into one conversation
 its readers can search. Where they go is the standard `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` /
 `OTEL_EXPORTER_OTLP_TRACES_HEADERS` (or `OTEL_EXPORTER_OTLP_*`), or `endpoint` and `token` here; `OTEL_SERVICE_NAME`
-names the service. Set `OPENINFERENCE_HIDE_INPUTS` / `OPENINFERENCE_HIDE_OUTPUTS` to keep message text out.
+names the service (else the framework traced: `claude-agent-sdk`, `agno`). Set `OPENINFERENCE_HIDE_INPUTS` / `OPENINFERENCE_HIDE_OUTPUTS` to keep message text out.
 """
 
 from __future__ import annotations
 
 import importlib.util
+import os
 import threading
 
 from opentelemetry import trace
 from opentelemetry.context import Context
 from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
+from opentelemetry.sdk.resources import Resource
 from opentelemetry.sdk.trace import ReadableSpan, Span, SpanProcessor, TracerProvider
 from opentelemetry.sdk.trace.export import BatchSpanProcessor
 
@@ -42,10 +44,15 @@ class _WholeRuns(SpanProcessor):
     def _housekeeping(span: ReadableSpan) -> bool:
         """A trace of its own for an MCP connection's setup (`initialize`, `notifications/initialized`, `tools/list`,
         `ping`), as the MCP SDK traces the in-process server an adapter's tools run on: no run's work, and no session
-        to read it with, so not sent."""
+        to read it with, so not sent. Nor is a tool call that server traces with no parent at all (`tools/call`):
+        Claude Code sends an in-process tool's call without the run's trace context, so the MCP SDK starts a trace
+        of its own for it, a second copy of a call the run's trace already has (its tool span, with the arguments
+        and the result), with no session. One whose caller sent its context (a remote parent) is a run's, and kept."""
         attrs = span.attributes or {}
         method = str(attrs.get("mcp.method.name", ""))
         top = span.parent is None or span.parent.is_remote
+        if method == "tools/call":
+            return span.parent is None
         return top and (method in ("initialize", "tools/list", "ping") or method.startswith("notifications/"))
 
     def on_start(self, span: Span, parent_context: Context | None = None) -> None:
@@ -101,7 +108,10 @@ def instrument(
         headers["x-memstore-readers"] = readers
     provider = tracer_provider or trace.get_tracer_provider()
     if not isinstance(provider, TracerProvider):
-        provider = TracerProvider()
+        # Named for the framework it traces where `OTEL_SERVICE_NAME` names nothing (else `unknown_service:python`).
+        installed = [f for f in FRAMEWORKS if importlib.util.find_spec(f) is not None]
+        name = os.environ.get("OTEL_SERVICE_NAME") or (installed[0].replace("_", "-") if installed else None)
+        provider = TracerProvider(resource=Resource.create({"service.name": name} if name else {}))
         trace.set_tracer_provider(provider)
     exporter = OTLPSpanExporter(endpoint=endpoint, headers=headers or None)
     provider.add_span_processor(_WholeRuns(BatchSpanProcessor(exporter)))

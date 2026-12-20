@@ -11102,16 +11102,20 @@ async fn handle(
         }
         let store = state.store.read().unwrap().clone();
         let mut args = said_redacted(serde_json::from_slice(&body).unwrap_or(Value::Null));
-        // When a session happened, what it used and its name are the hook client's to say, here as over MCP: anyone
-        // else's end is dated when it ends, and says nothing of its cost or name. No MCP host (nor the client's bridge,
-        // which posts to `/mcp` alone) sends a model's call here; the hook client itself sends its ends over MCP.
+        // When a session happened and its name are the hook client's to say, here as over MCP: anyone else's end is
+        // dated when it ends. What its model calls used a program may say here too ([`advice_calls::END_PROGRAM_MAY`]),
+        // and that its reward is its grade ([`crate::sessions::BY_PROGRAM`]): no MCP host sends a model's call here,
+        // and a tool that posts here for a model (Dify's) declares neither.
         if !advice_calls::from_hook(&app)
             && let Some(o) = args.as_object_mut()
         {
             for k in advice_calls::END_HOOK_ONLY {
-                o.remove(k);
+                if !advice_calls::END_PROGRAM_MAY.contains(&k) {
+                    o.remove(k);
+                }
             }
         }
+
         let began = Instant::now();
         let done = match path.as_str() {
             "/sessions/end" => end_session(&state, &store, &scope, &who, &via, &args).await,
@@ -19078,6 +19082,10 @@ async fn mcp(
                     for k in advice_calls::END_HOOK_ONLY {
                         o.remove(k);
                     }
+                }
+                // Over MCP an end is never a program's grade ([`crate::sessions::BY_PROGRAM`]): an agent calls this tool.
+                if let Some(o) = a.as_object_mut() {
+                    o.remove(crate::sessions::BY_PROGRAM);
                 }
                 a
             });
