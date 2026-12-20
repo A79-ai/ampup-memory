@@ -440,10 +440,13 @@ fn own(path: &Path, content: &str, dry: bool) -> Result<bool> {
     // A file kept elsewhere and linked in: written where it lives, the link kept.
     let resolved = std::fs::canonicalize(path).ok();
     let path = resolved.as_deref().unwrap_or(path);
-    if std::fs::read_to_string(path).is_ok_and(|t| t == content) {
+    let before = std::fs::read_to_string(path).ok();
+    if before.as_deref() == Some(content) {
         return Ok(false);
     }
-    if !dry {
+    if dry {
+        super::preview(path, before, content);
+    } else {
         if let Some(dir) = path.parent() {
             super::create_dir(dir)?;
         }

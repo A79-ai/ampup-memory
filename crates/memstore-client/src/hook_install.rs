@@ -56,9 +56,61 @@ pub struct Change {
     pub what: String,
 }
 
-/// Where the agent's config lives: `$HOME`, so a test (or a sandbox) can point it elsewhere.
+/// Where the agent's config lives: `$HOME`, so a test (or a sandbox) can point it elsewhere, or the home `init
+/// --path` names.
 fn home() -> Result<PathBuf> {
+    if let Some(h) = HOME.get() {
+        return Ok(h.clone());
+    }
     crate::naming::home_dir().context("HOME is not set")
+}
+
+static HOME: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+/// Sets up the agents under `home` instead of `$HOME` for the rest of this process (`init --path`).
+pub fn set_home(home: PathBuf) {
+    let _ = HOME.set(home);
+}
+
+/// A file as a dry run would leave it: what it held (None: no file) and what it would hold.
+#[derive(Debug, Clone)]
+pub struct Preview {
+    pub path: PathBuf,
+    pub before: Option<String>,
+    pub after: String,
+}
+
+static PREVIEWS: std::sync::Mutex<Option<Vec<Preview>>> = std::sync::Mutex::new(None);
+
+/// Runs `f` (a dry run) and gives back, with its result, every file it would have written and how: what `init`
+/// shows as a diff before it asks.
+pub fn previewing<T>(f: impl FnOnce() -> Result<T>) -> Result<(T, Vec<Preview>)> {
+    *PREVIEWS.lock().unwrap() = Some(vec![]);
+    let out = f();
+    let seen = PREVIEWS.lock().unwrap().take().unwrap_or_default();
+    Ok((out?, seen))
+}
+
+/// What a dry run being previewed has `path` hold so far, where it changed it: an edit after it builds on that.
+pub fn previewed(path: &Path) -> Option<String> {
+    PREVIEWS
+        .lock()
+        .unwrap()
+        .as_ref()?
+        .iter()
+        .rev()
+        .find(|p| p.path == path)
+        .map(|p| p.after.clone())
+}
+
+fn preview(path: &Path, before: Option<String>, after: &str) {
+    if let Some(v) = PREVIEWS.lock().unwrap().as_mut() {
+        v.push(Preview {
+            path: path.to_path_buf(),
+            before,
+            after: after.to_string(),
+        });
+    }
 }
 
 /// This binary, by its absolute path when it has one, so a harness that runs hooks or MCP servers without the
@@ -274,7 +326,7 @@ fn command_of(entry: &Value) -> Option<&str> {
 }
 
 /// Reads a JSON config: `{}` when there is none. One that isn't a JSON object is refused, never replaced.
-fn read_json(path: &Path) -> Result<Value> {
+pub(crate) fn read_json(path: &Path) -> Result<Value> {
     let v = match std::fs::read_to_string(path) {
         Ok(t) if t.trim().is_empty() => json!({}),
         Ok(t) => serde_json::from_str(&t).with_context(|| {
@@ -315,7 +367,7 @@ fn object_at<'a>(
 /// Writes `content` to `path`, backing up what was there before its first change, unless `dry`. A file that
 /// doesn't exist is left so when `content` adds nothing (uninstalling where nothing was installed). A `secret` file
 /// (one holding a token) is owner-only, whatever mode it had.
-fn write(path: &Path, content: &str, dry: bool, secret: bool) -> Result<bool> {
+pub(crate) fn write(path: &Path, content: &str, dry: bool, secret: bool) -> Result<bool> {
     // A config kept elsewhere (dotfiles) and linked in: written where it lives, the link kept.
     let resolved = std::fs::canonicalize(path).ok();
     let path = resolved.as_deref().unwrap_or(path);
@@ -331,6 +383,7 @@ fn write(path: &Path, content: &str, dry: bool, secret: bool) -> Result<bool> {
         return Ok(false);
     }
     if dry {
+        preview(path, before, content);
         return Ok(true);
     }
     if let Some(dir) = path.parent() {

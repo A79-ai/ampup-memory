@@ -128,6 +128,35 @@ enum Cmd {
     },
     /// Whether this machine's memory works: the server, who is signed in, the org and how the last hook went
     Doctor,
+    /// Set up AmpUp Memory here in one go: sign in, install the plugin in Claude Code and Codex, send Claude Code's
+    /// OpenTelemetry to the same org, show every change as a diff and ask first, then check one session arrives
+    Init {
+        /// The memory's server (else the signed-in one, else the plugin's own)
+        server: Option<String>,
+        #[arg(long)]
+        org: Option<String>,
+        /// Only these agents: claude-code, codex (comma-separated)
+        #[arg(long)]
+        harness: Vec<String>,
+        /// Yes to every question
+        #[arg(long, short)]
+        yes: bool,
+        /// Show the changes, and change nothing
+        #[arg(long)]
+        dry_run: bool,
+        /// Take out everything init put in (and revoke its ingest key)
+        #[arg(long)]
+        remove: bool,
+        /// Set up the agents under this home directory instead of yours
+        #[arg(long)]
+        path: Option<std::path::PathBuf>,
+        /// Leave Claude Code's OpenTelemetry export off
+        #[arg(long)]
+        no_otel: bool,
+        /// Don't run the check session
+        #[arg(long)]
+        no_verify: bool,
+    },
     /// One of the memory's named metrics as JSON, answered as you see the memory (AMPUP_MEMORY_URL, AMPUP_MEMORY_TOKEN
     /// and AMPUP_MEMORY_ORG sign a service in)
     Metric {
@@ -316,6 +345,30 @@ async fn run() -> Result<()> {
                 sso,
                 create_org,
             )
+            .await
+        }
+        Cmd::Init {
+            server,
+            org,
+            harness,
+            yes,
+            dry_run,
+            remove,
+            path,
+            no_otel,
+            no_verify,
+        } => {
+            memstore_client::init::run(memstore_client::init::Options {
+                server,
+                org,
+                harness,
+                yes,
+                dry_run,
+                remove,
+                path,
+                no_otel,
+                no_verify,
+            })
             .await
         }
         Cmd::Hook {
