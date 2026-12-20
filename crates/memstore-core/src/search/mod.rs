@@ -470,6 +470,35 @@ pub fn keyword_only(e: &anyhow::Error) {
     }
 }
 
+/// Whether the local model is still to be fetched ([`embed::fetch_pending`]): if so, the fetch is started on a task
+/// of its own (one at a time; a failed one is tried again by the next search, after [`embed::LOAD_REST`]) and the
+/// caller goes on without vectors. A search on a fresh install, and a standalone server's warm-up, waited on the
+/// whole download: a minute, while the agent that asked gave up after 30 s.
+fn model_coming() -> bool {
+    static FETCHING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !embed::fetch_pending() {
+        return false;
+    }
+    if !FETCHING.swap(true, std::sync::atomic::Ordering::AcqRel) {
+        crate::log_org::spawn(async {
+            let t = std::time::Instant::now();
+            match embed::embed(vec!["warm up".into()]).await {
+                Ok(_) => {
+                    // What `/doctor` said of the searches that went without it no longer holds.
+                    *UNEMBEDDED_WHY.lock().unwrap() = None;
+                    eprintln!(
+                        "embeddings: local model fetched and loaded in {} ms: searches rank by meaning again",
+                        t.elapsed().as_millis()
+                    )
+                }
+                Err(e) => eprintln!("embeddings: fetching the local model failed: {e:#}"),
+            }
+            FETCHING.store(false, std::sync::atomic::Ordering::Release);
+        });
+    }
+    true
+}
+
 /// [`embed_text`] for a search, given about two seconds through an API ([`query_embed_try`]), or None where the
 /// embedder fails or doesn't answer in that time ([`keyword_only`]): the search ranks by keyword alone rather than
 /// wait on it (an API's request had no deadline, and five tries over 15 s of backoff).
@@ -479,6 +508,13 @@ pub fn keyword_only(e: &anyhow::Error) {
 /// another, and each would wait out the embedder again): they use a cached query's vector, or rank by keyword
 /// alone. A query the API refuses fails alone.
 pub async fn embed_query(text: &str) -> Option<Vec<f32>> {
+    if model_coming() {
+        keyword_only(&anyhow::anyhow!(
+            "the local embedding model is being fetched into {}",
+            embed::model_dir().display()
+        ));
+        return None;
+    }
     if QUERY_EMBED_FAILED
         .lock()
         .unwrap()
@@ -561,6 +597,9 @@ const QUERY_EMBED_REST: std::time::Duration = std::time::Duration::from_secs(10)
 
 /// [`embed_tail`], or None where the embedder fails ([`keyword_only`]): the tail is matched by its words.
 pub async fn embed_tail_or_none(texts: &[String]) -> Option<Vec<Vec<f32>>> {
+    if !texts.is_empty() && model_coming() {
+        return None;
+    }
     embed_tail(texts).await.map_err(|e| keyword_only(&e)).ok()
 }
 

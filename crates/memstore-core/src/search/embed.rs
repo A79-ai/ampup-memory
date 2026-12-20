@@ -5,7 +5,8 @@
 //! Backends:
 //! - `local`: a fastembed model run in-process (default `Xenova/bge-small-en-v1.5`, 384 dims).
 //!   Any model fastembed ships can be named; its files (about 130 MB for the default) are fetched
-//!   from Hugging Face (`HF_ENDPOINT`, default huggingface.co) on first use into [`model_dir`]
+//!   from Hugging Face (`HF_ENDPOINT`, default huggingface.co) on first use into [`model_dir`], on a task of its own
+//!   while searches rank by keyword alone ([`fetch_pending`]),
 //!   (`AMPUP_MEMORY_MODEL_DIR`, default `~/.cache/memstore/models`), and load from there with no
 //!   network after. `ampup-memory embed warmup` fetches them ahead of time. With `HF_HUB_OFFLINE=1`
 //!   nothing is fetched. A model that can't load (not fetched yet, and no network) isn't tried
@@ -518,10 +519,11 @@ pub fn readiness() -> Readiness {
         };
     }
     match model_cached() {
-        // Not fetched yet: offline it never will be; online the first search fetches it.
+        // Not fetched yet: offline it never will be; online the first search starts fetching it, and searches rank
+        // by keyword alone until it's loaded ([`fetch_pending`]).
         Some(false) => Readiness {
             ok: false,
-            keyword_only: offline(),
+            keyword_only: true,
             why: model_status(),
         },
         _ => Readiness {
@@ -530,6 +532,22 @@ pub fn readiness() -> Readiness {
             why: None,
         },
     }
+}
+
+/// Whether this process has loaded the local model once: from then on it is on disk, and [`fetch_pending`] needn't
+/// look.
+static LOADED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether the local model's files still have to be fetched before anything can embed (about 130 MB for the default,
+/// which took a minute on a laptop): a search ranks by keyword alone meanwhile, rather than wait on the fetch
+/// ([`super::embed_query`]). False for an API, once the model loaded, and with `HF_HUB_OFFLINE` (no fetch comes: a
+/// load fails at once, and says why).
+pub fn fetch_pending() -> bool {
+    matches!(provider(), Provider::Local { .. })
+        && !off()
+        && !LOADED.load(std::sync::atomic::Ordering::Relaxed)
+        && !offline()
+        && model_cached() == Some(false)
 }
 
 /// The local model, from [`model_dir`], fetched there first if it isn't (unless `HF_HUB_OFFLINE` says not to).
@@ -563,6 +581,7 @@ fn load_local(model: &fastembed::EmbeddingModel) -> Result<fastembed::TextEmbedd
     ) {
         Ok(m) => {
             *LOAD_FAILED.lock() = None;
+            LOADED.store(true, std::sync::atomic::Ordering::Relaxed);
             Ok(m)
         }
         Err(e) => Err(failed(format!(
