@@ -35,6 +35,7 @@ const run = await mem.session({ task: "Handle a refund request for order 8841", 
 console.log(run.opening.advice); // what the memory has learned for this kind of task, or null
 console.log((await run.advice({ question: "Issue the $620 refund", moment: "next" })).advice); // next, fork, stuck, done
 await run.end({ outcome: "refund issued after sign-off", reward: 1 }); // -1 (failed) to 1 (succeeded)
+// graded: true when the reward is your program's own check of the run (a test, a task's grader), not the agent's word
 // await mem.endSession(sessionId, { outcome: "done" }); // or end one by its id, from another process or a fresh client
 
 await mem.reward(run.id, -1, "the customer disputed it"); // or reward it later, once you know
@@ -186,7 +187,7 @@ those.
 | `episode(episodeId)` | `POST /episode` | the episode's text, or `null` |
 | `session({task, harness})` | `POST /sessions` | a `Session`: `id`, `task`, `opening` (the advice served at its start) |
 | `session.advice({question, moment, conversation})` | `POST /advice` | advice for the task or the step at hand, recorded in the session |
-| `session.end({outcome, reward, transcript, reason})` | `POST /sessions/end` | `{ended, served, session_id}` |
+| `session.end({outcome, reward, graded, usage, transcript, reason, keep})` | `POST /sessions/end` | `{ended, served, session_id}` |
 | `endSession(sessionId, {outcome, reward, transcript, reason, task})` | `POST /sessions/end` | the same, for a session by its id |
 | `advice(question)` | `POST /advice` | advice outside any session |
 | `callTool(name, args)` | `POST /mcp` | one of the server's MCP tools (`start_session`, `get_advice`, `search_memory`, ...): its text |
