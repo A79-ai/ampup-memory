@@ -3196,3 +3196,40 @@ async fn a_meetings_notes_are_read_once_where_one_covers_their_readers() {
     reads(bob, &[]).await;
     reads(carol, &[]).await;
 }
+
+/// A feedback table can hold votes unrelated to the requested facts. A matching
+/// vote must still be checked against current access, even on a warmed store.
+#[tokio::test]
+async fn a_private_vote_disappears_when_its_source_is_forgotten() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = crate::local_store(dir.path()).await;
+    let scope = Scope::Org;
+    store.ensure_scope(&scope).await.unwrap();
+    let alice = Principal::new("alice", &[]);
+    let bob = Principal::new("bob", &[]);
+    let ep = Episode::new("note:private", b"The release shipped", &["user:alice"]);
+    let source = ep.episode_id.clone();
+    let fact = Fact::new("release", "status", "shipped").from_episodes(&[&ep]);
+    let id = fact.fact_id.to_string();
+    store.commit(&scope, "alice", &[ep], &[fact]).await.unwrap();
+    let args = json!({"fact_id": id, "signal": "positive"});
+    memstore::feedback::give(&store, &scope, &alice, true, &args)
+        .await
+        .unwrap();
+    let votes = async |reader: &Principal, target: &str| {
+        let facts = [(target.to_string(), vec![source.clone()])];
+        memstore::feedback::tallies(&store, &scope, reader, &facts, false)
+            .await
+            .unwrap()
+    };
+    assert!(votes(&alice, "unrelated").await.is_empty());
+    assert_eq!(votes(&alice, &id).await[&id].positive, 1);
+    assert!(votes(&bob, &id).await.is_empty());
+    assert!(
+        store
+            .forget(&scope, "alice", &source, |_| true)
+            .await
+            .unwrap()
+    );
+    assert!(votes(&alice, &id).await.is_empty());
+}

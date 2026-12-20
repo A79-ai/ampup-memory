@@ -2443,6 +2443,37 @@ fn added_batches<'a>(was: &[RecordBatch], now: &'a [RecordBatch]) -> Option<Vec<
     )
 }
 
+/// A reload or compaction may change the ledger's Arrow buffers and batch boundaries.
+/// Keep the old batches for the incremental build only if every old row, in order,
+/// still matches across all columns. Compare slices on the build's blocking thread.
+/// A deletion, edit, reorder or incompatible schema falls back to a full build.
+fn ledger_with_prefix(was: &[RecordBatch], now: &[RecordBatch]) -> Option<Vec<RecordBatch>> {
+    let mut result = was.to_vec();
+    let mut previous = was.iter().filter(|b| b.num_rows() != 0);
+    let mut head = previous.next();
+    let mut offset = 0;
+    for batch in now {
+        let mut at = 0;
+        while at < batch.num_rows() {
+            let Some(old) = head else {
+                result.push(batch.slice(at, batch.num_rows() - at));
+                break;
+            };
+            let n = (old.num_rows() - offset).min(batch.num_rows() - at);
+            if old.slice(offset, n) != batch.slice(at, n) {
+                return None;
+            }
+            at += n;
+            offset += n;
+            if offset == old.num_rows() {
+                head = previous.next();
+                offset = 0;
+            }
+        }
+    }
+    head.is_none().then_some(result)
+}
+
 /// Whether a table of `stamp` is read behind the state held for `key`: it holds only batches that state was built
 /// from, and fewer.
 fn behind_held(
@@ -3339,6 +3370,12 @@ impl Vis {
         let none: Arc<Vec<RecordBatch>> = Arc::default();
         (from[CLOSED], to[CLOSED]) = (none.clone(), none.clone());
         (from[RETRACTED], to[RETRACTED]) = (none.clone(), none);
+        // Only normalize the temporary comparison. Cache the actual new stamp.
+        if !Arc::ptr_eq(&from[0], &to[0]) && added_batches(&from[0], &to[0]).is_none() {
+            let rows = ledger_with_prefix(&from[0], &to[0]).ok_or("the ledger rewritten")?;
+            to[0] = Arc::new(rows);
+            step("ledger prefix");
+        }
         let added = self.added_since(ns, &from, &to, false, reacl)?;
         let retired = self.retirements(&built_from[RETRACTED], &now[RETRACTED], &added.commits)?;
         // The closures change when a row was written since, or a new commit holds one written before it landed.
@@ -3351,7 +3388,7 @@ impl Vis {
                     })
                 }));
         step("only added");
-        let ledger = added_batches(&built_from[0], &now[0]).ok_or("the ledger rewritten")?;
+        let ledger = added_batches(&from[0], &to[0]).ok_or("the ledger rewritten")?;
         let new_batches: HashSet<usize> = added_batches(&built_from[1], &now[1])
             .ok_or("the episodes rewritten")?
             .into_iter()

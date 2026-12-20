@@ -254,9 +254,18 @@ pub async fn tallies(
     if rows.is_empty() {
         return Ok(HashMap::new());
     }
-    let vis = store.visibility(scope, MAIN).await?;
     let wanted: HashMap<&str, &Vec<String>> =
         facts.iter().map(|(f, eps)| (f.as_str(), eps)).collect();
+    // An unrelated vote (including feedback on a skill) can't contribute. Check just
+    // the target column before asking for a fresh visibility build. A match still
+    // needs every commit, deletion and reader check below.
+    if !rows.iter().any(|b| {
+        let ids = crate::text(b, "fact_id").expect("fact_id");
+        (0..ids.len()).any(|i| wanted.contains_key(ids.value(i)))
+    }) {
+        return Ok(HashMap::new());
+    }
+    let vis = store.visibility(scope, MAIN).await?;
     // The newest vote per (fact, giver).
     let mut newest: BTreeMap<(String, String), Vote> = BTreeMap::new();
     for b in rows.iter() {
