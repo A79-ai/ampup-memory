@@ -28,5 +28,7 @@ RUN=$?
 sleep 8  # the server writes an ended session within seconds; traces export in a batch
 "$PY" "$HERE/check.py" "$HERE/cassettes/$S.json" "http://127.0.0.1:$PORT" "$SESSIONS"
 CHECK=$?
+# A live run that disagrees keeps its recording beside its logs, as the next record of it overwrites the cassette.
+[ "$MODE" = record ] && [ $CHECK -ne 0 ] && cp "$HERE/cassettes/$S.json" "$D/cassette.json"
 [ $RUN -ne 0 ] && { echo "run failed ($RUN): see $D/run.log"; tail -5 "$D/run.log"; }
 exit $((RUN || CHECK))

@@ -19,7 +19,8 @@ import logging
 import threading
 import time
 from collections import OrderedDict
-from collections.abc import Mapping
+from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -56,7 +57,15 @@ REMEMBER_DESCRIPTION = (
 )
 
 
-def usage_of_transcript(path: str | None, start: Mapping[str, int] | None = None) -> dict[str, Any] | None:
+@dataclass(frozen=True)
+class RunStart:
+    """Where a session's transcripts stood when a run began (`run_start`): each file's end, and the time."""
+
+    ends: dict[str, int] = field(default_factory=dict)
+    at: float = 0.0
+
+
+def usage_of_transcript(path: str | None, start: RunStart | None = None) -> dict[str, Any] | None:
     """`_usage_of_transcript`, never raising: memory never stops the agent."""
     try:
         return _usage_of_transcript(path, start)
@@ -65,22 +74,23 @@ def usage_of_transcript(path: str | None, start: Mapping[str, int] | None = None
         return None
 
 
-def transcript_ends(path: str | None) -> dict[str, int]:
-    """Where a session's transcripts end now, by file: the main one (`transcript_path`) and each of its sub-agents'
-    (`<session>/subagents/*.jsonl`), each at its last whole line. Taken when a run starts, so `usage_of_transcript`
-    counts that run alone: a resumed session's transcript holds the earlier runs too. Never raises."""
-    out: dict[str, int] = {}
-    if not path:
-        return out
-    main = Path(path)
-    for f in [main, *_subagent_files(main)]:
-        try:
-            with f.open("rb") as fh:
-                data = fh.read()
-        except OSError:
-            continue
-        out[str(f)] = data.rfind(b"\n") + 1
-    return out
+def run_start(path: str | None) -> RunStart:
+    """Where a session's transcripts stand now: the main one (`transcript_path`) and each of its sub-agents'
+    (`<session>/subagents/*.jsonl`), each at its last whole line, and the time. Taken at a run's first prompt, so
+    `usage_of_transcript` counts that run alone: a resumed session's transcript holds the earlier runs, and a forked
+    one's starts with a copy of them (dated as they were, before this prompt). Never raises."""
+    ends: dict[str, int] = {}
+    at = time.time()
+    if path:
+        main = Path(path)
+        for f in [main, *_subagent_files(main)]:
+            try:
+                with f.open("rb") as fh:
+                    data = fh.read()
+            except OSError:
+                continue
+            ends[str(f)] = data.rfind(b"\n") + 1
+    return RunStart(ends, at)
 
 
 def _subagent_files(main: Path) -> list[Path]:
@@ -103,24 +113,35 @@ def _lines(text: str) -> list[dict[str, Any]]:
     return out
 
 
-def _read_from(f: Path, start: Mapping[str, int] | None) -> list[dict[str, Any]]:
-    """A transcript file's entries from where `start` says it ended (`transcript_ends`), all of it where it says
-    nothing of the file (one made since); none where it can't be read."""
+def _read_from(f: Path, start: RunStart | None) -> list[dict[str, Any]]:
+    """A transcript file's entries this run wrote (see `run_start`): from where it ended then, or, for a file made
+    since, those dated from then on. None where it can't be read."""
     try:
         with f.open("rb") as fh:
-            fh.seek((start or {}).get(str(f), 0))
-            return _lines(fh.read().decode("utf-8", "replace"))
+            known = start is not None and str(f) in start.ends
+            fh.seek(start.ends[str(f)] if start is not None and known else 0)
+            entries = _lines(fh.read().decode("utf-8", "replace"))
     except OSError:
         return []
+    if start is None or known:
+        return entries
+    return [e for e in entries if (at := _dated(e)) is None or at >= start.at]
 
 
-def _usage_of_transcript(path: str | None, start: Mapping[str, int] | None) -> dict[str, Any] | None:
+def _dated(entry: dict[str, Any]) -> float | None:
+    try:
+        return datetime.fromisoformat(str(entry["timestamp"]).replace("Z", "+00:00")).timestamp()
+    except (KeyError, ValueError):
+        return None
+
+
+def _usage_of_transcript(path: str | None, start: RunStart | None) -> dict[str, Any] | None:
     """What a Claude Code run's model calls used, read from its transcript (`transcript_path`, a JSON line per entry)
     as the plugin's hook client reads it: each reply once by its message id (one entry per content block repeats the
     reply's usage), its sub-agents' from their own transcripts (`<session>/subagents/*.jsonl`) rather than the main
     one's copies, without the harness's `<synthetic>` replies; tool calls and those whose result was an error. Only
-    what was written after `start` (`transcript_ends` when the run began), where given. None where it can't be read
-    or says no usage."""
+    what the run wrote, where `start` (`run_start` at its first prompt) is given. None where it can't be read or says
+    no usage."""
     if not path:
         return None
     main = Path(path)

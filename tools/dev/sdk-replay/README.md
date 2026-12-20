@@ -18,12 +18,13 @@ exactly as they did live.
 | `subagent_background` | a background sub-agent that replies after the result |
 | `tool_raises` | a tool handler that raises |
 | `resume` | a second `query(resume=…)` on the first one's session |
+| `resume_fork` | the same with `fork_session`: a new session whose transcript starts with a copy of the first's |
 
 ## Run
 
 ```bash
 export BIN=target/debug/ampup-memory PY=/path/to/venv/bin/python  # ampup-memory[tracing] + claude-agent-sdk
-tools/dev/sdk-replay/drive.sh replay oneshot          # resume: drive.sh replay resume 2
+tools/dev/sdk-replay/drive.sh replay oneshot          # resume, resume_fork: drive.sh replay resume 2
 ```
 
 `drive.sh` starts a fresh `serve --local` on its own home and store, runs the scenario, waits for the session to end

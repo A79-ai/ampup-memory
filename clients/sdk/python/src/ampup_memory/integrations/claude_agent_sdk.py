@@ -36,7 +36,8 @@ from ampup_memory.integrations._core import (
     REMEMBER_DESCRIPTION,
     SEARCH_DESCRIPTION,
     Conversation,
-    transcript_ends,
+    RunStart,
+    run_start,
     usage_of_transcript,
 )
 
@@ -57,9 +58,9 @@ class ClaudeAgentMemory:
     ) -> None:
         self.conversation = Conversation(memory, harness=harness, thread=thread, keep=keep)
         self._transcript: str | None = None  # the run's transcript, as its hooks name it
-        # Where the session's transcripts ended when its first prompt came (`transcript_ends`): what it used is what
-        # was written after, as a resumed session's transcript holds the earlier runs too.
-        self._start: dict[str, int] | None = None
+        # Where the session's transcripts stood when its first prompt came (`run_start`): what it used is what was
+        # written after, as a resumed or forked session's transcript holds the earlier runs too.
+        self._start: RunStart | None = None
 
     @property
     def hooks(self) -> dict[HookEvent, list[HookMatcher]]:
@@ -119,7 +120,7 @@ class ClaudeAgentMemory:
         # The SDK's session id, as its traces name the run: before the first recall, which opens the session.
         self._transcript = data.get("transcript_path") or self._transcript
         if self._start is None:
-            self._start = await asyncio.to_thread(transcript_ends, self._transcript)
+            self._start = await asyncio.to_thread(run_start, self._transcript)
         if self.conversation.thread is None and data.get("session_id"):
             self.conversation.thread = data["session_id"]
         block = await self.conversation.arecall(data["prompt"])

@@ -52,11 +52,14 @@ export interface EndOptions {
   reason?: string;
 }
 
-/** Where each of a session's transcripts ended, by file (`transcriptEnds`). */
-export type TranscriptEnds = Record<string, number>;
+/** Where a session's transcripts stood when a run began (`runStart`): each file's end, and the time (ms). */
+export interface RunStart {
+  ends: Record<string, number>;
+  at: number;
+}
 
 /** `usageOfTranscriptOrThrow`, never throwing: memory never stops the agent. */
-export async function usageOfTranscript(path?: string | null, start?: TranscriptEnds | null): Promise<Usage | null> {
+export async function usageOfTranscript(path?: string | null, start?: RunStart | null): Promise<Usage | null> {
   try {
     return await usageOfTranscriptOrThrow(path, start);
   } catch (e) {
@@ -66,22 +69,25 @@ export async function usageOfTranscript(path?: string | null, start?: Transcript
 }
 
 /**
- * Where a session's transcripts end now, by file: the main one (`transcript_path`) and each of its sub-agents'
- * (`<session>/subagents/*.jsonl`), each at its last whole line. Taken when a run starts, so `usageOfTranscript`
- * counts that run alone: a resumed session's transcript holds the earlier runs too. Never throws.
+ * Where a session's transcripts stand now: the main one (`transcript_path`) and each of its sub-agents'
+ * (`<session>/subagents/*.jsonl`), each at its last whole line, and the time. Taken at a run's first prompt, so
+ * `usageOfTranscript` counts that run alone: a resumed session's transcript holds the earlier runs, and a forked
+ * one's starts with a copy of them (dated as they were, before this prompt). Never throws.
  */
-export async function transcriptEnds(path?: string | null): Promise<TranscriptEnds> {
-  const out: TranscriptEnds = Object.create(null);
-  if (!path) return out;
-  for (const f of [path, ...(await subagentFiles(path))]) {
-    try {
-      const data = await readFile(f);
-      out[f] = data.lastIndexOf(0x0a) + 1;
-    } catch {
-      // not there yet, or unreadable
+export async function runStart(path?: string | null): Promise<RunStart> {
+  const ends: Record<string, number> = Object.create(null);
+  const at = Date.now();
+  if (path) {
+    for (const f of [path, ...(await subagentFiles(path))]) {
+      try {
+        const data = await readFile(f);
+        ends[f] = data.lastIndexOf(0x0a) + 1;
+      } catch {
+        // not there yet, or unreadable
+      }
     }
   }
-  return out;
+  return { ends, at };
 }
 
 async function subagentFiles(path: string): Promise<string[]> {
@@ -90,11 +96,19 @@ async function subagentFiles(path: string): Promise<string[]> {
   return names.map((n) => join(subs, n));
 }
 
-/** A transcript file's text from where `start` says it ended, all of it where `start` says nothing of it. */
-async function readFrom(f: string, start?: TranscriptEnds | null): Promise<string> {
+/**
+ * A transcript file's entries this run wrote (see `runStart`): from where it ended then, or, for a file made since,
+ * those dated from then on.
+ */
+async function readFrom(f: string, start?: RunStart | null): Promise<Json[]> {
   const data = await readFile(f);
-  const from = start && Object.hasOwn(start, f) ? start[f] : 0;
-  return data.subarray(Math.min(from, data.length)).toString("utf8");
+  const known = !!start && Object.hasOwn(start.ends, f);
+  const entries = lines(data.subarray(known ? Math.min(start!.ends[f], data.length) : 0).toString("utf8"));
+  if (!start || known) return entries;
+  return entries.filter((e) => {
+    const at = Date.parse(String(e.timestamp ?? ""));
+    return Number.isNaN(at) || at >= start.at;
+  });
 }
 
 /** A transcript's entries; a line that isn't one (the last, half written) left out. */
@@ -116,20 +130,20 @@ function lines(text: string): Json[] {
  * the plugin's hook client reads it: each reply once by its message id (one entry per content block repeats the
  * reply's usage), its sub-agents' from their own transcripts (`<session>/subagents/*.jsonl`) rather than the main
  * one's copies, without the harness's `<synthetic>` replies; tool calls and those whose result was an error. Only
- * what was written after `start` (`transcriptEnds` when the run began), where given. null where it can't be read or
- * says no usage.
+ * what the run wrote, where `start` (`runStart` at its first prompt) is given. null where it can't be read or says
+ * no usage.
  */
-async function usageOfTranscriptOrThrow(path?: string | null, start?: TranscriptEnds | null): Promise<Usage | null> {
+async function usageOfTranscriptOrThrow(path?: string | null, start?: RunStart | null): Promise<Usage | null> {
   if (!path) return null;
   let entries: Json[];
   try {
-    entries = lines(await readFrom(path, start)).filter((e) => e.isSidechain !== true);
+    entries = (await readFrom(path, start)).filter((e) => e.isSidechain !== true);
   } catch {
     return null;
   }
   for (const f of await subagentFiles(path)) {
     try {
-      entries.push(...lines(await readFrom(f, start)));
+      entries.push(...(await readFrom(f, start)));
     } catch {
       // gone, or unreadable
     }

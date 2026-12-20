@@ -50,16 +50,17 @@ class _WholeRuns(SpanProcessor):
     @staticmethod
     def _housekeeping(span: ReadableSpan) -> bool:
         """A trace of its own for an MCP connection's setup (`initialize`, `notifications/initialized`, `tools/list`,
-        `ping`), as the MCP SDK traces the in-process server an adapter's tools run on, in a run's trace or one of its
-        own: no run's work, so not sent. Nor is a tool call that server traces with no parent at all (`tools/call`):
+        `ping`), as the MCP SDK traces the in-process server an adapter's tools run on: no run's work, and no session
+        to read it with, so not sent. Nor is a tool call that server traces with no parent at all (`tools/call`):
         Claude Code sends an in-process tool's call without the run's trace context, so the MCP SDK starts a trace
         of its own for it, a second copy of a call the run's trace already has (its tool span, with the arguments
         and the result), with no session. One whose caller sent its context (a remote parent) is a run's, and kept."""
         attrs = span.attributes or {}
         method = str(attrs.get("mcp.method.name", ""))
+        top = span.parent is None or span.parent.is_remote
         if method == "tools/call":
             return span.parent is None
-        return method in ("initialize", "tools/list", "ping") or method.startswith("notifications/")
+        return top and _setup(method)
 
     def on_start(self, span: Span, parent_context: Context | None = None) -> None:
         if span.parent is None or span.parent.is_remote:
@@ -94,18 +95,27 @@ class _WholeRuns(SpanProcessor):
         return self._export.force_flush(timeout_millis)
 
 
+def _setup(method: str) -> bool:
+    return method in ("initialize", "tools/list", "ping") or method.startswith("notifications/")
+
+
 def _run(spans: list[ReadableSpan], top: ReadableSpan) -> list[ReadableSpan]:
-    """A run's spans as they are sent: without the MCP SDK's `tools/call` copy of a tool call the run already has as
-    a tool span (an in-process tool's call is traced by both), and with each Claude Code sub-agent's tokens on its
-    span (`_sub_agent_tokens`)."""
+    """A Claude Agent SDK run's spans as they are sent (any other's as they are): without what the MCP SDK traces of
+    the in-process server its tools run on, a connection's setup and a `tools/call` copy of a call the run already has
+    as a tool span (with its arguments and result), and with each Claude Code sub-agent's tokens on its span
+    (`_sub_agent_tokens`)."""
+    if not top.name.startswith("ClaudeAgentSDK."):
+        return [*spans, top]
     tools = {str((s.attributes or {}).get("tool.name", "")) for s in spans if _kind(s) == "TOOL"}
 
-    def copy(s: ReadableSpan) -> bool:
+    def mcp_copy(s: ReadableSpan) -> bool:
         a = s.attributes or {}
-        name = str(a.get("gen_ai.tool.name", ""))
-        return a.get("mcp.method.name") == "tools/call" and any(t == name or t.endswith(f"__{name}") for t in tools)
+        method, name = str(a.get("mcp.method.name", "")), str(a.get("gen_ai.tool.name", ""))
+        if method == "tools/call":
+            return any(t == name or t.endswith(f"__{name}") for t in tools)
+        return _setup(method)
 
-    kept = [s for s in spans if not copy(s)]
+    kept = [s for s in spans if not mcp_copy(s)]
     try:
         kept = _sub_agent_tokens(kept, top)
     except Exception as e:  # noqa: BLE001 (a trace is sent without them rather than not at all)

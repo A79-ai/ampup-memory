@@ -25,8 +25,8 @@ import {
   memoryContext,
   type ConversationOptions,
   type EndOptions,
-  transcriptEnds,
-  type TranscriptEnds,
+  runStart,
+  type RunStart,
   usageOfTranscript,
 } from "./core.js";
 
@@ -35,9 +35,9 @@ export const SERVER = "ampup-memory";
 export class ClaudeAgentMemory {
   readonly conversation: Conversation;
   private transcript?: string; // the run's transcript, as its hooks name it
-  // Where the session's transcripts ended when its first prompt came (`transcriptEnds`): what it used is what was
-  // written after, as a resumed session's transcript holds the earlier runs too.
-  private start?: TranscriptEnds;
+  // Where the session's transcripts stood when its first prompt came (`runStart`): what it used is what was written
+  // after, as a resumed or forked session's transcript holds the earlier runs too.
+  private start?: RunStart;
 
   constructor(opts: ConversationOptions = {}) {
     this.conversation = new Conversation({ ...opts, harness: opts.harness ?? "claude-agent-sdk" });
@@ -54,7 +54,7 @@ export class ClaudeAgentMemory {
               // The SDK's session id, as its traces name the run: before the first recall, which opens the session.
               c.thread ??= input.session_id || undefined;
               this.transcript = input.transcript_path || this.transcript;
-              this.start ??= await transcriptEnds(this.transcript);
+              this.start ??= await runStart(this.transcript);
               const context = memoryContext(await c.recall(input.prompt));
               return { hookSpecificOutput: { hookEventName: "UserPromptSubmit", additionalContext: context } };
             },
