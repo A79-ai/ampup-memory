@@ -21,7 +21,7 @@ trap 'kill $SERVE 2>/dev/null' EXIT
 for _ in $(seq 1 120); do curl -s -o /dev/null "http://127.0.0.1:$PORT/health" && break; sleep 1; done
 mkdir -p "$D/work"
 (cd "$D/work" && env -i PATH="$PATH" HOME="$D/home" CLAUDE_CONFIG_DIR="$D/home/.claude" TMPDIR="$D/home/tmp" \
-  PYTHONPATH="$HERE" CLAUDE_CODE_OAUTH_TOKEN="${CLAUDE_CODE_OAUTH_TOKEN:-}" \
+  PYTHONPATH="$HERE" INSTRUMENT_FIRST="${INSTRUMENT_FIRST:-}" CLAUDE_CODE_OAUTH_TOKEN="${CLAUDE_CODE_OAUTH_TOKEN:-}" \
   "$PY" "$HERE/run.py" "$MODE" "$S" "$HERE/cassettes/$S.json" "http://127.0.0.1:$PORT" "$D/home") > "$D/run.log" 2>&1
 RUN=$?
 sleep 8  # the server writes an ended session within seconds; traces export in a batch
