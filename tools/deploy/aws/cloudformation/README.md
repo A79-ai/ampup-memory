@@ -156,7 +156,11 @@ https://console.aws.amazon.com/cloudformation/home?region=us-east-1#/stacks/quic
 - A stack update applies the template's objects again. It keeps the engine's running image: after install, the
   image belongs to the agent and follows the control plane's desired state. A new `EnrollmentToken` enrolls an
   install that has no credential yet.
-- Deleting the stack removes the Ingress first and waits for the ALB to go. Then it removes the namespace, the
+- Deleting the stack first tells the control plane the install is going away (a Job runs `ampup-memory deployment
+  retire` with the stack's deployment credential), so the deployment is revoked instead of turning stale in the
+  console. It is best-effort and waits at most 3 minutes: an engine image without `retire`, or a control plane that
+  can't be reached, only leaves the deployment for an admin to revoke on the console's Deployments page.
+- It then removes the Ingress and waits for the ALB to go. Then it removes the namespace, the
   cluster and the network. The bucket and the Glue databases stay. To remove the memory too, delete them yourself.
   Installing again in the same account and region makes new Glue databases under the new stack's id, so the old
   ones don't get in its way. They still name the old bucket's tables: delete them with the bucket

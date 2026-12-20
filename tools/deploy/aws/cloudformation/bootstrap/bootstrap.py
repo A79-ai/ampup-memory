@@ -260,7 +260,7 @@ def read_secret(kube, name, key):
 def kube_base(request, props, deadline):
     kube = Kube(props["ClusterName"], props["Region"])
     if request == "Delete":
-        return delete_base(kube, deadline)
+        return delete_base(kube, props, deadline)
 
     # Auto Mode creates no StorageClass or IngressClass of its own: these are the agent's volume and the ALB.
     kube.apply(obj("storage.k8s.io/v1", "StorageClass", "memstore-ebs", namespaced=False,
@@ -389,12 +389,72 @@ def enroll(kube, props):
         }}}))
 
 
-def delete_base(kube, deadline):
+RETIRE_SECS = 180
+
+
+def retire(kube, props, deadline):
+    """
+    Tells the control plane this install is going away, so it revokes the deployment rather than listing it stale.
+    Best-effort and bounded: a delete never waits on, or fails for, the control plane (an engine image without
+    `deployment retire`, a control plane that is down, a credential already revoked). Runs before the namespace,
+    which holds the credential, goes.
+    """
+    if kube.get("Secret", "memstore-deployment") is None:
+        print("not enrolled: nothing to retire")
+        return
+    until = min(deadline, time.time() + RETIRE_SECS)
+    # The image the engine runs now (the agent's, after install): the stack's own may predate `retire`.
+    live = kube.get("Deployment", "memstore")
+    image = props["EngineImage"]
+    if live:
+        engine = next((c for c in live["spec"]["template"]["spec"]["containers"] if c["name"] == "memstore"), {})
+        image = engine.get("image", image)
+    nonroot = {"runAsNonRoot": True, "runAsUser": 65532, "runAsGroup": 65532, "allowPrivilegeEscalation": False,
+               "readOnlyRootFilesystem": True, "capabilities": {"drop": ["ALL"]}}
+    kube.delete("Job", "memstore-retire")
+    kube.wait_gone("Job", "memstore-retire", until)
+    kube.create_if_absent(obj("batch/v1", "Job", "memstore-retire", spec={
+        "backoffLimit": 1,
+        "activeDeadlineSeconds": RETIRE_SECS,
+        "template": {"metadata": {"labels": {"app": "memstore-retire"}}, "spec": {
+            "restartPolicy": "Never",
+            "automountServiceAccountToken": False,
+            "nodeSelector": {"kubernetes.io/arch": "amd64"},
+            "enableServiceLinks": False,
+            "securityContext": {"fsGroup": 65532, "seccompProfile": {"type": "RuntimeDefault"}},
+            "containers": [{
+                "name": "retire",
+                "image": image,
+                "command": ["ampup-memory", "deployment", "retire", "--credential", "/etc/memstore/deployment.json"],
+                "env": [{"name": "HOME", "value": "/tmp"}],
+                "volumeMounts": [{"name": "credential", "mountPath": "/etc/memstore", "readOnly": True},
+                                 {"name": "tmp", "mountPath": "/tmp"}],
+                "securityContext": nonroot,
+            }],
+            "volumes": [{"name": "credential", "secret": {"secretName": "memstore-deployment", "defaultMode": 0o440}},
+                        {"name": "tmp", "emptyDir": {}}],
+        }}}))
+    while time.time() < until:
+        status = (kube.get("Job", "memstore-retire") or {}).get("status", {})
+        if status.get("succeeded"):
+            print("retired the deployment with the control plane")
+            return
+        if status.get("failed") or any(c.get("type") == "Failed" for c in status.get("conditions") or []):
+            break
+        time.sleep(5)
+    print("could not retire the deployment (it stays listed until revoked in the console); deleting anyway")
+
+
+def delete_base(kube, props, deadline):
     try:
         kube.get("Namespace", NS)
     except Exception as e:  # the cluster is gone or unreachable: nothing of ours is left to remove
         print(f"cluster unreachable, nothing to delete: {e}")
         return {}
+    try:
+        retire(kube, props, deadline)
+    except Exception as e:  # never in the delete's way
+        print(f"retiring the deployment failed, deleting anyway: {e}")
     # The Ingress first: its finalizer holds it until the ALB and its security groups are gone, which the VPC's
     # deletion needs.
     kube.delete("Ingress", "memstore")
