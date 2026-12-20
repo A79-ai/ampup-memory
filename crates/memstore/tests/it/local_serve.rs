@@ -7,12 +7,32 @@ use std::time::{Duration, Instant};
 use memstore::{Episode, Fact, Scope};
 use serde_json::{Value, json};
 
+/// A port for a server a test starts, from 20000-31999: below the OS's ephemeral range (Linux from 32768, macOS from
+/// 49152), where port 0 binds and every outgoing connection's local port come from. A port taken from that range and
+/// released is soon handed to another socket (this run's own HTTP clients, or a test in another nextest process), and
+/// the server then fails to bind it. A random start keeps parallel test processes apart, and one process never gets
+/// the same port twice.
 pub(crate) fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
+    use std::collections::HashSet;
+    use std::hash::{BuildHasher, RandomState};
+    use std::sync::Mutex;
+    static GIVEN: Mutex<Option<HashSet<u16>>> = Mutex::new(None);
+    const LOW: u16 = 20000;
+    const SPAN: u16 = 12000;
+    let mut given = GIVEN.lock().unwrap();
+    let given = given.get_or_insert_with(HashSet::new);
+    let start = (RandomState::new().hash_one(std::process::id()) % u64::from(SPAN)) as u16;
+    for i in 0..SPAN {
+        let port = LOW + (start + i) % SPAN;
+        if given.contains(&port) {
+            continue;
+        }
+        if std::net::TcpListener::bind(("127.0.0.1", port)).is_ok() {
+            given.insert(port);
+            return port;
+        }
+    }
+    panic!("no free port in {LOW}-{}", LOW + SPAN - 1)
 }
 
 /// The real binary, serving `dir` on `port`.
@@ -53,7 +73,7 @@ pub(crate) async fn serve_local(dir: &std::path::Path, port: u16, env: &[(&str, 
         .stderr(Stdio::inherit())
         .spawn()
         .unwrap();
-    let server = Server(child);
+    let mut server = Server(child);
     let http = reqwest::Client::new();
     let up = Instant::now();
     while http
@@ -62,12 +82,23 @@ pub(crate) async fn serve_local(dir: &std::path::Path, port: u16, env: &[(&str, 
         .await
         .is_err()
     {
+        // A server that stopped (its port taken, a bad argument) is reported now, not after the whole wait.
+        if let Some(status) = server.0.try_wait().unwrap() {
+            panic!(
+                "the server on port {port} exited before it answered: {status} (its stderr is above)"
+            );
+        }
         assert!(
             up.elapsed() < Duration::from_secs(60),
             "server never came up"
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
+    // Something answered: it must be this server, not another process that holds the port.
+    assert!(
+        server.0.try_wait().unwrap().is_none(),
+        "port {port} answered, but not from the server this test started"
+    );
     server
 }
 
