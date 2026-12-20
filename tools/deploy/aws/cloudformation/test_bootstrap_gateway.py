@@ -1,7 +1,8 @@
 """
 A model gateway with its own CA (bootstrap.py `gateway_ca`): the engine trusts that CA beside the public ones, whatever
-CloudFormation's form did to the PEM's lines, and a stack without one keeps its system roots. Standard library only:
-boto3 and botocore are stubbed and Kubernetes is a fake.
+CloudFormation's form did to the PEM's lines, and a stack without one keeps its system roots. The stack's zones
+(`zones`): ones EKS supports and a PrivateLink gateway's endpoint service is in, fixed once the subnets exist.
+Standard library only: boto3 and botocore are stubbed, and Kubernetes and EC2 are fakes.
 """
 
 import os
@@ -93,6 +94,63 @@ class GatewayCa(unittest.TestCase):
         self.assertFalse([v for v in engine["env"] if v["name"] == "SSL_CERT_FILE"])
         self.assertFalse([m for m in engine["volumeMounts"] if m["name"] == "gateway-ca"])
         self.assertEqual(d["spec"]["template"]["metadata"]["annotations"], {"memstore.ampup.ai/model-key": "k"})
+
+
+ZONE_IDS = {"us-east-1a": "use1-az3", "us-east-1b": "use1-az1", "us-east-1c": "use1-az2", "us-east-1d": "use1-az4",
+            "us-east-1e": "use1-az5", "us-east-1f": "use1-az6"}
+
+
+class Ec2:
+    def __init__(self, service_zones=None, subnet_zones=()):
+        self.service_zones, self.subnet_zones = service_zones, subnet_zones
+
+    def describe_vpc_endpoint_services(self, ServiceNames):
+        if self.service_zones is None:
+            raise RuntimeError("InvalidServiceName")
+        return {"ServiceDetails": [{"ServiceName": ServiceNames[0], "AvailabilityZones": self.service_zones}]}
+
+    def describe_subnets(self, Filters):
+        return {"Subnets": [{"AvailabilityZone": z} for z in self.subnet_zones]}
+
+    def describe_availability_zones(self, ZoneNames):
+        return {"AvailabilityZones": [{"ZoneName": z, "ZoneId": ZONE_IDS[z]} for z in ZoneNames]}
+
+
+def zone_props(service=""):
+    return {"Region": "us-east-1", "AccountId": "123456789012", "VpcId": "vpc-1", "Zones": sorted(ZONE_IDS),
+            "EndpointService": service}
+
+
+class Zones(unittest.TestCase):
+    def pick(self, ec2, service="", request="Create", physical=""):
+        b.boto3.client = lambda *a, **k: ec2
+        return b.zones(request, zone_props(service), physical)
+
+    def test_a_new_stack_skips_a_zone_eks_cannot_use(self):
+        self.assertEqual(self.pick(Ec2()), {"A": "us-east-1b", "B": "us-east-1c"})
+
+    def test_with_privatelink_the_zones_are_ones_the_service_is_in(self):
+        ec2 = Ec2(service_zones=["us-east-1a", "us-east-1d", "us-east-1f"])
+        self.assertEqual(self.pick(ec2, "com.amazonaws.vpce.us-east-1.vpce-svc-1"), {"A": "us-east-1d", "B": "us-east-1f"})
+
+    def test_a_service_in_one_usable_zone_is_refused_with_what_to_do(self):
+        with self.assertRaisesRegex(ValueError, "add zones to the service's load balancer"):
+            self.pick(Ec2(service_zones=["us-east-1a", "us-east-1c"]), "com.amazonaws.vpce.us-east-1.vpce-svc-1")
+
+    def test_a_service_that_does_not_allow_the_account_is_named(self):
+        with self.assertRaisesRegex(ValueError, "allow arn:aws:iam::123456789012:root"):
+            self.pick(Ec2(service_zones=None), "com.amazonaws.vpce.us-east-1.vpce-svc-1")
+
+    def test_an_existing_stack_keeps_its_zones(self):
+        # An older stack gaining the resource: its subnets' zones, whatever this function would pick today.
+        self.assertEqual(self.pick(Ec2(subnet_zones=["us-east-1b", "us-east-1a"])), {"A": "us-east-1a", "B": "us-east-1b"})
+        self.assertEqual(self.pick(Ec2(), request="Update", physical="zones/us-east-1a,us-east-1b"),
+                         {"A": "us-east-1a", "B": "us-east-1b"})
+
+    def test_an_update_to_a_service_that_misses_the_stacks_zones_is_refused_not_replaced(self):
+        with self.assertRaisesRegex(ValueError, "the stack's subnets are in us-east-1a, us-east-1b"):
+            self.pick(Ec2(service_zones=["us-east-1b", "us-east-1c"]), "com.amazonaws.vpce.us-east-1.vpce-svc-1",
+                      request="Update", physical="zones/us-east-1a,us-east-1b")
 
 
 if __name__ == "__main__":

@@ -59,6 +59,9 @@ def handler(event, context):
         data = {}
         if kind == "Custom::ImageRef":
             data = image_ref(props)
+        elif kind == "Custom::Zones":
+            data = zones(request, props, event.get("PhysicalResourceId", ""))
+            physical = f"zones/{data['A']},{data['B']}" if data else physical
         elif kind == "Custom::KubeBase":
             data = kube_base(request, props, deadline)
         elif kind == "Custom::KubeEngine":
@@ -90,6 +93,52 @@ def respond(event, status, physical, data, reason):
         except Exception:
             traceback.print_exc()
             time.sleep(2 * (attempt + 1))
+
+
+# Zones where EKS can't place a cluster's control plane (its docs, "subnet requirements"): never chosen for the stack.
+EKS_UNSUPPORTED_ZONE_IDS = {"use1-az3", "usw1-az2", "cac1-az3"}
+
+
+def zones(request, props, physical):
+    """The two zones the stack's subnets go in: the region's first two EKS supports, or, with a model gateway over
+    PrivateLink, the first two its endpoint service is in (an endpoint can only go in a zone the service's load
+    balancer covers, and zone names map to different zones in each account). Fixed at install: an update, or an
+    older stack gaining this resource, keeps the zones its subnets already have, and is refused rather than replace
+    them when a new endpoint service doesn't cover them."""
+    if request == "Delete":
+        return {}
+    ec2 = boto3.client("ec2", region_name=props["Region"])
+    service = (props.get("EndpointService") or "").strip()
+    covered = None
+    if service:
+        try:
+            found = ec2.describe_vpc_endpoint_services(ServiceNames=[service])["ServiceDetails"]
+        except Exception as e:
+            raise ValueError(
+                f"ModelGatewayEndpointService {service}: not found in {props['Region']}, or it doesn't allow this "
+                f"account yet (allow arn:aws:iam::{props['AccountId']}:root on the endpoint service) - {e}") from None
+        covered = set(found[0]["AvailabilityZones"]) if found else set()
+    kept = physical[len("zones/"):].split(",") if physical.startswith("zones/") else []
+    if not kept:
+        subnets = ec2.describe_subnets(Filters=[{"Name": "vpc-id", "Values": [props["VpcId"]]}])["Subnets"]
+        kept = sorted({s["AvailabilityZone"] for s in subnets})
+    if kept:
+        if covered is not None and not set(kept) <= covered:
+            raise ValueError(
+                f"the stack's subnets are in {', '.join(kept)}, and the endpoint service {service} is in "
+                f"{', '.join(sorted(covered)) or 'no zone'}: add those zones to its load balancer")
+        return {"A": kept[0], "B": kept[-1]}
+    names = props["Zones"]
+    ids = {z["ZoneName"]: z["ZoneId"] for z in ec2.describe_availability_zones(ZoneNames=names)["AvailabilityZones"]}
+    usable = [z for z in names if ids.get(z) not in EKS_UNSUPPORTED_ZONE_IDS]
+    if covered is not None:
+        usable = [z for z in usable if z in covered]
+    if len(usable) < 2:
+        raise ValueError(
+            f"the endpoint service {service} is in {', '.join(sorted(covered or [])) or 'no zone'} of this "
+            f"account's zones; the stack needs two it can use: add zones to the service's load balancer"
+            if covered is not None else f"fewer than two zones EKS supports in {props['Region']}")
+    return {"A": usable[0], "B": usable[1]}
 
 
 def image_ref(props):
