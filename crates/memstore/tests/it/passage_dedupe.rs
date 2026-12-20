@@ -385,7 +385,7 @@ async fn a_text_several_people_hold_reaches_each_only_through_their_own_copy() {
     assert!(!opens(s, &alice, &a_old).await);
 
     // Compact while Alice's forgotten copies are still stored. Interrupt the carry after its
-    // append by making the progress dataset readable but unable to write a new data file.
+    // commit by making the progress dataset readable but unable to write a new data file.
     store
         .rewrite_in(
             Some(&scope),
@@ -413,9 +413,10 @@ async fn a_text_several_people_hold_reaches_each_only_through_their_own_copy() {
     let restore = interrupt(dedupe::dir_uri(&store, &scope));
     dedupe::update(&store, &scope).await.unwrap_err();
     restore();
-    // Bob's unchanged row was copied alongside the original three. Forgetting each of
-    // Alice's notes wrote a new ACL commit, so neither old row is a carry target.
-    assert_eq!(v2(&store, &scope, TAG).await.unwrap(), (1, 4));
+    // Bob's unchanged row was carried in place (its file key written again), not copied beside
+    // the original three. Forgetting each of Alice's notes wrote a new ACL commit, so neither
+    // old row is a carry target.
+    assert_eq!(v2(&store, &scope, TAG).await.unwrap(), (1, 3));
     finds(s, "alice", &alice, json!({}), &[]).await;
     finds(s, "carol", &carol, json!({}), &[]).await;
     // Stop again with a recorded carry and one changed row written. The next update

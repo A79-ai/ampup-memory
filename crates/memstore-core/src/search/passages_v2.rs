@@ -635,9 +635,11 @@ pub async fn update(store: &Store, scope: &Scope) -> Result<(usize, usize, usize
         && let Some(o) = open(&o_uri).await?
     {
         gone = keys_of_files(&o, &clear).await?;
+        // A carry clears the rows of the files about to be added itself, or carries them where they are
+        // ([`super::carry`]).
         let now = if carrying {
             before = Some(o);
-            &clear[stale..]
+            &[][..]
         } else {
             &clear[..]
         };
@@ -696,13 +698,12 @@ pub async fn update(store: &Store, scope: &Scope) -> Result<(usize, usize, usize
     let retired = vis.superseded();
     let fresh_keys: Vec<&String> = fresh.iter().map(|(k, _)| *k).collect();
     let mut carried = HashSet::new();
-    if let Some(before) = &before {
+    if before.is_some() {
         running.step(format!(
             "deduplicated passage index of {scope}: carry from {} replaced files",
             replaced.len()
         ));
         let c = super::carry(
-            before,
             &o_uri,
             &f_uri,
             replaced,
