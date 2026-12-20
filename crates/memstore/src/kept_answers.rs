@@ -91,12 +91,15 @@ async fn timed_work<T>(ns: &str, why: &str, job: impl Future<Output = Result<T>>
     got
 }
 
-/// Resolves once no read waits on `tx`'s outcome: only the running entry's receiver is left ([`Running::done`]). Looked
+/// Resolves once no read waits on `tx`'s outcome: only the running entry's receiver is left ([`Running::done`]), or
+/// none once `listed` says the entry is no longer the one under way (a newer read's work replaced it). Looked
 /// at a few times a second; the work stops at its next await (a search's, after the batch of rows under way).
-async fn unwatched<T>(tx: &watch::Sender<Option<T>>) {
+async fn unwatched<T>(tx: &watch::Sender<Option<T>>, listed: impl Fn() -> bool) {
     loop {
         tokio::time::sleep(Duration::from_millis(200)).await;
-        if tx.receiver_count() <= 1 {
+        // The work's own entry among those under way holds a receiver while it is listed; once a newer read's work
+        // took its place, every receiver left is a read's.
+        if tx.receiver_count() <= listed() as usize {
             return;
         }
     }
@@ -491,9 +494,10 @@ pub fn changes() -> tokio::sync::broadcast::Receiver<String> {
     CHANGES.subscribe()
 }
 
-/// What working out an answer came to: the answer, or the failure's message and whether it was a shed
-/// ([`crate::running::Shed`]), so a caller waiting on another's work answers a shed as one.
-type Worked<T> = Result<Arc<T>, (String, bool)>;
+/// What working out an answer came to: the answer, or the failure's message, whether it was a shed
+/// ([`crate::running::Shed`]), so a caller waiting on another's work answers a shed as one, and whether it was stopped
+/// because no read waited for it any more ([`Kept::stopped_unwatched`]), so one that joined it then works it out.
+type Worked<T> = Result<Arc<T>, (String, bool, bool)>;
 
 /// An answer being worked out, for the reads that want the same.
 struct Running<T> {
@@ -724,96 +728,113 @@ impl<T: Send + Sync + 'static> Kept<T> {
         F: FnOnce() -> Fut,
         Fut: Future<Output = Result<T>> + Send + 'static,
     {
-        let mut done = {
-            let mut running = self.running.lock().unwrap();
-            match running.get(&key) {
-                Some(r)
-                    if r.generation == generation
-                        && (r.at == at || lag && r.at.lost_nothing(&at)) =>
-                {
-                    if r.at != at {
-                        not_sharable();
+        let mut work = Some(work);
+        // A read that joined work another read started, stopped because no read waited for it any more (the
+        // starter gone, and this read joined just as it stopped), works its answer out itself.
+        loop {
+            let (mut done, joined) = {
+                let mut running = self.running.lock().unwrap();
+                match running.get(&key) {
+                    Some(r)
+                        if r.generation == generation
+                            && (r.at == at || lag && r.at.lost_nothing(&at)) =>
+                    {
+                        if r.at != at {
+                            not_sharable();
+                        }
+                        crate::phases::mark("kept answer being worked out: waited for it");
+                        (r.done.clone(), true)
                     }
-                    crate::phases::mark("kept answer being worked out: waited for it");
-                    r.done.clone()
-                }
-                _ => {
-                    let (tx, rx) = watch::channel(None);
-                    running.insert(
-                        key.clone(),
-                        Running {
-                            at: at.clone(),
-                            generation,
-                            done: rx.clone(),
-                        },
-                    );
-                    // Boxed at once: the work is large (Home's over half a megabyte), and each wrapper around it
-                    // ([`ahead_if`], the spawned task) would hold another copy, built on the stack before the task
-                    // moves it to the heap; unboxed, priming Home ahead overflowed a worker's stack.
-                    let job = Box::pin(past_endings(work()));
-                    // Tokio tasks don't inherit the caller. Keep the background load limit on Studio's
-                    // page builds, including parts that start another kept answer. Leave live reads alone.
-                    let job = if crate::loads::is_loop() {
-                        futures::future::Either::Left(crate::loads::later(job))
-                    } else {
-                        futures::future::Either::Right(job)
-                    };
-                    let (job, ns) = (ahead_if(ahead, job), ns.to_string());
-                    let why = if ahead { "ahead" } else { "read" };
-                    let stop_unwatched = self.stop_unwatched && !ahead;
-                    tokio::spawn(async move {
-                        let shed = Arc::new(std::sync::atomic::AtomicBool::new(false));
-                        let work = PART_SHED.scope(shed.clone(), timed_work(&ns, why, job));
-                        let got = match stop_unwatched {
+                    _ => {
+                        let work = work
+                            .take()
+                            .expect("work is taken only by the read that starts it");
+                        let (tx, rx) = watch::channel(None);
+                        running.insert(
+                            key.clone(),
+                            Running {
+                                at: at.clone(),
+                                generation,
+                                done: rx.clone(),
+                            },
+                        );
+                        // Boxed at once: the work is large (Home's over half a megabyte), and each wrapper around it
+                        // ([`ahead_if`], the spawned task) would hold another copy, built on the stack before the task
+                        // moves it to the heap; unboxed, priming Home ahead overflowed a worker's stack.
+                        let job = Box::pin(past_endings(work()));
+                        // Tokio tasks don't inherit the caller. Keep the background load limit on Studio's
+                        // page builds, including parts that start another kept answer. Leave live reads alone.
+                        let job = if crate::loads::is_loop() {
+                            futures::future::Either::Left(crate::loads::later(job))
+                        } else {
+                            futures::future::Either::Right(job)
+                        };
+                        let (job, ns) = (ahead_if(ahead, job), ns.to_string());
+                        let why = if ahead { "ahead" } else { "read" };
+                        let stop_unwatched = self.stop_unwatched && !ahead;
+                        let (key, at) = (key.clone(), at.clone());
+                        tokio::spawn(async move {
+                            let shed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                            let work = PART_SHED.scope(shed.clone(), timed_work(&ns, why, job));
+                            let mut gone = false;
+                            let got = match stop_unwatched {
                             false => work.await,
                             true => tokio::select! {
                                 got = work => got,
-                                () = unwatched(&tx) => {
+                                () = unwatched(&tx, || {
+                                    self.running
+                                        .lock()
+                                        .unwrap()
+                                        .get(&key)
+                                        .is_some_and(|r| r.at == at && r.generation == generation)
+                                }) => {
                                     eprintln!("kept answer in {ns}: no read waits for it any more: stopped");
+                                    gone = true;
                                     Err(anyhow!("every read that asked for it went away"))
                                 }
                             },
                         }
                         .map(Arc::new);
-                        // Not kept when a part was left out for memory ([`part_shed`]).
-                        if let Ok(answer) = &got
-                            && !shed.load(std::sync::atomic::Ordering::Relaxed)
-                        {
-                            self.keep(
-                                &ns,
-                                key.clone(),
-                                at.clone(),
-                                generation,
-                                answer.clone(),
-                                ahead,
-                            );
-                        }
-                        let mut running = self.running.lock().unwrap();
-                        if running
-                            .get(&key)
-                            .is_some_and(|r| r.at == at && r.generation == generation)
-                        {
-                            running.remove(&key);
-                        }
-                        drop(running);
-                        let _ =
-                            tx.send(Some(got.map_err(|e| {
-                                (format!("{e:#}"), e.is::<crate::running::Shed>())
+                            // Not kept when a part was left out for memory ([`part_shed`]).
+                            if let Ok(answer) = &got
+                                && !shed.load(std::sync::atomic::Ordering::Relaxed)
+                            {
+                                self.keep(
+                                    &ns,
+                                    key.clone(),
+                                    at.clone(),
+                                    generation,
+                                    answer.clone(),
+                                    ahead,
+                                );
+                            }
+                            let mut running = self.running.lock().unwrap();
+                            if running
+                                .get(&key)
+                                .is_some_and(|r| r.at == at && r.generation == generation)
+                            {
+                                running.remove(&key);
+                            }
+                            drop(running);
+                            let _ = tx.send(Some(got.map_err(|e| {
+                                (format!("{e:#}"), e.is::<crate::running::Shed>(), gone)
                             })));
-                    });
-                    rx
+                        });
+                        (rx, false)
+                    }
                 }
-            }
-        };
-        let got = done
-            .wait_for(Option::is_some)
-            .await
-            .map_err(|_| anyhow!("a kept answer's work stopped before it was worked out"))?;
-        match got.as_ref() {
-            Some(Ok(answer)) => Ok(answer.clone()),
-            Some(Err((_, true))) => Err(crate::running::Shed.into()),
-            Some(Err((e, false))) => Err(anyhow!("{e}")),
-            None => unreachable!("waited for an outcome"),
+            };
+            let got = done
+                .wait_for(Option::is_some)
+                .await
+                .map_err(|_| anyhow!("a kept answer's work stopped before it was worked out"))?;
+            return match got.as_ref() {
+                Some(Ok(answer)) => Ok(answer.clone()),
+                Some(Err((_, _, true))) if joined => continue,
+                Some(Err((_, true, _))) => Err(crate::running::Shed.into()),
+                Some(Err((e, false, _))) => Err(anyhow!("{e}")),
+                None => unreachable!("waited for an outcome"),
+            };
         }
     }
 
