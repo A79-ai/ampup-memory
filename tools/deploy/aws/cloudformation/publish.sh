@@ -63,6 +63,8 @@ aws s3 cp --only-show-errors "$work/bootstrap.zip" "s3://$bucket/$key"
 aws s3 cp --only-show-errors --content-type text/yaml "$work/memstore.yaml" "s3://$bucket/${prefix}memstore.yaml"
 # What the person launching the stack needs (README "Who can launch it"), beside the template it is written for.
 aws s3 cp --only-show-errors --content-type application/json "$here/launch-policy.json" "s3://$bucket/${prefix}launch-policy.json"
+aws s3 cp --only-show-errors --content-type application/json "$here/launch-policy-own-vpc.json" \
+  "s3://$bucket/${prefix}launch-policy-own-vpc.json"
 region=$(aws s3api get-bucket-location --bucket "$bucket" --query LocationConstraint --output text)
 [ "$region" = None ] && region=us-east-1
 echo "https://$bucket.s3.$region.amazonaws.com/${prefix}memstore.yaml"

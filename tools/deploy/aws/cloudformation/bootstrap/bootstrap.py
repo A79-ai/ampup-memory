@@ -1,7 +1,9 @@
 """The CloudFormation custom resources of memstore.yaml: what the stack does inside its EKS cluster.
 
-One Lambda, three resource types:
+One Lambda for every custom resource (and ReachFunction runs its `reach`):
 
+- Custom::Preflight, in a VPC of the buyer's own (VpcId), checks it and its subnets before anything is made in it
+  and answers with the subnets the cluster, the ALB and the gateway endpoint go in (`preflight`).
 - Custom::ImageRef parses EngineImage (`<repository>[:<tag>]@sha256:<digest>`) into the repository the agent may run
   from and, for an ECR image, that repository's ARN (the agent role's ECR read).
 - Custom::KubeBase applies what the engine needs before it has a URL: the storage and ingress classes, the
@@ -21,7 +23,9 @@ header. Secrets are generated once and never logged or returned to CloudFormatio
 """
 
 import base64
+import concurrent.futures
 import hashlib
+import ipaddress
 import json
 import re
 import secrets
@@ -65,6 +69,9 @@ def handler(event, context):
         elif kind == "Custom::ClusterZones":
             data = cluster_zones(request, props, event.get("PhysicalResourceId", ""))
             physical = f"cluster-zones/{data['A']},{data['B']}" if data else physical
+        elif kind == "Custom::Preflight":
+            data = preflight(request, props, deadline)
+            physical = f"preflight/{props['VpcId']}"
         elif kind == "Custom::KubeBase":
             data = kube_base(request, props, deadline)
         elif kind == "Custom::KubeEngine":
@@ -161,6 +168,281 @@ def cluster_zones(request, props, physical):
     if len(usable) < 2:
         raise ValueError(f"{props['Region']} has fewer than two zones EKS supports in this account")
     return {"A": usable[0], "B": usable[1]}
+
+
+# --- your own VPC (Custom::Preflight) ------------------------------------------------------------------------------
+
+# Free addresses each cluster subnet needs: about 30 pod addresses a node, times 2 nodes for availability, times 2
+# while a node is replaced, plus the 16 EKS recommends for its own network interfaces.
+CLUSTER_FREE_IPS = 140
+ALB_FREE_IPS = 8  # an ALB needs 8 free addresses in each of its subnets
+# A default route out through one of these is the buyer's own path (NAT, transit gateway, firewall, appliance).
+ROUTE_OUT = ("NatGatewayId", "TransitGatewayId", "NetworkInterfaceId", "InstanceId", "VpcPeeringConnectionId",
+             "CoreNetworkArn", "LocalGatewayId")
+# An internet address to read network ACLs against (any public address outside the VPC does).
+SOME_INTERNET_HOST = ipaddress.ip_address("52.94.0.1")
+
+
+def ids(text):
+    return [s.strip() for s in (text or "").split(",") if s.strip()]
+
+
+def aws_code(e):
+    return getattr(e, "response", {}).get("Error", {}).get("Code", "")
+
+
+def preflight(request, props, deadline):
+    """Checks the buyer's VPC and subnets before the stack makes anything in them, and lists every problem at once:
+    DNS resolution and hostnames on, an internet gateway attached (CloudFront's VPC origin requires one, though
+    nothing is routed through it), the cluster's subnets in two or more zones EKS accepts with room for the nodes and
+    a default route out that isn't an internet gateway, network ACLs that let HTTPS out and its answers back, a
+    PrivateLink gateway's service in two of the subnets' zones, and then (ReachFunction, from inside the subnets) every
+    host the install needs. Refuses a stack whose cluster is already in another VPC or other subnets: those can't
+    move. Answers with the subnets the cluster, the ALB and the gateway endpoint go in."""
+    if request == "Delete":
+        return {}
+    region, vpc = props["Region"], props["VpcId"]
+    cluster_ids = ids(props["SubnetIds"])
+    alb_ids = ids(props.get("AlbSubnetIds")) or cluster_ids
+    endpoint_ids = ids(props.get("EndpointSubnetIds")) or cluster_ids
+    ec2 = boto3.client("ec2", region_name=region)
+    problems = cluster_moves(props, cluster_ids)
+
+    try:
+        ec2.describe_vpcs(VpcIds=[vpc])
+    except Exception as e:
+        raise ValueError(f"VPC {vpc} isn't in {region} of this account ({aws_code(e) or e})") from None
+    for attr, key, what in (("enableDnsSupport", "EnableDnsSupport", "DNS resolution"),
+                            ("enableDnsHostnames", "EnableDnsHostnames", "DNS hostnames")):
+        if not ec2.describe_vpc_attribute(VpcId=vpc, Attribute=attr)[key]["Value"]:
+            problems.append(f"turn on {what} for {vpc} (EKS needs it)")
+    if not ec2.describe_internet_gateways(
+            Filters=[{"Name": "attachment.vpc-id", "Values": [vpc]}])["InternetGateways"]:
+        problems.append(f"{vpc} has no internet gateway: CloudFront's VPC origin needs one attached (no route has to "
+                        "use it)")
+
+    wanted = list(dict.fromkeys(cluster_ids + alb_ids + endpoint_ids))
+    try:
+        subnets = {s["SubnetId"]: s for s in ec2.describe_subnets(SubnetIds=wanted)["Subnets"]}
+    except Exception as e:
+        raise ValueError(f"a subnet of SubnetIds, AlbSubnetIds or EndpointSubnetIds isn't in {region} of this account "
+                         f"({aws_code(e) or e})") from None
+    for sid, s in subnets.items():
+        if s["VpcId"] != vpc:
+            problems.append(f"{sid} is in {s['VpcId']}, not {vpc}")
+
+    def zones_of(group):
+        return {subnets[s]["AvailabilityZoneId"] for s in group}
+
+    if len(zones_of(cluster_ids)) < 2:
+        problems.append("SubnetIds must be in two or more zones")
+    if len(zones_of(alb_ids)) < 2:
+        problems.append("AlbSubnetIds must be in two or more zones")
+    for sid in cluster_ids:
+        s = subnets[sid]
+        if s["AvailabilityZoneId"] in EKS_REFUSED:
+            problems.append(f"{sid} is in {s['AvailabilityZone']} ({s['AvailabilityZoneId']}), a zone EKS refuses")
+        if s["AvailableIpAddressCount"] < CLUSTER_FREE_IPS:
+            problems.append(f"{sid} has {s['AvailableIpAddressCount']} free addresses; the cluster's subnets need "
+                            f"{CLUSTER_FREE_IPS}")
+    for sid in alb_ids:
+        if subnets[sid]["AvailableIpAddressCount"] < ALB_FREE_IPS:
+            problems.append(f"{sid} has {subnets[sid]['AvailableIpAddressCount']} free addresses; the load "
+                            f"balancer's subnets need {ALB_FREE_IPS}")
+
+    problems += route_problems(ec2, vpc, cluster_ids)
+    problems += acl_problems(ec2, vpc, cluster_ids)
+    chosen, endpoint_problems = endpoint_subnets(ec2, props, endpoint_ids, subnets)
+    problems += endpoint_problems
+    if problems:
+        raise ValueError("your VPC isn't ready for the stack: " + "; ".join(problems))
+
+    failed = reach_test(props, cluster_ids, deadline)
+    if failed:
+        raise ValueError("from SubnetIds the install can't reach: " + "; ".join(
+            f"{f['host']}:{f['port']} ({f['why']}: {f['error']})" for f in failed) +
+            ". Allow them through your NAT, firewall or proxy, or give the AWS ones VPC endpoints")
+    return {"SubnetIds": ",".join(cluster_ids), "AlbSubnetIds": ",".join(alb_ids),
+            "EndpointSubnetIds": ",".join(chosen)}
+
+
+def cluster_moves(props, cluster_ids):
+    """A stack whose cluster exists already (an update) keeps its VPC and subnets: EKS can't move a cluster."""
+    try:
+        found = boto3.client("eks", region_name=props["Region"]).describe_cluster(name=props["ClusterName"])
+    except Exception as e:
+        if aws_code(e) == "ResourceNotFoundException":
+            return []
+        raise
+    config = found["cluster"]["resourcesVpcConfig"]
+    if config["vpcId"] != props["VpcId"]:
+        return [f"the stack's cluster is in {config['vpcId']}: its VPC can't change (launch a new stack instead)"]
+    if sorted(config["subnetIds"]) != sorted(cluster_ids):
+        return [f"the stack's cluster is in {','.join(sorted(config['subnetIds']))}: SubnetIds can't change"]
+    return []
+
+
+def route_problems(ec2, vpc, subnet_ids):
+    """Each subnet's default route (its own route table's, or the VPC's main one's) must go out through the buyer's
+    NAT, transit gateway or appliance. One to an internet gateway is a public subnet: the nodes get no public address
+    there, so nothing would leave."""
+    tables = [t for page in ec2.get_paginator("describe_route_tables").paginate(
+        Filters=[{"Name": "vpc-id", "Values": [vpc]}]) for t in page["RouteTables"]]
+    main = next((t for t in tables if any(a.get("Main") for a in t.get("Associations", []))), None)
+    problems = []
+    for sid in subnet_ids:
+        table = next((t for t in tables if any(a.get("SubnetId") == sid for a in t.get("Associations", []))), main)
+        route = next((r for r in (table or {}).get("Routes", []) if r.get("DestinationCidrBlock") == "0.0.0.0/0"),
+                     None)
+        if not route:
+            problems.append(f"{sid} has no default route (0.0.0.0/0) out: route it through your NAT gateway, transit "
+                            "gateway or firewall")
+        elif route.get("State") == "blackhole":
+            problems.append(f"{sid}'s default route is a blackhole")
+        elif route.get("GatewayId", "").startswith("igw-"):
+            problems.append(f"{sid} is a public subnet (its default route is the internet gateway): give private "
+                            "subnets that go out through your NAT gateway, transit gateway or firewall")
+        elif not (any(route.get(k) for k in ROUTE_OUT) or route.get("GatewayId", "").startswith("vpce-")):
+            problems.append(f"{sid}'s default route goes nowhere the stack can use ({json.dumps(route, default=str)})")
+    return problems
+
+
+def acl_allows(acl, egress, port, host):
+    """What a network ACL does with TCP to or from `host` on `port`: its rules in order, the first that matches."""
+    for e in sorted((e for e in acl.get("Entries", []) if e["Egress"] == egress and e.get("CidrBlock")),
+                    key=lambda e: e["RuleNumber"]):
+        if e["Protocol"] not in ("-1", "6"):
+            continue
+        span = e.get("PortRange")
+        if e["Protocol"] == "6" and span and not span["From"] <= port <= span["To"]:
+            continue
+        if host in ipaddress.ip_network(e["CidrBlock"]):
+            return e["RuleAction"] == "allow"
+    return False
+
+
+def acl_problems(ec2, vpc, subnet_ids):
+    acls = [a for page in ec2.get_paginator("describe_network_acls").paginate(
+        Filters=[{"Name": "vpc-id", "Values": [vpc]}]) for a in page["NetworkAcls"]]
+    problems = []
+    for sid in subnet_ids:
+        acl = next((a for a in acls if any(x.get("SubnetId") == sid for x in a.get("Associations", []))), None)
+        if not acl:
+            continue
+        if not acl_allows(acl, True, 443, SOME_INTERNET_HOST):
+            problems.append(f"{sid}'s network ACL ({acl['NetworkAclId']}) doesn't let HTTPS (TCP 443) out")
+        if not acl_allows(acl, False, 32768, SOME_INTERNET_HOST):
+            problems.append(f"{sid}'s network ACL ({acl['NetworkAclId']}) doesn't let answers back in (TCP "
+                            "1024-65535)")
+    return problems
+
+
+def endpoint_subnets(ec2, props, candidates, subnets):
+    """With a PrivateLink gateway, one subnet in each zone its service covers (two or more), from EndpointSubnetIds
+    or else SubnetIds."""
+    service = props.get("EndpointService", "").strip()
+    if not service:
+        return [], []
+    try:
+        found = ec2.describe_vpc_endpoint_services(ServiceNames=[service])["ServiceDetails"]
+    except Exception as e:
+        return [], [f"ModelGatewayEndpointService {service}: not found, or it doesn't allow this account yet ({e})"]
+    covered = set(found[0]["AvailabilityZones"]) if found else set()
+    chosen, zones = [], set()
+    for sid in candidates:
+        zone = subnets[sid]["AvailabilityZone"]
+        if zone in covered and zone not in zones:
+            chosen.append(sid)
+            zones.add(zone)
+    if len(chosen) < 2:
+        return [], [f"the endpoint service {service} is in {', '.join(sorted(covered)) or 'no zone'}; the subnets "
+                    f"for its endpoint ({'EndpointSubnetIds' if props.get('EndpointSubnetIds') else 'SubnetIds'}) "
+                    "must be in two of those"]
+    return chosen, []
+
+
+def reach_targets(props):
+    """The hosts the nodes and the engine reach, each with why: (host, port, why)."""
+    region = props["Region"]
+    out = [(f"api.ecr.{region}.amazonaws.com", 443, "ECR, the images"),
+           (f"s3.{region}.amazonaws.com", 443, "S3, image layers and the memory"),
+           (f"sts.{region}.amazonaws.com", 443, "STS"),
+           (f"eks.{region}.amazonaws.com", 443, "EKS"),
+           (f"eks-auth.{region}.api.aws", 443, "EKS Pod Identity, the engine's role")]
+    m = DIGEST.match(props.get("EngineImage", ""))
+    if m:
+        registry = m.group("repo").split("/")[0]
+        out.append((registry, 443, "the engine's image registry"))
+        if ECR.match(m.group("repo")):
+            out.append((f"prod-{region}-starport-layer-bucket.s3.{region}.amazonaws.com", 443, "ECR image layers"))
+    kubectl = props.get("KubectlImage", "").split("/")[0]
+    if "." in kubectl:
+        out.append((kubectl, 443, "the enrollment Job's image"))
+    if props.get("Enroll") == "true":
+        out.append((urllib.parse.urlsplit(props["ControlPlaneUrl"]).hostname, 443, "the AmpUp control plane"))
+    if props.get("Auth0Issuer"):
+        out.append((urllib.parse.urlsplit(props["Auth0Issuer"]).hostname, 443, "sign-in (Auth0)"))
+    provider = props.get("ModelProvider")
+    if provider == "bedrock":
+        out.append((f"bedrock-runtime.{region}.amazonaws.com", 443, "Amazon Bedrock"))
+    elif provider == "openrouter":
+        out.append(("openrouter.ai", 443, "OpenRouter"))
+    elif provider == "gateway" and not props.get("EndpointService"):
+        url = urllib.parse.urlsplit(props["ModelGatewayUrl"])
+        out.append((url.hostname, url.port or (443 if url.scheme == "https" else 80), "your model gateway"))
+    return list(dict.fromkeys(out))
+
+
+def reach_test(props, subnet_ids, deadline):
+    """Runs ReachFunction inside the subnets: attached to them only for the test, then detached, so none of its
+    network interfaces outlive it (they would hold up the stack's delete)."""
+    lam = boto3.client("lambda", region_name=props["Region"])
+    fn = props["ReachFunction"]
+
+    def settle():
+        while True:
+            c = lam.get_function_configuration(FunctionName=fn)
+            if c.get("State") != "Pending" and c.get("LastUpdateStatus") != "InProgress":
+                if c.get("LastUpdateStatus") == "Failed" or c.get("State") == "Failed":
+                    raise RuntimeError(f"the reach test couldn't join the subnets: "
+                                       f"{c.get('LastUpdateStatusReason') or c.get('StateReason')}")
+                return
+            if time.time() > deadline:
+                raise TimeoutError("the reach test took too long to join the subnets")
+            time.sleep(5)
+
+    settle()
+    lam.update_function_configuration(FunctionName=fn, VpcConfig={
+        "SubnetIds": subnet_ids, "SecurityGroupIds": [props["ReachSecurityGroup"]]})
+    try:
+        settle()
+        targets = [list(t) for t in reach_targets(props)]
+        answer = lam.invoke(FunctionName=fn, Payload=json.dumps({"targets": targets}).encode())
+        result = json.loads(answer["Payload"].read())
+        if answer.get("FunctionError"):
+            raise RuntimeError(f"the reach test failed: {result}")
+        return result["failed"]
+    finally:
+        try:
+            lam.update_function_configuration(FunctionName=fn, VpcConfig={"SubnetIds": [], "SecurityGroupIds": []})
+        except Exception:
+            traceback.print_exc()
+
+
+def reach(event, context):
+    """ReachFunction's handler, inside the buyer's subnets: opens a TCP connection to each target (its name resolved
+    by the VPC's DNS, so VPC endpoints count) and says which failed."""
+    def attempt(t):
+        host, port, why = t
+        try:
+            socket.create_connection((host, int(port)), timeout=5).close()
+            return None
+        except Exception as e:
+            return {"host": host, "port": port, "why": why, "error": f"{type(e).__name__}: {e}"}
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=16) as pool:
+        results = list(pool.map(attempt, event.get("targets", [])))
+    return {"failed": [r for r in results if r]}
 
 
 def image_ref(props):
@@ -340,8 +622,11 @@ def kube_base(request, props, deadline):
                    reclaimPolicy="Delete", parameters={"type": "gp3", "encrypted": "true"}))
     # Internal: the ALB has no public address. CloudFront reaches it through a VPC origin, and its security group
     # admits only CloudFront's VPC origin service (kube_engine).
-    kube.apply(obj("eks.amazonaws.com/v1", "IngressClassParams", "memstore-alb", namespaced=False,
-                   spec={"scheme": "internal"}))  # in the subnets tagged kubernetes.io/role/internal-elb
+    # In the stack's own VPC, the subnets tagged kubernetes.io/role/internal-elb; in yours, AlbSubnets by id.
+    params = {"scheme": "internal"}
+    if props.get("AlbSubnets"):
+        params["subnets"] = {"ids": props["AlbSubnets"].split(",")}
+    kube.apply(obj("eks.amazonaws.com/v1", "IngressClassParams", "memstore-alb", namespaced=False, spec=params))
     kube.apply(obj("networking.k8s.io/v1", "IngressClass", "memstore-alb", namespaced=False,
                    spec={"controller": "eks.amazonaws.com/alb", "parameters": {
                        "apiGroup": "eks.amazonaws.com", "kind": "IngressClassParams", "name": "memstore-alb"}}))

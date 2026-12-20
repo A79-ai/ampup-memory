@@ -100,7 +100,8 @@
             "arn:aws:iam::aws:policy/AmazonEKSNetworkingPolicy",
             "arn:aws:iam::aws:policy/AmazonEKSWorkerNodeMinimalPolicy",
             "arn:aws:iam::aws:policy/AmazonEC2ContainerRegistryPullOnly",
-            "arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole"
+            "arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole",
+            "arn:aws:iam::aws:policy/service-role/AWSLambdaVPCAccessExecutionRole"
           ]
         }
       }

@@ -15,7 +15,7 @@ profile you pick), as long as the bootstrap code is published to a bucket in tha
 
 | Resource | Why |
 |---|---|
-| A VPC, 2 public and 2 private subnets, an internet gateway | The nodes run in the public subnets. There's no NAT gateway, to keep the cost down: nodes reach out through their own public addresses, and their security group admits nothing from the internet. The ALB is internal, in the private subnets, which have no route out. |
+| A VPC, 2 public and 2 private subnets, an internet gateway (none of these in [your own VPC](#your-own-vpc)) | The nodes run in the public subnets. There's no NAT gateway, to keep the cost down: nodes reach out through their own public addresses, and their security group admits nothing from the internet. The ALB is internal, in the private subnets, which have no route out. |
 | An EKS Auto Mode cluster, with its cluster and node roles | AWS runs the nodes, the load balancer controller and the EBS driver. Authentication is `API` (access entries only), and nobody is an admin just because they created the stack. Whoever launched it can read the `memstore` namespace (below). |
 | An S3 bucket: public access blocked, TLS only, versioned, encrypted | The memory (Iceberg tables, episode bodies, the search index). **Kept when the stack is deleted.** |
 | Glue databases `ms<id>_memory_*` (made by the engine) | The Iceberg catalog. `<id>` is the first 8 hex digits of the stack's id, so installs in one account and region (one per org, or a reinstall after a delete) each keep their own. Installs made before the prefix keep their unprefixed `memory_*` databases through updates. |
@@ -61,6 +61,15 @@ These have no default in this repository. A published copy of the template sets 
 | `ModelGatewayCaCert` | For a gateway whose certificate your own (internal) CA signed: that CA's certificate, PEM. The engine trusts it beside the public CAs. CloudFormation's form may join the PEM's lines; the stack reads it back either way. Not needed for a public certificate or an `http://` URL. |
 | `ModelGatewayUrl`, `Model`, `ModelApiKey` | For a gateway: its OpenAI-compatible base URL and the model every role uses. For OpenRouter: the key, and optionally a model (else the engine's defaults per role). The key goes to a Secrets Manager secret in your account that only the bootstrap function reads; it is never sent to AmpUp. A new key given in a stack update reaches the engine: the update rolls it onto the new key. |
 
+For [your own VPC](#your-own-vpc), all empty otherwise:
+
+| Parameter | |
+|---|---|
+| `VpcId` | The VPC to install into. Empty: the stack makes its own. Fixed once the stack exists. |
+| `SubnetIds` | Two or more private subnets in different zones, comma-separated with no spaces, for the cluster and its nodes. |
+| `AlbSubnetIds` | Optional: private subnets in two or more zones for the internal ALB. Empty: `SubnetIds`. |
+| `EndpointSubnetIds` | Optional, with `ModelGatewayEndpointService`: subnets for the gateway's PrivateLink endpoint. Empty: those of `SubnetIds` in zones the endpoint service covers. |
+
 Defaults you can change: `BedrockModel` (`us.anthropic.claude-haiku-4-5-20251001-v1:0`, which must be a
 cross-region inference profile) and `KubectlImage` (the enrollment Job's).
 
@@ -70,10 +79,53 @@ cross-region inference profile) and `KubectlImage` (the enrollment Job's).
   it, extraction fails with `AccessDenied` from Bedrock.
 - With OpenRouter or a gateway: its key (and the gateway's URL and model name), typed into the stack's form.
 - A gateway the stack can't reach over the internet: publish it as a PrivateLink endpoint service (a Network Load
-  Balancer in front of it) that allows this account, and give the service's name. A gateway outside AWS needs the
-  stack in your own network instead (bring your own VPC, not yet offered).
+  Balancer in front of it) that allows this account, and give the service's name. A gateway outside AWS (on your
+  own network, over Direct Connect or VPN) is reached by installing into [your own VPC](#your-own-vpc) that routes to it.
 - The stack needs `CAPABILITY_IAM` (it makes unnamed roles).
-- The region needs room for one more VPC (5 per region by default).
+- The region needs room for one more VPC (5 per region by default), unless you install into your own.
+
+### Your own VPC
+
+Give `VpcId` and `SubnetIds`, and the stack makes no VPC, subnet, route table, route or gateway: the cluster, its
+nodes and the internal ALB go in your subnets, and go out through your own NAT gateway, transit gateway or firewall.
+It still makes, in your VPC, its own security groups (the ALB's, the gateway endpoint's, the reach test's) and, with
+`ModelGatewayEndpointService`, the endpoint. It changes none of yours. Launch it with
+[`launch-policy-own-vpc.json`](launch-policy-own-vpc.json), which can't make or change network.
+
+Before it makes anything, the stack checks your network and fails within minutes, listing every problem at once
+(`Preflight`):
+
+- The VPC has DNS resolution and DNS hostnames on (`aws ec2 describe-vpc-attribute --attribute enableDnsHostnames`).
+- An internet gateway is attached to the VPC. CloudFront's VPC origin requires one, though nothing is routed
+  through it; your subnets keep their own routes.
+- `SubnetIds` are in two or more zones, none of them one EKS refuses (by zone id: `use1-az3`, `usw1-az2`,
+  `cac1-az3`), each with 140 or more free addresses: about 30 pod addresses a node, times 2 nodes, times 2 while a
+  node is replaced, plus 16 for EKS itself. A /24 is ample. `AlbSubnetIds` need 8 free each, in two or more zones.
+- Each of `SubnetIds` is private, with a default route (`0.0.0.0/0`) to a NAT gateway, transit gateway, firewall
+  endpoint or appliance. A route to the internet gateway is refused: the nodes get no public address.
+- Their network ACLs let HTTPS (TCP 443) out and answers (TCP 1024-65535) back in.
+- With `ModelGatewayEndpointService`: its service is in two or more of the endpoint subnets' zones.
+- From inside `SubnetIds` (a small function attached to them only while it runs), each host below answers on its port.
+
+```bash
+aws ec2 describe-subnets --subnet-ids <ids> \
+  --query 'Subnets[].[SubnetId,AvailabilityZoneId,AvailableIpAddressCount]' --output table
+```
+
+What the install reaches out to, for a firewall's allow list (all TCP 443; `<region>` is the stack's):
+
+| Host | Why |
+|---|---|
+| `api.ecr.<region>.amazonaws.com`, `<account>.dkr.ecr.<region>.amazonaws.com`, `prod-<region>-starport-layer-bucket.s3.<region>.amazonaws.com` | The engine's image (ECR, its layers) |
+| `registry.k8s.io` (and where it redirects) | The enrollment Job's kubectl image (`KubectlImage`) |
+| `s3.<region>.amazonaws.com`, `sts.<region>.amazonaws.com`, `eks.<region>.amazonaws.com`, `eks-auth.<region>.api.aws` | The memory's bucket, the nodes' and pods' credentials, the cluster |
+| `ControlPlaneUrl`'s host | Enrollment, updates, usage counts |
+| `Auth0Issuer`'s host | Sign-in keys |
+| `bedrock-runtime.<region>.amazonaws.com`, `openrouter.ai` or your gateway | The models, by `ModelProvider` |
+
+VPC endpoints serve the AWS hosts as well as a NAT does. An S3 gateway endpoint is free and keeps the memory's and
+the images' S3 traffic off your NAT gateway: recommended. A proxy alone isn't enough yet: the nodes pull images
+directly.
 
 ## Who can launch it
 
@@ -88,7 +140,7 @@ template (`.../launch-policy.json`). Administrator access is not needed. The pol
   action carries `aws:CalledVia: cloudformation.amazonaws.com`, so it can't be used from the console or the CLI
   directly.
 - **Scopes IAM to the stack's own roles:** roles named `ampup-memory-*` only (CloudFormation names them
-  `<stack>-<resource>-<suffix>`), attaching only the eight AWS managed policies the template names, and passing them
+  `<stack>-<resource>-<suffix>`), attaching only the nine AWS managed policies the template names, and passing them
   only to EKS, EKS Pod Identity, EC2 and Lambda. Service-linked roles only for EKS, Elastic Load Balancing and
   CloudFront VPC origins, which AWS makes once per account.
 - **Names its resources by the stack** where AWS lets a policy say so: the cluster, the bucket, the function and the
@@ -112,8 +164,12 @@ What it still allows, by design:
 The stack's own roles (what memstore runs as) are separate and narrower still: see the `EngineRole`, `AgentRole` and
 `BootstrapRole` policies in the template and [docs/design/privileges.md](../../../../docs/design/privileges.md).
 
+[`launch-policy-own-vpc.json`](launch-policy-own-vpc.json) is the same less every action that makes or changes a VPC,
+subnet, route table, route or gateway, for a stack in [your own VPC](#your-own-vpc).
+
 Check a change with `python3 tools/deploy/aws/cloudformation/check-launch-policy.py` (CI runs it): it fails when the
-template creates a resource type, or attaches a managed policy, the launch policy doesn't cover.
+template creates a resource type, or attaches a managed policy, the launch policy doesn't cover, or when the own-VPC
+policy isn't exactly the launch policy less the network actions (`--write` remakes it).
 
 ## Publishing
 
@@ -177,3 +233,5 @@ https://console.aws.amazon.com/cloudformation/home?region=us-east-1#/stacks/quic
   for a name of the buyer's own.
 - CloudFront's origin read timeout is 60 s. An MCP response that streams silently for longer is cut off.
 - One region at a time: the function's code is read from a bucket in the stack's own region.
+- In your own VPC: CloudFront is required (so is the internet gateway it needs); an internal-only install with no
+  public URL is not offered yet. Egress through a proxy alone (no route out, no VPC endpoints) isn't either.
