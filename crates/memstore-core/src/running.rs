@@ -34,7 +34,11 @@ pub async fn within<F: std::future::Future>(r: &Running, f: F) -> F::Output {
 
 /// `f`, run as the running thing this task works for (if any): a task spawned for a request's work (its commit)
 /// keeps marking that request's phases.
+///
+/// `f` is boxed now: unboxed, this would keep it and also move it into the scope, so a first poll lays a copy of
+/// every layer that wraps it like this on a worker's stack ([`crate::log_org::spawn`] says what that costs).
 pub fn carry<F: std::future::Future>(f: F) -> impl std::future::Future<Output = F::Output> {
+    let f = Box::pin(f);
     let id = CURRENT.try_with(|id| *id).ok();
     async move {
         match id {

@@ -235,7 +235,11 @@ fn fresh(moment: String, started: Instant, at: i64) -> RefCell<Trace> {
 
 /// `f`, to run on a task of its own (a routing job the caller won't wait for), as part of the lookup it was started
 /// in: same moment, same start, its steps noted there.
+///
+/// `f` is boxed now: unboxed, this would keep it and also move it into the lookup's scope, so a first poll lays a
+/// copy of every layer that wraps it like this on a worker's stack ([`crate::log_org::spawn`] says what that costs).
 pub fn carry<F: std::future::Future>(f: F) -> impl std::future::Future<Output = F::Output> {
+    let f = Box::pin(f);
     let from = TRACE
         .try_with(|t| {
             let t = t.borrow();
