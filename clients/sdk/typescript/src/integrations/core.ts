@@ -103,8 +103,9 @@ async function usageOfTranscriptOrThrow(path?: string | null, since?: string | n
   }
   if (since) entries = entries.filter((e) => String(e.timestamp || since) >= since);
   const seen = new Set<string>();
-  const models: Usage["models"] = {};
-  const tools: NonNullable<Usage["tools"]> = {};
+  // Keys are names the transcript gives (tools, models): objects without a prototype, so none is a built-in.
+  const models: Usage["models"] = Object.create(null);
+  const tools: NonNullable<Usage["tools"]> = Object.create(null);
   const toolOf = new Map<string, string>();
   let calls = 0;
   let errors = 0;
@@ -118,7 +119,7 @@ async function usageOfTranscriptOrThrow(path?: string | null, since?: string | n
         if (b && typeof b === "object" && b.type === "tool_result" && b.is_error === true) {
           errors += 1;
           const name = toolOf.get(String(b.tool_use_id));
-          if (name !== undefined && tools[name]) tools[name].errors += 1;
+          if (name !== undefined && Object.hasOwn(tools, name)) tools[name].errors += 1;
         }
       }
       continue;
@@ -128,7 +129,7 @@ async function usageOfTranscriptOrThrow(path?: string | null, since?: string | n
       if (b && typeof b === "object" && b.type === "tool_use") {
         calls += 1;
         const name = String(b.name || "unknown").slice(0, 100);
-        if (name in tools || Object.keys(tools).length < 64) {
+        if (Object.hasOwn(tools, name) || Object.keys(tools).length < 64) {
           (tools[name] ??= { calls: 0, errors: 0 }).calls += 1;
           toolOf.set(String(b.id), name);
         }
@@ -141,7 +142,7 @@ async function usageOfTranscriptOrThrow(path?: string | null, since?: string | n
       if (seen.has(m.id)) continue;
       seen.add(m.id);
     }
-    if (!(model in models) && Object.keys(models).length >= 16) continue;
+    if (!Object.hasOwn(models, model) && Object.keys(models).length >= 16) continue;
     const c = (models[model] ??= { input: 0, cache_write: 0, cache_write_1h: 0, cache_read: 0, output: 0, calls: 0 });
     c.input += num(u, "input_tokens");
     c.cache_write += num(u, "cache_creation_input_tokens");
