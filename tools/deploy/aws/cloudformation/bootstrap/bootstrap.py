@@ -59,6 +59,9 @@ def handler(event, context):
         data = {}
         if kind == "Custom::ImageRef":
             data = image_ref(props)
+        elif kind == "Custom::Zones":
+            data = zones(request, props, event.get("PhysicalResourceId", ""))
+            physical = f"zones/{data['A']},{data['B']}" if data else physical
         elif kind == "Custom::KubeBase":
             data = kube_base(request, props, deadline)
         elif kind == "Custom::KubeEngine":
@@ -92,6 +95,51 @@ def respond(event, status, physical, data, reason):
             time.sleep(2 * (attempt + 1))
 
 
+# Zones where EKS can't place a cluster's control plane (its docs, "subnet requirements"): never chosen for the stack.
+EKS_UNSUPPORTED_ZONE_IDS = {"use1-az3", "usw1-az2", "cac1-az3"}
+
+
+def zones(request, props, physical):
+    """With a model gateway over PrivateLink, the two zones the stack's subnets go in: the first two EKS supports that
+    its endpoint service is in (an endpoint can only go in a zone the service's load balancer covers, and zone names
+    map to different zones in each account). Fixed at install: an update keeps the zones the subnets have, and is
+    refused, never a replacement, when a new endpoint service doesn't cover them."""
+    if request == "Delete":
+        return {}
+    ec2 = boto3.client("ec2", region_name=props["Region"])
+    service = (props.get("EndpointService") or "").strip()
+    covered = None
+    if service:
+        try:
+            found = ec2.describe_vpc_endpoint_services(ServiceNames=[service])["ServiceDetails"]
+        except Exception as e:
+            raise ValueError(
+                f"ModelGatewayEndpointService {service}: not found in {props['Region']}, or it doesn't allow this "
+                f"account yet (allow arn:aws:iam::{props['AccountId']}:root on the endpoint service) - {e}") from None
+        covered = set(found[0]["AvailabilityZones"]) if found else set()
+    kept = physical[len("zones/"):].split(",") if physical.startswith("zones/") else []
+    if not kept:
+        subnets = ec2.describe_subnets(Filters=[{"Name": "vpc-id", "Values": [props["VpcId"]]}])["Subnets"]
+        kept = sorted({s["AvailabilityZone"] for s in subnets})
+    if kept:
+        if covered is not None and not set(kept) <= covered:
+            raise ValueError(
+                f"the stack's subnets are in {', '.join(kept)}, and the endpoint service {service} is in "
+                f"{', '.join(sorted(covered)) or 'no zone'}: add those zones to its load balancer")
+        return {"A": kept[0], "B": kept[-1]}
+    names = props["Zones"]
+    ids = {z["ZoneName"]: z["ZoneId"] for z in ec2.describe_availability_zones(ZoneNames=names)["AvailabilityZones"]}
+    usable = [z for z in names if ids.get(z) not in EKS_UNSUPPORTED_ZONE_IDS]
+    if covered is not None:
+        usable = [z for z in usable if z in covered]
+    if len(usable) < 2:
+        raise ValueError(
+            f"the endpoint service {service} is in {', '.join(sorted(covered or [])) or 'no zone'} of this "
+            f"account's zones; the stack needs two it can use: add zones to the service's load balancer"
+            if covered is not None else f"fewer than two zones EKS supports in {props['Region']}")
+    return {"A": usable[0], "B": usable[1]}
+
+
 def image_ref(props):
     image = props["EngineImage"].strip()
     m = DIGEST.match(image)
@@ -116,6 +164,7 @@ KINDS = {
     "Namespace": ("/api/v1", "namespaces", False),
     "ServiceAccount": ("/api/v1", "serviceaccounts", True),
     "Secret": ("/api/v1", "secrets", True),
+    "ConfigMap": ("/api/v1", "configmaps", True),
     "Service": ("/api/v1", "services", True),
     "PersistentVolumeClaim": ("/api/v1", "persistentvolumeclaims", True),
     "Deployment": ("/apis/apps/v1", "deployments", True),
@@ -544,6 +593,53 @@ def model_key(kube, props):
     return hashlib.sha256(value.encode()).hexdigest()[:16]
 
 
+CA_BUNDLE = "/etc/memstore-ca/ca.pem"
+PEM_CERT = re.compile(r"-----BEGIN CERTIFICATE-----(.*?)-----END CERTIFICATE-----", re.S)
+
+
+def gateway_ca_pem(props):
+    """The gateway's own CA certificates (ModelGatewayCaCert), as PEM again: CloudFormation's form may have joined
+    their lines with spaces, or dropped the line breaks altogether."""
+    text = (props.get("ModelGatewayCaCert") or "").strip()
+    if not text:
+        return ""
+    certs = []
+    for body in PEM_CERT.findall(text):
+        b64 = re.sub(r"\s+", "", body)
+        base64.b64decode(b64, validate=True)  # not base64: the parameter's pattern let a typo through
+        certs.append("-----BEGIN CERTIFICATE-----\n"
+                     + "\n".join(b64[i:i + 64] for i in range(0, len(b64), 64))
+                     + "\n-----END CERTIFICATE-----\n")
+    if not certs:
+        raise ValueError("ModelGatewayCaCert holds no PEM certificate")
+    return "".join(certs)
+
+
+def public_cas():
+    """The public CAs the engine trusts anyway (Mozilla's, as botocore ships them): SSL_CERT_FILE replaces the
+    engine's system roots, so the bundle carries them beside the gateway's own CA."""
+    try:
+        import certifi
+        path = certifi.where()
+    except ImportError:
+        from botocore.httpsession import where
+        path = where()
+    with open(path) as f:
+        return f.read()
+
+
+def gateway_ca(kube, props):
+    """The CA bundle the engine trusts when the gateway has its own CA (a ConfigMap); its hash, so a new CA rolls
+    the engine. None given: the ConfigMap goes, and the engine trusts its system roots alone."""
+    own = gateway_ca_pem(props)
+    if not own:
+        kube.delete("ConfigMap", "memstore-ca")
+        return ""
+    bundle = public_cas().rstrip("\n") + "\n" + own
+    kube.apply(obj("v1", "ConfigMap", "memstore-ca", data={"ca.pem": bundle}))
+    return hashlib.sha256(own.encode()).hexdigest()[:16]
+
+
 def gateway_host_aliases(props, deadline=None):
     """With the model gateway reached through PrivateLink: its URL's host name, pointed at the stack's endpoint.
 
@@ -567,7 +663,12 @@ def gateway_host_aliases(props, deadline=None):
     return [{"ip": ip, "hostnames": [host]} for ip in ips]
 
 
-def engine_deployment(props, image, glue_prefix, key_hash="", host_aliases=(), enrolled=True):
+def engine_deployment(props, image, glue_prefix, key_hash="", host_aliases=(), enrolled=True, ca_hash=""):
+    annotations = {**({"memstore.ampup.ai/model-key": key_hash} if key_hash else {}),
+                   **({"memstore.ampup.ai/gateway-ca": ca_hash} if ca_hash else {})}
+    env = engine_env(props, glue_prefix, enrolled)
+    if ca_hash:
+        env.append({"name": "SSL_CERT_FILE", "value": CA_BUNDLE})
     return obj("apps/v1", "Deployment", "memstore", spec={
         "replicas": 1,
         "revisionHistoryLimit": 3,
@@ -575,7 +676,7 @@ def engine_deployment(props, image, glue_prefix, key_hash="", host_aliases=(), e
         "progressDeadlineSeconds": 900,
         "selector": {"matchLabels": {"app": "memstore"}},
         "template": {"metadata": {"labels": {"app": "memstore"},
-                                  **({"annotations": {"memstore.ampup.ai/model-key": key_hash}} if key_hash else {})},
+                                  **({"annotations": annotations} if annotations else {})},
                      "spec": {
             "serviceAccountName": "memstore",
             "terminationGracePeriodSeconds": 130,
@@ -590,7 +691,7 @@ def engine_deployment(props, image, glue_prefix, key_hash="", host_aliases=(), e
                 "image": image,
                 "args": ["serve", "org", "8080"],
                 "ports": [{"name": "http", "containerPort": 8080}],
-                "env": engine_env(props, glue_prefix, enrolled),
+                "env": env,
                 "readinessProbe": {"httpGet": {"path": "/ready", "port": "http"}, "periodSeconds": 5,
                                    "timeoutSeconds": 5, "failureThreshold": 6},
                 "livenessProbe": {"httpGet": {"path": "/health", "port": "http"}, "initialDelaySeconds": 60,
@@ -602,6 +703,7 @@ def engine_deployment(props, image, glue_prefix, key_hash="", host_aliases=(), e
                     {"name": "deployment-credential", "mountPath": "/etc/memstore", "readOnly": True},
                     {"name": "deployment", "mountPath": "/var/lib/memstore"},
                     {"name": "tmp", "mountPath": "/tmp"},
+                    *([{"name": "gateway-ca", "mountPath": "/etc/memstore-ca", "readOnly": True}] if ca_hash else []),
                 ],
                 "securityContext": {"allowPrivilegeEscalation": False, "readOnlyRootFilesystem": True,
                                     "capabilities": {"drop": ["ALL"]}},
@@ -614,6 +716,7 @@ def engine_deployment(props, image, glue_prefix, key_hash="", host_aliases=(), e
                                                              "defaultMode": 0o440, "optional": True}},
                 {"name": "deployment", "emptyDir": {}},
                 {"name": "tmp", "emptyDir": {}},
+                *([{"name": "gateway-ca", "configMap": {"name": "memstore-ca"}}] if ca_hash else []),
             ],
         }}})
 
@@ -803,7 +906,7 @@ def kube_engine(request, props, deadline):
     # once it is there (until then it restarts). Neither: the engine runs unenrolled.
     enrolled = props.get("EnrollmentGiven") != "false" or kube.get("Secret", "memstore-deployment") is not None
     kube.apply(engine_deployment(props, image, glue_prefix, model_key(kube, props), gateway_host_aliases(props),
-                                 enrolled))
+                                 enrolled, gateway_ca(kube, props)))
     for o in agent_objects(props, props["EngineImage"]):
         kube.apply(o)
     access = launcher_access(props)

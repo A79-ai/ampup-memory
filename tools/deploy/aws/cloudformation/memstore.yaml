@@ -10,7 +10,8 @@ Metadata:
       - Label: {default: Your org}
         Parameters: [Org, AdminEmail, Auth0Org]
       - Label: {default: Models}
-        Parameters: [ModelProvider, BedrockModel, ModelGatewayUrl, ModelGatewayEndpointService, Model, ModelApiKey]
+        Parameters: [ModelProvider, BedrockModel, ModelGatewayUrl, ModelGatewayEndpointService, ModelGatewayCaCert, Model,
+                     ModelApiKey]
       - Label: {default: Control plane}
         Parameters: [ControlPlaneUrl, EnrollmentToken]
       - Label: {default: Sign-in}
@@ -96,6 +97,15 @@ Parameters:
       (com.amazonaws.vpce.<region>.vpce-svc-...), in this region, which must accept this account. The stack makes an
       endpoint to it in its own VPC, and the engine sends ModelGatewayUrl's host name there, so its TLS certificate
       still matches.
+  ModelGatewayCaCert:
+    Type: String
+    Default: ""
+    AllowedPattern: "^$|^(\\s*-----BEGIN CERTIFICATE-----[A-Za-z0-9+/=\\s]+-----END CERTIFICATE-----\\s*)+$"
+    ConstraintDescription: one or more PEM certificates (-----BEGIN CERTIFICATE----- ... -----END CERTIFICATE-----)
+    Description: >-
+      For a gateway whose TLS certificate your own (internal) CA signed - that CA's certificate, PEM, as one line or
+      many (the form may join its lines; the stack re-reads it). The engine trusts it beside the public CAs. Empty
+      when the gateway's certificate is from a public CA, or its URL is http://.
   Model:
     Type: String
     Default: ""
@@ -135,6 +145,11 @@ Rules:
     Assertions:
       - Assert: !Equals [!Ref ModelProvider, gateway]
         AssertDescription: ModelGatewayEndpointService is only for ModelProvider gateway.
+  CaCertIsForAGateway:
+    RuleCondition: !Not [!Equals [!Ref ModelGatewayCaCert, ""]]
+    Assertions:
+      - Assert: !Equals [!Ref ModelProvider, gateway]
+        AssertDescription: ModelGatewayCaCert is only for ModelProvider gateway.
   GatewayHasAUrlAndModel:
     RuleCondition: !Equals [!Ref ModelProvider, gateway]
     Assertions:
@@ -191,7 +206,7 @@ Resources:
     Properties:
       VpcId: !Ref Vpc
       CidrBlock: 10.42.0.0/18
-      AvailabilityZone: !Select [0, !GetAZs ""]
+      AvailabilityZone: !If [UseGatewayEndpoint, !GetAtt Zones.A, !Select [0, !GetAZs ""]]
       MapPublicIpOnLaunch: true
       Tags:
         - {Key: Name, Value: !Sub "${AWS::StackName}-a"}
@@ -202,7 +217,7 @@ Resources:
     Properties:
       VpcId: !Ref Vpc
       CidrBlock: 10.42.64.0/18
-      AvailabilityZone: !Select [1, !GetAZs ""]
+      AvailabilityZone: !If [UseGatewayEndpoint, !GetAtt Zones.B, !Select [1, !GetAZs ""]]
       MapPublicIpOnLaunch: true
       Tags:
         - {Key: Name, Value: !Sub "${AWS::StackName}-b"}
@@ -219,7 +234,7 @@ Resources:
     Properties:
       VpcId: !Ref Vpc
       CidrBlock: 10.42.128.0/20
-      AvailabilityZone: !Select [0, !GetAZs ""]
+      AvailabilityZone: !If [UseGatewayEndpoint, !GetAtt Zones.A, !Select [0, !GetAZs ""]]
       Tags:
         - {Key: Name, Value: !Sub "${AWS::StackName}-private-a"}
         - {Key: kubernetes.io/role/internal-elb, Value: "1"}
@@ -229,7 +244,7 @@ Resources:
     Properties:
       VpcId: !Ref Vpc
       CidrBlock: 10.42.144.0/20
-      AvailabilityZone: !Select [1, !GetAZs ""]
+      AvailabilityZone: !If [UseGatewayEndpoint, !GetAtt Zones.B, !Select [1, !GetAZs ""]]
       Tags:
         - {Key: Name, Value: !Sub "${AWS::StackName}-private-b"}
         - {Key: kubernetes.io/role/internal-elb, Value: "1"}
@@ -563,7 +578,8 @@ Resources:
                 Resource: !Sub arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:security-group/${AlbSecurityGroup.GroupId}
               - Effect: Allow
                 Action: [ec2:DescribeSecurityGroups, elasticloadbalancing:DescribeLoadBalancers,
-                         cloudtrail:LookupEvents]
+                         cloudtrail:LookupEvents, ec2:DescribeAvailabilityZones, ec2:DescribeSubnets,
+                         ec2:DescribeVpcEndpointServices]
                 Resource: "*" # Describe and lookup calls have no resource type
               # Read access to the memstore namespace for whoever launched the stack (CloudTrail says who): an
               # access entry, and EKS's view policy alone.
@@ -600,6 +616,23 @@ Resources:
       AccessPolicies:
         - PolicyArn: !Sub arn:${AWS::Partition}:eks::aws:cluster-access-policy/AmazonEKSClusterAdminPolicy
           AccessScope: {Type: cluster}
+
+  # With a gateway over PrivateLink, the two zones the subnets go in: ones EKS supports and its endpoint service is in
+  # (zone names map to different zones in each account). Without one, the subnets keep the region's first two zones,
+  # so no existing stack's subnets change. Fixed at install: adding PrivateLink to a stack made without it would move
+  # its subnets, which CloudFormation refuses (their address ranges are taken), so that takes a new stack.
+  Zones:
+    Type: Custom::Zones
+    Condition: UseGatewayEndpoint
+    Properties:
+      ServiceToken: !GetAtt BootstrapFunction.Arn
+      ServiceTimeout: 120
+      CodeKey: !Ref BootstrapCodeKey
+      Region: !Ref AWS::Region
+      AccountId: !Ref AWS::AccountId
+      VpcId: !Ref Vpc
+      Zones: !GetAZs ""
+      EndpointService: !Ref ModelGatewayEndpointService
 
   ImageRef:
     Type: Custom::ImageRef
@@ -690,8 +723,12 @@ Resources:
       # Without a token (and no credential from an earlier one) the engine runs unenrolled.
       EnrollmentGiven: !If [NoEnrollment, "false", "true"]
       ModelGatewayUrl: !Ref ModelGatewayUrl
+      ModelGatewayCaCert: !Ref ModelGatewayCaCert
       Model: !Ref Model
       ModelKeySecret: !If [HasModelKey, !Ref ModelKeySecret, ""]
+      # The key itself, only so a stack update that changes nothing but the key still reaches this function (it
+      # reads the key from ModelKeySecret, as always, and rolls the engine on its hash). The function never logs it.
+      ModelKeyChange: !If [HasModelKey, !Ref ModelApiKey, ""]
       # The endpoint's regional DNS name (`<id>.vpce-svc-....<region>.vpce.amazonaws.com`, after its zone id).
       ModelGatewayEndpointDns: !If
         - UseGatewayEndpoint
