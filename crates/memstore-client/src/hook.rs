@@ -4394,6 +4394,19 @@ async fn open_session(
     context: &str,
     after: Option<&str>,
 ) -> Result<Option<String>> {
+    open_session_from(client, input, harness, context, after, true).await
+}
+
+/// [`open_session`]; with `after_end`, a conversation's start after this machine ended its last session names that
+/// session (`after`), so it is never handed back.
+async fn open_session_from(
+    client: &Client,
+    input: &Value,
+    harness: Harness,
+    context: &str,
+    after: Option<&str>,
+    after_end: bool,
+) -> Result<Option<String>> {
     let Some(m) = marker("session", session_of(input)) else {
         bail!("no session id in the hook input");
     };
@@ -4430,9 +4443,30 @@ async fn open_session(
     if let Some(a) = after {
         args["after"] = json!(a);
         args["from"] = json!(session_from(input));
+    } else if let Some(gone) = after_end
+        .then(|| marker("ended", session_of(input)))
+        .flatten()
+        .and_then(|m| std::fs::read_to_string(m).ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    {
+        // A conversation resumed after this machine ended its session (Codex's `resume`, seconds later): a server
+        // that hasn't read that end yet would hand the ended session back as the conversation's open one, and the
+        // resumed turn would be refused in it. The server never hands back the session named `after`.
+        args["after"] = json!(gone);
     }
     with_repo(&mut args, input);
-    let text = client.tool("start_session", kept_unless_off(args)).await?;
+    let text = match client.tool("start_session", kept_unless_off(args)).await {
+        // The ended session isn't one this server can place in the conversation (from before the thread was kept, or
+        // not read there yet): opened as before, without it.
+        Err(e) if after.is_none() && after_end && format!("{e:#}").contains("after names one") => {
+            return Box::pin(open_session_from(
+                client, input, harness, context, None, false,
+            ))
+            .await;
+        }
+        r => r?,
+    };
     let v: Value = serde_json::from_str(&text).context("start_session answered no JSON")?;
     let id = v["session_id"]
         .as_str()
