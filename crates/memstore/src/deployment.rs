@@ -310,6 +310,49 @@ pub async fn enroll(control_plane: &str, token: &str, out: &Path) -> Result<Cred
 
 /// `memstore deployment rotate`: a new key, registered with a request the old one signs.
 ///
+/// Tells the control plane where this engine is reached (`AMPUP_MEMORY_PUBLIC_URL`), so its console shows the exact
+/// sign-in command: a signed `POST /v1/endpoint`, once per start. A control plane that can't be reached, or answers
+/// 5xx or 429, is tried again with backoff (30 s doubling to 30 min); one that refuses the request (another 4xx: an
+/// older control plane without the route, a URL it won't keep, a revoked credential) is not asked again.
+pub async fn report_endpoint(credential: PathBuf, url: String) {
+    let body = serde_json::json!({ "url": url.trim_end_matches('/') });
+    let mut wait = std::time::Duration::from_secs(30);
+    loop {
+        let outcome = match Credential::load(&credential) {
+            Ok(c) => c
+                .call("POST", "/v1/endpoint", &body)
+                .await
+                .map_err(|e| e.to_string()),
+            Err(e) => Err(e.to_string()),
+        };
+        match outcome {
+            Ok((200, _)) => {
+                eprintln!(
+                    "deployment: reported this engine's address ({url}) to the control plane"
+                );
+                return;
+            }
+            Ok((status, b)) if (400..500).contains(&status) && status != 429 => {
+                eprintln!(
+                    "deployment: the control plane didn't keep this engine's address ({status}): {}",
+                    b["error"]
+                );
+                return;
+            }
+            Ok((status, _)) => eprintln!(
+                "deployment: reporting this engine's address got {status}; trying again in {}s",
+                wait.as_secs()
+            ),
+            Err(e) => eprintln!(
+                "deployment: reporting this engine's address failed ({e}); trying again in {}s",
+                wait.as_secs()
+            ),
+        }
+        tokio::time::sleep(wait).await;
+        wait = (wait * 2).min(std::time::Duration::from_secs(30 * 60));
+    }
+}
+
 /// The new key is written beside the credential (`.rotating`) before the control plane hears of it,
 /// so a crash after it accepts the key can't lose the only copy. One rotation at a time (the CLI and the
 /// agent's `rotate_key` both rotate): a lock file beside the credential is held throughout.
