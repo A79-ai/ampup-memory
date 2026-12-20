@@ -1137,27 +1137,7 @@ pub async fn opened(
     }
     let asker = l.asker.clone();
     measure!("session_buffer", put(store, scope, &asker, l));
-    // Every server reads a new session within seconds, not at the next flush: the harness's next call (its end, its
-    // agent's step) may reach another server, which would otherwise take it for a name and open a copy of it
-    // ([`open_named`]).
-    flush_soon();
     Ok(served)
-}
-
-/// How soon after a session opens or ends its row is committed ([`flush_soon`]).
-const OPEN_FLUSH: Duration = Duration::from_secs(2);
-
-/// Has the held rows flushed [`OPEN_FLUSH`] from now, once however many sessions open or end meanwhile.
-pub(crate) fn flush_soon() {
-    static PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    if PENDING.swap(true, std::sync::atomic::Ordering::AcqRel) {
-        return;
-    }
-    tokio::spawn(async {
-        tokio::time::sleep(OPEN_FLUSH).await;
-        PENDING.store(false, std::sync::atomic::Ordering::Release);
-        FLUSH_NOW.notify_one();
-    });
 }
 
 /// The session `id` stands for, for `who`: itself if a session has that id (one start_session opened), else the
