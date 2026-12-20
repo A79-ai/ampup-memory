@@ -4409,6 +4409,19 @@ async fn open_session(
     context: &str,
     after: Option<&str>,
 ) -> Result<Option<String>> {
+    open_session_from(client, input, harness, context, after, true).await
+}
+
+/// [`open_session`]; with `after_end`, a conversation's start after this machine ended its last session names that
+/// session (`after`), so it is never handed back.
+async fn open_session_from(
+    client: &Client,
+    input: &Value,
+    harness: Harness,
+    context: &str,
+    after: Option<&str>,
+    after_end: bool,
+) -> Result<Option<String>> {
     let Some(m) = marker("session", session_of(input)) else {
         bail!("no session id in the hook input");
     };
@@ -4445,9 +4458,30 @@ async fn open_session(
     if let Some(a) = after {
         args["after"] = json!(a);
         args["from"] = json!(session_from(input));
+    } else if let Some(gone) = after_end
+        .then(|| marker("ended", session_of(input)))
+        .flatten()
+        .and_then(|m| std::fs::read_to_string(m).ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    {
+        // A conversation resumed after this machine ended its session (Codex's `resume`, seconds later): a server
+        // that hasn't read that end yet would hand the ended session back as the conversation's open one, and the
+        // resumed turn would be refused in it. The server never hands back the session named `after`.
+        args["after"] = json!(gone);
     }
     with_repo(&mut args, input);
-    let text = client.tool("start_session", kept_unless_off(args)).await?;
+    let text = match client.tool("start_session", kept_unless_off(args)).await {
+        // The ended session isn't one this server can place in the conversation (from before the thread was kept, or
+        // not read there yet): opened as before, without it.
+        Err(e) if after.is_none() && after_end && format!("{e:#}").contains("after names one") => {
+            return Box::pin(open_session_from(
+                client, input, harness, context, None, false,
+            ))
+            .await;
+        }
+        r => r?,
+    };
     let v: Value = serde_json::from_str(&text).context("start_session answered no JSON")?;
     let id = v["session_id"]
         .as_str()
@@ -4724,7 +4758,13 @@ async fn advise(
     // opening kept go instead.
     // A later message is asked too whether it starts a new task: one that does is answered so, with no advice, and
     // the session is cut where it starts, the next task's opened with it ([`cut_task`]).
-    let turn = (!opening_ask)
+    // A message the person typed while the agent worked (Codex: steering, the turn's `turn_id` again) is said within
+    // the task under way, never the start of another.
+    let steered = input["turn_id"]
+        .as_str()
+        .filter(|t| !t.is_empty())
+        .is_some_and(|t| !first("turn", &format!("{}-{t}", session_of(input))));
+    let turn = (!opening_ask && !steered)
         .then(|| task_turn(input, harness, prompt))
         .flatten();
     let mut ask = json!({"session_id": id, "harness": harness.session_name(), "question": prompt, "max_chars": MAX_ADVICE, "remembered": true});
