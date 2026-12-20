@@ -646,7 +646,7 @@ pub async fn share(store: &Store, scope: &Scope, model: &Extractor) -> Result<us
             words.join("\n")
         );
         let reply = with_prompt(template, model.complete_with(&prompt, 800)).await?;
-        let found = crate::keep::groups(&reply);
+        let found = crate::keep::groups(&reply, 10);
         groups_n += found.len();
         // What passed, by subject, before anything is written: a one-valued predicate shares only a lone value.
         for (text, cited) in found {
