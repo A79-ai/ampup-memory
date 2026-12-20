@@ -96,61 +96,56 @@ class GatewayCa(unittest.TestCase):
         self.assertEqual(d["spec"]["template"]["metadata"]["annotations"], {"memstore.ampup.ai/model-key": "k"})
 
 
-ZONE_IDS = {"us-east-1a": "use1-az3", "us-east-1b": "use1-az1", "us-east-1c": "use1-az2", "us-east-1d": "use1-az4",
-            "us-east-1e": "use1-az5", "us-east-1f": "use1-az6"}
+REGION_ZONES = ["us-east-1a", "us-east-1b", "us-east-1c", "us-east-1d", "us-east-1e", "us-east-1f"]
+SERVICE = "com.amazonaws.vpce.us-east-1.vpce-svc-1"
 
 
 class Ec2:
-    def __init__(self, service_zones=None, subnet_zones=()):
-        self.service_zones, self.subnet_zones = service_zones, subnet_zones
+    def __init__(self, service_zones=None):
+        self.service_zones = service_zones
 
     def describe_vpc_endpoint_services(self, ServiceNames):
         if self.service_zones is None:
             raise RuntimeError("InvalidServiceName")
         return {"ServiceDetails": [{"ServiceName": ServiceNames[0], "AvailabilityZones": self.service_zones}]}
 
-    def describe_subnets(self, Filters):
-        return {"Subnets": [{"AvailabilityZone": z} for z in self.subnet_zones]}
-
-    def describe_availability_zones(self, ZoneNames):
-        return {"AvailabilityZones": [{"ZoneName": z, "ZoneId": ZONE_IDS[z]} for z in ZoneNames]}
-
-
-def zone_props(service=""):
-    return {"Region": "us-east-1", "AccountId": "123456789012", "VpcId": "vpc-1", "Zones": sorted(ZONE_IDS),
-            "EndpointService": service}
-
 
 class Zones(unittest.TestCase):
-    def pick(self, ec2, service="", request="Create", physical=""):
-        b.boto3.client = lambda *a, **k: ec2
-        return b.zones(request, zone_props(service), physical)
+    def pick(self, service_zones, request="Create", physical=""):
+        b.boto3.client = lambda *a, **k: Ec2(service_zones)
+        props = {"Region": "us-east-1", "AccountId": "123456789012", "Zones": REGION_ZONES, "EndpointService": SERVICE}
+        return b.zones(request, props, physical)
 
-    def test_a_new_stack_skips_a_zone_eks_cannot_use(self):
-        self.assertEqual(self.pick(Ec2()), {"A": "us-east-1b", "B": "us-east-1c"})
+    def test_the_endpoint_goes_in_zones_the_service_is_in(self):
+        self.assertEqual(self.pick(["us-east-1a", "us-east-1d", "us-east-1f"]),
+                         {"A": "us-east-1a", "B": "us-east-1d", "ACidr": "10.42.160.0/24", "BCidr": "10.42.167.0/24"})
 
-    def test_with_privatelink_the_zones_are_ones_the_service_is_in(self):
-        ec2 = Ec2(service_zones=["us-east-1a", "us-east-1d", "us-east-1f"])
-        self.assertEqual(self.pick(ec2, "com.amazonaws.vpce.us-east-1.vpce-svc-1"), {"A": "us-east-1d", "B": "us-east-1f"})
+    def test_its_subnets_never_overlap_the_clusters(self):
+        # The cluster's subnets end at 10.42.159.255; the last zone's second slot is still inside the VPC.
+        z = self.pick(["us-east-1e", "us-east-1f"])
+        self.assertEqual((z["ACidr"], z["BCidr"]), ("10.42.168.0/24", "10.42.171.0/24"))
 
-    def test_a_service_in_one_usable_zone_is_refused_with_what_to_do(self):
+    def test_a_service_in_one_zone_is_refused_with_what_to_do(self):
         with self.assertRaisesRegex(ValueError, "add zones to the service's load balancer"):
-            self.pick(Ec2(service_zones=["us-east-1a", "us-east-1c"]), "com.amazonaws.vpce.us-east-1.vpce-svc-1")
+            self.pick(["us-east-1c"])
 
     def test_a_service_that_does_not_allow_the_account_is_named(self):
         with self.assertRaisesRegex(ValueError, "allow arn:aws:iam::123456789012:root"):
-            self.pick(Ec2(service_zones=None), "com.amazonaws.vpce.us-east-1.vpce-svc-1")
+            self.pick(None)
 
-    def test_an_existing_stack_keeps_its_zones(self):
-        # An older stack gaining the resource: its subnets' zones, whatever this function would pick today.
-        self.assertEqual(self.pick(Ec2(subnet_zones=["us-east-1b", "us-east-1a"])), {"A": "us-east-1a", "B": "us-east-1b"})
-        self.assertEqual(self.pick(Ec2(), request="Update", physical="zones/us-east-1a,us-east-1b"),
-                         {"A": "us-east-1a", "B": "us-east-1b"})
+    def test_an_update_keeps_zones_the_service_still_covers_in_their_slots(self):
+        z = self.pick(["us-east-1b", "us-east-1c", "us-east-1d"], "Update", "zones/us-east-1d,us-east-1b")
+        self.assertEqual((z["A"], z["B"]), ("us-east-1d", "us-east-1b"))
 
-    def test_an_update_to_a_service_that_misses_the_stacks_zones_is_refused_not_replaced(self):
-        with self.assertRaisesRegex(ValueError, "the stack's subnets are in us-east-1a, us-east-1b"):
-            self.pick(Ec2(service_zones=["us-east-1b", "us-east-1c"]), "com.amazonaws.vpce.us-east-1.vpce-svc-1",
-                      request="Update", physical="zones/us-east-1a,us-east-1b")
+    def test_a_new_service_moves_only_the_zone_it_no_longer_covers_to_a_new_range(self):
+        old = self.pick(["us-east-1a", "us-east-1b"])
+        new = self.pick(["us-east-1b", "us-east-1c"], "Update", f"zones/{old['A']},{old['B']}")
+        self.assertEqual((new["A"], new["B"]), ("us-east-1c", "us-east-1b"))
+        self.assertEqual(new["BCidr"], old["BCidr"])
+        self.assertNotIn(new["ACidr"], (old["ACidr"], old["BCidr"]))
+
+    def test_delete_does_nothing(self):
+        self.assertEqual(self.pick(None, "Delete", "zones/us-east-1a,us-east-1b"), {})
 
 
 if __name__ == "__main__":

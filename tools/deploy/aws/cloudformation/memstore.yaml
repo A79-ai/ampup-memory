@@ -206,7 +206,7 @@ Resources:
     Properties:
       VpcId: !Ref Vpc
       CidrBlock: 10.42.0.0/18
-      AvailabilityZone: !If [UseGatewayEndpoint, !GetAtt Zones.A, !Select [0, !GetAZs ""]]
+      AvailabilityZone: !Select [0, !GetAZs ""]
       MapPublicIpOnLaunch: true
       Tags:
         - {Key: Name, Value: !Sub "${AWS::StackName}-a"}
@@ -217,7 +217,7 @@ Resources:
     Properties:
       VpcId: !Ref Vpc
       CidrBlock: 10.42.64.0/18
-      AvailabilityZone: !If [UseGatewayEndpoint, !GetAtt Zones.B, !Select [1, !GetAZs ""]]
+      AvailabilityZone: !Select [1, !GetAZs ""]
       MapPublicIpOnLaunch: true
       Tags:
         - {Key: Name, Value: !Sub "${AWS::StackName}-b"}
@@ -234,7 +234,7 @@ Resources:
     Properties:
       VpcId: !Ref Vpc
       CidrBlock: 10.42.128.0/20
-      AvailabilityZone: !If [UseGatewayEndpoint, !GetAtt Zones.A, !Select [0, !GetAZs ""]]
+      AvailabilityZone: !Select [0, !GetAZs ""]
       Tags:
         - {Key: Name, Value: !Sub "${AWS::StackName}-private-a"}
         - {Key: kubernetes.io/role/internal-elb, Value: "1"}
@@ -244,7 +244,7 @@ Resources:
     Properties:
       VpcId: !Ref Vpc
       CidrBlock: 10.42.144.0/20
-      AvailabilityZone: !If [UseGatewayEndpoint, !GetAtt Zones.B, !Select [1, !GetAZs ""]]
+      AvailabilityZone: !Select [1, !GetAZs ""]
       Tags:
         - {Key: Name, Value: !Sub "${AWS::StackName}-private-b"}
         - {Key: kubernetes.io/role/internal-elb, Value: "1"}
@@ -260,6 +260,27 @@ Resources:
   # The ALB's own group: no inbound rule until the bootstrap function admits CloudFront's VPC origin service group,
   # which CloudFront makes in this VPC with the VPC origin. Nothing else reaches the ALB.
   # --- a private path to the buyer's own model gateway (AWS PrivateLink), when it isn't on the internet ----------
+
+  # The endpoint gets two small subnets of its own, in zones its service covers (Zones), so it can be added to, moved
+  # or removed from a running stack without touching the subnets the cluster is in. Pods in any zone reach it over the
+  # VPC's local route.
+  EndpointSubnetA:
+    Type: AWS::EC2::Subnet
+    Condition: UseGatewayEndpoint
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: !GetAtt Zones.ACidr
+      AvailabilityZone: !GetAtt Zones.A
+      Tags: [{Key: Name, Value: !Sub "${AWS::StackName}-model-gateway-a"}]
+
+  EndpointSubnetB:
+    Type: AWS::EC2::Subnet
+    Condition: UseGatewayEndpoint
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: !GetAtt Zones.BCidr
+      AvailabilityZone: !GetAtt Zones.B
+      Tags: [{Key: Name, Value: !Sub "${AWS::StackName}-model-gateway-b"}]
 
   GatewayEndpointSecurityGroup:
     Type: AWS::EC2::SecurityGroup
@@ -278,7 +299,7 @@ Resources:
       VpcEndpointType: Interface
       ServiceName: !Ref ModelGatewayEndpointService
       VpcId: !Ref Vpc
-      SubnetIds: [!Ref PrivateSubnetA, !Ref PrivateSubnetB]
+      SubnetIds: [!Ref EndpointSubnetA, !Ref EndpointSubnetB]
       SecurityGroupIds: [!Ref GatewayEndpointSecurityGroup]
       # The service's own private DNS name would need its domain verified: the engine maps the URL's host to the
       # endpoint instead (KubeEngine's ModelGatewayEndpointDns).
@@ -578,8 +599,7 @@ Resources:
                 Resource: !Sub arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:security-group/${AlbSecurityGroup.GroupId}
               - Effect: Allow
                 Action: [ec2:DescribeSecurityGroups, elasticloadbalancing:DescribeLoadBalancers,
-                         cloudtrail:LookupEvents, ec2:DescribeAvailabilityZones, ec2:DescribeSubnets,
-                         ec2:DescribeVpcEndpointServices]
+                         cloudtrail:LookupEvents, ec2:DescribeVpcEndpointServices]
                 Resource: "*" # Describe and lookup calls have no resource type
               # Read access to the memstore namespace for whoever launched the stack (CloudTrail says who): an
               # access entry, and EKS's view policy alone.
@@ -617,10 +637,9 @@ Resources:
         - PolicyArn: !Sub arn:${AWS::Partition}:eks::aws:cluster-access-policy/AmazonEKSClusterAdminPolicy
           AccessScope: {Type: cluster}
 
-  # With a gateway over PrivateLink, the two zones the subnets go in: ones EKS supports and its endpoint service is in
-  # (zone names map to different zones in each account). Without one, the subnets keep the region's first two zones,
-  # so no existing stack's subnets change. Fixed at install: adding PrivateLink to a stack made without it would move
-  # its subnets, which CloudFormation refuses (their address ranges are taken), so that takes a new stack.
+  # With a gateway over PrivateLink, the two zones its endpoint's subnets go in, ones the endpoint service covers (zone
+  # names map to different zones in each account), and an address range for each that no other zone's subnet uses, so
+  # a change of zones makes new subnets beside the old ones.
   Zones:
     Type: Custom::Zones
     Condition: UseGatewayEndpoint
@@ -630,7 +649,6 @@ Resources:
       CodeKey: !Ref BootstrapCodeKey
       Region: !Ref AWS::Region
       AccountId: !Ref AWS::AccountId
-      VpcId: !Ref Vpc
       Zones: !GetAZs ""
       EndpointService: !Ref ModelGatewayEndpointService
 
@@ -734,6 +752,9 @@ Resources:
         - UseGatewayEndpoint
         - !Select [1, !Split [":", !Select [0, !GetAtt GatewayEndpoint.DnsEntries]]]
         - ""
+      # Only so a change of the endpoint's subnets (its addresses) re-runs this function, which maps the URL's host to
+      # the endpoint's new addresses.
+      ModelGatewayEndpointZones: !If [UseGatewayEndpoint, !Ref Zones, ""]
       Org: !Ref Org
       Auth0Org: !Ref Auth0Org
       AdminEmail: !Ref AdminEmail
