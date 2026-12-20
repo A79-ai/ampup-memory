@@ -643,6 +643,40 @@ pub(crate) fn request_of(t: &str) -> &str {
     }
 }
 
+/// A request as its person wrote it, less the links Codex puts around what they mention: `[@Browser](plugin://…)`
+/// reads `@Browser`, `[$skill](…)` reads `$skill`, so a session's name is its task, not a plugin's address.
+pub(crate) fn mentions_plain(t: &str) -> std::borrow::Cow<'_, str> {
+    if !t.contains("](") {
+        return t.into();
+    }
+    let (mut out, mut rest) = (String::with_capacity(t.len()), t);
+    while let Some(i) = rest.find("[@").into_iter().chain(rest.find("[$")).min() {
+        let tail = &rest[i + 1..];
+        let link = tail.find("](").and_then(|j| {
+            let (label, after) = (&tail[..j], &tail[j + 2..]);
+            let k = after.find(')')?;
+            let target = &after[..k];
+            (!label.contains(['[', ']', '\n'])
+                && target.contains("://")
+                && !target.contains(char::is_whitespace))
+            .then_some((label, j + 2 + k + 1))
+        });
+        match link {
+            Some((label, len)) => {
+                out.push_str(&rest[..i]);
+                out.push_str(label);
+                rest = &tail[len..];
+            }
+            None => {
+                out.push_str(&rest[..i + 1]);
+                rest = tail;
+            }
+        }
+    }
+    out.push_str(rest);
+    out.into()
+}
+
 pub(crate) fn harness_own_request(t: &str) -> bool {
     let t = t.trim();
     match t.strip_prefix(TASK_SUGGESTIONS_HEADING) {
@@ -1001,7 +1035,7 @@ pub async fn start(
     let context = text(args, "context")
         .filter(|c| an_ask(c))
         .map_or_else(String::new, |c| {
-            crate::hook::redact(&head(request_of(c), MAX_CONTEXT))
+            crate::hook::redact(&head(&mentions_plain(request_of(c)), MAX_CONTEXT))
         });
     // Uniform draws from the server's random bits, never the id's: a caller naming its session can't pick its arms.
     let (arm, handover) = draw_arms(store, scope).await;
@@ -1286,11 +1320,7 @@ fn fold(
     }
     // A copy its harness ended (the end reached this server before the session's row did): its end is the session's,
     // so `base` joins it, not the other way, which would leave the session open with its end dropped.
-    if !ended_final(&b)
-        && c.session.as_ref().is_some_and(|s| {
-            s.ended_at.is_some() && s.ended().is_some_and(|e| e.is_final() && e.counts())
-        })
-    {
+    if !ended_final(&b) && c.session.as_ref().is_some_and(ended_by_harness) {
         return fold_into_copy(buffer, store, scope, actor, &b, &c);
     }
     let (Some(bs), Some(cs)) = (b.session.as_mut(), c.session.as_mut()) else {
@@ -1757,7 +1787,8 @@ pub fn name_task(store: &Store, scope: &Scope, who: &Principal, l: &mut Logged, 
     if an_ask(&l.question) || !an_ask(question) {
         return;
     }
-    l.question = crate::hook::redact(&head(request_of(question), MAX_CONTEXT)).into();
+    l.question =
+        crate::hook::redact(&head(&mentions_plain(request_of(question)), MAX_CONTEXT)).into();
     put(store, scope, who.user(), l.clone());
 }
 
@@ -1896,7 +1927,8 @@ pub async fn name_tasks(
         }
         *counts.entry(l.asker.clone()).or_insert(0) += 1;
         if !dry_run {
-            l.question = crate::hook::redact(&head(request_of(&ask), MAX_CONTEXT)).into();
+            l.question =
+                crate::hook::redact(&head(&mentions_plain(request_of(&ask)), MAX_CONTEXT)).into();
             hold(&mut buffer, store, scope, actor, l);
         }
     }
@@ -2728,6 +2760,11 @@ fn end_rank(l: &Logged) -> u8 {
 }
 
 /// An explicit or empty end is final; only an idle end can be resumed by its owner.
+/// Whether a session's harness ended it (an end that counts, not idle, discarded or folded away).
+fn ended_by_harness(s: &SessionPart) -> bool {
+    s.ended_at.is_some() && s.ended().is_some_and(|e| e.is_final() && e.counts())
+}
+
 fn ended_final(l: &Logged) -> bool {
     l.session
         .as_ref()
@@ -5902,7 +5939,7 @@ pub async fn end(
             .filter(|t| an_ask(t))
             .or_else(|| transcript.as_deref().and_then(first_said))
     {
-        l.question = crate::hook::redact(&head(request_of(t), MAX_CONTEXT)).into();
+        l.question = crate::hook::redact(&head(&mentions_plain(request_of(t)), MAX_CONTEXT)).into();
     }
     // A session that kept no conversation (a client without hooks whose agent never ended it) keeps the message it
     // was opened with: its request, which the person's next message grades.
@@ -7912,6 +7949,18 @@ pub async fn sweep(
     let fact_checks = crate::served_checks::Mode::of(store, scope).await;
     let sessions: Vec<Arc<Logged>> =
         list_where(store, scope, |l| l.kind.as_deref() == Some(KIND)).await?;
+    // The copies their harness ended ([`open_named`]): the session each was opened for joins it at this sweep, not
+    // after it has been idle, so the conversation isn't listed twice meanwhile.
+    // Once every server's held rows of the session are read here (a flush and the reads' staleness after its last
+    // step and the copy's end), or where this server holds its newest row: earlier, steps another server still holds
+    // would stay on a session that ended empty.
+    let seen_all = now_micros()
+        - (flush_interval() + store.max_staleness() + store.hard_staleness()).as_micros() as i64;
+    let ended_copies: std::collections::HashMap<&str, i64> = sessions
+        .iter()
+        .filter(|l| copy_of(l).is_some() && l.session.as_ref().is_some_and(ended_by_harness))
+        .filter_map(|l| Some((l.answer_id.as_str(), l.session.as_ref()?.ended_at?)))
+        .collect();
     // A first index's sessions, to grade and judge together once the rest are gone over.
     let mut later = vec![];
     // Each copied only while it is gone over.
@@ -7937,14 +7986,24 @@ pub async fn sweep(
         };
         let s = l.session.as_ref().expect("a session");
         let l = if s.ended_at.is_none() {
-            if l.updated_at > before {
+            let copy_ended = copy_of(&l).is_none()
+                && ended_copies
+                    .get(named_copy(&l.answer_id, &l.asker).as_str())
+                    .is_some_and(|&ended| {
+                        BUFFER
+                            .lock()
+                            .unwrap()
+                            .contains_key(&key(store, scope, &l.answer_id))
+                            || ended.max(l.updated_at) <= seen_all
+                    });
+            if l.updated_at > before && !copy_ended {
                 continue;
             }
             // Read again: a turn's conversation may have landed since the list was read.
             let who = Principal::from_parts(l.asker.clone(), vec![]);
             let l = match Box::pin(find(store, scope, &who, &l.answer_id)).await {
                 Ok(f)
-                    if f.updated_at <= before
+                    if (copy_ended || f.updated_at <= before)
                         && f.session.as_ref().is_some_and(|s| s.ended_at.is_none()) =>
                 {
                     f
@@ -7966,12 +8025,14 @@ pub async fn sweep(
             let own = named_copy(&l.answer_id, &l.asker);
             if copy_of(&l).is_none()
                 && let Ok(c) = Box::pin(find(store, scope, &who, &own)).await
-                && c.session.as_ref().is_some_and(|s| {
-                    s.ended_at.is_some() && s.ended().is_some_and(|e| e.is_final() && e.counts())
-                })
+                && c.session.as_ref().is_some_and(ended_by_harness)
                 && fold_into_copy(&mut BUFFER.lock().unwrap(), store, scope, &l.asker, &l, &c)
             {
                 done.folded += 1;
+                continue;
+            }
+            // Not idle: only its ended copy brought it here early.
+            if l.updated_at > before {
                 continue;
             }
             let asker = l.asker.clone();
