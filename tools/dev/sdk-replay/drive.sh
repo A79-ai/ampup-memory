@@ -1,0 +1,31 @@
+#!/bin/bash
+# drive.sh record|replay SCENARIO [SESSIONS]: one scenario against a fresh local `ampup-memory serve`, then check.py
+# on what it recorded. `record` runs Claude Code live (CLAUDE_CODE_OAUTH_TOKEN or a logged-in Claude) and writes
+# cassettes/SCENARIO.json; `replay` plays that back with no Claude Code or model.
+#
+#   BIN=target/debug/ampup-memory PY=.venv/bin/python tools/dev/sdk-replay/drive.sh replay oneshot
+#
+# BIN is the server binary, PY a Python with ampup-memory[tracing] and claude-agent-sdk installed. OUT (default
+# /tmp/sdk-replay) holds each run's home, store and logs; it must be outside your home folder, as Claude Code loads
+# every CLAUDE.md above the folder a run starts in (and the recorder refuses a recording that names your home).
+set -u
+MODE=$1; S=$2; SESSIONS=${3:-1}
+HERE=$(cd "$(dirname "$0")" && pwd)
+BIN=${BIN:?the ampup-memory binary}; PY=${PY:?a python with ampup-memory and claude-agent-sdk}
+OUT=${OUT:-/tmp/sdk-replay}; D=$OUT/$MODE-$S; rm -rf "$D"; mkdir -p "$D/home/.claude" "$D/home/tmp"
+PORT=$((7900 + RANDOM % 90))
+env -i PATH="$PATH" HOME="$D/home" DYLD_LIBRARY_PATH="${DYLD_LIBRARY_PATH:-}" \
+  "$BIN" serve --local "$D/store" org "$PORT" > "$D/serve.log" 2>&1 &
+SERVE=$!
+trap 'kill $SERVE 2>/dev/null' EXIT
+for _ in $(seq 1 120); do curl -s -o /dev/null "http://127.0.0.1:$PORT/health" && break; sleep 1; done
+mkdir -p "$D/work"
+(cd "$D/work" && env -i PATH="$PATH" HOME="$D/home" CLAUDE_CONFIG_DIR="$D/home/.claude" TMPDIR="$D/home/tmp" \
+  PYTHONPATH="$HERE" CLAUDE_CODE_OAUTH_TOKEN="${CLAUDE_CODE_OAUTH_TOKEN:-}" \
+  "$PY" "$HERE/run.py" "$MODE" "$S" "$HERE/cassettes/$S.json" "http://127.0.0.1:$PORT" "$D/home") > "$D/run.log" 2>&1
+RUN=$?
+sleep 8  # the server writes an ended session within seconds; traces export in a batch
+"$PY" "$HERE/check.py" "$HERE/cassettes/$S.json" "http://127.0.0.1:$PORT" "$SESSIONS"
+CHECK=$?
+[ $RUN -ne 0 ] && { echo "run failed ($RUN): see $D/run.log"; tail -5 "$D/run.log"; }
+exit $((RUN || CHECK))
