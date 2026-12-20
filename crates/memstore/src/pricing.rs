@@ -3,8 +3,14 @@
 //! built on it says when its prices were current. A model it doesn't name is left unpriced, and counted as such.
 //!
 //! List prices: an org with a discount paid less, so a difference in cost reads high for it. Cache writes are priced
-//! at the 5-minute rate (a session's usage doesn't split them by duration), which reads low where a harness writes
-//! for an hour; both arms of a comparison are priced alike.
+//! at the 5-minute rate, except those its usage says were kept for an hour (`cache_write_1h`), at twice the input
+//! rate; a client that doesn't split them reads low where its harness writes for an hour.
+//!
+//! A Claude Code run (the plugin's, or an Agent SDK program's) is priced from its transcript, and the harness makes
+//! one background call per run that its transcript never records: a small Haiku call (about 1,200 tokens in and 15
+//! out, $0.00013 at list price) whatever the run's own model. So such a session reads that much under the SDK's own
+//! `total_cost_usd`: about a tenth of a percent of a Sonnet run, more of a tiny Haiku one. Every call the transcript
+//! records is priced as the SDK prices it.
 
 use serde_json::{Value, json};
 
