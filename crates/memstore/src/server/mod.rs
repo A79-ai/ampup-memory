@@ -5894,6 +5894,18 @@ async fn warm_selected(st: &State, store: &Store, scope: Scope) -> Result<Scope>
 /// Studio's one startup job. It never holds a turn across scopes or while waiting for reader jobs.
 /// A visit before it finishes loads what it needs normally.
 async fn warm_studio(st: Arc<State>, plan: StudioWarmup) {
+    // Give the first burst of agent calls the cell's I/O and CPU. Studio
+    // requests still load on demand. Hold no turn or store during this delay.
+    if !st.standalone && !memstore_core::cell::is_default() {
+        let delay = std::env::var("AMPUP_MEMORY_STUDIO_PRELOAD_DELAY_SECS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(90);
+        tokio::time::sleep(Duration::from_secs(delay)).await;
+        if *st.closing.borrow() {
+            return;
+        }
+    }
     let began = Instant::now();
     eprintln!("Studio warm-up: starting after readiness");
     if !st.fixed() {
