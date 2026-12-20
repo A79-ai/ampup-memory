@@ -25,7 +25,7 @@ use crate::client::{self, Config};
 use crate::hook::Harness;
 use crate::hook_install::{self, Mcp, Preview};
 
-/// The setting in Claude Code's `env` that marks what `init` added: `key=<the ingest key's name>;set=<names>`.
+/// The setting in Claude Code's `env` that marks what `init` added: `key=<the ingest key's name>;org=<its org>;set=<names>`.
 pub const MARK: &str = "AMPUP_MEMORY_OTEL_INIT";
 const HEADERS: &str = "OTEL_EXPORTER_OTLP_HEADERS";
 const ENDPOINT: &str = "OTEL_EXPORTER_OTLP_ENDPOINT";
@@ -81,15 +81,25 @@ pub async fn run(o: Options) -> Result<()> {
             otel = false;
         } else if !o.yes {
             otel = yes_no(
-                "\nAlso send Claude Code's OpenTelemetry (each model and tool call's timings, tokens and cost) to the \
-                 same org? Its copy of a session the plugin records is merged into that session and costs nothing \
-                 extra. [Y/n] ",
+                "\nAlso send Claude Code's OpenTelemetry to the same org? It carries each model and tool call's \
+                 timings, tokens and cost, and also your prompts, the tools' inputs and outputs and Claude's answers \
+                 (as the plugin's transcript does), read by you and the org's admins. Its copy of a session the \
+                 plugin records is merged into that session and costs nothing extra. [Y/n] ",
             )?;
         }
     }
 
     // Every change, worked out as a dry run, shown as a diff.
-    let reuse = otel.then(|| our_key(&settings)).flatten();
+    let reuse = otel.then(|| our_key(&settings, &server, &org)).flatten();
+    // A key a run before made for another org or server, which this run replaces.
+    let replaced = match (&reuse, otel) {
+        (None, true) => hook_install::read_json(&settings)
+            .ok()
+            .and_then(|d| mark_parts(&env_of(&d)))
+            .filter(|(_, _, set)| set.iter().any(|s| s == HEADERS))
+            .map(|(k, o, _)| (k, o)),
+        _ => None,
+    };
     let key_name = reuse
         .as_ref()
         .map(|(n, _)| n.clone())
@@ -101,7 +111,7 @@ pub async fn run(o: Options) -> Result<()> {
             let placeholder = reuse
                 .as_ref()
                 .map_or_else(|| format!("{}…", crate::KEY_PREFIX), |(_, k)| k.clone());
-            if let Some(n) = otel_edit(&settings, &server, &key_name, &placeholder, true)? {
+            if let Some(n) = otel_edit(&settings, &server, &org, &key_name, &placeholder, true)? {
                 notes.push(n);
             }
         }
@@ -154,7 +164,7 @@ pub async fn run(o: Options) -> Result<()> {
         otel = key.is_some();
         plugin(&hosts, false, false)?;
         if let Some(k) = key {
-            otel_edit(&settings, &server, &key_name, &k, false)?;
+            otel_edit(&settings, &server, &org, &key_name, &k, false)?;
         }
     } else {
         plugin(&hosts, false, false)?;
@@ -164,6 +174,14 @@ pub async fn run(o: Options) -> Result<()> {
     }
     if !previews.is_empty() {
         println!("\nDone.");
+    }
+    if let (Some(_), Some((old, old_org))) = (&key_made, &replaced) {
+        println!(
+            "The ingest key {old} that was there (org {}) still works: an admin of that org revokes it with \
+             `ampup-memory apikey revoke {old} --org {}`.",
+            old_org.as_deref().unwrap_or("?"),
+            old_org.as_deref().unwrap_or("<org>")
+        );
     }
     if let Some(n) = key_made {
         println!(
@@ -317,12 +335,21 @@ fn otel_env(server: &str, key: &str) -> Vec<(&'static str, String)> {
 
 /// What [`MARK`] says: the key's name and the settings `init` added.
 fn mark_of(env: &serde_json::Map<String, Value>) -> Option<(String, Vec<String>)> {
+    mark_parts(env).map(|(k, _, s)| (k, s))
+}
+
+/// [`MARK`]'s key name, org and settings.
+fn mark_parts(
+    env: &serde_json::Map<String, Value>,
+) -> Option<(String, Option<String>, Vec<String>)> {
     let m = env.get(MARK)?.as_str()?;
+    let mut org = None;
     let mut key = None;
     let mut set = vec![];
     for part in m.split(';') {
         match part.split_once('=') {
             Some(("key", k)) => key = Some(k.to_string()),
+            Some(("org", o)) => org = Some(o.to_string()),
             Some(("set", s)) => {
                 set = s
                     .split(',')
@@ -333,7 +360,7 @@ fn mark_of(env: &serde_json::Map<String, Value>) -> Option<(String, Vec<String>)
             _ => {}
         }
     }
-    Some((key?, set))
+    Some((key?, org, set))
 }
 
 /// `settings` as JSON: as a dry run being previewed left it, else as it is on disk.
@@ -350,11 +377,19 @@ fn env_of(doc: &Value) -> serde_json::Map<String, Value> {
 }
 
 /// The ingest key a run before wrote, and its name: reused, so running `init` again makes no second key.
-fn our_key(settings: &Path) -> Option<(String, String)> {
+fn our_key(settings: &Path, server: &str, org: &str) -> Option<(String, String)> {
     let doc = hook_install::read_json(settings).ok()?;
     let env = env_of(&doc);
-    let (name, set) = mark_of(&env)?;
-    if !set.iter().any(|s| s == HEADERS) {
+    let (name, key_org, set) = mark_parts(&env)?;
+    let endpoint = env
+        .get(ENDPOINT)
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    // Only a key of the same org, sending to the same server: one for another is never sent here.
+    if !set.iter().any(|s| s == HEADERS)
+        || key_org.as_deref() != Some(org)
+        || endpoint != server.trim_end_matches('/')
+    {
         return None;
     }
     let key = env
@@ -378,6 +413,7 @@ fn new_key_name() -> String {
 fn otel_edit(
     settings: &Path,
     server: &str,
+    org: &str,
     key_name: &str,
     key: &str,
     dry: bool,
@@ -404,7 +440,7 @@ fn otel_edit(
     }
     env.insert(
         MARK.into(),
-        json!(format!("key={key_name};set={}", set.join(","))),
+        json!(format!("key={key_name};org={org};set={}", set.join(","))),
     );
     doc["env"] = Value::Object(env);
     hook_install::write(settings, &format!("{doc:#}\n"), dry, true)?;
