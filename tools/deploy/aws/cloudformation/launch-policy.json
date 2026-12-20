@@ -20,6 +20,15 @@
       }
     },
     {
+      "Sid": "ReadAmpUpTemplateAndCode",
+      "Effect": "Allow",
+      "Action": "s3:GetObject",
+      "Resource": [
+        "arn:aws:s3:::ampup-memstore-cloudformation-529589819751/memstore/*",
+        "arn:aws:s3:::ampup-memstore-cloudformation-529589819751-us-east-2/memstore/*"
+      ]
+    },
+    {
       "Sid": "ManageOwnStack",
       "Effect": "Allow",
       "Action": [
