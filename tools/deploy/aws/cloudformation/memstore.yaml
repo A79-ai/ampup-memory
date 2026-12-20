@@ -701,7 +701,8 @@ Resources:
                 - OwnVpc
                 - Effect: Allow
                   Action: [ec2:DescribeVpcs, ec2:DescribeVpcAttribute, ec2:DescribeSubnets, ec2:DescribeRouteTables,
-                           ec2:DescribeInternetGateways, ec2:DescribeNetworkAcls]
+                           ec2:DescribeInternetGateways, ec2:DescribeNetworkAcls, ec2:DescribeNetworkInterfaces,
+                           ec2:GetSecurityGroupsForVpc]
                   Resource: "*" # Describe calls have no resource type
                 - !Ref AWS::NoValue
               - !If
@@ -789,17 +790,18 @@ Resources:
         S3Bucket: !Ref BootstrapCodeBucket
         S3Key: !Ref BootstrapCodeKey
 
-  # Checks your VPC and subnets (DNS, internet gateway for CloudFront, zones EKS accepts, free addresses, a route out,
-  # network ACLs, the PrivateLink service's zones, reach to each host), listing every problem at once, before the
-  # cluster is made. It answers with the subnets the cluster, the ALB and the gateway endpoint go in, and refuses a
-  # stack whose cluster is already in another VPC.
+  # Checks your VPC and subnets (DNS, internet gateway for CloudFront, zones EKS and CloudFront accept, free addresses,
+  # a route out, network ACLs, the PrivateLink service's zones, reach to each host from each subnet), listing every
+  # problem at once, before the cluster is made. It answers with the subnets the cluster, the ALB and the gateway
+  # endpoint go in, and refuses a stack whose cluster is already in another VPC or other subnets. On delete it waits
+  # for the reach test's network interfaces to go, before its function, role and security group are deleted.
   Preflight:
     Type: Custom::Preflight
     Condition: OwnVpc
     Properties:
+      # No CodeKey: a new release of the function doesn't re-run the checks, only a change of what they check does.
       ServiceToken: !GetAtt BootstrapFunction.Arn
-      ServiceTimeout: 600
-      CodeKey: !Ref BootstrapCodeKey
+      ServiceTimeout: 900
       Region: !Ref AWS::Region
       ClusterName: !Ref AWS::StackName
       VpcId: !Ref VpcId

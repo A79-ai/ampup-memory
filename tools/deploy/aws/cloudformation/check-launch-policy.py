@@ -77,6 +77,13 @@ def main() -> int:
     for t, need in COVERED.items():
         if need and need[0] == NETWORK and need[1] in MAKES_NETWORK and t not in OWN_VPC_TYPES:
             problems.append(f"{t}: a stack in your own VPC makes it, but the own-VPC policy has no {need[1]}")
+    # ...and the template must make each of them only for a VPC of its own (a NewVpc condition), or the own-VPC
+    # policy would fall short at launch.
+    for name, typ, cond in re.findall(r"(?m)^  ([A-Za-z0-9]+):\n    Type: ([A-Za-z0-9:]+)\n(?:    Condition: (\w+)\n)?",
+                                      template):
+        if typ in OWN_VPC_TYPES and not (cond or "").startswith("NewVpc"):
+            problems.append(f"{name} ({typ}): made in your own VPC too (no NewVpc condition), but the own-VPC "
+                            "policy can't make it")
     statements = {s["Sid"]: s for s in policy["Statement"]}
     types = sorted(set(re.findall(r"(?m)^    Type: ((?:AWS|Custom)::[A-Za-z0-9:]+)", template)))
     # A list item with nothing after its dash is null, which CloudFormation refuses only at CreateStack (cfn-lint

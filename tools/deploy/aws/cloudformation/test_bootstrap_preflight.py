@@ -57,6 +57,7 @@ class Ec2:
         self.own_tables = []  # explicit associations
         self.acl = OPEN_ACL
         self.service_zones = ["us-east-1b", "us-east-1c"]
+        self.interfaces = []  # the reach test's, still being deleted
 
     def describe_vpcs(self, VpcIds):
         if VpcIds != [VPC]:
@@ -78,6 +79,9 @@ class Ec2:
     def describe_vpc_endpoint_services(self, ServiceNames):
         return {"ServiceDetails": [{"AvailabilityZones": self.service_zones}]}
 
+    def describe_network_interfaces(self, Filters):
+        return {"NetworkInterfaces": self.interfaces}
+
     def get_paginator(self, op):
         if op == "describe_route_tables":
             main = {"RouteTableId": "rtb-main", "Associations": [{"Main": True}], "Routes": [self.main_route]}
@@ -98,17 +102,24 @@ class Eks:
 
 
 class Lambda:
-    def __init__(self, failed=()):
-        self.failed, self.configs, self.invoked = list(failed), [], None
+    def __init__(self, failed=(), role_not_ready=0):
+        self.failed, self.configs, self.invoked, self.invoked_in = list(failed), [], None, []
+        self.role_not_ready = role_not_ready
+        self.vpc = {"SubnetIds": [], "SecurityGroupIds": []}
 
     def get_function_configuration(self, FunctionName):
-        return {"State": "Active", "LastUpdateStatus": "Successful"}
+        return {"State": "Active", "LastUpdateStatus": "Successful", "VpcConfig": self.vpc}
 
     def update_function_configuration(self, FunctionName, VpcConfig):
+        if self.role_not_ready:
+            self.role_not_ready -= 1
+            raise AwsError("InvalidParameterValueException")
         self.configs.append(VpcConfig)
+        self.vpc = VpcConfig
 
     def invoke(self, FunctionName, Payload):
         self.invoked = json.loads(Payload)
+        self.invoked_in.append(self.vpc["SubnetIds"])
         return {"Payload": io.BytesIO(json.dumps({"failed": self.failed}).encode())}
 
 
@@ -142,11 +153,10 @@ class Preflight(unittest.TestCase):
         self.assertEqual(out, {"SubnetIds": "subnet-aaaaaaaa,subnet-bbbbbbbb",
                                "AlbSubnetIds": "subnet-aaaaaaaa,subnet-bbbbbbbb", "EndpointSubnetIds": ""})
 
-    def test_the_reach_test_runs_inside_the_subnets_then_detaches(self):
+    def test_the_reach_test_runs_inside_each_subnet_then_detaches(self):
         self.run_preflight()
-        self.assertEqual(self.lam.configs, [
-            {"SubnetIds": ["subnet-aaaaaaaa", "subnet-bbbbbbbb"], "SecurityGroupIds": ["sg-1"]},
-            {"SubnetIds": [], "SecurityGroupIds": []}])
+        self.assertEqual(self.lam.invoked_in, [["subnet-aaaaaaaa"], ["subnet-bbbbbbbb"]])
+        self.assertEqual(self.lam.configs[-1], {"SubnetIds": [], "SecurityGroupIds": []})
         hosts = {t[0] for t in self.lam.invoked["targets"]}
         for h in ("api.ecr.us-east-1.amazonaws.com", "123456789012.dkr.ecr.us-east-1.amazonaws.com",
                   "eks-auth.us-east-1.api.aws", "cp.example.com", "auth.example", "registry.k8s.io",
@@ -157,7 +167,7 @@ class Preflight(unittest.TestCase):
         lam = Lambda(failed=[{"host": "cp.example.com", "port": 443, "why": "the AmpUp control plane",
                               "error": "timeout"}])
         msg = self.problems(lam=lam)
-        self.assertIn("cp.example.com:443 (the AmpUp control plane: timeout)", msg)
+        self.assertIn("cp.example.com:443 from subnet-aaaaaaaa (the AmpUp control plane: timeout)", msg)
         self.assertEqual(lam.configs[-1], {"SubnetIds": [], "SecurityGroupIds": []})
 
     def test_every_problem_is_listed_at_once_and_no_reach_test_runs(self):
@@ -167,10 +177,10 @@ class Preflight(unittest.TestCase):
         ec2.subnets[0]["AvailabilityZoneId"] = "use1-az3"
         ec2.subnets[1]["AvailableIpAddressCount"] = 20
         msg = self.problems(ec2=ec2)
+        self.assertEqual(self.lam.configs, [])
         for part in ("DNS hostnames", "no internet gateway", "use1-az3", "a zone EKS refuses",
                      "subnet-bbbbbbbb has 20 free addresses"):
             self.assertIn(part, msg)
-        self.assertEqual(self.lam.configs, [])
 
     def test_subnets_in_one_zone_are_refused(self):
         msg = self.problems(p=props(SubnetIds="subnet-aaaaaaaa"))
@@ -191,6 +201,13 @@ class Preflight(unittest.TestCase):
             ec2 = Ec2()
             ec2.main_route = route
             self.assertIn(said, self.problems(ec2=ec2))
+
+    def test_a_route_over_vpn_direct_connect_or_a_firewall_is_the_buyers_own_path(self):
+        for route in ({"GatewayId": "vgw-1"}, {"GatewayId": "vpce-1"}, {"TransitGatewayId": "tgw-1"},
+                      {"NetworkInterfaceId": "eni-1"}):
+            ec2 = Ec2()
+            ec2.main_route = dict(route, DestinationCidrBlock="0.0.0.0/0", State="active")
+            self.run_preflight(ec2=ec2)
 
     def test_a_subnets_own_route_table_wins_over_the_main_one(self):
         ec2 = Ec2()
@@ -214,6 +231,16 @@ class Preflight(unittest.TestCase):
         acl = {"Entries": [{"Egress": True, "RuleNumber": 1, "Protocol": "-1", "CidrBlock": "10.0.0.0/8",
                             "RuleAction": "allow"}]}
         self.assertFalse(b.acl_allows(acl, True, 443, b.SOME_INTERNET_HOST))
+
+    def test_alb_subnets_in_a_zone_cloudfront_refuses_or_whose_acl_blocks_its_answers_are_refused(self):
+        ec2 = Ec2()
+        ec2.subnets.append(subnet("subnet-eeeeeeee", "us-east-1e", "use1-az3"))
+        self.assertIn("a zone CloudFront's VPC origins can't use",
+                      self.problems(ec2=ec2, p=props(AlbSubnetIds="subnet-cccccccc,subnet-eeeeeeee")))
+        ec2 = Ec2()
+        ec2.acl = [{"Egress": True, "RuleNumber": 10, "Protocol": "6", "PortRange": {"From": 1024, "To": 65535},
+                    "CidrBlock": "0.0.0.0/0", "RuleAction": "deny"}] + OPEN_ACL
+        self.assertIn("doesn't let the load balancer answer CloudFront", self.problems(ec2=ec2))
 
     def test_the_gateway_endpoint_takes_one_subnet_in_each_zone_its_service_covers(self):
         p = props(SubnetIds="subnet-aaaaaaaa,subnet-bbbbbbbb,subnet-cccccccc",
@@ -239,14 +266,38 @@ class Preflight(unittest.TestCase):
 
     def test_a_cluster_can_not_move_to_another_vpc_or_other_subnets(self):
         same = Eks({"vpcId": VPC, "subnetIds": ["subnet-bbbbbbbb", "subnet-aaaaaaaa"]})
-        self.run_preflight(eks=same)  # an update that keeps them passes
+        self.run_preflight(eks=same, p=props(SubnetIds="subnet-aaaaaaaa,subnet-bbbbbbbb,subnet-aaaaaaaa"))
         moved = Eks({"vpcId": "vpc-elsewhere0", "subnetIds": ["subnet-x"]})
         self.assertIn("its VPC can't change", self.problems(eks=moved))
         other = Eks({"vpcId": VPC, "subnetIds": ["subnet-aaaaaaaa", "subnet-cccccccc"]})
         self.assertIn("SubnetIds can't change", self.problems(eks=other))
 
-    def test_delete_checks_nothing(self):
-        self.assertEqual(b.preflight("Delete", {}, 0), {})
+    def test_an_update_after_install_skips_free_addresses_and_the_reach_test(self):
+        ec2 = Ec2()
+        ec2.subnets[0]["AvailableIpAddressCount"] = 20  # its own nodes use them now
+        lam = Lambda(failed=[{"host": "registry.k8s.io", "port": 443, "why": "x", "error": "timeout"}])
+        self.run_preflight(ec2=ec2, lam=lam, eks=Eks({"vpcId": VPC, "subnetIds": ["subnet-aaaaaaaa",
+                                                                                 "subnet-bbbbbbbb"]}))
+        self.assertEqual(lam.configs, [])
+
+    def test_a_role_lambda_can_not_use_yet_is_retried(self):
+        b.time.sleep, before = (lambda s: None), b.time.sleep
+        self.addCleanup(setattr, b.time, "sleep", before)
+        self.run_preflight(lam=Lambda(role_not_ready=2))
+        self.assertEqual(self.lam.invoked_in, [["subnet-aaaaaaaa"], ["subnet-bbbbbbbb"]])
+
+    def test_delete_detaches_a_left_attached_reach_test_and_waits_for_its_interfaces(self):
+        lam = Lambda()
+        lam.vpc = {"SubnetIds": ["subnet-aaaaaaaa"], "SecurityGroupIds": ["sg-1"]}
+        ec2 = Ec2()
+        gone = iter([[{"NetworkInterfaceId": "eni-1"}], []])
+        ec2.describe_network_interfaces = lambda Filters: {"NetworkInterfaces": next(gone)}
+        b.time.sleep, before = (lambda s: None), b.time.sleep
+        self.addCleanup(setattr, b.time, "sleep", before)
+        clients = {"ec2": ec2, "lambda": lam}
+        sys.modules["boto3"].client = lambda name, **_: clients[name]
+        self.assertEqual(b.preflight("Delete", props(), float("inf")), {})
+        self.assertEqual(lam.vpc, {"SubnetIds": [], "SecurityGroupIds": []})
 
 
 class Reach(unittest.TestCase):

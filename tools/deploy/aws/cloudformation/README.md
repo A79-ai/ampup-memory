@@ -100,12 +100,19 @@ Before it makes anything, the stack checks your network and fails within minutes
   through it; your subnets keep their own routes.
 - `SubnetIds` are in two or more zones, none of them one EKS refuses (by zone id: `use1-az3`, `usw1-az2`,
   `cac1-az3`), each with 140 or more free addresses: about 30 pod addresses a node, times 2 nodes, times 2 while a
-  node is replaced, plus 16 for EKS itself. A /24 is ample. `AlbSubnetIds` need 8 free each, in two or more zones.
-- Each of `SubnetIds` is private, with a default route (`0.0.0.0/0`) to a NAT gateway, transit gateway, firewall
-  endpoint or appliance. A route to the internet gateway is refused: the nodes get no public address.
-- Their network ACLs let HTTPS (TCP 443) out and answers (TCP 1024-65535) back in.
+  node is replaced, plus 16 for EKS itself. A /24 is ample. `AlbSubnetIds` need 8 free each, in two or more zones,
+  none of them one CloudFront's VPC origins can't use (`use1-az3`, `usw1-az2`, `cac1-az3`, `apne1-az3`).
+- Each of `SubnetIds` is private, with a default route (`0.0.0.0/0`) out through your own path: a NAT gateway,
+  transit gateway, VPN or Direct Connect gateway, firewall endpoint or appliance. A route to the internet gateway is
+  refused: the nodes get no public address.
+- Their network ACLs let HTTPS (TCP 443) out and answers (TCP 1024-65535) back in; `AlbSubnetIds`' let the load
+  balancer answer CloudFront (TCP 1024-65535 out).
 - With `ModelGatewayEndpointService`: its service is in two or more of the endpoint subnets' zones.
-- From inside `SubnetIds` (a small function attached to them only while it runs), each host below answers on its port.
+- From inside each of `SubnetIds` in turn (a small function attached to it only while it runs), each host below
+  completes a TLS handshake naming it, so a firewall that filters by name is caught too.
+
+Once the cluster exists, a stack update checks only what can still change: the subnets' free addresses (its own
+nodes use them) and the reach test aren't checked again, and its VPC and `SubnetIds` can't change.
 
 ```bash
 aws ec2 describe-subnets --subnet-ids <ids> \
