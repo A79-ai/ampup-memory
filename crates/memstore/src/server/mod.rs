@@ -1018,7 +1018,7 @@ pub async fn serve_with(
                             || dir.as_ref().is_some_and(|d| d.learns_advice(&scope)));
                     let signed = |asker: &str| format!("{REMEMBER_SOURCE}:{asker}:");
                     let mut settled = true;
-                    match crate::sessions::sweep(
+                    let swept = crate::sessions::sweep(
                         &store,
                         &scope,
                         judge.as_ref(),
@@ -1026,8 +1026,10 @@ pub async fn serve_with(
                         crate::sessions::idle(),
                         signed,
                     )
-                    .await
-                    {
+                    .await;
+                    // A session waiting to join the copy its harness ended: gone over again when it may.
+                    let due = swept.as_ref().ok().and_then(|d| d.due);
+                    match swept {
                         // Served facts waiting to be checked keep the scope gone over.
                         Ok(d) if d.facts_waiting + d.facts_checked > 0
                             && d.ended + d.folded + d.judged + d.graded + d.unrewarded + d.topics == 0 =>
@@ -1090,7 +1092,7 @@ pub async fn serve_with(
                     crate::prune::sweep(&store, &scope);
                     drop(_org);
                     if settled {
-                        walk.settled(&scope);
+                        walk.settled_until(&scope, due);
                     }
                 }
             }

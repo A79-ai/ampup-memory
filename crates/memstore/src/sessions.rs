@@ -7726,6 +7726,9 @@ pub struct Swept {
     pub facts_waiting: usize,
     /// Sessions given a topic ([`crate::session_topics`]).
     pub topics: usize,
+    /// When the soonest session waiting to join the copy its harness ended may (µs since the epoch): the scope is gone
+    /// over again then.
+    pub due: Option<i64>,
 }
 
 impl Swept {
@@ -7957,8 +7960,9 @@ pub async fn sweep(
     // Once every server's held rows of the session are read here (a flush and the reads' staleness after its last
     // step and the copy's end), or where this server holds its newest row: earlier, steps another server still holds
     // would stay on a session that ended empty.
-    let seen_all = now_micros()
-        - (flush_interval() + store.max_staleness() + store.hard_staleness()).as_micros() as i64;
+    let all_read =
+        (flush_interval() + store.max_staleness() + store.hard_staleness()).as_micros() as i64;
+    let seen_all = now_micros() - all_read;
     let ended_copies: std::collections::HashMap<&str, i64> = sessions
         .iter()
         .filter(|l| copy_of(l).is_some() && l.session.as_ref().is_some_and(ended_by_harness))
@@ -7989,16 +7993,22 @@ pub async fn sweep(
         };
         let s = l.session.as_ref().expect("a session");
         let l = if s.ended_at.is_none() {
-            let copy_ended = copy_of(&l).is_none()
-                && ended_copies
+            let copy_end = match copy_of(&l) {
+                None => ended_copies
                     .get(named_copy(&l.answer_id, &l.asker).as_str())
-                    .is_some_and(|&ended| {
-                        BUFFER
-                            .lock()
-                            .unwrap()
-                            .contains_key(&key(store, scope, &l.answer_id))
-                            || ended.max(l.updated_at) <= seen_all
-                    });
+                    .map(|&ended| ended.max(l.updated_at)),
+                Some(_) => None,
+            };
+            let copy_ended = copy_end.is_some_and(|at| {
+                at <= seen_all
+                    || BUFFER
+                        .lock()
+                        .unwrap()
+                        .contains_key(&key(store, scope, &l.answer_id))
+            });
+            if let Some(at) = copy_end.filter(|_| !copy_ended) {
+                done.due = Some(done.due.map_or(at + all_read, |d| d.min(at + all_read)));
+            }
             if l.updated_at > before && !copy_ended {
                 continue;
             }
