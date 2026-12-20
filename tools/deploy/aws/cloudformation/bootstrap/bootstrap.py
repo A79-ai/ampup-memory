@@ -62,6 +62,9 @@ def handler(event, context):
         elif kind == "Custom::Zones":
             data = zones(request, props, event.get("PhysicalResourceId", ""))
             physical = f"zones/{data['A']},{data['B']}" if data else physical
+        elif kind == "Custom::ClusterZones":
+            data = cluster_zones(request, props, event.get("PhysicalResourceId", ""))
+            physical = f"cluster-zones/{data['A']},{data['B']}" if data else physical
         elif kind == "Custom::KubeBase":
             data = kube_base(request, props, deadline)
         elif kind == "Custom::KubeEngine":
@@ -127,6 +130,37 @@ def zones(request, props, physical):
     slots = [z or spare.pop(0) for z in slots]
     return {"A": slots[0], "B": slots[1],
             "ACidr": zone_cidr(props["Zones"], slots[0], 0), "BCidr": zone_cidr(props["Zones"], slots[1], 1)}
+
+
+# Zones EKS won't put a cluster's control plane in, by zone ID (the same zone in every account):
+# https://docs.aws.amazon.com/eks/latest/userguide/network-reqs.html
+EKS_REFUSED = {"use1-az3", "usw1-az2", "cac1-az3"}
+
+# The cluster's first two subnets, by the address ranges the template gives them.
+CLUSTER_SUBNETS = ("10.42.0.0/18", "10.42.64.0/18")
+
+
+def cluster_zones(request, props, physical):
+    """The two zones the cluster's subnets go in. A stack that has them keeps them: its last answer, or, the first
+    time it asks (a stack made before this resource), the zones its subnets are in. A new stack takes the region's
+    first two zones that EKS supports: in some accounts the first two names include one it refuses."""
+    if request == "Delete":
+        return {}
+    if physical.startswith("cluster-zones/"):
+        a, b = physical[len("cluster-zones/"):].split(",")
+        return {"A": a, "B": b}
+    ec2 = boto3.client("ec2", region_name=props["Region"])
+    found = ec2.describe_subnets(Filters=[{"Name": "vpc-id", "Values": [props["VpcId"]]},
+                                          {"Name": "cidr-block", "Values": list(CLUSTER_SUBNETS)}])["Subnets"]
+    have = {s["CidrBlock"]: s["AvailabilityZone"] for s in found}
+    if all(c in have for c in CLUSTER_SUBNETS):
+        return {"A": have[CLUSTER_SUBNETS[0]], "B": have[CLUSTER_SUBNETS[1]]}
+    ids = {z["ZoneName"]: z["ZoneId"] for z in ec2.describe_availability_zones(
+        Filters=[{"Name": "zone-type", "Values": ["availability-zone"]}])["AvailabilityZones"]}
+    usable = [z for z in props["Zones"] if ids.get(z) and ids[z] not in EKS_REFUSED]
+    if len(usable) < 2:
+        raise ValueError(f"{props['Region']} has fewer than two zones EKS supports in this account")
+    return {"A": usable[0], "B": usable[1]}
 
 
 def image_ref(props):

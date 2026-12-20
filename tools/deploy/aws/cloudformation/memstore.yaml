@@ -206,7 +206,7 @@ Resources:
     Properties:
       VpcId: !Ref Vpc
       CidrBlock: 10.42.0.0/18
-      AvailabilityZone: !Select [0, !GetAZs ""]
+      AvailabilityZone: !GetAtt ClusterZones.A
       MapPublicIpOnLaunch: true
       Tags:
         - {Key: Name, Value: !Sub "${AWS::StackName}-a"}
@@ -217,7 +217,7 @@ Resources:
     Properties:
       VpcId: !Ref Vpc
       CidrBlock: 10.42.64.0/18
-      AvailabilityZone: !Select [1, !GetAZs ""]
+      AvailabilityZone: !GetAtt ClusterZones.B
       MapPublicIpOnLaunch: true
       Tags:
         - {Key: Name, Value: !Sub "${AWS::StackName}-b"}
@@ -234,7 +234,7 @@ Resources:
     Properties:
       VpcId: !Ref Vpc
       CidrBlock: 10.42.128.0/20
-      AvailabilityZone: !Select [0, !GetAZs ""]
+      AvailabilityZone: !GetAtt ClusterZones.A
       Tags:
         - {Key: Name, Value: !Sub "${AWS::StackName}-private-a"}
         - {Key: kubernetes.io/role/internal-elb, Value: "1"}
@@ -244,7 +244,7 @@ Resources:
     Properties:
       VpcId: !Ref Vpc
       CidrBlock: 10.42.144.0/20
-      AvailabilityZone: !Select [1, !GetAZs ""]
+      AvailabilityZone: !GetAtt ClusterZones.B
       Tags:
         - {Key: Name, Value: !Sub "${AWS::StackName}-private-b"}
         - {Key: kubernetes.io/role/internal-elb, Value: "1"}
@@ -599,7 +599,8 @@ Resources:
                 Resource: !Sub arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:security-group/${AlbSecurityGroup.GroupId}
               - Effect: Allow
                 Action: [ec2:DescribeSecurityGroups, elasticloadbalancing:DescribeLoadBalancers,
-                         cloudtrail:LookupEvents, ec2:DescribeVpcEndpointServices]
+                         cloudtrail:LookupEvents, ec2:DescribeVpcEndpointServices,
+                         ec2:DescribeAvailabilityZones, ec2:DescribeSubnets]
                 Resource: "*" # Describe and lookup calls have no resource type
               # Read access to the memstore namespace for whoever launched the stack (CloudTrail says who): an
               # access entry, and EKS's view policy alone.
@@ -636,6 +637,18 @@ Resources:
       AccessPolicies:
         - PolicyArn: !Sub arn:${AWS::Partition}:eks::aws:cluster-access-policy/AmazonEKSClusterAdminPolicy
           AccessScope: {Type: cluster}
+
+  # The two zones the cluster's subnets go in: a new stack's are the region's first two that EKS supports (some
+  # accounts' first two names include one it refuses); a stack's are never moved once its subnets exist.
+  ClusterZones:
+    Type: Custom::ClusterZones
+    Properties:
+      # No CodeKey: its answer never changes, so a release doesn't run it again.
+      ServiceToken: !GetAtt BootstrapFunction.Arn
+      ServiceTimeout: 120
+      Region: !Ref AWS::Region
+      VpcId: !Ref Vpc
+      Zones: !GetAZs ""
 
   # With a gateway over PrivateLink, the two zones its endpoint's subnets go in, ones the endpoint service covers (zone
   # names map to different zones in each account), and an address range for each that no other zone's subnet uses, so
