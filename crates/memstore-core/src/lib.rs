@@ -16902,6 +16902,16 @@ pub async fn appended(
         false => table,
     };
     let files = write_data_files(table, columns, None).await?;
+    commit_files(catalog, table, files, on_conflict).await
+}
+
+/// Commit `files`, already written for `table`, as one append ([`appended`]'s commit and its retries).
+async fn commit_files(
+    catalog: &dyn Catalog,
+    table: &Table,
+    files: Vec<iceberg::spec::DataFile>,
+    on_conflict: OnConflict,
+) -> Result<Table> {
     // Every snapshot this append makes carries its id: a commit whose answer was lost is found by it, in any snapshot
     // the table still has (not only the current one: a rewrite may have replaced it since).
     let append_id = uuid::Uuid::new_v4().to_string();
@@ -17003,6 +17013,99 @@ pub async fn appended(
         }
     }
     unreachable!()
+}
+
+/// [`append`] with [`OnConflict::Recommit`], for tables many requests append to at once (the spans and calls every
+/// OTLP export writes): each caller writes its own files, and the files of callers waiting on the same table are
+/// committed together, one commit at a time per table. Appended one commit each, concurrent callers lose the
+/// table's compare-and-set to one another and retry in turn: 64 exports at once spent seconds each queued there.
+/// The commit runs on a task of its own, so a caller that goes away never leaves the others it carries uncommitted.
+pub async fn append_together(
+    catalog: Arc<dyn Catalog>,
+    table: &Table,
+    columns: Vec<(&str, ArrayRef)>,
+) -> Result<()> {
+    type Waiting = (
+        Vec<iceberg::spec::DataFile>,
+        tokio::sync::oneshot::Sender<std::result::Result<(), String>>,
+    );
+    #[derive(Default)]
+    struct Group {
+        waiting: Mutex<Vec<Waiting>>,
+        turn: Arc<tokio::sync::Mutex<()>>,
+        /// The table as the last commit of this group left it: the next commit starts there, not from a caller's
+        /// older copy that would lose the compare-and-set to it once.
+        last: Mutex<Option<Table>>,
+    }
+    static GROUPS: std::sync::LazyLock<Mutex<HashMap<String, Arc<Group>>>> =
+        std::sync::LazyLock::new(Default::default);
+    // A column the table gained after it was cached here: the table as the catalog has it now ([`appended`]).
+    let fresh;
+    let table = match columns.iter().any(|(name, c)| {
+        c.null_count() < c.len()
+            && table
+                .metadata()
+                .current_schema()
+                .field_by_name(name)
+                .is_none()
+    }) {
+        true => {
+            fresh = catalog.load_table(table.identifier()).await?;
+            &fresh
+        }
+        false => table,
+    };
+    // An append marked as only adding ([`adds_only`]) carries its own mark: committed alone.
+    if adds_only_for(table).is_some() {
+        return appended(&*catalog, table, columns, OnConflict::Recommit)
+            .await
+            .map(|_| ());
+    }
+    let files = write_data_files(table, columns, None).await?;
+    // Grouped only with appends to this very table (not another catalog's, or an earlier one of the same name) written
+    // under the same schema.
+    let key = format!(
+        "{:p}|{}|{}|{}",
+        Arc::as_ptr(&catalog),
+        table.metadata().uuid(),
+        table.identifier(),
+        table.metadata().current_schema_id()
+    );
+    let group = GROUPS.lock().unwrap().entry(key).or_default().clone();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    group.waiting.lock().unwrap().push((files, tx));
+    let table = table.clone();
+    // On a task of its own, which answers every caller it carries; this caller is answered by whichever turn takes
+    // its files, possibly an earlier one than its own task's.
+    tokio::spawn(async move {
+        let _turn = group.turn.lock().await;
+        // Every file queued by now, this caller's among them unless an earlier turn took it.
+        let batch = std::mem::take(&mut *group.waiting.lock().unwrap());
+        if batch.is_empty() {
+            return;
+        }
+        let files = batch.iter().flat_map(|(f, _)| f.iter().cloned()).collect();
+        let table = match group.last.lock().unwrap().clone() {
+            Some(last)
+                if last.metadata().last_sequence_number()
+                    > table.metadata().last_sequence_number() =>
+            {
+                last
+            }
+            _ => table,
+        };
+        let done = commit_files(&*catalog, &table, files, OnConflict::Recommit).await;
+        if let Ok(after) = &done {
+            *group.last.lock().unwrap() = Some(after.clone());
+        }
+        let done = done.map(|_| ()).map_err(|e| format!("{e:#}"));
+        for (_, tx) in batch {
+            let _ = tx.send(done.clone());
+        }
+    });
+    rx.await
+        .map_err(|_| anyhow::anyhow!("the commit carrying these rows stopped before it ended"))?
+        .map_err(anyhow::Error::msg)
 }
 
 /// Where new data files go: the table's data location, or a directory of their own (a rewrite's).

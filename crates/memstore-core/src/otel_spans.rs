@@ -432,8 +432,8 @@ impl Store {
         let long = |f: &dyn Fn(&SpanRow) -> i64| -> ArrayRef {
             Arc::new(Int64Array::from(rows.iter().map(f).collect::<Vec<_>>()))
         };
-        crate::append(
-            &*self.catalog(),
+        crate::append_together(
+            self.catalog(),
             &table,
             vec![
                 ("trace_id", text(&|r| &r.trace_id)),
@@ -457,7 +457,6 @@ impl Store {
                 ("recorded_at", crate::ts(rows.iter().map(|_| Some(now)))),
                 (LISTED_ATTRS, text(&|r| &r.listed_attrs)),
             ],
-            crate::OnConflict::Recommit,
         )
         .await
         .with_context(|| format!("record the spans of {scope}"))?;

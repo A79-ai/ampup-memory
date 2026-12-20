@@ -216,8 +216,8 @@ impl Store {
         let long = |f: &dyn Fn(&CallRow) -> i64| -> ArrayRef {
             Arc::new(Int64Array::from(rows.iter().map(f).collect::<Vec<_>>()))
         };
-        crate::append(
-            &*self.catalog(),
+        crate::append_together(
+            self.catalog(),
             &table,
             vec![
                 ("call_id", text(&|r| &r.call_id)),
@@ -250,7 +250,6 @@ impl Store {
                 ("prompt_version", text(&|r| &r.prompt_version)),
                 ("response_id", text(&|r| &r.response_id)),
             ],
-            crate::OnConflict::Recommit,
         )
         .await
         .with_context(|| format!("record the traced calls of {scope}"))?;
