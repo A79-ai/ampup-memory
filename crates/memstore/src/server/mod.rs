@@ -917,6 +917,14 @@ pub async fn serve_with(
             alerts_every.as_secs(),
             outbox.mirror().display()
         );
+        // Where this engine is reached, for the console's sign-in command (not telemetry: that contract carries no
+        // addresses).
+        if let Ok(url) = std::env::var("AMPUP_MEMORY_PUBLIC_URL")
+            && url.starts_with("https://")
+            && let Ok(credential) = std::env::var("AMPUP_MEMORY_DEPLOYMENT_CREDENTIAL")
+        {
+            tokio::spawn(crate::deployment::report_endpoint(credential.into(), url));
+        }
         tokio::spawn(export_telemetry(
             state.clone(),
             outbox,

@@ -1744,3 +1744,61 @@ async fn a_signature_for_the_same_digest_in_another_repository_is_invalid() {
         );
     }
 }
+
+// Where the engine is reached (`AMPUP_MEMORY_PUBLIC_URL`), reported once at startup with a signed request.
+
+/// A control plane answering `/v1/endpoint` with `status`, keeping each body it was sent and whether it was signed.
+async fn endpoint_plane(status: u16) -> (String, Arc<Mutex<Vec<(Value, bool)>>>) {
+    let seen: Arc<Mutex<Vec<(Value, bool)>>> = Arc::default();
+    let s = seen.clone();
+    let url = serve(Arc::new(move |method, path, headers, body| {
+        if method == "POST" && path == "/v1/endpoint" {
+            let signed = headers.get("x-memstore-signature").is_some()
+                && headers
+                    .get("x-memstore-deployment")
+                    .and_then(|v| v.to_str().ok())
+                    == Some(ID);
+            s.lock()
+                .unwrap()
+                .push((serde_json::from_slice(body).unwrap(), signed));
+            return (status, json!({"deployment": ID}));
+        }
+        (404, json!({"error": "no route"}))
+    }))
+    .await;
+    (url, seen)
+}
+
+#[tokio::test]
+async fn the_engine_reports_its_address_once_signed_without_a_trailing_slash() {
+    let (url, seen) = endpoint_plane(200).await;
+    let dir = tempfile::tempdir().unwrap();
+    let cred = dir.path().join("deployment.json");
+    write_credential(&cred, &url, &memstore::deployment::new_key().0, "");
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        memstore::deployment::report_endpoint(cred, "https://memory.example.com/".into()),
+    )
+    .await
+    .expect("returns once the control plane kept it");
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].0, json!({"url": "https://memory.example.com"}));
+    assert!(seen[0].1, "signed as the deployment");
+}
+
+#[tokio::test]
+async fn a_control_plane_that_refuses_the_address_is_not_asked_again() {
+    // An older control plane (no route) or one that won't keep the URL: 4xx ends it, without retrying.
+    let (url, seen) = endpoint_plane(400).await;
+    let dir = tempfile::tempdir().unwrap();
+    let cred = dir.path().join("deployment.json");
+    write_credential(&cred, &url, &memstore::deployment::new_key().0, "");
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        memstore::deployment::report_endpoint(cred, "https://memory.example.com".into()),
+    )
+    .await
+    .expect("gives up at once on a 4xx");
+    assert_eq!(seen.lock().unwrap().len(), 1);
+}
