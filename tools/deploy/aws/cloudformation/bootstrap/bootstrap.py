@@ -100,11 +100,10 @@ EKS_UNSUPPORTED_ZONE_IDS = {"use1-az3", "usw1-az2", "cac1-az3"}
 
 
 def zones(request, props, physical):
-    """The two zones the stack's subnets go in: the region's first two EKS supports, or, with a model gateway over
-    PrivateLink, the first two its endpoint service is in (an endpoint can only go in a zone the service's load
-    balancer covers, and zone names map to different zones in each account). Fixed at install: an update, or an
-    older stack gaining this resource, keeps the zones its subnets already have, and is refused rather than replace
-    them when a new endpoint service doesn't cover them."""
+    """With a model gateway over PrivateLink, the two zones the stack's subnets go in: the first two EKS supports that
+    its endpoint service is in (an endpoint can only go in a zone the service's load balancer covers, and zone names
+    map to different zones in each account). Fixed at install: an update keeps the zones the subnets have, and is
+    refused, never a replacement, when a new endpoint service doesn't cover them."""
     if request == "Delete":
         return {}
     ec2 = boto3.client("ec2", region_name=props["Region"])

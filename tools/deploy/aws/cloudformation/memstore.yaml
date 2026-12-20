@@ -206,7 +206,7 @@ Resources:
     Properties:
       VpcId: !Ref Vpc
       CidrBlock: 10.42.0.0/18
-      AvailabilityZone: !GetAtt Zones.A
+      AvailabilityZone: !If [UseGatewayEndpoint, !GetAtt Zones.A, !Select [0, !GetAZs ""]]
       MapPublicIpOnLaunch: true
       Tags:
         - {Key: Name, Value: !Sub "${AWS::StackName}-a"}
@@ -217,7 +217,7 @@ Resources:
     Properties:
       VpcId: !Ref Vpc
       CidrBlock: 10.42.64.0/18
-      AvailabilityZone: !GetAtt Zones.B
+      AvailabilityZone: !If [UseGatewayEndpoint, !GetAtt Zones.B, !Select [1, !GetAZs ""]]
       MapPublicIpOnLaunch: true
       Tags:
         - {Key: Name, Value: !Sub "${AWS::StackName}-b"}
@@ -234,7 +234,7 @@ Resources:
     Properties:
       VpcId: !Ref Vpc
       CidrBlock: 10.42.128.0/20
-      AvailabilityZone: !GetAtt Zones.A
+      AvailabilityZone: !If [UseGatewayEndpoint, !GetAtt Zones.A, !Select [0, !GetAZs ""]]
       Tags:
         - {Key: Name, Value: !Sub "${AWS::StackName}-private-a"}
         - {Key: kubernetes.io/role/internal-elb, Value: "1"}
@@ -244,7 +244,7 @@ Resources:
     Properties:
       VpcId: !Ref Vpc
       CidrBlock: 10.42.144.0/20
-      AvailabilityZone: !GetAtt Zones.B
+      AvailabilityZone: !If [UseGatewayEndpoint, !GetAtt Zones.B, !Select [1, !GetAZs ""]]
       Tags:
         - {Key: Name, Value: !Sub "${AWS::StackName}-private-b"}
         - {Key: kubernetes.io/role/internal-elb, Value: "1"}
@@ -617,10 +617,13 @@ Resources:
         - PolicyArn: !Sub arn:${AWS::Partition}:eks::aws:cluster-access-policy/AmazonEKSClusterAdminPolicy
           AccessScope: {Type: cluster}
 
-  # The two zones the subnets go in: ones EKS supports and, with a gateway over PrivateLink, its endpoint service is
-  # in. Fixed at install.
+  # With a gateway over PrivateLink, the two zones the subnets go in: ones EKS supports and its endpoint service is in
+  # (zone names map to different zones in each account). Without one, the subnets keep the region's first two zones,
+  # so no existing stack's subnets change. Fixed at install: adding PrivateLink to a stack made without it would move
+  # its subnets, which CloudFormation refuses (their address ranges are taken), so that takes a new stack.
   Zones:
     Type: Custom::Zones
+    Condition: UseGatewayEndpoint
     Properties:
       ServiceToken: !GetAtt BootstrapFunction.Arn
       ServiceTimeout: 120
