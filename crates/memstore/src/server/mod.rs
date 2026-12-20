@@ -8460,6 +8460,14 @@ async fn handle(
                 json!({"error": "nothing is stored from this path: POST OTLP over HTTP (http/protobuf or http/json, not gRPC) to /v1/traces or /v1/logs"}),
             ));
         }
+        // The liveness answer says what the deployment agent must know of this engine: that it reads a rotated
+        // deployment key from the key file beside its credential (`crate::deployment::Credential::key_file`).
+        if matches!(path.as_str(), "/health" | "/healthz") {
+            return Ok(reply(
+                StatusCode::OK,
+                json!({"ok": true, "deployment_key_file": true}),
+            ));
+        }
         return Ok(reply(StatusCode::OK, json!({"ok": true})));
     }
     // Logged only: Snowflake sets it on ingress, but the token below is what proves the caller.

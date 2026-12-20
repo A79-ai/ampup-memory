@@ -971,6 +971,11 @@ struct AgentArgs {
     /// telemetry spool, `agent.state.json`)
     #[arg(long, env = "AMPUP_MEMORY_AGENT_STATE")]
     state: Option<PathBuf>,
+    /// The Kubernetes Secret the credential is mounted from, read-only (an AWS stack's memstore-deployment):
+    /// rotate_key keeps the new key beside the state file, then writes it to this Secret. Unset: the credential
+    /// file is rotated in place
+    #[arg(long, env = "AMPUP_MEMORY_AGENT_CREDENTIAL_SECRET")]
+    credential_secret: Option<String>,
     /// The engine's telemetry mirror, on a volume shared with it: lets drain_spool and clear_spool act
     #[arg(long, env = "AMPUP_MEMORY_TELEMETRY_MIRROR")]
     telemetry_mirror: Option<PathBuf>,
@@ -3508,6 +3513,7 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
                     Config::default_state(&credential, a.telemetry_mirror.clone())
                 }),
                 credential,
+                credential_secret: a.credential_secret.clone(),
                 telemetry_mirror: a.telemetry_mirror.clone(),
                 control_plane_key: a.control_plane_key.clone(),
                 trust_on_first_use: a.trust_control_plane_key_on_first_use,

@@ -1345,7 +1345,11 @@ def agent_objects(props, image):
     repo = props["Repository"]
     role = obj("rbac.authorization.k8s.io/v1", "Role", "memstore-agent", rules=[{
         "apiGroups": ["apps"], "resources": ["deployments"], "resourceNames": ["memstore"],
-        "verbs": ["get", "patch"]}])
+        "verbs": ["get", "patch"]}, {
+        # rotate_key writes the new deployment key here (the engine and the agent read it from their read-only
+        # mounts): this one Secret, patch only, and agent_credential_policy lets the patch change the key alone.
+        "apiGroups": [""], "resources": ["secrets"], "resourceNames": ["memstore-deployment"],
+        "verbs": ["patch"]}])
     binding = obj("rbac.authorization.k8s.io/v1", "RoleBinding", "memstore-agent",
                   roleRef={"apiGroup": "rbac.authorization.k8s.io", "kind": "Role", "name": "memstore-agent"},
                   subjects=[{"kind": "ServiceAccount", "name": "memstore-agent", "namespace": NS}])
@@ -1354,6 +1358,8 @@ def agent_objects(props, image):
         "resources": {"requests": {"storage": "1Gi"}}})
     env = {
         "AMPUP_MEMORY_DEPLOYMENT_CREDENTIAL": "/etc/memstore/deployment.json",
+        # The credential's Secret: a rotation keeps the new key on the state volume, then writes it here.
+        "AMPUP_MEMORY_AGENT_CREDENTIAL_SECRET": "memstore-deployment",
         "AMPUP_MEMORY_AGENT_STATE": "/var/lib/memstore-agent/agent.state.json",
         "AMPUP_MEMORY_AGENT_IMAGE_REPOSITORY": repo,
         "AMPUP_MEMORY_AGENT_DEPLOYMENT": "memstore",
@@ -1404,7 +1410,66 @@ def agent_objects(props, image):
                 {"name": "tmp", "emptyDir": {}},
             ],
         }}})
-    return [role, binding, pvc, deployment] + agent_policy(repo)
+    return [role, binding, pvc, deployment] + agent_policy(repo) + agent_credential_policy()
+
+
+# The data key of memstore-deployment a rotation writes the new key to (`Credential::key_file`: beside deployment.json
+# in the mount, it replaces the key in it), and the shape of its value: an Ed25519 private key's 44 characters of
+# base64. Data is typed bytes but reaches CEL as the API's base64 text (seen on 1.32), so either form is taken.
+KEY_DATA = "deployment.key"
+KEY_DATA_SHAPES = ("^[A-Za-z0-9+/]{59}=$", "^[A-Za-z0-9+/]{43}=$")
+
+
+def agent_credential_policy():
+    """What the agent may change of the Secret memstore-deployment: the key in deployment.key, nothing else.
+
+    CEL sees a Secret's data as the API's base64 text and can't decode it, so the credential's fields can't be compared
+    inside deployment.json. The rotated key goes to a data key of its own instead (deployment.key, which every reader
+    of the mount takes over the key in deployment.json), and every other data key, deployment.json with the control
+    plane, the deployment's id and the pinned control-plane key in it, must stay byte for byte as it was. No key may be
+    added but that one, or removed, and the type and metadata may not change. The agent's Role grants patch on this
+    Secret only (no create, delete, get or list).
+    """
+    variables = [
+        ("newData", "has(object.data) ? object.data : {}"),
+        ("oldData", "has(oldObject.data) ? oldObject.data : {}"),
+    ]
+    validations = [
+        (f'request.operation == "UPDATE" && object.metadata.namespace == "{NS}" && '
+         'object.metadata.name == "memstore-deployment"',
+         "the agent may only update the Secret memstore-deployment"),
+        (" && ".join(f"(has(object.metadata.{f}) ? object.metadata.{f} : {e}) == "
+                     f"(has(oldObject.metadata.{f}) ? oldObject.metadata.{f} : {e})"
+                     for f, e in (("labels", "{}"), ("annotations", "{}"), ("finalizers", "[]"),
+                                  ("ownerReferences", "[]"))),
+         "the agent may not change the Secret's metadata"),
+        ('(has(object.type) ? object.type : "") == (has(oldObject.type) ? oldObject.type : "") && '
+         "has(object.immutable) == has(oldObject.immutable) && "
+         "(!has(object.immutable) || object.immutable == oldObject.immutable)",
+         "the agent may not change the Secret's type"),
+        (f'variables.oldData.all(d, d == "{KEY_DATA}" || (d in variables.newData && '
+         "variables.newData[d] == variables.oldData[d])) && "
+         f'variables.newData.all(d, d == "{KEY_DATA}" || d in variables.oldData)',
+         f"the agent may change only {KEY_DATA} of the Secret"),
+        (f'"{KEY_DATA}" in variables.newData && ('
+         + " || ".join(f'string(variables.newData["{KEY_DATA}"]).matches("{p}")' for p in KEY_DATA_SHAPES) + ")",
+         f"{KEY_DATA} holds a deployment key"),
+    ]
+    policy = obj("admissionregistration.k8s.io/v1", "ValidatingAdmissionPolicy", "memstore-agent-credential",
+                 namespaced=False, spec={
+                     "failurePolicy": "Fail",
+                     "matchConstraints": {"resourceRules": [{
+                         "apiGroups": [""], "apiVersions": ["v1"], "operations": ["CREATE", "UPDATE", "DELETE"],
+                         "resources": ["secrets"], "resourceNames": ["memstore-deployment"]}]},
+                     "matchConditions": [{
+                         "name": "from-the-agent",
+                         "expression": f'request.userInfo.username == "system:serviceaccount:{NS}:memstore-agent"'}],
+                     "variables": [{"name": n, "expression": e} for n, e in variables],
+                     "validations": [{"expression": e, "message": m} for e, m in validations],
+                 })
+    binding = obj("admissionregistration.k8s.io/v1", "ValidatingAdmissionPolicyBinding", "memstore-agent-credential",
+                  namespaced=False, spec={"policyName": "memstore-agent-credential", "validationActions": ["Deny"]})
+    return [policy, binding]
 
 
 def agent_policy(repo):
@@ -1505,8 +1570,9 @@ def kube_engine(request, props, deadline):
             print(f"no CloudFront rule to revoke: {e}")
         try:
             kube = Kube(props["ClusterName"], props["Region"])
-            for kind in ("ValidatingAdmissionPolicyBinding", "ValidatingAdmissionPolicy"):
-                kube.delete(kind, "memstore-agent-limits")
+            for name in ("memstore-agent-limits", "memstore-agent-credential"):
+                for kind in ("ValidatingAdmissionPolicyBinding", "ValidatingAdmissionPolicy"):
+                    kube.delete(kind, name)
         except Exception as e:
             print(f"nothing to delete: {e}")
         return {}
