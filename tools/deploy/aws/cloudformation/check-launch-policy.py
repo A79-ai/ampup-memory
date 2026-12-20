@@ -77,7 +77,22 @@ def main() -> int:
             problems.append(f"template URL {u}: name an exact bucket and region, with a wildcard only at the end of the key")
     # Everything that creates or changes a resource works only when CloudFormation makes the call. The exceptions:
     # the stack itself, reads, and service-linked roles (AWS makes those for the service, once per account).
-    not_via_cfn = {"LaunchOnlyAmpUpTemplate", "ManageOwnStack", "ConsoleReads", "ServiceLinkedRolesEksAndCloudFrontNeed"}
+    not_via_cfn = {
+        "LaunchOnlyAmpUpTemplate",
+        "ReadAmpUpTemplateAndCode",
+        "ManageOwnStack",
+        "ConsoleReads",
+        "ServiceLinkedRolesEksAndCloudFrontNeed",
+    }
+    # Lambda fetches the bootstrap's zip with the launcher's own credentials, and a launcher in another account
+    # reads our bucket only when its own policy allows it too (the bucket policy alone admits only our account):
+    # every template bucket's code is readable, and nothing else is.
+    buckets = sorted(re.match(r"https://([a-z0-9.-]+)\.s3\.", u).group(1) for u in ([urls] if isinstance(urls, str) else urls))
+    reads = statements.get("ReadAmpUpTemplateAndCode", {})
+    want = sorted(f"arn:aws:s3:::{b}/memstore/*" for b in buckets)
+    got = reads.get("Resource")
+    if reads.get("Action") != "s3:GetObject" or sorted([got] if isinstance(got, str) else got or []) != want:
+        problems.append(f"statement ReadAmpUpTemplateAndCode: must allow s3:GetObject on {', '.join(want)} and nothing else")
     for sid, st in statements.items():
         if sid in not_via_cfn or st.get("Effect") != "Allow":
             continue

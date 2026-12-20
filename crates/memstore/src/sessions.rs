@@ -56,7 +56,7 @@ use sha2::Digest as _;
 /// The answer log's kind for a session.
 pub const KIND: &str = "session";
 /// Longest opening context kept, in characters.
-const MAX_CONTEXT: usize = 4_000;
+pub(crate) const MAX_CONTEXT: usize = 4_000;
 /// The most of a harness's conversation id a session keeps (`start_session`'s `thread`).
 const MAX_THREAD: usize = 128;
 /// The end of a conversation or transcript kept, in characters.
@@ -667,6 +667,43 @@ pub(crate) fn request_of(t: &str) -> &str {
     }
 }
 
+/// A request as its person wrote it, less the links Codex puts around what they mention: `[@Browser](plugin://…)`
+/// reads `@Browser`, `[$skill](…)` reads `$skill`, so a session's name is its task, not a plugin's address.
+pub(crate) fn mentions_plain(t: &str) -> std::borrow::Cow<'_, str> {
+    if !t.contains("](") {
+        return t.into();
+    }
+    let (mut out, mut rest) = (String::with_capacity(t.len()), t);
+    // Linear: a label ends at its first `[`, `]` or line end, and a link at its first `)`, `[` or space, so no
+    // character is read by more than two passes.
+    while let Some(i) = rest.find(['[']) {
+        let tail = &rest[i + 1..];
+        let label_end = tail.find(['[', ']', '\n']).unwrap_or(tail.len());
+        let link =
+            (tail.starts_with(['@', '$']) && tail[label_end..].starts_with("](")).then(|| {
+                let after = &tail[label_end + 2..];
+                let end = after
+                    .find([')', '[', ' ', '\t', '\n'])
+                    .unwrap_or(after.len());
+                (after[end..].starts_with(')') && after[..end].contains("://"))
+                    .then_some((&tail[..label_end], label_end + 2 + end + 1))
+            });
+        match link.flatten() {
+            Some((label, len)) => {
+                out.push_str(&rest[..i]);
+                out.push_str(label);
+                rest = &tail[len..];
+            }
+            None => {
+                out.push_str(&rest[..i + 1]);
+                rest = tail;
+            }
+        }
+    }
+    out.push_str(rest);
+    out.into()
+}
+
 pub(crate) fn harness_own_request(t: &str) -> bool {
     let t = t.trim();
     match t.strip_prefix(TASK_SUGGESTIONS_HEADING) {
@@ -1025,7 +1062,7 @@ pub async fn start(
     let context = text(args, "context")
         .filter(|c| an_ask(c))
         .map_or_else(String::new, |c| {
-            crate::hook::redact(&head(request_of(c), MAX_CONTEXT))
+            crate::hook::redact(&mentions_plain(&head(request_of(c), MAX_CONTEXT)))
         });
     // Uniform draws from the server's random bits, never the id's: a caller naming its session can't pick its arms.
     let (arm, handover, arm_version) = draw_arms(store, scope).await;
@@ -1164,7 +1201,12 @@ pub async fn opened(
         crate::advice_lookups::keep(Arc::make_mut(&mut s.lookups), lookup);
     }
     let asker = l.asker.clone();
+    let k = key(store, scope, &l.answer_id);
     measure!("session_buffer", put(store, scope, &asker, l));
+    // Every server reads a new session within seconds, not at the next flush: the harness's next call (its end, its
+    // agent's step) may reach another server, which would otherwise take it for a name and open a copy of it
+    // ([`open_named`]).
+    commit_soon(k);
     Ok(served)
 }
 
@@ -1183,6 +1225,7 @@ pub async fn open_named(
     id: &str,
     context: &str,
     harness: Option<&str>,
+    thread: Option<&str>,
     backfill: bool,
 ) -> Result<(String, Read)> {
     let own = named_copy(id, who.user());
@@ -1198,11 +1241,7 @@ pub async fn open_named(
         }
         return Ok((id.to_string(), read));
     }
-    let named = (8..=MAX_ID).contains(&id.len())
-        && id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'));
-    if !named {
+    if !nameable(id) {
         return Err(refuse(format!("no session {id} that you started")));
     }
     if sessions.iter().any(|l| l.answer_id == own) {
@@ -1214,7 +1253,11 @@ pub async fn open_named(
         .map(str::trim)
         .filter(|h| !h.is_empty())
         .map_or("named".to_string(), |h| head(h, 40));
-    let opening = json!({"harness": harness, "context": context});
+    let mut opening = json!({"harness": harness, "context": context});
+    // The conversation it was opened in, where the harness names it ([`in_thread`]): its later calls find it there.
+    if let Some(t) = thread {
+        opening["thread"] = json!(t);
+    }
     let l = start(store, scope, who, acl, &opening, Some(&own), backfill, None).await?;
     opened(store, scope, l, None).await?;
     Ok((own, read))
@@ -1259,6 +1302,14 @@ const HOOKS_RAN_FOR: Duration = Duration::from_secs(600);
 /// Longest session id a caller may name.
 const MAX_ID: usize = 64;
 
+/// Whether a caller may open a session by naming `id` ([`open_named`]): 8 to [`MAX_ID`] letters, digits, `-` or `_`.
+fn nameable(id: &str) -> bool {
+    (8..=MAX_ID).contains(&id.len())
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
 /// The id of the session `user` opens by naming `id` when no session has it ([`open_named`]): `id`, a dot and a hash
 /// of who named it.
 fn named_copy(id: &str, user: &str) -> String {
@@ -1298,6 +1349,11 @@ fn fold(
     if b.asker != c.asker || discarded(&c) || copy_of(&c) != Some(b.answer_id.as_str()) {
         return false;
     }
+    // A copy its harness ended (the end reached this server before the session's row did): its end is the session's,
+    // so `base` joins it, not the other way, which would leave the session open with its end dropped.
+    if !ended_final(&b) && c.session.as_ref().is_some_and(ended_by_harness) {
+        return fold_into_copy(buffer, store, scope, actor, &b, &c);
+    }
     let (Some(bs), Some(cs)) = (b.session.as_mut(), c.session.as_mut()) else {
         return false;
     };
@@ -1320,10 +1376,65 @@ fn fold(
             Arc::make_mut(&mut bs.served_versions).insert(k.clone(), v.clone());
         }
     }
+    // Ended now, as well as marked so: a session with no end time is still open to every read, and the idle sweep
+    // would end it again as one that counts.
     cs.end_as(Ended::Empty);
+    cs.ended_at.get_or_insert_with(now_micros);
     union(&mut b.episodes, &c.episodes);
     hold(buffer, store, scope, actor, b);
     hold(buffer, store, scope, actor, c);
+    true
+}
+
+/// [`fold`] the other way, for a `copy` its harness ended on another server (its end is the session's): `base`'s
+/// lookups, what it served and its episodes join the copy, and `base` ends empty. False where they aren't one
+/// person's session and its copy.
+fn fold_into_copy(
+    buffer: &mut Buffer,
+    store: &Store,
+    scope: &Scope,
+    actor: &str,
+    base: &Logged,
+    copy: &Logged,
+) -> bool {
+    let mut c = copy.clone();
+    let mut b = match buffer.get(&key(store, scope, &base.answer_id)) {
+        Some(h) if !ended_final(base) => h.l.clone(),
+        _ => base.clone(),
+    };
+    if b.asker != c.asker || discarded(&c) || copy_of(&c) != Some(b.answer_id.as_str()) {
+        return false;
+    }
+    let (Some(bs), Some(cs)) = (b.session.as_mut(), c.session.as_mut()) else {
+        return false;
+    };
+    for l in bs.lookups.iter() {
+        if !cs.lookups.iter().any(|k| Arc::ptr_eq(k, l) || **k == **l) {
+            crate::advice_lookups::keep(Arc::make_mut(&mut cs.lookups), (**l).clone());
+        }
+    }
+    let union = |to: &mut Arc<Vec<String>>, from: &[String]| {
+        for x in from {
+            if !to.contains(x) {
+                Arc::make_mut(to).push(x.clone());
+            }
+        }
+    };
+    union(&mut cs.served, &bs.served);
+    union(&mut cs.skills, &bs.skills);
+    for (k, v) in bs.served_versions.iter() {
+        if !cs.served_versions.contains_key(k) {
+            Arc::make_mut(&mut cs.served_versions).insert(k.clone(), v.clone());
+        }
+    }
+    if cs.thread.is_none() {
+        cs.thread = bs.thread.clone();
+    }
+    bs.end_as(Ended::Empty);
+    bs.ended_at.get_or_insert_with(now_micros);
+    union(&mut c.episodes, &b.episodes);
+    hold(buffer, store, scope, actor, c);
+    hold(buffer, store, scope, actor, b);
     true
 }
 
@@ -1654,7 +1765,7 @@ fn put(store: &Store, scope: &Scope, actor: &str, l: Logged) {
     if let Some(h) = buffer.get(&key(store, scope, &l.answer_id)) {
         // A routing job or idle sweep can finish after its snapshot's owner returned or ended the session.
         // Neither completion may undo an explicit end, and an idle sweep must not undo newer activity.
-        if (ended_final(&h.l) && !ended_final(&l))
+        if end_rank(&h.l) > end_rank(&l)
             || (l
                 .session
                 .as_ref()
@@ -1707,7 +1818,8 @@ pub fn name_task(store: &Store, scope: &Scope, who: &Principal, l: &mut Logged, 
     if an_ask(&l.question) || !an_ask(question) {
         return;
     }
-    l.question = crate::hook::redact(&head(request_of(question), MAX_CONTEXT)).into();
+    l.question =
+        crate::hook::redact(&mentions_plain(&head(request_of(question), MAX_CONTEXT))).into();
     put(store, scope, who.user(), l.clone());
 }
 
@@ -1846,7 +1958,8 @@ pub async fn name_tasks(
         }
         *counts.entry(l.asker.clone()).or_insert(0) += 1;
         if !dry_run {
-            l.question = crate::hook::redact(&head(request_of(&ask), MAX_CONTEXT)).into();
+            l.question =
+                crate::hook::redact(&mentions_plain(&head(request_of(&ask), MAX_CONTEXT))).into();
             hold(&mut buffer, store, scope, actor, l);
         }
     }
@@ -2024,17 +2137,60 @@ type Groups = BTreeMap<(usize, String, String), (Store, Scope, Vec<Logged>, Vec<
 /// its session ended after they were read) stays for the next flush: a committed row never names a transcript that
 /// isn't committed.
 pub async fn flush() -> Result<usize> {
+    flush_where(None).await
+}
+
+/// How soon a session's row is committed once it opens ([`commit_soon`]).
+const SOON: Duration = Duration::from_secs(2);
+
+/// The rows [`commit_soon`] has waiting.
+static SOON_ROWS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<Key>>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// Has session row `k` committed [`SOON`] from now (an opening's: an end's row names its held transcript, so it waits
+/// for the flush that commits that), alone with the others asked for meanwhile: one commit of those
+/// rows, not a flush of everything held (the transcripts, every other session's steps), so a burst of openings is
+/// one small commit and the next flush still writes the rest.
+pub(crate) fn commit_soon(k: Key) {
+    let first = {
+        let mut rows = SOON_ROWS.lock().unwrap();
+        let first = rows.is_empty();
+        rows.insert(k);
+        first
+    };
+    if !first {
+        return;
+    }
+    tokio::spawn(async {
+        tokio::time::sleep(SOON).await;
+        let rows = std::mem::take(&mut *SOON_ROWS.lock().unwrap());
+        if let Err(e) = flush_where(Some(&rows)).await {
+            eprintln!(
+                "memstore: {} session rows not committed early (the next flush writes them): {e:#}",
+                rows.len()
+            );
+        }
+    });
+}
+
+/// [`flush`], of the held rows `only` names alone, when given, and no transcripts: a row naming a transcript still
+/// held waits for the next flush.
+async fn flush_where(only: Option<&std::collections::HashSet<Key>>) -> Result<usize> {
     let _one = FLUSHING.lock().await;
     recheck().await;
     let mut catalogs = Catalogs::new();
     let mut failed = None;
-    let transcripts = flush_transcripts(&mut catalogs, &mut failed).await;
+    let transcripts = match only {
+        None => flush_transcripts(&mut catalogs, &mut failed).await,
+        Some(_) => 0,
+    };
     // The rows, then the transcripts still held: a row read here whose session's end held its transcript was held
     // after it, so that transcript is among these.
     let held: Vec<(Key, Held)> = BUFFER
         .lock()
         .unwrap()
         .iter()
+        .filter(|(k, _)| only.is_none_or(|o| o.contains(*k)))
         .map(|(k, h)| (k.clone(), h.clone()))
         .collect();
     let pending: std::collections::HashSet<Key> =
@@ -2625,7 +2781,21 @@ pub async fn flush_every() {
     }
 }
 
+/// How the end session row `l` holds ranks against another row of it ([`Ended::rank`]): 0 while it is open.
+fn end_rank(l: &Logged) -> u8 {
+    l.session
+        .as_ref()
+        .filter(|s| s.ended_at.is_some())
+        .and_then(|s| s.ended())
+        .map_or(0, Ended::rank)
+}
+
 /// An explicit or empty end is final; only an idle end can be resumed by its owner.
+/// Whether a session's harness ended it (an end that counts, not idle, discarded or folded away).
+fn ended_by_harness(s: &SessionPart) -> bool {
+    s.ended_at.is_some() && s.ended().is_some_and(|e| e.is_final() && e.counts())
+}
+
 fn ended_final(l: &Logged) -> bool {
     l.session
         .as_ref()
@@ -2810,7 +2980,7 @@ async fn over(
         let Some(mut h) = at.get(&l.answer_id).and_then(|i| held[*i].take()) else {
             continue;
         };
-        if ended_final(l) && !ended_final(&h) {
+        if end_rank(l) > end_rank(&h) {
             continue;
         }
         // The PRs another pod's rows added since this one was read stay ([`crate::session_prs::merge`]).
@@ -2855,6 +3025,10 @@ pub async fn open_in_thread(
     // The log's entries of all of them ([`start`] counts them next); the rows held for the next flush only of the
     // thread's, as before: nothing else is listed here.
     let (all, read) = read_where(store, scope, None, today, ours).await?;
+    // The next task's start (`after`, the session its hook just cut) is never that session, nor one from before it:
+    // on a server that hasn't seen the cut yet, the session it ended still looks open.
+    let after = text(args, "after");
+    let cut_at = after.and_then(|a| all.iter().find(|l| l.answer_id == a).map(|l| l.asked_at));
     let open = all
         .into_iter()
         .filter(|l| {
@@ -2862,10 +3036,48 @@ pub async fn open_in_thread(
                 && !discarded(l)
                 && !backfilled(l)
                 && l.session.as_ref().is_some_and(|s| s.ended_at.is_none())
+                && after != Some(l.answer_id.as_str())
+                && cut_at.is_none_or(|c| l.asked_at > c)
         })
         .max_by_key(|l| l.asked_at)
         .map(Arc::unwrap_or_clone);
     Ok((open, Some(read)))
+}
+
+/// The session an agent's call in conversation `thread` (Codex names it on every call: `_meta`'s turn metadata) is
+/// made in, where that isn't the one the call gave: None while `id`, the one it gave, is still open (or isn't the
+/// caller's: the step says so). Once `id` has ended for good (the hook cut it at a new task, or the conversation
+/// ended and was resumed), the newest session `who` has open in that conversation. Where it gave none, that one, or
+/// the conversation's own id, opened by that name ([`open_named`]): two calls at once on two servers open one session
+/// (the same copy id), not one each.
+pub async fn in_thread(
+    store: &Store,
+    scope: &Scope,
+    who: &Principal,
+    id: Option<&str>,
+    thread: &str,
+) -> Result<Option<String>> {
+    let thread = head(thread, MAX_THREAD);
+    if let Some(given) = id {
+        let Ok(mut l) = Box::pin(find(store, scope, who, given)).await else {
+            return Ok(None);
+        };
+        // This server's newer row (a cut held for the next flush) says more than the catalog's open one.
+        if !ended_final(&l)
+            && let Some(h) = BUFFER.lock().unwrap().get(&key(store, scope, given))
+        {
+            l = h.l.clone();
+        }
+        if !ended_final(&l) {
+            return Ok(None);
+        }
+    }
+    let (open, _) = open_in_thread(store, scope, who, &json!({"thread": &thread})).await?;
+    Ok(match (open, id) {
+        (Some(l), _) => Some(l.answer_id),
+        (None, None) if nameable(&thread) => Some(thread),
+        (None, _) => None,
+    })
 }
 
 /// Session `id`, as it stands, if `who` started it.
@@ -5773,7 +5985,7 @@ pub async fn end(
             .filter(|t| an_ask(t))
             .or_else(|| transcript.as_deref().and_then(first_said))
     {
-        l.question = crate::hook::redact(&head(request_of(t), MAX_CONTEXT)).into();
+        l.question = crate::hook::redact(&mentions_plain(&head(request_of(t), MAX_CONTEXT))).into();
     }
     // A session that kept no conversation (a client without hooks whose agent never ended it) keeps the message it
     // was opened with: its request, which the person's next message grades.
@@ -7558,6 +7770,8 @@ fn json_object(reply: &str) -> Option<Value> {
 #[derive(Default, Serialize)]
 pub struct Swept {
     pub ended: usize,
+    /// Copies another server opened by a session's id, folded into it once idle ([`fold`]).
+    pub folded: usize,
     pub judged: usize,
     /// Sessions graded request by request ([`grade_tasks`]).
     pub graded: usize,
@@ -7569,6 +7783,9 @@ pub struct Swept {
     pub facts_waiting: usize,
     /// Sessions given a topic ([`crate::session_topics`]).
     pub topics: usize,
+    /// When the soonest session waiting to join the copy its harness ended may (µs since the epoch): the scope is gone
+    /// over again then.
+    pub due: Option<i64>,
 }
 
 impl Swept {
@@ -7795,6 +8012,19 @@ pub async fn sweep(
     let fact_checks = crate::served_checks::Mode::of(store, scope).await;
     let sessions: Vec<Arc<Logged>> =
         list_where(store, scope, |l| l.kind.as_deref() == Some(KIND)).await?;
+    // The copies their harness ended ([`open_named`]): the session each was opened for joins it at this sweep, not
+    // after it has been idle, so the conversation isn't listed twice meanwhile.
+    // Once every server's held rows of the session are read here (a flush and the reads' staleness after its last
+    // step and the copy's end), or where this server holds its newest row: earlier, steps another server still holds
+    // would stay on a session that ended empty.
+    let all_read =
+        (flush_interval() + store.max_staleness() + store.hard_staleness()).as_micros() as i64;
+    let seen_all = now_micros() - all_read;
+    let ended_copies: std::collections::HashMap<&str, i64> = sessions
+        .iter()
+        .filter(|l| copy_of(l).is_some() && l.session.as_ref().is_some_and(ended_by_harness))
+        .filter_map(|l| Some((l.answer_id.as_str(), l.session.as_ref()?.ended_at?)))
+        .collect();
     // A first index's sessions, to grade and judge together once the rest are gone over.
     let mut later = vec![];
     // Each copied only while it is gone over.
@@ -7820,20 +8050,64 @@ pub async fn sweep(
         };
         let s = l.session.as_ref().expect("a session");
         let l = if s.ended_at.is_none() {
-            if l.updated_at > before {
+            let copy_end = match copy_of(&l) {
+                None => ended_copies
+                    .get(named_copy(&l.answer_id, &l.asker).as_str())
+                    .map(|&ended| ended.max(l.updated_at)),
+                Some(_) => None,
+            };
+            let copy_ended = copy_end.is_some_and(|at| {
+                at <= seen_all
+                    || BUFFER
+                        .lock()
+                        .unwrap()
+                        .contains_key(&key(store, scope, &l.answer_id))
+            });
+            if let Some(at) = copy_end.filter(|_| !copy_ended) {
+                done.due = Some(done.due.map_or(at + all_read, |d| d.min(at + all_read)));
+            }
+            if l.updated_at > before && !copy_ended {
                 continue;
             }
             // Read again: a turn's conversation may have landed since the list was read.
             let who = Principal::from_parts(l.asker.clone(), vec![]);
             let l = match Box::pin(find(store, scope, &who, &l.answer_id)).await {
                 Ok(f)
-                    if f.updated_at <= before
+                    if (copy_ended || f.updated_at <= before)
                         && f.session.as_ref().is_some_and(|s| s.ended_at.is_none()) =>
                 {
                     f
                 }
                 _ => continue,
             };
+            // A copy another server opened by the session's id ([`fold`]) whose session had no call after it could be
+            // seen: it joins that session now, not ending as one of its own.
+            if let Some(base) = copy_of(&l).map(str::to_string)
+                && let Ok(b) = Box::pin(find(store, scope, &who, &base)).await
+                && fold(&mut BUFFER.lock().unwrap(), store, scope, &l.asker, &b, &l)
+            {
+                done.folded += 1;
+                continue;
+            }
+            // A session whose end reached another server before this one's row did: that server ended a copy of it
+            // ([`open_named`]) with the end its harness sent (the transcript, the outcome). That copy is the session
+            // now; this one's steps join it, and this one ends empty, not idle beside it.
+            let own = named_copy(&l.answer_id, &l.asker);
+            if copy_of(&l).is_none()
+                && let Ok(c) = Box::pin(find(store, scope, &who, &own)).await
+                && c.session.as_ref().is_some_and(ended_by_harness)
+                && fold_into_copy(&mut BUFFER.lock().unwrap(), store, scope, &l.asker, &l, &c)
+            {
+                // Both rows go out now ([`commit_soon`]): until they do, every other server lists the two.
+                commit_soon(key(store, scope, &l.answer_id));
+                commit_soon(key(store, scope, &own));
+                done.folded += 1;
+                continue;
+            }
+            // Not idle: only its ended copy brought it here early.
+            if l.updated_at > before {
+                continue;
+            }
             let asker = l.asker.clone();
             // One session failing doesn't hold up the rest: it is tried again at the next sweep.
             match end(store, scope, &asker, &signed(&asker), l, &Value::Null, None).await {

@@ -291,6 +291,18 @@ impl Ended {
         }
     }
 
+    /// How one end of a session outranks another written for it on another server: any final end over an idle one,
+    /// and a final end that keeps the session (its agent's, a cut, or found empty) over a discard. A discard comes
+    /// from a hook that took the session for a second one it opened: one sent where the session's real end wasn't
+    /// seen yet never undoes that end.
+    pub fn rank(self) -> u8 {
+        match self {
+            Ended::Idle => 0,
+            Ended::Discarded => 1,
+            Ended::Agent | Ended::Empty | Ended::Cut => 2,
+        }
+    }
+
     /// Whether the session is one of its person's day's, the activity's and the judge's: not one that kept nothing
     /// (discarded) or had nothing asked in it (empty).
     pub fn counts(self) -> bool {
@@ -1561,8 +1573,9 @@ pub async fn warm(store: &Store, scope: &Scope) -> Result<()> {
 struct Row {
     /// Shared by the rows of its commit ([`Pool`]).
     commit: SharedStr,
-    /// A session's final end (an agent's, discarded, empty), which outranks a later row that isn't one.
-    final_end: bool,
+    /// How the session's end this row holds ranks ([`Ended::rank`], 0 with none): it outranks a later row that ranks
+    /// below it.
+    final_end: u8,
     /// The session's PRs this row holds, when it holds any: its entry's own list ([`Pool`]).
     prs: Option<Arc<Vec<crate::session_prs::Pr>>>,
     /// A reviewer's grade this row records: (reward, reason). Boxed: one row in thousands has one.
@@ -2124,12 +2137,13 @@ fn decode(rows: &[arrow_array::RecordBatch], pool: &mut Pool) -> Vec<Row> {
             let row_prs = pool.prs(prs[i].as_deref());
             out.push(Row {
                 commit: pool.text(commit.value(i)),
-                final_end: kind[i].as_deref() == Some("session")
-                    && ended[i].is_some()
-                    && ended_by[i]
+                final_end: match kind[i].as_deref() == Some("session") && ended[i].is_some() {
+                    true => ended_by[i]
                         .as_deref()
                         .and_then(Ended::parse)
-                        .is_some_and(Ended::is_final),
+                        .map_or(0, Ended::rank),
+                    false => 0,
+                },
                 prs: (!row_prs.is_empty()).then(|| row_prs.clone()),
                 review: match (reward[i], reward_reason[i].as_deref()) {
                     (Some(r), Some(why)) if why.starts_with(REVIEWED) => {
@@ -2260,7 +2274,7 @@ struct Pass {
     /// Each answer's newest row, except that a session its agent ended is final: no row without that end (a
     /// conversation kept, or the sweep's idle end, from a read taken before the end landed) supersedes it. Between
     /// two rows of the same rank, the first written.
-    newest: HashMap<String, ((bool, i64), At)>,
+    newest: HashMap<String, ((u8, i64), At)>,
     /// A session's PRs as every row of it holds them (`crate::session_prs::merge`, in the order written): they only
     /// grow, and a row written from a read taken before another pod's row landed would otherwise drop what that row
     /// added.

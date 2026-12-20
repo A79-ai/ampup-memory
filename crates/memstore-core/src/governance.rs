@@ -1100,7 +1100,7 @@ impl Store {
                 expected
                     .as_ref()
                     .is_none_or(|e| sorted(ledger.heads(MAIN)) == *e),
-                "memory changed while recording review; retry"
+                "{MOVED_MEANWHILE}"
             );
             Ok(ledger.heads(MAIN))
         })
@@ -1110,6 +1110,28 @@ impl Store {
     /// The first assignment is bootstrapped by an org admin; an existing owner alone can transfer it.
     /// The owner must be an explicit member of the scope. Assignment does not attest existing facts.
     pub async fn set_entity_owner(
+        &self,
+        scope: &Scope,
+        who: &Principal,
+        via: &directory::SignIn,
+        entity: &str,
+        user: &str,
+        expected_revision: Option<&str>,
+    ) -> Result<Owner> {
+        let mut tries = 0;
+        loop {
+            match self
+                .set_entity_owner_once(scope, who, via, entity, user, expected_revision)
+                .await
+            {
+                Err(e) if moved_meanwhile(&e) && tries < MOVED_TRIES => tries += 1,
+                r => return r,
+            }
+        }
+    }
+
+    /// [`Store::set_entity_owner`], decided once against main as it is read.
+    async fn set_entity_owner_once(
         &self,
         scope: &Scope,
         who: &Principal,
@@ -1181,6 +1203,27 @@ impl Store {
     /// The owner, or an org admin, removes an entity's owner: its changes publish without review again.
     /// The caller names the ownership revision they saw, so a transfer and a removal can't race.
     pub async fn remove_entity_owner(
+        &self,
+        scope: &Scope,
+        who: &Principal,
+        via: &directory::SignIn,
+        entity: &str,
+        expected_revision: &str,
+    ) -> Result<()> {
+        let mut tries = 0;
+        loop {
+            match self
+                .remove_entity_owner_once(scope, who, via, entity, expected_revision)
+                .await
+            {
+                Err(e) if moved_meanwhile(&e) && tries < MOVED_TRIES => tries += 1,
+                r => return r,
+            }
+        }
+    }
+
+    /// [`Store::remove_entity_owner`], decided once against main as it is read.
+    async fn remove_entity_owner_once(
         &self,
         scope: &Scope,
         who: &Principal,
@@ -3631,6 +3674,28 @@ impl Store {
         model: &str,
         confidence: f64,
     ) -> Result<&'static str> {
+        let mut tries = 0;
+        loop {
+            match self
+                .auto_review_once(scope, id, digest, approve, model, confidence)
+                .await
+            {
+                Err(e) if moved_meanwhile(&e) && tries < MOVED_TRIES => tries += 1,
+                r => return r,
+            }
+        }
+    }
+
+    /// [`Store::auto_review`], decided once against main as it is read.
+    async fn auto_review_once(
+        &self,
+        scope: &Scope,
+        id: &str,
+        digest: &str,
+        approve: bool,
+        model: &str,
+        confidence: f64,
+    ) -> Result<&'static str> {
         let org = scope
             .org_name()
             .ok_or_else(|| anyhow::anyhow!("only an org's reviews are decided by a model"))?;
@@ -4910,4 +4975,16 @@ impl Store {
             })
         }))
     }
+}
+
+/// What [`Store::governance_event`] refuses with when main moved between an owner's change being decided and recorded.
+const MOVED_MEANWHILE: &str = "memory changed while recording review; retry";
+
+/// How many times an owner's change is decided again when main moved meanwhile (other writes, the sessions' rows,
+/// commit to main any moment) before the caller is told to retry.
+const MOVED_TRIES: usize = 3;
+
+/// Whether `e` is [`MOVED_MEANWHILE`]: the change was decided against main as it was, and is decided again as it is.
+fn moved_meanwhile(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| c.to_string() == MOVED_MEANWHILE)
 }
