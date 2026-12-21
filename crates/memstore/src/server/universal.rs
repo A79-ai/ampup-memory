@@ -446,6 +446,32 @@ pub(super) struct Named {
     pub entities: Vec<String>,
 }
 
+/// The pull request or ticket a query names, by its title: `pr 14370` or `#14370` says nothing of what it is about,
+/// so its words and meaning find the same rows whatever the number. Source text searches by the title in its place
+/// ([`source_text`]) and the decisions model rates rows against both ([`About::query`]).
+#[derive(Clone, Debug)]
+pub(super) struct About {
+    pub title: String,
+}
+
+impl About {
+    /// The first pull request or ticket `named` holds with a title: None when it holds none.
+    pub fn of(named: &Named) -> Option<About> {
+        named
+            .items
+            .iter()
+            .find(|i| (i.kind == "pr" || i.kind == "ticket") && !i.title.trim().is_empty())
+            .map(|i| About {
+                title: i.title.clone(),
+            })
+    }
+
+    /// What the decisions model rates rows against: the query and what it names (`pr 14370 (feat: …)`).
+    pub fn query(&self, query: &str) -> String {
+        format!("{query} ({})", self.title)
+    }
+}
+
 /// What `query` names exactly, as far as the reader may read it:
 ///
 /// - a pull request or ticket by its number ([`numbers`]): `#413`, `ampup-memory#413`, `PR 413`, `PDE-6288`,
@@ -975,13 +1001,15 @@ fn pr_state(text: &str) -> Option<&'static str> {
 /// answers. An episode that only matches in meaning is a row like any other: whether it answers the query is the
 /// decisions model's to say ([`rank_lists`]), not its words'. Of the `kinds` asked (every kind when none) and of
 /// the episode types asked (`episode_types`, none for any). Only what the reader may read, as every search. A
-/// search that fails finds none.
+/// search that fails finds none. Where the query names a pull request or ticket (`about`), its title is searched in
+/// the query's place.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn source_text(
     reads: &Reads,
     store: &Store,
     who: &Principal,
     query: &str,
+    about: Option<&About>,
     when: (Option<i64>, Option<i64>),
     kinds: &[String],
     episode_types: &[&str],
@@ -989,6 +1017,7 @@ pub(super) async fn source_text(
     if query.trim().is_empty() || !wants_items(kinds) {
         return Ok(vec![]);
     }
+    let query = about.map_or(query, |a| a.title.as_str());
     let rank = search::Rank {
         as_of: Some(when.1.unwrap_or_else(|| reads.now())),
         diverse: true,
