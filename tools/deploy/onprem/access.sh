@@ -6,11 +6,14 @@
 #                                       in a new temporary folder, to send through a one-time secret share
 #   access.sh grant <email>             a colleague or a customer's Google account (group:<email> for a group): read
 #                                       access with their own sign-in, no key
-#   access.sh revoke <customer|email>   takes it away: read access, link signing, a customer's keys and account
+#   access.sh revoke <customer|email>   takes it away: read access, link signing, a customer's keys and account.
+#                                       Download links already sent keep working until they expire (cut-links)
 #   access.sh list                      who has access, and each customer key's age
 #   access.sh link <tag> [amd64|arm64] [days]
-#                                       download links to a release's tarballs (default both platforms, 7 days, the
-#                                       most a signed link lasts), for someone who can't pull
+#                                       download links to a release's tarballs (default both platforms, 3 days; 7
+#                                       at most), for someone who can't pull
+#   access.sh cut-links                 every download link sent so far stops working now (the signing account is
+#                                       made again); links made after it work
 #   access.sh pulls [customer|email] [days]
 #                                       who pulled what, from the registry's audit log (default 30 days)
 #   access.sh setup                     once, by an admin: the account that signs download links, and your right to
@@ -35,7 +38,15 @@ repo_policy() { gcloud artifacts repositories get-iam-policy $REPO --location $R
 bucket_policy() { gcloud storage buckets get-iam-policy "gs://$BUCKET" --format json; }
 signer_policy() { gcloud iam service-accounts get-iam-policy "$SIGNER" --project $P --format json; }
 # has <member> <role>, with the policy on stdin: whether it holds the role.
-has() { python3 -c 'import json,sys; sys.exit(0 if any(b["role"]==sys.argv[2] and sys.argv[1] in b["members"] for b in json.load(sys.stdin).get("bindings",[])) else 1)' "$1" "$2"; }
+# Emails compare without case; the member as the policy stores it is printed, to remove exactly that.
+held() { python3 -c 'import json,sys; [print(m) for b in json.load(sys.stdin).get("bindings",[]) if b["role"]==sys.argv[2] for m in b["members"] if m.lower()==sys.argv[1].lower()]' "$1" "$2"; }
+has() { [ -n "$(held "$1" "$2")" ]; }
+# exists <service-account email>: whether it exists. A failed lookup stops the script; only no match means absent.
+exists() {
+  local found
+  found=$(gcloud iam service-accounts list --project $P --filter "email=$1" --format 'value(email)')
+  [ -n "$found" ]
+}
 # members <role>, with the policy on stdin.
 members() { python3 -c 'import json,sys; [print("  "+m) for b in json.load(sys.stdin).get("bindings",[]) if b["role"]==sys.argv[1] for m in b["members"]]' "$1"; }
 # A customer account's user-managed keys; a failed listing stops the script rather than reading as none.
@@ -50,9 +61,11 @@ delete_keys() {
 
 # A customer's name, or an email: what kind of member it is in IAM.
 member() {
-  case "$1" in
-    group:*@*) echo "$1" ;;
-    *@*) echo "user:$1" ;;
+  local w
+  w=$(tr '[:upper:]' '[:lower:]' <<< "$1")
+  case "$w" in
+    group:*@* | user:*@* | serviceaccount:*@*) echo "${w/#serviceaccount:/serviceAccount:}" ;;
+    *@*) echo "user:$w" ;;
     *) [[ "$1" =~ ^[a-z][a-z0-9-]{1,24}$ ]] || die "a customer name is lowercase letters, digits and -, 2 to 25 long: '$1'"
        echo "serviceAccount:pull-$1@$P.iam.gserviceaccount.com" ;;
   esac
@@ -78,7 +91,7 @@ grant() {
   m=$(member "$who")
   if [[ $m == serviceAccount:* ]]; then
     local sa=${m#serviceAccount:}
-    if gcloud iam service-accounts describe "$sa" --project $P > /dev/null 2>&1; then
+    if exists "$sa"; then
       # Granted before (and maybe revoked): its old keys go, so only the key made now works.
       delete_keys "$sa"
       gcloud iam service-accounts enable "$sa" --project $P --quiet
@@ -109,37 +122,63 @@ EOF
 }
 
 revoke() {
-  local who=$1 m pol
+  local who=$1 m pol stored found=0 sa
   m=$(member "$who")
-  # Each grant is removed where it is held, then checked gone. A policy is read into a variable first, so a read
-  # that fails stops the script instead of reading as "not there".
+  # Each grant is removed where it is held, as the policy stores the member, then checked gone. Policies and
+  # accounts are read into variables first, so a read that fails stops the script instead of reading as "not there".
   pol=$(repo_policy)
-  if has "$m" roles/artifactregistry.reader <<< "$pol"; then
+  for stored in $(held "$m" roles/artifactregistry.reader <<< "$pol"); do
     quiet gcloud artifacts repositories remove-iam-policy-binding $REPO --location $REGION --project $P \
-      --member "$m" --role roles/artifactregistry.reader
-  fi
+      --member "$stored" --role roles/artifactregistry.reader
+    found=1
+  done
   pol=$(bucket_policy)
-  if has "$m" roles/storage.objectViewer <<< "$pol"; then
-    quiet gcloud storage buckets remove-iam-policy-binding "gs://$BUCKET" --member "$m" --role roles/storage.objectViewer
-  fi
-  if gcloud iam service-accounts describe "$SIGNER" --project $P > /dev/null 2>&1; then
+  for stored in $(held "$m" roles/storage.objectViewer <<< "$pol"); do
+    quiet gcloud storage buckets remove-iam-policy-binding "gs://$BUCKET" --member "$stored" --role roles/storage.objectViewer
+    found=1
+  done
+  if exists "$SIGNER"; then
     pol=$(signer_policy)
-    if has "$m" roles/iam.serviceAccountTokenCreator <<< "$pol"; then
-      quiet gcloud iam service-accounts remove-iam-policy-binding "$SIGNER" --project $P --member "$m" \
+    for stored in $(held "$m" roles/iam.serviceAccountTokenCreator <<< "$pol"); do
+      quiet gcloud iam service-accounts remove-iam-policy-binding "$SIGNER" --project $P --member "$stored" \
         --role roles/iam.serviceAccountTokenCreator
-    fi
+      found=1
+    done
     pol=$(signer_policy)
     if has "$m" roles/iam.serviceAccountTokenCreator <<< "$pol"; then die "${m#*:} can still sign download links"; fi
   fi
-  if [[ $m == serviceAccount:* ]] && gcloud iam service-accounts describe "${m#serviceAccount:}" --project $P > /dev/null 2>&1; then
-    delete_keys "${m#serviceAccount:}"
-    gcloud iam service-accounts disable "${m#serviceAccount:}" --project $P --quiet
+  if [[ $m == serviceAccount:* ]]; then
+    sa=${m#serviceAccount:}
+    if exists "$sa"; then
+      delete_keys "$sa"
+      gcloud iam service-accounts disable "$sa" --project $P --quiet
+      found=1
+    fi
   fi
+  [ "$found" = 1 ] || die "no access found for ${m#*:}: see access.sh list (a customer by its name, a person by their email)"
   pol=$(repo_policy)
   if has "$m" roles/artifactregistry.reader <<< "$pol"; then die "${m#*:} still reads the registry"; fi
   pol=$(bucket_policy)
   if has "$m" roles/storage.objectViewer <<< "$pol"; then die "${m#*:} still reads the bucket"; fi
-  echo "revoked: ${m#*:} can no longer pull or download (images already pulled keep running)"
+  echo "revoked: ${m#*:} can no longer pull, read the bucket or make links (images already pulled keep running)."
+  echo "Download links already sent work until they expire (3 days by default, 7 at most): access.sh cut-links ends them all now."
+}
+
+cut_links() {
+  # A signed link is good while the account that signed it exists and can read the object. Deleting the account
+  # ends every link it signed, and one made again under the same name is a new account whose links are new.
+  local pol
+  exists "$SIGNER" || die "$SIGNER isn't set up: there are no links to cut"
+  pol=$(signer_policy)
+  local signers
+  signers=$(python3 -c 'import json,sys; [print(m) for b in json.load(sys.stdin).get("bindings",[]) if b["role"]=="roles/iam.serviceAccountTokenCreator" for m in b["members"]]' <<< "$pol")
+  quiet gcloud storage buckets remove-iam-policy-binding "gs://$BUCKET" --member "serviceAccount:$SIGNER" --role roles/storage.objectViewer
+  gcloud iam service-accounts delete "$SIGNER" --project $P --quiet
+  echo "every download link sent so far stops working now"
+  local m
+  for m in $signers; do
+    [[ $m == deleted:* ]] || setup "$m"
+  done
 }
 
 list() {
@@ -151,7 +190,7 @@ list() {
   pol=$(bucket_policy)
   members roles/storage.objectViewer <<< "$pol"
   echo "Can make download links (sign as $SIGNER):"
-  if gcloud iam service-accounts describe "$SIGNER" --project $P > /dev/null 2>&1; then
+  if exists "$SIGNER"; then
     pol=$(signer_policy)
     members roles/iam.serviceAccountTokenCreator <<< "$pol"
   else
@@ -169,7 +208,7 @@ list() {
 }
 
 link() {
-  local tag=${1:?access.sh link <tag> [amd64|arm64] [days]} arch=${2:-} days=${3:-7} archs f names=()
+  local tag=${1:?access.sh link <tag> [amd64|arm64] [days]} arch=${2:-} days=${3:-3} archs f names=()
   [[ "$days" =~ ^[1-7]$ ]] || die "a signed link lasts 1 to 7 days"
   case "$arch" in "") archs="amd64 arm64" ;; amd64|arm64) archs=$arch ;; *) die "amd64 or arm64, not '$arch'" ;; esac
   for a in $archs; do
@@ -204,7 +243,7 @@ pulls() {
 
 setup() {
   local who=${1:-user:$(gcloud config get-value account 2> /dev/null)}
-  if ! gcloud iam service-accounts describe "$SIGNER" --project $P > /dev/null 2>&1; then
+  if ! exists "$SIGNER"; then
     gcloud iam service-accounts create "${SIGNER%%@*}" --project $P --display-name "AmpUp Memory on-prem: signs tarball download links"
   fi
   quiet gcloud storage buckets add-iam-policy-binding "gs://$BUCKET" --member "serviceAccount:$SIGNER" --role roles/storage.objectViewer
@@ -217,5 +256,6 @@ shift || true
 case "$cmd" in
   grant | revoke) [ $# -eq 1 ] || die "access.sh $cmd <customer|email>"; "$cmd" "$1" ;;
   list | link | pulls | setup) "$cmd" "$@" ;;
-  *) sed -n '2,24p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+  cut-links) cut_links ;;
+  *) sed -n '2,23p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
 esac
