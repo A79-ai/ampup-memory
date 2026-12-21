@@ -124,6 +124,13 @@ class Bedrock(Base):
         self.use(Aws(bedrock=[denied]))
         self.refused(props(), "may not invoke", "SCP", deadline=0)
 
+    def test_an_unsubmitted_use_case_form_is_named_whatever_the_code(self):
+        for code in ("ResourceNotFoundException", "AccessDeniedException", "ValidationException"):
+            self.use(Aws(bedrock=[AwsError(code, "Model use case details have not been submitted for this account. "
+                                                 "Fill out the Anthropic use case details form before using the model.")]))
+            msg = self.refused(props(), "use case form", "Model access", "15 minutes", "launch again")
+            self.assertNotIn("cross-region", msg)
+
     def test_a_profile_the_region_does_not_offer_is_named(self):
         self.use(Aws(bedrock=[AwsError("ValidationException", "The provided model identifier is invalid.")]))
         self.refused(props(BedrockModel="eu.anthropic.x-v1:0"), "BedrockModel eu.anthropic.x-v1:0 can't be used")

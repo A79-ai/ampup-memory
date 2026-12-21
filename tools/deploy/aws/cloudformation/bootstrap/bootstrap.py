@@ -254,7 +254,13 @@ def check_bedrock(props, deadline):
                     f"the stack's role may not invoke {model} in {region}: an SCP or permissions boundary in this "
                     f"account refuses bedrock:InvokeModel. Allow it for this stack's roles, then launch again. "
                     f"Bedrock said: {said}") from None
-            if code == "AccessDeniedException":
+            if "use case" in said.lower():  # Anthropic's form, whatever code Bedrock gives it
+                raise ValueError(
+                    f"this account hasn't submitted Anthropic's use case form for {model} in {region}: submit it in "
+                    f"the Bedrock console (Model access), wait about 15 minutes, then launch again. "
+                    f"Bedrock said: {said}") from None
+            if code == "AccessDeniedException" or (code in ("ValidationException", "ResourceNotFoundException")
+                                                     and "access" in said.lower()):
                 raise ValueError(
                     f"Bedrock model access for {model} isn't enabled in {region}: turn it on in the Bedrock "
                     f"console (Model access, and for an Anthropic model its use case form), then launch again. "
