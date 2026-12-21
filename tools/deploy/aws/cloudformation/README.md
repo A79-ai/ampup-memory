@@ -170,7 +170,8 @@ edge, before anything reaches the load balancer or the engine:
 
 - People sign in and use memory only from those networks (on the VPN, or in the office). Claude Code on a laptop
   off the VPN gets the 403, which names its address.
-- The distribution answers IPv4 only, so every client is matched by its IPv4 address.
+- With `AllowedCidrs` the distribution answers IPv4 only (it publishes no IPv6 address), so a laptop on an IPv6
+  network still connects over IPv4 and is matched by its IPv4 address. List IPv4 ranges only.
 - The stack's own setup (its bootstrap function creates your org through the engine's `/admin`) runs from AWS's
   addresses, not yours: it sends a random pass the function lets through for `POST /admin` only, which still needs
   the stack's admin key. The pass is made again whenever `AllowedCidrs` changes and at each release, kept out of the

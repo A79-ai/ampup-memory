@@ -96,6 +96,7 @@ class Parameter(unittest.TestCase):
         self.assertIn("Fenced: !Not [!Equals [!Ref AllowedCidrs, \"\"]]", TEMPLATE)
         self.assertIn("FunctionAssociations: !If\n            - Fenced", TEMPLATE)
         self.assertIn("FenceKey: !If [Fenced, !GetAtt FenceKey.Key, \"\"]", TEMPLATE)
+        self.assertIn("IPV6Enabled: !If [Fenced, false, !Ref AWS::NoValue]", TEMPLATE)
 
 
 class Admin(http.server.BaseHTTPRequestHandler):

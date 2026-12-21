@@ -948,7 +948,8 @@ Resources:
       CodeKey: !Ref BootstrapCodeKey
 
   # AllowedCidrs, enforced at CloudFront's edge before any request reaches the engine. CloudFront's viewer address is
-  # the client's own (CloudFront is the first hop), and the distribution answers IPv4 only, so every client is matched.
+  # the client's own (CloudFront is the first hop). With AllowedCidrs the distribution answers IPv4 only (no AAAA
+  # record), so a client on an IPv6 network still connects over IPv4 and is matched by its IPv4 address.
   # A CloudFront function's name is the account's, so it carries the stack's id like the VPC origin's.
   Fence:
     Type: AWS::CloudFront::Function
@@ -1005,6 +1006,7 @@ Resources:
         Enabled: true
         Comment: !Sub "AmpUp Memory (${AWS::StackName})"
         HttpVersion: http2
+        IPV6Enabled: !If [Fenced, false, !Ref AWS::NoValue]
         PriceClass: PriceClass_100
         Origins:
           - Id: engine
