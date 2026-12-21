@@ -47,7 +47,7 @@ import {
   type TRow,
 } from "./traceTable";
 import { KIND_ORDER, SPECS, factsOfListed, specOf } from "./traceKinds";
-import { TeamOverview } from "./TeamOverview";
+import { METRIC_CHOICES, TeamOverview } from "./TeamOverview";
 import { asked, plainQuestion, usePages, type Entry } from "./Admin";
 import {
   Insights,
@@ -552,6 +552,8 @@ function TraceSessions({
   // Narrow, the open trace takes the page; its back link returns to the list until another is picked.
   const panel = useSidePanel(open);
   const [typed, setTyped] = useState("");
+  // The Overview's figure opened in full, if any: its Filter then picks among them.
+  const [metric, setMetric] = useState<string | null>(null);
   const [q, setQ] = useState("");
   useEffect(() => {
     const t = setTimeout(() => setQ(typed.trim()), 300);
@@ -1184,7 +1186,14 @@ function TraceSessions({
       {overview ? (
         <>
           <ListBar>
-            <SearchBox value={typed} onChange={setTyped} label="Search people" />
+            {/* A figure opened in full has no people to search: the way back takes the search's place. */}
+            {metric ? (
+              <button type="button" className="ap-btn2 tov-back" onClick={() => setMetric(null)}>
+                ← Team notes vs held out
+              </button>
+            ) : (
+              <SearchBox value={typed} onChange={setTyped} label="Search people" />
+            )}
             <SortFilter
               modal={FILTER_MODAL}
               narrowed={!!started || days !== 30}
@@ -1195,6 +1204,11 @@ function TraceSessions({
                 setDays(30);
               }}
             >
+              {metric && (
+                <FilterSection title="Metric">
+                  <Pick label="Metric" items={METRIC_CHOICES} on={metric} set={setMetric} />
+                </FilterSection>
+              )}
               <FilterSection title="Started by">
                 <Seg label="Started by" items={STARTED} on={started} set={(v) => setStarted(v || null)} />
               </FilterSection>
@@ -1203,7 +1217,16 @@ function TraceSessions({
               </FilterSection>
             </SortFilter>
           </ListBar>
-          <TeamOverview sel={sel} days={days} started={started} q={typed} onUser={onUser} onTrace={onTrace} />
+          <TeamOverview
+            sel={sel}
+            days={days}
+            started={started}
+            q={typed}
+            onUser={onUser}
+            onTrace={onTrace}
+            open={metric}
+            onOpen={setMetric}
+          />
           {(appRuns.a?.total.traces ?? 0) > 0 && (
             <section className="trc-all-apps" aria-labelledby="trc-all-apps-h">
               <h2 id="trc-all-apps-h">Applications</h2>
