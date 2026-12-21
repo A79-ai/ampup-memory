@@ -2204,6 +2204,11 @@ async fn run_event(event: &str, harness: Harness) -> Result<()> {
     {
         return rate_typed(&input, harness, reward, &why).await;
     }
+    // Something to rate from here on ([`rated_session`]): marked before any call to the memory, whose `asked` marker
+    // comes and goes with the advice call's answer.
+    if event == "prompt" && !detached {
+        first("prompted", session_of(&input));
+    }
     // The agent rating the session itself through its shell: only the person rates it.
     if event == "pre-tool"
         && !detached
@@ -3911,13 +3916,13 @@ fn own_tool(input: &Value, harness: Harness, tool: &str) -> bool {
         || crate::naming::OLD_MCP_SERVERS.contains(&server)
 }
 
-/// The PreToolUse answer to a shell call that runs this client's rating (`hook outcome`), or its prompt hook that
-/// records a typed rating (`hook prompt`): refused, so the agent can't rate its own session as the person. Its MCP
-/// tool can't say the person rated (`reward_run` drops `by`). A command the person types (`/ampup-memory:good`) runs
-/// as no tool call, so it is untouched. Ceiling: a model posting to the memory with the person's sign-in itself is
+/// The PreToolUse answer to a shell call that runs this client's rating (`<client> hook outcome`): refused, so the
+/// agent can't rate its own session as the person. Its MCP tool can't say the person rated (`reward_run` drops `by`).
+/// A command the person types (`/ampup-memory:good`) runs its shell block as no tool call, so it is untouched. Ceiling: a model posting to the memory with the person's sign-in itself is
 /// not caught; nothing on their machine tells it from them.
 fn own_rating_call(input: &Value, harness: Harness) -> Option<String> {
-    if !matches!(harness, Harness::ClaudeCode | Harness::Codex) {
+    // Claude Code's PreToolUse deny is the one this client relies on (as advice's block does).
+    if harness != Harness::ClaudeCode {
         return None;
     }
     let command = match &input["tool_input"]["command"] {
@@ -3944,10 +3949,10 @@ fn own_rating_call(input: &Value, harness: Harness) -> Option<String> {
         ]
         .contains(&name)
     };
-    let at = words.iter().position(|w| ours(w))?;
-    words[at..]
-        .windows(2)
-        .any(|w| w[0] == "hook" && matches!(w[1], "outcome" | "prompt"))
+    // A deterrent, not a guarantee: a command built another way (a variable, a script) isn't seen.
+    words
+        .windows(3)
+        .any(|w| ours(w[0]) && w[1] == "hook" && w[2] == "outcome")
         .then(|| {
             let why = "Only the person rates their session (/ampup-memory:good or /ampup-memory:bad, or + or -): \
                        the agent doesn't rate its own work.";
@@ -5439,7 +5444,7 @@ fn forget_session(input: &Value) {
     hook_recall::clear(session_of(input));
     for kind in [
         "session", "advised", "asked", "prompts", "from", "kept", "keptto", "opening", "handed",
-        "lined", "said", "opens", "keepnext",
+        "lined", "said", "opens", "keepnext", "prompted",
     ] {
         if let Some(m) = marker(kind, session_of(input)) {
             let _ = std::fs::remove_file(m);
@@ -5642,7 +5647,7 @@ fn rated_session(session: &str) -> Option<String> {
             .map(|id| id.trim().to_string())
             .filter(|id| !id.is_empty())
     };
-    let asked = marker("asked", session).is_some_and(|m| m.exists());
+    let asked = marker("prompted", session).is_some_and(|m| m.exists());
     match (read("session"), read("ended")) {
         (Some(open), _) if asked => Some(open),
         (_, ended) => ended,
