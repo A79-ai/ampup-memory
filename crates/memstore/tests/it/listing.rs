@@ -8,6 +8,10 @@
 //!   ratified or not, as it is served either way), and narrows by space, category, text, evidence and when it
 //!   was written.
 //!
+//! - episodes lists the source records a caller may read (a connector's, a program's, what someone added in Studio),
+//!   never an agent's sessions, a person's own notes or the engine's documents, newest first, narrowed by kind,
+//!   source, who they are about and when they happened, paging without repeating or skipping one.
+//!
 //! `isolation` drives the same two paths over HTTP for every caller and selection.
 
 use memstore::extract;
@@ -425,4 +429,230 @@ async fn advice_lists_a_persons_own_and_every_team_note() {
     assert!(spaces(&after).is_empty(), "{after}");
     let b = list(&bob, json!({})).await;
     assert_eq!(spaces(&b), ["team work/do-it"], "{b}");
+}
+
+/// `listing::episodes` as `who`: the answer.
+async fn episodes(store: &memstore::Store, who: &Principal, req: Value) -> Value {
+    let session = store.pin(&Scope::Org, memstore::MAIN).await.unwrap();
+    memstore::listing::episodes(store, &session, who, &req)
+        .await
+        .unwrap()
+}
+
+/// The sources a page of episodes lists, in order.
+fn sources(answer: &Value) -> Vec<String> {
+    answer["episodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["source"].as_str().unwrap().to_string())
+        .collect()
+}
+
+#[tokio::test]
+async fn episodes_list_the_source_records_a_caller_may_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = crate::local_store(&dir.path().join("store")).await;
+    store.ensure_scope(&Scope::Org).await.unwrap();
+    let (alice, bob) = (Principal::new("alice", &[]), Principal::new("bob", &[]));
+    let both = ["user:alice", "user:bob"];
+    let at = |mut e: Episode, day: i64| {
+        e.occurred_at = (1_700_000_000 + day * 86_400) * US;
+        e
+    };
+    // Source records: two Slack threads in one channel, a pull request, a meeting only alice may read, a document
+    // a program filed with a service key and text someone pasted in Studio.
+    let thread = at(
+        Episode::sourced("slack:acme:C04:1.1", b"refund window is 14 days", &both)
+            .with_about(&["policy:refunds"]),
+        6,
+    );
+    let older = at(
+        Episode::sourced("slack:acme:C04:0.9", b"deploys are paused", &both),
+        1,
+    );
+    let pr = at(
+        Episode::sourced("github:acme/api#12", b"Retry webhooks with backoff", &both)
+            .with_about(&["repo:acme/api"]),
+        5,
+    );
+    let call = at(
+        Episode::sourced(
+            "ampup:meeting:7",
+            b"renewal pricing review",
+            &["user:alice"],
+        ),
+        4,
+    );
+    let filed = at(
+        Episode::sourced(
+            "mcp:remember_memory:key:acme/feed:handbook:onboarding",
+            b"Onboarding checklist",
+            &both,
+        ),
+        3,
+    );
+    let pasted = at(
+        Episode::sourced(
+            "mcp:remember_memory:alice:memstore:learn:paste:pricing",
+            b"Pricing notes",
+            &both,
+        ),
+        2,
+    );
+    // Not source records: an agent's session and its note, a person's own note, the engine's advice.
+    let session = at(
+        Episode::sourced(
+            "mcp:remember_memory:alice:memstore:session:1",
+            b"a session",
+            &both,
+        ),
+        9,
+    );
+    let note = at(
+        Episode::sourced(
+            "mcp:remember_memory:alice:claude-code:repo:topic",
+            b"prefer tabs",
+            &both,
+        ),
+        8,
+    );
+    let learned = at(
+        Episode::sourced("advice:team:deploys", b"check CI", &both),
+        7,
+    );
+    let mut cites = Fact::new("policy:refunds", "window", "14 days").from_episodes(&[&thread]);
+    cites.valid_from = 1_700_000_000 * US;
+    store
+        .commit(
+            &Scope::Org,
+            "test",
+            &[
+                thread, older, pr, call, filed, pasted, session, note, learned,
+            ],
+            &[cites],
+        )
+        .await
+        .unwrap();
+
+    // Alice reads all six, newest first; the sessions, the note and the advice are no source records.
+    let all = episodes(&store, &alice, json!({})).await;
+    assert_eq!(
+        sources(&all),
+        [
+            "slack:acme:C04:1.1",
+            "github:acme/api#12",
+            "ampup:meeting:7",
+            "mcp:remember_memory:key:acme/feed:handbook:onboarding",
+            "mcp:remember_memory:alice:memstore:learn:paste:pricing",
+            "slack:acme:C04:0.9",
+        ],
+        "{all}"
+    );
+    assert_eq!(all["count"], 6);
+    assert_eq!(all["cursor"], Value::Null);
+    // Each says its kind, its title, what it is about and how many facts cite it.
+    let first = &all["episodes"][0];
+    assert_eq!(first["kind"], "slack");
+    assert_eq!(first["title"], "refund window is 14 days");
+    assert_eq!(first["about"], json!(["policy:refunds"]));
+    assert_eq!(first["facts"], 1);
+    assert_eq!(all["episodes"][1]["facts"], 0);
+    // The kinds, most first, and the sources holding the most.
+    assert_eq!(
+        all["kinds"][0],
+        json!({"kind": "slack", "count": 2, "latest": (1_700_000_000i64 + 6 * 86_400) * US})
+    );
+    assert_eq!(
+        all["groups"][0],
+        json!({"source": "slack:acme:C04", "count": 2})
+    );
+    assert!(
+        all["groups"]
+            .as_array()
+            .unwrap()
+            .contains(&json!({"source": "github:acme/api", "count": 1})),
+        "{all}"
+    );
+
+    // Bob reads what he may: not alice's meeting, in the list or in any count.
+    let his = episodes(&store, &bob, json!({})).await;
+    assert_eq!(his["count"], 5);
+    assert!(
+        !sources(&his).contains(&"ampup:meeting:7".to_string()),
+        "{his}"
+    );
+    assert!(
+        his["kinds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|k| k["kind"] != "ampup"),
+        "{his}"
+    );
+
+    // Each filter, alone; the kinds keep their counts under `kind`, so a page's tabs do.
+    let slack = episodes(&store, &alice, json!({"kind": "slack"})).await;
+    assert_eq!(
+        sources(&slack),
+        ["slack:acme:C04:1.1", "slack:acme:C04:0.9"]
+    );
+    assert_eq!(slack["count"], 2);
+    assert_eq!(
+        slack["kinds"].as_array().unwrap().len(),
+        all["kinds"].as_array().unwrap().len()
+    );
+    let two = episodes(&store, &alice, json!({"kind": ["github", "ampup"]})).await;
+    assert_eq!(sources(&two), ["github:acme/api#12", "ampup:meeting:7"]);
+    let repo = episodes(&store, &alice, json!({"source": "github:acme/api"})).await;
+    assert_eq!(sources(&repo), ["github:acme/api#12"]);
+    let about = episodes(&store, &alice, json!({"about": "policy:refunds"})).await;
+    assert_eq!(sources(&about), ["slack:acme:C04:1.1"]);
+    let day = |d: i64| (1_700_000_000 + d * 86_400) * US;
+    let window = episodes(
+        &store,
+        &alice,
+        json!({"occurred": {"gte": day(3), "lt": day(5)}}),
+    )
+    .await;
+    assert_eq!(
+        sources(&window),
+        [
+            "ampup:meeting:7",
+            "mcp:remember_memory:key:acme/feed:handbook:onboarding"
+        ]
+    );
+    assert_eq!(
+        sources(&episodes(&store, &alice, json!({"order": "oldest"})).await)[0],
+        "slack:acme:C04:0.9"
+    );
+
+    // Pages of two, joined, are the whole list once each.
+    let mut seen = vec![];
+    let mut cursor = Value::Null;
+    loop {
+        let page = episodes(&store, &alice, json!({"limit": 2, "cursor": cursor})).await;
+        assert_eq!(page["count"], 6);
+        seen.extend(sources(&page));
+        cursor = page["cursor"].clone();
+        if cursor.is_null() {
+            break;
+        }
+    }
+    assert_eq!(seen, sources(&all));
+
+    // A request it can't read says so.
+    let session = store.pin(&Scope::Org, memstore::MAIN).await.unwrap();
+    for bad in [
+        json!({"order": "sideways"}),
+        json!({"by": "size"}),
+        json!({"kind": 3}),
+    ] {
+        assert!(
+            memstore::listing::episodes(&store, &session, &alice, &bad)
+                .await
+                .is_err(),
+            "{bad}"
+        );
+    }
 }
