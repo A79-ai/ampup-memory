@@ -71,6 +71,13 @@ const ROW_ABOUT = 2;
 /** What the search finds that is no source record: the memory's own writing and an agent's sessions. */
 const NOT_RECORDS = new Set(["fact", "advice", "skill", "session"]);
 
+/** Whether a source the search found is a source record, as the list takes one: of a person's own filings, only text
+ * or a recording they added in Studio and what a program filed with a service key, never an agent's notes. */
+const isRecord = (source: string) =>
+  !source.startsWith("mcp:remember_memory:") ||
+  source.startsWith("mcp:remember_memory:key:") ||
+  /:memstore:(learn|recording)(:|$)/.test(source);
+
 /** A source's kind as the memory names it: what it starts with; text or a recording someone added by hand is a
  * document. */
 const kindOf = (source: string) =>
@@ -218,7 +225,7 @@ export function EpisodesPage({
         if (!live) return;
         const seen = new Set<string>();
         const items = [...(a.named ?? []), ...(a.passages ?? [])].filter((i) => {
-          if (NOT_RECORDS.has(i.kind) || !i.episode_id || seen.has(i.episode_id)) return false;
+          if (NOT_RECORDS.has(i.kind) || !isRecord(i.source) || !i.episode_id || seen.has(i.episode_id)) return false;
           seen.add(i.episode_id);
           return true;
         });
@@ -324,6 +331,25 @@ export function EpisodesPage({
   const failed = q ? hits?.error : cur?.error;
   const reading = q ? !hits : !cur;
 
+  // The tabs by kind: over the list, and in its column while a record is open beside it.
+  const kindTabs =
+    tabs.length > 2 ? (
+      <div className="lv-tabs ep-tabs" role="tablist" aria-label="Kind of source">
+        {tabs.map((t) => (
+          <button
+            key={t.id}
+            role="tab"
+            aria-selected={tab === t.id}
+            className={`lv-tab${tab === t.id ? " on" : ""}`}
+            onClick={() => setTab(t.id)}
+          >
+            {t.label}
+            <span className="lv-tab-n">{t.n.toLocaleString()}</span>
+          </button>
+        ))}
+      </div>
+    ) : null;
+
   return (
     <div className="studio ap lr ad">
       <header className="lv-top">
@@ -401,22 +427,7 @@ export function EpisodesPage({
                   ) : null}
                 </dl>
               ) : null}
-              {tabs.length > 2 ? (
-                <div className="lv-tabs ep-tabs" role="tablist" aria-label="Kind of source">
-                  {tabs.map((t) => (
-                    <button
-                      key={t.id}
-                      role="tab"
-                      aria-selected={tab === t.id}
-                      className={`lv-tab${tab === t.id ? " on" : ""}`}
-                      onClick={() => setTab(t.id)}
-                    >
-                      {t.label}
-                      <span className="lv-tab-n">{t.n.toLocaleString()}</span>
-                    </button>
-                  ))}
-                </div>
-              ) : null}
+              {!panel.beside && kindTabs}
             </>
           }
           list={{ label: "Episodes", className: "lv-cols-episodes ep-list" }}
@@ -442,6 +453,7 @@ export function EpisodesPage({
             ) : null
           }
         >
+          {panel.beside && kindTabs}
           {failed ? (
             <p className="lv-pad ap-error" role="alert">
               {errorText(failed)}{" "}
@@ -585,12 +597,7 @@ function Row({
         <span className="lv-item-meta">
           <span className="lv-c ap-muted" title={source}>
             {placeOf(source)}
-            {facts ? (
-              <span className="lv-k">
-                {" "}
-                · {facts.toLocaleString()} {facts === 1 ? "fact" : "facts"}
-              </span>
-            ) : null}
+            {facts ? ` · ${facts.toLocaleString()} ${facts === 1 ? "fact" : "facts"}` : null}
           </span>
           <span className="lv-c ap-muted ep-about" title={about.map((a) => displayName(a)).join(", ")}>
             {shown.map((a) => {

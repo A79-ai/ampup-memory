@@ -9,6 +9,11 @@
   margin: 14px 0 0;
   padding: 0 var(--lv-x, 16px);
 }
+/* In the list's column, while a record is open: closer together, under the search. */
+.lv-list > .ep-tabs {
+  gap: 18px;
+  margin: 0;
+}
 /* A row's title: the kind's mark, then what it is called over its first line. */
 .ep-title {
   display: flex;
@@ -131,6 +136,12 @@
   flex: none;
   text-decoration: none;
   color: inherit;
+}
+/* Beside the list, the panel's close button sits over the head's corner: the link stops short of it. */
+@media (min-width: 861px) {
+  .fp-entity .head .ep-out {
+    margin-right: 40px;
+  }
 }
 .memory .ep-same {
   display: flex;
