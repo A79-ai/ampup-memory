@@ -63,6 +63,7 @@ class Aws:
 class Gateway(http.server.BaseHTTPRequestHandler):
     answer = (200, {})
     seen = []
+    location = None
 
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers["content-length"])))
@@ -70,6 +71,8 @@ class Gateway(http.server.BaseHTTPRequestHandler):
         status, out = Gateway.answer
         data = json.dumps(out).encode()
         self.send_response(status)
+        if Gateway.location:
+            self.send_header("location", Gateway.location)
         self.send_header("content-length", str(len(data)))
         self.end_headers()
         self.wfile.write(data)
@@ -166,12 +169,22 @@ class Gateways(Base):
         Gateway.answer = (503, {"error": "upstream busy"})
         self.assertEqual(b.model_check("Create", self.gw(), 10 ** 12), {"Checked": "yes"})
 
-    def test_a_gateway_that_does_not_answer_fails_in_the_stacks_own_vpc_and_is_skipped_in_yours(self):
+    def test_a_gateway_that_does_not_answer_fails_in_the_stacks_own_vpc(self):
         down = self.gw()
         down["ModelGatewayUrl"] = "http://127.0.0.1:9/v1"
         self.refused(dict(down), "didn't answer", "ModelGatewayEndpointService")
-        self.assertEqual(b.model_check("Create", dict(down, VpcId="vpc-0123456789abcdef0"), 10 ** 12),
-                         {"Checked": "yes"})
+
+    def test_in_your_own_vpc_the_key_is_never_sent_from_outside_it(self):
+        p = self.gw(VpcId="vpc-0123456789abcdef0")
+        self.assertEqual(b.model_check("Create", p, 10 ** 12), {"Checked": "no (gateway in your own VPC)"})
+        self.assertEqual(Gateway.seen, [])
+
+    def test_a_redirect_is_refused_and_not_followed(self):
+        Gateway.answer = (307, {})
+        Gateway.location = "http://127.0.0.1:9/elsewhere"
+        self.addCleanup(lambda: setattr(Gateway, "location", None))
+        self.refused(self.gw(), "redirect (HTTP 307)", "ModelGatewayUrl")
+        self.assertEqual(len(Gateway.seen), 1)
 
     def test_a_privatelink_gateway_is_skipped(self):
         p = self.gw(EndpointService="com.amazonaws.vpce.us-east-1.vpce-svc-0123456789abcdef0")

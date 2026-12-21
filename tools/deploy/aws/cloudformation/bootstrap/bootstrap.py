@@ -191,9 +191,10 @@ def model_check(request, props, deadline):
       engine's role gets).
     - openrouter: OpenRouter's key endpoint, which costs nothing, then whether Model (if given) is one it offers.
     - gateway: a one-token chat completion with Model at ModelGatewayUrl, with ModelApiKey and ModelGatewayCaCert as
-      the engine sends them. Skipped with ModelGatewayEndpointService (PrivateLink: only the VPC reaches it). In the
-      buyer's own VPC the gateway may answer only from inside it, so a gateway this function can't reach is skipped
-      there (Preflight's reach test tries it from the subnets), while one that answers and refuses still fails.
+      the engine sends them. Skipped with ModelGatewayEndpointService (PrivateLink: only the VPC reaches it) and in
+      the buyer's own VPC, where the gateway's name may resolve to another server from outside it: the key is never
+      sent anywhere but where the stack's own nodes would send it (Preflight's reach test tries the gateway from the
+      subnets). A redirect is never followed, so the key never goes to another host.
 
     A stack whose cluster exists already (an update of a running install) isn't checked: the engine is running, and
     its alerts say what its provider refuses."""
@@ -211,6 +212,10 @@ def model_check(request, props, deadline):
         if (props.get("EndpointService") or "").strip():
             print("model check: the gateway is reached through PrivateLink, only from inside the VPC; skipped")
             return {"Checked": "no (PrivateLink gateway)"}
+        if (props.get("VpcId") or "").strip():
+            print("model check: the gateway is reached from your own VPC, where its name may mean another server "
+                  "than from here; skipped (Preflight's reach test tries it from your subnets)")
+            return {"Checked": "no (gateway in your own VPC)"}
         check_gateway(props)
     else:
         raise ValueError(f"ModelProvider {provider!r}: bedrock, openrouter or gateway")
@@ -273,8 +278,16 @@ def aws_message(e):
     return getattr(e, "response", {}).get("Error", {}).get("Message", "") or str(e)
 
 
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    """A redirect is answered as it is, never followed: the key is sent only to the host it was given for."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
 def http(method, url, key="", body=None, context=None):
-    """One HTTP call: (status, body text). Raises OSError (URLError, a timeout, TLS) when nothing answered."""
+    """One HTTP call: (status, body text). Raises OSError (URLError, a timeout, TLS) when nothing answered. A
+    redirect comes back as its own status: it is never followed, so the key never reaches another host."""
     headers = {"accept": "application/json", "user-agent": "ampup-memory-cloudformation"}
     data = None
     if key:
@@ -284,7 +297,8 @@ def http(method, url, key="", body=None, context=None):
         headers["content-type"] = "application/json"
     req = urllib.request.Request(url, data=data, method=method, headers=headers)
     try:
-        with urllib.request.urlopen(req, timeout=MODEL_CHECK_TIMEOUT, context=context) as r:
+        opener = urllib.request.build_opener(NoRedirect(), urllib.request.HTTPSHandler(context=context))
+        with opener.open(req, timeout=MODEL_CHECK_TIMEOUT) as r:
             return r.status, r.read(65536).decode("utf-8", "replace")
     except urllib.error.HTTPError as e:
         with e:
@@ -345,7 +359,6 @@ def check_openrouter(props):
 def check_gateway(props):
     base, model = props["ModelGatewayUrl"].rstrip("/"), (props.get("Model") or "").strip()
     url = f"{base}/chat/completions"
-    own_vpc = bool((props.get("VpcId") or "").strip())
     key = stack_key(props)
     context = None
     if base.startswith("https://"):
@@ -358,10 +371,6 @@ def check_gateway(props):
                                                "messages": [{"role": "user", "content": "Reply with OK."}]}, context)
     except OSError as e:
         reason = getattr(e, "reason", e)
-        if own_vpc:  # it may answer only inside the VPC, or be another server by the same name outside it
-            print(f"model check: {base} doesn't answer from outside your VPC ({type(e).__name__}: {reason}); "
-                  "skipped (Preflight's reach test tries it from your subnets)")
-            return
         if isinstance(reason, ssl.SSLCertVerificationError):
             raise ValueError(
                 f"the model gateway's TLS certificate isn't trusted ({reason.verify_message}): give the CA that "
@@ -379,6 +388,10 @@ def check_gateway(props):
             f"the model gateway at {base} has no model {model} for this key, or the URL isn't its OpenAI-compatible "
             f"base (POST {url} answered HTTP {status}: {said(text, key)}); fix ModelGatewayUrl or Model, then "
             "launch again")
+    if 300 <= status < 400:
+        raise ValueError(
+            f"the model gateway at {base} answered POST {url} with a redirect (HTTP {status}): give "
+            "ModelGatewayUrl as the address it answers at itself, then launch again")
     if status >= 300:
         print(f"model check: the gateway answered HTTP {status} ({said(text, key)}); not a refusal, passing")
 
