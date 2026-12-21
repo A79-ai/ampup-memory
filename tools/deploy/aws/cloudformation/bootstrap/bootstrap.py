@@ -4,6 +4,9 @@ One Lambda for every custom resource (and ReachFunction runs its `reach`):
 
 - Custom::Preflight, in a VPC of the buyer's own (VpcId), checks it and its subnets before anything is made in it
   and answers with the subnets the cluster, the ALB and the gateway endpoint go in (`preflight`).
+- Custom::ModelCheck, before the cluster is made, calls the chosen model provider once as the engine would (Bedrock's
+  Converse, OpenRouter's key endpoint, the gateway's chat completions), so a model the account can't use or a key the
+  provider refuses fails the stack within minutes, saying which (`model_check`).
 - Custom::ImageRef parses EngineImage (`<repository>[:<tag>]@sha256:<digest>`) into the repository the agent may run
   from and, for an ECR image, that repository's ARN (the agent role's ECR read).
 - Custom::KubeBase applies what the engine needs before it has a URL: the storage and ingress classes, the
@@ -69,6 +72,9 @@ def handler(event, context):
         elif kind == "Custom::ClusterZones":
             data = cluster_zones(request, props, event.get("PhysicalResourceId", ""))
             physical = f"cluster-zones/{data['A']},{data['B']}" if data else physical
+        elif kind == "Custom::ModelCheck":
+            data = model_check(request, props, deadline)
+            physical = f"model-check/{props.get('ModelProvider') or 'bedrock'}"
         elif kind == "Custom::Preflight":
             data = preflight(request, props, deadline)
             physical = f"preflight/{props['VpcId']}"
@@ -170,7 +176,214 @@ def cluster_zones(request, props, physical):
     return {"A": usable[0], "B": usable[1]}
 
 
-# --- your own VPC (Custom::Preflight) ------------------------------------------------------------------------------
+# --- the model provider (Custom::ModelCheck) -----------------------------------------------------------------------
+
+MODEL_CHECK_TIMEOUT = 20  # seconds for one call to the provider; a check makes at most a few
+
+
+def model_check(request, props, deadline):
+    """Before the cluster is made: one call to the chosen model provider, as the engine would make it, so a model
+    the account can't use or a key the provider refuses fails the stack in a minute, not as an engine alert 25
+    minutes later. A refusal fails; anything that isn't one (throttling, a provider's own outage) passes with a line
+    in the log, so a passing provider never blocks an install.
+
+    - bedrock: Converse with BedrockModel, one token, as the stack's bootstrap role (the same model access the
+      engine's role gets).
+    - openrouter: OpenRouter's key endpoint, which costs nothing, then whether Model (if given) is one it offers.
+    - gateway: a one-token chat completion with Model at ModelGatewayUrl, with ModelApiKey and ModelGatewayCaCert as
+      the engine sends them. Skipped with ModelGatewayEndpointService (PrivateLink: only the VPC reaches it). In the
+      buyer's own VPC the gateway may answer only from inside it, so a gateway this function can't reach is skipped
+      there (Preflight's reach test tries it from the subnets), while one that answers and refuses still fails.
+
+    A stack whose cluster exists already (an update of a running install) isn't checked: the engine is running, and
+    its alerts say what its provider refuses."""
+    if request == "Delete":
+        return {}
+    if cluster_exists(props):
+        print("model check: the cluster exists already, nothing to check")
+        return {"Checked": "no (the install is running)"}
+    provider = props.get("ModelProvider") or "bedrock"
+    if provider == "bedrock":
+        check_bedrock(props, deadline)
+    elif provider == "openrouter":
+        check_openrouter(props)
+    elif provider == "gateway":
+        if (props.get("EndpointService") or "").strip():
+            print("model check: the gateway is reached through PrivateLink, only from inside the VPC; skipped")
+            return {"Checked": "no (PrivateLink gateway)"}
+        check_gateway(props)
+    else:
+        raise ValueError(f"ModelProvider {provider!r}: bedrock, openrouter or gateway")
+    return {"Checked": "yes"}
+
+
+def cluster_exists(props):
+    try:
+        boto3.client("eks", region_name=props["Region"]).describe_cluster(name=props["ClusterName"])
+        return True
+    except Exception as e:
+        if aws_code(e) == "ResourceNotFoundException":
+            return False
+        raise
+
+
+def check_bedrock(props, deadline):
+    model, region = props["BedrockModel"], props["Region"]
+    from botocore.config import Config
+    client = boto3.client("bedrock-runtime", region_name=region, config=Config(
+        connect_timeout=MODEL_CHECK_TIMEOUT, read_timeout=MODEL_CHECK_TIMEOUT, retries={"max_attempts": 2}))
+    # The role was made seconds ago: IAM may not yet have it everywhere, so its own refusal is retried a while.
+    iam_until = min(deadline, time.time() + 60)
+    while True:
+        try:
+            client.converse(modelId=model, messages=[{"role": "user", "content": [{"text": "Reply with OK."}]}],
+                            inferenceConfig={"maxTokens": 1})
+            return
+        except Exception as e:
+            code, said = aws_code(e), aws_message(e)
+            if code == "AccessDeniedException" and "not authorized to perform" in said:
+                if time.time() < iam_until:
+                    time.sleep(10)
+                    continue
+                raise ValueError(
+                    f"the stack's role may not invoke {model} in {region}: an SCP or permissions boundary in this "
+                    f"account refuses bedrock:InvokeModel. Allow it for this stack's roles, then launch again. "
+                    f"Bedrock said: {said}") from None
+            if code == "AccessDeniedException":
+                raise ValueError(
+                    f"Bedrock model access for {model} isn't enabled in {region}: turn it on in the Bedrock "
+                    f"console (Model access, and for an Anthropic model its use case form), then launch again. "
+                    f"Bedrock said: {said}") from None
+            if code in ("ValidationException", "ResourceNotFoundException"):
+                raise ValueError(
+                    f"BedrockModel {model} can't be used in {region}: pick a cross-region inference profile this "
+                    f"region offers (the Bedrock console's Cross-region inference page), then launch again. "
+                    f"Bedrock said: {said}") from None
+            if code in ("ThrottlingException", "ServiceUnavailableException", "ModelNotReadyException",
+                        "InternalServerException", "ModelTimeoutException"):
+                print(f"model check: Bedrock answered {code} ({said}); the model is there, passing")
+                return
+            if not code and any(w in type(e).__name__ for w in ("Timeout", "Endpoint", "Connection")):
+                raise ValueError(f"Bedrock in {region} didn't answer within {MODEL_CHECK_TIMEOUT}s "
+                                       f"({type(e).__name__}: {e}); launch again") from None
+            raise
+
+
+def aws_message(e):
+    return getattr(e, "response", {}).get("Error", {}).get("Message", "") or str(e)
+
+
+def http(method, url, key="", body=None, context=None):
+    """One HTTP call: (status, body text). Raises OSError (URLError, a timeout, TLS) when nothing answered."""
+    headers = {"accept": "application/json", "user-agent": "ampup-memory-cloudformation"}
+    data = None
+    if key:
+        headers["authorization"] = f"Bearer {key}"
+    if body is not None:
+        data = json.dumps(body).encode()
+        headers["content-type"] = "application/json"
+    req = urllib.request.Request(url, data=data, method=method, headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=MODEL_CHECK_TIMEOUT, context=context) as r:
+            return r.status, r.read(65536).decode("utf-8", "replace")
+    except urllib.error.HTTPError as e:
+        with e:
+            return e.code, e.read(65536).decode("utf-8", "replace")
+
+
+def said(text, key):
+    """A provider's answer, short and without the key in it (a gateway may echo part of it back)."""
+    text = " ".join((text or "").split())
+    if key:
+        for part in {key, key[:12], key[-8:]}:
+            if part == key or len(part) >= 6:
+                text = text.replace(part, "***")
+    return text[:300]
+
+
+def stack_key(props):
+    arn = props.get("ModelKeySecret")
+    if not arn:
+        return ""
+    return boto3.client("secretsmanager", region_name=props["Region"]).get_secret_value(SecretId=arn)["SecretString"]
+
+
+OPENROUTER = "https://openrouter.ai/api/v1"
+
+
+def check_openrouter(props):
+    key = stack_key(props)
+    try:
+        status, text = http("GET", f"{OPENROUTER}/key", key)
+    except OSError as e:
+        raise ValueError(f"OpenRouter didn't answer ({type(e).__name__}: {e}); launch again") from None
+    if status in (401, 403):
+        raise ValueError(f"OpenRouter refuses ModelApiKey (HTTP {status}: {said(text, key)}): give a key "
+                               "from openrouter.ai/settings/keys, then launch again")
+    if status != 200:
+        print(f"model check: OpenRouter's key endpoint answered HTTP {status}; passing")
+        return
+    try:
+        remaining = json.loads(text).get("data", {}).get("limit_remaining")
+    except ValueError:
+        remaining = None
+    if remaining is not None and remaining <= 0:
+        raise ValueError("ModelApiKey has reached its OpenRouter credit limit: raise the key's limit, then "
+                               "launch again")
+    model = (props.get("Model") or "").strip()
+    if not model or "/" not in model:
+        return
+    try:
+        status, _ = http("GET", f"{OPENROUTER}/models/{urllib.parse.quote(model, safe='/:.-_')}/endpoints")
+    except OSError:
+        return
+    if status == 404:
+        raise ValueError(f"OpenRouter has no model {model}: give Model as openrouter.ai/models names it, or "
+                               "leave it empty for the engine's defaults, then launch again")
+
+
+def check_gateway(props):
+    base, model = props["ModelGatewayUrl"].rstrip("/"), (props.get("Model") or "").strip()
+    url = f"{base}/chat/completions"
+    own_vpc = bool((props.get("VpcId") or "").strip())
+    key = stack_key(props)
+    context = None
+    if base.startswith("https://"):
+        context = ssl.create_default_context()
+        ca = gateway_ca_pem(props)
+        if ca:
+            context.load_verify_locations(cadata=ca)
+    try:
+        status, text = http("POST", url, key, {"model": model, "max_tokens": 1,
+                                               "messages": [{"role": "user", "content": "Reply with OK."}]}, context)
+    except OSError as e:
+        reason = getattr(e, "reason", e)
+        if own_vpc:  # it may answer only inside the VPC, or be another server by the same name outside it
+            print(f"model check: {base} doesn't answer from outside your VPC ({type(e).__name__}: {reason}); "
+                  "skipped (Preflight's reach test tries it from your subnets)")
+            return
+        if isinstance(reason, ssl.SSLCertVerificationError):
+            raise ValueError(
+                f"the model gateway's TLS certificate isn't trusted ({reason.verify_message}): give the CA that "
+                f"signed it as ModelGatewayCaCert, then launch again") from None
+        raise ValueError(
+            f"the model gateway at {base} didn't answer ({type(e).__name__}: {reason}): the stack's nodes reach it "
+            f"over the internet, so it must answer there (or give ModelGatewayEndpointService), then launch "
+            f"again") from None
+    if status in (401, 403):
+        raise ValueError(
+            f"the model gateway at {base} refuses {'ModelApiKey' if key else 'calls without a key (give ModelApiKey)'}"
+            f" for {model} (HTTP {status}: {said(text, key)}), then launch again")
+    if status == 404 or (status == 400 and model and model in text):
+        raise ValueError(
+            f"the model gateway at {base} has no model {model} for this key, or the URL isn't its OpenAI-compatible "
+            f"base (POST {url} answered HTTP {status}: {said(text, key)}); fix ModelGatewayUrl or Model, then "
+            "launch again")
+    if status >= 300:
+        print(f"model check: the gateway answered HTTP {status} ({said(text, key)}); not a refusal, passing")
+
+
+# --- your own VPC (Custom::Preflight)------------------------------------------------------------------------------
 
 # Zones CloudFront's VPC origins (the ALB's subnets) can't use, by zone id (zone names map to different zones in each
 # account). EKS_REFUSED above are the zones EKS won't put a cluster's subnets in.

@@ -437,7 +437,7 @@ Resources:
 
   Cluster:
     Type: AWS::EKS::Cluster
-    DependsOn: NetworkReady
+    DependsOn: [NetworkReady, ModelCheck]
     Properties:
       Name: !Ref AWS::StackName
       RoleArn: !GetAtt ClusterRole.Arn
@@ -465,6 +465,8 @@ Resources:
 
   Bucket:
     Type: AWS::S3::Bucket
+    # After the model check, so a stack it fails leaves no (kept) bucket behind.
+    DependsOn: ModelCheck
     DeletionPolicy: Retain
     UpdateReplacePolicy: Retain
     Properties:
@@ -676,6 +678,22 @@ Resources:
                   Action: secretsmanager:GetSecretValue
                   Resource: !Ref ModelKeySecret
                 - !Ref AWS::NoValue
+              # With Bedrock, ModelCheck's one-token call: the engine's own model access (EngineRole), Converse only.
+              - !If
+                - UseBedrock
+                - Effect: Allow
+                  Action: bedrock:InvokeModel
+                  Resource: !Sub arn:${AWS::Partition}:bedrock:${AWS::Region}:${AWS::AccountId}:inference-profile/${BedrockModel}
+                - !Ref AWS::NoValue
+              - !If
+                - UseBedrock
+                - Effect: Allow
+                  Action: bedrock:InvokeModel
+                  Resource: !Sub arn:${AWS::Partition}:bedrock:*::foundation-model/*
+                  Condition:
+                    StringEquals:
+                      bedrock:InferenceProfileArn: !Sub arn:${AWS::Partition}:bedrock:${AWS::Region}:${AWS::AccountId}:inference-profile/${BedrockModel}
+                - !Ref AWS::NoValue
               - Effect: Allow
                 Action: [ec2:AuthorizeSecurityGroupIngress, ec2:RevokeSecurityGroupIngress]
                 Resource: !Sub arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:security-group/${AlbSecurityGroup.GroupId}
@@ -748,6 +766,30 @@ Resources:
       Region: !Ref AWS::Region
       VpcId: !Ref Vpc
       Zones: !GetAZs ""
+
+  # Calls the chosen model provider once, as the engine would, before the cluster is made: a Bedrock model this
+  # account can't use, a key OpenRouter or the gateway refuses, or a gateway model it doesn't have fails the stack in
+  # a minute or two with the reason in its events, instead of as an engine alert after the install. A provider that
+  # is only busy passes. Skipped for a gateway over PrivateLink (only the VPC reaches it), and for one that doesn't
+  # answer from outside your own VPC (Preflight's reach test tries it from inside). A running install isn't checked.
+  ModelCheck:
+    Type: Custom::ModelCheck
+    Properties:
+      # No CodeKey: a new release doesn't re-run it. It checks a new install only (a running one's engine alerts say
+      # what its provider refuses).
+      ServiceToken: !GetAtt BootstrapFunction.Arn
+      ServiceTimeout: 300
+      Region: !Ref AWS::Region
+      ClusterName: !Ref AWS::StackName
+      ModelProvider: !Ref ModelProvider
+      BedrockModel: !Ref BedrockModel
+      ModelGatewayUrl: !Ref ModelGatewayUrl
+      ModelGatewayCaCert: !Ref ModelGatewayCaCert
+      EndpointService: !Ref ModelGatewayEndpointService
+      Model: !Ref Model
+      VpcId: !Ref VpcId
+      # The check reads the key from here; it never logs or returns it.
+      ModelKeySecret: !If [HasModelKey, !Ref ModelKeySecret, ""]
 
   # --- your own VPC (VpcId): checked before anything is made in it ------------------------------------------------
 
@@ -964,7 +1006,7 @@ Outputs:
     Value: !GetAtt KubeEngine.Url
   LoginCommand:
     Description: Sign Claude Code in to this install (in Claude Code, with the AmpUp Memory plugin).
-    Value: !Sub "/ampup-memory:login ${KubeEngine.Url}"
+    Value: !Sub "/ampup-memory:login ${KubeEngine.Url} --org ${Org}"
   Org:
     Value: !Ref Org
   Bucket:
