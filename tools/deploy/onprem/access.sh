@@ -41,11 +41,17 @@ signer_policy() { gcloud iam service-accounts get-iam-policy "$SIGNER" --project
 # Emails compare without case; the member as the policy stores it is printed, to remove exactly that.
 held() { python3 -c 'import json,sys; [print(m) for b in json.load(sys.stdin).get("bindings",[]) if b["role"]==sys.argv[2] for m in b["members"] if m.lower()==sys.argv[1].lower()]' "$1" "$2"; }
 has() { [ -n "$(held "$1" "$2")" ]; }
-# exists <service-account email>: whether it exists. A failed lookup stops the script; only no match means absent.
+# exists <service-account email>: whether it exists. A failed lookup stops the script (die exits the shell itself,
+# even inside an `if`, where errexit doesn't); only no match means absent.
 exists() {
   local found
-  found=$(gcloud iam service-accounts list --project $P --filter "email=$1" --format 'value(email)')
+  found=$(gcloud iam service-accounts list --project $P --filter "email=$1" --format 'value(email)') ||
+    die "couldn't look up $1"
   [ -n "$found" ]
+}
+# The account's uniqueId: a deleted account made again under the same email has a new one.
+uid_of() {
+  gcloud iam service-accounts list --project $P --filter "email=$1" --format 'value(uniqueId)' || die "couldn't look up $1"
 }
 # members <role>, with the policy on stdin.
 members() { python3 -c 'import json,sys; [print("  "+m) for b in json.load(sys.stdin).get("bindings",[]) if b["role"]==sys.argv[1] for m in b["members"]]' "$1"; }
@@ -64,7 +70,10 @@ member() {
   local w
   w=$(tr '[:upper:]' '[:lower:]' <<< "$1")
   case "$w" in
-    group:*@* | user:*@* | serviceaccount:*@*) echo "${w/#serviceaccount:/serviceAccount:}" ;;
+    group:*@* | user:*@*) echo "$w" ;;
+    # A service account only as a customer's own pull account, the only kind whose keys and account this manages.
+    serviceaccount:pull-*@$P.iam.gserviceaccount.com) echo "serviceAccount:${w#serviceaccount:}" ;;
+    serviceaccount:*) die "only a customer's pull account (pull-<customer>@$P.iam.gserviceaccount.com), by its customer name" ;;
     *@*) echo "user:$w" ;;
     *) [[ "$1" =~ ^[a-z][a-z0-9-]{1,24}$ ]] || die "a customer name is lowercase letters, digits and -, 2 to 25 long: '$1'"
        echo "serviceAccount:pull-$1@$P.iam.gserviceaccount.com" ;;
@@ -166,19 +175,25 @@ revoke() {
 
 cut_links() {
   # A signed link is good while the account that signed it exists and can read the object. Deleting the account
-  # ends every link it signed, and one made again under the same name is a new account whose links are new.
-  local pol
-  exists "$SIGNER" || die "$SIGNER isn't set up: there are no links to cut"
+  # ends every link it signed; one made again under the same email is a new account (a new uniqueId) whose links
+  # are new. Safe to run again: each step checks where it stands.
+  local old pol signers m stored
+  exists "$SIGNER" || die "$SIGNER isn't set up: there are no links to cut (access.sh setup)"
+  old=$(uid_of "$SIGNER")
   pol=$(signer_policy)
-  local signers
-  signers=$(python3 -c 'import json,sys; [print(m) for b in json.load(sys.stdin).get("bindings",[]) if b["role"]=="roles/iam.serviceAccountTokenCreator" for m in b["members"]]' <<< "$pol")
-  quiet gcloud storage buckets remove-iam-policy-binding "gs://$BUCKET" --member "serviceAccount:$SIGNER" --role roles/storage.objectViewer
-  gcloud iam service-accounts delete "$SIGNER" --project $P --quiet
-  echo "every download link sent so far stops working now"
-  local m
-  for m in $signers; do
-    [[ $m == deleted:* ]] || setup "$m"
+  signers=$(python3 -c 'import json,sys; [print(m) for b in json.load(sys.stdin).get("bindings",[]) if b["role"]=="roles/iam.serviceAccountTokenCreator" for m in b["members"] if not m.startswith("deleted:")]' <<< "$pol")
+  gcloud iam service-accounts delete "$SIGNER" --project $P --quiet ||
+    die "couldn't delete $SIGNER: links are NOT cut. Don't run setup before it is gone, or the old links keep working"
+  ! exists "$SIGNER" || die "$SIGNER is still there: links are NOT cut"
+  # The bucket keeps the deleted account's binding (as deleted:serviceAccount:...?uid=...): removed, if held.
+  pol=$(bucket_policy)
+  for stored in $(python3 -c 'import json,sys; [print(m) for b in json.load(sys.stdin).get("bindings",[]) if b["role"]=="roles/storage.objectViewer" for m in b["members"] if m.split("?")[0].lower() in (sys.argv[1].lower(), "deleted:"+sys.argv[1].lower())]' "serviceAccount:$SIGNER" <<< "$pol"); do
+    quiet gcloud storage buckets remove-iam-policy-binding "gs://$BUCKET" --member "$stored" --role roles/storage.objectViewer
   done
+  echo "every download link sent so far stops working now"
+  if [ -z "$signers" ]; then echo "nobody could sign links: access.sh setup makes the account again"; return; fi
+  for m in $signers; do setup "$m"; done
+  [ "$(uid_of "$SIGNER")" != "$old" ] || die "$SIGNER came back as the same account: check it before making links"
 }
 
 list() {
