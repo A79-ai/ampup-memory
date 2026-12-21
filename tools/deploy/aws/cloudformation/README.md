@@ -95,15 +95,15 @@ passes, so a failed launch leaves nothing behind.
 |---|---|---|
 | `bedrock` | Bedrock's Converse with `BedrockModel`, one token, as the stack's bootstrap role (which may invoke that profile only) | Model access for the model isn't enabled in the region (or its use-case form isn't submitted), an SCP or permissions boundary refuses `bedrock:InvokeModel`, or the region doesn't offer the profile |
 | `openrouter` | `GET https://openrouter.ai/api/v1/key` with `ModelApiKey`, which costs nothing, then whether `Model` (if given) is one OpenRouter has | OpenRouter refuses the key, the key's credit limit is used up, or it has no such model |
-| `gateway` | `POST <ModelGatewayUrl>/chat/completions` with `Model`, `max_tokens` 1, `ModelApiKey` as a bearer token and `ModelGatewayCaCert` trusted, as the engine calls it | The gateway refuses the key (401/403), has no such model or isn't OpenAI-compatible at that URL (404, or a 400 naming the model), its certificate isn't trusted, or it doesn't answer at all |
+| `gateway` | `POST <ModelGatewayUrl>/chat/completions` with `Model`, `max_tokens` 1, `ModelApiKey` as a bearer token and `ModelGatewayCaCert` trusted, as the engine calls it | The gateway refuses the key (401/403), has no such model or isn't OpenAI-compatible at that URL (404, or a 400 naming the model), its certificate isn't trusted, it answers with a redirect (never followed, so the key goes nowhere else), or it doesn't answer at all |
 
 Each call waits at most 20 seconds. A provider that is only busy or down for a moment (throttling, a 5xx) passes:
 only a refusal fails the stack. Not checked:
 
 - A gateway over PrivateLink (`ModelGatewayEndpointService`): only the stack's VPC reaches it, and the check runs
   before the endpoint exists. A key or model the gateway refuses shows up as an engine alert.
-- In [your own VPC](#your-own-vpc), a gateway that doesn't answer from outside it (the check runs outside any VPC):
-  Preflight's reach test tries it from your subnets instead. One that answers from outside and refuses still fails.
+- A gateway in [your own VPC](#your-own-vpc): the check runs outside any VPC, where the gateway's name may mean
+  another server, so the key is never sent from there. Preflight's reach test tries the gateway from your subnets.
 - An update of a running install: its engine's alerts already say what its provider refuses.
 
 ### Your own VPC
