@@ -155,10 +155,12 @@ pub(super) async fn lists(
     let mut found = found?;
     crate::phases::mark("graph walk");
     let shown: HashSet<&str> = items.iter().map(|i| i.episode_id.as_str()).collect();
-    found.hits.items.retain(|h| {
-        let cited = &h.fact.source_episodes;
-        !cited.iter().any(|e| shown.contains(e.as_str()))
-    });
+    let said = |f: &crate::Fact| f.source_episodes.iter().any(|e| shown.contains(e.as_str()));
+    found.hits.items.retain(|h| !said(&h.fact));
+    // A kept fact's group (its entity's other facts from the same sources) leaves the same ones out.
+    for h in &mut found.hits.items {
+        h.group.retain(|f| !said(f));
+    }
     found.hits.items.truncate(GRAPH_ROWS);
     items.retain(|i| !named.items.iter().any(|n| n.episode_id == i.episode_id));
     Ok((found, items))
