@@ -11646,7 +11646,6 @@ async fn handle(
                 "from_repo" => "skills from repo",
                 "imported" => "skills imported",
                 "delete" => "skills delete",
-                "share" => "skills share",
                 // The org's connector's, not a person's.
                 "connector_list" | "pr" => "skills connector",
                 _ => "skills other",
@@ -12765,10 +12764,10 @@ async fn skill_review_op(
                 let identified = by.as_deref().is_some_and(crate::auth::is_user_id);
                 let mine = by.map(|u| crate::auth::norm_id(&u)) == Some(me);
                 v["may_delete"] = json!(may_review || mine);
-                // Who reads it, and whether this reader may change that: its importer or an admin.
+                // Who reads it, and whether this reader may change that (by importing it again): its importer.
                 v["share"] = json!(rs::shared_with(session, &s));
                 v["readers"] = json!(rs::readers(session, &s));
-                v["may_share"] = json!(identified && (may_review || mine));
+                v["may_share"] = json!(identified && mine);
             }
             // A repository's skill the team imported a copy of too, both of which this reader reads: the copy, whether
             // it is the same file, and how often it was used outside the repository (where the copy, not the
@@ -12828,23 +12827,6 @@ async fn skill_review_op(
                 ));
             }
             rs::delete(store, scope, who.user(), &s)
-                .await
-                .map_err(refused)
-        }
-        // An imported skill shared with more readers, or fewer (`share`: me, group:<g> or org), by whoever imported it:
-        // every version of it is read by them from then on, and their agents load it.
-        "share" => {
-            let s = one().await?;
-            let Some(by) = rs::importer(session, store, &s).await? else {
-                return Err(bad("only an imported skill's readers are changed here"));
-            };
-            if !may_review && crate::auth::norm_id(&by) != crate::auth::norm_id(who.user()) {
-                return Err(bad(
-                    "who reads an imported skill is changed by whoever imported it or the memory's admins",
-                ));
-            }
-            let share = rs::Share::parse(args["share"].as_str()).map_err(|e| bad(&e))?;
-            rs::share(store, scope, who, may_review, &s, &by, &share)
                 .await
                 .map_err(refused)
         }
@@ -12970,7 +12952,7 @@ async fn skill_review_op(
             Ok(json!({"proposal": p}))
         }
         op => Err(bad(&format!(
-            "op is list, get, review, approve, undo, import, from_repo, imported, delete, share, retire_copy or merge_copy, not {op:?}"
+            "op is list, get, review, approve, undo, import, from_repo, imported, delete, retire_copy or merge_copy, not {op:?}"
         ))),
     }
 }

@@ -138,7 +138,7 @@ type Detail = Omit<Summary, "proposal"> & {
   /** An imported skill's readers (its ACL), and who reads it as an import says it: `me`, `group:<g>` or `org`. */
   readers?: string[];
   share?: string;
-  /** Whether this reader may change who reads it: they imported it, or they are an admin. */
+  /** Whether this reader may change who reads it (by importing it again): they imported it. */
   may_share?: boolean;
   /** A repository's skill the team imported a copy of too (both read by this reader): the copy, and whether it is the
    * same file. The repository's comes first: the copy is hidden from this reader's list. */
@@ -1433,7 +1433,7 @@ function SkillPage({
       return;
     setSharing(true);
     setError(null);
-    call(sel, "skills", { op: "share", skill, share })
+    reshareSkill(sel, skill, share)
       .then(() => call<Detail>(sel, "skills", { op: "get", skill }).then(setD))
       .catch((e: Error) => setError(e.message))
       .finally(() => setSharing(false));
@@ -1992,7 +1992,7 @@ export function RepoSkills({
     setError(null);
     const failed: string[] = [];
     for (const key of picked) {
-      await call(sel, "skills", { op: "share", skill: key, share }).catch((e: Error) =>
+      await reshareSkill(sel, key, share).catch((e: Error) =>
         failed.push(`${key}: ${e.message}`),
       );
     }
@@ -2539,4 +2539,22 @@ function NoRepos({
       )}
     </div>
   );
+}
+
+/**
+ * Who reads an imported skill, changed by importing its text again with `share`: the engine then sets every version's
+ * readers at once (and refuses a name someone else shared). Only its importer may: an import by anyone else would be
+ * their own copy.
+ */
+async function reshareSkill(sel: Selection, key: string, share: string) {
+  const d = await call<Detail>(sel, "skills", { op: "get", skill: key });
+  if (!d.may_share) throw new Error("only the person who imported it can change who reads it");
+  const r = await call<{ refused: { why: string }[] }>(sel, "skills", {
+    op: "import",
+    skills: [{ path: `${d.name}/SKILL.md`, body: d.body }],
+    share,
+    duplicates: "import",
+  });
+  const no = r.refused[0];
+  if (no) throw new Error(no.why);
 }
