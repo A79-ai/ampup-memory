@@ -861,9 +861,10 @@ const SHARE_NOTE_CHARS: usize = 400;
 /// The most groups one pass takes from the model's reply. Over 300 notes Haiku 5.5 named 7 to 17 groups a reply
 /// (a cap of 10 dropped the rest); each group taken can cost a rewrite call, so the count stays bounded.
 const SHARE_GROUPS: usize = 40;
-/// The grouping reply's cap, where the route sends one (none goes to OpenRouter): the engine's cap for its other
-/// long calls. Over 300 notes the answer ran 300 to 800 tokens, about 40 a group, after its thinking.
-const SHARE_REPLY_TOKENS: u32 = 16_000;
+/// The grouping reply's cap, where the route sends one (none goes to OpenRouter). Over 300 notes Haiku 5.5 thought
+/// 19k to 31k tokens and then answered in 300 to 800 (about 40 a group); the cap counts both, so 16,000 stopped
+/// every reply in its thinking, and 800 left none. Every Claude model from 4.5 on takes 64,000.
+const SHARE_REPLY_TOKENS: u32 = 64_000;
 
 /// What each scope's last pass saw (a fingerprint of its notes and shared ones, and which of those the team reads),
 /// in this process: a scope with nothing new isn't read again by a model. Not a count: one note forgotten and
