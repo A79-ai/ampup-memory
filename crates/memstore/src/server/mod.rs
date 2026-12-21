@@ -4804,7 +4804,8 @@ async fn installations_caller(
     anyhow::ensure!(
         k.role == crate::people::directory::KeyRole::Ingest
             && k.team.is_none()
-            && k.sources.is_empty(),
+            && k.sources.is_empty()
+            && k.owner.is_none(),
         "{} is a {} key{}: only an admin key or an org's own ingest key manages installations",
         k.user(),
         k.role.as_str(),
@@ -9749,6 +9750,11 @@ async fn handle(
             (None, _) if tenant_ingest || local_ingest => None,
             (None, _) => Some(format!(
                 "{who} can't ingest: /ingest takes an org's ingest key, or the operator's admin key"
+            )),
+            // A member's personal ingest key writes as they may: not once the org makes them a viewer.
+            (Some(k), _) if k.owner.is_some() && via.read_only => Some(format!(
+                "{who} only reads org {}: their personal ingest key sends nothing",
+                k.org
             )),
             (Some(k), _) if k.role != KeyRole::Ingest => Some(format!(
                 "{who} is a {} key: only an org's ingest key may ingest (a writer key remembers through /remember)",
@@ -25469,6 +25475,7 @@ fn org_connector(via: &SignIn, scope: &Scope) -> bool {
     via.key.as_ref().is_some_and(|k| {
         k.role == crate::people::directory::KeyRole::Ingest
             && k.team.is_none()
+            && k.owner.is_none()
             && scope.org_name() == Some(k.org.as_str())
     })
 }
