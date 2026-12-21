@@ -684,6 +684,7 @@ pub async fn serve_with(
     metrics.register(Box::new(crate::limits::SPEND.clone()));
     metrics.register(Box::new(crate::extract::REFUSED_FACTS.clone()));
     metrics.register(Box::new(crate::extract::EXTRACTED_FACTS.clone()));
+    metrics.register(Box::new(crate::extract::MODEL_CALLS.clone()));
     metrics.register(Box::new(crate::search::embed_cache::LOOKUPS.clone()));
     metrics.register(Box::new(crate::extract::cache::CALLS.clone()));
     metrics.register(Box::new(crate::metrics::STORE_COMMIT_FAILURES.clone()));
@@ -1055,7 +1056,7 @@ pub async fn serve_with(
                             || dir.as_ref().is_some_and(|d| d.learns_advice(&scope)));
                     let signed = |asker: &str| format!("{REMEMBER_SOURCE}:{asker}:");
                     let mut settled = true;
-                    match crate::sessions::sweep(
+                    let swept = crate::sessions::sweep(
                         &store,
                         &scope,
                         judge.as_ref(),
@@ -1063,20 +1064,23 @@ pub async fn serve_with(
                         crate::sessions::idle(),
                         signed,
                     )
-                    .await
-                    {
+                    .await;
+                    // A session waiting to join the copy its harness ended: gone over again when it may.
+                    let due = swept.as_ref().ok().and_then(|d| d.due);
+                    match swept {
                         // Served facts waiting to be checked keep the scope gone over.
                         Ok(d) if d.facts_waiting + d.facts_checked > 0
-                            && d.ended + d.judged + d.graded + d.unrewarded + d.topics == 0 =>
+                            && d.ended + d.folded + d.judged + d.graded + d.unrewarded + d.topics == 0 =>
                         {
                             settled = false
                         }
-                        Ok(d) if d.ended + d.judged + d.graded + d.unrewarded + d.topics > 0 => {
+                        Ok(d) if d.ended + d.folded + d.judged + d.graded + d.unrewarded + d.topics > 0 => {
                             settled = false;
                             eprintln!(
-                                "sessions {scope}: {} ended idle, {} judged, {} graded by request, \
-                                 {} judge's rewards dropped that their verdicts no longer gave, {} given a topic",
-                                d.ended, d.judged, d.graded, d.unrewarded, d.topics
+                                "sessions {scope}: {} ended idle, {} folded into their session, {} judged, \
+                                 {} graded by request, {} judge's rewards dropped that their verdicts no longer gave, \
+                                 {} given a topic",
+                                d.ended, d.folded, d.judged, d.graded, d.unrewarded, d.topics
                             )
                         }
                         Ok(_) => {}
@@ -1126,7 +1130,7 @@ pub async fn serve_with(
                     crate::prune::sweep(&store, &scope);
                     drop(_org);
                     if settled {
-                        walk.settled(&scope);
+                        walk.settled_until(&scope, due);
                     }
                 }
             }
@@ -1239,7 +1243,7 @@ pub async fn serve_with(
             .and_then(|v| v.parse().ok())
             .map_or(Duration::from_secs(5), Duration::from_secs);
         eprintln!(
-            "extracting facts with {}{} where a scope's schema extracts{}",
+            "extracting facts with {}{} {}",
             ex.id(),
             if ex.batched() {
                 " through OpenRouter's Batch API"
@@ -1247,11 +1251,18 @@ pub async fn serve_with(
                 ""
             },
             match crate::extract::goal_blind() {
-                Some(true) => ", and goal-blind for the rest, on every scope",
-                Some(false) => " (AMPUP_MEMORY_EXTRACT_GOAL_BLIND=0: not the rest, on any scope)",
+                Some(true) => {
+                    "on every scope: where its schema extracts, and goal-blind for the rest \
+                     (AMPUP_MEMORY_EXTRACT_GOAL_BLIND=1)"
+                }
+                Some(false) => {
+                    "where a scope's `extract` setting is true and its schema extracts \
+                     (AMPUP_MEMORY_EXTRACT_GOAL_BLIND=0: not the rest, on any scope)"
+                }
                 None => {
-                    ", and goal-blind for the rest where a scope's `extract` setting isn't false \
-                     (AMPUP_MEMORY_EXTRACT_GOAL_BLIND=0: nowhere)"
+                    "only where a scope's `extract` setting is true (off by default: elsewhere only the facts \
+                     an episode's type writes with no model; AMPUP_MEMORY_EXTRACT_GOAL_BLIND=1 turns it on \
+                     everywhere)"
                 }
             }
         );
@@ -4801,7 +4812,8 @@ async fn installations_caller(
     anyhow::ensure!(
         k.role == crate::people::directory::KeyRole::Ingest
             && k.team.is_none()
-            && k.sources.is_empty(),
+            && k.sources.is_empty()
+            && k.owner.is_none(),
         "{} is a {} key{}: only an admin key or an org's own ingest key manages installations",
         k.user(),
         k.role.as_str(),
@@ -8448,6 +8460,14 @@ async fn handle(
                 json!({"error": "nothing is stored from this path: POST OTLP over HTTP (http/protobuf or http/json, not gRPC) to /v1/traces or /v1/logs"}),
             ));
         }
+        // The liveness answer says what the deployment agent must know of this engine: that it reads a rotated
+        // deployment key from the key file beside its credential (`crate::deployment::Credential::key_file`).
+        if matches!(path.as_str(), "/health" | "/healthz") {
+            return Ok(reply(
+                StatusCode::OK,
+                json!({"ok": true, "deployment_key_file": true}),
+            ));
+        }
         return Ok(reply(StatusCode::OK, json!({"ok": true})));
     }
     // Logged only: Snowflake sets it on ingress, but the token below is what proves the caller.
@@ -8986,15 +9006,24 @@ async fn handle(
     }
     // A personal key is a person's bearer outside any sign-in: it reaches their memory, and nothing that
     // manages, bulk-loads or retracts it.
-    if let Some(k) = via.key.as_ref().filter(|k| k.owner.is_some())
-        && !PERSONAL_KEY_ROUTES.contains(&path.as_str())
-    {
-        let org = member_org(&state, who.as_ref(), &via, sel_org.as_deref()).await;
-        refused(org, &k.user(), 403, audit::Reason::PersonalKeyRoute);
-        return Ok(reply(
-            StatusCode::FORBIDDEN,
-            json!({"error": format!("a personal key reaches {} only", PERSONAL_KEY_ROUTES.join(", "))}),
-        ));
+    // A personal ingest key (`init`'s, for a coding agent's OpenTelemetry export) reaches the trace routes alone.
+    if let Some(k) = via.key.as_ref().filter(|k| k.owner.is_some()) {
+        use crate::people::directory::KeyRole;
+        let (kind, routes): (&str, &[&str]) = match k.role {
+            KeyRole::Ingest => (
+                "personal ingest key",
+                &[crate::otel::PATH, crate::otel_logs::PATH],
+            ),
+            _ => ("personal key", PERSONAL_KEY_ROUTES),
+        };
+        if !routes.contains(&path.as_str()) {
+            let org = member_org(&state, who.as_ref(), &via, sel_org.as_deref()).await;
+            refused(org, &k.user(), 403, audit::Reason::PersonalKeyRoute);
+            return Ok(reply(
+                StatusCode::FORBIDDEN,
+                json!({"error": format!("a {kind} reaches {} only", routes.join(", "))}),
+            ));
+        }
     }
     // A provisioner key (a sign-up service's) reaches `/admin` alone: it reads and writes no memory.
     if via.provisioner.is_some() && path != "/admin" {
@@ -9737,6 +9766,11 @@ async fn handle(
             (None, _) if tenant_ingest || local_ingest => None,
             (None, _) => Some(format!(
                 "{who} can't ingest: /ingest takes an org's ingest key, or the operator's admin key"
+            )),
+            // A member's personal ingest key writes as they may: not once the org makes them a viewer.
+            (Some(k), _) if k.owner.is_some() && via.read_only => Some(format!(
+                "{who} only reads org {}: their personal ingest key sends nothing",
+                k.org
             )),
             (Some(k), _) if k.role != KeyRole::Ingest => Some(format!(
                 "{who} is a {} key: only an org's ingest key may ingest (a writer key remembers through /remember)",
@@ -11295,6 +11329,10 @@ async fn handle(
         let who = who.expect("public port");
         let store = state.store.read().unwrap().clone();
         let mut args = said_redacted(serde_json::from_slice::<Value>(&body).unwrap_or(Value::Null));
+        // The conversation a call is made in is the harness's to say over MCP alone ([`codex_thread`]).
+        if let Some(o) = args.as_object_mut() {
+            o.remove(CODEX_THREAD);
+        }
         // A held key's advice is a reader's, outside any session (`held`): nothing is routed into or kept of one.
         if via.held.is_some()
             && let Some(o) = args.as_object_mut()
@@ -17254,6 +17292,7 @@ fn alert_readings(state: &State, dirs: &[std::path::PathBuf]) -> crate::alerts::
         commit_failures: crate::metrics::STORE_COMMIT_FAILURES.get(),
         expired_key_refusals: crate::metrics::EXPIRED_KEY_REFUSALS.get(),
         slow_advice_routes: routing::SLOW_ROUTES.get(),
+        model_calls: crate::alerts::ModelCalls::read(),
         ..Default::default()
     };
     r.from_metrics(&state.metrics);
@@ -17875,14 +17914,17 @@ fn search_options(v: &Value) -> std::result::Result<Option<SearchOptions>, Strin
     }
 }
 
-/// `/search` with options (`universal`): what the query names (`named`, each its own row, first), the facts, each
-/// naming its first episode's source and the kind of source that is (`source_kind`: `slack`, `github`, `advice`, …),
-/// and on the first page the items source text found that no fact shown cites (`passages`: a pull request, a ticket,
-/// a thread, a session, an advice note, a skill), each with its `kind` and `title`. Facts and items are ranked in one
-/// step; `groups` names the kinds in order of their best row, `counts` how many rows of each the answer has, and
-/// `judged` whether the decisions model ordered them. `kinds` narrows the rows to those kinds. Source text past
-/// [`PASSAGE_WAIT`], or failed, leaves the facts to answer alone, with `partial` naming what was left out. Only what
-/// the reader may read, as every search.
+/// `/search` with options (`universal`): what the query names (`named`, each its own row, first); on the first page
+/// the items of the hybrid list (`passages`: a pull request, a ticket, a thread, a session, an advice note, a skill,
+/// found by its text's words or meaning), each with its `kind` and `title`; and the facts of the graph list (`hits`:
+/// those of, and one link from, what the query names, else what the first items are about, that no item's episode
+/// already says), each naming its first episode's source and the kind of source that is (`source_kind`: `slack`,
+/// `github`, `advice`, …). Items and facts are rated in one step, the items shown first; `groups` names what the
+/// query names, then the items' kinds in order of their best row, then `fact`, `counts` how many rows of each the
+/// answer has, and `judged` whether the decisions model ordered them. `kinds` narrows the rows to those kinds:
+/// `fact` alone searches the facts themselves, by keyword, meaning and the graph walk, as `/search` without options
+/// does. Source text past [`PASSAGE_WAIT`], or failed, leaves the answer without items, with `partial` naming what
+/// was left out. Only what the reader may read, as every search.
 #[allow(clippy::too_many_arguments)]
 async fn search_with_source_text(
     reads: &Reads,
@@ -17914,26 +17956,36 @@ async fn search_with_source_text(
         }));
     }
     let only = (!only.is_empty()).then(|| search::Filter::and(only));
-    // The items source text finds, searched while the facts are, waited for at most PASSAGE_WAIT.
+    // The hybrid list's items, waited for at most PASSAGE_WAIT.
     let partial: std::sync::Mutex<Vec<Value>> = Default::default();
-    let source_text = async {
+    let noted = &partial;
+    let source_text = move |about: Option<universal::About>| async move {
         let found = tokio::time::timeout(
             PASSAGE_WAIT,
-            universal::source_text(reads, store, who, query, when, &o.kinds, &o.types),
+            universal::source_text(
+                reads,
+                store,
+                who,
+                query,
+                about.as_ref(),
+                when,
+                &o.kinds,
+                &o.types,
+            ),
         )
         .await;
         match found {
             Ok(Ok(items)) => items,
             Ok(Err(e)) => {
                 eprintln!("/search: source text: {}", writer::redacted(&e));
-                partial
+                noted
                     .lock()
                     .unwrap()
                     .push(json!({"part": "passages", "reason": "failed"}));
                 vec![]
             }
             Err(_) => {
-                partial
+                noted
                     .lock()
                     .unwrap()
                     .push(json!({"part": "passages", "reason": "timed out"}));
@@ -17955,7 +18007,10 @@ async fn search_with_source_text(
         &[],
         only.as_ref(),
         false,
-        universal::wants_items(&o.kinds).then(|| Box::pin(source_text) as _),
+        universal::wants_items(&o.kinds).then(|| {
+            let f: SourceText = Box::new(move |a| Box::pin(source_text(a)));
+            (f, universal::wants_facts(&o.kinds))
+        }),
         None,
     )
     .await?;
@@ -17994,15 +18049,12 @@ async fn search_with_source_text(
         }
     }
     let first = page.is_null() || page.as_u64() == Some(0);
-    let fact_best = hits
-        .first()
-        .map(|h| h["judged"].as_f64().map_or(f32::MAX, |j| j as f32));
-    // What the query names comes first, then the kinds in order of their best row.
+    // What the query names comes first, then the items' kinds in order of their best row, then the facts.
     let mut groups: Vec<String> = vec![];
     for k in named
         .iter()
         .map(|i| i.kind.clone())
-        .chain(universal::groups(fact_best, &items, judged))
+        .chain(universal::groups(!hits.is_empty(), &items, judged))
     {
         if !groups.contains(&k) {
             groups.push(k);
@@ -18247,8 +18299,8 @@ fn page_start(page: &Value, fingerprint: &str) -> Result<(usize, Option<Vec<crat
 
 /// What a search found ([`facts`]): its facts as its JSON answer writes them, the cursor of its next page, the claims
 /// of absence it left out (each with its episodes), with `explain` the candidates that aren't hits; what the query
-/// names (`universal::by_name`) and, where the caller searched source text too, the items it found that no fact shown
-/// cites, ranked with the facts in one step (`universal::rank`).
+/// names (`universal::by_name`) and, for a general search, the items of its hybrid list, its facts then being its
+/// graph list's (`universal::rank_lists`).
 struct Searched {
     hits: Vec<Value>,
     next: Option<String>,
@@ -18260,9 +18312,18 @@ struct Searched {
     judged: bool,
 }
 
-/// The search every caller runs (`universal`): what the query names first, its facts (fact search's) and, given
-/// `source_text`, the items source text found, searched at once and ranked in one step at the end. A page of facts
-/// (`page`), each written as a JSON hit; the named rows and items on the first page.
+/// The hybrid list's search ([`universal::source_text`]), started once [`facts`] knows what the query names: a pull
+/// request or ticket it names is searched by its title ([`universal::About`]).
+type SourceText<'a> = Box<
+    dyn FnOnce(Option<universal::About>) -> futures::future::BoxFuture<'a, Vec<universal::Item>>
+        + Send
+        + 'a,
+>;
+
+/// The search every caller runs (`universal`): what the query names first; then, given `source_text` (a general
+/// search: the hybrid list's search, and whether the search asks for facts too), the items of the hybrid list and
+/// the facts of the graph list, rated in one step at the end; without it, the facts fact search gathers, alone. A
+/// page of facts (`page`), each written as a JSON hit; the named rows and items on the first page.
 #[allow(clippy::too_many_arguments)]
 async fn facts(
     reads: &Reads,
@@ -18278,7 +18339,7 @@ async fn facts(
     tags: &[String],
     filter: Option<&search::Filter>,
     judge: bool,
-    source_text: Option<futures::future::BoxFuture<'_, Vec<universal::Item>>>,
+    source_text: Option<(SourceText<'_>, bool)>,
     team: Option<&TeamNotes>,
 ) -> Result<Searched> {
     let started = std::time::Instant::now();
@@ -18354,41 +18415,59 @@ async fn facts(
             .filter(|_| !explain)
             .map(|until| (offset + k + 1, until)),
     };
-    // Facts and source text are searched at once; the facts are gathered, not ranked, where the model orders them.
     let rank = fact_search::rank(&reads, store, &plan).await;
-    let gathering = search::naming(
-        named.entities.clone(),
-        fact_search::search(&reads, store, who, &plan, rank),
-    );
     let first = offset == 0;
-    let source_text = async {
-        match (source_text, first) {
-            (Some(f), true) => f.await,
-            _ => vec![],
-        }
-    };
-    let (gathered, mut items) = tokio::join!(gathering, source_text);
-    let mut gathered = gathered?;
-    crate::phases::mark("fact search");
-    // Then every row is ranked once (`universal::rank`): the facts fact search gathered for the model and the items,
-    // in one batch. The prompt hook's recall (`judge`) also skips the model after a slow search, its 1.5 s being all
-    // it has.
+    // The prompt hook's recall (`judge`) also skips the model after a slow search, its 1.5 s being all it has.
     let budget = match judge {
         true => crate::jev_rank::Budget::HOOK,
         false => crate::jev_rank::Budget::AGENT,
     };
-    let rated = universal::rank(
-        &reads,
-        query,
-        &named.entities,
-        &mut gathered,
-        &mut items,
-        plan.depth,
-        explain,
-        budget,
-        started.elapsed(),
-    )
-    .await;
+    let (gathered, mut items, rated) = match source_text {
+        // A general search (`universal`): the hybrid list, the graph list walked from what the query names or from
+        // the hybrid list's first rows, and every row of both rated once (`universal::rank_lists`). Every page
+        // finds both lists, so each page's facts are cut from the same list; the items are the first page's.
+        Some((hybrid, facts)) => {
+            // A pull request or ticket the query names: source text searches by its title, and the model rates
+            // every row against it too (`universal::About`).
+            let about = universal::About::of(&named);
+            let rated_against = about.as_ref().map(|a| a.query(query));
+            let hybrid = hybrid(about);
+            let (mut found, mut items) =
+                universal::lists(&reads, store, who, &plan, rank, &named, hybrid, facts).await?;
+            crate::phases::mark("hybrid and graph lists");
+            let searched = started.elapsed();
+            let query = rated_against.as_deref().unwrap_or(query);
+            let rated =
+                universal::rank_lists(&reads, query, &mut found, &mut items, budget, searched)
+                    .await;
+            if !first {
+                items.clear();
+            }
+            (found, items, rated)
+        }
+        // Facts alone: fact search gathers them, not ranked where the model orders them, and the model rates them
+        // once (`universal::rank`).
+        None => {
+            let mut found = search::naming(
+                named.entities.clone(),
+                fact_search::search(&reads, store, who, &plan, rank),
+            )
+            .await?;
+            crate::phases::mark("fact search");
+            let rated = universal::rank(
+                &reads,
+                query,
+                &named.entities,
+                &mut found,
+                plan.depth,
+                explain,
+                budget,
+                started.elapsed(),
+            )
+            .await;
+            (found, vec![], rated)
+        }
+    };
     let fact_search::Found {
         hits: reads::Scoped {
             items: mut found,
@@ -19085,6 +19164,15 @@ async fn mcp(
                         o.remove(k);
                     }
                 }
+                // The conversation the call is made in, as the harness names it (never as the caller's arguments do).
+                if name == "get_advice"
+                    && let Some(o) = a.as_object_mut()
+                {
+                    o.remove(CODEX_THREAD);
+                    if let Some(t) = codex_thread(&req["params"]) {
+                        o.insert(CODEX_THREAD.into(), json!(t));
+                    }
+                }
                 // When a session happened (a backfill of past sessions), what it used and its name are the hook
                 // client's to say: an agent's own end is dated when it ends, and says nothing of its cost or name.
                 if name == "end_session"
@@ -19342,19 +19430,26 @@ async fn mcp(
                                 false => None,
                             }
                         };
-                        // The items source text finds, searched while the facts are and ranked with them in one
-                        // step (`universal`): a session, an advice note, a skill, a pull request with no facts yet.
-                        // A search of source text that fails leaves the facts to answer.
-                        let source_text = async {
-                            universal::source_text(reads, &store, who, query, when, &[], &kinds)
-                                .await
-                                .unwrap_or_else(|e| {
-                                    eprintln!(
-                                        "search_memory: source text: {}",
-                                        writer::redacted(&e)
-                                    );
-                                    vec![]
-                                })
+                        // The hybrid list (`universal`): the items source text finds, a session, an advice note, a
+                        // skill, a pull request, a thread. The facts are those of the graph list walked from it,
+                        // and both are rated in one step. A search of source text that fails finds no items.
+                        let (text_store, text_kinds) = (&store, &kinds);
+                        let source_text = move |about: Option<universal::About>| async move {
+                            universal::source_text(
+                                reads,
+                                text_store,
+                                who,
+                                query,
+                                about.as_ref(),
+                                when,
+                                &[],
+                                text_kinds,
+                            )
+                            .await
+                            .unwrap_or_else(|e| {
+                                eprintln!("search_memory: source text: {}", writer::redacted(&e));
+                                vec![]
+                            })
                         };
                         let (searched, arrived) = tokio::join!(
                             facts(
@@ -19371,7 +19466,7 @@ async fn mcp(
                                 &tags,
                                 only.as_ref(),
                                 judge,
-                                Some(Box::pin(source_text)),
+                                Some((Box::new(move |a| Box::pin(source_text(a)) as _), true)),
                                 notes,
                             ),
                             arrived
@@ -19402,9 +19497,8 @@ async fn mcp(
                                     false => Ok(vec![]),
                                 };
                                 crate::phases::mark("unmentioned");
-                                // What the query names, then the items no fact shown cites, best first: what was
-                                // said that no fact was extracted from (a Slack thread off the goal, a remembered
-                                // note, a skill).
+                                // What the query names, then the hybrid list's items, best first: the episodes
+                                // whose text matches the query, by its words or its meaning.
                                 let passages: Vec<Value> = named
                                     .iter()
                                     .chain(&items)
@@ -19542,6 +19636,7 @@ async fn mcp(
                     let mut a = args.clone();
                     if let Some(o) = a.as_object_mut() {
                         o.remove("session_id");
+                        o.remove(CODEX_THREAD);
                         for k in advice_calls::HOOK_ONLY {
                             o.remove(k);
                         }
@@ -20351,15 +20446,15 @@ fn tools(schema: Option<&crate::query::schema::Schema>) -> Value {
                     finds only by their words. A fact claiming something didn't happen (no new tickets since \
                     nine, a feed stalled) is checked against what memory received since: contradicted, it is \
                     left out and the answer says how many (as_of shows it, marked); else it says so, and one \
-                    nothing can check goes stale within a day. Facts that share no word with the query are left out \
-                    when others do, and the answer says how many; when none does, it says the results are only \
-                    nearest in meaning. Source text that matches in episodes no result cites follows the \
-                    results; then the full ids of the episodes cited (get_episode reads one), and a cursor when \
-                    there are more results. When the query names something (a product, a code like AI-VeriSim \
+                    nothing can check goes stale within a day. The source text that matches the query, by its words \
+                    or its meaning, comes first, an episode a line with its best line; the results after it hold \
+                    the facts about, and one link from, what the query names, else what the best matches are about, \
+                    that no episode shown already says. Then the full ids of the episodes cited (get_episode \
+                    reads one), and a cursor when there are more results. When the query names something (a product, a code like AI-VeriSim \
                     or 5G) that nothing in memory mentions, the answer says so: memory holds no answer about \
-                    it. format \"json\" returns the matching facts one by one instead, with fact ids, scores and \
+                    it. format \"json\" returns the facts one by one instead, with fact ids, scores and \
                     full citations (and {hits, note} when the query names something nothing mentions; each fact names its \
-                    episode_type, and the first page adds `passages`: matching source text from episodes no hit cites, \
+                    episode_type, and the first page adds `passages`: the matching source text, which the facts are linked to, \
                     and with dates `arrived`: {from, to, episodes, by_kind, unread, unread_episodes}; \
                     `left_out_contradicted` counts claims of absence left out). \
                     Every fact comes from an episode of a type (sales_call, slack_thread, email, crm_update, incident, doc): \
@@ -20653,7 +20748,10 @@ async fn doctor_report(
             "why": embeddings.why,
             "keyword_only": embeddings.keyword_only,
         },
-        // Whether what's remembered with no goal reading it (a Claude Code session, a note) becomes facts.
+        // Whether a model reads the scope's episodes for facts at all (off unless its `extract` setting is true, or
+        // the server turned it on everywhere), and whether what's remembered with no goal reading it (a Claude Code
+        // session, a note) becomes facts.
+        "extract": crate::extract::model_reads_in(&store, scope).await,
         "extract_unclaimed": crate::extract::goal_blind_in(&store, scope).await,
         // What extraction here refused since the server started: facts dropped, and the last episode whose
         // every fact was refused.
@@ -20820,8 +20918,8 @@ async fn advice_as(
 /// learned. A note comes alone unless the call or the scope's admins (`set_settings {advice_procedures: true}`)
 /// ask for its procedures too. `also` are the other scopes the caller's scope reads ([`advice_reads`]): their
 /// lines are routed over too, with every note each serves.
-/// The caller's own advice for the question, when they have some, comes before the team's, beside it and never
-/// instead of it (`crate::advice::beside`).
+/// The caller's own kinds of task are routed on the same list as the team's: the one note that fits best is served,
+/// theirs or the team's.
 #[allow(clippy::too_many_arguments)]
 async fn advice(
     session: &Session,
@@ -20901,75 +20999,24 @@ async fn advice(
         others.push(crate::advice::Also { session: o, notes });
     }
     // The caller's own learned advice too, with no evidence bar: it was learned from their own sessions and is
-    // readable by them alone. Only when `notes` is on, and only where they have a map of their own. It is served
-    // before the team's advice or procedure for the same task, beside it and never instead of it, in a third of a
-    // capped answer at most (`crate::advice::own_share`), so the team's always has the rest. The two are routed at
-    // once: the caller waits for one routing, not two.
-    let own = async {
-        if !own_notes {
-            return None;
-        }
-        let mine = crate::advice::Space::mine(who.user());
-        let theirs = crate::advice::Serving {
-            max_chars: max_chars.map(crate::advice::own_share),
-            ..serving
-        };
-        // Theirs failing to route leaves the team's to answer alone.
-        crate::advice_lookups::apart(crate::advice::get_in(
-            session, store, who, &router, question, theirs, None, &mine,
-        ))
+    // readable by them alone. Only when `notes` is on, and only where they have a map of their own. Their kinds of
+    // task are on the team's list, so one decision weighs the team's notes and theirs together and the one that fits
+    // best is served (`crate::advice::get_across`).
+    measure!(
+        "team",
+        crate::advice::get_across(
+            session,
+            store,
+            who,
+            &router,
+            question,
+            serving,
+            notes.as_ref(),
+            &others,
+            own_notes,
+        )
         .await
-        .unwrap_or_else(|e| {
-            eprintln!(
-                "advice: the caller's own advice in {} failed: {e:#}",
-                session.scope()
-            );
-            None
-        })
-    };
-    let team = crate::advice::get_across(
-        session,
-        store,
-        who,
-        &router,
-        question,
-        serving,
-        notes.as_ref(),
-        &others,
-    );
-    let (own, team) = tokio::join!(
-        crate::phases::carry("personal: ", async { measure!("personal", own.await) }),
-        crate::phases::carry("team: ", async { measure!("team", team.await) }),
-    );
-    let mut team = team?;
-    // The two past the cap together: the team's routed again, fitted to what the caller's own leaves of it.
-    if let (Some(o), Some(t), Some(max)) = (&own, &team, max_chars) {
-        let left = max.saturating_sub(o.text.chars().count() + 2);
-        if t.text.chars().count() > left {
-            let fitted = crate::advice::Serving {
-                max_chars: Some(left),
-                ..serving
-            };
-            team = crate::phases::carry("refit: ", async {
-                measure!(
-                    "team_refit",
-                    crate::advice::get_across(
-                        session,
-                        store,
-                        who,
-                        &router,
-                        question,
-                        fitted,
-                        notes.as_ref(),
-                        &others,
-                    )
-                    .await
-                )
-            })
-            .await?;
-        }
-    }
-    Ok(crate::advice::beside(own, team))
+    )
 }
 
 /// The other scopes `session`'s scope reads (`Settings::reads`, [`Reads::of`]), which its advice routes over too:
@@ -22980,6 +23027,22 @@ async fn get_advice_step(
         }
         conversation = None;
     }
+    // An agent's call in a conversation its harness names (Codex, on every call: [`CODEX_THREAD`]) is made in that
+    // conversation's live session: the one it gave while that is open, else the one the hooks opened for the task it
+    // is on now (they cut the one it remembers), else, with the hooks not running, the conversation's own, opened by
+    // its name ([`crate::sessions::in_thread`]).
+    let thread = args[CODEX_THREAD].as_str().filter(|t| !t.is_empty());
+    let live = match thread {
+        Some(t)
+            if writes == Writes::Scope && event.is_ok() && moment.is_ok() && via.may_write() =>
+        {
+            crate::sessions::in_thread(store, scope, who, id, t)
+                .await
+                .map_err(runs_error)?
+        }
+        _ => None,
+    };
+    let id = live.as_deref().or(id);
     // The session the id stands for: a name the caller gave is its own, opened on first use.
     // With what it read of the log: the session's first read of its row (`crate::sessions::active_in`) reads from it.
     let (resolved, mut read) = match id {
@@ -22993,6 +23056,9 @@ async fn get_advice_step(
                 i,
                 question,
                 args["harness"].as_str(),
+                // A session opened by the conversation's own id is that conversation's; a copy of another session
+                // (one this server can't see yet) isn't, or a start after a cut could hand it back.
+                thread.filter(|t| *t == i),
                 false,
             )
             .await
@@ -23376,6 +23442,7 @@ async fn end_session(
         id,
         task,
         args["harness"].as_str(),
+        None,
         backfill,
     )
     .await?;
@@ -23425,6 +23492,7 @@ async fn open_named(
     id: &str,
     context: &str,
     harness: Option<&str>,
+    thread: Option<&str>,
     backfill: bool,
 ) -> Result<(String, Option<crate::sessions::Read>)> {
     if !via.may_write() {
@@ -23442,9 +23510,11 @@ async fn open_named(
         .recorded
         .then(|| crate::sessions::recorded_harness(harness));
     let harness = marked.as_deref().or(harness);
-    crate::sessions::open_named(store, scope, who, &acl, id, context, harness, backfill)
-        .await
-        .map(|(id, read)| (id, Some(read)))
+    crate::sessions::open_named(
+        store, scope, who, &acl, id, context, harness, thread, backfill,
+    )
+    .await
+    .map(|(id, read)| (id, Some(read)))
 }
 
 /// `start_session`'s answer: the session id, and the advice for the opening context.
@@ -23535,6 +23605,18 @@ const ADVICE_PENDING: &str = "The advice for this task is still being looked up.
 
 /// Why a server with no model to route advice with has none.
 const NO_ROUTER: &str = "advice is routed by a model: this server has none";
+
+/// The argument a get_advice call carries, set here alone, naming the conversation it was made in ([`codex_thread`]).
+const CODEX_THREAD: &str = "_codex_thread";
+
+/// The conversation an MCP call was made in, where its harness names it: Codex sends its thread's id on every tool
+/// call, in `_meta`'s `x-codex-turn-metadata` (the `session_id` its hooks are given).
+fn codex_thread(params: &Value) -> Option<String> {
+    let t = params["_meta"]["x-codex-turn-metadata"]["thread_id"]
+        .as_str()?
+        .trim();
+    (!t.is_empty() && t.len() <= 128).then(|| t.to_string())
+}
 
 /// A session's advice step with nothing new to serve.
 const NO_NEW_ADVICE: &str =
@@ -25427,6 +25509,7 @@ fn org_connector(via: &SignIn, scope: &Scope) -> bool {
     via.key.as_ref().is_some_and(|k| {
         k.role == crate::people::directory::KeyRole::Ingest
             && k.team.is_none()
+            && k.owner.is_none()
             && scope.org_name() == Some(k.org.as_str())
     })
 }
@@ -25535,10 +25618,11 @@ async fn ask(session: &Session, store: &Store, who: &Principal, args: &Value) ->
         return Err(ToolError("question is required".into()).into());
     }
     // ask_memory answers from the caller's own scope, by the search every caller runs (`universal`): what the
-    // question names, its facts and the items source text finds, ranked in one step.
+    // question names, the items source text finds and the facts linked to them, rated in one step.
     let reads = Reads::alone(session.clone());
-    let source_text = async {
-        universal::source_text(&reads, store, who, q, (None, None), &[], &[])
+    let read = &reads;
+    let source_text = move |about: Option<universal::About>| async move {
+        universal::source_text(read, store, who, q, about.as_ref(), (None, None), &[], &[])
             .await
             .unwrap_or_else(|e| {
                 eprintln!("ask_memory: source text: {}", writer::redacted(&e));
@@ -25561,7 +25645,7 @@ async fn ask(session: &Session, store: &Store, who: &Principal, args: &Value) ->
         &[],
         None,
         false,
-        Some(Box::pin(source_text)),
+        Some((Box::new(move |a| Box::pin(source_text(a)) as _), true)),
         None,
     )
     .await?;

@@ -396,7 +396,7 @@ pub(crate) fn checked(text: &str) -> HashSet<String> {
 }
 
 /// [`checked`]'s words, each with one way the text writes it: what the rewrite is told it may use ([`share`]).
-fn checked_forms(text: &str) -> HashMap<String, String> {
+pub(crate) fn checked_forms(text: &str) -> HashMap<String, String> {
     let mut words: Vec<String> = stems(text).into_iter().collect();
     words.extend(short_names(text));
     words.sort();
@@ -1280,7 +1280,7 @@ async fn backing(
 
 /// The texts of the shared notes deleted from `scope` (retracted, committed on main), whose bodies still read. Best
 /// effort: none when they don't read, as the pass still never writes the same episode again.
-async fn removed_shares(
+pub(crate) async fn removed_shares(
     store: &crate::Store,
     scope: &crate::Scope,
     vis: &crate::Vis,

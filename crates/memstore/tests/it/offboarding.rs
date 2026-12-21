@@ -2391,6 +2391,16 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
         ),
     ];
     store.commit(&acme, "extractor", &[], &drawn).await.unwrap();
+    // A thread about what the note's facts are about, which everyone in acme may read: an agent's search answers
+    // with the source text that matches and the facts linked to what it is about, and the note itself, holding a
+    // forgotten sentence, is no row of it.
+    let mut thread = Episode::sourced(
+        "slack:CXQVAULT:1.0",
+        b"xqthreadvault where does it run these days",
+        &["*"],
+    );
+    thread.about = vec!["deal:xqledger".into()];
+    store.commit(&acme, "test", &[thread], &[]).await.unwrap();
     index(&store, std::slice::from_ref(&acme)).await;
     let vault_passages =
         json!({"data": [[0, {"find": "passages", "text": "xqvault xqpager dana", "limit": 100}]]});
@@ -2424,11 +2434,37 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
             !body.contains(&vault[..16]),
             "{who} is served a passage holding the sentence Carol forgot: {body}"
         );
-        // Nor is it shown as what was said where a fact of the same note is cited.
+        // Nor is it shown as what was said where a fact of the same note is cited: an agent's search that finds the
+        // thread shows the facts of what it is about, each beside what its note said.
+        let call = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": "search_memory", "arguments": {"query": "xqthreadvault where does it run"}}});
+        // The thread was written beside the server, whose index trails the store: asked until it finds it.
+        let asked = std::time::Instant::now();
+        let body = loop {
+            let (_, body) = post(&format!("{s}/mcp?org=acme"), who, &call).await;
+            if body.contains("hosted by xqgreen3") {
+                break body;
+            }
+            assert!(
+                asked.elapsed() < std::time::Duration::from_secs(30),
+                "{who}: {body}"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        };
+        assert!(
+            !body.contains("Dana Kim") && !body.contains("xqdana"),
+            "{who}'s search by the thread shows the sentence Carol forgot: {body}"
+        );
+        // Nor by one asked in the note's own words, which answers with the source text that matches (never a
+        // passage of the note the sentence was forgotten from, nor her recap of it) and the same facts after it.
         let call = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
             "params": {"name": "search_memory", "arguments": {"query": "xqvault cluster xqgreen3 xqpager"}}});
-        let (_, body) = post(&format!("{s}/mcp?org=acme"), who, &call).await;
-        assert!(body.contains("hosted by xqgreen3"), "{who}: {body}");
+        let (status, body) = post(&format!("{s}/mcp?org=acme"), who, &call).await;
+        assert_eq!(status, 200, "{who}: {body}");
+        assert!(
+            !body.contains("xqdana"),
+            "{who}'s search shows the fact drawn from the sentence Carol forgot: {body}"
+        );
         assert!(
             !body.contains("Dana Kim"),
             "{who}'s search shows the sentence Carol forgot: {body}"

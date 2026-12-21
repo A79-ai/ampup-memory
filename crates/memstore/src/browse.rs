@@ -33,7 +33,8 @@
 //! current facts with it ([`With`]);
 //! `{"op": "sources", "prefixes"?, "top"?}` says what each source taught the memory (`crate::learned_from`);
 //! `{"op": "entity", "path": [...]}` reads one entity as its page shows it (`crate::entity_page`);
-//! `{"op": "episode", "id": "..."}` reads one episode with the facts that cite it; `{"op": "branches"}` names
+//! `{"op": "episode", "id": "..."}` reads one episode with the facts that cite it, when it reached memory and who may
+//! read it; `{"op": "episodes", …}` lists the source records, newest first (`crate::listing`); `{"op": "branches"}` names
 //! the scope's branches, each with how many compiled skills the caller may read there (null while a branch's state
 //! is still being built); `{"op": "schema"}` reads
 //! the scope's schema on the branch read, with every version committed there; `{"op": "lessons", …}` what it
@@ -108,13 +109,14 @@ pub struct Reader<'a> {
 /// The `/browse` ops, as the Studio's read latency names them (`memstore_studio_read_seconds`): one of these, else
 /// `other`, never the caller's own text. `home`, `scopes`, `context` and `context_history` the server answers itself; the
 /// rest [`run`] does.
-const OPS: [&str; 32] = [
+const OPS: [&str; 33] = [
     "home",
     "context",
     "context_history",
     "scopes",
     "facts",
     "advice",
+    "episodes",
     "advice_usage",
     "lessons",
     "ls",
@@ -161,6 +163,8 @@ pub async fn run(
         // The filterable lists (`crate::listing`): `/facts/list` and `/advice/list` are these ops.
         "facts" => crate::listing::facts(store, session, who, req).await,
         "advice" => crate::listing::advice(store, session, who, req).await,
+        // The source records the caller may read, newest first (`crate::listing`): the Episodes page.
+        "episodes" => crate::listing::episodes(store, session, who, req).await,
         // The advice page: each team note's use and outcomes, and with `note`, that note's sessions: everyone's for
         // those who read everyone's notes (an org's admins, where it shows people's activity), else the reader's own.
         "advice_usage" => {
@@ -380,7 +384,7 @@ pub async fn run(
             Ok(v)
         }
         op => Err(bad(format!(
-            "unknown op {op:?}: ls, entity, episode, branches, schema, sources, facts, advice, advice_usage, lessons or home"
+            "unknown op {op:?}: ls, entity, episode, episodes, branches, schema, sources, facts, advice, advice_usage, lessons or home"
         ))),
     }
 }
@@ -1306,7 +1310,17 @@ async fn episode(store: &Store, session: &Session, who: &Principal, id: &str) ->
     let titled =
         crate::arrivals::titled(store, session, who, &[(e.id.clone(), e.source.clone())]).await?;
     let title = titled.get(&e.id).and_then(|t| t.shown());
+    // Who may read it, as its ACL names them (as an entity's page says of each record it cites).
+    let readers: Vec<&String> = session
+        .vis()
+        .acls
+        .get(&e.id)
+        .into_iter()
+        .flatten()
+        .filter(|a| a.as_str() != crate::FORGOTTEN)
+        .collect();
     let v = json!({"episode_id": e.id, "source": e.source, "path": path, "occurred_at": e.occurred_at,
+                   "recorded_at": e.recorded_at, "readers": readers,
                    "title": title, "about": e.about, "body": text, "truncated": truncated, "facts": cites});
     // Naming reads only the episodes about an id the page shows ([`crate::names::of`]), so those alone are listed.
     let mut ids = vec![];
@@ -2245,7 +2259,7 @@ pub(crate) fn episodes_in(
 
 /// The episodes of [`episodes_in`] whose source `keep` takes, each as [`episodes_in`] gives it (its first row the caller
 /// may read). Rows are tested as they lie in the table and only those kept are copied out.
-fn episodes_in_sourced(
+pub(crate) fn episodes_in_sourced(
     files: &std::collections::HashMap<String, Arc<Vec<arrow_array::RecordBatch>>>,
     session: &Session,
     who: &Principal,

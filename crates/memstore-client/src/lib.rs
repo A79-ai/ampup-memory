@@ -7,6 +7,7 @@ use anyhow::Result;
 pub mod client;
 pub mod hook;
 pub mod hook_install;
+pub mod init;
 pub mod local;
 pub mod naming;
 pub mod skills;

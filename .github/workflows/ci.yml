@@ -259,8 +259,8 @@ jobs:
         run: python3 tools/deploy/iam/check_permissions.py
       - name: The CloudFormation launch policy covers everything the template creates
         run: python3 tools/deploy/aws/cloudformation/check-launch-policy.py
-      - name: The stack's delete retires its deployment and never stalls on it
-        run: python3 -m unittest discover -s tools/deploy/aws/cloudformation -p 'test_bootstrap_*.py'
+      - name: The stack's bootstrap, and the release check for replacements
+        run: python3 -m unittest discover -s tools/deploy/aws/cloudformation -p 'test_*.py'
 
   # Every benchmark figure the READMEs print comes from benchmarks/numbers.json: the tables, the chart and its alt
   # text are what benchmarks/tools/render.py makes of it, and check_numbers.py fails on a percentage, difference,

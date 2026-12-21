@@ -1119,8 +1119,8 @@ async fn to_read(store: &Store, scope: &Scope, eps: &[Episode]) -> Result<HashSe
 }
 
 /// Whether what is added here is read for facts, and why not where it isn't: `on` where any of it is read or will be
-/// (`reads`), else `none` (no extraction model on this server), `off` (the scope's admins turned extraction off and
-/// its schema reads none of it), or `on` with nothing here reading these.
+/// (`reads`), else `none` (no extraction model on this server), `off` (no model reads the scope's episodes for
+/// facts: its admins haven't turned extraction on), or `on` with nothing here reading these.
 async fn extraction(store: &Store, scope: &Scope, reads: bool) -> (&'static str, &'static str) {
     if reads {
         return ("on", "");
@@ -1128,9 +1128,9 @@ async fn extraction(store: &Store, scope: &Scope, reads: bool) -> (&'static str,
     if !*EXTRACTS {
         return ("none", "this server has no extraction model");
     }
-    match crate::people::directory::Directory::load(store).await {
-        Ok(d) if !d.extracts_starter(scope) => ("off", "extraction is turned off for this memory"),
-        _ => ("on", "nothing here reads it for facts"),
+    match crate::extract::model_reads_in(store, scope).await {
+        false => ("off", "extraction is turned off for this memory"),
+        true => ("on", "nothing here reads it for facts"),
     }
 }
 

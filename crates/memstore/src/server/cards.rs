@@ -1,10 +1,10 @@
-//! `search_memory`'s answer as an agent reads it. The facts a search finds are grouped into one result per entity
-//! (an item an episode opens, such as `objection:<episode>#3`, joins the entity its episode is the record of, on one
-//! line). Each result shows the entity (its other current facts after the ones found, a few lines within an
-//! equal share of the budget, the rest counted), is named by its
-//! display name and its episode's title and time, names people and ids by name, and shows the episode's line that
-//! best matches the query; the whole answer is compact text within a character budget. Facts that share no word
-//! with the query are left out when others do, and source text that matches where no fact does follows the results.
+//! `search_memory`'s answer as an agent reads it, in the order the search finds it (`super::universal`): what the
+//! query names, then the source text that matches (the hybrid list, one line an episode with its best line), then
+//! the facts of the graph list, grouped into one result per entity (an item an episode opens, such as
+//! `objection:<episode>#3`, joins the entity its episode is the record of, on one line). Each result shows the
+//! entity (its other current facts after the ones found, a few lines within an equal share of the budget, the rest
+//! counted), is named by its display name and its episode's title and time, names people and ids by name, and shows
+//! the episode's line that best matches the query; the whole answer is compact text within a character budget.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -41,9 +41,9 @@ const NAMES: usize = 200;
 /// Episodes read to place items, and per result to name it.
 const ITEM_EPISODES: usize = 32;
 const EPISODES_PER_RESULT: usize = 3;
-/// Passages shown at least, from episodes no result cites (first page only): the page's `k` slots its results
-/// leave free go to passages too, so a search over source text with no facts shows as many as it asked for.
-const PASSAGES: usize = 3;
+/// Results the first page shows at least: its passages (the hybrid list's rows) come first and take up to the
+/// page's `k` slots, and its results the slots they leave free, or this many.
+const RESULTS: usize = 3;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum Order {
@@ -81,13 +81,11 @@ pub(super) struct Ask<'a> {
     pub team: Option<&'a super::TeamNotes>,
 }
 
-/// The query's words as results are judged by them: the entity types it names (`meetings`: results of that type
-/// come first) and the rest, its content words, which a fact must share to be kept when any fact does.
+/// The query's words as results are read by them: the entity types it names (`meetings`: results of that type
+/// come first) and the rest, its content words, which pick the line of an episode that best matches.
 struct Words {
     types: HashSet<String>,
     content: HashSet<String>,
-    /// The query's own spelling of its content words, for the answer to quote.
-    shown: Vec<String>,
 }
 
 impl Words {
@@ -113,33 +111,7 @@ impl Words {
             type_stems.extend(s);
         }
         let content: HashSet<String> = asked.difference(&type_stems).cloned().collect();
-        // A number is a word here: when a fact holds none of `933`, the answer says so.
-        let mut shown: Vec<String> = search::terms(query)
-            .into_iter()
-            .filter(|t| search::informative(t) || t.bytes().all(|b| b.is_ascii_digit()))
-            .filter(|t| !search::stems(t).is_disjoint(&content))
-            .collect();
-        shown.sort();
-        Words {
-            types,
-            content,
-            shown,
-        }
-    }
-
-    /// Whether `text` shares a content word.
-    fn in_text(&self, text: &str) -> bool {
-        !self.content.is_empty() && !search::stems(text).is_disjoint(&self.content)
-    }
-
-    fn in_fact(&self, f: &crate::Fact) -> bool {
-        self.in_text(&format!(
-            "{} {} {} {}",
-            f.entity,
-            f.predicate.replace('_', " "),
-            f.value,
-            f.quote.as_deref().unwrap_or_default()
-        ))
+        Words { types, content }
     }
 }
 
@@ -285,23 +257,19 @@ impl Card {
     }
 }
 
-/// The text answer to `ask`, from every scope read (`Reads`): each result and source from another scope than the
-/// caller's own names it.
-/// A search of source text's items; none where it failed (the facts still answer) or wasn't run (a later page).
-fn found_items(found: Option<anyhow::Result<Vec<universal::Item>>>) -> Vec<universal::Item> {
-    match found {
-        Some(Ok(items)) => items,
-        Some(Err(e)) => {
-            eprintln!(
-                "search_memory: source text: {}",
-                super::writer::redacted(&e)
-            );
-            vec![]
-        }
-        None => vec![],
-    }
+/// A search of source text's items; none where it failed.
+fn found_items(found: anyhow::Result<Vec<universal::Item>>) -> Vec<universal::Item> {
+    found.unwrap_or_else(|e| {
+        eprintln!(
+            "search_memory: source text: {}",
+            super::writer::redacted(&e)
+        );
+        vec![]
+    })
 }
 
+/// The text answer to `ask`, from every scope read (`Reads`): each result and source from another scope than the
+/// caller's own names it.
 pub(super) async fn search(
     reads: &Reads,
     store: &Store,
@@ -357,32 +325,22 @@ pub(super) async fn search(
     let rank = fact_search::rank(&reads, store, &plan).await;
     // Whole records and names as they stood when the search asks about: then, the window's end, or now.
     let record_at = ask.valid_at.or(ask.rank_at).or(Some(i64::MAX));
-    // The search every caller runs (`universal`): what the query names first, a pull request or ticket among it where
-    // fact search's graph walk starts; then the facts and the items source text finds, searched at once.
+    // The search every caller runs (`universal`): what the query names first; then the hybrid list (the items source
+    // text finds) and the graph list (the facts of, and one link from, what the query names, else what the hybrid list's
+    // first rows are about). Every page finds both, so each page's results are cut from the same facts; the items
+    // are the first page's. A search of source text that fails finds no items.
     let by_name = universal::by_name(&reads, store, who, ask.query).await;
     crate::phases::mark("by name");
-    let facts = search::naming(
-        by_name.entities.clone(),
-        fact_search::search(&reads, store, who, &plan, rank),
-    );
-    // Items source text finds, for the first page (see below): searched while the facts are.
-    let source_text = async {
-        match offset {
-            0 => Some(
-                universal::source_text(
-                    &reads,
-                    store,
-                    who,
-                    ask.query,
-                    (ask.since, ask.until),
-                    &[],
-                    ask.kinds,
-                )
+    let about = universal::About::of(&by_name);
+    let hybrid = async {
+        let when = (ask.since, ask.until);
+        let about = about.as_ref();
+        found_items(
+            universal::source_text(&reads, store, who, ask.query, about, when, &[], ask.kinds)
                 .await,
-            ),
-            _ => None,
-        }
+        )
     };
+    let lists = universal::lists(&reads, store, who, &plan, rank, &by_name, hybrid, true);
     // What arrived in the window, for a dated search's first page: from the episodes' rows, whatever the words.
     let arrived = async {
         match (offset, ask.dated) {
@@ -400,8 +358,8 @@ pub(super) async fn search(
             _ => None,
         }
     };
-    let (pool, found_text, arrived) = tokio::join!(facts, source_text, arrived);
-    crate::phases::mark("facts and passages");
+    let (lists, arrived) = tokio::join!(lists, arrived);
+    crate::phases::mark("hybrid and graph lists");
     // How long the search took, as the judge weighs it: past its limit the results are search's own.
     let searched = started.elapsed();
     // Not counted, the search still answers.
@@ -409,28 +367,20 @@ pub(super) async fn search(
         a.map_err(|e| eprintln!("search_memory: arrivals: {}", super::writer::redacted(&e)))
             .ok()
     });
-    let mut found = pool?;
-    // A search of source text that fails leaves the facts to answer.
-    let mut items: Vec<universal::Item> = found_items(found_text);
-    // Every row ranked once, at the end (`universal::rank`): the facts fact search gathered for the model and the
-    // items, in one batch. The prompt hook's recall (`judge`) also skips the model after a slow search, its 1.5 s
-    // being all it has.
+    let (mut found, mut items) = lists?;
+    // Every row rated once, at the end (`universal::rank_lists`): the hybrid rows and the graph rows, in one batch.
+    // The prompt hook's recall (`judge`) also skips the model after a slow search, its 1.5 s being all it has.
     let budget = match ask.judge {
         true => crate::jev_rank::Budget::HOOK,
         false => crate::jev_rank::Budget::AGENT,
     };
-    let rated = universal::rank(
-        &reads,
-        ask.query,
-        &by_name.entities,
-        &mut found,
-        &mut items,
-        POOL,
-        false,
-        budget,
-        searched,
-    )
-    .await;
+    let rated_against = about.as_ref().map(|a| a.query(ask.query));
+    let query = rated_against.as_deref().unwrap_or(ask.query);
+    let rated =
+        universal::rank_lists(&reads, query, &mut found, &mut items, budget, searched).await;
+    if offset > 0 {
+        items.clear();
+    }
     let ranked_by_model = found.judged;
     let reads::Scoped {
         items: mut pool,
@@ -460,32 +410,20 @@ pub(super) async fn search(
     };
 
     // Judged, the first page only (`judge`): the pool in the judge's order, a fact the answer needs though it shares
-    // no words with the query moved up after search's best, and kept below where facts that share none are not.
+    // no words with the query moved up after search's best.
     // A search the decisions model already ordered (`Settings::judged_ranking`) isn't judged again.
-    let (pool, moved) = match ask.judge && offset == 0 && !ranked_by_model {
+    let pool = match ask.judge && offset == 0 && !ranked_by_model {
         true => {
             let all = pool.len();
             let lines = fact_search::Lines::Own;
-            let judged = fact_search::judge(ask.query, pool, all, searched, lines).await;
+            let (judged, _) = fact_search::judge(ask.query, pool, all, searched, lines).await;
             crate::phases::mark("recall judge");
             judged
         }
-        false => (pool, HashSet::new()),
-    };
-    // Facts that share a content word with the query, when any does; else what is nearest in meaning.
-    let words = Words::of(ask.query, &pool);
-    let total = pool.len();
-    let shared = pool.iter().any(|h| words.in_fact(&h.fact));
-    // Not for a search the decisions model rated: it kept only what answers the query, with its words or without.
-    // A search it was to order but couldn't rate in time is filtered here, as any other: its pool is uncut.
-    let pool: Vec<search::Hit> = match shared && !rated {
-        true => pool
-            .into_iter()
-            .filter(|h| words.in_fact(&h.fact) || moved.contains(&h.fact.fact_id))
-            .collect(),
         false => pool,
     };
-    let left_out = total - pool.len();
+    // Every fact of the graph list is shown: it is there for its link, whether or not it says the query's words.
+    let words = Words::of(ask.query, &pool);
 
     // Claims of absence ("no new tickets since nine") that what the store received since contradicts: left out of a
     // read as of now, said how many, and their episodes' text with them (`crate::absence`). A read as of a date or
@@ -583,7 +521,24 @@ pub(super) async fn search(
         ))
         .into());
     }
-    let window: Vec<&Card> = cards.iter().skip(offset).take(ask.k).collect();
+    // What the query names, first, on the first page; then the hybrid list's rows, in the search's order: every one
+    // counts, whether it says the query's words or only means them. A left-out claim's episodes' text is left out
+    // with it.
+    let named_rows: Vec<universal::Item> = match offset {
+        0 => by_name.items,
+        _ => vec![],
+    };
+    let passages: Vec<universal::Item> = items
+        .into_iter()
+        .filter(|i| !gone.contains(&i.episode_id))
+        .take(ask.k)
+        .collect();
+    // Then the results, in the slots the passages leave of the first page's `k`.
+    let slots = match offset {
+        0 => ask.k.saturating_sub(passages.len()).max(RESULTS),
+        _ => ask.k,
+    };
+    let window: Vec<&Card> = cards.iter().skip(offset).take(slots).collect();
 
     // Each shown result whole: the other current facts about its entity and the items it shows. A one-valued
     // attribute the search found keeps the version it found; one it didn't find, its newest. Not where the decisions
@@ -604,27 +559,6 @@ pub(super) async fn search(
                 .collect()
         }
     };
-    // Source text that matches where no fact does: the first page shows the best of it.
-    let cited: HashSet<&str> = cards
-        .iter()
-        .flat_map(|c| c.hits.iter())
-        .flat_map(|h| h.fact.source_episodes.iter().map(|s| s.as_str()))
-        .chain(gone.iter().map(String::as_str))
-        .collect();
-    // Items no result cites, best first (source text found them of the kinds asked, saying one of the query's words);
-    // and what the query names, first, on the first page.
-    let named_rows: Vec<universal::Item> = match offset {
-        0 => by_name.items,
-        _ => vec![],
-    };
-    let passages: Vec<universal::Item> = items
-        .into_iter()
-        .filter(|i| !cited.contains(i.episode_id.as_str()))
-        .filter(|i| !named_rows.iter().any(|n| n.episode_id == i.episode_id))
-        .filter(|i| words.content.is_empty() || words.in_text(&i.text))
-        .take(ask.k.saturating_sub(window.len()).max(PASSAGES))
-        .collect();
-
     // Name the shown results by their episodes.
     let mut wanted: Vec<String> = window
         .iter()
@@ -923,54 +857,61 @@ pub(super) async fn search(
     let arrived = arrived
         .map(|(a, from)| out.arrived(&a, &from, &reads, ask.since, ask.until))
         .unwrap_or_default();
-    let mut body = String::new();
-    let mut shown = 0;
-    // Room kept for the lines around the results: the head, what arrived, the sources, the cursor.
+    // Room kept for the lines around the rows: the head, what arrived, the sources, the cursor.
     let reserve = 400 + arrived.len();
-    for (i, c) in window.iter().enumerate() {
-        // Each result an equal share of what is left, less the sources it names, so one can't fill the answer.
-        let left = ask
-            .max_chars
-            .saturating_sub(body.len() + 80 * out.refs.len() + reserve);
-        let room = (left / (window.len() - i)).saturating_sub(160);
-        let (refs, named) = (out.refs.clone(), out.named.clone());
-        let text = out.card(offset + i + 1, c, &rest[c.entity.as_str()], room);
-        let sources_len = 80 * out.refs.len();
-        if shown > 0 && body.len() + text.len() + sources_len + reserve > ask.max_chars {
-            (out.refs, out.named) = (refs, named);
-            break;
-        }
-        body.push_str(&text);
-        shown += 1;
-    }
-    // What the query names, ahead of every result.
-    let mut first = String::new();
-    for p in &named_rows {
-        first.push_str(&out.passage(p));
-    }
+    // The source text that matches, ahead of the results: as many of the passages as the answer has room for.
     let mut also = String::new();
-    // The source text shown: what the query names, and what matches that no result cites.
     let mut texts = named_rows.len();
     for p in &passages {
         let (refs, named) = (out.refs.clone(), out.named.clone());
         let text = out.passage(p);
-        if body.len() + also.len() + text.len() + 80 * out.refs.len() + reserve > ask.max_chars {
+        if also.len() + text.len() + 80 * out.refs.len() + reserve > ask.max_chars {
             (out.refs, out.named) = (refs, named);
             break;
         }
         also.push_str(&text);
         texts += 1;
     }
+    let mut body = String::new();
+    let mut shown = 0;
+    for (i, c) in window.iter().enumerate() {
+        // Each result an equal share of what is left, less the sources it names, so one can't fill the answer.
+        let left = ask
+            .max_chars
+            .saturating_sub(also.len() + body.len() + 80 * out.refs.len() + reserve);
+        let room = (left / (window.len() - i)).saturating_sub(160);
+        let (refs, named) = (out.refs.clone(), out.named.clone());
+        let text = out.card(offset + i + 1, c, &rest[c.entity.as_str()], room);
+        let sources_len = 80 * out.refs.len();
+        if shown > 0 && also.len() + body.len() + text.len() + sources_len + reserve > ask.max_chars
+        {
+            (out.refs, out.named) = (refs, named);
+            break;
+        }
+        body.push_str(&text);
+        shown += 1;
+    }
+    // What the query names, ahead of every other row.
+    let mut first = String::new();
+    for p in &named_rows {
+        first.push_str(&out.passage(p));
+    }
 
     let mut lines = vec![];
-    let mut summary = match (cards.len(), texts) {
-        (0, 0) => format!("No fact you can see matches \"{}\".", ask.query),
-        // Source text matches where no fact does: said first, as an agent reading "no fact" stops there.
-        (0, n) => format!(
-            "{n} passage{} of source text match{} \"{}\" (below); no fact does.{}",
+    let passages_match = |n: usize| {
+        format!(
+            "{n} passage{} of source text match{} \"{}\" (below)",
             if n == 1 { "" } else { "s" },
             if n == 1 { "es" } else { "" },
             ask.query,
+        )
+    };
+    let mut summary = match (cards.len(), texts) {
+        (0, 0) => format!("No fact you can see matches \"{}\".", ask.query),
+        // Source text alone: said first, and that it is the answer where the server extracts no facts.
+        (0, n) => format!(
+            "{}.{}",
+            passages_match(n),
             match crate::extract::Extractor::from_env() {
                 Ok(Some(_)) => "",
                 _ => {
@@ -979,10 +920,16 @@ pub(super) async fn search(
                 }
             }
         ),
-        (n, _) => format!(
+        (n, 0) => format!(
             "{n} result{} for \"{}\"",
             if n == 1 { "" } else { "s" },
             ask.query
+        ),
+        // Both: the passages first, then the results, which hold the facts linked to them.
+        (n, t) => format!(
+            "{}; {n} result{} from linked facts",
+            passages_match(t),
+            if n == 1 { "" } else { "s" },
         ),
     };
 
@@ -1022,12 +969,6 @@ pub(super) async fn search(
             reads.scope()
         ));
     }
-    if left_out > 0 {
-        lines.push(format!(
-            "Left out {left_out} facts that share none of the words {}.",
-            out.words.shown.join(", ")
-        ));
-    }
     if contradicted > 0 {
         lines.push(format!(
             "Left out {contradicted} claim{} that something didn't happen (nothing arrived, a feed stopped): what \
@@ -1035,12 +976,6 @@ pub(super) async fn search(
             if contradicted == 1 { "" } else { "s" },
             if contradicted == 1 { "it" } else { "them" },
             if contradicted == 1 { "it" } else { "them" },
-        ));
-    }
-    if !shared && !cards.is_empty() && !words.shown.is_empty() {
-        lines.push(format!(
-            "No fact has the words {}: these are only the nearest in meaning.",
-            words.shown.join(", ")
         ));
     }
     lines.extend(head);
@@ -1055,11 +990,16 @@ pub(super) async fn search(
         text.push_str(&first);
         text.push('\n');
     }
-    text.push_str(&body);
     if !also.is_empty() {
-        text.push_str("\nAlso matching, in episodes no result above cites:\n");
+        text.push_str("Source text that matches:\n");
         text.push_str(&also);
+        if !body.is_empty() {
+            text.push_str(
+                "\nFacts about, and one link from, what you named, else the best matches above:\n",
+            );
+        }
     }
+    text.push_str(&body);
     if !out.refs.is_empty() {
         text.push_str("\nSources (get_episode reads one by its id):\n");
         for (i, id) in out.refs.iter().enumerate() {

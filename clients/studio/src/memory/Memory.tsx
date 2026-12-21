@@ -31,6 +31,7 @@ import { SCOPE_OPTIONS } from "../studio/adviceScope";
 import { Learned } from "../studio/Learned";
 import { AboutYouPage } from "./about";
 import { FactsPage } from "../studio/FactsPage";
+import { EpisodesPage } from "../studio/EpisodesPage";
 import { Trace } from "../studio/Trace";
 import { OtelTrace } from "../studio/OtelTrace";
 import { isOtel, isOtelSession } from "../studio/otelSteps";
@@ -66,7 +67,8 @@ import "../theme.css";
 //   #/repo-skills[/<key>]       Repo skills (a connected repository's SKILL.md files, graded; one, and its proposal)
 //   #/explorer/sources/slack/C09  a folder    #/entity/entities/deal/42  an entity
 //   #/sessions/…                the reader's sessions     #/skills/<goal>/<slug>  compiled skills (a folder)
-//   #/episode/<episode id>      an episode    #/search/<text>  a search (Search › Facts)
+//   #/episode/<episode id>      an episode, read beside Episodes' list    #/search/<text>  a search (Search › Facts)
+//   #/episodes                  Episodes (every source record the reader may read, newest first)
 //   #/skill/skills/<goal>/<slug>  a compiled skill read as a note (or its goal's index)
 //   #/tools/<tool>              the Tools, a tool picked
 //   #/schema/<type>             the Schema, a type picked
@@ -190,6 +192,8 @@ function toHash(f: Focus | null): string {
       return at("graph", encodeURIComponent(f.entity ?? ""));
     case "facts":
       return at("facts", f.entity ? enc(f.entity) : "");
+    case "episodes":
+      return at("episodes");
     case "held":
       return at("held");
   }
@@ -261,6 +265,8 @@ function fromHash(hash: string): Focus | null {
       return { kind: "graph", entity: decodeURIComponent(rest) || undefined };
     case "facts":
       return { kind: "facts", entity: segs.length ? segs : undefined };
+    case "episodes":
+      return { kind: "episodes" };
     case "held":
       return { kind: "held" };
     case "ask":
@@ -319,6 +325,7 @@ type Section =
   | "explorer"
   | "graph"
   | "facts"
+  | "episodes"
   | "search"
   | "ask"
   | "sessions"
@@ -338,6 +345,7 @@ const ADMIN: Section[] = ["gaps", "branches", "owners"];
 const SHOWS_SCHEMA: ReadonlySet<Section> = new Set([
   "explorer",
   "facts",
+  "episodes",
   "search",
   "review",
   "schema",
@@ -406,7 +414,11 @@ function sectionOf(f: Focus | null, start: Section): Section {
     case "review":
     case "graph":
     case "facts":
+    case "episodes":
       return f.kind;
+    case "episode":
+      // An episode is read beside Episodes' list, wherever its link was followed from.
+      return "episodes";
     case "skill":
       // A skill under `skills/` is the Skills page's; one elsewhere (a piece of advice under `advice/`), or one
       // opened from the tree's folder of its source (`skills/<source>/<key>`), is read in the Explorer, beside the
@@ -497,6 +509,14 @@ const SECTIONS: { group: string; items: Item[] }[] = [
         label: "Facts",
         icon: "entity",
         to: { kind: "facts" },
+        reads: true,
+      },
+      // The source records the memory was given, newest first: each read whole beside the list.
+      {
+        id: "episodes",
+        label: "Episodes",
+        icon: "doc",
+        to: { kind: "episodes" },
         reads: true,
       },
       // Facts (a search) and Look up (a question through the agent tools): one page, two modes.
@@ -1170,6 +1190,29 @@ export function MemoryStudio({
     );
   }
 
+  // Episodes: every source record the reader may read, one picked and read beside the list.
+  if (section === "episodes") {
+    return (
+      <Frame root={root} write={can.write} label={orgLabel}>
+        {nav}
+        <section className="studio-goals">
+          <EpisodesPage
+            key={memoryKey}
+            sel={sel}
+            admin={admin}
+            me={me?.user}
+            schema={schema?.types}
+            episode={focus?.kind === "episode" ? focus.id : undefined}
+            canImport={learns}
+            onPick={(id) => go({ kind: "episode", id })}
+            onClose={() => go({ kind: "episodes" })}
+            onFocus={go}
+          />
+        </section>
+      </Frame>
+    );
+  }
+
   // Owner review and the graph: any member's, read as them (memstore decides who may decide).
   if (section === "review" || section === "graph") {
     return (
@@ -1596,11 +1639,7 @@ export function MemoryStudio({
                       type="search"
                       placeholder="Search PRs, people, customers, decisions"
                       value={query}
-                      onChange={(e) => {
-                        setQuery(e.target.value);
-                        if (!e.target.value && searched)
-                          go({ kind: "search", query: "" });
-                      }}
+                      onChange={(e) => setQuery(e.target.value)}
                       aria-label="Search memory"
                     />
                     <span className="kbd">⌘K</span>

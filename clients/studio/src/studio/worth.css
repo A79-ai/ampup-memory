@@ -62,6 +62,49 @@
   margin-left: 5px;
   transition: translate 0.2s var(--wl-ease);
 }
+.wl-go-on {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+}
+.wl-go-on::after {
+  content: none;
+}
+.wl-go-state {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--wl-c);
+  font-weight: 600;
+}
+.wl-go-state::before {
+  content: "";
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+}
+.wl-clear {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 9px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: var(--surface);
+  color: var(--ink);
+  font-weight: 500;
+  line-height: 18px;
+  transition: border-color 0.15s, background 0.15s;
+}
+.wl-clear > span {
+  color: var(--muted);
+  font-size: 13px;
+}
+.wl-goes.is-on:hover .wl-clear {
+  border-color: var(--ink);
+}
 .wl-goes:hover .wl-go::after {
   translate: 3px 0;
 }
@@ -105,6 +148,28 @@
 }
 .wl-ruled-i.wl-goes:hover {
   background: color-mix(in srgb, var(--ink) 3%, transparent);
+}
+/* The active card: a tint inset from the rules, so its text keeps room on every side (the first card's bleeds into
+   the gutter, its text being flush with the heading) and nothing around it moves. */
+.wl-ruled-i.is-on {
+  position: relative;
+  isolation: isolate;
+}
+.wl-ruled-i.is-on,
+.wl-ruled-i.is-on:hover {
+  background: none;
+}
+.wl-ruled-i.is-on::before {
+  content: "";
+  position: absolute;
+  inset: 8px 8px 8px 8px;
+  z-index: -1;
+  border-radius: 10px;
+  background: var(--wl-soft);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--wl-c) 30%, transparent);
+}
+.wl-ruled-i.is-on:first-child::before {
+  inset-inline-start: -12px;
 }
 .wl-ruled-i + .wl-ruled-i {
   padding-left: 20px;

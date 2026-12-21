@@ -520,10 +520,16 @@ pub enum AlertName {
     KeyExpiry,
     #[serde(rename = "advice_slow")]
     AdviceSlow,
+    #[serde(rename = "model_rate_limited")]
+    ModelRateLimited,
+    #[serde(rename = "model_budget_exceeded")]
+    ModelBudgetExceeded,
+    #[serde(rename = "model_key_refused")]
+    ModelKeyRefused,
 }
 
 impl AlertName {
-    pub const ALL: [AlertName; 8] = [
+    pub const ALL: [AlertName; 11] = [
         AlertName::Http5xxRate,
         AlertName::P99Latency,
         AlertName::DiskUsage,
@@ -532,6 +538,9 @@ impl AlertName {
         AlertName::StoreCommitFailures,
         AlertName::KeyExpiry,
         AlertName::AdviceSlow,
+        AlertName::ModelRateLimited,
+        AlertName::ModelBudgetExceeded,
+        AlertName::ModelKeyRefused,
     ];
 
     /// Its name on the wire and on `/metrics`.
@@ -545,6 +554,9 @@ impl AlertName {
             AlertName::StoreCommitFailures => "store_commit_failures",
             AlertName::KeyExpiry => "key_expiry",
             AlertName::AdviceSlow => "advice_slow",
+            AlertName::ModelRateLimited => "model_rate_limited",
+            AlertName::ModelBudgetExceeded => "model_budget_exceeded",
+            AlertName::ModelKeyRefused => "model_key_refused",
         }
     }
 }

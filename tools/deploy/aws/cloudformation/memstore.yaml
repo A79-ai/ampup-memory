@@ -1,6 +1,6 @@
 AWSTemplateFormatVersion: "2010-09-09"
 Description: >-
-  AmpUp Memory (memstore) in your AWS account: an EKS Auto Mode cluster in its own VPC, the memory in an S3 bucket
+  AmpUp Memory (memstore) in your AWS account: an EKS Auto Mode cluster in its own VPC or yours, the memory in an S3 bucket
   and Glue databases you own, its models on Amazon Bedrock, OpenRouter or your own LiteLLM gateway, an HTTPS URL through CloudFront, enrolled with the
   control plane that keeps it updated through the in-cluster deployment agent. See README.md beside this file.
 
@@ -18,6 +18,8 @@ Metadata:
         Parameters: [Auth0Issuer, Auth0ClientIds, Auth0CliClientId, Auth0CliCallbackPort]
       - Label: {default: Software}
         Parameters: [EngineImage, KubectlImage, BootstrapCodeBucket, BootstrapCodeKey]
+      - Label: {default: Network (optional - leave empty for a VPC of the stack's own)}
+        Parameters: [VpcId, SubnetIds, AlbSubnetIds, EndpointSubnetIds]
 
 Parameters:
   EnrollmentToken:
@@ -133,6 +135,39 @@ Parameters:
   BootstrapCodeKey:
     Type: String
     Description: The key of the bootstrap function's zip in BootstrapCodeBucket.
+  VpcId:
+    Type: String
+    Default: ""
+    AllowedPattern: "^(vpc-[0-9a-f]{8,17})?$"
+    Description: >-
+      Your own VPC to install into (vpc-...). Empty: the stack makes a VPC of its own. Given: it makes no VPC, subnet,
+      route or gateway, and uses SubnetIds. The VPC needs DNS hostnames and resolution on and an internet gateway
+      attached (CloudFront's VPC origin requires one; nothing routes through it). Fixed once the stack exists.
+  SubnetIds:
+    Type: String
+    Default: ""
+    AllowedPattern: "^(subnet-[0-9a-f]{8,17}(,subnet-[0-9a-f]{8,17})*)?$"
+    ConstraintDescription: subnet ids separated by commas, no spaces
+    Description: >-
+      With VpcId - two or more private subnets in different zones (comma-separated, no spaces) for the cluster and its
+      nodes, each with 140 or more free addresses (a /24 is ample) and a default route out through your NAT gateway,
+      transit gateway or firewall. The stack checks them, and that they reach AWS and AmpUp, before it makes anything.
+  AlbSubnetIds:
+    Type: String
+    Default: ""
+    AllowedPattern: "^(subnet-[0-9a-f]{8,17}(,subnet-[0-9a-f]{8,17})*)?$"
+    ConstraintDescription: subnet ids separated by commas, no spaces
+    Description: >-
+      With VpcId, optional - private subnets in two or more zones for the internal load balancer CloudFront reaches.
+      Empty: SubnetIds.
+  EndpointSubnetIds:
+    Type: String
+    Default: ""
+    AllowedPattern: "^(subnet-[0-9a-f]{8,17}(,subnet-[0-9a-f]{8,17})*)?$"
+    ConstraintDescription: subnet ids separated by commas, no spaces
+    Description: >-
+      With VpcId and ModelGatewayEndpointService, optional - subnets for the gateway's PrivateLink endpoint. Empty:
+      those of SubnetIds in zones the endpoint service covers (two or more are needed).
 
 Rules:
   OpenRouterHasAKey:
@@ -150,6 +185,16 @@ Rules:
     Assertions:
       - Assert: !Equals [!Ref ModelProvider, gateway]
         AssertDescription: ModelGatewayCaCert is only for ModelProvider gateway.
+  OwnVpcHasSubnets:
+    RuleCondition: !Not [!Equals [!Ref VpcId, ""]]
+    Assertions:
+      - Assert: !Not [!Equals [!Ref SubnetIds, ""]]
+        AssertDescription: VpcId needs SubnetIds, two or more private subnets in different zones.
+  SubnetsAreForOwnVpc:
+    RuleCondition: !Equals [!Ref VpcId, ""]
+    Assertions:
+      - Assert: !And [!Equals [!Ref SubnetIds, ""], !Equals [!Ref AlbSubnetIds, ""], !Equals [!Ref EndpointSubnetIds, ""]]
+        AssertDescription: SubnetIds, AlbSubnetIds and EndpointSubnetIds are only for your own VPC (VpcId).
   GatewayHasAUrlAndModel:
     RuleCondition: !Equals [!Ref ModelProvider, gateway]
     Assertions:
@@ -163,6 +208,10 @@ Conditions:
   UseBedrock: !Equals [!Ref ModelProvider, bedrock]
   UseGatewayEndpoint: !Not [!Equals [!Ref ModelGatewayEndpointService, ""]]
   HasModelKey: !And [!Not [!Condition UseBedrock], !Not [!Equals [!Ref ModelApiKey, ""]]]
+  # Your own VPC (VpcId): the stack makes none of the network below, and Preflight checks yours first.
+  OwnVpc: !Not [!Equals [!Ref VpcId, ""]]
+  NewVpc: !Equals [!Ref VpcId, ""]
+  NewVpcGatewayEndpoint: !And [!Condition NewVpc, !Condition UseGatewayEndpoint]
 
 Resources:
   # --- network: two public subnets for the nodes, no NAT gateway (they reach out through their public addresses);
@@ -170,6 +219,7 @@ Resources:
 
   Vpc:
     Type: AWS::EC2::VPC
+    Condition: NewVpc
     Properties:
       CidrBlock: 10.42.0.0/16
       EnableDnsHostnames: true
@@ -178,23 +228,27 @@ Resources:
 
   InternetGateway:
     Type: AWS::EC2::InternetGateway
+    Condition: NewVpc
     Properties:
       Tags: [{Key: Name, Value: !Sub "${AWS::StackName}"}]
 
   GatewayAttachment:
     Type: AWS::EC2::VPCGatewayAttachment
+    Condition: NewVpc
     Properties:
       VpcId: !Ref Vpc
       InternetGatewayId: !Ref InternetGateway
 
   RouteTable:
     Type: AWS::EC2::RouteTable
+    Condition: NewVpc
     Properties:
       VpcId: !Ref Vpc
       Tags: [{Key: Name, Value: !Sub "${AWS::StackName}"}]
 
   DefaultRoute:
     Type: AWS::EC2::Route
+    Condition: NewVpc
     DependsOn: GatewayAttachment
     Properties:
       RouteTableId: !Ref RouteTable
@@ -203,10 +257,11 @@ Resources:
 
   SubnetA:
     Type: AWS::EC2::Subnet
+    Condition: NewVpc
     Properties:
       VpcId: !Ref Vpc
       CidrBlock: 10.42.0.0/18
-      AvailabilityZone: !If [UseGatewayEndpoint, !GetAtt Zones.A, !Select [0, !GetAZs ""]]
+      AvailabilityZone: !GetAtt ClusterZones.A
       MapPublicIpOnLaunch: true
       Tags:
         - {Key: Name, Value: !Sub "${AWS::StackName}-a"}
@@ -214,10 +269,11 @@ Resources:
 
   SubnetB:
     Type: AWS::EC2::Subnet
+    Condition: NewVpc
     Properties:
       VpcId: !Ref Vpc
       CidrBlock: 10.42.64.0/18
-      AvailabilityZone: !If [UseGatewayEndpoint, !GetAtt Zones.B, !Select [1, !GetAZs ""]]
+      AvailabilityZone: !GetAtt ClusterZones.B
       MapPublicIpOnLaunch: true
       Tags:
         - {Key: Name, Value: !Sub "${AWS::StackName}-b"}
@@ -225,50 +281,80 @@ Resources:
 
   PrivateRouteTable:
     Type: AWS::EC2::RouteTable
+    Condition: NewVpc
     Properties:
       VpcId: !Ref Vpc
       Tags: [{Key: Name, Value: !Sub "${AWS::StackName}-private"}]
 
   PrivateSubnetA:
     Type: AWS::EC2::Subnet
+    Condition: NewVpc
     Properties:
       VpcId: !Ref Vpc
       CidrBlock: 10.42.128.0/20
-      AvailabilityZone: !If [UseGatewayEndpoint, !GetAtt Zones.A, !Select [0, !GetAZs ""]]
+      AvailabilityZone: !GetAtt ClusterZones.A
       Tags:
         - {Key: Name, Value: !Sub "${AWS::StackName}-private-a"}
         - {Key: kubernetes.io/role/internal-elb, Value: "1"}
 
   PrivateSubnetB:
     Type: AWS::EC2::Subnet
+    Condition: NewVpc
     Properties:
       VpcId: !Ref Vpc
       CidrBlock: 10.42.144.0/20
-      AvailabilityZone: !If [UseGatewayEndpoint, !GetAtt Zones.B, !Select [1, !GetAZs ""]]
+      AvailabilityZone: !GetAtt ClusterZones.B
       Tags:
         - {Key: Name, Value: !Sub "${AWS::StackName}-private-b"}
         - {Key: kubernetes.io/role/internal-elb, Value: "1"}
 
   PrivateSubnetARoutes:
     Type: AWS::EC2::SubnetRouteTableAssociation
+    Condition: NewVpc
     Properties: {SubnetId: !Ref PrivateSubnetA, RouteTableId: !Ref PrivateRouteTable}
 
   PrivateSubnetBRoutes:
     Type: AWS::EC2::SubnetRouteTableAssociation
+    Condition: NewVpc
     Properties: {SubnetId: !Ref PrivateSubnetB, RouteTableId: !Ref PrivateRouteTable}
 
   # The ALB's own group: no inbound rule until the bootstrap function admits CloudFront's VPC origin service group,
   # which CloudFront makes in this VPC with the VPC origin. Nothing else reaches the ALB.
   # --- a private path to the buyer's own model gateway (AWS PrivateLink), when it isn't on the internet ----------
 
+  # The endpoint gets two small subnets of its own, in zones its service covers (Zones), so it can be added to, moved
+  # or removed from a running stack without touching the subnets the cluster is in. Pods in any zone reach it over the
+  # VPC's local route.
+  EndpointSubnetA:
+    Type: AWS::EC2::Subnet
+    Condition: NewVpcGatewayEndpoint
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: !GetAtt Zones.ACidr
+      AvailabilityZone: !GetAtt Zones.A
+      Tags: [{Key: Name, Value: !Sub "${AWS::StackName}-model-gateway-a"}]
+
+  EndpointSubnetB:
+    Type: AWS::EC2::Subnet
+    Condition: NewVpcGatewayEndpoint
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: !GetAtt Zones.BCidr
+      AvailabilityZone: !GetAtt Zones.B
+      Tags: [{Key: Name, Value: !Sub "${AWS::StackName}-model-gateway-b"}]
+
   GatewayEndpointSecurityGroup:
     Type: AWS::EC2::SecurityGroup
     Condition: UseGatewayEndpoint
     Properties:
       GroupDescription: memstore - the model gateway PrivateLink endpoint, reached from inside this VPC only
-      VpcId: !Ref Vpc
+      VpcId: !If [OwnVpc, !Ref VpcId, !Ref Vpc]
+      # In your own VPC only the cluster's nodes (its security group) reach the endpoint, not the whole VPC.
       SecurityGroupIngress:
-        - {IpProtocol: tcp, FromPort: 0, ToPort: 65535, CidrIp: !GetAtt Vpc.CidrBlock}
+        - !If
+          - OwnVpc
+          - {IpProtocol: tcp, FromPort: 0, ToPort: 65535, SourceSecurityGroupId: !GetAtt Cluster.ClusterSecurityGroupId}
+          - {IpProtocol: tcp, FromPort: 0, ToPort: 65535, CidrIp: !GetAtt Vpc.CidrBlock}
       Tags: [{Key: Name, Value: !Sub "${AWS::StackName}-model-gateway"}]
 
   GatewayEndpoint:
@@ -277,8 +363,11 @@ Resources:
     Properties:
       VpcEndpointType: Interface
       ServiceName: !Ref ModelGatewayEndpointService
-      VpcId: !Ref Vpc
-      SubnetIds: [!Ref PrivateSubnetA, !Ref PrivateSubnetB]
+      VpcId: !If [OwnVpc, !Ref VpcId, !Ref Vpc]
+      SubnetIds: !If
+        - OwnVpc
+        - !Split [",", !GetAtt Preflight.EndpointSubnetIds]
+        - [!Ref EndpointSubnetA, !Ref EndpointSubnetB]
       SecurityGroupIds: [!Ref GatewayEndpointSecurityGroup]
       # The service's own private DNS name would need its domain verified: the engine maps the URL's host to the
       # endpoint instead (KubeEngine's ModelGatewayEndpointDns).
@@ -288,15 +377,17 @@ Resources:
     Type: AWS::EC2::SecurityGroup
     Properties:
       GroupDescription: memstore ALB - inbound from the CloudFront VPC origin only
-      VpcId: !Ref Vpc
+      VpcId: !If [OwnVpc, !Ref VpcId, !Ref Vpc]
       Tags: [{Key: Name, Value: !Sub "${AWS::StackName}-alb"}]
 
   SubnetARoutes:
     Type: AWS::EC2::SubnetRouteTableAssociation
+    Condition: NewVpc
     Properties: {SubnetId: !Ref SubnetA, RouteTableId: !Ref RouteTable}
 
   SubnetBRoutes:
     Type: AWS::EC2::SubnetRouteTableAssociation
+    Condition: NewVpc
     Properties: {SubnetId: !Ref SubnetB, RouteTableId: !Ref RouteTable}
 
   # --- the cluster: EKS Auto Mode (AWS runs the nodes, load balancers and volumes) --------------------------------
@@ -332,9 +423,21 @@ Resources:
         - !Sub arn:${AWS::Partition}:iam::aws:policy/AmazonEKSWorkerNodeMinimalPolicy
         - !Sub arn:${AWS::Partition}:iam::aws:policy/AmazonEC2ContainerRegistryPullOnly
 
+  # What the cluster and the bootstrap wait for: the stack's own network, or in your own VPC, Preflight. On delete the
+  # stack's internet route so outlives the cluster, and the install can still retire itself. DependsOn can't name a
+  # resource a condition leaves out: this handle's Metadata names whichever there is.
+  NetworkReady:
+    Type: AWS::CloudFormation::WaitConditionHandle
+    Metadata:
+      Network: !If
+        - OwnVpc
+        - [!Ref Preflight]
+        - [!Ref DefaultRoute, !Ref SubnetARoutes, !Ref SubnetBRoutes, !Ref PrivateSubnetARoutes,
+           !Ref PrivateSubnetBRoutes]
+
   Cluster:
     Type: AWS::EKS::Cluster
-    DependsOn: DefaultRoute
+    DependsOn: [NetworkReady, ModelCheck]
     Properties:
       Name: !Ref AWS::StackName
       RoleArn: !GetAtt ClusterRole.Arn
@@ -354,7 +457,7 @@ Resources:
       StorageConfig:
         BlockStorage: {Enabled: true}
       ResourcesVpcConfig:
-        SubnetIds: [!Ref SubnetA, !Ref SubnetB]
+        SubnetIds: !If [OwnVpc, !Split [",", !GetAtt Preflight.SubnetIds], [!Ref SubnetA, !Ref SubnetB]]
         EndpointPublicAccess: true
         EndpointPrivateAccess: true
 
@@ -362,6 +465,8 @@ Resources:
 
   Bucket:
     Type: AWS::S3::Bucket
+    # After the model check, so a stack it fails leaves no (kept) bucket behind.
+    DependsOn: ModelCheck
     DeletionPolicy: Retain
     UpdateReplacePolicy: Retain
     Properties:
@@ -573,13 +678,29 @@ Resources:
                   Action: secretsmanager:GetSecretValue
                   Resource: !Ref ModelKeySecret
                 - !Ref AWS::NoValue
+              # With Bedrock, ModelCheck's one-token call: the engine's own model access (EngineRole), Converse only.
+              - !If
+                - UseBedrock
+                - Effect: Allow
+                  Action: bedrock:InvokeModel
+                  Resource: !Sub arn:${AWS::Partition}:bedrock:${AWS::Region}:${AWS::AccountId}:inference-profile/${BedrockModel}
+                - !Ref AWS::NoValue
+              - !If
+                - UseBedrock
+                - Effect: Allow
+                  Action: bedrock:InvokeModel
+                  Resource: !Sub arn:${AWS::Partition}:bedrock:*::foundation-model/*
+                  Condition:
+                    StringEquals:
+                      bedrock:InferenceProfileArn: !Sub arn:${AWS::Partition}:bedrock:${AWS::Region}:${AWS::AccountId}:inference-profile/${BedrockModel}
+                - !Ref AWS::NoValue
               - Effect: Allow
                 Action: [ec2:AuthorizeSecurityGroupIngress, ec2:RevokeSecurityGroupIngress]
                 Resource: !Sub arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:security-group/${AlbSecurityGroup.GroupId}
               - Effect: Allow
                 Action: [ec2:DescribeSecurityGroups, elasticloadbalancing:DescribeLoadBalancers,
-                         cloudtrail:LookupEvents, ec2:DescribeAvailabilityZones, ec2:DescribeSubnets,
-                         ec2:DescribeVpcEndpointServices]
+                         cloudtrail:LookupEvents, ec2:DescribeVpcEndpointServices,
+                         ec2:DescribeAvailabilityZones, ec2:DescribeSubnets]
                 Resource: "*" # Describe and lookup calls have no resource type
               # Read access to the memstore namespace for whoever launched the stack (CloudTrail says who): an
               # access entry, and EKS's view policy alone.
@@ -593,6 +714,21 @@ Resources:
                 Condition:
                   StringEquals:
                     eks:policyArn: !Sub arn:${AWS::Partition}:eks::aws:cluster-access-policy/AmazonEKSViewPolicy
+              # Your own VPC: Preflight reads it (no changes), and runs ReachFunction in its subnets for a moment.
+              - !If
+                - OwnVpc
+                - Effect: Allow
+                  Action: [ec2:DescribeVpcs, ec2:DescribeVpcAttribute, ec2:DescribeSubnets, ec2:DescribeRouteTables,
+                           ec2:DescribeInternetGateways, ec2:DescribeNetworkAcls, ec2:DescribeNetworkInterfaces,
+                           ec2:GetSecurityGroupsForVpc]
+                  Resource: "*" # Describe calls have no resource type
+                - !Ref AWS::NoValue
+              - !If
+                - OwnVpc
+                - Effect: Allow
+                  Action: [lambda:GetFunctionConfiguration, lambda:UpdateFunctionConfiguration, lambda:InvokeFunction]
+                  Resource: !GetAtt ReachFunction.Arn
+                - !Ref AWS::NoValue
 
   BootstrapFunction:
     Type: AWS::Lambda::Function
@@ -617,20 +753,126 @@ Resources:
         - PolicyArn: !Sub arn:${AWS::Partition}:eks::aws:cluster-access-policy/AmazonEKSClusterAdminPolicy
           AccessScope: {Type: cluster}
 
-  # With a gateway over PrivateLink, the two zones the subnets go in: ones EKS supports and its endpoint service is in
-  # (zone names map to different zones in each account). Without one, the subnets keep the region's first two zones,
-  # so no existing stack's subnets change. Fixed at install: adding PrivateLink to a stack made without it would move
-  # its subnets, which CloudFormation refuses (their address ranges are taken), so that takes a new stack.
+  # With the VPC the stack makes, the two zones the cluster's subnets go in (with your own VPC, your subnets set them):
+  # a new stack's are the region's first two that EKS supports (some accounts' first two names include one it
+  # refuses); a stack's are never moved once its subnets exist.
+  ClusterZones:
+    Type: Custom::ClusterZones
+    Condition: NewVpc
+    Properties:
+      # No CodeKey: its answer never changes, so a release doesn't run it again.
+      ServiceToken: !GetAtt BootstrapFunction.Arn
+      ServiceTimeout: 120
+      Region: !Ref AWS::Region
+      VpcId: !Ref Vpc
+      Zones: !GetAZs ""
+
+  # Calls the chosen model provider once, as the engine would, before the cluster is made: a Bedrock model this
+  # account can't use, a key OpenRouter or the gateway refuses, or a gateway model it doesn't have fails the stack in
+  # a minute or two with the reason in its events, instead of as an engine alert after the install. A provider that
+  # is only busy passes. Skipped for a gateway over PrivateLink (only the VPC reaches it), and for one that doesn't
+  # answer from outside your own VPC (Preflight's reach test tries it from inside). A running install isn't checked.
+  ModelCheck:
+    Type: Custom::ModelCheck
+    Properties:
+      # No CodeKey: a new release doesn't re-run it. It checks a new install only (a running one's engine alerts say
+      # what its provider refuses).
+      ServiceToken: !GetAtt BootstrapFunction.Arn
+      ServiceTimeout: 300
+      Region: !Ref AWS::Region
+      ClusterName: !Ref AWS::StackName
+      ModelProvider: !Ref ModelProvider
+      BedrockModel: !Ref BedrockModel
+      ModelGatewayUrl: !Ref ModelGatewayUrl
+      ModelGatewayCaCert: !Ref ModelGatewayCaCert
+      EndpointService: !Ref ModelGatewayEndpointService
+      Model: !Ref Model
+      VpcId: !Ref VpcId
+      # The check reads the key from here; it never logs or returns it.
+      ModelKeySecret: !If [HasModelKey, !Ref ModelKeySecret, ""]
+
+  # --- your own VPC (VpcId): checked before anything is made in it ------------------------------------------------
+
+  # Tries, from inside SubnetIds, the hosts the nodes and the engine need (ECR, S3, STS, EKS, the model provider,
+  # the control plane, sign-in). Preflight attaches it to the subnets only while it runs, then detaches it, so no
+  # network interface of it outlives the check.
+  ReachRole:
+    Type: AWS::IAM::Role
+    Condition: OwnVpc
+    Properties:
+      Description: The stack's preflight reach test - network interfaces in your subnets while it runs, and its log.
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: {Service: lambda.amazonaws.com}
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub arn:${AWS::Partition}:iam::aws:policy/service-role/AWSLambdaVPCAccessExecutionRole
+
+  ReachSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Condition: OwnVpc
+    Properties:
+      GroupDescription: memstore preflight - no inbound, for the reach test
+      VpcId: !Ref VpcId
+      Tags: [{Key: Name, Value: !Sub "${AWS::StackName}-preflight"}]
+
+  ReachFunction:
+    Type: AWS::Lambda::Function
+    Condition: OwnVpc
+    Properties:
+      Description: AmpUp Memory - tries, from your subnets, the hosts the install needs.
+      Runtime: python3.12
+      Handler: bootstrap.reach
+      Timeout: 60
+      MemorySize: 128
+      Role: !GetAtt ReachRole.Arn
+      Code:
+        S3Bucket: !Ref BootstrapCodeBucket
+        S3Key: !Ref BootstrapCodeKey
+
+  # Checks your VPC and subnets (DNS, internet gateway for CloudFront, zones EKS and CloudFront accept, free addresses,
+  # a route out, network ACLs, the PrivateLink service's zones, reach to each host from each subnet), listing every
+  # problem at once, before the cluster is made. It answers with the subnets the cluster, the ALB and the gateway
+  # endpoint go in, and refuses a stack whose cluster is already in another VPC or other subnets. On delete it waits
+  # for the reach test's network interfaces to go, before its function, role and security group are deleted.
+  Preflight:
+    Type: Custom::Preflight
+    Condition: OwnVpc
+    Properties:
+      # No CodeKey: a new release of the function doesn't re-run the checks, only a change of what they check does.
+      ServiceToken: !GetAtt BootstrapFunction.Arn
+      ServiceTimeout: 900
+      Region: !Ref AWS::Region
+      ClusterName: !Ref AWS::StackName
+      VpcId: !Ref VpcId
+      SubnetIds: !Ref SubnetIds
+      AlbSubnetIds: !Ref AlbSubnetIds
+      EndpointSubnetIds: !Ref EndpointSubnetIds
+      EndpointService: !Ref ModelGatewayEndpointService
+      ReachFunction: !Ref ReachFunction
+      ReachSecurityGroup: !GetAtt ReachSecurityGroup.GroupId
+      EngineImage: !Ref EngineImage
+      KubectlImage: !Ref KubectlImage
+      ControlPlaneUrl: !Ref ControlPlaneUrl
+      Enroll: !If [NoEnrollment, "false", "true"]
+      ModelProvider: !Ref ModelProvider
+      ModelGatewayUrl: !Ref ModelGatewayUrl
+      Auth0Issuer: !Ref Auth0Issuer
+
+  # With a gateway over PrivateLink, the two zones its endpoint's subnets go in, ones the endpoint service covers (zone
+  # names map to different zones in each account), and an address range for each that no other zone's subnet uses, so
+  # a change of zones makes new subnets beside the old ones.
   Zones:
     Type: Custom::Zones
-    Condition: UseGatewayEndpoint
+    Condition: NewVpcGatewayEndpoint
     Properties:
       ServiceToken: !GetAtt BootstrapFunction.Arn
       ServiceTimeout: 120
       CodeKey: !Ref BootstrapCodeKey
       Region: !Ref AWS::Region
       AccountId: !Ref AWS::AccountId
-      VpcId: !Ref Vpc
       Zones: !GetAZs ""
       EndpointService: !Ref ModelGatewayEndpointService
 
@@ -646,8 +888,7 @@ Resources:
 
   KubeBase:
     Type: Custom::KubeBase
-    DependsOn: [BootstrapAccess, EnginePodIdentity, AgentPodIdentity, SubnetARoutes, SubnetBRoutes,
-                PrivateSubnetARoutes, PrivateSubnetBRoutes]
+    DependsOn: [BootstrapAccess, EnginePodIdentity, AgentPodIdentity, NetworkReady]
     Properties:
       ServiceToken: !GetAtt BootstrapFunction.Arn
       ServiceTimeout: 1200
@@ -660,6 +901,8 @@ Resources:
       AlbSecurityGroup: !GetAtt AlbSecurityGroup.GroupId
       ControlPlaneUrl: !Ref ControlPlaneUrl
       EnrollmentToken: !Ref EnrollmentToken
+      # In your own VPC the internal ALB goes in these subnets, by id: yours carry no tags of ours.
+      AlbSubnets: !If [OwnVpc, !GetAtt Preflight.AlbSubnetIds, !Ref AWS::NoValue]
 
   # HTTPS for the engine: CloudFront's own certificate, in front of the internal ALB EKS Auto Mode made for the
   # Ingress. The VPC origin reaches the ALB inside the VPC, so the hop behind CloudFront never crosses the internet.
@@ -712,7 +955,7 @@ Resources:
       ClusterName: !Ref Cluster
       Region: !Ref AWS::Region
       PublicUrl: !Sub "https://${Distribution.DomainName}"
-      VpcId: !Ref Vpc
+      VpcId: !If [OwnVpc, !Ref VpcId, !Ref Vpc]
       AlbSecurityGroup: !GetAtt AlbSecurityGroup.GroupId
       Bucket: !Ref Bucket
       EngineImage: !Ref EngineImage
@@ -734,6 +977,12 @@ Resources:
         - UseGatewayEndpoint
         - !Select [1, !Split [":", !Select [0, !GetAtt GatewayEndpoint.DnsEntries]]]
         - ""
+      # Only so a change of the endpoint's subnets (its addresses) re-runs this function, which maps the URL's host to
+      # the endpoint's new addresses.
+      ModelGatewayEndpointZones: !If
+        - NewVpcGatewayEndpoint
+        - !Ref Zones
+        - !If [UseGatewayEndpoint, !GetAtt Preflight.EndpointSubnetIds, ""]
       Org: !Ref Org
       Auth0Org: !Ref Auth0Org
       AdminEmail: !Ref AdminEmail
@@ -757,7 +1006,7 @@ Outputs:
     Value: !GetAtt KubeEngine.Url
   LoginCommand:
     Description: Sign Claude Code in to this install (in Claude Code, with the AmpUp Memory plugin).
-    Value: !Sub "/ampup-memory:login ${KubeEngine.Url}"
+    Value: !Sub "/ampup-memory:login ${KubeEngine.Url} --org ${Org}"
   Org:
     Value: !Ref Org
   Bucket:
@@ -772,5 +1021,7 @@ Outputs:
     Description: The engine's operator admin key (Secrets Manager).
     Value: !Ref AdminKeySecret
   Enrolled:
-    Description: Whether the install was given an enrollment token.
+    Description: >-
+      Whether the install enrolled with AmpUp's control plane. With a token, the stack completes only once it has: a
+      token the control plane refuses (expired or used) fails the stack, saying so.
     Value: !If [NoEnrollment, "no - updates and telemetry are off until a stack update gives a token", "yes"]

@@ -693,3 +693,402 @@
   opacity: 0.7;
 }
 
+/* The Overview's served against held out (TeamOverview.tsx's Arms): a row a figure, each with a bar of how much
+   better (blue, right of zero) or worse (orange, left) served did; the usage strips; a figure's detail. */
+.tov-sec,
+.tov-detail {
+  --tov-good: #2f5bea;
+  --tov-bad: #d97a1e;
+}
+.tov-ab-key {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 18px;
+  margin: 0 0 10px;
+  color: var(--muted);
+}
+.tov-ab-key i {
+  display: inline-block;
+  width: 12px;
+  height: 12px;
+  margin-right: 4px;
+  vertical-align: -1px;
+  border-radius: 3px;
+}
+.tov-ab-key i.good {
+  background: var(--tov-good);
+}
+.tov-ab-key i.bad {
+  background: var(--tov-bad);
+}
+.tov-ab-key i.held {
+  height: 0;
+  width: 18px;
+  border-radius: 0;
+  border-top: 2px dashed var(--tov-bad);
+  vertical-align: middle;
+}
+.tov-ab td {
+  white-space: normal;
+}
+.tov-ab-name {
+  display: block;
+  font-weight: 500;
+}
+.tov-ab-sub {
+  display: block;
+  margin-top: 2px;
+  color: var(--muted);
+  font-size: 12px;
+}
+.tov-ab-a {
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+.tov-ab-b {
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+.tov-track {
+  position: relative;
+  height: 22px;
+  margin-right: 110px;
+  background: linear-gradient(var(--line-strong, var(--line)), var(--line-strong, var(--line))) var(--zero) 0 / 1px 100% no-repeat;
+}
+.tov-bar {
+  position: absolute;
+  top: 2px;
+  height: 18px;
+}
+.tov-bar.good {
+  background: var(--tov-good);
+  border-radius: 0 4px 4px 0;
+}
+.tov-bar.bad {
+  background: var(--tov-bad);
+  border-radius: 4px 0 0 4px;
+}
+.tov-blab {
+  position: absolute;
+  top: 2px;
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 18px;
+  white-space: nowrap;
+}
+.tov-good {
+  color: var(--tov-good);
+  font-weight: 600;
+}
+.tov-bad {
+  color: var(--tov-bad);
+  font-weight: 600;
+}
+.tov-usage {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
+  gap: 12px;
+  padding: 0 var(--lv-in, 24px) 22px;
+  --tov-good: #2f5bea;
+}
+.tov-strip {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  padding: 14px 16px;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  cursor: pointer;
+}
+.tov-strip:hover {
+  border-color: var(--line-strong, var(--line));
+}
+.tov-strip-fig {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+.tov-strip-fig .tov-ab-name,
+.tov-sum .tov-ab-name {
+  color: var(--muted);
+  font-size: 11px;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+.tov-strip-fig b,
+.tov-sum b {
+  font-size: 22px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+.tov-detail {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  padding: 16px var(--lv-in, 24px) 28px;
+}
+.tov-detail h3 {
+  margin: 14px 0 0;
+  font-size: 14px;
+  font-weight: 600;
+}
+/* A figure's detail (its side panel), laid out as a trace's page (trace-page.css): its header, then a card a part. */
+.tov-detail .tr-head {
+  margin-bottom: 4px;
+}
+.tov-detail-title {
+  font-size: 26px;
+}
+.tov-detail .tr-card h2 {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 600;
+}
+.tov-detail .tr-card .tov-lede {
+  margin: 0;
+}
+.tov-pill-verdict {
+  padding: 4px 12px;
+  font-size: 13px;
+  font-weight: 600;
+  white-space: nowrap;
+  border: 1px solid var(--rule-soft, var(--line));
+  border-radius: 999px;
+}
+.tov-pill-verdict.good {
+  color: var(--tov-good);
+  border-color: color-mix(in srgb, var(--tov-good) 35%, transparent);
+  background: color-mix(in srgb, var(--tov-good) 8%, transparent);
+}
+.tov-pill-verdict.bad {
+  color: var(--tov-bad);
+  border-color: color-mix(in srgb, var(--tov-bad) 35%, transparent);
+  background: color-mix(in srgb, var(--tov-bad) 8%, transparent);
+}
+/* Inside a card, the summary's figures and the chart sit on the card itself. */
+.tr-card .tov-sum > div {
+  padding: 0;
+  background: none;
+  border: 0;
+  border-radius: 0;
+}
+.tr-card .tov-sum > div + div {
+  padding-left: 16px;
+  border-left: 1px solid var(--line);
+}
+.tr-card .tov-trend {
+  padding: 0;
+  border: 0;
+}
+.tov-sum {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 12px;
+}
+.tov-sum > div {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 14px 16px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 12px;
+}
+.tov-sum b.tov-ab-a {
+  color: var(--tov-good);
+}
+.tov-sum b.tov-ab-b {
+  color: var(--tov-bad);
+}
+.tov-sum > div.good b {
+  color: var(--tov-good);
+}
+.tov-sum > div.bad b {
+  color: var(--tov-bad);
+}
+.tov-trend {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 14px 16px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+}
+.tov-trend-unit {
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 500;
+}
+.tov-plot {
+  position: relative;
+  width: 100%;
+  aspect-ratio: 1000 / 300;
+}
+.tov-plot svg {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+}
+.tov-plot polyline {
+  fill: none;
+  stroke-width: 2.5;
+  stroke-linejoin: round;
+  vector-effect: non-scaling-stroke;
+}
+.tov-plot .served polyline {
+  stroke: var(--tov-good);
+}
+.tov-plot .held polyline {
+  stroke: var(--tov-bad);
+  stroke-dasharray: 7 5;
+}
+.tov-grid {
+  stroke: var(--line);
+  stroke-width: 1;
+  vector-effect: non-scaling-stroke;
+}
+.tov-ytick,
+.tov-xtick {
+  position: absolute;
+  color: var(--muted);
+  font-size: 11px;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+.tov-ytick {
+  left: 0;
+  transform: translateY(-50%);
+}
+.tov-xtick {
+  bottom: 0;
+  transform: translateX(-50%);
+}
+.tov-dot {
+  position: absolute;
+  width: 11px;
+  height: 11px;
+  margin: -5.5px 0 0 -5.5px;
+  border: 2px solid var(--surface, #fff);
+  border-radius: 50%;
+  box-sizing: border-box;
+}
+.tov-dot.served {
+  background: var(--tov-good);
+}
+.tov-dot.held {
+  background: var(--tov-bad);
+}
+.tov-dot.on {
+  width: 15px;
+  height: 15px;
+  margin: -7.5px 0 0 -7.5px;
+}
+/* A point's column: hovering (or focusing) it shows its values beside the points. */
+.tov-hit {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  transform: translateX(-50%);
+  outline: none;
+}
+.tov-hit.on {
+  background: linear-gradient(var(--line-strong, var(--line)), var(--line-strong, var(--line))) 50% 0 / 1px 88% no-repeat;
+}
+.tov-tip {
+  position: absolute;
+  z-index: 2;
+  top: 4px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 8px 10px;
+  font-size: 12px;
+  white-space: nowrap;
+  pointer-events: none;
+  background: var(--surface, #fff);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  box-shadow: 0 2px 8px rgb(0 0 0 / 8%);
+}
+.tov-tip b {
+  font-variant-numeric: tabular-nums;
+}
+.tov-tip i {
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  margin-right: 6px;
+  border-radius: 50%;
+}
+.tov-tip i.served {
+  background: var(--tov-good);
+}
+.tov-tip i.held {
+  background: var(--tov-bad);
+}
+
+/* A figure opened in a panel over the Overview's right side, the table still beside it. */
+.tov-panel {
+  --tov-good: #2f5bea;
+  --tov-bad: #d97a1e;
+  position: fixed;
+  z-index: 30;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  width: min(780px, 62vw);
+  overflow-y: auto;
+  background: var(--paper, var(--surface));
+  border-left: 1px solid var(--rule, var(--line));
+  box-shadow: -12px 0 32px rgb(0 0 0 / 10%);
+  animation: tov-slide 180ms ease-out;
+}
+@keyframes tov-slide {
+  from {
+    opacity: 0;
+    transform: translateX(32px);
+  }
+}
+.tov-panel .tov-detail {
+  padding: 16px 28px 40px;
+}
+.tov-panel-bar {
+  position: sticky;
+  z-index: 2;
+  top: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 10px 28px;
+  background: var(--paper, var(--surface));
+  border-bottom: 1px solid var(--line);
+}
+.tov-panel-x {
+  width: 32px;
+  height: 32px;
+  color: var(--ink-2);
+  font-size: 22px;
+  line-height: 1;
+  background: none;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  cursor: pointer;
+}
+.tov-panel-x:hover {
+  color: var(--ink);
+  border-color: var(--line);
+}
+.tov-ab tbody tr.on {
+  background: color-mix(in srgb, var(--tov-good) 7%, transparent);
+  box-shadow: inset 3px 0 0 var(--tov-good);
+}
+.tov-panel .tov-sum {
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+}

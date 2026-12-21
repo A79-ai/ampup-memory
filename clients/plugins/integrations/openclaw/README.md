@@ -40,10 +40,12 @@ The gateway reads these from its own environment (`~/.openclaw/.env` works for a
 
 ## Install
 
-Needs OpenClaw 2026.11.13 or later.
+Needs OpenClaw 2026.11.13 or later. The package isn't on npm yet (see Publishing), so it is installed from a clone:
 
 ```sh
-openclaw plugins install npm:ampup-memory-openclaw --accept-capabilities
+git clone https://github.com/A79-ai/ampup-memory && cd ampup-memory/clients/plugins/integrations/openclaw
+npm install && npm pack
+openclaw plugins install npm-pack:./ampup-memory-openclaw-0.1.0.tgz --accept-capabilities
 openclaw config set plugins.entries.ampup-memory.hooks.allowConversationAccess true
 ```
 
@@ -55,8 +57,8 @@ gateway (`openclaw gateway restart`) or let it reload, and check:
 openclaw plugins inspect ampup-memory --runtime --json   # typedHooks: before_prompt_build, agent_end, session_end
 ```
 
-From this checkout instead of npm: `npm install && npm pack`, then `openclaw plugins install
-npm-pack:./ampup-memory-openclaw-0.1.0.tgz --accept-capabilities`.
+Once it is published, `openclaw plugins install npm:ampup-memory-openclaw --accept-capabilities` replaces the clone
+and the pack.
 
 Config (`plugins.entries.ampup-memory.config`): `url`, `org`, `audience` (`owner` or `all`), `recall: false` (no
 session or lookups before turns), `capture: false` (nothing kept from conversations; the tools still work).

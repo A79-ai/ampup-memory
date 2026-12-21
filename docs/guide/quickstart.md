@@ -78,8 +78,9 @@ on, start it with a key:
 OPENROUTER_API_KEY=... ampup-memory serve --local
 ```
 
-It reads every episode into facts (goal-blind extraction, on by default; `AMPUP_MEMORY_EXTRACT_GOAL_BLIND=0` turns it
-off). Other providers (Anthropic, Gemini, OpenAI-compatible,
+It learns advice with that model and ranks what a search finds. Episodes are searched as text; a model reads them
+into facts only where you turn that on: start it with `AMPUP_MEMORY_EXTRACT_GOAL_BLIND=1` (on a server with orgs,
+`ampup-memory org settings <org> --extract true` turns it on for one). Other providers (Anthropic, Gemini, OpenAI-compatible,
 Bedrock, Vertex AI, a local Ollama, your own Claude Code or Codex sign-in) are in [models.md](models.md) and
 [configuration.md](configuration.md#models).
 
@@ -137,8 +138,8 @@ curl -s localhost:8080/query -d '{"data": [[0, {"find": "passages", "text": "dep
 # {"data":[[0,{"find":"passages","results":[{"id":"9b26c2aadfb65ce3#0","snippet":"Deploy billing with ./deploy.sh billing. …", …}], …}]]}
 ```
 
-Facts (`POST /search`) appear once a model has extracted them. Over MCP, `search_memory` shows both: the facts, and
-the source text no fact cites yet.
+Facts (`POST /search`) appear once a model has extracted them. Over MCP, `search_memory` shows both: the source
+text that matches, and the facts linked to it.
 
 ## 5. Connect an agent
 

@@ -320,6 +320,69 @@ pub(super) async fn candidates(
     })
 }
 
+/// The walk alone, from `origins` the caller chose: the facts of those entities and of the entities one link from
+/// them ([`neighbours`]), ranked against the query, best first. A search that answers with source text and starts the walk from what that
+/// found asks for this (the server's general search), where [`candidates`] starts it from the best fact hits. Each
+/// hit is scored as [`merge_by_rank`] scores a fact only the walk found (`1 / (k + rank)`, an agent's note counting
+/// `AGENT_SCALE` as much), and the list is in that order. At least [`list`] hits where there are as many, so a
+/// caller that leaves some out still has `k_hits`. Only facts the reader may read, within `filter`.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn walk(
+    store: &Store,
+    scope: &Scope,
+    vis: &crate::Vis,
+    pin: Option<&IndexPin>,
+    who: &Principal,
+    query: &str,
+    origins: &[String],
+    k_hits: usize,
+    valid_at: Option<i64>,
+    filter: Option<&Filter>,
+    rank: Rank,
+) -> Result<Vec<Hit>> {
+    if origins.is_empty() {
+        return Ok(vec![]);
+    }
+    // The origins' own facts too: nothing else in such a search finds a fact about what the query names.
+    let mut near = origins.to_vec();
+    near.extend(neighbours(store, scope, vis, who, origins, valid_at).await?);
+    let in_near = Filter::and(
+        filter
+            .cloned()
+            .into_iter()
+            .chain([Filter::In(Col::Entity, entities(&near))]),
+    );
+    let (mut hits, _) = search_why_once(
+        store,
+        scope,
+        vis,
+        pin,
+        who,
+        query,
+        k_hits.max(list()),
+        valid_at,
+        Some(&in_near),
+        rank,
+        false,
+    )
+    .await?;
+    let rrf = k();
+    for (r, h) in hits.iter_mut().enumerate() {
+        let scale = match h.parts.origin > 0.0 {
+            true => h.parts.origin,
+            false => 1.0,
+        };
+        let part = scale / (rrf + r as f32);
+        h.score = part;
+        h.parts.keyword = 0.0;
+        h.parts.meaning = 0.0;
+        h.parts.walk = part;
+    }
+    // A stable sort: equal scores keep the order the search ranked them in.
+    hits.sort_by(|a, b| b.score.total_cmp(&a.score));
+    Ok(hits)
+}
+
 /// The graph ranking's merge of what [`candidates`] found: the lists merged by rank, then, with a center, its facts
 /// first, then those one link from it, then the rest (see the module). At most `k` hits; with `explain`, what the
 /// main list missed that the merge doesn't show.
