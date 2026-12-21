@@ -785,6 +785,16 @@ async fn verify(server: &str, org: &str, otel: bool) -> Result<()> {
             String::from_utf8_lossy(&out.stderr).trim()
         );
     };
+    // A session that never reached the model (Claude Code not signed in, say) still has an id, and nothing to send.
+    if answer["is_error"].as_bool() == Some(true) {
+        bail!(
+            "check: Claude Code's session failed before it answered: {} (sign Claude Code in, then run `ampup-memory-client init` again)",
+            answer["result"]
+                .as_str()
+                .unwrap_or("no reason given")
+                .trim()
+        );
+    }
     println!("check: session {session}; waiting for it to arrive (up to 2 minutes) …");
     let start = Instant::now();
     let mut last = (0, 0);
