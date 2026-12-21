@@ -3283,9 +3283,9 @@ async fn a_repo_skill_reaches_only_its_readers_and_only_admins_review_it() {
             );
         }
     }
-    // A skill imported without a `share` is its importer's alone, under their own key: Alice, an admin, reads none of
-    // Bob's by the list, her client's skills, its key or the `skills` tool. Her own of the same name is neither
-    // refused nor told of his, and each loads their own.
+    // A skill imported without a `share` is its importer's alone, under their own key: Alice, an admin, reads Bob's in
+    // Studio (the list, its key), read-only, but her agents load none of it (her client's skills, the `skills` tool).
+    // Her own of the same name is neither refused nor told of his, and each loads their own.
     let private = |b: &Value| b.to_string().contains("zzbobsecret");
     let mut solo = import("zzprivate", "zzbobsecret");
     solo.as_object_mut().unwrap().remove("share");
@@ -3296,16 +3296,28 @@ async fn a_repo_skill_reaches_only_its_readers_and_only_admins_review_it() {
     let alice_reads_none_of_bobs = |when: &'static str| {
         let (s, alice) = (&s, &alice);
         async move {
-            for op in [json!({"op": "list"}), json!({"op": "imported"})] {
-                let (_, body) = post(s, "/skills/review?org=acme", alice, &op).await;
-                assert!(
-                    !private(&body) && !body.to_string().contains("~bob@acme.com"),
-                    "{when}: {op}: {body}"
-                );
-            }
+            let (_, body) = post(
+                s,
+                "/skills/review?org=acme",
+                alice,
+                &json!({"op": "imported"}),
+            )
+            .await;
+            assert!(
+                !private(&body) && !body.to_string().contains("~bob@acme.com"),
+                "{when}: imported: {body}"
+            );
+            let (_, body) = post(s, "/skills/review?org=acme", alice, &json!({"op": "list"})).await;
+            assert!(body.to_string().contains(bobs_key), "{when}: list: {body}");
             let get = json!({"op": "get", "skill": bobs_key});
             let (status, body) = post(s, "/skills/review?org=acme", alice, &get).await;
-            assert!(status != 200 && !private(&body), "{when}: {status} {body}");
+            assert_eq!(status, 200, "{when}: {body}");
+            assert!(private(&body), "{when}: {body}");
+            assert_eq!(
+                (&body["may_delete"], &body["may_share"]),
+                (&json!(false), &json!(false)),
+                "{when}: read-only: {body}"
+            );
             let (_, body) = post(
                 s,
                 "/mcp?org=acme",
