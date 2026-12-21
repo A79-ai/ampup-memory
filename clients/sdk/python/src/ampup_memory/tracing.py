@@ -476,6 +476,16 @@ def _masked(attrs: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
+def _hidden_outputs() -> bool:
+    """Whether OpenInference's settings (`OPENINFERENCE_HIDE_OUTPUTS`) keep what was returned out of spans: then a
+    hook's failure says its exception's type, not its message."""
+    try:
+        from openinference.instrumentation import TraceConfig
+    except ImportError:
+        return False
+    return bool(TraceConfig().hide_outputs)
+
+
 def _said(message: dict[str, Any]) -> tuple[str, str]:
     """A transcript message's role and its text: text parts as they are, a tool's result as its text, a tool call
     and a thought by name only (a tool call's arguments are its own attributes), each part cut at `_TEXT`."""
@@ -656,7 +666,7 @@ def _traced_hook(callback: Any) -> Any:
         try:
             return await callback(input, tool_use_id, context)
         except BaseException as e:
-            error = f"{type(e).__name__}: {e}"[:300]
+            error = type(e).__name__ if _hidden_outputs() else f"{type(e).__name__}: {e}"[:300]
             raise
         finally:
             said = input if isinstance(input, dict) else {}
