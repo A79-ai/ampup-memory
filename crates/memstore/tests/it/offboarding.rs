@@ -4724,6 +4724,7 @@ async fn a_fold_racing_a_forget_leaves_nothing_of_what_was_forgotten() {
         std::env::set_var("AMPUP_MEMORY_EXTRACT_URL", &model);
         std::env::set_var("AMPUP_MEMORY_MODEL_CACHE", "off");
         std::env::set_var("AMPUP_MEMORY_KEEP", "off");
+        std::env::set_var("AMPUP_MEMORY_BODY_TTL_MS", "2000");
     }
     let roots = [warehouse.as_path(), index_dir.as_path()];
     let in_files =
@@ -4843,6 +4844,32 @@ async fn a_fold_racing_a_forget_leaves_nothing_of_what_was_forgotten() {
         !in_files("xpracebobkeeps").is_empty(),
         "bob's note went with her"
     );
+    // A body read is held for a while; one deleted by another process (a purge, offboarding) isn't served past that.
+    let body_file = files_with(&warehouse, "xpracebobkeeps")
+        .into_iter()
+        .find(|p| p.parent().is_some_and(|d| d.ends_with("bodies")))
+        .expect("bob's note has a body");
+    let id = body_file.file_name().unwrap().to_str().unwrap().to_string();
+    let bob_reads = memstore::Principal::new("bob@acme.com", &[]);
+    let read = || async {
+        let session = store.pin(&acme, memstore::MAIN).await.unwrap();
+        session.episode_body(&store, &bob_reads, &id).await.unwrap()
+    };
+    assert!(
+        read()
+            .await
+            .is_some_and(|b| String::from_utf8_lossy(&b).contains("xpracebobkeeps")),
+        "bob reads his note"
+    );
+    std::fs::remove_file(&body_file).unwrap();
+    let t = Instant::now();
+    while read().await.is_some() {
+        assert!(
+            t.elapsed() < Duration::from_secs(10),
+            "a body deleted elsewhere is still served"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
 }
 
 /// A platform forgets a tenant's user and deletes a tenant for good: what the user wrote, and what the platform

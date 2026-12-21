@@ -5872,9 +5872,16 @@ impl Session {
             return Ok(None);
         }
         let table = &store.rows(&self.scope.namespace(), EPISODES).await?.table;
-        let input = table.file_io().new_input(body_path(table, episode_id))?;
+        let path = body_path(table, episode_id);
+        if let Some(body) = bodies::get(&path) {
+            return Ok(Some(body));
+        }
+        let input = table.file_io().new_input(&path)?;
         match input.read().await {
-            Ok(body) => Ok(Some(body.to_vec())),
+            Ok(body) => {
+                bodies::put(&path, &body);
+                Ok(Some(body.to_vec()))
+            }
             // Deleted since this session's tables were read (a purge, or offboarding, in another process):
             // the episode is gone.
             Err(_) if !input.exists().await? => Ok(None),
@@ -6242,10 +6249,19 @@ impl Session {
         let Some((_, id)) = newest else {
             return Ok(None);
         };
-        Ok(store
+        let table = &store.rows(&self.scope.namespace(), EPISODES).await?.table;
+        let path = body_path(table, id);
+        if let Some(body) = bodies::get(&path) {
+            return Ok(Some(body));
+        }
+        let body = store
             .episode_bodies(&self.scope, vec![id.clone()])
             .await?
-            .remove(id))
+            .remove(id);
+        if let Some(b) = &body {
+            bodies::put(&path, b);
+        }
+        Ok(body)
     }
 
     async fn key(
@@ -18807,6 +18823,63 @@ pub fn timestamps(b: &RecordBatch, col: &str) -> Vec<Option<i64>> {
     (0..a.len())
         .map(|i| (!a.is_null(i)).then(|| a.value(i)))
         .collect()
+}
+
+/// Bodies read through a session's check that its reader may see them ([`Session::episode_body`],
+/// [`Session::engine_document`]), by path, for [`bodies::BODY_TTL`]: an episode's body never changes once written (a new
+/// version is a new episode), and every advice lookup reads the same ones again (the team's map, 3 MB on a busy org,
+/// and its notes: one org's lookups read some 1,500 bodies 400,000 times an hour). Only a read that passed the check
+/// is answered from it, so an episode taken away is not served once a session's view has it gone; one deleted in
+/// another process (a purge, offboarding) still answers from here until its entry is [`bodies::BODY_TTL`] old: no longer
+/// than a session's view may lag by default (`AMPUP_MEMORY_HARD_STALENESS_MS`). An erasure in this process drops
+/// the entries of the bodies it deletes.
+pub(crate) mod bodies {
+    use std::sync::{Arc, LazyLock};
+    use std::time::{Duration, Instant};
+
+    /// How long a read body is answered from memory: `AMPUP_MEMORY_BODY_TTL_MS`, a minute by default.
+    pub(crate) static BODY_TTL: LazyLock<Duration> =
+        LazyLock::new(|| crate::env_millis("AMPUP_MEMORY_BODY_TTL_MS", 60_000));
+    /// The most bytes the bodies held take.
+    const CAPACITY: u64 = 8 << 20;
+    /// The largest body held: the team's map is a few MB on a busy org; a transcript bigger than this isn't read again.
+    const LARGEST: usize = 4 << 20;
+
+    /// A body, and when it was read.
+    type Held = (Instant, Arc<[u8]>);
+
+    #[derive(Clone)]
+    struct Weigh;
+    impl quick_cache::Weighter<String, Held> for Weigh {
+        fn weight(&self, k: &String, v: &Held) -> u64 {
+            (k.len() + v.1.len()).max(1) as u64
+        }
+    }
+
+    static HELD: LazyLock<quick_cache::sync::Cache<String, Held, Weigh>> =
+        LazyLock::new(|| quick_cache::sync::Cache::with_weighter(1_024, CAPACITY, Weigh));
+
+    /// The body at `path`, read less than [`BODY_TTL`] ago.
+    pub(crate) fn get(path: &str) -> Option<Vec<u8>> {
+        let (at, body) = HELD.get(path)?;
+        if at.elapsed() < *BODY_TTL {
+            return Some(body.to_vec());
+        }
+        HELD.remove(path);
+        None
+    }
+
+    /// Holds `body`, just read at `path`.
+    pub(crate) fn put(path: &str, body: &[u8]) {
+        if body.len() <= LARGEST {
+            HELD.insert(path.to_string(), (Instant::now(), Arc::from(body)));
+        }
+    }
+
+    /// Drops the body at `path`: deleted.
+    pub(crate) fn forget(path: &str) {
+        HELD.remove(path);
+    }
 }
 
 /// Episode bodies sit under the episodes table's own location, so storage credentials
