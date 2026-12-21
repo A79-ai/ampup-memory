@@ -63,7 +63,7 @@ const norm = (s: string) => s.trim().toLowerCase();
 /** Who may read an episode, in plain words. Groups read as who is in them: the org's own (`<org>.all`, which
  * everyone the org admits holds) as everyone in it, a private Slack channel's (`<org>.slack.<id>`) as its members;
  * another group by its name. */
-function audience(
+export function audience(
   acl: string[],
   me: string | undefined,
   sel: Selection,

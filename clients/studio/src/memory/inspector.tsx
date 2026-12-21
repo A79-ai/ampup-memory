@@ -15,6 +15,8 @@ import type {
   Aip,
   Child,
   EntityView,
+  EpisodeList,
+  EpisodeRow,
   EpisodeView,
   Fact,
   Focus,
@@ -30,7 +32,8 @@ import { keepNarrow, LearnedBar, narrowReq, useNarrow } from "./learned";
 import { AddToMemoryButton } from "./addToMemory";
 import { review, type Conflict } from "./review-api";
 import { RepoSkills } from "./repoSkills";
-import { Connections, Disputes, DreamDecisions, EntityFacts, type EntityPage } from "./entity";
+import { audience, Connections, Disputes, DreamDecisions, EntityFacts, type EntityPage } from "./entity";
+import { groupOf, placeOf, refOf } from "./sourceLinks";
 
 type State<T> =
   | { status: "loading" }
@@ -108,7 +111,11 @@ export function Inspector({
   schema,
   admin = false,
   me,
+  listed = false,
 }: {
+  /** An episode read beside the Episodes page's list: with who may read it and what else came from the same place,
+   * without its folder in the Explorer. */
+  listed?: boolean;
   focus: Focus | null;
   sel: Selection;
   onFocus: (f: Focus) => void;
@@ -174,7 +181,9 @@ export function Inspector({
         <SkillPane key={JSON.stringify(focus.path)} path={focus.path} sel={sel} onFocus={onFocus} />
       );
     case "episode":
-      return <EpisodePane key={focus.id} id={focus.id} sel={sel} onFocus={onFocus} />;
+      return (
+        <EpisodePane key={focus.id} id={focus.id} sel={sel} onFocus={onFocus} listed={listed} me={me} />
+      );
     case "search":
       return (
         <SearchPane
@@ -840,10 +849,15 @@ function EpisodePane({
   id,
   sel,
   onFocus,
+  listed = false,
+  me,
 }: {
   id: string;
   sel: Selection;
   onFocus: (f: Focus) => void;
+  /** Read beside the Episodes page's list ([`Inspector`]'s `listed`). */
+  listed?: boolean;
+  me?: string;
 }) {
   const [s, retry] = useLoad(
     () => browse<EpisodeView>({ op: "episode", id }, sel),
@@ -855,6 +869,9 @@ function EpisodePane({
       {(e) => {
         const k = sourceKind(e.source);
         const session = sessionHead(e.body);
+        // Where it lives outside the memory, when its source says (a pull request, a ticket, a Slack thread).
+        const out = refOf(e.source).url;
+        const who = e.readers?.length ? audience(e.readers, me, sel) : null;
         return (
           <section>
             <div className="head">
@@ -874,33 +891,56 @@ function EpisodePane({
                   </span>
                 </div>
               </div>
+              {out && (
+                <a className="btn ep-out" href={out} target="_blank" rel="noopener noreferrer">
+                  Open in {placeOf(out)} ↗
+                </a>
+              )}
             </div>
             <div className="card card-pad">
               <dl className="meta">
                 <dt>Source</dt>
                 <dd className="mono">{e.source}</dd>
+                {e.recorded_at ? (
+                  <>
+                    <dt>Added to memory</dt>
+                    <dd title={ago(e.recorded_at)}>{when(e.recorded_at)}</dd>
+                  </>
+                ) : null}
+                {who && (
+                  <>
+                    <dt>Who can see it</dt>
+                    <dd>
+                      {!who.open && <Icon name="lock" size={13} />} {who.label}
+                    </dd>
+                  </>
+                )}
                 <dt>Episode</dt>
                 <dd>
                   <CopyId id={e.episode_id} n={16} />
                 </dd>
-                <dt>Location</dt>
-                <dd>
-                  {e.path.map((seg, i) => (
-                    <span key={i} className="nowrap">
-                      {i > 0 && <span className="muted"> / </span>}
-                      {i < e.path.length - 1 ? (
-                        <button
-                          className="link"
-                          onClick={() => onFocus({ kind: "folder", path: e.path.slice(0, i + 1) })}
-                        >
-                          {seg || "∅"}
-                        </button>
-                      ) : (
-                        <span className="mono">{seg}</span>
-                      )}
-                    </span>
-                  ))}
-                </dd>
+                {!listed && (
+                  <>
+                    <dt>Location</dt>
+                    <dd>
+                      {e.path.map((seg, i) => (
+                        <span key={i} className="nowrap">
+                          {i > 0 && <span className="muted"> / </span>}
+                          {i < e.path.length - 1 ? (
+                            <button
+                              className="link"
+                              onClick={() => onFocus({ kind: "folder", path: e.path.slice(0, i + 1) })}
+                            >
+                              {seg || "∅"}
+                            </button>
+                          ) : (
+                            <span className="mono">{seg}</span>
+                          )}
+                        </span>
+                      ))}
+                    </dd>
+                  </>
+                )}
                 {e.about.length > 0 && (
                   <>
                     <dt>About</dt>
@@ -943,10 +983,58 @@ function EpisodePane({
             ) : (
               <div className="card card-pad muted">No facts were drawn from this episode.</div>
             )}
+            {listed && <SamePlace key={e.episode_id} e={e} sel={sel} onFocus={onFocus} />}
           </section>
         );
       }}
     </Loading>
+  );
+}
+
+/** How many other records from the same place an episode's page lists. */
+const SAME_PLACE = 5;
+
+/** The newest other source records from where this one came from (its channel, its repository, and anything filed
+ * under its own source, as a pull request's review threads are): each opens in its place. Nothing while there are
+ * none, or from a server that doesn't list source records. */
+function SamePlace({
+  e,
+  sel,
+  onFocus,
+}: {
+  e: EpisodeView;
+  sel: Selection;
+  onFocus: (f: Focus) => void;
+}) {
+  const [rows, setRows] = useState<EpisodeRow[]>([]);
+  useEffect(() => {
+    let live = true;
+    const source = [...new Set([e.source, groupOf(e.source)])];
+    browse<EpisodeList>({ op: "episodes", source, limit: SAME_PLACE + 1 }, sel).then(
+      (l) => live && setRows((l.episodes ?? []).filter((r) => r.episode_id !== e.episode_id).slice(0, SAME_PLACE)),
+      () => undefined,
+    );
+    return () => {
+      live = false;
+    };
+  }, [e.episode_id, sel]);
+  if (!rows.length) return null;
+  return (
+    <>
+      <div className="h-section">
+        More from the same place <span className="count">{rows.length}</span>
+      </div>
+      <div className="card ep-same">
+        {rows.map((r) => (
+          <button key={r.episode_id} className="ep-same-row" onClick={() => onFocus({ kind: "episode", id: r.episode_id })}>
+            <span className="ep-same-title">{r.title || sourceTitle(r.source)}</span>
+            <span className="muted" title={when(r.occurred_at)}>
+              {ago(r.occurred_at)}
+            </span>
+          </button>
+        ))}
+      </div>
+    </>
   );
 }
 
