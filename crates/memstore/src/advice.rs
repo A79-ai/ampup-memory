@@ -677,8 +677,8 @@ Every item of Steps, Pitfalls, Verification and Triggers you write ends with the
 `(runs: procedures)` for one taken from the procedures above. Each run names the person who asked it (P1, P2, ..., \
 or \"you\" in a person's own note): an item resting on one person's runs alone, such as how that person likes the \
 work done, is theirs, not the team's, unless their runs show it is how the work must be done here. Those labels \
-only tell people apart: never write P1, P2, ... in the note; say what part the person plays, or \"you\" in a \
-person's own note.
+only tell people apart: never refer to a person by their label in the note; say what part they play, or \"you\" \
+in a person's own note.
 Every item of Steps and Pitfalls also says why it works, as `(because: <cause>)`: the behavior of this \
 organization's systems that makes it matter (a setting, a file, an error message, a service's or tool's \
 behavior), named so someone could check it today. Write `(because: unknown)` when the runs show that it works \
@@ -4531,15 +4531,15 @@ async fn reflect(
 }
 
 /// Runs `shown` as the advisor reads them, for situation `this`'s note; with `seen` (the runs the note was last
-/// written from, [`run_tag`]s), each run it doesn't hold is marked new. `mine`: the note is a person's own.
+/// written from, [`run_tag`]s), each run it doesn't hold is marked new. `owner`: whose own note it is, if anyone's.
 fn runs_text(
     this: &str,
     shown: &[&Run],
     seen: Option<&BTreeSet<String>>,
     reflected: &HashMap<String, String>,
-    mine: bool,
+    owner: Option<&str>,
 ) -> String {
-    runs_text_as(this, shown, seen, reflected, false, mine)
+    runs_text_as(this, shown, seen, reflected, false, owner)
 }
 
 /// Whether run `r` is one an editor's note took in already: `seen` holds the runs the note was last written or
@@ -4557,10 +4557,10 @@ fn runs_text_as(
     seen: Option<&BTreeSet<String>>,
     reflected: &HashMap<String, String>,
     brief: bool,
-    mine: bool,
+    owner: Option<&str>,
 ) -> String {
     // Who asked each run, as P1, P2, ... in the order they first appear: whether a lesson is one person's or the
-    // team's, without their names. A person's own note's runs are all theirs: "you", which the note may say.
+    // team's, without their names. Where every run is the owner's (a person's own note), "you", which the note may say.
     let mut people: Vec<&str> = vec![];
     for r in shown {
         if !crate::runs::is_import(&r.asker) && !people.contains(&r.asker.as_str()) {
@@ -4583,7 +4583,9 @@ fn runs_text_as(
             // An imported run was asked by none of the team's people ([`imported`]): said so, never numbered as one.
             let asked = match crate::runs::is_import(&r.asker) {
                 true => "imported, graded elsewhere".to_string(),
-                false if mine && people.len() == 1 => "asked by you".to_string(),
+                false if owner.is_some_and(|o| people.iter().all(|p| crate::auth::acl::norm_id(p.trim()) == o)) => {
+                    "asked by you".to_string()
+                }
                 false => format!(
                     "asked by P{}",
                     people.iter().position(|p| *p == r.asker).unwrap_or(0) + 1
@@ -4870,7 +4872,7 @@ async fn note(
     procedures: &str,
     runs: &[&Run],
     min_people: usize,
-    mine: bool,
+    owner: Option<&str>,
     avoid: &[String],
     reflector: Option<&Extractor>,
     store: &Store,
@@ -4880,7 +4882,7 @@ async fn note(
     let shown = note_runs(runs);
     eprintln!("advice {this}: written from {}", shown_people(&shown));
     let reflected = reflect(reflector, store, scope, &shown).await;
-    let text = runs_text(&this, &shown, None, &reflected, mine);
+    let text = runs_text(&this, &shown, None, &reflected, owner);
     let had_procedures = !procedures.is_empty();
     let avoided = avoid
         .iter()
@@ -5308,7 +5310,7 @@ async fn edit(
     old: &str,
     seen: &BTreeSet<String>,
     min_people: usize,
-    mine: bool,
+    owner: Option<&str>,
     (served, tally): (&str, &BTreeMap<(String, String), ItemTally>),
     reflector: Option<&Extractor>,
     store: &Store,
@@ -5324,7 +5326,7 @@ async fn edit(
         .filter(|r| !seen_before(r, Some(seen)))
         .collect();
     let reflected = reflect(reflector, store, scope, &new).await;
-    let text = runs_text_as(&this, &shown, Some(seen), &reflected, true, mine);
+    let text = runs_text_as(&this, &shown, Some(seen), &reflected, true, owner);
     let had_procedures = !procedures.is_empty();
     let parsed = curate::Note::parse(old);
     let items = parsed.with_ids();
@@ -7145,7 +7147,7 @@ async fn learn_space_with(
     // other run (a person's session in the same scope) keeps the scope's bars, so it never writes a team note alone.
     let eval = evals(store, scope).await;
     // A person's own notes: their runs are labelled "you" for the writer ([`runs_text`]), never a team's.
-    let mine = space.owner.is_some();
+    let owner = space.owner.as_deref();
     let min_people = if space.owner.is_some() {
         1
     } else {
@@ -7615,7 +7617,7 @@ async fn learn_space_with(
                             text,
                             seen,
                             min_people,
-                            mine,
+                            owner,
                             (&served, judged),
                             reflector,
                             store,
@@ -7632,7 +7634,7 @@ async fn learn_space_with(
                             &procedures,
                             &rs,
                             min_people,
-                            mine,
+                            owner,
                             &avoid,
                             reflector,
                             store,
