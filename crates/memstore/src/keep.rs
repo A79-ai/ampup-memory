@@ -1728,19 +1728,22 @@ pub async fn with_about(
 
 /// The notes `who` wrote (`remember_memory`, the server's keep, a session's note; a run's trace and their profile
 /// aside) that hold every word of `matching`, newest first, at most 10: each episode id with the start of its text.
-/// What `forget_memory` answers when given words rather than an id, so the user can say which to forget.
+/// Beside them, the same of the records of their sessions ([`crate::SESSION_SOURCE`]: a session's record and its
+/// conversation), which can quote what they asked to remember. What `forget_memory` answers when given words rather
+/// than an id, so the user can say which to forget.
 pub async fn own_matching(
     session: &crate::Session,
     store: &crate::Store,
     who: &crate::Principal,
     matching: &str,
-) -> Result<Vec<(String, String)>> {
+) -> Result<(Vec<(String, String)>, Vec<(String, String)>)> {
     let own = format!("{}:{}:", crate::REMEMBER_SOURCE, who.user());
     let vis = session.vis();
     let snap = store
         .rows(&session.scope().namespace(), crate::EPISODES)
         .await?;
     let mut found: HashMap<String, i64> = HashMap::new();
+    let mut records: HashMap<String, i64> = HashMap::new();
     for b in snap.rows.iter() {
         let (ids, sources) = (crate::strings(b, "episode_id"), crate::strings(b, "source"));
         let (commits, at) = (
@@ -1758,14 +1761,42 @@ pub async fn own_matching(
                         || crate::origin::added(s)
                         || crate::origin::recorded(s))
             });
-            if theirs && vis.committed.contains(&commits[i]) && vis.can_see_episode(&ids[i], who) {
-                found.insert(ids[i].clone(), at[i].unwrap_or_default());
+            let record = sources[i]
+                .strip_prefix(&own)
+                .is_some_and(|s| s.starts_with(crate::SESSION_SOURCE));
+            if (theirs || record)
+                && vis.committed.contains(&commits[i])
+                && vis.can_see_episode(&ids[i], who)
+            {
+                let into = if theirs { &mut found } else { &mut records };
+                into.insert(ids[i].clone(), at[i].unwrap_or_default());
             }
         }
     }
-    let mut ids: Vec<(String, i64)> = found.into_iter().collect();
-    ids.sort_by_key(|(_, t)| std::cmp::Reverse(*t));
     let words: Vec<String> = matching.split_whitespace().map(str::to_lowercase).collect();
+    // ponytail: only the newest records are read, as a session's are many and long; a full-text index if an older
+    // copy needs finding.
+    Ok((
+        holding(session, store, found, &words, usize::MAX).await?,
+        holding(session, store, records, &words, RECORDS_READ).await?,
+    ))
+}
+
+/// How many of a person's newest session records [`own_matching`] reads.
+const RECORDS_READ: usize = 300;
+
+/// Of `episodes` (each with its time), the newest `read` at most, those whose text holds every one of `words`,
+/// newest first, at most 10: each id with the start of its text.
+async fn holding(
+    session: &crate::Session,
+    store: &crate::Store,
+    episodes: HashMap<String, i64>,
+    words: &[String],
+    read: usize,
+) -> Result<Vec<(String, String)>> {
+    let mut ids: Vec<(String, i64)> = episodes.into_iter().collect();
+    ids.sort_by_key(|(_, t)| std::cmp::Reverse(*t));
+    ids.truncate(read);
     let mut out = vec![];
     // Newest first, a page of bodies at a time, until ten match.
     for page in ids.chunks(64) {
