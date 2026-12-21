@@ -866,6 +866,9 @@ const CACHE_WRITE_TOKENS: [&str; 4] = [
     "llm.token_count.prompt_details.cache_write",
     "cache_creation_tokens",
 ];
+/// Of those written, the ones kept for an hour (priced at twice the input rate, not the 5-minute write rate): no
+/// OpenTelemetry or OpenInference name says them, so this is AmpUp Memory's Agent SDK tracer's.
+const CACHE_WRITE_1H_TOKENS: [&str; 1] = ["llm.token_count.prompt_details.cache_write_1h"];
 
 /// Where a model call says the prompt it was made from, and that prompt's version: OpenTelemetry's GenAI names
 /// (as [`memstore_core::genai_trace`] sends them) and Langfuse's.
@@ -1368,7 +1371,7 @@ impl Span {
         let u = crate::session_usage::ModelUsage {
             input: full as u64,
             cache_write: write as u64,
-            cache_write_1h: 0,
+            cache_write_1h: self.number(&CACHE_WRITE_1H_TOKENS) as u64,
             cache_read: read as u64,
             output: output as u64,
             calls: 1,
