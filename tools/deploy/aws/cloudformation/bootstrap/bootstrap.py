@@ -984,6 +984,9 @@ def kube_base(request, props, deadline):
             arn = next((lb["LoadBalancerArn"] for page in elb.get_paginator("describe_load_balancers").paginate()
                         for lb in page["LoadBalancers"] if lb["DNSName"].lower() == host.lower()), None)
             if arn:
+                # Before the Job's pods go (Auto Mode retires their node soon after): a refused token is told
+                # here, with the Job's own words, and not later as a Job that failed without saying why.
+                wait_enrolled(kube, props, deadline)
                 return {"AlbHostname": host, "AlbArn": arn}
         if time.time() > deadline:
             raise TimeoutError("the Ingress has no load balancer yet (kubectl -n memstore describe ingress memstore)")
@@ -1109,9 +1112,11 @@ def enrollment_refusal(kube, props):
         return f"AmpUp's control plane refused the enrollment ({line.strip()})"
     last = next((ln.strip() for ln in reversed(log.splitlines()) if ln.strip()), "")[:300]
     if not last:
-        why = ended.get("reason") or "no log"
-        return (f"the enrollment Job failed ({why}, exit code {ended.get('exitCode', '?')}) without saying why: "
-                "kubectl -n memstore describe job memstore-enroll")
+        # Its pods are gone (their node was retired), or it ended without a word.
+        how = f" ({ended['reason']}, exit code {ended.get('exitCode')})" if ended.get("reason") else ""
+        return (f"the enrollment Job failed{how} and left no record of why. Most often its token was refused: "
+                "expired (a Launch stack link works for 72 hours) or used by another stack. Get a new link on the "
+                "Billing page of AmpUp's console, then update this stack with its EnrollmentToken")
     return f"the enrollment Job couldn't reach AmpUp's control plane from the cluster's subnets: {last}"
 
 

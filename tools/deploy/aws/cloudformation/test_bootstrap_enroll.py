@@ -98,6 +98,14 @@ class TerminationMessage(unittest.TestCase):
         self.assertIn("OOMKilled", why)
         self.assertNotIn("reach", why)
 
+    def test_pods_gone_with_their_node_points_at_the_token_and_a_new_link(self):
+        kube = Kube(FAILED, log="")
+        kube.call = lambda *a, **k: (200, {"items": []})
+        why = b.enrollment_refusal(kube, props())
+        self.assertIn("left no record", why)
+        self.assertIn("new link", why)
+        self.assertNotIn("reach", why)
+
 
 class WaitEnrolled(unittest.TestCase):
     def test_enrolled_or_no_token_returns_at_once(self):
