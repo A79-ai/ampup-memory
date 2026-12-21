@@ -858,6 +858,13 @@ pub const SHARED_KEY: &str = "keep/shared/";
 const SHARE_NOTES: usize = 300;
 /// The most of one note it reads.
 const SHARE_NOTE_CHARS: usize = 400;
+/// The most groups one pass takes from the model's reply. Over 300 notes Haiku 5.5 named 7 to 17 groups a reply
+/// (a cap of 10 dropped the rest); each group taken can cost a rewrite call, so the count stays bounded.
+const SHARE_GROUPS: usize = 40;
+/// The grouping reply's cap, where the route sends one (none goes to OpenRouter). Over 300 notes Haiku 5.5 thought
+/// 19k to 31k tokens and then answered in 300 to 800 (about 40 a group); the cap counts both, so 16,000 stopped
+/// every reply in its thinking, and 800 left none. Every Claude model from 4.5 on takes 64,000.
+const SHARE_REPLY_TOKENS: u32 = 64_000;
 
 /// What each scope's last pass saw (a fingerprint of its notes and shared ones, and which of those the team reads),
 /// in this process: a scope with nothing new isn't read again by a model. Not a count: one note forgotten and
@@ -1091,9 +1098,15 @@ pub async fn share(store: &crate::Store, scope: &crate::Scope, model: &Extractor
          Return JSON only: {{\"shared\": [{{\"text\": \"one sentence\", \"notes\": [note numbers]}}]}}\n\n\
          Notes:\n{fence}\n{joined}\n{fence}"
     );
-    let reply = with_prompt(template, model.complete_with(&prompt, 800)).await?;
+    let (reply, whole) =
+        with_prompt(template, model.complete_whole(&prompt, SHARE_REPLY_TOKENS)).await?;
+    if !whole {
+        eprintln!(
+            "keep: share in {scope}: the grouping reply was cut short (its cap or a filter); groups after the cut are lost"
+        );
+    }
     let mut wrote = 0;
-    let found = groups(&reply);
+    let found = groups(&reply, SHARE_GROUPS);
     let groups_n = found.len();
     let (mut too_few, mut unbacked, mut empty, mut repeated) = (0, 0, 0, 0);
     let mut written: Vec<String> = vec![];
@@ -2197,8 +2210,8 @@ pub fn text_with_notes(mut text: String, (mine, team): (Vec<String>, Vec<String>
     text
 }
 
-/// The groups a share reply names: each sentence, with the note numbers that say it.
-pub(crate) fn groups(reply: &str) -> Vec<(String, Vec<usize>)> {
+/// The groups a share reply names, at most `most`: each sentence, with the note numbers that say it.
+pub(crate) fn groups(reply: &str, most: usize) -> Vec<(String, Vec<usize>)> {
     let Some(v) = reply
         .find('{')
         .zip(reply.rfind('}'))
@@ -2217,6 +2230,6 @@ pub(crate) fn groups(reply: &str) -> Vec<(String, Vec<usize>)> {
             (!text.is_empty() && text.len() <= 1000)
                 .then(|| (text.to_string(), notes.map(|n| n as usize).collect()))
         })
-        .take(10)
+        .take(most)
         .collect()
 }
