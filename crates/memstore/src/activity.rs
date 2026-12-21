@@ -398,15 +398,15 @@ fn serving<'a>(entries: impl Iterator<Item = &'a Logged>, since: i64) -> Value {
         BTreeMap::<String, usize>::new(),
     );
     let mut first: Option<i64> = None;
-    // Sessions and those served, by trend point (when each was asked).
+    // Sessions and those served, by trend point (when each was asked). One asked before the window but active in it
+    // counts in the oldest point, so the points add up to the window's sessions.
     let (step, starts) = points_since(since);
     let mut points = vec![(0usize, 0usize); starts.len()];
     for l in entries {
         let Some(s) = &l.session else { continue };
-        if let Some(i) = starts.iter().rposition(|&t| t <= l.asked_at) {
-            points[i].0 += 1;
-            points[i].1 += usize::from(was_served(s));
-        }
+        let i = starts.iter().rposition(|&t| t <= l.asked_at).unwrap_or(0);
+        points[i].0 += 1;
+        points[i].1 += usize::from(was_served(s));
         let caller = if crate::sessions::automated(l) {
             "programs"
         } else {
