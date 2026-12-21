@@ -2954,6 +2954,7 @@ impl Store {
         futures::stream::iter(ids.into_iter().map(|id| {
             let (io, path) = (io.clone(), body_path(&episodes, &id));
             async move {
+                crate::bodies::forget(&path);
                 if let Err(e) = io.delete(&path).await
                     && crate::with_retries(|| async { Ok(io.exists(&path).await?) }).await?
                 {
