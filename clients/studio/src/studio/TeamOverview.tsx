@@ -544,7 +544,7 @@ function TrendChart({
 
 /** Sessions served a team note against those the holdout withheld it from, one row a figure, each with a bar of how
  * much better (or worse) served did; a row opens its detail. */
-function Arms({ sv, onOpen }: { sv: Savings; onOpen: (id: string) => void }) {
+function Arms({ sv, on, onOpen }: { sv: Savings; on?: string | null; onOpen: (id: string) => void }) {
   const m = sv.matched!;
   const rows = METRICS.map((mt) => {
     const a = mt.of(m.advice, wholeOf(sv, "advice"));
@@ -592,7 +592,8 @@ function Arms({ sv, onOpen }: { sv: Savings; onOpen: (id: string) => void }) {
             {rows.map(({ mt, a, b, r }) => (
               <tr
                 key={mt.id}
-                className="tov-row"
+                className={`tov-row${on === mt.id ? " on" : ""}`}
+                aria-current={on === mt.id || undefined}
                 tabIndex={0}
                 onClick={() => onOpen(mt.id)}
                 onKeyDown={(e) => (e.key === "Enter" || e.key === " ") && (e.preventDefault(), onOpen(mt.id))}
@@ -706,17 +707,29 @@ function Usage({ ac, s, onOpen }: { ac: Activity | undefined; s: Sessions; onOpe
   );
 }
 
-/** Whether figure `id` is one of the usage strips rather than a row of the served against held-out table. */
-export const isUsage = (id: string) => USAGE.some((u) => u.id === id);
-
-/** Every figure the Overview opens in full, as the page's Filter offers them: its id and name. */
-export const METRIC_CHOICES: [string, string][] = [
-  ...METRICS.map((x): [string, string] => [x.id, x.label]),
-  ...USAGE.map((x): [string, string] => [x.id, x.label]),
-];
+/** The panel a figure opens in, over the Overview's right side as a trace opens beside its list, the table still in
+ * view: closed by its button or Escape. */
+function MetricPanel({ label, onClose, children }: { label: string; onClose: () => void; children: React.ReactNode }) {
+  useEffect(() => {
+    const esc = (e: KeyboardEvent) => e.key === "Escape" && onClose();
+    document.addEventListener("keydown", esc);
+    return () => document.removeEventListener("keydown", esc);
+  }, [onClose]);
+  return (
+    <aside className="tov-panel" aria-label="Metric details">
+      <div className="tov-panel-bar">
+        <span className="ap-muted ap-small">{label}</span>
+        <button type="button" className="tov-panel-x" aria-label="Close" title="Close" onClick={onClose}>
+          ×
+        </button>
+      </div>
+      {children}
+    </aside>
+  );
+}
 
 /** One figure in full: served against held out (or, for a usage figure, its one line), by point, and what goes into
- * it. The page's Filter moves between them all. */
+ * it. */
 function MetricDetail({
   id,
   sv,
@@ -1123,8 +1136,6 @@ export function TeamOverview({
   q,
   onUser,
   onTrace,
-  open,
-  onOpen,
 }: {
   sel: Selection;
   days: number;
@@ -1136,11 +1147,10 @@ export function TeamOverview({
   onUser: (user: string) => void;
   /** Opens a session's trace. */
   onTrace: (id: string) => void;
-  /** The figure opened in full (`METRIC_CHOICES`), or none for the overview; the page's Filter picks among them. */
-  open: string | null;
-  onOpen: (id: string | null) => void;
 }) {
   const scope = JSON.stringify([sel.org, sel.team, sel.branch]);
+  // The figure open in its side panel, if any.
+  const [open, onOpen] = useState<string | null>(null);
   const sessions = useRead<Sessions>(`${scope}:${days}:${started}`, () =>
     browse<Sessions>(
       {
@@ -1237,23 +1247,20 @@ export function TeamOverview({
     ],
   ];
   // A figure opened in full, in place of the overview.
-  if (open) {
-    if (!savings.ready || !activity.ready) return <p className="ap-pad ap-muted">Reading the figure…</p>;
-    return (
-      <MetricDetail
-        id={open}
-        sv={savings.data}
-        ac={activity.data}
-        s={s}
-      />
-    );
-  }
-
   const noAdvice = contrib.data && contrib.data.notes_from_people === 0;
   const maxDay = Math.max(0, ...(prs?.merged_by_day ?? []));
 
   return (
     <>
+      {open && (
+        <MetricPanel label={USAGE.some((u) => u.id === open) ? "All memory" : "Team notes vs held out"} onClose={() => onOpen(null)}>
+          {!savings.ready || !activity.ready ? (
+            <p className="ap-pad ap-muted">Reading the figure…</p>
+          ) : (
+            <MetricDetail id={open} sv={savings.data} ac={activity.data} s={s} />
+          )}
+        </MetricPanel>
+      )}
       <dl className="trs-tiles">
         {tiles.map(([label, value, small, title]) => (
           <div key={label} title={title}>
@@ -1268,7 +1275,7 @@ export function TeamOverview({
         ))}
       </dl>
 
-      {savings.data?.matched && <Arms sv={savings.data} onOpen={onOpen} />}
+      {savings.data?.matched && <Arms sv={savings.data} on={open} onOpen={onOpen} />}
       <Usage ac={activity.data} s={s} onOpen={onOpen} />
 
       <Section
