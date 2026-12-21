@@ -741,6 +741,31 @@ async fn no_read_path_returns_memory_from_outside_the_callers_scope() {
     );
     let (status, raw) = post(&format!("{s}/search"), &carol_otel, &json!({"query": "x"})).await;
     assert_eq!(status, 403, "carol's personal ingest key reading: {raw}");
+    // Not an org's own ingest key: it manages no installations (answered before every other route).
+    let (status, raw) = post(
+        &format!("{s}/installations"),
+        &carol_otel,
+        &json!({"op": "list"}),
+    )
+    .await;
+    assert_eq!(
+        status, 401,
+        "carol's personal ingest key on /installations: {raw}"
+    );
+    // Made a viewer, carol only reads: her key sends nothing until she may write again.
+    let role =
+        |r: &str| json!({"op": "add_member", "org": "acme", "user": "carol@acme.com", "role": r});
+    let (status, raw) = post(&format!("{s}/admin"), ADMIN_KEY, &role("viewer")).await;
+    assert_eq!(status, 200, "carol made a viewer: {raw}");
+    let (status, raw) = send(carol_otel.clone(), "user:carol@acme.com").await;
+    assert_eq!(status, 403, "a viewer's personal ingest key: {raw}");
+    let (status, raw) = post(&format!("{s}/admin"), ADMIN_KEY, &role("member")).await;
+    assert_eq!(status, 200, "carol a member again: {raw}");
+    let (status, raw) = send(carol_otel.clone(), "user:carol@acme.com").await;
+    assert_eq!(
+        status, 200,
+        "carol's personal ingest key, a member again: {raw}"
+    );
     // An ingest key made with readers names them for every export it sends, as a tracing platform's project key
     // does: the exporter sends the key alone, and what it sends reaches carol alone, as above (every other caller
     // below is refused the trace). An export's x-memstore-readers may narrow the key's readers, never widen them:
