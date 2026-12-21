@@ -14,13 +14,14 @@ globalThis.AMPUP_MEMORY_SITES = [
       '#prompt-textarea[contenteditable="true"]',
       'div[contenteditable="true"]#prompt-textarea',
       // Signed in, the composer is a ProseMirror editor inside the composer form with no id (as of December 2026).
+      'form[data-chatgpt-composer] div.ProseMirror[contenteditable="true"]',
       'form[data-type="unified-composer"] div.ProseMirror[contenteditable="true"]',
       'form div.ProseMirror[contenteditable="true"]',
       'textarea[name="prompt"]',
       "textarea#mobile-composer-prompt",
       'form textarea[aria-label*="ChatGPT" i]',
     ],
-    anchor: ['form[data-type="unified-composer"]', "form"],
+    anchor: ["form[data-chatgpt-composer]", 'form[data-type="unified-composer"]', "form"],
   },
   {
     name: "Claude",
