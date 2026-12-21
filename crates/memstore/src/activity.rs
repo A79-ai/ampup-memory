@@ -357,9 +357,11 @@ fn was_served(s: &crate::qa_log::SessionPart) -> bool {
 
 /// A window's trend points since `since` (µs) up to now: a day each over [`DAILY_UP_TO`] days or fewer, else a week,
 /// the oldest taking the days left over (as the savings report's `trend`). Its step in days, and each point's start.
+/// Points cover at most [`TREND_DAYS_AT_MOST`] days, as the savings report's window does: a longer window's oldest
+/// point takes the rest, so an admin's read of years stays a year of points.
 fn points_since(since: i64) -> (i64, Vec<i64>) {
     let now = crate::now_micros();
-    let days = ((now - since) / DAY_MICROS).max(1);
+    let days = ((now - since) / DAY_MICROS).clamp(1, TREND_DAYS_AT_MOST);
     let step = if days <= DAILY_UP_TO { 1 } else { 7 };
     let n = (days / step).max(1);
     let starts = (0..n)
@@ -374,6 +376,7 @@ fn points_since(since: i64) -> (i64, Vec<i64>) {
     (step, starts)
 }
 const DAILY_UP_TO: i64 = 7;
+const TREND_DAYS_AT_MOST: i64 = 365;
 
 /// When advice was served and when it wasn't, over `entries`' sessions and their lookups since `since` (µs): in sum,
 /// by outcome, by moment, by caller (people, or programs: sessions a program ran, [`crate::sessions::automated`]),
