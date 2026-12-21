@@ -381,8 +381,14 @@ function said(
   }
 }
 
+/** A kind's card opens its sessions in the table, or, when they are what it shows, clears that. */
+const goes = (key: string, on: string, onTopic: (key: string | null) => void) => ({
+  on: key === on,
+  go: () => onTopic(key === on ? null : key),
+});
+
 /** An insight as the section's looks draw it: its figure, and this kind against all sessions. */
-function worthOf(i: Insight, everyone: boolean, onTopic: (key: string) => void): Worth {
+function worthOf(i: Insight, everyone: boolean, onTopic: (key: string | null) => void, on: string): Worth {
   const s = said(i, everyone);
   const base = { tone: s.tone as Tone, kind: s.tag, title: s.title, line: s.line };
   const all = everyone ? "All sessions" : "All yours";
@@ -405,7 +411,7 @@ function worthOf(i: Insight, everyone: boolean, onTopic: (key: string) => void):
           each: `Each dot ${money(i.overall_median_usd)}, the median session`,
           more: Math.round(x) > 60 ? Math.round(x) - 60 : undefined,
         },
-        go: () => onTopic(i.kind.key),
+        ...goes(i.kind.key, on, onTopic),
       };
     }
     case "went_wrong": {
@@ -425,7 +431,7 @@ function worthOf(i: Insight, everyone: boolean, onTopic: (key: string) => void):
           each: "Each dot a session with an outcome; lit, it went wrong",
           more: i.with_outcome > 60 ? i.with_outcome - 60 : undefined,
         },
-        go: () => onTopic(i.kind.key),
+        ...goes(i.kind.key, on, onTopic),
       };
     }
     case "tool": {
@@ -462,7 +468,7 @@ function worthOf(i: Insight, everyone: boolean, onTopic: (key: string) => void):
           each: "Each dot a session; none was handed a note",
           more: i.sessions > 60 ? i.sessions - 60 : undefined,
         },
-        go: () => onTopic(i.kind.key),
+        ...goes(i.kind.key, on, onTopic),
       };
   }
 }
@@ -470,14 +476,17 @@ function worthOf(i: Insight, everyone: boolean, onTopic: (key: string) => void):
 /** The kinds of task worth a look, each opening its sessions in the table below. */
 export function Insights({
   list,
+  on,
   onTopic,
   everyone = false,
 }: {
   list: Insight[];
-  onTopic: (key: string) => void;
+  /** The kind of task the table shows (`?topic=`), or "". */
+  on: string;
+  onTopic: (key: string | null) => void;
   /** Counted over everyone's sessions, not the reader's own. */
   everyone?: boolean;
 }) {
   if (!list.length) return null;
-  return <WorthALook list={list.map((i) => worthOf(i, everyone, onTopic))} />;
+  return <WorthALook list={list.map((i) => worthOf(i, everyone, onTopic, on))} />;
 }

@@ -86,6 +86,7 @@ const FILTER_MODAL = { title: "Filter traces", note: "Saved filter preferences" 
 /** The options the Traces list's Filter sets, kept between visits (`useStickyOptions`). */
 const FILTER_KEYS = ["days", "arm", "outcome", "topic", "started", "source", "service", "type", "group", "feedback", "scored"] as const;
 /** Each of them at its default (left out of the link): the Filter's Reset to default. */
+const KEPT_KEYS = FILTER_KEYS.filter((k) => k !== "topic");
 const CLEARED: Record<string, null> = Object.fromEntries(FILTER_KEYS.map((k) => [k, null]));
 
 /** The Sessions tab's views, an admin's to pick in its Filter. */
@@ -539,7 +540,8 @@ function TraceSessions({
   const agent = named || names?.[0] || "";
 
   // The Filter's choices are kept between visits: a link naming none of them opens on the reader's last.
-  useStickyOptions("studio.traces.filter", FILTER_KEYS);
+  // A topic isn't kept: it is where a "Worth a look" card went, and the sidebar's Traces starts from none.
+  useStickyOptions("studio.traces.filter", KEPT_KEYS);
   const [days, setDays] = useChoice("days", WINDOWS, 30);
   const [arm, setArm] = useOption("arm");
   const [outcome, setOutcome] = useOption("outcome");
@@ -1269,7 +1271,16 @@ function TraceSessions({
             above={
               !open &&
               via !== "otel" && (
-                <Insights list={own.answer!.insights ?? []} onTopic={(k) => setKind(k)} everyone={!mine} />
+                <Insights
+                  list={own.answer!.insights ?? []}
+                  on={kind}
+                  onTopic={(k) => {
+                    // A step Back undoes.
+                    history.pushState(history.state, "", location.href);
+                    setKind(k);
+                  }}
+                  everyone={!mine}
+                />
               )
             }
             list={{

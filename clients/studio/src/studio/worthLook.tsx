@@ -23,6 +23,8 @@ export interface Worth {
   /** For the dot fields: how many dots, how many lit, what a dot is. */
   units: { n: number; lit: number; each: string; more?: number };
   go?: () => void;
+  /** Its sessions are the ones the table shows: clicking it again clears that. */
+  on?: boolean;
 }
 
 const still = () => typeof matchMedia !== "undefined" && matchMedia("(prefers-reduced-motion: reduce)").matches;
@@ -61,14 +63,24 @@ function Counted({ text }: { text: string }) {
 /** The card's way in: the kind's sessions, or nothing for a tool. */
 function Go({ w, children, className }: { w: Worth; children: ReactNode; className: string }) {
   return w.go ? (
-    <button type="button" className={`${className} wl-goes`} onClick={w.go}>
+    <button type="button" className={`${className} wl-goes${w.on ? " is-on" : ""}`} aria-pressed={!!w.on} onClick={w.go}>
       {children}
     </button>
   ) : (
     <div className={className}>{children}</div>
   );
 }
-const goSay = (w: Worth) => (w.go ? <span className="wl-go">Show its sessions</span> : null);
+const goSay = (w: Worth) =>
+  !w.go ? null : w.on ? (
+    <span className="wl-go wl-go-on">
+      <span className="wl-go-state">Showing its sessions</span>
+      <span className="wl-clear">
+        Clear <span aria-hidden="true">×</span>
+      </span>
+    </span>
+  ) : (
+    <span className="wl-go">Show its sessions</span>
+  );
 
 function Ruled({ list }: { list: Worth[] }) {
   return (
