@@ -1775,8 +1775,10 @@ const SEND_GIVE_UP: usize = 20;
 
 /// Where the sessions an index sent to this memory (its server, org, team and scope) are listed, one id a line: a
 /// session sent that way has no hooks' line in its transcript, so without the list every later run (and its
-/// estimate) counts it to send again.
+/// estimate) counts it to send again. Never cleared: a session the person forgot in the memory isn't sent again;
+/// removing the file sends them all again.
 fn sent_file(client: &Client) -> PathBuf {
+    use sha2::{Digest, Sha256};
     let to = [
         Some(client.url.as_str()),
         client.org.as_deref(),
@@ -1784,10 +1786,10 @@ fn sent_file(client: &Client) -> PathBuf {
         client.scope.as_deref(),
     ]
     .map(Option::unwrap_or_default)
-    .join(" ");
-    let name: String = to
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+    .join("\n");
+    let name: String = Sha256::digest(to.as_bytes())[..16]
+        .iter()
+        .map(|b| format!("{b:02x}"))
         .collect();
     crate::client::config_dir().join("indexed").join(name)
 }
