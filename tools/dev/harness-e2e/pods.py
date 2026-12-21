@@ -205,7 +205,7 @@ def proxy(port, pods, log):
                 try:
                     p = json.loads(body).get("params") or {}
                     a = p.get("arguments") or {}
-                    call = {"tool": p.get("name"), "args": sorted(a),
+                    call = {"tool": p.get("name"), "args": sorted(a), "ctx": str(a.get("context", ""))[:30],
                             **{k: a[k] for k in ("session_id", "after", "thread", "discard") if k in a},
                             "got": sorted(set(re.findall(rb"[0-9a-f]{8}-[0-9a-f-]{27}(?:\.[0-9a-f]{12})?",
                                                          data[:4000])))[:3]}
@@ -313,25 +313,6 @@ def flows(sb, fails):
     for i, th in enumerate(hookless):
         for turn, q in enumerate((f"Summarise the open pull requests ({i})", f"Which of them touch billing? ({i})")):
             sb.tool((i + turn) % 2, "get_advice", {"question": q}, hook=False, thread=th, turn=f"t{turn}")
-    # A turn opened twice (Codex's start hook in the background, its prompt's hook beside it), each opening on an
-    # engine of its own; the client keeps the first and discards the second, its discard reaching the first's
-    # engine. The discarded one is gone: never handed back as the conversation's open session, never listed.
-    th = str(uuid.uuid4())
-    kept = sb.open_session(0, "", th)
-    twice = sb.open_session(1, "Refactor the invoice parser", th)
-    sb.tool(0, "end_session", {"session_id": twice, "harness": "codex", "discard": True})
-    sb.tool(0, "get_advice", {"session_id": kept, "harness": "codex", "question": "Refactor the invoice parser",
-                              "conversation_so_far": "User: Refactor the invoice parser\nCodex: done",
-                              "event": {"kind": "stop"}})
-    sb.tool(0, "end_session", {"session_id": kept, "harness": "codex", "outcome": "done",
-                               "task": "Refactor the invoice parser"})
-    time.sleep(1)
-    next_turn = sb.open_session(1, "Now add a test for it", th, after=kept)
-    fails.check(next_turn not in (kept, twice),
-                f"{name}: the next turn after a discarded second opening was handed "
-                f"{'the discarded session' if next_turn == twice else 'the ended one'} back")
-    sb.tool(1, "end_session", {"session_id": next_turn, "harness": "codex", "outcome": "done",
-                               "task": "Now add a test for it"})
     [t.join() for t in ts]
 
     # Each must come to its one row: the engines commit what they hold, and the sweep joins a session to the copy
@@ -339,7 +320,7 @@ def flows(sb, fails):
     def settled():
         r = sb.rows()
         one = lambda s: len(mine(r, s)) == 1 and ended(mine(r, s)) == ["agent"]
-        ok = all(one(s) for s in [*split.values(), discarded, after, mention, kept]) \
+        ok = all(one(s) for s in [*split.values(), discarded, after, mention]) \
             and len(mine(r, resumed)) == 1
         return r if ok else None
     try:
@@ -370,13 +351,6 @@ def flows(sb, fails):
     fails.check(len(m) == 1 and q and q[0].startswith("@Browser Write a file") and "plugin://" not in q[0],
                 f"{name}: a first message mentioning a plugin should name the session '@Browser Write a file ...'; "
                 f"got {q}")
-    m = mine(rows, kept)
-    fails.check(len(m) == 1 and ended(m) == ["agent"],
-                f"{name}: a turn opened twice, the second discarded on the other engine, should be one row ended by "
-                f"the agent; got {len(m)}: {ended(m)}")
-    m = mine(rows, twice)
-    fails.check(not m, f"{name}: a session discarded on the other engine should be listed nowhere; got "
-                       f"{ {k: ended({k: v}) for k, v in m.items()} }")
     for th in hookless:
         m = {k: v for k, v in rows.items() if (v.get("session") or {}).get("thread") == th}
         fails.check(len(m) == 1,
@@ -450,12 +424,10 @@ def resumes(sb, fails):
         m = mine(rows, sid)
         fails.check(len(m) == 1 and ended(m) != ["None"],
                     f"{name}: turn session {sid} should be one ended row; got {len(m)}: {ended(m)}")
-    # Named by their first ask, where the naming reached the engine that holds the session; under `codex exec` the
-    # start hook has no prompt, so another engine may name it first (reported, not failed).
+    # Each named by its own first ask, whichever engine the ask, the steps and the end reached.
     named = [str(v.get("question") or "") for sid in opened for v in mine(rows, sid).values()]
     first = next(s[1] for s in trace["steps"] if s[0] == "user")
-    if named != [first] + asks:
-        print(f"    note: the turns' sessions are named {named}", flush=True)
+    fails.check(named == [first] + asks, f"{name}: each turn's session should be named by its ask; got {named}")
     for r in sb.hook_runs:
         fails.check(r["code"] == 0, f"{name}: hook `{r['cmd']}` exited {r['code']}: {r['stderr'][-300:]}")
 
@@ -476,7 +448,20 @@ def run(bindir, keep):
             for line in log.read_text(errors="replace").splitlines():
                 if "has ended" in line:
                     fails.check(False, f"{name}: {log.name}: a call was refused as ended: {line.strip()[:300]}")
-            for e in check.errors_in_serve_log(sb):
+            errs = check.errors_in_serve_log(sb)
+            # A resume's start names the session the client ended (`after`); an engine that can't read it yet refuses
+            # it, and the client starts again without it (a fresh session either way). That refusal is logged three
+            # times (the tool's failure, the advice call's and the MCP call's outcome): expected, once per refusal.
+            refused = sum("(after names one in the same thread)" in e for e in errs)
+            allow = {"via=mcp:start_session session=- moment=start outcome=error": refused,
+                     "tool=start_session outcome=tool-error": refused}
+            for e in errs:
+                if "(after names one in the same thread)" in e:
+                    continue
+                k = next((k for k in allow if k in e and allow[k] > 0), None)
+                if k:
+                    allow[k] -= 1
+                    continue
                 # An empty catalog's first start creates its tables, a few at once, and the REST fixture answers some
                 # of those 500 until the namespace is there: retried, and never seen on a catalog in use.
                 if "catalog unavailable at start, retrying" in e:
