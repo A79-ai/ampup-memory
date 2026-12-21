@@ -172,8 +172,10 @@ edge, before anything reaches the load balancer or the engine:
   off the VPN gets the 403, which names its address.
 - The distribution answers IPv4 only, so every client is matched by its IPv4 address.
 - The stack's own setup (its bootstrap function creates your org through the engine's `/admin`) runs from AWS's
-  addresses, not yours: it sends a random pass the function lets through. The pass is made when `AllowedCidrs` is
-  set or changed, kept out of the stack's events and API, and stripped before the request reaches the engine.
+  addresses, not yours: it sends a random pass the function lets through for `POST /admin` only, which still needs
+  the stack's admin key. The pass is made again whenever `AllowedCidrs` changes and at each release, kept out of the
+  stack's events and API, and stripped before the request reaches the engine. Anyone in your account who may read
+  CloudFront functions can read it.
 - Nothing else reaches the address: the control plane never calls it (the engine reports out to it), and the
   deployment agent works inside the cluster.
 - Change or clear `AllowedCidrs` in a stack update; it takes effect within a few minutes.

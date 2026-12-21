@@ -936,7 +936,8 @@ Resources:
         OriginProtocolPolicy: http-only
 
   # A random pass the stack's own setup sends (the bootstrap function's /admin calls come from AWS's addresses, not the
-  # allowed networks). A new one with each change of AllowedCidrs; the function never logs it.
+  # allowed networks). It opens POST /admin only, which still needs the admin key. A new one with each change of
+  # AllowedCidrs and each release (CodeKey); the function never logs it.
   FenceKey:
     Type: Custom::FenceKey
     Condition: Fenced
@@ -944,6 +945,7 @@ Resources:
       ServiceToken: !GetAtt BootstrapFunction.Arn
       ServiceTimeout: 60
       AllowedCidrs: !Ref AllowedCidrs
+      CodeKey: !Ref BootstrapCodeKey
 
   # AllowedCidrs, enforced at CloudFront's edge before any request reaches the engine. CloudFront's viewer address is
   # the client's own (CloudFront is the first hop), and the distribution answers IPv4 only, so every client is matched.
@@ -982,7 +984,7 @@ Resources:
           function handler(event) {
             var req = event.request, pass = req.headers['x-ampup-memory-fence'];
             delete req.headers['x-ampup-memory-fence'];
-            if (pass && pass.value === KEY) return req;
+            if (pass && pass.value === KEY && req.method === 'POST' && req.uri === '/admin') return req;
             var ip = ip4(event.viewer.ip);
             for (var i = 0; ip >= 0 && i < RANGES.length; i++) {
               if (ip >= RANGES[i][0] && ip < RANGES[i][0] + RANGES[i][1]) return req;

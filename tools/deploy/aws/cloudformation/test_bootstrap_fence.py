@@ -40,12 +40,13 @@ def allowed_pattern():
 
 @unittest.skipUnless(shutil.which("node"), "node isn't installed")
 class Fence(unittest.TestCase):
-    def run_fn(self, cidrs, ip, headers=None, key="pass-123"):
+    def run_fn(self, cidrs, ip, headers=None, key="pass-123", method="POST", uri="/admin"):
         script = function_code(cidrs, key) + "\n" + (
-            "var ev = {viewer: {ip: %s}, request: {uri: '/mcp', headers: %s}};\n"
+            "var ev = {viewer: {ip: %s}, request: {method: %s, uri: %s, headers: %s}};\n"
             "var out = handler(ev);\n"
             "console.log(JSON.stringify({status: out.statusCode || 200, headers: out.headers || {}, "
-            "body: out.body ? out.body.data : ''}));\n") % (json.dumps(ip), json.dumps(headers or {}))
+            "body: out.body ? out.body.data : ''}));\n") % (json.dumps(ip), json.dumps(method), json.dumps(uri),
+                                                           json.dumps(headers or {}))
         out = subprocess.run(["node", "-e", script], capture_output=True, text=True, check=True).stdout
         return json.loads(out)
 
@@ -70,6 +71,11 @@ class Fence(unittest.TestCase):
         self.assertEqual(out["status"], 200)
         self.assertNotIn("x-ampup-memory-fence", out["headers"])
         self.assertIn("authorization", out["headers"])
+
+    def test_the_pass_opens_post_admin_only(self):
+        h = {"x-ampup-memory-fence": {"value": "pass-123"}}
+        for method, uri in (("POST", "/mcp"), ("GET", "/admin"), ("POST", "/admin/x")):
+            self.assertEqual(self.run_fn("203.0.113.0/24", "52.1.2.3", h, method=method, uri=uri)["status"], 403, uri)
 
     def test_a_wrong_pass_or_an_odd_address_is_refused(self):
         self.assertEqual(self.run_fn("203.0.113.0/24", "52.1.2.3",
