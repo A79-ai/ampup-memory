@@ -180,6 +180,7 @@ cut_links() {
   local old pol signers m stored
   exists "$SIGNER" || die "$SIGNER isn't set up: there are no links to cut (access.sh setup)"
   old=$(uid_of "$SIGNER")
+  [ -n "$old" ] || die "couldn't read $SIGNER's uniqueId"
   pol=$(signer_policy)
   signers=$(python3 -c 'import json,sys; [print(m) for b in json.load(sys.stdin).get("bindings",[]) if b["role"]=="roles/iam.serviceAccountTokenCreator" for m in b["members"] if not m.startswith("deleted:")]' <<< "$pol")
   gcloud iam service-accounts delete "$SIGNER" --project $P --quiet ||
@@ -193,7 +194,9 @@ cut_links() {
   echo "every download link sent so far stops working now"
   if [ -z "$signers" ]; then echo "nobody could sign links: access.sh setup makes the account again"; return; fi
   for m in $signers; do setup "$m"; done
-  [ "$(uid_of "$SIGNER")" != "$old" ] || die "$SIGNER came back as the same account: check it before making links"
+  local new
+  new=$(uid_of "$SIGNER")
+  { [ -n "$new" ] && [ "$new" != "$old" ]; } || die "couldn't confirm $SIGNER is a new account: check it before making links"
 }
 
 list() {
@@ -257,7 +260,10 @@ pulls() {
 }
 
 setup() {
-  local who=${1:-user:$(gcloud config get-value account 2> /dev/null)}
+  # Who may sign: a person or a group, through member() like every grant, so revoke can always take it away.
+  local who
+  who=$(member "${1:-user:$(gcloud config get-value account 2> /dev/null)}")
+  [[ $who == user:* || $who == group:* ]] || die "only a person or a group can sign links: '$1'"
   if ! exists "$SIGNER"; then
     gcloud iam service-accounts create "${SIGNER%%@*}" --project $P --display-name "AmpUp Memory on-prem: signs tarball download links"
   fi
