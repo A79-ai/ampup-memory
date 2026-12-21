@@ -40,10 +40,15 @@ to see the trace a `query()` run gets once it is traced at all.
   calls and failed tool calls with the transcripts';
 - that each session was settled by the program's grade;
 - the trace's tokens and tool spans with what the run held: the replies the program read and its sub-agents' work up
-  to the run's last result. What came after the program stopped reading (a background sub-agent still at work, Claude
-  Code's reply to its report) is in the session only;
+  to the run's last result, and the calls no transcript keeps (the one that titles a session). What came after the
+  program stopped reading (a background sub-agent still at work, Claude Code's reply to its report) is in the session
+  only;
 - a model-call span (kind LLM) per reply the run held, no more, each with that reply's tokens as its transcript says,
-  a sub-agent's under its agent span and the main agent's under the run's.
+  a sub-agent's under its agent span and the main agent's under the run's;
+- where a trace has a span for the calls no transcript keeps, that its tokens and cost are what the run's result
+  added to Claude Code's totals (which count every earlier run of the session);
+- each tool span under the model call that asked for it, and each sub-agent's span under the tool call that started
+  it.
 
 `FAST=1` replays as fast as the SDK takes it instead of at the recorded pace, as a run that follows another sooner
 than it did live (a resumed run must still count only its own replies).

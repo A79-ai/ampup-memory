@@ -40,12 +40,21 @@ def truth(cassette: dict[str, Any]) -> dict[str, Any]:
     report), which only the session has."""
     replies: dict[str, dict[str, Any]] = {}
     results = 0
+    # What each run's result says it added: Claude Code's totals count every earlier run of the session.
+    runs: list[dict[str, Any]] = []
+    last: dict[str, tuple[int, float]] = {}
     for ev in cassette["events"]:
         m = ev["msg"]
         if ev["dir"] != "r":
             continue
         if m.get("type") == "result":
             results += 1
+            used = sum(int(u.get(k) or 0) for u in (m.get("modelUsage") or {}).values()
+                       for k in ("inputTokens", "outputTokens", "cacheReadInputTokens", "cacheCreationInputTokens"))
+            cost = float(m.get("total_cost_usd") or 0)
+            was = last.get(m.get("session_id"), (0, 0.0))
+            runs.append({"session": m.get("session_id"), "tokens": used - was[0], "cost": cost - was[1]})
+            last[m.get("session_id")] = (used, cost)
         msg = m.get("message") if isinstance(m.get("message"), dict) else {}
         if m.get("type") == "assistant" and msg.get("id") and isinstance(msg.get("usage"), dict):
             replies[msg["id"]] = msg["usage"]
@@ -88,6 +97,7 @@ def truth(cassette: dict[str, Any]) -> dict[str, Any]:
     seen = {i: u for i, u in transcript.items() if i in replies or i in in_run}
     return {
         "results": results,
+        "runs": runs,
         "stream_replies": len(replies),
         "transcript_replies": len(transcript),
         "transcript_tokens": sum(tokens(u) for u in transcript.values()),
@@ -100,23 +110,45 @@ def truth(cassette: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def model_calls(mem: str, traces: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def model_calls(mem: str, traces: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[str]]:
     """Each trace's model-call spans (OpenInference kind LLM): its reply id, tokens, and whether it sits under the
-    run's span or under a sub-agent's."""
-    out = []
+    run's span or under a sub-agent's; and what is wrong with the rest of its tree. Each trace's row gets its
+    `unlogged` tokens (the span for calls no transcript keeps) and its result's attributes."""
+    out, diffs = [], []
     for tr in traces:
         spans = [x["span"] for x in browse(mem, "otel_trace", trace_id=tr["trace_id"]).get("spans", [])]
         attrs = {s.get("spanId"): _attrs(s) for s in spans}
         by_id = {s.get("spanId"): s for s in spans}
+        kind = lambda s: str(attrs.get(s.get("spanId"), {}).get("openinference.span.kind", "")).upper()  # noqa: E731
+        top = next((s for s in spans if not s.get("parentSpanId")), {})
+        tr["result"] = {k: v for k, v in attrs.get(top.get("spanId"), {}).items() if k.startswith("claude_agent_sdk.")}
+        tr["unlogged"] = 0
+        asked: dict[str, str] = {}
         for s in spans:
             a = attrs[s.get("spanId")]
-            if str(a.get("openinference.span.kind", "")).upper() != "LLM":
+            if kind(s) != "LLM":
                 continue
+            if a.get("claude_agent_sdk.unlogged_calls"):
+                tr["unlogged"] += int(a.get("llm.token_count.total") or 0)
+                continue
+            for k, v in a.items():
+                if k.endswith(".tool_call.id"):
+                    asked[str(v)] = s.get("spanId")
             parent = by_id.get(s.get("parentSpanId")) or {}
             under_run = not parent.get("parentSpanId")
             out.append({"id": a.get("llm.response.id"), "tokens": int(a.get("llm.token_count.total") or 0),
-                        "under": "run" if under_run else str(_attrs(parent).get("openinference.span.kind", "")).upper()})
-    return out
+                        "under": "run" if under_run else kind(parent)})
+        tools = [s for s in spans if kind(s) == "TOOL"]
+        loose = [s for s in tools if str(attrs[s.get("spanId")].get("tool.id")) in asked
+                 and s.get("parentSpanId") != asked[str(attrs[s.get("spanId")].get("tool.id"))]]
+        if loose:
+            diffs.append(f"{len(loose)} tool spans not under the model call that asked for them")
+        subs = [s for s in spans if kind(s) == "AGENT" and s.get("parentSpanId")]
+        starters = [s for s in tools if attrs[s.get("spanId")].get("tool.name") in ("Agent", "Task")]
+        if len(subs) == len(starters) and any(s.get("parentSpanId") not in {t.get("spanId") for t in starters}
+                                              for s in subs):
+            diffs.append("a sub-agent span not under the tool call that started it")
+    return out, diffs
 
 
 def model_call_diffs(calls: list[dict[str, Any]], t: dict[str, Any]) -> list[str]:
@@ -167,10 +199,11 @@ def main() -> int:
         "trace_tokens": sum(int(x.get("input_tokens") or 0) + int(x.get("output_tokens") or 0) for x in traces),
         "trace_tools": sum(int(x.get("tools") or 0) for x in traces),
     }
-    calls = model_calls(mem, traces)
-    print(json.dumps({"truth": {k: v for k, v in t.items() if k not in ("seen", "subs")}, "ampup": got,
-                      "model_call_spans": len(calls)}, indent=1))
-    diffs = []
+    calls, tree = model_calls(mem, traces)
+    unlogged = sum(x["unlogged"] for x in traces)
+    print(json.dumps({"truth": {k: v for k, v in t.items() if k not in ("seen", "subs", "runs")}, "ampup": got,
+                      "model_call_spans": len(calls), "unlogged_tokens": unlogged}, indent=1))
+    diffs = list(tree)
     if got["sessions"] != want_sessions:
         diffs.append(f"{got['sessions']} memory sessions, the scenario opens {want_sessions}")
     if got["tokens"] != t["transcript_tokens"]:
@@ -183,8 +216,21 @@ def main() -> int:
         diffs.append(f"{got['graded']} sessions settled by the program's grade, of {len(rows)}")
     if got["trace_tools"] != t["seen_tool_calls"]:
         diffs.append(f"trace tool spans {got['trace_tools']} vs the run's {t['seen_tool_calls']} tool calls")
-    if got["trace_tokens"] != t["seen_tokens"]:
-        diffs.append(f"trace tokens {got['trace_tokens']} vs the {t['seen_tokens']} of the replies the program read")
+    if got["trace_tokens"] != t["seen_tokens"] + unlogged:
+        diffs.append(f"trace tokens {got['trace_tokens']} vs the {t['seen_tokens']} of the replies the program read"
+                     f" and {unlogged} no transcript keeps")
+    # A trace that says the calls no transcript keeps says all its run's result did, and costs what it said.
+    for x in traces:
+        if not x["unlogged"]:
+            continue
+        mine = [r for r in t["runs"] if r["session"] == x.get("session")]
+        order = sorted((y for y in traces if y.get("session") == x.get("session")), key=lambda y: y["started_at"])
+        run = mine[order.index(x)] if len(mine) == len(order) else None
+        total = int(x.get("input_tokens") or 0) + int(x.get("output_tokens") or 0)
+        if run is None or total != run["tokens"]:
+            diffs.append(f"trace {x['trace_id'][:8]} says {total} tokens, its result {run and run['tokens']}")
+        elif abs(float(x.get("cost") or 0) - run["cost"]) > max(1e-6, 0.005 * run["cost"]):
+            diffs.append(f"trace {x['trace_id'][:8]} costs {x.get('cost')}, its result {run['cost']:.6f}")
     diffs += model_call_diffs(calls, t)
     for d in diffs:
         print(f"DIFF: {d}")
