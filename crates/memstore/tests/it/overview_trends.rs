@@ -81,7 +81,13 @@ fn spans(trend: &Value, step_days: i64, points: usize) -> Vec<(i64, i64)> {
 async fn the_overview_splits_its_window_into_days_or_weeks_that_add_up() {
     let dir = tempfile::tempdir().unwrap();
     let port = free_port();
-    let _server = serve_local(dir.path(), port, &[]).await;
+    // Ended sessions are committed every second, not every minute: the report sees them at once.
+    let _server = serve_local(
+        dir.path(),
+        port,
+        &[("AMPUP_MEMORY_SESSION_FLUSH_SECS", "1")],
+    )
+    .await;
     // Half a day off each day's edge, so no session sits on a point's boundary.
     for (id, days_ago) in [
         ("a-past-session-1", 1.5),
