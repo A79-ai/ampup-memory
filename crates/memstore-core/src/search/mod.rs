@@ -5803,7 +5803,7 @@ pub async fn search_candidates(
     }
 }
 
-/// The graph walk alone, from the entities `origins` ([`graph::walk`]): the facts one link from them, ranked against
+/// The graph walk alone, from the entities `origins` ([`graph::walk`]): their facts and those one link from them, ranked against
 /// `query`, best first. For a caller that finds where the walk starts itself, by another search than fact search's.
 #[allow(clippy::too_many_arguments)]
 pub async fn search_walk(

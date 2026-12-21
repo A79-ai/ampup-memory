@@ -9,7 +9,7 @@
 //!   the facts the model is to rate first ([`Found::rate`]), and the search rates them once, at its end
 //!   (`super::universal::rank`), then cuts ([`cut`]).
 //! - The graph list of a general search ([`walk`]), for `search_memory` (its JSON answer and its text answer,
-//!   `super::cards`), the prompt hook's recall, `ask_memory` and `/search` with options: the facts one link from
+//!   `super::cards`), the prompt hook's recall, `ask_memory` and `/search` with options: the facts of, and one link from,
 //!   where the caller says to start, with the same plan's filters. No keyword or meaning list finds a fact there;
 //!   `super::universal::lists` says where the walk starts and what it leaves out.
 //!
@@ -119,7 +119,7 @@ fn only(plan: &Plan<'_>) -> Option<search::Filter> {
     (!only.is_empty()).then_some(search::Filter::And(only))
 }
 
-/// A general search's graph list (`super::universal::lists`): the facts one link from the entities `origins`, as
+/// A general search's graph list (`super::universal::lists`): the facts of, and one link from, the entities `origins`, as
 /// the graph walk reads links (`search::graph`), ranked against `plan`'s query, best first, across the scopes read;
 /// narrowed as `plan` narrows any fact search. Nothing is cut, rated or noted as returned: the search leaves out
 /// what its other rows already show, rates the rest with them and notes what it keeps

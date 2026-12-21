@@ -320,8 +320,8 @@ pub(super) async fn candidates(
     })
 }
 
-/// The walk alone, from `origins` the caller chose: the facts of the entities one link from them ([`neighbours`]),
-/// ranked against the query, best first. A search that answers with source text and starts the walk from what that
+/// The walk alone, from `origins` the caller chose: the facts of those entities and of the entities one link from
+/// them ([`neighbours`]), ranked against the query, best first. A search that answers with source text and starts the walk from what that
 /// found asks for this (the server's general search), where [`candidates`] starts it from the best fact hits. Each
 /// hit is scored as [`merge_by_rank`] scores a fact only the walk found (`1 / (k + rank)`, an agent's note counting
 /// `AGENT_SCALE` as much), and the list is in that order. At least [`list`] hits where there are as many, so a
@@ -343,10 +343,9 @@ pub(super) async fn walk(
     if origins.is_empty() {
         return Ok(vec![]);
     }
-    let near = neighbours(store, scope, vis, who, origins, valid_at).await?;
-    if near.is_empty() {
-        return Ok(vec![]);
-    }
+    // The origins' own facts too: nothing else in such a search finds a fact about what the query names.
+    let mut near = origins.to_vec();
+    near.extend(neighbours(store, scope, vis, who, origins, valid_at).await?);
     let in_near = Filter::and(
         filter
             .cloned()

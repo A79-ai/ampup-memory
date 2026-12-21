@@ -17887,7 +17887,7 @@ fn search_options(v: &Value) -> std::result::Result<Option<SearchOptions>, Strin
 /// `/search` with options (`universal`): what the query names (`named`, each its own row, first); on the first page
 /// the items of the hybrid list (`passages`: a pull request, a ticket, a thread, a session, an advice note, a skill,
 /// found by its text's words or meaning), each with its `kind` and `title`; and the facts of the graph list (`hits`:
-/// those one link from what the query names, else from what the first items are about, that no item's episode
+/// those of, and one link from, what the query names, else what the first items are about, that no item's episode
 /// already says), each naming its first episode's source and the kind of source that is (`source_kind`: `slack`,
 /// `github`, `advice`, …). Items and facts are rated in one step, the items shown first; `groups` names what the
 /// query names, then the items' kinds in order of their best row, then `fact`, `counts` how many rows of each the
@@ -20387,7 +20387,7 @@ fn tools(schema: Option<&crate::query::schema::Schema>) -> Value {
                     left out and the answer says how many (as_of shows it, marked); else it says so, and one \
                     nothing can check goes stale within a day. The source text that matches the query, by its words \
                     or its meaning, comes first, an episode a line with its best line; the results after it hold \
-                    the facts one link from what the query names, else from what the best matches are about, \
+                    the facts about, and one link from, what the query names, else what the best matches are about, \
                     that no episode shown already says. Then the full ids of the episodes cited (get_episode \
                     reads one), and a cursor when there are more results. When the query names something (a product, a code like AI-VeriSim \
                     or 5G) that nothing in memory mentions, the answer says so: memory holds no answer about \

@@ -9,7 +9,7 @@
 //!    passage: a pull request, a ticket, a thread, a session, an advice note, a skill. A match on meaning alone
 //!    counts. Advice and skills are kept as documents whose text is indexed, so source text finds them, and up to
 //!    [`NOTES`] more of them are searched for apart; their working files (indexes, graphs, candidates) are left out.
-//! 3. The graph list ([`lists`], `fact_search::walk`): the facts one link from the entities the query names, else
+//! 3. The graph list ([`lists`], `fact_search::walk`): the facts of, and one link from, the entities the query names, else
 //!    from the entities the first [`WALK_FROM`] hybrid rows are about, at most [`GRAPH_ROWS`], less any fact whose
 //!    source episode is already a hybrid row. This is where a general search's facts come from: a fact that only
 //!    matches the query's words or meaning is not a row of its own, its episode is.
@@ -108,7 +108,7 @@ impl Item {
 }
 
 /// A general search's two lists, before anything rates them (see the module): the hybrid list (`hybrid`:
-/// [`source_text`]'s items, in its order) and the graph list, the facts one link from where the walk starts
+/// [`source_text`]'s items, in its order) and the graph list, the facts of, and one link from, where the walk starts
 /// (`fact_search::walk`), in the walk's order.
 ///
 /// The walk starts from the entities the query names (`named`), and then runs beside the hybrid search; else from

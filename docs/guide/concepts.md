@@ -92,8 +92,8 @@ A fact is `(entity, predicate, value)` with a valid-time window, a verbatim quot
 - **Facts.** `POST /search` with no options ranks facts by keyword (BM25F) and meaning (embedding cosine),
   combined 0.6 keyword / 0.4 meaning. A query that names a time ranks facts stated in that window first.
 - **Everything.** `search_memory` (and `POST /search` with options) searches the episodes' text first, by keyword
-  and meaning together, and answers with the best 50 episodes; then with the facts one link from what the query
-  names, or from what the best matches are about, that those episodes don't already say
+  and meaning together, and answers with the best 50 episodes; then with the facts about, and one link from, what the query
+  names, or what the best matches are about, that those episodes don't already say
   ([http-api.md](http-api.md#one-search-for-everything)).
 - **Passages.** Episode bodies are cut into chunks of about 1,500 bytes and indexed too. `query_memory` /
   `POST /query` with `{"find": "passages"}` searches them. Passage search works with no extraction model at all.

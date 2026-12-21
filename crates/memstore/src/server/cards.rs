@@ -326,7 +326,7 @@ pub(super) async fn search(
     // Whole records and names as they stood when the search asks about: then, the window's end, or now.
     let record_at = ask.valid_at.or(ask.rank_at).or(Some(i64::MAX));
     // The search every caller runs (`universal`): what the query names first; then the hybrid list (the items source
-    // text finds) and the graph list (the facts one link from what the query names, else from what the hybrid list's
+    // text finds) and the graph list (the facts of, and one link from, what the query names, else what the hybrid list's
     // first rows are about). Every page finds both, so each page's results are cut from the same facts; the items
     // are the first page's. A search of source text that fails finds no items.
     let by_name = universal::by_name(&reads, store, who, ask.query).await;
@@ -990,7 +990,7 @@ pub(super) async fn search(
         text.push_str(&also);
         if !body.is_empty() {
             text.push_str(
-                "\nFacts one link from what you named, else from the best matches above:\n",
+                "\nFacts about, and one link from, what you named, else the best matches above:\n",
             );
         }
     }

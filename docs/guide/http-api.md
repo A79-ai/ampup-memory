@@ -91,7 +91,7 @@ answers with three lists, in this order:
   kind, `email`, …), shown by its best passage. Up to 5 advice notes and skills are searched for apart and added to
   the 50. An episode that matches only in meaning is a row like any other. Working files (an index, a skill's
   graph, a connector's state) are never rows.
-- **The graph list** (`hits`). Facts one link from the entities the query names, or, when it names none, from the
+- **The graph list** (`hits`). Facts about, and one link from, the entities the query names, or, when it names none, the
   entities the hybrid list's first 5 rows are about: at most 20, less every fact that cites an episode the hybrid
   list already holds. Facts that only match the query's words or meaning are not part of this answer.
 

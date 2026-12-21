@@ -5826,7 +5826,7 @@ impl Session {
         .await
     }
 
-    /// The graph walk alone, from the entities `origins` ([`search::search_walk`]): the facts one link from them the
+    /// The graph walk alone, from the entities `origins` ([`search::search_walk`]): their facts and those one link from them the
     /// principal may read, ranked against `query`.
     #[allow(clippy::too_many_arguments)]
     pub async fn search_walk(
