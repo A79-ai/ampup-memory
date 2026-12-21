@@ -80,32 +80,44 @@ curl -s localhost:8080/search -d '{"data": [[0, "how do we deploy billing", 5]]}
 
 ### One search for everything
 
-Every search (`/search`, `search_memory`, its text answer, the prompt hook's recall, `ask_memory`) runs three paths
-at once and ranks what they find in one step:
+Every search (`/search` with `options`, `search_memory`, its text answer, the prompt hook's recall, `ask_memory`)
+answers with three lists, in this order:
 
-- **By name.** What the query names exactly: a pull request or ticket by its number (`#413`, `ampup-memory#413`,
-  `PR 413`, `PDE-6288`) or URL, an episode or session by its id, a skill or advice note by its name. Each is its own
-  row, first. A pull request or ticket named is also where the facts' graph walk starts.
-- **By facts.** The facts that match, as before.
-- **By source text.** The episodes whose text matches though no fact shown cites them, each one row of its kind:
-  `pr`, `ticket`, `thread`, `session`, `advice`, `skill`, or its source's kind (`email`, …). Working files (an
-  index, a skill's graph, a connector's state) are never rows.
+- **By name** (`named`). What the query names exactly: a pull request or ticket by its number (`#413`,
+  `ampup-memory#413`, `PR 413`, `PDE-6288`) or URL, an episode or session by its id, a skill or advice note by its
+  name. Each is its own row, first.
+- **The hybrid list** (`passages`). One search of the episodes' text, by keyword and by meaning together: the 50
+  best episodes, each one row of its kind (`pr`, `ticket`, `thread`, `session`, `advice`, `skill`, or its source's
+  kind, `email`, …), shown by its best passage. Up to 5 advice notes and skills are searched for apart and added to
+  the 50. An episode that matches only in meaning is a row like any other. Working files (an index, a skill's
+  graph, a connector's state) are never rows.
+- **The graph list** (`hits`). Facts one link from the entities the query names, or, when it names none, from the
+  entities the hybrid list's first 5 rows are about: at most 20, less every fact that cites an episode the hybrid
+  list already holds. Facts that only match the query's words or meaning are not part of this answer.
 
-Where the scope is ranked by the decisions model, the facts and these rows are rated together, once, and ordered by
-that score; elsewhere each path keeps its own order. With `options`, `/search` answers:
+Where the scope is ranked by the decisions model, it rates the rows of both lists together, once. The hybrid rows
+are sorted by that score and cut at its one steep step, if there is one: the rows above the step are kept and the
+rest dropped. A step is steep when the scores above and below it differ by `AMPUP_MEMORY_RANK_STEP_HEIGHT` (0.3) on
+average and fall by `AMPUP_MEMORY_RANK_STEP_STEEP` (0.5) of that within three rows. With no steep step every hybrid
+row is kept, unless the best scores under `AMPUP_MEMORY_RANK_STEP_EMPTY_BELOW` (0.2), which keeps none. The graph
+rows follow, sorted by their score and never cut. When the model fails or is late, the hybrid rows come as found
+and the graph rows are left out; where no model ranks the scope, both lists come as found. With `options`,
+`/search` answers:
 
 ```json
 {"named": [{"kind": "pr", "title": "…", "episode_id": "…", "source": "github:acme/app#413", "named": true, …}],
  "hits": [{"kind": "fact", "source_kind": "github", "judged": 0.91, …}],
  "passages": [{"kind": "advice", "title": "…", "text": "…", "judged": 0.84, …}],
- "groups": ["fact", "advice", "pr"], "counts": {"fact": 12, "advice": 1, "pr": 2}, "judged": true,
+ "groups": ["advice", "pr", "fact"], "counts": {"fact": 12, "advice": 1, "pr": 2}, "judged": true,
  "cursor": "…"}
 ```
 
-`groups` names the kinds, those named first, then in order of their best row, for a page to show a group per kind; `counts` how many rows of
-each this page answers with. `named`, `passages`, `groups` and `counts` come on the first page only. `"kinds": ["pr",
-"ticket"]` narrows every path to those kinds (`"fact"` among them keeps the facts). A caller that passes no options
-gets the facts alone, as before; what the query names still sets where their graph walk starts.
+`groups` names the kinds, those named first, then the hybrid list's in order of their best row, then `fact`, for a
+page to show a group per kind; `counts` how many rows of each this page answers with. `named`, `passages`, `groups`
+and `counts` come on the first page only. `"kinds": ["pr", "ticket"]` narrows the lists to those kinds (`"fact"`
+among them keeps the graph list). A caller that passes no options, or asks for `"kinds": ["fact"]` alone, gets a
+search of the facts themselves, by keyword, meaning and the graph, as before: there the decisions model's ratings
+keep the facts that score at least `AMPUP_MEMORY_RANK_JUDGED_MIN` (0.6).
 
 `/browse` operations: `ls` (a folder's children, paged with `limit` and `after`), `episode` (text and the facts
 citing it), `branches`, `schema`, `facts`, `advice`, `scopes`, and `home` (what Studio's Home shows, in one request:

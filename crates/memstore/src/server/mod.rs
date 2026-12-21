@@ -17884,14 +17884,17 @@ fn search_options(v: &Value) -> std::result::Result<Option<SearchOptions>, Strin
     }
 }
 
-/// `/search` with options (`universal`): what the query names (`named`, each its own row, first), the facts, each
-/// naming its first episode's source and the kind of source that is (`source_kind`: `slack`, `github`, `advice`, …),
-/// and on the first page the items source text found that no fact shown cites (`passages`: a pull request, a ticket,
-/// a thread, a session, an advice note, a skill), each with its `kind` and `title`. Facts and items are ranked in one
-/// step; `groups` names the kinds in order of their best row, `counts` how many rows of each the answer has, and
-/// `judged` whether the decisions model ordered them. `kinds` narrows the rows to those kinds. Source text past
-/// [`PASSAGE_WAIT`], or failed, leaves the facts to answer alone, with `partial` naming what was left out. Only what
-/// the reader may read, as every search.
+/// `/search` with options (`universal`): what the query names (`named`, each its own row, first); on the first page
+/// the items of the hybrid list (`passages`: a pull request, a ticket, a thread, a session, an advice note, a skill,
+/// found by its text's words or meaning), each with its `kind` and `title`; and the facts of the graph list (`hits`:
+/// those one link from what the query names, else from what the first items are about, that no item's episode
+/// already says), each naming its first episode's source and the kind of source that is (`source_kind`: `slack`,
+/// `github`, `advice`, …). Items and facts are rated in one step, the items shown first; `groups` names what the
+/// query names, then the items' kinds in order of their best row, then `fact`, `counts` how many rows of each the
+/// answer has, and `judged` whether the decisions model ordered them. `kinds` narrows the rows to those kinds:
+/// `fact` alone searches the facts themselves, by keyword, meaning and the graph walk, as `/search` without options
+/// does. Source text past [`PASSAGE_WAIT`], or failed, leaves the answer without items, with `partial` naming what
+/// was left out. Only what the reader may read, as every search.
 #[allow(clippy::too_many_arguments)]
 async fn search_with_source_text(
     reads: &Reads,
@@ -17923,7 +17926,7 @@ async fn search_with_source_text(
         }));
     }
     let only = (!only.is_empty()).then(|| search::Filter::and(only));
-    // The items source text finds, searched while the facts are, waited for at most PASSAGE_WAIT.
+    // The hybrid list's items, waited for at most PASSAGE_WAIT.
     let partial: std::sync::Mutex<Vec<Value>> = Default::default();
     let source_text = async {
         let found = tokio::time::timeout(
@@ -17964,7 +17967,8 @@ async fn search_with_source_text(
         &[],
         only.as_ref(),
         false,
-        universal::wants_items(&o.kinds).then(|| Box::pin(source_text) as _),
+        universal::wants_items(&o.kinds)
+            .then(|| (Box::pin(source_text) as _, universal::wants_facts(&o.kinds))),
         None,
     )
     .await?;
@@ -18003,15 +18007,12 @@ async fn search_with_source_text(
         }
     }
     let first = page.is_null() || page.as_u64() == Some(0);
-    let fact_best = hits
-        .first()
-        .map(|h| h["judged"].as_f64().map_or(f32::MAX, |j| j as f32));
-    // What the query names comes first, then the kinds in order of their best row.
+    // What the query names comes first, then the items' kinds in order of their best row, then the facts.
     let mut groups: Vec<String> = vec![];
     for k in named
         .iter()
         .map(|i| i.kind.clone())
-        .chain(universal::groups(fact_best, &items, judged))
+        .chain(universal::groups(!hits.is_empty(), &items, judged))
     {
         if !groups.contains(&k) {
             groups.push(k);
@@ -18256,8 +18257,8 @@ fn page_start(page: &Value, fingerprint: &str) -> Result<(usize, Option<Vec<crat
 
 /// What a search found ([`facts`]): its facts as its JSON answer writes them, the cursor of its next page, the claims
 /// of absence it left out (each with its episodes), with `explain` the candidates that aren't hits; what the query
-/// names (`universal::by_name`) and, where the caller searched source text too, the items it found that no fact shown
-/// cites, ranked with the facts in one step (`universal::rank`).
+/// names (`universal::by_name`) and, for a general search, the items of its hybrid list, its facts then being its
+/// graph list's (`universal::rank_lists`).
 struct Searched {
     hits: Vec<Value>,
     next: Option<String>,
@@ -18269,9 +18270,10 @@ struct Searched {
     judged: bool,
 }
 
-/// The search every caller runs (`universal`): what the query names first, its facts (fact search's) and, given
-/// `source_text`, the items source text found, searched at once and ranked in one step at the end. A page of facts
-/// (`page`), each written as a JSON hit; the named rows and items on the first page.
+/// The search every caller runs (`universal`): what the query names first; then, given `source_text` (a general
+/// search: the hybrid list's search, and whether the search asks for facts too), the items of the hybrid list and
+/// the facts of the graph list, rated in one step at the end; without it, the facts fact search gathers, alone. A
+/// page of facts (`page`), each written as a JSON hit; the named rows and items on the first page.
 #[allow(clippy::too_many_arguments)]
 async fn facts(
     reads: &Reads,
@@ -18287,7 +18289,7 @@ async fn facts(
     tags: &[String],
     filter: Option<&search::Filter>,
     judge: bool,
-    source_text: Option<futures::future::BoxFuture<'_, Vec<universal::Item>>>,
+    source_text: Option<(futures::future::BoxFuture<'_, Vec<universal::Item>>, bool)>,
     team: Option<&TeamNotes>,
 ) -> Result<Searched> {
     let started = std::time::Instant::now();
@@ -18363,41 +18365,53 @@ async fn facts(
             .filter(|_| !explain)
             .map(|until| (offset + k + 1, until)),
     };
-    // Facts and source text are searched at once; the facts are gathered, not ranked, where the model orders them.
     let rank = fact_search::rank(&reads, store, &plan).await;
-    let gathering = search::naming(
-        named.entities.clone(),
-        fact_search::search(&reads, store, who, &plan, rank),
-    );
     let first = offset == 0;
-    let source_text = async {
-        match (source_text, first) {
-            (Some(f), true) => f.await,
-            _ => vec![],
-        }
-    };
-    let (gathered, mut items) = tokio::join!(gathering, source_text);
-    let mut gathered = gathered?;
-    crate::phases::mark("fact search");
-    // Then every row is ranked once (`universal::rank`): the facts fact search gathered for the model and the items,
-    // in one batch. The prompt hook's recall (`judge`) also skips the model after a slow search, its 1.5 s being all
-    // it has.
+    // The prompt hook's recall (`judge`) also skips the model after a slow search, its 1.5 s being all it has.
     let budget = match judge {
         true => crate::jev_rank::Budget::HOOK,
         false => crate::jev_rank::Budget::AGENT,
     };
-    let rated = universal::rank(
-        &reads,
-        query,
-        &named.entities,
-        &mut gathered,
-        &mut items,
-        plan.depth,
-        explain,
-        budget,
-        started.elapsed(),
-    )
-    .await;
+    let (gathered, mut items, rated) = match source_text {
+        // A general search (`universal`): the hybrid list, the graph list walked from what the query names or from
+        // the hybrid list's first rows, and every row of both rated once (`universal::rank_lists`). Every page
+        // finds both lists, so each page's facts are cut from the same list; the items are the first page's.
+        Some((hybrid, facts)) => {
+            let (mut found, mut items) =
+                universal::lists(&reads, store, who, &plan, rank, &named, hybrid, facts).await?;
+            crate::phases::mark("hybrid and graph lists");
+            let searched = started.elapsed();
+            let rated =
+                universal::rank_lists(&reads, query, &mut found, &mut items, budget, searched)
+                    .await;
+            if !first {
+                items.clear();
+            }
+            (found, items, rated)
+        }
+        // Facts alone: fact search gathers them, not ranked where the model orders them, and the model rates them
+        // once (`universal::rank`).
+        None => {
+            let mut found = search::naming(
+                named.entities.clone(),
+                fact_search::search(&reads, store, who, &plan, rank),
+            )
+            .await?;
+            crate::phases::mark("fact search");
+            let rated = universal::rank(
+                &reads,
+                query,
+                &named.entities,
+                &mut found,
+                plan.depth,
+                explain,
+                budget,
+                started.elapsed(),
+            )
+            .await;
+            (found, vec![], rated)
+        }
+    };
     let fact_search::Found {
         hits: reads::Scoped {
             items: mut found,
@@ -19360,9 +19374,9 @@ async fn mcp(
                                 false => None,
                             }
                         };
-                        // The items source text finds, searched while the facts are and ranked with them in one
-                        // step (`universal`): a session, an advice note, a skill, a pull request with no facts yet.
-                        // A search of source text that fails leaves the facts to answer.
+                        // The hybrid list (`universal`): the items source text finds, a session, an advice note, a
+                        // skill, a pull request, a thread. The facts are those of the graph list walked from it,
+                        // and both are rated in one step. A search of source text that fails finds no items.
                         let source_text = async {
                             universal::source_text(reads, &store, who, query, when, &[], &kinds)
                                 .await
@@ -19389,7 +19403,7 @@ async fn mcp(
                                 &tags,
                                 only.as_ref(),
                                 judge,
-                                Some(Box::pin(source_text)),
+                                Some((Box::pin(source_text), true)),
                                 notes,
                             ),
                             arrived
@@ -19420,9 +19434,8 @@ async fn mcp(
                                     false => Ok(vec![]),
                                 };
                                 crate::phases::mark("unmentioned");
-                                // What the query names, then the items no fact shown cites, best first: what was
-                                // said that no fact was extracted from (a Slack thread off the goal, a remembered
-                                // note, a skill).
+                                // What the query names, then the hybrid list's items, best first: the episodes
+                                // whose text matches the query, by its words or its meaning.
                                 let passages: Vec<Value> = named
                                     .iter()
                                     .chain(&items)
@@ -20372,15 +20385,15 @@ fn tools(schema: Option<&crate::query::schema::Schema>) -> Value {
                     finds only by their words. A fact claiming something didn't happen (no new tickets since \
                     nine, a feed stalled) is checked against what memory received since: contradicted, it is \
                     left out and the answer says how many (as_of shows it, marked); else it says so, and one \
-                    nothing can check goes stale within a day. Facts that share no word with the query are left out \
-                    when others do, and the answer says how many; when none does, it says the results are only \
-                    nearest in meaning. Source text that matches in episodes no result cites follows the \
-                    results; then the full ids of the episodes cited (get_episode reads one), and a cursor when \
-                    there are more results. When the query names something (a product, a code like AI-VeriSim \
+                    nothing can check goes stale within a day. The source text that matches the query, by its words \
+                    or its meaning, comes first, an episode a line with its best line; the results after it hold \
+                    the facts one link from what the query names, else from what the best matches are about, \
+                    that no episode shown already says. Then the full ids of the episodes cited (get_episode \
+                    reads one), and a cursor when there are more results. When the query names something (a product, a code like AI-VeriSim \
                     or 5G) that nothing in memory mentions, the answer says so: memory holds no answer about \
-                    it. format \"json\" returns the matching facts one by one instead, with fact ids, scores and \
+                    it. format \"json\" returns the facts one by one instead, with fact ids, scores and \
                     full citations (and {hits, note} when the query names something nothing mentions; each fact names its \
-                    episode_type, and the first page adds `passages`: matching source text from episodes no hit cites, \
+                    episode_type, and the first page adds `passages`: the matching source text, which the facts are linked to, \
                     and with dates `arrived`: {from, to, episodes, by_kind, unread, unread_episodes}; \
                     `left_out_contradicted` counts claims of absence left out). \
                     Every fact comes from an episode of a type (sales_call, slack_thread, email, crm_update, incident, doc): \
@@ -25570,7 +25583,7 @@ async fn ask(session: &Session, store: &Store, who: &Principal, args: &Value) ->
         return Err(ToolError("question is required".into()).into());
     }
     // ask_memory answers from the caller's own scope, by the search every caller runs (`universal`): what the
-    // question names, its facts and the items source text finds, ranked in one step.
+    // question names, the items source text finds and the facts linked to them, rated in one step.
     let reads = Reads::alone(session.clone());
     let source_text = async {
         universal::source_text(&reads, store, who, q, (None, None), &[], &[])
@@ -25596,7 +25609,7 @@ async fn ask(session: &Session, store: &Store, who: &Principal, args: &Value) ->
         &[],
         None,
         false,
-        Some(Box::pin(source_text)),
+        Some((Box::pin(source_text), true)),
         None,
     )
     .await?;

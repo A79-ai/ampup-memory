@@ -1,13 +1,20 @@
-//! Fact search as every caller runs it: Studio's `/search`, `search_memory` (its JSON answer and its text answer,
-//! `super::cards`), the prompt hook's recall and `ask_memory`. A caller says what it searches for ([`Plan`]): the
-//! words, how deep, as of when, which tags and filter, and whether its hits come grouped. Every caller's order is the
-//! scope's: this module reads the scope's ranking settings, builds the search's [`search::Rank`], gathers what every
-//! scope read finds into one pool before anything orders it (`Reads::candidates`), and orders it by the graph
-//! ranking's merge ([`order`]). Fact search only gathers: where the scope's search is ordered by the decisions model
-//! (`Settings::judged_ranking`), it hands on the facts the model is to rate first ([`Found::rate`]), and the search
-//! rates them once, at its end, with every other row it found (`super::universal::rank`), then cuts ([`cut`]).
-//! Elsewhere, where the caller asks, the decisions model judges the hits the recall judge's way ([`judge`]). Paging,
-//! filling hits in and writing the answer stay with the caller.
+//! Fact search as its callers run it. A caller says what it searches for ([`Plan`]): the words, how deep, as of
+//! when, which tags and filter, and whether its hits come grouped. There are two searches:
+//!
+//! - A search of the facts themselves ([`search`]), for a caller that asks for facts alone (Studio's `/search` with
+//!   no options, or with `fact` its only kind). Its order is the scope's: this module reads the scope's ranking
+//!   settings, builds the search's [`search::Rank`], gathers what every scope read finds into one pool before
+//!   anything orders it (`Reads::candidates`), and orders it by the graph ranking's merge ([`order`]). It only
+//!   gathers: where the scope's search is ordered by the decisions model (`Settings::judged_ranking`), it hands on
+//!   the facts the model is to rate first ([`Found::rate`]), and the search rates them once, at its end
+//!   (`super::universal::rank`), then cuts ([`cut`]).
+//! - The graph list of a general search ([`walk`]), for `search_memory` (its JSON answer and its text answer,
+//!   `super::cards`), the prompt hook's recall, `ask_memory` and `/search` with options: the facts one link from
+//!   where the caller says to start, with the same plan's filters. No keyword or meaning list finds a fact there;
+//!   `super::universal::lists` says where the walk starts and what it leaves out.
+//!
+//! Where the caller asks, the decisions model judges the hits the recall judge's way ([`judge`]). Paging, filling
+//! hits in and writing the answer stay with the caller.
 
 use std::collections::HashSet;
 use std::sync::Mutex;
@@ -62,14 +69,7 @@ pub(super) async fn search(
     plan: &Plan<'_>,
     rank: search::Rank,
 ) -> Result<Found> {
-    // Only facts carrying every tag asked for, and matching `filter`, before ranking.
-    let mut only: Vec<search::Filter> = plan
-        .tags
-        .iter()
-        .map(|t| search::Filter::Contains(search::Col::Tags, format!(",{t},")))
-        .collect();
-    only.extend(plan.filter.cloned());
-    let only = (!only.is_empty()).then_some(search::Filter::And(only));
+    let only = only(plan);
     // Ranked by the graph, every scope's candidates are gathered into one pool and only then ordered ([`order`]).
     // Any other ranking (the classic one) merges in each scope as it always has (`Reads::search_why`).
     if !(rank.graph && !rank.classic) {
@@ -106,6 +106,52 @@ pub(super) async fn search(
         )
         .await?;
     order(reads, store, pool, plan, judged).await
+}
+
+/// What `plan` narrows its facts to, before ranking: only those carrying every tag asked for, and matching its filter.
+fn only(plan: &Plan<'_>) -> Option<search::Filter> {
+    let mut only: Vec<search::Filter> = plan
+        .tags
+        .iter()
+        .map(|t| search::Filter::Contains(search::Col::Tags, format!(",{t},")))
+        .collect();
+    only.extend(plan.filter.cloned());
+    (!only.is_empty()).then_some(search::Filter::And(only))
+}
+
+/// A general search's graph list (`super::universal::lists`): the facts one link from the entities `origins`, as
+/// the graph walk reads links (`search::graph`), ranked against `plan`'s query, best first, across the scopes read;
+/// narrowed as `plan` narrows any fact search. Nothing is cut, rated or noted as returned: the search leaves out
+/// what its other rows already show, rates the rest with them and notes what it keeps
+/// (`super::universal::rank_lists`). `judged`: whether the scope's search is ordered by the decisions model
+/// ([`ranks_judged`]), as [`search`] says it.
+pub(super) async fn walk(
+    reads: &Reads,
+    store: &Store,
+    who: &Principal,
+    plan: &Plan<'_>,
+    rank: search::Rank,
+    origins: &[String],
+) -> Result<Found> {
+    let only = only(plan);
+    let hits = reads
+        .walk(
+            store,
+            who,
+            plan.query,
+            origins,
+            plan.depth,
+            plan.valid_at,
+            only.as_ref(),
+            rank,
+        )
+        .await?;
+    Ok(Found {
+        hits,
+        missed: vec![],
+        judged: ranks_judged(reads, store).await,
+        rate: 0,
+    })
 }
 
 /// The order a search's pool is shown in, at most `plan.depth` hits: the graph ranking's merge in each scope

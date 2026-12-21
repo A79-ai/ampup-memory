@@ -678,6 +678,47 @@ impl Reads {
         Ok(Pool { scopes, sources })
     }
 
+    /// The graph walk alone ([`Session::search_walk`]) from the entities `origins`, in every scope read: the facts one
+    /// link from them, ranked against `query`, each scope's merged as [`Reads::combine_unserved`] merges a fact
+    /// search's, every hit kept. A scope whose walk fails has none, as in [`Reads::search_why`]. Not noted as
+    /// returned: the caller leaves some out, and notes what it returns ([`Reads::served`]).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn walk(
+        &self,
+        store: &Store,
+        who: &Principal,
+        query: &str,
+        origins: &[String],
+        k: usize,
+        valid_at: Option<i64>,
+        filter: Option<&search::Filter>,
+        rank: search::Rank,
+    ) -> Result<Scoped<search::Hit, FactId>> {
+        let one = move |s: &Session| {
+            let who = self.reader(s, who);
+            let s = s.clone();
+            async move {
+                s.search_walk(store, &who, query, origins, k, valid_at, filter, rank)
+                    .await
+            }
+        };
+        if !self.fans_out() {
+            return Ok(Scoped {
+                items: one(&self.own).await?,
+                from: HashMap::new(),
+            });
+        }
+        let (own, also) = tokio::join!(
+            one(&self.own),
+            futures::future::join_all(self.also.iter().map(one))
+        );
+        let lists = self.lists(own?, also, "graph walk");
+        let (hits, _) = self
+            .combine_unserved(store, lists, vec![], None, usize::MAX, false)
+            .await?;
+        Ok(hits)
+    }
+
     /// [`Reads::combine_unserved`], its hits noted as what the read returned ([`Reads::served`]).
     pub(super) async fn combine(
         &self,

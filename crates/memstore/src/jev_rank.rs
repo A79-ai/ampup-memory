@@ -1,19 +1,27 @@
 //! A search's rows rated by the decisions model (jev): facts and items (a pull request, a ticket, a thread, a
-//! session, an advice note, a skill) alike, once, at the end of a search (`server::universal::rank`).
+//! session, an advice note, a skill) alike, once, at the end of a search (`server::universal`).
 //!
-//! Keyword, meaning and the graph walk only choose the candidates: fact search gathers them (`server::fact_search`) and
-//! source text finds the items. The model reads each candidate's line (a fact's, or an item's title and best line) and
-//! says how directly it answers the query ([`RELEVANT`], [`RELEVANT_ITEM`]); the caller sorts by that alone, and leaves
-//! out what it rates below [`min_score`]. Nothing is pinned by score: what the query names comes back as its own row,
-//! ahead of the rest (`server::universal::by_name`).
+//! The searches only choose the candidates. The model reads each candidate's line (a fact's, or an item's title and
+//! best line) and says how directly it answers the query ([`RELEVANT`], [`RELEVANT_ITEM`]); the caller sorts by that
+//! alone. What it then leaves out depends on the search:
+//!
+//! - A general search (`server::universal::rank_lists`) rates its hybrid list and its graph list in one batch. The
+//!   hybrid rows are kept down to the steep drop in their scores, if there is one ([`step_cut`]): no fixed score is
+//!   asked of them. The graph rows are all kept, after them.
+//! - A search for facts alone (`server::universal::rank`) rates the facts fact search gathered
+//!   (`server::fact_search`) and leaves out what the model rates below [`min_score`].
+//!
+//! Nothing is pinned by score: what the query names comes back as its own row, ahead of the rest
+//! (`server::universal::by_name`).
 //!
 //! The question is written for work memory (code, pull requests, tickets, decisions, customers), not the recall
 //! judge's personal-chat ones (`crate::recall_judge`). On by default where the server has a decisions model
 //! (`server::fact_search::ranks_judged`).
 //!
 //! Never slower than the caller can wait ([`Budget`]), and never a failed search: no decisions model, a model that
-//! hasn't answered in time, a failed request or a row left unanswered, and the caller keeps the order the rows came
-//! in. The model's scores are kept a while ([`KEPT_FOR`]), so an agent's repeated searches don't ask again.
+//! hasn't answered in time, a failed request or a row left unanswered, and the caller is told so (None) and answers
+//! without the scores. The model's scores are kept a while ([`KEPT_FOR`]), so an agent's repeated searches don't ask
+//! again.
 
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
@@ -55,16 +63,94 @@ pub fn per_list() -> usize {
     search::knob("JUDGED_PER_LIST", 20.0).max(1.0) as usize
 }
 
-/// How directly the model must say a row answers the query for a search to show it: a fact or item it rates below
-/// this is left out, not ranked last, since a search answers with what is relevant, not with everything that shares
-/// the query's words. Its answers mostly sit near 0 or near 1 (as `crate::keep`'s do), so the floor leaves out what it
-/// says no to and keeps what it leans yes on, even short of sure: below the recall judge's bar to move a fact up
-/// (`crate::recall_judge`'s `PROMOTE_AT`). What links to an entity the query names passes whatever the score
-/// (`server::universal::rank`). Set by `AMPUP_MEMORY_RANK_JUDGED_MIN` (0.6 when unset; 0 keeps every row rated, as
-/// before the floor), read to six places so a floor of 0.6 keeps a row rated 0.6 (as `f32`, 0.6 is 0.6000000238).
+/// How directly the model must say a fact answers the query for a search for facts alone to show it (a search whose
+/// `kinds` is `fact`, or `/search` with no options: `server::universal::rank`): a fact it rates below this is left
+/// out, not ranked last, since a search answers with what is relevant, not with everything that shares the query's
+/// words. A general search doesn't read it: its hybrid rows are cut at the steep drop in their scores ([`step_cut`])
+/// and its graph rows are all kept. The model's answers mostly sit near 0 or near 1 (as `crate::keep`'s do), so the
+/// floor leaves out what it says no to and keeps what it leans yes on, even short of sure: below the recall judge's
+/// bar to move a fact up (`crate::recall_judge`'s `PROMOTE_AT`). What links to an entity the query names passes
+/// whatever the score (`server::universal::rank`). Set by `AMPUP_MEMORY_RANK_JUDGED_MIN` (0.6 when unset; 0 keeps
+/// every fact rated, as before the floor), read to six places so a floor of 0.6 keeps a fact rated 0.6 (as `f32`,
+/// 0.6 is 0.6000000238).
 pub fn min_score() -> f64 {
-    let floor = f64::from(search::knob("JUDGED_MIN", 0.6).clamp(0.0, 1.0));
-    (floor * 1e6).round() / 1e6
+    six_places("JUDGED_MIN", 0.6).clamp(0.0, 1.0)
+}
+
+/// A ranking knob (`search::knob`) read to six places: as `f32`, 0.3 is 0.3000000119, and a score of exactly 0.3
+/// is to meet a knob set to 0.3.
+fn six_places(name: &str, default: f32) -> f64 {
+    (f64::from(search::knob(name, default)) * 1e6).round() / 1e6
+}
+
+/// Rows of a window around a cut that [`step_cut`] reads the fall across: a drop is steep only if enough of it
+/// happens within this many rows in a row.
+const STEP_ROWS: usize = 3;
+
+/// How many of a general search's hybrid rows to keep, given their scores sorted high to low ([`step`], with the
+/// deployment's knobs): the rows above the steep drop in the scores, all of them where there is none, or none where
+/// even the best scores under `AMPUP_MEMORY_RANK_STEP_EMPTY_BELOW` (0.2 when unset).
+///
+/// A drop is steep when both hold: the rows above it score at least `AMPUP_MEMORY_RANK_STEP_HEIGHT` (0.3 when unset)
+/// more on average than the rows below, and at least `AMPUP_MEMORY_RANK_STEP_STEEP` of that (0.5 when unset) falls
+/// within three rows in a row.
+pub fn step_cut(sorted: &[f64]) -> usize {
+    step(
+        sorted,
+        six_places("STEP_HEIGHT", 0.3),
+        six_places("STEP_STEEP", 0.5),
+        six_places("STEP_EMPTY_BELOW", 0.2),
+    )
+}
+
+/// How many of `sorted` (scores, high to low) come before the steep drop in them: the rows a search keeps.
+///
+/// The model's scores for a query that has an answer are a few high ones, then the rest low. Where that step is,
+/// and how many rows are above it, differs by query, so no fixed score and no fixed count finds it. This fits the
+/// step instead: for every cut `c` from 1 to `n - 1`, the rows above the cut are read as one flat level (their mean)
+/// and the rows below as another, and the cut whose two levels fit the scores with the least squared error is the
+/// step (the first such cut on a tie). One pass, with running sums: a cut's error is the sum of the squares less
+/// each side's sum squared over its count.
+///
+/// The step is a steep drop only if both hold:
+///
+/// - its height (the mean above less the mean below) is at least `height`;
+/// - at least `steep` of that height falls within [`STEP_ROWS`] rows in a row that hold the cut (the row above it
+///   and the row below it among them). A long even slope has a best cut too, and a tall one, but no three rows of
+///   it fall far.
+///
+/// Steep: the rows above the cut are kept, `c` of them. Not steep: every row is kept, the scores saying nothing
+/// about where the answers end, unless even the best scores under `empty_below`, when none is (nothing found
+/// answers the query). Fewer than 4 rows are all kept: too few to tell a step from chance.
+fn step(sorted: &[f64], height: f64, steep: f64, empty_below: f64) -> usize {
+    let n = sorted.len();
+    if n < 4 {
+        return n;
+    }
+    let total: f64 = sorted.iter().sum();
+    // The cut with the least squared error is the one whose sides' sums squared over their counts add up highest.
+    let (mut above, mut cut, mut best) = (0.0, 1, f64::NEG_INFINITY);
+    for c in 1..n {
+        above += sorted[c - 1];
+        let below = total - above;
+        let fit = above * above / c as f64 + below * below / (n - c) as f64;
+        if fit > best {
+            (cut, best) = (c, fit);
+        }
+    }
+    let above: f64 = sorted[..cut].iter().sum();
+    let rise = above / cut as f64 - (total - above) / (n - cut) as f64;
+    // The most the scores fall across a window of `STEP_ROWS` rows that holds the cut.
+    let fall = (cut.saturating_sub(STEP_ROWS - 1)..cut)
+        .map(|i| sorted[i] - sorted[(i + STEP_ROWS - 1).min(n - 1)])
+        .fold(0.0, f64::max);
+    if rise >= height && fall >= steep * rise {
+        return cut;
+    }
+    match sorted[0] < empty_below {
+        true => 0,
+        false => n,
+    }
 }
 
 /// Rows per request, at most: a search's requests are all sent at once, so smaller ones answer sooner. Set by

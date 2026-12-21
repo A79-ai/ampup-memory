@@ -5826,6 +5826,36 @@ impl Session {
         .await
     }
 
+    /// The graph walk alone, from the entities `origins` ([`search::search_walk`]): the facts one link from them the
+    /// principal may read, ranked against `query`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn search_walk(
+        &self,
+        store: &Store,
+        who: &Principal,
+        query: &str,
+        origins: &[String],
+        k: usize,
+        valid_at: Option<i64>,
+        filter: Option<&search::Filter>,
+        rank: search::Rank,
+    ) -> Result<Vec<search::Hit>> {
+        search::search_walk(
+            store,
+            &self.scope,
+            &self.vis,
+            self.index.as_deref(),
+            who,
+            query,
+            origins,
+            k,
+            valid_at,
+            filter,
+            rank,
+        )
+        .await
+    }
+
     /// Whether the session sees episode `episode_id` committed and the principal may read it.
     pub fn can_read_episode(&self, episode_id: &str, who: &Principal) -> bool {
         self.vis.can_see_episode(episode_id, who)
