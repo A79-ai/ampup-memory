@@ -1380,6 +1380,9 @@ fn fold(
     // would end it again as one that counts.
     cs.end_as(Ended::Empty);
     cs.ended_at.get_or_insert_with(now_micros);
+    if b.question.trim().is_empty() && !c.question.trim().is_empty() {
+        b.question = c.question.clone();
+    }
     union(&mut b.episodes, &c.episodes);
     hold(buffer, store, scope, actor, b);
     hold(buffer, store, scope, actor, c);
@@ -1429,6 +1432,10 @@ fn fold_into_copy(
     }
     if cs.thread.is_none() {
         cs.thread = bs.thread.clone();
+    }
+    // What it was asked, where the session was opened with it (a copy opened by an end or a step names none).
+    if c.question.trim().is_empty() && !b.question.trim().is_empty() {
+        c.question = b.question.clone();
     }
     bs.end_as(Ended::Empty);
     bs.ended_at.get_or_insert_with(now_micros);
@@ -3012,6 +3019,12 @@ pub async fn open_in_thread(
     let Some(thread) = text(args, "thread").map(|t| head(t, MAX_THREAD)) else {
         return Ok((None, None));
     };
+    // A start asking for a session of its own (`fresh`: the hooks', once they ended or cut the conversation's last)
+    // is never handed one the conversation has open: on a server the end hasn't reached yet (it went to another, or
+    // is held there until its next commit), the session that ended still looks open.
+    if args["fresh"].as_bool() == Some(true) {
+        return Ok((None, None));
+    }
     let since = now_micros() - 86_400_000_000;
     let today = |l: &Logged| {
         l.kind.as_deref() == Some(KIND) && l.asker == who.user() && l.asked_at >= since
