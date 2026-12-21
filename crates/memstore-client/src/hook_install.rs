@@ -134,6 +134,11 @@ fn exe() -> String {
         .unwrap_or_else(|| crate::naming::BIN.into())
 }
 
+/// This binary as the program word of a command line another tool runs (Claude Code's `otelHeadersHelper`).
+pub(crate) fn self_command() -> String {
+    quoted(&exe())
+}
+
 /// A word for a shell command line, quoted where it needs to be.
 fn quoted(s: &str) -> String {
     shlex::try_quote(s).map_or_else(|_| crate::naming::BIN.into(), |q| q.into_owned())

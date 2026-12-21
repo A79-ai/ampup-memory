@@ -167,12 +167,15 @@ same server. Both are kept, and the session reads as one in Studio's Traces: the
 and the export fills in what the hooks don't see, sub-agents' calls among them.
 
 `ampup-memory-client init` does all of this in one go: it signs in, installs the plugin in Claude Code (and Codex),
-makes an ingest key whose exported sessions only you and the org's admins read (an org admin's sign-in is needed to
-make one), writes the settings below into the `env` of `~/.claude/settings.json`, shows each file's change as a diff
+writes the settings below into the `env` of `~/.claude/settings.json` and sets its `otelHeadersHelper` to
+`ampup-memory-client otel-headers`, which hands Claude Code your own sign-in, renewed as it runs out (no key is made
+or written down, and anyone who may write the org's memory can run it; what is exported reaches only you and the
+org's admins, as the plugin's record of the session does), shows each file's change as a diff
 and asks first, then offers to run one `claude -p` session and checks that it arrives as one session with its spans
 merged. `--dry-run` shows the changes only, `--yes` answers every question, `--no-otel` installs the plugin alone,
 `--path <dir>` sets up another home directory, and `--remove` takes out what it put in (`AMPUP_MEMORY_OTEL_INIT` in
-that `env` lists it; settings you had before stay) and revokes its key. It never overwrites an export already going
+that `env` lists it; settings you had before stay). An install from an older `init`, with an ingest key in the
+settings, moves to the helper and the key is revoked. It never overwrites an export already going
 elsewhere, in the settings or your shell, and prints how to send to both through a collector; where an
 administrator's managed settings decide telemetry, it says what they must set. Codex's own OpenTelemetry isn't set
 up: the server doesn't merge it with the hooks' record of a session yet.

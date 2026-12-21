@@ -157,6 +157,14 @@ enum Cmd {
         #[arg(long)]
         no_verify: bool,
     },
+    /// The headers Claude Code's OpenTelemetry export sends (its `otelHeadersHelper`, as `init` sets it): your
+    /// sign-in to the org, as JSON
+    #[command(hide = true)]
+    OtelHeaders {
+        server: String,
+        #[arg(long)]
+        org: String,
+    },
     /// One of the memory's named metrics as JSON, answered as you see the memory (AMPUP_MEMORY_URL, AMPUP_MEMORY_TOKEN
     /// and AMPUP_MEMORY_ORG sign a service in)
     Metric {
@@ -370,6 +378,9 @@ async fn run() -> Result<()> {
                 no_verify,
             })
             .await
+        }
+        Cmd::OtelHeaders { server, org } => {
+            memstore_client::init::otel_headers(&server, &org).await
         }
         Cmd::Hook {
             event,
