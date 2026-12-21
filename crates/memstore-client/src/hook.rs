@@ -2204,6 +2204,14 @@ async fn run_event(event: &str, harness: Harness) -> Result<()> {
     {
         return rate_typed(&input, harness, reward, &why).await;
     }
+    // The agent rating the session itself through its shell: only the person rates it.
+    if event == "pre-tool"
+        && !detached
+        && let Some(out) = own_rating_call(&input, harness)
+    {
+        println!("{out}");
+        return Ok(());
+    }
     // The agent opening or ending a session itself (its server's instructions say to, and the hook's session line
     // hadn't reached it yet): one conversation is one session, opened and ended by the hooks.
     if event == "pre-tool"
@@ -3903,6 +3911,52 @@ fn own_tool(input: &Value, harness: Harness, tool: &str) -> bool {
         || crate::naming::OLD_MCP_SERVERS.contains(&server)
 }
 
+/// The PreToolUse answer to a shell call that runs this client's rating (`hook outcome`), or its prompt hook that
+/// records a typed rating (`hook prompt`): refused, so the agent can't rate its own session as the person. Its MCP
+/// tool can't say the person rated (`reward_run` drops `by`). A command the person types (`/ampup-memory:good`) runs
+/// as no tool call, so it is untouched. Ceiling: a model posting to the memory with the person's sign-in itself is
+/// not caught; nothing on their machine tells it from them.
+fn own_rating_call(input: &Value, harness: Harness) -> Option<String> {
+    if !matches!(harness, Harness::ClaudeCode | Harness::Codex) {
+        return None;
+    }
+    let command = match &input["tool_input"]["command"] {
+        Value::String(c) => c.clone(),
+        Value::Array(a) => a
+            .iter()
+            .filter_map(Value::as_str)
+            .collect::<Vec<_>>()
+            .join(" "),
+        _ => return None,
+    };
+    let words: Vec<&str> = command
+        .split(|c: char| c.is_whitespace() || matches!(c, ';' | '&' | '|' | '(' | ')'))
+        .map(|w| w.trim_matches(|c| c == '"' || c == '\''))
+        .filter(|w| !w.is_empty())
+        .collect();
+    let ours = |w: &str| {
+        let name = w.rsplit('/').next().unwrap_or(w);
+        [
+            crate::naming::BIN,
+            crate::naming::CLIENT_BIN,
+            crate::naming::OLD_BIN,
+            crate::naming::OLD_CLIENT_BIN,
+        ]
+        .contains(&name)
+    };
+    let at = words.iter().position(|w| ours(w))?;
+    words[at..]
+        .windows(2)
+        .any(|w| w[0] == "hook" && matches!(w[1], "outcome" | "prompt"))
+        .then(|| {
+            let why = "Only the person rates their session (/ampup-memory:good or /ampup-memory:bad, or + or -): \
+                       the agent doesn't rate its own work.";
+            json!({"hookSpecificOutput": {"hookEventName": "PreToolUse",
+                    "permissionDecision": "deny", "permissionDecisionReason": why}})
+            .to_string()
+        })
+}
+
 /// The PreToolUse answer to the agent's own call of AmpUp Memory's session tools in a conversation the hooks run,
 /// so one conversation stays one session:
 /// - `start_session` naming no conversation names this one (`thread`, as the hooks' own start does), so the server
@@ -5551,6 +5605,11 @@ fn typed_rating(prompt: &str, bare: bool) -> Option<(f64, String)> {
 /// agent: the person sees the line this answers with in its place.
 async fn rate_typed(input: &Value, harness: Harness, reward: f64, why: &str) -> Result<()> {
     let said = match rated_session(session_of(input)) {
+        None if marker("session", session_of(input)).is_some_and(|m| m.exists()) => {
+            "AmpUp Memory: nothing to rate yet: a rating is for the work done earlier in this session. Not sent \
+             to the agent."
+                .to_string()
+        }
         None => "AmpUp Memory: no session is open here to rate (/ampup-memory:status says why). Not sent to the \
                  agent."
             .to_string(),
@@ -5572,9 +5631,10 @@ async fn rate_typed(input: &Value, harness: Harness, reward: f64, why: &str) -> 
     Ok(())
 }
 
-/// The memstore session a rating in harness session `session` is about: the one open in it, unless nothing was asked
-/// in that one yet and an earlier one of the same conversation ended (`claude --resume`, or `-p` run again on it,
-/// opens a new one): a rating typed first thing after a resume is about the work it resumed.
+/// The memstore session a rating in harness session `session` is about: the one open in it once something was asked
+/// in it, else the one of the same conversation that ended before it (`claude --resume`, or `-p` run again on it,
+/// opens a new one): a rating typed first thing after a resume is about the work it resumed. None when nothing was
+/// asked yet, so a session with no work in it is never rated.
 fn rated_session(session: &str) -> Option<String> {
     let read = |kind: &str| {
         marker(kind, session)
@@ -5585,7 +5645,7 @@ fn rated_session(session: &str) -> Option<String> {
     let asked = marker("asked", session).is_some_and(|m| m.exists());
     match (read("session"), read("ended")) {
         (Some(open), _) if asked => Some(open),
-        (open, ended) => ended.or(open),
+        (_, ended) => ended,
     }
 }
 
@@ -5690,7 +5750,14 @@ fn session_here(named: Option<&str>) -> Result<String> {
     if let Some(s) = named {
         marker("session", &s).with_context(|| format!("no session {s:?}"))?;
         return rated_session(&s).with_context(|| {
-            format!("AmpUp Memory's hooks opened no session for {s}: is the plugin on in it?")
+            match marker("session", &s).is_some_and(|m| m.exists()) {
+                true => format!(
+                    "nothing to rate yet in {s}: a rating is for the work done earlier in it"
+                ),
+                false => format!(
+                    "AmpUp Memory's hooks opened no session for {s}: is the plugin on in it?"
+                ),
+            }
         });
     }
     let dir = marker("session", "x")
