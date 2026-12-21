@@ -247,6 +247,16 @@ async fn google_token() -> Result<String> {
 #[derive(Debug)]
 pub(crate) struct Refused(pub(crate) String);
 
+/// A gateway's refusal because a key, team or user spent its budget: LiteLLM answers 400 with `ExceededBudget` or
+/// "Budget has been exceeded". Out of credit like a 402, so the API is down for us until someone raises it, not the
+/// episode's fault.
+pub(crate) fn over_budget(text: &str) -> bool {
+    let t = text.to_ascii_lowercase();
+    t.contains("exceededbudget")
+        || t.contains("budget_exceeded")
+        || t.contains("budget has been exceeded")
+}
+
 /// Refused when the org this task works for ([`crate::log_org`]) may not have a model called for it now
 /// ([`crate::limits::model_gate`]).
 pub(crate) fn model_gate() -> Result<()> {
@@ -288,6 +298,35 @@ pub static REFUSED_FACTS: std::sync::LazyLock<prometheus::IntCounterVec> = std::
         .unwrap()
     },
 );
+
+/// Model calls answered, by outcome: `ok`, or why not: `rate_limited` (429), `over_budget` (402, or a gateway's spent
+/// budget), `key_refused` (401, 403), `failed` (any other). The `model_*` alerts read it (`crate::alerts`). Served on
+/// `/metrics` as `memstore_model_calls_total`.
+pub static MODEL_CALLS: LazyLock<prometheus::IntCounterVec> = LazyLock::new(|| {
+    prometheus::IntCounterVec::new(
+        prometheus::Opts::new(
+            "memstore_model_calls_total",
+            "Model calls answered, by outcome",
+        ),
+        &["outcome"],
+    )
+    .unwrap()
+});
+
+/// Longest a 429's `Retry-After` is waited out before asking again once; past it the call is down for now.
+pub(crate) const RETRY_AFTER_MAX: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// A 429's `Retry-After`, in seconds (the HTTP-date form is not waited for), capped at [`RETRY_AFTER_MAX`].
+pub(crate) fn retry_after(headers: &reqwest::header::HeaderMap) -> Option<std::time::Duration> {
+    let secs: u64 = headers
+        .get(reqwest::header::RETRY_AFTER)?
+        .to_str()
+        .ok()?
+        .trim()
+        .parse()
+        .ok()?;
+    Some(std::time::Duration::from_secs(secs).min(RETRY_AFTER_MAX))
+}
 
 /// Facts extraction committed, by org (as [`REFUSED_FACTS`] names it): with it, what share of what extraction found
 /// was dropped. Served on `/metrics` as `memstore_extraction_facts_total`.
@@ -1288,6 +1327,7 @@ impl Extractor {
             let text = res.text().await.unwrap_or_default();
             return Err(Self::failed(url, status, &text));
         }
+        MODEL_CALLS.with_label_values(&["ok"]).inc();
         // Server-sent events: `data: {chunk}` lines (and comments, which keep the connection alive), `[DONE]` last.
         let (mut buf, mut text) = (Vec::<u8>::new(), String::new());
         let (mut calls, mut usage) = (Vec::<Value>::new(), Value::Null);
@@ -2117,8 +2157,17 @@ impl Extractor {
             "{url}: {status}: {}",
             text.chars().take(300).collect::<String>()
         );
+        let budget = status.as_u16() == 402 || over_budget(text);
+        let outcome = match status.as_u16() {
+            _ if budget => "over_budget",
+            429 => "rate_limited",
+            401 | 403 => "key_refused",
+            _ => "failed",
+        };
+        MODEL_CALLS.with_label_values(&[outcome]).inc();
         let down = status.is_server_error()
-            || matches!(status.as_u16(), 401 | 402 | 403 | 404 | 408 | 429);
+            || matches!(status.as_u16(), 401 | 402 | 403 | 404 | 408 | 429)
+            || budget;
         if down {
             anyhow::anyhow!(msg)
         } else {
@@ -2190,7 +2239,20 @@ impl Extractor {
                 }
             }
         };
+        // Rate-limited with a short `Retry-After`: waited out, and asked once more.
+        let res = match (res.status().as_u16(), retry_after(res.headers())) {
+            (429, Some(wait)) => {
+                MODEL_CALLS.with_label_values(&["rate_limited"]).inc();
+                tokio::time::sleep(wait).await;
+                let again = self.signed(self.post(url, body, key)).await?;
+                HTTP.execute(again).await.map_err(down)?
+            }
+            _ => res,
+        };
         let status = res.status();
+        if status.is_success() {
+            MODEL_CALLS.with_label_values(&["ok"]).inc();
+        }
         let text = res.text().await?;
         Ok((status, text))
     }
