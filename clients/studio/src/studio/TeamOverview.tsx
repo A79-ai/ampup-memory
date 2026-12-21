@@ -450,7 +450,7 @@ function TrendChart({
   const top = Math.max(...all);
   const raw = top / 4 || 1;
   const mag = 10 ** Math.floor(Math.log10(raw));
-  const step = [1, 2, 2.5, 5, 10].map((k) => k * mag).find((k) => k >= raw) ?? raw;
+  const step = [1, 2, 5, 10].map((k) => k * mag).find((k) => k >= raw) ?? raw;
   const hi = Math.ceil(top / step) * step || step;
   const ticks: number[] = [];
   for (let t = 0; t <= hi + step / 1000; t += step) ticks.push(t);
@@ -459,7 +459,7 @@ function TrendChart({
   const x = (i: number) => L + (i * (R - L)) / many;
   const y = (v: number) => B - (v / hi) * (B - T);
   const pc = (v: number, of: number) => `${((100 * v) / of).toFixed(2)}%`;
-  const tick = (v: number) => (/^\d+\.\d+$/.test(show(1.5)) ? (step >= 1 ? String(Math.round(v)) : v.toFixed(1)) : show(v));
+  const tick = (v: number) => (/^\d+\.\d+$/.test(show(1.5)) ? v.toFixed(Math.max(0, -Math.floor(Math.log10(step)))) : show(v));
   const runs = (vs: (number | null)[]) => {
     const out: string[] = [];
     let run: string[] = [];
@@ -847,7 +847,7 @@ function MetricDetail({
                       <b>{rt.advice.share != null ? pctOf(rt.advice.share) : "—"}</b> <small>served</small> ·{" "}
                       <b>{rt.holdout.share != null ? pctOf(rt.holdout.share) : "—"}</b> <small>held out</small>
                     </span>
-                    <small className="ap-muted">About the same in both, so the comparison above is fair.</small>
+                    <small className="ap-muted">If these are close, the comparison above is fair.</small>
                   </div>
                 )}
               </div>
@@ -1171,6 +1171,7 @@ export function TeamOverview({
   ];
   // A figure opened in full, in place of the overview.
   if (open) {
+    if (!savings.ready || !activity.ready) return <p className="ap-pad ap-muted">Reading the figure…</p>;
     return (
       <MetricDetail
         id={open}
