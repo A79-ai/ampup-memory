@@ -234,11 +234,12 @@ pub struct Decoded {
 }
 
 impl Decoded {
-    /// Its spans' ids, each a trace id and a span id: what makes a span the same span in another export.
-    pub fn ids(&self) -> Vec<(String, String)> {
+    /// Its spans' ids, each a trace id and a span id (what makes a span the same span in another export), with
+    /// when it started (µs, as stored): what bounds the look for those sent before.
+    pub fn ids(&self) -> Vec<(String, String, i64)> {
         self.spans
             .iter()
-            .map(|s| (s.trace.clone(), s.id.clone()))
+            .map(|s| (s.trace.clone(), s.id.clone(), (s.start / 1000) as i64))
             .collect()
     }
 
