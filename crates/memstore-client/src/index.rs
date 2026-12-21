@@ -1834,7 +1834,7 @@ async fn send(client: &Client, sessions: &[Session], console: &Console) -> Index
         done.skipped = Some(format!(
             "nobody is signed in to {}: sign in with {} first",
             client.url,
-            crate::client::sign_in_hint()
+            client.join_hint()
         ));
         return done;
     }

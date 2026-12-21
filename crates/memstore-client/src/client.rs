@@ -279,6 +279,9 @@ pub struct Credentials {
     /// an org's own provider (good in that org only), `<server>#<org>`.
     #[serde(skip)]
     server: String,
+    /// The org these were loaded for ([`Credentials::load_for`]), named in how to sign in again.
+    #[serde(skip)]
+    for_org: Option<String>,
 }
 
 fn org_key(server: &str, org: &str) -> String {
@@ -319,6 +322,7 @@ impl Credentials {
             .unwrap_or_else(|| server.to_string());
         Ok(all.remove(&key).map(|mut c| {
             c.server = key;
+            c.for_org = org.map(str::to_string);
             c
         }))
     }
@@ -757,11 +761,15 @@ impl Credentials {
         // long-lived `memstore mcp`): take its sign-in, renewed or not, so its refresh token is the newest.
         if let Some(mut disk) = credential_file()?.remove(&self.server) {
             disk.server = std::mem::take(&mut self.server);
+            disk.for_org = self.for_org.take();
             *self = disk;
         }
         if self.expires_at <= now() + 60 {
             let refresh = self.refresh_token.clone().ok_or_else(|| {
-                SignedOut(format!("signed-in token expired: run {}", sign_in_hint()))
+                SignedOut(format!(
+                    "signed-in token expired: run {}",
+                    self.sign_in_again()
+                ))
             })?;
             let mut form = vec![
                 ("grant_type", "refresh_token".to_string()),
@@ -779,7 +787,7 @@ impl Credentials {
                     true => e.context("the sign-in couldn't be renewed now"),
                     false => SignedOut(format!(
                         "renewing the sign-in failed: run {}: {e:#}",
-                        sign_in_hint()
+                        self.sign_in_again()
                     ))
                     .into(),
                 })?;
@@ -787,6 +795,12 @@ impl Credentials {
             self.save()?;
         }
         Ok(self.current())
+    }
+
+    /// [`sign_in_hint_for`] the server and org these are for.
+    fn sign_in_again(&self) -> String {
+        let server = self.server.split('#').next().filter(|s| !s.is_empty());
+        sign_in_hint_for(server, self.for_org.as_deref().or(self.org()))
     }
 
     /// The ID token (what servers verify), else the access token.
@@ -1007,8 +1021,12 @@ async fn call_as(
     body: Option<Value>,
     wait: Duration,
 ) -> Result<Value> {
-    let mut creds = Credentials::load_for(server, signed_in)?
-        .with_context(|| format!("not signed in to {server}: run {}", sign_in_hint()))?;
+    let mut creds = Credentials::load_for(server, signed_in)?.with_context(|| {
+        format!(
+            "not signed in to {server}: run {}",
+            sign_in_hint_for(Some(server), org)
+        )
+    })?;
     let bearer = creds.bearer().await?;
     let url = format!("{server}{path}");
     let mut req = match method {
@@ -1502,8 +1520,14 @@ async fn request_join(
 /// How to sign in, with the command this person has: memstore-client installed alone has no `auth login`, and one
 /// run through a launcher (`npx ampup-memory`, which sets AMPUP_MEMORY_LAUNCHER) has neither binary on its PATH.
 pub fn sign_in_hint() -> String {
+    sign_in_hint_for(None, None)
+}
+
+/// [`sign_in_hint`] naming the server and org where they are known.
+pub fn sign_in_hint_for(server: Option<&str>, org: Option<&str>) -> String {
+    let args = sign_in_args(server, org);
     if let Some(l) = launcher() {
-        return format!("`{l} join <server> --org <org>`");
+        return format!("`{l} join {args}`");
     }
     let me = std::env::current_exe().ok();
     match me
@@ -1515,9 +1539,19 @@ pub fn sign_in_hint() -> String {
             if n.starts_with(crate::naming::CLIENT_BIN)
                 || n.starts_with(crate::naming::OLD_CLIENT_BIN) =>
         {
-            "`ampup-memory-client join <server> --org <org>`".into()
+            format!("`ampup-memory-client join {args}`")
         }
         _ => "`ampup-memory auth login`".into(),
+    }
+}
+
+/// What `join` (or the plugin's login) is given: the server and org where known. A known server with no org
+/// leaves `--org` out, as `join` then takes the one org the person is in.
+pub fn sign_in_args(server: Option<&str>, org: Option<&str>) -> String {
+    match (server, org) {
+        (Some(s), Some(o)) => format!("{s} --org {o}"),
+        (Some(s), None) => s.to_string(),
+        (None, o) => format!("<server> --org {}", o.unwrap_or("<org>")),
     }
 }
 
