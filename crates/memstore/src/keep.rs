@@ -1783,7 +1783,7 @@ pub async fn own_matching(
 }
 
 /// How many of a person's newest session records [`own_matching`] reads.
-const RECORDS_READ: usize = 300;
+const RECORDS_READ: usize = 100;
 
 /// Of `episodes` (each with its time), the newest `read` at most, those whose text holds every one of `words`,
 /// newest first, at most 10: each id with the start of its text.

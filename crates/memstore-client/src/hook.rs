@@ -6295,9 +6295,11 @@ fn segment(entries: &[Value], harness: Harness) -> Segment {
                                             // A PR's URL or a push's branch comes at the end of what a command
                                             // printed: a PR call keeps its result's start and end.
                                             let name = line.split(' ').next().unwrap_or_default();
+                                            let failed = b["is_error"].as_bool() == Some(true);
                                             let mut r = match () {
                                                 // What memstore answered: what it named, so no copy outlives its forget.
-                                                _ if transcripts::memory_tool(name) => {
+                                                // Its refusals stay as said: they hold nothing it keeps.
+                                                _ if transcripts::memory_tool(name) && !failed => {
                                                     transcripts::memory_answer(&text)
                                                 }
                                                 _ if pr_call(line) || line.contains(VIEW_MARK) => {
@@ -6305,7 +6307,7 @@ fn segment(entries: &[Value], harness: Harness) -> Segment {
                                                 }
                                                 _ => one_line(&text, 200),
                                             };
-                                            if b["is_error"].as_bool() == Some(true) {
+                                            if failed {
                                                 r = format!("error: {r}");
                                             } else {
                                                 // A connector's answer the agent paid much for: marked with its
