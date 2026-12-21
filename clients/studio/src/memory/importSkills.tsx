@@ -73,6 +73,27 @@ async function importAll(sel: Selection, skills: Picked[], share: Share, copies 
   return out;
 }
 
+/** Who reads the skills an import adds, as each tab asks it. */
+function ShareSelect({
+  share,
+  onChange,
+  disabled,
+}: {
+  share: Share;
+  onChange: (s: Share) => void;
+  disabled?: boolean;
+}) {
+  return (
+    <label className="is-share">
+      <span>Who reads them</span>
+      <select value={share} onChange={(e) => onChange(e.target.value as Share)} disabled={disabled}>
+        <option value="me">Only me: my agents load them, nobody else's</option>
+        <option value="org">Everyone in this memory: every person's agents load them</option>
+      </select>
+    </label>
+  );
+}
+
 /** A command or prompt to copy: shown as it is, copied whole. */
 function Copyable({ text, rows }: { text: string; rows?: number }) {
   const [done, setDone] = useState(false);
@@ -201,13 +222,7 @@ function Upload({ sel, onImported }: { sel: Selection; onImported: () => void })
         its frontmatter's <code>name</code>, else its folder. Importing one again with changes adds a new version;
         importing it again for other readers changes who reads every version of it.
       </p>
-      <label className="is-share">
-        <span>Who reads them</span>
-        <select value={share} onChange={(e) => setShare(e.target.value as Share)} disabled={busy}>
-          <option value="me">Only me: my agents load them, nobody else's</option>
-          <option value="org">Everyone in this memory: every person's agents load them</option>
-        </select>
-      </label>
+      <ShareSelect share={share} onChange={setShare} disabled={busy} />
       <div
         className={`is-drop ${over ? "is-over" : ""}`}
         onDragOver={(e) => {
@@ -376,6 +391,7 @@ function Already({ r, busy, onCopies }: { r: Imported; busy: boolean; onCopies: 
 /** CLI: how to send a project's skills from the command line, or have a coding agent do it. */
 function Cli({ sel }: { sel: Selection }) {
   const [folder, setFolder] = useState(".claude/skills");
+  const [share, setShare] = useState<Share>("me");
   const [connect, setConnect] = useState("ampup-memory-client join <server> --org <org>");
   // The host's own command, where it gives one (a console reads its memory's address first).
   useEffect(() => {
@@ -390,8 +406,7 @@ function Cli({ sel }: { sel: Selection }) {
   }, [sel.org, sel.team]);
   const path = folder.trim() || ".claude/skills";
   const quoted = /^[\w./-]+$/.test(path) ? path : `'${path.replace(/'/g, `'\\''`)}'`;
-  // A project's skills are the team's: everyone in the memory reads them.
-  const push = `ampup-memory-client skills push ${quoted} --share org`;
+  const push = `ampup-memory-client skills push ${quoted} --share ${share}`;
   const prompt = [
     "Import this project's skills into our team memory (AmpUp Memory).",
     "",
@@ -406,6 +421,7 @@ function Cli({ sel }: { sel: Selection }) {
         Choose what to import, then let your coding agent handle setup or run the command yourself. A skill someone
         else imported is updated by an admin.
       </p>
+      <ShareSelect share={share} onChange={setShare} />
       <Fold title="First-time CLI setup">
         <p className="muted rs-small">
           <code>ampup-memory-client</code> comes with the AmpUp Memory plugin for Claude Code (
@@ -537,6 +553,7 @@ function FromRepo({ sel, onImported }: { sel: Selection; onImported: () => void 
         your imported skills, as an upload does: a copy as they are now, which changes only when you import them
         again.
       </p>
+      <ShareSelect share={share} onChange={setShare} disabled={busy !== null} />
       <form
         className="is-gh-find"
         onSubmit={(e) => {
@@ -570,13 +587,6 @@ function FromRepo({ sel, onImported }: { sel: Selection; onImported: () => void 
             )}
             {found.truncated && " (the repository has more than are listed here: name a folder to see the rest)"}
           </p>
-          <label className="is-share">
-            <span>Who reads them</span>
-            <select value={share} onChange={(e) => setShare(e.target.value as Share)} disabled={busy !== null}>
-              <option value="me">Only me: my agents load them, nobody else's</option>
-              <option value="org">Everyone in this memory: every person's agents load them</option>
-            </select>
-          </label>
           {found.files.length > 1 && (
             <p className="rs-small">
               <button

@@ -2732,14 +2732,9 @@ async fn the_sources_index_answers_a_reader_nothing_of_others_and_drops_what_a_d
     assert_eq!(counts("xqstaysabout"), Some(true));
 }
 
-/// An imported skill is deleted by whoever imported it or an admin, nobody else: deleted, no reader is served it, and
-/// the same SKILL.md imported again later is a skill again (a delete doesn't hold for good against its text).
-#[tokio::test(flavor = "multi_thread")]
-async fn an_imported_skill_is_deleted_by_its_importer_or_an_admin() {
-    if !crate::own_process("org_retract::an_imported_skill_is_deleted_by_its_importer_or_an_admin")
-    {
-        return;
-    }
+/// A server where Alice is acme's admin and Bob and Carol its members, for the imported-skill flows: its address,
+/// their bearers, and the directory it keeps its store in (kept until the test ends).
+async fn acme_skills() -> (String, String, String, String, tempfile::TempDir) {
     let issuer = start_idp().await;
     let dir = tempfile::tempdir().unwrap();
     let catalog = platform::local(&format!("file://{}", dir.path().display()))
@@ -2794,6 +2789,18 @@ async fn an_imported_skill_is_deleted_by_its_importer_or_an_admin() {
         id_token(&issuer, "bob@acme.com"),
         id_token(&issuer, "carol@acme.com"),
     );
+    (s, alice, bob, carol, dir)
+}
+
+/// An imported skill is deleted by whoever imported it or an admin, nobody else: deleted, no reader is served it, and
+/// the same SKILL.md imported again later is a skill again (a delete doesn't hold for good against its text).
+#[tokio::test(flavor = "multi_thread")]
+async fn an_imported_skill_is_deleted_by_its_importer_or_an_admin() {
+    if !crate::own_process("org_retract::an_imported_skill_is_deleted_by_its_importer_or_an_admin")
+    {
+        return;
+    }
+    let (s, alice, bob, carol, _dir) = acme_skills().await;
     let in_acme = [("x-memstore-org", "acme")];
     let skills = async |who: &str, body: Value| {
         post(&format!("{s}/skills/review"), who, &in_acme, &body).await
@@ -2855,4 +2862,101 @@ async fn an_imported_skill_is_deleted_by_its_importer_or_an_admin() {
     for who in [&alice, &bob, &carol] {
         until(who, false).await;
     }
+}
+
+/// Who reads an imported skill is changed after its import, every version of it, by its importer or an admin, nobody
+/// else: shared with the org, every member's agents are served it; kept to its importer again, nobody else's are. A
+/// name another person shared already is refused, before anything changes.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_imported_skill_is_shared_and_unshared_by_its_importer_or_an_admin() {
+    if !crate::own_process(
+        "org_retract::an_imported_skill_is_shared_and_unshared_by_its_importer_or_an_admin",
+    ) {
+        return;
+    }
+    let (s, alice, bob, carol, _dir) = acme_skills().await;
+    let in_acme = [("x-memstore-org", "acme")];
+    let skills = async |who: &str, body: Value| {
+        post(&format!("{s}/skills/review"), who, &in_acme, &body).await
+    };
+    let file = |text: &str| {
+        json!({"op": "import", "skills": [{"path": "deploy/SKILL.md",
+            "body": format!("---\nname: deploy\ndescription: Deploy it.\n---\n\n# Deploy\n\n{text}\n")}]})
+    };
+    let served =
+        async |who: &str| -> bool {
+            let (status, v) = skills(who, json!({"op": "imported"})).await;
+            assert_eq!(status, 200, "{v}");
+            v["skills"].as_array().unwrap().iter().any(|k| {
+                k["name"] == "deploy" && k["key"].as_str().unwrap().contains("bob@acme.com")
+            })
+        };
+    let until = async |who: &str, want: bool| {
+        let t = Instant::now();
+        while served(who).await != want {
+            assert!(
+                t.elapsed() < Duration::from_secs(15),
+                "Bob's deploy never served = {want}"
+            );
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    };
+    let share = |to: &str| json!({"op": "share", "skill": "imported-skills/~bob@acme.com/deploy", "share": to});
+
+    // Bob imports it for himself alone: Carol isn't served it and can't change who reads it.
+    let (status, v) = skills(&bob, file("1. Roll out.")).await;
+    assert_eq!(status, 200, "{v}");
+    until(&bob, true).await;
+    let (status, v) = skills(
+        &bob,
+        json!({"op": "get", "skill": "imported-skills/~bob@acme.com/deploy"}),
+    )
+    .await;
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(v["share"], "me", "{v}");
+    assert_eq!(v["readers"], json!(["user:bob@acme.com"]), "{v}");
+    assert_eq!(v["may_share"], true, "{v}");
+    assert!(!served(&carol).await);
+    let (status, v) = skills(&carol, share("org")).await;
+    assert_eq!(status, 400, "Carol may not share Bob's skill: {v}");
+    assert!(!served(&carol).await);
+
+    // Bob shares it with the org: Carol's agents are served it, and she still can't change who reads it.
+    let (status, v) = skills(&bob, share("org")).await;
+    assert_eq!(status, 200, "{v}");
+    until(&carol, true).await;
+    let (status, v) = skills(
+        &carol,
+        json!({"op": "get", "skill": "imported-skills/~bob@acme.com/deploy"}),
+    )
+    .await;
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(
+        (&v["share"], &v["may_share"]),
+        (&json!("org"), &json!(false)),
+        "{v}"
+    );
+    let (status, v) = skills(&carol, share("me")).await;
+    assert_eq!(
+        status, 400,
+        "only its importer or an admin unshares it: {v}"
+    );
+    assert!(served(&carol).await);
+
+    // Carol's own skill of the same name can't be shared while Bob's is: refused, and hers stays hers.
+    let (status, v) = skills(&carol, file("1. Ship it.")).await;
+    assert_eq!(status, 200, "{v}");
+    let (status, v) = skills(
+        &carol,
+        json!({"op": "share", "skill": "imported-skills/~carol@acme.com/deploy", "share": "org"}),
+    )
+    .await;
+    assert_eq!(status, 400, "{v}");
+    assert!(v.to_string().contains("shared a skill named deploy"), "{v}");
+
+    // Alice, an admin, keeps Bob's to Bob again: Carol isn't served it; Bob is.
+    let (status, v) = skills(&alice, share("me")).await;
+    assert_eq!(status, 200, "{v}");
+    until(&carol, false).await;
+    assert!(served(&bob).await);
 }
