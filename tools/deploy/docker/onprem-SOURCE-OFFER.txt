@@ -1,0 +1,19 @@
+AmpUp Memory on-prem container image: source code offer
+=========================================================
+
+AmpUp Memory itself is licensed under the Apache License 2.0 (LICENSE, NOTICE and THIRD-PARTY-NOTICES.txt in this
+folder). Its source is at https://github.com/A79-ai/ampup-memory.
+
+The image also contains packages from the Wolfi Linux distribution, installed unmodified. Some of them are licensed
+under the GNU General Public License or the GNU Lesser General Public License, among them socat, busybox, bash,
+readline, apk-tools, libxcrypt and glibc. IMAGE-PACKAGES.txt, in this folder, lists every package in the image with
+its exact version and license, as the image's package manager recorded it when the image was built.
+
+The source of each package, and the build recipe used to make it, is published by the Wolfi project at
+https://github.com/wolfi-dev/os (one <package>.yaml per package, naming its upstream source and patches).
+
+Written offer: for at least three years after we last distribute this image, AmpUp will give anyone who received it
+the complete corresponding source code of any GPL- or LGPL-licensed package in it, for the exact version listed in
+IMAGE-PACKAGES.txt, on a medium customarily used for software interchange, for no more than the cost of providing it.
+To ask, open an issue at https://github.com/A79-ai/ampup-memory/issues or write to your AmpUp contact, naming the
+image tag and the package.
