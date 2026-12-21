@@ -18394,10 +18394,6 @@ async fn facts(
     };
     let session: &Session = &reads;
     let now = session.now();
-    // By name, first: what the query names comes back as its own row (on the first page), and a pull request or
-    // ticket it names is where fact search's graph walk starts, every page alike (`search::naming`).
-    let named = universal::by_name(&reads, store, who, query).await;
-    crate::phases::mark("by name");
     // Ranked as the scope's admins ask; with `explain`, the candidates the caller may read that aren't hits, and
     // why (never one they may not read).
     let plan = fact_search::Plan {
@@ -18415,7 +18411,34 @@ async fn facts(
             .filter(|_| !explain)
             .map(|until| (offset + k + 1, until)),
     };
-    let rank = fact_search::rank(&reads, store, &plan).await;
+    // A general search's hybrid list (its source text) is searched from here on, while what the query names is looked
+    // up and the fact ranking is set up, where it needs neither: a query that can't name a pull request or ticket
+    // (`universal::About::may_name`) is searched by its own words. On staging those two took 0.3-1.1 s, all of it
+    // before the source text's search began. What is left of that search when they're done runs in `universal::lists`;
+    // a query that may name one waits for what it names, and is searched by its title.
+    let mut source_text = source_text.map(|(hybrid, facts)| {
+        let begun = match universal::About::may_name(query) {
+            true => Err(hybrid),
+            false => Ok(futures::future::maybe_done(hybrid(None))),
+        };
+        (begun, facts)
+    });
+    let ahead = async {
+        // By name, first: what the query names comes back as its own row (on the first page), and a pull request or
+        // ticket it names is where fact search's graph walk starts, every page alike (`search::naming`).
+        let named = universal::by_name(&reads, store, who, query).await;
+        crate::phases::mark("by name");
+        let rank = fact_search::rank(&reads, store, &plan).await;
+        (named, rank)
+    };
+    let (named, rank) = match source_text.as_mut() {
+        Some((Ok(hybrid), _)) => match futures::future::select(std::pin::pin!(ahead), hybrid).await
+        {
+            futures::future::Either::Left((ahead, _)) => ahead,
+            futures::future::Either::Right(((), ahead)) => ahead.await,
+        },
+        _ => ahead.await,
+    };
     let first = offset == 0;
     // The prompt hook's recall (`judge`) also skips the model after a slow search, its 1.5 s being all it has.
     let budget = match judge {
@@ -18426,12 +18449,20 @@ async fn facts(
         // A general search (`universal`): the hybrid list, the graph list walked from what the query names or from
         // the hybrid list's first rows, and every row of both rated once (`universal::rank_lists`). Every page
         // finds both lists, so each page's facts are cut from the same list; the items are the first page's.
-        Some((hybrid, facts)) => {
+        Some((begun, facts)) => {
             // A pull request or ticket the query names: source text searches by its title, and the model rates
-            // every row against it too (`universal::About`).
+            // every row against it too (`universal::About`). A search begun above can't have named one.
             let about = universal::About::of(&named);
             let rated_against = about.as_ref().map(|a| a.query(query));
-            let hybrid = hybrid(about);
+            let hybrid: futures::future::BoxFuture<'_, Vec<universal::Item>> = match begun {
+                Ok(mut hybrid) => Box::pin(async move {
+                    (&mut hybrid).await;
+                    std::pin::Pin::new(&mut hybrid)
+                        .take_output()
+                        .unwrap_or_default()
+                }),
+                Err(hybrid) => hybrid(about),
+            };
             let (mut found, mut items) =
                 universal::lists(&reads, store, who, &plan, rank, &named, hybrid, facts).await?;
             crate::phases::mark("hybrid and graph lists");
