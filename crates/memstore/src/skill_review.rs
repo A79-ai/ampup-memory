@@ -2553,6 +2553,34 @@ pub async fn importer(session: &Session, store: &Store, s: &Skill) -> Result<Opt
         .map(|(user, _)| user.to_string()))
 }
 
+/// A reader's list (`mine`) with the imported skills of `all` (every one, as an admin reads them in Studio) it lacks,
+/// in the list's order: other people's private ones too. Only a list: their agents load what is shared with them.
+pub fn with_all_imported(mine: &[Value], all: &[Value]) -> Vec<Value> {
+    let have: std::collections::HashSet<&str> =
+        mine.iter().filter_map(|v| v["key"].as_str()).collect();
+    let mut out = mine.to_vec();
+    out.extend(
+        all.iter()
+            .filter(|v| v["origin"] == "imported")
+            .filter(|v| v["key"].as_str().is_some_and(|k| !have.contains(k)))
+            .cloned(),
+    );
+    let rank = |v: &Value| {
+        v["origin"]
+            .as_str()
+            .and_then(Origin::parse)
+            .map(Origin::rank)
+    };
+    out.sort_by(|a, b| {
+        (rank(a), a["name"].as_str(), a["key"].as_str()).cmp(&(
+            rank(b),
+            b["name"].as_str(),
+            b["key"].as_str(),
+        ))
+    });
+    out
+}
+
 /// Who reads a skill: its version's ACL.
 pub fn readers(session: &Session, s: &Skill) -> Vec<String> {
     session
@@ -2573,92 +2601,6 @@ pub fn shared_with(session: &Session, s: &Skill) -> String {
         Some(g) => Share::Group(g.to_string()).said(),
         None => Share::Me.said(),
     }
-}
-
-/// Imports an imported skill again for other readers: `import` naming the skill (its `skill`), by its importer or an
-/// admin (`admin`). Its text (`body`) must be its live version's: an admin changes who reads another person's skill,
-/// never what it says. Every version of it is read by whom `share` says, counted from its importer
-/// (`user:<importer>` stays one of them), whoever asks; shared with more than its importer, a name another person's
-/// shared skill has already is refused, as an import refuses it. Answers as an import does.
-#[allow(clippy::too_many_arguments)]
-pub async fn reshare(
-    store: &Store,
-    scope: &Scope,
-    who: &Principal,
-    admin: bool,
-    s: &Skill,
-    importer: &str,
-    body: &str,
-    share: &Share,
-) -> Result<Value> {
-    if s.origin != Origin::Imported {
-        return Err(Refused(format!(
-            "{} isn't an imported skill: a repository's skill is read as its repository says",
-            s.key
-        ))
-        .into());
-    }
-    // A server that doesn't identify its callers keeps every skill the scope's, as `import` does: there is no one to
-    // keep one to.
-    if !crate::auth::is_user_id(importer) {
-        return Err(Refused(
-            "this memory doesn't tell its readers apart: every skill imported here is everyone's"
-                .into(),
-        )
-        .into());
-    }
-    // A group is shared with by its members (an admin, with any).
-    if let Share::Group(g) = share
-        && !admin
-        && !who.can_see(&[format!("group:{g}")])
-    {
-        return Err(Refused(format!(
-            "you aren't in group {g}: a skill is shared with a group of yours"
-        ))
-        .into());
-    }
-    let session = store.pin(scope, crate::MAIN).await?;
-    let live = session.document(store, who, &s.key, None).await?;
-    if !live.is_some_and(|(_, _, b)| b == body.as_bytes()) {
-        return Err(Refused(format!(
-            "{}'s text isn't its live version's: importing it for other readers changes only who reads it",
-            s.key
-        ))
-        .into());
-    }
-    if *share != Share::Me {
-        let everything = Principal::from_parts("skill-import".into(), vec![]).reading_all();
-        let theirs = listed(&session, store, &everything, Some(Origin::Imported), false)
-            .await?
-            .into_iter()
-            .find(|t| t.name == s.name && t.key != s.key && shared_with(&session, t) != "me");
-        if let Some(t) = theirs {
-            let by = t.owner.as_deref().unwrap_or("someone else");
-            return Err(Refused(format!(
-                "{by} shared a skill named {} already: rename yours and import it again, or keep it to yourself",
-                s.name
-            ))
-            .into());
-        }
-    }
-    let versions: Vec<crate::AclTarget> = versions_of(&session, &s.key)
-        .into_iter()
-        .map(crate::AclTarget::Episode)
-        .collect();
-    store
-        .change_acl_all(scope, who.user(), &versions, &share.acl(importer))
-        .await?;
-    crate::kept_answers::changed(&scope.namespace(), "skills imported");
-    eprintln!(
-        "skills {scope}: {} shared with {} by {}",
-        s.key,
-        share.said(),
-        who.user()
-    );
-    let done = json!({"path": format!("{}/SKILL.md", s.name), "name": s.name, "key": s.key, "share": share.said()});
-    Ok(json!({
-        "imported": [], "updated": [done], "unchanged": [], "refused": [], "duplicates": [],
-    }))
 }
 
 /// Deletes an imported skill, every version of it, for every reader. Released, not deleted for good: the same

@@ -12674,6 +12674,10 @@ async fn skill_review_op(
         };
     }
     let bad = |m: &str| -> anyhow::Error { ToolError(m.to_string()).into() };
+    // An admin reads every imported skill in Studio (`list`, `get`), other people's private ones too, and changes
+    // none of them that way: what their agents load (`imported`) is still what is shared with them.
+    let all_imported = may_review
+        .then(|| Principal::from_parts(who.user().into(), who.groups().to_vec()).reading_all());
     let one = || async {
         let wanted = args["skill"].as_str().unwrap_or_default().trim();
         if wanted.is_empty() {
@@ -12720,7 +12724,23 @@ async fn skill_review_op(
             let (out, now) =
                 crate::kept_answers::sharable(rs::list(store, session, who, listed, proposed_only))
                     .await;
-            let out = out?;
+            let out = match (
+                &all_imported,
+                origin.is_none_or(|o| o == rs::Origin::Imported),
+            ) {
+                (Some(all), true) => {
+                    let (theirs, _) = crate::kept_answers::sharable(rs::list(
+                        store,
+                        session,
+                        all,
+                        Some(rs::Origin::Imported),
+                        proposed_only,
+                    ))
+                    .await;
+                    std::sync::Arc::new(rs::with_all_imported(&out?, &theirs?))
+                }
+                _ => out?,
+            };
             // A page of it (`limit`, from `offset`), where the caller asks for one: those that `q` names (in their
             // name, title, description or repository) and, with `attention`, those whose newest review proposes a
             // change nobody has acted on, grouped as the page shows them. Without `limit`, all of them as before.
@@ -12748,14 +12768,25 @@ async fn skill_review_op(
             Ok(page)
         }
         "get" => {
-            let s = one().await?;
+            // Another person's imported skill an admin reads only as an admin: read, never deleted from here.
+            let (s, reader, as_admin) = match (one().await, &all_imported) {
+                (Ok(s), _) => (s, who.clone(), false),
+                (Err(e), Some(all)) => {
+                    let wanted = args["skill"].as_str().unwrap_or_default().trim();
+                    match rs::find(session, store, all, wanted).await.ok().flatten() {
+                        Some(s) if s.origin == rs::Origin::Imported => (s, all.clone(), true),
+                        _ => return Err(e),
+                    }
+                }
+                (Err(e), None) => return Err(e),
+            };
             let all = sessions().await?;
-            let (g, used) = rs::grade(store, scope, who, &s, &all).await?;
+            let (g, used) = rs::grade(store, scope, &reader, &s, &all).await?;
             let p = rs::proposal(session, store, &s).await?;
             let mut v = rs::summary(&s, &g, &p);
             v["body"] = json!(s.body);
             v["uses"] = rs::uses_of(&used, who, sees_all);
-            v["versions"] = json!(rs::versions(session, store, who, &s).await?);
+            v["versions"] = json!(rs::versions(session, store, &reader, &s).await?);
             v["proposal"] = p.unwrap_or(Value::Null);
             v["may_review"] = json!(may_review);
             if s.origin == rs::Origin::Imported {
@@ -12763,12 +12794,11 @@ async fn skill_review_op(
                 let by = rs::importer(session, store, &s).await?;
                 let identified = by.as_deref().is_some_and(crate::auth::is_user_id);
                 let mine = by.map(|u| crate::auth::norm_id(&u)) == Some(me);
-                v["may_delete"] = json!(may_review || mine);
-                // Who reads it, and whether this reader may change that (importing it again, naming it): its importer
-                // or an admin.
+                v["may_delete"] = json!(!as_admin && (may_review || mine));
+                // Who reads it, and whether this reader may change that (by importing it again): its importer.
                 v["share"] = json!(rs::shared_with(session, &s));
                 v["readers"] = json!(rs::readers(session, &s));
-                v["may_share"] = json!(identified && (may_review || mine));
+                v["may_share"] = json!(identified && mine);
             }
             // A repository's skill the team imported a copy of too, both of which this reader reads: the copy, whether
             // it is the same file, and how often it was used outside the repository (where the copy, not the
@@ -12885,27 +12915,6 @@ async fn skill_review_op(
             };
             // Who reads them: the importer alone unless the import says otherwise.
             let share = rs::Share::parse(args["share"].as_str()).map_err(|e| bad(&e))?;
-            // One imported skill named (`skill`), imported again for other readers: by its importer or an admin, who
-            // otherwise would import a copy of their own.
-            if args["skill"].is_string() {
-                let [(_, body)] = files.as_slice() else {
-                    return Err(bad("an import naming a skill takes that skill alone"));
-                };
-                let s = one().await?;
-                let Some(by) = rs::importer(session, store, &s).await? else {
-                    return Err(bad(
-                        "only an imported skill is imported again for other readers",
-                    ));
-                };
-                if !may_review && crate::auth::norm_id(&by) != crate::auth::norm_id(who.user()) {
-                    return Err(bad(
-                        "who reads an imported skill is changed by whoever imported it or the memory's admins",
-                    ));
-                }
-                return rs::reshare(store, scope, who, may_review, &s, &by, body, &share)
-                    .await
-                    .map_err(refused);
-            }
             rs::import(store, scope, who, may_review, &files, on_duplicate, &share)
                 .await
                 .map_err(refused)
