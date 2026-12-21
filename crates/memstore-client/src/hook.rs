@@ -3134,7 +3134,8 @@ pub async fn status_report() -> Result<()> {
     row("You", &format!("{who} · {can}"));
     row("Server", &format!("{server} · answered in {took:.1} s"));
     if let Some(d) = d.as_ref().filter(|d| d.get("advice").is_some()) {
-        let facts = match d["extraction"] == true {
+        // A server from before the `extract` answer read every scope with its model.
+        let facts = match d["extraction"] == true && d["extract"] != false {
             true => "facts on",
             false => "facts off",
         };
@@ -3310,13 +3311,21 @@ async fn report(client: &Client) -> Result<()> {
         };
         println!(
             "extraction {}; skills compile: {}",
-            match (d["extraction"] == true, d["extract_unclaimed"] == true) {
-                (false, _) => "off (no model: episodes are kept, no facts taken)",
-                (true, true) => "on, for everything remembered",
-                (true, false) =>
+            // A server from before the `extract` answer read every scope with its model.
+            match (
+                d["extraction"] == true,
+                d["extract"] != false,
+                d["extract_unclaimed"] == true
+            ) {
+                (false, _, _) => "off (no model: episodes are kept, no facts taken)",
+                (true, false, _) =>
+                    "off (episodes are kept and searched as text; no model reads them for facts unless an \
+                     admin's set_settings {extract: true}, or the server's AMPUP_MEMORY_EXTRACT_GOAL_BLIND=1, \
+                     turns that on)",
+                (true, true, true) => "on, for everything remembered",
+                (true, true, false) =>
                     "on for what the schema reads only: sessions and notes its `extract` section doesn't name \
-                     aren't (an admin's set_settings {extract: false}, or the server's \
-                     AMPUP_MEMORY_EXTRACT_GOAL_BLIND=0, turned that off)",
+                     aren't (the server's AMPUP_MEMORY_EXTRACT_GOAL_BLIND=0 turned that off)",
             },
             compiling
         );

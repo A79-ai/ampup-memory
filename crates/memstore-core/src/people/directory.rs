@@ -1394,11 +1394,12 @@ pub struct Settings {
     /// true.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error_leads: Option<bool>,
-    /// Whether the engine reads every episode of the scope no goal extracts for facts, goal-blind
-    /// (`crate::extract`): what the team remembers (its Claude Code sessions, notes) becomes facts with no schema naming it
-    /// set up, which `search_memory` then finds with the episode cited. A model call per episode. On unless set
-    /// false, in every org (`serve --local`'s default org too); the server's `AMPUP_MEMORY_EXTRACT_GOAL_BLIND=1`
-    /// turns it on everywhere and `=0` off everywhere, whatever the settings say.
+    /// Whether a model reads the scope's episodes for facts (`crate::extract`): those its schema's `extract` section
+    /// names, and every other one goal-blind (what the team remembers, its Claude Code sessions and notes, becomes
+    /// facts with no schema naming it). A model call per episode. Off unless set true: a search answers with the
+    /// episodes' own text, and the facts the engine writes with no model (a meeting's attendees, a record's fields)
+    /// are written either way. The server's `AMPUP_MEMORY_EXTRACT_GOAL_BLIND=1` turns it on everywhere and `=0`
+    /// turns the goal-blind reads off everywhere, whatever the settings say.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub extract: Option<bool>,
     /// The model the scope's episodes are extracted with, on the server's extraction backend, instead of the
@@ -3296,26 +3297,18 @@ impl Directory {
             .or_else(|| pick(&org.settings))
     }
 
-    /// Whether the engine extracts `scope`'s episodes no goal reads, goal-blind (`crate::extract`): its team's
-    /// `extract` setting, else its org's; on where neither sets it (what an org's people say to the memory is
-    /// found by `search_memory`, with no one setting it up; `extract: false` turns it off), and off in a scope the
-    /// directory doesn't hold (a person's own, `user:`). Every directory holds the default org, so `serve --local`'s
-    /// scope is on. The server's `AMPUP_MEMORY_EXTRACT_GOAL_BLIND`, where set, overrides this
-    /// (`memstore::extract::goal_blind_in`).
-    pub fn extracts_unclaimed(&self, scope: &crate::Scope) -> bool {
-        self.setting(scope, |s| s.extract, self.holds(scope))
+    /// Whether `scope`'s admins turned on a model's reading of its episodes for facts (`crate::extract`): its
+    /// team's `extract` setting, else its org's; off where neither sets it (`set_settings {extract: true}` turns it
+    /// on), and in a scope the directory doesn't hold (a person's own, `user:`). The server's
+    /// `AMPUP_MEMORY_EXTRACT_GOAL_BLIND`, where set, has its say beside this (`memstore::extract::model_reads_in`,
+    /// `memstore::extract::goal_blind_in`).
+    pub fn extracts(&self, scope: &crate::Scope) -> bool {
+        self.setting(scope, |s| s.extract, false)
     }
 
     /// Whether the directory holds `scope`'s org.
     fn holds(&self, scope: &crate::Scope) -> bool {
         scope.org_name().is_some_and(|o| self.orgs.contains_key(o))
-    }
-
-    /// Whether the engine extracts `scope`'s starter documents (`crate::extract::STARTER`) where it extracts
-    /// nothing else the schema doesn't read: unless its admins turned extraction off in so many words
-    /// (`set_settings {extract: false}`).
-    pub fn extracts_starter(&self, scope: &crate::Scope) -> bool {
-        self.setting(scope, |s| s.extract, true)
     }
 
     /// Whether the nightly maintenance window deletes from storage what `scope`'s sources deleted and what aged

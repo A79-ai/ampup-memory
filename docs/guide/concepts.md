@@ -67,7 +67,8 @@ that occurred by the time asked. `get_episode {document}` and `POST /document` r
 
 A fact is `(entity, predicate, value)` with a valid-time window, a verbatim quote and the episodes it cites.
 
-- Facts come from extraction (a model reads episodes), from `POST /facts`, or from a loaded corpus.
+- Facts come from extraction (a model reads episodes, where a scope's `extract` setting turns that on; an
+  episode's type writes some with no model), from `POST /facts`, or from a loaded corpus.
 - A reader sees a fact only if they may read **every** episode it cites.
 - A one-valued attribute's newest visible version wins at read time, so writers need not close old values.
 - A **closure** ends a value with no successor (`ampup-memory close`, `POST /close`, MCP `close_memory`). Its reason is

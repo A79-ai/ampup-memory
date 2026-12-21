@@ -311,6 +311,10 @@ pub(super) struct Offer {
     discover: Vec<String>,
     /// Facts are statements ([`super::statements`]): no items, a sentence per fact.
     statements: bool,
+    /// Whether a model is asked anything. Off where no model reads the scope ([`super::model_reads_in`]): the
+    /// episode is visited and recorded as read all the same, and only the facts its type writes with no model are
+    /// committed.
+    model: bool,
 }
 
 impl Offer {
@@ -457,6 +461,7 @@ impl Offer {
             delta_from: None,
             discover,
             statements,
+            model: true,
         })
     }
 
@@ -530,6 +535,7 @@ impl Offer {
             delta_from: Some(earlier.contract.version),
             discover: self.discover.clone(),
             statements: self.statements,
+            model: self.model,
         })
     }
 
@@ -871,9 +877,10 @@ fn prepare(offer: &Offer, ep: &Episode, listing: Option<&Listing>) -> Result<Pre
             known.push(f.value.clone());
         }
     }
-    // A type no model reads (a CRM change) is written by the engine alone, and an episode with nothing a model may
-    // read (a conversation that is all the assistant's) asks it nothing.
-    if !offer.kind.uses_model() || units.is_empty() {
+    // A type no model reads (a CRM change) is written by the engine alone, as every type is where no model reads
+    // the scope, and an episode with nothing a model may read (a conversation that is all the assistant's) asks it
+    // nothing.
+    if !offer.model || !offer.kind.uses_model() || units.is_empty() {
         return Ok(Prepared {
             units,
             known,
@@ -2065,6 +2072,9 @@ pub(super) fn drop_note(d: &Value) -> String {
 
 /// Extract, with each of `contracts` (the schema's, where it extracts), up to `limit` episodes in all that it
 /// reads and hasn't yet, on `branch`: its schema, its reads and its commits; only those of `only`, where given.
+/// Where no model reads the scope ([`super::model_reads_in`]) the episodes are visited all the same and recorded as
+/// read, and only the facts their type writes with no model are committed: a scope that turns extraction on later
+/// has its model read what arrives from then on, not its history.
 /// With `report`, commit nothing and describe what would be written.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn run(
@@ -2079,6 +2089,7 @@ pub(super) async fn run(
 ) -> Result<Run> {
     let ex = &crate::context::onto(store, scope, ex).await;
     let base = store.schema(scope, branch).await?;
+    let model = super::model_reads_in(store, scope).await;
     let mut done = Run {
         context: ex.context_said().to_string(),
         ..Run::default()
@@ -2134,7 +2145,7 @@ pub(super) async fn run(
                     let base = base
                         .as_deref()
                         .context("the schema's contract needs the schema it was made with")?;
-                    Offer::new(ex, base, g, kind).map(Arc::new)
+                    Offer::new(ex, base, g, kind).map(|o| Arc::new(Offer { model, ..o }))
                 });
             }
             let listing = Listing::for_offers(
@@ -2175,10 +2186,11 @@ pub(super) async fn run(
                 .collect()
                 .await;
             // A pull request, issue or commit says much that is true for an hour: only what is judged a fact is
-            // kept, as from a session's record ([`super::worth`]).
+            // kept, as from a session's record ([`super::worth`]). Where no model read them there is nothing of a
+            // model's to judge: what the engine wrote is kept.
             let mut results = results;
             let judged: Vec<(usize, super::worth::Kind)> = (0..results.len())
-                .filter(|&i| results[i].2.is_ok())
+                .filter(|&i| model && results[i].2.is_ok())
                 .filter_map(|i| super::worth::Kind::of(&results[i].0.source, false).map(|k| (i, k)))
                 .collect();
             if !judged.is_empty() {

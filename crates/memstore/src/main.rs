@@ -2554,7 +2554,13 @@ async fn extract(
     store.ensure_scope(&scope).await?;
     let on_main = branch == memstore::MAIN;
     // Goal-blind extraction reads main only (it reconciles with main's facts): on a branch, goals alone.
-    if !(on_main && memstore::extract::goal_blind_in(store, &scope).await)
+    if !memstore::extract::model_reads_in(store, &scope).await {
+        eprintln!(
+            "no model reads {scope} for facts (off by default: set_settings {{extract: true}} turns it on here, \
+             AMPUP_MEMORY_EXTRACT_GOAL_BLIND=1 everywhere): only the facts an episode's type writes with no model \
+             are extracted, from what its schema's `extract` section names"
+        );
+    } else if !(on_main && memstore::extract::goal_blind_in(store, &scope).await)
         && memstore::extract::goals::contract_on(store, &scope, branch)
             .await?
             .is_none()
@@ -2562,7 +2568,7 @@ async fn extract(
         eprintln!(
             "{scope}'s schema on {branch} has no `extract` section, so nothing but its starter documents is extracted{}",
             if on_main {
-                " (goal-blind extraction is off here: a person's own scope, set_settings {extract: false} or AMPUP_MEMORY_EXTRACT_GOAL_BLIND=0; =1 turns it on everywhere)"
+                " (goal-blind extraction is off here: AMPUP_MEMORY_EXTRACT_GOAL_BLIND=0; =1 turns it on everywhere)"
             } else {
                 " (goal-blind extraction reads main only)"
             }
