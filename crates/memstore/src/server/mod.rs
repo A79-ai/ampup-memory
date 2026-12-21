@@ -12737,7 +12737,17 @@ async fn skill_review_op(
                         proposed_only,
                     ))
                     .await;
-                    std::sync::Arc::new(rs::with_all_imported(&out?, &theirs?))
+                    // Their own list, its imported skills (in their place, between the repositories' and the
+                    // compiled ones) read as every one: other people's private ones too.
+                    let (out, theirs) = (out?, theirs?);
+                    let of =
+                        |o: &'static str| out.iter().filter(move |v| v["origin"] == o).cloned();
+                    std::sync::Arc::new(
+                        of("repo")
+                            .chain(theirs.iter().cloned())
+                            .chain(of("compiled"))
+                            .collect::<Vec<_>>(),
+                    )
                 }
                 _ => out?,
             };

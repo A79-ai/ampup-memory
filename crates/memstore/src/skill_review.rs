@@ -2553,34 +2553,6 @@ pub async fn importer(session: &Session, store: &Store, s: &Skill) -> Result<Opt
         .map(|(user, _)| user.to_string()))
 }
 
-/// A reader's list (`mine`) with the imported skills of `all` (every one, as an admin reads them in Studio) it lacks,
-/// in the list's order: other people's private ones too. Only a list: their agents load what is shared with them.
-pub fn with_all_imported(mine: &[Value], all: &[Value]) -> Vec<Value> {
-    let have: std::collections::HashSet<&str> =
-        mine.iter().filter_map(|v| v["key"].as_str()).collect();
-    let mut out = mine.to_vec();
-    out.extend(
-        all.iter()
-            .filter(|v| v["origin"] == "imported")
-            .filter(|v| v["key"].as_str().is_some_and(|k| !have.contains(k)))
-            .cloned(),
-    );
-    let rank = |v: &Value| {
-        v["origin"]
-            .as_str()
-            .and_then(Origin::parse)
-            .map(Origin::rank)
-    };
-    out.sort_by(|a, b| {
-        (rank(a), a["name"].as_str(), a["key"].as_str()).cmp(&(
-            rank(b),
-            b["name"].as_str(),
-            b["key"].as_str(),
-        ))
-    });
-    out
-}
-
 /// Who reads a skill: its version's ACL.
 pub fn readers(session: &Session, s: &Skill) -> Vec<String> {
     session
