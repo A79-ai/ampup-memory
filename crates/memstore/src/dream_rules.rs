@@ -65,6 +65,10 @@ const TASK_NOTES_PER_CALL: usize = 10;
 const PARALLEL: usize = 4;
 /// The longest the step takes in one run: no call starts after it.
 const BUDGET: Duration = Duration::from_secs(300);
+/// Each call's reply cap, where the route sends one: the share pass's ([`crate::keep::SHARE_REPLY_TOKENS`]). The
+/// cap counts the model's thinking: over 39 rules and 300 notes Haiku 5.5 thought 24k tokens before a 1.5k answer,
+/// and 1.8k before rewording one sentence, so 1,500 stopped every call before it wrote a word.
+const REPLY_TOKENS: u32 = crate::keep::SHARE_REPLY_TOKENS;
 /// Sections of a task note an item may be taken out of: those that tell the agent what to do.
 const TRIMMED_SECTIONS: [&str; 3] = ["Steps", "Pitfalls", "Verification"];
 
@@ -546,8 +550,15 @@ async fn merge(
          Rules:\n{fence}\n{listed}\n{fence}\n\nNotes:\n{fence}\n{joined}\n{fence}"
     );
     r.calls += 1;
-    let reply = match with_prompt(template, ex.complete_with(&prompt, 1500)).await {
-        Ok(t) => t,
+    let reply = match with_prompt(template, ex.complete_whole(&prompt, REPLY_TOKENS)).await {
+        Ok((t, whole)) => {
+            if !whole {
+                eprintln!(
+                    "dream: rules in {scope}: the reply was cut short (its cap or a filter); rules after the cut are lost"
+                );
+            }
+            t
+        }
         Err(e) if e.downcast_ref::<crate::extract::Refused>().is_some() => String::new(),
         Err(e) => return Err(e),
     };
@@ -799,7 +810,7 @@ async fn reword(ex: &Extractor, again: &[(Proposal, Vec<String>)]) -> Result<Vec
          Return JSON only: {{\"rules\": [{{\"n\": \"R1\", \"text\": \"one sentence\"}}]}}, leaving out a sentence \
          its words can't say.\n\n{fence}\n{listed}\n{fence}"
     );
-    let reply = match with_prompt(template, ex.complete_with(&prompt, 1500)).await {
+    let reply = match with_prompt(template, ex.complete_with(&prompt, REPLY_TOKENS)).await {
         Ok(t) => t,
         Err(e) if e.downcast_ref::<crate::extract::Refused>().is_some() => String::new(),
         Err(e) => return Err(e),
@@ -899,7 +910,7 @@ async fn trim_notes(
                  \"S3\"}}]}}, an empty list when no item only restates a rule.\n\n\
                  Rules:\n{fence}\n{listed}\n{fence}\n\nTask notes:\n{fence}\n{shown}\n{fence}"
             );
-            Some(with_prompt(template, ex.complete_with(&prompt, 1500)).await)
+            Some(with_prompt(template, ex.complete_with(&prompt, REPLY_TOKENS)).await)
         }
     });
     let replies: Vec<Option<Result<String>>> = futures::stream::iter(calls)
