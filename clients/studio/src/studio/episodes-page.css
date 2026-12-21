@@ -7,12 +7,13 @@
 /* The tabs by kind sit between the tiles and the list. */
 .ep-tabs {
   margin: 14px 0 0;
-  padding: 0 var(--lv-x, 16px);
+  padding: 0 var(--lv-in, 24px);
 }
 /* In the list's column, while a record is open: closer together, under the search. */
 .lv-list > .ep-tabs {
   gap: 18px;
   margin: 0;
+  padding: 0 16px;
 }
 /* A row's title: the kind's mark, then what it is called over its first line. */
 .ep-title {
@@ -104,7 +105,7 @@
 /* A memory no source has reached yet. */
 .ep-empty {
   max-width: 640px;
-  margin: 32px 0 0;
+  margin: 24px var(--lv-in, 24px) 0;
   padding: 28px;
   border: 1px solid var(--line);
   border-radius: 12px;
