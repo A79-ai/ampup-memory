@@ -325,15 +325,16 @@ pub fn request_in_words(question: &str) -> String {
 }
 
 /// Which of the lines (by their `texts`) `question` is, as a decisions model judges it ([`crate::decide`]): of the
-/// best `shown` ranked ([`DECIDE_LINES`], or [`kinds_cap`] for kinds of task), the one it finds likeliest, if at
-/// least [`decide_min`]. One request, a few hundred milliseconds, where a chat model reads every line and writes a
-/// key. The question is the request's state (data); the instructions are the lines.
+/// best `shown` ranked ([`DECIDE_LINES`], or [`kinds_cap`] for kinds of task), every one it finds at least
+/// [`decide_min`] likely, the likeliest first (the better ranked first on a tie). One request, a few hundred
+/// milliseconds, where a chat model reads every line and writes a key. The question is the request's state (data);
+/// the instructions are the lines.
 pub async fn decide(
     d: &crate::decide::Decider,
     question: &str,
     texts: &[String],
     shown: usize,
-) -> anyhow::Result<Option<usize>> {
+) -> anyhow::Result<Vec<usize>> {
     let top: Vec<usize> = if texts.len() <= shown {
         (0..texts.len()).collect()
     } else {
@@ -367,14 +368,13 @@ pub async fn decide(
         heard(d.model(), wait);
         anyhow::anyhow!("no answer within {wait:?} ({progress})")
     })??;
-    // The likeliest, the better ranked on a tie.
-    let best = top
+    // The likeliest first, the better ranked on a tie (the sort is stable over `top`'s order).
+    let mut scored: Vec<(usize, f64)> = top
         .iter()
         .filter_map(|&i| Some((i, answers.get(&format!("line{i}"))?.likely())))
-        .fold(None::<(usize, f64)>, |b, (i, p)| match b {
-            Some((_, bp)) if bp >= p => b,
-            _ => Some((i, p)),
-        });
+        .collect();
+    scored.sort_by(|a, b| b.1.total_cmp(&a.1));
+    let best = scored.first().copied();
     let min = decide_min();
     crate::advice_lookups::scored(best.map_or(0.0, |(_, p)| p));
     match best {
@@ -384,7 +384,11 @@ pub async fn decide(
                 d.model(),
                 texts.len()
             );
-            Ok(Some(i))
+            Ok(scored
+                .into_iter()
+                .take_while(|&(_, p)| p >= min)
+                .map(|(i, _)| i)
+                .collect())
         }
         b => {
             eprintln!(
@@ -393,7 +397,7 @@ pub async fn decide(
                 d.model(),
                 b.map_or(0.0, |(_, p)| p)
             );
-            Ok(None)
+            Ok(vec![])
         }
     }
 }

@@ -9178,7 +9178,18 @@ pub async fn get(
     serving: Serving,
     notes: Option<&BTreeSet<String>>,
 ) -> Result<Option<Advised>> {
-    get_across(session, store, who, router, question, serving, notes, &[]).await
+    get_across(
+        session,
+        store,
+        who,
+        router,
+        question,
+        serving,
+        notes,
+        &[],
+        false,
+    )
+    .await
 }
 
 /// Another scope a caller's advice is routed over too: one its scope's `reads` setting names (`server::reads`),
@@ -9194,6 +9205,10 @@ pub struct Also<'a> {
 /// another scope is keyed `<scope>#<key>` and served from that scope, and its answer names the scope
 /// ([`Advised::scope`]). It is served as procedures are, even where its text is that scope's note
 /// ([`Advised::note`] false): its evidence is its own scope's, so no session here counts it or revisits it.
+///
+/// With `with_own`, the caller's own situations ([`Space::mine`]) are on the same list too, after the team's (a tie goes
+/// to the team's), so one decision weighs the team's notes and theirs together and the one that fits best is served,
+/// keyed [`MINE_KEY`] when it is theirs.
 #[allow(clippy::too_many_arguments)]
 pub async fn get_across(
     session: &Session,
@@ -9204,6 +9219,7 @@ pub async fn get_across(
     serving: Serving,
     notes: Option<&BTreeSet<String>>,
     also: &[Also<'_>],
+    with_own: bool,
 ) -> Result<Option<Advised>> {
     route(
         session,
@@ -9215,6 +9231,7 @@ pub async fn get_across(
         notes,
         &Space::team(),
         also,
+        with_own,
     )
     .await
 }
@@ -9242,6 +9259,7 @@ pub async fn get_in(
         notes,
         space,
         &[],
+        false,
     )
     .await
 }
@@ -9333,6 +9351,7 @@ async fn route(
     notes: Option<&BTreeSet<String>>,
     space: &Space,
     also: &[Also<'_>],
+    with_own: bool,
 ) -> Result<Option<Advised>> {
     let Serving {
         format,
@@ -9368,6 +9387,26 @@ async fn route(
     if !also.is_empty() {
         crate::phases::mark("other scopes");
     }
+    // The caller's own situations, on the same list after the team's (`with_own`): `own_idx` is the scope index they go
+    // by. Theirs failing to read leaves the team's to answer alone.
+    let own_space = Space::mine(who.user());
+    let own_idx = if with_own && !mine {
+        let (map, theirs) = offered(session, store, who, None, &own_space)
+            .await
+            .unwrap_or_else(|e| {
+                eprintln!(
+                    "advice: the caller's own advice in {} failed: {e:#}",
+                    session.scope()
+                );
+                (None, vec![])
+            });
+        maps.push(map);
+        let idx = maps.len() - 1;
+        candidates.extend(theirs.into_iter().map(|c| (idx, c)));
+        Some(idx)
+    } else {
+        None
+    };
     if weigh_skills == Skills::Off {
         candidates.retain(|(_, c)| !matches!(c, Candidate::Skill(_)));
     }
@@ -9382,6 +9421,7 @@ async fn route(
     let tag = |from: usize| -> String {
         match from {
             0 => String::new(),
+            i if Some(i) == own_idx => String::new(),
             i => format!("{}#", also[i - 1].session.scope()),
         }
     };
@@ -9394,7 +9434,7 @@ async fn route(
                 key, line, names, ..
             } => {
                 let mut names = names.clone();
-                if *from > 0 {
+                if *from > 0 && Some(*from) != own_idx {
                     names.push(key.clone());
                 }
                 (format!("{}{key}", tag(*from)), line.clone(), names)
@@ -9440,7 +9480,9 @@ async fn route(
             .collect()
         }
     };
-    // The line picked, with the lines of its stage and how many of them were shown.
+    // The line picked, with the lines of its stage and how many of them were shown; and every line of that stage
+    // the decisions model found likely enough, the likeliest first (`over`).
+    let mut over: Vec<usize> = vec![];
     let decided = match &decider {
         Some(d) => {
             let mut picked = Some(None);
@@ -9457,11 +9499,12 @@ async fn route(
                 ))
                 .await
                 {
-                    Ok(Some(j)) => {
-                        picked = Some(Some((stage[j], stage.len(), *shown)));
+                    Ok(js) if !js.is_empty() => {
+                        picked = Some(Some((stage[js[0]], stage.len(), *shown)));
+                        over = js.iter().map(|&j| stage[j]).collect();
                         break;
                     }
-                    Ok(None) => {}
+                    Ok(_) => {}
                     Err(e) => {
                         eprintln!(
                             "advice: the decisions model failed, the chat router routes: {e:#}"
@@ -9518,6 +9561,19 @@ async fn route(
     // their own, by the router that routed, against the same bar, and one likely enough is served instead. A
     // neighbouring kind of task's note never is.
     let empty = |i: usize| matches!(&candidates[i].1, Candidate::Situation { note: false, skills, .. } if skills.is_empty());
+    // With the caller's own kinds of task on the list too, the next line over the bar that has something to serve
+    // is served before the compiled skills are weighed: a kind of task with nothing to serve (the team's, or theirs)
+    // doesn't keep a note found likely enough on the same list from them. That note is checked for fit as any is.
+    let i = match own_idx.and_then(|_| over.iter().copied().find(|&j| !empty(j))) {
+        Some(j) if empty(i) => {
+            eprintln!(
+                "advice: {} has nothing to serve; {} is next likeliest and has",
+                lines[i].0, lines[j].0
+            );
+            j
+        }
+        _ => i,
+    };
     let unlinked: Vec<usize> = (0..lines.len())
         .filter(|&i| matches!(candidates[i].1, Candidate::Skill(_)))
         .collect();
@@ -9540,9 +9596,10 @@ async fn route(
                     eprintln!(
                         "advice: the decisions model failed weighing the compiled skills: {e:#}"
                     );
-                    None
+                    vec![]
                 })
-                .map(|j| {
+                .first()
+                .map(|&j| {
                     let s = crate::advice_route::Shortlist {
                         lines: unlinked.len(),
                         shown: unlinked.len().min(shown),
@@ -9567,10 +9624,14 @@ async fn route(
         (i, shortlist)
     };
     // Served from the scope the line is from, as that scope's readers are served it (its team space when it is
-    // another scope's).
+    // another scope's), or from the caller's own space when it is theirs: then it is their own advice, noted and
+    // keyed as theirs.
     let from = candidates[i].0;
+    let own_pick = Some(from) == own_idx;
+    let mine = mine || own_pick;
     let (session, team) = match from {
         0 => (session, None),
+        _ if own_pick => (session, Some(own_space.clone())),
         n => (also[n - 1].session, Some(Space::team())),
     };
     let space = team.as_ref().unwrap_or(space);
@@ -9733,11 +9794,11 @@ async fn route(
     Ok(Some(Advised {
         key,
         // Another scope's note is served as its procedures would be: a session here neither counts nor revisits it.
-        note: noted && from == 0,
+        note: noted && (from == 0 || own_pick),
         text,
         skills: served,
         shortlist,
-        scope: (from > 0).then(|| session.scope().to_string()),
+        scope: (from > 0 && !own_pick).then(|| session.scope().to_string()),
         version: version.filter(|_| noted),
         own: None,
         unbacked,
@@ -9904,7 +9965,7 @@ async fn decide_logged(
     texts: &[String],
     keys: &[&str],
     shown: usize,
-) -> Result<Option<usize>> {
+) -> Result<Vec<usize>> {
     let log = train_log::Ctx::routing(
         "advice_decide",
         scope,
@@ -9920,14 +9981,14 @@ async fn decide_logged(
                 crate::advice_route::decide(d, question, texts, shown).await
             );
             if let Ok(picked) = &picked {
-                routed_trace(picked.map(|i| keys[i]));
+                routed_trace(picked.first().map(|&i| keys[i]));
             }
             picked
         })
         .await?;
     measure!(
         "verdict",
-        log.verdict(json!({"picked": picked.map(|i| keys[i])}))
+        log.verdict(json!({"picked": picked.first().map(|&i| keys[i])}))
             .await
     );
     Ok(picked)
