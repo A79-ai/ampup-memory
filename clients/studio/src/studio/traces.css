@@ -830,7 +830,7 @@
 .tov-detail {
   display: flex;
   flex-direction: column;
-  gap: 12px;
+  gap: 16px;
   padding: 16px var(--lv-in, 24px) 28px;
 }
 .tov-detail h3 {
@@ -838,14 +838,72 @@
   font-size: 14px;
   font-weight: 600;
 }
-/* The way back from a figure opened in full, where the page's search would be: the Filter stays at the end. */
-.tov-back {
+/* A figure opened in full, laid out as a trace's page (trace-page.css): its breadcrumb where the page's search
+   would be (the Filter stays at the end), its header, then a card a part. */
+.tov-crumbs {
   margin-right: auto;
 }
-.tov-detail-h {
-  margin: 8px 0 0;
-  font-size: 22px;
+.tov-crumb {
+  padding: 0;
+  color: var(--ink-2);
+  font: inherit;
+  text-decoration: underline;
+  text-decoration-color: var(--rule);
+  text-underline-offset: 3px;
+  background: none;
+  border: 0;
+  cursor: pointer;
+}
+.tov-crumb:hover {
+  color: var(--ink);
+  text-decoration-color: var(--ink);
+}
+.tov-detail .tr-head {
+  margin-bottom: 4px;
+}
+.tov-detail-title {
+  font-size: 26px;
+}
+.tov-detail .tr-card h2 {
+  margin: 0;
+  font-size: 15px;
   font-weight: 600;
+}
+.tov-detail .tr-card .tov-lede {
+  margin: 0;
+}
+.tov-pill-verdict {
+  padding: 4px 12px;
+  font-size: 13px;
+  font-weight: 600;
+  white-space: nowrap;
+  border: 1px solid var(--rule-soft, var(--line));
+  border-radius: 999px;
+}
+.tov-pill-verdict.good {
+  color: var(--tov-good);
+  border-color: color-mix(in srgb, var(--tov-good) 35%, transparent);
+  background: color-mix(in srgb, var(--tov-good) 8%, transparent);
+}
+.tov-pill-verdict.bad {
+  color: var(--tov-bad);
+  border-color: color-mix(in srgb, var(--tov-bad) 35%, transparent);
+  background: color-mix(in srgb, var(--tov-bad) 8%, transparent);
+}
+/* Inside a card, the summary's figures and the chart sit on the card itself. */
+.tr-card .tov-sum > div {
+  padding: 0;
+  background: none;
+  border: 0;
+  border-radius: 0;
+}
+.tr-card .tov-sum > div + div {
+  padding-left: 16px;
+  border-left: 1px solid var(--line);
+}
+.tr-card .tov-trend {
+  padding: 0;
+  border: 0;
 }
 .tov-sum {
   display: grid;

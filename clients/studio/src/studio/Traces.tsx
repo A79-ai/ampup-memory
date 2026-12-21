@@ -47,7 +47,7 @@ import {
   type TRow,
 } from "./traceTable";
 import { KIND_ORDER, SPECS, factsOfListed, specOf } from "./traceKinds";
-import { METRIC_CHOICES, TeamOverview } from "./TeamOverview";
+import { METRIC_CHOICES, TeamOverview, isUsage } from "./TeamOverview";
 import { asked, plainQuestion, usePages, type Entry } from "./Admin";
 import {
   Insights,
@@ -1178,21 +1178,36 @@ function TraceSessions({
 
   return (
     <div className={`studio ap lr ad trc${overview ? " trc-all" : ""}`}>
-      <header className="lv-top">
-        <div>
-          <h1>{overview ? "All memory" : "Traces"}</h1>
-          <p className="ap-muted">{lede}</p>
-        </div>
-      </header>
+      {/* A figure opened in full has its own header, under its breadcrumb (as a trace's page). */}
+      {!(overview && metric) && (
+        <header className="lv-top">
+          <div>
+            <h1>{overview ? "All memory" : "Traces"}</h1>
+            <p className="ap-muted">{lede}</p>
+          </div>
+        </header>
+      )}
       {tabs}
       {overview ? (
         <>
           <ListBar>
             {/* A figure opened in full has no people to search: the way back takes the search's place. */}
             {metric ? (
-              <button type="button" className="ap-btn2 tov-back" onClick={() => setMetric(null)}>
-                ← Team notes vs held out
-              </button>
+              <nav aria-label="Breadcrumb" className="tr-crumbs tov-crumbs">
+                <button type="button" className="tov-crumb" onClick={() => setMetric(null)}>
+                  All memory
+                </button>
+                {!isUsage(metric) && (
+                  <>
+                    <span aria-hidden="true">/</span>
+                    <button type="button" className="tov-crumb" onClick={() => setMetric(null)}>
+                      Team notes vs held out
+                    </button>
+                  </>
+                )}
+                <span aria-hidden="true">/</span>
+                <span aria-current="page">{METRIC_CHOICES.find(([id]) => id === metric)?.[1] ?? metric}</span>
+              </nav>
             ) : (
               <SearchBox value={typed} onChange={setTyped} label="Search people" />
             )}
