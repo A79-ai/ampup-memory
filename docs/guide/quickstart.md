@@ -137,8 +137,8 @@ curl -s localhost:8080/query -d '{"data": [[0, {"find": "passages", "text": "dep
 # {"data":[[0,{"find":"passages","results":[{"id":"9b26c2aadfb65ce3#0","snippet":"Deploy billing with ./deploy.sh billing. …", …}], …}]]}
 ```
 
-Facts (`POST /search`) appear once a model has extracted them. Over MCP, `search_memory` shows both: the facts, and
-the source text no fact cites yet.
+Facts (`POST /search`) appear once a model has extracted them. Over MCP, `search_memory` shows both: the source
+text that matches, and the facts linked to it.
 
 ## 5. Connect an agent
 

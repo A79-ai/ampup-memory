@@ -1,21 +1,35 @@
 //! The search every caller runs: `/search`, `search_memory` (its JSON answer and its text answer, `super::cards`),
-//! the prompt hook's recall and `ask_memory`. Three paths find rows, and one step orders them:
+//! the prompt hook's recall and `ask_memory`. Its answer is three lists, in this order:
 //!
-//! - By name ([`by_name`]): what the query names exactly (a pull request or ticket by its number, a session by its id,
-//!   a skill by its name, an advice note by its title) comes back as its own row, ahead of every other. A pull request
-//!   or ticket it finds is also where fact search's graph walk starts (`search::naming`), so a bare `#413` reads as
-//!   `owner/repo#413` does.
-//! - By facts (`super::fact_search`): keyword, meaning and the graph walk gather the facts; it ranks nothing itself.
-//! - By source text (`Reads::passages`): the episodes whose text matches, each one row of its kind ([`Kind`]): a pull
-//!   request, a ticket, a thread, a session, an advice note, a skill. Advice and skills are kept as documents whose text
-//!   is indexed, so source text finds them; their working files (indexes, graphs, candidates) are left out.
+//! 1. By name ([`by_name`]): what the query names exactly (a pull request or ticket by its number, a session by its
+//!    id, a skill by its name, an advice note by its title) comes back as its own row, ahead of every other, never
+//!    rated.
+//! 2. The hybrid list ([`source_text`], `Reads::passages`): one search of the episodes' text by keyword and by
+//!    meaning, merged by rank, the best [`ITEMS`] episodes, each one row of its kind ([`kind_of`]) shown by its best
+//!    passage: a pull request, a ticket, a thread, a session, an advice note, a skill. A match on meaning alone
+//!    counts. Advice and skills are kept as documents whose text is indexed, so source text finds them, and up to
+//!    [`NOTES`] more of them are searched for apart; their working files (indexes, graphs, candidates) are left out.
+//! 3. The graph list ([`lists`], `fact_search::walk`): the facts of, and one link from, the entities the query names, else
+//!    from the entities the first [`WALK_FROM`] hybrid rows are about, at most [`GRAPH_ROWS`], less any fact whose
+//!    source episode is already a hybrid row. This is where a general search's facts come from: a fact that only
+//!    matches the query's words or meaning is not a row of its own, its episode is.
 //!
-//! Then the decisions model rates every row once, facts and items in one batch ([`rank`], `crate::jev_rank`), and the
-//! rows are grouped by kind, each group in order of its rows' scores, the groups in order of their best row ([`groups`]).
-//! Where the model can't rate them in time, or there is none, each path's own order is kept. Callers differ only in
-//! which kinds they ask for, how long the model may take (`jev_rank::Budget`), and how they write the rows.
+//! Then the decisions model rates the hybrid and graph rows once, in one batch ([`rank_lists`], `crate::jev_rank`).
+//! The hybrid rows are sorted by its scores and kept down to the steep drop in them, if there is one
+//! (`jev_rank::step_cut`); the graph rows are sorted by theirs and all kept, after the hybrid rows. Where the model
+//! can't rate them in time, the hybrid rows come back as found and the graph rows are left out; where the scope
+//! isn't ordered by the model, both come back as found. Grouped by kind ([`groups`]), the item kinds go in order of
+//! their best row and facts last.
+//!
+//! A search that asks for facts alone (`kinds` of `fact`, or `/search` with no options) has no hybrid list: fact
+//! search gathers its facts by keyword, meaning and the graph walk (`super::fact_search`), and the model rates them
+//! against a floor ([`rank`]).
+//!
+//! Callers differ only in which kinds they ask for, how long the model may take (`jev_rank::Budget`), and how they
+//! write the rows.
 
 use std::collections::{HashMap, HashSet};
+use std::future::Future;
 use std::time::Duration;
 
 use serde_json::{Value, json};
@@ -55,6 +69,8 @@ pub(super) struct Item {
     pub document: Option<String>,
     /// A pull request's state as its record's first line says it ([`pr_state`]): `open`, `merged` or `closed`.
     pub state: Option<&'static str>,
+    /// The entities its episode is about: where the graph walk starts from a hybrid row ([`lists`]).
+    pub about: Vec<String>,
 }
 
 impl Item {
@@ -91,25 +107,154 @@ impl Item {
     }
 }
 
-/// Orders a search's rows once, at its end: the first `found.rate` facts fact search gathered for the model, and every
-/// item, rated in one batch (`crate::jev_rank::scores`). Each is then sorted by its score, equal scores keeping the
-/// order found, and what the model rated below the relevance floor (`crate::jev_rank::min_score`) is left out, as are
-/// the facts past `found.rate`, which it wasn't asked about: rated, a search shows only what the model says answers
-/// the query, and may show nothing. Then the facts are cut to `depth` ([`fact_search::cut`]). Where the model can't
-/// rate them in time, or the scope isn't ordered by it, each path's own order is kept, nothing left out: the graph
-/// ranking's for facts, source text's for items. Named items are never rated: they come first, always kept. So is a
-/// fact that links what the query names (`named`) to another entity, either way ([`attached`]), rated or not, after
-/// what the model kept: a search for a pull request still lists the ticket and the decision that name it, and one for
-/// a person who they're linked with. Whether the model
-/// rated the rows is returned: a caller that filters its rows another way where it didn't (by the query's words) asks
-/// this, not whether the scope is ordered by the model.
+/// A general search's two lists, before anything rates them (see the module): the hybrid list (`hybrid`:
+/// [`source_text`]'s items, in its order) and the graph list, the facts of, and one link from, where the walk starts
+/// (`fact_search::walk`), in the walk's order.
+///
+/// The walk starts from the entities the query names (`named`), and then runs beside the hybrid search; else from
+/// the entities the first [`WALK_FROM`] hybrid rows are about, in the hybrid search's own order. It never waits for
+/// the decisions model, so every row is rated in one batch ([`rank_lists`]). Before anything is rated, a fact whose
+/// source episode is a hybrid row is left out, whichever hybrid row it is (the model hasn't cut any yet): that
+/// episode's row already says it. Then the graph list is cut to [`GRAPH_ROWS`]. A hybrid row that the query names
+/// is left out too: it is a named row already. `facts`: whether the search asks for facts; if not, nothing is
+/// walked.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn lists(
+    reads: &Reads,
+    store: &Store,
+    who: &Principal,
+    plan: &fact_search::Plan<'_>,
+    rank: search::Rank,
+    named: &Named,
+    hybrid: impl Future<Output = Vec<Item>>,
+    facts: bool,
+) -> anyhow::Result<(fact_search::Found, Vec<Item>)> {
+    let walk = |origins: Vec<String>| async move {
+        fact_search::walk(reads, store, who, plan, rank, &origins).await
+    };
+    let (mut items, found) = match facts && named.entities.is_empty() {
+        true => {
+            let items = hybrid.await;
+            let mut origins: Vec<String> = vec![];
+            for e in items.iter().take(WALK_FROM).flat_map(|i| &i.about) {
+                if !origins.contains(e) {
+                    origins.push(e.clone());
+                }
+            }
+            let found = walk(origins).await;
+            (items, found)
+        }
+        false => {
+            let origins = match facts {
+                true => named.entities.clone(),
+                false => vec![],
+            };
+            tokio::join!(hybrid, walk(origins))
+        }
+    };
+    let mut found = found?;
+    crate::phases::mark("graph walk");
+    let shown: HashSet<&str> = items.iter().map(|i| i.episode_id.as_str()).collect();
+    let said = |f: &crate::Fact| f.source_episodes.iter().any(|e| shown.contains(e.as_str()));
+    found.hits.items.retain(|h| !said(&h.fact));
+    // A kept fact's group (its entity's other facts from the same sources) leaves the same ones out.
+    for h in &mut found.hits.items {
+        h.group.retain(|f| !said(f));
+    }
+    found.hits.items.truncate(GRAPH_ROWS);
+    items.retain(|i| !named.items.iter().any(|n| n.episode_id == i.episode_id));
+    Ok((found, items))
+}
+
+/// Orders a general search's rows once, at its end: the hybrid rows (`items`) and the graph rows (`found`, as
+/// [`lists`] left them), rated in one batch (`crate::jev_rank::scores`) where the scope's search is ordered by the
+/// decisions model (`found.judged`).
+///
+/// - Rated: the hybrid rows are sorted by score, equal scores keeping the order found, and kept down to the steep
+///   drop in the scores (`crate::jev_rank::step_cut`): all of them where the scores have no such drop, none where
+///   even the best is low. No score is asked of them otherwise. The graph rows are sorted by score the same way and
+///   all kept: they come after the hybrid rows, whatever their scores.
+/// - The model can't rate them in time, or fails: every hybrid row is kept, in the order found, and the graph rows
+///   are left out. Unrated, a fact one link away is as likely beside the point as not.
+/// - The scope isn't ordered by the model (it has none, or its settings say so): both lists are kept as found,
+///   nothing left out.
+///
+/// Named rows are never rated: they come first, always kept. The facts kept are noted as what the read returned
+/// (`Reads::served`). Whether the model rated the rows is returned.
+pub(super) async fn rank_lists(
+    reads: &Reads,
+    query: &str,
+    found: &mut fact_search::Found,
+    items: &mut Vec<Item>,
+    budget: crate::jev_rank::Budget,
+    searched: Duration,
+) -> bool {
+    let graph = found.hits.items.len();
+    let mut rated_ok = false;
+    // One row alone is kept as it is: the model orders rows against each other, and there is nothing to cut.
+    if found.judged && graph + items.len() > 1 {
+        let mut rated = crate::jev_rank::facts(&found.hits.items);
+        rated.extend(items.iter().map(|i| crate::jev_rank::Rated {
+            id: format!("item:{}", i.episode_id),
+            line: i.line(),
+            item: true,
+        }));
+        match crate::jev_rank::scores(query, &rated, budget, searched).await {
+            Some(scores) => {
+                rated_ok = true;
+                let (facts, hybrid) = scores.split_at(graph);
+                for (h, s) in found.hits.items.iter_mut().zip(facts) {
+                    h.parts.judged = Some(*s as f32);
+                }
+                for (i, s) in items.iter_mut().zip(hybrid) {
+                    i.judged = Some(*s as f32);
+                }
+                // Stable sorts: equal scores keep the walk's order, and the hybrid search's.
+                let by = |a: Option<f32>, b: Option<f32>| {
+                    b.unwrap_or_default().total_cmp(&a.unwrap_or_default())
+                };
+                found
+                    .hits
+                    .items
+                    .sort_by(|a, b| by(a.parts.judged, b.parts.judged));
+                items.sort_by(|a, b| by(a.judged, b.judged));
+                let sorted: Vec<f64> = items
+                    .iter()
+                    .map(|i| f64::from(i.judged.unwrap_or_default()))
+                    .collect();
+                let keep = crate::jev_rank::step_cut(&sorted);
+                eprintln!(
+                    "jev rank: kept {keep} of {} hybrid rows at the step, and {graph} graph rows after them",
+                    items.len(),
+                );
+                items.truncate(keep);
+            }
+            None => {
+                found.hits.items.clear();
+                found.hits.from.clear();
+            }
+        }
+        crate::phases::mark("jev ranked");
+    }
+    reads.served(&found.hits.items);
+    rated_ok
+}
+
+/// Orders the facts of a search for facts alone, at its end: the first `found.rate` facts fact search gathered for
+/// the model, rated in one batch (`crate::jev_rank::scores`). They are then sorted by score, equal scores keeping
+/// the order found, and what the model rated below the relevance floor (`crate::jev_rank::min_score`) is left out, as
+/// are the facts past `found.rate`, which it wasn't asked about: rated, a search shows only what the model says
+/// answers the query, and may show nothing. Then the facts are cut to `depth` ([`fact_search::cut`]). Where the model
+/// can't rate them in time, or the scope isn't ordered by it, the graph ranking's order is kept, nothing left out. A
+/// fact that links what the query names (`named`) to another entity, either way ([`attached`]), is kept rated or
+/// not, after what the model kept: a search for a pull request still lists the ticket and the decision that name it,
+/// and one for a person who they're linked with. Whether the model rated the facts is returned.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn rank(
     reads: &Reads,
     query: &str,
     named: &[String],
     found: &mut fact_search::Found,
-    items: &mut Vec<Item>,
     depth: usize,
     explain: bool,
     budget: crate::jev_rank::Budget,
@@ -119,16 +264,10 @@ pub(super) async fn rank(
     let mut rated_ok = false;
     if judged {
         let rate = found.rate.min(found.hits.items.len());
-        let mut rated = crate::jev_rank::facts(&found.hits.items[..rate]);
-        rated.extend(items.iter().map(|i| crate::jev_rank::Rated {
-            id: format!("item:{}", i.episode_id),
-            line: i.line(),
-            item: true,
-        }));
-        if let Some(scores) = crate::jev_rank::scores(query, &rated, budget, searched).await {
+        let rated = crate::jev_rank::facts(&found.hits.items[..rate]);
+        if let Some(facts) = crate::jev_rank::scores(query, &rated, budget, searched).await {
             rated_ok = true;
             let floor = crate::jev_rank::min_score();
-            let (facts, item_scores) = scores.split_at(rate);
             let mut order: Vec<usize> = (0..rate).collect();
             // A stable sort: equal scores keep the graph ranking's order.
             order.sort_by(|&a, &b| facts[b].total_cmp(&facts[a]));
@@ -182,21 +321,9 @@ pub(super) async fn rank(
                     found.missed.push((i, search::Miss { hit: h, cut }));
                 }
             }
-            for (i, s) in items.iter_mut().zip(item_scores) {
-                i.judged = Some(*s as f32);
-            }
-            let before = items.len();
-            items.retain(|i| i.judged.is_some_and(|j| f64::from(j) >= floor));
-            items.sort_by(|a, b| {
-                b.judged
-                    .unwrap_or_default()
-                    .total_cmp(&a.judged.unwrap_or_default())
-            });
             eprintln!(
-                "jev rank: kept {} facts and {} items at {floor:.2}, left out {dropped} facts and {} items",
+                "jev rank: kept {} facts at {floor:.2}, left out {dropped}",
                 found.hits.items.len(),
-                items.len(),
-                before - items.len(),
             );
         }
         crate::phases::mark("jev ranked");
@@ -205,26 +332,28 @@ pub(super) async fn rank(
     rated_ok
 }
 
-/// The kinds of a search's rows in the order their groups are shown: the kinds in order of their best row's score,
-/// `fact`'s best being `facts` (None: no facts; the first fact's score). Where the model didn't rate them, facts first,
-/// then the items' kinds as source text found them. Kinds with no rows are left out.
-pub(super) fn groups(facts: Option<f32>, items: &[Item], judged: bool) -> Vec<String> {
+/// The kinds of a search's rows in the order their groups are shown: the items' kinds in order of their best row's
+/// score (as source text found them, where the model didn't rate them), then `fact` where the answer has facts
+/// (`facts`). Facts are last: a general search's are its graph rows, which come after its hybrid rows, and a search
+/// for facts alone has no other group. Kinds with no rows are left out.
+pub(super) fn groups(facts: bool, items: &[Item], judged: bool) -> Vec<String> {
     let mut best: Vec<(String, f32, usize)> = vec![];
-    if let Some(f) = facts {
-        best.push(("fact".into(), f, 0));
-    }
     for (i, item) in items.iter().enumerate() {
         let score = item.judged.unwrap_or(f32::MIN);
         match best.iter_mut().find(|(k, _, _)| *k == item.kind) {
             Some(b) => b.1 = b.1.max(score),
-            None => best.push((item.kind.clone(), score, i + 1)),
+            None => best.push((item.kind.clone(), score, i)),
         }
     }
     match judged {
         true => best.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.2.cmp(&b.2))),
         false => best.sort_by_key(|b| b.2),
     }
-    best.into_iter().map(|(k, _, _)| k).collect()
+    let mut out: Vec<String> = best.into_iter().map(|(k, _, _)| k).collect();
+    if facts {
+        out.push("fact".into());
+    }
+    out
 }
 
 /// How many rows of each kind an answer has: facts and items, the named ones counted with their kind.
@@ -269,16 +398,26 @@ pub(super) fn wants_items(kinds: &[String]) -> bool {
     kinds.is_empty() || kinds.iter().any(|k| k != "fact")
 }
 
-/// Items a search keeps from source text at most, before the facts' episodes are left out: each is rated with the facts.
-const ITEMS: usize = 20;
-/// Advice notes and skills a search with no kinds asked reads apart from the rest, at most. Few: the search widens
-/// until it holds this many, and where a memory's notes are a small share of its source text each wider round reads
-/// thousands of rows for a few more of them (20 took a median 4.5 s on a deployment, where the first round held 5).
+/// Episodes a search's hybrid list holds at most, before the advice notes and skills searched apart ([`NOTES`]):
+/// each one row, rated with the graph rows.
+const ITEMS: usize = 50;
+/// Advice notes and skills a search with no kinds asked reads apart from the rest, at most, and adds to its hybrid
+/// list: rows of their own beyond [`ITEMS`], so a long thread doesn't crowd out the note that answers. Few: the
+/// search widens until it holds this many, and where a memory's notes are a small share of its source text each
+/// wider round reads thousands of rows for a few more of them (20 took a median 4.5 s on a deployment, where the
+/// first round held 5).
 const NOTES: usize = 5;
 
-/// Source text read per search for its items, best first, before those that say none of the query's words and repeats
-/// of one episode are left out.
-const ITEM_POOL: usize = 40;
+/// Source text read per search for its hybrid list, best first: a few more than [`ITEMS`], since the working files
+/// among them (an index, a connector's state) are never rows.
+const ITEM_POOL: usize = 60;
+
+/// Hybrid rows whose entities the graph walk starts from, where the query names none: the first of them, in the
+/// hybrid search's own order.
+const WALK_FROM: usize = 5;
+
+/// Graph rows a general search holds at most, once the facts a hybrid row already shows are left out.
+const GRAPH_ROWS: usize = 20;
 
 /// Things a query names that a search looks up at most: past it, the rest of the query is only searched.
 const NAMED_MAX: usize = 5;
@@ -534,6 +673,7 @@ async fn records(
                 .then(|| reads.session_at(*i).scope().to_string()),
             document: ep.document.clone(),
             state: pr_state(&text),
+            about: ep.about.clone(),
         });
     }
     Ok(out)
@@ -828,38 +968,14 @@ fn pr_state(text: &str) -> Option<&'static str> {
     }
 }
 
-/// The words an item must say one of to be found for `query` ([`source_text`]): the query's own, except that a link
-/// to a pull request or ticket (`https://github.com/owner/repo/pull/42`, a GitLab merge request, a Linear issue)
-/// counts only by what it names (`42`). Its scheme, host and path (`https`, `github`, `com`, `pull`, the repository)
-/// are in nearly every coding session and pull request, so by themselves they let in everything.
-fn item_words(query: &str) -> HashSet<String> {
-    let kept: Vec<&str> = query
-        .split_whitespace()
-        .map(|w| linked_number(w).unwrap_or(w))
-        .collect();
-    search::stems(&kept.join(" "))
-}
-
-/// What a link to a pull request, merge request or ticket names: the path part after `pull`, `pulls`, `issues`,
-/// `issue` or `merge_requests` (`42`, `PDE-6290`). None for a word that isn't such a link.
-fn linked_number(word: &str) -> Option<&str> {
-    let (_, rest) = word.split_once("://")?;
-    let parts: Vec<&str> = rest.split(['/', '?', '#']).collect();
-    parts.windows(2).find_map(|p| {
-        let marks = matches!(
-            p[0].to_ascii_lowercase().as_str(),
-            "pull" | "pulls" | "issues" | "issue" | "merge_requests"
-        );
-        (marks && p[1].chars().any(|c| c.is_ascii_digit())).then_some(p[1])
-    })
-}
-
-/// The items source text finds for `query`: each episode whose text matches, as one row of its kind ([`kind_of`]), best
-/// first, at most [`ITEMS`]. Only what says one of the query's words ([`item_words`]: near in meaning alone isn't an
-/// answer, nor a link's host alone), of the
-/// `kinds` asked (every kind when none) and of the episode types asked (`episode_types`, none for any). Advice and
-/// skills are searched apart too, so a long thread doesn't crowd out the note that answers. Only what the reader may
-/// read, as every search. A search that fails finds none: the facts still answer.
+/// A search's hybrid list: the items source text finds for `query`, by keyword and by meaning in one search
+/// (`Reads::passages`, which merges the two by rank). Each episode whose text matches is one row of its kind
+/// ([`kind_of`]), shown by its best passage, best first, at most [`ITEMS`]; then the advice notes and skills
+/// searched apart that aren't among them, at most [`NOTES`], so a long thread doesn't crowd out the note that
+/// answers. An episode that only matches in meaning is a row like any other: whether it answers the query is the
+/// decisions model's to say ([`rank_lists`]), not its words'. Of the `kinds` asked (every kind when none) and of
+/// the episode types asked (`episode_types`, none for any). Only what the reader may read, as every search. A
+/// search that fails finds none.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn source_text(
     reads: &Reads,
@@ -904,19 +1020,20 @@ pub(super) async fn source_text(
     );
     crate::phases::mark("passage search");
     let all = all?;
-    let mut found = all.items;
     let mut from = all.from;
+    // The advice and skills searched apart come after the rest: kept in their own right, not ahead of it.
+    let mut found: Vec<(search::passages::PassageHit, bool)> =
+        all.items.into_iter().map(|p| (p, false)).collect();
     if let Some(a) = advice.transpose()? {
-        found.extend(a.items);
         from.extend(a.from);
+        found.extend(a.items.into_iter().map(|p| (p, true)));
     }
-    let words = item_words(query);
     let mut seen = HashSet::new();
     let mut out: Vec<(Item, search::passages::PassageHit)> = vec![];
-    // The advice and skills searched apart come after the rest: kept in their own right, not ahead of it.
-    for p in found {
+    for (p, apart) in found {
         let e = p.passage.episode_id.clone();
-        if seen.contains(&e) || search::stems(&p.passage.text).is_disjoint(&words) {
+        // The rest hold `ITEMS` rows at most; a note searched apart is a row beyond them (its search read `NOTES`).
+        if seen.contains(&e) || (!apart && out.len() >= ITEMS) {
             continue;
         }
         if !episode_types.is_empty()
@@ -949,11 +1066,9 @@ pub(super) async fn source_text(
                 .then(|| reads.scope_of(&from, &e).to_string()),
             document: document.map(str::to_string),
             state: None,
+            about: p.passage.about.clone(),
         };
         out.push((item, p));
-        if out.len() == ITEMS {
-            break;
-        }
     }
     // Each one's title, from its record (read once per server, `crate::arrivals::titled`).
     let ask: Vec<(String, String)> = out
@@ -1021,8 +1136,7 @@ pub(super) async fn source_text(
     advice_titles(reads, store, who, &mut items).await?;
     // A skill as a person reads it ([`readable`]): the passage that matched may be its compiler's record (the
     // sources it was compiled from, which name every repository and pull request it learned from), and its title and
-    // excerpt were then that record. Each is read whole, kept only if the skill itself says one of the query's
-    // words, and titled and excerpted from it.
+    // excerpt were then that record. Each is read whole, and titled and excerpted from the skill itself.
     let skills: Vec<String> = items
         .iter()
         .filter(|i| i.kind == "skill")
@@ -1030,22 +1144,14 @@ pub(super) async fn source_text(
         .collect();
     if !skills.is_empty() {
         let found = reads.episodes(store, who, &skills).await?;
-        items.retain_mut(|i| {
-            if i.kind != "skill" {
-                return true;
+        for i in items.iter_mut().filter(|i| i.kind == "skill") {
+            if let Some((_, ep)) = found.get(&i.episode_id) {
+                let body = String::from_utf8_lossy(&ep.body);
+                let text = readable(&body);
+                i.title = title_of(text);
+                i.text = super::best_window(text, query, super::PASSAGE_CHARS);
             }
-            let Some((_, ep)) = found.get(&i.episode_id) else {
-                return true;
-            };
-            let body = String::from_utf8_lossy(&ep.body);
-            let text = readable(&body);
-            if search::stems(text).is_disjoint(&words) {
-                return false;
-            }
-            i.title = title_of(text);
-            i.text = super::best_window(text, query, super::PASSAGE_CHARS);
-            true
-        });
+        }
     }
     Ok(items)
 }

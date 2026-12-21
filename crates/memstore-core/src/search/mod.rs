@@ -5803,6 +5803,34 @@ pub async fn search_candidates(
     }
 }
 
+/// The graph walk alone, from the entities `origins` ([`graph::walk`]): their facts and those one link from them, ranked against
+/// `query`, best first. For a caller that finds where the walk starts itself, by another search than fact search's.
+#[allow(clippy::too_many_arguments)]
+pub async fn search_walk(
+    store: &Store,
+    scope: &Scope,
+    vis: &crate::Vis,
+    pin: Option<&IndexPin>,
+    who: &Principal,
+    query: &str,
+    origins: &[String],
+    k: usize,
+    valid_at: Option<i64>,
+    filter: Option<&Filter>,
+    rank: Rank,
+) -> Result<Vec<Hit>> {
+    let once = || {
+        graph::walk(
+            store, scope, vis, pin, who, query, origins, k, valid_at, filter, rank,
+        )
+    };
+    match once().await {
+        // Handles to versions since dropped are opened again, and the search run once more.
+        Err(e) if pin.is_none() && reload_if_missing(store, scope, &e) => once().await,
+        r => r,
+    }
+}
+
 /// [`search_why_once`], with the facts about what the query names by identifier ([`named_entities`]) first: every
 /// pull request of a repo shares its URL's words, so the rankings alone put any of them ahead of the one asked.
 /// They are found by a search filtered to those entities, so a reader sees only those it may.
