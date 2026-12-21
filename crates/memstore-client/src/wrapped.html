@@ -128,12 +128,9 @@ nav button:focus-visible,.go:focus-visible{outline:2px solid var(--sage);outline
 .shb button:focus-visible{outline:2px solid var(--sage);outline-offset:3px}
 .shb button.wk{opacity:.6;cursor:progress}
 .shb svg{width:34px;height:34px;display:block}
-.shb #pdf svg{width:28px;height:28px}
+.shb #img svg{width:28px;height:28px}
 .shs{font-size:14px;color:var(--sage-b);min-height:1.4em}
 .go-li{color:var(--gold);font-weight:600;text-decoration:underline;text-underline-offset:3px}
-.pdf *{animation:none!important;transition:none!important}
-.pdf .top>span:first-of-type{box-shadow:none;border:1px solid currentColor}
-.pdf .stats div,.pdf .tile.dark,.pdf .term,.pdf .long div{box-shadow:none;border:1px solid rgba(127,127,127,.35)}
 #skills .row{grid-template-columns:minmax(0,9.5em) minmax(0,1fr) auto}
 .todo div{grid-template-columns:2em minmax(0,1fr);padding:11px 0}
 .todo strong{font:italic 400 24px/1 var(--serif)}
@@ -186,7 +183,6 @@ nav button:focus-visible,.go:focus-visible{outline:2px solid var(--sage);outline
 .cv-chart{display:flex;align-items:flex-end;gap:4px;height:72px;margin-top:16px;border-bottom:2px solid rgba(246,242,234,.8)}
 .cv-chart i{flex:1;height:calc(var(--h) * 1%);transform-origin:bottom;background:radial-gradient(circle,rgba(247,190,70,.7) 1px,transparent 1.4px) 50% 2px/5px 5px,#2a2633}
 .cv-chart i.pk{background:#FFB712}
-.pdf .cv-chart i:not(.pk){background:#4b4354;border-top:2px solid rgba(247,190,70,.6)}
 .on .cv-chart i{animation:growy .9s cubic-bezier(.16,1,.3,1) both}
 .cv-st{display:grid;grid-template-columns:1fr 1fr;gap:16px;margin-top:14px}
 .cv-st b{display:block;font:900 clamp(44px,12vw,62px)/1 "Inter",sans-serif;letter-spacing:-.06em;white-space:nowrap}
@@ -198,11 +194,6 @@ nav button:focus-visible,.go:focus-visible{outline:2px solid var(--sage);outline
 .cv-ft .logo{height:36px;flex:none;color:#f6f2ea}
 #s-cover .go{margin-top:22px;align-self:flex-start}
 @media (max-width:520px){.cv-mark{width:132px;height:96px;top:56px}.cv-sub{max-width:64%}.cv-burst{width:88px;height:88px;top:128px;right:12px}.cv-burst b{font-size:21px}.cv-burst small{font-size:11px}.cv-sun{width:66px;height:66px;top:96px;right:14px}}
-.rec{position:fixed;inset:0;z-index:50;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:14px;padding:20px;background:rgba(5,5,4,.94)}
-.rec canvas{height:min(78vh,calc((100vw - 40px) * 16 / 9));width:auto;aspect-ratio:9/16;border-radius:16px;box-shadow:0 0 0 1px rgba(246,242,234,.12),0 40px 90px -30px rgba(255,183,18,.35)}
-.recs{font:400 13px var(--mono);color:var(--mute);text-align:center}
-.ghost.reelb{align-self:flex-start;color:var(--gold);box-shadow:inset 0 0 0 1px var(--gold);margin-bottom:6px}
-.ghost.reelb:hover{background:rgba(255,183,18,.1)}
 .ghost{display:inline-flex;align-items:center;gap:8px;font:600 16px var(--sans);background:transparent;color:var(--cream);border:0;border-radius:999px;padding:14px 22px;min-height:48px;cursor:pointer;box-shadow:inset 0 0 0 1px rgba(253,252,247,.28)}
 .ghost:hover{box-shadow:inset 0 0 0 1px var(--gold)}
 .ghost:focus-visible{outline:2px solid var(--sage);outline-offset:3px}
@@ -230,7 +221,7 @@ nav button:focus-visible,.go:focus-visible{outline:2px solid var(--sage);outline
     <div class="cv-chart" id="cv-chart" aria-hidden="true"></div>
     <div class="cv-st"><div><b id="cv-s1"></b><small id="cv-s1s"></small></div><div><b id="cv-s2"></b><small id="cv-s2s"></small></div></div>
     <div class="cv-ft"><div><a class="cv-url" id="cv-url" target="_blank" rel="noopener">ampup.ai/wrapped</a><p class="cv-fn" id="cv-fn"></p></div><i data-logo></i></div>
-    <button class="go" id="start" type="button" data-noshot>See your year &rarr;</button>
+    <button class="go" id="start" type="button">See your year &rarr;</button>
   </div></div>
 </section>
 
@@ -395,15 +386,14 @@ nav button:focus-visible,.go:focus-visible{outline:2px solid var(--sage);outline
       <a class="cta" id="end-cta" href="https://memory.ampup.ai/" target="_blank" rel="noopener">Start with AmpUp Memory →</a>
       <a class="star" href="https://github.com/A79-ai/ampup-memory" target="_blank" rel="noopener" aria-label="Star AmpUp Memory on GitHub"><svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"/></svg><span><b>★</b> Star on GitHub</span></a>
     </div>
-    <div class="share" data-noshot>
-      <button class="ghost reelb" id="reel" type="button"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="5" width="13" height="14" rx="3"/><path d="M16 10l5-3v10l-5-3"/></svg>Save your year as a reel</button>
+    <div class="share">
       <p class="shl">Share your Wrapped</p>
       <div class="shb">
-        <button type="button" id="pdf" aria-label="Download PDF" title="Download PDF"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4v11M7 10.5l5 5 5-5M5 20h14"/></svg></button>
-        <button type="button" id="li" aria-label="Download the PDF and post on LinkedIn" title="Download the PDF and post on LinkedIn"><svg viewBox="0 0 24 24"><rect x="1" y="1" width="22" height="22" rx="3" fill="#0A66C2"/><text x="12" y="17.6" text-anchor="middle" font-family="Arial,Helvetica,sans-serif" font-weight="700" font-size="14" fill="#fff">in</text></svg></button>
-        <button type="button" id="x" aria-label="Post on X" title="Post on X"><svg viewBox="0 0 24 24"><rect x="1" y="1" width="22" height="22" rx="3" fill="#000"/><path fill="#fff" d="M15.6 5.5h2.1l-4.6 5.3 5.4 7.2h-4.2l-3.3-4.3-3.8 4.3H5.1l4.9-5.6-5.2-6.9h4.3l3 4z"/></svg></button>
-        <button type="button" id="slack" aria-label="Copy for Slack" title="Copy for Slack"><svg viewBox="0 0 24 24"><g transform="rotate(0 12 12)" fill="#36C5F0"><rect x="1.5" y="8.6" width="9" height="3.4" rx="1.7"/><rect x="7.1" y="1.5" width="3.4" height="5.6" rx="1.7"/></g><g transform="rotate(90 12 12)" fill="#2EB67D"><rect x="1.5" y="8.6" width="9" height="3.4" rx="1.7"/><rect x="7.1" y="1.5" width="3.4" height="5.6" rx="1.7"/></g><g transform="rotate(180 12 12)" fill="#ECB22E"><rect x="1.5" y="8.6" width="9" height="3.4" rx="1.7"/><rect x="7.1" y="1.5" width="3.4" height="5.6" rx="1.7"/></g><g transform="rotate(270 12 12)" fill="#E01E5A"><rect x="1.5" y="8.6" width="9" height="3.4" rx="1.7"/><rect x="7.1" y="1.5" width="3.4" height="5.6" rx="1.7"/></g></svg></button>
-        <button type="button" id="disc" aria-label="Copy for Discord" title="Copy for Discord"><svg viewBox="0 0 24 24"><rect x="1" y="1" width="22" height="22" rx="5" fill="#5865F2"/><path fill="#fff" d="M16.9 7.4a12 12 0 0 0-3-.9l-.4.8a11 11 0 0 0-3.1 0l-.4-.8a12 12 0 0 0-3 .9C5.1 10.3 4.6 13 4.8 15.7a12 12 0 0 0 3.7 1.9l.8-1.3a8 8 0 0 1-1.2-.6l.3-.2a8.6 8.6 0 0 0 7.3 0l.3.2-1.2.6.8 1.3a12 12 0 0 0 3.7-1.9c.3-3.1-.5-5.8-2.2-8.3ZM9.7 14.1c-.7 0-1.3-.7-1.3-1.5s.6-1.5 1.3-1.5 1.3.7 1.3 1.5-.6 1.5-1.3 1.5Zm4.6 0c-.7 0-1.3-.7-1.3-1.5s.6-1.5 1.3-1.5 1.3.7 1.3 1.5-.6 1.5-1.3 1.5Z"/></svg></button>
+        <button type="button" id="img" aria-label="Download image" title="Download image"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4v11M7 10.5l5 5 5-5M5 20h14"/></svg></button>
+        <button type="button" id="li" aria-label="Download the image and post on LinkedIn" title="Download the image and post on LinkedIn"><svg viewBox="0 0 24 24"><rect x="1" y="1" width="22" height="22" rx="3" fill="#0A66C2"/><text x="12" y="17.6" text-anchor="middle" font-family="Arial,Helvetica,sans-serif" font-weight="700" font-size="14" fill="#fff">in</text></svg></button>
+        <button type="button" id="x" aria-label="Download the image and post on X" title="Download the image and post on X"><svg viewBox="0 0 24 24"><rect x="1" y="1" width="22" height="22" rx="3" fill="#000"/><path fill="#fff" d="M15.6 5.5h2.1l-4.6 5.3 5.4 7.2h-4.2l-3.3-4.3-3.8 4.3H5.1l4.9-5.6-5.2-6.9h4.3l3 4z"/></svg></button>
+        <button type="button" id="slack" aria-label="Copy the post and download the image for Slack" title="Copy the post and download the image for Slack"><svg viewBox="0 0 24 24"><g transform="rotate(0 12 12)" fill="#36C5F0"><rect x="1.5" y="8.6" width="9" height="3.4" rx="1.7"/><rect x="7.1" y="1.5" width="3.4" height="5.6" rx="1.7"/></g><g transform="rotate(90 12 12)" fill="#2EB67D"><rect x="1.5" y="8.6" width="9" height="3.4" rx="1.7"/><rect x="7.1" y="1.5" width="3.4" height="5.6" rx="1.7"/></g><g transform="rotate(180 12 12)" fill="#ECB22E"><rect x="1.5" y="8.6" width="9" height="3.4" rx="1.7"/><rect x="7.1" y="1.5" width="3.4" height="5.6" rx="1.7"/></g><g transform="rotate(270 12 12)" fill="#E01E5A"><rect x="1.5" y="8.6" width="9" height="3.4" rx="1.7"/><rect x="7.1" y="1.5" width="3.4" height="5.6" rx="1.7"/></g></svg></button>
+        <button type="button" id="disc" aria-label="Copy the post and download the image for Discord" title="Copy the post and download the image for Discord"><svg viewBox="0 0 24 24"><rect x="1" y="1" width="22" height="22" rx="5" fill="#5865F2"/><path fill="#fff" d="M16.9 7.4a12 12 0 0 0-3-.9l-.4.8a11 11 0 0 0-3.1 0l-.4-.8a12 12 0 0 0-3 .9C5.1 10.3 4.6 13 4.8 15.7a12 12 0 0 0 3.7 1.9l.8-1.3a8 8 0 0 1-1.2-.6l.3-.2a8.6 8.6 0 0 0 7.3 0l.3.2-1.2.6.8 1.3a12 12 0 0 0 3.7-1.9c.3-3.1-.5-5.8-2.2-8.3ZM9.7 14.1c-.7 0-1.3-.7-1.3-1.5s.6-1.5 1.3-1.5 1.3.7 1.3 1.5-.6 1.5-1.3 1.5Zm4.6 0c-.7 0-1.3-.7-1.3-1.5s.6-1.5 1.3-1.5 1.3.7 1.3 1.5-.6 1.5-1.3 1.5Z"/></svg></button>
       </div>
       <p class="shs" id="shs" aria-live="polite"></p>
     </div>
@@ -670,8 +660,9 @@ $('prev').onclick=()=>go(cur-1);$('next').onclick=()=>go(cur+1);$('start').oncli
 addEventListener('keydown',e=>{if(e.key==='ArrowRight'||e.key===' '){e.preventDefault();go(cur+1)}else if(e.key==='ArrowLeft'){e.preventDefault();go(cur-1)}});
 show(0);
 
-// Sharing: a PDF of the slides, made here in the browser (html2canvas and jsPDF, fetched only when asked for), a
-// LinkedIn post to attach it to, a post on X, and a line for Slack. Nothing of the page is uploaded.
+// Sharing: one image of the cover, the card people post, drawn here on a canvas (1080 × 1350) the first time a share
+// asks for it and kept for every share after; a LinkedIn post to attach it to, a post on X, and a post for Slack and
+// Discord. Nothing of the page is uploaded.
 {
 const S=$('shs'),say=m=>{S.textContent=m};
 const SITE=`https://www.ampup.ai/wrapped?utm_source=wrapped&utm_medium=share&utm_campaign=wrapped_${Y}`;
@@ -689,315 +680,132 @@ const TXT=[`My ${Y} with Claude Code, wrapped:`,'',
 const LINE=`My ${Y} with Claude Code: ${plural(P.length,'prompt','prompts')} over ${plural(days.length,'day','days')}`+(SH.usd?`, ${est?'about ':''}$${fmt(SH.usd)} at API list prices`:'')+(SH.long?`, one ${SH.long}-hour session`:'')+(SH.persona?`. I'm The ${SH.persona}.`:'.')+`\n\n${MAKE}`;
 const LI='https://www.linkedin.com/feed/?shareActive=true&text='+encodeURIComponent(TXT+'\n'+SITE);
 const XP='https://x.com/intent/post?text='+encodeURIComponent(LINE)+'&url='+encodeURIComponent(SITE);
-const FN=`AmpUp Memory Wrapped ${Y}.pdf`;
-const liLink=lead=>{S.textContent=lead;const a=document.createElement('a');a.href=LI;a.target='_blank';a.rel='noopener';a.textContent='Open LinkedIn →';a.className='go-li';S.append(a);return a};
-// X takes no PDF: the post carries the line and the link.
-$('x').onclick=()=>{const w=window.open(XP,'_blank');if(w){w.opener=null;say('Opened a post on X.')}else{S.textContent='';const a=document.createElement('a');a.href=XP;a.target='_blank';a.rel='noopener';a.textContent='Open X →';a.className='go-li';S.append(a)}};
-const load=src=>new Promise((ok,no)=>{const s=document.createElement('script');s.src=src;s.onload=ok;s.onerror=no;document.head.appendChild(s)});
-let blob=null,busy=false;
-async function makePdf(){
-  if(!window.html2canvas)await load('https://cdnjs.cloudflare.com/ajax/libs/html2canvas/1.4.1/html2canvas.min.js');
-  if(!window.jspdf)await load('https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js');
-  const W=640,H=800,host=document.createElement('div');
-  host.style.cssText=`position:fixed;left:-20000px;top:0;width:${W}px;height:${H}px;overflow:hidden`;
-  document.body.appendChild(host);document.documentElement.classList.add('pdf');
-  const doc=new jspdf.jsPDF({unit:'px',format:[W,H],hotfixes:['px_scaling']});
-  try{
-    for(let i=0;i<N;i++){
-      say(`Making page ${i+1} of ${N}…`);
-      const c=slides[i].cloneNode(true);
-      c.classList.add('on');c.querySelectorAll('[data-noshot],button').forEach(e=>e.remove());
-      c.style.cssText=`width:${W}px;height:${H}px;flex:none;overflow:hidden`;
-      host.replaceChildren(c);
-      const cv=await html2canvas(c,{scale:1080/W,logging:false,width:W,height:H,windowWidth:W,windowHeight:H});
-      if(i)doc.addPage([W,H]);
-      doc.addImage(cv.toDataURL('image/jpeg',.9),'JPEG',0,0,W,H);
-    }
-    return doc.output('blob');
-  }finally{host.remove();document.documentElement.classList.remove('pdf')}
+const FN=`AmpUp Memory Wrapped ${Y}.png`;
+const open=url=>{const w=window.open(url,'_blank');if(w)w.opener=null;return w};
+const link=(lead,url,label)=>{S.textContent=lead;const a=document.createElement('a');a.href=url;a.target='_blank';a.rel='noopener';a.textContent=label;a.className='go-li';S.append(a)};
+
+// The card: the cover's layout at 640 × 800 (the CSS above), drawn at 1080 × 1350 from what the cover shows.
+async function drawCard(){
+  const GOLD='#FFB712',INK='#0d0c0a',CREAM='#f6f2ea',NIGHT='#15141F',X0=32,IW=576,CW=640,CH=800;
+  const txt=id=>{const e=$(id);return e?e.textContent:''};
+  if(document.fonts)await Promise.all(['700 17px Inter','600 12.5px Inter','900 128px Inter','800 24px Inter','700 18px Inter',
+    'italic 700 46px "Playfair Display"','400 11px "DM Mono"'].map(f=>document.fonts.load(f).catch(()=>{})));
+  const cv=document.createElement('canvas');cv.width=1080;cv.height=1350;
+  const c=cv.getContext('2d');c.scale(1080/CW,1080/CW);c.textBaseline='alphabetic';
+  // Letter spacing as the CSS has it; character by character where the canvas has none.
+  const LS='letterSpacing' in c;
+  const font=(f,ls=0)=>{c.font=f;if(LS)c.letterSpacing=ls+'px';return ls};
+  const wid=(s,ls)=>LS||!ls?c.measureText(s).width:[...s].reduce((w,ch)=>w+c.measureText(ch).width+ls,0);
+  const put=(s,x,y,ls)=>{if(LS||!ls){c.fillText(s,x,y);return}for(const ch of s){c.fillText(ch,x,y);x+=c.measureText(ch).width+ls}};
+  const wrap=(s,w,ls)=>{const out=[];let line='';for(const word of s.split(' ')){const t=line?line+' '+word:word;if(line&&wid(t,ls)>w){out.push(line);line=word}else line=t}if(line)out.push(line);return out};
+  const rr=(x,y,w,h,r)=>{c.beginPath();c.moveTo(x+r,y);c.arcTo(x+w,y,x+w,y+h,r);c.arcTo(x+w,y+h,x,y+h,r);c.arcTo(x,y+h,x,y,r);c.arcTo(x,y,x+w,y,r);c.closePath()};
+  const dot=(x,y,r)=>{c.beginPath();c.arc(x,y,r,0,Math.PI*2);c.fill()};
+
+  // Gold: the header, the year's figure and what it is, the mark and the top-percent burst.
+  const big=txt('cv-big');let fs=128,ls=font(`900 ${fs}px Inter`,-.06*fs);
+  // as fitBig sizes it on screen: the box is 76% wide, with .06em of padding, filled to 98%
+  const bw=wid(big,ls)+.06*fs;if(bw>IW*.76){fs=fs*IW*.76*.98/bw;ls=font(`900 ${fs}px Inter`,-.06*fs)}
+  const bigTop=56.4,subTop=bigTop+fs*.92+12,G=subTop+27.6+58;
+  c.fillStyle=NIGHT;c.fillRect(0,0,CW,CH);c.fillStyle=GOLD;c.fillRect(0,0,CW,G);
+  c.save();c.beginPath();c.rect(0,0,CW,G);c.clip();c.translate(CW+18-190,44);c.scale(190/22,138/16);
+  c.fillStyle='#D97757';c.fill(new Path2D('M3 0h16v4h3v3h-3v5h-1v4h-2v-4h-2v4h-2v-4h-2v4H8v-4H6v4H4v-4H3V7H0V4h3z'));
+  c.fillStyle=GOLD;c.fill(new Path2D('M7 3h2v3H7zM14 3h2v3h-2z'));c.restore();
+  c.fillStyle=INK;
+  const hd=txt('cv-hd');ls=font('700 17px Inter',-.17);put(hd,X0,42.4,ls);const hw=wid(hd,ls);
+  font('600 12.5px Inter');put('by AmpUp',X0+hw+6,42.4,0);
+  ls=font(`900 ${fs}px Inter`,-.06*fs);put(big,X0,bigTop+.824*fs,ls);
+  ls=font('800 24px Inter',-.48);put(txt('cv-sub'),X0,subTop+22.5,ls);
+  if($('cv-burst')){
+    const cx=CW-24-53,cy=146+53;c.save();c.translate(cx,cy);c.rotate(-12*Math.PI/180);
+    c.save();c.scale(1.06,1.06);c.translate(-50,-50);
+    const pts=[50,2,57,17,71,7,72,24,88,19,82,35,98,38,86,50,98,62,82,65,88,81,72,76,71,93,57,83,50,98,43,83,29,93,28,76,12,81,18,65,2,62,14,50,2,38,18,35,12,19,28,24,29,7,43,17];
+    c.beginPath();for(let i=0;i<pts.length;i+=2)c[i?'lineTo':'moveTo'](pts[i],pts[i+1]);c.closePath();
+    c.fillStyle='#F26B3A';c.fill();c.strokeStyle=INK;c.lineWidth=2.5;c.lineJoin='round';c.stroke();c.restore();
+    c.fillStyle=INK;font('700 13px Inter');put('top',-wid('top',0)/2,-19+11.2,0);
+    const pc=txt('cv-pct');ls=font('900 25px Inter',-1.25);put(pc,-wid(pc,ls)/2,-19+34.6,ls);c.restore();
+  }
+
+  // Night: stars, the sun, the personality, the peak hour over the day's chart, two numbers, the link and the logo.
+  for(const[x,y,r,o]of[[430,40,1.3,.6],[560,150,1.1,.45],[300,230,1.1,.4],[612,300,1.4,.55],[190,470,1.1,.4],[470,520,1.3,.5],[600,460,1,.35]]){
+    c.globalAlpha=o;c.fillStyle=CREAM;dot(x,G+y,r)}
+  c.globalAlpha=1;
+  const sx=CW-26-46,sy=G+34+46;c.fillStyle=GOLD;dot(sx,sy,24);
+  c.strokeStyle=GOLD;c.lineCap='round';
+  for(const[r,w,gap,o]of[[32,3.6,6.2,1],[40,2.6,6.8,.7]]){c.globalAlpha=o;c.lineWidth=w;c.setLineDash([0,gap]);c.beginPath();c.arc(sx,sy,r,0,Math.PI*2);c.stroke()}
+  c.globalAlpha=1;c.setLineDash([]);
+  let y=G;
+  if($('cv-ty')){
+    const name=txt('cv-tyn');ls=font('italic 700 46px "Playfair Display"',-.46);
+    const w=wid(name,ls)+50,h=74.6,x=X0,top=G-38;
+    c.save();c.translate(x+w/2,top+h/2);c.rotate(-1.5*Math.PI/180);c.translate(-x-w/2,-top-h/2);
+    const g=c.createLinearGradient(x,0,x+w,0);[[0,'#FF7A3D'],[.38,'#E85D9A'],[.7,'#8F7CFF'],[1,'#5FD3B5']].forEach(([o,k])=>g.addColorStop(o,k));
+    c.fillStyle=g;rr(x,top,w,h,16);c.fill();c.fillStyle='#1B1A2A';rr(x+3,top+3,w-6,h-6,13);c.fill();
+    c.fillStyle=GOLD;put(name,x+25,top+55.4,ls);c.restore();
+    y=top+h;
+  }
+  c.fillStyle=CREAM;ls=font('700 18px Inter',-.18);
+  const tg=wrap(txt('cv-tg'),IW,ls);y+=12;tg.forEach((l,i)=>put(l,X0,y+18.25+i*23.4,ls));y+=tg.length*23.4;
+  if($('cv-pk')){
+    const top=y+18,pk=txt('cv-pkh');ls=font('900 98px Inter',-5.39);c.fillStyle=CREAM;put(pk,X0,top+79.8,ls);
+    const pw=wid(pk,ls);c.fillStyle=GOLD;const l2=font('800 23px Inter',-.46);put('is your peak hour',X0+pw+14,top+79.8,l2);
+    y=top+88.2;
+  }
+  if($('cv-chart')){
+    const top=y+16,bw=(IW-23*4)/24,hm=Math.max(...clock,1);
+    clock.forEach((v,i)=>{
+      const h=Math.max(4,v/hm*100)/100*70,x=X0+i*(bw+4),t=top+70-h;
+      if(i===peak){c.fillStyle=GOLD;c.fillRect(x,t,bw,h);return}
+      c.fillStyle='#2a2633';c.fillRect(x,t,bw,h);
+      c.save();c.beginPath();c.rect(x,t,bw,h);c.clip();c.fillStyle='rgba(247,190,70,.7)';
+      const ox=x+(bw-5)/2+2.5;
+      for(let dx=ox-Math.ceil((ox-x)/5)*5;dx<x+bw;dx+=5)for(let dy=t+4.5-5;dy<t+h;dy+=5)dot(dx,dy,1.1);
+      c.restore();
+    });
+    c.fillStyle='rgba(246,242,234,.8)';c.fillRect(X0,top+70,IW,2);
+    y=top+72;
+  }
+  const st=['cv-s1','cv-s2'].filter(id=>$(id));
+  y+=14;
+  st.forEach((id,i)=>{
+    const x=X0+i*296;c.fillStyle=i===st.length-1?'#B7A4FF':'#A8C9A4';ls=font('900 62px Inter',-3.72);put(txt(id),x,y+53.6,ls);
+    c.fillStyle=CREAM;font('700 16px Inter');put(txt(id+'s'),x,y+66+15.4,0);
+  });
+  if(st.length)y+=85.2;
+  const top=y+22;c.fillStyle=CREAM;ls=font('800 28px Inter',-.56);put('ampup.ai/wrapped',X0,top+24.2,ls);
+  let bottom=top+28;
+  if($('cv-fn')){
+    c.fillStyle='rgba(246,242,234,.75)';font('400 11px "DM Mono"');
+    const fl=wrap(txt('cv-fn'),IW-106-16,0);fl.forEach((l,i)=>put(l,X0,top+35+10.6+i*14.3,0));bottom=top+35+fl.length*14.3;
+  }
+  // The AmpUp logo from its own paths (an image of it would need loading): Up gold, Amp cream.
+  c.save();c.translate(X0+IW-105.6,bottom-36);c.scale(36/45,36/45);
+  for(const m of LOGO.matchAll(/<path d="([^"]+)" fill="([^"]+)"/g)){c.fillStyle=m[2]==='currentColor'?CREAM:m[2];c.fill(new Path2D(m[1]))}
+  c.restore();
+  return new Promise((ok,no)=>cv.toBlob(b=>b?ok(b):no(new Error('no image')),'image/png'));
 }
+// Made at most once: the first share draws it, every share after reuses it (a failed one is tried again).
+let card=null,busy=false;
+const image=()=>card||(card=drawCard().catch(e=>{card=null;throw e}));
 const save=async()=>{
-  blob=blob||await makePdf();
-  const a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download=FN;document.body.append(a);a.click();a.remove();
+  const a=document.createElement('a');a.href=URL.createObjectURL(await image());a.download=FN;document.body.append(a);a.click();a.remove();
   setTimeout(()=>URL.revokeObjectURL(a.href),60000);
 };
 const run=async(btn,after)=>{
   if(busy)return;busy=true;btn.classList.add('wk');
-  try{say('Making your PDF…');await save();after()}
-  catch(e){say('Couldn\'t make the PDF (it needs the internet once, for its two scripts). Try again in a moment.')}
+  try{say('Making your image…');await save();after()}
+  catch(e){say('Couldn\'t make the image. Try again in a moment.')}
   finally{busy=false;btn.classList.remove('wk')}
 };
-// The reel: the year as a ~25-second film with its own music, drawn on a 1080 × 1920 canvas and recorded in the
-// browser (MediaRecorder). It plays on screen, with sound, while it records. Nothing is uploaded.
-const REEL=(()=>{
-  const W=360,H=640,S=3;
-  const cl=(x,a=0,b=1)=>Math.min(b,Math.max(a,x)),lerp=(a,b,p)=>a+(b-a)*p;
-  const eo=x=>{x=cl(x);return 1-Math.pow(1-x,3)};
-  const eio=x=>{x=cl(x);return x<.5?4*x*x*x:1-Math.pow(-2*x+2,3)/2};
-  const spring=x=>{x=cl(x);const c=2.4;return 1+(c+1)*Math.pow(x-1,3)+c*Math.pow(x-1,2)};
-  const GOLD='#FFB712',INK='#0d0c0a',CRM='#f2efe8';
-  const APX=!!(est&&T.measured_prompts<T.prompts);
-  const P2=d=>new Path2D(d);
-  const IC={chat:['M4 5h16v11H10l-4 3.5V16H4z'],term:['M6 4h12a3 3 0 0 1 3 3v10a3 3 0 0 1-3 3H6a3 3 0 0 1-3-3V7a3 3 0 0 1 3-3z','M7 10l3 2.5L7 15M12.5 15.5H17'],
-    flame:['M12 21c4 0 7-2.7 7-6.6 0-3.4-2.4-5.6-4-7.4-.4 2-1.5 3.3-3 3.6.3-2.8-.8-5.6-3.3-7.6C8.6 6.6 5 9.4 5 14.4 5 18.3 8 21 12 21z'],
-    cal:['M6.5 5h11a3 3 0 0 1 3 3v9a3 3 0 0 1-3 3h-11a3 3 0 0 1-3-3V8a3 3 0 0 1 3-3z','M3.5 10h17M8 3v4M16 3v4'],
-    trophy:['M8 4h8v5a4 4 0 0 1-8 0zM8 6H5a3 3 0 0 0 3 4M16 6h3a3 3 0 0 1-3 4M12 13v4M8.5 20h7M10 17h4'],
-    folder:['M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z'],
-    coffee:['M4 9h13v5a5 5 0 0 1-5 5H9a5 5 0 0 1-5-5zM17 10.5h1.5a2.5 2.5 0 0 1 0 5H17M8 3v3M12 3v3'],
-    sun:['M16 12a4 4 0 1 1-8 0 4 4 0 0 1 8 0z','M12 2.5v2M12 19.5v2M2.5 12h2M19.5 12h2M5.3 5.3l1.4 1.4M17.3 17.3l1.4 1.4M5.3 18.7l1.4-1.4M17.3 6.7l1.4-1.4'],
-    moon:['M20 14.5A8 8 0 1 1 9.5 4 6.5 6.5 0 0 0 20 14.5z'],sunrise:['M3 18h18M6.5 18a5.5 5.5 0 0 1 11 0M12 4v4M5 10l1.5 1.5M19 10l-1.5 1.5'],
-    flag:['M5 21V4M5 4h11l-2 4 2 4H5'],share:['M12 15V3M7.5 7.5 12 3l4.5 4.5M5 13v5a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2v-5']};
-  for(const k in IC)IC[k]=IC[k].map(P2);
-  const STAR=P2('M18.4251 31.6608C20.8363 29.2496 20.3311 23.825 21.1782 23.825C22.0253 23.825 21.5201 29.1437 23.9313 31.5549C26.3426 33.9661 31.7671 33.5668 31.7671 34.4139C31.7671 35.261 26.3426 34.7558 23.9313 37.167C21.5201 39.5783 22.0253 45.0028 21.1782 45.0028C20.3311 45.0028 20.8363 39.5783 18.4251 37.167C16.0139 34.7558 10.5893 35.261 10.5893 34.4139C10.5893 33.5668 16.0139 34.072 18.4251 31.6608Z');
-  const icon=(cx,n,x,y,s,c,fill)=>{cx.save();cx.translate(x,y);cx.scale(s/24,s/24);cx.strokeStyle=cx.fillStyle=c;cx.lineWidth=2;cx.lineCap=cx.lineJoin='round';IC[n].forEach(p=>fill?cx.fill(p):cx.stroke(p));cx.restore()};
-  const star=(cx,x,y,s,c)=>{cx.save();cx.translate(x,y);cx.scale(s/21.4,s/21.4);cx.translate(-21.18,-34.41);cx.fillStyle=c;cx.fill(STAR);cx.restore()};
-  const rr=(cx,x,y,w,h,r)=>{r=Math.min(r,w/2,h/2);cx.beginPath();cx.moveTo(x+r,y);cx.arcTo(x+w,y,x+w,y+h,r);cx.arcTo(x+w,y+h,x,y+h,r);cx.arcTo(x,y+h,x,y,r);cx.arcTo(x,y,x+w,y,r);cx.closePath()};
-  const hexA=(h,a)=>{const n=parseInt(h.slice(1),16);return`rgba(${n>>16&255},${n>>8&255},${n&255},${a})`};
-  // an ellipse gradient, as CSS radial-gradient(rx ry at x y, ...)
-  const ell=(cx,x,y,rx,ry,stops,X=0,Y=0,w=W,h=H)=>{cx.save();cx.beginPath();cx.rect(X,Y,w,h);cx.clip();cx.translate(x,y);cx.scale(1,ry/rx);const g=cx.createRadialGradient(0,0,0,0,0,rx);stops.forEach(([o,c])=>g.addColorStop(o,c));cx.fillStyle=g;cx.fillRect(-W*4,-H*8,W*8,H*16);cx.restore()};
-  function bg(cx,k,X=0,Y=0,w=W,h=H){
-    if(k==='dark'){const g=cx.createLinearGradient(0,Y,0,Y+h);g.addColorStop(0,'#221a0b');g.addColorStop(.44,'#120e09');g.addColorStop(1,'#0a0908');cx.fillStyle=g;cx.fillRect(X,Y,w,h);
-      ell(cx,X+w*.92,Y-h*.06,w*1.1,h*.48,[[0,'rgba(255,232,150,.92)'],[.22,'rgba(252,206,96,.66)'],[.44,'rgba(214,150,40,.28)'],[.62,'rgba(80,52,14,.08)'],[.74,'rgba(0,0,0,0)'],[1,'rgba(0,0,0,0)']],X,Y,w,h);return}
-    const c={cream:[1.2,.7,'#fffefa','#f3eee2',.8],gold:[1.2,.8,'#ffd47a','#ffb712',.7],sage:[1.2,.8,'#cfe2cb','#a8c9a4',.75]}[k];
-    cx.fillStyle=c[3];cx.fillRect(X,Y,w,h);ell(cx,X+w/2,Y,w*c[0],h*c[1],[[0,c[2]],[c[4],c[3]],[1,c[3]]],X,Y,w,h);
-  }
-  // text with italic highlights, wrapped: parts are strings, {em:text} or {n,f} (a number counting up)
-  function rich(cx,parts,x,y,maxW,lh,col,emCol,p,draw=true){
-    const toks=[];parts.forEach(pt=>{const em=typeof pt==='object'&&pt.em!==undefined,tx=typeof pt==='string'?pt:em?pt.em:pt.f(pt.n*p);String(tx).split(/(\s+)/).forEach(w=>{if(w)toks.push({w,em})})});
-    const font=em=>em?'italic 600 20.5px "Playfair Display"':'500 19px Jost';let line=[],lw=0,yy=y,lines=1;
-    const flush=()=>{if(draw){let xx=x;for(const t of line){cx.font=font(t.em);cx.fillStyle=t.em?emCol:col;cx.fillText(t.w,xx,yy);xx+=cx.measureText(t.w).width}}line=[];lw=0};
-    for(const t of toks){cx.font=font(t.em);const w=cx.measureText(t.w).width;if(/^\s+$/.test(t.w)){if(line.length){line.push(t);lw+=w}continue}
-      if(lw+w>maxW&&line.length){while(line.length&&/^\s+$/.test(line[line.length-1].w))line.pop();flush();yy+=lh;lines++}line.push(t);lw+=w}
-    flush();return lines}
-  function fitFont(cx,txt,font,size,maxW){cx.font=font(size);const w=cx.measureText(txt).width;if(w>maxW)size*=maxW/w;cx.font=font(size);return size}
-
-  function scenes(){
-    const s=[];
-    if(days.length)s.push({k:'dark',ey:'Showing up',n:days.length,f:fmt,lab:[days.length===1?'day you opened Claude Code':'days you opened Claude Code'],g:'days'});
-    if(SH.hours)s.push({k:'cream',ey:'Time',n:SH.hours[0],f:fmt,lab:['hours together, peaking at ',{em:SH.hours[1]}],g:'hours'});
-    if(TT)s.push({k:'gold',ey:'Tokens',n:TT,f:big,lab:['tokens Claude worked through'],g:'ring'});
-    if(SH.usd)s.push({k:'sage',ey:'Value',n:SH.usd,f:v=>'$'+fmt(v),lab:['of Claude, at API list prices'+(APX?', estimated':'')],g:'tiles'});
-    if(best>1)s.push({k:'dark',ey:'Streak',n:best,f:fmt,size:150,gold:1,lab:['days in a row'],g:'streak',icon:'flame'});
-    if(SH.long)s.push({k:'cream',ey:'Marathon',n:SH.long,f:v=>Math.round(v)+'h',lab:['in a single session, ',{em:fmt(L.prompts)},' prompts'],g:'tl'});
-    if(topProj)s.push({k:'dark',ey:'Top project',txt:topProj[0],lab:[{n:topProj[1],f:v=>plural(Math.round(v),'prompt','prompts')},' this year'],g:'proj',icon:'folder'});
-    if(SH.persona)s.push({k:'gold',ey:'Your coding type',serif:['The',SH.persona],lab:[SH.tag||''],g:'pill',icon:'medal'});
-    return s;
-  }
-  const GH={days:164,hours:120,ring:112,tiles:94,streak:16,tl:58,proj:0,pill:36};
-
-  // one card of the film; a = ms since it went live (Infinity: shown still, as it ends)
-  function card(cx,sc,i,a){
-    const ink=sc.k==='dark'?CRM:INK,emCol=sc.k==='dark'?GOLD:INK,X0=26,MW=W-52;
-    bg(cx,sc.k);cx.textBaseline='alphabetic';cx.textAlign='left';
-    // eyebrow
-    cx.save();cx.globalAlpha=.8;cx.fillStyle=cx.strokeStyle=ink;cx.font='700 11px Jost';cx.letterSpacing='.44px';const num=String(i+1).padStart(2,'0'),nw=cx.measureText(num).width;
-    cx.lineWidth=1.5;rr(cx,X0,57,nw+14,19,9.5);cx.stroke();cx.fillText(num,X0+7,70.5);cx.font='600 11px Jost';cx.letterSpacing='2.2px';cx.fillText(sc.ey.toUpperCase(),X0+nw+24,70.5);cx.restore();
-    // the picture's height, then the middle block centred above it
-    const rs=sc.g==='proj'?(D.projects||[]).slice(1,4):[];const gh=sc.g==='proj'?(rs.length?19+rs.length*46-8:0):GH[sc.g];
-    const ih=sc.icon==='flame'?64:sc.icon==='folder'?66:sc.icon==='medal'?90:0;
-    let nf,nh,nb;
-    if(sc.serif){nf=s=>`700 ${s}px "Playfair Display"`;nh=102;nb=40}
-    else if(sc.txt){nf=s=>`700 ${s}px Jost`;nh=50;nb=40}
-    else{const s0=sc.size||112;nf=s=>`800 ${s}px Jost`;nh=s0*.88;nb=s0*.76}
-    cx.font='500 19px Jost';const ll=rich(cx,sc.lab,X0,0,285,23.75,ink,emCol,1,false);
-    const top=82,bot=H-36-gh-10,ch=ih+nh+14+ll*23.75,y0=top+Math.max(0,(bot-top-ch)/2);
-    // icon above the number
-    let y=y0;
-    if(sc.icon==='flame'){const p=spring(cl(a/500));cx.save();cx.shadowColor='rgba(255,183,18,.6)';cx.shadowBlur=34;cx.fillStyle='rgba(255,183,18,.14)';cx.beginPath();cx.arc(X0+26,y+26,26,0,7);cx.fill();cx.restore();
-      const fl=1+.08*Math.sin((isFinite(a)?a:0)/80);cx.save();cx.translate(X0+26,y+26+12);cx.scale(fl,fl);icon(cx,'flame',-15,-27,30,GOLD,true);cx.restore()}
-    else if(sc.icon==='folder'){cx.fillStyle=GOLD;rr(cx,X0,y,52,52,16);cx.fill();icon(cx,'folder',X0+13,y+13,26,INK)}
-    else if(sc.icon==='medal'){const q=spring(a/1000);cx.save();cx.translate(X0+36,y+36);cx.rotate((1-q)*-3.5);cx.scale(q,q);cx.fillStyle='rgba(13,12,10,.14)';cx.beginPath();cx.arc(0,0,44,0,7);cx.fill();cx.fillStyle=INK;cx.beginPath();cx.arc(0,0,36,0,7);cx.fill();star(cx,0,0,34,GOLD);cx.restore()}
-    y+=ih;
-    // the number (counting up), the name, or the type
-    const p=eo(a/700);cx.save();cx.globalAlpha=.2+.8*p;if(p<1)cx.filter=`blur(${((1-p)*8).toFixed(1)}px)`;cx.fillStyle=sc.gold?GOLD:ink;
-    if(sc.serif){const s=fitFont(cx,sc.serif[1],s=>`italic 600 ${s}px "Playfair Display"`,50,MW);cx.font=`700 ${s}px "Playfair Display"`;cx.fillText(sc.serif[0],X0,y+nb);cx.font=`italic 600 ${s}px "Playfair Display"`;cx.fillText(sc.serif[1],X0,y+nb+s*1.02)}
-    else if(sc.txt){fitFont(cx,sc.txt,nf,50,MW);cx.fillText(sc.txt,X0,y+nb)}
-    else{const v=a>=800?sc.n:sc.n*eo(a/800),s=fitFont(cx,sc.f(sc.n),nf,sc.size||112,MW);cx.letterSpacing=`${((1-p)*.02*s).toFixed(2)}px`;cx.fillText(sc.f(v),X0-2,y+nb)}
-    cx.restore();y+=nh+14;
-    // the label
-    const lp=eo((a-150)/700);cx.save();cx.globalAlpha=.92*lp;rich(cx,sc.lab,X0,y+16+(1-lp)*14,285,23.75,ink,emCol,a>=800?1:eo(a/800));cx.restore();
-    // the picture
-    const gy=H-36-gh;cx.save();
-    if(sc.g==='days'){const d=8,start=new Date(Y,0,1);for(let j=0;j<364;j++){const c=j%26,r=Math.floor(j/26),dd=new Date(Y,0,1+j),on=key(dd) in heat,q=on?spring((a-150-c*22)/350):1;if(q<=0)continue;cx.fillStyle=on?GOLD:'rgba(242,239,232,.1)';cx.beginPath();cx.arc(X0+c*12+4,gy+r*12+4,4*q,0,7);cx.fill()}}
-    else if(sc.g==='hours'){const hm=Math.max(...clock,1),bw=(MW-23*3)/24;clock.forEach((v,j)=>{const h=Math.max(3,v/hm*100)*.94*eo((a-150-j*25)/700);if(h<=0)return;cx.fillStyle=j===peak?GOLD:'rgba(20,19,18,.22)';rr(cx,X0+j*(bw+3),gy+120-h,bw,h,Math.min(3,h/2));cx.fill()});
-      const q=spring((a-800)/500);if(q>0){const tx=`Peak · ${SH.hours[1]}`;cx.font='600 11px Jost';const tw=cx.measureText(tx).width+18,cxp=X0+(peak+.5)*(bw+3);cx.save();cx.translate(cxp,gy+10);cx.scale(q,q);cx.fillStyle=INK;rr(cx,-tw/2,-10,tw,21,10.5);cx.fill();cx.fillStyle=GOLD;cx.textAlign='center';cx.fillText(tx,0,4);cx.restore()}}
-    else if(sc.g==='ring'){const f=T.cache_read/TT,R=56,cxp=X0+R,cyp=gy+R,v=f*eo((a-150)/1200);cx.lineWidth=12;cx.strokeStyle='rgba(13,12,10,.16)';cx.beginPath();cx.arc(cxp,cyp,R-6,0,7);cx.stroke();cx.strokeStyle=INK;cx.beginPath();cx.arc(cxp,cyp,R-6,-Math.PI/2,-Math.PI/2+Math.PI*2*v);cx.stroke();
-      cx.fillStyle=INK;cx.textAlign='center';cx.font='700 26px Jost';cx.fillText(pct(f),cxp,cyp+5);cx.font='500 11px Jost';cx.letterSpacing='.9px';cx.fillText('RE-READ',cxp,cyp+21);cx.letterSpacing='0px';cx.textAlign='left';
-      const lx=X0+2*R+18,sp=x=>x<.001?'<0.1%':pct(x);cx.globalAlpha=.9;cx.font='500 13px Jost';rich(cx,['Mostly Claude re-reading your conversation'],lx,gy+26,W-26-lx,17,INK,INK,1);cx.globalAlpha=1;
-      [['term','Written',sp(T.output/TT)],['chat','New input',sp(T.input/TT)]].forEach(([ic,l,v2],j)=>{const yy=gy+70+j*24;icon(cx,ic,lx,yy-12,15,INK);cx.font='500 13px Jost';cx.globalAlpha=.85;cx.fillText(l,lx+23,yy);cx.globalAlpha=1;cx.font='600 13px Jost';const w2=cx.measureText(v2).width;cx.fillText(v2,W-26-w2,yy)})}
-    else if(sc.g==='tiles'){const tw=(MW-10)/2,tl=[[INK,CRM,'cal',`$${fmt(SH.perDay||SH.usd/Math.max(1,days.length))}`,'a day']];tl.push(SH.top?[GOLD,INK,'trophy',`Top ${SH.top}%`,'of developers']:[GOLD,INK,'trophy',big(TT||0),'tokens']);
-      tl.forEach(([b,c,ic,v,l],j)=>{const q=spring((a-j*120)/600);if(q<=0)return;cx.save();cx.globalAlpha=cl(q);cx.translate(X0+j*(tw+10)+tw/2,gy+47+(1-q)*30);cx.scale(.92+.08*q,.92+.08*q);cx.translate(-tw/2,-47);cx.fillStyle=b;rr(cx,0,0,tw,94,18);cx.fill();cx.globalAlpha*=.85;icon(cx,ic,14,14,18,c);cx.globalAlpha=cl(q);cx.fillStyle=c;fitFont(cx,v,s=>`700 ${s}px Jost`,26,tw-28);cx.fillText(v,14,63);cx.globalAlpha*=.75;cx.font='500 12px Jost';cx.fillText(l,14,81);cx.restore()})}
-    else if(sc.g==='streak'){const e=ofKey(bestEnd),s0=new Date(e);s0.setDate(s0.getDate()-best+1);cx.font='600 13px Jost';cx.fillStyle=CRM;const l=md(s0),r=still?'Today':md(e),lw=cx.measureText(l).width,rw=cx.measureText(r).width;cx.fillText(l,X0,gy+13);cx.fillText(r,W-26-rw,gy+13);
-      const x0=X0+lw+12,x1=W-26-rw-12,m=Math.min(best,41);for(let j=0;j<m;j++){const q=eo((a-200-j*18)/300),hh=16*(.2+.8*q);cx.globalAlpha=.2+.8*q;cx.fillStyle=GOLD;const x=m>1?x0+(x1-x0-3)*j/(m-1):(x0+x1)/2;rr(cx,x,gy+8-hh/2,3,hh,1.5);cx.fill()}cx.globalAlpha=1}
-    else if(sc.g==='tl'){const st=L.start*1000,span=L.minutes*60000,pts=[0,.25,.5,.75,1].map(f=>new Date(st+span*f)),ico=d=>{const h=d.getHours();return h<5||h>=21?'moon':h<10?'sunrise':h<17?'sun':'coffee'};
-      const q0=eo((a-200)/1000);cx.fillStyle=GOLD;cx.fillRect(X0+18,gy+18,(MW-36)*q0,2);
-      pts.forEach((d,j)=>{const x=X0+19+(MW-38)*j/4,q=spring((a-250-j*150)/450);if(q<=0)return;cx.save();cx.translate(x,gy+19);cx.scale(q,q);cx.fillStyle='#f6f1e5';cx.beginPath();cx.arc(0,0,23,0,7);cx.fill();const last=j===4;cx.fillStyle=last?GOLD:INK;cx.beginPath();cx.arc(0,0,19,0,7);cx.fill();icon(cx,last?'flag':ico(d),-8.5,-8.5,17,last?INK:CRM);cx.restore();
-        cx.globalAlpha=cl(q);cx.fillStyle=INK;cx.font='600 11px Jost';cx.textAlign='center';cx.fillText(hourLabel(d.getHours()),x,gy+56);cx.textAlign='left';cx.globalAlpha=1})}
-    else if(sc.g==='proj'&&rs.length){const m=Math.max(1,topProj[1]);cx.save();cx.globalAlpha=.55;cx.fillStyle=CRM;cx.font='600 11px Jost';cx.letterSpacing='1.76px';cx.fillText('RUNNERS-UP',X0,gy+9);cx.restore();
-      rs.forEach(([nm,c],j)=>{const y2=gy+19+j*46,q=eo((a-300)/900);cx.save();rr(cx,X0,y2,MW,38,12);cx.clip();cx.fillStyle='rgba(255,255,255,.06)';cx.fillRect(X0,y2,MW,38);cx.fillStyle='rgba(255,183,18,.3)';cx.fillRect(X0,y2,MW*c/m*q,38);cx.fillStyle=CRM;const vv=fmt(c);cx.font='600 14px Jost';const vw=cx.measureText(vv).width;fitFont(cx,nm,s=>`500 ${s}px Jost`,14,MW-vw-40);cx.fillText(nm,X0+12,y2+24);cx.font='600 14px Jost';cx.fillText(vv,W-26-12-vw,y2+24);cx.restore()})}
-    else if(sc.g==='pill'&&SH.runner){const q=spring((a-500)/600);if(q>0){const tx=`Runner-up: The ${SH.runner}`;cx.font='600 14px Jost';const tw=cx.measureText(tx).width+56;cx.save();cx.globalAlpha=cl(q);cx.translate(X0,gy+(1-q)*30);cx.fillStyle=INK;rr(cx,0,0,tw,36,18);cx.fill();icon(cx,'trophy',16,9,18,GOLD);cx.fillStyle=GOLD;cx.fillText(tx,40,23);cx.restore()}}
-    cx.restore();
-  }
-
-  // the streams: prompts, tool calls and tokens flowing up into one point
-  const SRC=[[GOLD,'p',.2],['#A8C9A4','t',.5],['#F2EFE8','k',.8]],PERL=7;let dots=[];
-  const bez=(sx,fx,fy,u)=>{const x0=sx,y0=H+12,x1=sx,y1=H*.72,x2=fx,y2=fy+H*.22,v=1-u;return[v*v*v*x0+3*v*v*u*x1+3*v*u*u*x2+u*u*u*fx,v*v*v*y0+3*v*v*u*y1+3*v*u*u*y2+u*u*u*fy]};
-  function badge(cx,x,y,col,kind,a){cx.globalAlpha=a;cx.fillStyle='rgba(13,12,10,.92)';cx.beginPath();cx.arc(x,y,13,0,7);cx.fill();cx.strokeStyle=col;cx.lineWidth=1.2;cx.stroke();
-    cx.save();cx.translate(x,y);cx.strokeStyle=col;cx.fillStyle=col;cx.lineWidth=1.6;cx.lineCap=cx.lineJoin='round';cx.beginPath();
-    if(kind==='p'){cx.moveTo(-6,-4.5);cx.lineTo(6,-4.5);cx.lineTo(6,3);cx.lineTo(-1,3);cx.lineTo(-4,6);cx.lineTo(-4,3);cx.lineTo(-6,3);cx.closePath();cx.stroke()}
-    else if(kind==='t'){cx.strokeRect(-6,-5,12,10);cx.beginPath();cx.moveTo(-3,-1.6);cx.lineTo(-1,.2);cx.lineTo(-3,2);cx.moveTo(.6,2);cx.lineTo(3.4,2);cx.stroke()}
-    else{for(let k=0;k<6;k++){const an=k*Math.PI/3-Math.PI/2;k?cx.lineTo(Math.cos(an)*6,Math.sin(an)*6):cx.moveTo(Math.cos(an)*6,Math.sin(an)*6)}cx.closePath();cx.stroke();cx.beginPath();cx.arc(0,0,1.8,0,7);cx.fill()}
-    cx.restore();cx.globalAlpha=1}
-  function streams(cx,fx,fy,a,speed,now,bd=true){if(a<=.01)return;
-    SRC.forEach(([col,,sx])=>{const X=W*sx;cx.globalAlpha=a*.5;cx.lineWidth=.8;const g=cx.createLinearGradient(0,H,0,fy);g.addColorStop(0,col);g.addColorStop(1,'rgba(255,183,18,.9)');cx.strokeStyle=g;cx.beginPath();
-      for(let q=0;q<PERL;q++){const ox=(q-(PERL-1)/2)*3.2;cx.moveTo(X+ox,H+12);cx.bezierCurveTo(X+ox,H*.72,fx,fy+H*.22,fx,fy)}cx.stroke()});
-    SRC.forEach(([col],b)=>{cx.globalAlpha=a;cx.fillStyle=col;cx.beginPath();for(const d of dots){if(d.b!==b)continue;d.u+=d.sp*speed;if(d.u>1)d.u-=1;const ox=(d.q-(PERL-1)/2)*3.2,[x,y]=bez(W*SRC[b][2]+ox,fx,fy,d.u),r=lerp(1.6,.8,d.u);
-      if(b===0){cx.moveTo(x+r*1.1,y);cx.arc(x,y,r*1.1,Math.PI,0)}else if(b===1){cx.moveTo(x,y-2*r);cx.lineTo(x+2*r,y);cx.lineTo(x,y+2*r);cx.lineTo(x-2*r,y);cx.closePath()}else{cx.moveTo(x+r,y);cx.arc(x,y,r,0,7)}}cx.fill()});
-    const pr=1+Math.sin(now*.006)*.15;cx.globalAlpha=a*.35;cx.fillStyle=GOLD;cx.beginPath();cx.arc(fx,fy,12*pr,0,7);cx.fill();cx.globalAlpha=a;cx.beginPath();cx.arc(fx,fy,3.2,0,7);cx.fill();
-    if(bd)SRC.forEach(([col,kind,sx],b)=>badge(cx,W*sx,H-58,col,kind,a*(.75+.25*Math.sin(now*.004+b*2))));cx.globalAlpha=1}
-  function sweep(cx,p){if(p<=0||p>=1)return;const e=eio(p),fade=Math.sin(p*Math.PI);
-    for(let i=0;i<30;i++){const h=((i*9301+49297)%233280)/233280,col=SRC[i%3][0],y=H*(.08+.84*h),x=lerp(-80,W+80,cl(e*1.25-h*.25)),len=30+60*((i*7)%5)/4;
-      const g=cx.createLinearGradient(x-len,y,x,y);g.addColorStop(0,'rgba(0,0,0,0)');g.addColorStop(1,col);cx.globalAlpha=fade*.85;cx.strokeStyle=g;cx.lineWidth=i%3===2?1.2:2;cx.beginPath();cx.moveTo(x-len,y+len*.18);cx.lineTo(x,y);cx.stroke()}cx.globalAlpha=1}
-
-  // the whole film at time t (ms)
-  function draw(cx,t,dt,sc,tl,logo){
-    const {A,B,C,D,CD,E,F,G,T}=tl,NC=sc.length,sp=dt/16;
-    cx.setTransform(S,0,0,S,0,0);cx.globalAlpha=1;cx.filter='none';bg(cx,'dark');
-    const show=(i,o,s,ins,a)=>{if(o<=0)return;cx.save();cx.globalAlpha=o;if(ins){const [tp,sd,bt,rd]=ins;rr(cx,W*sd,H*tp,W*(1-2*sd),H*(1-tp-bt),rd);cx.clip()}cx.translate(W/2,H/2);cx.scale(s,s);cx.translate(-W/2,-H/2);card(cx,sc[i],i,a);cx.restore()};
-    // the cards
-    if(t>=C&&t<D){const q=eio((t-C)/(D-C)),sd=lerp(.09,0,q);cx.save();rr(cx,W*sd,H*lerp(.34,0,q),W*(1-2*sd),H*(1-lerp(.34,0,q)-lerp(.52,0,q)),lerp(8,0,q));cx.clip();show(0,1,lerp(1.12,1,q),null,Infinity);cx.restore()}
-    else if(t>=D&&t<F){const k=Math.min(NC-1,Math.floor((t-D)/CD)),u=t-D-k*CD,q=cl(u/380),e=eo(q),kb=1+.04*Math.min(u,CD)/CD,fade=t>E?1-cl((t-E)/400):1;
-      if(k===0)show(0,fade,kb,null,u);
-      else if(k%2){if(q<1)show(k-1,1,1.04+.05*q,null,Infinity);show(k,fade,kb*lerp(.94,1,e),q<1?[lerp(.18,0,e),lerp(.13,0,e),lerp(.18,0,e),lerp(22,0,e)]:null,u)}
-      else{if(q<1)show(k-1,1-q,1.04+.16*q,null,Infinity);show(k,e*fade,kb*lerp(.86,1,e),null,u)}}
-    // streams and sweeps
-    if(t<D){const a=cl(t/700)*(t>C?1-cl((t-C)/600):1),boost=t>C?1+3*cl((t-C)/500):1;streams(cx,W/2,lerp(H/2,H*.48,eo((t-A)/(B-A))),a,sp*boost,t);
-      if(t>C&&t<C+700){const q=(t-C)/700;cx.globalAlpha=1-q;cx.strokeStyle=GOLD;cx.lineWidth=2;cx.beginPath();cx.arc(W/2,H*.48,lerp(8,H*.6,eo(q)),0,7);cx.stroke();cx.globalAlpha=1}}
-    else if(t<E){const k=Math.floor((t-D)/CD),u=t-D-k*CD;if(k>0&&u<420)sweep(cx,u/420);if(CD-u<130)sweep(cx,(130-(CD-u))/420)}
-    const EY=H/2-148;
-    if(t>=G-200)streams(cx,W/2,EY+23,eo((t-G)/900)*.45,sp,t,false);
-    // the letterbox: each number flashes by, then it opens into the first card
-    if(t>=A&&t<D){const ob=eo((t-A-180)/(B-A-180)),i=t<C?Math.floor((t-A)/300)%NC:0,o=t<C?1:1-cl((t-C)/260),x=W*.09,w=W*.82,y=H*.34,h=H*.14,ins=(1-ob)*h/2;
-      if(o>0&&ins<h/2){const s2=sc[i];cx.save();cx.globalAlpha=o;rr(cx,x,y+ins,w,h-2*ins,8);cx.clip();bg(cx,s2.k,x,y,w,h);cx.fillStyle=s2.k==='dark'?CRM:INK;cx.textAlign='center';cx.textBaseline='middle';
-        const tx=s2.serif?s2.serif.join(' '):s2.txt||s2.f(s2.n),fnt=s2.serif?s=>`italic 600 ${s}px "Playfair Display"`:s2.txt?s=>`700 ${s}px Jost`:s=>`800 ${s}px Jost`;let s=fitFont(cx,tx,fnt,s2.serif?38:s2.txt?44:62,w-28);if(s>h*.8){s=h*.8;cx.font=fnt(s)}
-        if(s2.gold)cx.fillStyle=GOLD;cx.fillText(tx,x+w/2,y+h/2+2);cx.textBaseline='alphabetic';cx.textAlign='left';cx.strokeStyle='rgba(242,239,232,.16)';cx.lineWidth=1;rr(cx,x+.5,y+.5,w-1,h-1,8);cx.stroke();cx.restore()}}
-    // the year assembles: 2, 02 and 6 meet as 2026, then zoom away
-    if(t<D){const ys=String(Y),pc=[ys[0],ys.slice(1,3),ys[3]];cx.font='600 32px Jost';const w0=cx.measureText(pc[0]).width,w1=cx.measureText(pc[1]).width,w2=cx.measureText(pc[2]).width,gap=3;
-      const p=eio(t/A),f2=-(w1/2+gap+w0/2),f6=w1/2+gap+w2/2,op=eo((t-A)/(B-A));let lift=-op*130,s=1,o=1,drop=op*8;
-      if(t>C){const q=eio((t-C)/(D-C));s=1+q*5;o=1-q;lift-=q*150;drop+=q*240}
-      const put=(tx,x,y,sc2,al,font,ls)=>{cx.save();cx.globalAlpha=cl(al);cx.translate(W/2+x,H/2+y);cx.scale(sc2,sc2);cx.font=font;cx.letterSpacing=ls||'0px';cx.fillStyle=CRM;cx.textAlign='center';cx.textBaseline='middle';cx.fillText(tx,0,0);cx.restore()};
-      const da=(t>C?o*.9:1)*cl(t/250);
-      put(pc[1],lerp(-34,0,p)*s,lerp(-H*.34,0,p)+lift,s,da,'600 32px Jost');put(pc[0],lerp(-64,f2,p)*s,lerp(H*.36,0,p)+lift,s,da,'600 32px Jost');put(pc[2],lerp(58,f6,p)*s,lerp(H*.36,0,p)+lift,s,da,'600 32px Jost');
-      const wo=eo((t-A*.7)/500);put('WRAPPED',0,34+drop+(1-wo)*12,s,wo*o,'500 30px Jost','1.8px')}
-    // the outro line, word by word
-    if(t>=F&&t<G+300){const oo=1-cl((t-G+100)/400),L1=['Here\u2019s','to','a'],L2=['brighter',String(Y+1)];cx.font='600 38px "Playfair Display"';cx.textBaseline='alphabetic';const spw=cx.measureText(' ').width;let wi=0;
-      [[L1,H/2-6],[L2,H/2+38]].forEach(([ws,yy])=>{const tw=ws.reduce((s2,w)=>s2+cx.measureText(w).width,0)+spw*(ws.length-1);let x=W/2-tw/2;ws.forEach(w=>{const p=eo((t-F-250-wi*230)/600);wi++;cx.save();cx.globalAlpha=p*oo;if(p<1)cx.filter=`blur(${((1-p)*6).toFixed(1)}px)`;cx.fillStyle=CRM;cx.fillText(w,x,yy+(1-p)*16);cx.restore();x+=cx.measureText(w).width+spw})})}
-    // the end card
-    if(t>=G){const ep=eo((t-G)/700);cx.save();cx.globalAlpha=ep;cx.translate(W/2,H/2);cx.scale(lerp(1.08,1,ep),lerp(1.08,1,ep));cx.translate(-W/2,-H/2);cx.textAlign='center';
-      cx.save();cx.translate(W/2,EY+23);cx.rotate((t/14)%360*Math.PI/180);cx.shadowColor='rgba(255,183,18,.6)';cx.shadowBlur=18;star(cx,0,0,46,GOLD);cx.restore();
-      cx.fillStyle=CRM;cx.globalAlpha=ep*.7;cx.font='600 12px Jost';cx.letterSpacing='3.6px';cx.fillText('CLAUDE CODE',W/2+1.8,EY+82);cx.letterSpacing='0px';cx.globalAlpha=ep;
-      cx.font='700 56px Jost';cx.fillText('Wrapped',W/2,EY+142);cx.font='800 56px Jost';cx.strokeStyle=GOLD;cx.lineWidth=1.4;cx.strokeText(String(Y),W/2,EY+204);
-      cx.font='600 15px Jost';const pt='Share your year',pw=cx.measureText(pt).width+22+44;cx.fillStyle=GOLD;rr(cx,W/2-pw/2,EY+238,pw,41,20.5);cx.fill();icon(cx,'share',W/2-pw/2+22,EY+250,17,INK);cx.fillStyle=INK;cx.textAlign='left';cx.fillText(pt,W/2-pw/2+47,EY+264);
-      cx.textAlign='center';cx.fillStyle=CRM;cx.globalAlpha=ep*.55;cx.font='400 12px Jost';cx.fillText('Make yours at ampup.ai/wrapped',W/2,EY+306);cx.restore();cx.textAlign='left'}
-    // AmpUp | Memory at the foot of the end
-    const ba=eo((t-G-500)/700);if(ba>0&&logo){cx.save();cx.globalAlpha=ba;cx.font='500 14px "DM Sans",Jost';const mw=cx.measureText('Memory').width,tw=47+20+mw,x=W/2-tw/2;cx.drawImage(logo,x,H-46,47,16);cx.fillStyle='rgba(242,239,232,.3)';cx.fillRect(x+57,H-46,1,15);cx.fillStyle=CRM;cx.fillText('Memory',x+67,H-34);cx.restore()}
-    // progress
-    cx.fillStyle='rgba(255,255,255,.18)';rr(cx,16,14,W-32,2.5,1.25);cx.fill();cx.fillStyle=GOLD;rr(cx,16,14,(W-32)*cl(t/T),2.5,1.25);cx.fill();
-  }
-
-  // the music: a 128 BPM track synthesised live, its cuts on the bar
-  function music(ctx,out,t0,tl){
-    const {A,D,CD,E,F,G,T}=tl,NC=(E-D)/CD,BEAT=60000/128,BAR=BEAT*4;
-    const comp=ctx.createDynamicsCompressor();comp.threshold.value=-16;comp.ratio.value=4;comp.connect(out);
-    const mus=ctx.createGain();mus.gain.value=.8;mus.connect(comp);
-    const nb=ctx.createBuffer(1,ctx.sampleRate*2,ctx.sampleRate),nd=nb.getChannelData(0);for(let i=0;i<nd.length;i++)nd[i]=Math.random()*2-1;
-    const rev=ctx.createConvolver(),RL=ctx.sampleRate*2|0,ir=ctx.createBuffer(2,RL,ctx.sampleRate);for(let c=0;c<2;c++){const x=ir.getChannelData(c);for(let i=0;i<RL;i++)x[i]=(Math.random()*2-1)*Math.pow(1-i/RL,3)}
-    rev.buffer=ir;const rg=ctx.createGain();rg.gain.value=.22;rev.connect(rg);rg.connect(mus);
-    const CH=[[220,261.63,329.63],[174.61,220,261.63],[261.63,329.63,392],[196,246.94,293.66]],RT=[110,87.31,130.81,98];
-    const env=(at,v,a,d)=>{const n=ctx.createGain();n.gain.setValueAtTime(0,at);n.gain.linearRampToValueAtTime(v,at+a);n.gain.exponentialRampToValueAtTime(.0001,at+a+d);n.connect(mus);return n};
-    const noise=(at,dur)=>{const s=ctx.createBufferSource();s.buffer=nb;s.start(at,Math.random());s.stop(at+dur);return s};
-    const osc=(type,f,at,dur)=>{const o=ctx.createOscillator();o.type=type;o.frequency.value=f;o.start(at);o.stop(at+dur);return o};
-    const bp=(type,f,q=1)=>{const b=ctx.createBiquadFilter();b.type=type;b.frequency.value=f;b.Q.value=q;return b};
-    const P={
-      kick(at){const o=osc('sine',150,at,.4);o.frequency.setValueAtTime(150,at);o.frequency.exponentialRampToValueAtTime(42,at+.13);o.connect(env(at,.95,.002,.32))},
-      hat(at){const f=bp('highpass',7500);noise(at,.08).connect(f);f.connect(env(at,.14,.001,.05))},
-      clap(at){const f=bp('bandpass',1400,.8),n=env(at,.32,.002,.16);n.connect(rev);noise(at,.25).connect(f);f.connect(n)},
-      bass(at,e){const o=osc('sawtooth',e.f,at,.26),f=bp('lowpass',900);f.frequency.setValueAtTime(900,at);f.frequency.exponentialRampToValueAtTime(220,at+.2);o.connect(f);f.connect(env(at,.2,.005,.2))},
-      pluck(at,e){const o=osc('triangle',e.f,at,.3),n=env(at,.085*e.v,.003,.22);n.connect(rev);o.connect(n)},
-      pad(at,e){const dur=e.d/1000;CH[e.c].forEach(fq=>[-8,8].forEach(dt=>{const o=osc('sawtooth',fq,at,dur+.3);o.detune.value=dt;const f=bp('lowpass',1100),n=ctx.createGain();n.gain.setValueAtTime(0,at);n.gain.linearRampToValueAtTime(.02,at+.35);n.gain.setValueAtTime(.02,at+Math.max(.4,dur-.25));n.gain.linearRampToValueAtTime(0,at+dur+.25);o.connect(f);f.connect(n);n.connect(mus);n.connect(rev)}))},
-      riser(at,e){const d=e.d/1000,f=bp('bandpass',300,2);f.frequency.setValueAtTime(300,at);f.frequency.exponentialRampToValueAtTime(7000,at+d);const n=ctx.createGain();n.gain.setValueAtTime(0,at);n.gain.linearRampToValueAtTime(.3,at+d);n.gain.linearRampToValueAtTime(0,at+d+.04);noise(at,d+.05).connect(f);f.connect(n);n.connect(mus)},
-      whoosh(at){const f=bp('bandpass',600,1.2);f.frequency.setValueAtTime(600,at);f.frequency.exponentialRampToValueAtTime(4200,at+.13);f.frequency.exponentialRampToValueAtTime(450,at+.42);const n=ctx.createGain();n.gain.setValueAtTime(0,at);n.gain.linearRampToValueAtTime(.2,at+.13);n.gain.linearRampToValueAtTime(0,at+.44);noise(at,.46).connect(f);f.connect(n);n.connect(mus)},
-      impact(at,e){const o=osc('sine',e.soft?90:120,at,1.2);o.frequency.setValueAtTime(e.soft?90:120,at);o.frequency.exponentialRampToValueAtTime(32,at+.6);o.connect(env(at,e.soft?.55:1,.003,1.1));const f=bp('lowpass',2500),m=env(at,e.soft?.12:.3,.002,.9);m.connect(rev);noise(at,1).connect(f);f.connect(m)},
-      tick(at){osc('sine',1760,at,.08).connect(env(at,.12,.001,.05))},
-      chime(at,e){[1,2.01].forEach((k,i)=>{const n=env(at,i?.03:.08,.005,1.6);n.connect(rev);osc('sine',e.f*k,at,1.8).connect(n)})}
-    };
-    const ev=[];
-    for(let n=-3;D+n*BAR<T;n++){const s0=D+n*BAR;if(s0+BAR<=0)continue;const st=Math.max(0,s0);ev.push({t:st,k:'pad',c:((n%4)+4)%4,d:Math.min(s0+BAR,T)-st})}
-    for(let i=-12;D+i*BEAT<T;i++){const bt=D+i*BEAT;if(bt<0)continue;const c=((Math.floor(i/4)%4)+4)%4,M=bt>=D&&bt<E,I=bt<D&&bt>=1250;
-      if(M){ev.push({t:bt,k:'kick'},{t:bt+BEAT/2,k:'hat'},{t:bt,k:'bass',f:RT[c]},{t:bt+BEAT/2,k:'bass',f:RT[c]});if((((i%4)+4)%4)%2)ev.push({t:bt,k:'clap'})}
-      if(M||I){const q=M?4:2;for(let j=0;j<q;j++)ev.push({t:bt+j*BEAT/q,k:'pluck',f:CH[c][(i*q+j+300)%3]*2,v:M?1:.5})}}
-    ev.push({t:A,k:'tick'},{t:A,k:'impact',soft:1},{t:D-BAR,k:'riser',d:BAR},{t:D,k:'impact'},{t:E,k:'whoosh'},{t:F+250,k:'chime',f:880},{t:F+900,k:'chime',f:1318.5},{t:G,k:'impact',soft:1},{t:G,k:'chime',f:659.25},{t:G+140,k:'chime',f:987.77});
-    for(let i=1;i<NC;i++)ev.push({t:D+i*CD-130,k:'whoosh'});
-    for(const e of ev){try{P[e.k](t0+e.t/1000,e)}catch(err){}}
-    // fade out at the very end
-    mus.gain.setValueAtTime(.8,t0+(T-900)/1000);mus.gain.linearRampToValueAtTime(0,t0+T/1000);
-  }
-
-  const img=src=>new Promise((ok,no)=>{const i=new Image();i.onload=()=>ok(i);i.onerror=no;i.src=src});
-  async function make(say){
-    const types=['video/mp4;codecs=avc1.640028,mp4a.40.2','video/mp4;codecs=avc1,mp4a.40.2','video/mp4','video/webm;codecs=vp9,opus','video/webm;codecs=vp8,opus','video/webm'];
-    const AC=window.AudioContext||window.webkitAudioContext;
-    const mt=window.MediaRecorder&&HTMLCanvasElement.prototype.captureStream&&AC?types.find(x=>MediaRecorder.isTypeSupported(x)):null;
-    if(!mt)throw new Error('This browser can\'t record video. Try Chrome, Edge or Safari.');
-    const ctx=new AC();try{await ctx.resume()}catch(e){}
-    say('Getting your reel ready…');
-    if(document.fonts)await Promise.all(['800 100px Jost','700 100px Jost','600 40px Jost','500 40px Jost','700 50px "Playfair Display"','italic 600 50px "Playfair Display"','500 14px "DM Sans"'].map(f=>document.fonts.load(f).catch(()=>{})));
-    const logo=await img('data:image/svg+xml;charset=utf-8,'+encodeURIComponent(LOGO.replace('<svg class="logo" role="img" aria-label="AmpUp"','<svg xmlns="http://www.w3.org/2000/svg" width="396" height="135"').replace(' xmlns="http://www.w3.org/2000/svg">','>').replaceAll('currentColor',CRM))).catch(()=>null);
-    const sc=scenes();if(!sc.length)throw new Error('There isn\'t enough here for a reel yet.');
-    const CD=60000/128*4,A=1500,B=2100,C=4200,D=5000,E=D+sc.length*CD,F=E+400,G=F+2400,T=G+2000,tl={A,B,C,D,CD,E,F,G,T};
-    dots=[];SRC.forEach((_,b)=>{for(let q=0;q<PERL;q++)for(let j=0;j<2;j++)dots.push({b,q,u:Math.random(),sp:.0028+Math.random()*.003})});
-    const cv=document.createElement('canvas');cv.width=W*S;cv.height=H*S;const cx=cv.getContext('2d');
-    // the reel plays on screen, with its sound, while it records
-    const ov=document.createElement('div');ov.className='rec';ov.innerHTML='<p class="recs">Recording your reel…</p><button type="button" class="ghost">Cancel</button>';ov.prepend(cv);document.body.append(ov);
-    let cancel=false;ov.querySelector('button').onclick=()=>{cancel=true};
-    const dest=ctx.createMediaStreamDestination(),out=ctx.createGain();out.connect(ctx.destination);out.connect(dest);
-    const stream=new MediaStream([...cv.captureStream(30).getVideoTracks(),...dest.stream.getAudioTracks()]);
-    const rec=new MediaRecorder(stream,{mimeType:mt,videoBitsPerSecond:8e6,audioBitsPerSecond:192e3}),chunks=[];
-    rec.ondataavailable=e=>{if(e.data&&e.data.size)chunks.push(e.data)};const stopped=new Promise(r=>rec.onstop=r);
-    try{
-      // the audio clock drives the film, so picture and music stay together; if the browser keeps audio off, a silent reel
-      const live=ctx.state==='running',now=live?()=>ctx.currentTime:()=>performance.now()/1000;
-      draw(cx,0,16,sc,tl,logo);rec.start(500);const t0=now()+.15;if(live)music(ctx,out,t0,tl);let last=0;
-      await new Promise(res=>{const step=()=>{const t=Math.max(0,(now()-t0)*1000);draw(cx,Math.min(t,T-1),Math.min(64,Math.max(1,t-last)),sc,tl,logo);last=t;
-        ov.firstElementChild.nextElementSibling.textContent=`Recording your reel… ${Math.min(Math.round(T/1000),Math.round(t/1000))} of ${Math.round(T/1000)} seconds. Keep this tab open.`;
-        if(cancel||t>=T+150)res();else requestAnimationFrame(step)};requestAnimationFrame(step)});
-      rec.stop();await stopped;
-    }finally{ov.remove();try{ctx.close()}catch(e){}}
-    if(cancel)throw new Error('Stopped. Click again to make your reel.');
-    return{blob:new Blob(chunks,{type:mt.split(';')[0]}),ext:mt.startsWith('video/mp4')?'mp4':'webm'};
-  }
-  let busyR=false,file=null;
-  return async(btn,say)=>{
-    if(busyR)return;busyR=true;btn.classList.add('wk');
-    try{
-      file=file||await make(say);
-      const a=document.createElement('a');a.href=URL.createObjectURL(file.blob);a.download=`AmpUp Wrapped ${Y} reel.${file.ext}`;document.body.append(a);a.click();a.remove();
-      setTimeout(()=>URL.revokeObjectURL(a.href),60000);
-      say(`Saved your reel (${file.ext.toUpperCase()}, with music). Post it on LinkedIn, X or Instagram${file.ext==='webm'?'; some apps want MP4, which Chrome, Edge and Safari record':''}.`);
-    }catch(e){say(e&&e.message&&!/^Failed|NetworkError/.test(e.message)?e.message:'Couldn\'t make the reel. Try again in a moment.')}
-    finally{busyR=false;btn.classList.remove('wk')}
-  };
-})();
-$('reel').onclick=()=>REEL($('reel'),say);
-
-// Slack and Discord: the post is copied first, then the PDF to attach is saved.
-const chat=(id,name)=>{$(id).onclick=async()=>{const txt=TXT+'\n'+SITE;let ok=false;try{await navigator.clipboard.writeText(txt);ok=true}catch(e){}
-  if(!ok){say('Copy this: '+txt);return}
-  run($(id),()=>say(`Saved, and your post is copied. Paste it in ${name} and attach the PDF.`))}};
+$('img').onclick=()=>run($('img'),()=>say('Saved your card. Post it on LinkedIn, X, Slack or Discord.'));
+// The LinkedIn tab opens from the click itself, before the image is made, so no pop-up blocker stops it.
+$('li').onclick=()=>{const w=open(LI);run($('li'),()=>{if(w)say('Saved. Attach the downloaded image to your LinkedIn post.');else link('Saved. Attach the downloaded image to your post: ',LI,'Open LinkedIn →')})};
+// X: the post carries the line and the link; the card is saved beside it, to add to the post.
+$('x').onclick=()=>{const w=open(XP);run($('x'),()=>{if(w)say('Saved. Add the downloaded image to your post on X.');else link('Saved. Add the downloaded image to your post: ',XP,'Open X →')})};
+// Slack and Discord: the post is copied first, then the card to attach is saved.
+const chat=(id,name)=>{$(id).onclick=async()=>{const t=TXT+'\n'+SITE;let ok=false;try{await navigator.clipboard.writeText(t);ok=true}catch(e){}
+  if(!ok){say('Copy this: '+t);return}
+  run($(id),()=>say(`Saved, and your post is copied. Paste it in ${name} and attach the image.`))}};
 chat('slack','Slack');chat('disc','Discord');
-$('pdf').onclick=()=>run($('pdf'),()=>say('Saved. Attach it to a LinkedIn post or a Slack message.'));
-// The LinkedIn tab opens from the click itself, before the PDF is made, so no pop-up blocker stops it.
-$('li').onclick=()=>{const w=window.open(LI,'_blank');if(w)w.opener=null;run($('li'),()=>{if(w)say('Saved. Attach the downloaded PDF to your LinkedIn post.');else liLink('Saved. Attach the downloaded PDF to your post: ')})};
 }
 }
 </script>
