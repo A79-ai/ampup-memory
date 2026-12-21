@@ -198,8 +198,23 @@ def proxy(port, pods, log):
                 code, data, rh = e.code, e.read(), e.headers
             except Exception as e:  # noqa: BLE001
                 code, data, rh = 502, str(e).encode(), {}
+            # Each session call as the engine saw it (tool, the ids it named, the one it answered), to trace a flow
+            # across engines when a check fails.
+            call = None
+            if self.path.startswith("/mcp") and body:
+                try:
+                    p = json.loads(body).get("params") or {}
+                    a = p.get("arguments") or {}
+                    call = {"tool": p.get("name"), "args": sorted(a),
+                            **{k: a[k] for k in ("session_id", "after", "thread", "discard") if k in a},
+                            "got": sorted(set(re.findall(rb"[0-9a-f]{8}-[0-9a-f-]{27}(?:\.[0-9a-f]{12})?",
+                                                         data[:4000])))[:3]}
+                    call["got"] = [g.decode() for g in call["got"]]
+                except (ValueError, AttributeError):
+                    pass
             with lock:
-                out.write(json.dumps({"port": to, "m": method, "path": self.path.split("?")[0], "code": code,
+                out.write(json.dumps({"t": round(time.time(), 2), "port": to, "m": method,
+                                      "path": self.path.split("?")[0], "code": code, "call": call,
                                       "resp": data[:300].decode("utf-8", "replace") if code >= 400 else None}) + "\n")
                 out.flush()
             self.send_response(code)
@@ -298,6 +313,25 @@ def flows(sb, fails):
     for i, th in enumerate(hookless):
         for turn, q in enumerate((f"Summarise the open pull requests ({i})", f"Which of them touch billing? ({i})")):
             sb.tool((i + turn) % 2, "get_advice", {"question": q}, hook=False, thread=th, turn=f"t{turn}")
+    # A turn opened twice (Codex's start hook in the background, its prompt's hook beside it), each opening on an
+    # engine of its own; the client keeps the first and discards the second, its discard reaching the first's
+    # engine. The discarded one is gone: never handed back as the conversation's open session, never listed.
+    th = str(uuid.uuid4())
+    kept = sb.open_session(0, "", th)
+    twice = sb.open_session(1, "Refactor the invoice parser", th)
+    sb.tool(0, "end_session", {"session_id": twice, "harness": "codex", "discard": True})
+    sb.tool(0, "get_advice", {"session_id": kept, "harness": "codex", "question": "Refactor the invoice parser",
+                              "conversation_so_far": "User: Refactor the invoice parser\nCodex: done",
+                              "event": {"kind": "stop"}})
+    sb.tool(0, "end_session", {"session_id": kept, "harness": "codex", "outcome": "done",
+                               "task": "Refactor the invoice parser"})
+    time.sleep(1)
+    next_turn = sb.open_session(1, "Now add a test for it", th, after=kept)
+    fails.check(next_turn not in (kept, twice),
+                f"{name}: the next turn after a discarded second opening was handed "
+                f"{'the discarded session' if next_turn == twice else 'the ended one'} back")
+    sb.tool(1, "end_session", {"session_id": next_turn, "harness": "codex", "outcome": "done",
+                               "task": "Now add a test for it"})
     [t.join() for t in ts]
 
     # Each must come to its one row: the engines commit what they hold, and the sweep joins a session to the copy
@@ -305,7 +339,7 @@ def flows(sb, fails):
     def settled():
         r = sb.rows()
         one = lambda s: len(mine(r, s)) == 1 and ended(mine(r, s)) == ["agent"]
-        ok = all(one(s) for s in [*split.values(), discarded, after, mention]) \
+        ok = all(one(s) for s in [*split.values(), discarded, after, mention, kept]) \
             and len(mine(r, resumed)) == 1
         return r if ok else None
     try:
@@ -336,6 +370,13 @@ def flows(sb, fails):
     fails.check(len(m) == 1 and q and q[0].startswith("@Browser Write a file") and "plugin://" not in q[0],
                 f"{name}: a first message mentioning a plugin should name the session '@Browser Write a file ...'; "
                 f"got {q}")
+    m = mine(rows, kept)
+    fails.check(len(m) == 1 and ended(m) == ["agent"],
+                f"{name}: a turn opened twice, the second discarded on the other engine, should be one row ended by "
+                f"the agent; got {len(m)}: {ended(m)}")
+    m = mine(rows, twice)
+    fails.check(not m, f"{name}: a session discarded on the other engine should be listed nowhere; got "
+                       f"{ {k: ended({k: v}) for k, v in m.items()} }")
     for th in hookless:
         m = {k: v for k, v in rows.items() if (v.get("session") or {}).get("thread") == th}
         fails.check(len(m) == 1,
@@ -352,6 +393,7 @@ def resumes(sb, fails):
         return
     trace = next(t for t in TRACES if t["topic"] == "billing-tests")
     sid = ad.replay(sb, hooks, trace, rate=False)
+    sb.settle(30)  # the task's end, finished in the background, before the first resume (as for each resume below)
     tp = next(sb.home.glob(f".codex/sessions/**/rollout-*-{sid}.jsonl"))
     cwd = sb.root / "src" / trace["repo"]
     base = {"session_id": sid, "transcript_path": str(tp), "cwd": str(cwd), "model": "gpt-5-codex"}
@@ -359,24 +401,26 @@ def resumes(sb, fails):
             "How many lines does calc.py have now?"]
     for ask in asks:
         began, turn = time.time(), uuid.uuid4().hex
-        with open(tp, "a") as f:
-            for kind, payload in (("event_msg", {"type": "task_started", "turn_id": turn}),
-                                  ("response_item", {"type": "message", "role": "user",
-                                                     "content": [{"type": "input_text", "text": ask}]}),
-                                  ("event_msg", {"type": "user_message", "message": ask}),
-                                  ("response_item", {"type": "message", "role": "assistant",
-                                                     "content": [{"type": "output_text", "text": "Done."}]}),
-                                  ("event_msg", {"type": "task_complete", "turn_id": turn,
-                                                 "last_agent_message": "Done."})):
-                f.write(json.dumps({"timestamp": adapters.stamp(adapters.T0), "type": kind, "payload": payload})
-                        + "\n")
+
+        def write(*items):
+            with open(tp, "a") as f:
+                for kind, payload in items:
+                    f.write(json.dumps({"timestamp": adapters.stamp(adapters.T0), "type": kind, "payload": payload})
+                            + "\n")
         marker = sb.marks() / f"ended-{sid}"
         print(f"    resume {ask[:30]!r}: ended marker {marker.read_text().strip()[:40] if marker.exists() else None}",
               flush=True)
+        # As Codex runs it: the resumed conversation starts (its hook before the turn is written), then the turn.
         got = [r["stdout"] for r in ad.fire(sb, hooks, "SessionStart", dict(base, source="resume"), cwd)]
+        write(("event_msg", {"type": "task_started", "turn_id": turn}),
+              ("response_item", {"type": "message", "role": "user", "content": [{"type": "input_text", "text": ask}]}),
+              ("event_msg", {"type": "user_message", "message": ask}))
         got += [r["stdout"] for r in ad.fire(sb, hooks, "UserPromptSubmit", dict(base, prompt=ask, turn_id=turn), cwd)]
         print("      session", sorted(set(re.findall(r"AmpUp Memory session: ([0-9a-f-]{36})", "".join(got)))),
               flush=True)
+        write(("response_item", {"type": "message", "role": "assistant",
+                                 "content": [{"type": "output_text", "text": "Done."}]}),
+              ("event_msg", {"type": "task_complete", "turn_id": turn, "last_agent_message": "Done."}))
         ad.fire(sb, hooks, "Stop", dict(base, turn_id=turn, stop_hook_active=False, last_assistant_message="Done."),
                 cwd)
         adapters.idle(sb, began)
@@ -436,6 +480,10 @@ def run(bindir, keep):
                 # An empty catalog's first start creates its tables, a few at once, and the REST fixture answers some
                 # of those 500 until the namespace is there: retried, and never seen on a catalog in use.
                 if "catalog unavailable at start, retrying" in e:
+                    continue
+                # The REST fixture (one small container for both engines) drops a connection now and then under the
+                # two engines' load; a background refresh is redone on its next round.
+                if "background refresh of" in e and "error sending request" in e:
                     continue
                 fails.check(False, f"{name}: {log.name}: {e}")
     except Exception as e:  # noqa: BLE001
