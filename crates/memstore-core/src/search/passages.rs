@@ -220,6 +220,11 @@ pub struct PassageFilter {
     pub source_kinds: Vec<String>,
     pub occurred_from: Option<i64>,
     pub occurred_to: Option<i64>,
+    /// Not a condition: where this filter is applied after ranking (it keeps too many occurrences to give the
+    /// index), the rows each list of the first round asks for, at least `k` × [`search::FETCH_MULTIPLE`]. For a
+    /// caller that knows few of the best ranked rows pass it, so the search starts wide instead of widening round by
+    /// round. None: `k` × [`search::FETCH_MULTIPLE`], as any search.
+    pub after_ranking_fetch: Option<usize>,
 }
 
 fn lit(s: &str) -> String {
@@ -2321,6 +2326,11 @@ async fn search_once(
         }
     };
     let mut fetch = k * search::FETCH_MULTIPLE;
+    // A caller that knows its filter keeps few of the best ranked rows starts there (`after_ranking_fetch`), where
+    // the filter is applied after ranking: the rounds it would widen through first find almost nothing.
+    if after_ranking && let Some(first) = filter.after_ranking_fetch {
+        fetch = first.max(fetch).min(search::MAX_FETCH);
+    }
     let ds = index.passages.as_ref().filter(|_| !nothing);
     // How a first round's rows are read ([`Reads`]), `AMPUP_MEMORY_INDEX_PASSAGE_KEYS_FIRST`: 0 its texts whole,
     // then their occurrences; 1 keys, occurrences, then only the texts a place of the reader's names; 2 (the default)
