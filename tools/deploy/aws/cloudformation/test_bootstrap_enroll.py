@@ -33,7 +33,7 @@ class Kube:
         return self.objs.get((kind, name))
 
     def call(self, method, path, body=None, ctype=None):
-        assert "job-name%3Dmemstore-enroll" in path
+        assert "app%3Dmemstore-enroll" in path
         pod = lambda name, at: {"metadata": {"name": name, "creationTimestamp": f"2026-01-01T00:0{at}:00Z"}}
         return 200, {"items": [pod("memstore-enroll-old", 0), pod("memstore-enroll-new", 1)]}
 
@@ -78,6 +78,25 @@ class Refusal(unittest.TestCase):
         self.assertIsNotNone(b.enrollment_refusal(Kube(FAILED, log="enroll refused (401)"),
                                                   {"EnrollmentGiven": "true"}))
         self.assertIsNone(b.enrollment_refusal(Kube(FAILED), {"EnrollmentGiven": "false"}))
+
+
+class TerminationMessage(unittest.TestCase):
+    def test_the_containers_last_lines_are_read_from_its_status_when_its_log_is_gone(self):
+        kube = Kube(FAILED, log="")
+        ended = {"terminated": {"exitCode": 1, "reason": "Error",
+                                "message": "Error: enroll refused (401 Unauthorized): null\n"}}
+        kube.call = lambda *a, **k: (200, {"items": [{"metadata": {"name": "memstore-enroll-new"}, "status": {
+            "initContainerStatuses": [{"name": "enroll", "state": ended}]}}]})
+        self.assertIn("expired", b.enrollment_refusal(kube, props()))
+
+    def test_no_log_at_all_says_so_and_never_blames_the_network(self):
+        kube = Kube(FAILED, log="")
+        kube.call = lambda *a, **k: (200, {"items": [{"metadata": {"name": "memstore-enroll-new"}, "status": {
+            "initContainerStatuses": [{"name": "enroll", "state": {"terminated": {"exitCode": 137,
+                                                                                 "reason": "OOMKilled"}}}]}}]})
+        why = b.enrollment_refusal(kube, props())
+        self.assertIn("OOMKilled", why)
+        self.assertNotIn("reach", why)
 
 
 class WaitEnrolled(unittest.TestCase):

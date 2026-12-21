@@ -1045,6 +1045,8 @@ def enroll(kube, props):
                 ],
                 "volumeMounts": [{"name": "work", "mountPath": "/work"}, {"name": "tmp", "mountPath": "/tmp"}],
                 "securityContext": nonroot,
+                # Its last lines stay in the pod's status, where enrollment_refusal reads why it failed.
+                "terminationMessagePolicy": "FallbackToLogsOnError",
             }],
             "containers": [{
                 "name": "store",
@@ -1077,13 +1079,18 @@ def enrollment_refusal(kube, props):
     if not any(c.get("type") == "Failed" and c.get("status") == "True"
                for c in job.get("status", {}).get("conditions", [])):
         return None
-    log = ""
+    log, ended = "", {}
     try:
-        pods = kube.call("GET", f"/api/v1/namespaces/{NS}/pods?labelSelector=job-name%3Dmemstore-enroll")[1]
+        pods = kube.call("GET", f"/api/v1/namespaces/{NS}/pods?labelSelector=app%3Dmemstore-enroll")[1]
         pods = sorted(pods.get("items", []), key=lambda p: p["metadata"].get("creationTimestamp", ""))
+        print(json.dumps({"enrollment_pods": [p.get("status") for p in pods[-2:]]}, default=str))
         if pods:
-            log = kube.text(f"/api/v1/namespaces/{NS}/pods/{pods[-1]['metadata']['name']}/log?container=enroll"
-                            "&tailLines=20", timeout=10)
+            ended = next((c.get("state", {}).get("terminated") or {} for c in
+                          pods[-1].get("status", {}).get("initContainerStatuses", []) if c.get("name") == "enroll"), {})
+            # The container's last lines (FallbackToLogsOnError), else its log while the pod is still there.
+            log = ended.get("message") or kube.text(
+                f"/api/v1/namespaces/{NS}/pods/{pods[-1]['metadata']['name']}/log?container=enroll&tailLines=20",
+                timeout=10)
     except Exception as e:
         print(f"the enrollment Job's log is unreadable: {e}")
     print(json.dumps({"enrollment_log": log[-2000:]}))
@@ -1100,9 +1107,12 @@ def enrollment_refusal(kube, props):
     if status:
         line = next((ln for ln in log.splitlines() if "enroll refused" in ln), "")[:300]
         return f"AmpUp's control plane refused the enrollment ({line.strip()})"
-    last = next((ln for ln in reversed(log.splitlines()) if ln.strip()), "no log")[:300]
-    return (f"the enrollment Job couldn't reach AmpUp's control plane at {props.get('ControlPlaneUrl', '')} from the "
-            f"cluster's subnets: {last.strip()}")
+    last = next((ln.strip() for ln in reversed(log.splitlines()) if ln.strip()), "")[:300]
+    if not last:
+        why = ended.get("reason") or "no log"
+        return (f"the enrollment Job failed ({why}, exit code {ended.get('exitCode', '?')}) without saying why: "
+                "kubectl -n memstore describe job memstore-enroll")
+    return f"the enrollment Job couldn't reach AmpUp's control plane from the cluster's subnets: {last}"
 
 
 def check_enrollment(kube, props):
