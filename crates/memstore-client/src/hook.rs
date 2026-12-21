@@ -360,7 +360,12 @@ impl Client {
                     .as_ref()
                     .and_then(|c| c.current_name())
                     .unwrap_or_else(|| "default".into()),
-                match chosen {
+                // Only where the environment names a memory: `var` hides it once `chosen`, so it is read directly.
+                match chosen
+                    && crate::client::MEMORY_VARS
+                        .iter()
+                        .any(|k| std::env::var(k).is_ok_and(|v| !v.trim().is_empty()))
+                {
                     true =>
                         " (named at sign-in, ahead of AMPUP_MEMORY_URL/AMPUP_MEMORY_ORG in the environment)",
                     false => "",
@@ -430,6 +435,11 @@ impl Client {
     /// start says how to sign in rather than the memory going quiet. A server on this machine needs no sign-in.
     fn unsigned_remote(&self) -> bool {
         matches!(self.auth, Auth::Fixed(None)) && !self.on_this_machine()
+    }
+
+    /// How to sign in to this server and org ([`crate::client::sign_in_hint_for`]).
+    fn join_hint(&self) -> String {
+        crate::client::sign_in_hint_for(Some(&self.url), self.org.as_deref())
     }
 
     /// Whether the memory is personal mode's local server, the one a session's start starts where nothing answers
@@ -517,7 +527,7 @@ impl Client {
                 return Err(SignedOut(format!(
                     "nobody is signed in to {}: sign in with {}",
                     self.url,
-                    crate::client::sign_in_hint()
+                    self.join_hint()
                 ))
                 .into());
             }
@@ -2277,7 +2287,7 @@ async fn run_event(event: &str, harness: Harness) -> Result<()> {
         if event == "session-start" {
             let client = Client::from_env(Duration::from_secs(1));
             if client.unsigned_remote() {
-                let hint = sign_in_hint(&client, harness);
+                let hint = sign_in_hint(&client, harness, false);
                 return say(harness, &input, harness.event(true), &[Some(hint)]);
             }
             if client.local_by_default() {
@@ -2434,7 +2444,7 @@ async fn run_event(event: &str, harness: Harness) -> Result<()> {
             harness,
             &input,
             harness.event(true),
-            &[Some(sign_in_hint(&client, harness))],
+            &[Some(sign_in_hint(&client, harness, false))],
         ),
         "session-start" => {
             // The copy says it is still opening the session for as long as it is, so a prompt meanwhile doesn't
@@ -2458,12 +2468,21 @@ async fn run_event(event: &str, harness: Harness) -> Result<()> {
             // not at all (a recall naming no session is never asked: [`started_session`]).
             if !detached {
                 let deadline = tokio::time::Instant::now() + START_WAIT;
-                let opened = match tokio::time::timeout_at(
-                    deadline,
-                    continue_or_open(&client, &input, harness),
-                )
-                .await
+                let result =
+                    tokio::time::timeout_at(deadline, continue_or_open(&client, &input, harness))
+                        .await;
+                // A sign-in that can't be renewed: retrying won't help, signing in again will.
+                if let Ok(Err(e)) = &result
+                    && let Some(hint) = renew_failed(&client, &input, harness, e)
                 {
+                    return say(
+                        harness,
+                        &input,
+                        harness.event(true),
+                        &[local_note, Some(hint)],
+                    );
+                }
+                let opened = match result {
                     Ok(Ok(opened)) => opened,
                     _ => {
                         if let Err(e) = detach(&raw, "open-only", harness) {
@@ -2517,7 +2536,9 @@ async fn run_event(event: &str, harness: Harness) -> Result<()> {
                 warn(format!("starter memory wasn't imported: {e:#}"));
             }
             let recalled = recalled.map(|r| r.map(|r| r.now));
+            let mut signin = None;
             if let Err(e) = opened {
+                signin = renew_failed(&client, &input, harness, &e);
                 warn(format!("no session: {e:#}"));
             }
             // The prompt hands on the session line from the marker, once.
@@ -2525,7 +2546,7 @@ async fn run_event(event: &str, harness: Harness) -> Result<()> {
                 harness,
                 &input,
                 harness.event(true),
-                &[recalled_or_none(recalled)],
+                &[signin, recalled_or_none(recalled)],
             )?;
             if harness == Harness::ClaudeCode
                 && let Err(e) = team_skills::sync(&client).await
@@ -2571,6 +2592,9 @@ async fn run_event(event: &str, harness: Harness) -> Result<()> {
             }
             let advised = advised.unwrap_or(Ok(None));
             let advised = advised.unwrap_or_else(|e| {
+                if let Some(hint) = renew_failed(&client, &input, harness, &e) {
+                    return Some(hint);
+                }
                 // A first prompt that waited ([`Harness::first_prompt_waits`]) on a memory too slow for it: a copy
                 // asks again, as any other prompt's does, and the next hook hands its answer on.
                 if !detached && harness.first_prompt_waits() {
@@ -3087,10 +3111,7 @@ pub async fn status_report() -> Result<()> {
                 row("Org", o);
             }
             row("You", user.as_deref().unwrap_or("not signed in"));
-            row(
-                "Fix",
-                &format!("sign in again: {}", crate::client::sign_in_hint()),
-            );
+            row("Fix", &format!("sign in again: {}", client.join_hint()));
             let _ = why;
             return Ok(());
         }
@@ -3225,7 +3246,7 @@ async fn report(client: &Client) -> Result<()> {
             );
             println!("calling as {}", client.caller().await);
             if client.unsigned_remote() {
-                println!("sign in: {}", crate::client::sign_in_hint());
+                println!("sign in: {}", client.join_hint());
             } else if how != "down"
                 && client.on_this_machine()
                 && matches!(client.auth, Auth::Fixed(_))
@@ -3233,7 +3254,7 @@ async fn report(client: &Client) -> Result<()> {
                 // A server on this machine that nobody signed in to: why it refused is its own to say.
                 println!("it said: {e:#}");
             } else if how != "down" {
-                println!("sign in again: {}", crate::client::sign_in_hint());
+                println!("sign in again: {}", client.join_hint());
             } else if client.on_this_machine() {
                 let auto = match client.local_by_default() {
                     true => format!(
@@ -3804,9 +3825,22 @@ fn recalled_or_none(recalled: Result<Option<String>>) -> Option<String> {
     })
 }
 
-/// What a session's start says when nobody is signed in to the team's server ([`Client::unsigned_remote`]).
-/// The command it names is the agent's own: Cursor's plugin calls it /ampup-memory-login.
-fn sign_in_hint(client: &Client, harness: Harness) -> String {
+/// How to sign in again, once a session, where the sign-in here can't be renewed ([`signed_out`]). Nobody signed in
+/// at all ([`Client::unsigned_remote`]) is the start's to say.
+fn renew_failed(
+    client: &Client,
+    input: &Value,
+    harness: Harness,
+    e: &anyhow::Error,
+) -> Option<String> {
+    (signed_out(e) && !client.unsigned_remote() && first("signin", session_of(input)))
+        .then(|| sign_in_hint(client, harness, true))
+}
+
+/// What a session's start says when nobody is signed in to the team's server ([`Client::unsigned_remote`]), or
+/// the sign-in there can't be renewed (`expired`). The command it names is the agent's own: Cursor's plugin calls
+/// it /ampup-memory-login.
+fn sign_in_hint(client: &Client, harness: Harness, expired: bool) -> String {
     let login = match harness {
         Harness::Cursor => "/ampup-memory-login",
         _ => "/ampup-memory:login",
@@ -3819,11 +3853,18 @@ fn sign_in_hint(client: &Client, harness: Harness) -> String {
             crate::client::sign_in_hint()
         );
     }
+    let why = match expired {
+        true => format!(
+            "the sign-in to {} on this machine has expired and can't be renewed",
+            client.url
+        ),
+        false => format!("nobody is signed in to {} on this machine", client.url),
+    };
     format!(
-        "AmpUp Memory (the team memory) is off here: nobody is signed in to {} on this machine. Tell the user \
-         once, briefly, to run {login} (or {} in a terminal), then carry on with their request.",
-        client.url,
-        crate::client::sign_in_hint()
+        "AmpUp Memory (the team memory) is off here: {why}. Tell the user once, briefly, to run {login} {} (or {} \
+         in a terminal), then carry on with their request.",
+        crate::client::sign_in_args(Some(&client.url), client.org.as_deref()),
+        client.join_hint()
     )
 }
 

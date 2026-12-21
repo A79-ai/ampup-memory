@@ -231,7 +231,7 @@ case ":$PATH:" in
 esac
 if [ -n "$exe" ]; then
   # No local server is built for Windows.
-  echo "next: sign in with /ampup-memory:login in Claude Code, or ampup-memory-client join <your team's server> --org <your org>"
+  echo "next: sign in with ampup-memory-client join <your team's server> --org <your org> (your team's setup page gives the exact line)"
 else
-  echo "next: sign in with /ampup-memory:login in Claude Code, or ampup-memory-client join <your team's server> --org <your org>; with no team server, run a local one (ampup-memory serve --local), which needs no sign-in"
+  echo "next: sign in with ampup-memory-client join <your team's server> --org <your org> (your team's setup page gives the exact line); with no team server, run a local one (ampup-memory serve --local), which needs no sign-in"
 fi
