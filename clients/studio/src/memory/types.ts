@@ -126,6 +126,42 @@ export type EpisodeView = {
   body: string;
   truncated: boolean;
   facts: Fact[];
+  /** When it reached memory (µs); absent from a server before it said so. */
+  recorded_at?: number;
+  /** Who may read it, as its ACL names them (`user:…`, `group:…`, `*`); absent from a server before it said so. */
+  readers?: string[];
+};
+
+/** A source record as the Episodes page lists it (`/browse {op: "episodes"}`). */
+export type EpisodeRow = {
+  episode_id: string;
+  source: string;
+  /** What its source starts with (`slack`, `github`). */
+  kind: string;
+  /** What it is called: its type's title (a call's), else its first line. */
+  title?: string | null;
+  /** Its first line, where its title is its type's own and says something else. */
+  line?: string | null;
+  occurred_at: number;
+  recorded_at: number;
+  about: string[];
+  /** The facts citing it that the reader may read. */
+  facts: number;
+};
+
+/** A page of source records, with what the filters take in all. */
+export type EpisodeList = {
+  episodes: EpisodeRow[];
+  count: number;
+  /** Those of the last seven days. */
+  week: number;
+  /** When the newest happened (µs). */
+  latest: number | null;
+  /** How many of each kind, before `kind` narrows them. */
+  kinds: { kind: string; count: number; latest: number }[];
+  /** The sources holding the most of them, each a source without its last segment. */
+  groups: { source: string; count: number }[];
+  cursor: string | null;
 };
 
 export type Me = {
@@ -155,6 +191,8 @@ export type Focus =
   | { kind: "entity"; path: string[] }
   | { kind: "skill"; path: string[] }
   | { kind: "episode"; id: string }
+  /** Episodes: every source record the reader may read, newest first; one is `episode` above, read beside the list. */
+  | { kind: "episodes" }
   | { kind: "search"; query: string }
   | { kind: "tools"; tool?: string }
   | { kind: "schema"; type?: string }
