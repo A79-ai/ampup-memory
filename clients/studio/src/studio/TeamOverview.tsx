@@ -706,6 +706,9 @@ function Usage({ ac, s, onOpen }: { ac: Activity | undefined; s: Sessions; onOpe
   );
 }
 
+/** Whether figure `id` is one of the usage strips rather than a row of the served against held-out table. */
+export const isUsage = (id: string) => USAGE.some((u) => u.id === id);
+
 /** Every figure the Overview opens in full, as the page's Filter offers them: its id and name. */
 export const METRIC_CHOICES: [string, string][] = [
   ...METRICS.map((x): [string, string] => [x.id, x.label]),
@@ -733,7 +736,7 @@ function MetricDetail({
   const u = USAGE.find((x) => x.id === id);
   const m = sv?.matched;
   return (
-    <div className="tov-detail">
+    <article className="tov-detail">
       {mt && m ? (
         (() => {
           const a = mt.of(m.advice, wholeOf(sv!, "advice"));
@@ -745,78 +748,112 @@ function MetricDetail({
           const held = mt.parts(m.holdout, wholeOf(sv!, "holdout"));
           return (
             <>
-              <h2 className="tov-detail-h">{mt.label}</h2>
-              <p className="ap-muted tov-lede">
-                {mt.title} {mt.better === "lower" ? "Lower" : "Higher"} is better.
-              </p>
-              <div className="tov-sum">
-                <div>
-                  <span className="tov-ab-name">Served team notes</span>
-                  <span>
-                    <b className="tov-ab-a">{big(a)}</b> <small>{mt.per}</small>
-                  </span>
-                  <small className="ap-muted">over {count(m.advice.sessions)} matched sessions</small>
+              <header className="tr-head">
+                <div className="tr-head-top">
+                  <h1 className="tr-title tov-detail-title">{mt.label}</h1>
+                  {r != null && (
+                    <div className="tr-head-pills">
+                      <span className={`tov-pill-verdict ${Math.round(100 * r) === 0 ? "" : r > 0 ? "good" : "bad"}`}>
+                        {said(r)}
+                      </span>
+                    </div>
+                  )}
                 </div>
-                <div>
-                  <span className="tov-ab-name">Held out</span>
-                  <span>
-                    <b className="tov-ab-b">{big(b)}</b> <small>{mt.per}</small>
-                  </span>
-                  <small className="ap-muted">over {count(m.holdout.sessions)} matched sessions</small>
+                <p className="tr-prompt">
+                  {mt.title} {mt.better === "lower" ? "Lower" : "Higher"} is better.
+                </p>
+                <div className="tr-meta">
+                  <span>Last {sv?.days ?? 30} days</span>
+                  <span>By {step === 1 ? "day" : "week"}</span>
+                  <span>Served: {count(m.advice.sessions)} matched sessions</span>
+                  <span>Held out: {count(m.holdout.sessions)} matched sessions</span>
                 </div>
-                <div className={r == null ? "" : r >= 0 ? "good" : "bad"}>
-                  <span className="tov-ab-name">Served compared with held out</span>
-                  <b>{r != null ? said(r) : "—"}</b>
-                  <small className="ap-muted">{mt.better === "lower" ? "Lower" : "Higher"} is better</small>
+              </header>
+              <section className="tr-card" aria-labelledby="tov-d-sum">
+                <div className="tr-card-head">
+                  <h2 id="tov-d-sum">Served vs held out</h2>
                 </div>
-              </div>
-              <h3>By {step === 1 ? "day" : "week"}</h3>
-              <div className="tov-ab-key ap-small">
-                <span>
-                  <i className="good" /> Served
-                </span>
-                <span>
-                  <i className="held" /> Held out
-                </span>
-              </div>
-              <TrendChart
-                unit={mt.unit}
-                labels={labels}
-                show={mt.show}
-                lines={[
-                  { name: "Held out", cls: "held", values: ho, sessions: pts.map((p) => p.holdout.sessions) },
-                  { name: "Served", cls: "served", values: sa, sessions: pts.map((p) => p.advice.sessions) },
-                ]}
-              />
-              <h3>{step === 1 ? "Day" : "Week"} by {step === 1 ? "day" : "week"}</h3>
-              <Table<(typeof pts)[number]>
-                label={`${mt.label} by ${step === 1 ? "day" : "week"}`}
-                rows={pts}
-                sort="when"
-                rowKey={(p) => String(p.from)}
-                cols={[
-                  { id: "when", head: step === 1 ? "Day" : "Week", cell: (p) => spanOf(step, p.from, p.to), by: (p) => p.from },
-                  { id: "s", head: "Served", num: true, cell: (p) => big(pointOf(mt, p.advice)) },
-                  { id: "sn", head: "Served sessions", num: true, cell: (p) => count(p.advice.sessions) },
-                  { id: "h", head: "Held out", num: true, cell: (p) => big(pointOf(mt, p.holdout)) },
-                  { id: "hn", head: "Held-out sessions", num: true, cell: (p) => count(p.holdout.sessions) },
-                  {
-                    id: "d",
-                    head: "Served vs held out",
-                    num: true,
-                    cell: (p) => {
-                      const d = relOf(mt, pointOf(mt, p.advice), pointOf(mt, p.holdout));
-                      return d != null ? <span className={Math.round(100 * d) === 0 ? undefined : d > 0 ? "tov-good" : "tov-bad"}>{said(d)}</span> : <Dash />;
+                <div className="tov-sum">
+                  <div>
+                    <span className="tov-ab-name">Served team notes</span>
+                    <span>
+                      <b className="tov-ab-a">{big(a)}</b> <small>{mt.per}</small>
+                    </span>
+                    <small className="ap-muted">over {count(m.advice.sessions)} matched sessions</small>
+                  </div>
+                  <div>
+                    <span className="tov-ab-name">Held out</span>
+                    <span>
+                      <b className="tov-ab-b">{big(b)}</b> <small>{mt.per}</small>
+                    </span>
+                    <small className="ap-muted">over {count(m.holdout.sessions)} matched sessions</small>
+                  </div>
+                  <div className={r == null ? "" : r >= 0 ? "good" : "bad"}>
+                    <span className="tov-ab-name">Difference</span>
+                    <b>{r != null ? said(r) : "—"}</b>
+                    <small className="ap-muted">{mt.better === "lower" ? "Lower" : "Higher"} is better</small>
+                  </div>
+                </div>
+              </section>
+              <section className="tr-card" aria-labelledby="tov-d-trend">
+                <div className="tr-card-head">
+                  <h2 id="tov-d-trend">By {step === 1 ? "day" : "week"}</h2>
+                  <div className="tov-ab-key ap-small">
+                    <span>
+                      <i className="good" /> Served
+                    </span>
+                    <span>
+                      <i className="held" /> Held out
+                    </span>
+                  </div>
+                </div>
+                <TrendChart
+                  unit={mt.unit}
+                  labels={labels}
+                  show={mt.show}
+                  lines={[
+                    { name: "Held out", cls: "held", values: ho, sessions: pts.map((p) => p.holdout.sessions) },
+                    { name: "Served", cls: "served", values: sa, sessions: pts.map((p) => p.advice.sessions) },
+                  ]}
+                />
+              </section>
+              <section className="tr-card" aria-labelledby="tov-d-table">
+                <div className="tr-card-head">
+                  <h2 id="tov-d-table">{step === 1 ? "Day" : "Week"} by {step === 1 ? "day" : "week"}</h2>
+                </div>
+                <Table<(typeof pts)[number]>
+                  label={`${mt.label} by ${step === 1 ? "day" : "week"}`}
+                  rows={pts}
+                  sort="when"
+                  rowKey={(p) => String(p.from)}
+                  cols={[
+                    { id: "when", head: step === 1 ? "Day" : "Week", cell: (p) => spanOf(step, p.from, p.to), by: (p) => p.from },
+                    { id: "s", head: "Served", num: true, cell: (p) => big(pointOf(mt, p.advice)) },
+                    { id: "sn", head: "Served sessions", num: true, cell: (p) => count(p.advice.sessions) },
+                    { id: "h", head: "Held out", num: true, cell: (p) => big(pointOf(mt, p.holdout)) },
+                    { id: "hn", head: "Held-out sessions", num: true, cell: (p) => count(p.holdout.sessions) },
+                    {
+                      id: "d",
+                      head: "Served vs held out",
+                      num: true,
+                      cell: (p) => {
+                        const d = relOf(mt, pointOf(mt, p.advice), pointOf(mt, p.holdout));
+                        return d != null ? <span className={Math.round(100 * d) === 0 ? undefined : d > 0 ? "tov-good" : "tov-bad"}>{said(d)}</span> : <Dash />;
+                      },
                     },
-                  },
-                ]}
-              />
-              <h3>What goes into it</h3>
-              <p className="ap-muted ap-small tov-lede">{mt.how}</p>
-              <PartsTable
-                rows={mt.parts(m.advice, wholeOf(sv!, "advice")).map(([l, x], i) => [l, x, held[i]?.[1] ?? "—"])}
-                two
-              />
+                  ]}
+                />
+              </section>
+              <section className="tr-card" aria-labelledby="tov-d-parts">
+                <div className="tr-card-head">
+                  <h2 id="tov-d-parts">What goes into it</h2>
+                </div>
+                <p className="ap-muted ap-small tov-lede">{mt.how}</p>
+                <PartsTable
+                  rows={mt.parts(m.advice, wholeOf(sv!, "advice")).map(([l, x], i) => [l, x, held[i]?.[1] ?? "—"])}
+                  two
+                />
+              </section>
             </>
           );
         })()
@@ -830,77 +867,107 @@ function MetricDetail({
           const rt = sv?.routing;
           return (
             <>
-              <h2 className="tov-detail-h">{u.label}</h2>
-              <p className="ap-muted tov-lede">{u.title}</p>
-              <div className="tov-sum">
-                <div>
-                  <span className="tov-ab-name">{u.id === "served" ? "Sessions served a note" : "Served notes applied"}</span>
-                  <b className="tov-ab-a">{nOf >= RATE_MIN ? pct(nOk, nOf) : "—"}</b>
-                  <small className="ap-muted">
-                    {count(nOk)} of {count(nOf)} {u.id === "served" ? "sessions" : "notes the judge read"}
-                  </small>
+              <header className="tr-head">
+                <div className="tr-head-top">
+                  <h1 className="tr-title tov-detail-title">{u.label}</h1>
                 </div>
-                {u.id === "served" && rt && (
+                <p className="tr-prompt">{u.title}</p>
+                <div className="tr-meta">
+                  <span>Last {sv?.days ?? 30} days</span>
+                  <span>By {(up?.step ?? 7) === 1 ? "day" : "week"}</span>
+                  <span>
+                    {count(nOf)} {u.id === "served" ? "sessions" : "notes the judge read"}
+                  </span>
+                </div>
+              </header>
+              <section className="tr-card" aria-labelledby="tov-d-sum">
+                <div className="tr-card-head">
+                  <h2 id="tov-d-sum">Over the window</h2>
+                </div>
+                <div className="tov-sum">
                   <div>
-                    <span className="tov-ab-name">A note matched, by group</span>
-                    <span>
-                      <b>{rt.advice.share != null ? pctOf(rt.advice.share) : "—"}</b> <small>served</small> ·{" "}
-                      <b>{rt.holdout.share != null ? pctOf(rt.holdout.share) : "—"}</b> <small>held out</small>
-                    </span>
-                    <small className="ap-muted">If these are close, the comparison above is fair.</small>
+                    <span className="tov-ab-name">{u.id === "served" ? "Sessions served a note" : "Served notes applied"}</span>
+                    <b className="tov-ab-a">{nOf >= RATE_MIN ? pct(nOk, nOf) : "—"}</b>
+                    <small className="ap-muted">
+                      {count(nOk)} of {count(nOf)} {u.id === "served" ? "sessions" : "notes the judge read"}
+                    </small>
                   </div>
-                )}
-              </div>
-              <h3>By {(up?.step ?? 7) === 1 ? "day" : "week"}</h3>
-              <TrendChart
-                unit={u.id === "served" ? "% of sessions served a note" : "% of served notes applied"}
-                labels={(up?.points ?? []).map((p) => day(p.from))}
-                show={pctOf}
-                lines={[{ name: u.label, cls: "served", values: vals, sessions: (up?.points ?? []).map((p) => p.of) }]}
-              />
-              <h3>{(up?.step ?? 7) === 1 ? "Day by day" : "Week by week"}</h3>
-              <Table<{ from: number; to: number; of: number; n: number }>
-                label={`${u.label} by point`}
-                rows={up?.points ?? []}
-                sort="when"
-                rowKey={(p) => String(p.from)}
-                cols={[
-                  { id: "when", head: (up?.step ?? 7) === 1 ? "Day" : "Week", cell: (p) => spanOf(up?.step ?? 7, p.from, p.to), by: (p) => p.from },
-                  { id: "of", head: u.id === "served" ? "Sessions" : "Notes judged", num: true, cell: (p) => count(p.of) },
-                  { id: "n", head: u.id === "served" ? "Served a note" : "Applied", num: true, cell: (p) => count(p.n) },
-                  { id: "share", head: "Share", num: true, cell: (p) => (p.of >= RATE_MIN ? pct(p.n, p.of) : <Dash />) },
-                ]}
-              />
+                  {u.id === "served" && rt && (
+                    <div>
+                      <span className="tov-ab-name">A note matched, by group</span>
+                      <span>
+                        <b>{rt.advice.share != null ? pctOf(rt.advice.share) : "—"}</b> <small>served</small> ·{" "}
+                        <b>{rt.holdout.share != null ? pctOf(rt.holdout.share) : "—"}</b> <small>held out</small>
+                      </span>
+                      <small className="ap-muted">If these are close, the comparison is fair.</small>
+                    </div>
+                  )}
+                </div>
+              </section>
+              <section className="tr-card" aria-labelledby="tov-d-trend">
+                <div className="tr-card-head">
+                  <h2 id="tov-d-trend">By {(up?.step ?? 7) === 1 ? "day" : "week"}</h2>
+                </div>
+                <TrendChart
+                  unit={u.id === "served" ? "% of sessions served a note" : "% of served notes applied"}
+                  labels={(up?.points ?? []).map((p) => day(p.from))}
+                  show={pctOf}
+                  lines={[{ name: u.label, cls: "served", values: vals, sessions: (up?.points ?? []).map((p) => p.of) }]}
+                />
+              </section>
+              <section className="tr-card" aria-labelledby="tov-d-table">
+                <div className="tr-card-head">
+                  <h2 id="tov-d-table">{(up?.step ?? 7) === 1 ? "Day by day" : "Week by week"}</h2>
+                </div>
+                <Table<{ from: number; to: number; of: number; n: number }>
+                  label={`${u.label} by point`}
+                  rows={up?.points ?? []}
+                  sort="when"
+                  rowKey={(p) => String(p.from)}
+                  cols={[
+                    { id: "when", head: (up?.step ?? 7) === 1 ? "Day" : "Week", cell: (p) => spanOf(up?.step ?? 7, p.from, p.to), by: (p) => p.from },
+                    { id: "of", head: u.id === "served" ? "Sessions" : "Notes judged", num: true, cell: (p) => count(p.of) },
+                    { id: "n", head: u.id === "served" ? "Served a note" : "Applied", num: true, cell: (p) => count(p.n) },
+                    { id: "share", head: "Share", num: true, cell: (p) => (p.of >= RATE_MIN ? pct(p.n, p.of) : <Dash />) },
+                  ]}
+                />
+              </section>
               {u.id === "served" && (reach?.top_served?.length ?? 0) > 0 && (
-                <>
-                  <h3>Served most</h3>
+                <section className="tr-card" aria-labelledby="tov-d-top">
+                  <div className="tr-card-head">
+                    <h2 id="tov-d-top">Served most</h2>
+                  </div>
                   <PartsTable
                     head={["Note", "Sessions"]}
                     rows={reach!.top_served!.slice(0, 5).map((x) => [x.key, count(x.sessions)])}
                   />
-                </>
+                </section>
               )}
-              <h3>What goes into it</h3>
-              <PartsTable
-                rows={
-                  u.id === "served"
-                    ? [
-                        ["Sessions in the window", count(nOf)],
-                        ["Served at least one note, compiled skill or learned preference", count(nOk)],
-                      ]
-                    : [
-                        ["Team notes served that the judge read", count(nOf)],
-                        ["Applied, by the judge", count(nOk)],
-                      ]
-                }
-              />
+              <section className="tr-card" aria-labelledby="tov-d-parts">
+                <div className="tr-card-head">
+                  <h2 id="tov-d-parts">What goes into it</h2>
+                </div>
+                <PartsTable
+                  rows={
+                    u.id === "served"
+                      ? [
+                          ["Sessions in the window", count(nOf)],
+                          ["Served at least one note, compiled skill or learned preference", count(nOk)],
+                        ]
+                      : [
+                          ["Team notes served that the judge read", count(nOf)],
+                          ["Applied, by the judge", count(nOk)],
+                        ]
+                  }
+                />
+              </section>
             </>
           );
         })()
       ) : (
         <p className="ap-muted">This figure has nothing to show yet.</p>
       )}
-    </div>
+    </article>
   );
 }
 
