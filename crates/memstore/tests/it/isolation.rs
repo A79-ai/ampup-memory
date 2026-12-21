@@ -643,7 +643,9 @@ async fn no_read_path_returns_memory_from_outside_the_callers_scope() {
     );
     // An application's agent traces, sent over OTLP (`/v1/traces`) with the org's ingest key, reach only the readers
     // the sender names in `x-memstore-readers`: here carol alone. OTLP carries no readers, so a batch naming none, or
-    // everyone, is refused, and only an ingest key sends one: not a reader key, another org's writer key or a person.
+    // everyone, is refused, and only an ingest key sends one: not a reader key or another org's writer key. A person
+    // who writes the org's memory sends their own coding agent's (Claude Code's `otelHeadersHelper` hands it their
+    // sign-in) to themselves alone: naming anyone else, or everyone, is refused, as is a person of another org.
     let export = otlp_export(TRACE);
     let send = |bearer: String, readers: &'static str| {
         let export = export.clone();
@@ -665,11 +667,35 @@ async fn no_read_path_returns_memory_from_outside_the_callers_scope() {
         (a_ingest.clone(), "*", 400),
         (a_reader.clone(), "user:carol@acme.com", 403),
         (b_writer.clone(), "user:carol@acme.com", 403),
-        (carol.clone(), "user:carol@acme.com", 403),
+        (carol.clone(), "user:dan@acme.com", 403),
+        (carol.clone(), "user:carol@acme.com,user:dan@acme.com", 403),
+        (carol.clone(), "*", 403),
     ] {
         let (status, raw) = send(bearer, readers).await;
         assert_eq!(status, want, "traces for {readers:?}: {raw}");
     }
+    // A person of another org, into acme's memory: refused.
+    let r = CLIENT
+        .post(format!("{s}/v1/traces?org=acme"))
+        .bearer_auth(id_token(&issuer, "erin@globex.com"))
+        .header("content-type", "application/json")
+        .header("x-memstore-readers", "user:erin@globex.com")
+        .body(export.to_string())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        r.status().as_u16(),
+        403,
+        "erin's traces into acme: {}",
+        r.text().await.unwrap()
+    );
+    // A person's own export, to herself, is taken; `/ingest` stays an ingest key's alone.
+    let (status, raw) = send(carol.clone(), "user:carol@acme.com").await;
+    assert_eq!(status, 200, "carol's own coding agent's traces: {raw}");
+    let body = json!({"episodes": [{"source": "doc:carol", "body": "x", "acl": ["user:carol@acme.com"], "occurred_at": 1_765_400_000_000_000i64}]});
+    let (status, raw) = post(&format!("{s}/ingest?org=acme"), &carol, &body).await;
+    assert_eq!(status, 403, "carol through /ingest: {raw}");
     let (status, raw) = send(a_ingest.clone(), "user:carol@acme.com").await;
     assert_eq!(status, 200, "{raw}");
     // An ingest key made with readers names them for every export it sends, as a tracing platform's project key

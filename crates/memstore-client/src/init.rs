@@ -7,11 +7,13 @@
 //! - **The plugin** goes in as `hooks install` and the plugin's own install put it ([`hook_install::claude_code`],
 //!   [`hook_install::apply_with`] for Codex), so a later `hooks uninstall` and `init --remove` take out the same.
 //! - **OpenTelemetry** (Claude Code only: the server merges a Claude Code session's spans with the plugin's record
-//!   of it, and charges nothing for that copy) goes in the `env` block of `~/.claude/settings.json`, with a new
-//!   write-only ingest key for the org whose spans only the person who ran `init` (and the org's admins) read. The
-//!   key is written only there, owner-only, and never printed. [`MARK`] in the same block names the key and the
+//!   of it, and charges nothing for that copy) goes in the `env` block of `~/.claude/settings.json`, and its
+//!   `otelHeadersHelper` runs `ampup-memory-client otel-headers`, which hands Claude Code the person's own sign-in
+//!   (renewed as it runs out). No key is made or written down, and the spans reach only that person (and the org's
+//!   admins), as the plugin's own record of the session does. [`MARK`] in the same block names the org and the
 //!   settings `init` added, so running it again updates them and `--remove` takes out exactly those (any the person
-//!   had already stay). An export already going elsewhere is never overwritten, nor one an administrator's managed
+//!   had already stay). An install from before, with an ingest key in the settings, is moved to the helper and its
+//!   key revoked. An export already going elsewhere is never overwritten, nor one an administrator's managed
 //!   settings decide.
 
 use std::io::IsTerminal;
@@ -25,8 +27,15 @@ use crate::client::{self, Config};
 use crate::hook::Harness;
 use crate::hook_install::{self, Mcp, Preview};
 
-/// The setting in Claude Code's `env` that marks what `init` added: `key=<the ingest key's name>;org=<its org>;set=<names>`.
+/// The setting in Claude Code's `env` that marks what `init` added: `org=<org>;set=<names>` (an older install's
+/// also `key=<the ingest key's name>`).
 pub const MARK: &str = "AMPUP_MEMORY_OTEL_INIT";
+/// Claude Code's setting naming the command whose output is the export's headers.
+const HELPER: &str = "otelHeadersHelper";
+/// How often Claude Code runs the helper again (its default is 29 minutes), and how long a sign-in the helper hands
+/// out lasts at least: a token never runs out between two runs.
+const HELPER_EVERY_MS: u64 = 300_000;
+pub const HELPER_LASTS_SECS: u64 = 600;
 const HEADERS: &str = "OTEL_EXPORTER_OTLP_HEADERS";
 const ENDPOINT: &str = "OTEL_EXPORTER_OTLP_ENDPOINT";
 /// The endpoints that send a signal elsewhere when set, whatever [`ENDPOINT`] says.
@@ -90,30 +99,11 @@ pub async fn run(o: Options) -> Result<()> {
     }
 
     // Every change, worked out as a dry run, shown as a diff.
-    let reuse = otel.then(|| our_key(&settings, &server, &org)).flatten();
-    // A key a run before made for another org or server, which this run replaces.
-    let replaced = match (&reuse, otel) {
-        (None, true) => hook_install::read_json(&settings)
-            .ok()
-            .and_then(|d| mark_parts(&env_of(&d)))
-            .filter(|(_, _, set)| set.iter().any(|s| s == HEADERS))
-            .map(|(k, o, _)| (k, o)),
-        _ => None,
-    };
-    let key_name = reuse
-        .as_ref()
-        .map(|(n, _)| n.clone())
-        .unwrap_or_else(new_key_name);
+    let old = otel.then(|| old_key(&settings)).flatten();
     let (notes, previews) = hook_install::previewing(|| {
         let mut notes = plugin(&hosts, false, true)?;
-        if otel {
-            // The key itself where a run before made it (masked when shown), so an unchanged file shows no change.
-            let placeholder = reuse
-                .as_ref()
-                .map_or_else(|| format!("{}…", crate::KEY_PREFIX), |(_, k)| k.clone());
-            if let Some(n) = otel_edit(&settings, &server, &org, &key_name, &placeholder, true)? {
-                notes.push(n);
-            }
+        if otel && let Some(n) = otel_edit(&settings, &server, &org, true)? {
+            notes.push(n);
         }
         Ok(notes)
     })?;
@@ -136,38 +126,9 @@ pub async fn run(o: Options) -> Result<()> {
         return Ok(());
     }
 
-    // The key, made only now that the person said yes (or reused from a run before).
-    let mut key_made = None;
+    plugin(&hosts, false, false)?;
     if otel {
-        let key = match reuse {
-            Some((_, k)) => Some(k),
-            None => match mint(&server, &org, &key_name).await {
-                Ok(k) => {
-                    key_made = Some(key_name.clone());
-                    Some(k)
-                }
-                Err(e) => {
-                    println!(
-                        "\nClaude Code's OpenTelemetry export is left off: no ingest key ({e:#})."
-                    );
-                    if format!("{e:#}").contains("403") {
-                        println!(
-                            "Making one takes an org admin: they run `ampup-memory apikey create --name {key_name} \
-                             --role ingest --org {org} --readers user:<your email>` (and put it in your settings), or \
-                             `ampup-memory-client init` themselves."
-                        );
-                    }
-                    None
-                }
-            },
-        };
-        otel = key.is_some();
-        plugin(&hosts, false, false)?;
-        if let Some(k) = key {
-            otel_edit(&settings, &server, &org, &key_name, &k, false)?;
-        }
-    } else {
-        plugin(&hosts, false, false)?;
+        otel_edit(&settings, &server, &org, false)?;
     }
     if hosts.contains(&Harness::ClaudeCode) {
         claude_plugin(&home, o.path.is_some(), false).await?;
@@ -175,19 +136,8 @@ pub async fn run(o: Options) -> Result<()> {
     if !previews.is_empty() {
         println!("\nDone.");
     }
-    if let (Some(_), Some((old, old_org))) = (&key_made, &replaced) {
-        println!(
-            "The ingest key {old} that was there (org {}) still works: an admin of that org revokes it with \
-             `ampup-memory apikey revoke {old} --org {}`.",
-            old_org.as_deref().unwrap_or("?"),
-            old_org.as_deref().unwrap_or("<org>")
-        );
-    }
-    if let Some(n) = key_made {
-        println!(
-            "Made the ingest key {n} for {org} (written to {} only).",
-            settings.display()
-        );
+    if let Some(name) = &old {
+        revoke(&server, &org, name).await;
     }
     if hosts.contains(&Harness::Codex) {
         println!(
@@ -315,7 +265,7 @@ fn plugin(hosts: &[Harness], remove: bool, dry: bool) -> Result<Vec<String>> {
 }
 
 /// The settings `init` puts in Claude Code's `env` for the export: those of `docs/guide/coding-agents.md`.
-fn otel_env(server: &str, key: &str) -> Vec<(&'static str, String)> {
+fn otel_env(server: &str) -> Vec<(&'static str, String)> {
     let v = |s: &str| s.to_string();
     vec![
         ("CLAUDE_CODE_ENABLE_TELEMETRY", v("1")),
@@ -325,7 +275,10 @@ fn otel_env(server: &str, key: &str) -> Vec<(&'static str, String)> {
         ("OTEL_METRICS_EXPORTER", v("none")),
         ("OTEL_EXPORTER_OTLP_PROTOCOL", v("http/protobuf")),
         (ENDPOINT, server.trim_end_matches('/').to_string()),
-        (HEADERS, format!("Authorization=Bearer {key}")),
+        (
+            "CLAUDE_CODE_OTEL_HEADERS_HELPER_DEBOUNCE_MS",
+            HELPER_EVERY_MS.to_string(),
+        ),
         ("OTEL_LOG_USER_PROMPTS", v("1")),
         ("OTEL_LOG_TOOL_DETAILS", v("1")),
         ("OTEL_LOG_TOOL_CONTENT", v("1")),
@@ -334,14 +287,14 @@ fn otel_env(server: &str, key: &str) -> Vec<(&'static str, String)> {
 }
 
 /// What [`MARK`] says: the key's name and the settings `init` added.
-fn mark_of(env: &serde_json::Map<String, Value>) -> Option<(String, Vec<String>)> {
+fn mark_of(env: &serde_json::Map<String, Value>) -> Option<(Option<String>, Vec<String>)> {
     mark_parts(env).map(|(k, _, s)| (k, s))
 }
 
-/// [`MARK`]'s key name, org and settings.
+/// [`MARK`]'s key name (an older install's), org and settings.
 fn mark_parts(
     env: &serde_json::Map<String, Value>,
-) -> Option<(String, Option<String>, Vec<String>)> {
+) -> Option<(Option<String>, Option<String>, Vec<String>)> {
     let m = env.get(MARK)?.as_str()?;
     let mut org = None;
     let mut key = None;
@@ -360,7 +313,7 @@ fn mark_parts(
             _ => {}
         }
     }
-    Some((key?, org, set))
+    Some((key, org, set))
 }
 
 /// `settings` as JSON: as a dry run being previewed left it, else as it is on disk.
@@ -376,56 +329,58 @@ fn env_of(doc: &Value) -> serde_json::Map<String, Value> {
     doc["env"].as_object().cloned().unwrap_or_default()
 }
 
-/// The ingest key a run before wrote, and its name: reused, so running `init` again makes no second key.
-fn our_key(settings: &Path, server: &str, org: &str) -> Option<(String, String)> {
-    let doc = hook_install::read_json(settings).ok()?;
-    let env = env_of(&doc);
-    let (name, key_org, set) = mark_parts(&env)?;
-    let endpoint = env
-        .get(ENDPOINT)
-        .and_then(Value::as_str)
-        .unwrap_or_default();
-    // Only a key of the same org, sending to the same server: one for another is never sent here.
-    if !set.iter().any(|s| s == HEADERS)
-        || key_org.as_deref() != Some(org)
-        || endpoint != server.trim_end_matches('/')
-    {
-        return None;
-    }
-    let key = env
-        .get(HEADERS)?
-        .as_str()?
-        .strip_prefix("Authorization=Bearer ")?
-        .to_string();
-    key.starts_with(crate::KEY_PREFIX).then_some((name, key))
+/// The command Claude Code runs for the export's headers: this binary's `otel-headers` for `server` and `org`.
+fn helper_command(server: &str, org: &str) -> String {
+    format!(
+        "{} otel-headers {} --org {}",
+        hook_install::self_command(),
+        server.trim_end_matches('/'),
+        org
+    )
 }
 
-/// A new key's name: `claude_code_otel_` and 8 random hex digits.
-fn new_key_name() -> String {
-    format!(
-        "claude_code_otel_{}",
-        &uuid::Uuid::new_v4().simple().to_string()[..8]
-    )
+/// Whether a helper command is one `init` wrote.
+fn our_helper(v: &str) -> bool {
+    v.contains(" otel-headers ")
+}
+
+/// The ingest key an older `init` wrote into the settings, by name, where it is still there: replaced by the helper
+/// and revoked.
+fn old_key(settings: &Path) -> Option<String> {
+    let doc = settings_doc(settings).ok()?;
+    let env = env_of(&doc);
+    let (name, _, set) = mark_parts(&env)?;
+    let ours = env
+        .get(HEADERS)
+        .and_then(Value::as_str)
+        .is_some_and(|v| v.starts_with(&format!("Authorization=Bearer {}", crate::KEY_PREFIX)));
+    (set.iter().any(|s| s == HEADERS) && ours)
+        .then_some(name)
+        .flatten()
 }
 
 /// Puts the export's settings in Claude Code's `env`. Settings the person already had are kept as they are, and not
 /// marked as `init`'s.
-fn otel_edit(
-    settings: &Path,
-    server: &str,
-    org: &str,
-    key_name: &str,
-    key: &str,
-    dry: bool,
-) -> Result<Option<String>> {
+fn otel_edit(settings: &Path, server: &str, org: &str, dry: bool) -> Result<Option<String>> {
     let mut doc = settings_doc(settings)?;
     if !doc.is_object() {
         bail!("{} is not a JSON object", settings.display());
     }
     let mut env = env_of(&doc);
     let mut set: Vec<String> = mark_of(&env).map(|(_, s)| s).unwrap_or_default();
+    // An older install's ingest key: the helper sends the person's sign-in instead.
+    if set.iter().any(|s| s == HEADERS) {
+        if env
+            .get(HEADERS)
+            .and_then(Value::as_str)
+            .is_some_and(|v| v.starts_with(&format!("Authorization=Bearer {}", crate::KEY_PREFIX)))
+        {
+            env.remove(HEADERS);
+        }
+        set.retain(|s| s != HEADERS);
+    }
     let mut kept = vec![];
-    for (name, value) in otel_env(server, key) {
+    for (name, value) in otel_env(server) {
         let ours = set.iter().any(|s| s == name);
         match env.get(name).and_then(Value::as_str) {
             Some(had) if !ours && had != value => kept.push(name),
@@ -440,10 +395,11 @@ fn otel_edit(
     }
     env.insert(
         MARK.into(),
-        json!(format!("key={key_name};org={org};set={}", set.join(","))),
+        json!(format!("org={org};set={}", set.join(","))),
     );
     doc["env"] = Value::Object(env);
-    hook_install::write(settings, &format!("{doc:#}\n"), dry, true)?;
+    doc[HELPER] = json!(helper_command(server, org));
+    hook_install::write(settings, &format!("{doc:#}\n"), dry, false)?;
     Ok((!kept.is_empty()).then(|| {
         format!(
             "{}: kept your own {} as they are",
@@ -469,7 +425,7 @@ fn otel_remove(settings: &Path, server: Option<&str>, dry: bool) -> Result<Optio
                 v.starts_with(&format!("Authorization=Bearer {}", crate::KEY_PREFIX))
             }
             (ENDPOINT, Some(v)) => server.is_none_or(|w| w.trim_end_matches('/') == v),
-            (n, Some(v)) => otel_env("", "").iter().any(|(k, w)| *k == n && w == v),
+            (n, Some(v)) => otel_env("").iter().any(|(k, w)| *k == n && w == v),
             (_, None) => false,
         };
         if ours {
@@ -477,14 +433,17 @@ fn otel_remove(settings: &Path, server: Option<&str>, dry: bool) -> Result<Optio
         }
     }
     env.remove(MARK);
+    if doc[HELPER].as_str().is_some_and(our_helper) {
+        doc.as_object_mut().map(|d| d.remove(HELPER));
+    }
     match env.is_empty() {
         true => {
             doc.as_object_mut().map(|d| d.remove("env"));
         }
         false => doc["env"] = Value::Object(env),
     }
-    hook_install::write(settings, &format!("{doc:#}\n"), dry, true)?;
-    Ok(Some(name))
+    hook_install::write(settings, &format!("{doc:#}\n"), dry, false)?;
+    Ok(name)
 }
 
 /// Why the export can't be turned on here, if it can't: an administrator's managed settings decide it, or it
@@ -523,6 +482,9 @@ fn blocked(settings: &Path, server: &str) -> Result<Option<String>> {
     let env = env_of(&doc);
     let ours: Vec<String> = mark_of(&env).map(|(_, s)| s).unwrap_or_default();
     let mut elsewhere = vec![];
+    if let Some(h) = doc[HELPER].as_str().filter(|h| !our_helper(h)) {
+        elsewhere.push(format!("{HELPER}={h} (settings)"));
+    }
     for k in std::iter::once(ENDPOINT).chain(SIGNAL_ENDPOINTS) {
         let in_file = env
             .get(k)
@@ -547,7 +509,7 @@ fn blocked(settings: &Path, server: &str) -> Result<Option<String>> {
         "  it already goes elsewhere: {}.\n  init doesn't overwrite that. To send to both, point Claude Code at an \
          OpenTelemetry Collector whose\n  pipelines have two otlphttp exporters, yours and AmpUp Memory's:\n    \
          exporters:\n      otlphttp/yours: {{endpoint: <your endpoint>}}\n      otlphttp/ampup: {{endpoint: {server}, \
-         headers: {{Authorization: \"Bearer <an ingest key>\"}}}}\n    service:\n      pipelines:\n        traces: \
+         headers: {{Authorization: \"Bearer <an ingest key of the org>\"}}}}\n    service:\n      pipelines:\n        traces: \
          {{receivers: [otlp], exporters: [otlphttp/yours, otlphttp/ampup]}}\n        logs:   {{receivers: [otlp], \
          exporters: [otlphttp/yours, otlphttp/ampup]}}",
         elsewhere.join(", ")
@@ -567,32 +529,6 @@ fn managed_settings() -> Option<PathBuf> {
         "/etc/claude-code/managed-settings.json"
     };
     Some(PathBuf::from(p))
-}
-
-/// A new ingest key for `org`, its readers the person signed in: it writes and reads nothing, and the spans it sends
-/// are read by them (and the org's admins), as the plugin's own record of their sessions is.
-async fn mint(server: &str, org: &str, name: &str) -> Result<String> {
-    let me = client::call_on(server, Some(org), None, "GET", "/me", None).await?;
-    let user = me["user"]
-        .as_str()
-        .filter(|u| !u.is_empty())
-        .context("the server didn't say who you are")?;
-    let key = format!(
-        "{}{}{}",
-        crate::KEY_PREFIX,
-        uuid::Uuid::new_v4().simple(),
-        uuid::Uuid::new_v4().simple()
-    );
-    let body = json!({
-        "op": "create_key",
-        "org": org,
-        "name": name,
-        "role": "ingest",
-        "key": key,
-        "readers": [format!("user:{user}")],
-    });
-    client::call_on(server, Some(org), None, "POST", "/admin", Some(body)).await?;
-    Ok(key)
 }
 
 /// `init --remove`: the plugin out of each agent, `init`'s export settings out of Claude Code's, and its key revoked.
@@ -626,29 +562,27 @@ async fn remove(o: &Options, home: &Path, hosts: &[Harness]) -> Result<()> {
     otel_remove(&settings, server.as_deref(), false)?;
     println!("\nDone. Restart your coding agents.");
     if let Some(name) = key {
-        let revoked = match (&server, &org) {
-            (Some(s), Some(g)) => client::call_on(
-                s,
-                Some(g),
-                None,
-                "POST",
-                "/admin",
-                Some(json!({"op": "revoke_key", "org": g, "name": name})),
-            )
-            .await
-            .map(|_| ()),
-            _ => Err(anyhow::anyhow!("not signed in")),
-        };
-        match revoked {
-            Ok(()) => println!("Revoked the ingest key {name}."),
-            Err(e) => println!(
-                "The ingest key {name} still works ({e:#}): an org admin revokes it with `ampup-memory apikey revoke \
-                 {name} --org {}`.",
-                org.as_deref().unwrap_or("<org>")
+        match (&server, &org) {
+            (Some(s), Some(g)) => revoke(s, g, &name).await,
+            _ => println!(
+                "The ingest key {name} an older init made still works (not signed in): an org admin revokes it with \
+                 `ampup-memory apikey revoke {name} --org <org>`."
             ),
         }
     }
     Ok(())
+}
+
+/// Revokes the ingest key an older `init` made, or says how an admin does.
+async fn revoke(server: &str, org: &str, name: &str) {
+    let body = json!({"op": "revoke_key", "org": org, "name": name});
+    match client::call_on(server, Some(org), None, "POST", "/admin", Some(body)).await {
+        Ok(_) => println!("Revoked the ingest key {name} an older init made."),
+        Err(e) => println!(
+            "The ingest key {name} an older init made still works ({e:#}): an org admin revokes it with \
+             `ampup-memory apikey revoke {name} --org {org}`."
+        ),
+    }
 }
 
 /// Prints each file's change as a diff, a key's secret masked, then the notes.
@@ -930,4 +864,19 @@ fn ask(q: &str) -> Result<String> {
     let mut line = String::new();
     std::io::stdin().read_line(&mut line)?;
     Ok(line)
+}
+
+/// `ampup-memory-client otel-headers <server> --org <org>`: Claude Code's `otelHeadersHelper`. Prints the export's
+/// headers as JSON, `Authorization` carrying the person's own sign-in for `org`, renewed first unless it lasts until
+/// Claude Code runs the helper again; `x-memstore-org` names the org. Signed out, it prints nothing and fails, and
+/// Claude Code exports nothing until the person signs in again.
+pub async fn otel_headers(server: &str, org: &str) -> Result<()> {
+    let mut creds = client::Credentials::load_for(server, Some(org))?
+        .with_context(|| format!("not signed in to {server}: run {}", client::sign_in_hint()))?;
+    let token = creds.bearer_lasting(HELPER_LASTS_SECS).await?;
+    println!(
+        "{}",
+        json!({"Authorization": format!("Bearer {token}"), "x-memstore-org": org})
+    );
+    Ok(())
 }
