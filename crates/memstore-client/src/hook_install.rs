@@ -135,8 +135,12 @@ fn exe() -> String {
 }
 
 /// This binary as the program word of a command line another tool runs (Claude Code's `otelHeadersHelper`).
+/// On Windows a path in double quotes, as cmd and Git Bash both read it (shell quoting would double each `\\`).
 pub(crate) fn self_command() -> String {
-    quoted(&exe())
+    match cfg!(windows) {
+        true => format!("\"{}\"", exe()),
+        false => quoted(&exe()),
+    }
 }
 
 /// A word for a shell command line, quoted where it needs to be.
