@@ -1639,11 +1639,7 @@ export function MemoryStudio({
                       type="search"
                       placeholder="Search PRs, people, customers, decisions"
                       value={query}
-                      onChange={(e) => {
-                        setQuery(e.target.value);
-                        if (!e.target.value && searched)
-                          go({ kind: "search", query: "" });
-                      }}
+                      onChange={(e) => setQuery(e.target.value)}
                       aria-label="Search memory"
                     />
                     <span className="kbd">⌘K</span>
