@@ -41,6 +41,7 @@ mod note_subjects;
 mod offboarding;
 mod ontology;
 mod org_retract;
+mod overview_trends;
 mod passage_dedupe;
 mod personal_advice;
 mod queued_records;
