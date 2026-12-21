@@ -168,13 +168,15 @@ and the export fills in what the hooks don't see, sub-agents' calls among them.
 
 `ampup-memory-client init` does all of this in one go: it signs in, installs the plugin in Claude Code (and Codex),
 writes the settings below into the `env` of `~/.claude/settings.json` and sets its `otelHeadersHelper` to
-`ampup-memory-client otel-headers`, which hands Claude Code your own sign-in, renewed as it runs out (no key is made
-or written down, and anyone who may write the org's memory can run it; what is exported reaches only you and the
-org's admins, as the plugin's record of the session does), shows each file's change as a diff
+`ampup-memory-client otel-headers`, which hands Claude Code your personal ingest key: one `init` makes for you,
+signed in as yourself (no admin needed), that sends only your traces (`/v1/traces` and `/v1/logs`, nothing else, no
+reads) to you alone and the org's admins, as the plugin's record of the session goes. It is kept beside your sign-in,
+readable by you only, never in the settings, lasts a year and is renewed (the old one revoked) a month before it
+expires. It shows each file's change as a diff
 and asks first, then offers to run one `claude -p` session and checks that it arrives as one session with its spans
 merged. `--dry-run` shows the changes only, `--yes` answers every question, `--no-otel` installs the plugin alone,
 `--path <dir>` sets up another home directory, and `--remove` takes out what it put in (`AMPUP_MEMORY_OTEL_INIT` in
-that `env` lists it; settings you had before stay). An install from an older `init`, with an ingest key in the
+that `env` lists it; settings you had before stay) and revokes your key. An install from an older `init`, with an ingest key in the
 settings, moves to the helper and the key is revoked. It never overwrites an export already going
 elsewhere, in the settings or your shell, and prints how to send to both through a collector; where an
 administrator's managed settings decide telemetry, it says what they must set. Codex's own OpenTelemetry isn't set

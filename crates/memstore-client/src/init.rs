@@ -8,9 +8,11 @@
 //!   [`hook_install::apply_with`] for Codex), so a later `hooks uninstall` and `init --remove` take out the same.
 //! - **OpenTelemetry** (Claude Code only: the server merges a Claude Code session's spans with the plugin's record
 //!   of it, and charges nothing for that copy) goes in the `env` block of `~/.claude/settings.json`, and its
-//!   `otelHeadersHelper` runs `ampup-memory-client otel-headers`, which hands Claude Code the person's own sign-in
-//!   (renewed as it runs out). No key is made or written down, and the spans reach only that person (and the org's
-//!   admins), as the plugin's own record of the session does. [`MARK`] in the same block names the org and the
+//!   `otelHeadersHelper` runs `ampup-memory-client otel-headers`, which hands Claude Code the person's own personal
+//!   ingest key: one `init` makes for them, signed in as themselves, that sends only their traces (`/v1/traces` and
+//!   `/v1/logs`, nothing else) to them alone (and the org's admins), as the plugin's own record of the session goes.
+//!   It is kept beside the sign-in, readable by the person only, never in the settings, and renewed before it
+//!   expires. [`MARK`] in the same block names the org and the
 //!   settings `init` added, so running it again updates them and `--remove` takes out exactly those (any the person
 //!   had already stay). An install from before, with an ingest key in the settings, is moved to the helper and its
 //!   key revoked. An export already going elsewhere is never overwritten, nor one an administrator's managed
@@ -32,10 +34,14 @@ use crate::hook_install::{self, Mcp, Preview};
 pub const MARK: &str = "AMPUP_MEMORY_OTEL_INIT";
 /// Claude Code's setting naming the command whose output is the export's headers.
 const HELPER: &str = "otelHeadersHelper";
-/// How often Claude Code runs the helper again (its default is 29 minutes), and how long a sign-in the helper hands
-/// out lasts at least: a token never runs out between two runs.
+/// How often Claude Code runs the helper again (its default is 29 minutes).
 const HELPER_EVERY_MS: u64 = 300_000;
-pub const HELPER_LASTS_SECS: u64 = 600;
+/// Where the personal ingest keys `init` made are kept, beside the sign-in, readable by the person only.
+const KEYS_FILE: &str = "otel-keys.json";
+/// How long a personal ingest key lasts, and how long before it expires the helper makes the next.
+/// A day short of the most a personal key may last, so a clock ahead of the server's doesn't ask for more.
+const KEY_LASTS_SECS: i64 = 364 * 86_400;
+const KEY_RENEW_SECS: i64 = 30 * 86_400;
 const HEADERS: &str = "OTEL_EXPORTER_OTLP_HEADERS";
 const ENDPOINT: &str = "OTEL_EXPORTER_OTLP_ENDPOINT";
 /// The endpoints that send a signal elsewhere when set, whatever [`ENDPOINT`] says.
@@ -138,6 +144,13 @@ pub async fn run(o: Options) -> Result<()> {
     }
     if let Some(name) = &old {
         revoke(&server, &org, name).await;
+    }
+    if otel {
+        let k = own_key(&server, &org, true).await?;
+        println!(
+            "Claude Code's OpenTelemetry sends with your personal ingest key {}.",
+            k.name
+        );
     }
     if hosts.contains(&Harness::Codex) {
         println!(
@@ -561,6 +574,11 @@ async fn remove(o: &Options, home: &Path, hosts: &[Harness]) -> Result<()> {
     plugin(hosts, true, false)?;
     otel_remove(&settings, server.as_deref(), false)?;
     println!("\nDone. Restart your coding agents.");
+    if let (Some(s), Some(g)) = (&server, &org)
+        && let Some(k) = take_key(s, g)?
+    {
+        revoke(s, g, &k.name).await;
+    }
     if let Some(name) = key {
         match (&server, &org) {
             (Some(s), Some(g)) => revoke(s, g, &name).await,
@@ -573,11 +591,11 @@ async fn remove(o: &Options, home: &Path, hosts: &[Harness]) -> Result<()> {
     Ok(())
 }
 
-/// Revokes the ingest key an older `init` made, or says how an admin does.
+/// Revokes an ingest key `init` made, or says how an admin does.
 async fn revoke(server: &str, org: &str, name: &str) {
     let body = json!({"op": "revoke_key", "org": org, "name": name});
     match client::call_on(server, Some(org), None, "POST", "/admin", Some(body)).await {
-        Ok(_) => println!("Revoked the ingest key {name} an older init made."),
+        Ok(_) => println!("Revoked the ingest key {name}."),
         Err(e) => println!(
             "The ingest key {name} an older init made still works ({e:#}): an org admin revokes it with \
              `ampup-memory apikey revoke {name} --org {org}`."
@@ -866,17 +884,132 @@ fn ask(q: &str) -> Result<String> {
     Ok(line)
 }
 
+fn keys_lock() -> Result<std::fs::File> {
+    let dir = client::config_dir();
+    std::fs::create_dir_all(&dir)?;
+    let f = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(dir.join("otel-keys.lock"))?;
+    f.lock()?;
+    Ok(f)
+}
+
+/// A personal ingest key `init` made for Claude Code's export ([`KEYS_FILE`]).
+#[derive(serde::Serialize, serde::Deserialize, Clone)]
+struct OwnKey {
+    name: String,
+    key: String,
+    /// Seconds since the epoch.
+    expires_at: i64,
+}
+
+fn now_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64)
+}
+
+fn keys_slot(server: &str, org: &str) -> String {
+    format!("{}|{org}", server.trim_end_matches('/'))
+}
+
+fn read_keys() -> serde_json::Map<String, Value> {
+    std::fs::read_to_string(client::config_dir().join(KEYS_FILE))
+        .ok()
+        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_default()
+}
+
+fn write_keys(keys: &serde_json::Map<String, Value>) -> Result<()> {
+    client::write_private(KEYS_FILE, &serde_json::to_string_pretty(keys)?)
+}
+
+/// The key kept for `server` and `org`, and takes it out of the file (`init --remove`).
+fn take_key(server: &str, org: &str) -> Result<Option<OwnKey>> {
+    let mut keys = read_keys();
+    let Some(v) = keys.remove(&keys_slot(server, org)) else {
+        return Ok(None);
+    };
+    write_keys(&keys)?;
+    Ok(serde_json::from_value(v).ok())
+}
+
+/// The person's personal ingest key for `server` and `org`: the one kept, or, when none is or it expires within
+/// [`KEY_RENEW_SECS`], a new one made signed in as them (the one it replaces revoked). `say`: print what happens.
+async fn own_key(server: &str, org: &str, say: bool) -> Result<OwnKey> {
+    // One helper at a time renews: two Claude Code sessions starting together would each make a key, and the one
+    // written over would never be revoked.
+    let _lock = keys_lock()?;
+    let slot = keys_slot(server, org);
+    let kept: Option<OwnKey> = read_keys()
+        .get(&slot)
+        .and_then(|v| serde_json::from_value(v.clone()).ok());
+    if let Some(k) = kept
+        .as_ref()
+        .filter(|k| k.expires_at > now_secs() + KEY_RENEW_SECS)
+    {
+        return Ok(k.clone());
+    }
+    let id = uuid::Uuid::new_v4().simple().to_string();
+    let k = OwnKey {
+        name: format!("otel_{}", &id[..12]),
+        key: format!(
+            "{}{}{}",
+            crate::KEY_PREFIX,
+            uuid::Uuid::new_v4().simple(),
+            uuid::Uuid::new_v4().simple()
+        ),
+        expires_at: now_secs() + KEY_LASTS_SECS,
+    };
+    let body = json!({
+        "op": "create_key",
+        "org": org,
+        "name": k.name,
+        "role": "ingest",
+        "personal": true,
+        "key": k.key,
+        "expires_at": k.expires_at,
+    });
+    client::call_on(server, Some(org), None, "POST", "/admin", Some(body))
+        .await
+        .context("make your personal ingest key for Claude Code's OpenTelemetry")?;
+    let mut keys = read_keys();
+    keys.insert(slot, serde_json::to_value(&k)?);
+    write_keys(&keys)?;
+    if let Some(old) = kept {
+        match say {
+            true => revoke(server, org, &old.name).await,
+            false => {
+                let body = json!({"op": "revoke_key", "org": org, "name": old.name});
+                let _ =
+                    client::call_on(server, Some(org), None, "POST", "/admin", Some(body)).await;
+            }
+        }
+    }
+    Ok(k)
+}
+
 /// `ampup-memory-client otel-headers <server> --org <org>`: Claude Code's `otelHeadersHelper`. Prints the export's
-/// headers as JSON, `Authorization` carrying the person's own sign-in for `org`, renewed first unless it lasts until
-/// Claude Code runs the helper again; `x-memstore-org` names the org. Signed out, it prints nothing and fails, and
-/// Claude Code exports nothing until the person signs in again.
+/// headers as JSON: `Authorization` carrying the person's personal ingest key for `org` (renewed first when it
+/// expires within [`KEY_RENEW_SECS`] and they are signed in), `x-memstore-org` naming the org. With no key kept it
+/// prints nothing and fails, and Claude Code exports nothing until `init` runs again.
 pub async fn otel_headers(server: &str, org: &str) -> Result<()> {
-    let mut creds = client::Credentials::load_for(server, Some(org))?
-        .with_context(|| format!("not signed in to {server}: run {}", client::sign_in_hint()))?;
-    let token = creds.bearer_lasting(HELPER_LASTS_SECS).await?;
+    let kept: Option<OwnKey> = read_keys()
+        .get(&keys_slot(server, org))
+        .and_then(|v| serde_json::from_value(v.clone()).ok());
+    let k = match kept {
+        Some(k) if k.expires_at > now_secs() + KEY_RENEW_SECS => k,
+        Some(k) => own_key(server, org, false).await.unwrap_or(k),
+        None => {
+            bail!("no personal ingest key for {org} on {server}: run `ampup-memory-client init`")
+        }
+    };
     println!(
         "{}",
-        json!({"Authorization": format!("Bearer {token}"), "x-memstore-org": org})
+        json!({"Authorization": format!("Bearer {}", k.key), "x-memstore-org": org})
     );
     Ok(())
 }

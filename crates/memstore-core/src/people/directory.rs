@@ -4223,7 +4223,8 @@ pub enum Change {
         readers: Vec<String>,
         /// A personal key: the asker's own, acting as them ([`ServiceKey::owner`]). Any member signed in as
         /// a person makes one for themselves (never for anyone else, never with a key); it is a reader or
-        /// writer of the whole org, and expires within [`PERSONAL_KEY_MAX_SECS`].
+        /// writer of the whole org, or an ingest key that sends only their own traces to them alone, and expires
+        /// within [`PERSONAL_KEY_MAX_SECS`].
         #[serde(default)]
         personal: bool,
         /// A held reader key ([`ServiceKey::held`]): a local server's, for an app whose writes wait for its
@@ -5829,10 +5830,23 @@ fn plan_change(dir: &Directory, actor: &Actor, change: &Change) -> Result<Vec<Ev
                             "{me} may not make a personal key in org {org_name}: a member the directory holds makes their own, signed in as themselves"
                         );
                     }
-                    if !matches!(role, KeyRole::Reader | KeyRole::Writer) {
+                    if !matches!(role, KeyRole::Reader | KeyRole::Writer | KeyRole::Ingest) {
                         invalid!(
-                            "a personal key reads (reader) or reads and writes (writer) as its member, not {}",
+                            "a personal key reads (reader), reads and writes (writer) as its member, or sends their own traces (ingest), not {}",
                             role.as_str()
+                        );
+                    }
+                    // A personal ingest key sends its member's own coding-agent traces, to them alone: no
+                    // sources (it never reaches `/ingest`), and no readers but its member.
+                    if *role == KeyRole::Ingest
+                        && (!sources.is_empty()
+                            || readers
+                                .iter()
+                                .any(|r| *r != format!("user:{}", user_id(me))))
+                    {
+                        invalid!(
+                            "a personal ingest key sends its member's traces to them alone: no sources, and readers user:{} only",
+                            user_id(me)
                         );
                     }
                     if *role != KeyRole::Reader
@@ -5862,6 +5876,10 @@ fn plan_change(dir: &Directory, actor: &Actor, change: &Change) -> Result<Vec<Ev
                     }
                     Some(user_id(me))
                 }
+            };
+            let readers = match (&owner, *role) {
+                (Some(o), KeyRole::Ingest) => vec![format!("user:{o}")],
+                _ => readers,
             };
             if check_name("key", name).is_err() {
                 invalid!(
@@ -5936,7 +5954,7 @@ fn plan_change(dir: &Directory, actor: &Actor, change: &Change) -> Result<Vec<Ev
             }
             if detail.owner.is_some() {
                 e.user = detail.owner.clone();
-                e.version = PERSONAL_VERSION;
+                e.version = e.version.max(PERSONAL_VERSION);
             }
             vec![e]
         }
