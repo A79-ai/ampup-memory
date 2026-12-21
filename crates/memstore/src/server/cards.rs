@@ -331,10 +331,13 @@ pub(super) async fn search(
     // are the first page's. A search of source text that fails finds no items.
     let by_name = universal::by_name(&reads, store, who, ask.query).await;
     crate::phases::mark("by name");
+    let about = universal::About::of(&by_name);
     let hybrid = async {
         let when = (ask.since, ask.until);
+        let about = about.as_ref();
         found_items(
-            universal::source_text(&reads, store, who, ask.query, when, &[], ask.kinds).await,
+            universal::source_text(&reads, store, who, ask.query, about, when, &[], ask.kinds)
+                .await,
         )
     };
     let lists = universal::lists(&reads, store, who, &plan, rank, &by_name, hybrid, true);
@@ -371,8 +374,10 @@ pub(super) async fn search(
         true => crate::jev_rank::Budget::HOOK,
         false => crate::jev_rank::Budget::AGENT,
     };
+    let rated_against = about.as_ref().map(|a| a.query(ask.query));
+    let query = rated_against.as_deref().unwrap_or(ask.query);
     let rated =
-        universal::rank_lists(&reads, ask.query, &mut found, &mut items, budget, searched).await;
+        universal::rank_lists(&reads, query, &mut found, &mut items, budget, searched).await;
     if offset > 0 {
         items.clear();
     }

@@ -679,6 +679,13 @@ pub trait Target: Send + Sync {
     async fn sync_also(&self) -> Result<()> {
         Ok(())
     }
+    /// Set these keys of the Secret `name` (each value as it is, before base64), leaving its others; none: change
+    /// nothing, which tells whether the Secret may be written at all. Where the deployment credential is a Secret
+    /// mounted read-only ([`Config::credential_secret`]), a rotation writes the new key there.
+    async fn patch_secret(&self, name: &str, data: &BTreeMap<String, String>) -> Result<()> {
+        let _ = (name, data);
+        anyhow::bail!("this target doesn't write Secrets")
+    }
 }
 
 /// A Kubernetes Deployment's one container, through the API server with the agent's service account.
@@ -796,7 +803,11 @@ impl Kubernetes {
         method: reqwest::Method,
         deployment: &str,
     ) -> Result<reqwest::RequestBuilder> {
-        let mut r = self.client.request(method, self.url(deployment));
+        self.request_to(method, self.url(deployment))
+    }
+
+    fn request_to(&self, method: reqwest::Method, url: String) -> Result<reqwest::RequestBuilder> {
+        let mut r = self.client.request(method, url);
         if let Some(f) = &self.token_file {
             let t = std::fs::read_to_string(f).context("the service account token")?;
             r = r.bearer_auth(t.trim());
@@ -993,6 +1004,33 @@ impl Target for Kubernetes {
         }}}}});
         self.patch(&self.deployment, &patch).await
     }
+
+    /// A JSON merge patch of the Secret's `data`: only these keys change.
+    async fn patch_secret(&self, name: &str, data: &BTreeMap<String, String>) -> Result<()> {
+        check_name("Secret", name)?;
+        let patch = if data.is_empty() {
+            json!({})
+        } else {
+            json!({"data": data.iter().map(|(k, v)| (k.clone(), json!(B64.encode(v)))).collect::<serde_json::Map<_, _>>()})
+        };
+        let url = format!(
+            "{}/api/v1/namespaces/{}/secrets/{name}",
+            self.api, self.namespace
+        );
+        let resp = self
+            .request_to(reqwest::Method::PATCH, url)?
+            .header("content-type", "application/merge-patch+json")
+            .body(patch.to_string())
+            .send()
+            .await?;
+        let status = resp.status();
+        anyhow::ensure!(
+            status.is_success(),
+            "PATCH Secret {}/{name}: {status}",
+            self.namespace
+        );
+        Ok(())
+    }
 }
 
 /// A Deployment's rollout, as its status says.
@@ -1047,6 +1085,12 @@ not_yet!(Snowflake, "Snowflake");
 #[derive(Debug, Clone)]
 pub struct Config {
     pub credential: PathBuf,
+    /// The Secret the credential is mounted from, read-only (`AMPUP_MEMORY_AGENT_CREDENTIAL_SECRET`; an AWS stack's
+    /// `memstore-deployment`): a rotation keeps its new key on the agent's own volume (beside [`Config::state`])
+    /// until the control plane has it, then writes it to this Secret as the key file beside the credential
+    /// (`deployment.key`, [`Credential::key_file`]), for the engine and the agent to read once the mount catches up.
+    /// None: the credential file is rotated in place.
+    pub credential_secret: Option<String>,
     /// Where [`AgentState`] is kept.
     pub state: PathBuf,
     /// The engine's telemetry mirror, when the agent shares its volume: `drain_spool` and `clear_spool`
@@ -1127,6 +1171,8 @@ pub struct Agent {
     rounds: u64,
     /// The control plane's key changed under us: nothing more is acted on.
     halted: bool,
+    /// What the control plane last took of what this agent can do (`POST /v1/capabilities`).
+    capabilities_told: Option<Vec<String>>,
 }
 
 /// How often (in rounds) whoami's key is compared with the pinned one again.
@@ -1175,7 +1221,7 @@ impl Agent {
     /// the pinned one; a different key stops the agent.
     pub async fn start(cfg: Config, target: Box<dyn Target>) -> Result<Self> {
         check_repository(&cfg.image_repository)?;
-        let cred = Credential::load(&cfg.credential)?;
+        let cred = load_credential(&cfg)?;
         let mut state = AgentState::load(&cfg.state)?;
         if let (Some(env), Some(c)) = (&cfg.control_plane_key, &cred.control_plane_key) {
             anyhow::ensure!(
@@ -1265,6 +1311,7 @@ impl Agent {
             support_mode: None,
             rounds: 0,
             halted: false,
+            capabilities_told: None,
         })
     }
 
@@ -1299,7 +1346,10 @@ impl Agent {
 
     /// One round: finish an upgrade left part way, look at the desired state, then at the actions.
     pub async fn tick(&mut self) -> Result<()> {
-        let cred = Credential::load(&self.cfg.credential)?;
+        if let Err(e) = self.resume_rotation().await {
+            eprintln!("agent: rotation: {e:#}");
+        }
+        let cred = self.credential()?;
         self.rounds += 1;
         if self.rounds.is_multiple_of(KEY_CHECK_ROUNDS)
             && let Some(t) = whoami_key(&cred).await
@@ -1314,6 +1364,9 @@ impl Agent {
             !self.halted,
             "halted: the control plane's key changed; restart the agent once the key is sorted out"
         );
+        if self.rounds == 1 || self.rounds.is_multiple_of(KEY_CHECK_ROUNDS) {
+            self.report_capabilities(&cred).await;
+        }
         if let Some(f) = self.state.in_flight.clone() {
             self.finish(&cred, f).await?;
         }
@@ -1333,6 +1386,8 @@ impl Agent {
         {
             eprintln!("agent: actions: {e:#}");
         }
+        // An action may have rotated the key: what follows goes with the one the control plane holds now.
+        let cred = self.credential().unwrap_or(cred);
         if let Err(e) = self.support(&cred).await {
             eprintln!("agent: support: {e:#}");
         }
@@ -1805,6 +1860,7 @@ impl Agent {
 
     async fn actions(&mut self, cred: &Credential) -> Result<()> {
         let a: Actions = self.fetch(cred, Kind::Actions).await?;
+        let mut rotated: Option<Credential> = None;
         for r in a.actions {
             if !is_action_id(&r.id) {
                 eprintln!("agent: an action id that isn't one, skipped");
@@ -1817,7 +1873,8 @@ impl Agent {
                     .clone()
                     .unwrap_or_else(|| ActionResult::of(Outcome::Failed, "interrupted"));
                 d.result = Some(result.clone());
-                self.post(cred, &r.id, &result).await?;
+                self.post(rotated.as_ref().unwrap_or(cred), &r.id, &result)
+                    .await?;
                 continue;
             }
             self.state.actions.push(Done {
@@ -1832,7 +1889,7 @@ impl Agent {
                 ActionResult::of(Outcome::Refused, "expired")
             } else {
                 match parse_action(&r.kind, &r.args) {
-                    Ok(act) => self.run_action(&cred.deployment, act).await,
+                    Ok(act) => self.run_action(&cred.deployment, &r.id, act).await,
                     Err(code) => ActionResult::of(Outcome::Refused, code),
                 }
             };
@@ -1840,7 +1897,12 @@ impl Agent {
                 d.result = Some(result.clone());
             }
             self.state.save(&self.cfg.state)?;
-            self.post(cred, &r.id, &result).await?;
+            // A rotation the control plane took refuses the old key from now on: the result goes with the new one.
+            if r.kind == "rotate_key" && result.outcome != Outcome::Refused {
+                rotated = Some(self.credential()?);
+            }
+            self.post(rotated.as_ref().unwrap_or(cred), &r.id, &result)
+                .await?;
         }
         Ok(())
     }
@@ -1879,7 +1941,7 @@ impl Agent {
             .map(|m| Outbox::at(self.cfg.credential.clone(), Some(m)))
     }
 
-    async fn run_action(&mut self, id: &DeploymentId, act: Action) -> ActionResult {
+    async fn run_action(&mut self, id: &DeploymentId, action: &str, act: Action) -> ActionResult {
         let counts = |kv: &[(&str, u64)]| kv.iter().map(|(k, v)| (k.to_string(), *v)).collect();
         match act {
             Action::Restart => match self.target.restart().await {
@@ -1918,6 +1980,23 @@ impl Agent {
                     }
                 },
             },
+            Action::RotateKey if self.cfg.credential_secret.is_some() => {
+                match self.rotate_in_secret(action).await {
+                    Ok(()) => ActionResult::ok(BTreeMap::new()),
+                    Err(Rotation::Failed(e)) => {
+                        eprintln!("agent: rotate_key for {}: {e:#}", id.as_str());
+                        ActionResult::of(Outcome::Failed, "rotate_failed")
+                    }
+                    Err(Rotation::SecretNotWritten(e)) => {
+                        eprintln!(
+                            "agent: rotate_key for {}: the control plane has the new key, but the Secret isn't \
+                             written yet (tried again each round): {e:#}",
+                            id.as_str()
+                        );
+                        ActionResult::of(Outcome::Failed, "secret_not_written")
+                    }
+                }
+            }
             Action::RotateKey => match deployment::rotate(&self.cfg.credential).await {
                 Ok(()) => ActionResult::ok(BTreeMap::new()),
                 Err(e) => {
@@ -1942,6 +2021,256 @@ impl Agent {
                 }
                 ActionResult::ok(c)
             }
+        }
+    }
+}
+
+/// How a rotation into the credential's Secret didn't finish.
+enum Rotation {
+    /// The key wasn't rotated (or whether it was is settled next round): the old one still works.
+    Failed(anyhow::Error),
+    /// The control plane has the new key, the Secret doesn't yet: written again each round until it is.
+    SecretNotWritten(anyhow::Error),
+}
+
+impl From<anyhow::Error> for Rotation {
+    fn from(e: anyhow::Error) -> Self {
+        Rotation::Failed(e)
+    }
+}
+
+/// Where a rotation into the credential's Secret keeps the new key, on the agent's own volume: `.rotating` from
+/// before the control plane hears of it until it answers, then `.accepted` until the mounted credential carries it.
+fn rotation_paths(cfg: &Config) -> (PathBuf, PathBuf, PathBuf) {
+    (
+        cfg.state.with_file_name("deployment.rotating.json"),
+        cfg.state.with_file_name("deployment.accepted.json"),
+        cfg.state.with_file_name("deployment.rotate.lock"),
+    )
+}
+
+/// The `rotate_key` action a `.rotating` key is for: if the next round finds the control plane took it, that
+/// action's result (not yet reported) is ok.
+fn rotation_action(cfg: &Config) -> PathBuf {
+    cfg.state.with_file_name("deployment.rotating.action")
+}
+
+/// The rotation lock, on the agent's own volume (made if need be).
+fn rotation_lock(lock: &Path) -> Result<std::fs::File> {
+    if let Some(dir) = lock.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    deployment::lock(lock)
+}
+
+/// The credential the agent signs with: a new key the control plane accepted, until the mounted Secret carries it
+/// (a mounted Secret is brought up to date a minute or more after it changes); else the mounted file.
+fn load_credential(cfg: &Config) -> Result<Credential> {
+    if cfg.credential_secret.is_some() {
+        let (_, accepted, _) = rotation_paths(cfg);
+        if accepted.exists() {
+            return Credential::load(&accepted);
+        }
+    }
+    Credential::load(&cfg.credential)
+}
+
+impl Agent {
+    /// See [`load_credential`].
+    pub(crate) fn credential(&self) -> Result<Credential> {
+        load_credential(&self.cfg)
+    }
+
+    /// Finish a rotation into the credential's Secret that stopped part way, at the start of each round: an agent
+    /// that stopped after the control plane took the new key must not go on signing with the old one.
+    async fn resume_rotation(&mut self) -> Result<()> {
+        let Some(secret_name) = self.cfg.credential_secret.clone() else {
+            return Ok(());
+        };
+        let (rotating, accepted, lock) = rotation_paths(&self.cfg);
+        if !rotating.exists() && !accepted.exists() {
+            return Ok(());
+        }
+        let _held = rotation_lock(&lock)?;
+        self.settle_rotation(&secret_name).await
+    }
+
+    /// A `.rotating` key: kept as `.accepted` if the control plane took it, removed if it never did, both kept if
+    /// it can't be told ([`deployment::settle_with`]). An `.accepted` key: written to the Secret until the mounted
+    /// credential carries it, then removed.
+    async fn settle_rotation(&mut self, secret_name: &str) -> Result<()> {
+        let (rotating, accepted, _) = rotation_paths(&self.cfg);
+        let action = rotation_action(&self.cfg);
+        if rotating.exists() {
+            let current = self.credential()?;
+            let pending = Credential::load(&rotating)?;
+            match deployment::settle_with(&current, &pending)
+                .await
+                .with_context(|| {
+                    format!(
+                        "an earlier rotation stopped part way ({} holds its new key)",
+                        rotating.display()
+                    )
+                })? {
+                deployment::Pending::Taken => {
+                    std::fs::rename(&rotating, &accepted)?;
+                    eprintln!(
+                        "agent: the control plane took the new key an earlier rotation left: writing it to the Secret {secret_name}"
+                    );
+                    // Its action failed (or stopped) not knowing it had worked: it is reported as done instead.
+                    if let Ok(id) = std::fs::read_to_string(&action)
+                        && let Some(d) = self.state.done(id.trim())
+                        && !d.posted
+                    {
+                        d.result = Some(ActionResult::ok(BTreeMap::new()));
+                        self.state.save(&self.cfg.state)?;
+                    }
+                    let _ = std::fs::remove_file(&action);
+                }
+                deployment::Pending::NeverTaken => {
+                    let _ = std::fs::remove_file(&action);
+                    std::fs::remove_file(&rotating)?;
+                    eprintln!(
+                        "agent: the control plane never took the new key an earlier rotation left: removed"
+                    );
+                }
+            }
+        }
+        if accepted.exists() {
+            let new = Credential::load(&accepted)?;
+            match Credential::load(&self.cfg.credential) {
+                Ok(mounted) if mounted.same_key(&new) => {
+                    std::fs::remove_file(&accepted)?;
+                    eprintln!("agent: the mounted credential carries the new key");
+                }
+                // Enrolled again since (another deployment): the new key is of no use.
+                Ok(mounted) if mounted.deployment != new.deployment => {
+                    std::fs::remove_file(&accepted)?;
+                }
+                _ => self.write_secret(secret_name, &new).await?,
+            }
+        }
+        Ok(())
+    }
+
+    /// Write `c`'s key to the Secret, under the name of the key file beside the credential (`deployment.key`): the
+    /// one thing of the credential the agent may change (the stack's admission policy holds every other key of the
+    /// Secret as it is). Refused unless the engine reads that file: an engine that doesn't would go on with the old
+    /// key, which the control plane refuses once it has the new one.
+    async fn write_secret(&self, secret_name: &str, c: &Credential) -> Result<()> {
+        anyhow::ensure!(
+            self.engine_reads_key_file().await,
+            "the engine doesn't read a rotated key from the Secret yet (an older image): upgrade it first"
+        );
+        let name = Credential::key_file(&self.cfg.credential)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .context("the credential's file name")?
+            .to_string();
+        self.target
+            .patch_secret(
+                secret_name,
+                &BTreeMap::from([(name, c.secret_key_base64().to_string())]),
+            )
+            .await
+    }
+
+    /// Whether the engine says (on `/healthz`) that it reads the key file beside its credential.
+    async fn engine_reads_key_file(&self) -> bool {
+        let Some(base) = self.engine_base() else {
+            return false;
+        };
+        match self.http.get(format!("{base}/healthz")).send().await {
+            Ok(r) if r.status().is_success() => r
+                .json::<Value>()
+                .await
+                .is_ok_and(|v| v["deployment_key_file"] == true),
+            _ => false,
+        }
+    }
+
+    /// `rotate_key` where the credential is a Secret mounted read-only: the new key is kept on the agent's volume
+    /// first, then registered with the control plane (signed by the old key), then written to the Secret. Each step
+    /// left part way is finished by the next round ([`Agent::resume_rotation`]); the Secret is written only with a
+    /// key the control plane took, so the engine is never handed one it would refuse.
+    async fn rotate_in_secret(&mut self, action: &str) -> std::result::Result<(), Rotation> {
+        let secret_name = self
+            .cfg
+            .credential_secret
+            .clone()
+            .context("no credential Secret")?;
+        let (rotating, accepted, lock) = rotation_paths(&self.cfg);
+        let _held = rotation_lock(&lock)?;
+        self.settle_rotation(&secret_name).await?;
+        let current = self.credential()?;
+        // Before the control plane hears of a new key, the Secret is written with the key it holds now: a Secret this
+        // agent may not write (its Role, or the admission policy that lets it change the key alone), or an engine
+        // that wouldn't read it, would otherwise be left behind the control plane.
+        self.write_secret(&secret_name, &current)
+            .await
+            .with_context(|| format!("the Secret {secret_name} can't be written"))?;
+        let (next, body) = deployment::rotation(&current)?;
+        std::fs::write(rotation_action(&self.cfg), action).map_err(anyhow::Error::from)?;
+        next.save(&rotating)?;
+        let (status, answer) = current.call("POST", "/v1/rotate", &body).await?;
+        if status != 200 {
+            // Left as it is: the next round asks the control plane which key it holds.
+            return Err(Rotation::Failed(anyhow::anyhow!(
+                "rotate refused ({status}): {}",
+                answer["error"]
+            )));
+        }
+        std::fs::rename(&rotating, &accepted).map_err(anyhow::Error::from)?;
+        let _ = std::fs::remove_file(rotation_action(&self.cfg));
+        self.write_secret(&secret_name, &next)
+            .await
+            .map_err(Rotation::SecretNotWritten)?;
+        eprintln!(
+            "agent: rotated the deployment key: the Secret {secret_name} holds the new one, which the engine reads once its mount catches up"
+        );
+        Ok(())
+    }
+
+    /// Tell the control plane what this agent can do (`POST /v1/capabilities`), so the console offers only that:
+    /// `rotate_key` when a rotation can be kept (the credential's Secret may be written, or the credential's
+    /// directory is writable). Looked at again every [`KEY_CHECK_ROUNDS`] rounds, and told whenever it differs from
+    /// what the control plane last took: a passing failure to write the Secret isn't kept for good, and a control
+    /// plane older than the route (404) is asked again.
+    async fn report_capabilities(&mut self, cred: &Credential) {
+        let can_rotate = match self.cfg.credential_secret.clone() {
+            // The Secret written with the key it holds, the engine reading it: what a rotation does first.
+            Some(s) => match match self.credential() {
+                Ok(c) => self.write_secret(&s, &c).await,
+                Err(e) => Err(e),
+            } {
+                Ok(()) => true,
+                Err(e) => {
+                    eprintln!("agent: rotate_key isn't available: {e:#}");
+                    false
+                }
+            },
+            None => {
+                !Credential::key_file(&self.cfg.credential).exists()
+                    && deployment::open_lock(&self.cfg.credential.with_extension("rotate.lock"))
+                        .is_ok()
+            }
+        };
+        let caps: Vec<String> = can_rotate
+            .then(|| "rotate_key".to_string())
+            .into_iter()
+            .collect();
+        if self.capabilities_told.as_ref() == Some(&caps) {
+            return;
+        }
+        match cred
+            .call("POST", "/v1/capabilities", &json!({"capabilities": caps}))
+            .await
+        {
+            Ok((200, _)) => self.capabilities_told = Some(caps),
+            Ok((status, _)) => eprintln!(
+                "agent: the control plane didn't take what this agent can do ({status}); told again later"
+            ),
+            Err(e) => eprintln!("agent: telling the control plane what this agent can do: {e:#}"),
         }
     }
 }

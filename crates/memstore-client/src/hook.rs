@@ -2950,10 +2950,15 @@ pub async fn stats() -> Result<()> {
             .flatten()
             .filter_map(|p| Some(format!("{} {}", p[0].as_str()?, p[1].as_u64()?)))
             .collect();
+        // Counted over the newest `sample` of them only: said so, so the parts aren't read as the total's.
+        let of = match w["sample"].as_u64() {
+            Some(s) if s < n => format!("of the newest {s}: "),
+            _ => String::new(),
+        };
         let by = if by.is_empty() {
             String::new()
         } else {
-            format!(" ({})", by.join(", "))
+            format!(" ({of}{})", by.join(", "))
         };
         println!("last 7 days: {n} new facts{by}");
     }
@@ -2963,7 +2968,7 @@ pub async fn stats() -> Result<()> {
     let a = &h["advice"];
     if !a.is_null() {
         println!(
-            "advice served this week: {} times, {} notes{}",
+            "advice served this week: {} times, from {} different notes{}",
             a["times"].as_u64().unwrap_or(0),
             a["notes"].as_u64().unwrap_or(0),
             a["waiting"]
@@ -3123,7 +3128,10 @@ pub async fn status_report() -> Result<()> {
         .filter_map(|t| t["name"].as_str())
         .collect();
     println!("AmpUp Memory · connected");
-    let d = client.get("/doctor").await.ok();
+    // The advice count as /ampup-memory:advises gives it (the person's own and the team's), asked alongside.
+    let all = json!({"limit": 1, "space": "all"});
+    let (d, listed) = tokio::join!(client.get("/doctor"), client.post("/advice/list", &all));
+    let d = d.ok();
     let org = client
         .org
         .clone()
@@ -3160,12 +3168,13 @@ pub async fn status_report() -> Result<()> {
             true => "facts on",
             false => "facts off",
         };
-        let notes = d["advice"]["notes"].as_u64().unwrap_or(0);
+        let notes = listed.ok().and_then(|l| l["count"].as_u64());
         let advice = match (d["advice"]["learning"] == true, notes) {
             (false, _) => "advice off".to_string(),
-            (true, 0) => "advice: none learned yet".to_string(),
-            (true, 1) => "advice: 1 note".to_string(),
-            (true, n) => format!("advice: {n} notes"),
+            (true, None) => "advice on (/ampup-memory:advises lists it)".to_string(),
+            (true, Some(0)) => "advice: none learned yet".to_string(),
+            (true, Some(1)) => "advice: 1 note (yours and the team's)".to_string(),
+            (true, Some(n)) => format!("advice: {n} notes (yours and the team's)"),
         };
         row("Learning", &format!("{facts} · {advice}"));
     }
@@ -4459,11 +4468,11 @@ async fn open_session(
     context: &str,
     after: Option<&str>,
 ) -> Result<Option<String>> {
-    open_session_from(client, input, harness, context, after, true).await
+    open_session_from(client, input, harness, context, after, true, false).await
 }
 
 /// [`open_session`]; with `after_end`, a conversation's start after this machine ended its last session names that
-/// session (`after`), so it is never handed back.
+/// session (`after`), so it is never handed back. `fresh`: a session of its own even without `after` (a retry).
 async fn open_session_from(
     client: &Client,
     input: &Value,
@@ -4471,6 +4480,7 @@ async fn open_session_from(
     context: &str,
     after: Option<&str>,
     after_end: bool,
+    fresh: bool,
 ) -> Result<Option<String>> {
     let Some(m) = marker("session", session_of(input)) else {
         bail!("no session id in the hook input");
@@ -4480,6 +4490,44 @@ async fn open_session_from(
     if ended(input) {
         return Ok(None);
     }
+    // One opening of a conversation's session at a time on this machine: the start hook's and the first prompt's
+    // (Codex runs them at once) would each open one, and on a deployment of several servers each would be a session
+    // of its own, the one ended in its place left open on a server that couldn't see it yet. The opening that claims
+    // it opens; the other takes the session it opened.
+    // Codex's start hook runs with the first prompt's: its opening (in a copy, with no prompt) leaves the session to
+    // the prompt's a moment, so the session opens with what was asked (its name, the task's advice), and takes it.
+    if context.trim().is_empty()
+        && harness.starts_with_prompt()
+        && std::env::var_os(DETACHED).is_some()
+    {
+        let waited = std::time::Instant::now();
+        while waited.elapsed() < PROMPT_FIRST {
+            if claim_held(input) || session_id(input).is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        if let Some(theirs) = session_id(input).filter(|_| !claim_held(input)) {
+            return Ok(Some(format!(
+                "AmpUp Memory session: {theirs} (pass it as session_id to get_advice when you need help and when a step is finished and you move to the next (moment next); the hooks end it)"
+            )));
+        }
+    }
+    let claim = match claim_opening(input) {
+        Claim::Mine(c) => c,
+        Claim::Theirs => {
+            let waited = std::time::Instant::now();
+            while waited.elapsed() < opening_wait() {
+                if let Some(theirs) = session_id(input) {
+                    return Ok(Some(format!(
+                        "AmpUp Memory session: {theirs} (pass it as session_id to get_advice when you need help and when a step is finished and you move to the next (moment next); the hooks end it)"
+                    )));
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            return Ok(None);
+        }
+    };
     // Where in the harness's transcript this session starts, taken before the start call (seconds, on a remote
     // catalog, while the conversation goes on): a resumed conversation's earlier turns were another session's,
     // and its trace leaves them out.
@@ -4505,9 +4553,15 @@ async fn open_session_from(
     }
     // The next task of a conversation cut into one session per task ([`cut_task`]): the session it follows, and the
     // transcript entry it starts at.
+    // The next task's session, or the next after an end, is a new one: never one the conversation has open on a
+    // server the cut or end hasn't reached ([`Claim`] keeps this machine's own openings to one).
+    if fresh {
+        args["fresh"] = json!(true);
+    }
     if let Some(a) = after {
         args["after"] = json!(a);
         args["from"] = json!(session_from(input));
+        args["fresh"] = json!(true);
     } else if let Some(gone) = after_end
         .then(|| marker("ended", session_of(input)))
         .flatten()
@@ -4519,14 +4573,16 @@ async fn open_session_from(
         // that hasn't read that end yet would hand the ended session back as the conversation's open one, and the
         // resumed turn would be refused in it. The server never hands back the session named `after`.
         args["after"] = json!(gone);
+        args["fresh"] = json!(true);
     }
     with_repo(&mut args, input);
     let text = match client.tool("start_session", kept_unless_off(args)).await {
         // The ended session isn't one this server can place in the conversation (from before the thread was kept, or
         // not read there yet): opened as before, without it.
         Err(e) if after.is_none() && after_end && format!("{e:#}").contains("after names one") => {
+            drop(claim);
             return Box::pin(open_session_from(
-                client, input, harness, context, None, false,
+                client, input, harness, context, None, false, true,
             ))
             .await;
         }
@@ -4691,6 +4747,64 @@ fn was_advised(input: &Value) -> bool {
     marker("advised", session_of(input)).is_some_and(|m| m.exists())
 }
 
+/// Whether this hook opens its conversation's session ([`claim_opening`]): `Mine` with the claim, released once the
+/// opening is over (its session's marker written, or it failed), or `Theirs` while another opening holds it.
+enum Claim {
+    Mine(Option<Opening>),
+    Theirs,
+}
+
+/// A claim on opening a conversation's session ([`claim_opening`]), let go when dropped.
+struct Opening(std::path::PathBuf);
+
+impl Drop for Opening {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// How long a Codex start's opening leaves the session to its first prompt's ([`open_session_from`]): the prompt's
+/// hook runs moments after the start's under `codex exec`; in an interactive session, with no prompt yet, the session
+/// opens this much later, in a copy no one waits on.
+const PROMPT_FIRST: Duration = Duration::from_secs(2);
+
+/// Whether an opening of this conversation's session holds its claim now ([`claim_opening`]).
+fn claim_held(input: &Value) -> bool {
+    marker("claim", session_of(input)).is_some_and(|m| m.exists())
+}
+
+/// Claims the opening of this conversation's session: its `claim` marker, made only if missing, so of two hooks
+/// opening at once one makes it. One left by an opening that died (older than [`OPENING_STALE`], its `opening` marker
+/// no fresher) is taken over. `Mine(None)` where there are no markers to claim with: it opens, as before.
+fn claim_opening(input: &Value) -> Claim {
+    let Some(m) = marker("claim", session_of(input)) else {
+        return Claim::Mine(None);
+    };
+    let fresh = |p: &std::path::Path| {
+        std::fs::metadata(p)
+            .and_then(|md| md.modified())
+            .is_ok_and(|t| t.elapsed().is_ok_and(|e| e < OPENING_STALE))
+    };
+    for _ in 0..2 {
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&m)
+        {
+            Ok(_) => return Claim::Mine(Some(Opening(m))),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                let opening = marker("opening", session_of(input));
+                if fresh(&m) || opening.as_deref().is_some_and(fresh) {
+                    return Claim::Theirs;
+                }
+                let _ = std::fs::remove_file(&m);
+            }
+            Err(_) => return Claim::Mine(None),
+        }
+    }
+    Claim::Mine(None)
+}
+
 /// How long a session's `opening` marker stands for an opening under way: past it unchanged, the opening failed
 /// (or its copy was killed) and the next prompt opens the session.
 const OPENING_STALE: Duration = Duration::from_secs(60);
@@ -4741,15 +4855,19 @@ async fn advise(
     // rather than wait for the start's opening: the server answers the later of the two with the session the earlier
     // opened in this conversation (its `thread`), and [`open_session`] ends one opened twice at once. Once: a memory
     // that failed it is tried again as for any other agent, not by every prompt.
+    // One claimed by the start's opening under way ([`claim_opening`]) is waited for instead.
+    let claimed = claim_held(input);
     let opens_now = harness.starts_with_prompt()
         && std::env::var_os(DETACHED).is_none()
+        && !claimed
         && first("opens", session_of(input));
     // A session its start began opening moments ago (one write, seconds on a remote catalog) is waited for a
     // little: its first prompt is where what the user asked to be remembered reaches the agent.
     let opening = !opens_now
-        && marker("opening", session_of(input))
-            .and_then(|m| std::fs::metadata(m).and_then(|md| md.modified()).ok())
-            .is_some_and(|t| t.elapsed().is_ok_and(|e| e < OPENING_STALE));
+        && (claimed
+            || marker("opening", session_of(input))
+                .and_then(|m| std::fs::metadata(m).and_then(|md| md.modified()).ok())
+                .is_some_and(|t| t.elapsed().is_ok_and(|e| e < OPENING_STALE)));
     let mut found = session_id(input);
     let waited = std::time::Instant::now();
     while found.is_none() && opening && waited.elapsed() < opening_wait() {
@@ -5260,7 +5378,7 @@ async fn cut_task(
     hook_recall::clear(session);
     for kind in [
         "session", "advised", "asked", "kept", "keptto", "opening", "handed", "lined", "decided",
-        "opens",
+        "opens", "claim",
     ] {
         if let Some(m) = marker(kind, session) {
             let _ = std::fs::remove_file(m);
@@ -5475,7 +5593,7 @@ fn forget_session(input: &Value) {
     hook_recall::clear(session_of(input));
     for kind in [
         "session", "advised", "asked", "prompts", "from", "kept", "keptto", "opening", "handed",
-        "lined", "said", "opens", "keepnext",
+        "lined", "said", "opens", "keepnext", "claim",
     ] {
         if let Some(m) = marker(kind, session_of(input)) {
             let _ = std::fs::remove_file(m);

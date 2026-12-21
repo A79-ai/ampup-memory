@@ -364,7 +364,7 @@ pub fn with_key_readers(meta: &Meta, key: &[String]) -> std::result::Result<Meta
     }
     match meta.readers.iter().find(|r| !key.contains(r)) {
         Some(r) => Err(format!(
-            "this ingest key sends traces only to {}: {READERS} may name some of them, not {r}",
+            "these traces go only to {}: {READERS} may name some of them, not {r}",
             key.join(", ")
         )),
         None => Ok(meta.clone()),
@@ -628,8 +628,9 @@ pub fn session_documents(namespace: &str, writer: &str, session: &str) -> String
 
 /// The episodes that are the OpenTelemetry copy of `person`'s Claude Code session `session`, theirs to forget with
 /// their own record of it ([`crate::transcripts`]): each episode exports made of that session (whichever key sent
-/// them, to whichever readers), every span of which names them in `user.email`. An export is an ingest key's, never
-/// a person's, and a session's id is anyone's to write in a transcript of their own: what says whose a copy is is
+/// them, to whichever readers), every span of which names them in `user.email`. An export is an ingest key's (an org's, or
+/// a member's personal one, read by them alone), never a signed-in person's, and a session's id is anyone's to write
+/// in a transcript of their own: what says whose a copy is is
 /// what its spans say, of every one of them. A copy whose spans name someone else, no one, or more than one person
 /// is not in the answer, and nothing says it exists. With no `person` (a server whose every request is one fixed
 /// caller: there is no one else's), every copy with a span is. Beside them, how many of the session's copies hold

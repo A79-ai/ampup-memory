@@ -4812,7 +4812,8 @@ async fn installations_caller(
     anyhow::ensure!(
         k.role == crate::people::directory::KeyRole::Ingest
             && k.team.is_none()
-            && k.sources.is_empty(),
+            && k.sources.is_empty()
+            && k.owner.is_none(),
         "{} is a {} key{}: only an admin key or an org's own ingest key manages installations",
         k.user(),
         k.role.as_str(),
@@ -8459,6 +8460,14 @@ async fn handle(
                 json!({"error": "nothing is stored from this path: POST OTLP over HTTP (http/protobuf or http/json, not gRPC) to /v1/traces or /v1/logs"}),
             ));
         }
+        // The liveness answer says what the deployment agent must know of this engine: that it reads a rotated
+        // deployment key from the key file beside its credential (`crate::deployment::Credential::key_file`).
+        if matches!(path.as_str(), "/health" | "/healthz") {
+            return Ok(reply(
+                StatusCode::OK,
+                json!({"ok": true, "deployment_key_file": true}),
+            ));
+        }
         return Ok(reply(StatusCode::OK, json!({"ok": true})));
     }
     // Logged only: Snowflake sets it on ingress, but the token below is what proves the caller.
@@ -8997,15 +9006,24 @@ async fn handle(
     }
     // A personal key is a person's bearer outside any sign-in: it reaches their memory, and nothing that
     // manages, bulk-loads or retracts it.
-    if let Some(k) = via.key.as_ref().filter(|k| k.owner.is_some())
-        && !PERSONAL_KEY_ROUTES.contains(&path.as_str())
-    {
-        let org = member_org(&state, who.as_ref(), &via, sel_org.as_deref()).await;
-        refused(org, &k.user(), 403, audit::Reason::PersonalKeyRoute);
-        return Ok(reply(
-            StatusCode::FORBIDDEN,
-            json!({"error": format!("a personal key reaches {} only", PERSONAL_KEY_ROUTES.join(", "))}),
-        ));
+    // A personal ingest key (`init`'s, for a coding agent's OpenTelemetry export) reaches the trace routes alone.
+    if let Some(k) = via.key.as_ref().filter(|k| k.owner.is_some()) {
+        use crate::people::directory::KeyRole;
+        let (kind, routes): (&str, &[&str]) = match k.role {
+            KeyRole::Ingest => (
+                "personal ingest key",
+                &[crate::otel::PATH, crate::otel_logs::PATH],
+            ),
+            _ => ("personal key", PERSONAL_KEY_ROUTES),
+        };
+        if !routes.contains(&path.as_str()) {
+            let org = member_org(&state, who.as_ref(), &via, sel_org.as_deref()).await;
+            refused(org, &k.user(), 403, audit::Reason::PersonalKeyRoute);
+            return Ok(reply(
+                StatusCode::FORBIDDEN,
+                json!({"error": format!("a {kind} reaches {} only", routes.join(", "))}),
+            ));
+        }
     }
     // A provisioner key (a sign-up service's) reaches `/admin` alone: it reads and writes no memory.
     if via.provisioner.is_some() && path != "/admin" {
@@ -9748,6 +9766,11 @@ async fn handle(
             (None, _) if tenant_ingest || local_ingest => None,
             (None, _) => Some(format!(
                 "{who} can't ingest: /ingest takes an org's ingest key, or the operator's admin key"
+            )),
+            // A member's personal ingest key writes as they may: not once the org makes them a viewer.
+            (Some(k), _) if k.owner.is_some() && via.read_only => Some(format!(
+                "{who} only reads org {}: their personal ingest key sends nothing",
+                k.org
             )),
             (Some(k), _) if k.role != KeyRole::Ingest => Some(format!(
                 "{who} is a {} key: only an org's ingest key may ingest (a writer key remembers through /remember)",
@@ -17935,24 +17958,34 @@ async fn search_with_source_text(
     let only = (!only.is_empty()).then(|| search::Filter::and(only));
     // The hybrid list's items, waited for at most PASSAGE_WAIT.
     let partial: std::sync::Mutex<Vec<Value>> = Default::default();
-    let source_text = async {
+    let noted = &partial;
+    let source_text = move |about: Option<universal::About>| async move {
         let found = tokio::time::timeout(
             PASSAGE_WAIT,
-            universal::source_text(reads, store, who, query, when, &o.kinds, &o.types),
+            universal::source_text(
+                reads,
+                store,
+                who,
+                query,
+                about.as_ref(),
+                when,
+                &o.kinds,
+                &o.types,
+            ),
         )
         .await;
         match found {
             Ok(Ok(items)) => items,
             Ok(Err(e)) => {
                 eprintln!("/search: source text: {}", writer::redacted(&e));
-                partial
+                noted
                     .lock()
                     .unwrap()
                     .push(json!({"part": "passages", "reason": "failed"}));
                 vec![]
             }
             Err(_) => {
-                partial
+                noted
                     .lock()
                     .unwrap()
                     .push(json!({"part": "passages", "reason": "timed out"}));
@@ -17974,8 +18007,10 @@ async fn search_with_source_text(
         &[],
         only.as_ref(),
         false,
-        universal::wants_items(&o.kinds)
-            .then(|| (Box::pin(source_text) as _, universal::wants_facts(&o.kinds))),
+        universal::wants_items(&o.kinds).then(|| {
+            let f: SourceText = Box::new(move |a| Box::pin(source_text(a)));
+            (f, universal::wants_facts(&o.kinds))
+        }),
         None,
     )
     .await?;
@@ -18277,6 +18312,14 @@ struct Searched {
     judged: bool,
 }
 
+/// The hybrid list's search ([`universal::source_text`]), started once [`facts`] knows what the query names: a pull
+/// request or ticket it names is searched by its title ([`universal::About`]).
+type SourceText<'a> = Box<
+    dyn FnOnce(Option<universal::About>) -> futures::future::BoxFuture<'a, Vec<universal::Item>>
+        + Send
+        + 'a,
+>;
+
 /// The search every caller runs (`universal`): what the query names first; then, given `source_text` (a general
 /// search: the hybrid list's search, and whether the search asks for facts too), the items of the hybrid list and
 /// the facts of the graph list, rated in one step at the end; without it, the facts fact search gathers, alone. A
@@ -18296,7 +18339,7 @@ async fn facts(
     tags: &[String],
     filter: Option<&search::Filter>,
     judge: bool,
-    source_text: Option<(futures::future::BoxFuture<'_, Vec<universal::Item>>, bool)>,
+    source_text: Option<(SourceText<'_>, bool)>,
     team: Option<&TeamNotes>,
 ) -> Result<Searched> {
     let started = std::time::Instant::now();
@@ -18384,10 +18427,16 @@ async fn facts(
         // the hybrid list's first rows, and every row of both rated once (`universal::rank_lists`). Every page
         // finds both lists, so each page's facts are cut from the same list; the items are the first page's.
         Some((hybrid, facts)) => {
+            // A pull request or ticket the query names: source text searches by its title, and the model rates
+            // every row against it too (`universal::About`).
+            let about = universal::About::of(&named);
+            let rated_against = about.as_ref().map(|a| a.query(query));
+            let hybrid = hybrid(about);
             let (mut found, mut items) =
                 universal::lists(&reads, store, who, &plan, rank, &named, hybrid, facts).await?;
             crate::phases::mark("hybrid and graph lists");
             let searched = started.elapsed();
+            let query = rated_against.as_deref().unwrap_or(query);
             let rated =
                 universal::rank_lists(&reads, query, &mut found, &mut items, budget, searched)
                     .await;
@@ -19384,16 +19433,23 @@ async fn mcp(
                         // The hybrid list (`universal`): the items source text finds, a session, an advice note, a
                         // skill, a pull request, a thread. The facts are those of the graph list walked from it,
                         // and both are rated in one step. A search of source text that fails finds no items.
-                        let source_text = async {
-                            universal::source_text(reads, &store, who, query, when, &[], &kinds)
-                                .await
-                                .unwrap_or_else(|e| {
-                                    eprintln!(
-                                        "search_memory: source text: {}",
-                                        writer::redacted(&e)
-                                    );
-                                    vec![]
-                                })
+                        let (text_store, text_kinds) = (&store, &kinds);
+                        let source_text = move |about: Option<universal::About>| async move {
+                            universal::source_text(
+                                reads,
+                                text_store,
+                                who,
+                                query,
+                                about.as_ref(),
+                                when,
+                                &[],
+                                text_kinds,
+                            )
+                            .await
+                            .unwrap_or_else(|e| {
+                                eprintln!("search_memory: source text: {}", writer::redacted(&e));
+                                vec![]
+                            })
                         };
                         let (searched, arrived) = tokio::join!(
                             facts(
@@ -19410,7 +19466,7 @@ async fn mcp(
                                 &tags,
                                 only.as_ref(),
                                 judge,
-                                Some((Box::pin(source_text), true)),
+                                Some((Box::new(move |a| Box::pin(source_text(a)) as _), true)),
                                 notes,
                             ),
                             arrived
@@ -25434,6 +25490,7 @@ fn org_connector(via: &SignIn, scope: &Scope) -> bool {
     via.key.as_ref().is_some_and(|k| {
         k.role == crate::people::directory::KeyRole::Ingest
             && k.team.is_none()
+            && k.owner.is_none()
             && scope.org_name() == Some(k.org.as_str())
     })
 }
@@ -25544,8 +25601,9 @@ async fn ask(session: &Session, store: &Store, who: &Principal, args: &Value) ->
     // ask_memory answers from the caller's own scope, by the search every caller runs (`universal`): what the
     // question names, the items source text finds and the facts linked to them, rated in one step.
     let reads = Reads::alone(session.clone());
-    let source_text = async {
-        universal::source_text(&reads, store, who, q, (None, None), &[], &[])
+    let read = &reads;
+    let source_text = move |about: Option<universal::About>| async move {
+        universal::source_text(read, store, who, q, about.as_ref(), (None, None), &[], &[])
             .await
             .unwrap_or_else(|e| {
                 eprintln!("ask_memory: source text: {}", writer::redacted(&e));
@@ -25568,7 +25626,7 @@ async fn ask(session: &Session, store: &Store, who: &Principal, args: &Value) ->
         &[],
         None,
         false,
-        Some((Box::pin(source_text), true)),
+        Some((Box::new(move |a| Box::pin(source_text(a)) as _), true)),
         None,
     )
     .await?;

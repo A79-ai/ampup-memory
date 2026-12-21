@@ -662,6 +662,9 @@ pub struct Report {
     pub skipped_for: Option<&'static str>,
     /// How long it took, a skipped look included.
     pub duration_ms: u64,
+    /// What the step over the team's standing rules did in the same look ([`crate::dream_rules`]), as counts: None
+    /// where it doesn't run (a pass by hand).
+    pub rules: Option<Value>,
 }
 
 /// Who dreams: the model and the version. Its reads are recorded under this id, and it commits as `dream:` and this.
@@ -701,7 +704,9 @@ pub async fn pass_with(
 /// or tonight's was cut off or left work and the day has calls left ([`DAY_RECORD`]), and at least `gate.facts` new
 /// facts wait. A look with neither to do reads no facts and takes no lock ([`look`]).
 pub async fn tick(store: &Store, scope: &Scope, ex: &Extractor, gate: &Gate) -> Result<Report> {
-    run(
+    // The team's standing rules first, on a gate of their own: the facts' pass may take the night step's whole time.
+    let rules = rules_step(store, scope, ex, gate).await;
+    let mut report = run(
         store,
         scope,
         ex,
@@ -710,7 +715,52 @@ pub async fn tick(store: &Store, scope: &Scope, ex: &Extractor, gate: &Gate) -> 
         Some(gate),
         &mut |_| {},
     )
+    .await?;
+    report.rules = rules;
+    Ok(report)
+}
+
+/// The step over the team's standing rules ([`crate::dream_rules::step`]) in a look at `scope`: at most once a night
+/// as `gate` counts them ([`Gate::since`]), never while the window is open for a look that only falls back on it, under
+/// a task lease of its own, and never failing the look: what it did, or why it didn't, as counts. None while it is
+/// off (`AMPUP_MEMORY_DREAM_RULES=off`).
+async fn rules_step(store: &Store, scope: &Scope, ex: &Extractor, gate: &Gate) -> Option<Value> {
+    if !crate::dream_rules::on() {
+        return None;
+    }
+    let now = now_micros();
+    if gate.held(now) {
+        return Some(json!({"result": "skipped", "skipped_for": "window"}));
+    }
+    let turn = match crate::server::writer::Turn::acquire(
+        store,
+        &format!("dream-rules:{scope}"),
+        chrono::Utc::now() + chrono::Duration::seconds(30),
+    )
     .await
+    {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("dream rules {scope}: not run, its lease wasn't had: {e:#}");
+            return Some(json!({"result": "skipped", "skipped_for": "lease"}));
+        }
+    };
+    let writing = turn.store(store);
+    let r = crate::dream_rules::step(&writing, scope, ex, gate.since(now), gate.budget.until).await;
+    turn.finish(&writing).await;
+    match r {
+        Ok(r) => {
+            let counts = r.counts();
+            if r.result == "done" {
+                eprintln!("dream rules {scope}: {counts}");
+            }
+            Some(counts)
+        }
+        Err(e) => {
+            eprintln!("dream rules {scope}: failed: {e:#}");
+            Some(json!({"result": "failed", "error": crate::server::writer::redacted(&e)}))
+        }
+    }
 }
 
 impl Report {
@@ -727,6 +777,7 @@ impl Report {
             "refused": self.refused,
             "refused_by": self.refused_by, "released": self.released,
             "recorded": self.recorded, "commits": self.commits, "duration_ms": self.duration_ms,
+            "rules": self.rules,
         })
     }
 

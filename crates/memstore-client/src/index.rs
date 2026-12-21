@@ -295,6 +295,12 @@ pub async fn run(opts: Options) -> Result<()> {
         );
         return Ok(());
     }
+    let client = Client::from_env(Duration::from_secs(60));
+    // Sent by an earlier index: no hooks' line marks them in their transcripts.
+    let sent = sent_before(&client);
+    for s in &mut sessions {
+        s.kept |= sent.contains(&s.id);
+    }
     let repeats = repeats(&sessions);
     eprintln!(
         "{} sessions, {} tool calls, {} things repeated across sessions",
@@ -303,7 +309,6 @@ pub async fn run(opts: Options) -> Result<()> {
         repeats.len()
     );
 
-    let client = Client::from_env(Duration::from_secs(60));
     let mut console = Console::of(&client).await;
     if opts.estimate {
         console.run = say_estimate(&sessions, &opts);
@@ -1768,6 +1773,54 @@ const SEND_DOWN_FOR: Duration = Duration::from_secs(15 * 60);
 /// Sessions in a row the server refused before [`send`] stops: it refuses them all.
 const SEND_GIVE_UP: usize = 20;
 
+/// Where the sessions an index sent to this memory (its server, org, team and scope) are listed, one id a line: a
+/// session sent that way has no hooks' line in its transcript, so without the list every later run (and its
+/// estimate) counts it to send again. Never cleared: a session the person forgot in the memory isn't sent again;
+/// removing the file sends them all again.
+fn sent_file(client: &Client) -> PathBuf {
+    use sha2::{Digest, Sha256};
+    let to = [
+        Some(client.url.as_str()),
+        client.org.as_deref(),
+        client.team.as_deref(),
+        client.scope.as_deref(),
+    ]
+    .map(Option::unwrap_or_default)
+    .join("\n");
+    let name: String = Sha256::digest(to.as_bytes())[..16]
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    crate::client::config_dir().join("indexed").join(name)
+}
+
+/// The sessions an earlier index sent to this memory ([`sent_file`]).
+fn sent_before(client: &Client) -> HashSet<String> {
+    std::fs::read_to_string(sent_file(client))
+        .unwrap_or_default()
+        .lines()
+        .map(String::from)
+        .collect()
+}
+
+/// Lists the session `args` ended as sent to this memory ([`sent_file`]). A failed write only means the next run
+/// sends it again, which the server answers as there already.
+fn mark_sent(client: &Client, args: &Value) {
+    use std::io::Write as _;
+    let Some(id) = args["session_id"].as_str() else {
+        return;
+    };
+    let file = sent_file(client);
+    if let Some(dir) = file.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let _ = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&file)
+        .and_then(|mut f| writeln!(f, "{id}"));
+}
+
 /// Ends each session the hooks didn't keep into the memory, as the hooks would have at its end, [`SENDING`] at a
 /// time. A slow or lost answer is tried again; while the server answers nothing, its sessions wait their turn again
 /// and the sending pauses. Only the day's most, the server answering nothing for [`SEND_DOWN_FOR`], or
@@ -1843,11 +1896,13 @@ async fn send(client: &Client, sessions: &[Session], console: &Console) -> Index
             Ok(_) => {
                 done.sent += 1;
                 (refused, down_since) = (0, None);
+                mark_sent(&client, &args);
             }
             // Sent by an earlier index, or by a try of this one whose answer was lost: the server found it ended.
             Err(e) if super::session_gone(&e) || format!("{e:#}").contains("has ended") => {
                 done.already += 1;
                 (refused, down_since) = (0, None);
+                mark_sent(&client, &args);
             }
             // At the day's most: the rest would fare the same.
             Err(e) if e.downcast_ref::<Capped>().is_some() => {

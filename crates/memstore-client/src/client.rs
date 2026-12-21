@@ -217,7 +217,7 @@ impl Config {
 /// Written readable by the owner only: credentials sit beside the config. Written whole to a file of its own and
 /// renamed into place, so a reader (a hook starting while another renews) never sees half a file, and the file
 /// ends up owner-only even if it was looser before.
-fn write_private(name: &str, text: &str) -> Result<()> {
+pub(crate) fn write_private(name: &str, text: &str) -> Result<()> {
     let dir = config_dir();
     std::fs::create_dir_all(&dir)?;
     let path = dir.join(name);

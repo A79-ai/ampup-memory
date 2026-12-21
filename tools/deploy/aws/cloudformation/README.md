@@ -1,8 +1,8 @@
 # AmpUp Memory on AWS: one CloudFormation stack
 
 [`memstore.yaml`](memstore.yaml) installs AmpUp Memory in your own AWS account. One stack makes the cluster, the
-memory's bucket, the HTTPS URL, and the org with its first admin. It takes about 20 minutes. You then sign Claude Code
-in with `/ampup-memory:login <Url>`. Everything runs in your account: the memory stays in your bucket and Glue
+memory's bucket, the HTTPS URL, and the org with its first admin. It takes about 25 minutes. You then sign Claude Code
+in with `/ampup-memory:login <Url> --org <Org>` (the stack's `LoginCommand` output). Everything runs in your account: the memory stays in your bucket and Glue
 databases, and model calls go where you choose (`ModelProvider`, no default): Amazon Bedrock in your account,
 OpenRouter with your key, or your own LiteLLM or other OpenAI-compatible gateway. The vendor gets no role in the account. Updates
 come from the deployment agent in the cluster, which pulls signed desired state from the control plane. Support is
@@ -21,7 +21,7 @@ profile you pick), as long as the bootstrap code is published to a bucket in tha
 | Glue databases `ms<id>_memory_*` (made by the engine) | The Iceberg catalog. `<id>` is the first 8 hex digits of the stack's id, so installs in one account and region (one per org, or a reinstall after a delete) each keep their own. Installs made before the prefix keep their unprefixed `memory_*` databases through updates. |
 | Engine and agent roles, with EKS Pod Identity associations | The engine role can use the bucket, the install's `ms<id>_memory_*` Glue databases (and unprefixed `memory_*`, an older install's), and the one Bedrock inference profile. The agent role can read the engine's ECR repository. Each role's trust is pinned to this cluster, the `memstore` namespace and its own service account. |
 | A Secrets Manager secret | The engine's operator admin key (`msk_…`). |
-| A Lambda function, with an EKS access entry, and three custom resources | Applies memstore in the cluster (below), and removes it when the stack is deleted. |
+| A Lambda function, with an EKS access entry, and its custom resources | Applies memstore in the cluster (below), and removes it when the stack is deleted. |
 | A CloudFront distribution with a VPC origin | HTTPS on its `*.cloudfront.net` certificate, with no caching. The VPC origin reaches the internal ALB inside the VPC, and the ALB's security group admits only CloudFront's VPC origin service group, so nothing but this CloudFront reaches it and the hop behind CloudFront never crosses the internet. The VPC origin is named `ampup-memory-<id>-engine` (the stack id's first 8 hex digits): CloudFront names are one per account, so an org's stack in a second region would clash on its stack name. |
 
 What the function applies, in the `memstore` namespace:
@@ -76,13 +76,35 @@ cross-region inference profile) and `KubectlImage` (the enrollment Job's).
 ## Before you create it
 
 - With Bedrock: Anthropic models need a one-time use-case form per account (Bedrock console, Model access). Without
-  it, extraction fails with `AccessDenied` from Bedrock.
+  it, the stack fails within minutes (below), saying so.
 - With OpenRouter or a gateway: its key (and the gateway's URL and model name), typed into the stack's form.
 - A gateway the stack can't reach over the internet: publish it as a PrivateLink endpoint service (a Network Load
   Balancer in front of it) that allows this account, and give the service's name. A gateway outside AWS (on your
   own network, over Direct Connect or VPN) is reached by installing into [your own VPC](#your-own-vpc) that routes to it.
 - The stack needs `CAPABILITY_IAM` (it makes unnamed roles).
 - The region needs room for one more VPC (5 per region by default), unless you install into your own.
+
+### What the stack checks first: the model provider
+
+Before it makes the cluster, the stack calls the model provider you chose once, as the engine would (`ModelCheck`).
+A model the account can't use, or a key the provider refuses, fails the stack within a few minutes with the reason in
+its Events, instead of showing up as an engine alert after an install of about 25 minutes. The bucket isn't made until it
+passes, so a failed launch leaves nothing behind.
+
+| `ModelProvider` | What it calls | It fails when |
+|---|---|---|
+| `bedrock` | Bedrock's Converse with `BedrockModel`, one token, as the stack's bootstrap role (which may invoke that profile only) | Model access for the model isn't enabled in the region (or its use-case form isn't submitted), an SCP or permissions boundary refuses `bedrock:InvokeModel`, or the region doesn't offer the profile |
+| `openrouter` | `GET https://openrouter.ai/api/v1/key` with `ModelApiKey`, which costs nothing, then whether `Model` (if given) is one OpenRouter has | OpenRouter refuses the key, the key's credit limit is used up, or it has no such model |
+| `gateway` | `POST <ModelGatewayUrl>/chat/completions` with `Model`, `max_tokens` 1, `ModelApiKey` as a bearer token and `ModelGatewayCaCert` trusted, as the engine calls it | The gateway refuses the key (401/403), has no such model or isn't OpenAI-compatible at that URL (404, or a 400 naming the model), its certificate isn't trusted, it answers with a redirect (never followed, so the key goes nowhere else), or it doesn't answer at all |
+
+Each call waits at most 20 seconds. A provider that is only busy or down for a moment (throttling, a 5xx) passes:
+only a refusal fails the stack. Not checked:
+
+- A gateway over PrivateLink (`ModelGatewayEndpointService`): only the stack's VPC reaches it, and the check runs
+  before the endpoint exists. A key or model the gateway refuses shows up as an engine alert.
+- A gateway in [your own VPC](#your-own-vpc): the check runs outside any VPC, where the gateway's name may mean
+  another server, so the key is never sent from there. Preflight's reach test tries the gateway from your subnets.
+- An update of a running install: its engine's alerts already say what its provider refuses.
 
 ### Your own VPC
 
@@ -91,6 +113,10 @@ nodes and the internal ALB go in your subnets, and go out through your own NAT g
 It still makes, in your VPC, its own security groups (the ALB's, the gateway endpoint's, the reach test's) and, with
 `ModelGatewayEndpointService`, the endpoint. It changes none of yours. Launch it with
 [`launch-policy-own-vpc.json`](launch-policy-own-vpc.json), which can't make or change network.
+
+`memstore-own-vpc.yaml`, published beside `memstore.yaml`, is the same template for your own VPC only: its form lists
+the account's VPCs and subnets to pick from instead of ids to type, and checks the subnets are the VPC's. A stack
+launched from either is updated from either (the cluster's subnets reach the stack the same way).
 
 Before it makes anything, the stack checks your network and fails within minutes, listing every problem at once
 (`Preflight`):
@@ -187,7 +213,8 @@ tools/deploy/aws/cloudformation/publish.sh <bucket> memstore/latest/ \
 ```
 
 This uploads the function's zip (its key carries a hash, so a stack update picks up new code), then the template
-with those defaults and the zip's location filled in. It prints the template URL. The bucket must be in the stacks'
+with those defaults and the zip's location filled in, and `memstore-own-vpc.yaml` made from it. It prints both
+templates' URLs. The bucket must be in the stacks'
 region, and both objects must be readable by whoever opens the quick-create link. The quick-create link:
 
 ```
@@ -198,7 +225,7 @@ https://console.aws.amazon.com/cloudformation/home?region=us-east-1#/stacks/quic
 
 ## After it's created
 
-- The `LoginCommand` output is the line to run in Claude Code.
+- The `LoginCommand` output is the line to run in Claude Code: `/ampup-memory:login <Url> --org <Org>`.
 - To administer the engine, read the admin key and sign in with it:
   `aws secretsmanager get-secret-value --secret-id <AdminKeySecret output>`, then
   `ampup-memory auth login --server <Url> --api-key …`.

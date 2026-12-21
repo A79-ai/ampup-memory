@@ -4,6 +4,9 @@ One Lambda for every custom resource (and ReachFunction runs its `reach`):
 
 - Custom::Preflight, in a VPC of the buyer's own (VpcId), checks it and its subnets before anything is made in it
   and answers with the subnets the cluster, the ALB and the gateway endpoint go in (`preflight`).
+- Custom::ModelCheck, before the cluster is made, calls the chosen model provider once as the engine would (Bedrock's
+  Converse, OpenRouter's key endpoint, the gateway's chat completions), so a model the account can't use or a key the
+  provider refuses fails the stack within minutes, saying which (`model_check`).
 - Custom::ImageRef parses EngineImage (`<repository>[:<tag>]@sha256:<digest>`) into the repository the agent may run
   from and, for an ECR image, that repository's ARN (the agent role's ECR read).
 - Custom::KubeBase applies what the engine needs before it has a URL: the storage and ingress classes, the
@@ -69,6 +72,9 @@ def handler(event, context):
         elif kind == "Custom::ClusterZones":
             data = cluster_zones(request, props, event.get("PhysicalResourceId", ""))
             physical = f"cluster-zones/{data['A']},{data['B']}" if data else physical
+        elif kind == "Custom::ModelCheck":
+            data = model_check(request, props, deadline)
+            physical = f"model-check/{props.get('ModelProvider') or 'bedrock'}"
         elif kind == "Custom::Preflight":
             data = preflight(request, props, deadline)
             physical = f"preflight/{props['VpcId']}"
@@ -170,7 +176,233 @@ def cluster_zones(request, props, physical):
     return {"A": usable[0], "B": usable[1]}
 
 
-# --- your own VPC (Custom::Preflight) ------------------------------------------------------------------------------
+# --- the model provider (Custom::ModelCheck) -----------------------------------------------------------------------
+
+MODEL_CHECK_TIMEOUT = 20  # seconds for one call to the provider; a check makes at most a few
+
+
+def model_check(request, props, deadline):
+    """Before the cluster is made: one call to the chosen model provider, as the engine would make it, so a model
+    the account can't use or a key the provider refuses fails the stack in a minute, not as an engine alert 25
+    minutes later. A refusal fails; anything that isn't one (throttling, a provider's own outage) passes with a line
+    in the log, so a passing provider never blocks an install.
+
+    - bedrock: Converse with BedrockModel, one token, as the stack's bootstrap role (the same model access the
+      engine's role gets).
+    - openrouter: OpenRouter's key endpoint, which costs nothing, then whether Model (if given) is one it offers.
+    - gateway: a one-token chat completion with Model at ModelGatewayUrl, with ModelApiKey and ModelGatewayCaCert as
+      the engine sends them. Skipped with ModelGatewayEndpointService (PrivateLink: only the VPC reaches it) and in
+      the buyer's own VPC, where the gateway's name may resolve to another server from outside it: the key is never
+      sent anywhere but where the stack's own nodes would send it (Preflight's reach test tries the gateway from the
+      subnets). A redirect is never followed, so the key never goes to another host.
+
+    A stack whose cluster exists already (an update of a running install) isn't checked: the engine is running, and
+    its alerts say what its provider refuses."""
+    if request == "Delete":
+        return {}
+    if cluster_exists(props):
+        print("model check: the cluster exists already, nothing to check")
+        return {"Checked": "no (the install is running)"}
+    provider = props.get("ModelProvider") or "bedrock"
+    if provider == "bedrock":
+        check_bedrock(props, deadline)
+    elif provider == "openrouter":
+        check_openrouter(props)
+    elif provider == "gateway":
+        if (props.get("EndpointService") or "").strip():
+            print("model check: the gateway is reached through PrivateLink, only from inside the VPC; skipped")
+            return {"Checked": "no (PrivateLink gateway)"}
+        if (props.get("VpcId") or "").strip():
+            print("model check: the gateway is reached from your own VPC, where its name may mean another server "
+                  "than from here; skipped (Preflight's reach test tries it from your subnets)")
+            return {"Checked": "no (gateway in your own VPC)"}
+        check_gateway(props)
+    else:
+        raise ValueError(f"ModelProvider {provider!r}: bedrock, openrouter or gateway")
+    return {"Checked": "yes"}
+
+
+def cluster_exists(props):
+    try:
+        boto3.client("eks", region_name=props["Region"]).describe_cluster(name=props["ClusterName"])
+        return True
+    except Exception as e:
+        if aws_code(e) == "ResourceNotFoundException":
+            return False
+        raise
+
+
+def check_bedrock(props, deadline):
+    model, region = props["BedrockModel"], props["Region"]
+    from botocore.config import Config
+    client = boto3.client("bedrock-runtime", region_name=region, config=Config(
+        connect_timeout=MODEL_CHECK_TIMEOUT, read_timeout=MODEL_CHECK_TIMEOUT, retries={"max_attempts": 2}))
+    # The role was made seconds ago: IAM may not yet have it everywhere, so its own refusal is retried a while.
+    iam_until = min(deadline, time.time() + 60)
+    while True:
+        try:
+            client.converse(modelId=model, messages=[{"role": "user", "content": [{"text": "Reply with OK."}]}],
+                            inferenceConfig={"maxTokens": 1})
+            return
+        except Exception as e:
+            code, said = aws_code(e), aws_message(e)
+            if code == "AccessDeniedException" and "not authorized to perform" in said:
+                if time.time() < iam_until:
+                    time.sleep(10)
+                    continue
+                raise ValueError(
+                    f"the stack's role may not invoke {model} in {region}: an SCP or permissions boundary in this "
+                    f"account refuses bedrock:InvokeModel. Allow it for this stack's roles, then launch again. "
+                    f"Bedrock said: {said}") from None
+            if "use case" in said.lower():  # Anthropic's form, whatever code Bedrock gives it
+                raise ValueError(
+                    f"this account hasn't submitted Anthropic's use case form for {model} in {region}: submit it in "
+                    f"the Bedrock console (Model access), wait about 15 minutes, then launch again. "
+                    f"Bedrock said: {said}") from None
+            if code == "AccessDeniedException" or (code in ("ValidationException", "ResourceNotFoundException")
+                                                     and "access" in said.lower()):
+                raise ValueError(
+                    f"Bedrock model access for {model} isn't enabled in {region}: turn it on in the Bedrock "
+                    f"console (Model access, and for an Anthropic model its use case form), then launch again. "
+                    f"Bedrock said: {said}") from None
+            if code in ("ValidationException", "ResourceNotFoundException"):
+                raise ValueError(
+                    f"BedrockModel {model} can't be used in {region}: pick a cross-region inference profile this "
+                    f"region offers (the Bedrock console's Cross-region inference page), then launch again. "
+                    f"Bedrock said: {said}") from None
+            if code in ("ThrottlingException", "ServiceUnavailableException", "ModelNotReadyException",
+                        "InternalServerException", "ModelTimeoutException"):
+                print(f"model check: Bedrock answered {code} ({said}); the model is there, passing")
+                return
+            if not code and any(w in type(e).__name__ for w in ("Timeout", "Endpoint", "Connection")):
+                raise ValueError(f"Bedrock in {region} didn't answer within {MODEL_CHECK_TIMEOUT}s "
+                                       f"({type(e).__name__}: {e}); launch again") from None
+            raise
+
+
+def aws_message(e):
+    return getattr(e, "response", {}).get("Error", {}).get("Message", "") or str(e)
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    """A redirect is answered as it is, never followed: the key is sent only to the host it was given for."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def http(method, url, key="", body=None, context=None):
+    """One HTTP call: (status, body text). Raises OSError (URLError, a timeout, TLS) when nothing answered. A
+    redirect comes back as its own status: it is never followed, so the key never reaches another host."""
+    headers = {"accept": "application/json", "user-agent": "ampup-memory-cloudformation"}
+    data = None
+    if key:
+        headers["authorization"] = f"Bearer {key}"
+    if body is not None:
+        data = json.dumps(body).encode()
+        headers["content-type"] = "application/json"
+    req = urllib.request.Request(url, data=data, method=method, headers=headers)
+    try:
+        opener = urllib.request.build_opener(NoRedirect(), urllib.request.HTTPSHandler(context=context))
+        with opener.open(req, timeout=MODEL_CHECK_TIMEOUT) as r:
+            return r.status, r.read(65536).decode("utf-8", "replace")
+    except urllib.error.HTTPError as e:
+        with e:
+            return e.code, e.read(65536).decode("utf-8", "replace")
+
+
+def said(text, key):
+    """A provider's answer, short and without the key in it (a gateway may echo part of it back)."""
+    text = " ".join((text or "").split())
+    if key:
+        for part in {key, key[:12], key[-8:]}:
+            if part == key or len(part) >= 6:
+                text = text.replace(part, "***")
+    return text[:300]
+
+
+def stack_key(props):
+    arn = props.get("ModelKeySecret")
+    if not arn:
+        return ""
+    return boto3.client("secretsmanager", region_name=props["Region"]).get_secret_value(SecretId=arn)["SecretString"]
+
+
+OPENROUTER = "https://openrouter.ai/api/v1"
+
+
+def check_openrouter(props):
+    key = stack_key(props)
+    try:
+        status, text = http("GET", f"{OPENROUTER}/key", key)
+    except OSError as e:
+        raise ValueError(f"OpenRouter didn't answer ({type(e).__name__}: {e}); launch again") from None
+    if status in (401, 403):
+        raise ValueError(f"OpenRouter refuses ModelApiKey (HTTP {status}: {said(text, key)}): give a key "
+                               "from openrouter.ai/settings/keys, then launch again")
+    if status != 200:
+        print(f"model check: OpenRouter's key endpoint answered HTTP {status}; passing")
+        return
+    try:
+        remaining = json.loads(text).get("data", {}).get("limit_remaining")
+    except ValueError:
+        remaining = None
+    if remaining is not None and remaining <= 0:
+        raise ValueError("ModelApiKey has reached its OpenRouter credit limit: raise the key's limit, then "
+                               "launch again")
+    model = (props.get("Model") or "").strip()
+    if not model or "/" not in model:
+        return
+    try:
+        status, _ = http("GET", f"{OPENROUTER}/models/{urllib.parse.quote(model, safe='/:.-_')}/endpoints")
+    except OSError:
+        return
+    if status == 404:
+        raise ValueError(f"OpenRouter has no model {model}: give Model as openrouter.ai/models names it, or "
+                               "leave it empty for the engine's defaults, then launch again")
+
+
+def check_gateway(props):
+    base, model = props["ModelGatewayUrl"].rstrip("/"), (props.get("Model") or "").strip()
+    url = f"{base}/chat/completions"
+    key = stack_key(props)
+    context = None
+    if base.startswith("https://"):
+        context = ssl.create_default_context()
+        ca = gateway_ca_pem(props)
+        if ca:
+            context.load_verify_locations(cadata=ca)
+    try:
+        status, text = http("POST", url, key, {"model": model, "max_tokens": 1,
+                                               "messages": [{"role": "user", "content": "Reply with OK."}]}, context)
+    except OSError as e:
+        reason = getattr(e, "reason", e)
+        if isinstance(reason, ssl.SSLCertVerificationError):
+            raise ValueError(
+                f"the model gateway's TLS certificate isn't trusted ({reason.verify_message}): give the CA that "
+                f"signed it as ModelGatewayCaCert, then launch again") from None
+        raise ValueError(
+            f"the model gateway at {base} didn't answer ({type(e).__name__}: {reason}): the stack's nodes reach it "
+            f"over the internet, so it must answer there (or give ModelGatewayEndpointService), then launch "
+            f"again") from None
+    if status in (401, 403):
+        raise ValueError(
+            f"the model gateway at {base} refuses {'ModelApiKey' if key else 'calls without a key (give ModelApiKey)'}"
+            f" for {model} (HTTP {status}: {said(text, key)}), then launch again")
+    if status == 404 or (status == 400 and model and model in text):
+        raise ValueError(
+            f"the model gateway at {base} has no model {model} for this key, or the URL isn't its OpenAI-compatible "
+            f"base (POST {url} answered HTTP {status}: {said(text, key)}); fix ModelGatewayUrl or Model, then "
+            "launch again")
+    if 300 <= status < 400:
+        raise ValueError(
+            f"the model gateway at {base} answered POST {url} with a redirect (HTTP {status}): give "
+            "ModelGatewayUrl as the address it answers at itself, then launch again")
+    if status >= 300:
+        print(f"model check: the gateway answered HTTP {status} ({said(text, key)}); not a refusal, passing")
+
+
+# --- your own VPC (Custom::Preflight)------------------------------------------------------------------------------
 
 # Zones CloudFront's VPC origins (the ALB's subnets) can't use, by zone id (zone names map to different zones in each
 # account). EKS_REFUSED above are the zones EKS won't put a cluster's subnets in.
@@ -743,6 +975,7 @@ def kube_base(request, props, deadline):
     enroll(kube, props)
 
     while True:
+        check_enrollment(kube, props)
         ing = kube.get("Ingress", "memstore") or {}
         lbs = ing.get("status", {}).get("loadBalancer", {}).get("ingress") or []
         if lbs and lbs[0].get("hostname"):
@@ -751,6 +984,9 @@ def kube_base(request, props, deadline):
             arn = next((lb["LoadBalancerArn"] for page in elb.get_paginator("describe_load_balancers").paginate()
                         for lb in page["LoadBalancers"] if lb["DNSName"].lower() == host.lower()), None)
             if arn:
+                # Before the Job's pods go (Auto Mode retires their node soon after): a refused token is told
+                # here, with the Job's own words, and not later as a Job that failed without saying why.
+                wait_enrolled(kube, props, deadline)
                 return {"AlbHostname": host, "AlbArn": arn}
         if time.time() > deadline:
             raise TimeoutError("the Ingress has no load balancer yet (kubectl -n memstore describe ingress memstore)")
@@ -812,6 +1048,8 @@ def enroll(kube, props):
                 ],
                 "volumeMounts": [{"name": "work", "mountPath": "/work"}, {"name": "tmp", "mountPath": "/tmp"}],
                 "securityContext": nonroot,
+                # Its last lines stay in the pod's status, where enrollment_refusal reads why it failed.
+                "terminationMessagePolicy": "FallbackToLogsOnError",
             }],
             "containers": [{
                 "name": "store",
@@ -824,6 +1062,84 @@ def enroll(kube, props):
             }],
             "volumes": [{"name": "work", "emptyDir": {"medium": "Memory"}}, {"name": "tmp", "emptyDir": {}}],
         }}}))
+
+
+def token_given(props):
+    """Whether the install was given an enrollment token: KubeBase has the token, KubeEngine only whether it has one."""
+    return bool(props.get("EnrollmentToken", "").strip()) or props.get("EnrollmentGiven") == "true"
+
+
+# `ampup-memory deployment enroll` (crates/memstore/src/deployment.rs) prints `enroll refused (<status>): <error>`.
+REFUSED = re.compile(r"enroll refused \((\d{3})[^)]*\)")
+
+
+def enrollment_refusal(kube, props):
+    """Why the enrollment Job gave up, in the buyer's words; None while it hasn't (running, done, or no token). The
+    token never appears: the CLI doesn't print it, and only the refusal line of the Job's log is kept."""
+    if not token_given(props) or kube.get("Secret", "memstore-deployment") is not None:
+        return None
+    job = kube.get("Job", "memstore-enroll") or {}
+    if not any(c.get("type") == "Failed" and c.get("status") == "True"
+               for c in job.get("status", {}).get("conditions", [])):
+        return None
+    log, ended = "", {}
+    try:
+        pods = kube.call("GET", f"/api/v1/namespaces/{NS}/pods?labelSelector=app%3Dmemstore-enroll")[1]
+        pods = sorted(pods.get("items", []), key=lambda p: p["metadata"].get("creationTimestamp", ""))
+        print(json.dumps({"enrollment_pods": [p.get("status") for p in pods[-2:]]}, default=str))
+        if pods:
+            ended = next((c.get("state", {}).get("terminated") or {} for c in
+                          pods[-1].get("status", {}).get("initContainerStatuses", []) if c.get("name") == "enroll"), {})
+            # The container's last lines (FallbackToLogsOnError), else its log while the pod is still there.
+            log = ended.get("message") or kube.text(
+                f"/api/v1/namespaces/{NS}/pods/{pods[-1]['metadata']['name']}/log?container=enroll&tailLines=20",
+                timeout=10)
+    except Exception as e:
+        print(f"the enrollment Job's log is unreadable: {e}")
+    print(json.dumps({"enrollment_log": log[-2000:]}))
+    m = REFUSED.search(log)
+    status = int(m.group(1)) if m else 0
+    if status == 401:
+        return ("AmpUp's control plane refused this stack's enrollment token: it expired (a Launch stack link works "
+                "for 72 hours) or another stack used it already. Get a new link on the Billing page of AmpUp's "
+                "console, then update this stack with the new link's EnrollmentToken (or delete it and launch from "
+                "the new link)")
+    if status == 429:
+        return ("AmpUp's control plane is turning away enrollments from this network for a few minutes (too many). "
+                "Update the stack again shortly, with the same EnrollmentToken")
+    if status:
+        line = next((ln for ln in log.splitlines() if "enroll refused" in ln), "")[:300]
+        return f"AmpUp's control plane refused the enrollment ({line.strip()})"
+    last = next((ln.strip() for ln in reversed(log.splitlines()) if ln.strip()), "")[:300]
+    if not last:
+        # Its pods are gone (their node was retired), or it ended without a word.
+        how = f" ({ended['reason']}, exit code {ended.get('exitCode')})" if ended.get("reason") else ""
+        return (f"the enrollment Job failed{how} and left no record of why. Most often its token was refused: "
+                "expired (a Launch stack link works for 72 hours) or used by another stack. Get a new link on the "
+                "Billing page of AmpUp's console, then update this stack with its EnrollmentToken")
+    return f"the enrollment Job couldn't reach AmpUp's control plane from the cluster's subnets: {last}"
+
+
+def check_enrollment(kube, props):
+    """Fails the stack once the enrollment Job has given up, with why."""
+    why = enrollment_refusal(kube, props)
+    if why:
+        raise RuntimeError(f"the install didn't enroll: {why}")
+
+
+def wait_enrolled(kube, props, deadline):
+    """With a token: until the deployment credential's Secret exists, so the stack completes only once enrolled."""
+    if not token_given(props):
+        return
+    while kube.get("Secret", "memstore-deployment") is None:
+        check_enrollment(kube, props)
+        if kube.get("Job", "memstore-enroll") is None:
+            raise RuntimeError("the install isn't enrolled and no enrollment is running: get a new link on the Billing "
+                               "page of AmpUp's console, then update this stack with its EnrollmentToken")
+        if time.time() > deadline - 15:
+            raise TimeoutError("the install didn't enroll in time: the enrollment Job is still trying "
+                               "(kubectl -n memstore logs job/memstore-enroll -c enroll)")
+        time.sleep(10)
 
 
 RETIRE_SECS = 180
@@ -1113,7 +1429,11 @@ def agent_objects(props, image):
     repo = props["Repository"]
     role = obj("rbac.authorization.k8s.io/v1", "Role", "memstore-agent", rules=[{
         "apiGroups": ["apps"], "resources": ["deployments"], "resourceNames": ["memstore"],
-        "verbs": ["get", "patch"]}])
+        "verbs": ["get", "patch"]}, {
+        # rotate_key writes the new deployment key here (the engine and the agent read it from their read-only
+        # mounts): this one Secret, patch only, and agent_credential_policy lets the patch change the key alone.
+        "apiGroups": [""], "resources": ["secrets"], "resourceNames": ["memstore-deployment"],
+        "verbs": ["patch"]}])
     binding = obj("rbac.authorization.k8s.io/v1", "RoleBinding", "memstore-agent",
                   roleRef={"apiGroup": "rbac.authorization.k8s.io", "kind": "Role", "name": "memstore-agent"},
                   subjects=[{"kind": "ServiceAccount", "name": "memstore-agent", "namespace": NS}])
@@ -1122,6 +1442,8 @@ def agent_objects(props, image):
         "resources": {"requests": {"storage": "1Gi"}}})
     env = {
         "AMPUP_MEMORY_DEPLOYMENT_CREDENTIAL": "/etc/memstore/deployment.json",
+        # The credential's Secret: a rotation keeps the new key on the state volume, then writes it here.
+        "AMPUP_MEMORY_AGENT_CREDENTIAL_SECRET": "memstore-deployment",
         "AMPUP_MEMORY_AGENT_STATE": "/var/lib/memstore-agent/agent.state.json",
         "AMPUP_MEMORY_AGENT_IMAGE_REPOSITORY": repo,
         "AMPUP_MEMORY_AGENT_DEPLOYMENT": "memstore",
@@ -1172,7 +1494,66 @@ def agent_objects(props, image):
                 {"name": "tmp", "emptyDir": {}},
             ],
         }}})
-    return [role, binding, pvc, deployment] + agent_policy(repo)
+    return [role, binding, pvc, deployment] + agent_policy(repo) + agent_credential_policy()
+
+
+# The data key of memstore-deployment a rotation writes the new key to (`Credential::key_file`: beside deployment.json
+# in the mount, it replaces the key in it), and the shape of its value: an Ed25519 private key's 44 characters of
+# base64. Data is typed bytes but reaches CEL as the API's base64 text (seen on 1.32), so either form is taken.
+KEY_DATA = "deployment.key"
+KEY_DATA_SHAPES = ("^[A-Za-z0-9+/]{59}=$", "^[A-Za-z0-9+/]{43}=$")
+
+
+def agent_credential_policy():
+    """What the agent may change of the Secret memstore-deployment: the key in deployment.key, nothing else.
+
+    CEL sees a Secret's data as the API's base64 text and can't decode it, so the credential's fields can't be compared
+    inside deployment.json. The rotated key goes to a data key of its own instead (deployment.key, which every reader
+    of the mount takes over the key in deployment.json), and every other data key, deployment.json with the control
+    plane, the deployment's id and the pinned control-plane key in it, must stay byte for byte as it was. No key may be
+    added but that one, or removed, and the type and metadata may not change. The agent's Role grants patch on this
+    Secret only (no create, delete, get or list).
+    """
+    variables = [
+        ("newData", "has(object.data) ? object.data : {}"),
+        ("oldData", "has(oldObject.data) ? oldObject.data : {}"),
+    ]
+    validations = [
+        (f'request.operation == "UPDATE" && object.metadata.namespace == "{NS}" && '
+         'object.metadata.name == "memstore-deployment"',
+         "the agent may only update the Secret memstore-deployment"),
+        (" && ".join(f"(has(object.metadata.{f}) ? object.metadata.{f} : {e}) == "
+                     f"(has(oldObject.metadata.{f}) ? oldObject.metadata.{f} : {e})"
+                     for f, e in (("labels", "{}"), ("annotations", "{}"), ("finalizers", "[]"),
+                                  ("ownerReferences", "[]"))),
+         "the agent may not change the Secret's metadata"),
+        ('(has(object.type) ? object.type : "") == (has(oldObject.type) ? oldObject.type : "") && '
+         "has(object.immutable) == has(oldObject.immutable) && "
+         "(!has(object.immutable) || object.immutable == oldObject.immutable)",
+         "the agent may not change the Secret's type"),
+        (f'variables.oldData.all(d, d == "{KEY_DATA}" || (d in variables.newData && '
+         "variables.newData[d] == variables.oldData[d])) && "
+         f'variables.newData.all(d, d == "{KEY_DATA}" || d in variables.oldData)',
+         f"the agent may change only {KEY_DATA} of the Secret"),
+        (f'"{KEY_DATA}" in variables.newData && ('
+         + " || ".join(f'string(variables.newData["{KEY_DATA}"]).matches("{p}")' for p in KEY_DATA_SHAPES) + ")",
+         f"{KEY_DATA} holds a deployment key"),
+    ]
+    policy = obj("admissionregistration.k8s.io/v1", "ValidatingAdmissionPolicy", "memstore-agent-credential",
+                 namespaced=False, spec={
+                     "failurePolicy": "Fail",
+                     "matchConstraints": {"resourceRules": [{
+                         "apiGroups": [""], "apiVersions": ["v1"], "operations": ["CREATE", "UPDATE", "DELETE"],
+                         "resources": ["secrets"], "resourceNames": ["memstore-deployment"]}]},
+                     "matchConditions": [{
+                         "name": "from-the-agent",
+                         "expression": f'request.userInfo.username == "system:serviceaccount:{NS}:memstore-agent"'}],
+                     "variables": [{"name": n, "expression": e} for n, e in variables],
+                     "validations": [{"expression": e, "message": m} for e, m in validations],
+                 })
+    binding = obj("admissionregistration.k8s.io/v1", "ValidatingAdmissionPolicyBinding", "memstore-agent-credential",
+                  namespaced=False, spec={"policyName": "memstore-agent-credential", "validationActions": ["Deny"]})
+    return [policy, binding]
 
 
 def agent_policy(repo):
@@ -1273,8 +1654,9 @@ def kube_engine(request, props, deadline):
             print(f"no CloudFront rule to revoke: {e}")
         try:
             kube = Kube(props["ClusterName"], props["Region"])
-            for kind in ("ValidatingAdmissionPolicyBinding", "ValidatingAdmissionPolicy"):
-                kube.delete(kind, "memstore-agent-limits")
+            for name in ("memstore-agent-limits", "memstore-agent-credential"):
+                for kind in ("ValidatingAdmissionPolicyBinding", "ValidatingAdmissionPolicy"):
+                    kube.delete(kind, name)
         except Exception as e:
             print(f"nothing to delete: {e}")
         return {}
@@ -1301,7 +1683,8 @@ def kube_engine(request, props, deadline):
 
     url = props["PublicUrl"].rstrip("/")
     admin_key = read_secret(kube, "memstore-admin", "admin.key")
-    wait_ready(kube, deadline, access)
+    wait_ready(kube, deadline, access, props)
+    wait_enrolled(kube, props, deadline)
 
     org, admin, auth0_org = props["Org"], props["AdminEmail"], props.get("Auth0Org", "")
     done = []
@@ -1329,10 +1712,12 @@ def kube_engine(request, props, deadline):
 CRASHES = 3
 
 
-def wait_ready(kube, deadline, access):
+def wait_ready(kube, deadline, access, props=None):
     """Until the engine's Deployment has a ready replica. Fails at the deadline, or sooner once the engine keeps
-    crashing, with why in the reason."""
+    crashing or its enrollment was refused, with why in the reason."""
     while True:
+        if props is not None:
+            check_enrollment(kube, props)
         d = kube.get("Deployment", "memstore") or {}
         if d.get("status", {}).get("readyReplicas", 0) >= 1:
             return

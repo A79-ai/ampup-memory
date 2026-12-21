@@ -1,0 +1,29 @@
+# The two engines' catalog for pods.py: crates/memstore/tests/fixtures/rest-catalog's REST fixture and MinIO, on the
+# ports pods.py picks, one project per run (`docker compose -p`), so each run starts from an empty catalog and runs
+# beside others. pods.py brings it up and takes it down.
+services:
+  minio:
+    image: bitnamilegacy/minio:2025.7.23
+    environment:
+      MINIO_ROOT_USER: admin
+      MINIO_ROOT_PASSWORD: password
+      MINIO_DEFAULT_BUCKETS: memstore
+    ports: ["127.0.0.1:${PODS_S3_PORT}:9000"]
+    healthcheck:
+      test: ["CMD", "curl", "-sf", "http://localhost:9000/minio/health/ready"]
+      interval: 2s
+      retries: 60
+
+  rest:
+    image: apache/iceberg-rest-fixture:1.10.0
+    depends_on:
+      minio: { condition: service_healthy }
+    environment:
+      AWS_ACCESS_KEY_ID: admin
+      AWS_SECRET_ACCESS_KEY: password
+      AWS_REGION: us-east-1
+      CATALOG_WAREHOUSE: s3://memstore/warehouse
+      CATALOG_IO__IMPL: org.apache.iceberg.aws.s3.S3FileIO
+      CATALOG_S3_ENDPOINT: http://minio:9000
+      CATALOG_S3_PATH__STYLE__ACCESS: "true"
+    ports: ["127.0.0.1:${PODS_REST_PORT}:8181"]

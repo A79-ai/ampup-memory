@@ -92,8 +92,10 @@ jobs:
         id: kind
         run: |
           case "$GITHUB_REF_NAME" in
-            client-v*) echo "kind=client" >> "$GITHUB_OUTPUT"; echo "version=${GITHUB_REF_NAME#client-}" >> "$GITHUB_OUTPUT" ;;
+            client-v*) echo "kind=client" >> "$GITHUB_OUTPUT"; echo "version=${GITHUB_REF_NAME#client-}" >> "$GITHUB_OUTPUT"
+               echo "KIND=client" >> "$GITHUB_ENV" ;;
             *) echo "kind=server" >> "$GITHUB_OUTPUT"; echo "version=$GITHUB_REF_NAME" >> "$GITHUB_OUTPUT"
+               echo "KIND=server" >> "$GITHUB_ENV"
                # The newest client release out now: this release's client updates as that one (build.rs).
                base=$(git ls-remote --tags origin 'refs/tags/client-v*' | sed -En 's#.*refs/tags/client-v([0-9]+\.[0-9]+\.[0-9]+)$#\1#p' |
                  sort -t. -k1,1n -k2,2n -k3,3n | tail -n 1)
@@ -104,17 +106,20 @@ jobs:
           target: release
       # Intel macOS, cross-compiled: ONNX Runtime built from source (~35 CPU-minutes, so 15 or so on this runner;
       # cached, though a tag's cache serves only that tag's reruns), and Rosetta to run the build's checks.
-      - name: Cache ONNX Runtime for Intel macOS
+      - name: Intel macOS target and Rosetta
         if: matrix.target == 'x86_64-apple-darwin'
+        run: |
+          rustup target add x86_64-apple-darwin
+          arch -x86_64 /usr/bin/true 2>/dev/null || sudo softwareupdate --install-rosetta --agree-to-license
+      - name: Cache ONNX Runtime for Intel macOS
+        if: matrix.target == 'x86_64-apple-darwin' && steps.kind.outputs.kind == 'server'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/onnxruntime
           key: onnxruntime-x86_64-apple-darwin-${{ hashFiles('tools/packaging/licenses/onnxruntime/VERSION', '.github/scripts/onnxruntime-x86_64-apple-darwin.sh') }}
       - name: ONNX Runtime for Intel macOS
-        if: matrix.target == 'x86_64-apple-darwin'
+        if: matrix.target == 'x86_64-apple-darwin' && steps.kind.outputs.kind == 'server'
         run: |
-          rustup target add x86_64-apple-darwin
-          arch -x86_64 /usr/bin/true 2>/dev/null || sudo softwareupdate --install-rosetta --agree-to-license
           .github/scripts/onnxruntime-x86_64-apple-darwin.sh "$RUNNER_TEMP/onnxruntime"
           echo "ORT_LIB_LOCATION=$RUNNER_TEMP/onnxruntime" >> "$GITHUB_ENV"
       # The Studio, which build.rs embeds in ampup-memory from clients/studio/dist: built first, with Node pinned and its
@@ -143,8 +148,10 @@ jobs:
       - name: Install zig and cargo-zigbuild
         if: runner.os == 'Linux'
         run: python3 -m pip install -q ziglang==0.17.1 cargo-zigbuild==0.24.1 && cargo-zigbuild --version
-      # Both, for either kind: the check runs ampup-memory-client against ampup-memory. Only this release's kind is
-      # packaged.
+      # The check runs ampup-memory-client against ampup-memory. A server release builds both. A client release
+      # builds the client alone and checks it against the newest server release, installed as a user would (the
+      # verify job does the same): building a server here only to check against took most of the run, up to two hours
+      # on a Mac, for a binary the release doesn't ship. $SERVER names the server the steps below check with.
       - name: Build
         # --version names the release, which the plugin compares with the latest to keep the client current.
         # tools/packaging/release.toml: the dependencies that do no numeric work optimized for size, which makes the server a
@@ -152,12 +159,12 @@ jobs:
         # The server is the slim build, the release's own ampup-memory (`slim`: no cloud storage backends, ONNX
         # Runtime downloaded on its first local embedding), which fetches the cloud build (the `cloud` job below)
         # when a command needs cloud storage (crates/memstore/src/cloud_build.rs). Intel macOS keeps ONNX Runtime
-        # linked in (Microsoft builds none to download for it). A client release builds it too, to check the client
-        # against.
+        # linked in (Microsoft builds none to download for it). A client release doesn't build it (above).
         env:
           AMPUP_MEMORY_RELEASE: ${{ steps.kind.outputs.version }}
           AMPUP_MEMORY_CLIENT_BASE: ${{ steps.kind.outputs.client_base }}
           TARGET: ${{ matrix.target }}
+          GITHUB_TOKEN: ${{ github.token }} # install.sh's fallback when the releases feed can't be read
         run: |
           slim=(--no-default-features --features slim)
           cross=()
@@ -175,13 +182,23 @@ jobs:
           # (no speed traded, as moving crates to "s" would); the build is slower, its largest crates no longer split
           # across cores: 33 minutes for aarch64 Linux, 37 for x86_64 and 138 for Apple Silicon macOS (its job 2 h 22
           # min of the 3 h it may take). The cloud build, its own job, keeps 16 units.
-          cargo build --release --config tools/packaging/release.toml --locked "${cross[@]}" --bin ampup-memory "${slim[@]}" \
-            --config profile.release.codegen-units=1
+          if [ "$KIND" = server ]; then
+            cargo build --release --config tools/packaging/release.toml --locked "${cross[@]}" --bin ampup-memory "${slim[@]}" \
+              --config profile.release.codegen-units=1
+            built=(ampup-memory ampup-memory-client)
+            server=$PWD/target/release/ampup-memory
+          else
+            # The newest server release for this runner (on the Intel Mac's Apple Silicon runner, its arm64 build, which
+            # the client under Rosetta talks to as to any server).
+            AMPUP_MEMORY_INSTALL_DIR="$RUNNER_TEMP/server" sh install.sh
+            built=(ampup-memory-client)
+            server=$RUNNER_TEMP/server/ampup-memory
+          fi
+          echo "SERVER=$server" >> "$GITHUB_ENV"
           if [ "$TARGET" = x86_64-apple-darwin ]; then
             cargo build --release --config tools/packaging/release.toml --locked "${cross[@]}" --bin ampup-memory-client
             # Where every other platform's build is, for the steps below.
-            cp "$out/ampup-memory" "$out/ampup-memory-client" target/release/
-            file target/release/ampup-memory target/release/ampup-memory-client
+            for b in "${built[@]}"; do cp "$out/$b" target/release/; file "target/release/$b"; done
           elif [ "$RUNNER_OS" = Linux ]; then
             # The client for glibc 2.28 (the `.2.28` suffix is cargo-zigbuild's), where every other build is.
             cargo zigbuild --release --config tools/packaging/release.toml --locked --target "$TARGET.2.28" --bin ampup-memory-client
@@ -189,12 +206,14 @@ jobs:
           else
             cargo build --release --config tools/packaging/release.toml --locked --bin ampup-memory-client
           fi
-          ls -l target/release/ampup-memory target/release/ampup-memory-client
+          ls -l target/release/ampup-memory-client "$server"
       # Stripped before signing (stripping a signed binary breaks its signature), and both checked as they ship.
       - name: Strip
         run: |
-          strip target/release/ampup-memory target/release/ampup-memory-client
-          ls -l target/release/ampup-memory target/release/ampup-memory-client
+          bins=(target/release/ampup-memory-client)
+          if [ "$KIND" = server ]; then bins+=(target/release/ampup-memory); fi
+          strip "${bins[@]}"
+          ls -l "${bins[@]}"
       # The Linux client's glibc floor, from the symbol versions it asks for: no newer than 2.28 (the Platforms note).
       - name: The Linux client needs glibc 2.28 at most
         if: runner.os == 'Linux'
@@ -214,14 +233,20 @@ jobs:
           APPLE_NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
           APPLE_NOTARY_ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
           # The slim server loads ONNX Runtime at run time (Apple Silicon; Intel links it in): macos-sign.sh says why.
-          MACOS_LOADS_LIBRARIES: ${{ matrix.target == 'aarch64-apple-darwin' && 'target/release/ampup-memory' || '' }}
-        run: .github/scripts/macos-sign.sh target/release/ampup-memory target/release/ampup-memory-client
+          MACOS_LOADS_LIBRARIES: ${{ matrix.target == 'aarch64-apple-darwin' && steps.kind.outputs.kind == 'server' && 'target/release/ampup-memory' || '' }}
+        run: |
+          if [ "$KIND" = server ]; then
+            .github/scripts/macos-sign.sh target/release/ampup-memory target/release/ampup-memory-client
+          else
+            .github/scripts/macos-sign.sh target/release/ampup-memory-client
+          fi
       - name: Check the build
-        run: .github/scripts/release-check.sh target/release/ampup-memory target/release/ampup-memory-client
+        run: .github/scripts/release-check.sh "$SERVER" target/release/ampup-memory-client
       # The local embedder as a user's first search runs it, in a fresh home: the slim server downloads ONNX Runtime
       # (checked against the sha256 it pins) and the model, then loads both. On a signed Mac build this is also the
       # check that the hardened runtime lets it load that library (macos-sign.sh's MACOS_LOADS_LIBRARIES).
       - name: The slim server embeds locally
+        if: steps.kind.outputs.kind == 'server'
         run: |
           home=$RUNNER_TEMP/embed-home
           mkdir -p "$home"

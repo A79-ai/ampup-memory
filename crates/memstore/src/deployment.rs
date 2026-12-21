@@ -53,13 +53,34 @@ impl Credential {
         crate::naming::current_state_dir().join("deployment.json")
     }
 
+    /// A key file beside it ([`Credential::key_file`]) holds the key in place of the one in the file: where the
+    /// credential is a Secret the deployment agent may write only the key of (an AWS stack's), a rotation writes it
+    /// there.
     pub fn load(path: &Path) -> Result<Self> {
         let text = std::fs::read_to_string(path)
             .with_context(|| format!("deployment credential {}", path.display()))?;
-        let c: Credential = serde_json::from_str(&text)
+        let mut c: Credential = serde_json::from_str(&text)
             .with_context(|| format!("deployment credential {}", path.display()))?;
-        c.key()?;
+        let key_file = Self::key_file(path);
+        match std::fs::read_to_string(&key_file) {
+            Ok(k) => c.secret_key = k.trim().to_string(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e).with_context(|| format!("{}", key_file.display())),
+        }
+        c.key()
+            .with_context(|| format!("deployment credential {}", path.display()))?;
         Ok(c)
+    }
+
+    /// Where a key that replaces the one in the credential at `path` is kept: `deployment.key` beside
+    /// `deployment.json`.
+    pub fn key_file(path: &Path) -> PathBuf {
+        path.with_extension("key")
+    }
+
+    /// The private key, base64: what [`Credential::key_file`] holds.
+    pub fn secret_key_base64(&self) -> &str {
+        &self.secret_key
     }
 
     /// Written readable by its owner only, through a temporary file so a crash leaves the old one.
@@ -358,28 +379,19 @@ pub async fn report_endpoint(credential: PathBuf, url: String) {
 /// agent's `rotate_key` both rotate): a lock file beside the credential is held throughout.
 pub async fn rotate(path: &Path) -> Result<()> {
     let pending = path.with_extension("rotating");
-    let _held = {
-        let lock = path.with_extension("rotate.lock");
-        let f = open_lock(&lock).with_context(|| format!("{}", lock.display()))?;
-        f.lock()?;
-        f
-    };
+    anyhow::ensure!(
+        !Credential::key_file(path).exists(),
+        "{} holds this credential's key: it is rotated by the deployment agent, which writes that file",
+        Credential::key_file(path).display()
+    );
+    let _held = lock(&path.with_extension("rotate.lock"))?;
     if pending.exists() && settle(path, &pending).await? {
         return Ok(());
     }
-    let mut c = Credential::load(path)?;
-    let (secret, public) = new_key();
-    let proof = sign_with(&secret, &possession_text("rotate", c.deployment.as_str()))?;
-    let old = std::mem::replace(&mut c.secret_key, secret);
-    c.save(&pending)?;
-    c.secret_key = old;
-    let (status, body) = c
-        .call(
-            "POST",
-            "/v1/rotate",
-            &serde_json::json!({"public_key": public, "proof": proof}),
-        )
-        .await?;
+    let c = Credential::load(path)?;
+    let (next, body) = rotation(&c)?;
+    next.save(&pending)?;
+    let (status, body) = c.call("POST", "/v1/rotate", &body).await?;
     anyhow::ensure!(
         status == 200,
         "rotate refused ({status}): {}",
@@ -389,28 +401,84 @@ pub async fn rotate(path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// A rotation that stopped part way (refused, or its answer lost) left its new key in `pending`: whether the control
-/// plane took it is what `/v1/whoami` says to each key. The new key answers: it was taken, and replaces the
-/// credential (true: rotated). It is refused while the credential's own key answers: it never was, and goes
-/// (false: rotate now). Anything else (the control plane unreachable or erring, both keys refused) settles
-/// nothing and leaves both for a person: the one that works may be either.
-async fn settle(path: &Path, pending: &Path) -> Result<bool> {
-    let whoami = |c: Credential| async move {
+/// Hold the lock file at `path` (created if need be) until the answer is dropped: one rotation at a time.
+pub fn lock(path: &Path) -> Result<std::fs::File> {
+    let f = open_lock(path).with_context(|| format!("{}", path.display()))?;
+    f.lock()?;
+    Ok(f)
+}
+
+/// The credential `c` becomes with a new key, and the `POST /v1/rotate` body that registers it (signed by `c`'s
+/// key when sent; the new key proves itself in the body).
+pub fn rotation(c: &Credential) -> Result<(Credential, serde_json::Value)> {
+    let (secret, public) = new_key();
+    let proof = sign_with(&secret, &possession_text("rotate", c.deployment.as_str()))?;
+    let next = Credential {
+        control_plane: c.control_plane.clone(),
+        deployment: c.deployment.clone(),
+        secret_key: secret,
+        control_plane_key: c.control_plane_key.clone(),
+    };
+    Ok((
+        next,
+        serde_json::json!({"public_key": public, "proof": proof}),
+    ))
+}
+
+impl Credential {
+    /// Whether `other` holds the same key.
+    pub fn same_key(&self, other: &Credential) -> bool {
+        self.deployment == other.deployment && self.secret_key == other.secret_key
+    }
+}
+
+/// What the control plane says of a rotation that stopped part way ([`settle_with`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Pending {
+    /// The new key answers: the control plane took it.
+    Taken,
+    /// The new key is refused while the current one answers: it never was.
+    NeverTaken,
+}
+
+/// Whether the control plane took `pending`'s key, by what `/v1/whoami` says to it and to `current`. Anything else
+/// (the control plane unreachable or erring, both keys refused) settles nothing: an error, and both are to be kept,
+/// since the one that works may be either.
+pub async fn settle_with(current: &Credential, pending: &Credential) -> Result<Pending> {
+    async fn whoami(c: &Credential) -> Result<u16> {
         c.call("GET", "/v1/whoami", &serde_json::json!({}))
             .await
             .map(|(status, _)| status)
-    };
-    let stuck = |why: String| {
+    }
+    let refused = |status: u16| matches!(status, 401 | 403);
+    match whoami(pending).await {
+        Ok(200) => Ok(Pending::Taken),
+        Ok(status) if refused(status) => match whoami(current).await {
+            Ok(200) => Ok(Pending::NeverTaken),
+            Ok(status) => anyhow::bail!(
+                "the control plane refuses the new key and answers {status} to the current key"
+            ),
+            Err(e) => anyhow::bail!("the control plane didn't answer: {e:#}"),
+        },
+        Ok(status) => anyhow::bail!("the control plane answered {status}"),
+        Err(e) => anyhow::bail!("the control plane didn't answer: {e:#}"),
+    }
+}
+
+/// A rotation that stopped part way (refused, or its answer lost) left its new key in `pending`: whether the control
+/// plane took it is what `/v1/whoami` says to each key ([`settle_with`]). Taken: it replaces the credential (true:
+/// rotated). Never taken: it goes (false: rotate now). Anything else leaves both for a person.
+async fn settle(path: &Path, pending: &Path) -> Result<bool> {
+    let stuck = |why: anyhow::Error| {
         anyhow::anyhow!(
-            "an earlier rotation stopped part way: {} holds its new key, and {why}. If `ampup-memory deployment whoami --credential {}` answers, move it over {}; otherwise remove it",
+            "an earlier rotation stopped part way: {} holds its new key, and {why:#}. If `ampup-memory deployment whoami --credential {}` answers, move it over {}; otherwise remove it",
             pending.display(),
             pending.display(),
             path.display()
         )
     };
-    let refused = |status: u16| matches!(status, 401 | 403);
-    match whoami(Credential::load(pending)?).await {
-        Ok(200) => {
+    match settle_with(&Credential::load(path)?, &Credential::load(pending)?).await {
+        Ok(Pending::Taken) => {
             std::fs::rename(pending, path)?;
             eprintln!(
                 "deployment: the control plane took the new key an earlier rotation left in {}: {} holds it now",
@@ -419,27 +487,20 @@ async fn settle(path: &Path, pending: &Path) -> Result<bool> {
             );
             Ok(true)
         }
-        Ok(status) if refused(status) => match whoami(Credential::load(path)?).await {
-            Ok(200) => {
-                std::fs::remove_file(pending)?;
-                eprintln!(
-                    "deployment: the control plane never took the new key an earlier rotation left in {}: removed",
-                    pending.display()
-                );
-                Ok(false)
-            }
-            Ok(status) => Err(stuck(format!(
-                "the control plane refuses it and answers {status} to the current key"
-            ))),
-            Err(e) => Err(stuck(format!("the control plane didn't answer: {e:#}"))),
-        },
-        Ok(status) => Err(stuck(format!("the control plane answered {status}"))),
-        Err(e) => Err(stuck(format!("the control plane didn't answer: {e:#}"))),
+        Ok(Pending::NeverTaken) => {
+            std::fs::remove_file(pending)?;
+            eprintln!(
+                "deployment: the control plane never took the new key an earlier rotation left in {}: removed",
+                pending.display()
+            );
+            Ok(false)
+        }
+        Err(e) => Err(stuck(e)),
     }
 }
 
 /// A lock file, created if need be, never truncated (another holder's lock is on it).
-fn open_lock(path: &Path) -> Result<std::fs::File> {
+pub(crate) fn open_lock(path: &Path) -> Result<std::fs::File> {
     let mut o = std::fs::OpenOptions::new();
     o.write(true).create(true).truncate(false);
     #[cfg(unix)]

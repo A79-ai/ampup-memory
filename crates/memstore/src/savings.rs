@@ -39,6 +39,9 @@
 //!   them, what came of their pull requests (merged, kept, review rounds, CI green on the first push), and their
 //!   repeated lookups. What the Overview's comparison of team notes against held out shows beside `saved`'s
 //!   per-session cost, tokens and turns.
+//! - **Their trend (`trend`).** The same routed sessions' figures again, a point a day over a window of
+//!   [`DAILY_UP_TO`] days or less, else a point a week (the oldest point takes the days left over), each by when its
+//!   session ended: `matched`'s sums per arm, and its median cost, tokens and turns over the kinds `saved` compares.
 //!
 //! No minimum: a figure counts from its first session in each arm, and the answer says how many there were. Under
 //! [`EARLY_BELOW`] holdout sessions its state is `early`.
@@ -58,6 +61,9 @@ const RESAMPLES: usize = 1_000;
 const ITT_RESAMPLES: usize = 2_000;
 /// Under this many holdout sessions in the counted kinds, a figure is `early`.
 const EARLY_BELOW: usize = 10;
+/// A window of this many days or fewer has a trend point a day; a longer one, a point a week.
+const DAILY_UP_TO: u64 = 7;
+const DAY_MICROS: i64 = 86_400_000_000;
 /// The fewest people an arm needs before an interval over resampled people is given: with fewer, a resample is a
 /// handful of the same people and its spread says little.
 const MIN_PEOPLE: usize = 5;
@@ -112,7 +118,12 @@ const LEFT_OUT: [&str; 7] = [
 
 /// The answer for `scope`'s sessions ended in the last `days` days.
 pub async fn run(store: &Store, scope: &Scope, days: u64) -> Result<Value> {
-    let since = now_micros() - days as i64 * 86_400_000_000;
+    let now = now_micros();
+    let since = now - days as i64 * DAY_MICROS;
+    // The trend's points, newest last: a day each over a short window, else a week (the oldest takes what's left).
+    let step = if days <= DAILY_UP_TO { 1 } else { 7 };
+    let points = (days / step).max(1) as usize;
+    let mut trend: Vec<[Point; 2]> = vec![Default::default(); points];
     let all = crate::sessions::list(store, scope).await?;
     // The holdout shares and the accounts set apart, the scope's own: the server's shares and no account where the
     // directory can't be read (said in the log).
@@ -203,6 +214,10 @@ pub async fn run(store: &Store, scope: &Scope, days: u64) -> Result<Value> {
         }
         if let Some(k) = kind {
             matched[arm].add(l, &session.prs, told.get(&l.answer_id));
+            let ago = (now - session.ended_at.unwrap_or(now)).max(0) / (step as i64 * DAY_MICROS);
+            let point = &mut trend[points - 1 - (ago as usize).min(points - 1)][arm];
+            point.matched.add(l, &session.prs, told.get(&l.answer_id));
+            point.sessions.push((k.clone(), s));
             routed[arm] += 1;
             routed_by[person].push((k.clone(), arm, s));
             kinds.entry(k).or_default()[arm].push(s);
@@ -268,6 +283,28 @@ pub async fn run(store: &Store, scope: &Scope, days: u64) -> Result<Value> {
                 "kinds": counted(&kinds, &quality),
             })
         });
+        // Each trend point's median cost, tokens and turns, over the kinds `saved` compares (as `per_session`).
+        let trend: Vec<Value> = trend
+            .iter()
+            .enumerate()
+            .map(|(i, p)| {
+                let from = if i == 0 { since } else { now - (points - i) as i64 * step as i64 * DAY_MICROS };
+                let to = now - (points - 1 - i) as i64 * step as i64 * DAY_MICROS;
+                let arm = |a: &Point| {
+                    let per = |f: &dyn Fn(&Sess) -> Option<f64>| {
+                        median(a.sessions.iter().filter(|(k, _)| cost.contains_key(k)).filter_map(|(_, s)| f(s)))
+                    };
+                    let mut v = a.matched.json();
+                    v["per_session"] = json!({
+                        "cost_usd": per(&|s| s.cost),
+                        "tokens": per(&|s| s.tokens.map(|t| t as f64)),
+                        "turns": per(&|s| s.turns.map(|t| t as f64)),
+                    });
+                    v
+                };
+                json!({"from": from, "to": to, "advice": arm(&p[0]), "holdout": arm(&p[1])})
+            })
+            .collect();
         let holdout_counted = cost.values().map(|k| k[1].len()).sum::<usize>();
         let cost_empty = cost.is_empty();
         let handover = itt(&handover_rows, people_n, crate::sessions::HANDOVER);
@@ -279,6 +316,7 @@ pub async fn run(store: &Store, scope: &Scope, days: u64) -> Result<Value> {
             cost_empty,
             itt(&rows, people_n, "advice"),
             (handover, handover_held),
+            trend,
         )
     })
     .await?;
@@ -289,6 +327,7 @@ pub async fn run(store: &Store, scope: &Scope, days: u64) -> Result<Value> {
         cost_empty,
         mut itt,
         (mut handover, handover_held),
+        trend,
     ) = figures;
     let ended = sessions + left_out.values().map(|a| a[0] + a[1]).sum::<usize>();
     let left: serde_json::Map<String, Value> = LEFT_OUT
@@ -322,6 +361,7 @@ pub async fn run(store: &Store, scope: &Scope, days: u64) -> Result<Value> {
         },
         "coverage": {"sessions": sessions, "with_usage": with_usage, "unpriced": unpriced},
         "matched": {"compares": "routed_only", "advice": matched[0].json(), "holdout": matched[1].json()},
+        "trend": {"step_days": step, "points": trend},
         "population": {"ended": ended, "counted": sessions, "left_out": left},
         "holdout": {
             "share": share,
@@ -387,6 +427,14 @@ impl Matched {
         json!({"sessions": self.sessions, "stepped_in": self.stepped.json(), "rules": self.rules.json(),
                "prs": self.prs.json()})
     }
+}
+
+/// One arm's routed sessions at one trend point: their [`Matched`] sums, and each one's kind and figures for the
+/// point's medians.
+#[derive(Default, Clone)]
+struct Point {
+    matched: Matched,
+    sessions: Vec<(String, Sess)>,
 }
 
 /// What came of sessions' pull requests: of the sessions that opened or pushed to one, those whose pull request
