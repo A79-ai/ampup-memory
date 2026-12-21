@@ -552,6 +552,10 @@ function TraceSessions({
   const [typed, setTyped] = useState("");
   // The Overview's figure opened in full, if any: its Filter then picks among them.
   const [metric, setMetric] = useState<string | null>(null);
+  // Leaving the Overview closes it: back on it, the Overview shows again.
+  useEffect(() => {
+    if (!overview) setMetric(null);
+  }, [overview]);
   const [q, setQ] = useState("");
   useEffect(() => {
     const t = setTimeout(() => setQ(typed.trim()), 300);
@@ -1225,7 +1229,7 @@ function TraceSessions({
             open={metric}
             onOpen={setMetric}
           />
-          {(appRuns.a?.total.traces ?? 0) > 0 && (
+          {!metric && (appRuns.a?.total.traces ?? 0) > 0 && (
             <section className="trc-all-apps" aria-labelledby="trc-all-apps-h">
               <h2 id="trc-all-apps-h">Applications</h2>
               <p className="ap-muted">
