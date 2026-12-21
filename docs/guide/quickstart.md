@@ -78,8 +78,9 @@ on, start it with a key:
 OPENROUTER_API_KEY=... ampup-memory serve --local
 ```
 
-It reads every episode into facts (goal-blind extraction, on by default; `AMPUP_MEMORY_EXTRACT_GOAL_BLIND=0` turns it
-off). Other providers (Anthropic, Gemini, OpenAI-compatible,
+It learns advice with that model and ranks what a search finds. Episodes are searched as text; a model reads them
+into facts only where you turn that on: start it with `AMPUP_MEMORY_EXTRACT_GOAL_BLIND=1` (on a server with orgs,
+`ampup-memory org settings <org> --extract true` turns it on for one). Other providers (Anthropic, Gemini, OpenAI-compatible,
 Bedrock, Vertex AI, a local Ollama, your own Claude Code or Codex sign-in) are in [models.md](models.md) and
 [configuration.md](configuration.md#models).
 

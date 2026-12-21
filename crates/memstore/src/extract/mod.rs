@@ -1,12 +1,19 @@
 //! Fact extraction inside the engine: an LLM reads committed episodes and the facts it finds are committed
 //! with a record of what it read ([`crate::Extraction`]), so every episode is read once per extractor.
 //!
-//! The episodes the scope schema's `extract` section names are extracted with what the schema declares ([`goals`],
-//! goal-oriented extraction). The goal-blind prompt below reads the episodes it doesn't name, in every org's scopes
-//! (`serve --local`'s too) unless its admins turned that off (`set_settings {extract: false}`), and nowhere at all
-//! with `AMPUP_MEMORY_EXTRACT_GOAL_BLIND=0` ([`goal_blind_in`]). No episode is read by both. Starter documents (a
-//! repo's CLAUDE.md and rules, a person's agent memory files, under [`STARTER`]) are read goal-blind everywhere: they
-//! are few and small, and a new team's first sessions recall them. The engine's own documents (compiled skills, learned advice) are never read ([`typed`]).
+//! No model reads a scope's episodes unless its admins turned that on (`set_settings {extract: true}`) or the
+//! server did for every scope (`AMPUP_MEMORY_EXTRACT_GOAL_BLIND=1`) ([`model_reads_in`]): a search answers with the
+//! episodes' own text. Off, the episodes the scope schema's `extract` section names are still visited, and the facts
+//! their type writes with no model (a meeting's attendees, a record's changed fields) are committed; nothing is
+//! asked of a model.
+//!
+//! On, the episodes the scope schema's `extract` section names are extracted with what the schema declares
+//! ([`goals`], goal-oriented extraction), and the goal-blind prompt below reads the episodes it doesn't name,
+//! nowhere at all with `AMPUP_MEMORY_EXTRACT_GOAL_BLIND=0` ([`goal_blind_in`]). No episode is read by both. Starter
+//! documents (a repo's CLAUDE.md and rules, a person's agent memory files, under [`STARTER`]) are read goal-blind
+//! wherever the scope's `extract` setting is on, that variable set to `0` or not: they are few and small, and a new
+//! team's first sessions recall them. The engine's own documents (compiled skills, learned advice) are never read
+//! ([`typed`]).
 //!
 //! The prompt and the grounding rule are the GCP ingest's (`tools/deploy/gcp/ingest.sh`): nine kinds of fact a
 //! teammate would want remembered, each with a verbatim quote of at least 12 characters that occurs in the
@@ -3690,11 +3697,12 @@ pub use memstore_client::STARTER;
 const STARTER_DOCUMENTS: usize = 200;
 
 /// Which of `scope`'s episodes no goal reads are extracted: all of them (`Some(None)`) where [`goal_blind_in`],
-/// else its starter documents (`Some(Some(ids))`): the newest version of each of the first [`STARTER_DOCUMENTS`],
-/// written as the hooks write them (a person's note, `/remember` or `remember_memory`: ingest can't sign one), so
-/// rewriting one over and over is read once per change and a corpus can't pass for one, and the records of
-/// sessions that ended ([`session_record`], unless [`extract_sessions`] is off); none where the scope's
-/// admins turned extraction off in so many words (`set_settings {extract: false}`).
+/// else, where the scope's admins turned extraction on (`set_settings {extract: true}`) and the server turned the
+/// goal-blind reads off, its starter documents (`Some(Some(ids))`): the newest version of each of the first
+/// [`STARTER_DOCUMENTS`], written as the hooks write them (a person's note, `/remember` or `remember_memory`: ingest
+/// can't sign one), so rewriting one over and over is read once per change and a corpus can't pass for one, and the
+/// records of sessions that ended ([`session_record`], unless [`extract_sessions`] is off); none where nothing
+/// turned extraction on.
 async fn unclaimed(store: &Store, scope: &Scope) -> Result<Option<Option<HashSet<String>>>> {
     if goal_blind_in(store, scope).await {
         return Ok(Some(None));
@@ -3702,7 +3710,7 @@ async fn unclaimed(store: &Store, scope: &Scope) -> Result<Option<Option<HashSet
     // Off unless the directory says otherwise: one that can't be read turns nothing on.
     let on = crate::people::directory::Directory::load(store)
         .await
-        .is_ok_and(|d| d.extracts_starter(scope));
+        .is_ok_and(|d| d.extracts(scope));
     if !on {
         return Ok(None);
     }
@@ -3724,25 +3732,37 @@ fn starter(ep: &Episode, ids: &HashSet<String>) -> bool {
 }
 
 /// Whether `scope`'s episodes no goal reads are extracted goal-blind: as the server's `AMPUP_MEMORY_EXTRACT_GOAL_BLIND`
-/// says where it is set ([`goal_blind`]), else as the scope's `extract` setting does: on in every org's scopes
-/// (`serve --local`'s default org too) unless its admins turned it off (`set_settings {extract: false}`), off in a
-/// person's own (`user:`) ([`crate::people::directory::Directory::extracts_unclaimed`]).
+/// says where it is set ([`goal_blind`]), else as the scope's `extract` setting does: off unless its admins turned
+/// it on (`set_settings {extract: true}`), in `serve --local`'s default org too, and off in a person's own (`user:`)
+/// ([`crate::people::directory::Directory::extracts`]).
 pub async fn goal_blind_in(store: &Store, scope: &Scope) -> bool {
     match goal_blind() {
         Some(on) => on,
         None => crate::people::directory::Directory::load(store)
             .await
-            .is_ok_and(|d| d.extracts_unclaimed(scope)),
+            .is_ok_and(|d| d.extracts(scope)),
     }
 }
 
-/// Which of `eps` (episodes on `scope`'s main) extraction reads for facts, as [`run`] picks them: those the schema's
-/// contract names, and of the rest those goal-blind extraction reads ([`unclaimed`]: all of them where
-/// [`goal_blind_in`], else its starter documents unless the scope's admins turned extraction off). Whether they were
-/// read already isn't asked. What `/learn`'s receipt says of what a person just added: the scope's `extract`
-/// setting alone doesn't say, since a schema's contract reads what it names whatever that setting is.
+/// Whether a model reads `scope`'s episodes for facts at all: where the server turned extraction on for every scope
+/// (`AMPUP_MEMORY_EXTRACT_GOAL_BLIND=1`), else where the scope's admins did (`set_settings {extract: true}`). Off
+/// otherwise, and where the directory can't be read. What the schema's contract asks before it asks a model anything
+/// ([`goals::run`]): off, it visits the episodes it names and commits only what their type writes with no model.
+/// The server's `=0` turns the goal-blind reads off ([`goal_blind_in`]), not this: a scope whose admins turned
+/// extraction on keeps its contract's reads, as before.
+pub async fn model_reads_in(store: &Store, scope: &Scope) -> bool {
+    goal_blind() == Some(true)
+        || crate::people::directory::Directory::load(store)
+            .await
+            .is_ok_and(|d| d.extracts(scope))
+}
+
+/// Which of `eps` (episodes on `scope`'s main) a model reads for facts, as [`run`] picks them: none where no model
+/// reads the scope ([`model_reads_in`]); else those the schema's contract names, and of the rest those goal-blind
+/// extraction reads ([`unclaimed`]: all of them where [`goal_blind_in`], else its starter documents). Whether they
+/// were read already isn't asked. What `/learn`'s receipt says of what a person just added.
 pub async fn reads(store: &Store, scope: &Scope, eps: &[Episode]) -> Result<HashSet<String>> {
-    if eps.is_empty() {
+    if eps.is_empty() || !model_reads_in(store, scope).await {
         return Ok(HashSet::new());
     }
     let contract = goals::contract_on(store, scope, MAIN).await?;

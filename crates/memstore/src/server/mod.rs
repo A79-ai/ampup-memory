@@ -1243,7 +1243,7 @@ pub async fn serve_with(
             .and_then(|v| v.parse().ok())
             .map_or(Duration::from_secs(5), Duration::from_secs);
         eprintln!(
-            "extracting facts with {}{} where a scope's schema extracts{}",
+            "extracting facts with {}{} {}",
             ex.id(),
             if ex.batched() {
                 " through OpenRouter's Batch API"
@@ -1251,11 +1251,18 @@ pub async fn serve_with(
                 ""
             },
             match crate::extract::goal_blind() {
-                Some(true) => ", and goal-blind for the rest, on every scope",
-                Some(false) => " (AMPUP_MEMORY_EXTRACT_GOAL_BLIND=0: not the rest, on any scope)",
+                Some(true) => {
+                    "on every scope: where its schema extracts, and goal-blind for the rest \
+                     (AMPUP_MEMORY_EXTRACT_GOAL_BLIND=1)"
+                }
+                Some(false) => {
+                    "where a scope's `extract` setting is true and its schema extracts \
+                     (AMPUP_MEMORY_EXTRACT_GOAL_BLIND=0: not the rest, on any scope)"
+                }
                 None => {
-                    ", and goal-blind for the rest where a scope's `extract` setting isn't false \
-                     (AMPUP_MEMORY_EXTRACT_GOAL_BLIND=0: nowhere)"
+                    "only where a scope's `extract` setting is true (off by default: elsewhere only the facts \
+                     an episode's type writes with no model; AMPUP_MEMORY_EXTRACT_GOAL_BLIND=1 turns it on \
+                     everywhere)"
                 }
             }
         );
@@ -20687,7 +20694,10 @@ async fn doctor_report(
             "why": embeddings.why,
             "keyword_only": embeddings.keyword_only,
         },
-        // Whether what's remembered with no goal reading it (a Claude Code session, a note) becomes facts.
+        // Whether a model reads the scope's episodes for facts at all (off unless its `extract` setting is true, or
+        // the server turned it on everywhere), and whether what's remembered with no goal reading it (a Claude Code
+        // session, a note) becomes facts.
+        "extract": crate::extract::model_reads_in(&store, scope).await,
         "extract_unclaimed": crate::extract::goal_blind_in(&store, scope).await,
         // What extraction here refused since the server started: facts dropped, and the last episode whose
         // every fact was refused.
