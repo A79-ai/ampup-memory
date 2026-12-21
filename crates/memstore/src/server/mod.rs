@@ -12764,10 +12764,11 @@ async fn skill_review_op(
                 let identified = by.as_deref().is_some_and(crate::auth::is_user_id);
                 let mine = by.map(|u| crate::auth::norm_id(&u)) == Some(me);
                 v["may_delete"] = json!(may_review || mine);
-                // Who reads it, and whether this reader may change that (by importing it again): its importer.
+                // Who reads it, and whether this reader may change that (importing it again, naming it): its importer
+                // or an admin.
                 v["share"] = json!(rs::shared_with(session, &s));
                 v["readers"] = json!(rs::readers(session, &s));
-                v["may_share"] = json!(identified && mine);
+                v["may_share"] = json!(identified && (may_review || mine));
             }
             // A repository's skill the team imported a copy of too, both of which this reader reads: the copy, whether
             // it is the same file, and how often it was used outside the repository (where the copy, not the
@@ -12884,6 +12885,27 @@ async fn skill_review_op(
             };
             // Who reads them: the importer alone unless the import says otherwise.
             let share = rs::Share::parse(args["share"].as_str()).map_err(|e| bad(&e))?;
+            // One imported skill named (`skill`), imported again for other readers: by its importer or an admin, who
+            // otherwise would import a copy of their own.
+            if args["skill"].is_string() {
+                let [(_, body)] = files.as_slice() else {
+                    return Err(bad("an import naming a skill takes that skill alone"));
+                };
+                let s = one().await?;
+                let Some(by) = rs::importer(session, store, &s).await? else {
+                    return Err(bad(
+                        "only an imported skill is imported again for other readers",
+                    ));
+                };
+                if !may_review && crate::auth::norm_id(&by) != crate::auth::norm_id(who.user()) {
+                    return Err(bad(
+                        "who reads an imported skill is changed by whoever imported it or the memory's admins",
+                    ));
+                }
+                return rs::reshare(store, scope, who, may_review, &s, &by, body, &share)
+                    .await
+                    .map_err(refused);
+            }
             rs::import(store, scope, who, may_review, &files, on_duplicate, &share)
                 .await
                 .map_err(refused)

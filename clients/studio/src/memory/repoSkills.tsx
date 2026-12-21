@@ -138,7 +138,7 @@ type Detail = Omit<Summary, "proposal"> & {
   /** An imported skill's readers (its ACL), and who reads it as an import says it: `me`, `group:<g>` or `org`. */
   readers?: string[];
   share?: string;
-  /** Whether this reader may change who reads it (by importing it again): they imported it. */
+  /** Whether this reader may change who reads it (importing it again, naming it): they imported it, or they are an admin. */
   may_share?: boolean;
   /** A repository's skill the team imported a copy of too (both read by this reader): the copy, and whether it is the
    * same file. The repository's comes first: the copy is hidden from this reader's list. */
@@ -1434,7 +1434,13 @@ function SkillPage({
     setSharing(true);
     setError(null);
     reshareSkill(sel, skill, share)
-      .then(() => call<Detail>(sel, "skills", { op: "get", skill }).then(setD))
+      .then(() =>
+        call<Detail>(sel, "skills", { op: "get", skill }).then(setD, (e: Error) => {
+          // An admin who kept another person's skill to them reads it no more: back to the list.
+          if (share === "me") onDeleted();
+          else throw e;
+        }),
+      )
       .catch((e: Error) => setError(e.message))
       .finally(() => setSharing(false));
   };
@@ -2256,7 +2262,10 @@ export function RepoSkills({
                         <span className="rs-bulk-acts">
                           <span className="ap-muted">Who reads it</span>
                           <button type="button" className="btn" disabled={deleting} onClick={() => sharePicked("me")}>
-                            <Icon name="lock" size={12} /> Only you
+                            <Icon name="lock" size={12} />{" "}
+                            {(list ?? []).filter((s) => picked.has(s.key)).every((s) => !!me && s.owner === me)
+                              ? "Only you"
+                              : "Only its importer"}
                           </button>
                           <button type="button" className="btn" disabled={deleting} onClick={() => sharePicked("org")}>
                             <Icon name="user" size={12} /> Everyone
@@ -2542,18 +2551,18 @@ function NoRepos({
 }
 
 /**
- * Who reads an imported skill, changed by importing its text again with `share`: the engine then sets every version's
- * readers at once (and refuses a name someone else shared). Only its importer may: an import by anyone else would be
- * their own copy.
+ * Who reads an imported skill, changed by importing its text again with `share`, naming it: the engine then sets every
+ * version's readers at once, counted from its importer (and refuses a name someone else shared). Its importer or an
+ * admin may.
  */
 async function reshareSkill(sel: Selection, key: string, share: string) {
   const d = await call<Detail>(sel, "skills", { op: "get", skill: key });
-  if (!d.may_share) throw new Error("only the person who imported it can change who reads it");
+  if (!d.may_share) throw new Error("only the person who imported it or an admin can change who reads it");
   const r = await call<{ refused: { why: string }[] }>(sel, "skills", {
     op: "import",
+    skill: key,
     skills: [{ path: `${d.name}/SKILL.md`, body: d.body }],
     share,
-    duplicates: "import",
   });
   const no = r.refused[0];
   if (no) throw new Error(no.why);

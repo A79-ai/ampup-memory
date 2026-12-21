@@ -2735,9 +2735,10 @@ async fn the_sources_index_answers_a_reader_nothing_of_others_and_drops_what_a_d
 /// An imported skill is deleted by whoever imported it or an admin, nobody else: deleted, no reader is served it, and
 /// the same SKILL.md imported again later is a skill again (a delete doesn't hold for good against its text).
 #[tokio::test(flavor = "multi_thread")]
-async fn an_imported_skill_is_deleted_by_its_importer_or_an_admin() {
-    if !crate::own_process("org_retract::an_imported_skill_is_deleted_by_its_importer_or_an_admin")
-    {
+async fn an_imported_skill_is_reshared_or_deleted_by_its_importer_or_an_admin() {
+    if !crate::own_process(
+        "org_retract::an_imported_skill_is_reshared_or_deleted_by_its_importer_or_an_admin",
+    ) {
         return;
     }
     let issuer = start_idp().await;
@@ -2824,6 +2825,41 @@ async fn an_imported_skill_is_deleted_by_its_importer_or_an_admin() {
 
     // Bob imports it for the org; Carol reads it but may not delete it.
     let (status, v) = skills(&bob, import.clone()).await;
+    assert_eq!(status, 200, "{v}");
+    until(&carol, true).await;
+
+    // Imported again naming it, for other readers: Carol, neither its importer nor an admin, may not; an admin may,
+    // with its text as it is, and readers are counted from Bob (kept to himself, he reads it and she doesn't).
+    let again = |share: &str, body: &str| {
+        let mut v = import.clone();
+        v["skill"] = json!("deploy");
+        v["share"] = json!(share);
+        v["skills"][0]["body"] = json!(body);
+        v
+    };
+    let text = import["skills"][0]["body"].as_str().unwrap();
+    let (status, v) = skills(&carol, json!({"op": "get", "skill": "deploy"})).await;
+    assert_eq!((status, &v["may_share"]), (200, &json!(false)), "{v}");
+    let (status, v) = skills(&carol, again("me", text)).await;
+    assert_eq!(status, 400, "only its importer or an admin: {v}");
+    let (status, v) = skills(&alice, json!({"op": "get", "skill": "deploy"})).await;
+    assert_eq!((status, &v["may_share"]), (200, &json!(true)), "{v}");
+    let (status, v) = skills(
+        &alice,
+        again("me", "---\nname: deploy\n---\n\nRewritten.\n"),
+    )
+    .await;
+    assert_eq!(
+        status, 400,
+        "an admin changes who reads it, never its text: {v}"
+    );
+    assert!(served(&carol).await);
+    let (status, v) = skills(&alice, again("me", text)).await;
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(v["updated"][0]["share"], "me", "{v}");
+    until(&carol, false).await;
+    assert!(served(&bob).await, "kept to its importer, not to the admin");
+    let (status, v) = skills(&bob, again("org", text)).await;
     assert_eq!(status, 200, "{v}");
     until(&carol, true).await;
     let (status, v) = skills(&carol, json!({"op": "get", "skill": "deploy"})).await;
