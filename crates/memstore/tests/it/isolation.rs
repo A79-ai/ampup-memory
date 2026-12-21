@@ -643,9 +643,7 @@ async fn no_read_path_returns_memory_from_outside_the_callers_scope() {
     );
     // An application's agent traces, sent over OTLP (`/v1/traces`) with the org's ingest key, reach only the readers
     // the sender names in `x-memstore-readers`: here carol alone. OTLP carries no readers, so a batch naming none, or
-    // everyone, is refused, and only an ingest key sends one: not a reader key or another org's writer key. A person
-    // who writes the org's memory sends their own coding agent's (Claude Code's `otelHeadersHelper` hands it their
-    // sign-in) to themselves alone: naming anyone else, or everyone, is refused, as is a person of another org.
+    // everyone, is refused, and only an ingest key sends one: not a reader key, another org's writer key or a person.
     let export = otlp_export(TRACE);
     let send = |bearer: String, readers: &'static str| {
         let export = export.clone();
@@ -667,37 +665,82 @@ async fn no_read_path_returns_memory_from_outside_the_callers_scope() {
         (a_ingest.clone(), "*", 400),
         (a_reader.clone(), "user:carol@acme.com", 403),
         (b_writer.clone(), "user:carol@acme.com", 403),
-        (carol.clone(), "user:dan@acme.com", 403),
-        (carol.clone(), "user:carol@acme.com,user:dan@acme.com", 403),
-        (carol.clone(), "*", 403),
+        (carol.clone(), "user:carol@acme.com", 403),
     ] {
         let (status, raw) = send(bearer, readers).await;
         assert_eq!(status, want, "traces for {readers:?}: {raw}");
     }
-    // A person of another org, into acme's memory: refused.
-    let r = CLIENT
-        .post(format!("{s}/v1/traces?org=acme"))
-        .bearer_auth(id_token(&issuer, "erin@globex.com"))
-        .header("content-type", "application/json")
-        .header("x-memstore-readers", "user:erin@globex.com")
-        .body(export.to_string())
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(
-        r.status().as_u16(),
-        403,
-        "erin's traces into acme: {}",
-        r.text().await.unwrap()
-    );
-    // A person's own export, to herself, is taken; `/ingest` stays an ingest key's alone.
-    let (status, raw) = send(carol.clone(), "user:carol@acme.com").await;
-    assert_eq!(status, 200, "carol's own coding agent's traces: {raw}");
-    let body = json!({"episodes": [{"source": "doc:carol", "body": "x", "acl": ["user:carol@acme.com"], "occurred_at": 1_765_400_000_000_000i64}]});
-    let (status, raw) = post(&format!("{s}/ingest?org=acme"), &carol, &body).await;
-    assert_eq!(status, 403, "carol through /ingest: {raw}");
     let (status, raw) = send(a_ingest.clone(), "user:carol@acme.com").await;
     assert_eq!(status, 200, "{raw}");
+    // A member's personal ingest key (`init`'s, for their coding agent's export): carol makes her own, signed in as
+    // herself, and it sends her traces to her alone, to `/v1/traces` and `/v1/logs` only. Naming anyone else as a
+    // reader, or a source, is refused when it is made; a person of another org makes none in acme; and an export it
+    // sends naming anyone but carol, or everyone, is refused, as are `/ingest` and every read.
+    let carol_otel = format!("msk_{}carolotel", uuid::Uuid::new_v4().simple());
+    let expires = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64
+        + 86_400;
+    let personal = |name: &str, key: &str, extra: Value| {
+        let mut c = json!({"op": "create_key", "org": "acme", "name": name, "role": "ingest",
+                           "personal": true, "key": key, "expires_at": expires});
+        for (k, v) in extra.as_object().unwrap() {
+            c[k] = v.clone();
+        }
+        c
+    };
+    let other = || format!("msk_{}other", uuid::Uuid::new_v4().simple());
+    for (bearer, change, want) in [
+        (
+            carol.clone(),
+            personal(
+                "otel_dan",
+                &other(),
+                json!({"readers": ["user:dan@acme.com"]}),
+            ),
+            400,
+        ),
+        (
+            carol.clone(),
+            personal("otel_src", &other(), json!({"sources": ["email:"]})),
+            400,
+        ),
+        (
+            id_token(&issuer, "erin@globex.com"),
+            personal("otel_erin", &other(), json!({})),
+            403,
+        ),
+        (
+            carol.clone(),
+            personal("otel_carol", &carol_otel, json!({})),
+            200,
+        ),
+    ] {
+        let (status, body) = post(&format!("{s}/admin?org=acme"), &bearer, &change).await;
+        assert_eq!(status, want, "{change}: {body}");
+    }
+    for (readers, want) in [
+        ("user:dan@acme.com", 403),
+        ("user:carol@acme.com,user:dan@acme.com", 403),
+        ("*", 403),
+        ("user:carol@acme.com", 200),
+        ("", 200),
+    ] {
+        let (status, raw) = send(carol_otel.clone(), readers).await;
+        assert_eq!(
+            status, want,
+            "carol's personal key, traces for {readers:?}: {raw}"
+        );
+    }
+    let body = json!({"episodes": [{"source": "doc:carol", "body": "x", "acl": ["user:carol@acme.com"], "occurred_at": 1_765_400_000_000_000i64}]});
+    let (status, raw) = post(&format!("{s}/ingest"), &carol_otel, &body).await;
+    assert_eq!(
+        status, 403,
+        "carol's personal ingest key through /ingest: {raw}"
+    );
+    let (status, raw) = post(&format!("{s}/search"), &carol_otel, &json!({"query": "x"})).await;
+    assert_eq!(status, 403, "carol's personal ingest key reading: {raw}");
     // An ingest key made with readers names them for every export it sends, as a tracing platform's project key
     // does: the exporter sends the key alone, and what it sends reaches carol alone, as above (every other caller
     // below is refused the trace). An export's x-memstore-readers may narrow the key's readers, never widen them:
@@ -1602,7 +1645,7 @@ async fn no_read_path_returns_memory_from_outside_the_callers_scope() {
     let (alice_key, c) = personal("alice_cli", "reader");
     let (status, raw) = post(&format!("{s}/admin"), &person("alice@acme.com"), &c).await;
     assert_eq!(status, 200, "alice's personal key: {raw}");
-    // Refused: a member making a service key, a personal key of a team or a writing-only role or with no expiry,
+    // Refused: a member making a service key, a personal key of a team or a role acting for others or with no expiry,
     // one in an org they aren't in, one made with a key, and revoking someone else's.
     let (_, mut svc) = personal("carol_svc", "reader");
     svc.as_object_mut().unwrap().remove("personal");
@@ -1615,7 +1658,7 @@ async fn no_read_path_returns_memory_from_outside_the_callers_scope() {
     for (bearer, change, want) in [
         (&carol, svc, 403),
         (&carol, team, 400),
-        (&carol, personal("carol_ingest", "ingest").1, 400),
+        (&carol, personal("carol_recorder", "recorder").1, 400),
         (&carol, never, 400),
         (&carol, globex, 403),
         (&carol_key, personal("carol_again", "reader").1, 403),

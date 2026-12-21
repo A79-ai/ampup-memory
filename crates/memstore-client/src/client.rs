@@ -217,7 +217,7 @@ impl Config {
 /// Written readable by the owner only: credentials sit beside the config. Written whole to a file of its own and
 /// renamed into place, so a reader (a hook starting while another renews) never sees half a file, and the file
 /// ends up owner-only even if it was looser before.
-fn write_private(name: &str, text: &str) -> Result<()> {
+pub(crate) fn write_private(name: &str, text: &str) -> Result<()> {
     let dir = config_dir();
     std::fs::create_dir_all(&dir)?;
     let path = dir.join(name);
@@ -746,16 +746,10 @@ impl Credentials {
     /// The bearer to send: the API key, or the ID token (what servers verify), renewed first if it
     /// expires within a minute.
     pub async fn bearer(&mut self) -> Result<String> {
-        self.bearer_lasting(60).await
-    }
-
-    /// The bearer, renewed first unless it lasts `secs` more: for a caller that keeps it a while (Claude Code holds
-    /// `otelHeadersHelper`'s headers until it runs the helper again).
-    pub async fn bearer_lasting(&mut self, secs: u64) -> Result<String> {
         if let Some(k) = &self.api_key {
             return Ok(k.clone());
         }
-        if self.expires_at > now() + secs {
+        if self.expires_at > now() + 60 {
             return Ok(self.current());
         }
         let _held = renewal_lock()?;
@@ -765,7 +759,7 @@ impl Credentials {
             disk.server = std::mem::take(&mut self.server);
             *self = disk;
         }
-        if self.expires_at <= now() + secs {
+        if self.expires_at <= now() + 60 {
             let refresh = self.refresh_token.clone().ok_or_else(|| {
                 SignedOut(format!("signed-in token expired: run {}", sign_in_hint()))
             })?;

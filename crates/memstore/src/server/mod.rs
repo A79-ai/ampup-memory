@@ -8989,15 +8989,24 @@ async fn handle(
     }
     // A personal key is a person's bearer outside any sign-in: it reaches their memory, and nothing that
     // manages, bulk-loads or retracts it.
-    if let Some(k) = via.key.as_ref().filter(|k| k.owner.is_some())
-        && !PERSONAL_KEY_ROUTES.contains(&path.as_str())
-    {
-        let org = member_org(&state, who.as_ref(), &via, sel_org.as_deref()).await;
-        refused(org, &k.user(), 403, audit::Reason::PersonalKeyRoute);
-        return Ok(reply(
-            StatusCode::FORBIDDEN,
-            json!({"error": format!("a personal key reaches {} only", PERSONAL_KEY_ROUTES.join(", "))}),
-        ));
+    // A personal ingest key (`init`'s, for a coding agent's OpenTelemetry export) reaches the trace routes alone.
+    if let Some(k) = via.key.as_ref().filter(|k| k.owner.is_some()) {
+        use crate::people::directory::KeyRole;
+        let (kind, routes): (&str, &[&str]) = match k.role {
+            KeyRole::Ingest => (
+                "personal ingest key",
+                &[crate::otel::PATH, crate::otel_logs::PATH],
+            ),
+            _ => ("personal key", PERSONAL_KEY_ROUTES),
+        };
+        if !routes.contains(&path.as_str()) {
+            let org = member_org(&state, who.as_ref(), &via, sel_org.as_deref()).await;
+            refused(org, &k.user(), 403, audit::Reason::PersonalKeyRoute);
+            return Ok(reply(
+                StatusCode::FORBIDDEN,
+                json!({"error": format!("a {kind} reaches {} only", routes.join(", "))}),
+            ));
+        }
     }
     // A provisioner key (a sign-up service's) reaches `/admin` alone: it reads and writes no memory.
     if via.provisioner.is_some() && path != "/admin" {
@@ -9736,28 +9745,8 @@ async fn handle(
             && via.local_admin.as_deref() == scope.org_name()
             && scope == state.scope
             && named_scope(&req_query).is_none();
-        // A signed-in person's own coding agent exporting OpenTelemetry (`otelHeadersHelper` hands it their
-        // sign-in): `/v1/traces` and `/v1/logs` only, never `/ingest`, into memory they write, to themselves alone
-        // (`user:<them>`, the readers their plugin's transcript of the same session has). No org key is needed, so
-        // anyone who may write here sends their own sessions without an admin making one.
-        let person_otlp = otlp
-            && via.key.is_none()
-            && via.person
-            && !via.read_only
-            && via.may_read()
-            && named_scope(&req_query).is_none()
-            && writes_for(
-                &state,
-                &via,
-                &scope,
-                sel_org.as_deref(),
-                sel_team.as_deref(),
-            ) == Writes::Scope;
         let refusal = match (&via.key, own) {
-            (None, _) if tenant_ingest || local_ingest || person_otlp => None,
-            (None, _) if otlp => Some(format!(
-                "{who} can't send traces here: an org's ingest key does, or a person who writes this memory"
-            )),
+            (None, _) if tenant_ingest || local_ingest => None,
             (None, _) => Some(format!(
                 "{who} can't ingest: /ingest takes an org's ingest key, or the operator's admin key"
             )),
@@ -9805,17 +9794,6 @@ async fn handle(
         if let Some(l) = crate::limits::write_gate(scope.org_name()) {
             return Ok(reply(limit_status(&l), l.body()));
         }
-        // A person's spans reach the person alone: an export naming anyone else is refused.
-        let otel_meta = match (&otel_meta, person_otlp) {
-            (Some(m), true) => match crate::otel::with_key_readers(m, &[format!("user:{who}")]) {
-                Ok(m) => Some(m),
-                Err(why) => {
-                    eprintln!("refused {path} for {who}: {why} (app {app})");
-                    return Ok(reply(StatusCode::FORBIDDEN, json!({"error": why})));
-                }
-            },
-            _ => otel_meta,
-        };
         if let Some(meta) = &otel_meta {
             let Some(turn) = trace_ingest_turn(&scope) else {
                 return Ok(busy(StatusCode::SERVICE_UNAVAILABLE));
