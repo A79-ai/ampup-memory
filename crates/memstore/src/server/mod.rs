@@ -20841,8 +20841,8 @@ async fn advice_as(
 /// learned. A note comes alone unless the call or the scope's admins (`set_settings {advice_procedures: true}`)
 /// ask for its procedures too. `also` are the other scopes the caller's scope reads ([`advice_reads`]): their
 /// lines are routed over too, with every note each serves.
-/// The caller's own advice for the question, when they have some, comes before the team's, beside it and never
-/// instead of it (`crate::advice::beside`).
+/// The caller's own kinds of task are routed on the same list as the team's: the one note that fits best is served,
+/// theirs or the team's.
 #[allow(clippy::too_many_arguments)]
 async fn advice(
     session: &Session,
@@ -20922,75 +20922,24 @@ async fn advice(
         others.push(crate::advice::Also { session: o, notes });
     }
     // The caller's own learned advice too, with no evidence bar: it was learned from their own sessions and is
-    // readable by them alone. Only when `notes` is on, and only where they have a map of their own. It is served
-    // before the team's advice or procedure for the same task, beside it and never instead of it, in a third of a
-    // capped answer at most (`crate::advice::own_share`), so the team's always has the rest. The two are routed at
-    // once: the caller waits for one routing, not two.
-    let own = async {
-        if !own_notes {
-            return None;
-        }
-        let mine = crate::advice::Space::mine(who.user());
-        let theirs = crate::advice::Serving {
-            max_chars: max_chars.map(crate::advice::own_share),
-            ..serving
-        };
-        // Theirs failing to route leaves the team's to answer alone.
-        crate::advice_lookups::apart(crate::advice::get_in(
-            session, store, who, &router, question, theirs, None, &mine,
-        ))
+    // readable by them alone. Only when `notes` is on, and only where they have a map of their own. Their kinds of
+    // task are on the team's list, so one decision weighs the team's notes and theirs together and the one that fits
+    // best is served (`crate::advice::get_across`).
+    measure!(
+        "team",
+        crate::advice::get_across(
+            session,
+            store,
+            who,
+            &router,
+            question,
+            serving,
+            notes.as_ref(),
+            &others,
+            own_notes,
+        )
         .await
-        .unwrap_or_else(|e| {
-            eprintln!(
-                "advice: the caller's own advice in {} failed: {e:#}",
-                session.scope()
-            );
-            None
-        })
-    };
-    let team = crate::advice::get_across(
-        session,
-        store,
-        who,
-        &router,
-        question,
-        serving,
-        notes.as_ref(),
-        &others,
-    );
-    let (own, team) = tokio::join!(
-        crate::phases::carry("personal: ", async { measure!("personal", own.await) }),
-        crate::phases::carry("team: ", async { measure!("team", team.await) }),
-    );
-    let mut team = team?;
-    // The two past the cap together: the team's routed again, fitted to what the caller's own leaves of it.
-    if let (Some(o), Some(t), Some(max)) = (&own, &team, max_chars) {
-        let left = max.saturating_sub(o.text.chars().count() + 2);
-        if t.text.chars().count() > left {
-            let fitted = crate::advice::Serving {
-                max_chars: Some(left),
-                ..serving
-            };
-            team = crate::phases::carry("refit: ", async {
-                measure!(
-                    "team_refit",
-                    crate::advice::get_across(
-                        session,
-                        store,
-                        who,
-                        &router,
-                        question,
-                        fitted,
-                        notes.as_ref(),
-                        &others,
-                    )
-                    .await
-                )
-            })
-            .await?;
-        }
-    }
-    Ok(crate::advice::beside(own, team))
+    )
 }
 
 /// The other scopes `session`'s scope reads (`Settings::reads`, [`Reads::of`]), which its advice routes over too:
