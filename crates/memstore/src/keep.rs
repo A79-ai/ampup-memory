@@ -864,7 +864,7 @@ const SHARE_GROUPS: usize = 40;
 /// The grouping reply's cap, where the route sends one (none goes to OpenRouter). Over 300 notes Haiku 5.5 thought
 /// 19k to 31k tokens and then answered in 300 to 800 (about 40 a group); the cap counts both, so 16,000 stopped
 /// every reply in its thinking, and 800 left none. Every Claude model from 4.5 on takes 64,000.
-const SHARE_REPLY_TOKENS: u32 = 64_000;
+pub(crate) const SHARE_REPLY_TOKENS: u32 = 64_000;
 
 /// What each scope's last pass saw (a fingerprint of its notes and shared ones, and which of those the team reads),
 /// in this process: a scope with nothing new isn't read again by a model. Not a count: one note forgotten and
