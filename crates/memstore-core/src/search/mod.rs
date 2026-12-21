@@ -5562,7 +5562,8 @@ pub async fn warm_for_serving(store: &Store, scope: &Scope) -> Result<()> {
 }
 
 /// [`warm`] without the index probes and the passages' warm-up: main's state is pinned, newer index versions are
-/// opened and the tail is embedded, but no index file is read into the index cache. For a keep-warm round against a
+/// opened (the passage index's with one probe, [`passages::keep_current`]) and the tail is embedded, but no other
+/// index file is read into the index cache. For a keep-warm round against a
 /// full cache, where what the probes load evicts what searches hold.
 pub async fn warm_unprobed(store: &Store, scope: &Scope) -> Result<()> {
     warming(store, scope, Warm::Refresh).await
@@ -5665,7 +5666,10 @@ async fn warm_once(store: &Store, scope: &Scope, mode: Warm) -> Result<()> {
         }
     }
     if mode == Warm::Refresh {
-        return Ok(());
+        // The passage index too is kept current, as `open_cached` keeps the facts' above.
+        crate::priority::pause_for_reads().await;
+        running.step(format!("warm {scope}: passage index"));
+        return passages::keep_current(store, scope, q.as_ref()).await;
     }
     let keyword = keyword_queries(&fact_terms(query), false, None)?;
     for ds in [&index.open, &index.closed].into_iter().flatten() {
@@ -5794,6 +5798,34 @@ pub async fn search_candidates(
     let once = || {
         graph::candidates(
             store, scope, vis, pin, who, query, k, valid_at, filter, rank, explain,
+        )
+    };
+    match once().await {
+        // Handles to versions since dropped are opened again, and the search run once more.
+        Err(e) if pin.is_none() && reload_if_missing(store, scope, &e) => once().await,
+        r => r,
+    }
+}
+
+/// The graph walk alone, from the entities `origins` ([`graph::walk`]): their facts and those one link from them, ranked against
+/// `query`, best first. For a caller that finds where the walk starts itself, by another search than fact search's.
+#[allow(clippy::too_many_arguments)]
+pub async fn search_walk(
+    store: &Store,
+    scope: &Scope,
+    vis: &crate::Vis,
+    pin: Option<&IndexPin>,
+    who: &Principal,
+    query: &str,
+    origins: &[String],
+    k: usize,
+    valid_at: Option<i64>,
+    filter: Option<&Filter>,
+    rank: Rank,
+) -> Result<Vec<Hit>> {
+    let once = || {
+        graph::walk(
+            store, scope, vis, pin, who, query, origins, k, valid_at, filter, rank,
         )
     };
     match once().await {

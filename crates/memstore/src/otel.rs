@@ -364,7 +364,7 @@ pub fn with_key_readers(meta: &Meta, key: &[String]) -> std::result::Result<Meta
     }
     match meta.readers.iter().find(|r| !key.contains(r)) {
         Some(r) => Err(format!(
-            "this ingest key sends traces only to {}: {READERS} may name some of them, not {r}",
+            "these traces go only to {}: {READERS} may name some of them, not {r}",
             key.join(", ")
         )),
         None => Ok(meta.clone()),
@@ -628,8 +628,9 @@ pub fn session_documents(namespace: &str, writer: &str, session: &str) -> String
 
 /// The episodes that are the OpenTelemetry copy of `person`'s Claude Code session `session`, theirs to forget with
 /// their own record of it ([`crate::transcripts`]): each episode exports made of that session (whichever key sent
-/// them, to whichever readers), every span of which names them in `user.email`. An export is an ingest key's, never
-/// a person's, and a session's id is anyone's to write in a transcript of their own: what says whose a copy is is
+/// them, to whichever readers), every span of which names them in `user.email`. An export is an ingest key's (an org's, or
+/// a member's personal one, read by them alone), never a signed-in person's, and a session's id is anyone's to write
+/// in a transcript of their own: what says whose a copy is is
 /// what its spans say, of every one of them. A copy whose spans name someone else, no one, or more than one person
 /// is not in the answer, and nothing says it exists. With no `person` (a server whose every request is one fixed
 /// caller: there is no one else's), every copy with a span is. Beside them, how many of the session's copies hold
@@ -866,6 +867,9 @@ const CACHE_WRITE_TOKENS: [&str; 4] = [
     "llm.token_count.prompt_details.cache_write",
     "cache_creation_tokens",
 ];
+/// Of those written, the ones kept for an hour (priced at twice the input rate, not the 5-minute write rate): no
+/// OpenTelemetry or OpenInference name says them, so this is AmpUp Memory's Agent SDK tracer's.
+const CACHE_WRITE_1H_TOKENS: [&str; 1] = ["llm.token_count.prompt_details.cache_write_1h"];
 
 /// Where a model call says the prompt it was made from, and that prompt's version: OpenTelemetry's GenAI names
 /// (as [`memstore_core::genai_trace`] sends them) and Langfuse's.
@@ -1368,7 +1372,7 @@ impl Span {
         let u = crate::session_usage::ModelUsage {
             input: full as u64,
             cache_write: write as u64,
-            cache_write_1h: 0,
+            cache_write_1h: self.number(&CACHE_WRITE_1H_TOKENS) as u64,
             cache_read: read as u64,
             output: output as u64,
             calls: 1,

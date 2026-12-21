@@ -67,7 +67,8 @@ that occurred by the time asked. `get_episode {document}` and `POST /document` r
 
 A fact is `(entity, predicate, value)` with a valid-time window, a verbatim quote and the episodes it cites.
 
-- Facts come from extraction (a model reads episodes), from `POST /facts`, or from a loaded corpus.
+- Facts come from extraction (a model reads episodes, where a scope's `extract` setting turns that on; an
+  episode's type writes some with no model), from `POST /facts`, or from a loaded corpus.
 - A reader sees a fact only if they may read **every** episode it cites.
 - A one-valued attribute's newest visible version wins at read time, so writers need not close old values.
 - A **closure** ends a value with no successor (`ampup-memory close`, `POST /close`, MCP `close_memory`). Its reason is
@@ -89,12 +90,17 @@ A fact is `(entity, predicate, value)` with a valid-time window, a verbatim quot
 
 ## Search
 
-- **Facts.** `search_memory` and `POST /search` rank facts by keyword (BM25F) and meaning (embedding cosine),
+- **Facts.** `POST /search` with no options ranks facts by keyword (BM25F) and meaning (embedding cosine),
   combined 0.6 keyword / 0.4 meaning. A query that names a time ranks facts stated in that window first.
+- **Everything.** `search_memory` (and `POST /search` with options) searches the episodes' text first, by keyword
+  and meaning together, and answers with the best 50 episodes; then with the facts about, and one link from, what the query
+  names, or what the best matches are about, that those episodes don't already say
+  ([http-api.md](http-api.md#one-search-for-everything)).
 - **Passages.** Episode bodies are cut into chunks of about 1,500 bytes and indexed too. `query_memory` /
   `POST /query` with `{"find": "passages"}` searches them. Passage search works with no extraction model at all.
-- `search_memory`'s text answer groups facts by entity, cites each as `[e1 t3]` (episode 1, turn 3) and ends
-  with the episode ids `get_episode` reads. It also shows matching source text no fact cites.
+- `search_memory`'s text answer shows the matching source text first, an episode a line, then the linked facts
+  grouped by entity. It cites each as `[e1 t3]` (episode 1, turn 3) and ends with the episode ids `get_episode`
+  reads.
 - **Arrivals.** A search with `start_date` or `end_date` also says what arrived in that window, counted from the
   episodes' own rows rather than searched: per kind of source (`linear`, `sentry`, `slack`: the source up to its
   first `:`), how many episodes occurred in it and when the latest did, how many no extraction has read for facts

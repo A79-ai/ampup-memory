@@ -256,7 +256,7 @@ pub enum OrgCmd {
     },
     /// Show the org's settings, or set them (the org's, or with --team one team's): what it compiles skills
     /// from, whether it learns advice, serves a note with its procedures, the evidence a note needs before it is
-    /// served and whether it extracts goal-blind (org admins), and the models it runs on, on the server's backends
+    /// served and whether a model reads its episodes for facts (org admins), and the models it runs on, on the server's backends
     /// (the operator only, as a model spends the platform's budget; "" puts one back to the server's)
     Settings {
         org: String,
@@ -342,7 +342,7 @@ pub enum OrgCmd {
         /// github: episodes the caller reads (default false)
         #[arg(long)]
         error_leads: Option<bool>,
-        /// Extract episodes no goal reads, goal-blind, so conversations reach search (default true; false turns it off)
+        /// Have a model read episodes for facts: those the schema names and, goal-blind, the rest (default false)
         #[arg(long)]
         extract: Option<bool>,
         /// The model facts are extracted with (e.g. anthropic/claude-haiku-5.5)

@@ -206,8 +206,9 @@ async fn reads(s: &str, sel: &str, bearer: &str, ids: &[&str]) -> Option<String>
     Some(out)
 }
 
-/// What `bearer`'s search of acme (`search_memory`, JSON) says of the fact whose value is `tag`, once `check` holds
-/// for it (within the servers' staleness window): how many independent sources support it, and its freshness note.
+/// What `bearer`'s search of acme's facts (`/search`: a search of everything answers with the episodes a fact
+/// cites, not the fact) says of the fact whose value is `tag`, once `check` holds for it (within the servers'
+/// staleness window): how many independent sources support it, and its freshness note.
 async fn support(
     s: &str,
     bearer: &str,
@@ -215,19 +216,15 @@ async fn support(
     what: &str,
     check: impl Fn(&Value, &Value) -> bool,
 ) {
-    let call = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "search_memory",
-                      "arguments": {"query": tag, "format": "json", "k": 5}}});
+    let call = json!({"data": [[0, tag, 5]]});
     let t = Instant::now();
     loop {
-        let (status, text) = post(&format!("{s}/mcp?org=acme"), bearer, &call).await;
+        let (status, text) = post(&format!("{s}/search?org=acme"), bearer, &call).await;
         assert_eq!(status, 200, "{text}");
         let v: Value = serde_json::from_str(&text).unwrap();
-        let hits: Value =
-            serde_json::from_str(v["result"]["content"][0]["text"].as_str().unwrap_or("null"))
-                .unwrap_or(Value::Null);
-        let hit = hits["hits"]
+        let hits = v["data"][0][1].clone();
+        let hit = hits
             .as_array()
-            .or(hits.as_array())
             .into_iter()
             .flatten()
             .find(|h| h["value"] == tag)

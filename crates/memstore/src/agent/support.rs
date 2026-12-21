@@ -360,7 +360,7 @@ impl Agent {
             !self.halted,
             "halted: the control plane's key changed; restart the agent once the key is sorted out"
         );
-        let cred = Credential::load(&self.cfg.credential)?;
+        let cred = self.credential()?;
         self.support(&cred).await
     }
 
@@ -550,7 +550,7 @@ impl Agent {
     }
 
     /// The engine's address: [`super::Config::engine_url`], else the origin of the health URL.
-    fn engine_base(&self) -> Option<String> {
+    pub(super) fn engine_base(&self) -> Option<String> {
         if let Some(u) = &self.cfg.engine_url {
             return Some(u.trim_end_matches('/').to_string());
         }

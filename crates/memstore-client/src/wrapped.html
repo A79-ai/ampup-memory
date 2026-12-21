@@ -6,14 +6,14 @@
 <title>Claude Code Wrapped · AmpUp Memory</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link href="https://fonts.googleapis.com/css2?family=DM+Mono:wght@400;500&family=DM+Sans:opsz,wght@9..40,400;9..40,500;9..40,600;9..40,700&family=PT+Serif:ital,wght@0,400;1,400&display=swap" rel="stylesheet">
+<link href="https://fonts.googleapis.com/css2?family=DM+Mono:wght@400;500&family=Jost:wght@400;500;600;700;800&family=Playfair+Display:ital,wght@0,600;0,700;1,600&family=Inter:ital,wght@0,400;0,500;0,600;0,800;0,900;1,400;1,500;1,600;1,900&display=swap" rel="stylesheet">
 <style>
 :root{color-scheme:dark;
   --bg:#0D0C0A;--bg2:#171612;--char:#232428;--ink:#171717;
   --cream:#FDFCF7;--paper:#F2EFE8;--mute:#B8B4AB;
   --gold:#FFB712;--gold-ink:#8A5A00;
   --sage-b:#C2DBBE;--sage:#A8C9A4;--sage-base:#8DB18B;--sage-m:#5E885A;--sage-d:#4C7350;
-  --serif:"PT Serif",Georgia,serif;--sans:"DM Sans",system-ui,sans-serif;--mono:"DM Mono",ui-monospace,monospace}
+  --serif:"Playfair Display",Georgia,serif;--sans:"Jost",system-ui,sans-serif;--mono:"DM Mono",ui-monospace,monospace}
 :root[data-theme=light],:root[data-theme=dark]{color-scheme:dark}
 *{box-sizing:border-box;min-width:0}
 html,body{height:100%;margin:0}
@@ -24,29 +24,29 @@ body::after{content:"";position:fixed;inset:0;z-index:5;pointer-events:none;opac
 .deck::-webkit-scrollbar{display:none}
 .s{flex:0 0 100%;scroll-snap-align:start;overflow-y:auto;overflow-x:hidden;display:flex;justify-content:center;position:relative}
 .in{width:100%;max-width:560px;padding:26px max(20px,env(safe-area-inset-left,0px)) 28px;display:flex;flex-direction:column;gap:16px;position:relative;z-index:1}
-.top{display:flex;justify-content:space-between;align-items:center;gap:12px;font:500 11.5px/1 var(--mono);letter-spacing:.1em;text-transform:uppercase}
-.top>span:first-of-type{display:inline-flex;align-items:center;gap:9px;height:27px;padding:0 10px;border-radius:4px;box-shadow:inset 0 0 0 1px currentColor;opacity:.9}
+.top{display:flex;justify-content:space-between;align-items:center;gap:12px;font:600 11px/1 var(--sans);letter-spacing:.2em;text-transform:uppercase}
+.top>span:first-of-type{display:inline-flex;align-items:center;gap:9px;height:27px;padding:0 12px;border-radius:999px;box-shadow:inset 0 0 0 1px currentColor;opacity:.9}
 .top>span:first-of-type::before{content:"";width:5px;height:5px;border-radius:50%;background:var(--gold);box-shadow:0 0 10px var(--gold)}
 .gold .top>span:first-of-type::before{background:var(--ink);box-shadow:none}
 .top span:last-child{opacity:.6}
-h1,h2{font-weight:500;margin:0;text-wrap:balance}
-h1{font-size:clamp(42px,11vw,66px);line-height:1;letter-spacing:-.045em}
-h2{font-size:clamp(30px,8vw,46px);line-height:1.04;letter-spacing:-.04em}
-h1 em,h2 em,.lead em{font:italic 400 1.06em/1 var(--serif);letter-spacing:-.02em}
+h1,h2{font-weight:600;margin:0;text-wrap:balance}
+h1{font-size:clamp(42px,11vw,66px);line-height:1;letter-spacing:-.03em}
+h2{font-size:clamp(30px,8vw,46px);line-height:1.06;letter-spacing:-.025em}
+h1 em,h2 em,.lead em{font:italic 600 1.02em/1 var(--serif);letter-spacing:-.01em}
 .dark h1 em,.dark h2 em,.char h2 em{color:var(--gold)}
 .sdeep h2 em{color:var(--sage-b)}
-.big{font-weight:500;font-size:clamp(92px,30vw,176px);line-height:.88;letter-spacing:-.06em;font-variant-numeric:tabular-nums}
+.big{font-weight:800;font-size:clamp(92px,30vw,176px);line-height:.88;letter-spacing:-.04em;font-variant-numeric:tabular-nums}
 .lead{font-size:clamp(17.5px,4.4vw,21px);font-weight:500;line-height:1.35;letter-spacing:-.01em;margin:0;text-wrap:pretty}
 p{margin:0}
 .src{margin-top:auto;font:400 12px/1.55 var(--mono);letter-spacing:.01em;opacity:.68;border-top:1px solid currentColor;padding-top:12px}
-.dark{background:var(--bg);color:var(--cream)}
-.char{background:var(--char);color:var(--cream)}
-.cream{background:var(--cream);color:var(--ink)}
-.paper{background:var(--paper);color:var(--ink)}
-.gold{background:var(--gold);color:var(--ink)}
-.sage{background:var(--sage);color:var(--ink)}
-.sdeep{background:var(--sage-d);color:var(--cream)}
-.glow{position:absolute;border-radius:50%;z-index:0;pointer-events:none;filter:blur(40px)}
+.dark{background:radial-gradient(110% 48% at 92% -6%,rgba(255,232,150,.9) 0%,rgba(252,206,96,.62) 22%,rgba(214,150,40,.26) 44%,rgba(80,52,14,.08) 62%,transparent 74%),linear-gradient(180deg,#221a0b 0%,#120e09 44%,#0a0908 100%);color:#f2efe8}
+.char{background:radial-gradient(90% 46% at 4% 104%,rgba(252,206,96,.5) 0%,rgba(214,150,40,.22) 40%,transparent 72%),linear-gradient(0deg,#1d160a 0%,#110d08 50%,#0a0908 100%);color:#f2efe8}
+.sdeep{background:radial-gradient(100% 46% at 96% -4%,rgba(194,219,190,.55) 0%,rgba(120,160,116,.24) 38%,transparent 72%),linear-gradient(180deg,#151a12 0%,#0e110c 48%,#0a0908 100%);color:#f2efe8}
+.cream{background:radial-gradient(120% 70% at 50% 0%,#fffefa,#f3eee2 80%);color:#0d0c0a}
+.paper{background:radial-gradient(120% 70% at 50% 0%,#f8f4ea,#ebe4d3 80%);color:#0d0c0a}
+.gold{background:radial-gradient(120% 80% at 50% 0%,#ffd47a,#ffb712 70%);color:#0d0c0a}
+.sage{background:radial-gradient(120% 80% at 50% 0%,#cfe2cb,#a8c9a4 75%);color:#0d0c0a}
+.glow{display:none}
 .logo{height:30px;width:auto;display:block}
 .top>.logo.sm{height:16px;width:auto;flex:none}
 .top>.logo.sm+span{margin-right:auto}
@@ -54,7 +54,7 @@ p{margin:0}
 .sage .top>.logo.sm path[fill="#FFB712"]{fill:var(--gold-ink)}
 .brand{display:flex;align-items:center;gap:12px}
 .brand b{font:500 11.5px/1 var(--mono);letter-spacing:.12em;text-transform:uppercase;opacity:.7;padding-left:12px;border-left:1px solid currentColor}
-.term{background:var(--bg);color:var(--cream);border-radius:6px;padding:16px 18px;font:15px/1.5 var(--mono);box-shadow:inset 0 0 0 1px rgba(253,252,247,.14),0 24px 48px -24px rgba(0,0,0,.6)}
+.term{background:#0a0908;color:var(--cream);border-radius:16px;padding:16px 18px;font:15px/1.5 var(--mono);box-shadow:inset 0 0 0 1px rgba(253,252,247,.14),0 24px 48px -24px rgba(0,0,0,.6)}
 .term b{color:var(--gold);font-weight:500}
 .dots{display:flex;gap:6px;margin-bottom:12px}.dots i{width:9px;height:9px;border-radius:50%;background:rgba(253,252,247,.18)}.dots i:first-child{background:var(--gold)}
 .cal{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px 10px}
@@ -80,7 +80,7 @@ p{margin:0}
 .clock b.pk{opacity:1;background:var(--gold);box-shadow:0 0 18px rgba(255,183,18,.5)}
 .axis{display:flex;justify-content:space-between;font:400 11px var(--mono);opacity:.65}
 .grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
-.tile{border-radius:6px;padding:14px;display:flex;flex-direction:column;gap:4px;min-height:128px}
+.tile{border-radius:18px;padding:14px;display:flex;flex-direction:column;gap:4px;min-height:128px}
 .tile strong{font-weight:500;font-size:clamp(38px,10vw,50px);line-height:.95;letter-spacing:-.05em}
 .tile span{font-weight:500;font-size:15px;line-height:1.25}
 .tile small{margin-top:auto;font:italic 400 14px var(--serif);opacity:.78}
@@ -90,18 +90,18 @@ p{margin:0}
 .trait .bar{height:6px;background:rgba(253,252,247,.14);border-radius:1px;overflow:hidden}.trait .bar b{display:block;height:100%;background:var(--sage)}
 .trait:first-child .bar b{background:var(--gold)}
 code{font:400 .9em var(--mono);background:rgba(23,23,23,.07);padding:1px 5px;border-radius:3px}
-.go{align-self:flex-start;font:600 16px var(--sans);background:var(--gold);color:var(--ink);border:0;border-radius:3px;padding:14px 26px;min-height:48px;cursor:pointer;box-shadow:0 14px 30px -12px rgba(255,183,18,.7)}
+.go{align-self:flex-start;font:600 16px var(--sans);background:var(--gold);color:var(--ink);border:0;border-radius:999px;padding:14px 26px;min-height:48px;cursor:pointer;box-shadow:0 14px 30px -12px rgba(255,183,18,.7)}
 .go:hover{background:#e0a20f}
-nav{display:flex;align-items:center;gap:12px;padding:10px 16px calc(10px + env(safe-area-inset-bottom,0px));background:var(--bg);border-top:1px solid rgba(253,252,247,.08);position:relative;z-index:6}
+nav{display:flex;align-items:center;gap:12px;padding:10px 16px calc(10px + env(safe-area-inset-bottom,0px));background:#0a0908;border-top:1px solid rgba(253,252,247,.08);position:relative;z-index:6}
 nav .logo{height:20px;color:var(--cream)}
-nav button{font:500 15px var(--sans);background:#1d1c18;color:var(--cream);border:0;border-radius:3px;min-width:44px;min-height:44px;padding:0 16px;cursor:pointer;box-shadow:inset 0 0 0 1px rgba(253,252,247,.12)}
+nav button{font:500 15px var(--sans);background:#1d1a14;color:var(--cream);border:0;border-radius:999px;min-width:44px;min-height:44px;padding:0 16px;cursor:pointer;box-shadow:inset 0 0 0 1px rgba(253,252,247,.12)}
 nav button:disabled{opacity:.35;cursor:default}
 nav button:focus-visible,.go:focus-visible{outline:2px solid var(--sage);outline-offset:3px}
 .prog{flex:1;display:flex;gap:4px}.prog i{flex:1;height:3px;border-radius:1px;background:#2c2a25}.prog i.on{background:var(--gold)}
 #n{font:400 12px var(--mono);font-variant-numeric:tabular-nums;opacity:.7;min-width:3.8em;text-align:right}
 @media (max-width:420px){nav .logo{display:none}}
 .stats{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}
-.stats div{border-radius:6px;padding:12px;display:flex;flex-direction:column;gap:6px;box-shadow:inset 0 0 0 1px rgba(23,23,23,.16)}
+.stats div{border-radius:14px;padding:12px;display:flex;flex-direction:column;gap:6px;box-shadow:inset 0 0 0 1px rgba(23,23,23,.16)}
 .stats strong{font-weight:500;font-size:clamp(30px,8vw,42px);line-height:1;letter-spacing:-.05em}
 .stats span{font:500 11px/1.3 var(--mono);letter-spacing:.06em;text-transform:uppercase;opacity:.75}
 .note{border-left:2px solid var(--sage-d);padding:2px 0 2px 12px;font-size:15px;line-height:1.45}
@@ -110,12 +110,12 @@ nav button:focus-visible,.go:focus-visible{outline:2px solid var(--sage);outline
 .ptr strong{font-weight:500;font-size:28px;line-height:1;letter-spacing:-.05em;color:var(--gold);grid-row:span 2}
 .ptr span{font-weight:500;font-size:16px;line-height:1.3}
 .ptr small{font-size:14px;line-height:1.4;color:var(--sage-b)}
-.cta{display:inline-flex;align-items:center;gap:10px;align-self:flex-start;font:600 16px var(--sans);background:var(--gold);color:var(--ink);text-decoration:none;border-radius:3px;padding:14px 24px;min-height:48px;box-shadow:0 14px 30px -12px rgba(255,183,18,.7)}
+.cta{display:inline-flex;align-items:center;gap:10px;align-self:flex-start;font:600 16px var(--sans);background:var(--gold);color:var(--ink);text-decoration:none;border-radius:999px;padding:14px 24px;min-height:48px;box-shadow:0 14px 30px -12px rgba(255,183,18,.7)}
 .cta:hover{background:#e0a20f}
 .note a{color:var(--gold);text-decoration:underline;text-underline-offset:3px;white-space:nowrap}
 .cta:focus-visible{outline:2px solid var(--sage);outline-offset:3px}
 .ctas{display:flex;flex-wrap:wrap;align-items:center;gap:12px;margin-top:6vh}
-.star{display:inline-flex;align-items:center;gap:10px;font:600 16px var(--sans);color:var(--cream);text-decoration:none;border-radius:3px;padding:14px 22px;min-height:48px;box-shadow:inset 0 0 0 1px rgba(253,252,247,.28)}
+.star{display:inline-flex;align-items:center;gap:10px;font:600 16px var(--sans);color:var(--cream);text-decoration:none;border-radius:999px;padding:14px 22px;min-height:48px;box-shadow:inset 0 0 0 1px rgba(253,252,247,.28)}
 .star svg{width:20px;height:20px;flex:none}
 .star b{color:var(--gold);font-weight:600}
 .star:hover{box-shadow:inset 0 0 0 1px var(--gold)}
@@ -128,12 +128,9 @@ nav button:focus-visible,.go:focus-visible{outline:2px solid var(--sage);outline
 .shb button:focus-visible{outline:2px solid var(--sage);outline-offset:3px}
 .shb button.wk{opacity:.6;cursor:progress}
 .shb svg{width:34px;height:34px;display:block}
-.shb #pdf svg{width:28px;height:28px}
+.shb #img svg{width:28px;height:28px}
 .shs{font-size:14px;color:var(--sage-b);min-height:1.4em}
 .go-li{color:var(--gold);font-weight:600;text-decoration:underline;text-underline-offset:3px}
-.pdf *{animation:none!important;transition:none!important}
-.pdf .top>span:first-of-type{box-shadow:none;border:1px solid currentColor}
-.pdf .stats div,.pdf .tile.dark,.pdf .term,.pdf .long div{box-shadow:none;border:1px solid rgba(127,127,127,.35)}
 #skills .row{grid-template-columns:minmax(0,9.5em) minmax(0,1fr) auto}
 .todo div{grid-template-columns:2em minmax(0,1fr);padding:11px 0}
 .todo strong{font:italic 400 24px/1 var(--serif)}
@@ -156,24 +153,76 @@ nav button:focus-visible,.go:focus-visible{outline:2px solid var(--sage);outline
 @keyframes grow{from{transform:scaleX(0)}}@keyframes growy{from{transform:scaleY(0)}}
 .on .pop{animation:pop .8s cubic-bezier(.16,1,.3,1) both}
 @keyframes pop{from{transform:translateY(14px);opacity:0;filter:blur(6px)}}
+/* The cover is the card people post: gold on top, night below, so it holds up on light and dark feeds. */
+#s-cover{flex-direction:column;justify-content:flex-start;background:#15141F;color:#f6f2ea}
+.cv-g,.cv-n{width:100%;display:flex;justify-content:center;position:relative}
+.cv-g{flex:none;background:#FFB712;color:#0d0c0a;overflow:hidden}
+.cv-n{flex:1;background:#15141F}
+.cv-in{width:100%;max-width:640px;padding:0 32px;display:flex;flex-direction:column;position:relative;z-index:1}
+.cv-g .cv-in{padding-top:26px;padding-bottom:58px}
+.cv-hd{font:700 17px/1.2 "Inter",sans-serif;letter-spacing:-.01em}
+.cv-hd small{font:600 12.5px/1 "Inter",sans-serif;margin-left:6px}
+.cv-big{position:relative;z-index:1;margin-top:10px;font:900 clamp(84px,24vw,128px)/.92 "Inter",sans-serif;letter-spacing:-.06em;padding-right:.06em;max-width:76%}
+.cv-sub{position:relative;z-index:1;margin-top:12px;font:800 clamp(19px,5vw,24px)/1.15 "Inter",sans-serif;letter-spacing:-.02em}
+.cv-mark{position:absolute;right:-18px;top:44px;width:190px;height:138px;z-index:0}
+.cv-burst{position:absolute;right:24px;top:146px;width:106px;height:106px;z-index:2;transform:rotate(-12deg)}
+.cv-burst svg{position:absolute;inset:0;width:100%;height:100%}
+.cv-burst span{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;color:#0d0c0a;line-height:1}
+.cv-burst small{font:700 13px/1 "Inter",sans-serif}
+.cv-burst b{font:900 25px/1 "Inter",sans-serif;letter-spacing:-.05em}
+.cv-n .cv-in{padding-top:0;padding-bottom:24px;gap:0}
+.cv-ty{align-self:flex-start;margin-top:-38px;padding:3px;border-radius:16px;background:linear-gradient(90deg,#FF7A3D,#E85D9A 38%,#8F7CFF 70%,#5FD3B5);transform:rotate(-1.5deg)}
+.cv-ty b{display:block;padding:8px 22px 10px;border-radius:13px;background:#1B1A2A;color:#FFB712;font:italic 700 clamp(32px,8.6vw,46px)/1.1 var(--serif);letter-spacing:-.01em;white-space:nowrap}
+.cv-tg{margin-top:12px;font:700 clamp(15px,4vw,18px)/1.3 "Inter",sans-serif;letter-spacing:-.01em}
+.cv-sun{position:absolute;right:26px;top:34px;width:92px;height:92px}
+.cv-sky{position:absolute;left:50%;top:0;width:640px;height:100%;margin-left:-320px;pointer-events:none}
+.cv-mark svg,.cv-sun svg,.cv-sky svg{display:block}
+.cv-pk{display:flex;align-items:baseline;gap:14px;flex-wrap:wrap;margin-top:18px}
+.cv-pk b{font:900 clamp(66px,18vw,98px)/.9 "Inter",sans-serif;letter-spacing:-.055em;color:#f6f2ea;white-space:nowrap}
+.cv-pk span{font:800 clamp(18px,4.8vw,23px)/1.1 "Inter",sans-serif;letter-spacing:-.02em;color:#FFB712}
+.cv-chart{display:flex;align-items:flex-end;gap:4px;height:72px;margin-top:16px;border-bottom:2px solid rgba(246,242,234,.8)}
+.cv-chart i{flex:1;height:calc(var(--h) * 1%);transform-origin:bottom;background:radial-gradient(circle,rgba(247,190,70,.7) 1px,transparent 1.4px) 50% 2px/5px 5px,#2a2633}
+.cv-chart i.pk{background:#FFB712}
+.on .cv-chart i{animation:growy .9s cubic-bezier(.16,1,.3,1) both}
+.cv-st{display:grid;grid-template-columns:1fr 1fr;gap:16px;margin-top:14px}
+.cv-st b{display:block;font:900 clamp(44px,12vw,62px)/1 "Inter",sans-serif;letter-spacing:-.06em;white-space:nowrap}
+.cv-st div:first-child b{color:#A8C9A4}.cv-st div:last-child b{color:#B7A4FF}
+.cv-st small{display:block;margin-top:4px;font:700 16px/1.2 "Inter",sans-serif}
+.cv-ft{display:flex;justify-content:space-between;align-items:flex-end;gap:16px;margin-top:22px}
+.cv-url{font:800 clamp(22px,6vw,28px)/1 "Inter",sans-serif;letter-spacing:-.02em;color:#f6f2ea;text-decoration:none}
+.cv-fn{margin-top:7px;font:400 11px/1.3 var(--mono);color:rgba(246,242,234,.75)}
+.cv-ft .logo{height:36px;flex:none;color:#f6f2ea}
+#s-cover .go{margin-top:22px;align-self:flex-start}
+@media (max-width:520px){.cv-mark{width:132px;height:96px;top:56px}.cv-sub{max-width:64%}.cv-burst{width:88px;height:88px;top:128px;right:12px}.cv-burst b{font-size:21px}.cv-burst small{font-size:11px}.cv-sun{width:66px;height:66px;top:96px;right:14px}}
+.ghost{display:inline-flex;align-items:center;gap:8px;font:600 16px var(--sans);background:transparent;color:var(--cream);border:0;border-radius:999px;padding:14px 22px;min-height:48px;cursor:pointer;box-shadow:inset 0 0 0 1px rgba(253,252,247,.28)}
+.ghost:hover{box-shadow:inset 0 0 0 1px var(--gold)}
+.ghost:focus-visible{outline:2px solid var(--sage);outline-offset:3px}
+.ghost svg{width:18px;height:18px;flex:none}
+.ghost.wk,.go.wk{opacity:.6;cursor:progress}
 @media (prefers-reduced-motion:reduce){*{animation:none!important;scroll-behavior:auto!important}}
 </style>
 </head>
 <body>
 <div class="deck" id="deck" tabindex="-1">
 
-<section class="s dark" id="s-cover">
-  <div class="glow" style="width:70vmin;height:70vmin;right:-24vmin;top:-20vmin;background:radial-gradient(circle,rgba(255,183,18,.38),transparent 65%)"></div>
-  <div class="glow" style="width:60vmin;height:60vmin;left:-22vmin;bottom:-10vmin;background:radial-gradient(circle,rgba(168,201,164,.28),transparent 65%)"></div>
-  <div class="in">
-    <div class="brand"><i data-logo></i><b>Memory · Wrapped</b></div>
-    <div class="top"><span>Year in review</span><span id="cover-range"></span></div>
-    <p class="lead" id="cover-hi" style="margin-top:6vh;color:var(--mute)"></p>
-    <h1 id="cover-h"></h1>
-    <p class="lead" id="cover-lead"></p>
-    <button class="go" id="start" type="button">Start</button>
-    <p class="src" id="cover-src"></p>
-  </div>
+<section class="s" id="s-cover">
+  <div class="cv-g"><div class="cv-in">
+    <p class="cv-hd"><span id="cv-hd"></span><small>by AmpUp</small></p>
+    <div class="cv-mark"><svg width="100%" height="100%" viewBox="0 0 22 16" aria-hidden="true"><path fill="#D97757" d="M3 0h16v4h3v3h-3v5h-1v4h-2v-4h-2v4h-2v-4h-2v4H8v-4H6v4H4v-4H3V7H0V4h3z"/><path fill="#FFB712" d="M7 3h2v3H7zM14 3h2v3h-2z"/></svg></div>
+    <div class="big cv-big" id="cv-big"></div>
+    <p class="cv-sub" id="cv-sub"></p>
+    <div class="cv-burst" id="cv-burst"><svg viewBox="0 0 100 100" aria-hidden="true"><polygon fill="#F26B3A" stroke="#0d0c0a" stroke-width="2.5" stroke-linejoin="round" points="50,2 57,17 71,7 72,24 88,19 82,35 98,38 86,50 98,62 82,65 88,81 72,76 71,93 57,83 50,98 43,83 29,93 28,76 12,81 18,65 2,62 14,50 2,38 18,35 12,19 28,24 29,7 43,17"/></svg><span><small>top</small><b id="cv-pct"></b></span></div>
+  </div></div>
+  <div class="cv-n"><div class="cv-sky"><svg width="100%" height="100%" viewBox="0 0 640 560" preserveAspectRatio="xMidYMin slice" aria-hidden="true" fill="#f6f2ea"><circle cx="430" cy="40" r="1.3" opacity=".6"/><circle cx="560" cy="150" r="1.1" opacity=".45"/><circle cx="300" cy="230" r="1.1" opacity=".4"/><circle cx="612" cy="300" r="1.4" opacity=".55"/><circle cx="190" cy="470" r="1.1" opacity=".4"/><circle cx="470" cy="520" r="1.3" opacity=".5"/><circle cx="600" cy="460" r="1" opacity=".35"/></svg></div><div class="cv-in">
+    <div class="cv-ty" id="cv-ty"><b id="cv-tyn"></b></div>
+    <p class="cv-tg" id="cv-tg"></p>
+    <div class="cv-sun"><svg width="100%" height="100%" viewBox="0 0 92 92" aria-hidden="true"><circle cx="46" cy="46" r="24" fill="#FFB712"/><circle cx="46" cy="46" r="32" fill="none" stroke="#FFB712" stroke-width="3.6" stroke-linecap="round" stroke-dasharray="0 6.2"/><circle cx="46" cy="46" r="40" fill="none" stroke="#FFB712" stroke-width="2.6" stroke-linecap="round" stroke-dasharray="0 6.8" opacity=".7"/></svg></div>
+    <div class="cv-pk" id="cv-pk"><b id="cv-pkh"></b><span>is your peak hour</span></div>
+    <div class="cv-chart" id="cv-chart" aria-hidden="true"></div>
+    <div class="cv-st"><div><b id="cv-s1"></b><small id="cv-s1s"></small></div><div><b id="cv-s2"></b><small id="cv-s2s"></small></div></div>
+    <div class="cv-ft"><div><a class="cv-url" id="cv-url" target="_blank" rel="noopener">ampup.ai/wrapped</a><p class="cv-fn" id="cv-fn"></p></div><i data-logo></i></div>
+    <button class="go" id="start" type="button">See your year &rarr;</button>
+  </div></div>
 </section>
 
 <section class="s char" id="s-first">
@@ -337,14 +386,14 @@ nav button:focus-visible,.go:focus-visible{outline:2px solid var(--sage);outline
       <a class="cta" id="end-cta" href="https://memory.ampup.ai/" target="_blank" rel="noopener">Start with AmpUp Memory →</a>
       <a class="star" href="https://github.com/A79-ai/ampup-memory" target="_blank" rel="noopener" aria-label="Star AmpUp Memory on GitHub"><svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"/></svg><span><b>★</b> Star on GitHub</span></a>
     </div>
-    <div class="share" data-noshot>
+    <div class="share">
       <p class="shl">Share your Wrapped</p>
       <div class="shb">
-        <button type="button" id="pdf" aria-label="Download PDF" title="Download PDF"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4v11M7 10.5l5 5 5-5M5 20h14"/></svg></button>
-        <button type="button" id="li" aria-label="Download the PDF and post on LinkedIn" title="Download the PDF and post on LinkedIn"><svg viewBox="0 0 24 24"><rect x="1" y="1" width="22" height="22" rx="3" fill="#0A66C2"/><text x="12" y="17.6" text-anchor="middle" font-family="Arial,Helvetica,sans-serif" font-weight="700" font-size="14" fill="#fff">in</text></svg></button>
-        <button type="button" id="x" aria-label="Post on X" title="Post on X"><svg viewBox="0 0 24 24"><rect x="1" y="1" width="22" height="22" rx="3" fill="#000"/><path fill="#fff" d="M15.6 5.5h2.1l-4.6 5.3 5.4 7.2h-4.2l-3.3-4.3-3.8 4.3H5.1l4.9-5.6-5.2-6.9h4.3l3 4z"/></svg></button>
-        <button type="button" id="slack" aria-label="Copy for Slack" title="Copy for Slack"><svg viewBox="0 0 24 24"><g transform="rotate(0 12 12)" fill="#36C5F0"><rect x="1.5" y="8.6" width="9" height="3.4" rx="1.7"/><rect x="7.1" y="1.5" width="3.4" height="5.6" rx="1.7"/></g><g transform="rotate(90 12 12)" fill="#2EB67D"><rect x="1.5" y="8.6" width="9" height="3.4" rx="1.7"/><rect x="7.1" y="1.5" width="3.4" height="5.6" rx="1.7"/></g><g transform="rotate(180 12 12)" fill="#ECB22E"><rect x="1.5" y="8.6" width="9" height="3.4" rx="1.7"/><rect x="7.1" y="1.5" width="3.4" height="5.6" rx="1.7"/></g><g transform="rotate(270 12 12)" fill="#E01E5A"><rect x="1.5" y="8.6" width="9" height="3.4" rx="1.7"/><rect x="7.1" y="1.5" width="3.4" height="5.6" rx="1.7"/></g></svg></button>
-        <button type="button" id="disc" aria-label="Copy for Discord" title="Copy for Discord"><svg viewBox="0 0 24 24"><rect x="1" y="1" width="22" height="22" rx="5" fill="#5865F2"/><path fill="#fff" d="M16.9 7.4a12 12 0 0 0-3-.9l-.4.8a11 11 0 0 0-3.1 0l-.4-.8a12 12 0 0 0-3 .9C5.1 10.3 4.6 13 4.8 15.7a12 12 0 0 0 3.7 1.9l.8-1.3a8 8 0 0 1-1.2-.6l.3-.2a8.6 8.6 0 0 0 7.3 0l.3.2-1.2.6.8 1.3a12 12 0 0 0 3.7-1.9c.3-3.1-.5-5.8-2.2-8.3ZM9.7 14.1c-.7 0-1.3-.7-1.3-1.5s.6-1.5 1.3-1.5 1.3.7 1.3 1.5-.6 1.5-1.3 1.5Zm4.6 0c-.7 0-1.3-.7-1.3-1.5s.6-1.5 1.3-1.5 1.3.7 1.3 1.5-.6 1.5-1.3 1.5Z"/></svg></button>
+        <button type="button" id="img" aria-label="Download image" title="Download image"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4v11M7 10.5l5 5 5-5M5 20h14"/></svg></button>
+        <button type="button" id="li" aria-label="Download the image and post on LinkedIn" title="Download the image and post on LinkedIn"><svg viewBox="0 0 24 24"><rect x="1" y="1" width="22" height="22" rx="3" fill="#0A66C2"/><text x="12" y="17.6" text-anchor="middle" font-family="Arial,Helvetica,sans-serif" font-weight="700" font-size="14" fill="#fff">in</text></svg></button>
+        <button type="button" id="x" aria-label="Download the image and post on X" title="Download the image and post on X"><svg viewBox="0 0 24 24"><rect x="1" y="1" width="22" height="22" rx="3" fill="#000"/><path fill="#fff" d="M15.6 5.5h2.1l-4.6 5.3 5.4 7.2h-4.2l-3.3-4.3-3.8 4.3H5.1l4.9-5.6-5.2-6.9h4.3l3 4z"/></svg></button>
+        <button type="button" id="slack" aria-label="Copy the post and download the image for Slack" title="Copy the post and download the image for Slack"><svg viewBox="0 0 24 24"><g transform="rotate(0 12 12)" fill="#36C5F0"><rect x="1.5" y="8.6" width="9" height="3.4" rx="1.7"/><rect x="7.1" y="1.5" width="3.4" height="5.6" rx="1.7"/></g><g transform="rotate(90 12 12)" fill="#2EB67D"><rect x="1.5" y="8.6" width="9" height="3.4" rx="1.7"/><rect x="7.1" y="1.5" width="3.4" height="5.6" rx="1.7"/></g><g transform="rotate(180 12 12)" fill="#ECB22E"><rect x="1.5" y="8.6" width="9" height="3.4" rx="1.7"/><rect x="7.1" y="1.5" width="3.4" height="5.6" rx="1.7"/></g><g transform="rotate(270 12 12)" fill="#E01E5A"><rect x="1.5" y="8.6" width="9" height="3.4" rx="1.7"/><rect x="7.1" y="1.5" width="3.4" height="5.6" rx="1.7"/></g></svg></button>
+        <button type="button" id="disc" aria-label="Copy the post and download the image for Discord" title="Copy the post and download the image for Discord"><svg viewBox="0 0 24 24"><rect x="1" y="1" width="22" height="22" rx="5" fill="#5865F2"/><path fill="#fff" d="M16.9 7.4a12 12 0 0 0-3-.9l-.4.8a11 11 0 0 0-3.1 0l-.4-.8a12 12 0 0 0-3 .9C5.1 10.3 4.6 13 4.8 15.7a12 12 0 0 0 3.7 1.9l.8-1.3a8 8 0 0 1-1.2-.6l.3-.2a8.6 8.6 0 0 0 7.3 0l.3.2-1.2.6.8 1.3a12 12 0 0 0 3.7-1.9c.3-3.1-.5-5.8-2.2-8.3ZM9.7 14.1c-.7 0-1.3-.7-1.3-1.5s.6-1.5 1.3-1.5 1.3.7 1.3 1.5-.6 1.5-1.3 1.5Zm4.6 0c-.7 0-1.3-.7-1.3-1.5s.6-1.5 1.3-1.5 1.3.7 1.3 1.5-.6 1.5-1.3 1.5Z"/></svg></button>
       </div>
       <p class="shs" id="shs" aria-live="polite"></p>
     </div>
@@ -417,14 +466,8 @@ const slashMap=Object.fromEntries(D.slash||[]);
 const restarts=(slashMap['/clear']||0)+(slashMap['/resume']||0);
 const SH={};
 
-// Cover
-const first=P[0],last=P[P.length-1];
-set('cover-range',first?`${md(first)} – ${md(last)}, ${Y}`:String(Y));
-set('cover-hi',D.name?`${esc(D.name)}, this is`:'This is');
-set('cover-h',`Your ${Y} with Claude Code, <em>remembered.</em>`);
+// Cover: the summary banner is filled in once every slide's numbers are known, below.
 const topProj=(D.projects||[])[0],projShare=topProj?topProj[1]/Math.max(1,P.length):0;
-set('cover-lead',`${fmt(days.length)} days. ${plural(P.length,'prompt','prompts')}.`+(topProj?(projShare>=.4?` One very busy ${esc(topProj[0])}.`:` Most of it in ${esc(topProj[0])}.`):''));
-set('cover-src','Made from the Claude Code files on this computer.'+(D.automated?` Automated SDK runs (${fmt(D.automated)} of them) are left out.`:''));
 
 // First prompt
 // The year's first prompt in the reader's own time: candidates near New Year come from both years.
@@ -468,7 +511,7 @@ if(D.usd>0){
   const phi=z=>{const t=1/(1+.2316419*Math.abs(z)),d=.3989423*Math.exp(-z*z/2),p=d*t*(.3193815+t*(-.3565638+t*(1.781478+t*(-1.821256+t*1.330274))));return z>0?1-p:p};
   const raw=(1-phi(Math.log(perDay)-Math.log(8.33)))*100;
   const b=[.01,.1,.5,1,2,3,5,10,15,20,25,30,40,50].find(x=>raw<=x);
-  SH.top=b;
+  SH.top=b;SH.perDay=perDay;
   set('val-lead',`That's $${fmt(perDay)} for each active day. Across companies using Claude Code, Anthropic says developers average about $13 per active day, and 90% stay under $30`+(b?`, so that puts you around the top ${b}%.`:'.'));
   set('val-src',`Token totals per model from ${tokSrc} × list price${tokPer?`, ${tokPer}`:''}. Not what you paid.`+(T&&T.source==='stats-cache'?' Includes any automated runs.':'')+' Top-percent is an estimate.');
 } else drop('s-value');
@@ -490,15 +533,15 @@ if(X&&X.tool_calls){
   const night=P.length?P.filter(d=>d.getHours()>=22||d.getHours()<5).length/P.length:0;
   const longH=X.longest?X.longest.minutes/60:0;
   const types=[
-    ['Toolsmith',(conn+X.skill_runs)/tc/.08,'You built the tools that build the things. Connectors, skills and sub-agents run your workflow: you turned Claude into your own machine.',`${fmt(conn)} connector calls and ${fmt(X.skill_runs)} skill runs.`],
-    ['Delegator',X.subagents/Math.max(1,X.sessions)/1.8,'You hand the work off. Sub-agents fan out for you while you keep the whole picture.',`${fmt(X.subagents)} sub-agents sent off to work for you.`],
-    ['Builder',X.writes/tc/.15,'You came to make things: new files, big edits, whole systems.',`${fmt(X.writes)} files written or edited.`],
-    ['Marathoner',longH/48,'You go long: sessions that run for hours, one problem all the way down.',`A ${Math.round(longH)}-hour session.`],
-    ['Night owl',night/.25,'Your best work happens after dark.',`${pct(night)} of your prompts after 10 PM.`],
-    ['Reader',X.reads/tc/.3,'You read before you touch anything. Claude explores, you decide.',`${fmt(X.reads)} files read.`],
+    ['Toolsmith',(conn+X.skill_runs)/tc/.08,'You built the tools that build the things. Connectors, skills and sub-agents run your workflow: you turned Claude into your own machine.',`${fmt(conn)} connector calls and ${fmt(X.skill_runs)} skill runs.`,'Builds the tools that build the things.','You built the tools that built the things.'],
+    ['Delegator',X.subagents/Math.max(1,X.sessions)/1.8,'You hand the work off. Sub-agents fan out for you while you keep the whole picture.',`${fmt(X.subagents)} sub-agents sent off to work for you.`,'Hands the work off, keeps the whole picture.','You handed the work off and kept the whole picture.'],
+    ['Builder',X.writes/tc/.15,'You came to make things: new files, big edits, whole systems.',`${fmt(X.writes)} files written or edited.`,'Came to make things.','You came to make things, and you made them.'],
+    ['Marathoner',longH/48,'You go long: sessions that run for hours, one problem all the way down.',`A ${Math.round(longH)}-hour session.`,'Goes long, one problem all the way down.','You went long, one problem all the way down.'],
+    ['Night owl',night/.25,'Your best work happens after dark.',`${pct(night)} of your prompts after 10 PM.`,'Does the best work after dark.','You did your best work after dark.'],
+    ['Reader',X.reads/tc/.3,'You read before you touch anything. Claude explores, you decide.',`${fmt(X.reads)} files read.`,'Reads first. Claude explores, you decide.','You read first. Claude explored, you decided.'],
   ].sort((a,b)=>b[1]-a[1]);
   const [w,r]=types;
-  SH.persona=w[0];
+  SH.persona=w[0];SH.tag=w[4];SH.you=w[5];SH.runner=r[0];
   set('persona-h',`The <em>${esc(w[0])}</em>`);
   set('persona-lead',w[2]);
   set('traits',types.slice(0,4).map(t=>{const v=Math.round(t[1]/w[1]*100);return `<div class="trait"><span>${esc(t[0])}</span><div class="bar"><b style="width:${v}%"></b></div><span>${v}%</span></div>`}).join(''));
@@ -567,10 +610,42 @@ if(fits.length) set('fits',fits.map(([n,t,s])=>`<div><strong>${fmt(n)}</strong><
 // The end
 set('end-tag',`See you in ${Y+1}`);
 set('end-h',`What are you changing <em>in ${Y+1}?</em>`);
-$('trace-link').href=`https://www.ampup.ai/trace-analytics?utm_source=wrapped&utm_medium=cli&utm_campaign=wrapped_${Y}`;
+{const t=$('trace-link');if(t)t.href=`https://www.ampup.ai/trace-analytics?utm_source=wrapped&utm_medium=cli&utm_campaign=wrapped_${Y}`}
 $('end-cta').href=`https://memory.ampup.ai/?utm_source=wrapped&utm_medium=cli&utm_campaign=wrapped_${Y}`;
 const made=new Date(D.made*1000);
-set('end-src',`Wrapped by AmpUp Memory · ${md(made)}, ${made.getFullYear()}. Made from three Claude Code files on this computer; only counts were kept, nothing uploaded.`);
+set('end-src',`Wrapped by AmpUp Memory · ${md(made)}, ${made.getFullYear()}. Made from three Claude Code files on this computer; only counts were kept, nothing uploaded.`+(D.automated?` Automated SDK runs (${fmt(D.automated)} of them) are left out.`:''));
+
+// The cover: the card people post. The year's value on gold, then the personality, the peak hour and two numbers.
+{
+  const both=(id,f)=>{const e=$('cv-'+id);if(e)f(e)};
+  const approxTok=!!(est&&T.measured_prompts<T.prompts);
+  set('cv-hd',`Claude Code Wrapped ${Y}`);
+  both('big',e=>e.textContent=SH.usd?`$${fmt(SH.usd)}`:fmt(P.length));
+  both('sub',e=>e.textContent=SH.usd?'of Claude you used this year*':(P.length===1?'prompt you typed this year':'prompts you typed this year'));
+  if(SH.top)set('cv-pct',`${SH.top}%*`);else both('burst',e=>e.remove());
+  if(SH.persona){set('cv-tyn',`The ${esc(SH.persona)}`);set('cv-tg',esc(SH.you))}
+  else{both('ty',e=>e.remove());set('cv-tg',`${plural(days.length,'day','days')}, ${plural(P.length,'prompt','prompts')}.`)}
+  if(SH.hours&&P.length>1){
+    set('cv-pkh',SH.hours[1]);
+    const hm=Math.max(...clock,1);
+    $('cv-chart').innerHTML=clock.map((v,i)=>`<i class="${i===peak?'pk':''}" style="--h:${Math.max(4,v/hm*100).toFixed(1)};animation-delay:${i*25}ms"></i>`).join('');
+  }else{both('pk',e=>e.remove());both('chart',e=>e.remove())}
+  const st=[];
+  if(SH.hours)st.push([fmt(SH.hours[0]),'hours with Claude']);
+  if(TT)st.push([big(TT)+(approxTok?'*':''),'tokens']);
+  if(st.length<2&&days.length)st.push([fmt(days.length),days.length===1?'day active':'days active']);
+  if(st.length<2&&P.length)st.push([fmt(P.length),'prompts']);
+  ['s1','s2'].forEach((c,i)=>both(c,e=>{if(st[i]){e.textContent=st[i][0];e.nextElementSibling.textContent=st[i][1]}else e.parentElement.remove()}));
+  $('cv-url').href=`https://www.ampup.ai/wrapped?utm_source=wrapped&utm_medium=card&utm_campaign=wrapped_${Y}`;
+  // Each figure that is an estimate carries an asterisk, and the footnote names them.
+  const estd=[SH.usd&&'dollar figure',SH.top&&`top ${SH.top}%`,TT&&approxTok&&'token count'].filter(Boolean);
+  const list=estd.length>1?`${estd.slice(0,-1).join(', ')} and ${estd[estd.length-1]}`:estd[0];
+  if(estd.length)set('cv-fn',`* ${list} ${estd.length>1?'are':'is'} estimated`);else both('fn',e=>e.remove());
+}
+
+// Big numbers shrink to fit their slide: the heavy face runs wide.
+const fitBig=()=>document.querySelectorAll('.big').forEach(e=>{e.style.fontSize='';const w=e.clientWidth;if(w&&e.scrollWidth>w)e.style.fontSize=(parseFloat(getComputedStyle(e).fontSize)*w/e.scrollWidth*.98)+'px'});
+fitBig();addEventListener('resize',fitBig);if(document.fonts)document.fonts.ready.then(fitBig);
 
 // The deck
 const deck=$('deck'),slides=[...deck.children],N=slides.length;
@@ -585,8 +660,9 @@ $('prev').onclick=()=>go(cur-1);$('next').onclick=()=>go(cur+1);$('start').oncli
 addEventListener('keydown',e=>{if(e.key==='ArrowRight'||e.key===' '){e.preventDefault();go(cur+1)}else if(e.key==='ArrowLeft'){e.preventDefault();go(cur-1)}});
 show(0);
 
-// Sharing: a PDF of the slides, made here in the browser (html2canvas and jsPDF, fetched only when asked for), a
-// LinkedIn post to attach it to, a post on X, and a line for Slack. Nothing of the page is uploaded.
+// Sharing: one image of the cover, the card people post, drawn here on a canvas (1080 × 1350) the first time a share
+// asks for it and kept for every share after; a LinkedIn post to attach it to, a post on X, and a post for Slack and
+// Discord. Nothing of the page is uploaded.
 {
 const S=$('shs'),say=m=>{S.textContent=m};
 const SITE=`https://www.ampup.ai/wrapped?utm_source=wrapped&utm_medium=share&utm_campaign=wrapped_${Y}`;
@@ -604,52 +680,132 @@ const TXT=[`My ${Y} with Claude Code, wrapped:`,'',
 const LINE=`My ${Y} with Claude Code: ${plural(P.length,'prompt','prompts')} over ${plural(days.length,'day','days')}`+(SH.usd?`, ${est?'about ':''}$${fmt(SH.usd)} at API list prices`:'')+(SH.long?`, one ${SH.long}-hour session`:'')+(SH.persona?`. I'm The ${SH.persona}.`:'.')+`\n\n${MAKE}`;
 const LI='https://www.linkedin.com/feed/?shareActive=true&text='+encodeURIComponent(TXT+'\n'+SITE);
 const XP='https://x.com/intent/post?text='+encodeURIComponent(LINE)+'&url='+encodeURIComponent(SITE);
-const FN=`AmpUp Memory Wrapped ${Y}.pdf`;
-const liLink=lead=>{S.textContent=lead;const a=document.createElement('a');a.href=LI;a.target='_blank';a.rel='noopener';a.textContent='Open LinkedIn →';a.className='go-li';S.append(a);return a};
-// X takes no PDF: the post carries the line and the link.
-$('x').onclick=()=>{const w=window.open(XP,'_blank');if(w){w.opener=null;say('Opened a post on X.')}else{S.textContent='';const a=document.createElement('a');a.href=XP;a.target='_blank';a.rel='noopener';a.textContent='Open X →';a.className='go-li';S.append(a)}};
-const load=src=>new Promise((ok,no)=>{const s=document.createElement('script');s.src=src;s.onload=ok;s.onerror=no;document.head.appendChild(s)});
-let blob=null,busy=false;
-async function makePdf(){
-  if(!window.html2canvas)await load('https://cdnjs.cloudflare.com/ajax/libs/html2canvas/1.4.1/html2canvas.min.js');
-  if(!window.jspdf)await load('https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js');
-  const W=640,H=800,host=document.createElement('div');
-  host.style.cssText=`position:fixed;left:-20000px;top:0;width:${W}px;height:${H}px;overflow:hidden`;
-  document.body.appendChild(host);document.documentElement.classList.add('pdf');
-  const doc=new jspdf.jsPDF({unit:'px',format:[W,H],hotfixes:['px_scaling']});
-  try{
-    for(let i=0;i<N;i++){
-      say(`Making page ${i+1} of ${N}…`);
-      const c=slides[i].cloneNode(true);
-      c.classList.add('on');c.querySelectorAll('[data-noshot],button').forEach(e=>e.remove());
-      c.style.cssText=`width:${W}px;height:${H}px;flex:none;overflow:hidden`;
-      host.replaceChildren(c);
-      const cv=await html2canvas(c,{scale:1080/W,logging:false,width:W,height:H,windowWidth:W,windowHeight:H});
-      if(i)doc.addPage([W,H]);
-      doc.addImage(cv.toDataURL('image/jpeg',.9),'JPEG',0,0,W,H);
-    }
-    return doc.output('blob');
-  }finally{host.remove();document.documentElement.classList.remove('pdf')}
+const FN=`AmpUp Memory Wrapped ${Y}.png`;
+const open=url=>{const w=window.open(url,'_blank');if(w)w.opener=null;return w};
+const link=(lead,url,label)=>{S.textContent=lead;const a=document.createElement('a');a.href=url;a.target='_blank';a.rel='noopener';a.textContent=label;a.className='go-li';S.append(a)};
+
+// The card: the cover's layout at 640 × 800 (the CSS above), drawn at 1080 × 1350 from what the cover shows.
+async function drawCard(){
+  const GOLD='#FFB712',INK='#0d0c0a',CREAM='#f6f2ea',NIGHT='#15141F',X0=32,IW=576,CW=640,CH=800;
+  const txt=id=>{const e=$(id);return e?e.textContent:''};
+  if(document.fonts)await Promise.all(['700 17px Inter','600 12.5px Inter','900 128px Inter','800 24px Inter','700 18px Inter',
+    'italic 700 46px "Playfair Display"','400 11px "DM Mono"'].map(f=>document.fonts.load(f).catch(()=>{})));
+  const cv=document.createElement('canvas');cv.width=1080;cv.height=1350;
+  const c=cv.getContext('2d');c.scale(1080/CW,1080/CW);c.textBaseline='alphabetic';
+  // Letter spacing as the CSS has it; character by character where the canvas has none.
+  const LS='letterSpacing' in c;
+  const font=(f,ls=0)=>{c.font=f;if(LS)c.letterSpacing=ls+'px';return ls};
+  const wid=(s,ls)=>LS||!ls?c.measureText(s).width:[...s].reduce((w,ch)=>w+c.measureText(ch).width+ls,0);
+  const put=(s,x,y,ls)=>{if(LS||!ls){c.fillText(s,x,y);return}for(const ch of s){c.fillText(ch,x,y);x+=c.measureText(ch).width+ls}};
+  const wrap=(s,w,ls)=>{const out=[];let line='';for(const word of s.split(' ')){const t=line?line+' '+word:word;if(line&&wid(t,ls)>w){out.push(line);line=word}else line=t}if(line)out.push(line);return out};
+  const rr=(x,y,w,h,r)=>{c.beginPath();c.moveTo(x+r,y);c.arcTo(x+w,y,x+w,y+h,r);c.arcTo(x+w,y+h,x,y+h,r);c.arcTo(x,y+h,x,y,r);c.arcTo(x,y,x+w,y,r);c.closePath()};
+  const dot=(x,y,r)=>{c.beginPath();c.arc(x,y,r,0,Math.PI*2);c.fill()};
+
+  // Gold: the header, the year's figure and what it is, the mark and the top-percent burst.
+  const big=txt('cv-big');let fs=128,ls=font(`900 ${fs}px Inter`,-.06*fs);
+  // as fitBig sizes it on screen: the box is 76% wide, with .06em of padding, filled to 98%
+  const bw=wid(big,ls)+.06*fs;if(bw>IW*.76){fs=fs*IW*.76*.98/bw;ls=font(`900 ${fs}px Inter`,-.06*fs)}
+  const bigTop=56.4,subTop=bigTop+fs*.92+12,G=subTop+27.6+58;
+  c.fillStyle=NIGHT;c.fillRect(0,0,CW,CH);c.fillStyle=GOLD;c.fillRect(0,0,CW,G);
+  c.save();c.beginPath();c.rect(0,0,CW,G);c.clip();c.translate(CW+18-190,44);c.scale(190/22,138/16);
+  c.fillStyle='#D97757';c.fill(new Path2D('M3 0h16v4h3v3h-3v5h-1v4h-2v-4h-2v4h-2v-4h-2v4H8v-4H6v4H4v-4H3V7H0V4h3z'));
+  c.fillStyle=GOLD;c.fill(new Path2D('M7 3h2v3H7zM14 3h2v3h-2z'));c.restore();
+  c.fillStyle=INK;
+  const hd=txt('cv-hd');ls=font('700 17px Inter',-.17);put(hd,X0,42.4,ls);const hw=wid(hd,ls);
+  font('600 12.5px Inter');put('by AmpUp',X0+hw+6,42.4,0);
+  ls=font(`900 ${fs}px Inter`,-.06*fs);put(big,X0,bigTop+.824*fs,ls);
+  ls=font('800 24px Inter',-.48);put(txt('cv-sub'),X0,subTop+22.5,ls);
+  if($('cv-burst')){
+    const cx=CW-24-53,cy=146+53;c.save();c.translate(cx,cy);c.rotate(-12*Math.PI/180);
+    c.save();c.scale(1.06,1.06);c.translate(-50,-50);
+    const pts=[50,2,57,17,71,7,72,24,88,19,82,35,98,38,86,50,98,62,82,65,88,81,72,76,71,93,57,83,50,98,43,83,29,93,28,76,12,81,18,65,2,62,14,50,2,38,18,35,12,19,28,24,29,7,43,17];
+    c.beginPath();for(let i=0;i<pts.length;i+=2)c[i?'lineTo':'moveTo'](pts[i],pts[i+1]);c.closePath();
+    c.fillStyle='#F26B3A';c.fill();c.strokeStyle=INK;c.lineWidth=2.5;c.lineJoin='round';c.stroke();c.restore();
+    c.fillStyle=INK;font('700 13px Inter');put('top',-wid('top',0)/2,-19+11.2,0);
+    const pc=txt('cv-pct');ls=font('900 25px Inter',-1.25);put(pc,-wid(pc,ls)/2,-19+34.6,ls);c.restore();
+  }
+
+  // Night: stars, the sun, the personality, the peak hour over the day's chart, two numbers, the link and the logo.
+  for(const[x,y,r,o]of[[430,40,1.3,.6],[560,150,1.1,.45],[300,230,1.1,.4],[612,300,1.4,.55],[190,470,1.1,.4],[470,520,1.3,.5],[600,460,1,.35]]){
+    c.globalAlpha=o;c.fillStyle=CREAM;dot(x,G+y,r)}
+  c.globalAlpha=1;
+  const sx=CW-26-46,sy=G+34+46;c.fillStyle=GOLD;dot(sx,sy,24);
+  c.strokeStyle=GOLD;c.lineCap='round';
+  for(const[r,w,gap,o]of[[32,3.6,6.2,1],[40,2.6,6.8,.7]]){c.globalAlpha=o;c.lineWidth=w;c.setLineDash([0,gap]);c.beginPath();c.arc(sx,sy,r,0,Math.PI*2);c.stroke()}
+  c.globalAlpha=1;c.setLineDash([]);
+  let y=G;
+  if($('cv-ty')){
+    const name=txt('cv-tyn');ls=font('italic 700 46px "Playfair Display"',-.46);
+    const w=wid(name,ls)+50,h=74.6,x=X0,top=G-38;
+    c.save();c.translate(x+w/2,top+h/2);c.rotate(-1.5*Math.PI/180);c.translate(-x-w/2,-top-h/2);
+    const g=c.createLinearGradient(x,0,x+w,0);[[0,'#FF7A3D'],[.38,'#E85D9A'],[.7,'#8F7CFF'],[1,'#5FD3B5']].forEach(([o,k])=>g.addColorStop(o,k));
+    c.fillStyle=g;rr(x,top,w,h,16);c.fill();c.fillStyle='#1B1A2A';rr(x+3,top+3,w-6,h-6,13);c.fill();
+    c.fillStyle=GOLD;put(name,x+25,top+55.4,ls);c.restore();
+    y=top+h;
+  }
+  c.fillStyle=CREAM;ls=font('700 18px Inter',-.18);
+  const tg=wrap(txt('cv-tg'),IW,ls);y+=12;tg.forEach((l,i)=>put(l,X0,y+18.25+i*23.4,ls));y+=tg.length*23.4;
+  if($('cv-pk')){
+    const top=y+18,pk=txt('cv-pkh');ls=font('900 98px Inter',-5.39);c.fillStyle=CREAM;put(pk,X0,top+79.8,ls);
+    const pw=wid(pk,ls);c.fillStyle=GOLD;const l2=font('800 23px Inter',-.46);put('is your peak hour',X0+pw+14,top+79.8,l2);
+    y=top+88.2;
+  }
+  if($('cv-chart')){
+    const top=y+16,bw=(IW-23*4)/24,hm=Math.max(...clock,1);
+    clock.forEach((v,i)=>{
+      const h=Math.max(4,v/hm*100)/100*70,x=X0+i*(bw+4),t=top+70-h;
+      if(i===peak){c.fillStyle=GOLD;c.fillRect(x,t,bw,h);return}
+      c.fillStyle='#2a2633';c.fillRect(x,t,bw,h);
+      c.save();c.beginPath();c.rect(x,t,bw,h);c.clip();c.fillStyle='rgba(247,190,70,.7)';
+      const ox=x+(bw-5)/2+2.5;
+      for(let dx=ox-Math.ceil((ox-x)/5)*5;dx<x+bw;dx+=5)for(let dy=t+4.5-5;dy<t+h;dy+=5)dot(dx,dy,1.1);
+      c.restore();
+    });
+    c.fillStyle='rgba(246,242,234,.8)';c.fillRect(X0,top+70,IW,2);
+    y=top+72;
+  }
+  const st=['cv-s1','cv-s2'].filter(id=>$(id));
+  y+=14;
+  st.forEach((id,i)=>{
+    const x=X0+i*296;c.fillStyle=i===st.length-1?'#B7A4FF':'#A8C9A4';ls=font('900 62px Inter',-3.72);put(txt(id),x,y+53.6,ls);
+    c.fillStyle=CREAM;font('700 16px Inter');put(txt(id+'s'),x,y+66+15.4,0);
+  });
+  if(st.length)y+=85.2;
+  const top=y+22;c.fillStyle=CREAM;ls=font('800 28px Inter',-.56);put('ampup.ai/wrapped',X0,top+24.2,ls);
+  let bottom=top+28;
+  if($('cv-fn')){
+    c.fillStyle='rgba(246,242,234,.75)';font('400 11px "DM Mono"');
+    const fl=wrap(txt('cv-fn'),IW-106-16,0);fl.forEach((l,i)=>put(l,X0,top+35+10.6+i*14.3,0));bottom=top+35+fl.length*14.3;
+  }
+  // The AmpUp logo from its own paths (an image of it would need loading): Up gold, Amp cream.
+  c.save();c.translate(X0+IW-105.6,bottom-36);c.scale(36/45,36/45);
+  for(const m of LOGO.matchAll(/<path d="([^"]+)" fill="([^"]+)"/g)){c.fillStyle=m[2]==='currentColor'?CREAM:m[2];c.fill(new Path2D(m[1]))}
+  c.restore();
+  return new Promise((ok,no)=>cv.toBlob(b=>b?ok(b):no(new Error('no image')),'image/png'));
 }
+// Made at most once: the first share draws it, every share after reuses it (a failed one is tried again).
+let card=null,busy=false;
+const image=()=>card||(card=drawCard().catch(e=>{card=null;throw e}));
 const save=async()=>{
-  blob=blob||await makePdf();
-  const a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download=FN;document.body.append(a);a.click();a.remove();
+  const a=document.createElement('a');a.href=URL.createObjectURL(await image());a.download=FN;document.body.append(a);a.click();a.remove();
   setTimeout(()=>URL.revokeObjectURL(a.href),60000);
 };
 const run=async(btn,after)=>{
   if(busy)return;busy=true;btn.classList.add('wk');
-  try{say('Making your PDF…');await save();after()}
-  catch(e){say('Couldn\'t make the PDF (it needs the internet once, for its two scripts). Try again in a moment.')}
+  try{say('Making your image…');await save();after()}
+  catch(e){say('Couldn\'t make the image. Try again in a moment.')}
   finally{busy=false;btn.classList.remove('wk')}
 };
-// Slack and Discord: the post is copied first, then the PDF to attach is saved.
-const chat=(id,name)=>{$(id).onclick=async()=>{const txt=TXT+'\n'+SITE;let ok=false;try{await navigator.clipboard.writeText(txt);ok=true}catch(e){}
-  if(!ok){say('Copy this: '+txt);return}
-  run($(id),()=>say(`Saved, and your post is copied. Paste it in ${name} and attach the PDF.`))}};
+$('img').onclick=()=>run($('img'),()=>say('Saved your card. Post it on LinkedIn, X, Slack or Discord.'));
+// The LinkedIn tab opens from the click itself, before the image is made, so no pop-up blocker stops it.
+$('li').onclick=()=>{const w=open(LI);run($('li'),()=>{if(w)say('Saved. Attach the downloaded image to your LinkedIn post.');else link('Saved. Attach the downloaded image to your post: ',LI,'Open LinkedIn →')})};
+// X: the post carries the line and the link; the card is saved beside it, to add to the post.
+$('x').onclick=()=>{const w=open(XP);run($('x'),()=>{if(w)say('Saved. Add the downloaded image to your post on X.');else link('Saved. Add the downloaded image to your post: ',XP,'Open X →')})};
+// Slack and Discord: the post is copied first, then the card to attach is saved.
+const chat=(id,name)=>{$(id).onclick=async()=>{const t=TXT+'\n'+SITE;let ok=false;try{await navigator.clipboard.writeText(t);ok=true}catch(e){}
+  if(!ok){say('Copy this: '+t);return}
+  run($(id),()=>say(`Saved, and your post is copied. Paste it in ${name} and attach the image.`))}};
 chat('slack','Slack');chat('disc','Discord');
-$('pdf').onclick=()=>run($('pdf'),()=>say('Saved. Attach it to a LinkedIn post or a Slack message.'));
-// The LinkedIn tab opens from the click itself, before the PDF is made, so no pop-up blocker stops it.
-$('li').onclick=()=>{const w=window.open(LI,'_blank');if(w)w.opener=null;run($('li'),()=>{if(w)say('Saved. Attach the downloaded PDF to your LinkedIn post.');else liLink('Saved. Attach the downloaded PDF to your post: ')})};
 }
 }
 </script>

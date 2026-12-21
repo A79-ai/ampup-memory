@@ -100,10 +100,10 @@ The composer selectors are all in [`sites.js`](sites.js), one entry per site: th
 nothing matches, the button hides and nothing else on the page changes. The block is added the way the site's own
 editor takes input (a paste for ProseMirror and Quill editors, typing otherwise, the value for a plain textarea).
 
-**The selectors are not verified against the live, signed-in sites.** ChatGPT's and Gemini's were written from their
-public pages as served without signing in (ChatGPT then shows a plain textarea; signed in it has been a ProseMirror
-`#prompt-textarea`, which is listed first); Claude shows no composer without signing in, so its entry is the least
-certain. Check them against the signed-in sites before relying on them, and fix `sites.js` when a site changes.
+**Selectors can go stale whenever a site updates its markup.** ChatGPT's signed-in composer (a ProseMirror div inside
+the composer `<form>` with no `#prompt-textarea` id as of December 2026) was checked on a live signed-in session;
+Gemini's and Claude's entries were originally written from public/known markup. Re-check them against the live
+signed-in sites before relying on them, and fix `sites.js` when a site changes.
 
 ## Publishing
 
@@ -143,6 +143,6 @@ In headless Chromium (Chrome for Testing) through Playwright, with the unpacked 
 - `web-ext lint`: no errors; one expected warning (Firefox ignores `background.service_worker` and uses
   `background.scripts`).
 
-Not verified: the live chat sites (no signed-in session was used), whether their editors (React, ProseMirror, Quill)
-take the inserted text as typed input rather than only showing it, the native context menu and permission prompt
-clicks, and Firefox at runtime.
+Not verified end-to-end as an unpacked extension on the live chat sites (ChatGPT's signed-in composer match and
+ProseMirror paste insertion were checked by injecting `sites.js` and `composer.js` with search stubbed; Claude, Gemini,
+native context menu and permission prompt clicks, and Firefox at runtime remain unverified).

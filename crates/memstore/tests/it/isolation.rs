@@ -672,6 +672,100 @@ async fn no_read_path_returns_memory_from_outside_the_callers_scope() {
     }
     let (status, raw) = send(a_ingest.clone(), "user:carol@acme.com").await;
     assert_eq!(status, 200, "{raw}");
+    // A member's personal ingest key (`init`'s, for their coding agent's export): carol makes her own, signed in as
+    // herself, and it sends her traces to her alone, to `/v1/traces` and `/v1/logs` only. Naming anyone else as a
+    // reader, or a source, is refused when it is made; a person of another org makes none in acme; and an export it
+    // sends naming anyone but carol, or everyone, is refused, as are `/ingest` and every read.
+    let carol_otel = format!("msk_{}carolotel", uuid::Uuid::new_v4().simple());
+    let expires = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64
+        + 86_400;
+    let personal = |name: &str, key: &str, extra: Value| {
+        let mut c = json!({"op": "create_key", "org": "acme", "name": name, "role": "ingest",
+                           "personal": true, "key": key, "expires_at": expires});
+        for (k, v) in extra.as_object().unwrap() {
+            c[k] = v.clone();
+        }
+        c
+    };
+    let other = || format!("msk_{}other", uuid::Uuid::new_v4().simple());
+    for (bearer, change, want) in [
+        (
+            carol.clone(),
+            personal(
+                "otel_dan",
+                &other(),
+                json!({"readers": ["user:dan@acme.com"]}),
+            ),
+            400,
+        ),
+        (
+            carol.clone(),
+            personal("otel_src", &other(), json!({"sources": ["email:"]})),
+            400,
+        ),
+        (
+            id_token(&issuer, "erin@globex.com"),
+            personal("otel_erin", &other(), json!({})),
+            403,
+        ),
+        (
+            carol.clone(),
+            personal("otel_carol", &carol_otel, json!({})),
+            200,
+        ),
+    ] {
+        let (status, body) = post(&format!("{s}/admin?org=acme"), &bearer, &change).await;
+        assert_eq!(status, want, "{change}: {body}");
+    }
+    for (readers, want) in [
+        ("user:dan@acme.com", 403),
+        ("user:carol@acme.com,user:dan@acme.com", 403),
+        ("*", 403),
+        ("user:carol@acme.com", 200),
+        ("", 200),
+    ] {
+        let (status, raw) = send(carol_otel.clone(), readers).await;
+        assert_eq!(
+            status, want,
+            "carol's personal key, traces for {readers:?}: {raw}"
+        );
+    }
+    let body = json!({"episodes": [{"source": "doc:carol", "body": "x", "acl": ["user:carol@acme.com"], "occurred_at": 1_765_400_000_000_000i64}]});
+    let (status, raw) = post(&format!("{s}/ingest"), &carol_otel, &body).await;
+    assert_eq!(
+        status, 403,
+        "carol's personal ingest key through /ingest: {raw}"
+    );
+    let (status, raw) = post(&format!("{s}/search"), &carol_otel, &json!({"query": "x"})).await;
+    assert_eq!(status, 403, "carol's personal ingest key reading: {raw}");
+    // Not an org's own ingest key: it manages no installations (answered before every other route).
+    let (status, raw) = post(
+        &format!("{s}/installations"),
+        &carol_otel,
+        &json!({"op": "list"}),
+    )
+    .await;
+    assert_eq!(
+        status, 401,
+        "carol's personal ingest key on /installations: {raw}"
+    );
+    // Made a viewer, carol only reads: her key sends nothing until she may write again.
+    let role =
+        |r: &str| json!({"op": "add_member", "org": "acme", "user": "carol@acme.com", "role": r});
+    let (status, raw) = post(&format!("{s}/admin"), ADMIN_KEY, &role("viewer")).await;
+    assert_eq!(status, 200, "carol made a viewer: {raw}");
+    let (status, raw) = send(carol_otel.clone(), "user:carol@acme.com").await;
+    assert_eq!(status, 403, "a viewer's personal ingest key: {raw}");
+    let (status, raw) = post(&format!("{s}/admin"), ADMIN_KEY, &role("member")).await;
+    assert_eq!(status, 200, "carol a member again: {raw}");
+    let (status, raw) = send(carol_otel.clone(), "user:carol@acme.com").await;
+    assert_eq!(
+        status, 200,
+        "carol's personal ingest key, a member again: {raw}"
+    );
     // An ingest key made with readers names them for every export it sends, as a tracing platform's project key
     // does: the exporter sends the key alone, and what it sends reaches carol alone, as above (every other caller
     // below is refused the trace). An export's x-memstore-readers may narrow the key's readers, never widen them:
@@ -1576,7 +1670,7 @@ async fn no_read_path_returns_memory_from_outside_the_callers_scope() {
     let (alice_key, c) = personal("alice_cli", "reader");
     let (status, raw) = post(&format!("{s}/admin"), &person("alice@acme.com"), &c).await;
     assert_eq!(status, 200, "alice's personal key: {raw}");
-    // Refused: a member making a service key, a personal key of a team or a writing-only role or with no expiry,
+    // Refused: a member making a service key, a personal key of a team or a role acting for others or with no expiry,
     // one in an org they aren't in, one made with a key, and revoking someone else's.
     let (_, mut svc) = personal("carol_svc", "reader");
     svc.as_object_mut().unwrap().remove("personal");
@@ -1589,7 +1683,7 @@ async fn no_read_path_returns_memory_from_outside_the_callers_scope() {
     for (bearer, change, want) in [
         (&carol, svc, 403),
         (&carol, team, 400),
-        (&carol, personal("carol_ingest", "ingest").1, 400),
+        (&carol, personal("carol_recorder", "recorder").1, 400),
         (&carol, never, 400),
         (&carol, globex, 403),
         (&carol_key, personal("carol_again", "reader").1, 403),
@@ -4621,6 +4715,67 @@ async fn cross_scope_reads(
         );
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
+    // An agent's search (`search_memory`) answers with the source text that matches, then with the facts linked to
+    // what that text is about, less any fact an episode it shows already says: a fact is no row of its own for
+    // matching the query's words. So a lens's fact reaches it by that walk alone, and only where the record it
+    // cites is no row of the answer: one whose text isn't indexed, as a CRM row's isn't. Such a record of the deal,
+    // which everyone in acme may read, with acme's own fact of it and a1's lens's; and a thread about the deal,
+    // which the search finds by its words and walks from.
+    let mut record = Episode::new("note:xlensrecord", b"xlensrecord kept as a record", &["*"]);
+    record.index_text = false;
+    let plain = Fact::new("deal:xorgalpha", "owner", "xplainwalk").from_episodes(&[&record]);
+    let walked = tagged("deal:xorgalpha", "xlenswalk", &record);
+    let mut thread = Episode::sourced(
+        "slack:CXLENS:1.0",
+        b"xlensthread the deal came up again",
+        &["*"],
+    );
+    thread.about = vec!["deal:xorgalpha".into()];
+    store
+        .commit(&acme, "test", &[record.clone(), thread], &[plain])
+        .await
+        .unwrap();
+    store
+        .commit_lens(
+            &acme,
+            "a1@v1",
+            std::slice::from_ref(&record),
+            std::slice::from_ref(&walked),
+        )
+        .await
+        .unwrap();
+    let lens_ids: Vec<memstore::FactId> = lens_ids
+        .into_iter()
+        .chain([walked.fact_id.clone()])
+        .collect();
+    let linked = json!({"query": "xlensthread deal"});
+    let t = Instant::now();
+    let text = loop {
+        let (_, raw) = mcp_call(
+            s,
+            "?org=acme&team=a1",
+            &carol,
+            "search_memory",
+            linked.clone(),
+        )
+        .await;
+        let (text, failed) = tool_text(&raw);
+        assert!(!failed, "carol's search_memory in a1: {raw}");
+        if text.contains("xlensthread the deal came up again") && text.contains("xlenswalk") {
+            break text;
+        }
+        assert!(
+            t.elapsed() < Duration::from_secs(20),
+            "carol never reads a1's lens through a1, by what the thread is about: {raw}"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    };
+    assert!(
+        text.contains("xplainwalk") && !text.contains("xlensbob"),
+        "carol's search_memory in a1, by what the thread is about: {text}"
+    );
+    // And asked in the words of a lens fact whose note is indexed: the note it cites answers, which says none of
+    // them, and nothing of bob's does.
     let (_, raw) = mcp_call(
         s,
         "?org=acme&team=a1",
@@ -4631,7 +4786,10 @@ async fn cross_scope_reads(
     .await;
     let (text, failed) = tool_text(&raw);
     assert!(
-        !failed && text.contains("owner: xlensalpha1"),
+        !failed
+            && text.contains("xorgalpha owner note")
+            && !text.contains("xlensbob")
+            && !text.contains("xbobonlyorg"),
         "carol's search_memory in a1: {raw}"
     );
     // carol, a member of a1, reading acme itself: a1's lens facts too, still none of an episode she can't read.
@@ -4641,17 +4799,13 @@ async fn cross_scope_reads(
         body.contains("xlensalpha1") && body.contains("lens-a1") && !body.contains("xlensbob"),
         "carol reading acme under her team's lens: {body}"
     );
-    let (_, raw) = mcp_call(
-        s,
-        "?org=acme",
-        &carol,
-        "search_memory",
-        json!({"query": "xlensalpha1 owner"}),
-    )
-    .await;
+    let (_, raw) = mcp_call(s, "?org=acme", &carol, "search_memory", linked.clone()).await;
     let (text, failed) = tool_text(&raw);
     assert!(
-        !failed && text.contains("owner: xlensalpha1"),
+        !failed
+            && text.contains("xlenswalk")
+            && text.contains("xplainwalk")
+            && !text.contains("xlensbob"),
         "carol's search_memory in acme: {raw}"
     );
     for (who, sel, what) in [
@@ -4680,6 +4834,25 @@ async fn cross_scope_reads(
             !body.contains("lens-a1") && !lens_ids.iter().any(|id| body.contains(&*id.text())),
             "{what} read a1's lens: {body}"
         );
+        // The same search carol's lens fact came back by: the thread and acme's own fact of the record, as acme's
+        // readers read them, and nothing of a1's lens. The query holds none of the lens's words, so no echo passes
+        // for one.
+        let (_, raw) = mcp_call(s, sel, &person(who), "search_memory", linked.clone()).await;
+        let (text, failed) = tool_text(&raw);
+        assert!(
+            !failed
+                && text.contains("xlensthread the deal came up again")
+                && text.contains("xplainwalk"),
+            "{what}, search_memory, lost acme's own: {raw}"
+        );
+        assert!(
+            !raw.contains("xlenswalk")
+                && !raw.contains("xlensalpha1")
+                && !raw.contains("xlensbob")
+                && !raw.contains("lens-a1")
+                && !lens_ids.iter().any(|id| raw.contains(&*id.text())),
+            "{what}, search_memory, read a1's lens: {raw}"
+        );
         let (_, raw) = mcp_call(
             s,
             sel,
@@ -4689,7 +4862,9 @@ async fn cross_scope_reads(
         )
         .await;
         assert!(
-            !raw.contains("owner: xlensalpha1"),
+            !raw.contains("owner: xlensalpha1")
+                && !raw.contains("lens-a1")
+                && !lens_ids.iter().any(|id| raw.contains(&*id.text())),
             "{what}, search_memory: {raw}"
         );
         checked += 1;
@@ -6443,8 +6618,12 @@ async fn asking_to_join_grants_nothing_until_an_admin_approves() {
         )
         .await;
         assert_eq!(status, 200, "{org}: {body}");
-        // The fact's entity, not the tag: an answer that finds nothing repeats the query.
+        // Its fact's entity, or its episode's own words, not the tag: an answer that finds nothing repeats the
+        // query. A search answers with the episode whose text matches, and with a fact only where no episode
+        // shown says it.
         body.contains(&format!("deal:{tag}"))
+            || body.contains(&format!("{tag} kept to himself"))
+            || body.contains(&format!("{tag} owner note"))
     };
     for org in ["acme", "beta"] {
         let t = Instant::now();
@@ -7997,28 +8176,24 @@ async fn a_claim_of_absence_counts_only_what_its_reader_may_read() {
         );
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
-    // What a reader is told of each claim, read as of tomorrow so a contradicted one is kept and marked.
+    // What a reader is told of each claim, read as of tomorrow so a contradicted one is kept and marked. By a search
+    // of the facts alone (`/search`): a search of everything answers with the message the claims were drawn from,
+    // not with the claims.
     let tomorrow = chrono::Utc::now()
         .checked_add_days(chrono::Days::new(1))
-        .unwrap()
-        .format("%Y-%m-%d")
-        .to_string();
+        .unwrap();
     let notes = async |user: &str| -> BTreeMap<String, String> {
         let token = id_token(&issuer, user);
-        let (status, raw) = mcp_call(
-            &url,
-            "?org=acme",
+        let (status, raw) = post(
+            &format!("{url}/search?org=acme"),
             &token,
-            "search_memory",
-            json!({"query": "linear tickets memory ingestion", "format": "json", "as_of": tomorrow}),
+            &json!({"data": [[0, "linear tickets memory ingestion", 10, tomorrow.timestamp_micros()]]}),
         )
         .await;
         assert_eq!(status, 200, "{raw}");
-        let (text, err) = tool_text(&raw);
-        assert!(!err, "{text}");
-        let v: Value = serde_json::from_str(&text).unwrap();
-        let hits = v.get("hits").cloned().unwrap_or(v);
-        hits.as_array()
+        let rows: Value = serde_json::from_str(&raw).unwrap();
+        rows["data"][0][1]
+            .as_array()
             .into_iter()
             .flatten()
             .flat_map(|h| std::iter::once(h).chain(h["facts"].as_array().into_iter().flatten()))
@@ -8048,6 +8223,65 @@ async fn a_claim_of_absence_counts_only_what_its_reader_may_read() {
             assert!(
                 note.starts_with(&format!("contradicted: {want} arrived since")),
                 "{who}'s {entity}: {note:?}, not counted as {who} may read"
+            );
+        }
+    }
+    // An agent's search of everything, asked the same and as of the same day: the claims' message and each reader's
+    // own tickets and note, and not a row, a count or a word of what only the other may read, nor of another org's.
+    let tomorrow = tomorrow.format("%Y-%m-%d").to_string();
+    for (who, own, others) in [
+        (
+            "carol@acme.com",
+            ["OPS-1", "(carol@acme.com)"],
+            &[
+                "OPS-2",
+                "OPS-3",
+                "OPS-4",
+                "OPS-5",
+                "OPS-6",
+                "(dave@acme.com)",
+                "3 linear items",
+                "4 linear items",
+            ][..],
+        ),
+        (
+            "dave@acme.com",
+            ["OPS-2", "(dave@acme.com)"],
+            &[
+                "OPS-1",
+                "OPS-5",
+                "OPS-6",
+                "(carol@acme.com)",
+                "1 linear item ",
+                "4 linear items",
+            ][..],
+        ),
+    ] {
+        let (status, raw) = mcp_call(
+            &url,
+            "?org=acme",
+            &id_token(&issuer, who),
+            "search_memory",
+            json!({"query": "linear tickets memory ingestion", "format": "json", "k": 50, "as_of": tomorrow}),
+        )
+        .await;
+        assert_eq!(status, 200, "{raw}");
+        let (text, err) = tool_text(&raw);
+        assert!(!err, "{text}");
+        assert!(
+            text.contains("health-bot: No new Linear tickets"),
+            "{who}'s search_memory lost the claims' message: {text}"
+        );
+        for mine in own {
+            assert!(
+                text.contains(mine),
+                "{who}'s search_memory lost {mine}: {text}"
+            );
+        }
+        for theirs in others {
+            assert!(
+                !text.contains(theirs),
+                "{who}'s search_memory holds {theirs}, which {who} may not read: {text}"
             );
         }
     }
@@ -9493,12 +9727,13 @@ async fn a_team_admin_changes_only_its_own_teams_context() {
     assert_eq!(eng_history.len(), 1);
 }
 
-/// A pull request's URL finds that pull request's facts first, for a reader who may read them, and nothing of them
-/// for one who may not. Every pull request of a repo shares its URL's words, so search looks up the one a URL
-/// names by its id; that lookup goes through the reader's visibility like any search. Dave may read #275, Carol may
-/// not; both may read #196, #255 and #269, whose facts quote their URLs (#275's quote its heading). Through `/search`
-/// (Studio's) and `search_memory` (an agent's), Dave gets #275 first, and Carol gets no fact of it, and is told memory
-/// mentions it nowhere she may read.
+/// A pull request's URL finds that pull request first, for a reader who may read it, and nothing of it for one who
+/// may not. Every pull request of a repo shares its URL's words, so search looks up the one a URL names by its id;
+/// that lookup goes through the reader's visibility like any search. Dave may read #275, Carol may not; both may
+/// read #196, #255 and #269, whose facts quote their URLs (#275's quote its heading). Through `/search` (Studio's,
+/// the facts alone) Dave gets #275's facts first; through `search_memory` (an agent's: what the query names, then
+/// the source text that matches, then the facts linked to it) he gets #275's own row first. Carol gets nothing of
+/// it by either, not a fact, a row or a line of its text, and is told memory mentions it nowhere she may read.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_pull_requests_url_finds_it_only_for_its_readers() {
     let dir = tempfile::tempdir().unwrap();
@@ -9593,8 +9828,8 @@ async fn a_pull_requests_url_finds_it_only_for_its_readers() {
     }
     let asked = format!("https://github.com/{repo}/pull/275");
     let pr275 = format!("pr:{repo}#275");
-    // The entities a reader's answer names, in order (a hit's own facts after it), from Studio's search and an
-    // agent's, and the agent's note.
+    let source275 = format!("github:{repo}#275");
+    // The entities a reader's answer names, in order (a hit's own facts after it).
     let entities = |v: &Value| -> Vec<String> {
         v.as_array()
             .into_iter()
@@ -9603,7 +9838,17 @@ async fn a_pull_requests_url_finds_it_only_for_its_readers() {
             .filter_map(|h| h["entity"].as_str().map(String::from))
             .collect()
     };
-    let ask = async |user: &str| -> (Vec<String>, Vec<String>, String) {
+    // The sources of the rows an agent's answer holds, in order: what the query names, then its source text.
+    let sources = |v: &Value| -> Vec<String> {
+        ["named", "passages"]
+            .iter()
+            .flat_map(|k| v[*k].as_array().into_iter().flatten())
+            .filter_map(|r| r["source"].as_str().map(String::from))
+            .collect()
+    };
+    // From Studio's search, its facts' entities; from an agent's, its rows' sources, its facts' entities, its note
+    // and the whole answer.
+    let ask = async |user: &str| -> (Vec<String>, Vec<String>, Vec<String>, String, String) {
         let token = id_token(&issuer, user);
         let (status, raw) = post(
             &format!("{url}/search?org=acme"),
@@ -9627,31 +9872,46 @@ async fn a_pull_requests_url_finds_it_only_for_its_readers() {
         assert!(!err, "{text}");
         let v: Value = serde_json::from_str(&text).unwrap();
         let note = v["note"].as_str().unwrap_or_default().to_string();
-        (studio, entities(&v.get("hits").cloned().unwrap_or(v)), note)
+        let facts = entities(&v.get("hits").cloned().unwrap_or(Value::Null));
+        (studio, sources(&v), facts, note, text)
     };
-    let (studio, agent, note) = ask("dave@acme.com").await;
-    for (what, got) in [("/search", &studio), ("search_memory", &agent)] {
-        assert_eq!(
-            got.first(),
-            Some(&pr275),
-            "dave's {what} for {asked}: #275 first, not a pull request that shares its URL's words: {got:?}"
-        );
-    }
+    let (studio, rows, _, note, text) = ask("dave@acme.com").await;
+    assert_eq!(
+        studio.first(),
+        Some(&pr275),
+        "dave's /search for {asked}: #275 first, not a pull request that shares its URL's words: {studio:?}"
+    );
+    assert_eq!(
+        rows.first(),
+        Some(&source275),
+        "dave's search_memory for {asked}: #275 first, not a pull request that shares its URL's words: {text}"
+    );
     assert!(
         !note.contains("Nothing in memory mentions"),
         "dave may read #275: {note}"
     );
-    let (studio, agent, note) = ask("carol@acme.com").await;
-    for (what, got) in [("/search", &studio), ("search_memory", &agent)] {
-        assert!(
-            !got.contains(&pr275),
-            "carol's {what} holds #275, which she may not read: {got:?}"
-        );
-        assert!(
-            !got.is_empty(),
-            "carol's {what} still answers what she may read"
-        );
-    }
+    let (studio, rows, facts, note, text) = ask("carol@acme.com").await;
+    assert!(
+        !studio.contains(&pr275),
+        "carol's /search holds #275, which she may not read: {studio:?}"
+    );
+    assert!(
+        !studio.is_empty(),
+        "carol's /search still answers what she may read"
+    );
+    // Nothing of #275 anywhere in an agent's answer: not a named row, a line of source text or a fact. The query
+    // she asked spells it as a URL, so its `owner/repo#275` is only ever the pull request's own.
+    assert!(
+        !rows.contains(&source275)
+            && !facts.contains(&pr275)
+            && !text.contains(&format!("{repo}#275"))
+            && !text.contains(&episodes[3].episode_id),
+        "carol's search_memory holds #275, which she may not read: {text}"
+    );
+    assert!(
+        !rows.is_empty(),
+        "carol's search_memory still answers what she may read: {text}"
+    );
     assert!(
         note.contains("Nothing in memory mentions"),
         "carol is told memory mentions {asked} nowhere she may read: {note:?}"

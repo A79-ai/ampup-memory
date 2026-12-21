@@ -27,7 +27,7 @@ TEST_MODULES = {
     "advice_versions", "agent_cells", "cache_budget", "cells", "classic_ranking", "compile_settings", "dream_jobs",
     "deployment_agent", "dream_prune", "error_leads", "facts_generation", "governance", "hooked_sessions", "hooks_never_block",
     "index_known_cap", "index_old_versions", "isolation", "kept_notes", "listing", "local_serve", "mcp_act_as",
-    "merge_subjects", "note_subjects", "offboarding", "ontology", "org_retract", "passage_dedupe",
+    "merge_subjects", "note_subjects", "offboarding", "ontology", "org_retract", "overview_trends", "passage_dedupe",
     "personal_advice", "queued_records", "rest_catalog", "retention", "security_review",
     "session_end_keeps_everything", "train_log",
 }

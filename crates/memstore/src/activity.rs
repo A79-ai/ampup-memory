@@ -330,12 +330,7 @@ impl Tally {
     fn session(&mut self, l: &Logged) {
         let Some(s) = &l.session else { return };
         self.sessions += 1;
-        // A session handed only a note's learned preferences, or only a compiled skill, was served it too.
-        self.sessions_served += usize::from(
-            !s.served.is_empty()
-                || crate::skill_review::handed_in(s).next().is_some()
-                || !crate::advice_lookups::recalled(s).is_empty(),
-        );
+        self.sessions_served += usize::from(was_served(s));
         self.sessions_withheld += usize::from(!s.withheld.is_empty());
     }
 
@@ -351,6 +346,37 @@ impl Tally {
                "outcomes": self.outcomes})
     }
 }
+
+/// Whether session `s` was served a note, a compiled skill or a note's learned preferences: a session handed only a
+/// note's learned preferences, or only a compiled skill, was served it too.
+fn was_served(s: &crate::qa_log::SessionPart) -> bool {
+    !s.served.is_empty()
+        || crate::skill_review::handed_in(s).next().is_some()
+        || !crate::advice_lookups::recalled(s).is_empty()
+}
+
+/// A window's trend points since `since` (µs) up to now: a day each over [`DAILY_UP_TO`] days or fewer, else a week,
+/// the oldest taking the days left over (as the savings report's `trend`). Its step in days, and each point's start.
+/// Points cover at most [`TREND_DAYS_AT_MOST`] days, as the savings report's window does: a longer window's oldest
+/// point takes the rest, so an admin's read of years stays a year of points.
+fn points_since(since: i64) -> (i64, Vec<i64>) {
+    let now = crate::now_micros();
+    let days = ((now - since) / DAY_MICROS).clamp(1, TREND_DAYS_AT_MOST);
+    let step = if days <= DAILY_UP_TO { 1 } else { 7 };
+    let n = (days / step).max(1);
+    let starts = (0..n)
+        .map(|i| {
+            if i == 0 {
+                since
+            } else {
+                now - (n - i) * step * DAY_MICROS
+            }
+        })
+        .collect();
+    (step, starts)
+}
+const DAILY_UP_TO: i64 = 7;
+const TREND_DAYS_AT_MOST: i64 = 365;
 
 /// When advice was served and when it wasn't, over `entries`' sessions and their lookups since `since` (µs): in sum,
 /// by outcome, by moment, by caller (people, or programs: sessions a program ran, [`crate::sessions::automated`]),
@@ -375,8 +401,15 @@ fn serving<'a>(entries: impl Iterator<Item = &'a Logged>, since: i64) -> Value {
         BTreeMap::<String, usize>::new(),
     );
     let mut first: Option<i64> = None;
+    // Sessions and those served, by trend point (when each was asked). One asked before the window but active in it
+    // counts in the oldest point, so the points add up to the window's sessions.
+    let (step, starts) = points_since(since);
+    let mut points = vec![(0usize, 0usize); starts.len()];
     for l in entries {
         let Some(s) = &l.session else { continue };
+        let i = starts.iter().rposition(|&t| t <= l.asked_at).unwrap_or(0);
+        points[i].0 += 1;
+        points[i].1 += usize::from(was_served(s));
         let caller = if crate::sessions::automated(l) {
             "programs"
         } else {
@@ -475,6 +508,13 @@ fn serving<'a>(entries: impl Iterator<Item = &'a Logged>, since: i64) -> Value {
             .map(|(key, lookups, sessions)| json!({"key": key, "lookups": lookups, "sessions": sessions}))
             .collect::<Vec<_>>()
     );
+    out["trend"] = json!({
+        "step_days": step,
+        "points": starts.iter().zip(&points).enumerate().map(|(i, (from, (n, served)))| {
+            let to = starts.get(i + 1).copied().unwrap_or_else(crate::now_micros);
+            json!({"from": from, "to": to, "sessions": n, "sessions_served": served})
+        }).collect::<Vec<_>>(),
+    });
     out["top_no_advice"] = json!(ranked(no_advice));
     out["top_off_task"] = json!(ranked(off_task));
     out["top_when_mismatch"] = json!(ranked(when_mismatch));

@@ -971,6 +971,11 @@ struct AgentArgs {
     /// telemetry spool, `agent.state.json`)
     #[arg(long, env = "AMPUP_MEMORY_AGENT_STATE")]
     state: Option<PathBuf>,
+    /// The Kubernetes Secret the credential is mounted from, read-only (an AWS stack's memstore-deployment):
+    /// rotate_key keeps the new key beside the state file, then writes it to this Secret. Unset: the credential
+    /// file is rotated in place
+    #[arg(long, env = "AMPUP_MEMORY_AGENT_CREDENTIAL_SECRET")]
+    credential_secret: Option<String>,
     /// The engine's telemetry mirror, on a volume shared with it: lets drain_spool and clear_spool act
     #[arg(long, env = "AMPUP_MEMORY_TELEMETRY_MIRROR")]
     telemetry_mirror: Option<PathBuf>,
@@ -2554,7 +2559,13 @@ async fn extract(
     store.ensure_scope(&scope).await?;
     let on_main = branch == memstore::MAIN;
     // Goal-blind extraction reads main only (it reconciles with main's facts): on a branch, goals alone.
-    if !(on_main && memstore::extract::goal_blind_in(store, &scope).await)
+    if !memstore::extract::model_reads_in(store, &scope).await {
+        eprintln!(
+            "no model reads {scope} for facts (off by default: set_settings {{extract: true}} turns it on here, \
+             AMPUP_MEMORY_EXTRACT_GOAL_BLIND=1 everywhere): only the facts an episode's type writes with no model \
+             are extracted, from what its schema's `extract` section names"
+        );
+    } else if !(on_main && memstore::extract::goal_blind_in(store, &scope).await)
         && memstore::extract::goals::contract_on(store, &scope, branch)
             .await?
             .is_none()
@@ -2562,7 +2573,7 @@ async fn extract(
         eprintln!(
             "{scope}'s schema on {branch} has no `extract` section, so nothing but its starter documents is extracted{}",
             if on_main {
-                " (goal-blind extraction is off here: a person's own scope, set_settings {extract: false} or AMPUP_MEMORY_EXTRACT_GOAL_BLIND=0; =1 turns it on everywhere)"
+                " (goal-blind extraction is off here: AMPUP_MEMORY_EXTRACT_GOAL_BLIND=0; =1 turns it on everywhere)"
             } else {
                 " (goal-blind extraction reads main only)"
             }
@@ -3502,6 +3513,7 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
                     Config::default_state(&credential, a.telemetry_mirror.clone())
                 }),
                 credential,
+                credential_secret: a.credential_secret.clone(),
                 telemetry_mirror: a.telemetry_mirror.clone(),
                 control_plane_key: a.control_plane_key.clone(),
                 trust_on_first_use: a.trust_control_plane_key_on_first_use,

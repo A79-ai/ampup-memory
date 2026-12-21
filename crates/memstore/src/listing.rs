@@ -1,6 +1,7 @@
 //! Filterable lists of what a scope remembers and has learned, as `POST /facts/list` and `POST /advice/list`
 //! (the `facts` and `advice` ops of `/browse`, which gives them its scope and branch selection, its ACLs and its
-//! metering). Both page with a `cursor` over a total order, so pages together are the whole answer.
+//! metering), and of the source records it was given (the `episodes` op). Each pages with a `cursor` over a total
+//! order, so pages together are the whole answer.
 //!
 //! `facts`: the facts the caller may read (over all valid time, once each), narrowed by any of
 //! - `entity` (an id or a list), `entity_type`, `predicate` (each a string or a list: any of them);
@@ -25,6 +26,21 @@
 //! advice (`crate::advice_curate`), a note withheld by reward says so (`withheld`: its served runs against the rest),
 //! and a situation merged into another is listed with its note's history and `merged_into`. A note an org admin wrote
 //! rather than one learned from runs carries `written_by` (`crate::advice::write_admin`): the label they gave.
+//!
+//! `episodes`: the source records the caller may read ([`source_record`]: what a connector, an import or a program
+//! filed, and text or a recording someone added in Studio; not the engine's own documents, an agent's sessions or a
+//! person's own notes), each once, narrowed by any of
+//! - `kind`: what a source starts with, up to its first `:` (`slack`, `github`; a string or a list: any of them);
+//! - `source`: source prefixes (`slack:acme:C04`): the record's source starts with one of them;
+//! - `about`: entity ids (a string or a list): the record is about any of them;
+//! - `occurred`: `{gte, gt, lte, lt}` on when it happened, each as `valid_from`'s are;
+//!
+//! newest `occurred_at` first (`order: "oldest"` reverses it; `by: "recorded"` orders by when each reached memory
+//! instead of when it happened). Each record says its source and kind, its title and first line, the entities it is about, and how
+//! many facts the caller may read that cite it. With the page come `count` (every record the filters take), `week`
+//! (those of the last seven days), `latest` (the newest's time), `kinds` (how many of each kind, before `kind`
+//! narrows them, so a page's tabs keep their counts) and `groups` (the sources holding the most of them, a source
+//! without its last segment: a channel, a repository). `limit` is 50 by default and at most 200.
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -40,6 +56,9 @@ use crate::{Fact, Principal, Session, Store};
 const LIMIT: usize = 50;
 const MAX_FACTS: usize = 500;
 const MAX_ADVICE: usize = 200;
+const MAX_EPISODES: usize = 200;
+/// The sources holding the most records that an `episodes` page names, at most.
+const GROUPS: usize = 20;
 
 /// A field that is a string or a list of strings: the strings, none when it is absent.
 fn strings(req: &Value, field: &str) -> Result<Vec<String>> {
@@ -358,6 +377,258 @@ fn page_of(
         out["by_day"] = json!(d);
     }
     Ok(out)
+}
+
+/// Whether an episode from `source` is a source record, one `episodes` lists: what a connector, an import or a
+/// program with a service key filed, and text or a recording someone added in Studio. Not the engine's own documents
+/// ([`crate::episode_types::engine_source`]), a trace of served advice or an imported skill, nor what a person's agent
+/// wrote under their name: their sessions' records, transcripts and notes, which the sessions and facts pages show.
+pub fn source_record(source: &str) -> bool {
+    if crate::episode_types::engine_source(source)
+        || source.starts_with(crate::advice_traces::SOURCE)
+        || source.starts_with(crate::skill_review::IMPORT_SOURCE)
+    {
+        return false;
+    }
+    match crate::profile::author_of(source) {
+        Some((author, rest)) => {
+            crate::origin::learned(rest)
+                || crate::origin::recorded(rest)
+                || (author.starts_with("key:") && crate::profile::is_note(rest))
+        }
+        // Anything else under the remembered-note prefix is the server's own filing (a shared fact's record).
+        None => !source.starts_with(crate::REMEMBER_SOURCE),
+    }
+}
+
+/// A source without its last segment: the channel a thread is in (`slack:acme:C04` of `slack:acme:C04:1727.1`), the
+/// repository a pull request is in (`github:acme/api` of `github:acme/api#12`). Segments end at `:`, `/` or `#`, as
+/// connectors write them. A source of one segment is its own group.
+fn group_of(source: &str) -> &str {
+    match source
+        .trim_end_matches([':', '/', '#'])
+        .rfind([':', '/', '#'])
+    {
+        Some(i) if i > 0 => &source[..i],
+        _ => source,
+    }
+}
+
+/// How `episodes` orders its records: by when each reached memory rather than when it happened, and oldest first
+/// rather than newest.
+#[derive(Clone, Copy)]
+struct EpisodeOrder {
+    recorded: bool,
+    oldest: bool,
+}
+
+/// What [`episodes`] reads from the episodes table for one request, before its page is titled.
+struct EpisodePage {
+    page: Vec<crate::browse::Ep>,
+    count: usize,
+    week: usize,
+    latest: Option<i64>,
+    kinds: Vec<Value>,
+    groups: Vec<Value>,
+    next: Option<String>,
+}
+
+/// `episodes`: see the module's description.
+pub async fn episodes(
+    store: &Store,
+    session: &Session,
+    who: &Principal,
+    req: &Value,
+) -> Result<Value> {
+    let kinds: Vec<String> = strings(req, "kind")?
+        .into_iter()
+        .map(|k| k.to_lowercase())
+        .collect();
+    let prefixes = strings(req, "source")?;
+    let about = strings(req, "about")?;
+    let occurred = window(req, "occurred")?;
+    let order = EpisodeOrder {
+        oldest: match &req["order"] {
+            Value::Null => false,
+            v => match v.as_str() {
+                Some("newest") => false,
+                Some("oldest") => true,
+                _ => return Err(bad("order is newest or oldest")),
+            },
+        },
+        recorded: match &req["by"] {
+            Value::Null => false,
+            v => match v.as_str() {
+                Some("occurred") => false,
+                Some("recorded") => true,
+                _ => return Err(bad("by is occurred or recorded")),
+            },
+        },
+    };
+    let limit = limit(req, MAX_EPISODES)?;
+    let after = cursor(req)?;
+    // Every episode row the caller may read is passed over, as a listing of every source is: it waits its turn as
+    // those do ([`crate::browse::whole_listing_turn`]).
+    let _turn = crate::browse::whole_listing_turn().await?;
+    let files = store.episode_files(session.scope()).await?;
+    crate::phases::mark("episode files read");
+    let now = crate::now_micros();
+    let read = crate::running::cpu(crate::browse::many_rows(&files), || {
+        // Tested as each row lies in the table: only the records the filters take are copied out.
+        let taken = crate::browse::episodes_in_sourced(&files, session, who, |s| {
+            source_record(s) && (prefixes.is_empty() || prefixes.iter().any(|p| s.starts_with(p)))
+        });
+        episode_page(taken, &kinds, &about, &occurred, order, &after, limit, now)
+    });
+    crate::phases::mark("episodes listed");
+    // The page's titles (held once per server: only one not read before has its body read) and the facts citing
+    // its records, those the caller may read.
+    let ask: Vec<(String, String)> = read
+        .page
+        .iter()
+        .map(|e| (e.id.clone(), e.source.clone()))
+        .collect();
+    let ids: BTreeSet<String> = read.page.iter().map(|e| e.id.clone()).collect();
+    let citing = async {
+        if ids.is_empty() {
+            return anyhow::Ok(vec![]);
+        }
+        let cites = Filter::Cites(Cited {
+            label: "episodes page".into(),
+            ids: Arc::new(ids.clone()),
+        });
+        session.read_where(store, who, &cites, None).await
+    };
+    let (titled, citing) =
+        tokio::try_join!(crate::arrivals::titled(store, session, who, &ask), citing)?;
+    crate::phases::mark("page titled");
+    let mut cited: HashMap<&str, usize> = HashMap::new();
+    let citing = once_each(citing);
+    for f in &citing {
+        for e in f
+            .source_episodes
+            .iter()
+            .filter(|e| ids.contains(e.as_str()))
+        {
+            *cited.entry(e.as_str()).or_default() += 1;
+        }
+    }
+    let rows: Vec<Value> = read
+        .page
+        .iter()
+        .map(|e| {
+            let t = titled.get(&e.id);
+            let title = t.and_then(|t| t.shown());
+            // Its first line, where its title is its type's own (a call's recorder title) and says something else.
+            let line = t
+                .filter(|t| t.named.is_some() && !t.title.is_empty())
+                .map(|t| t.title.clone())
+                .filter(|l| title.as_ref() != Some(l));
+            json!({"episode_id": e.id, "source": e.source, "kind": crate::arrivals::kind_of(&e.source),
+                   "title": title, "line": line, "occurred_at": e.occurred_at, "recorded_at": e.recorded_at,
+                   "about": e.about, "facts": cited.get(e.id.as_str()).copied().unwrap_or(0)})
+        })
+        .collect();
+    let out = json!({"episodes": rows, "count": read.count, "week": read.week, "latest": read.latest,
+                     "kinds": read.kinds, "groups": read.groups, "cursor": read.next});
+    // An entity a record is about is named by its `_name` fact, else by a record of it on this page.
+    crate::names::attach(store, session, who, out, &read.page).await
+}
+
+/// [`episodes`]' page of `taken` (the source records of the sources asked for), on this thread.
+#[allow(clippy::too_many_arguments)]
+fn episode_page(
+    taken: Vec<crate::browse::Ep>,
+    kinds: &[String],
+    about: &[String],
+    occurred: &[(Op, i64)],
+    order: EpisodeOrder,
+    after: &Option<(i64, String)>,
+    limit: usize,
+    now: i64,
+) -> EpisodePage {
+    let mut eps: Vec<(String, crate::browse::Ep)> = taken
+        .into_iter()
+        .filter(|e| about.is_empty() || e.about.iter().any(|a| about.contains(a)))
+        .filter(|e| holds(e.occurred_at, occurred))
+        .map(|e| (crate::arrivals::kind_of(&e.source), e))
+        .collect();
+    // How many of each kind, before `kind` narrows them: most first, ties by name.
+    let mut by_kind: BTreeMap<&str, (usize, i64)> = BTreeMap::new();
+    for (k, e) in &eps {
+        let at = by_kind.entry(k.as_str()).or_insert((0, i64::MIN));
+        at.0 += 1;
+        at.1 = at.1.max(e.occurred_at);
+    }
+    let mut by_kind: Vec<(&str, (usize, i64))> = by_kind.into_iter().collect();
+    by_kind.sort_by_key(|(k, (n, _))| (Reverse(*n), *k));
+    let kinds_json: Vec<Value> = by_kind
+        .into_iter()
+        .map(|(k, (n, latest))| json!({"kind": k, "count": n, "latest": latest}))
+        .collect();
+    eps.retain(|(k, _)| kinds.is_empty() || kinds.contains(k));
+    let count = eps.len();
+    let week = eps
+        .iter()
+        .filter(|(_, e)| e.occurred_at >= now - 7 * DAY_MICROS)
+        .count();
+    let latest = eps.iter().map(|(_, e)| e.occurred_at).max();
+    let mut by_group: HashMap<&str, usize> = HashMap::new();
+    for (_, e) in &eps {
+        *by_group.entry(group_of(&e.source)).or_default() += 1;
+    }
+    let mut by_group: Vec<(&str, usize)> = by_group.into_iter().collect();
+    by_group.sort_by_key(|(g, n)| (Reverse(*n), *g));
+    let groups: Vec<Value> = by_group
+        .into_iter()
+        .take(GROUPS)
+        .map(|(g, n)| json!({"source": g, "count": n}))
+        .collect();
+    // A total order: by the time the order names (newest first, or oldest), ties by id.
+    let at = |e: &crate::browse::Ep| match order.recorded {
+        true => e.recorded_at,
+        false => e.occurred_at,
+    };
+    let oldest = order.oldest;
+    let ordered = |a: &crate::browse::Ep, b: &crate::browse::Ep| {
+        let by_time = if oldest {
+            at(a).cmp(&at(b))
+        } else {
+            at(b).cmp(&at(a))
+        };
+        by_time.then_with(|| a.id.cmp(&b.id))
+    };
+    let mut eps: Vec<crate::browse::Ep> = eps.into_iter().map(|(_, e)| e).collect();
+    if let Some((t, id)) = after {
+        eps.retain(|e| {
+            let key = (at(e), &e.id);
+            if oldest {
+                key > (*t, id)
+            } else {
+                key.0 < *t || (key.0 == *t && key.1 > id)
+            }
+        });
+    }
+    // Only the page (and one past it, to know there is more) is sorted, as [`page_of`] does.
+    if eps.len() > limit + 1 {
+        eps.select_nth_unstable_by(limit, ordered);
+        eps.truncate(limit + 1);
+    }
+    eps.sort_by(ordered);
+    let more = eps.len() > limit;
+    eps.truncate(limit);
+    let next = more
+        .then(|| eps.last().map(|e| format!("{}:{}", at(e), e.id)))
+        .flatten();
+    EpisodePage {
+        page: eps,
+        count,
+        week,
+        latest,
+        kinds: kinds_json,
+        groups,
+        next,
+    }
 }
 
 /// `advice`: see the module's description.

@@ -310,11 +310,22 @@ pub(crate) struct Plane {
     pub(crate) support_results: Vec<(String, Value)>,
     /// Support result posts to answer 500 before taking one.
     pub(crate) drop_support_results: usize,
+    /// Keys taken by `POST /v1/rotate`.
+    pub(crate) rotations: usize,
+    /// Rotations to take and then answer 500 (the answer lost on the way).
+    pub(crate) lose_rotate_answers: usize,
+    /// What the agent said it can do, each time.
+    pub(crate) capabilities: Vec<Value>,
+    /// Answer 503 to everything.
+    pub(crate) down: bool,
 }
 
 fn plane_handler(p: Arc<Mutex<Plane>>) -> Arc<Handler> {
     Arc::new(move |method, path, h, body| {
         let mut p = p.lock().unwrap();
+        if p.down {
+            return (503, json!({"error": "down"}));
+        }
         let get = |k: &str| h.get(k).and_then(|v| v.to_str().ok()).unwrap_or("");
         let ok = memstore::deployment::verify(
             &id(),
@@ -347,6 +358,26 @@ fn plane_handler(p: Arc<Mutex<Plane>>) -> Arc<Handler> {
                     200,
                     serde_json::to_value(sign(k, "desired", ID, &d)).unwrap(),
                 )
+            }
+            ("POST", "/v1/rotate") => {
+                let key = v["public_key"].as_str().unwrap().to_string();
+                memstore::deployment::check_possession(
+                    &key,
+                    &memstore::deployment::possession_text("rotate", ID),
+                    v["proof"].as_str().unwrap(),
+                )
+                .unwrap();
+                p.deployment_key = key;
+                p.rotations += 1;
+                if p.lose_rotate_answers > 0 {
+                    p.lose_rotate_answers -= 1;
+                    return (500, json!({"error": "down"}));
+                }
+                (200, json!({"deployment": ID}))
+            }
+            ("POST", "/v1/capabilities") => {
+                p.capabilities.push(v["capabilities"].clone());
+                (200, json!({"deployment": ID}))
             }
             ("POST", "/v1/desired/status") => {
                 p.statuses.push(v);
@@ -427,6 +458,16 @@ pub(crate) struct Kube {
     pub(crate) images: Vec<String>,
     pub(crate) restarts: usize,
     pub(crate) wrong_content_type: usize,
+    /// The Secret `memstore-deployment`'s data, base64 as the API keeps it.
+    pub(crate) secret: BTreeMap<String, String>,
+    /// Patches of the Secret that change something (not one that writes what it holds, to tell it may be written).
+    pub(crate) secret_writes: usize,
+    /// Patches that change something to answer 500 before taking one.
+    pub(crate) fail_secret_writes: usize,
+    /// The agent may not write the Secret (403).
+    pub(crate) secret_forbidden: bool,
+    /// The engine runs an image from before it read the key file (its `/healthz` doesn't say it does).
+    pub(crate) old_engine: bool,
 }
 
 fn kube_handler(k: Arc<Mutex<Kube>>) -> Arc<Handler> {
@@ -435,9 +476,52 @@ fn kube_handler(k: Arc<Mutex<Kube>>) -> Arc<Handler> {
         if path == "/healthz" {
             return if k.unhealthy.contains(&k.image) {
                 (503, json!({"ok": false}))
-            } else {
+            } else if k.old_engine {
                 (200, json!({"ok": true}))
+            } else {
+                (200, json!({"ok": true, "deployment_key_file": true}))
             };
+        }
+        if path == "/api/v1/namespaces/engine/secrets/memstore-deployment" {
+            if method != "PATCH"
+                || h.get("content-type").and_then(|v| v.to_str().ok())
+                    != Some("application/merge-patch+json")
+            {
+                return (405, json!({}));
+            }
+            if k.secret_forbidden {
+                return (403, json!({"kind": "Status", "code": 403}));
+            }
+            let p: Value = serde_json::from_slice(body).unwrap();
+            if let Some(data) = p["data"].as_object() {
+                // As the stack's admission policy has it: only deployment.key, holding a key.
+                for (n, v) in data {
+                    let key = v
+                        .as_str()
+                        .and_then(|v| B64.decode(v).ok())
+                        .and_then(|k| String::from_utf8(k).ok());
+                    let is_key = key
+                        .and_then(|k| B64.decode(k).ok())
+                        .is_some_and(|b| b.len() == 32);
+                    if n != "deployment.key" || !is_key {
+                        return (422, json!({"kind": "Status", "code": 422}));
+                    }
+                }
+                let changes = data
+                    .iter()
+                    .any(|(n, v)| k.secret.get(n).map(String::as_str) != v.as_str());
+                if changes {
+                    if k.fail_secret_writes > 0 {
+                        k.fail_secret_writes -= 1;
+                        return (500, json!({}));
+                    }
+                    k.secret_writes += 1;
+                }
+                for (n, v) in data {
+                    k.secret.insert(n.clone(), v.as_str().unwrap().into());
+                }
+            }
+            return (200, json!({"kind": "Secret"}));
         }
         if path != "/apis/apps/v1/namespaces/engine/deployments/memstore" {
             return (404, json!({"kind": "Status", "code": 404}));
@@ -534,6 +618,10 @@ pub(crate) async fn rig() -> Rig {
         support_forger: None,
         support_results: vec![],
         drop_support_results: 0,
+        rotations: 0,
+        lose_rotate_answers: 0,
+        capabilities: vec![],
+        down: false,
     }));
     let kube = Arc::new(Mutex::new(Kube {
         image: OLD.into(),
@@ -564,6 +652,7 @@ pub(crate) async fn rig() -> Rig {
     let cfg = Config {
         state: Config::default_state(&credential, None),
         credential,
+        credential_secret: None,
         telemetry_mirror: None,
         control_plane_key: None,
         trust_on_first_use: false,
@@ -1801,4 +1890,348 @@ async fn a_control_plane_that_refuses_the_address_is_not_asked_again() {
     .await
     .expect("gives up at once on a 4xx");
     assert_eq!(seen.lock().unwrap().len(), 1);
+}
+
+// rotate_key on an AWS stack: the credential is the Secret memstore-deployment, mounted read-only (here: a file the
+// agent never writes, standing in for the mount), and the agent keeps its rotation on its own volume.
+
+const ROTATE: &str = "act-00000000000000ee";
+
+impl Rig {
+    /// The rig as an AWS stack's agent runs: the credential mounted from the Secret, the state on a volume of its own.
+    fn on_aws(mut self) -> Self {
+        self.cfg.credential_secret = Some("memstore-deployment".into());
+        self.cfg.state = self._dir.path().join("state").join("agent.state.json");
+        // What enrollment put there, byte for byte what the mount shows.
+        let mounted = std::fs::read(&self.cfg.credential).unwrap();
+        self.kube
+            .lock()
+            .unwrap()
+            .secret
+            .insert("deployment.json".into(), B64.encode(mounted));
+        self
+    }
+
+    fn ask_rotation(&self) {
+        let expires = (Utc::now() + chrono::Duration::minutes(30)).to_rfc3339();
+        self.plane.lock().unwrap().actions =
+            vec![json!({"id": ROTATE, "kind": "rotate_key", "args": {}, "expires_at": expires})];
+    }
+
+    fn state_file(&self, name: &str) -> std::path::PathBuf {
+        self.cfg.state.with_file_name(name)
+    }
+
+    /// The private key the Secret's deployment.key holds, if it was written.
+    fn secret_private(&self) -> Option<String> {
+        let k = self.kube.lock().unwrap();
+        let b = k.secret.get("deployment.key")?;
+        Some(String::from_utf8(B64.decode(b).unwrap()).unwrap())
+    }
+
+    /// The public half of the key the Secret's deployment.key holds.
+    fn secret_key(&self) -> Option<String> {
+        self.secret_private()
+            .map(|k| public_of(&json!({"secret_key": k})))
+    }
+
+    /// The deployment.json the Secret holds.
+    fn secret_json(&self) -> Vec<u8> {
+        B64.decode(&self.kube.lock().unwrap().secret["deployment.json"])
+            .unwrap()
+    }
+
+    /// The kubelet bringing the mount up to date with the Secret: its deployment.key beside deployment.json.
+    fn mount_catches_up(&self) {
+        let key = self.secret_private().expect("the Secret was written");
+        std::fs::write(self.cfg.credential.with_extension("key"), key).unwrap();
+    }
+
+    fn mounted(&self) -> String {
+        std::fs::read_to_string(&self.cfg.credential).unwrap()
+    }
+
+    fn result(&self, id: &str) -> Option<Value> {
+        let p = self.plane.lock().unwrap();
+        p.results
+            .iter()
+            .find(|(k, _)| k == id)
+            .map(|(_, v)| v.clone())
+    }
+}
+
+/// The public half of a credential's key, as the control plane holds it.
+fn public_of(c: &Value) -> String {
+    let secret: [u8; 32] = B64
+        .decode(c["secret_key"].as_str().unwrap())
+        .unwrap()
+        .try_into()
+        .unwrap();
+    B64.encode(SigningKey::from_bytes(&secret).verifying_key().to_bytes())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn on_an_aws_stack_a_rotation_goes_through_the_secret_and_nothing_is_signed_with_a_refused_key()
+ {
+    let r = rig().await.on_aws();
+    let before = r.mounted();
+    r.ask_rotation();
+    let mut a = r.agent().await;
+    a.tick().await.unwrap();
+
+    // The agent says it can rotate (it may write the Secret).
+    assert_eq!(
+        r.plane.lock().unwrap().capabilities,
+        vec![json!(["rotate_key"])]
+    );
+    // The control plane took one new key, the Secret holds it, and the result went with it.
+    {
+        let p = r.plane.lock().unwrap();
+        assert_eq!(p.rotations, 1);
+        assert_eq!(r.secret_key(), Some(p.deployment_key.clone()));
+        assert_eq!(p.unsigned, 0, "nothing signed with the old key after it");
+    }
+    assert_eq!(r.result(ROTATE), Some(json!({"outcome": "ok"})));
+    // deployment.json (the control plane, the id, the pinned key) is as enrollment wrote it.
+    assert_eq!(r.secret_json(), before.as_bytes());
+    // The mount isn't written by the agent, and lags: the agent signs with the key it kept meanwhile.
+    assert_eq!(r.mounted(), before);
+    assert!(r.state_file("deployment.accepted.json").exists());
+    assert!(!r.state_file("deployment.rotating.json").exists());
+    assert!(!r.cfg.credential.with_extension("rotating").exists());
+    a.tick().await.unwrap();
+    assert_eq!(r.plane.lock().unwrap().unsigned, 0);
+
+    // Once the mount carries the new key, the kept copy goes, and the mount is used again.
+    r.mount_catches_up();
+    a.tick().await.unwrap();
+    assert!(!r.state_file("deployment.accepted.json").exists());
+    let mut a = r.agent().await;
+    a.tick().await.unwrap();
+    let p = r.plane.lock().unwrap();
+    assert_eq!(p.unsigned, 0);
+    assert_eq!(p.rotations, 1, "rotated once");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_secret_write_that_fails_after_the_control_plane_took_the_key_is_tried_again() {
+    let r = rig().await.on_aws();
+    let old = r.plane.lock().unwrap().deployment_key.clone();
+    let mut a = r.agent().await;
+    // A first round writes the key the Secret holds to deployment.key (to tell it may be written).
+    a.tick().await.unwrap();
+    assert_eq!(r.secret_key(), Some(old.clone()));
+    r.kube.lock().unwrap().fail_secret_writes = 2;
+    r.ask_rotation();
+    a.tick().await.unwrap();
+    assert_eq!(r.plane.lock().unwrap().rotations, 1);
+    assert_eq!(r.secret_key(), Some(old.clone()));
+    assert_eq!(
+        r.result(ROTATE),
+        Some(json!({"outcome": "failed", "code": "secret_not_written"}))
+    );
+    // The agent isn't locked out meanwhile: it signs with the new key it kept.
+    assert_eq!(r.plane.lock().unwrap().unsigned, 0);
+
+    // Failed once more, then written; an agent that restarted in between carries on the same.
+    a.tick().await.unwrap();
+    assert_eq!(r.secret_key(), Some(old.clone()));
+    let mut a = r.agent().await;
+    a.tick().await.unwrap();
+    let p = r.plane.lock().unwrap();
+    assert_eq!(r.secret_key(), Some(p.deployment_key.clone()));
+    assert_eq!(p.rotations, 1);
+    assert_eq!(p.unsigned, 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rotation_whose_answer_was_lost_is_settled_next_round_without_rotating_again() {
+    let r = rig().await.on_aws();
+    r.plane.lock().unwrap().lose_rotate_answers = 1;
+    let old = r.plane.lock().unwrap().deployment_key.clone();
+    r.ask_rotation();
+    let mut a = r.agent().await;
+    a.tick().await.unwrap();
+    // The control plane took the key, the agent doesn't know it: the key waits on the agent's volume, unwritten.
+    assert_eq!(r.plane.lock().unwrap().rotations, 1);
+    assert!(r.state_file("deployment.rotating.json").exists());
+    assert_eq!(r.secret_key(), Some(old.clone()));
+
+    // An agent started after (as after a crash): whoami answers to the new key, so it is kept and written.
+    let unsigned = r.plane.lock().unwrap().unsigned;
+    let mut a = r.agent().await;
+    a.tick().await.unwrap();
+    assert!(!r.state_file("deployment.rotating.json").exists());
+    let p = r.plane.lock().unwrap();
+    assert_eq!(r.secret_key(), Some(p.deployment_key.clone()));
+    assert_eq!(p.rotations, 1, "not rotated again");
+    // Only the restarted agent's start-up whoami, before the round settles the rotation, went with the old key.
+    assert_eq!(p.unsigned, unsigned + 1);
+    // Its result, refused with the old key the first time, is reported as what it turned out to be.
+    assert_eq!(
+        p.results,
+        vec![(ROTATE.to_string(), json!({"outcome": "ok"}))]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_key_kept_before_the_control_plane_heard_of_it_is_dropped_and_the_old_one_kept() {
+    let r = rig().await.on_aws();
+    // As if the agent stopped right after keeping a new key, before asking for it.
+    let cred: Value = serde_json::from_str(&r.mounted()).unwrap();
+    let (secret, _) = memstore::deployment::new_key();
+    let mut pending = cred.clone();
+    pending["secret_key"] = json!(secret);
+    std::fs::create_dir_all(r.cfg.state.parent().unwrap()).unwrap();
+    std::fs::write(
+        r.state_file("deployment.rotating.json"),
+        pending.to_string(),
+    )
+    .unwrap();
+    let key_before = r.plane.lock().unwrap().deployment_key.clone();
+
+    let mut a = r.agent().await;
+    a.tick().await.unwrap();
+    assert!(!r.state_file("deployment.rotating.json").exists());
+    assert!(!r.state_file("deployment.accepted.json").exists());
+    assert_eq!(
+        r.secret_key(),
+        Some(key_before.clone()),
+        "the Secret keeps the old key"
+    );
+    let p = r.plane.lock().unwrap();
+    assert_eq!(p.rotations, 0);
+    assert_eq!(p.deployment_key, key_before);
+    assert_eq!(public_of(&cred), key_before);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn with_the_control_plane_down_a_rotation_left_part_way_is_kept_as_it_is() {
+    let r = rig().await.on_aws();
+    let cred: Value = serde_json::from_str(&r.mounted()).unwrap();
+    let (secret, _) = memstore::deployment::new_key();
+    let mut pending = cred.clone();
+    pending["secret_key"] = json!(secret);
+    std::fs::create_dir_all(r.cfg.state.parent().unwrap()).unwrap();
+    let rotating = r.state_file("deployment.rotating.json");
+    std::fs::write(&rotating, pending.to_string()).unwrap();
+
+    let mut a = r.agent().await;
+    r.plane.lock().unwrap().down = true;
+    let _ = a.tick().await;
+    assert!(
+        rotating.exists(),
+        "neither key is known to be the one that works"
+    );
+    assert_eq!(r.secret_key(), Some(public_of(&cred)));
+
+    r.plane.lock().unwrap().down = false;
+    a.tick().await.unwrap();
+    assert!(!rotating.exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_that_may_not_write_the_secret_never_asks_for_a_new_key_and_says_it_cannot_rotate()
+{
+    let r = rig().await.on_aws();
+    r.kube.lock().unwrap().secret_forbidden = true;
+    r.ask_rotation();
+    let key_before = r.plane.lock().unwrap().deployment_key.clone();
+    let mut a = r.agent().await;
+    a.tick().await.unwrap();
+    let p = r.plane.lock().unwrap();
+    assert_eq!(p.capabilities, vec![json!([])]);
+    assert_eq!(p.rotations, 0);
+    assert_eq!(p.deployment_key, key_before);
+    assert_eq!(p.unsigned, 0);
+    assert_eq!(
+        p.results,
+        vec![(
+            ROTATE.to_string(),
+            json!({"outcome": "failed", "code": "rotate_failed"})
+        )]
+    );
+    assert!(!r.state_file("deployment.rotating.json").exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn elsewhere_the_credential_file_is_rotated_in_place_and_the_result_goes_with_the_new_key() {
+    let r = rig().await;
+    r.ask_rotation();
+    let mut a = r.agent().await;
+    a.tick().await.unwrap();
+    let mounted: Value = serde_json::from_str(&r.mounted()).unwrap();
+    let p = r.plane.lock().unwrap();
+    assert_eq!(p.capabilities, vec![json!(["rotate_key"])]);
+    assert_eq!(p.rotations, 1);
+    assert_eq!(public_of(&mounted), p.deployment_key);
+    assert_eq!(p.unsigned, 0);
+    assert_eq!(
+        p.results,
+        vec![(ROTATE.to_string(), json!({"outcome": "ok"}))]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_secret_that_could_not_be_written_at_start_is_looked_at_again_and_rotation_offered_then()
+{
+    let r = rig().await.on_aws();
+    r.kube.lock().unwrap().secret_forbidden = true;
+    let mut a = r.agent().await;
+    a.tick().await.unwrap();
+    assert_eq!(r.plane.lock().unwrap().capabilities, vec![json!([])]);
+    r.kube.lock().unwrap().secret_forbidden = false;
+    for _ in 1..20 {
+        a.tick().await.unwrap();
+    }
+    // Told once more, when it changed; not again while it stays the same.
+    assert_eq!(
+        r.plane.lock().unwrap().capabilities,
+        vec![json!([]), json!(["rotate_key"])]
+    );
+    for _ in 0..20 {
+        a.tick().await.unwrap();
+    }
+    assert_eq!(r.plane.lock().unwrap().capabilities.len(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn beside_an_engine_that_does_not_read_the_key_file_rotation_is_neither_offered_nor_done() {
+    let r = rig().await.on_aws();
+    r.kube.lock().unwrap().old_engine = true;
+    r.ask_rotation();
+    let key_before = r.plane.lock().unwrap().deployment_key.clone();
+    let mut a = r.agent().await;
+    a.tick().await.unwrap();
+    let p = r.plane.lock().unwrap();
+    assert_eq!(p.capabilities, vec![json!([])]);
+    assert_eq!(p.rotations, 0);
+    assert_eq!(p.deployment_key, key_before);
+    assert_eq!(
+        p.results,
+        vec![(
+            ROTATE.to_string(),
+            json!({"outcome": "failed", "code": "rotate_failed"})
+        )]
+    );
+    drop(p);
+    assert_eq!(r.secret_key(), None, "nothing written");
+}
+
+#[test]
+fn a_key_file_beside_the_credential_holds_its_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("deployment.json");
+    let (a, _) = memstore::deployment::new_key();
+    let (b, b_public) = memstore::deployment::new_key();
+    write_credential(&path, "https://cp.example.com", &a, "");
+    let c = memstore::deployment::Credential::load(&path).unwrap();
+    assert_eq!(c.secret_key_base64(), a);
+    std::fs::write(path.with_extension("key"), format!("{b}\n")).unwrap();
+    let c = memstore::deployment::Credential::load(&path).unwrap();
+    assert_eq!(c.secret_key_base64(), b);
+    assert_eq!(public_of(&json!({"secret_key": b})), b_public);
+    // A key file that isn't a key fails the load rather than signing with the other.
+    std::fs::write(path.with_extension("key"), "nonsense").unwrap();
+    assert!(memstore::deployment::Credential::load(&path).is_err());
 }

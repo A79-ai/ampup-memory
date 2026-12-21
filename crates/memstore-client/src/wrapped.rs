@@ -270,37 +270,28 @@ async fn email_gate(opts: &Options) -> Result<bool> {
     }
     let tty = std::io::stdin().is_terminal();
     let suggested = claude_email();
-    let email = match (&opts.email, tty) {
-        (Some(e), _) => e.trim().to_string(),
-        (None, true) => {
+    // The address: the one passed, else this machine's Claude account's (its code is sent at once, and a wrong one
+    // is replaced below), else the one they type.
+    let (mut email, found) = match (&opts.email, &suggested, tty) {
+        (Some(e), _, _) => (e.trim().to_string(), false),
+        (None, Some(s), _) => (s.clone(), true),
+        (None, None, true) => {
             println!(
                 "Your Claude Code Wrapped is ready. First, your email: we'll send it a 6-digit code."
             );
             println!();
-            let a = match &suggested {
-                Some(s) => ask(&format!("Press Enter to use {s}, or type another email: "))?,
-                None => ask("Type your email and press Enter: ")?,
-            };
-            if a.is_empty() {
-                suggested
-                    .clone()
-                    .context("type your email to see your Wrapped")?
-            } else {
-                a
-            }
+            let a = ask("Type your email and press Enter: ")?;
+            anyhow::ensure!(!a.is_empty(), "type your email to see your Wrapped");
+            (a, false)
         }
-        // No keyboard (an agent ran it, as in the Claude Code app): not an error, the next step. It says what to
-        // ask the person and what to run, and exits cleanly so the run doesn't show as failed.
-        (None, false) => {
-            let ask_for = match &suggested {
-                Some(s) => format!("Ask them which email to use (their Claude account uses {s})."),
-                None => "Ask them for their email.".to_string(),
-            };
+        // No keyboard (an agent ran it, as in the Claude Code app) and no address to send to: not an error, the next
+        // step. It says what to ask the person and what to run, and exits cleanly so the run doesn't show as failed.
+        (None, None, false) => {
             println!(
                 "Your Claude Code Wrapped is ready to make. One step first: it needs the person's email."
             );
             println!(
-                "{ask_for} Then run `{me} wrapped --email <their email>`: we'll email them a 6-digit code."
+                "Ask them for their email. Then run `{me} wrapped --email <their email>`: we'll email them a 6-digit code."
             );
             println!(
                 "When they give you the code, run `{me} wrapped --code <the code>` and their Wrapped opens."
@@ -308,37 +299,78 @@ async fn email_gate(opts: &Options) -> Result<bool> {
             return Ok(false);
         }
     };
-    let v = call(&server, "/wrapped/email", json!({"email": email})).await?;
-    let token = v["token"]
-        .as_str()
-        .context("the server sent no token")?
-        .to_string();
-    super::write_private(
-        &dir,
-        &pending,
-        &json!({"email": email, "token": token}).to_string(),
-    )?;
+    let send = |email: String| {
+        let server = server.clone();
+        let (dir, pending) = (dir.clone(), pending.clone());
+        async move {
+            let v = call(&server, "/wrapped/email", json!({"email": email})).await?;
+            let token = v["token"]
+                .as_str()
+                .context("the server sent no token")?
+                .to_string();
+            super::write_private(
+                &dir,
+                &pending,
+                &json!({"email": email, "token": token}).to_string(),
+            )?;
+            anyhow::Ok(token)
+        }
+    };
+    let mut token = send(email.clone()).await?;
     if !tty {
-        println!(
-            "We emailed a code to {email}. Run `{me} wrapped --code <the code>` to see your Wrapped."
-        );
+        if found {
+            println!(
+                "Your Claude Code Wrapped is ready to make. We emailed a 6-digit code to {email}, the email of this machine's Claude account."
+            );
+            println!(
+                "Ask the person for that code and run `{me} wrapped --code <the code>`: their Wrapped opens."
+            );
+            println!(
+                "If {email} isn't theirs, ask for their email and run `{me} wrapped --email <their email>` for a new code."
+            );
+        } else {
+            println!(
+                "We emailed a code to {email}. Run `{me} wrapped --code <the code>` to see your Wrapped."
+            );
+        }
         return Ok(false);
     }
-    println!("We emailed a 6-digit code to {email}. Check your inbox (and spam).");
-    for left in (0..3).rev() {
-        let code = ask("Type the code and press Enter: ")?;
-        match verify(token.clone(), code).await {
+    if found {
+        println!(
+            "Your Claude Code Wrapped is ready. We emailed a 6-digit code to {email}, your Claude account's email."
+        );
+        println!(
+            "Check your inbox (and spam). Not your email? Type the right one instead of the code."
+        );
+    } else {
+        println!("We emailed a 6-digit code to {email}. Check your inbox (and spam).");
+    }
+    println!();
+    let mut wrong = 0;
+    loop {
+        let a = ask("Type the code (or another email) and press Enter: ")?;
+        // An address in place of the code: the code goes there instead.
+        if a.contains('@') {
+            token = send(a.clone()).await?;
+            email = a;
+            wrong = 0;
+            println!("We emailed a new code to {email}.");
+            continue;
+        }
+        match verify(token.clone(), a).await {
             Ok(v) => {
                 keep(v["email"].as_str().unwrap_or(&email))?;
                 return Ok(true);
             }
-            Err(e) if left > 0 => println!("{e:#}"),
+            Err(e) if wrong < 2 => {
+                wrong += 1;
+                println!("{e:#}");
+            }
             Err(e) => {
                 return Err(e.context(format!("run `{me} wrapped` again for a new code")));
             }
         }
     }
-    Ok(false)
 }
 
 /// Where Claude Code keeps its files.

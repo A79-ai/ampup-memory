@@ -1006,16 +1006,34 @@ async fn preferences_are_kept_from_what_people_type() {
     .await;
     assert_ne!(status, 200, "a writer key opens carol's note: {read}");
 
-    // Her search finds the note's fact, asked twice (the second answered from what was kept: the same ask of the
-    // same memory); asked again right after she forgets the note, it doesn't.
+    // Her search finds the note (a search of everything answers with the note itself, not the fact drawn from it),
+    // and a search of the facts alone its fact, each asked twice (the second answered from what was kept: the same
+    // ask of the same memory); asked again right after she forgets the note, neither does.
     let fact_id = fact["fact_id"].as_str().unwrap().to_string();
     let ask = json!({"query": "Pin exact dependency versions", "format": "json", "k": 10});
+    let facts_alone = async || -> String {
+        let (status, body) = post(
+            &format!("{}/search?org=acme", rig.s),
+            &carol,
+            &[],
+            &json!({"data": [[0, "Pin exact dependency versions", 10]]}),
+        )
+        .await;
+        assert_eq!(status, 200, "{body}");
+        body.to_string()
+    };
     for _ in 0..2 {
         let (said, failed) = rig.tool(&carol, None, "search_memory", ask.clone()).await;
         assert!(!failed, "{said}");
         assert!(
-            said.contains(&fact_id),
-            "carol's search misses her note's fact: {said}"
+            said.contains(&note)
+                && said.contains("Pin exact dependency versions, never caret ranges."),
+            "carol's search misses her note: {said}"
+        );
+        let facts = facts_alone().await;
+        assert!(
+            facts.contains(&fact_id),
+            "carol's search of the facts misses her note's fact: {facts}"
         );
     }
 
@@ -1030,6 +1048,12 @@ async fn preferences_are_kept_from_what_people_type() {
         !said.contains(&fact_id)
             && !said.contains("Pin exact dependency versions, never caret ranges."),
         "carol's search right after she forgot her note finds it: {said}"
+    );
+    let facts = facts_alone().await;
+    assert!(
+        !facts.contains(&fact_id)
+            && !facts.contains("Pin exact dependency versions, never caret ranges."),
+        "carol's search of the facts right after she forgot her note finds its fact: {facts}"
     );
     let mine = notes_of(&carol).await;
     assert!(

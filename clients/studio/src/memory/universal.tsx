@@ -13,6 +13,7 @@ import { browse, keptSearchAll, searchAll } from "./api";
 import { day, entityName, humanize } from "./format";
 import { optionsOf, setOptions, subscribe } from "./hashOptions";
 import { personSearch, usePeople, type Facets } from "./inspector";
+import { placeOf, refOf } from "./sourceLinks";
 import { transport } from "../transport";
 import { mcp } from "./tools";
 import type { Fact, Focus, Selection } from "./types";
@@ -21,7 +22,7 @@ import "./vote.css";
 import "./universal.css";
 
 /** An item: one episode the search found by name or by its source text, a row of its kind. */
-type Item = {
+export type Item = {
   kind: string;
   episode_id: string;
   source: string;
@@ -47,7 +48,7 @@ type FactHit = Fact & {
   facts?: Fact[];
 };
 
-type Answer = {
+export type Answer = {
   named?: Item[];
   hits?: FactHit[];
   passages?: Item[];
@@ -196,18 +197,6 @@ function targetOf(item: Item): Target {
   return { focus: { kind: "episode", id: item.episode_id } };
 }
 
-/** Where an outside link opens, in words: `GitHub`, `Linear`. */
-const placeOf = (url: string) =>
-  /github\.com/.test(url)
-    ? "GitHub"
-    : /gitlab\.com/.test(url)
-      ? "GitLab"
-      : /linear\.app/.test(url)
-        ? "Linear"
-        : /slack\.com/.test(url)
-          ? "Slack"
-          : "new tab";
-
 /** Opens a target: a page of the Studio's, or an outside link in a new tab. */
 function openTarget(t: Target, onFocus: (f: Focus) => void) {
   if ("url" in t) window.open(t.url, "_blank", "noopener,noreferrer");
@@ -215,61 +204,11 @@ function openTarget(t: Target, onFocus: (f: Focus) => void) {
   else onFocus(t.focus);
 }
 
-/** A pull request's or ticket's reference and link from its source (`github:owner/repo#413`). */
-function refOf(source: string): { ref: string; url?: string } {
-  const gh = /^(github|gitlab):([^#\s]+)#(\d+)/.exec(source);
-  if (gh)
-    return {
-      ref: `${gh[2]} #${gh[3]}`,
-      url:
-        gh[1] === "gitlab"
-          ? `https://gitlab.com/${gh[2]}/-/merge_requests/${gh[3]}`
-          : `https://github.com/${gh[2]}/pull/${gh[3]}`,
-    };
-  // A Linear ticket, as its reader names it (`linear:<workspace url key>/<KEY-N>`).
-  const lin = /^linear:([A-Za-z0-9_-]+)\/([A-Za-z][A-Za-z0-9]*-\d+)$/.exec(
-    source,
-  );
-  if (lin)
-    return {
-      ref: lin[2] ?? source,
-      url: `https://linear.app/${lin[1]}/issue/${lin[2]}`,
-    };
-  const slack = slackOf(source);
-  if (slack) return slack;
-  const i = source.indexOf(":");
-  return { ref: i < 0 ? source : source.slice(i + 1) };
-}
-
-/**
- * A Slack thread's or message's link. A source that is one (`slack:https://acme.slack.com/archives/C0…/p…`) is
- * opened as it is; one that names the channel and the message (`slack:C0…:#general:1780614906.960459`,
- * `slack:<team>:thread:C0…:1780614906.960459`) only where the host names the workspace's URL.
- */
-function slackOf(source: string): { ref: string; url?: string } | undefined {
-  const link =
-    /^slack:(https:\/\/[^/\s]+\.slack\.com\/archives\/([A-Z0-9]+)\/p\d+)/.exec(
-      source,
-    );
-  if (link) return { ref: `slack · ${link[2] ?? ""}`, url: link[1] };
-  const named =
-    /^slack:(?:[^:]+:thread:)?([CGD][A-Z0-9]+):(?:#([^:]+):)?(\d+)\.(\d+)$/.exec(
-      source,
-    );
-  if (!named) return undefined;
-  const [, channel, name, secs, micros] = named;
-  const base = transport().slackWorkspaceUrl?.()?.replace(/\/+$/, "");
-  return {
-    ref: name ? `slack · #${name}` : `slack · ${channel}`,
-    url: base ? `${base}/archives/${channel}/p${secs}${micros}` : undefined,
-  };
-}
-
 /**
  * An item's title as people say it: a pull request's or ticket's without the reference and state the reader adds
  * (`… (pr owner/repo#420, closed)`), and whole where the server cut it but its text's heading has it.
  */
-function titleOf(item: Item): string {
+export function titleOf(item: Item): string {
   const strip = (t: string) =>
     t
       .replace(/\s*\((?:pr|issue|ticket)\s[^)]*(?:\)|…)?\s*$/i, "")
@@ -286,7 +225,7 @@ function titleOf(item: Item): string {
 }
 
 /** The best-matching text as a quote: plain words, without the heading, the byline, markdown or HTML, cut at a word. */
-function quoteOf(text: string, max = 220): string {
+export function quoteOf(text: string, max = 220): string {
   const plain = text
     .split("\n")
     .filter(

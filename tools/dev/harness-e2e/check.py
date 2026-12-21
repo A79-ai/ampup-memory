@@ -128,6 +128,8 @@ class Sandbox:
         self.url = f"http://127.0.0.1:{self.port}"
         self.hook_runs = []
         self.long_lived = set()
+        # The org the engine serves. A run on a shared catalog (pods.py) names one of its own.
+        self.org = "acme"
 
     # --- processes ---------------------------------------------------------------------------------------------
 
@@ -227,25 +229,21 @@ class Sandbox:
             AMPUP_MEMORY_PLATFORM="local", AMPUP_MEMORY_WAREHOUSE=f"file://{self.root / 'warehouse'}",
             AMPUP_MEMORY_INDEX_URI=str(self.root / "index"), AMPUP_MEMORY_CALLER_IDENTITY="token",
             AMPUP_MEMORY_API_KEYS=str(keys), AMPUP_MEMORY_ALLOW_LOCAL_ISSUERS="1",
-            AMPUP_MEMORY_PRIVATE_ISSUER_HOSTS=f"acme=127.0.0.1:{self.idp_port}", AMPUP_MEMORY_PUBLIC_URL=self.url,
+            AMPUP_MEMORY_PRIVATE_ISSUER_HOSTS=f"{self.org}=127.0.0.1:{self.idp_port}", AMPUP_MEMORY_PUBLIC_URL=self.url,
             AMPUP_MEMORY_SECRET_KEY=base64.b64encode(os.urandom(32)).decode(), AMPUP_MEMORY_SERVE_BIND="127.0.0.1",
         )
-        self.serve_log = self.root / "serve.log"
-        self.procs.append(subprocess.Popen(
-            [str(self.bindir / "ampup-memory"), "serve", "org", str(self.port)],
-            env=env, stdout=open(self.serve_log, "w"), stderr=subprocess.STDOUT))
-        wait_for("the engine to be ready", lambda: self.get("/ready") is not None, 120)
+        self.launch_engine(env)
         wait_for("the sign-in provider", lambda: http_ok(self.idp + "/.well-known/openid-configuration"), 120)
 
         op = [str(self.bindir / "ampup-memory")]
         op_env["HOME"] = str(self.root / "home-op")
         for args in (["auth", "login", "--server", self.url, "--api-key", self.op_key],
-                     ["create-org", "acme", "--admin", "admin@example.com"],
-                     ["auth", "setup", "--org", "acme", "--provider", "oidc", "--issuer", self.idp,
+                     ["create-org", self.org, "--admin", "admin@example.com"],
+                     ["auth", "setup", "--org", self.org, "--provider", "oidc", "--issuer", self.idp,
                       "--client-id", "memstore-cli", "--public-client"],
-                     ["team", "create", "engineering", "--org", "acme"],
-                     ["auth", "map-group", "engineering", "--team", "engineering", "--org", "acme"],
-                     ["auth", "domain", "add", "example.org", "--team", "engineering", "--org", "acme"]):
+                     ["team", "create", "engineering", "--org", self.org],
+                     ["auth", "map-group", "engineering", "--team", "engineering", "--org", self.org],
+                     ["auth", "domain", "add", "example.org", "--team", "engineering", "--org", self.org]):
             r = subprocess.run(op + args, env=op_env, capture_output=True, text=True, timeout=60)
             if r.returncode != 0:
                 raise RuntimeError(f"operator setup `{' '.join(args[:2])}` failed: {(r.stdout + r.stderr)[-400:]}")
@@ -254,6 +252,14 @@ class Sandbox:
         # Each person's own sign-in, to read back what is theirs (a session is its person's alone).
         self.tokens = {p: access_token(self.config_dir(p) / "credentials.json") for p in PEOPLE}
         self.person = PEOPLE_ORDER[0]
+
+    def launch_engine(self, env):
+        """The engine, as one process on this run's port and local catalog."""
+        self.serve_log = self.root / "serve.log"
+        self.procs.append(subprocess.Popen(
+            [str(self.bindir / "ampup-memory"), "serve", "org", str(self.port)],
+            env=env, stdout=open(self.serve_log, "w"), stderr=subprocess.STDOUT))
+        wait_for("the engine to be ready", lambda: self.get("/ready") is not None, 120)
 
     def join(self, person):
         """`ampup-memory-client join <engine> --no-browser` as `person`, the provider approving at once."""
@@ -451,6 +457,9 @@ def errors_in_serve_log(sb):
 
 
 def run_harness(name, bindir, keep, settle_secs, personal=False):
+    if name == PODS:
+        import pods
+        return pods.run(bindir, keep)
     ad = adapters.ADAPTERS[name]
     fails = Failures()
     sb = Sandbox(name, bindir, keep, personal)
@@ -605,9 +614,14 @@ def run_parallel(runs, a):
     return allf
 
 
+# Codex on two engines sharing a catalog (pods.py): a deployment's flows across its pods, team mode only.
+PODS = "codex-pods"
+KNOWN = [*adapters.ADAPTERS, PODS]
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("harness", nargs="*", default=list(adapters.ADAPTERS))
+    ap.add_argument("harness", nargs="*", default=KNOWN)
     ap.add_argument("--bin", default=str(REPO / "target/debug"), help="where ampup-memory and ampup-memory-client are")
     ap.add_argument("--keep", action="store_true", help="keep each sandbox (store, logs) for a look")
     ap.add_argument("--settle", type=float, default=60, help="seconds to let hook copies finish after ingest")
@@ -617,15 +631,16 @@ def main():
     ap.add_argument("--jobs", type=int, default=0,
                     help="runs at once, each harness and mode in its own process (default: all of them; 1: one by one)")
     a = ap.parse_args()
-    unknown = [h for h in a.harness if h not in adapters.ADAPTERS]
+    unknown = [h for h in a.harness if h not in KNOWN]
     if unknown:
-        sys.exit(f"unknown harness {unknown}; known: {list(adapters.ADAPTERS)}")
+        sys.exit(f"unknown harness {unknown}; known: {KNOWN}")
     # The hooks run the client in --bin, which a hook's self-update could replace with a released one: the run must
     # have tested the build it was given.
     client = Path(a.bin) / "ampup-memory-client"
     before = hashlib.sha256(client.read_bytes()).hexdigest()
     runs = [(h, personal) for h in a.harness
-            for personal in {"team": [False], "personal": [True], "both": [False, True]}[a.mode]]
+            for personal in {"team": [False], "personal": [True], "both": [False, True]}[a.mode]
+            if not (h == PODS and personal)]
     allf = []
     if a.jobs == 1 or len(runs) == 1:
         for h, personal in runs:

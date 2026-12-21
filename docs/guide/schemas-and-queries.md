@@ -72,14 +72,17 @@ the schema's `mode` is `open`), and the value parses (`$120,000` is stored as `1
 
 ## Extraction
 
-A model reads episodes into facts. Which episodes:
+A model reads episodes into facts where that is turned on. It is off by default: episodes are kept and searched as
+text, and the only facts written are those an episode's type writes with no model (a meeting's attendees, a CRM
+record's changed fields, an incident's status). An org or team turns it on with `set_settings {extract: true}`
+(`ampup-memory org settings <org> --extract true`); the server's `AMPUP_MEMORY_EXTRACT_GOAL_BLIND=1` turns it on in
+every scope, whatever the settings say, and is how a `serve --local` server turns it on. Which episodes, once on:
 
 - **What the schema's `extract` section names** (goal-oriented extraction). Each episode is read with the
   schema's types and its episode type's catalog; each fact cites the unit it comes from.
 - **Starter documents** (a repo's `CLAUDE.md` and rules), always.
-- **Everything else**, goal-blind, by default in every org's scopes (`serve --local`'s too). An org or team turns
-  it off with `set_settings {extract: false}`; the server's `AMPUP_MEMORY_EXTRACT_GOAL_BLIND=0` turns it off on every
-  scope, and `=1` on every scope, whatever the settings say.
+- **Everything else**, goal-blind. The server's `AMPUP_MEMORY_EXTRACT_GOAL_BLIND=0` turns this part off on every
+  scope, whatever the settings say.
 
 No episode is read by both. The goal-blind prompt keeps nine kinds of fact (decision, issue, owner, how_it_works,
 how_to_enable, supports, shipped_in, changed_in, requested_by), and a fact is kept only if its quote, at least 12

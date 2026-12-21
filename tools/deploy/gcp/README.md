@@ -50,9 +50,10 @@ What the trial is and isn't:
   1.9 KB each): 1.8k tokens in and 1.7k out a note, most of the output Haiku's thinking, so about $10 for 1,000
   episodes at $1/$5 per million tokens. `-var extract_thinking=off` writes 0.7k a note (about $5 for 1,000) and
   found 12% fewer facts (175 against 199).
-  A trial's schema names no episodes to extract, so it extracts every episode goal-blind
-  (`MEMSTORE_EXTRACT_GOAL_BLIND=1`). That is memstore's default in every org's scopes too, unless an org sets
-  `set_settings {extract: false}`; the variable also turns it on in people's own scopes.
+  It applies where extraction is on, and it is off by default, as on every server: a trial's episodes are kept
+  and searched as text. An org's `set_settings {extract: true}` turns it on (a trial's schema names no episodes
+  to extract, so every episode is then extracted goal-blind); `MEMSTORE_EXTRACT_GOAL_BLIND=1` on the service
+  turns it on in every scope.
   `ask_memory` is off unless `AMPUP_MEMORY_ANSWER` names a backend (Haiku through OpenRouter, say), or
   `AMPUP_MEMORY_ANSWER_MODEL` a Gemini model on Vertex AI; `search_memory` works.
 - **Labelled `memstore-trial=true`** and `memstore-expires=<date>`: `gcloud run services list --filter

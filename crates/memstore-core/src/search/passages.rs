@@ -1479,6 +1479,10 @@ pub(crate) fn drop_open_of(store: &Store, scope: &Scope) {
 static OPEN: std::sync::LazyLock<Mutex<HashMap<String, Arc<OpenIndex>>>> =
     std::sync::LazyLock::new(Default::default);
 
+/// The passage indexes this process has opened, dropped since or not ([`keep_current`]).
+static OPENED: std::sync::LazyLock<Mutex<HashSet<String>>> =
+    std::sync::LazyLock::new(Default::default);
+
 /// Past the staleness window a read still gets the open index at once and a check for a newer one runs in
 /// the background, as for the facts index (see `search::open_cached`).
 async fn open_cached(store: &Store, scope: &Scope) -> Result<Arc<OpenIndex>> {
@@ -1699,6 +1703,7 @@ async fn recheck(
         let mut open = OPEN.lock().unwrap();
         let current = DROPPED.load(std::sync::atomic::Ordering::SeqCst) == dropped;
         if current {
+            OPENED.lock().unwrap().insert(p_uri.clone());
             open.insert(p_uri, fresh.clone());
         }
         current
@@ -1707,6 +1712,45 @@ async fn recheck(
         search::drop_replaced(&[&fresh.passages]).await;
     }
     Ok(fresh)
+}
+
+/// The passage index this process holds open for `scope` brought up to date, as a read past the staleness window
+/// would but waited for here, for a keep-warm round that probes nothing else (`search::warm_unprobed`): left to
+/// searches, a scope read every few minutes went past the hard staleness between them, and its next search opened
+/// the index again while its caller waited, 0.7-1.1 s on a production deployment whose worker updated the index
+/// after each write. A version opened anew gets one vector query for `q`, for row ids only, as [`warm`] runs: its
+/// first search otherwise loaded the new segment's partitions, 0.5-1 s more; the segments it replaced were just
+/// dropped from the index cache, so they make the room. One this process dropped after updating it is opened again
+/// the same way; an index this process never opened is left to its first search.
+pub async fn keep_current(
+    store: &Store,
+    scope: &Scope,
+    q: Option<&arrow_array::Float32Array>,
+) -> Result<()> {
+    let p_uri = uri(store, scope, "passages");
+    let cached = OPEN.lock().unwrap().get(&p_uri).cloned();
+    match &cached {
+        Some(o) if o.checked.elapsed() < store.max_staleness() => return Ok(()),
+        None if !OPENED.lock().unwrap().contains(&p_uri) => return Ok(()),
+        _ => {}
+    }
+    let fresh = recheck(store, scope, cached.clone(), true).await?;
+    if cached.is_some_and(|o| o.loaded == fresh.loaded) {
+        return Ok(());
+    }
+    let (Some(ds), Some(q)) = (&fresh.passages, q) else {
+        return Ok(());
+    };
+    if search::rows::nearest_flat(ds, "vec", q, 1, None)
+        .await?
+        .is_none()
+    {
+        let mut scan = ds.scan();
+        search::probe(scan.nearest("vec", q, 1)?);
+        search::rows::ids(scan).await?;
+        search::rerank::build_later(ds, "vec");
+    }
+    Ok(())
 }
 
 /// Open the scope's passage index and load its index files: one keyword and one vector query for `text`

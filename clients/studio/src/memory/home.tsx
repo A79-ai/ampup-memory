@@ -757,7 +757,7 @@ export function Home({
                   episodes={counts.sources ?? undefined}
                   entities={counts.entities ?? undefined}
                   weekFacts={weekFacts?.count}
-                  episodesAt={connect?.sources}
+                  episodesAt={href({ kind: "episodes" })}
                   factsAt={href({ kind: "facts" })}
                 />
               ) : (

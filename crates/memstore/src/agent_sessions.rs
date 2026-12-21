@@ -1179,6 +1179,9 @@ async fn whole(
         /// The tool calls of the sessions whose client said how many failed, and how many did.
         checked: u64,
         tool_errors: u64,
+        /// Team notes served to its people's ended sessions that the judge read, and those it says were applied.
+        notes_judged: u64,
+        notes_applied: u64,
     }
     let n_days = days as usize;
     let mut each = vec![Day::default(); n_days];
@@ -1271,6 +1274,8 @@ async fn whole(
                 let (j, a) = r.applied();
                 notes_judged += j;
                 notes_applied += a;
+                each[i].notes_judged += j;
+                each[i].notes_applied += a;
             }
             let a = &mut arms[r.holdout() as usize];
             a[0] += 1;
@@ -1289,7 +1294,8 @@ async fn whole(
             json!({"day": day, "sessions": d.sessions, "with_outcome": d.with_outcome,
                    "went_well": d.went_well, "with_usage": d.with_usage, "priced": d.priced,
                    "cost_usd": (d.priced > 0).then_some(d.cost), "tool_calls": d.tool_calls,
-                   "tool_calls_checked": d.checked, "tool_errors": d.tool_errors})
+                   "tool_calls_checked": d.checked, "tool_errors": d.tool_errors,
+                   "notes_judged": d.notes_judged, "notes_applied": d.notes_applied})
         })
         .collect();
     let arm = |a: [u64; 3]| json!({"sessions": a[0], "with_outcome": a[1], "went_well": a[2]});

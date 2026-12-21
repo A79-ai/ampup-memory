@@ -572,6 +572,45 @@ impl Note {
         self.sections.iter().position(|s| slug(&s.heading) == want)
     }
 
+    /// The items of the sections `names` (compared as their id parts), each under its id as the editor reads it
+    /// ([`Note::with_ids`]): what the dream's trim of the team's task notes is shown (`crate::dream_rules`).
+    pub(crate) fn items_in(&self, names: &[&str]) -> String {
+        let wanted: Vec<String> = names.iter().map(|n| slug(n)).collect();
+        let mut out = vec![];
+        for sec in self
+            .sections
+            .iter()
+            .filter(|s| wanted.contains(&slug(&s.heading)))
+        {
+            out.push(format!("## {}", sec.heading));
+            for (i, it) in sec.items.iter().enumerate() {
+                let id = item_id(&it.text)
+                    .map(String::from)
+                    .unwrap_or_else(|| format!("{}.{}", slug(&sec.heading), i + 1));
+                out.push(format!("[{id}] {}", without_ids(&it.text)));
+            }
+        }
+        out.join("\n")
+    }
+
+    /// Item `id`'s text without its id, where it is in one of the sections `names`.
+    pub(crate) fn item_text_in(&self, id: &str, names: &[&str]) -> Option<String> {
+        let (s, i) = self.find(id)?;
+        let sec = &self.sections[s];
+        names
+            .iter()
+            .any(|n| slug(n) == slug(&sec.heading))
+            .then(|| without_ids(&sec.items[i].text))
+    }
+
+    /// Whether any of the sections `names` holds an item.
+    pub(crate) fn has_items_in(&self, names: &[&str]) -> bool {
+        names.iter().any(|n| {
+            self.section(n)
+                .is_some_and(|s| !self.sections[s].items.is_empty())
+        })
+    }
+
     /// The heading of the section item `id` is in ([`Note::find`]).
     pub fn section_of(&self, id: &str) -> Option<&str> {
         self.find(id)

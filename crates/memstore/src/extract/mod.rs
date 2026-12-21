@@ -1,12 +1,19 @@
 //! Fact extraction inside the engine: an LLM reads committed episodes and the facts it finds are committed
 //! with a record of what it read ([`crate::Extraction`]), so every episode is read once per extractor.
 //!
-//! The episodes the scope schema's `extract` section names are extracted with what the schema declares ([`goals`],
-//! goal-oriented extraction). The goal-blind prompt below reads the episodes it doesn't name, in every org's scopes
-//! (`serve --local`'s too) unless its admins turned that off (`set_settings {extract: false}`), and nowhere at all
-//! with `AMPUP_MEMORY_EXTRACT_GOAL_BLIND=0` ([`goal_blind_in`]). No episode is read by both. Starter documents (a
-//! repo's CLAUDE.md and rules, a person's agent memory files, under [`STARTER`]) are read goal-blind everywhere: they
-//! are few and small, and a new team's first sessions recall them. The engine's own documents (compiled skills, learned advice) are never read ([`typed`]).
+//! No model reads a scope's episodes unless its admins turned that on (`set_settings {extract: true}`) or the
+//! server did for every scope (`AMPUP_MEMORY_EXTRACT_GOAL_BLIND=1`) ([`model_reads_in`]): a search answers with the
+//! episodes' own text. Off, the episodes the scope schema's `extract` section names are still visited, and the facts
+//! their type writes with no model (a meeting's attendees, a record's changed fields) are committed; nothing is
+//! asked of a model.
+//!
+//! On, the episodes the scope schema's `extract` section names are extracted with what the schema declares
+//! ([`goals`], goal-oriented extraction), and the goal-blind prompt below reads the episodes it doesn't name,
+//! nowhere at all with `AMPUP_MEMORY_EXTRACT_GOAL_BLIND=0` ([`goal_blind_in`]). No episode is read by both. Starter
+//! documents (a repo's CLAUDE.md and rules, a person's agent memory files, under [`STARTER`]) are read goal-blind
+//! wherever the scope's `extract` setting is on, that variable set to `0` or not: they are few and small, and a new
+//! team's first sessions recall them. The engine's own documents (compiled skills, learned advice) are never read
+//! ([`typed`]).
 //!
 //! The prompt and the grounding rule are the GCP ingest's (`tools/deploy/gcp/ingest.sh`): nine kinds of fact a
 //! teammate would want remembered, each with a verbatim quote of at least 12 characters that occurs in the
@@ -247,6 +254,16 @@ async fn google_token() -> Result<String> {
 #[derive(Debug)]
 pub(crate) struct Refused(pub(crate) String);
 
+/// A gateway's refusal because a key, team or user spent its budget: LiteLLM answers 400 with `ExceededBudget` or
+/// "Budget has been exceeded". Out of credit like a 402, so the API is down for us until someone raises it, not the
+/// episode's fault.
+pub(crate) fn over_budget(text: &str) -> bool {
+    let t = text.to_ascii_lowercase();
+    t.contains("exceededbudget")
+        || t.contains("budget_exceeded")
+        || t.contains("budget has been exceeded")
+}
+
 /// Refused when the org this task works for ([`crate::log_org`]) may not have a model called for it now
 /// ([`crate::limits::model_gate`]).
 pub(crate) fn model_gate() -> Result<()> {
@@ -288,6 +305,35 @@ pub static REFUSED_FACTS: std::sync::LazyLock<prometheus::IntCounterVec> = std::
         .unwrap()
     },
 );
+
+/// Model calls answered, by outcome: `ok`, or why not: `rate_limited` (429), `over_budget` (402, or a gateway's spent
+/// budget), `key_refused` (401, 403), `failed` (any other). The `model_*` alerts read it (`crate::alerts`). Served on
+/// `/metrics` as `memstore_model_calls_total`.
+pub static MODEL_CALLS: LazyLock<prometheus::IntCounterVec> = LazyLock::new(|| {
+    prometheus::IntCounterVec::new(
+        prometheus::Opts::new(
+            "memstore_model_calls_total",
+            "Model calls answered, by outcome",
+        ),
+        &["outcome"],
+    )
+    .unwrap()
+});
+
+/// Longest a 429's `Retry-After` is waited out before asking again once; past it the call is down for now.
+pub(crate) const RETRY_AFTER_MAX: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// A 429's `Retry-After`, in seconds (the HTTP-date form is not waited for), capped at [`RETRY_AFTER_MAX`].
+pub(crate) fn retry_after(headers: &reqwest::header::HeaderMap) -> Option<std::time::Duration> {
+    let secs: u64 = headers
+        .get(reqwest::header::RETRY_AFTER)?
+        .to_str()
+        .ok()?
+        .trim()
+        .parse()
+        .ok()?;
+    Some(std::time::Duration::from_secs(secs).min(RETRY_AFTER_MAX))
+}
 
 /// Facts extraction committed, by org (as [`REFUSED_FACTS`] names it): with it, what share of what extraction found
 /// was dropped. Served on `/metrics` as `memstore_extraction_facts_total`.
@@ -1288,6 +1334,7 @@ impl Extractor {
             let text = res.text().await.unwrap_or_default();
             return Err(Self::failed(url, status, &text));
         }
+        MODEL_CALLS.with_label_values(&["ok"]).inc();
         // Server-sent events: `data: {chunk}` lines (and comments, which keep the connection alive), `[DONE]` last.
         let (mut buf, mut text) = (Vec::<u8>::new(), String::new());
         let (mut calls, mut usage) = (Vec::<Value>::new(), Value::Null);
@@ -2117,8 +2164,17 @@ impl Extractor {
             "{url}: {status}: {}",
             text.chars().take(300).collect::<String>()
         );
+        let budget = status.as_u16() == 402 || over_budget(text);
+        let outcome = match status.as_u16() {
+            _ if budget => "over_budget",
+            429 => "rate_limited",
+            401 | 403 => "key_refused",
+            _ => "failed",
+        };
+        MODEL_CALLS.with_label_values(&[outcome]).inc();
         let down = status.is_server_error()
-            || matches!(status.as_u16(), 401 | 402 | 403 | 404 | 408 | 429);
+            || matches!(status.as_u16(), 401 | 402 | 403 | 404 | 408 | 429)
+            || budget;
         if down {
             anyhow::anyhow!(msg)
         } else {
@@ -2190,7 +2246,20 @@ impl Extractor {
                 }
             }
         };
+        // Rate-limited with a short `Retry-After`: waited out, and asked once more.
+        let res = match (res.status().as_u16(), retry_after(res.headers())) {
+            (429, Some(wait)) => {
+                MODEL_CALLS.with_label_values(&["rate_limited"]).inc();
+                tokio::time::sleep(wait).await;
+                let again = self.signed(self.post(url, body, key)).await?;
+                HTTP.execute(again).await.map_err(down)?
+            }
+            _ => res,
+        };
         let status = res.status();
+        if status.is_success() {
+            MODEL_CALLS.with_label_values(&["ok"]).inc();
+        }
         let text = res.text().await?;
         Ok((status, text))
     }
@@ -3628,11 +3697,12 @@ pub use memstore_client::STARTER;
 const STARTER_DOCUMENTS: usize = 200;
 
 /// Which of `scope`'s episodes no goal reads are extracted: all of them (`Some(None)`) where [`goal_blind_in`],
-/// else its starter documents (`Some(Some(ids))`): the newest version of each of the first [`STARTER_DOCUMENTS`],
-/// written as the hooks write them (a person's note, `/remember` or `remember_memory`: ingest can't sign one), so
-/// rewriting one over and over is read once per change and a corpus can't pass for one, and the records of
-/// sessions that ended ([`session_record`], unless [`extract_sessions`] is off); none where the scope's
-/// admins turned extraction off in so many words (`set_settings {extract: false}`).
+/// else, where the scope's admins turned extraction on (`set_settings {extract: true}`) and the server turned the
+/// goal-blind reads off, its starter documents (`Some(Some(ids))`): the newest version of each of the first
+/// [`STARTER_DOCUMENTS`], written as the hooks write them (a person's note, `/remember` or `remember_memory`: ingest
+/// can't sign one), so rewriting one over and over is read once per change and a corpus can't pass for one, and the
+/// records of sessions that ended ([`session_record`], unless [`extract_sessions`] is off); none where nothing
+/// turned extraction on.
 async fn unclaimed(store: &Store, scope: &Scope) -> Result<Option<Option<HashSet<String>>>> {
     if goal_blind_in(store, scope).await {
         return Ok(Some(None));
@@ -3640,7 +3710,7 @@ async fn unclaimed(store: &Store, scope: &Scope) -> Result<Option<Option<HashSet
     // Off unless the directory says otherwise: one that can't be read turns nothing on.
     let on = crate::people::directory::Directory::load(store)
         .await
-        .is_ok_and(|d| d.extracts_starter(scope));
+        .is_ok_and(|d| d.extracts(scope));
     if !on {
         return Ok(None);
     }
@@ -3662,25 +3732,37 @@ fn starter(ep: &Episode, ids: &HashSet<String>) -> bool {
 }
 
 /// Whether `scope`'s episodes no goal reads are extracted goal-blind: as the server's `AMPUP_MEMORY_EXTRACT_GOAL_BLIND`
-/// says where it is set ([`goal_blind`]), else as the scope's `extract` setting does: on in every org's scopes
-/// (`serve --local`'s default org too) unless its admins turned it off (`set_settings {extract: false}`), off in a
-/// person's own (`user:`) ([`crate::people::directory::Directory::extracts_unclaimed`]).
+/// says where it is set ([`goal_blind`]), else as the scope's `extract` setting does: off unless its admins turned
+/// it on (`set_settings {extract: true}`), in `serve --local`'s default org too, and off in a person's own (`user:`)
+/// ([`crate::people::directory::Directory::extracts`]).
 pub async fn goal_blind_in(store: &Store, scope: &Scope) -> bool {
     match goal_blind() {
         Some(on) => on,
         None => crate::people::directory::Directory::load(store)
             .await
-            .is_ok_and(|d| d.extracts_unclaimed(scope)),
+            .is_ok_and(|d| d.extracts(scope)),
     }
 }
 
-/// Which of `eps` (episodes on `scope`'s main) extraction reads for facts, as [`run`] picks them: those the schema's
-/// contract names, and of the rest those goal-blind extraction reads ([`unclaimed`]: all of them where
-/// [`goal_blind_in`], else its starter documents unless the scope's admins turned extraction off). Whether they were
-/// read already isn't asked. What `/learn`'s receipt says of what a person just added: the scope's `extract`
-/// setting alone doesn't say, since a schema's contract reads what it names whatever that setting is.
+/// Whether a model reads `scope`'s episodes for facts at all: where the server turned extraction on for every scope
+/// (`AMPUP_MEMORY_EXTRACT_GOAL_BLIND=1`), else where the scope's admins did (`set_settings {extract: true}`). Off
+/// otherwise, and where the directory can't be read. What the schema's contract asks before it asks a model anything
+/// ([`goals::run`]): off, it visits the episodes it names and commits only what their type writes with no model.
+/// The server's `=0` turns the goal-blind reads off ([`goal_blind_in`]), not this: a scope whose admins turned
+/// extraction on keeps its contract's reads, as before.
+pub async fn model_reads_in(store: &Store, scope: &Scope) -> bool {
+    goal_blind() == Some(true)
+        || crate::people::directory::Directory::load(store)
+            .await
+            .is_ok_and(|d| d.extracts(scope))
+}
+
+/// Which of `eps` (episodes on `scope`'s main) a model reads for facts, as [`run`] picks them: none where no model
+/// reads the scope ([`model_reads_in`]); else those the schema's contract names, and of the rest those goal-blind
+/// extraction reads ([`unclaimed`]: all of them where [`goal_blind_in`], else its starter documents). Whether they
+/// were read already isn't asked. What `/learn`'s receipt says of what a person just added.
 pub async fn reads(store: &Store, scope: &Scope, eps: &[Episode]) -> Result<HashSet<String>> {
-    if eps.is_empty() {
+    if eps.is_empty() || !model_reads_in(store, scope).await {
         return Ok(HashSet::new());
     }
     let contract = goals::contract_on(store, scope, MAIN).await?;

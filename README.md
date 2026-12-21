@@ -62,7 +62,8 @@ flowchart LR
 - **Advice learned from outcomes.** Before each task, the agent asks for advice and gets one skill for that kind of
   task. Advice is learned from successful past runs. Before you have run history, it compiles a procedure from your
   docs.
-- **Facts with sources and permissions.** Notes, documents and conversations become searchable passages and facts.
+- **Facts with sources and permissions.** Notes, documents and conversations become searchable passages, and
+  facts where you turn extraction on.
   Every fact cites its source and enforces source-level read permissions.
 - **Storage you own.** Everything is kept as Apache Iceberg tables, in a catalog and bucket you run, or on your
   laptop with `serve --local`.
@@ -144,14 +145,15 @@ from your corrections.
 
 In the Studio:
 
-- **Facts**: what the memory learned from your sessions, grouped by what each fact is about.
+- **Facts**: what the memory holds as facts, grouped by what each fact is about.
 - **Search → Look up**: ask about your code or decisions and get the facts an agent would, each linked to its session.
 - **Traces**: every session, with the advice it was given.
 
 <p align="center"><img src="docs/assets/readme/studio-facts.png" alt="The Studio's Facts page: the billing deploy entity with two facts, each quoting the note it came from" width="760"><br><sub>The Studio's Facts page, from sample data</sub></p>
 
-Search works as soon as the sessions are in. Facts are extracted in the background: the first appear within minutes,
-and a full month of sessions takes longer. **Advice** comes last, as the memory learns from prior outcomes.
+Search works as soon as the sessions are in. A model reads them into facts only where you turn that on (start the
+server with `AMPUP_MEMORY_EXTRACT_GOAL_BLIND=1`): the first then appear within minutes. **Advice** comes last, as the
+memory learns from prior outcomes.
 
 The memory is stored on your machine, in `~/.ampup-memory`. Secret-looking strings are redacted before a session is
 sent to it, and its model calls go through your own Claude Code.
@@ -219,7 +221,7 @@ docker run -d --name ampup-memory --restart unless-stopped --network host \
 
 It runs `serve --local /data`: the memory lives in the `ampup-memory` volume, and like every local server it answers
 only on 127.0.0.1 with no sign-in, which is why it shares the host's network (`-p` can't reach it). For it to learn
-facts and advice, give it a model: an Ollama on the host with `-e AMPUP_MEMORY_LLM=ollama`, or `-e
+advice (and facts, with extraction on), give it a model: an Ollama on the host with `-e AMPUP_MEMORY_LLM=ollama`, or `-e
 OPENROUTER_API_KEY=...` (add `-e AMPUP_MEMORY_EMBED=local` to keep embedding with the model inside)
 ([models](docs/guide/configuration.md#models)). `serve --local /data org 8090` after the image name serves on another
 port. A release's tag pins it (`ghcr.io/a79-ai/ampup-memory:v<version>`); `:latest` is the newest release.
