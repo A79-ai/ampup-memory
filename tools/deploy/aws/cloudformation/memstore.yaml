@@ -1021,5 +1021,7 @@ Outputs:
     Description: The engine's operator admin key (Secrets Manager).
     Value: !Ref AdminKeySecret
   Enrolled:
-    Description: Whether the install was given an enrollment token.
+    Description: >-
+      Whether the install enrolled with AmpUp's control plane. With a token, the stack completes only once it has: a
+      token the control plane refuses (expired or used) fails the stack, saying so.
     Value: !If [NoEnrollment, "no - updates and telemetry are off until a stack update gives a token", "yes"]

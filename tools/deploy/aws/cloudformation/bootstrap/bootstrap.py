@@ -975,6 +975,7 @@ def kube_base(request, props, deadline):
     enroll(kube, props)
 
     while True:
+        check_enrollment(kube, props)
         ing = kube.get("Ingress", "memstore") or {}
         lbs = ing.get("status", {}).get("loadBalancer", {}).get("ingress") or []
         if lbs and lbs[0].get("hostname"):
@@ -1056,6 +1057,74 @@ def enroll(kube, props):
             }],
             "volumes": [{"name": "work", "emptyDir": {"medium": "Memory"}}, {"name": "tmp", "emptyDir": {}}],
         }}}))
+
+
+def token_given(props):
+    """Whether the install was given an enrollment token: KubeBase has the token, KubeEngine only whether it has one."""
+    return bool(props.get("EnrollmentToken", "").strip()) or props.get("EnrollmentGiven") == "true"
+
+
+# `ampup-memory deployment enroll` (crates/memstore/src/deployment.rs) prints `enroll refused (<status>): <error>`.
+REFUSED = re.compile(r"enroll refused \((\d{3})[^)]*\)")
+
+
+def enrollment_refusal(kube, props):
+    """Why the enrollment Job gave up, in the buyer's words; None while it hasn't (running, done, or no token). The
+    token never appears: the CLI doesn't print it, and only the refusal line of the Job's log is kept."""
+    if not token_given(props) or kube.get("Secret", "memstore-deployment") is not None:
+        return None
+    job = kube.get("Job", "memstore-enroll") or {}
+    if not any(c.get("type") == "Failed" and c.get("status") == "True"
+               for c in job.get("status", {}).get("conditions", [])):
+        return None
+    log = ""
+    try:
+        pods = kube.call("GET", f"/api/v1/namespaces/{NS}/pods?labelSelector=job-name%3Dmemstore-enroll")[1]
+        pods = sorted(pods.get("items", []), key=lambda p: p["metadata"].get("creationTimestamp", ""))
+        if pods:
+            log = kube.text(f"/api/v1/namespaces/{NS}/pods/{pods[-1]['metadata']['name']}/log?container=enroll"
+                            "&tailLines=20", timeout=10)
+    except Exception as e:
+        print(f"the enrollment Job's log is unreadable: {e}")
+    print(json.dumps({"enrollment_log": log[-2000:]}))
+    m = REFUSED.search(log)
+    status = int(m.group(1)) if m else 0
+    if status == 401:
+        return ("AmpUp's control plane refused this stack's enrollment token: it expired (a Launch stack link works "
+                "for 72 hours) or another stack used it already. Get a new link on the Billing page of AmpUp's "
+                "console, then update this stack with the new link's EnrollmentToken (or delete it and launch from "
+                "the new link)")
+    if status == 429:
+        return ("AmpUp's control plane is turning away enrollments from this network for a few minutes (too many). "
+                "Update the stack again shortly, with the same EnrollmentToken")
+    if status:
+        line = next((ln for ln in log.splitlines() if "enroll refused" in ln), "")[:300]
+        return f"AmpUp's control plane refused the enrollment ({line.strip()})"
+    last = next((ln for ln in reversed(log.splitlines()) if ln.strip()), "no log")[:300]
+    return (f"the enrollment Job couldn't reach AmpUp's control plane at {props.get('ControlPlaneUrl', '')} from the "
+            f"cluster's subnets: {last.strip()}")
+
+
+def check_enrollment(kube, props):
+    """Fails the stack once the enrollment Job has given up, with why."""
+    why = enrollment_refusal(kube, props)
+    if why:
+        raise RuntimeError(f"the install didn't enroll: {why}")
+
+
+def wait_enrolled(kube, props, deadline):
+    """With a token: until the deployment credential's Secret exists, so the stack completes only once enrolled."""
+    if not token_given(props):
+        return
+    while kube.get("Secret", "memstore-deployment") is None:
+        check_enrollment(kube, props)
+        if kube.get("Job", "memstore-enroll") is None:
+            raise RuntimeError("the install isn't enrolled and no enrollment is running: get a new link on the Billing "
+                               "page of AmpUp's console, then update this stack with its EnrollmentToken")
+        if time.time() > deadline - 15:
+            raise TimeoutError("the install didn't enroll in time: the enrollment Job is still trying "
+                               "(kubectl -n memstore logs job/memstore-enroll -c enroll)")
+        time.sleep(10)
 
 
 RETIRE_SECS = 180
@@ -1533,7 +1602,8 @@ def kube_engine(request, props, deadline):
 
     url = props["PublicUrl"].rstrip("/")
     admin_key = read_secret(kube, "memstore-admin", "admin.key")
-    wait_ready(kube, deadline, access)
+    wait_ready(kube, deadline, access, props)
+    wait_enrolled(kube, props, deadline)
 
     org, admin, auth0_org = props["Org"], props["AdminEmail"], props.get("Auth0Org", "")
     done = []
@@ -1561,10 +1631,12 @@ def kube_engine(request, props, deadline):
 CRASHES = 3
 
 
-def wait_ready(kube, deadline, access):
+def wait_ready(kube, deadline, access, props=None):
     """Until the engine's Deployment has a ready replica. Fails at the deadline, or sooner once the engine keeps
-    crashing, with why in the reason."""
+    crashing or its enrollment was refused, with why in the reason."""
     while True:
+        if props is not None:
+            check_enrollment(kube, props)
         d = kube.get("Deployment", "memstore") or {}
         if d.get("status", {}).get("readyReplicas", 0) >= 1:
             return

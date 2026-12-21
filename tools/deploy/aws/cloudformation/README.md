@@ -114,6 +114,10 @@ It still makes, in your VPC, its own security groups (the ALB's, the gateway end
 `ModelGatewayEndpointService`, the endpoint. It changes none of yours. Launch it with
 [`launch-policy-own-vpc.json`](launch-policy-own-vpc.json), which can't make or change network.
 
+`memstore-own-vpc.yaml`, published beside `memstore.yaml`, is the same template for your own VPC only: its form lists
+the account's VPCs and subnets to pick from instead of ids to type, and checks the subnets are the VPC's. A stack
+launched from either is updated from either (the cluster's subnets reach the stack the same way).
+
 Before it makes anything, the stack checks your network and fails within minutes, listing every problem at once
 (`Preflight`):
 
@@ -209,7 +213,8 @@ tools/deploy/aws/cloudformation/publish.sh <bucket> memstore/latest/ \
 ```
 
 This uploads the function's zip (its key carries a hash, so a stack update picks up new code), then the template
-with those defaults and the zip's location filled in. It prints the template URL. The bucket must be in the stacks'
+with those defaults and the zip's location filled in, and `memstore-own-vpc.yaml` made from it. It prints both
+templates' URLs. The bucket must be in the stacks'
 region, and both objects must be readable by whoever opens the quick-create link. The quick-create link:
 
 ```
