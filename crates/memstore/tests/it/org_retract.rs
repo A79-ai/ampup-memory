@@ -2731,3 +2731,128 @@ async fn the_sources_index_answers_a_reader_nothing_of_others_and_drops_what_a_d
     }
     assert_eq!(counts("xqstaysabout"), Some(true));
 }
+
+/// An imported skill is deleted by whoever imported it or an admin, nobody else: deleted, no reader is served it, and
+/// the same SKILL.md imported again later is a skill again (a delete doesn't hold for good against its text).
+#[tokio::test(flavor = "multi_thread")]
+async fn an_imported_skill_is_deleted_by_its_importer_or_an_admin() {
+    if !crate::own_process("org_retract::an_imported_skill_is_deleted_by_its_importer_or_an_admin")
+    {
+        return;
+    }
+    let issuer = start_idp().await;
+    let dir = tempfile::tempdir().unwrap();
+    let catalog = platform::local(&format!("file://{}", dir.path().display()))
+        .await
+        .unwrap();
+    let store =
+        Store::new(catalog.clone()).with_index_base(dir.path().join("index").display().to_string());
+    store.ensure_scope(&Scope::Org).await.unwrap();
+    let keys = json!([{"id": "platform", "sha256": auth::hex(&sha2::Sha256::digest(ADMIN_KEY.as_bytes())),
+                       "user": "svc:platform", "admin": true}]);
+    let auth = TokenAuth::new(Some(&keys.to_string()), None)
+        .unwrap()
+        .allow_local_issuers()
+        .with_oidc(
+            OidcConfig::discover(&issuer, vec![CLIENT_ID.into()])
+                .await
+                .unwrap(),
+        );
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(serve_with(
+        port,
+        Scope::Org,
+        vec![],
+        Options {
+            listener: Some(listener),
+            catalog: Some(catalog.clone()),
+            index_base: Some(store.index_base().to_string()),
+            token_auth: Some(auth),
+            directory_only: true,
+            ..Default::default()
+        },
+    ));
+    let s = format!("http://127.0.0.1:{port}");
+    let up = Instant::now();
+    while reqwest::get(&s).await.is_err() {
+        assert!(
+            up.elapsed() < Duration::from_secs(30),
+            "server never came up"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    for change in [
+        json!({"op": "create_org", "org": "acme", "admin": "alice@acme.com"}),
+        json!({"op": "invite", "org": "acme", "members": [{"user": "bob@acme.com"}, {"user": "carol@acme.com"}]}),
+    ] {
+        let (status, body) = post(&format!("{s}/admin"), ADMIN_KEY, &[], &change).await;
+        assert_eq!(status, 200, "{change}: {body}");
+    }
+    let (alice, bob, carol) = (
+        id_token(&issuer, "alice@acme.com"),
+        id_token(&issuer, "bob@acme.com"),
+        id_token(&issuer, "carol@acme.com"),
+    );
+    let in_acme = [("x-memstore-org", "acme")];
+    let skills = async |who: &str, body: Value| {
+        post(&format!("{s}/skills/review"), who, &in_acme, &body).await
+    };
+    let import = json!({"op": "import", "share": "org", "skills": [{"path": "deploy/SKILL.md",
+        "body": "---\nname: deploy\ndescription: Deploy it.\n---\n\n# Deploy\n\n1. Roll out.\n"}]});
+    let served = async |who: &str| -> bool {
+        let (status, v) = skills(who, json!({"op": "imported"})).await;
+        assert_eq!(status, 200, "{v}");
+        v["skills"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|k| k["name"] == "deploy")
+    };
+    // Until `who` is served the skill or not (a write may be read a moment behind).
+    let until = async |who: &str, want: bool| {
+        let t = Instant::now();
+        while served(who).await != want {
+            assert!(
+                t.elapsed() < Duration::from_secs(15),
+                "deploy never served = {want}"
+            );
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    };
+    let delete = json!({"op": "delete", "skill": "deploy"});
+
+    // Bob imports it for the org; Carol reads it but may not delete it.
+    let (status, v) = skills(&bob, import.clone()).await;
+    assert_eq!(status, 200, "{v}");
+    until(&carol, true).await;
+    let (status, v) = skills(&carol, json!({"op": "get", "skill": "deploy"})).await;
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(v["may_delete"], false, "{v}");
+    let (status, v) = skills(&carol, delete.clone()).await;
+    assert_eq!(status, 400, "only its importer or an admin deletes it: {v}");
+    assert!(served(&carol).await);
+
+    // Bob, who imported it, deletes it: gone for everyone.
+    let (status, v) = skills(&bob, json!({"op": "get", "skill": "deploy"})).await;
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(v["may_delete"], true, "{v}");
+    let (status, v) = skills(&bob, delete.clone()).await;
+    assert_eq!(status, 200, "{v}");
+    for who in [&alice, &bob, &carol] {
+        until(who, false).await;
+    }
+
+    // The same file imported again is a skill again; an admin deletes it this time.
+    let (status, v) = skills(&bob, import.clone()).await;
+    assert_eq!(status, 200, "{v}");
+    until(&carol, true).await;
+    let (status, v) = skills(&alice, json!({"op": "get", "skill": "deploy"})).await;
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(v["may_delete"], true, "an admin may delete it: {v}");
+    let (status, v) = skills(&alice, delete).await;
+    assert_eq!(status, 200, "{v}");
+    for who in [&alice, &bob, &carol] {
+        until(who, false).await;
+    }
+}

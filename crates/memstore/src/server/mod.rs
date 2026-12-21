@@ -11645,6 +11645,7 @@ async fn handle(
                 "import" => "skills import",
                 "from_repo" => "skills from repo",
                 "imported" => "skills imported",
+                "delete" => "skills delete",
                 // The org's connector's, not a person's.
                 "connector_list" | "pr" => "skills connector",
                 _ => "skills other",
@@ -12723,8 +12724,12 @@ async fn skill_review_op(
             // A page of it (`limit`, from `offset`), where the caller asks for one: those that `q` names (in their
             // name, title, description or repository) and, with `attention`, those whose newest review proposes a
             // change nobody has acted on, grouped as the page shows them. Without `limit`, all of them as before.
+            // Who reads it: a row's `owner` that is theirs is a skill they may delete.
+            let me = crate::auth::norm_id(who.user());
             let Some(limit) = args["limit"].as_u64() else {
-                return Ok(json!({"skills": *out, "may_review": may_review, "refreshing": !now}));
+                return Ok(
+                    json!({"skills": *out, "may_review": may_review, "refreshing": !now, "me": me}),
+                );
             };
             let mut page = rs::page(
                 &out,
@@ -12739,6 +12744,7 @@ async fn skill_review_op(
                 may_review,
             );
             page["refreshing"] = json!(!now);
+            page["me"] = json!(me);
             Ok(page)
         }
         "get" => {
@@ -12752,6 +12758,12 @@ async fn skill_review_op(
             v["versions"] = json!(rs::versions(session, store, who, &s).await?);
             v["proposal"] = p.unwrap_or(Value::Null);
             v["may_review"] = json!(may_review);
+            if s.origin == rs::Origin::Imported {
+                let me = crate::auth::norm_id(who.user());
+                let by = rs::importer(session, store, &s).await?;
+                v["may_delete"] =
+                    json!(may_review || by.map(|u| crate::auth::norm_id(&u)) == Some(me));
+            }
             // A repository's skill the team imported a copy of too, both of which this reader reads: the copy, whether
             // it is the same file, and how often it was used outside the repository (where the copy, not the
             // repository's, is the one on disk): what retiring it would take away.
@@ -12798,6 +12810,20 @@ async fn skill_review_op(
                     Ok(json!({"proposal": p}))
                 }
             }
+        }
+        // An imported skill deleted, every version of it, by whoever imported it or an admin.
+        "delete" => {
+            let s = one().await?;
+            let me = crate::auth::norm_id(who.user());
+            let by = rs::importer(session, store, &s).await?;
+            if !may_review && by.map(|u| crate::auth::norm_id(&u)) != Some(me) {
+                return Err(bad(
+                    "an imported skill is deleted by whoever imported it or the memory's admins",
+                ));
+            }
+            rs::delete(store, scope, who.user(), &s)
+                .await
+                .map_err(refused)
         }
         // The imported skills the caller may read, each as an agent loads it: what the client writes where Claude Code
         // loads skills from, at a session's start.
@@ -12921,7 +12947,7 @@ async fn skill_review_op(
             Ok(json!({"proposal": p}))
         }
         op => Err(bad(&format!(
-            "op is list, get, review, approve, undo, import, from_repo, imported, retire_copy or merge_copy, not {op:?}"
+            "op is list, get, review, approve, undo, import, from_repo, imported, delete, retire_copy or merge_copy, not {op:?}"
         ))),
     }
 }
