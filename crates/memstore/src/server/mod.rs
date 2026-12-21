@@ -19702,9 +19702,7 @@ async fn mcp(
                             Box::pin(forget_fact(&store, scope, who, &FactId::from(f.trim()))).await
                         }
                         // Words, not an id: the caller's own notes that hold them, forgetting nothing yet.
-                        (None, Some(m)) => {
-                            Box::pin(forget_matching(session, &store, scope, who, m)).await
-                        }
+                        (None, Some(m)) => Box::pin(forget_matching(&store, scope, who, m)).await,
                         (None, None) => forget(state, &store, scope, who, eid).await,
                     }
                 }
@@ -24612,14 +24610,12 @@ async fn post_facts(
 /// `forget_memory` given words rather than an id: the caller's own notes that hold them and, where a note says more than
 /// the part someone wants gone, the facts drawn from them that hold the words, each one to end with close_memory.
 /// Forgets nothing.
-async fn forget_matching(
-    session: &crate::Session,
-    store: &Store,
-    scope: &Scope,
-    who: &Principal,
-    m: &str,
-) -> Result<String> {
-    let found = crate::keep::own_matching(session, store, who, m).await?;
+async fn forget_matching(store: &Store, scope: &Scope, who: &Principal, m: &str) -> Result<String> {
+    // As fresh as a forget reads them ([`forget`]): what was written moments ago (a session's record) is listed.
+    store.invalidate(crate::SYSTEM_NS, crate::LEDGER);
+    store.invalidate(&scope.namespace(), crate::EPISODES);
+    let session = &store.pin(scope, MAIN).await?;
+    let (found, records) = crate::keep::own_matching(session, store, who, m).await?;
     // Its informative words: "who is on call for ledgerline" asks about "call" and "ledgerline", which a fact
     // names, not "who" or "is".
     const ASKING: [&str; 12] = [
@@ -24661,8 +24657,10 @@ async fn forget_matching(
             )
         })
         .collect();
-    if found.is_empty() && parts.is_empty() {
-        return Ok(format!("none of your notes holds every word of {m:?}"));
+    if found.is_empty() && parts.is_empty() && records.is_empty() {
+        return Ok(format!(
+            "none of your notes, nor the records of your latest sessions, holds every word of {m:?}"
+        ));
     }
     let mut out = String::new();
     if !found.is_empty() {
@@ -24709,6 +24707,18 @@ async fn forget_matching(
              being true or should no longer be used, forget each with forget_memory by its fact_id: no one reads \
              it or the sentence it came from any more, and the rest of each note stays. ",
             parts.join("\n")
+        ));
+    }
+    // A session that wrote a note, or read one back, can quote it in its record: those copies are listed too.
+    if !records.is_empty() {
+        out.push_str(&format!(
+            "Records of your sessions holding {m:?}, newest first (nothing forgotten yet):\n{}\nForgetting one by \
+             its episode_id takes the whole record of that session, not only those words. ",
+            records
+                .iter()
+                .map(|(id, t)| format!("- {id}: {t}"))
+                .collect::<Vec<_>>()
+                .join("\n")
         ));
     }
     out.push_str(
@@ -24849,6 +24859,8 @@ async fn forget(
     // span of theirs names the caller: the same words, kept a second way, or what they forgot would still be read in
     // a trace. Only once the episode itself is theirs and forgotten, as the rest.
     let asked = episode_id;
+    // Whether it is a note (not a record AmpUp Memory keeps of a session): records of their sessions may quote it.
+    let note = std::sync::Mutex::new(false);
     let (parts, records, (copies, mixed), episode_id) = {
         store.invalidate(crate::SYSTEM_NS, crate::LEDGER);
         store.invalidate(&scope.namespace(), crate::EPISODES);
@@ -24862,6 +24874,9 @@ async fn forget(
             .sourced_by(store, &[episode_id.as_str()], |source| {
                 if let Some(s) = crate::otel::plugin_session(source) {
                     *of.lock().unwrap() = Some(s.to_string());
+                }
+                if crate::own_source(source).is_some_and(|(_, own)| crate::profile::is_note(own)) {
+                    *note.lock().unwrap() = true;
                 }
                 false
             })
@@ -24944,6 +24959,10 @@ async fn forget(
                 if n == 1 { "s" } else { "" },
                 if n == 1 { "it" } else { "them" },
             );
+        }
+        if note.into_inner().unwrap() {
+            said += ". Records of your sessions may still quote it (the one that wrote it, one that read it back): \
+                      forget_memory with `matching` and a word of it lists them";
         }
         Ok(said)
     } else {

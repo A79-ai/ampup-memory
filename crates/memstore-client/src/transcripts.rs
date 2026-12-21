@@ -88,6 +88,50 @@ const INJECTED: [&str; 4] = [
 const HOOKS_HEAD: &str = "Result of AmpUp Memory's hooks";
 const ANSWER: &str = "AmpUp Memory's answer";
 const ADDED: &str = "what AmpUp Memory's hooks added";
+/// What a note's own words stand as wherever else a session keeps them: the note holds them, so its forget leaves
+/// no copy.
+const NOTE_WORDS: &str = "what to remember";
+
+/// Whether tool `name` writes a note (`remember_memory`, under any server's name).
+fn writes_note(name: &str) -> bool {
+    name == "remember_memory"
+        || name
+            .strip_suffix("remember_memory")
+            .is_some_and(|server| server.ends_with("__"))
+}
+
+/// Tool `name`'s call `input`, with a note's words left out where it writes one.
+pub(super) fn note_input(name: &str, input: &Value) -> Value {
+    let mut input = input.clone();
+    if writes_note(name) && input["body"].is_string() {
+        input["body"] = json!(Named::default().reference(NOTE_WORDS).trim());
+    }
+    input
+}
+
+/// `text` with the words of a typed `/ampup-memory:remember <words>` (Cursor's `/ampup-memory-remember`) left out.
+pub fn without_note_words(text: &str) -> std::borrow::Cow<'_, str> {
+    let t = text.trim_start();
+    let command = t.split_whitespace().next().unwrap_or_default();
+    let name = command.trim_start_matches(['/', '$']);
+    match (name.ends_with("ampup-memory:remember") || name.ends_with("ampup-memory-remember"))
+        && !t[command.len()..].trim().is_empty()
+    {
+        true => format!(
+            "{command} {}",
+            Named::default().reference(NOTE_WORDS).trim()
+        )
+        .into(),
+        false => text.into(),
+    }
+}
+
+/// A result of one of memstore's tools as a session's trace keeps it: a reference to what it named.
+pub(super) fn memory_answer(text: &str) -> String {
+    let mut named = Named::default();
+    named.add(text);
+    named.reference(ANSWER).trim().to_string()
+}
 
 /// Whether `name` is one of memstore's own tools ([`MEMORY_TOOLS`]), under any server's name.
 pub(super) fn memory_tool(name: &str) -> bool {
@@ -97,6 +141,13 @@ pub(super) fn memory_tool(name: &str) -> bool {
                 .strip_suffix(t)
                 .is_some_and(|server| server.ends_with("__"))
     })
+}
+
+/// Whether a turn's heading (`<who> called <tool> (call n)`) is a call that writes a note ([`writes_note`]).
+fn note_call(turn: &str) -> bool {
+    turn.split_once(" called ")
+        .and_then(|(_, r)| r.rsplit_once(" (call "))
+        .is_some_and(|(tool, _)| writes_note(tool))
 }
 
 /// Whether a turn's heading (`Result of <tool> (call n)`, `Error from <tool> (call n)`) is a result of one of
@@ -174,8 +225,9 @@ impl Named {
 /// outlives the original's forget, retention or offboarding, or its reader's access to it: each result of one of its
 /// tools ([`MEMORY_TOOLS`]; the call and its input stay) becomes a reference to the episodes and facts it named, and
 /// in a turn said to be the person's (`User:`), what its hooks added, from the first line [`INJECTED`] finds to the
-/// turn's end, becomes a paragraph of its own ([`HOOKS_HEAD`]) with the same kind of reference. What the person typed
-/// and what other tools returned stay as they are.
+/// turn's end, becomes a paragraph of its own ([`HOOKS_HEAD`]) with the same kind of reference. A note's words, in
+/// the input of the call that wrote it or typed after `/ampup-memory:remember`, are a reference too. What the person
+/// typed and what other tools returned stay as they are.
 fn left_out(paragraphs: Vec<String>) -> Vec<String> {
     // The reference being gathered: its heading, the turn whose `(continued)` paragraphs go into it, what it stands
     // for and what that named.
@@ -210,8 +262,14 @@ fn left_out(paragraphs: Vec<String>) -> Vec<String> {
                 named.add(body);
                 open = Some((t.to_string(), t.to_string(), ANSWER, named));
             }
+            (Some(t), None)
+                if note_call(t) || (t == "User" && without_note_words(body) != body) =>
+            {
+                open = Some((t.to_string(), t.to_string(), NOTE_WORDS, Named::default()));
+            }
             (_, Some(at)) => {
                 let (typed, added) = body.split_at(at);
+                let typed = without_note_words(typed);
                 if !typed.trim().is_empty() {
                     out.push(format!("{line}\n{}", typed.trim_end()));
                 }

@@ -2550,7 +2550,8 @@ async fn run_event(event: &str, harness: Harness) -> Result<()> {
         "prompt" | "advice-only" => {
             // Masked before it leaves the machine (the server masks again): a key pasted as a prompt reached the
             // search, the advice routing and the training log whole.
-            let masked = redact(prompt_of(&input));
+            // And a note's words: the note keeps them, and nothing else does ([`transcripts::without_note_words`]).
+            let masked = transcripts::without_note_words(&redact(prompt_of(&input))).into_owned();
             let prompt = masked.as_str();
             let session = session_of(&input);
             // The first prompt of a session by default; every prompt with AMPUP_MEMORY_RECALL=every.
@@ -5482,7 +5483,10 @@ fn prompt_entry(entries: &[Value], harness: Harness, prompt: &str) -> Option<usi
         };
         v["isMeta"].as_bool() != Some(true)
             && message_of(&v).is_some_and(|(role, text)| {
-                role == "user" && (text.trim() == prompt || redact(&text).trim() == prompt)
+                role == "user"
+                    && (text.trim() == prompt
+                        || redact(&text).trim() == prompt
+                        || transcripts::without_note_words(&redact(&text)).trim() == prompt)
             })
     })
 }
@@ -6415,7 +6419,8 @@ fn advice_handed(v: &Value) -> Option<(String, Option<String>)> {
 /// A person's turn in a trace, unless it is the one just before it again: a message sent while the agent worked
 /// ([`queued`]) that the harness also hands on as a prompt of its own once the turn ends.
 fn asked(steps: &mut Vec<Step>, said: &str) {
-    let said = said.trim();
+    let said = transcripts::without_note_words(said.trim());
+    let said = said.as_ref();
     let again = steps
         .iter()
         .rev()
@@ -6528,18 +6533,24 @@ fn segment(entries: &[Value], harness: Harness) -> Segment {
                                         {
                                             // A PR's URL or a push's branch comes at the end of what a command
                                             // printed: a PR call keeps its result's start and end.
-                                            let mut r =
-                                                match pr_call(line) || line.contains(VIEW_MARK) {
-                                                    true => ends(&redact(&text), 400),
-                                                    false => one_line(&text, 200),
-                                                };
-                                            if b["is_error"].as_bool() == Some(true) {
+                                            let name = line.split(' ').next().unwrap_or_default();
+                                            let failed = b["is_error"].as_bool() == Some(true);
+                                            let mut r = match () {
+                                                // What memstore answered: what it named, so no copy outlives its forget.
+                                                // Its refusals stay as said: they hold nothing it keeps.
+                                                _ if transcripts::memory_tool(name) && !failed => {
+                                                    transcripts::memory_answer(&text)
+                                                }
+                                                _ if pr_call(line) || line.contains(VIEW_MARK) => {
+                                                    ends(&redact(&text), 400)
+                                                }
+                                                _ => one_line(&text, 200),
+                                            };
+                                            if failed {
                                                 r = format!("error: {r}");
                                             } else {
                                                 // A connector's answer the agent paid much for: marked with its
                                                 // size, so the server reads what the agent took from it.
-                                                let name =
-                                                    line.split(' ').next().unwrap_or_default();
                                                 r = format!(
                                                     "{}{r}",
                                                     index::costly_mark(name, &text)
@@ -6589,12 +6600,12 @@ fn segment(entries: &[Value], harness: Harness) -> Segment {
                             }) {
                                 continue;
                             }
-                            let mut line =
-                                format!("{name} {}", compact(&asked_view(name, &b["input"])));
+                            let input = transcripts::note_input(name, &b["input"]);
+                            let mut line = format!("{name} {}", compact(&asked_view(name, &input)));
                             // A long command's PR steps (`cd … && git commit -m "…" && gh pr create …`, `git merge
                             // <branch> && git push origin HEAD:main; gh pr view 12 --json state`) past where its
                             // arguments were cut, each added after them.
-                            let raw = b["input"].to_string();
+                            let raw = input.to_string();
                             let mut at: Vec<usize> = PR_MARKS
                                 .iter()
                                 .chain(&OUTCOME_MARKS)
@@ -7311,6 +7322,7 @@ pub fn condense_in(
             continue;
         }
         if let Some(said) = queued(&v) {
+            let said = transcripts::without_note_words(said);
             if turns.last() != Some(&format!("User: {said}")) {
                 asked += 1;
                 turns.push(format!("User: {said}"));
@@ -7324,7 +7336,8 @@ pub fn condense_in(
                 match role {
                     "user" if !injected(text) => {
                         asked += 1;
-                        turns.push(format!("User: {}", persons_part(text)));
+                        let said = transcripts::without_note_words(persons_part(text));
+                        turns.push(format!("User: {said}"));
                     }
                     "assistant" | "model" if !text.is_empty() => {
                         turns.push(format!("{}: {text}", harness.label()));
@@ -7353,7 +7366,8 @@ pub fn condense_in(
                     continue;
                 }
                 asked += 1;
-                turns.push(format!("User: {}", persons_part(text)));
+                let said = transcripts::without_note_words(persons_part(text));
+                turns.push(format!("User: {said}"));
             }
             Some("assistant") => {
                 for b in content.as_array().into_iter().flatten() {

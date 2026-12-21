@@ -4404,6 +4404,75 @@ async fn a_forgotten_note_leaves_its_owners_profile() {
     // She forgets the third: the profile holds the others and nothing of it.
     let said = tool(&carol, "forget_memory", json!({"episode_id": ids[2]})).await;
     assert!(said.starts_with("forgot episode"), "{said}");
+    // A session's transcript keeps none of a note's words: not as she typed them, nor in the call that wrote it.
+    let (status, body) = post(
+        &format!("{s}/transcripts?org=acme"),
+        &carol,
+        &json!({"harness": "claude-code", "repo": "launch", "session_id": "s-xpnote", "from": 0,
+                "text": "Claude Code session s-xpnote in launch: its transcript from entry 0.\n\n\
+                         User:\n  /ampup-memory:remember xpfoldtwo preference\n\n\
+                         Claude called mcp__memory__remember_memory (call 1):\n  {\"body\": \"xpfoldtwo preference\"}\n\n\
+                         Claude:\n  remembered"}),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    let part = serde_json::from_str::<Value>(&body).unwrap()["episode_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let kept = store
+        .episode_bodies(&acme, vec![part.clone()])
+        .await
+        .unwrap()
+        .remove(&part)
+        .expect("the transcript part");
+    let kept = String::from_utf8(kept).unwrap();
+    assert!(
+        kept.contains("remember_memory") && !kept.contains("xpfoldtwo"),
+        "{kept}"
+    );
+    // Her agent's answer quotes it in her session's record: forgetting the note says such copies may remain, and
+    // her words find them.
+    assert!(
+        said.contains("Records of your sessions may still quote it"),
+        "{said}"
+    );
+    let opened = tool(
+        &carol,
+        "start_session",
+        json!({"harness": "test", "context": "remember a preference"}),
+    )
+    .await;
+    let quoting = opened
+        .split("\"session_id\":")
+        .nth(1)
+        .and_then(|s| s.split('"').nth(1))
+        .unwrap_or_else(|| panic!("no session id: {opened}"))
+        .to_string();
+    let ended = tool(
+        &carol,
+        "end_session",
+        json!({"session_id": quoting, "transcript": "User: remember a preference\nClaude: remembered xpfoldtwo",
+               "outcome": "remembered xpfoldtwo"}),
+    )
+    .await;
+    assert!(ended.contains("\"ended\""), "{ended}");
+    let _ = memstore::sessions::flush().await;
+    let listed = tool(&carol, "forget_memory", json!({"matching": "xpfoldtwo"})).await;
+    assert!(
+        listed.contains("Records of your sessions holding") && listed.contains(&quoting),
+        "{listed}"
+    );
+    // She forgets that record by the id listed: no session's start hands it any more.
+    let record = listed
+        .lines()
+        .find(|l| l.contains(&quoting))
+        .and_then(|l| l.strip_prefix("- "))
+        .and_then(|l| l.split(':').next())
+        .unwrap_or_else(|| panic!("no record id: {listed}"))
+        .to_string();
+    let said = tool(&carol, "forget_memory", json!({"episode_id": record})).await;
+    assert!(said.starts_with("forgot episode"), "{said}");
     let t = Instant::now();
     loop {
         let (id, body) = profile().await.expect("her profile");
