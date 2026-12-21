@@ -99,8 +99,20 @@ pub fn previewed(path: &Path) -> Option<String> {
         .as_ref()?
         .iter()
         .rev()
-        .find(|p| p.path == path)
+        .find(|p| p.path == resolve(path))
         .map(|p| p.after.clone())
+}
+
+/// Where a config really lives (a linked one where it's kept), as a person writes it: Windows' `\\?\C:\…` form
+/// of a resolved path shown as `C:\…`. A file that doesn't exist yet stays as given.
+fn resolve(path: &Path) -> PathBuf {
+    let Ok(real) = std::fs::canonicalize(path) else {
+        return path.to_path_buf();
+    };
+    match real.to_str().and_then(|s| s.strip_prefix(r"\\?\")) {
+        Some(plain) if plain.as_bytes().get(1) == Some(&b':') => PathBuf::from(plain),
+        _ => real,
+    }
 }
 
 fn preview(path: &Path, before: Option<String>, after: &str) {
@@ -369,8 +381,8 @@ fn object_at<'a>(
 /// (one holding a token) is owner-only, whatever mode it had.
 pub(crate) fn write(path: &Path, content: &str, dry: bool, secret: bool) -> Result<bool> {
     // A config kept elsewhere (dotfiles) and linked in: written where it lives, the link kept.
-    let resolved = std::fs::canonicalize(path).ok();
-    let path = resolved.as_deref().unwrap_or(path);
+    let resolved = resolve(path);
+    let path = resolved.as_path();
     let before = match std::fs::read_to_string(path) {
         Ok(t) => Some(t),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
