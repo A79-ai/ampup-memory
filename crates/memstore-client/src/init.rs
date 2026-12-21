@@ -841,7 +841,55 @@ async fn claude_plugin(home: &Path, path_set: bool, remove: bool) -> Result<()> 
             );
         }
     }
+    if !remove {
+        plugin_client(home, path_set).await;
+    }
     Ok(())
+}
+
+/// Has the plugin install its client now, as its launcher does for any command but a hook (it waits for the
+/// install), so the first session already records: left to itself, a session's start installs it in the background
+/// and the memory is on from the next session only, and `init`'s check of the first would fail.
+async fn plugin_client(home: &Path, path_set: bool) {
+    let installed = home.join(".claude/plugins/installed_plugins.json");
+    let root = std::fs::read_to_string(&installed)
+        .ok()
+        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+        .and_then(|v| {
+            v["plugins"]["ampup-memory@ampup-memory"][0]["installPath"]
+                .as_str()
+                .map(PathBuf::from)
+        });
+    let Some(root) = root else {
+        return;
+    };
+    let mut cmd = match cfg!(windows) {
+        // Claude Code starts the plugin's MCP server through this launcher, which runs the script with Git Bash.
+        true => tokio::process::Command::new(root.join("bin/ampup-memory-client.exe")),
+        false => {
+            let mut c = tokio::process::Command::new("sh");
+            c.arg(root.join("bin/ampup-memory-client"));
+            c
+        }
+    };
+    cmd.arg("--version").stdin(std::process::Stdio::null());
+    if path_set {
+        cmd.env("HOME", home).env("USERPROFILE", home);
+    }
+    println!("Installing the plugin's client …");
+    match tokio::time::timeout(Duration::from_secs(120), cmd.output()).await {
+        Ok(Ok(out)) if out.status.success() => {}
+        Ok(Ok(out)) => println!(
+            "note: the plugin couldn't install its client now ({}): it does at your next session's start",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ),
+        Ok(Err(e)) => println!(
+            "note: the plugin's client didn't run ({e}): it installs at your next session's start"
+        ),
+        Err(_) => println!(
+            "note: the plugin's client is still installing: it is on from your next session"
+        ),
+    }
 }
 
 /// A command on the PATH, as Windows finds it too (`claude.exe`, `codex.cmd`).
