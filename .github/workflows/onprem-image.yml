@@ -102,8 +102,15 @@ jobs:
       - name: Build, check and push by digest
         run: |
           archive=ampup-memory-cloud-${{ matrix.target }}.tar.gz
-          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" -D dist -p "$archive" -p "$archive.sha256"
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" -D dist -p "$archive" -p "$archive.sha256" -p "$archive.sig"
           (cd dist && sha256sum -c "$archive.sha256")
+          # A release's sha256 comes from the release itself, so only its signature (release.yml's publish job, with
+          # the key install.sh carries the public half of) tells the archive it built from one swapped in afterwards.
+          # No signature, or one that doesn't verify: no image.
+          sed -n "/^release_key='/,/-----END PUBLIC KEY-----'/p" install.sh | sed "s/^release_key='//; s/'\$//" \
+            > "$RUNNER_TEMP/release-key.pub.pem"
+          test -s "dist/$archive.sig"
+          openssl dgst -sha256 -verify "$RUNNER_TEMP/release-key.pub.pem" -signature "dist/$archive.sig" "dist/$archive"
           ctx=$RUNNER_TEMP/image
           mkdir -p "$ctx/bin/${{ matrix.arch }}" "$ctx/doc"
           tar -xzf "dist/$archive" -C "$ctx/bin/${{ matrix.arch }}" ampup-memory
