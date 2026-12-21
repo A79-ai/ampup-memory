@@ -2926,10 +2926,15 @@ pub async fn stats() -> Result<()> {
             .flatten()
             .filter_map(|p| Some(format!("{} {}", p[0].as_str()?, p[1].as_u64()?)))
             .collect();
+        // Counted over the newest `sample` of them only: said so, so the parts aren't read as the total's.
+        let of = match w["sample"].as_u64() {
+            Some(s) if s < n => format!("of the newest {s}: "),
+            _ => String::new(),
+        };
         let by = if by.is_empty() {
             String::new()
         } else {
-            format!(" ({})", by.join(", "))
+            format!(" ({of}{})", by.join(", "))
         };
         println!("last 7 days: {n} new facts{by}");
     }
@@ -2939,7 +2944,7 @@ pub async fn stats() -> Result<()> {
     let a = &h["advice"];
     if !a.is_null() {
         println!(
-            "advice served this week: {} times, {} notes{}",
+            "advice served this week: {} times, from {} different notes{}",
             a["times"].as_u64().unwrap_or(0),
             a["notes"].as_u64().unwrap_or(0),
             a["waiting"]
@@ -3102,7 +3107,10 @@ pub async fn status_report() -> Result<()> {
         .filter_map(|t| t["name"].as_str())
         .collect();
     println!("AmpUp Memory · connected");
-    let d = client.get("/doctor").await.ok();
+    // The advice count as /ampup-memory:advises gives it (the person's own and the team's), asked alongside.
+    let all = json!({"limit": 1, "space": "all"});
+    let (d, listed) = tokio::join!(client.get("/doctor"), client.post("/advice/list", &all));
+    let d = d.ok();
     let org = client
         .org
         .clone()
@@ -3139,12 +3147,13 @@ pub async fn status_report() -> Result<()> {
             true => "facts on",
             false => "facts off",
         };
-        let notes = d["advice"]["notes"].as_u64().unwrap_or(0);
+        let notes = listed.ok().and_then(|l| l["count"].as_u64());
         let advice = match (d["advice"]["learning"] == true, notes) {
             (false, _) => "advice off".to_string(),
-            (true, 0) => "advice: none learned yet".to_string(),
-            (true, 1) => "advice: 1 note".to_string(),
-            (true, n) => format!("advice: {n} notes"),
+            (true, None) => "advice on (/ampup-memory:advises lists it)".to_string(),
+            (true, Some(0)) => "advice: none learned yet".to_string(),
+            (true, Some(1)) => "advice: 1 note (yours and the team's)".to_string(),
+            (true, Some(n)) => format!("advice: {n} notes (yours and the team's)"),
         };
         row("Learning", &format!("{facts} · {advice}"));
     }
