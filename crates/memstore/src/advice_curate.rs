@@ -321,15 +321,15 @@ pub(crate) fn without_ids(text: &str) -> String {
 }
 
 /// A new id for an item of note `key` whose text is `text` (its id, case and spacing aside): a hash of both, so the
-/// same lesson written again in the same note gets the id it had. `salt` tells apart two items of the same text.
-pub(crate) fn mint_id(key: &str, text: &str, salt: usize) -> String {
+/// same lesson written again in the same note gets the id it had. `nth` tells apart items of the same text.
+pub(crate) fn mint_id(key: &str, text: &str, nth: usize) -> String {
     use sha2::Digest as _;
     let norm = without_ids(text)
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
         .to_lowercase();
-    let h = sha2::Sha256::digest(format!("{key}\0{norm}\0{salt}").as_bytes());
+    let h = sha2::Sha256::digest(format!("{key}\0{norm}\0{nth}").as_bytes());
     h[..4].iter().map(|b| format!("{b:02x}")).collect()
 }
 
