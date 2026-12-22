@@ -116,11 +116,12 @@ pub(super) struct Occ {
     pub passage: Passage,
 }
 
+/// What reads take of an occurrence: its source's kind is its source's to say ([`super::source_kind`]), so that column,
+/// kept for filters, isn't read beside it.
 pub(super) const OCC_COLUMNS: &[&str] = &[
     "data_file",
     "episode_id",
     "source",
-    "source_kind",
     "chunk",
     "occurred_at",
     "about",
@@ -157,13 +158,7 @@ static TEXT_ROWS: std::sync::LazyLock<search::rows::RowCache<(String, String)>> 
 
 pub(super) fn decode_occ(b: &RecordBatch) -> Vec<Occ> {
     let s = |n: &str| crate::strings(b, n);
-    let (file, id, source, kind, key) = (
-        s("data_file"),
-        s("episode_id"),
-        s("source"),
-        s("source_kind"),
-        s("key"),
-    );
+    let (file, id, source, key) = (s("data_file"), s("episode_id"), s("source"), s("key"));
     let chunk = b
         .column_by_name("chunk")
         .unwrap()
@@ -189,7 +184,7 @@ pub(super) fn decode_occ(b: &RecordBatch) -> Vec<Occ> {
                     episode_id: id[i].clone(),
                     chunk: chunk.value(i),
                     source: source[i].clone(),
-                    source_kind: kind[i].clone(),
+                    source_kind: super::source_kind(&source[i]),
                     occurred_at: at.value(i),
                     about: ids,
                     text: String::new(),
@@ -257,11 +252,13 @@ pub(super) async fn keys_of_rows(texts: &Dataset, ids: &[u64]) -> Result<Vec<Str
     Ok(keys)
 }
 
-/// Every occurrence of these keys in `occ`, by key, newest first (then by episode and chunk), with how many
-/// occurrence rows were taken from `occ` (not in memory).
+/// The occurrences of these keys in `occ` that `filter` keeps (every one without it), by key, newest first (then by
+/// episode and chunk), with how many occurrence rows were taken from `occ` (not in memory). The filter only spares
+/// rows no place of which could be shown: what it keeps is checked as any row is.
 pub(super) async fn occurrences_of(
     occ: &Dataset,
     keys: &[String],
+    filter: Option<&str>,
 ) -> Result<(HashMap<String, Vec<Arc<Occ>>>, usize)> {
     let mut out: HashMap<String, Vec<Arc<Occ>>> = HashMap::new();
     let parts: Vec<Vec<String>> = keys.chunks(500).map(<[String]>::to_vec).collect();
@@ -269,7 +266,11 @@ pub(super) async fn occurrences_of(
     let found: Vec<Result<(Vec<Arc<Occ>>, usize)>> = futures::stream::iter(parts)
         .map(|keys| async move {
             let mut scan = occ.scan();
-            scan.filter(&key_list(&keys))?;
+            let of_keys = key_list(&keys);
+            scan.filter(&match filter {
+                Some(f) => format!("({of_keys}) AND ({f})"),
+                None => of_keys,
+            })?;
             let ids: Vec<u64> = search::rows::ids(scan)
                 .await?
                 .into_iter()

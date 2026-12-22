@@ -2312,10 +2312,10 @@ async fn search_once(
     // Each phase's end, for the slow-search log below, and how busy the process was meanwhile.
     let t0 = std::time::Instant::now();
     let usage = crate::running::Usage::now();
-    let mut took: Vec<(&str, f64)> = vec![];
+    let mut took: Vec<(std::borrow::Cow<'static, str>, f64)> = vec![];
     macro_rules! mark {
         ($what:expr) => {
-            took.push(($what, t0.elapsed().as_secs_f64() * 1000.0))
+            took.push(($what.into(), t0.elapsed().as_secs_f64() * 1000.0))
         };
     }
     let index = index_for(store, scope, pin).await?;
@@ -2514,13 +2514,13 @@ async fn search_once(
         fetch = first.max(fetch).min(search::MAX_FETCH);
     }
     let ds = index.passages.as_ref().filter(|_| !nothing);
-    // How a first round's rows are read ([`Reads`]): keys, then occurrences and texts at once. On a staging memory, of
-    // a first list's row reads, the occurrences took 0.3-2 s and the texts 0.2-0.6 s even for a few dozen; a reader
-    // there saw a median 9% of the ranked rows. A filter applied after ranking, and every later round, read only the
-    // texts a place of the reader's names: few of their rows are visible.
-    let first_reads = match after_ranking {
-        true => Reads::KeysFirst,
-        false => Reads::KeysThenBoth,
+    // What reading the rows needs besides them ([`Asked`]): ranking and access take their keys and occurrences alone;
+    // the texts of the hits returned are read once those are known.
+    let occurrence_filter = filter.to_sql();
+    let forgotten = |p: &Passage| vis.may_hold_forgotten(&p.source);
+    let asked = Asked {
+        occurrences: occurrence_filter.as_deref(),
+        text_decides: &forgotten,
     };
     // The first round's lists and their rows (into the row cache, where the round takes them from), each read as
     // soon as it can be: the keyword one while the query is embedded, the vector one when the embedding is in.
@@ -2575,7 +2575,7 @@ async fn search_once(
         let ms = q_t.elapsed().as_millis();
         let wanted: Vec<u64> = ids.iter().map(|(id, _)| *id).collect();
         let rows_t = std::time::Instant::now();
-        let (rows, taken) = candidates(index_ref, ds, &wanted, &placed, first_reads).await?;
+        let (rows, taken) = candidates(index_ref, ds, &wanted, &placed, asked).await?;
         anyhow::Ok(Some((ids, ms, rows, taken, rows_t.elapsed().as_millis())))
     };
     let embedded_at = std::sync::Mutex::new(None);
@@ -2607,11 +2607,13 @@ async fn search_once(
         }
     }
     if let Some(at) = embedded_at.into_inner().unwrap() {
-        took.push(("embed", at));
+        took.push(("embed".into(), at));
     }
     mark!("first lists");
     // (bm25, distance) per (episode, chunk), and the passage.
     let mut hits: HashMap<(String, i32), Ranked> = HashMap::new();
+    // The texts row of each hit whose text wasn't read ([`Cand::Placed`]).
+    let mut unread_texts: HashMap<(String, i32), u64> = HashMap::new();
     // Per round, for the slow search's line: how many it asked for, each query's own time and row count,
     // the rows' fetch, and how many of those rows the caller may see.
     let mut rounds: Vec<String> = vec![];
@@ -2696,12 +2698,7 @@ async fn search_once(
                 .collect::<HashSet<_>>()
                 .into_iter()
                 .collect();
-            // A later round reads keys first: it was widened because too few rows were visible.
-            let reads = match rounds.is_empty() {
-                true => first_reads,
-                false => Reads::KeysFirst,
-            };
-            let (rows, t) = candidates(&index, ds, &unread, &placed, reads).await?;
+            let (rows, t) = candidates(&index, ds, &unread, &placed, asked).await?;
             known.extend(rows);
             taken.add(t);
             let fetched = round_t.elapsed().as_millis() - queried;
@@ -2714,6 +2711,9 @@ async fn search_once(
                         continue;
                     };
                     let p = &p;
+                    if matches!(known.get(&id), Some(Cand::Placed(_))) {
+                        unread_texts.insert((p.episode_id.clone(), p.chunk), id);
+                    }
                     seen += 1;
                     let x = x.unwrap_or(0.0);
                     let e = hits.entry((p.episode_id.clone(), p.chunk)).or_insert((
@@ -2796,8 +2796,30 @@ async fn search_once(
     }
 
     mark!("tail ranked");
-    let out = fuse(hits.into_values().collect(), k, rank);
+    let mut out = fuse(hits.into_values().collect(), k, rank);
     mark!("fused");
+    if let Some(ds) = ds {
+        let (at, ids): (Vec<usize>, Vec<u64>) = out
+            .iter()
+            .enumerate()
+            .filter_map(|(i, h)| {
+                let place = (h.passage.episode_id.clone(), h.passage.chunk);
+                unread_texts.get(&place).map(|id| (i, *id))
+            })
+            .unzip();
+        if !ids.is_empty() {
+            let timer = Stage::RowReads.start();
+            let (texts, n) = v2::text_rows_counted(ds, &ids).await?;
+            drop(timer);
+            SEARCH_ROWS_READ
+                .with_label_values(&["texts"])
+                .inc_by(n as u64);
+            for (i, t) in at.into_iter().zip(texts) {
+                out[i].passage.text = t.1.clone();
+            }
+            mark!(format!("{n} texts of {} hits", ids.len()));
+        }
+    }
     if t0.elapsed().as_millis() >= SLOW_SEARCH_MS {
         let phases: Vec<String> = took.iter().map(|(w, ms)| format!("{w} {ms:.0}")).collect();
         eprintln!(
@@ -2829,6 +2851,9 @@ fn list_stage(by_vector: bool) -> Stage {
 enum Cand {
     One(Arc<(String, Passage)>),
     Many(Arc<(String, String)>, Arc<Vec<Arc<v2::Occ>>>),
+    /// A text of the deduplicated layout with every place it occurs, its text not read: no
+    /// place of the reader's is of a source whose text could keep it from them ([`Asked::text_decides`]).
+    Placed(Arc<Vec<Arc<v2::Occ>>>),
     /// A text of the deduplicated layout none of whose places passes this search's checks short of the text
     /// (`placed`): it can't be shown, so its text was never read.
     Hidden,
@@ -2848,22 +2873,26 @@ impl Cand {
                         ..o.passage.clone()
                     })
             }
+            // Its text decides nothing here, so the empty one stands for it; the hits returned are given theirs.
+            Cand::Placed(occs) => occs
+                .iter()
+                .find(|o| shown(&o.file, &o.passage, ""))
+                .map(|o| o.passage.clone()),
             Cand::Hidden => None,
         }
     }
 }
 
-/// Rows a search took from the index rather than from memory: texts (or first-layout passages) and occurrences.
-/// How [`candidates`] reads the rows it doesn't hold.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Reads {
-    /// Their keys, the occurrences of those, then only the texts one of whose places passes `keep`.
-    KeysFirst,
-    /// Their keys, then the occurrences and every text at once; the texts of rows none of whose places passes are
-    /// dropped as `KeysFirst` would leave them unread.
-    KeysThenBoth,
+/// What a search asks [`candidates`] for.
+#[derive(Clone, Copy)]
+struct Asked<'a> {
+    /// The occurrences worth reading, as a filter of theirs: every one the search may show passes it.
+    occurrences: Option<&'a str>,
+    /// Whether a place's text may keep it from the reader (its source's sayer forgot something).
+    text_decides: &'a (dyn Fn(&Passage) -> bool + Sync),
 }
 
+/// Rows a search took from the index rather than from memory: texts (or first-layout passages) and occurrences.
 #[derive(Clone, Copy, Default)]
 struct Taken {
     /// Texts' keys alone (of the deduplicated layout: read before deciding which texts to read).
@@ -2913,13 +2942,13 @@ async fn candidates(
     ds: &Dataset,
     ids: &[u64],
     keep: &impl Fn(&str, &Passage) -> bool,
-    reads: Reads,
+    asked: Asked<'_>,
 ) -> Result<(HashMap<u64, Cand>, Taken)> {
     if ids.is_empty() {
         return Ok(Default::default());
     }
     let _t = Stage::RowReads.start();
-    let (rows, taken) = candidates_read(index, ds, ids, keep, reads).await?;
+    let (rows, taken) = candidates_read(index, ds, ids, keep, asked).await?;
     for (part, n) in [
         ("keys", taken.keys),
         ("texts", taken.texts),
@@ -2935,7 +2964,7 @@ async fn candidates_read(
     ds: &Dataset,
     ids: &[u64],
     keep: &impl Fn(&str, &Passage) -> bool,
-    reads: Reads,
+    asked: Asked<'_>,
 ) -> Result<(HashMap<u64, Cand>, Taken)> {
     if !index.v2 {
         let at = std::time::Instant::now();
@@ -2955,9 +2984,9 @@ async fn candidates_read(
             taken,
         ));
     }
-    // Texts in memory already are used as they are. Of the rest the keys are read first, then every
-    // place each occurs, and a text is used only when one of its places passes every check but the text's own
-    // (`keep`): on a production deployment, a filter applied after ranking threw away 99% of the texts read for it.
+    // Texts in memory already are used as they are. Of the rest the keys are read, then every place each occurs, which
+    // is all ranking and access need: a text is read here only when one of its places passes `keep` and is of a source
+    // whose text decides whether it shows ([`Asked::text_decides`]). The hits returned are given theirs later.
     let in_memory = v2::texts_in_memory(ds, ids);
     let unread: Vec<u64> = ids
         .iter()
@@ -2967,8 +2996,10 @@ async fn candidates_read(
         .into_iter()
         .collect();
     let mut by_id: HashMap<u64, Arc<(String, String)>> = in_memory;
+    // The keys of the rows whose text is left for the hits returned.
+    let mut unread_places: HashMap<u64, String> = HashMap::new();
     let occurrences = async |keys: Vec<String>| match &index.occurrences {
-        Some(o) => v2::occurrences_of(o, &keys).await,
+        Some(o) => v2::occurrences_of(o, &keys, asked.occurrences).await,
         None => Ok((HashMap::new(), 0)),
     };
     let distinct = |keys: Vec<String>| -> Vec<String> {
@@ -2985,62 +3016,31 @@ async fn candidates_read(
         .map(|t| t.0.clone())
         .chain(unread_keys.iter().cloned())
         .collect();
-    // Both reads at once (`KeysThenBoth`): every unread text is taken beside the occurrences, and only those of
-    // a row that passes are used, as when they are read after.
-    let found = async {
-        let at = std::time::Instant::now();
-        occurrences(distinct(keys))
-            .await
-            .map(|r| (r, at.elapsed().as_millis()))
+    let at = std::time::Instant::now();
+    let (occs, n_occs) = occurrences(distinct(keys)).await?;
+    let occurrences_ms = at.elapsed().as_millis();
+    let any = |key: &str, ok: &dyn Fn(&v2::Occ) -> bool| {
+        occs.get(key).is_some_and(|v| v.iter().any(|o| ok(o)))
     };
-    let early = async {
-        let at = std::time::Instant::now();
-        match reads {
-            Reads::KeysThenBoth => v2::text_rows_counted(ds, &unread)
-                .await
-                .map(|r| (Some(r), at.elapsed().as_millis())),
-            _ => Ok((None, 0)),
+    let mut read: Vec<u64> = vec![];
+    for (id, key) in unread.iter().zip(unread_keys) {
+        if any(&key, &|o| {
+            keep(&o.file, &o.passage) && (asked.text_decides)(&o.passage)
+        }) {
+            read.push(*id);
+        } else if any(&key, &|o| keep(&o.file, &o.passage)) {
+            unread_places.insert(*id, key);
         }
-    };
-    let (found, early) = tokio::join!(found, early);
-    let ((occs, n_occs), occurrences_ms) = found?;
-    let (early, early_ms) = early?;
-    let passes = |key: &str| {
-        occs.get(key)
-            .is_some_and(|v| v.iter().any(|o| keep(&o.file, &o.passage)))
-    };
-    let passing: Vec<bool> = unread_keys.iter().map(|k| passes(k)).collect();
-    let (n_texts, texts_ms) = match early {
-        Some((texts, n)) => {
-            by_id.extend(
-                unread
-                    .iter()
-                    .zip(texts)
-                    .zip(&passing)
-                    .filter(|(_, p)| **p)
-                    .map(|((id, t), _)| (*id, t)),
-            );
-            (n, early_ms)
-        }
-        None => {
-            let read: Vec<u64> = unread
-                .iter()
-                .zip(&passing)
-                .filter(|(_, p)| **p)
-                .map(|(id, _)| *id)
-                .collect();
-            let at = std::time::Instant::now();
-            let (texts, n) = v2::text_rows_counted(ds, &read).await?;
-            by_id.extend(read.into_iter().zip(texts));
-            (n, at.elapsed().as_millis())
-        }
-    };
+    }
+    let at = std::time::Instant::now();
+    let (texts, n_texts) = v2::text_rows_counted(ds, &read).await?;
+    by_id.extend(read.into_iter().zip(texts));
     let taken = Taken {
         keys: unread.len(),
         texts: n_texts,
         occurrences: n_occs,
         keys_ms,
-        texts_ms,
+        texts_ms: at.elapsed().as_millis(),
         occurrences_ms,
     };
     let occs: HashMap<String, Arc<Vec<Arc<v2::Occ>>>> =
@@ -3048,10 +3048,13 @@ async fn candidates_read(
     Ok((
         ids.iter()
             .map(|id| {
-                // Only a row none of whose places passes `keep`.
-                let cand = match by_id.get(id) {
-                    Some(t) => Cand::Many(t.clone(), occs.get(&t.0).cloned().unwrap_or_default()),
-                    None => Cand::Hidden,
+                // Hidden: only a row none of whose places passes `keep`.
+                let cand = match (by_id.get(id), unread_places.get(id)) {
+                    (Some(t), _) => {
+                        Cand::Many(t.clone(), occs.get(&t.0).cloned().unwrap_or_default())
+                    }
+                    (None, Some(key)) => Cand::Placed(occs.get(key).cloned().unwrap_or_default()),
+                    (None, None) => Cand::Hidden,
                 };
                 (*id, cand)
             })
