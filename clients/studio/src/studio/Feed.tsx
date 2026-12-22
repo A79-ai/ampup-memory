@@ -9,6 +9,7 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { ApiError, call } from "../memory/api";
 import { usePoll } from "../memory/poll";
 import { plain } from "../memory/held";
+import { harnessName } from "./harness";
 import { errorText } from "../transport";
 import type { Selection } from "../memory/types";
 import "./feed.css";
@@ -50,17 +51,6 @@ function ago(at: number | null | undefined, now: number): string {
   if (secs < 60) return `${secs} s`;
   if (secs < 3600) return `${Math.floor(secs / 60)} min`;
   return `${Math.floor(secs / 3600)} h`;
-}
-
-/** A harness's name as people say it. */
-function harnessName(h: string | null | undefined): string {
-  const known: Record<string, string> = {
-    "claude-code": "Claude Code",
-    codex: "Codex",
-    cursor: "Cursor",
-    "gemini-cli": "Gemini CLI",
-  };
-  return h ? (known[h] ?? plain(h, false)) : "";
 }
 
 /**
