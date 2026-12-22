@@ -1,17 +1,12 @@
 //! Fact search as its callers run it. A caller says what it searches for ([`Plan`]): the words, how deep, as of
-//! when, which tags and filter, and whether its hits come grouped. There are two searches:
+//! when, which tags and filter, and whether its hits come grouped. This module reads the scope's ranking settings and
+//! builds the search's [`search::Rank`] ([`rank`]).
 //!
-//! - A search of the facts themselves ([`search`]), for a caller that asks for facts alone (Studio's `/search` with
-//!   no options, or with `fact` its only kind). Its order is the scope's: this module reads the scope's ranking
-//!   settings, builds the search's [`search::Rank`], gathers what every scope read finds into one pool before
-//!   anything orders it (`Reads::candidates`), and orders it by the graph ranking's merge ([`order`]). It only
-//!   gathers: where the scope's search is ordered by the decisions model (`Settings::judged_ranking`), it hands on
-//!   the facts the model is to rate first ([`Found::rate`]), and the search rates them once, at its end
-//!   (`super::universal::rank`), then cuts ([`cut`]).
-//! - The graph list of a general search ([`walk`]), for `search_memory` (its JSON answer and its text answer,
-//!   `super::cards`), the prompt hook's recall, `ask_memory` and `/search` with options: the facts of, and one link from,
-//!   where the caller says to start, with the same plan's filters. No keyword or meaning list finds a fact there;
-//!   `super::universal::lists` says where the walk starts and what it leaves out.
+//! The only fact search is a general search's graph list ([`walk`]), for `/search`, `search_memory` (its JSON answer
+//! and its text answer, `super::cards`), the prompt hook's recall and `ask_memory`: the facts of, and one link from,
+//! where the caller says to start, with the same plan's filters. No keyword or meaning list finds a fact by itself
+//! (facts are no longer extracted by default, so such a search would find less and less); `super::universal::lists`
+//! says where the walk starts and what it leaves out.
 //!
 //! Where the caller asks, the decisions model judges the hits the recall judge's way ([`judge`]). Paging, filling
 //! hits in and writing the answer stay with the caller.
@@ -38,8 +33,6 @@ pub(super) struct Plan<'a> {
     /// Only facts carrying every one of these tags, and matching `filter`, before ranking.
     pub tags: &'a [String],
     pub filter: Option<&'a search::Filter>,
-    /// With each scope's candidates the caller may read that aren't hits, and why.
-    pub explain: bool,
     /// Each hit brings its entity's other facts from its source episodes (`Rank::group`), unless the scope ranks
     /// the classic way. Off for a caller that groups the facts per entity itself (`search_memory`'s text answer):
     /// a grouped fact is not a hit of its own, so it would be missing from that caller's pool.
@@ -56,57 +49,6 @@ pub(super) struct Found {
     pub hits: reads::Scoped<search::Hit, FactId>,
     pub missed: Vec<(usize, search::Miss)>,
     pub judged: bool,
-    /// Judged: the first this many hits are the facts the model is to rate (the first `jev_rank::per_list` of each
-    /// list, each once), in the graph ranking's order, the rest after them; nothing cut yet. The search rates them
-    /// and cuts ([`cut`]). 0 where the scope isn't judged: the hits are cut and noted already.
-    pub rate: usize,
-}
-
-/// What `plan` finds across the scopes `reads` reads, ranked by `rank` (see [`rank`]) ([`Found`]).
-pub(super) async fn search(
-    reads: &Reads,
-    store: &Store,
-    who: &Principal,
-    plan: &Plan<'_>,
-    rank: search::Rank,
-) -> Result<Found> {
-    let only = only(plan);
-    // Ranked by the graph, every scope's candidates are gathered into one pool and only then ordered ([`order`]).
-    // Any other ranking (the classic one) merges in each scope as it always has (`Reads::search_why`).
-    if !(rank.graph && !rank.classic) {
-        let (hits, missed) = reads
-            .search_why(
-                store,
-                who,
-                plan.query,
-                plan.depth,
-                plan.valid_at,
-                only.as_ref(),
-                rank,
-                plan.explain,
-            )
-            .await?;
-        return Ok(Found {
-            hits,
-            missed,
-            judged: false,
-            rate: 0,
-        });
-    }
-    let judged = ranks_judged(reads, store).await;
-    let pool = reads
-        .candidates(
-            store,
-            who,
-            plan.query,
-            plan.depth,
-            plan.valid_at,
-            only.as_ref(),
-            rank,
-            plan.explain,
-        )
-        .await?;
-    order(reads, store, pool, plan, judged).await
 }
 
 /// What `plan` narrows its facts to, before ranking: only those carrying every tag asked for, and matching its filter.
@@ -125,7 +67,7 @@ fn only(plan: &Plan<'_>) -> Option<search::Filter> {
 /// narrowed as `plan` narrows any fact search. Nothing is cut, rated or noted as returned: the search leaves out
 /// what its other rows already show, rates the rest with them and notes what it keeps
 /// (`super::universal::rank_lists`). `judged`: whether the scope's search is ordered by the decisions model
-/// ([`ranks_judged`]), as [`search`] says it.
+/// ([`ranks_judged`]).
 pub(super) async fn walk(
     reads: &Reads,
     store: &Store,
@@ -152,93 +94,7 @@ pub(super) async fn walk(
         hits,
         missed: vec![],
         judged: ranks_judged(reads, store).await,
-        rate: 0,
     })
-}
-
-/// The order a search's pool is shown in, at most `plan.depth` hits: the graph ranking's merge in each scope
-/// ([`search::graph::merge_by_rank`]: its lists merged by rank, the center's facts first, then those one link from
-/// it), then the scopes merged as every fact search merges them (`Reads::combine`). `judged`, where the scope asks the
-/// decisions model to order it: the first `jev_rank::per_list` facts of each list, every scope's, each once, first,
-/// in the graph ranking's order, the rest after them, uncut ([`Found::rate`]): the model rates them at the search's end.
-async fn order(
-    reads: &Reads,
-    store: &Store,
-    pool: reads::Pool,
-    plan: &Plan<'_>,
-    judged: bool,
-) -> Result<Found> {
-    let reads::Pool { scopes, sources } = pool;
-    // Judged, the model is asked about the first `jev_rank::per_list` facts of each list (keyword, meaning, the walk
-    // and the named entity's), whatever the merge would have made of them: each scope's lists are merged whole, so
-    // every one of them is there to be asked about, and the merge's order is only what's kept where the model can't
-    // answer, and the order of the rest.
-    let per = crate::jev_rank::per_list();
-    let mut asked: HashSet<FactId> = HashSet::new();
-    let mut take = plan.depth;
-    let mut lists = Vec::with_capacity(scopes.len());
-    let mut missed = vec![];
-    for (i, found) in scopes.into_iter().enumerate() {
-        let (hits, m) = found
-            .map(|mut c| {
-                if judged {
-                    asked.extend(c.firsts(per));
-                    c.k = c.k.max(c.listed());
-                    take += c.listed();
-                }
-                search::graph::merge_by_rank(c)
-            })
-            .unwrap_or_default();
-        missed.extend(m.into_iter().map(|m| (i, m)));
-        lists.push(hits);
-    }
-    if !judged {
-        let (hits, missed) = reads
-            .combine(store, lists, missed, Some(&sources), take, plan.explain)
-            .await?;
-        return Ok(Found {
-            hits,
-            missed,
-            judged: false,
-            rate: 0,
-        });
-    }
-    let (mut hits, missed) = reads
-        .combine_unserved(store, lists, missed, Some(&sources), take, plan.explain)
-        .await?;
-    // The facts the model is asked about, in the merge's order, and the rest after them in it.
-    let (mut pooled, rest): (Vec<search::Hit>, Vec<search::Hit>) = std::mem::take(&mut hits.items)
-        .into_iter()
-        .partition(|h| asked.contains(&h.fact.fact_id));
-    let rate = pooled.len();
-    pooled.extend(rest);
-    hits.items = pooled;
-    Ok(Found {
-        hits,
-        missed,
-        judged: true,
-        rate,
-    })
-}
-
-/// A judged search's facts ([`Found::rate`]) cut to the `depth` its caller reads, once the search has rated them:
-/// with `explain`, what the cut leaves out is a candidate ranked below it; what is kept is noted as what the read
-/// returned (`Reads::served`). A search that isn't judged was cut already, and is left as it is.
-pub(super) fn cut(reads: &Reads, found: &mut Found, depth: usize, explain: bool) {
-    if !found.judged {
-        return;
-    }
-    let hits = &mut found.hits;
-    let cut = hits.items.split_off(depth.min(hits.items.len()));
-    for h in cut {
-        let i = hits.from.remove(&h.fact.fact_id).unwrap_or(0);
-        if explain {
-            let cut = search::Cut::Below;
-            found.missed.push((i, search::Miss { hit: h, cut }));
-        }
-    }
-    found.rate = found.rate.min(hits.items.len());
-    reads.served(&hits.items);
 }
 
 /// Whether the scope `reads` reads has its fact search ordered by the decisions model (`Settings::judged_ranking`):

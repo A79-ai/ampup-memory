@@ -3,8 +3,7 @@
 // The popup, the options page and the chat-site button send messages here; only this worker reads the key and makes
 // requests. It calls the memory routes a local server's keyed port answers, and nothing else:
 //   GET  /me        who the key reads as (the connection test)
-//   POST /search    facts that match, the route search_memory reads facts through (row protocol)
-//   POST /query     {find: "passages"}: source text that matches, for a memory with no facts yet
+//   POST /search    what search_memory finds: the source text that matches, then the facts linked to it (row protocol)
 //   POST /remember  a note, as remember_memory keeps one; a held key's waits for approval (HTTP 202)
 
 // The personal server's keyed port (its engine port, 8080, + 1): the engine's own port answers no browser extension.
@@ -116,7 +115,7 @@ async function row(path, ...args) {
 
 function day(v) {
   if (v === null || v === undefined || v === "") return "";
-  // Facts carry microseconds since the epoch; passages an RFC 3339 time.
+  // The search answers microseconds since the epoch.
   const d = typeof v === "number" ? new Date(v / 1000) : new Date(v);
   return isNaN(d.getTime()) ? "" : d.toISOString().slice(0, 10);
 }
@@ -128,17 +127,15 @@ function sourceName(s) {
   return m ? m[1] : String(s).replace(/^mcp:remember_memory:[^:]*:/, "");
 }
 
-/** Facts first, then source text no fact covers yet: what search_memory answers, as data. */
+/** What the query names and the source text that matches, then the facts linked to them: what search_memory
+ * answers, as data. */
 async function search(query, k = 8) {
   const q = String(query || "").trim().slice(0, MAX_QUERY);
   if (!q) return { facts: [], passages: [] };
-  const [facts, passages] = await Promise.all([
-    row("/search", q, k),
-    row("/query", { find: "passages", text: q }).catch(() => null),
-  ]);
-  const cited = new Set();
-  const outFacts = (Array.isArray(facts) ? facts : []).map((h) => {
-    (h.source_episodes || []).forEach((e) => cited.add(String(e).slice(0, 16)));
+  let found = (await row("/search", q, k)) || {};
+  // A server before this answers its facts alone, as a list.
+  if (Array.isArray(found)) found = { hits: found };
+  const outFacts = (found.hits || []).map((h) => {
     const said = h.quote ? String(h.quote) : "";
     const value = typeof h.value === "string" ? h.value : JSON.stringify(h.value);
     return {
@@ -149,16 +146,13 @@ async function search(query, k = 8) {
       id: h.fact_id,
     };
   });
-  const outPassages = ((passages && passages.results) || [])
-    .filter((p) => !cited.has(String(p.id || "").split("#")[0].slice(0, 16)))
-    .slice(0, 5)
-    .map((p) => ({
-      kind: "passage",
-      text: String(p.snippet || p.title || ""),
-      detail: sourceName(p.source),
-      date: day(p.occurred_at),
-      id: p.id,
-    }));
+  const outPassages = [...(found.named || []), ...(found.passages || [])].slice(0, k).map((p) => ({
+    kind: "passage",
+    text: String(p.text || p.title || ""),
+    detail: sourceName(p.source),
+    date: day(p.occurred_at),
+    id: p.episode_id,
+  }));
   return { facts: outFacts, passages: outPassages };
 }
 

@@ -35,9 +35,9 @@ downloads it beforehand, for a Dockerfile or an offline machine). After that not
   "Acme renewal" finds the note, a paraphrase with none of its words doesn't. (A server from before
   `AMPUP_MEMORY_EMBED=off` uses a local embedding model already on the machine, from personal mode, if there is one.)
   To give it a model, say so: `Memory(env={"AMPUP_MEMORY_LLM": "ollama"})`.
-- `search(query, k=10)` returns facts first, then the kept text no fact cites (with no model that is everything you
-  added). Each result has `text`, `id`, `score` and `type` (`"fact"` or `"passage"`). `get(id)` and `forget(id)`
-  take the `id` that `add` returns.
+- `search(query, k=10)` returns the kept text that matches first, then facts no shown text says (with no model
+  there are none). Each result has `text`, `id`, `score` and `type` (`"passage"` or `"fact"`). `get(id)` and
+  `forget(id)` take the `id` that `add` returns.
 - One server per folder: another `Memory()` on the same folder, in this process or another (several workers), uses
   the one running, after checking it serves that folder. The last one to `close()` (or exit) stops it. `with
   Memory() as m:` closes it for you.
@@ -60,8 +60,9 @@ mem = AmpUpMemory.from_profile()  # the CLI's current context; or AmpUpMemory.fr
 
 ep = mem.remember("note:acme", "The Acme renewal is owned by Priya.")
 print(mem.episode(ep["episode_id"]))
-print(mem.search("who owns the Acme renewal", k=5))  # facts: extracted by the server's model
-print(mem.search("Acme renewal", passages=True)["passages"])  # the source text itself, with or without a model
+found = mem.search("who owns the Acme renewal", k=5)
+print(found.get("named"), found.get("passages"))  # what the query names, and the source text that matches
+print(found["hits"])  # facts reached from them: extracted by the server's model, so none without one
 print(mem.query({"find": "passages", "text": "Acme renewal"})["results"])
 mem.ingest([{"source": "email:1", "body": "...", "occurred_at": micros(datetime.now(timezone.utc)), "acl": ["group:sales"]}])
 ```
@@ -186,9 +187,11 @@ docs = retriever.invoke("what did we decide about the retry policy?")
 tools = memory_tools()  # search_memory and remember_memory, for any agent that takes LangChain tools
 ```
 
-Each document is one fact: its text is `entity predicate: value` and the source text it was read from; its metadata
-holds the fact's id, entity, predicate, value, when it held, its score and the episodes it came from (read one with
-`AmpUpMemory.episode`). Neither opens a memory session: for an agent whose every conversation should be one, with
+The documents are what the query names and the source text that matches, then facts reached from them. A source
+text's document is its title and best matching passage, with its episode id (read the whole of it with
+`AmpUpMemory.episode`), kind, source, time and score as metadata; a fact's is `entity predicate: value` and the
+source text it was read from, with the fact's id, entity, predicate, value, when it held, its score and the episodes
+it came from. Neither opens a memory session: for an agent whose every conversation should be one, with
 advice before each answer, use the LangGraph middleware above.
 
 ### Google ADK
@@ -668,7 +671,7 @@ those.
 | `ingest(episodes)` | `POST /ingest` | every episode id; sent in batches of 500; needs an ingest or admin key |
 | `remember(source, body, *, acl, document)` | `POST /remember` | `{episode_id, scope, readers}`, or `{queued, message}` |
 | `forget(episode_id)` | `POST /forget` | the forgotten id |
-| `search(query, k=10, *, passages=False)` | `POST /search` | a list of fact hits; with `passages=True`, `{hits, passages, cursor}`: the source text that matches too |
+| `search(query, k=10)` | `POST /search` | `{named, passages, hits, cursor, ...}`: what the query names and the source text that matches, then facts reached from them |
 | `query(q)` | `POST /query` | a query-language result (`find`: entities, facts, count, changes, passages, schema, metrics) |
 | `episode(episode_id)` | `POST /episode` | the episode's text, or `None` |
 | `session(task, *, harness)` | `POST /sessions` | a `Session`: `id`, `task`, `opening` (the advice served at its start) |

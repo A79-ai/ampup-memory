@@ -318,7 +318,6 @@ pub(super) async fn search(
         rank_at: ask.rank_at,
         tags: ask.tags,
         filter: ask.only,
-        explain: false,
         grouped: false,
         widen_until: None,
     };

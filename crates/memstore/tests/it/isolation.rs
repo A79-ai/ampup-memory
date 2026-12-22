@@ -421,7 +421,7 @@ fn through_reads(kind: &Kind, org: Option<&str>, team: Option<&str>) -> Option<S
 struct Tags {
     /// Memory tags per scope: in facts and episodes, or episodes only (written by `remember_memory`).
     memory: BTreeMap<String, Vec<String>>,
-    /// Tags written only as episodes (no fact), so `/search` and facts queries don't return them.
+    /// Tags written only as episodes (no fact), so facts queries don't return them.
     episode_only: Vec<String>,
     /// Each org's memory profile tag.
     profile: HashMap<&'static str, &'static str>,
@@ -1892,7 +1892,8 @@ async fn no_read_path_returns_memory_from_outside_the_callers_scope() {
         (Some("default"), None),
     ];
 
-    // The server reads a snapshot up to ~1 s old: wait until each scope's facts reach an entitled reader.
+    // The server reads a snapshot up to ~1 s old: wait until each scope's facts reach an entitled reader (by a query
+    // of the facts: a search shows a fact's episode, which can come before the fact).
     let readers = [
         (ADMIN_KEY, "", "xserved"),
         (callers[3].bearer.as_str(), "", "xorgalpha"),
@@ -1905,9 +1906,9 @@ async fn no_read_path_returns_memory_from_outside_the_callers_scope() {
         let t = Instant::now();
         loop {
             let (_, body) = post(
-                &format!("{s}/search{sel}"),
+                &format!("{s}/query{sel}"),
                 bearer,
-                &json!({"calls": [["owner", 50]]}),
+                &json!({"calls": [[{"find": "facts", "time": "all", "limit": 500}]]}),
             )
             .await;
             if body.contains(tag) {
@@ -3573,7 +3574,9 @@ async fn feedback_reaches_only_readers(
         person("erin@globex.com"),
     );
     let (team, org, globex) = ("?org=acme&team=a1", "?org=acme", "?org=globex");
-    // Every hit `bearer` gets from `/search` for `query`: the facts as search returns them.
+    // Every fact `bearer` gets from `/search` for `query` (the facts its graph walk reached) and from the facts listing
+    // (`/browse`'s `facts`, every fact they may read in `sel`), and both answers as one text. A search answers with
+    // the note a fact cites, not the fact, so the listing is where a reader finds a fact's id.
     let hits = |sel: &str, bearer: &str, query: &str| {
         let (sel, bearer, query) = (sel.to_string(), bearer.to_string(), query.to_string());
         async move {
@@ -3585,7 +3588,7 @@ async fn feedback_reaches_only_readers(
                     _ => {}
                 }
             }
-            let (status, raw) = post(
+            let (status, mut raw) = post(
                 &format!("{s}/search{sel}"),
                 &bearer,
                 &json!({"data": [[0, query, 50]]}),
@@ -3594,6 +3597,11 @@ async fn feedback_reaches_only_readers(
             let mut out = vec![];
             if status == 200 {
                 walk(&serde_json::from_str(&raw).unwrap(), &mut out);
+                let listing = json!({"op": "facts", "limit": 500});
+                let (status, listed) = post(&format!("{s}/browse{sel}"), &bearer, &listing).await;
+                assert_eq!(status, 200, "/browse{sel}: {listed}");
+                walk(&serde_json::from_str(&listed).unwrap(), &mut out);
+                raw.push_str(&listed);
             }
             (status, raw, out)
         }
@@ -3669,28 +3677,16 @@ async fn feedback_reaches_only_readers(
         assert_eq!(status, 403, "{who} voted in {sel}: {body}");
         checked += 1;
     }
-    // None of those counts: Carol's tallies hold her vote alone.
-    let one = json!({"positive": 1, "negative": 0, "very_negative": 0});
-    let t = Instant::now();
-    loop {
-        let (_, _, a) = hits(team, carol, "xteamalpha1 owner").await;
-        let (_, _, b) = hits(org, carol, "xfeedbackmine owner note").await;
-        let tally = |hs: &[Value], id: &str| {
-            hs.iter()
-                .find(|h| h["fact_id"] == id)
-                .map(|h| h["feedback"].clone())
-        };
-        let (ta, tb) = (tally(&a, &team_fact), tally(&b, &mine));
-        if ta.as_ref() == Some(&one) && tb.as_ref() == Some(&one) {
-            break;
-        }
-        assert!(
-            t.elapsed() < Duration::from_secs(20),
-            "carol's tallies: {ta:?} {tb:?}"
-        );
-        tokio::time::sleep(Duration::from_millis(250)).await;
-    }
-    // No one who can't read a fact gets its tally (or the fact) from search.
+    // Carol still reads both facts. A fact's tally is served only on a search's graph rows, which these facts never
+    // are (a search answers with the notes they cite), so what reaches whom is checked by the facts themselves.
+    let (_, raw, a) = hits(team, carol, "xteamalpha1 owner").await;
+    let (_, raw_b, b) = hits(org, carol, "xfeedbackmine owner note").await;
+    assert!(
+        a.iter().any(|h| h["fact_id"] == team_fact.as_str())
+            && b.iter().any(|h| h["fact_id"] == mine.as_str()),
+        "carol's facts: {raw} {raw_b}"
+    );
+    // No one who can't read a fact gets its tally (or the fact) from search or the facts listing.
     for (who, bearer, sel, query) in [
         ("bob", &bob, org, "xfeedbackmine owner note"),
         ("alice", &alice, org, "xfeedbackmine owner note"),
@@ -5075,13 +5071,27 @@ async fn cross_scope_reads(
         .await
         .unwrap();
     let carol = person("carol@acme.com");
+    // What `bearer` reads in `sel`, as one text: a search of acme's notes; a search by a thread's words (`gone_thread`,
+    // below), which answers with the facts the graph walk reached from the deals the thread is about; and the facts
+    // listing (`/browse`'s `facts`: the selected scope's own facts they may read, each with its tags). A search
+    // answers with the episodes facts cite rather than the facts, so a lens's fact reaches a reader by that walk alone.
     let search = |bearer: String, sel: &'static str| async move {
-        post(
-            &format!("{s}/search{sel}"),
-            &bearer,
-            &json!({"calls": [["owner", 100]]}),
-        )
-        .await
+        let mut body = String::new();
+        for query in ["owner", "xlensgonethread"] {
+            let (status, found) = post(
+                &format!("{s}/search{sel}"),
+                &bearer,
+                &json!({"calls": [[query, 100]]}),
+            )
+            .await;
+            if status != 200 {
+                return (status, found);
+            }
+            body.push_str(&found);
+        }
+        let listing = json!({"op": "facts", "limit": 500});
+        let (status, listed) = post(&format!("{s}/browse{sel}"), &bearer, &listing).await;
+        (status, format!("{body}{listed}"))
     };
     let t = Instant::now();
     loop {
@@ -5157,10 +5167,25 @@ async fn cross_scope_reads(
         f.tags = ["lens-a1".into()].into();
         f
     };
-    let gone_ep = Episode::new("note:xlensgone", b"xlensgone owner note", &["*"]);
+    // Lens facts' episodes whose text isn't indexed, as a record's isn't: a search reaches their facts only by the
+    // graph walk, from a thread about their deals (and bob's, whose lens fact carol must never get).
+    let mut lens_rec = Episode::new("note:xlensrec", b"a lens's record of the deal", &["*"]);
+    lens_rec.index_text = false;
+    let mut gone_ep = Episode::new("note:xlensgone", b"xlensgone owner note", &["*"]);
+    gone_ep.index_text = false;
+    let mut gone_thread = Episode::sourced(
+        "slack:CXLENSGONE:1.0",
+        b"xlensgonethread the other deals came up",
+        &["*"],
+    );
+    gone_thread.about = vec![
+        "deal:xorgalpha".into(),
+        "deal:xlensgone".into(),
+        "deal:xbobonlyorg".into(),
+    ];
     let lens_facts = [
         tagged("deal:xorgalpha", "xorgalpha", &org_ep),
-        tagged("deal:xorgalpha", "xlensalpha1 owner", &org_ep),
+        tagged("deal:xorgalpha", "xlensalpha1 owner", &lens_rec),
         tagged("deal:xbobonlyorg", "xlensbob owner", &bobs),
         tagged("deal:xlensgone", "xlensgone", &gone_ep),
     ];
@@ -5185,7 +5210,7 @@ async fn cross_scope_reads(
         .commit_lens(
             &acme,
             "a1@v1",
-            &[org_ep.clone(), gone_ep.clone()],
+            &[org_ep.clone(), lens_rec.clone(), gone_ep.clone()],
             &lens_facts,
         )
         .await
@@ -5195,18 +5220,31 @@ async fn cross_scope_reads(
         json!({"op": "set_settings", "org": "acme", "team": "a2", "settings": {"reads": ["org:acme"]}}),
     )
     .await;
+    store
+        .commit(&acme, "test", std::slice::from_ref(&gone_thread), &[])
+        .await
+        .unwrap();
     let lens_ids: Vec<memstore::FactId> = lens_facts.iter().map(|f| f.fact_id.clone()).collect();
+    // `/search` by the thread's words: its row, then the facts the walk reached from the deals it is about.
+    let gone = |bearer: String, sel: &'static str| async move {
+        post(
+            &format!("{s}/search{sel}"),
+            &bearer,
+            &json!({"calls": [["xlensgonethread", 20]]}),
+        )
+        .await
+    };
     let t = Instant::now();
     loop {
-        let (status, body) = search(carol.clone(), "?org=acme&team=a1").await;
+        let (status, body) = gone(carol.clone(), "?org=acme&team=a1").await;
         assert_eq!(status, 200, "carol reading a1: {body}");
-        if body.contains("xlensalpha1") && body.contains("deal:xlensgone") {
+        if body.contains("deal:xlensgone") {
             assert!(
                 body.contains("lens-a1"),
                 "carol's lens fact without its tag: {body}"
             );
             assert!(
-                !body.contains("xlensbob"),
+                !body.contains("xlensbob") && !body.contains("xbobonlyorg"),
                 "carol read a lens fact of bob's episode: {body}"
             );
             break;
@@ -5217,6 +5255,12 @@ async fn cross_scope_reads(
         );
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
+    let (status, body) = search(carol.clone(), "?org=acme&team=a1").await;
+    assert_eq!(status, 200, "carol reading a1: {body}");
+    assert!(
+        !body.contains("xlensbob"),
+        "carol read a lens fact of bob's episode: {body}"
+    );
     // An agent's search (`search_memory`) answers with the source text that matches, then with the facts linked to
     // what that text is about, less any fact an episode it shows already says: a fact is no row of its own for
     // matching the query's words. So a lens's fact reaches it by that walk alone, and only where the record it
@@ -5276,8 +5320,7 @@ async fn cross_scope_reads(
         text.contains("xplainwalk") && !text.contains("xlensbob"),
         "carol's search_memory in a1, by what the thread is about: {text}"
     );
-    // And asked in the words of a lens fact whose note is indexed: the note it cites answers, which says none of
-    // them, and nothing of bob's does.
+    // And asked in the words of a lens fact: acme's note of the deal answers, and nothing of bob's does.
     let (_, raw) = mcp_call(
         s,
         "?org=acme&team=a1",
@@ -5295,10 +5338,13 @@ async fn cross_scope_reads(
         "carol's search_memory in a1: {raw}"
     );
     // carol, a member of a1, reading acme itself: a1's lens facts too, still none of an episode she can't read.
-    let (status, body) = search(carol.clone(), "?org=acme").await;
+    let (status, body) = gone(carol.clone(), "?org=acme").await;
     assert_eq!(status, 200, "carol reading acme: {body}");
     assert!(
-        body.contains("xlensalpha1") && body.contains("lens-a1") && !body.contains("xlensbob"),
+        body.contains("deal:xlensgone")
+            && body.contains("lens-a1")
+            && !body.contains("xlensbob")
+            && !body.contains("xbobonlyorg"),
         "carol reading acme under her team's lens: {body}"
     );
     let (_, raw) = mcp_call(s, "?org=acme", &carol, "search_memory", linked.clone()).await;
@@ -5332,6 +5378,26 @@ async fn cross_scope_reads(
         let (status, body) = search(person(who), sel).await;
         assert_eq!(status, 200, "{what}: {body}");
         assert!(body.contains("xorgalpha"), "{what} lost acme's own: {body}");
+        // By the walk: acme's own fact of the deal (`xplainwalk`, of the record), in the same answer as no lens fact.
+        let t = Instant::now();
+        let walked = loop {
+            let (status, walked) = gone(person(who), sel).await;
+            assert_eq!(status, 200, "{what}: {walked}");
+            if walked.contains("xplainwalk") {
+                break walked;
+            }
+            assert!(
+                t.elapsed() < Duration::from_secs(20),
+                "{what} never walks to acme's own fact: {walked}"
+            );
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        };
+        assert!(
+            !walked.contains("deal:xlensgone")
+                && !walked.contains("lens-a1")
+                && !lens_ids.iter().any(|id| walked.contains(&*id.text())),
+            "{what} read a1's lens by the walk: {walked}"
+        );
         assert!(
             !body.contains("lens-a1") && !lens_ids.iter().any(|id| body.contains(&*id.text())),
             "{what} read a1's lens: {body}"
@@ -5375,13 +5441,13 @@ async fn cross_scope_reads(
     // their own team's lens and never the other's, signed in or through a key (a member's personal key, a team's
     // own); acme's readers in neither team read neither.
     let mut a2_fact =
-        Fact::new("deal:xorgalpha", "owner", "xlensalpha2 owner").from_episodes(&[&org_ep]);
+        Fact::new("deal:xorgalpha", "owner", "xlensalpha2 owner").from_episodes(&[&lens_rec]);
     a2_fact.tags = ["lens-a2".into()].into();
     store
         .commit_lens(
             &acme,
             "a2@v1",
-            std::slice::from_ref(&org_ep),
+            std::slice::from_ref(&lens_rec),
             std::slice::from_ref(&a2_fact),
         )
         .await
@@ -5856,13 +5922,10 @@ async fn cross_scope_reads(
     );
     let t = Instant::now();
     loop {
-        let (status, body) = search(carol.clone(), "?org=acme&team=a1").await;
+        let (status, body) = gone(carol.clone(), "?org=acme&team=a1").await;
         assert_eq!(status, 200, "carol reading a1: {body}");
-        if !body.contains("deal:xlensgone") {
-            assert!(
-                body.contains("xlensalpha1"),
-                "carol lost a1's other lens facts: {body}"
-            );
+        // In one answer: the walk ran (a1's other lens fact, of the same thread's deals) and the gone one isn't there.
+        if body.contains("xlensalpha1") && !body.contains("deal:xlensgone") {
             break;
         }
         assert!(
@@ -6152,25 +6215,39 @@ async fn cross_scope_reads(
                 );
                 assert_sees(&what(path), &answer, want);
                 if path == "/search" && status == 200 {
-                    let hits: Vec<Value> =
-                        serde_json::from_str::<Value>(&answer).unwrap()["replies"][0]
-                            .as_array()
-                            .cloned()
-                            .unwrap_or_default();
-                    // Each hit names its scope when more than one is read, and only then: as before.
-                    for h in &hits {
-                        // A fact's value is its tag; a note's fact holds the note, its tag first.
-                        let tag = h["value"]
+                    // The answer's rows: what it names, the source text that matches, and the facts the walk reached.
+                    let found = serde_json::from_str::<Value>(&answer).unwrap()["replies"][0].clone();
+                    let hits: Vec<Value> = ["named", "passages", "hits"]
+                        .iter()
+                        .flat_map(|k| found[*k].as_array().cloned().unwrap_or_default())
+                        .collect();
+                    assert!(!hits.is_empty(), "{}: {answer}", what(path));
+                    // A fact's value is its tag; a note's text, and a note's fact, hold the note, its tag first.
+                    let tag_of = |h: &Value| -> String {
+                        h["value"]
                             .as_str()
+                            .or(h["text"].as_str())
                             .unwrap_or_default()
                             .split_whitespace()
                             .next()
-                            .unwrap_or_default();
+                            .unwrap_or_default()
+                            .to_string()
+                    };
+                    // Each row names its scope when more than one is read, and only then: as before.
+                    for h in &hits {
+                        let tag = tag_of(h);
+                        let tag = tag.as_str();
                         let mut home = tags
                             .memory
                             .iter()
                             .filter(|(_, t)| t.iter().any(|t| t == tag))
                             .map(|(s, _)| s.clone())
+                            .chain(
+                                tags.episodes
+                                    .iter()
+                                    .filter(|(id, _, _)| h["episode_id"] == *id)
+                                    .map(|(_, s, _)| s.to_string()),
+                            )
                             .collect::<Vec<_>>();
                         // Carol's own note, found by her alone (`assert_clean` above): where she wrote it.
                         if tag == PRIVATE {
@@ -6181,6 +6258,10 @@ async fn cross_scope_reads(
                             home.push("org:acme".to_string());
                         }
                         match fans {
+                            // A row whose home the seed doesn't record (a trace's, a session's) names one all the same.
+                            true if home.is_empty() => {
+                                assert!(h.get("scope").is_some(), "{}: {h}", what(path))
+                            }
                             true => assert!(
                                 home.contains(&h["scope"].as_str().unwrap_or_default().to_string()),
                                 "{}: {h} names {home:?}",
@@ -6191,7 +6272,7 @@ async fn cross_scope_reads(
                     }
                     // What acme and a1 both hold is found once.
                     for dup in ["xdupsame", "xdupsource"] {
-                        let n = hits.iter().filter(|h| h["value"] == dup).count();
+                        let n = hits.iter().filter(|h| tag_of(h) == dup).count();
                         let held = mine_facts.iter().any(|t| t == dup);
                         assert_eq!(n, usize::from(held), "{} {dup}: {answer}", what(path));
                     }
@@ -8918,7 +8999,26 @@ async fn an_approved_value_reaches_only_its_readers() {
         )
         .await
         .unwrap();
+    // The refund days `token` reads now (`/query`'s current facts: a search answers with the note a fact cites, not
+    // the fact). A search never gives the approved value to someone who may not read it either.
     let served = async |token: &str| -> Vec<String> {
+        let (status, body) = post(
+            &format!("{url}/query?org=acme"),
+            token,
+            &json!({"calls":[[{"find": "facts", "time": "now", "limit": 500}]]}),
+        )
+        .await;
+        assert_eq!(status, 200, "{body}");
+        let v: Value = serde_json::from_str(&body).unwrap();
+        v["replies"][0]["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|f| f["entity"] == "policy:refunds" && f["predicate"] == "refund_days")
+            .map(|f| f["value"].as_str().unwrap().to_string())
+            .collect()
+    };
+    let searched = async |token: &str| -> String {
         let (status, body) = post(
             &format!("{url}/search?org=acme"),
             token,
@@ -8926,15 +9026,7 @@ async fn an_approved_value_reaches_only_its_readers() {
         )
         .await;
         assert_eq!(status, 200, "{body}");
-        let v: Value = serde_json::from_str(&body).unwrap();
-        v["replies"][0]
-            .as_array()
-            .unwrap()
-            .iter()
-            .flat_map(|h| std::iter::once(h).chain(h["facts"].as_array().into_iter().flatten()))
-            .filter(|f| f["entity"] == "policy:refunds" && f["predicate"] == "refund_days")
-            .map(|f| f["value"].as_str().unwrap().to_string())
-            .collect()
+        body
     };
     // Both facts reach the index before anyone reads.
     let start = Instant::now();
@@ -8952,6 +9044,11 @@ async fn an_approved_value_reaches_only_its_readers() {
         outsider,
         ["thirty"],
         "someone who may not read the approved fact gets the newest they may read"
+    );
+    let found = searched(&dave).await;
+    assert!(
+        !found.contains("forty-five"),
+        "a search gives the approved value to someone who may not read it: {found}"
     );
     // Once the approved value ends, it hides nothing: its readers get the newest that holds, not an empty answer.
     let why = Episode::sourced(
@@ -9127,27 +9224,27 @@ async fn a_claim_of_absence_counts_only_what_its_reader_may_read() {
         );
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
-    // What a reader is told of each claim, read as of tomorrow so a contradicted one is kept and marked. By a search
-    // of the facts alone (`/search`): a search of everything answers with the message the claims were drawn from,
-    // not with the claims.
+    // What a reader is told of each claim, read as of tomorrow so a contradicted one is kept and marked. By a query
+    // of the facts (`/query`): a search answers with the message the claims were drawn from, not with the claims.
     let tomorrow = chrono::Utc::now()
         .checked_add_days(chrono::Days::new(1))
         .unwrap();
     let notes = async |user: &str| -> BTreeMap<String, String> {
         let token = id_token(&issuer, user);
+        let asked =
+            json!({"find": "facts", "time": {"as_of": tomorrow.timestamp_micros()}, "limit": 500});
         let (status, raw) = post(
-            &format!("{url}/search?org=acme"),
+            &format!("{url}/query?org=acme"),
             &token,
-            &json!({"data": [[0, "linear tickets memory ingestion", 10, tomorrow.timestamp_micros()]]}),
+            &json!({"data": [[0, asked]]}),
         )
         .await;
         assert_eq!(status, 200, "{raw}");
         let rows: Value = serde_json::from_str(&raw).unwrap();
-        rows["data"][0][1]
+        rows["data"][0][1]["results"]
             .as_array()
             .into_iter()
             .flatten()
-            .flat_map(|h| std::iter::once(h).chain(h["facts"].as_array().into_iter().flatten()))
             .filter(|h| h["predicate"] == "issue")
             .map(|h| {
                 (
@@ -10797,9 +10894,16 @@ async fn a_pull_requests_url_finds_it_only_for_its_readers() {
             .filter_map(|r| r["source"].as_str().map(String::from))
             .collect()
     };
-    // From Studio's search, its facts' entities; from an agent's, its rows' sources, its facts' entities, its note
-    // and the whole answer.
-    let ask = async |user: &str| -> (Vec<String>, Vec<String>, Vec<String>, String, String) {
+    // From Studio's search, its rows' sources and the whole answer; from an agent's, its rows' sources, its facts'
+    // entities, its note and the whole answer.
+    let ask = async |user: &str| -> (
+        Vec<String>,
+        String,
+        Vec<String>,
+        Vec<String>,
+        String,
+        String,
+    ) {
         let token = id_token(&issuer, user);
         let (status, raw) = post(
             &format!("{url}/search?org=acme"),
@@ -10809,7 +10913,7 @@ async fn a_pull_requests_url_finds_it_only_for_its_readers() {
         .await;
         assert_eq!(status, 200, "{raw}");
         let rows: Value = serde_json::from_str(&raw).unwrap();
-        let studio = entities(&rows["data"][0][1]);
+        let studio = (sources(&rows["data"][0][1]), raw);
         let (status, raw) = mcp_call(
             &url,
             "?org=acme",
@@ -10824,12 +10928,12 @@ async fn a_pull_requests_url_finds_it_only_for_its_readers() {
         let v: Value = serde_json::from_str(&text).unwrap();
         let note = v["note"].as_str().unwrap_or_default().to_string();
         let facts = entities(&v.get("hits").cloned().unwrap_or(Value::Null));
-        (studio, sources(&v), facts, note, text)
+        (studio.0, studio.1, sources(&v), facts, note, text)
     };
-    let (studio, rows, _, note, text) = ask("dave@acme.com").await;
+    let (studio, _, rows, _, note, text) = ask("dave@acme.com").await;
     assert_eq!(
         studio.first(),
-        Some(&pr275),
+        Some(&source275),
         "dave's /search for {asked}: #275 first, not a pull request that shares its URL's words: {studio:?}"
     );
     assert_eq!(
@@ -10841,10 +10945,12 @@ async fn a_pull_requests_url_finds_it_only_for_its_readers() {
         !note.contains("Nothing in memory mentions"),
         "dave may read #275: {note}"
     );
-    let (studio, rows, facts, note, text) = ask("carol@acme.com").await;
+    let (studio, raw, rows, facts, note, text) = ask("carol@acme.com").await;
     assert!(
-        !studio.contains(&pr275),
-        "carol's /search holds #275, which she may not read: {studio:?}"
+        !studio.contains(&source275)
+            && !raw.contains(&format!("{repo}#275"))
+            && !raw.contains(&episodes[3].episode_id),
+        "carol's /search holds #275, which she may not read: {raw}"
     );
     assert!(
         !studio.is_empty(),

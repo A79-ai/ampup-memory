@@ -6,10 +6,10 @@ Gemini when you choose to. It is built for personal mode first: a memory that ru
 
 | Where | What you do | What it calls |
 |---|---|---|
-| Toolbar popup | search your memory; copy a result | `/search` (facts), `/query` `{find: "passages"}` (source text no fact covers yet) |
+| Toolbar popup | search your memory; copy a result | `/search` (the source text that matches, then the facts linked to it) |
 | Right-click a selection | **Remember this selection**: the text, with the page's title and address | `/remember`, source `browser:<host>` |
 | Right-click a page | **Remember this page**: its title and address | `/remember`, source `browser:<host>` |
-| chatgpt.com, claude.ai, gemini.google.com | **Add memory** by the composer: searches with what you've typed and adds the best matches as a quoted block | `/search`, `/query` |
+| chatgpt.com, claude.ai, gemini.google.com | **Add memory** by the composer: searches with what you've typed and adds the best matches as a quoted block | `/search` |
 | Options | the server and key; **Save and test** | `/me`, then one `/search` |
 
 With a held key, what you remember isn't kept yet: the extension says it is waiting for your approval in Studio,
@@ -85,13 +85,13 @@ The extension uses the same routes the MCP tools and the SDKs do, all served on 
 
 | MCP tool | Route | Used here |
 |---|---|---|
-| `search_memory` | `POST /search` (facts, row protocol `{data: [[0, query, k]]}`) and `POST /query` `{find: "passages"}` (source text) | popup, Add memory |
+| `search_memory` | `POST /search` (row protocol `{data: [[0, query, k]]}`: the source text that matches, then the facts linked to it) | popup, Add memory |
 | `remember_memory` | `POST /remember` `{source, body}`; `202 {held, approval: "waiting"}` from a held key | Remember this |
 | `start_session` / `end_session` | `POST /sessions`, `POST /sessions/end` | not used: v1 captures no conversation |
 | (whoami) | `GET /me` | Save and test |
 
-Without a model configured, a memory has no facts yet, only what you kept: the popup then shows source text, and
-**Add memory** adds that instead.
+Source text comes first, so a memory without a model configured (no facts, only what you kept) is searched the same
+way: the popup shows its source text, and **Add memory** adds it.
 
 ## Chat sites
 

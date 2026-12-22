@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState, useSyncExternalStore } from "react";
 import { optionsOf, setOptions, subscribe } from "./hashOptions";
 import { transport } from "../transport";
-import { ApiError, browse, call, keptBrowse, keptSearch, search } from "./api";
+import { ApiError, browse, call, keptBrowse, keptSearchAll, searchAll } from "./api";
 import { ago, day, entityName, humanize, named, short, sourceKind, sourceTitle, when } from "./format";
 import { EntityLink, entityRef, FactText, Layout } from "./layouts";
 import { Markdown } from "./markdown";
@@ -34,6 +34,7 @@ import { review, type Conflict } from "./review-api";
 import { RepoSkills } from "./repoSkills";
 import { audience, Connections, Disputes, DreamDecisions, EntityFacts, type EntityPage } from "./entity";
 import { groupOf, placeOf, refOf } from "./sourceLinks";
+import type { Answer, Item } from "./universal";
 
 type State<T> =
   | { status: "loading" }
@@ -1641,6 +1642,14 @@ export function usePeople(sel: Selection, admin: boolean): string[] {
 /** A hit of `search_memory` as JSON: a fact, and the entity's other facts it was grouped with. */
 type Hit = Fact & { facts?: Fact[] };
 
+/** What a search shows: its facts and, unnarrowed, what the query names and the items found by their source text. */
+type Found = { facts: Hit[]; items?: Item[] };
+/** The page's own search (memstore's `/search`, `searchAll`) as the pane shows it: its items first, then its facts. */
+const foundOf = (a: Answer): Found => ({
+  facts: a.hits ?? [],
+  items: [...(a.named ?? []), ...(a.passages ?? [])],
+});
+
 /**
  * A search narrowed by its facets: memstore's `search_memory` (as an agent calls it) with the dates, the
  * episode types and the entity type, as JSON. Unnarrowed, the page's own `/search` answers (and is kept).
@@ -1804,24 +1813,34 @@ function SearchPane({
     });
   const people = usePeople(sel, admin);
   const on = narrowed(facets);
-  const [s, retry] = useLoad(
+  const [s, retry] = useLoad<Found>(
     () =>
       facets.person
         ? personSearch(query, facets, sel)
         : on
           ? facetSearch(query, facets, sel, offSchema(facets.type))
-          : search<{ facts: Hit[] }>(query, sel),
+          : searchAll<Answer>(query, {}, sel).then(foundOf),
     [query, sel, JSON.stringify(facets), offSchema(facets.type)],
-    on ? undefined : () => keptSearch<{ facts: Hit[] }>(query, sel),
+    on
+      ? undefined
+      : () => {
+          const kept = keptSearchAll<Answer>(query, {}, sel);
+          return kept && foundOf(kept);
+        },
   );
   const set = (p: Partial<Facets>) => setFacets({ ...facets, ...p });
   return (
     <section>
       <div className="subtitle search-summary">
         {s.status === "ok" ? (
-          <SearchSummary query={query} facts={s.data.facts} narrowed={on} />
+          <SearchSummary
+            query={query}
+            facts={s.data.facts}
+            items={s.data.items?.length ?? 0}
+            narrowed={on}
+          />
         ) : (
-          "Searching facts…"
+          "Searching…"
         )}
       </div>
       <div className="facets" role="group" aria-label="Narrow the search">
@@ -1920,33 +1939,70 @@ function SearchPane({
       <Loading s={s} retry={retry}>
         {(r) => {
           const groups = graphGroups(r.facts);
-          return r.facts.length ? (
-            groups ? (
-              groups.map(([title, facts]) => (
-                <div key={title} className="search-group">
-                  <h2 className="eyebrow">{title}</h2>
-                  <Facts facts={facts} onFocus={onFocus} showEntity entityTypes={entityTypes} />
+          const items = r.items ?? [];
+          if (!r.facts.length && !items.length)
+            return (
+              <EmptyState icon="search" title="Nothing found">
+                {facets.person
+                  ? `Nothing you can read from ${facets.person}'s notes or conversations names “${query}”${
+                      facets.from || facets.to || facets.type ? " with these filters" : ""
+                    }.`
+                  : `Nothing you can read matches “${query}”${on ? " with these filters" : ""}. Try fewer or different words${
+                      on ? ", or clear the filters" : ""
+                    }.`}
+              </EmptyState>
+            );
+          const flat = (
+            <Facts
+              facts={flatHits(r.facts)}
+              onFocus={onFocus}
+              showEntity
+              entityTypes={entityTypes}
+              weak={r.facts.every((f) => f.weak)}
+            />
+          );
+          return (
+            <>
+              {/* What the query names and the source text that matches, each opening its episode. */}
+              {items.length > 0 && (
+                <div className="search-group">
+                  <h2 className="eyebrow">Sources</h2>
+                  <div className="list">
+                    {items.map((i) => (
+                      <button
+                        key={i.episode_id}
+                        className="list-row"
+                        onClick={() => onFocus({ kind: "episode", id: i.episode_id })}
+                      >
+                        <div className="list-main">
+                          <div className="list-title">{i.title}</div>
+                          <div className="list-sub">{i.text}</div>
+                        </div>
+                        <div className="list-meta" title={when(i.occurred_at)}>
+                          {day(i.occurred_at)}
+                        </div>
+                      </button>
+                    ))}
+                  </div>
                 </div>
-              ))
-            ) : (
-              <Facts
-                facts={flatHits(r.facts)}
-                onFocus={onFocus}
-                showEntity
-                entityTypes={entityTypes}
-                weak={r.facts.every((f) => f.weak)}
-              />
-            )
-          ) : (
-            <EmptyState icon="search" title="No matching facts">
-              {facets.person
-                ? `Nothing you can read from ${facets.person}'s notes or conversations names “${query}”${
-                    facets.from || facets.to || facets.type ? " with these filters" : ""
-                  }.`
-                : `Nothing you can read matches “${query}”${on ? " with these filters" : ""}. Try fewer or different words${
-                    on ? ", or clear the filters" : ""
-                  }.`}
-            </EmptyState>
+              )}
+              {r.facts.length > 0 &&
+                (groups ? (
+                  groups.map(([title, facts]) => (
+                    <div key={title} className="search-group">
+                      <h2 className="eyebrow">{title}</h2>
+                      <Facts facts={facts} onFocus={onFocus} showEntity entityTypes={entityTypes} />
+                    </div>
+                  ))
+                ) : items.length > 0 ? (
+                  <div className="search-group">
+                    <h2 className="eyebrow">Facts</h2>
+                    {flat}
+                  </div>
+                ) : (
+                  flat
+                ))}
+            </>
           );
         }}
       </Loading>
@@ -1957,17 +2013,28 @@ function SearchPane({
 /**
  * How many facts a search answered. The search always answers its nearest facts (their scores rank them against
  * each other, never against a bar), so a query nothing matches still gets some: when no fact holds any of the
- * query's words, it says so, and that these are only the nearest in meaning.
+ * query's words, it says so, and that these are only the nearest in meaning. Unnarrowed, the search's items come
+ * first (`items`: how many), and its facts are those linked to them.
  */
 function SearchSummary({
   query,
   facts,
+  items,
   narrowed,
 }: {
   query: string;
   facts: Fact[];
+  items: number;
   narrowed: boolean;
 }) {
+  if (items > 0)
+    return (
+      <>
+        The {items.toLocaleString()} closest {items === 1 ? "source" : "sources"}
+        {facts.length > 0 &&
+          `, and ${facts.length.toLocaleString()} ${facts.length === 1 ? "fact" : "facts"} linked to them`}
+      </>
+    );
   if (!facts.length) return <>No facts</>;
   // The memory marks a hit `weak` when it is not a close match (a server before that marks none).
   if (facts.every((f) => f.weak))

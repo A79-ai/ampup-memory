@@ -71,7 +71,7 @@ Details of advice, runs and sessions: [advice.md](advice.md).
 
 | Route | Body | What it reads |
 |---|---|---|
-| `POST /search` | `{"data": [[row, query, k?, valid_at_µs?, snippet_chars?, page?, options?]]}` | Facts, ranked by keyword and meaning (`k` default 10; a negative `valid_at` searches all history). With `options` (`true`, or an object of `start_date`, `end_date`, `episode_type`, `kinds`, as `search_memory` names them), every kind of thing at once ([below](#one-search-for-everything)). When the source text can't be searched in time, the facts still answer and `partial` names what was left out |
+| `POST /search` | `{"data": [[row, query, k?, valid_at_µs?, snippet_chars?, page?, options?]]}` | Every kind of thing at once ([below](#one-search-for-everything)): what the query names, the episodes whose text matches, and the facts one link from them (`k` default 10; a negative `valid_at` searches all history). `options` (`true`, or an object of `start_date`, `end_date`, `episode_type`, `kinds`, as `search_memory` names them) narrows it; without them the answer is the same object. When the source text can't be searched in time, the facts still answer and `partial` names what was left out |
 | `POST /query` | `{"data": [[row, <query JSON>]]}` | Typed queries, passages, metrics ([schemas-and-queries.md](schemas-and-queries.md)) |
 | `POST /episode` | `{"data": [[row, episode_id, near_text?, max_chars?]]}` | An episode's text; `episode_id` may be a passage id a search showed (`9b26c2aadfb65ce3#0`) |
 | `POST /document` | `{"data": [[row, key, at_µs?, max?]]}` | A document's version at a time; a key ending in `/` lists |
@@ -120,8 +120,8 @@ rest dropped. A step is steep when the scores above and below it differ by `AMPU
 average and fall by `AMPUP_MEMORY_RANK_STEP_STEEP` (0.5) of that within three rows. With no steep step every hybrid
 row is kept, unless the best scores under `AMPUP_MEMORY_RANK_STEP_EMPTY_BELOW` (0.2), which keeps none. The graph
 rows follow, sorted by their score and never cut. When the model fails or is late, the hybrid rows come as found
-and the graph rows are left out; where no model ranks the scope, both lists come as found. With `options`,
-`/search` answers:
+and the graph rows are left out; where no model ranks the scope, both lists come as found. With `options` or
+without, `/search` answers:
 
 ```json
 {"named": [{"kind": "pr", "title": "…", "episode_id": "…", "source": "github:acme/app#413", "named": true, …}],
@@ -133,10 +133,9 @@ and the graph rows are left out; where no model ranks the scope, both lists come
 
 `groups` names the kinds, those named first, then the hybrid list's in order of their best row, then `fact`, for a
 page to show a group per kind; `counts` how many rows of each this page answers with. `named`, `passages`, `groups`
-and `counts` come on the first page only. `"kinds": ["pr", "ticket"]` narrows the lists to those kinds (`"fact"`
-among them keeps the graph list). A caller that passes no options, or asks for `"kinds": ["fact"]` alone, gets a
-search of the facts themselves, by keyword, meaning and the graph, as before: there the decisions model's ratings
-keep the facts that score at least `AMPUP_MEMORY_RANK_JUDGED_MIN` (0.6).
+and `counts` come on the first page only. `"kinds": ["pr", "ticket"]` narrows the rows to those kinds and leaves the
+graph list out. `fact` is not a kind to ask for: facts are no longer searched by themselves, only reached by the
+graph walk. Before this, a caller that passed no options got a bare list of facts; it now gets this object.
 
 `/browse` operations: `ls` (a folder's children, paged with `limit` and `after`), `episode` (text and the facts
 citing it, with when it reached memory, `recorded_at`, and who may read it, `readers`), `episodes` (the source

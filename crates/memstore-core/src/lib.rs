@@ -5811,35 +5811,6 @@ impl Session {
         .await
     }
 
-    /// [`Session::search_why`] ranked by the graph, its candidates unmerged ([`search::search_candidates`]).
-    #[allow(clippy::too_many_arguments)]
-    pub async fn search_candidates(
-        &self,
-        store: &Store,
-        who: &Principal,
-        query: &str,
-        k: usize,
-        valid_at: Option<i64>,
-        filter: Option<&search::Filter>,
-        rank: search::Rank,
-        explain: bool,
-    ) -> Result<search::graph::Candidates> {
-        search::search_candidates(
-            store,
-            &self.scope,
-            &self.vis,
-            self.index.as_deref(),
-            who,
-            query,
-            k,
-            valid_at,
-            filter,
-            rank,
-            explain,
-        )
-        .await
-    }
-
     /// The graph walk alone, from the entities `origins` ([`search::search_walk`]): their facts and those one link from them the
     /// principal may read, ranked against `query`.
     #[allow(clippy::too_many_arguments)]

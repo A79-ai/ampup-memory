@@ -5,11 +5,13 @@ with a key, or the hosted service with an API key. The key, org and team go only
 """
 
 from collections.abc import Mapping
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 import httpx
 
 TIMEOUT = 60.0
+EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 
 
 class AmpUpMemoryError(Exception):
@@ -69,14 +71,32 @@ def row(credentials: Mapping[str, Any], path: str, *args: Any) -> Any:
     return value
 
 
+def _instant(us: Any) -> Any:
+    """Microseconds since the epoch, as an RFC 3339 time."""
+    if not isinstance(us, int):
+        return us
+    return (EPOCH + timedelta(microseconds=us)).isoformat().replace("+00:00", "Z")
+
+
 def search(credentials: Mapping[str, Any], query: str, k: int) -> dict[str, Any]:
-    """Facts and source text matching `query`. Facts need a model to extract them; source text is searchable from
-    the moment it is saved, so both are asked for, as the memory's own search does."""
-    # A weak fact is only the nearest to a query nothing matched well: left out.
-    facts = [f for f in row(credentials, "/search", query, k) or [] if not f.get("weak")]
-    found = row(credentials, "/query", {"find": "passages", "text": query, "limit": k}) or {}
+    """Source text and facts matching `query`, from the memory's one search: what the query names and the source text
+    that matches (searchable from the moment it is saved), then the facts a graph walk reached from them."""
+    found = row(credentials, "/search", query, k) or {}
+    # A server before this answers its facts alone, as a list.
+    if isinstance(found, list):
+        found = {"hits": found}
+    items = [*(found.get("named") or []), *(found.get("passages") or [])][:k]
     passages = [
-        {"id": p.get("id"), "text": p.get("snippet"), "source": p.get("source"), "occurred_at": p.get("occurred_at")}
-        for p in found.get("results", [])
+        {
+            "id": p.get("episode_id"),
+            "kind": p.get("kind"),
+            "title": p.get("title"),
+            "text": p.get("text"),
+            "source": p.get("source"),
+            "occurred_at": _instant(p.get("occurred_at")),
+        }
+        for p in items
     ]
+    # A weak fact is only the nearest to a query nothing matched well: left out.
+    facts = [f for f in found.get("hits") or [] if not f.get("weak")][:k]
     return {"query": query, "facts": facts, "passages": passages}

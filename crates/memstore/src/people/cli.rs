@@ -1031,7 +1031,7 @@ pub enum ConfigCmd {
 pub enum RemoteCmd {
     /// Who the server says you are, the memory you selected, and your orgs and teams
     Me,
-    /// Text search over the selected memory's facts
+    /// Search the selected memory: what the query names, the source text that matches, and the facts one link away
     Search {
         #[arg(required = true, num_args = 1..)]
         text: Vec<String>,

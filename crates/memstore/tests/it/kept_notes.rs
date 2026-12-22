@@ -1006,17 +1006,17 @@ async fn preferences_are_kept_from_what_people_type() {
     .await;
     assert_ne!(status, 200, "a writer key opens carol's note: {read}");
 
-    // Her search finds the note (a search of everything answers with the note itself, not the fact drawn from it),
-    // and a search of the facts alone its fact, each asked twice (the second answered from what was kept: the same
-    // ask of the same memory); asked again right after she forgets the note, neither does.
+    // Her search finds the note (a search answers with the note itself, not the fact drawn from it), and a query of
+    // her facts its fact, each asked twice (the second answered from what was kept: the same ask of the same memory);
+    // asked again right after she forgets the note, neither does.
     let fact_id = fact["fact_id"].as_str().unwrap().to_string();
     let ask = json!({"query": "Pin exact dependency versions", "format": "json", "k": 10});
     let facts_alone = async || -> String {
         let (status, body) = post(
-            &format!("{}/search?org=acme", rig.s),
+            &format!("{}/query?org=acme", rig.s),
             &carol,
             &[],
-            &json!({"data": [[0, "Pin exact dependency versions", 10]]}),
+            &json!({"data": [[0, {"find": "facts", "time": "now", "limit": 500}]]}),
         )
         .await;
         assert_eq!(status, 200, "{body}");
@@ -1033,7 +1033,7 @@ async fn preferences_are_kept_from_what_people_type() {
         let facts = facts_alone().await;
         assert!(
             facts.contains(&fact_id),
-            "carol's search of the facts misses her note's fact: {facts}"
+            "carol's query of the facts misses her note's fact: {facts}"
         );
     }
 
@@ -1053,7 +1053,7 @@ async fn preferences_are_kept_from_what_people_type() {
     assert!(
         !facts.contains(&fact_id)
             && !facts.contains("Pin exact dependency versions, never caret ranges."),
-        "carol's search of the facts right after she forgot her note finds its fact: {facts}"
+        "carol's query of the facts right after she forgot her note finds its fact: {facts}"
     );
     let mine = notes_of(&carol).await;
     assert!(

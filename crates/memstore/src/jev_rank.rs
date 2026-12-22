@@ -3,13 +3,9 @@
 //!
 //! The searches only choose the candidates. The model reads each candidate's line (a fact's, or an item's title and
 //! best line) and says how directly it answers the query ([`RELEVANT`], [`RELEVANT_ITEM`]); the caller sorts by that
-//! alone. What it then leaves out depends on the search:
-//!
-//! - A general search (`server::universal::rank_lists`) rates its hybrid list and its graph list in one batch. The
-//!   hybrid rows are kept down to the steep drop in their scores, if there is one ([`step_cut`]): no fixed score is
-//!   asked of them. The graph rows are all kept, after them.
-//! - A search for facts alone (`server::universal::rank`) rates the facts fact search gathered
-//!   (`server::fact_search`) and leaves out what the model rates below [`min_score`].
+//! alone. A search (`server::universal::rank_lists`) rates its hybrid list and its graph list in one batch. The
+//! hybrid rows are kept down to the steep drop in their scores, if there is one ([`step_cut`]): no fixed score is
+//! asked of them. The graph rows are all kept, after them.
 //!
 //! Nothing is pinned by score: what the query names comes back as its own row, ahead of the rest
 //! (`server::universal::by_name`).
@@ -55,27 +51,6 @@ const RELEVANT_ITEM: &str = "The user is searching their team's work memory: cod
     architecture, decisions and customers. Does this item (a pull request, ticket, conversation, session, advice \
     note or skill, given as its kind, title and the line of it that best matches the query) give direct context, a \
     decision or an answer for the user's query, rather than only sharing words with it? The item: ";
-
-/// Facts the model is asked about from each of a search's lists (keyword, meaning, the graph walk and the entity the
-/// query names), each fact once: up to 80, and up to 60 where the query names nothing. Set by `AMPUP_MEMORY_RANK_JUDGED_PER_LIST`
-/// (20 when unset; at least 1).
-pub fn per_list() -> usize {
-    search::knob("JUDGED_PER_LIST", 20.0).max(1.0) as usize
-}
-
-/// How directly the model must say a fact answers the query for a search for facts alone to show it (a search whose
-/// `kinds` is `fact`, or `/search` with no options: `server::universal::rank`): a fact it rates below this is left
-/// out, not ranked last, since a search answers with what is relevant, not with everything that shares the query's
-/// words. A general search doesn't read it: its hybrid rows are cut at the steep drop in their scores ([`step_cut`])
-/// and its graph rows are all kept. The model's answers mostly sit near 0 or near 1 (as `crate::keep`'s do), so the
-/// floor leaves out what it says no to and keeps what it leans yes on, even short of sure: below the recall judge's
-/// bar to move a fact up (`crate::recall_judge`'s `PROMOTE_AT`). What links to an entity the query names passes
-/// whatever the score (`server::universal::rank`). Set by `AMPUP_MEMORY_RANK_JUDGED_MIN` (0.6 when unset; 0 keeps
-/// every fact rated, as before the floor), read to six places so a floor of 0.6 keeps a fact rated 0.6 (as `f32`,
-/// 0.6 is 0.6000000238).
-pub fn min_score() -> f64 {
-    six_places("JUDGED_MIN", 0.6).clamp(0.0, 1.0)
-}
 
 /// A ranking knob (`search::knob`) read to six places: as `f32`, 0.3 is 0.3000000119, and a score of exactly 0.3
 /// is to meet a knob set to 0.3.
