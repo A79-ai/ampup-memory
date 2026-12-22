@@ -32,6 +32,8 @@ export class LocalTransport implements Transport {
     about: true,
     // What its paired apps wrote, waiting: the server answers its own caller on its local port only.
     held: "probe",
+    // The live feed: always on here, for the local caller alone (`/me` says so).
+    live: "probe",
     // A fact taken back by id: the server answers its own caller on its local port only.
     removeFacts: true,
     traceFeedback: true,

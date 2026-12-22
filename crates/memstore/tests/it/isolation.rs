@@ -8425,9 +8425,71 @@ async fn a_task_line_reaches_only_the_sessions_readers() {
             && !first.contains("xtaskreq"),
         "the agent's first ask: {first}"
     );
-    // Off, no one is told.
+    // The Studio's Feed: `/me` says who reads the feed (each reader of the org while it is on: Dan in a2 too, never
+    // Gary), and its read marks the sessions on the same work, only between sessions it shows, in one repository.
+    let live_feed = |bearer: &str| {
+        let bearer = bearer.to_string();
+        async move {
+            let (status, body) = get(&format!("{s}/me"), &bearer).await;
+            assert_eq!(status, 200, "{body}");
+            serde_json::from_str::<Value>(&body).unwrap()["capabilities"].clone()
+        }
+    };
+    for bearer in [&bob, &dan] {
+        let can = live_feed(bearer).await;
+        assert_eq!(can["acme"]["live_feed"], json!(true), "{can}");
+    }
+    let can = live_feed(&gary).await;
+    assert!(
+        can.get("acme").is_none() && can["globex"]["live_feed"] == json!(true),
+        "{can}"
+    );
+    let (status, body) = live("?org=acme", &bob).await;
+    assert_eq!(status, 200, "{body}");
+    let feed: Value = serde_json::from_str(&body).unwrap();
+    let rows = feed["sessions"].as_array().unwrap();
+    let repo_of = |key: &str| {
+        rows.iter()
+            .find(|r| r["key"] == key)
+            .map(|r| r["repo"].clone())
+    };
+    let marks: Vec<(&Value, &Value)> = rows
+        .iter()
+        .flat_map(|r| {
+            r["same_work"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(move |w| (r, w))
+        })
+        .collect();
+    assert!(
+        marks.iter().any(|(r, _)| r["person"] == "carol@acme.com"),
+        "carol's session isn't marked as bob's work: {body}"
+    );
+    for (r, w) in &marks {
+        assert_eq!(
+            repo_of(w["key"].as_str().unwrap()),
+            Some(r["repo"].clone()),
+            "a mark to a session outside the read or its repository: {body}"
+        );
+    }
+    let (_, a1) = live("?org=acme&team=a1", &carol).await;
+    let a1: Value = serde_json::from_str(&a1).unwrap();
+    for r in a1["sessions"].as_array().unwrap() {
+        assert!(
+            !body.contains(r["key"].as_str().unwrap()),
+            "an a1 session in acme's feed: {body}"
+        );
+    }
+
+    // Off, no one is told, and no one's Studio lists the Feed.
     let (status, body) = post(&format!("{s}/admin"), &alice, &set("acme", false)).await;
     assert_eq!(status, 200, "{body}");
+    for bearer in [&alice, &bob, &dan] {
+        let can = live_feed(bearer).await;
+        assert_eq!(can["acme"]["live_feed"], json!(false), "{can}");
+    }
     let (same, raw) = open_as(
         "?org=acme",
         &bob,
@@ -11306,6 +11368,27 @@ async fn a_local_server_keeps_each_named_users_notes_from_the_others() {
                 .contains("Fixing the launch bug XL-42"),
         "the local caller wasn't told of its own session: {v}"
     );
+    // The Studio lists the Feed where `/me` says `live_feed`: the local caller's, never Ada's or Bob's.
+    let live_feed = async |user: Option<&str>| -> Vec<Value> {
+        let mut req = http.get(format!("http://127.0.0.1:{port}/me"));
+        if let Some(u) = user {
+            req = req.header("x-memstore-user", u);
+        }
+        let v: Value = req.send().await.unwrap().json().await.unwrap();
+        v["capabilities"]
+            .as_object()
+            .map(|c| c.values().map(|o| o["live_feed"].clone()).collect())
+            .unwrap_or_default()
+    };
+    let mine = live_feed(None).await;
+    assert!(
+        mine.contains(&json!(true)),
+        "the local caller's /me: {mine:?}"
+    );
+    for user in [ada, bob] {
+        let theirs = live_feed(Some(user)).await;
+        assert!(!theirs.contains(&json!(true)), "{user}'s /me: {theirs:?}");
+    }
     let v = start(Some(ada), "xlocalfeedada4 look into XL-42 again").await;
     assert!(
         v["working_now"].is_null() && !v.to_string().contains("Fixing the launch bug"),

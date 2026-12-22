@@ -140,8 +140,8 @@ impl Table {
         !self.local || via.local_admin.is_some()
     }
 
-    /// Whether `org`'s feed is on here.
-    fn on(&self, dir: &Directory, org: &str) -> bool {
+    /// Whether `org`'s feed is on here (always on `serve --local`).
+    pub fn on(&self, dir: &Directory, org: &str) -> bool {
         self.local || dir.shows_live_feed(org)
     }
 
@@ -470,11 +470,13 @@ impl Table {
             }
         }
         rows.sort_by_key(|(at, _)| std::cmp::Reverse(*at));
+        let mut rows: Vec<Value> = rows.into_iter().map(|(_, r)| r).collect();
+        mark_same_work(&mut rows);
         Ok(json!({
             "org": org,
             "scope": scope.to_string(),
             "fresh_secs": FRESH.as_secs(),
-            "sessions": rows.into_iter().map(|(_, r)| r).collect::<Vec<_>>(),
+            "sessions": rows,
         }))
     }
 
@@ -587,6 +589,41 @@ fn same_work(request: &str, task: &str) -> Option<String> {
     let said = work_words(request);
     let n = line.intersection(&said).count();
     (n >= 2 && n * 3 >= line.len() * 2).then(|| "a similar task".to_string())
+}
+
+/// Marks each of `rows` (one read's) that is on the same work as others of them: `same_work`, a `{key, why}` for each
+/// in the same repository whose task line names an issue its line names, or whose line its line says most of
+/// ([`same_work`], either way). Only between the rows read, so never a session the reader doesn't see.
+fn mark_same_work(rows: &mut [Value]) {
+    let lines: Vec<Option<(String, String, String)>> = rows
+        .iter()
+        .map(|r| {
+            Some((
+                r["key"].as_str()?.to_string(),
+                r["repo"].as_str()?.trim().to_lowercase(),
+                r["task"].as_str()?.to_string(),
+            ))
+        })
+        .collect();
+    for (i, row) in rows.iter_mut().enumerate() {
+        let Some((_, repo, task)) = &lines[i] else {
+            continue;
+        };
+        let same: Vec<Value> = lines
+            .iter()
+            .enumerate()
+            .filter(|(j, _)| *j != i)
+            .filter_map(|(_, l)| l.as_ref())
+            .filter(|(_, r, _)| !repo.is_empty() && r == repo)
+            .filter_map(|(key, _, other)| {
+                let why = same_work(task, other).or_else(|| same_work(other, task))?;
+                Some(json!({"key": key, "why": why}))
+            })
+            .collect();
+        if !same.is_empty() {
+            row["same_work"] = json!(same);
+        }
+    }
 }
 
 /// `at` (µs) before `now`, in a few characters.

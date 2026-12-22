@@ -217,7 +217,9 @@ export type Focus =
   /** Facts: every entity the reader may read, rolled up with how many facts it holds, one picked (`entities/<type>/<key>`). */
   | { kind: "facts"; entity?: string[] }
   /** Waiting: what paired apps asked a local memory to remember, held for the person's approval. */
-  | { kind: "held" };
+  | { kind: "held" }
+  /** Feed: the memory's open agent sessions right now, while the org's live feed is on (studio/Feed.tsx). */
+  | { kind: "feed" };
 
 /** A predicate as a schema declares it: its value type, cardinality, allowed values or the types it refers to. */
 export type Predicate = {

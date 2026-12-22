@@ -500,6 +500,23 @@ async fn the_keyed_port_answers_the_orgs_keys_alone_and_never_as_its_admin() {
         let status = res.status().as_u16();
         let text = res.text().await.unwrap();
         assert!(status == 400 && !text.contains("priya"), "{status} {text}");
+        // Nor is it told it reads the live feed (`/me`'s `live_feed`, which lists the Studio's Feed): the local
+        // caller's alone.
+        let me: Value = http
+            .get(format!("http://127.0.0.1:{keyed}/me"))
+            .bearer_auth(key)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(
+            !me["capabilities"]
+                .to_string()
+                .contains("\"live_feed\":true"),
+            "{me}"
+        );
     }
     // A client set up with the served org names it, and is answered; another org is refused.
     for (org, want) in [("default", 200), ("acme", 400)] {

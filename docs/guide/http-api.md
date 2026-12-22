@@ -52,7 +52,9 @@ curl -s localhost:8080/sessions/end -d '{"session_id": "6512edd0-…", "transcri
   whose sessions alone it holds: a person named in `x-memstore-user` is told `{"live_feed": false}`). Each session
   there has a `task`, what it was asked to do in a few words, once the routing model has written it from the
   session's first request (null before, and where the server has no routing model); readers see that line, never the
-  request. Its `last` step is null until its first heartbeat.
+  request. Its `last` step is null until its first heartbeat. A session on the same work as others of the same read
+  (the same repository, and task lines that name the same issue or say most of the same) lists them in `same_work`,
+  each `{key, why}`. The Studio's Feed page shows this read, listed while `/me` says `live_feed`.
 - `/sessions/prs` reports what became of a pull request a session opened or pushed to (`merged`, `closed`,
   `reverted`, `regression`). A revert or a regression marks its sessions failed; a merge marks them succeeded
   (0.5, then 1 once it has stood 14 days).
@@ -73,7 +75,7 @@ Details of advice, runs and sessions: [advice.md](advice.md).
 | `POST /lessons` | `{space?, person?, key?, since?, limit?, days?, as_usage?}` | What it learned: each lesson with the runs it came from and the sessions it was served in, and how each went |
 | `POST /brief` | `{subject, refresh?}` | Where a subject stands (needs `extract.aggregates`) |
 | `POST /pin` | `{ttl_secs?}`, `{renew}`, `{release}` | A leased pin; read through it with `x-memstore-at: pin_…` or `?at=` |
-| `GET /me` | | The caller, their groups, selected scope and its `org`, memberships, the org's memory profile, and `capabilities`: for each org they belong to, `{admin, activity, review, lessons, advice_everyone}`, what the `/admin` reads of its admins, owner review, `/lessons` and `advice_usage` with `"person": "*"` would answer them (from the directory, so an org whose cell is down still says) |
+| `GET /me` | | The caller, their groups, selected scope and its `org`, memberships, the org's memory profile, and `capabilities`: for each org they belong to, `{admin, activity, review, lessons, advice_everyone, about, context, live_feed}`, what the `/admin` reads of its admins, owner review, `/lessons`, `advice_usage` with `"person": "*"`, `/about`, the context and the live feed (`/browse {"op": "live"}`) would answer them (from the directory, so an org whose cell is down still says) |
 | `GET /doctor` | | What the memory runs for this caller: extraction, compiling, advice and its evidence bar |
 | `GET /ready` | | 503 during startup, shutdown, or blocked directory or writer state. 200 when ready to receive traffic |
 

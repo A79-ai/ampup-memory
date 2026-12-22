@@ -9352,6 +9352,8 @@ async fn handle(
         //   platform's operator, or a super admin, signed in as themselves, who read all of the org's memory.
         // - `about`: the caller's own About you (`/about`): a person signed in as themselves, in the org;
         // - `context`: the org's and its teams' context (`/browse` `context`): whoever reads the org.
+        // - `live_feed`: the live feed (`/browse` `live`): whoever reads the org while its feed is on (on `serve --local`,
+        //   its own caller alone).
         // A server before these says neither, so a host hides those pages there.
         // `/admin` itself is refused to every key (a directory key manages its org's members only), to a provisioner
         // and on a server that identifies no one.
@@ -9373,6 +9375,7 @@ async fn handle(
                         "advice_everyone": reads_all && reads,
                         "about": themselves(&state, &via) && member,
                         "context": reads && member,
+                        "live_feed": reads && member && state.live.holds(&via) && state.live.on(d, o),
                     });
                     (o.clone(), can)
                 })
