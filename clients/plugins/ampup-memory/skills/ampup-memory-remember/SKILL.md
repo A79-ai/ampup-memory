@@ -34,7 +34,8 @@ Where no hook records the conversation (ChatGPT, Claude Desktop, Grok Bot, an ID
   `claude-code:my-repo:note`, or the meeting or thread it records (`call:2026-10-11`).
 - One memory per thing. If it changes later, remember the new version and say what it replaces.
 
-Then say in one line what was remembered and who can read it. The tool's answer says.
+Then say in one line that it was remembered, what it is about in general words, and who can read it (the tool's answer
+says). Don't repeat the text: where the conversation is recorded, a copy in it would outlive a forget of the note.
 
 ## Forget
 
