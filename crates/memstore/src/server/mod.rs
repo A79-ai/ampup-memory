@@ -4900,7 +4900,8 @@ fn episode_target(req: &Value) -> Result<(crate::AclTarget, &'static str, &str)>
 /// place a standing delete: a plain `source` no episode has yet retracts nothing and holds nothing back (an
 /// admin may still pre-block one), and a prefix, from anyone, takes only what exists now (a prefix with no
 /// episodes retracts 0). Answers `{"retracted": n, "episode_ids": [...]}`; an ingest key, which reads nothing,
-/// gets only the count.
+/// gets only the count. Nobody deletes by a source many notes share ([`notes_source`]: the team's rules, a person's
+/// kept notes): such a delete would hide every note written there later too, so each goes by its `episode_id`.
 async fn retract(
     state: &State,
     scope: &Scope,
@@ -4942,6 +4943,15 @@ async fn retract(
                 BadRequest("except is a list of episode ids, sent with source".into()).into(),
             );
         }
+    }
+    if let crate::AclTarget::Source(s) | crate::AclTarget::SourceExcept { source: s, .. } = &target
+        && notes_source(s)
+    {
+        return Err(BadRequest(format!(
+            "{s:?} holds many notes under one source, and a delete by it would also hold every note written there \
+             later: delete each note by its episode_id"
+        ))
+        .into());
     }
     let store = state.store.read().unwrap().clone();
     if let Some(key) = limited {
@@ -5610,6 +5620,13 @@ fn forget_source_targets(req: &Value) -> Result<(Vec<crate::AclTarget>, String)>
                 if !listable_remember_source(s) {
                     refuse_engine(s)?;
                 }
+                if notes_source(s) {
+                    return Err(Invalid(format!(
+                        "{s:?} holds many notes under one source, and a delete by it would also hold every note \
+                         written there later: forget each note by its id"
+                    ))
+                    .into());
+                }
                 out.push(crate::AclTarget::Source(s.to_string()));
             }
             Ok((out, format!("{} sources", a.len())))
@@ -5619,6 +5636,14 @@ fn forget_source_targets(req: &Value) -> Result<(Vec<crate::AclTarget>, String)>
         )
         .into()),
     }
+}
+
+/// Whether `source` is one many notes share: the team's rules ([`crate::note_facts::is_shared`]) or a person's kept
+/// notes ([`crate::keep::is_kept`]), each one sentence under the same source as every other of its kind. A delete by
+/// such a source holds for good for every episode written under it, later ones too, so each goes by its episode id.
+fn notes_source(source: &str) -> bool {
+    crate::note_facts::is_shared(source)
+        || crate::profile::author_of(source).is_some_and(|(_, rest)| crate::keep::is_kept(rest))
 }
 
 /// Whether `source` is in a family the server owns, by the family before its first `:` (case aside).
