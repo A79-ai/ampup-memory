@@ -226,7 +226,7 @@ list() {
 }
 
 link() {
-  local tag=${1:?access.sh link <tag> [amd64|arm64] [days]} arch=${2:-} days=${3:-3} archs f names=()
+  local tag=${1:?access.sh link <tag> [amd64|arm64] [days]} arch=${2:-} days=${3:-3} archs f url names=()
   [[ "$days" =~ ^[1-7]$ ]] || die "a signed link lasts 1 to 7 days"
   case "$arch" in "") archs="amd64 arm64" ;; amd64|arm64) archs=$arch ;; *) die "amd64 or arm64, not '$arch'" ;; esac
   for a in $archs; do
@@ -240,8 +240,10 @@ link() {
   echo "Download links, valid $days days (anyone with a link can download that file):"
   for f in "${names[@]}"; do
     echo "  $f"
-    gcloud storage sign-url "gs://$BUCKET/$tag/$f" --region $REGION --duration "${days}d" --impersonate-service-account "$SIGNER" \
-      --format 'value(signed_url)' 2> /dev/null | sed 's/^/    /'
+    url=$(gcloud storage sign-url "gs://$BUCKET/$tag/$f" --region $REGION --duration "${days}d" \
+      --impersonate-service-account "$SIGNER" --format 'value(signed_url)' 2> /dev/null) && [ -n "$url" ] ||
+      die "couldn't sign a link for $f: are you allowed to sign? (access.sh list; access.sh setup)"
+    echo "    $url"
   done
   cat <<EOF
 
