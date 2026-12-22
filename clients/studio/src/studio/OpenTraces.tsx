@@ -19,6 +19,7 @@ import type { Selection } from "../memory/types";
 import { ListBar, ListHead, ListSplit, Seg, SidePanel, SidePanelBar, useSidePanel, type HeadCol } from "./listKit";
 import { blocks, transcriptSteps } from "./openTrace";
 import { plural, Reply, stamp, Steps } from "./Trace";
+import { harnessName } from "./harness";
 import { HARNESS, shortTool, type Step } from "./traceSteps";
 
 /** One trace, as the list and the read answer it. */
@@ -44,12 +45,7 @@ interface Page extends OpenTrace {
 }
 
 const COLS: HeadCol[] = [{ label: "Trace" }, { label: "Agent" }, { label: "Repository" }, { label: "Last sent", num: true }];
-const HARNESSES: Record<string, string> = {
-  "claude-code": "Claude Code",
-  codex: "Codex",
-  "gemini-cli": "Gemini CLI",
-};
-const harnessOf = (t: OpenTrace) => HARNESSES[t.harness] ?? plain(t.harness, false);
+const harnessOf = (t: OpenTrace) => harnessName(t.harness);
 const titleOf = (t: OpenTrace) => (t.title && plain(t.title, false)) || "Untitled session";
 const sentAt = (at: string) => {
   const ms = Date.parse(at);
