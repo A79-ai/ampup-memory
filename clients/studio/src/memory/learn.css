@@ -2280,3 +2280,43 @@
 .rs-session-link {
   text-align: left;
 }
+
+/* Skills the reader may delete: a checkbox before each row (in a wider left gutter), and a bar over the list that
+   selects them all and deletes those picked. */
+.rs-pick {
+  --lv-x: 48px;
+}
+.rs-pick .lv-items > li {
+  position: relative;
+}
+.rs-pick-box,
+.rs-bulk > input {
+  width: auto;
+  flex: none;
+}
+.rs-pick-box {
+  position: absolute;
+  left: 18px;
+  top: 50%;
+  transform: translateY(-50%);
+  margin: 0;
+  cursor: pointer;
+}
+.rs-bulk {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-height: 44px;
+  padding: 0 16px 0 18px;
+  border-bottom: 1px solid var(--line);
+  font-size: 13px;
+}
+.rs-bulk > input {
+  margin: 0;
+  cursor: pointer;
+}
+.rs-bulk .rs-bulk-del {
+  margin-left: auto;
+  color: var(--error);
+  border-color: var(--error);
+}

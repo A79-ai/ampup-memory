@@ -82,6 +82,8 @@ type Summary = {
   title?: string | null;
   repo: string | null;
   path: string | null;
+  /** An imported skill kept as its importer's own: who imported it. */
+  owner?: string | null;
   /** When the version read was written (µs). */
   at?: number;
   graded: Graded;
@@ -96,6 +98,7 @@ type Row = Pick<
   Summary,
   | "key"
   | "name"
+  | "owner"
   | "origin"
   | "title"
   | "repo"
@@ -126,6 +129,8 @@ type Detail = Omit<Summary, "proposal"> & {
   body: string;
   proposal: Proposal | null;
   may_review: boolean;
+  /** An imported skill this reader may delete: they imported it, or they are an admin. */
+  may_delete?: boolean;
   /** A repository's skill the team imported a copy of too (both read by this reader): the copy, and whether it is the
    * same file. The repository's comes first: the copy is hidden from this reader's list. */
   imported_copy?: {
@@ -144,6 +149,8 @@ type Detail = Omit<Summary, "proposal"> & {
 type Paged = {
   skills: Row[];
   may_review?: boolean;
+  /** Who reads it, as a row's `owner` names them. */
+  me?: string;
   total?: number;
   attention_total?: number;
   repo_total?: number;
@@ -1305,9 +1312,12 @@ function SkillPage({
   onBack,
   onClose,
   onTrace,
+  onDeleted,
 }: {
   sel: Selection;
   skill: string;
+  /** Deleted: the list read again, the skill closed. */
+  onDeleted: () => void;
   /** Narrow, back to the list. */
   onBack: () => void;
   /** Closes the skill, back to the list alone. */
@@ -1383,6 +1393,16 @@ function SkillPage({
       .catch((e: Error) => setError(e.message))
       .finally(() => setCopyBusy(false));
   };
+  const [deleting, setDeleting] = useState(false);
+  const remove = () => {
+    if (!d || !confirm(`Delete ${d.title ?? d.name}? Every version of it is gone, for everyone who reads it.`)) return;
+    setDeleting(true);
+    setError(null);
+    call(sel, "skills", { op: "delete", skill })
+      .then(onDeleted)
+      .catch((e: Error) => setError(e.message))
+      .finally(() => setDeleting(false));
+  };
   const review = () => {
     setReviewing(true);
     setError(null);
@@ -1452,6 +1472,11 @@ function SkillPage({
           >
             <Icon name="refresh" size={13} />{" "}
             {reviewing ? "Reviewing…" : p ? "Review again" : "Review now"}
+          </button>
+        )}
+        {d.may_delete && (
+          <button type="button" className="btn" disabled={deleting} onClick={remove}>
+            {deleting ? "Deleting…" : "Delete"}
           </button>
         )}
       </SidePanelHead>
@@ -1559,6 +1584,10 @@ export function RepoSkills({
     | "failed_total"
   > | null>(null);
   const [mayReview, setMayReview] = useState(false);
+  const [me, setMe] = useState<string | null>(null);
+  // The skills picked to delete, by key.
+  const [picked, setPicked] = useState<Set<string>>(new Set());
+  const [deleting, setDeleting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [q, setQ] = useState("");
   // What the engine pages through (`limit`), and its counts: every skill `q` names, those needing attention, and
@@ -1620,6 +1649,7 @@ export function RepoSkills({
           offset === 0 ? r.skills : [...(was ?? []), ...r.skills],
         );
         setMayReview(r.may_review === true);
+        setMe(r.me ?? null);
         setCounts(
           typeof r.total === "number"
             ? {
@@ -1739,7 +1769,12 @@ export function RepoSkills({
   const attention = paged
     ? []
     : named.filter((s) => needsAttention(s.proposal));
+  // An admin deletes any imported skill, a person their own. One a person shared with the org shows its Delete on
+  // its page, which asks the engine who imported it.
+  const mayDelete = (s: Row) => s.origin === "imported" && (mayReview || (!!me && s.owner === me));
   const shown = paged ? all : proposed ? attention : named;
+  const deletable = shown.filter(mayDelete);
+  const allPicked = deletable.length > 0 && deletable.every((s) => picked.has(s.key));
   const allCount = paged ? counts.total : named.length;
   const attentionCount = paged ? counts.attention : attention.length;
   const repoSkills = paged
@@ -1773,6 +1808,25 @@ export function RepoSkills({
     byType ? (byType[o] ?? 0) : all.filter((s) => s.origin === o).length;
   const shut = () =>
     onOpen(proposed ? { kind: "skill-proposals" } : { kind: "repo-skills" });
+  // ponytail: one request a skill; a bulk op on the engine if people delete hundreds at once.
+  const removePicked = async () => {
+    const n = picked.size;
+    if (!confirm(`Delete ${n} ${n === 1 ? "skill" : "skills"}? Every version of each is gone, for everyone who reads it.`))
+      return;
+    setDeleting(true);
+    setError(null);
+    const failed: string[] = [];
+    for (const key of picked) {
+      await call(sel, "skills", { op: "delete", skill: key }).catch((e: Error) =>
+        failed.push(`${key}: ${e.message}`),
+      );
+    }
+    if (skill && picked.has(skill)) shut();
+    setPicked(new Set());
+    setDeleting(false);
+    if (failed.length) setError(`Not deleted: ${failed.join("; ")}`);
+    await read(0);
+  };
   // The search and filter: over the tiles, and beside an open skill over the list's column alone.
   const bar = list && (
           <ListBar title="Skills">
@@ -1954,6 +2008,10 @@ export function RepoSkills({
                     onBack={panel.back}
                     onClose={shut}
                     onTrace={(id) => onOpen({ kind: "conversation", id })}
+                    onDeleted={() => {
+                      shut();
+                      void read(0);
+                    }}
                   />
                 </SidePanel>
               )
@@ -1984,24 +2042,71 @@ export function RepoSkills({
                 </p>
               )}
             {shown.length > 0 && (
-              <ListHead cols={SKILL_COLS} />
-            )}
-            {shown.length > 0 && (
-              <ul className="lv-items">
-                {shown.map((s) => (
-                  <SkillItem
-                    key={s.key}
-                    s={s}
-                    on={s.key === skill}
-                    pick={() => {
-                      panel.show();
-                      open(s);
-                    }}
-                  />
-                ))}
-                {/* Reaching it reads the next page. */}
-                <li ref={end} aria-hidden />
-              </ul>
+              <div className={deletable.length ? "rs-pick" : undefined}>
+                {deletable.length > 0 && (
+                  <div className="rs-bulk">
+                    <input
+                      type="checkbox"
+                      aria-label="Select every skill you may delete"
+                      checked={allPicked}
+                      ref={(el) => {
+                        if (el) el.indeterminate = picked.size > 0 && !allPicked;
+                      }}
+                      onChange={() =>
+                        setPicked(allPicked ? new Set() : new Set(deletable.map((s) => s.key)))
+                      }
+                    />
+                    {picked.size ? (
+                      <>
+                        <b>{picked.size} selected</b>
+                        <button
+                          type="button"
+                          className="rs-icon-btn"
+                          aria-label="Clear the selection"
+                          onClick={() => setPicked(new Set())}
+                        >
+                          <Icon name="close" size={13} />
+                        </button>
+                        <button
+                          type="button"
+                          className="btn rs-bulk-del"
+                          disabled={deleting}
+                          onClick={removePicked}
+                        >
+                          {deleting ? "Deleting…" : "Delete"}
+                        </button>
+                      </>
+                    ) : (
+                      <span className="ap-muted">Select all</span>
+                    )}
+                  </div>
+                )}
+                <ListHead cols={SKILL_COLS} />
+                <ul className="lv-items">
+                  {shown.map((s) => (
+                    <SkillItem
+                      key={s.key}
+                      s={s}
+                      on={s.key === skill}
+                      pick={() => {
+                        panel.show();
+                        open(s);
+                      }}
+                      checked={mayDelete(s) ? picked.has(s.key) : undefined}
+                      onCheck={() =>
+                        setPicked((was) => {
+                          const next = new Set(was);
+                          if (next.has(s.key)) next.delete(s.key);
+                          else next.add(s.key);
+                          return next;
+                        })
+                      }
+                    />
+                  ))}
+                  {/* Reaching it reads the next page. */}
+                  <li ref={end} aria-hidden />
+                </ul>
+              </div>
             )}
             {loading && (
               <p className="ap-muted ap-small lv-pad">Reading more…</p>
@@ -2049,10 +2154,15 @@ function SkillItem({
   s,
   on,
   pick,
+  checked,
+  onCheck,
 }: {
   s: Row;
   on: boolean;
   pick: () => void;
+  /** Whether it is picked to delete; undefined where the reader may not delete it. */
+  checked?: boolean;
+  onCheck: () => void;
 }) {
   const g = s.graded;
   const judged = g.succeeded + g.failed;
@@ -2103,6 +2213,15 @@ function SkillItem({
           <span className="lv-c lv-c-end" data-meta="status">{badge(s.proposal)}</span>
         </span>
       </button>
+      {checked !== undefined && (
+        <input
+          type="checkbox"
+          className="rs-pick-box"
+          aria-label={`Select ${s.title ?? s.name}`}
+          checked={checked}
+          onChange={onCheck}
+        />
+      )}
     </li>
   );
 }
