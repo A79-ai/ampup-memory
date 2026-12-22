@@ -6,7 +6,7 @@
 //! rewording passes it), and a garbled sentence stands as garbled. And a team's task notes (`crate::advice`) copy
 //! standing rules into themselves, one kind of task at a time, so a rule is handed twice and lives in many places.
 //!
-//! This step, in the dream's loop ([`crate::dream::tick`]), does two things over a scope's standing rules:
+//! This step, in the dream's loop ([`crate::dream::tick`]), does three things over a scope's standing rules:
 //!
 //! 1. **Merges and rewrites.** One model call for the whole batch reads every standing rule (numbered `S1`, `S2`,
 //!    ...) and the people's kept notes that use their words, numbered by person as the share pass shows them, and
@@ -16,6 +16,10 @@
 //!    standing rule says. Those items are taken out, and each note so trimmed is written as a new version (its old
 //!    one stays readable and restorable, as every version of a note does), recorded in the note's history
 //!    (`kind: trimmed`).
+//!
+//! 3. **Contradictions.** One model call over the rules that stand after the merges names the pairs an agent
+//!    couldn't both follow. The team doesn't agree on those, so both of each pair are taken back (under
+//!    [`crate::keep::DISPUTER`], restorable): each person keeps their own note, and neither is the team's.
 //!
 //! **What crosses to the team is checked here, exactly as the share pass checks it.** A sentence is written only when
 //! the notes it cites come from at least [`crate::keep::people`] people, and every word of it the share's check
@@ -99,6 +103,8 @@ pub struct Report {
     pub merged: usize,
     pub rewritten: usize,
     pub retired: usize,
+    /// Standing rules taken back as they contradict another: the team doesn't agree, so neither is the team's.
+    pub disputed: usize,
     /// What the code refused, by why: the share's check of whose words a sentence uses among them.
     pub refused_by: BTreeMap<&'static str, usize>,
     /// Team task notes read, those trimmed, and the items taken out of them.
@@ -363,6 +369,14 @@ pub async fn step(
             r.failed += 1;
             eprintln!("dream rules {scope}: tidying the rules failed: {e:#}");
             rules.standing.clone()
+        }
+    };
+    let standing = match disputes(store, scope, ex, standing.clone(), until, &mut r).await {
+        Ok(s) => s,
+        Err(e) => {
+            r.failed += 1;
+            eprintln!("dream rules {scope}: checking the rules for contradictions failed: {e:#}");
+            standing
         }
     };
     if let Err(e) = trim_notes(store, scope, ex, &standing, notes, until, &mut r).await {
@@ -788,6 +802,78 @@ async fn merge(
         .filter(|(i, _)| !ended.contains(i))
         .map(|(_, x)| x.clone())
         .chain(written)
+        .collect())
+}
+
+/// The standing rules that contradict another, in one call ([`crate::keep::contradicting`]): both of each pair are
+/// taken back under [`crate::keep::DISPUTER`], restorable, so each person keeps their own note and the share pass
+/// shares neither again. Answers the rules that stand after.
+async fn disputes(
+    store: &Store,
+    scope: &Scope,
+    ex: &Extractor,
+    standing: Vec<Rule>,
+    until: Instant,
+    r: &mut Report,
+) -> Result<Vec<Rule>> {
+    if standing.len() < 2 || Instant::now() >= until {
+        return Ok(standing);
+    }
+    let texts: Vec<String> = standing.iter().map(|x| x.text.clone()).collect();
+    let (pairs, calls) = crate::keep::contradicting(ex, &texts, &[], &[]).await?;
+    r.calls += calls;
+    let at = |x: crate::keep::Ruled| match x {
+        crate::keep::Ruled::Standing(i) => Some(i),
+        _ => None,
+    };
+    let mut back: BTreeSet<usize> = BTreeSet::new();
+    for (a, b) in pairs {
+        let (Some(a), Some(b)) = (at(a), at(b)) else {
+            continue;
+        };
+        eprintln!(
+            "dream rules {scope}: these contradict: {} | {}",
+            standing[a].text, standing[b].text
+        );
+        back.extend([a, b]);
+    }
+    // A rule a person brought back by hand stays: only the other of its pair is taken back.
+    if !back.is_empty() {
+        let kept = crate::keep::chosen_by_people(
+            store,
+            scope,
+            back.iter().map(|i| standing[*i].id.clone()).collect(),
+        )
+        .await?;
+        back.retain(|i| !kept.contains(&standing[*i].id));
+    }
+    if back.is_empty() {
+        return Ok(standing);
+    }
+    let targets: Vec<crate::AclTarget> = back
+        .iter()
+        .map(|i| crate::AclTarget::Episode(standing[*i].id.clone()))
+        .collect();
+    store
+        .change_acl_all(
+            scope,
+            crate::keep::DISPUTER,
+            &targets,
+            &[crate::FORGOTTEN.to_string()],
+        )
+        .await?;
+    for i in &back {
+        eprintln!(
+            "dream rules: taken back in {scope}, it contradicts another: {}",
+            standing[*i].text
+        );
+    }
+    r.disputed += back.len();
+    Ok(standing
+        .into_iter()
+        .enumerate()
+        .filter(|(i, _)| !back.contains(i))
+        .map(|(_, x)| x)
         .collect())
 }
 
