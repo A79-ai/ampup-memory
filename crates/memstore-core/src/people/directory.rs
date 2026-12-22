@@ -1177,7 +1177,8 @@ pub struct SignIn {
     pub local_admin: Option<String>,
     /// Signed in with a provisioner key (the keys file's `"provisioner": true`): a sign-up service's, named by its
     /// keys-file row's id. It creates orgs, finishes setting up those it created (a built-in schema too, while one
-    /// has none), and sets orgs' limits, and nothing else ([`provisioner_may`]).
+    /// has none), sets orgs' limits, and lets members into an org that opens its traces, and nothing else
+    /// ([`provisioner_may`]).
     pub provisioner: Option<String>,
     /// Signed in with a platform key (the keys file's `"platform": "<name>"`), or acting through one: the platform's
     /// name. It reaches only the orgs made for its tenants ([`crate::people::tenants`]), the one each request names.
@@ -4870,8 +4871,9 @@ fn directory_key_may(
 /// The events that make `change`, checked against `dir` and what `actor` may do. Nothing is written.
 /// What a provisioner key ([`SignIn::provisioner`]) may change, and nothing else: create an org that doesn't exist
 /// (its first admin a plain email), and in an org it created (`created_by`), bind it to its Auth0 Organization
-/// while it is bound to none and make its ingest keys; and set any org's limits. What it may then do is an admin
-/// key's, as planned below.
+/// while it is bound to none and make its ingest keys; set any org's limits; and let one person at a time into an
+/// org that opens its members' traces (`open_traces`), as a plain member no admin removed: the sign-up service
+/// checked them, and the operator opened that org for people to join. What it may then do is an admin key's, as planned below.
 pub fn provisioner_may(dir: &Directory, key: &str, change: &Change) -> Result<()> {
     let org_name = change.org();
     if org_name == DEFAULT_ORG {
@@ -4928,8 +4930,33 @@ pub fn provisioner_may(dir: &Directory, key: &str, change: &Change) -> Result<()
             true => Ok(()),
             false => refuse!("no org {org_name}"),
         },
+        Change::Invite { members, .. } => {
+            if !dir.opens_traces(org_name) {
+                refuse!(
+                    "a provisioner key lets people into an org that opens its traces (open_traces) only, and {org_name:?} is not one"
+                );
+            }
+            let [m] = members.as_slice() else {
+                refuse!("a provisioner key lets in one person at a time");
+            };
+            let u = user_id(&m.user);
+            if m.role != Role::Member || !m.teams.is_empty() || !plain_email(&u) {
+                refuse!(
+                    "a provisioner key lets a person in by a plain email, as a member of no team"
+                );
+            }
+            // An admin's removal stands: only an admin's own invite undoes it.
+            if dir
+                .orgs
+                .get(org_name)
+                .is_some_and(|o| o.removed.contains(&u))
+            {
+                refuse!("an admin removed {u} from {org_name}: only its admins let them back in");
+            }
+            Ok(())
+        }
         _ => refuse!(
-            "a provisioner key creates orgs, sets up those it created, and sets orgs' limits: it may not {}",
+            "a provisioner key creates orgs, sets up those it created, sets orgs' limits, and lets members into an org that opens its traces: it may not {}",
             serde_json::to_value(change)
                 .ok()
                 .and_then(|v| v["op"].as_str().map(String::from))
