@@ -8290,11 +8290,22 @@ async fn handle(
             path.as_str(),
             "/sessions" | "/sessions/end" | "/sessions/prs" | "/sessions/live"
         );
-    let turns_route = !internal && (path == "/turns/search" || path == "/turns/read");
+    let turns_write_route = !internal && (path == "/turns" || path == "/turns/forget");
+    if turns_write_route && req.method() != hyper::Method::POST {
+        return Ok(reply(
+            StatusCode::METHOD_NOT_ALLOWED,
+            json!({"error": "POST {app, session_id, messages: [{id, role, content, at?, tool?}], repo?} to /turns, {app, session_id, seq?} to /turns/forget"}),
+        ));
+    }
+    let turns_route = !internal
+        && matches!(
+            path.as_str(),
+            "/turns/search" | "/turns/sessions" | "/turns/read"
+        );
     if turns_route && req.method() != hyper::Method::POST {
         return Ok(reply(
             StatusCode::METHOD_NOT_ALLOWED,
-            json!({"error": "POST {query?, session_id?, app?, role?, since?, until?, limit?} to /turns/search, {session_id, app?, from_seq?, limit?} to /turns/read"}),
+            json!({"error": "POST {query?, session_id?, app?, role?, since?, until?, limit?} to /turns/search, {app?, since?, limit?, offset?} to /turns/sessions, {session_id, app?, from_seq?, kind?, limit?} to /turns/read"}),
         ));
     }
     if sessions_route && req.method() != hyper::Method::POST {
@@ -8426,6 +8437,7 @@ async fn handle(
         && !transcripts_route
         && !local_usage_route
         && !turns_route
+        && !turns_write_route
         && !seed_route
         && !sessions_route
         && !digest_route
@@ -8477,8 +8489,14 @@ async fn handle(
     let hook_traffic = !internal && advice_calls::hook_end(&app, hook, view.hooked);
     // Its MCP calls on `/mcp` take their turn once the body says they are tool calls, answered in MCP; the rest now.
     let hook_turn_now = hook_traffic && (hook || path != "/mcp");
-    // `/remember` carries a hook's whole session, `/transcripts` a part of one's transcript.
-    let max_body = if ingest || remember_route || learn_route || transcripts_route || seed_route {
+    // `/remember` carries a hook's whole session, `/transcripts` a part of one's transcript, `/turns` messages of one.
+    let max_body = if ingest
+        || remember_route
+        || learn_route
+        || transcripts_route
+        || turns_write_route
+        || seed_route
+    {
         MAX_INGEST_BODY
     } else if runs_route || traces_route {
         MAX_RUNS_BODY
@@ -8596,6 +8614,7 @@ async fn handle(
         || remember_route
         || learn_route
         || transcripts_route
+        || turns_write_route
         || (sessions_route && path == "/sessions/end");
     let _admitted = match writes {
         true => {
@@ -11234,6 +11253,72 @@ async fn handle(
             },
         });
     }
+    if turns_write_route {
+        let who = who.expect("public port");
+        let store = state.store.read().unwrap().clone();
+        let forget = path == "/turns/forget";
+        // Off, it says so to whoever asks, as `/transcripts` does.
+        let kept = match forget {
+            true => Ok(true),
+            false => crate::transcripts::kept_in(&store, &scope).await,
+        };
+        let args: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+        let done = match kept {
+            Err(e) => Err(e),
+            Ok(false) => Ok(json!({"stored": 0, "off": true})),
+            Ok(true) => {
+                let writes = writes_for(
+                    &state,
+                    &via,
+                    &scope,
+                    sel_org.as_deref(),
+                    sel_team.as_deref(),
+                );
+                if !via.may_write() || writes != Writes::Scope || !view.is_main() {
+                    return Ok(reply(
+                        StatusCode::FORBIDDEN,
+                        json!({"error": format!("sessions on {scope} aren't kept here: keep them where its memory is written, on main")}),
+                    ));
+                }
+                turns::write(&state, &store, &scope, &who, &via, forget, &args).await
+            }
+        };
+        return Ok(match done {
+            Ok(v) => reply(StatusCode::OK, v),
+            Err(e) => match (
+                e.downcast_ref::<crate::transcripts::Refused>(),
+                e.downcast_ref::<crate::runs::Refused>(),
+            ) {
+                (Some(r), _) => reply(StatusCode::BAD_REQUEST, json!({"error": r.to_string()})),
+                (_, Some(r)) => reply(StatusCode::FORBIDDEN, json!({"error": r.to_string()})),
+                _ if e.is::<crate::turns_append::Busy>() => {
+                    let mut r = reply(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        json!({"error": e.to_string()}),
+                    );
+                    r.headers_mut().insert(
+                        hyper::header::RETRY_AFTER,
+                        hyper::header::HeaderValue::from_static("1"),
+                    );
+                    r
+                }
+                _ if crate::limits::LimitReached::of(&e).is_some()
+                    || e.downcast_ref::<crate::workspace::CapReached>().is_some() =>
+                {
+                    let (status, v) = ingest_reply(Err(e));
+                    reply(status, v)
+                }
+                _ => {
+                    eprintln!("turns failed: {e:#}");
+                    crate::report::failure("turns", &e);
+                    reply(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        json!({"error": "turns failed"}),
+                    )
+                }
+            },
+        });
+    }
     if turns_route {
         let who = who.expect("public port");
         let store = state.store.read().unwrap().clone();
@@ -11248,6 +11333,9 @@ async fn handle(
             };
             match path.as_str() {
                 "/turns/search" => turns::search(&store, &session, reader.as_ref(), &args).await,
+                "/turns/sessions" => {
+                    turns::sessions(&store, &session, reader.as_ref(), &args).await
+                }
                 _ => turns::read(&store, &session, reader.as_ref(), &args).await,
             }
         }
@@ -11255,11 +11343,14 @@ async fn handle(
         return Ok(match done {
             Ok(v) => {
                 let op = match path.as_str() {
-                    "/turns/search" => crate::usage::Op::Search,
+                    "/turns/search" | "/turns/sessions" => crate::usage::Op::Search,
                     _ => crate::usage::Op::Read,
                 };
                 crate::usage::METER.op(op, who.user());
                 reply(StatusCode::OK, v)
+            }
+            Err(e) if e.is::<crate::transcripts::Refused>() => {
+                reply(StatusCode::BAD_REQUEST, json!({"error": e.to_string()}))
             }
             Err(e) => match e.downcast_ref::<BadRequest>() {
                 Some(b) => reply(StatusCode::BAD_REQUEST, json!({"error": b.0})),
@@ -14033,6 +14124,9 @@ const LOCAL_USER_ROUTES: &[&str] = &[
     "/sessions/end",
     "/sessions/live",
     "/transcripts",
+    "/turns",
+    "/turns/forget",
+    "/turns/sessions",
     "/turns/search",
     "/turns/read",
     "/advice",
@@ -20849,7 +20943,7 @@ const DEFAULT_TOOLS: [&str; 9] = [
 ];
 
 /// The routes that background loops step aside for ([`crate::priority`]), including all agent tools.
-const INTERACTIVE_ROUTES: [&str; 16] = [
+const INTERACTIVE_ROUTES: [&str; 19] = [
     "/mcp",
     "/mcp/hook",
     "/sessions",
@@ -20861,6 +20955,9 @@ const INTERACTIVE_ROUTES: [&str; 16] = [
     "/lessons",
     "/advice-traces",
     "/transcripts",
+    "/turns",
+    "/turns/forget",
+    "/turns/sessions",
     "/turns/search",
     "/turns/read",
     "/advice",
@@ -25748,6 +25845,7 @@ async fn forget(
     let asked = episode_id;
     // Whether it is a note (not a record AmpUp Memory keeps of a session): records of their sessions may quote it.
     let note = std::sync::Mutex::new(false);
+    let named = (!state.fixed()).then_some(me);
     let (parts, records, (copies, mixed), overlapping, (ended, sessions), episode_id) = {
         store.invalidate(crate::SYSTEM_NS, crate::LEDGER);
         store.invalidate(&scope.namespace(), crate::EPISODES);
@@ -25756,6 +25854,19 @@ async fn forget(
             .ok()
             .flatten()
             .unwrap_or_else(|| asked.to_string());
+        // A block of the messages appended to a session is forgotten as any of them is, so none being appended
+        // meanwhile lands over the forget.
+        let doc = session.vis().document_of(&episode_id);
+        if let Some(doc) = doc.filter(|d| crate::transcripts::is_appended(d)) {
+            if crate::turns_append::forget_block(store, scope, who, named, doc).await? {
+                return Ok(format!(
+                    "forgot episode {episode_id}: every message it holds"
+                ));
+            }
+            return Err(
+                ToolError(format!("no episode {asked} remembered by {me} in {scope}")).into(),
+            );
+        }
         let of = std::sync::Mutex::new(None);
         session
             .sourced_by(store, &[episode_id.as_str()], |source| {
@@ -25772,7 +25883,6 @@ async fn forget(
         // would lead a second forget to the traces.
         let (copies, mixed) = match of.into_inner().unwrap() {
             Some(of) => {
-                let named = (!state.fixed()).then_some(me);
                 crate::otel::session_copies(store, scope, session.vis(), named, &of).await?
             }
             None => (vec![], 0),

@@ -167,7 +167,8 @@ ampup-memory apikey revoke laptop
 - An org made to publish traces (`open_traces: true`, which only the operator sets; its admins may set it false) shows
   each member's transcripts to every member signed in as themselves, never to a key (the operator's admin key included): read only, with no author, and
   with email addresses and home directories' names masked. Secrets are redacted as in every transcript; names, code
-  and anything else a session said are not. Only its author (or a forget by an admin) deletes one. A sign-up
+  and anything else a session said are not. Only its author (or a forget by an admin) deletes one. What an app
+  appends to a session with `POST /turns` is never shown: it stays its author's alone. A sign-up
   service's provisioner key may let people into such an org without an admin, one plain member at a time, never
   one an admin removed. A Claude Code session a member's own trace key sends (their personal ingest key, over
   OpenTelemetry) while the setting is on is opened the same way, as its conversation: never the account, organization or

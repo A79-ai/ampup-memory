@@ -70,6 +70,7 @@ curl -s localhost:8080/sessions/end -d '{"session_id": "6512edd0-…", "transcri
   `capabilities.open_traces` says whether the caller reads them.
   Claude Code sessions a member's own trace key sent over OpenTelemetry while the setting is on are among them, with no
   `repo`; one the plugin's hooks kept too is listed once, as the hooks' transcript.
+  Messages appended with `POST /turns` are not listed or read here, nor taken by `/forget {trace}`.
 - `/sessions/prs` reports what became of a pull request a session opened or pushed to (`merged`, `closed`,
   `reverted`, `regression`). A revert or a regression marks its sessions failed; a merge marks them succeeded
   (0.5, then 1 once it has stood 14 days).
@@ -84,8 +85,11 @@ Details of advice, runs and sessions: [advice.md](advice.md).
 | `POST /query` | `{"data": [[row, <query JSON>]]}` | Typed queries, passages, metrics ([schemas-and-queries.md](schemas-and-queries.md)) |
 | `POST /episode` | `{"data": [[row, episode_id, near_text?, max_chars?]]}` | An episode's text; `episode_id` may be a passage id a search showed (`9b26c2aadfb65ce3#0`) |
 | `POST /document` | `{"data": [[row, key, at_µs?, max?]]}` | A document's version at a time; a key ending in `/` lists |
+| `POST /turns` | `{app, session_id, messages: [{id, role, content, at?, tool?}], repo?}` | Keeps messages at the end of one of the caller's own sessions ([below](#your-own-sessions)) |
+| `POST /turns/sessions` | `{app?, since?, limit?, offset?}` | The caller's own sessions, newest first |
+| `POST /turns/forget` | `{app, session_id, seq?}` | Forgets one message appended to a session of the caller's, or all its messages and transcript |
 | `POST /turns/search` | `{query?, session_id?, app?, role?, since?, until?, limit?}` | The caller's own past sessions, by keyword ([below](#your-own-sessions)) |
-| `POST /turns/read` | `{session_id, app?, from_seq?, limit?}` | One of the caller's own sessions, its turns in order |
+| `POST /turns/read` | `{session_id, app?, from_seq?, kind?, limit?}` | One of the caller's own sessions, its turns in order |
 | `POST /browse` | `{op, path?, …}` | Memory as file trees: `sources/`, `entities/`, `skills/` |
 | `POST /facts/list` | `{entity?, entity_type?, predicate?, source?, tags?, status?, text?, limit?, cursor?}` | Facts the caller may read, newest first |
 | `POST /advice/list` | `{space?, category?, situation?, text?, …}` | Situations whose advice the caller may read, with evidence tallies |
@@ -215,22 +219,70 @@ curl -s localhost:8080/browse -d '{"op": "ls", "path": ["entities", "deal", "42"
 
 ### Your own sessions
 
-`/turns/search` and `/turns/read` answer from the transcripts the coding-agent hooks keep
-([coding-agents.md](coding-agents.md)), to the person whose sessions they are and to nobody else. Another member, an
+`/turns/search`, `/turns/sessions` and `/turns/read` answer from the transcripts the coding-agent hooks keep
+([coding-agents.md](coding-agents.md)) and the messages any app appends with `POST /turns`, to the person whose sessions they are and to nobody else. Another member, an
 admin, the operator and every service key get the answer an unknown session gets. `/search` and `/advice` never return a
 turn.
 
-- `/turns/search` with a `query` answers `{turns: [{session_id, app, repo, seq, role, at, episode_id, unit, snippet}],
+- `/turns/search` with a `query` answers `{turns: [{id, kind, session_id, app, repo, seq, role, at, episode_id, unit, snippet}],
   partial}`, best match first. `role` is `user`, `assistant` or `tool` (a tool's call or its result). `since` and `until`
   are dates or RFC 3339 times. `limit` is 10 by default, 50 at most. `partial: true` says that so much was sent lately
   that some of it wasn't searched yet. The first 8 KB of a turn are searched.
-- With no `query` it answers `{sessions: [{session_id, app, repo, title, first_at, last_at}], more}`, newest first.
-- `/turns/read` answers `{session_id, turns: [{…, text}], next_seq}`, from turn `from_seq` on, 20 turns by default, 200 or
-  about 1 MB at most. `next_seq` is where the next page starts, or null.
+- With no `query`, as `/turns/sessions` does, it answers `{sessions: [{session_id, app, repo, title, first_at, last_at}], more}`, newest first.
+  `first_at` is when the session began, and null while more than the server reads at once isn't indexed yet.
+- `/turns/read` answers `{session_id, turns: [{…, text}], next_seq, next_kind}`, from turn `from_seq` on, 20 turns by default, 200 or
+  about 1 MB at most. `next_seq` is where the next page starts, or null, and `next_kind` the `kind` to send with it.
 
-`seq` orders a session's turns and stays the same when a part of the transcript is sent again. It has gaps: it is the
+A turn's `kind` is `transcript` (sent by a hook to `/transcripts`) or `turns` (appended), each with numbers of its own;
+one session may hold both, the transcript's first. `id` names a turn whole.
+
+Of a transcript, `seq` orders the turns and stays the same when a part of the transcript is sent again. It has gaps: it is the
 transcript entry the turn's part starts at times 1,000,000, plus the turn's paragraph in that part (`unit`, which
 `get_episode` takes as `around: "p<unit>"` with the `episode_id`). `at` is when the part was sent.
+
+**Appending** is for trying out, and off unless the server sets `AMPUP_MEMORY_APPEND_TURNS=1`: until then `POST /turns`
+is refused (403), and everything else here goes on answering, forgetting included. Each call is a commit of its own to
+tables every other write shares, and a hosted catalog limits those: BigLake takes 5 updates of a table every 10 seconds.
+There (`AMPUP_MEMORY_PLATFORM=gcp`) a server sends 4 and lets appends use a quarter of them, so that they can't keep
+other writes from landing: one append every 10 seconds, for everyone on that server.
+More than that waits up to 20 seconds for its turn, then gets the `503` below. While other writes take the whole rate no
+append lands, and the `503` can take over a minute. Elsewhere, as on a local store, appends aren't held.
+
+`POST /turns` keeps up to 200 messages (2 MB, 256 KB each; 32 MB a session) at the end of the session
+`session_id` of `app`, which starts with its first. The server numbers them 1, 2, 3 with no gap, whichever server takes
+them, and answers `{first_seq, last_seq, stored, duplicates, messages: [{id, seq}]}` once they are committed.
+
+```bash
+curl -s localhost:8080/turns -d '{"app": "helpdesk", "session_id": "chat-42", "messages": [
+  {"id": "m1", "role": "user", "content": "Where is my order?"}]}'
+```
+
+- `id` is the client's own for the message. After a timeout, send the same request again: a message among the session's
+  last 200 keeps the number it got and is not stored twice. One older than that is stored again.
+- `role` is `user`, `assistant` or `tool`; `tool` names the tool called or answering. `at` is a time, never later than
+  the server's now.
+- Whose session it is comes from the sign-in, and only a person's is taken: every service key, a personal one too, is
+  refused (403). Two people's sessions of one app and id are two sessions.
+- Each call is a commit of its own, and stores the session's current block of up to 200 messages again with the new ones
+  in it. Send what belongs together (a question, the tools' results and the answer) in one call.
+- What looks like a secret is taken out, and personal identifiers where the org's `pii` setting is on. Where the memory
+  keeps no transcripts the answer is `{stored: 0, off: true}`.
+- `503` with `Retry-After` says that others kept writing to the same memory, or that no turn came up under the limit
+  above, and nothing was kept: send it again.
+- A server from before this route answers `{"ok": true}` to it and keeps nothing: an answer without `stored` is one.
+
+**Forgetting.** `POST /turns/forget` with `seq` forgets that message; without it, every message appended to the session,
+every part of its transcript sent to `/transcripts` and, of a Claude Code session, the OpenTelemetry records whose every
+span names the caller. When it answers, no version of the message is read, nor a fact that cites it. Sent again, the message is not
+kept (`forgotten: true` beside its `id`), and a forgotten session takes nothing more through `/turns` or `/transcripts`
+(`{stored: 0, forgotten: true}`). A message or part on its way when the session was forgotten is hidden as it lands.
+
+A delete by the session's source (`/retract`) takes the messages that had arrived by then, one still waiting to be kept
+too: that one is answered `forgotten: true` with no `seq`. What is sent after the delete is kept.
+
+It does not forget what a coding agent's hooks keep of the session elsewhere: its conversation as sent with each stop
+(`sessions/<id>/conversation`), the record written at its end, the hook's note (`<app>:<repo>:<session>`) and its row in
+the log of sessions. Those go on being read, and so do notes saved from it. `forget_memory` forgets one such episode.
 
 ### What it learned: `/lessons`
 

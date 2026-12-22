@@ -426,6 +426,7 @@ pub async fn renote(
         }
     }
     let going: HashSet<String> = old.values().flatten().cloned().collect();
+    let pinned = store.pin(scope, crate::MAIN).await?;
     // Each session's words, by its author and id: where they are best read from, and the episodes holding them.
     let mut words: Words = HashMap::new();
     // Sessions some of whose words their person forgot: none of it is read, its opening neither.
@@ -460,6 +461,12 @@ pub async fn renote(
         }
         if e.acl.is_empty() || e.acl.iter().any(|a| a == crate::FORGOTTEN) {
             forgot.insert((author.to_string(), id.to_string()));
+            continue;
+        }
+        // No note is made of messages appended to a session: it would not say which it came from, and so would
+        // outlast one its person forgets.
+        let doc = pinned.vis().document_of(&e.id);
+        if doc.is_some_and(crate::transcripts::is_appended) {
             continue;
         }
         let w = words

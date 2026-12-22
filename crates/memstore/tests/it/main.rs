@@ -84,6 +84,7 @@ extern "C" fn clean_environment() {
         std::env::set_var("AMPUP_MEMORY_TEST", "reads_apart_ms=50");
         // The nightly window opens by the clock: a test run at night had it take part.
         std::env::set_var("AMPUP_MEMORY_MAINTAIN_WINDOW", "off");
+        std::env::set_var("AMPUP_MEMORY_APPEND_TURNS", "1");
     }
 }
 

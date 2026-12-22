@@ -84,6 +84,18 @@ export interface Advice {
 /** Where a session is when it asks: moving to the next step, choosing an approach, stuck, or done. */
 export type Moment = "next" | "fork" | "stuck" | "done";
 
+/** One message of a session, as `memory.sessions.append` takes it. */
+export interface Message {
+  /** Your own id for it, the same each time you send it. */
+  id: string;
+  role: "user" | "assistant" | "tool";
+  content: string;
+  /** When: RFC 3339, or microseconds since the epoch; now if you leave it out. */
+  at?: string | number;
+  /** The tool an assistant message calls, or a tool message answers for. */
+  tool?: string;
+}
+
 /**
  * A failed call: `status` is the HTTP status, or 0 when the server couldn't be reached or didn't answer in time (the
  * underlying error is its `cause`). `retryAfter` is in seconds, on a 429 or 503.
@@ -135,6 +147,8 @@ export class AmpUpMemory {
   readonly server: string;
   /** A platform key's tenants: ensure, get, list, delete, forgetUser. */
   readonly tenants: Tenants;
+  /** The word-for-word messages of the user's own sessions: append, list, get, search, forget. */
+  readonly sessions: Sessions;
   private readonly token: string | null;
   private readonly headers: Record<string, string>;
   private readonly tenant?: string;
@@ -152,6 +166,7 @@ export class AmpUpMemory {
     this.tenantName = opts.tenantName;
     this.timeoutMs = opts.timeoutMs ?? 60_000;
     this.tenants = new Tenants(this);
+    this.sessions = new Sessions(this);
   }
 
   /** The server, org, team and sign-in that `ampup-memory-client join` saved for a context. */
@@ -424,6 +439,68 @@ export class Tenants {
   async forgetUser(tenant: string, user: string): Promise<Json> {
     const path = `${tenantPath(tenant)}/users/${percentEncode(id("user", user))}/forget`;
     return (await this.memory["call"]("POST", path, undefined, false)) ?? {};
+  }
+}
+
+/**
+ * The word-for-word messages of the signed-in user's own sessions: `memory.sessions`. Theirs alone: every call is about
+ * the user the token signs in, and a key has none.
+ */
+export class Sessions {
+  constructor(private readonly memory: AmpUpMemory) {}
+
+  /**
+   * Keep `messages` (at most 200, 2 MB) at the end of a session, which starts with its first. The server numbers them
+   * from 1: `{first_seq, last_seq, stored, duplicates, messages}`, `messages` giving each one's `seq`. Safe to send
+   * again, as after a timeout: a message whose `id` is among the session's last 200 keeps the number it got and isn't
+   * stored twice. `off: true` where the memory keeps no sessions, `forgotten: true` where the user forgot this one.
+   */
+  append(app: string, sessionId: string, messages: Message[], opts: { repo?: string } = {}): Promise<Json> {
+    return this.post("/turns", { app, session_id: sessionId, messages, ...opts }, "stored");
+  }
+
+  /** The user's sessions, the latest first: `{sessions, more}`. */
+  list(opts: { app?: string; since?: string; limit?: number; offset?: number } = {}): Promise<Json> {
+    return this.post("/turns/sessions", opts, "sessions");
+  }
+
+  /**
+   * A session's messages in order: `{turns, next_seq, next_kind}`. For the next page pass `next_seq` as `fromSeq` and
+   * `next_kind` as `kind`.
+   */
+  get(sessionId: string, opts: { app?: string; fromSeq?: number; kind?: string; limit?: number } = {}): Promise<Json> {
+    const { fromSeq, ...rest } = opts;
+    return this.post("/turns/read", { session_id: sessionId, from_seq: fromSeq, ...rest }, "turns");
+  }
+
+  /** The messages that match `query`'s words, best first: `{turns, partial}`. */
+  search(
+    query: string,
+    opts: { app?: string; sessionId?: string; role?: string; since?: string; until?: string; limit?: number } = {},
+  ): Promise<Json> {
+    const { sessionId, ...rest } = opts;
+    return this.post("/turns/search", { query, session_id: sessionId, ...rest }, "turns");
+  }
+
+  /**
+   * Forget one message, or with no `seq` every message and transcript kept of the session: sent again, neither is
+   * kept. What a coding agent's hooks keep of the session elsewhere (its conversation, its end, its note) and notes
+   * saved from it stay. False where the user has no such message or session.
+   */
+  async forget(app: string, sessionId: string, seq?: number): Promise<boolean> {
+    return (await this.post("/turns/forget", { app, session_id: sessionId, seq }, "forgotten")).forgotten;
+  }
+
+  /**
+   * One call. A server from before these routes answers any path with a success that says nothing: an error here, so
+   * messages it dropped are never taken for kept.
+   */
+  private async post(path: string, body: Json, says: string): Promise<Json> {
+    const out = await this.memory["call"]("POST", path, body);
+    if (!out || typeof out !== "object" || !(says in out)) {
+      throw new AmpUpMemoryError(200, `${path}: this server keeps no session messages: update it`);
+    }
+    return out;
   }
 }
 

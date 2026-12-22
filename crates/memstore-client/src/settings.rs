@@ -636,6 +636,7 @@ settings! {
     TRAIN_LOG = "AMPUP_MEMORY_TRAIN_LOG": String, TEXT, None, plain, "Where the model calls of orgs that turned train_log on are kept whole; unset or off, nowhere.";
     PROFILE = "AMPUP_MEMORY_PROFILE": bool, SWITCH, Some(false), plain, "Fold each person's notes into a profile where no org or team says.";
     TRANSCRIPTS = "AMPUP_MEMORY_TRANSCRIPTS": bool, SWITCH, Some(true), plain, "Keep coding-agent sessions' whole transcripts where no org or team says.";
+    APPEND_TURNS = "AMPUP_MEMORY_APPEND_TURNS": bool, SWITCH, Some(false), plain, "Take the messages apps append to a person's sessions: for trying out.";
 }
 
 /// A setting of what runs on a person's machine, which no command checks first: a value that can't be read stops

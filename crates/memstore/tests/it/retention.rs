@@ -1153,6 +1153,233 @@ async fn old_messages_age_out_for_everyone_and_a_purge_removes_them() {
     assert!(!files_with(&index_dir, "xqscriptmore").is_empty());
     let body = turns().await;
     assert!(body.contains("xqscriptmore"), "{body}");
+    // Messages appended to a session (`/turns`). One she forgets is in no version anyone reads, nor is a fact that
+    // cites its block, by the time the forget answers; sent again it is not kept, long after it was one of the last;
+    // and the next sync takes it out of the index's files. What was sent beside it stays.
+    let ask = async |path: &str, req: Value| -> Value {
+        let (status, body) = post(&format!("{s}{path}?org=acme"), &carol, &req).await;
+        assert_eq!(status, 200, "{path}: {body}");
+        serde_json::from_str(&body).unwrap()
+    };
+    let append = async |app: &str, session: &str, messages: &[(&str, &str)]| -> Value {
+        let messages: Vec<Value> = messages
+            .iter()
+            .map(|(id, said)| json!({"id": id, "role": "user", "content": said}))
+            .collect();
+        ask(
+            "/turns",
+            json!({"app": app, "session_id": session, "messages": messages}),
+        )
+        .await
+    };
+    let of = |app: &str, session: &str| json!({"app": app, "session_id": session});
+    let carols = memstore::Principal::new("carol@acme.com", &["acme"]);
+    let block = async |app: &str, session: &str| -> Vec<String> {
+        let vis = store.fresh_visibility(&acme, "main").await.unwrap();
+        vis.document_versions(&format!("transcripts/{app}/{session}/t0000000001"))
+            .into_iter()
+            .flat_map(|(_, v)| v.into_iter().map(String::from))
+            .collect()
+    };
+    append(
+        "helpdesk",
+        "s-xqapp",
+        &[("m1", "xqappkept reset"), ("m2", "xqappgone secret")],
+    )
+    .await;
+    append("helpdesk", "s-xqapp", &[("m3", "xqapplater thanks")]).await;
+    let versions = block("helpdesk", "s-xqapp").await;
+    assert_eq!(versions.len(), 2);
+    let mut cites = Fact::new("deal:xqappfact", "owner", "xqappfact");
+    cites.source_episodes = [versions[0].clone().into()].into();
+    store
+        .commit(&acme, "carol@acme.com", &[], &[cites])
+        .await
+        .unwrap();
+    let cited = async || {
+        store.fresh_visibility(&acme, "main").await.unwrap();
+        let facts = store.read(&acme, &carols, None).await.unwrap();
+        facts.iter().any(|f| f.entity.contains("xqappfact"))
+    };
+    assert!(cited().await, "she reads the fact her message gave");
+    sync_turns().await;
+    assert!(!files_with(&index_dir, "xqappgone").is_empty());
+    let mut one = of("helpdesk", "s-xqapp");
+    one["seq"] = json!(2);
+    let v = ask("/turns/forget", one).await;
+    assert_eq!(v["forgotten"], true, "{v}");
+    let by_id: Vec<&str> = versions.iter().map(String::as_str).collect();
+    let old = reads(s, "?org=acme", &carol, &by_id).await;
+    assert!(
+        !old.as_ref().is_some_and(|r| r.contains("xqapp")),
+        "an old version is read: {old:?}"
+    );
+    assert!(!cited().await, "a fact outlived the message it came from");
+    let v = ask("/turns/read", of("helpdesk", "s-xqapp"))
+        .await
+        .to_string();
+    assert!(
+        v.contains("xqappkept") && v.contains("xqapplater") && !v.contains("xqappgone"),
+        "{v}"
+    );
+    let v = ask("/turns/search", json!({"query": "xqappgone secret"}))
+        .await
+        .to_string();
+    assert!(!v.contains("xqappgone"), "{v}");
+    for start in [0, 200] {
+        let more: Vec<(String, String)> = (start..start + 200)
+            .map(|i| (format!("n{i}"), format!("filler {i}")))
+            .collect();
+        let more: Vec<(&str, &str)> = more.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
+        append("helpdesk", "s-xqapp", &more).await;
+        let v = append("helpdesk", "s-xqapp", &[("m2", "xqappgone secret")]).await;
+        assert_eq!(
+            (&v["stored"], &v["messages"][0]["forgotten"]),
+            (&json!(0), &json!(true)),
+            "{v}"
+        );
+    }
+    sync_turns().await;
+    assert_eq!(files_with(&index_dir, "xqappgone"), Vec::<PathBuf>::new());
+    // Forgetting a block by its episode's id (`/forget`) forgets every message in it, in every version.
+    append("helpdesk", "s-xqblock", &[("m1", "xqblockgone one")]).await;
+    append("helpdesk", "s-xqblock", &[("m2", "xqblockgone two")]).await;
+    let versions = block("helpdesk", "s-xqblock").await;
+    ask("/forget", json!({"episode_id": versions[0]})).await;
+    let v = append(
+        "helpdesk",
+        "s-xqblock",
+        &[("m1", "xqblockgone one"), ("m3", "xqblocknew")],
+    )
+    .await;
+    assert_eq!(
+        (&v["stored"], &v["last_seq"]),
+        (&json!(1), &json!(3)),
+        "{v}"
+    );
+    let by_id: Vec<&str> = versions.iter().map(String::as_str).collect();
+    let old = reads(s, "?org=acme", &carol, &by_id).await;
+    assert!(
+        !old.as_ref().is_some_and(|r| r.contains("xqblockgone")),
+        "{old:?}"
+    );
+    let v = ask("/turns/read", of("helpdesk", "s-xqblock"))
+        .await
+        .to_string();
+    assert!(
+        v.contains("xqblocknew") && !v.contains("xqblockgone"),
+        "{v}"
+    );
+    // A session forgotten whole, with parts of a transcript and messages appended: neither kind is read, and neither
+    // route takes more of it.
+    let part = |from: u64| {
+        json!({"harness": "claude-code", "repo": "launch", "session_id": "s-xqmixed", "from": from,
+               "text": "User:\n  xqmixedpart plan"})
+    };
+    let v = ask("/transcripts", part(0)).await;
+    assert_eq!(v["kept"], true, "{v}");
+    append("claude-code", "s-xqmixed", &[("m1", "xqmixedturn plan")]).await;
+    let v = ask("/turns/read", of("claude-code", "s-xqmixed"))
+        .await
+        .to_string();
+    assert!(
+        v.contains("xqmixedpart") && v.contains("xqmixedturn"),
+        "{v}"
+    );
+    let v = ask("/turns/forget", of("claude-code", "s-xqmixed")).await;
+    assert_eq!(v["forgotten"], true, "{v}");
+    for from in [0, 7] {
+        let v = ask("/transcripts", part(from)).await;
+        assert_eq!(
+            (&v["kept"], &v["forgotten"]),
+            (&json!(false), &json!(true)),
+            "{v}"
+        );
+    }
+    let v = append("claude-code", "s-xqmixed", &[("m2", "xqmixedturn again")]).await;
+    assert_eq!(
+        (&v["stored"], &v["forgotten"]),
+        (&json!(0), &json!(true)),
+        "{v}"
+    );
+    let v = ask("/turns/read", of("claude-code", "s-xqmixed"))
+        .await
+        .to_string();
+    assert!(
+        !v.contains("xqmixed ") && !v.contains("xqmixedpart") && !v.contains("xqmixedturn"),
+        "{v}"
+    );
+    // A part whose server hadn't heard of the forget when it took it, and died once it had committed it: read by no
+    // one from the first, whatever reads, and its text goes with the purge below.
+    let late = Episode::sourced(
+        "mcp:remember_memory:carol@acme.com:memstore:transcript:claude-code:launch:s-xqmixed",
+        b"User:\n  xqmixedlate plan",
+        &["user:carol@acme.com"],
+    )
+    .version_of("transcripts/claude-code/s-xqmixed/00000009")
+    .without_text_index();
+    let late_id = late.episode_id.clone();
+    store
+        .commit(&acme, "carol@acme.com", &[late], &[])
+        .await
+        .unwrap();
+    let vis = store.fresh_visibility(&acme, "main").await.unwrap();
+    assert!(
+        !vis.can_see_episode(&late_id, &carols),
+        "a late part is read"
+    );
+    // The server has heard of it once it reads what was committed after it.
+    let after = seed(&store, &acme, "slack:C1:late", "xqafterlate", DAY).await;
+    until(
+        s,
+        "?org=acme",
+        &carol,
+        &[after.as_str()],
+        "a message committed after the late part",
+        |r| r.as_ref().is_some_and(|r| r.contains("xqafterlate")),
+    )
+    .await;
+    sync_turns().await;
+    for (path, req) in [
+        ("/turns/read", of("claude-code", "s-xqmixed")),
+        ("/turns/search", json!({"query": "xqmixedlate plan"})),
+        ("/turns/sessions", json!({})),
+        ("/episode", json!({"data": [[0, late_id]]})),
+    ] {
+        let v = ask(path, req).await.to_string();
+        assert!(!v.contains("xqmixedlate"), "{path}: {v}");
+        assert!(path != "/turns/sessions" || !v.contains("s-xqmixed"), "{v}");
+    }
+    assert_eq!(files_with(&index_dir, "xqmixedlate"), Vec::<PathBuf>::new());
+    assert!(!in_files("xqmixedlate").is_empty());
+    // A block last written 100 days ago, for the policy below.
+    append("helpdesk", "s-xqappaged", &[("m1", "xqappaged told")]).await;
+    let recent = block("helpdesk", "s-xqappaged").await.remove(0);
+    let body = store
+        .episode_bodies(&acme, vec![recent.clone()])
+        .await
+        .unwrap();
+    let mut aged = Episode::sourced(
+        "mcp:remember_memory:carol@acme.com:memstore:transcript:helpdesk::s-xqappold",
+        &body[&recent],
+        &["user:carol@acme.com"],
+    )
+    .version_of("transcripts/helpdesk/s-xqappold/t0000000001")
+    .without_text_index();
+    aged.occurred_at = chrono::Utc::now().timestamp_micros() - 100 * DAY;
+    store
+        .commit(&acme, "carol@acme.com", &[aged], &[])
+        .await
+        .unwrap();
+    let t = Instant::now();
+    loop {
+        let v = ask("/turns/read", of("helpdesk", "s-xqappold")).await;
+        if v.to_string().contains("xqappaged told") {
+            break;
+        }
+        assert!(t.elapsed() < Duration::from_secs(20), "{v}");
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
     let (status, body) = admin_as(
         s,
         &alice,
@@ -1186,6 +1413,21 @@ async fn old_messages_age_out_for_everyone_and_a_purge_removes_them() {
             "{t} still indexed"
         );
     }
+    // Nor is the aged-out block read, or its message kept when it is sent again; one from today stays.
+    let v = ask("/turns/read", of("helpdesk", "s-xqappold"))
+        .await
+        .to_string();
+    assert!(!v.contains("xqappaged"), "an aged-out message is read: {v}");
+    let v = append("helpdesk", "s-xqappold", &[("m1", "xqappaged told")]).await;
+    assert_eq!(
+        (&v["stored"], &v["messages"][0]["forgotten"]),
+        (&json!(0), &json!(true)),
+        "{v}"
+    );
+    let v = ask("/turns/read", of("helpdesk", "s-xqappaged"))
+        .await
+        .to_string();
+    assert!(v.contains("xqappaged told"), "{v}");
     // A delete by the young session's source takes its turns at once, then out of the index's files, while another
     // session's stay. The same part written again stays out, and a later one under that source is found.
     let part = json!({"harness": "claude-code", "repo": "launch", "session_id": "s-xqbeside", "from": 0,
@@ -1277,7 +1519,13 @@ async fn old_messages_age_out_for_everyone_and_a_purge_removes_them() {
     // The record whose note aged out went with it; the one naming the young message alone stays.
     assert_eq!(in_files(&served_keys[1]), Vec::<PathBuf>::new());
     assert!(!in_files(&served_keys[2]).is_empty(), "went with the purge");
-    for t in ["xqscriptfirst", "xqscriptmore"] {
+    for t in [
+        "xqscriptfirst",
+        "xqscriptmore",
+        "xqmixedpart",
+        "xqmixedturn",
+        "xqmixedlate",
+    ] {
         assert_eq!(in_files(t), Vec::<PathBuf>::new(), "{t} still stored");
     }
     for t in [

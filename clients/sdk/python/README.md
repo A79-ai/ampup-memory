@@ -759,6 +759,11 @@ those.
 | `Session.advice(question=None, *, moment, conversation)` | `POST /advice` | advice for the task or the step at hand, recorded in the session |
 | `Session.end(outcome, reward, *, transcript, reason, usage, keep, graded)` | `POST /sessions/end` | `{ended, served, session_id}` |
 | `end_session(session_id, outcome, reward, *, transcript, reason, task)` | `POST /sessions/end` | the same, for a session by its id |
+| `sessions.append(app, session_id, messages, *, repo)` | `POST /turns` | keeps a session's messages, word for word: `{first_seq, last_seq, stored, duplicates, messages}`; safe to send again. For trying out: the server refuses it unless `AMPUP_MEMORY_APPEND_TURNS=1` is set there |
+| `sessions.list(*, app, since, limit, offset)` | `POST /turns/sessions` | `{sessions, more}`: the user's own, the latest first |
+| `sessions.get(session_id, *, app, from_seq, kind, limit)` | `POST /turns/read` | `{turns, next_seq, next_kind}`: its messages in order |
+| `sessions.search(query, *, app, session_id, role, since, until, limit)` | `POST /turns/search` | `{turns, partial}`: the messages that match |
+| `sessions.forget(app, session_id, seq=None)` | `POST /turns/forget` | whether there was one: a message, or all the session's messages and transcript |
 | `advice(question)` | `POST /advice` | advice outside any session |
 | `call_tool(name, arguments)` | `POST /mcp` | one of the server's MCP tools (`start_session`, `get_advice`, `search_memory`, ...): its text |
 | `reward(run_id, reward, reason=None)` | `POST /runs/reward` | the id; rewards an ended session (written within a minute of its end) or a run |

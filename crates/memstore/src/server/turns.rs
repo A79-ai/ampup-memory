@@ -1,5 +1,5 @@
-//! `POST /turns/search`, `POST /turns/read` and the `search_sessions` tool: a person's own past sessions, turn by turn
-//! ([`crate::turns`]).
+//! `POST /turns/search`, `/turns/sessions`, `/turns/read` and the `search_sessions` tool: a person's own past sessions,
+//! turn by turn ([`crate::turns`]); `POST /turns` and `/turns/forget`, which add to them ([`crate::turns_append`]).
 //!
 //! Whose they are is the caller's sign-in's to say ([`reader`]), whatever the request holds. A caller with no sessions of
 //! their own to read here is not refused in words of its own: they get what a person gets who names a session that
@@ -7,9 +7,9 @@
 
 use serde_json::{Value, json};
 
-use super::{BadRequest, Principal, Session, SignIn, State, Store, own_acl};
+use super::{BadRequest, Principal, Scope, Session, SignIn, State, Store, own_acl, provenance};
 use crate::search::turns::Filter;
-use crate::turns::Reader;
+use crate::turns::{KINDS, Reader};
 
 /// The tool's name.
 pub(super) const TOOL: &str = "search_sessions";
@@ -138,12 +138,60 @@ pub(super) async fn search(
     let filter = filter(args)?;
     let limit = number(args, "limit")?.unwrap_or(10).clamp(1, 50) as usize;
     match word(args, "query") {
-        None => crate::turns::sessions(store, session, who, &filter, limit).await,
+        None => crate::turns::sessions(store, session, who, &filter, 0, limit).await,
         Some(q) => {
             let q: String = q.chars().take(MAX_QUERY).collect();
             crate::turns::search(store, session, who, &q, &filter, limit).await
         }
     }
+}
+
+/// `/turns/sessions`: the reader's sessions, newest first.
+pub(super) async fn sessions(
+    store: &Store,
+    session: &Session,
+    who: Option<&Reader>,
+    args: &Value,
+) -> anyhow::Result<Value> {
+    let limit = number(args, "limit")?.unwrap_or(20).clamp(1, 200) as usize;
+    let offset = number(args, "offset")?.unwrap_or(0) as usize;
+    let filter = Filter {
+        role: None,
+        ..filter(args)?
+    };
+    crate::turns::sessions(store, session, who, &filter, offset, limit).await
+}
+
+/// What `/turns` or `/turns/forget` (`forget`) answers: for a person's own sessions alone, as `/transcripts` keeps them.
+pub(super) async fn write(
+    state: &State,
+    store: &Store,
+    scope: &Scope,
+    who: &Principal,
+    via: &SignIn,
+    forget: bool,
+    args: &Value,
+) -> anyhow::Result<Value> {
+    let acl = own_acl(state, who, via, "session")?;
+    let signed = provenance(who, "");
+    if forget {
+        let copies_of = (!state.fixed()).then_some(who.user());
+        return crate::turns_append::forget(store, scope, who, &signed, copies_of, args).await;
+    }
+    if !crate::turns_append::on() {
+        return Err(crate::runs::Refused(
+            "this server takes no appended messages: POST /turns is for trying out and off by default \
+             (AMPUP_MEMORY_APPEND_TURNS=1 turns it on)"
+                .into(),
+        )
+        .into());
+    }
+    let by = crate::turns_append::Writer {
+        who,
+        acl: &acl,
+        signed: &signed,
+    };
+    crate::turns_append::append(store, scope, &by, args).await
 }
 
 /// `/turns/read`: a session's turns in order.
@@ -159,12 +207,16 @@ pub(super) async fn read(
     }
     let from = number(args, "from_seq")?.unwrap_or(0);
     let limit = number(args, "limit")?.unwrap_or(20).clamp(1, 200) as usize;
+    let kind = word(args, "kind");
+    if kind.as_deref().is_some_and(|k| !KINDS.contains(&k)) {
+        return Err(BadRequest(format!("kind is one of {}", KINDS.join(", "))).into());
+    }
     let filter = Filter {
         app: asked.app,
         session: asked.session,
         ..Default::default()
     };
-    crate::turns::read(store, session, who, &filter, from, limit).await
+    crate::turns::read(store, session, who, &filter, from, kind.as_deref(), limit).await
 }
 
 /// The tool's answer: a line a turn (or a session), and how to read around one.

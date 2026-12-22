@@ -6539,6 +6539,19 @@ impl Committed {
     }
 }
 
+/// What became of a [`Store::commit_checked`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Checked {
+    Committed,
+    /// Main isn't what the writer read any more, or never stood still long enough: nothing was committed.
+    Changed,
+    /// The writer may write no more: nothing was committed.
+    Refused,
+}
+
+/// How often [`Store::commit_checked`] reads main again when others keep committing to the scope.
+const CHECKED_TRIES: usize = 40;
+
 /// A commit waiting for the group-commit leader.
 struct PendingCommit {
     scope: Scope,
@@ -8242,6 +8255,136 @@ impl Store {
         facts: &[Fact],
     ) -> Result<String> {
         self.commit_on(scope, MAIN, actor, episodes, facts).await
+    }
+
+    /// Commits `episodes` on main, with `narrowed` (episodes main holds, as [`Store::current_episodes_seen_where`]
+    /// gives them, no body, under the ACL they get), in one commit that lands only on a state of main that `holds`
+    /// passes: a writer that worked out what to write from what it read is never committed over what another server
+    /// wrote since. A commit of anyone else's in the scope doesn't stop it: main is read again and `holds` asked again,
+    /// the rows already written. [`Store::commit`] has no such check: it lands on whatever main is.
+    ///
+    /// `deleted`: a source, and when it was last deleted as the writer read it ([`Store::source_deleted_at`]): a delete of
+    /// it since stops the commit too, as what is written may have arrived before that delete.
+    ///
+    /// `may`: whether the writer may still write, asked of the directory read after the rows are written, so of
+    /// someone removed meanwhile nothing is committed that the erasure of what they wrote has gone past.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn commit_checked(
+        &self,
+        scope: &Scope,
+        actor: &str,
+        episodes: &[Episode],
+        narrowed: &[Episode],
+        holds: &(dyn Fn(&Vis) -> bool + Send + Sync),
+        deleted: Option<(&str, Option<i64>)>,
+        may: &(dyn Fn(&directory::Directory) -> bool + Send + Sync),
+    ) -> Result<Checked> {
+        let _losing = (!narrowed.is_empty()).then(|| Losing::of(scope.namespace()));
+        let _writes = RequestWrites::to(scope);
+        self.check_fence()?;
+        episode_types::check_stored(episodes)?;
+        validate_write(episodes, &[])?;
+        validate_write(narrowed, &[])?;
+        // Taking memory away goes on in an org that may take no more ([`Store::change_acl_all`]).
+        let adds = narrowed.is_empty();
+        if adds && let Some(l) = crate::limits::write_gate(scope.org_name()) {
+            return Err(l.into());
+        }
+        let sources: Vec<&str> = episodes.iter().map(|e| e.source.as_str()).collect();
+        let (mut capped, mut room) = (None, None);
+        if adds {
+            capped = workspace::reserve(self, episodes.len()).await?;
+            room = workspace::check_write(self, scope, &sources, 0).await?;
+        }
+        self.ensure_scope(scope).await?;
+        let ns = scope.namespace();
+        {
+            let mut sent = self.sent_here.lock().unwrap();
+            for e in narrowed {
+                sent.rows.remove(&(ns.clone(), e.episode_id.clone()));
+            }
+        }
+        let commit = uuid::Uuid::new_v4().to_string();
+        let (mut written, mut erased) = (false, false);
+        for _ in 0..CHECKED_TRIES {
+            // Its heads first, then the tables: a state that sees from these heads holds every row of their commits,
+            // as a commit's rows are written before its ledger row.
+            let mut heads = {
+                let snap = self.ledger_now().await?;
+                self.ledger_at(&ns, &snap.rows).await.heads(MAIN)
+            };
+            heads.sort();
+            let vis = self.fresh_visibility(scope, MAIN).await?;
+            if vis.heads() != heads.as_slice() {
+                continue;
+            }
+            if !holds(&vis) {
+                return Ok(Checked::Changed);
+            }
+            if let Some((source, at)) = deleted
+                && self.source_deleted_at(scope, source).await? != at
+            {
+                return Ok(Checked::Changed);
+            }
+            if !written {
+                let rows: Vec<(&str, &Episode)> = episodes
+                    .iter()
+                    .chain(narrowed)
+                    .map(|e| (commit.as_str(), e))
+                    .collect();
+                let table = self.write_target(&ns, EPISODES).await?;
+                let put = std::time::SystemTime::now();
+                let mut there = self.put_again(&table, narrowed).await?;
+                self.write_episodes_but(&ns, &rows, narrowed.len()).await?;
+                if !narrowed.is_empty() {
+                    if bodies_old(put) {
+                        there = self.put_again(&table, narrowed).await?;
+                    }
+                    // An erasure that took one meanwhile took its body before it was put again: that goes too. One that
+                    // comes later takes this commit's row and the body with it.
+                    erased = self.take_back(&ns, &commit, &table, &there).await? > 0;
+                }
+                written = true;
+            }
+            let dir = self.directory_loaded_after(Some(Instant::now())).await?;
+            let refused = !may(&dir.dir);
+            if refused || erased {
+                // Rows no commit names are read by no one; their text goes too.
+                let table = self.write_target(&ns, EPISODES).await?;
+                let own: Vec<String> = episodes.iter().map(|e| e.episode_id.clone()).collect();
+                self.take_back(&ns, &commit, &table, &own).await?;
+                return Ok(match refused {
+                    true => Checked::Refused,
+                    false => Checked::Changed,
+                });
+            }
+            let landed = self
+                .append_ledger(&commit, scope, MAIN, actor, &|l: &Ledger| {
+                    let mut now = l.heads(MAIN);
+                    now.sort();
+                    if now != heads {
+                        return Err(HeadsMoved.into());
+                    }
+                    Ok(now)
+                })
+                .await;
+            match landed {
+                Ok(()) => {
+                    if let Some(r) = capped.take() {
+                        r.landed();
+                    }
+                    if let Some(org) = scope.org_name() {
+                        workspace::landed(org, sources.iter().copied());
+                    }
+                    drop(room.take());
+                    self.content_written(scope);
+                    return Ok(Checked::Committed);
+                }
+                Err(e) if e.is::<HeadsMoved>() => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(Checked::Changed)
     }
 
     /// [`Store::commit`] of team lens `lens`'s facts (`<team>/<id>@v<n>`) into an org's scope, as actor `lens:<lens>`: the
@@ -10546,11 +10689,23 @@ impl Store {
     }
 
     async fn write_episodes(&self, ns: &str, rows: &[(&str, &Episode)]) -> Result<()> {
+        self.write_episodes_but(ns, rows, 0).await
+    }
+
+    /// [`Store::write_episodes`], the last `stored` of `rows` being episodes the table holds already, written again
+    /// under another ACL, whose bodies [`Store::put_again`] has put.
+    async fn write_episodes_but(
+        &self,
+        ns: &str,
+        rows: &[(&str, &Episode)],
+        stored: usize,
+    ) -> Result<()> {
         let episodes: Vec<&Episode> = rows.iter().map(|(_, e)| *e).collect();
         if !episodes.is_empty() {
             let table = self.write_target(ns, EPISODES).await?;
+            let own = episodes.len() - stored;
             let put = std::time::SystemTime::now();
-            write_bodies(&table, &episodes).await?;
+            write_bodies(&table, &episodes[..own]).await?;
             let col = |f: fn(&Episode) -> String| -> ArrayRef {
                 Arc::new(StringArray::from_iter_values(episodes.iter().map(|e| f(e))))
             };
@@ -10593,9 +10748,69 @@ impl Store {
                 .await?;
             #[cfg(debug_assertions)]
             pause_here("pause_after_rows").await?;
-            self.check_bodies(ns, &table, rows, put).await?;
+            self.check_bodies(ns, &table, &rows[..own], put).await?;
         }
         Ok(())
+    }
+
+    /// Put the bodies of `episodes`, which the table holds, once more, as every write of a row puts its body: a few at a
+    /// time, read and put as they are. Answers those there was a body of: one without (an erasure's) has none to put.
+    async fn put_again(&self, table: &Table, episodes: &[Episode]) -> Result<Vec<String>> {
+        let puts: Vec<_> = episodes
+            .iter()
+            .map(|e| {
+                let (io, path) = (table.file_io().clone(), body_path(table, &e.episode_id));
+                let id = e.episode_id.clone();
+                async move {
+                    with_retries(|| async {
+                        if !io.exists(&path).await? {
+                            return Ok(None);
+                        }
+                        let body = io.new_input(path.clone())?.read().await?;
+                        io.new_output(path.clone())?.write(body).await?;
+                        Ok(Some(id.clone()))
+                    })
+                    .await
+                }
+            })
+            .collect();
+        futures::stream::iter(puts)
+            .buffer_unordered(16)
+            .try_filter_map(|id| std::future::ready(Ok(id)))
+            .try_collect()
+            .await
+    }
+
+    /// Delete the bodies `commit` put of the episodes `ids` no other commit has a row of; one that has shares it. Answers
+    /// how many.
+    async fn take_back(
+        &self,
+        ns: &str,
+        commit: &str,
+        table: &Table,
+        ids: &[String],
+    ) -> Result<usize> {
+        let stored = self.rows_of_others(ns, commit).await?;
+        let mut n = 0;
+        for id in ids.iter().filter(|id| !stored.contains(*id)) {
+            let path = body_path(table, id);
+            bodies::forget(&path);
+            with_retries(|| async { Ok(table.file_io().delete(&path).await?) }).await?;
+            n += 1;
+        }
+        Ok(n)
+    }
+
+    /// The ids of the episodes of `ns` with a row of another commit than `commit`, as the table is now.
+    async fn rows_of_others(&self, ns: &str, commit: &str) -> Result<HashSet<String>> {
+        let rows = self.rows_now(ns, EPISODES, Some(&["commit_id", "episode_id"]));
+        let mut out = HashSet::new();
+        for b in rows.await? {
+            let ids = strings(&b, "episode_id");
+            let by = strings(&b, "commit_id").into_iter().zip(ids);
+            out.extend(by.filter(|(c, _)| c != commit).map(|(_, id)| id));
+        }
+        Ok(out)
     }
 
     /// The bodies of `rows`, just appended to the episodes of `ns`, are there before their commit is: an erasure of a
@@ -10631,13 +10846,7 @@ impl Store {
                 .await?;
             Ok(looked.into_iter().flatten().collect())
         };
-        let fresh = BODIES_FRESH;
-        #[cfg(debug_assertions)]
-        let fresh = settings::test("bodies_fresh_secs")
-            .map_or(fresh, |s| Duration::from_secs(s.parse().unwrap()));
-        // By the wall clock, which goes on while the machine sleeps; one set back since can't tell, so not fresh.
-        let old = put.elapsed().map_or(true, |age| age >= fresh);
-        let again: Vec<(&str, &Episode)> = match old {
+        let again: Vec<(&str, &Episode)> = match bodies_old(put) {
             true => rows.to_vec(),
             false => missing(rows).await?.into_iter().map(|i| rows[i]).collect(),
         };
@@ -18160,7 +18369,7 @@ async fn trim_history(catalog: &dyn Catalog, before: &Table, after: &Table) {
     forget_metadata(before, after).await;
     let history = History::default();
     if history.expirable(after).len() >= history.keep
-        && let Err(e) = expire_history(catalog, after, history).await
+        && let Err(e) = loads::upkeep(expire_history(catalog, after, history)).await
     {
         eprintln!(
             "memstore: expiring the history of {} failed (left for a later commit): {e:#}",
@@ -19712,6 +19921,16 @@ pub(crate) async fn pause_here(key: &str) -> Result<()> {
 
 /// How long after a commit put its bodies they still count as just written ([`Store::check_bodies`]).
 const BODIES_FRESH: Duration = Duration::from_secs(30 * 60);
+
+/// Whether bodies put at `put` no longer count as just written: by the wall clock, which goes on while the machine
+/// sleeps. One set back since can't tell, so they don't.
+fn bodies_old(put: std::time::SystemTime) -> bool {
+    let fresh = BODIES_FRESH;
+    #[cfg(debug_assertions)]
+    let fresh = settings::test("bodies_fresh_secs")
+        .map_or(fresh, |s| Duration::from_secs(s.parse().unwrap()));
+    put.elapsed().map_or(true, |age| age >= fresh)
+}
 
 /// Write the bodies of `episodes` beside the episodes `table`. Same body, same path: rewriting it is idempotent. Bounded
 /// concurrency: a large batch must not open thousands of connections to the object store at once.
