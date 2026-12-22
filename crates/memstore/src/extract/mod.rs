@@ -254,6 +254,13 @@ async fn google_token() -> Result<String> {
 #[derive(Debug)]
 pub(crate) struct Refused(pub(crate) String);
 
+/// Whether `e` is a failure on the episode itself, which costs it one of its [`crate::EXTRACT_TRIES`]: a [`Refused`],
+/// or a panic while it was read ([`crate::rounds`]), so an episode the code can't read is given up on rather than read
+/// again at every round.
+pub(super) fn costs_a_try(e: &anyhow::Error) -> bool {
+    e.is::<Refused>() || e.is::<crate::rounds::Panicked>()
+}
+
 /// A gateway's refusal because a key, team or user spent its budget: LiteLLM answers 400 with `ExceededBudget` or
 /// "Budget has been exceeded". Out of credit like a 402, so the API is down for us until someone raises it, not the
 /// episode's fault.
@@ -4276,12 +4283,16 @@ async fn run_with(
                 );
                 // Told what memory holds where it helps most: what records of what happened go under, and a
                 // session's record, which says again what its sessions were told and served.
-                let known = match offer {
-                    None if what_happened() || ended_record(&ep, arrived) => {
-                        known(store, scope, &ep).await
-                    }
-                    _ => Known::default(),
-                };
+                // A panic, here or in the read, is this episode's failure, not the round's.
+                let known = crate::rounds::tried("extract", &ep.episode_id, async {
+                    Ok(match offer {
+                        None if what_happened() || ended_record(&ep, arrived) => {
+                            known(store, scope, &ep).await
+                        }
+                        _ => Known::default(),
+                    })
+                })
+                .await;
                 // Its trace is one record read into what is written down from it: the kind its root says, with
                 // what a list of traces says of it ([`memstore_core::genai_trace`]).
                 let r = log
@@ -4295,7 +4306,10 @@ async fn run_with(
                         // check of what it found is caused by.
                         trace::caused_by(&format!("episode:{}", ep.episode_id));
                         trace::makes(&format!("extract:{}", ep.episode_id));
-                        let r = ex.found(schema, offer, listing, &ep, &known).await;
+                        let r = crate::rounds::tried("extract", &ep.episode_id, async {
+                            ex.found(schema, offer, listing, &ep, &known?).await
+                        })
+                        .await;
                         if let Ok(found) = &r {
                             trace::note("ampup.trace.facts", found.0.len());
                         }
@@ -4403,7 +4417,7 @@ async fn run_with(
                     }
                     ok.push((ep, facts, codes))
                 }
-                Err(e) if e.downcast_ref::<Refused>().is_some() => {
+                Err(e) if costs_a_try(&e) => {
                     eprintln!("extract {}: {e:#}", ep.episode_id);
                     failed.push(try_failed(ep.episode_id));
                 }
@@ -4451,7 +4465,11 @@ async fn run_with(
                 .map(|(ep, facts, refused)| async move {
                     let log = train_log::Ctx::episode("reconcile", scope, &ep);
                     let r = log
-                        .run(ex.reconcile(store, scope, &ep, facts, refused, known, Acts::All { conflicts }))
+                        .run(crate::rounds::tried(
+                            "extract",
+                            &ep.episode_id,
+                            ex.reconcile(store, scope, &ep, facts, refused, known, Acts::All { conflicts }),
+                        ))
                         .await;
                     log.verdict(match &r {
                         Ok(r) => json!({"facts_kept": r.facts.len(), "repeats": r.repeats,
@@ -4508,7 +4526,7 @@ async fn run_with(
                         records.extend(r.records);
                         records.extend(r.restated);
                     }
-                    Err(e) if e.downcast_ref::<Refused>().is_some() => {
+                    Err(e) if costs_a_try(&e) => {
                         eprintln!("extract {}: {e:#}", ep.episode_id);
                         failed.push(try_failed(ep.episode_id));
                     }

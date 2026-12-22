@@ -59,6 +59,7 @@ pub mod otel_spans;
 pub mod retention;
 pub mod retry;
 pub mod reuse;
+pub mod rounds;
 pub mod running;
 pub mod scripts;
 pub mod search;

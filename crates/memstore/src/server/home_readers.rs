@@ -724,7 +724,9 @@ fn note(
 ) {
     // The writer runs from the first read on, so it says what it left out even when it writes no one.
     FLUSHING.call_once(|| {
-        tokio::spawn(crate::loads::by("home_readers", flush(state.clone())));
+        let st = state.clone();
+        let writing = crate::rounds::restarted("home_readers", move || flush(st.clone()));
+        tokio::spawn(crate::loads::by("home_readers", writing));
     });
     let admin = read.as_ref().is_some_and(admin_op);
     let Some((id, value)) = reader_id(state, scope, who, via, superuser, admin) else {
@@ -1175,7 +1177,9 @@ pub(super) fn start_keep_warm(state: &Arc<State>, scope: &Scope) {
         return;
     }
     let (state, scope) = (state.clone(), scope.clone());
-    tokio::spawn(crate::loads::by("home_keep_warm", keep_warm(state, scope)));
+    let watching = move || keep_warm(state.clone(), scope.clone());
+    let watching = crate::rounds::restarted("home_keep_warm", watching);
+    tokio::spawn(crate::loads::by("home_keep_warm", watching));
 }
 
 /// Keeps the readers `scope`'s file lists ([`crate::recent_readers`]: who opened its Home lately) watched, so their
@@ -1240,7 +1244,8 @@ fn start_after_loss(state: &Arc<State>, scope: &Scope) {
     tokio::spawn(crate::loads::by("reads_ahead", async move {
         loop {
             let told = crate::losses_told(&ns);
-            after_loss(&state, &scope, told).await;
+            let made = after_loss(&state, &scope, told);
+            let _ = crate::rounds::caught("reads_ahead", &scope, made).await;
             // Looked at under the lock a start takes: a loss told after this look starts a round of its own.
             let mut running = AFTER_LOSS.lock().unwrap();
             if crate::losses_told(&ns) == told {
@@ -1473,7 +1478,9 @@ pub(super) fn start_reads_ahead(state: &Arc<State>, scope: &Scope) {
     let (state, scope) = (state.clone(), scope.clone());
     tokio::spawn(crate::loads::by(
         "reads_ahead",
-        reads_ahead(state, scope, every),
+        crate::rounds::restarted("reads_ahead", move || {
+            reads_ahead(state.clone(), scope.clone(), every)
+        }),
     ));
 }
 

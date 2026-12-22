@@ -16,7 +16,7 @@ use std::sync::Arc;
 use futures::StreamExt;
 use memstore_core::genai_trace::{Prompt, with_prompt};
 
-use super::{Contract, Listing, Offer, PARALLEL, Refused, schema_contract};
+use super::{Contract, Listing, Offer, PARALLEL, schema_contract};
 use crate::episode_types;
 use crate::extract::Extractor;
 use crate::people::directory::Directory;
@@ -501,7 +501,8 @@ async fn read_batches(
         let listing = listing.as_ref();
         let results: Vec<(Episode, Arc<Offer>, Result<super::Found>)> = futures::stream::iter(jobs)
             .map(|(ep, o)| async move {
-                let r = ex.extract_offer(&o, &ep, listing).await;
+                let r = ex.extract_offer(&o, &ep, listing);
+                let r = crate::rounds::tried("lenses", &ep.episode_id, r).await;
                 (ep, o, r)
             })
             .buffer_unordered(ex.parallel(*PARALLEL))
@@ -544,7 +545,7 @@ async fn read_batches(
                     });
                     e.1.extend(facts);
                 }
-                Err(e) if e.downcast_ref::<Refused>().is_some() => {
+                Err(e) if super::super::costs_a_try(&e) => {
                     eprintln!("lens {} on {}: {e:#}", ready.lens.id, ep.episode_id);
                     out.failed += 1;
                     reads.push(decide(&ep.episode_id, FAILED_TRY));

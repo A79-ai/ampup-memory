@@ -289,6 +289,10 @@ impl State {
     ) {
         // In an org scope of its own, so a round can say which org it works for ([`LogOrg`]): to start with, the org
         // the task starting it works for (a request's, whose model work it goes on with), none for a server's loop.
+        // A panic no round of it caught ends it, and is said and counted as one a round caught is.
+        let work = async move {
+            let _ = crate::rounds::caught(name, "the job, ended", work).await;
+        };
         let task = crate::log_org::spawn(crate::loads::by(name, work));
         let mut tasks = self.background.lock().unwrap();
         tasks.retain(|t| !t.is_finished());
@@ -692,6 +696,7 @@ pub async fn serve_with(
     metrics.register(Box::new(crate::search::embed_cache::LOOKUPS.clone()));
     metrics.register(Box::new(crate::extract::cache::CALLS.clone()));
     metrics.register(Box::new(crate::metrics::STORE_COMMIT_FAILURES.clone()));
+    metrics.register(Box::new(crate::rounds::PANICS.clone()));
     metrics.register(Box::new(crate::metrics::EXPIRED_KEY_REFUSALS.clone()));
     // This server's own keys file, whichever other servers share the process (tests run many in one).
     metrics.register_keys_file(
@@ -820,29 +825,39 @@ pub async fn serve_with(
         crate::extract::readers_through_directory();
     }
     let st = state.clone();
-    tokio::spawn(
-        state
-            .writer
-            .clone()
-            .run(move || (**st.store.read().unwrap()).clone()),
-    );
+    tokio::spawn(crate::rounds::restarted("writer_lease", move || {
+        let of = st.clone();
+        let store = move || (**of.store.read().unwrap()).clone();
+        st.writer.clone().run(store)
+    }));
     // Audit events are written in batches, never per request.
     let writer = state.clone();
-    tokio::spawn(state.audit.clone().flush_every(
-        options.audit_flush.unwrap_or_else(audit::flush_interval),
-        move || writer.store.read().unwrap().clone(),
-    ));
+    let audit_every = options.audit_flush.unwrap_or_else(audit::flush_interval);
+    tokio::spawn(crate::rounds::restarted("audit_flush", move || {
+        let of = writer.clone();
+        let store = move || of.store.read().unwrap().clone();
+        writer.audit.clone().flush_every(audit_every, store)
+    }));
     // Non-admin file keys: each is named in the log (`ALERT` where this server ignores it) and in
     // `memstore_file_keys` once the directory is read, and the writer imports those it can (`file_keys`).
     state
         .metrics
         .register(Box::new(state.file_keys.gauge.clone()));
-    tokio::spawn(flush_key_uses(state.clone()));
+    let st = state.clone();
+    tokio::spawn(crate::rounds::restarted("key_uses", move || {
+        flush_key_uses(st.clone())
+    }));
     if state.token_auth().is_some_and(|a| a.keys_file().is_some()) {
-        tokio::spawn(keys_file_watch(state.clone()));
+        let st = state.clone();
+        tokio::spawn(crate::rounds::restarted("keys_file", move || {
+            keys_file_watch(st.clone())
+        }));
     }
     // Session rows are committed in batches, never per step (`crate::sessions::flush`).
-    tokio::spawn(crate::sessions::flush_every());
+    tokio::spawn(crate::rounds::restarted(
+        "session_flush",
+        crate::sessions::flush_every,
+    ));
     // How many sessions' ends were under way, and refused for now, each minute.
     tokio::spawn(crate::sessions::log_ends());
     // What this process counts (usage, alert readings), written for whichever process sends telemetry.
@@ -854,10 +869,16 @@ pub async fn serve_with(
         ),
         Err(_) => Duration::from_secs(60),
     };
-    tokio::spawn(reports::run(state.clone(), usage_persist));
+    let st = state.clone();
+    tokio::spawn(crate::rounds::restarted("reports", move || {
+        reports::run(st.clone(), usage_persist)
+    }));
     // Another cell's orgs can't be opened by the sender: such a cell measures what they hold itself, for its reports.
     if !cell::is_default() {
-        tokio::spawn(reports::measure_cell(state.clone(), inventory_every()?));
+        let (st, every) = (state.clone(), inventory_every()?);
+        tokio::spawn(crate::rounds::restarted("measure_cell", move || {
+            reports::measure_cell(st.clone(), every)
+        }));
     }
     // Sources this machine reads by itself (`serve --local`): GitHub repositories with the token it already holds,
     // Linear teams with the key in its environment, Sentry projects with a token it finds.
@@ -878,7 +899,11 @@ pub async fn serve_with(
     // What held keys wrote and is due (a session of an auto-approved app open 6 hours) is approved on a timer too, not
     // only when the next held write arrives (`held`).
     if state.held.is_some() && state.loopback_only {
-        state.background("held", held::sweep_every(state.clone()));
+        let st = state.clone();
+        state.background(
+            "held",
+            crate::rounds::restarted("held", move || held::sweep_every(st.clone())),
+        );
     }
     if let Some(outbox) = crate::telemetry::Outbox::from_env()? {
         // The last limits answered hold until the control plane answers again.
@@ -920,13 +945,19 @@ pub async fn serve_with(
         {
             tokio::spawn(crate::deployment::report_endpoint(credential.into(), url));
         }
-        tokio::spawn(export_telemetry(
-            state.clone(),
-            outbox,
-            every,
-            inventory_every,
-            alerts_every,
-        ));
+        let (st, outbox) = (state.clone(), Arc::new(outbox));
+        let firing = crate::alerts::firing_gauge();
+        state.metrics.register(Box::new(firing.clone()));
+        tokio::spawn(crate::rounds::restarted("telemetry", move || {
+            export_telemetry(
+                st.clone(),
+                outbox.clone(),
+                firing.clone(),
+                every,
+                inventory_every,
+                alerts_every,
+            )
+        }));
     }
     // The training log, if there is one, is swept of what the memory forgot by paths that don't know of it
     // (`crate::train_data`), every `AMPUP_MEMORY_TRAIN_LOG_SWEEP_SECS` (default 3600).
@@ -946,7 +977,8 @@ pub async fn serve_with(
                 tokio::time::sleep(follow).await;
                 let _round = crate::running::running("train_log_follow round");
                 let store = st.store.read().unwrap().clone();
-                follow_train_log(&store).await;
+                let follow = follow_train_log(&store);
+                let _ = crate::rounds::caught("train_log_follow", "a round", follow).await;
             }
         });
         let st = state.clone();
@@ -961,7 +993,8 @@ pub async fn serve_with(
                     continue;
                 }
                 let _round = crate::running::running("train_log_sweep round");
-                sweep_train_log(&st, None).await;
+                let sweep = sweep_train_log(&st, None);
+                let _ = crate::rounds::caught("train_log_sweep", "a round", sweep).await;
             }
         });
     }
@@ -988,7 +1021,8 @@ pub async fn serve_with(
                         break;
                     }
                     round.step(format!("note_facts {scope}"));
-                    if let Err(e) = crate::note_facts::backfill(&store, &scope).await {
+                    let backfill = crate::note_facts::backfill(&store, &scope);
+                    if let Err(e) = crate::rounds::tried("note_facts", &scope, backfill).await {
                         eprintln!("notes: {scope}: their facts not written yet: {e:#}");
                     }
                 }
@@ -1033,7 +1067,7 @@ pub async fn serve_with(
                 }
                 let round = crate::running::running("sessions round");
                 let store = st.writing_store();
-                let dir = crate::people::directory::Directory::load(&store).await.ok();
+                let dir = round_directory("sessions", &store).await;
                 for scope in walk.next(&st, &store).await {
                     if !st.writer.holds() {
                         break;
@@ -1057,8 +1091,8 @@ pub async fn serve_with(
                         learning,
                         crate::sessions::idle(),
                         signed,
-                    )
-                    .await;
+                    );
+                    let swept = crate::rounds::tried("sessions", &scope, swept).await;
                     // A session waiting to join the copy its harness ended: gone over again when it may.
                     let due = swept.as_ref().ok().and_then(|d| d.due);
                     match swept {
@@ -1084,7 +1118,8 @@ pub async fn serve_with(
                         }
                     }
                     // People's profiles due a fold: a day since the last, or a note it cites gone.
-                    match crate::profile::sweep(&store, &scope, st.fixed()).await {
+                    let folded = crate::profile::sweep(&store, &scope, st.fixed());
+                    match crate::rounds::tried("sessions", &scope, folded).await {
                         Ok(0) => {}
                         Ok(_) => settled = false,
                         Err(e) => {
@@ -1173,7 +1208,8 @@ pub async fn serve_with(
                         let last = crate::digest::last_closed(now);
                         if closed != Some(last) {
                             let store = st.writing_store();
-                            match digest_give_up(&st, &store, &mut walk, now).await {
+                            let given_up = digest_give_up(&st, &store, &mut walk, now);
+                            match crate::rounds::tried("digest", "a round", given_up).await {
                                 Ok(()) => closed = Some(last),
                                 Err(e) => eprintln!("digest {}: {e:#}", last.label()),
                             }
@@ -1181,9 +1217,8 @@ pub async fn serve_with(
                         continue;
                     };
                     let store = st.writing_store();
-                    if let Err(e) =
-                        digest_round(&st, &store, &sender, week, &mut walk, &mut done).await
-                    {
+                    let sent = digest_round(&st, &store, &sender, week, &mut walk, &mut done);
+                    if let Err(e) = crate::rounds::tried("digest", "a round", sent).await {
                         eprintln!("digest {}: {e:#}", week.label());
                     }
                 }
@@ -1202,8 +1237,11 @@ pub async fn serve_with(
                 }
                 let _round = crate::running::running("trace alerts round");
                 let store = st.writing_store();
-                for scope in trace_alert_scopes(&st, &store).await {
-                    if let Err(e) = trace_alerts_in(&st, &store, &scope, None).await {
+                let scopes = trace_alert_scopes(&st, &store);
+                let scopes = crate::rounds::caught("trace_alerts", "its scopes", scopes).await;
+                for scope in scopes.unwrap_or_default() {
+                    let checked = trace_alerts_in(&st, &store, &scope, None);
+                    if let Err(e) = crate::rounds::tried("trace_alerts", &scope, checked).await {
                         eprintln!("trace alerts in {scope}: {e:#}");
                     }
                 }
@@ -1326,7 +1364,11 @@ pub async fn serve_with(
                         if crate::keep::on()
                             && let Err(e) = crate::log_org::with(
                                 org.as_deref(),
-                                crate::keep::share(store, &scope, agg),
+                                crate::rounds::tried(
+                                    "aggregate",
+                                    &scope,
+                                    crate::keep::share(store, &scope, agg),
+                                ),
                             )
                             .await
                         {
@@ -1337,7 +1379,11 @@ pub async fn serve_with(
                         // its admins turned `share_facts` on (`crate::facts_share`); those fewer people back end.
                         if let Err(e) = crate::log_org::with(
                             org.as_deref(),
-                            crate::facts_share::share(store, &scope, agg),
+                            crate::rounds::tried(
+                                "aggregate",
+                                &scope,
+                                crate::facts_share::share(store, &scope, agg),
+                            ),
                         )
                         .await
                         {
@@ -1487,6 +1533,7 @@ pub async fn serve_with(
                             };
                             round.step(format!("dream {scope}"));
                             let tick = crate::dream::tick(&store, &scope, &dx, &gate);
+                            let tick = crate::rounds::tried("dream", &scope, tick);
                             match crate::log_org::with(scope.org_name(), tick).await {
                                 Ok(r) => {
                                     looked.insert(scope.clone());
@@ -1551,6 +1598,7 @@ pub async fn serve_with(
                         }
                         crate::priority::pause_for_reads().await;
                         let sweep = dream_review::apply_waited(&store, &scope, days);
+                        let sweep = crate::rounds::tried("dream_waited", &scope, sweep);
                         match crate::log_org::with(scope.org_name(), sweep).await {
                             Ok(0) => {}
                             Ok(n) => eprintln!(
@@ -1586,7 +1634,8 @@ pub async fn serve_with(
                     let store = st.writing_store();
                     // Fresh: another server wrote it, which this one's cached ledger may not show yet.
                     store.invalidate(crate::SYSTEM_NS, "ledger");
-                    let added = match store.committed_by(crate::extract::ADDED_WAKE, since).await {
+                    let added = store.committed_by(crate::extract::ADDED_WAKE, since);
+                    let added = match crate::rounds::tried("added_poll", "the ledger", added).await {
                         Ok((added, newest)) => {
                             since = newest;
                             added
@@ -1605,7 +1654,7 @@ pub async fn serve_with(
                     {
                         scopes = walk.next(&st, &store).await;
                     }
-                    let dir = crate::people::directory::Directory::load(&store).await.ok();
+                    let dir = round_directory("added_poll", &store).await;
                     for scope in scopes.iter().filter(|s| added.contains(&s.namespace())) {
                         // An org that may ask no model now (`crate::limits`): the extraction round reads it later.
                         if !cell::mine(scope)
@@ -1624,6 +1673,7 @@ pub async fn serve_with(
                         let _turn = crate::extract::turn(scope).await;
                         store.invalidate(&scope.namespace(), crate::EPISODES);
                         let read = crate::extract::run_added(&store, scope, &ex, 50);
+                        let read = crate::rounds::tried("added_poll", scope, read);
                         match crate::log_org::with(scope.org_name(), read).await {
                             Ok(r) if r.episodes + r.failed > 0 => eprintln!(
                                 "extracted what was added to {scope} in {:.1}s: {} episodes, {} facts ({}), {} ended, {} failed",
@@ -1655,7 +1705,7 @@ pub async fn serve_with(
                 let _round = crate::running::running("extract round");
                 let store = st.writing_store();
                 let scopes = walk.next(&st, &store).await;
-                let dir = crate::people::directory::Directory::load(&store).await.ok();
+                let dir = round_directory("extract", &store).await;
                 let (ex, store, dir, settled, lease) = (&ex, &store, &dir, &settled, &st.writer);
                 // A few scopes at a time, each with its own budget of episodes per round: an org with a
                 // backlog holds one slot while the others go on in the rest.
@@ -1693,6 +1743,7 @@ pub async fn serve_with(
                             None => crate::extract::calls::Part::All,
                         };
                         let round = crate::extract::calls::in_part(part, crate::extract::run(store, &scope, ex, 200));
+                        let round = crate::rounds::tried("extract", &scope, round);
                         let round = crate::log_org::with(scope.org_name(), round).await;
                         if !round.as_ref().is_ok_and(|r| r.episodes > 0) {
                             settled.lock().unwrap().insert(scope.clone());
@@ -1740,6 +1791,7 @@ pub async fn serve_with(
                             dir.as_ref().is_some_and(|d| d.session_branches(o))
                         }) {
                             let tend = crate::sessions::tend_branches(store, &scope, ex);
+                            let tend = crate::rounds::tried("extract", &scope, tend);
                             match crate::log_org::with(scope.org_name(), tend).await {
                                 Ok(t) => {
                                     if t.extracted > 0 || !t.merged.is_empty() {
@@ -1795,7 +1847,7 @@ pub async fn serve_with(
                     let _round = crate::running::running("extract calls round");
                     let store = cst.writing_store();
                     let scopes = walk.next(&cst, &store).await;
-                    let dir = crate::people::directory::Directory::load(&store).await.ok();
+                    let dir = round_directory("extract calls", &store).await;
                     let (ex, store, dir, lease) = (&ex, &store, &dir, &cst.writer);
                     use futures::StreamExt;
                     // Each scope's round: whether it found nothing to read, and when a call there settles.
@@ -1819,6 +1871,7 @@ pub async fn serve_with(
                                 crate::extract::calls::Part::Calls,
                                 crate::extract::run(store, &scope, &cx, 500),
                             );
+                            let round = crate::rounds::tried("extract calls", &scope, round);
                             match crate::log_org::with(scope.org_name(), round).await {
                                 Ok(r) => {
                                     if r.episodes + r.failed > 0 {
@@ -1902,7 +1955,7 @@ pub async fn serve_with(
                 // Where a scope has compile sources, but where an org's or a team's admins turned compiling off
                 // (`set_settings`). A scope the directory doesn't hold (a `serve --local` server's own) takes
                 // the server's `AMPUP_MEMORY_COMPILE_SOURCES`.
-                let dir = crate::people::directory::Directory::load(&store).await.ok();
+                let dir = round_directory("compile", &store).await;
                 let scopes: Vec<(Scope, Vec<String>)> = scopes
                     .into_iter()
                     .filter(|s| dir.as_ref().is_some_and(|d| d.compiles(s)))
@@ -1930,7 +1983,7 @@ pub async fn serve_with(
                     // of sources per prompt.
                     for (sources, opts) in crate::compile::plan(dir.as_ref(), &scope, &sources) {
                         let id = crate::compile::compiler_id_with(&sources, &cx, &opts);
-                        match crate::compile::run_with(
+                        let compiled = crate::compile::run_with(
                             &store,
                             &scope,
                             crate::MAIN,
@@ -1938,9 +1991,8 @@ pub async fn serve_with(
                             &cx,
                             &opts,
                             100,
-                        )
-                        .await
-                        {
+                        );
+                        match crate::rounds::tried("compile", &scope, compiled).await {
                             Ok(r) => {
                                 if r.episodes + r.failed > 0 {
                                     quiet = false;
@@ -2016,7 +2068,7 @@ pub async fn serve_with(
                 let round = crate::running::running("runs round");
                 let store = st.writing_store();
                 let scopes = walk.next(&st, &store).await;
-                let dir = crate::people::directory::Directory::load(&store).await.ok();
+                let dir = round_directory("runs", &store).await;
                 let scopes = scopes.into_iter().filter(|s| {
                     (st.fixed() && *s == st.scope)
                         || dir.as_ref().is_some_and(|d| d.learns_advice(s))
@@ -2042,9 +2094,9 @@ pub async fn serve_with(
                     let sjudge = judge
                         .as_ref()
                         .map(|j| j.scoped(dir.as_ref(), &scope, |s| s.judge_model.as_ref()));
-                    match crate::advice_loop::round(&store, &scope, &scx, sjudge.as_ref(), tried)
-                        .await
-                    {
+                    let round =
+                        crate::advice_loop::round(&store, &scope, &scx, sjudge.as_ref(), tried);
+                    match crate::rounds::tried("runs", &scope, round).await {
                         Ok(r) => {
                             if r.did() {
                                 eprintln!("advice {scope}: {}", json!(r));
@@ -2094,12 +2146,16 @@ pub async fn serve_with(
                 // any learn here whose end wasn't written.
                 if !swept || !crate::advice_loop::unsaid().is_empty() {
                     let all = !swept;
-                    if clear_interrupted_learns(&st, &store, &mut sweep_walk, all).await && all {
+                    let cleared = clear_interrupted_learns(&st, &store, &mut sweep_walk, all);
+                    let cleared =
+                        crate::rounds::caught("advice_requests", "a sweep", cleared).await;
+                    if cleared.unwrap_or(false) && all {
                         swept = true;
                     }
                 }
+                let queued = crate::advice_requests::queued_since(&store, since);
                 let (asked, newest) =
-                    match crate::advice_requests::queued_since(&store, since).await {
+                    match crate::rounds::tried("advice_requests", "the ledger", queued).await {
                         Ok(q) => q,
                         Err(e) => {
                             eprintln!("advice requests: the ledger couldn't be read: {e:#}");
@@ -2132,7 +2188,9 @@ pub async fn serve_with(
                         all = false;
                         continue;
                     };
-                    all &= apply_advice_requests(&st, &store, scope).await;
+                    let applied = apply_advice_requests(&st, &store, scope);
+                    let applied = crate::rounds::caught("advice_requests", scope, applied).await;
+                    all &= applied.unwrap_or(false);
                 }
                 if all {
                     since = newest;
@@ -2165,7 +2223,7 @@ pub async fn serve_with(
                     }
                     let round = crate::running::running("auto_review round");
                     let store = st.writing_store();
-                    let Ok(dir) = crate::people::directory::Directory::load(&store).await else {
+                    let Some(dir) = round_directory("auto_review", &store).await else {
                         continue;
                     };
                     let scopes = walk.next(&st, &store).await;
@@ -2182,6 +2240,7 @@ pub async fn serve_with(
                         let asked = asked.entry(scope.clone()).or_default();
                         round.step(format!("auto_review {scope}"));
                         let review = crate::auto_review::round(&store, &scope, &d, asked);
+                        let review = crate::rounds::tried("auto_review", &scope, review);
                         match crate::log_org::with(scope.org_name(), review).await {
                             Ok(r) if r.approved + r.rejected + r.unanswered + r.renewed > 0 => {
                                 eprintln!("auto review {scope}: {r:?}")
@@ -2233,6 +2292,7 @@ pub async fn serve_with(
                         }
                         running.step(format!("context_review {scope}"));
                         let round = crate::context_review::review(&store, &scope, &cx, false);
+                        let round = crate::rounds::tried("context_review", &scope, round);
                         match crate::log_org::with(scope.org_name(), round).await {
                             Ok(Some(p)) => eprintln!(
                                 "context review {scope}: {} from {} corrections",
@@ -2304,6 +2364,7 @@ pub async fn serve_with(
                     let with_system = std::mem::take(&mut system);
                     round.step(format!("maintenance {scope}"));
                     let maintained = store.maintain_over(&scope, keep, 2 * keep, with_system);
+                    let maintained = crate::rounds::tried("maintenance", &scope, maintained);
                     match crate::log_org::with(scope.org_name(), maintained).await {
                         Ok(tables) => {
                             for (table, before, after) in tables {
@@ -2321,7 +2382,8 @@ pub async fn serve_with(
                 // Every scope settled: the system tables still get their round.
                 round.step("maintenance: system tables and compaction metrics");
                 if system {
-                    match store.maintain_system(keep, 2 * keep).await {
+                    let maintained = store.maintain_system(keep, 2 * keep);
+                    match crate::rounds::tried("maintenance", "system tables", maintained).await {
                         Ok(tables) => {
                             for (table, before, after) in tables {
                                 if before != after {
@@ -2332,7 +2394,8 @@ pub async fn serve_with(
                         Err(e) => eprintln!("maintaining the system tables failed: {e:#}"),
                     }
                 }
-                compaction::observe(&st, &compact).await;
+                let observed = compaction::observe(&st, &compact);
+                let _ = crate::rounds::caught("maintenance", "the ledger's status", observed).await;
             }
         }));
         compaction::watch_facts_tail(&state, window.window.clone())?;
@@ -2384,23 +2447,32 @@ pub async fn serve_with(
             }
             eprintln!("ready: warmed up in {} ms", started.elapsed().as_millis());
             st.ready.send_replace(true);
+            let of = st.clone();
             tokio::spawn(crate::loads::by(
                 "keep_directory",
-                keep_directory_fresh(st.clone()),
+                crate::rounds::restarted("keep_directory", move || {
+                    keep_directory_fresh(of.clone())
+                }),
             ));
+            let of = st.clone();
             tokio::spawn(crate::loads::by(
                 "keep_fresh",
-                keep_tables_fresh(st.clone()),
+                crate::rounds::restarted("keep_fresh", move || keep_tables_fresh(of.clone())),
             ));
             // The lessons its readers asked for, worked out again after a change drops them (`lessons`).
             let lessons_st = st.clone();
             tokio::spawn(crate::loads::by(
                 "kept_refresh",
-                crate::lessons::again_after_changes(move || {
-                    lessons_st.store.read().unwrap().clone()
+                crate::rounds::restarted("kept_refresh", move || {
+                    let of = lessons_st.clone();
+                    crate::lessons::again_after_changes(move || of.store.read().unwrap().clone())
                 }),
             ));
-            tokio::spawn(crate::loads::by("keep_warm", keep_warm(st.clone())));
+            let of = st.clone();
+            tokio::spawn(crate::loads::by(
+                "keep_warm",
+                crate::rounds::restarted("keep_warm", move || keep_warm(of.clone())),
+            ));
             if st.role != Role::Worker {
                 if std::env::var("AMPUP_MEMORY_STUDIO_PRELOAD").is_ok_and(|v| v == "off") {
                     eprintln!("Studio warm-up: disabled by AMPUP_MEMORY_STUDIO_PRELOAD");
@@ -2438,7 +2510,9 @@ pub async fn serve_with(
     if jump_mb > 0
         && let Some(allocated) = crate::metrics::ALLOCATED.get().copied()
     {
-        tokio::spawn(crate::running::watch_jumps(allocated, jump_mb << 20));
+        tokio::spawn(crate::rounds::restarted("memory_jumps", move || {
+            crate::running::watch_jumps(allocated, jump_mb << 20)
+        }));
     }
     // Past `AMPUP_MEMORY_SHED_HIGH_PERCENT` (default 85) of the memory limit, optional work is shed until memory in use
     // is back under `AMPUP_MEMORY_SHED_LOW_PERCENT` (default 75) (`crate::running::shed`).
@@ -2448,9 +2522,9 @@ pub async fn serve_with(
             high >> 20,
             low >> 20
         );
-        tokio::spawn(crate::running::watch_pressure(
-            crate::metrics::memory_for_pressure,
-        ));
+        tokio::spawn(crate::rounds::restarted("memory_pressure", || {
+            crate::running::watch_pressure(crate::metrics::memory_for_pressure)
+        }));
     }
     // A stall of the async runtime of `AMPUP_MEMORY_STALL_MS` (default 1000) or more, with why and what ran then
     // (`crate::running`); 0 turns it off.
@@ -2531,7 +2605,8 @@ pub async fn serve_with(
     tokio::spawn(crate::loads::by("catalog_refresh", async move {
         loop {
             let round = crate::running::running("catalog refresh");
-            if let Err(e) = refresh(&bg).await {
+            let refreshed = crate::rounds::tried("catalog_refresh", "a round", refresh(&bg)).await;
+            if let Err(e) = refreshed {
                 eprintln!("refresh failed (serving the previous store): {e:#}");
             }
             // Memory freed since (the last index update's reads and writes, tables dropped from the cache) stays
@@ -2739,7 +2814,8 @@ fn note_reuse(state: &Arc<State>, scope: &Scope, caller: &str, kind: &str, reads
             loop {
                 tokio::time::sleep(crate::fact_reuse::FLUSH_EVERY).await;
                 let store = state.store.read().unwrap().clone();
-                crate::fact_reuse::write_due(&store).await;
+                let written = crate::fact_reuse::write_due(&store);
+                let _ = crate::rounds::caught("fact_reuse", "a round", written).await;
             }
         }));
     });
@@ -6514,6 +6590,15 @@ impl Drop for Indexing {
     }
 }
 
+/// The directory as `job`'s round reads it: None when it can't be read.
+async fn round_directory(
+    job: &'static str,
+    store: &Store,
+) -> Option<crate::people::directory::Directory> {
+    let load = crate::people::directory::Directory::load(store);
+    crate::rounds::tried(job, "the directory", load).await.ok()
+}
+
 impl ScopeWalk {
     /// A walk for a loop whose work in a scope can wait on a timer after its last change (a session ends idle, a
     /// dream once a day): a scope settles only once its version has stood for `horizon`.
@@ -6610,6 +6695,18 @@ impl ScopeWalk {
         store: &Store,
         keep: &(dyn Fn(&Scope) -> bool + Sync),
     ) -> Vec<Scope> {
+        let walked = self.walk(state, store, keep);
+        let walked = crate::rounds::caught("scope_walk", "a round's scopes", walked).await;
+        // None: this round goes over nothing, and the next asks again.
+        walked.unwrap_or_default()
+    }
+
+    async fn walk(
+        &mut self,
+        state: &State,
+        store: &Store,
+        keep: &(dyn Fn(&Scope) -> bool + Sync),
+    ) -> Vec<Scope> {
         self.floor = store.hard_staleness() + Duration::from_secs(120);
         if self.young.is_some() {
             // A third of the window: a read once the copy is past it refreshes it behind, and the next one is fresh.
@@ -6674,7 +6771,13 @@ impl ScopeWalk {
                                 continue;
                             }
                             // Never tables for a scope nobody has written to: only one that holds memory.
-                            match store.has_episodes(&scope).await {
+                            match crate::rounds::tried(
+                                "scope_walk",
+                                &scope,
+                                store.has_episodes(&scope),
+                            )
+                            .await
+                            {
                                 // Only ever creates missing tables: this walk never drops or deletes
                                 // anything (purging is the org delete's alone).
                                 Ok(true) => match store.ensure_scope(&scope).await {
@@ -6906,7 +7009,8 @@ async fn digest_give_up(
         if !state.writer.holds() {
             anyhow::bail!("the writer lease moved: the next holder gives up the rest");
         }
-        match crate::digest::give_up_overdue(store, &home, now).await {
+        let given_up = crate::digest::give_up_overdue(store, &home, now);
+        match crate::rounds::tried("digest", &home, given_up).await {
             Ok(0) => {}
             Ok(n) => eprintln!("digest {home}: {n} sends past their retries given up"),
             Err(e) => {
@@ -6966,10 +7070,18 @@ async fn digest_round(
             {
                 continue;
             }
-            let mut loaded = vec![];
-            for s in &scopes {
-                loaded.push(Loaded::load(store, s, digest::team_of(s)).await?);
-            }
+            let load = async {
+                let mut loaded = vec![];
+                for s in &scopes {
+                    loaded.push(Loaded::load(store, s, digest::team_of(s)).await?);
+                }
+                Ok(loaded)
+            };
+            // A panic is this org's failure: the others' go out, and it is tried again at the next check.
+            let loaded = match crate::rounds::tried("digest", &org, load).await {
+                Err(e) if e.is::<crate::rounds::Panicked>() => continue,
+                loaded => loaded?,
+            };
             let people = digest::members(&dir, &org)
                 .into_iter()
                 .map(|p| {
@@ -7003,7 +7115,11 @@ async fn digest_round(
             };
             Principal::from_parts(person, groups)
         };
-        let r = digest::send_org(store, sender, &org, week, &reader, &holds).await?;
+        let send = digest::send_org(store, sender, &org, week, &reader, &holds);
+        let r = match crate::rounds::tried("digest", &org.home, send).await {
+            Err(e) if e.is::<crate::rounds::Panicked>() => continue,
+            r => r?,
+        };
         if r.sent + r.failed + r.given_up > 0 {
             eprintln!(
                 "digest {} {}: {} sent, {} failed, {} given up, {} already sent, {} inactive, {} unsubscribed",
@@ -7812,13 +7928,14 @@ fn index_round(state: &Arc<State>, wait: chrono::Duration) -> bool {
                     )
                     .await?;
                     let indexed = turn.store(&store);
-                    let result = async {
+                    let update = async {
                         search::update(&indexed, &scope).await?;
                         crate::search::passages::update(&indexed, &scope).await?;
                         // Last: what the memory's own searches read never waits on people's sessions.
                         crate::turns::sync(&indexed, &scope, false).await
-                    }
-                    .await;
+                    };
+                    // Caught inside the turn, which is given back either way.
+                    let result = crate::rounds::tried("index", &scope, update).await;
                     turn.finish(&indexed).await;
                     result
                 })
@@ -17129,7 +17246,8 @@ fn inventory_every() -> Result<Duration> {
 /// every process: `reports::keep_org_limits`).
 async fn export_telemetry(
     state: Arc<State>,
-    outbox: crate::telemetry::Outbox,
+    outbox: Arc<crate::telemetry::Outbox>,
+    firing: prometheus::IntGaugeVec,
     every: Duration,
     inventory_every: Duration,
     alerts_every: Duration,
@@ -17137,9 +17255,7 @@ async fn export_telemetry(
     use crate::telemetry::Payload;
     let tick = Duration::from_secs(5).min(every);
     let mut evaluator = crate::alerts::Evaluator::new();
-    let firing = crate::alerts::firing_gauge();
     evaluator.export(&firing);
-    state.metrics.register(Box::new(firing.clone()));
     let dirs = crate::alerts::written_dirs(Some(outbox.mirror()));
     let mut alerts_at = std::time::Instant::now() + alerts_every;
     // Keys used lately that expire soon, for `key_expiry`: read from the directory and the key-usage table
@@ -21979,7 +22095,8 @@ async fn clear_interrupted_learns(
             return false;
         }
         let _org = LogOrg::of(scope);
-        if let Err(e) = crate::advice_loop::clear_interrupted(store, scope).await {
+        let clear = crate::advice_loop::clear_interrupted(store, scope);
+        if let Err(e) = crate::rounds::tried("advice_requests", scope, clear).await {
             eprintln!("advice {scope}: a learn left under way not gone over: {e:#}");
             complete = false;
         }
@@ -22026,85 +22143,88 @@ async fn apply_advice_requests(st: &State, store: &Store, scope: &Scope) -> bool
             Some((tries, _)) => *tries,
             None => 0,
         };
-        let outcome = match r.op.as_str() {
-            "hold" => crate::advice::hold(store, scope, &r.acl, &r.keys, r.hold)
-                .await
-                .map(|held| {
-                    format!(
-                        "{} {:?}; held now {held:?}",
-                        if r.hold { "held" } else { "released" },
-                        r.keys
-                    )
-                }),
-            "ratify" => crate::advice::ratify(store, scope, &r.acl, &r.keys, r.ratify)
-                .await
-                .map(|ratified| {
-                    format!(
-                        "{} {:?}; ratified now {ratified:?}",
-                        if r.ratify { "ratified" } else { "withdrew" },
-                        r.keys
-                    )
-                }),
-            "learn" => match crate::extract::Extractor::advice_from_env() {
-                Ok(Some(cx)) => {
-                    // The org's (or team's) learning model, where the operator chose one.
-                    let dir = crate::people::directory::Directory::load(store).await.ok();
-                    let cx = cx.scoped(dir.as_ref(), scope, |s| s.advice_model.as_ref());
-                    let pass = crate::advice::Pass {
-                        resort: r.resort,
-                        rewrite: r.rewrite.clone(),
-                        force: r.force,
-                        ..Default::default()
-                    };
-                    crate::advice_loop::learn_all(
+        let apply = async {
+            match r.op.as_str() {
+                "hold" => crate::advice::hold(store, scope, &r.acl, &r.keys, r.hold)
+                    .await
+                    .map(|held| {
+                        format!(
+                            "{} {:?}; held now {held:?}",
+                            if r.hold { "held" } else { "released" },
+                            r.keys
+                        )
+                    }),
+                "ratify" => crate::advice::ratify(store, scope, &r.acl, &r.keys, r.ratify)
+                    .await
+                    .map(|ratified| {
+                        format!(
+                            "{} {:?}; ratified now {ratified:?}",
+                            if r.ratify { "ratified" } else { "withdrew" },
+                            r.keys
+                        )
+                    }),
+                "learn" => match crate::extract::Extractor::advice_from_env() {
+                    Ok(Some(cx)) => {
+                        // The org's (or team's) learning model, where the operator chose one.
+                        let dir = crate::people::directory::Directory::load(store).await.ok();
+                        let cx = cx.scoped(dir.as_ref(), scope, |s| s.advice_model.as_ref());
+                        let pass = crate::advice::Pass {
+                            resort: r.resort,
+                            rewrite: r.rewrite.clone(),
+                            force: r.force,
+                            ..Default::default()
+                        };
+                        crate::advice_loop::learn_all(
+                            store,
+                            scope,
+                            &cx,
+                            &r.acl,
+                            r.min_wrong,
+                            pass,
+                            Some(&id),
+                        )
+                        .await
+                        .map(|l| format!("learned: {}", json!(l)))
+                    }
+                    Ok(None) => {
+                        Err(Refused("this server has no model to learn advice with".into()).into())
+                    }
+                    Err(e) => Err(Refused(format!("{e:#}")).into()),
+                },
+                "write" => match &r.note {
+                    // A person's own note, as they changed it (`edit_own_advice`).
+                    Some(note) if r.own => crate::advice::write_note(
                         store,
                         scope,
-                        &cx,
-                        &r.acl,
-                        r.min_wrong,
-                        pass,
-                        Some(&id),
+                        &crate::advice::Space::mine(&r.by),
+                        &r.by,
+                        None,
+                        note,
+                        false,
                     )
                     .await
-                    .map(|l| format!("learned: {}", json!(l)))
-                }
-                Ok(None) => {
-                    Err(Refused("this server has no model to learn advice with".into()).into())
-                }
-                Err(e) => Err(Refused(format!("{e:#}")).into()),
-            },
-            "write" => match &r.note {
-                // A person's own note, as they changed it (`edit_own_advice`).
-                Some(note) if r.own => crate::advice::write_note(
-                    store,
-                    scope,
-                    &crate::advice::Space::mine(&r.by),
-                    &r.by,
-                    None,
-                    note,
-                    false,
-                )
-                .await
-                .map(|w| format!("{} their own {}", w.action, w.key)),
-                Some(note) => {
-                    let acl = (!r.acl.is_empty()).then_some(r.acl.as_slice());
-                    crate::advice::write_admin(store, scope, &r.by, acl, note, false)
+                    .map(|w| format!("{} their own {}", w.action, w.key)),
+                    Some(note) => {
+                        let acl = (!r.acl.is_empty()).then_some(r.acl.as_slice());
+                        crate::advice::write_admin(store, scope, &r.by, acl, note, false)
+                            .await
+                            .map(|w| format!("{} {}", w.action, w.key))
+                    }
+                    None => Err(Refused("a write request holds no note".into()).into()),
+                },
+                "unmerge" => {
+                    let space = match r.own {
+                        true => crate::advice::Space::mine(&r.by),
+                        false => crate::advice::Space::team(),
+                    };
+                    crate::advice::unmerge(store, scope, &r.acl, &space, &r.keys)
                         .await
-                        .map(|w| format!("{} {}", w.action, w.key))
+                        .map(|done| format!("unmerged {done:?}"))
                 }
-                None => Err(Refused("a write request holds no note".into()).into()),
-            },
-            "unmerge" => {
-                let space = match r.own {
-                    true => crate::advice::Space::mine(&r.by),
-                    false => crate::advice::Space::team(),
-                };
-                crate::advice::unmerge(store, scope, &r.acl, &space, &r.keys)
-                    .await
-                    .map(|done| format!("unmerged {done:?}"))
+                other => Err(Refused(format!("no advice op {other:?}")).into()),
             }
-            other => Err(Refused(format!("no advice op {other:?}")).into()),
         };
+        let outcome = crate::rounds::tried("advice_requests", &id, apply).await;
         // The lease lost meanwhile: what it did wasn't committed; the next holder applies it.
         if !st.writer.holds() {
             complete = false;
