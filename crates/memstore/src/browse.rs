@@ -1641,11 +1641,18 @@ pub(crate) fn once_each<F: std::borrow::Borrow<Fact>>(mut facts: Vec<F>) -> Vec<
     facts
 }
 
-/// The advice the caller may read, each with its note's text.
+/// The advice the caller may read, each with its note's text: every page of it, not the listing's first.
 async fn advice(store: &Store, session: &Session, who: &Principal) -> Result<Vec<Value>> {
-    let req = json!({"op": "advice", "include": "text"});
-    let listed = crate::listing::advice(store, session, who, &req).await?;
-    Ok(listed["advice"].as_array().cloned().unwrap_or_default())
+    let mut req = json!({"op": "advice", "include": "text", "limit": crate::listing::MAX_ADVICE});
+    let mut all = Vec::new();
+    loop {
+        let listed = crate::listing::advice(store, session, who, &req).await?;
+        all.extend(listed["advice"].as_array().cloned().unwrap_or_default());
+        match listed["cursor"].as_str() {
+            Some(next) => req["cursor"] = json!(next),
+            None => return Ok(all),
+        }
+    }
 }
 
 /// The root's folders and how many each holds as the caller reads them, by name.
