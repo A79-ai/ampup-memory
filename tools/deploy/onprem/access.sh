@@ -240,7 +240,7 @@ link() {
   echo "Download links, valid $days days (anyone with a link can download that file):"
   for f in "${names[@]}"; do
     echo "  $f"
-    gcloud storage sign-url "gs://$BUCKET/$tag/$f" --duration "${days}d" --impersonate-service-account "$SIGNER" \
+    gcloud storage sign-url "gs://$BUCKET/$tag/$f" --region $REGION --duration "${days}d" --impersonate-service-account "$SIGNER" \
       --format 'value(signed_url)' 2> /dev/null | sed 's/^/    /'
   done
   cat <<EOF
