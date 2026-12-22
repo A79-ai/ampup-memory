@@ -612,11 +612,6 @@
     transform-origin: center;
     transform-box: fill-box;
   }
-  @keyframes gr-halo {
-    to {
-      transform: rotate(360deg);
-    }
-  }
   @media (prefers-reduced-motion: reduce) {
     .gr-halo {
       animation: none;
@@ -817,11 +812,6 @@
   }
   .rv-dreambar-live .rv-dreambar-icon svg {
     animation: rv-spin 1.2s linear infinite;
-  }
-  @keyframes rv-spin {
-    to {
-      transform: rotate(360deg);
-    }
   }
   .rv-dreambar-text {
     flex: 1;
@@ -1200,11 +1190,6 @@
     display: inline-flex;
     animation: rv-spin 0.9s linear infinite;
   }
-  @keyframes rv-spin {
-    to {
-      transform: rotate(360deg);
-    }
-  }
   @media (prefers-reduced-motion: reduce) {
     .rv-spin {
       animation: none;
@@ -1324,5 +1309,18 @@
     .rv-views-gap {
       display: none;
     }
+  }
+}
+
+/* At the top level: a `@keyframes` inside a rule is not valid CSS, and browsers drop it. */
+@keyframes gr-halo {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@keyframes rv-spin {
+  to {
+    transform: rotate(360deg);
   }
 }
