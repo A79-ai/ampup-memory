@@ -25789,6 +25789,8 @@ async fn remember_here(
 /// none of what reads it: routing and its decisions and embedding calls, the fit and usefulness checks, what is kept
 /// of what the user said, the session's row and the training log. Before, only what was stored was masked, and a
 /// key pasted as a prompt went to every one of those models and was kept whole in the training log.
+///
+/// What `search_sessions` answered leaves a session's trace here too ([`turns::without_answers`]).
 fn said_redacted(mut args: Value) -> Value {
     fn mask(v: &mut Value) {
         if let Some(t) = v.as_str() {
@@ -25813,6 +25815,13 @@ fn said_redacted(mut args: Value) -> Value {
     ] {
         if let Some(v) = o.get_mut(k) {
             mask(v);
+        }
+    }
+    for k in ["conversation_so_far", "transcript"] {
+        if let Some(v) = o.get_mut(k)
+            && let Some(t) = v.as_str().and_then(turns::without_answers)
+        {
+            *v = json!(t);
         }
     }
     // A tool event's arguments and result: the hooks mask them before they send them, other callers may not.

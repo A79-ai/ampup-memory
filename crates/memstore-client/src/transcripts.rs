@@ -162,7 +162,7 @@ pub fn without_note_words(text: &str) -> std::borrow::Cow<'_, str> {
 }
 
 /// A result of one of memstore's tools as a session's trace keeps it: a reference to what it named.
-pub(super) fn memory_answer(text: &str) -> String {
+pub fn memory_answer(text: &str) -> String {
     let mut named = Named::default();
     named.add(text);
     named.reference(ANSWER).trim().to_string()
