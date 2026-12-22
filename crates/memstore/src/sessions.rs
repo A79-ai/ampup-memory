@@ -3514,6 +3514,7 @@ pub async fn advise(
             asked_at,
             conversation,
             None,
+            None,
         )
         .await
     ) {
@@ -3797,7 +3798,9 @@ pub fn conversation_so_far(source: &str) -> bool {
 /// signed `signed`; whether there was one to keep. A hook's `part` of it (what its transcript gained between two
 /// entries) is kept as a document of its own ([`part_key`]), its start and its end where it runs long, and read
 /// stitched with the session's other parts ([`stitched`]); anything else is the whole conversation, its tail, a new
-/// version of [`conversation_key`].
+/// version of [`conversation_key`]. It is dated by when it arrived, which a delete by its source goes by
+/// ([`crate::retracted`]): past any delete of it this server knows of, though the clock that delete was timed by is
+/// ahead of this one's; or, where it says some of what `arrived` before it, by that.
 #[allow(clippy::too_many_arguments)]
 async fn keep_conversation(
     store: &Store,
@@ -3809,6 +3812,7 @@ async fn keep_conversation(
     asked_at: i64,
     conversation: Option<&str>,
     part: Option<Part>,
+    arrived: Option<i64>,
 ) -> Result<bool> {
     let Some(c) = conversation.map(str::trim).filter(|c| !c.is_empty()) else {
         return Ok(false);
@@ -3818,7 +3822,7 @@ async fn keep_conversation(
         None => tail(c, MAX_TRANSCRIPT),
     });
     let acl: Vec<&str> = s.acl.iter().map(String::as_str).collect();
-    let ep = Episode::sourced(
+    let mut ep = Episode::sourced(
         &format!("{signed}{}{id}:conversation", crate::SESSION_SOURCE),
         body.as_bytes(),
         &acl,
@@ -3836,6 +3840,14 @@ async fn keep_conversation(
     // their org), and until then its readers read it from the buffer ([`held_conversation`]).
     if s.conversation.as_deref() != Some(ep.episode_id.as_str()) {
         let ep_id = ep.episode_id.clone();
+        ep.occurred_at = match arrived {
+            // Newer than the version it may replace.
+            Some(at) => at + 1,
+            None => {
+                let deleted = store.source_deleted_at(scope, &ep.source).await?;
+                ep.occurred_at.max(deleted.map_or(i64::MIN, |t| t + 1))
+            }
+        };
         hold_record(store, scope, who.user(), asked_at, id, ep).await?;
         s.conversation = Some(ep_id.into());
     }
@@ -4224,6 +4236,8 @@ struct Kept {
     part: Part,
     episode: String,
     gone: bool,
+    /// When it arrived ([`keep_conversation`]).
+    at: i64,
 }
 
 /// The parts of session `id`'s conversation on main as `vis` holds them.
@@ -4233,9 +4247,11 @@ fn parts_in(vis: &crate::Vis, id: &str) -> Vec<Kept> {
         .filter_map(|(k, versions)| {
             // Newest first.
             let here = versions.iter().find(|v| !vis.is_gone(v));
+            let episode = here.or(versions.first())?.to_string();
             Some(Kept {
                 part: part_of(id, k)?,
-                episode: here.or(versions.first())?.to_string(),
+                at: vis.version_occurred(k, &episode)?,
+                episode,
                 gone: here.is_none(),
             })
         })
@@ -4243,10 +4259,10 @@ fn parts_in(vis: &crate::Vis, id: &str) -> Vec<Kept> {
 }
 
 /// The parts this server committed that main's last state may not hold yet, by server, namespace and session, each
-/// with when: a read may be answered from the state before a commit ([`Store::lagging_visibility`]), and a part it
-/// doesn't show would be taken for lost and kept again. Only what [`placed`] reads, and only until the state holds
-/// it, which says from then on whether it was taken away; at most [`LANDED_FOR`].
-type Landed = std::collections::HashMap<(usize, String, String), Vec<(Part, String, i64)>>;
+/// with when it arrived and when it was committed: a read may be answered from the state before a commit
+/// ([`Store::lagging_visibility`]), and a part it doesn't show would be taken for lost and kept again. Only what
+/// [`placed`] reads, and only until the state holds it, which says from then on whether it was taken away; at most [`LANDED_FOR`].
+type Landed = std::collections::HashMap<(usize, String, String), Vec<(Part, String, i64, i64)>>;
 static LANDED: std::sync::LazyLock<std::sync::Mutex<Landed>> =
     std::sync::LazyLock::new(Default::default);
 const LANDED_FOR: Duration = Duration::from_secs(3600);
@@ -4256,14 +4272,14 @@ fn note_landed(store: &Store, scope: &Scope, episodes: &[Episode]) {
     let now = now_micros();
     let mut all = LANDED.lock().unwrap();
     all.retain(|_, v| {
-        v.retain(|(_, _, at)| now - at < LANDED_FOR.as_micros() as i64);
+        v.retain(|(.., at)| now - at < LANDED_FOR.as_micros() as i64);
         !v.is_empty()
     });
     for e in episodes {
         if let Some((session, part)) = e.document.as_deref().and_then(session_part) {
             all.entry((store.server_id(), scope.namespace(), session.to_string()))
                 .or_default()
-                .push((part, e.episode_id.clone(), now));
+                .push((part, e.episode_id.clone(), e.occurred_at, now));
         }
     }
 }
@@ -4275,11 +4291,12 @@ fn landed_since(store: &Store, scope: &Scope, vis: &crate::Vis, id: &str) -> Vec
     let Some(v) = all.get_mut(&key) else {
         return vec![];
     };
-    v.retain(|(_, e, _)| vis.document_of(e).is_none());
-    let kept = v.iter().map(|(part, e, _)| Kept {
+    v.retain(|(_, e, ..)| vis.document_of(e).is_none());
+    let kept = v.iter().map(|(part, e, at, _)| Kept {
         part: *part,
         episode: e.clone(),
         gone: false,
+        at: *at,
     });
     kept.collect()
 }
@@ -4296,12 +4313,16 @@ impl Part {
     }
 }
 
+/// A part to keep and its text, with when the first of the parts it says some of again arrived: a delete that takes
+/// that one takes this one too. None: it says nothing the memory has.
+type Piece = (Part, String, Option<i64>);
+
 /// Where a hook's part goes ([`placed`]).
 struct Placed {
     /// The part kept from its start, with what that one's hook had left out ([`filled`]).
-    fill: Option<(Part, String)>,
+    fill: Option<Piece>,
     /// What of it the memory doesn't have yet, and the entries that is. None: nothing to keep.
-    gain: Option<(Part, String)>,
+    gain: Option<Piece>,
     /// How far the memory has the conversation on main, from where the part starts.
     kept_to: u64,
 }
@@ -4331,16 +4352,26 @@ async fn placed(
         .iter()
         .map(|k| ((k.part.from, k.part.to), (k.episode.clone(), k.gone)))
         .collect();
+    let mut arrived: Vec<(Part, i64)> = main
+        .iter()
+        .filter(|k| !k.gone)
+        .map(|k| (k.part, k.at))
+        .collect();
     let mut held = std::collections::HashSet::new();
     for (k, ep) in held_conversation(store, scope, Some(who), id) {
         if let Some(h) = part_of(id, &k) {
             held.insert((h.from, h.to));
+            arrived.push((h, ep.occurred_at));
             let e = have.entry((h.from, h.to)).or_default();
             if !e.1 {
                 e.0 = ep.episode_id.clone();
             }
         }
     }
+    let first_arrived = |p: Part| {
+        let over = arrived.iter().filter(|(a, _)| a.overlaps(&p));
+        over.map(|(_, at)| *at).min()
+    };
     // Where the last forgotten part among the entries of `p` ends.
     let over_gone = |p: Part| {
         main.iter()
@@ -4382,13 +4413,11 @@ async fn placed(
         let ((from, to), _) = have
             .range((p.from, p.from + 1)..=(p.from, p.to))
             .next_back()?;
-        Some((
-            Part {
-                from: *from,
-                to: *to,
-            },
-            t,
-        ))
+        let part = Part {
+            from: *from,
+            to: *to,
+        };
+        Some((part, t, first_arrived(part)))
     });
     let rest = texts.and_then(|t| match gained(&said, &t) {
         Some(rest) => Some(rest.to_string()),
@@ -4416,7 +4445,7 @@ async fn placed(
         },
         None => Placed {
             fill,
-            gain: Some((part, text)),
+            gain: Some((part, text, first_arrived(part))),
             kept_to: reach(p.from),
         },
     })
@@ -4760,20 +4789,15 @@ pub async fn keep(
         Some(mut p) => (p.fill.take(), Some(p)),
         None => (None, None),
     };
-    let (conversation, part) = match placed {
-        None => (Some(conversation.to_string()), None),
-        Some(p) => p.gain.map(|(p, t)| (t, p)).unzip(),
+    let gain = match placed {
+        None => Some((conversation.to_string(), None, None)),
+        Some(p) => p.gain.map(|(p, t, at)| (t, Some(p), at)),
     };
     // The usage so far is kept with an unchanged conversation too, but never reopens one the server ended idle: only
     // more conversation does.
     let mut kept = false;
-    for (said, part) in [
-        fill.map(|(p, t)| (t, Some(p))),
-        conversation.map(|c| (c, part)),
-    ]
-    .into_iter()
-    .flatten()
-    {
+    let fill = fill.map(|(p, t, at)| (t, Some(p), at));
+    for (said, part, arrived) in [fill, gain].into_iter().flatten() {
         kept |= Box::pin(keep_conversation(
             store,
             scope,
@@ -4784,6 +4808,7 @@ pub async fn keep(
             asked_at,
             Some(&said),
             part,
+            arrived,
         ))
         .await?;
     }
@@ -5496,6 +5521,7 @@ pub async fn revisit(
         s,
         asked_at,
         conversation,
+        None,
         None,
     ))
     .await?
