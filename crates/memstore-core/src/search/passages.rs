@@ -271,9 +271,30 @@ impl PassageFilter {
     }
 }
 
-/// The chunking a store starts with, as (bytes, overlap): `AMPUP_MEMORY_CHUNK_BYTES` and
-/// `AMPUP_MEMORY_CHUNK_OVERLAP`, else [`CHUNK_BYTES`] and [`OVERLAP_BYTES`].
+/// No chunking: each episode is one passage, its whole text, with one keyword document and one vector. Its index is
+/// one of its own (`-whole`), built beside a chunked one.
+pub const WHOLE: (usize, usize) = (0, 0);
+
+/// Whether `chunking` is [`WHOLE`].
+pub fn is_whole(chunking: (usize, usize)) -> bool {
+    chunking.0 == 0
+}
+
+/// The chunking a store starts with, as (bytes, overlap): [`WHOLE`] with `AMPUP_MEMORY_CHUNKING=off`, else
+/// `AMPUP_MEMORY_CHUNK_BYTES` and `AMPUP_MEMORY_CHUNK_OVERLAP`, else [`CHUNK_BYTES`] and [`OVERLAP_BYTES`].
+///
+/// Chunking is deprecated: an episode indexed whole is found by every word in it, and a thread's question and its
+/// answer are one row. Until a deployment's whole-episode index is built (a rebuild beside the chunked one, see
+/// `docs/guide/configuration.md`), the chunked index stays the default, and is what it reads.
 pub fn default_chunking() -> (usize, usize) {
+    if std::env::var("AMPUP_MEMORY_CHUNKING").is_ok_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "off" | "whole" | "0" | "false"
+        )
+    }) {
+        return WHOLE;
+    }
     let var = |k: &str, d: usize| {
         std::env::var(k)
             .ok()
@@ -305,9 +326,13 @@ pub fn chunks_with(body: &str, chunking: (usize, usize)) -> Vec<String> {
         .collect()
 }
 
-/// The byte ranges of `body` that [`chunks_with`] cuts it into (`body` already trimmed).
+/// The byte ranges of `body` that [`chunks_with`] cuts it into (`body` already trimmed): all of it, as one, when
+/// the chunking is [`WHOLE`].
 fn spans_with(body: &str, (chunk_bytes, overlap_bytes): (usize, usize)) -> Vec<(usize, usize)> {
     let n = body.len();
+    if is_whole((chunk_bytes, overlap_bytes)) {
+        return if n == 0 { vec![] } else { vec![(0, n)] };
+    }
     let mut out = vec![];
     let mut start = 0;
     while start < n {
@@ -371,6 +396,8 @@ pub fn dir_name(store: &Store) -> String {
     let (bytes, overlap) = store.chunking();
     let chunk = if (bytes, overlap) == (CHUNK_BYTES, OVERLAP_BYTES) {
         String::new()
+    } else if is_whole((bytes, overlap)) {
+        "-whole".to_string()
     } else {
         format!("-c{bytes}-{overlap}")
     };
@@ -415,8 +442,8 @@ pub fn config(store: &Store) -> search::IndexConfig {
         layout: LAYOUT.into(),
         embedding: crate::search::embed::provider().describe(),
         dims: search::dims(),
-        chunk_bytes: Some(bytes),
-        chunk_overlap: Some(overlap),
+        chunk_bytes: (!is_whole((bytes, overlap))).then_some(bytes),
+        chunk_overlap: (!is_whole((bytes, overlap))).then_some(overlap),
         bm25: search::bm25_settings(),
         dir: dir_name(store),
     }
@@ -3344,7 +3371,13 @@ pub async fn read(
         };
         let body = String::from_utf8_lossy(body);
         let body = body.trim();
-        let sp = spans_with(body, store.chunking());
+        // An episode indexed whole is still read a part at a time: its parts are the default chunks', which a read
+        // names as a chunk did (`#3`), so a long one can be read on from where the first part ended.
+        let paging = match is_whole(store.chunking()) {
+            true => (CHUNK_BYTES, OVERLAP_BYTES),
+            false => store.chunking(),
+        };
+        let sp = spans_with(body, paging);
         let n = sp.len().max(1);
         let (text, shown) = if body.len() <= READ_BYTES || sp.is_empty() {
             (body.to_string(), (0, n - 1))
