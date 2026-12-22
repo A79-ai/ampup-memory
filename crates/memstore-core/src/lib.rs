@@ -1983,7 +1983,8 @@ struct HeldState {
 /// Why [`Vis::only_added`] refuses when all that may take memory away since the state is an episode written again:
 /// no side table, rewrite or merge.
 const WRITTEN_AGAIN: &str = "an episode written again";
-/// Why a state isn't extended by a row under a source a delete named: a build says whether the delete took it.
+/// Why a state isn't extended by a row under a source a delete named that no new commit holds: a build says whether
+/// the delete took it.
 const UNDER_DELETED_SOURCE: &str = "an episode of a deleted source";
 
 /// How long a store remembers an episode it committed to main ([`SentHere`]).
@@ -3109,7 +3110,7 @@ impl Vis {
         }
         // The new commits' episodes: each a new one (any other is written again, above), there for readers as a
         // build would have it: under its newest ACL (forgotten if that holds no one), and hidden when any row of
-        // it is past retention. One with a row under a source a delete names is left to a build.
+        // it is past retention. A new commit's row under a source a delete names came after the delete, so it stays.
         // Each row is looked at once more only when its episode is one of the new commits': the rest of the table
         // costs a lookup a row.
         let mut new_ids: HashSet<&str> = HashSet::new();
@@ -3145,9 +3146,10 @@ impl Vis {
                 if !new_ids.contains(id.value(i)) {
                     continue;
                 }
-                // Under a deleted source: whether the delete took it depends on when each was written
-                // ([`retracted`]), which a build works out.
-                if deleted_sources.contains(source.value(i)) {
+                // A delete by source takes what was written under it until then ([`retracted`]): a new commit's row
+                // came after every delete the state holds (a merge, which could bring an older one, isn't added
+                // here), so it stays. Any other row under a deleted source is left to a build.
+                if deleted_sources.contains(source.value(i)) && !commits.contains(commit.value(i)) {
                     return Err(UNDER_DELETED_SOURCE);
                 }
                 let ends = self.retention.max_age_us(source.value(i)).map(|age| {
@@ -3448,8 +3450,8 @@ impl Vis {
         let actors = self.actors.with(new_actors);
         step("committed");
         // Every row a build would look at anew: those of the new files, and the new commits' rows wherever they are.
-        // Retention hides an episode by any of its rows, committed or not; a row under a source a delete names is left
-        // to a build.
+        // Retention hides an episode by any of its rows, committed or not; a new commit's row under a source a delete
+        // names came after the delete, so it stays.
         let deleted_sources: HashSet<&str> = self
             .retraction_targets
             .iter()
@@ -3503,9 +3505,10 @@ impl Vis {
                     continue;
                 }
                 let at = (!occurred.is_null(i)).then(|| occurred.value(i));
-                // Under a deleted source: whether the delete took it depends on when each was written
-                // ([`retracted`]), which a build works out.
-                if deleted_sources.contains(s) {
+                // A delete by source takes what was written under it until then ([`retracted`]): a new commit's row
+                // came after every delete the state holds (a merge, which could bring an older one, isn't extended
+                // here), so it stays. Any other row under a deleted source is left to a build.
+                if deleted_sources.contains(s) && !of_new_commit {
                     return Err(UNDER_DELETED_SOURCE);
                 }
                 if let Some(age) = self.retention.max_age_us(s) {
@@ -16397,7 +16400,7 @@ enum Mark {
 /// A delete naming a source takes what was written under it until then: an episode with a row under that source of
 /// a commit no later than the delete's (one source holds many records: a person's notes, the team's rules, a
 /// channel). The same record written again keeps its id, so it stays gone; another written under the source later is
-/// current, as a new episode is. A delete whose time the ledger doesn't give takes every episode of its source. A row
+/// current, as a new episode is. A delete or a row whose time the ledger doesn't give counts as the later. A row
 /// marked `superseded` (a newer version of the source replaced this one) or `released` (a delete that holds
 /// nothing back) hides the episode only until a commit after it writes the episode again: then it is current
 /// again, as a new episode is. A released one is not [`Retracted::superseded`]: a purge deletes it. Order is the ledger's:
@@ -16475,7 +16478,7 @@ pub fn retracted(
                 // bring it back.
                 if let Some(&until) = sources.get(&source[i])
                     && committed(&commit[i])
-                    && time(&commit[i]).is_some_and(|t| t <= until)
+                    && time(&commit[i]).is_none_or(|t| t <= until)
                 {
                     ids.insert(id[i].clone());
                 }
