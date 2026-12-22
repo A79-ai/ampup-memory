@@ -12877,8 +12877,13 @@ async fn skill_review_op(
             if s.origin == rs::Origin::Imported {
                 let me = crate::auth::norm_id(who.user());
                 let by = rs::importer(session, store, &s).await?;
-                v["may_delete"] =
-                    json!(may_review || by.map(|u| crate::auth::norm_id(&u)) == Some(me));
+                let identified = by.as_deref().is_some_and(crate::auth::is_user_id);
+                let mine = by.map(|u| crate::auth::norm_id(&u)) == Some(me);
+                v["may_delete"] = json!(may_review || mine);
+                // Who reads it, and whether this reader may change that (by importing it again): its importer.
+                v["share"] = json!(rs::shared_with(session, &s));
+                v["readers"] = json!(rs::readers(session, &s));
+                v["may_share"] = json!(identified && mine);
             }
             // A repository's skill the team imported a copy of too, both of which this reader reads: the copy, whether
             // it is the same file, and how often it was used outside the repository (where the copy, not the

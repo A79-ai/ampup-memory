@@ -33,6 +33,7 @@ const PATHS: Record<string, string> = {
   sun: "M8 11a3 3 0 1 0 0-6 3 3 0 0 0 0 6z M8 1v1.5 M8 13.5V15 M1 8h1.5 M13.5 8H15 M3 3l1 1 M12 12l1 1 M3 13l1-1 M12 4l1-1",
   moon: "M13.5 9.5A5.5 5.5 0 0 1 6.5 2.5a5.5 5.5 0 1 0 7 7z",
   system: "M2 3.5h12v8H2z M6 14h4 M8 11.5V14",
+  more: "M3 8h.4 M7.8 8h.4 M12.6 8h.4",
   menu: "M2.5 4h11 M2.5 8h11 M2.5 12h11",
   close: "M4 4l8 8 M12 4l-8 8",
   info: "M8 14.5A6.5 6.5 0 1 0 8 1.5a6.5 6.5 0 0 0 0 13z M8 7.2v4.3 M8 4.8v.2",

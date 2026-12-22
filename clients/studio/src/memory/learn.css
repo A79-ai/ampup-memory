@@ -2304,9 +2304,11 @@
 }
 .rs-bulk {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 12px;
+  gap: 8px 12px;
   min-height: 44px;
+  padding-block: 6px;
   padding: 0 16px 0 18px;
   border-bottom: 1px solid var(--line);
   font-size: 13px;
@@ -2315,8 +2317,73 @@
   margin: 0;
   cursor: pointer;
 }
-.rs-bulk .rs-bulk-del {
+.rs-bulk b,
+.rs-bulk-acts > span {
+  white-space: nowrap;
+}
+.rs-bulk-acts {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  align-items: center;
+  gap: 8px;
   margin-left: auto;
+}
+.rs-item-reads {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 12px;
+  white-space: nowrap;
+}
+.rs-bulk .rs-bulk-del {
   color: var(--error);
   border-color: var(--error);
+}
+
+/* An imported skill's readers on its page, and, for its importer or an admin, the choice of who reads it. */
+.rs-readers {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 8px;
+  font-size: 13px;
+}
+.memory .rs-more .pg-menu {
+  position: absolute;
+  top: calc(100% + 4px);
+  right: 0;
+  width: 240px;
+}
+.rs-more > .btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 36px;
+  height: 36px;
+  padding: 0;
+  color: var(--ink);
+}
+.rs-more > .btn[aria-expanded="true"] {
+  background: var(--surface-2);
+}
+.rs-more .icon-more path {
+  stroke-width: 3.4;
+}
+.memory .rs-more .rs-more-del {
+  color: var(--error);
+}
+
+/* A confirmation (useConfirm): its text, then Cancel and the action at the right. */
+.rs-confirm-body {
+  margin: 0;
+  line-height: 1.5;
+}
+.rs-confirm-cancel {
+  margin-left: auto;
+}
+.memory .btn.rs-btn-danger {
+  background: var(--error);
+  border-color: var(--error);
+  color: #fff;
 }

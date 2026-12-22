@@ -1369,6 +1369,9 @@ async fn list_now(
         .zip(&proposals)
         .map(|((s, (g, _)), p)| {
             let mut v = row(s, g, p);
+            if s.origin == Origin::Imported {
+                v["share"] = json!(shared_with(session, s));
+            }
             if s.origin == Origin::Repo
                 && let Some(h) = hidden.iter().find(|h| {
                     twin_key(&h.name) == twin_key(&s.name)
@@ -2548,6 +2551,28 @@ pub async fn importer(session: &Session, store: &Store, s: &Skill) -> Result<Opt
         .strip_prefix(IMPORT_SOURCE)
         .and_then(|rest| rest.rsplit_once(':'))
         .map(|(user, _)| user.to_string()))
+}
+
+/// Who reads a skill: its version's ACL.
+pub fn readers(session: &Session, s: &Skill) -> Vec<String> {
+    session
+        .vis()
+        .acls
+        .get(s.episode_id.as_str())
+        .cloned()
+        .unwrap_or_default()
+}
+
+/// Who reads an imported skill, as an import says it (`me`, `group:<g>` or `org`): its version's ACL.
+pub fn shared_with(session: &Session, s: &Skill) -> String {
+    let acl = readers(session, s);
+    if acl.iter().any(|a| a == "*") {
+        return Share::Org.said();
+    }
+    match acl.iter().find_map(|a| a.strip_prefix("group:")) {
+        Some(g) => Share::Group(g.to_string()).said(),
+        None => Share::Me.said(),
+    }
 }
 
 /// Deletes an imported skill, every version of it, for every reader. Released, not deleted for good: the same
