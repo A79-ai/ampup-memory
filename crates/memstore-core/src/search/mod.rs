@@ -1893,24 +1893,7 @@ impl Reuse {
         if !clear.is_empty() {
             for (p, d) in parts.iter().enumerate() {
                 for keys in clear.chunks(500) {
-                    let mut scan = d.scan();
-                    scan.filter(&in_list(keys))?
-                        .project(&["text"])?
-                        .with_row_id();
-                    let mut batches = scan.try_into_stream().await?;
-                    while let Some(b) = batches.try_next().await? {
-                        let t = b
-                            .column_by_name("text")
-                            .context("no text")?
-                            .as_string::<i32>();
-                        let ids = b
-                            .column_by_name("_rowid")
-                            .context("no _rowid")?
-                            .as_primitive::<arrow_array::types::UInt64Type>();
-                        for i in 0..b.num_rows() {
-                            at.entry(text_hash(t.value(i))).or_insert((p, ids.value(i)));
-                        }
-                    }
+                    Self::find(p, d, &in_list(keys), None, &mut at).await?;
                 }
             }
         }
@@ -1919,6 +1902,54 @@ impl Reuse {
             at,
             kept: None,
         })
+    }
+
+    /// Where `part`'s rows matching each of `filters` hold `texts`: nothing is held of the other rows.
+    pub(crate) async fn matching(
+        part: Dataset,
+        filters: &[String],
+        texts: &HashSet<&String>,
+    ) -> Result<Reuse> {
+        let only: HashSet<[u8; 16]> = texts.iter().map(|t| text_hash(t)).collect();
+        let mut at = HashMap::new();
+        for f in filters {
+            Self::find(0, &part, f, Some(&only), &mut at).await?;
+        }
+        Ok(Reuse {
+            parts: vec![part],
+            at,
+            kept: None,
+        })
+    }
+
+    /// Adds to `at` where the texts (of `only`, if given) of the rows of `d`, part `p`, that `filter` matches are.
+    async fn find(
+        p: usize,
+        d: &Dataset,
+        filter: &str,
+        only: Option<&HashSet<[u8; 16]>>,
+        at: &mut HashMap<[u8; 16], (usize, u64)>,
+    ) -> Result<()> {
+        let mut scan = d.scan();
+        scan.filter(filter)?.project(&["text"])?.with_row_id();
+        let mut batches = scan.try_into_stream().await?;
+        while let Some(b) = batches.try_next().await? {
+            let t = b
+                .column_by_name("text")
+                .context("no text")?
+                .as_string::<i32>();
+            let ids = b
+                .column_by_name("_rowid")
+                .context("no _rowid")?
+                .as_primitive::<arrow_array::types::UInt64Type>();
+            for i in 0..b.num_rows() {
+                let h = text_hash(t.value(i));
+                if only.is_none_or(|o| o.contains(&h)) {
+                    at.entry(h).or_insert((p, ids.value(i)));
+                }
+            }
+        }
+        Ok(())
     }
 
     /// And the vectors kept of scope's facts through an erasure ([`keep_fact_vectors`]), for the texts the parts
