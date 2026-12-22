@@ -1903,7 +1903,9 @@ export function RepoSkills({
     : named.filter((s) => needsAttention(s.proposal));
   // An admin deletes any imported skill, a person their own. One a person shared with the org shows its Delete on
   // its page, which asks the engine who imported it.
-  const mayDelete = (s: Row) => s.origin === "imported" && (mayReview || (!!me && s.owner === me));
+  // An admin reads another person's private skill, and leaves it be: only its importer deletes that one.
+  const mayDelete = (s: Row) =>
+    s.origin === "imported" && (!!me && s.owner === me ? true : mayReview && s.share !== "me");
   const shown = paged ? all : proposed ? attention : named;
   const deletable = shown.filter(mayDelete);
   const allPicked = deletable.length > 0 && deletable.every((s) => picked.has(s.key));
