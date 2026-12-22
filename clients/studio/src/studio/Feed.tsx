@@ -201,7 +201,12 @@ function Card({ s, now, byKey }: { s: LiveSession; now: number; byKey: Map<strin
           Same work as{" "}
           {same.map((w, i) => {
             const other = byKey.get(w.key)!;
-            const name = other.mine ? "your other session" : `${plain(other.person, false)}'s session`;
+            // Another of yours from your own card; yours from someone else's.
+            const name = other.mine
+              ? s.mine
+                ? "your other session"
+                : "your session"
+              : `${plain(other.person, false)}'s session`;
             return (
               <span key={w.key}>
                 {i > 0 && (i === same.length - 1 ? " and " : ", ")}
