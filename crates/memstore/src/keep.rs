@@ -243,7 +243,7 @@ fn specific(text: &str) -> String {
 
 /// A text's topic: its words as the full-text index holds them (stemmed, stop words out), but the [`GENERIC`] ones
 /// and bare numbers.
-fn topic(text: &str) -> HashSet<String> {
+pub(crate) fn topic(text: &str) -> HashSet<String> {
     crate::search::stems(&specific(text))
         .into_iter()
         .filter(|w| !w.chars().all(|c| c.is_ascii_digit()))
