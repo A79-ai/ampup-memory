@@ -95,7 +95,9 @@ none is installed, and checks once a day for a newer one. With a client built fr
   each agent is doing now. Once the server answers that the feed is off, the session sends no more. While it is on,
   the routing model also writes the session's task line from its first prompt (what it was asked to do, in a few
   words, such as "Fixing the login bug ENG-142"): teammates see that line, never the prompt. Agents read the feed
-  with the MCP tool `working_now`.
+  with the MCP tool `working_now`. A session's first prompt that is on the same work as another session open in that
+  memory (the same repository, and an issue id the prompt names or most of that session's task line) comes with a
+  line about it, ahead of the notes, so Claude can check with that person before doing the work twice.
 - **Recall.** Facts the memory holds about the repo are asked for once the session is open, in it, and reach Claude
   with the next hook (the first prompt); the first prompt's best-matching facts come with the advice.
 - **Ended with its trace.** SessionEnd ends the session with a trace (each prompt, each answer shortened, each tool
