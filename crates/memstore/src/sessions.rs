@@ -931,7 +931,11 @@ pub(crate) fn requests(body: &str) -> Vec<Ask> {
     if !found.is_empty() {
         return found;
     }
-    let (Some(task), Some(t)) = (body.find("\nTask: "), body.find("\nTrace:\n")) else {
+    let Some(t) = body.find("\nTrace:\n") else {
+        return found;
+    };
+    // The record's own `Task: ` is before its trace: one inside the trace is something the session said or read.
+    let Some(task) = body[..t].find("\nTask: ") else {
         return found;
     };
     let said = body[task + "\nTask: ".len()..t].trim();
