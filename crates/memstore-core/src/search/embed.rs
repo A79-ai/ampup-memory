@@ -50,9 +50,6 @@ pub const DEFAULT_OPENAI_MODEL: &str = "text-embedding-3-small";
 pub const DEFAULT_OPENAI_URL: &str = "https://api.openai.com/v1";
 pub const DEFAULT_OPENROUTER_MODEL: &str = "openai/text-embedding-3-small";
 pub const DEFAULT_OPENROUTER_URL: &str = "https://openrouter.ai/api/v1";
-/// OpenRouter's attribution headers.
-const OPENROUTER_REFERER: &str = "https://github.com/A79-ai/ampup-memory";
-const OPENROUTER_TITLE: &str = "memstore";
 /// A request holds at most this many inputs and this many characters in all (the API's
 /// limits are 2,048 inputs and about 300k tokens; characters stand in for tokens).
 pub const MAX_INPUTS: usize = 2048;
@@ -707,9 +704,7 @@ async fn post_json(
         }
         let mut req = HTTP.post(url).bearer_auth(bearer).json(body);
         if openrouter {
-            req = req
-                .header("HTTP-Referer", OPENROUTER_REFERER)
-                .header("X-Title", OPENROUTER_TITLE);
+            req = crate::genai_trace::to_openrouter(req);
         }
         let tried = async {
             let resp = req

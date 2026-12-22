@@ -2136,16 +2136,14 @@ impl Extractor {
 
     /// A request to the API: `body` as JSON, with the headers this API and key take.
     fn post(&self, url: &str, body: &Value, key: Option<&str>) -> reqwest::RequestBuilder {
-        let mut req = HTTP
-            .post(url)
-            .header("content-type", "application/json")
-            .body(body.to_string());
-        // OpenRouter attributes the spend on a shared key to the app that names itself.
-        if url.starts_with("https://openrouter.ai/") {
-            req = req
-                .header("X-Title", "memstore")
-                .header("HTTP-Referer", "https://github.com/A79-ai/ampup-memory");
-        }
+        let openrouter = url.starts_with("https://openrouter.ai/");
+        let mut req = HTTP.post(url).header("content-type", "application/json");
+        req = if openrouter {
+            memstore_core::genai_trace::to_openrouter(req)
+                .body(memstore_core::genai_trace::openrouter_body(body).to_string())
+        } else {
+            req.body(body.to_string())
+        };
         if let Some(k) = key {
             req = match self.api {
                 Api::OpenAi | Api::Bedrock | Api::Ollama | Api::Command => req.bearer_auth(k),
