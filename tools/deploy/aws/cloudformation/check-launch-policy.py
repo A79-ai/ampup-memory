@@ -37,6 +37,7 @@ COVERED = {
     "AWS::Lambda::Function": ("BootstrapFunctionThroughCloudFormation", "lambda:*Function"),
     "AWS::CloudFront::VpcOrigin": ("NetworkSecretAndHttpsThroughCloudFormation", "cloudfront:*VpcOrigin"),
     "AWS::CloudFront::Distribution": ("NetworkSecretAndHttpsThroughCloudFormation", "cloudfront:*Distribution"),
+    "AWS::CloudFront::Function": ("NetworkSecretAndHttpsThroughCloudFormation", "cloudfront:*Function"),
     # CloudFormation's own placeholder (NetworkReady): no AWS call, so no permission.
     "AWS::CloudFormation::WaitConditionHandle": None,
 }
